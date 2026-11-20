@@ -4707,7 +4707,7 @@ test("retired Codex pin replays a pre-upgrade receipt digest without dispatching
   process.env.LLV_RUNTIME_HOST_SOCKET = path.join(cwd, "runtime.sock");
   process.env.NEXT_PUBLIC_RUNTIME_UI = "1";
   let dispatches = 0;
-  let deferred: (() => Promise<void>) | null = null;
+  const deferredWork: { current: (() => Promise<void>) | null } = { current: null };
   const accountId = account.id;
   const dependencies = {
     ...structuredRouteDependencies(cwd),
@@ -4715,14 +4715,14 @@ test("retired Codex pin replays a pre-upgrade receipt digest without dispatching
     engineReadiness: () => "connected" as const,
     resolveHealthySpawnAccount,
     resolveSpawnAccount: (engine: "claude" | "codex" | "copilot", id: string | null) => accountManager.resolveSpawn(engine, id),
-    defer: (work: () => Promise<void>) => { deferred = work; },
+    defer: (work: () => Promise<void>) => { deferredWork.current = work; },
     spawnStructuredConversation: async (input: Parameters<NonNullable<Parameters<typeof POST.withDependencies>[1]>["spawnStructuredConversation"]>[0]) => {
       dispatches += 1;
       return { ok: true, target: null, path: null, effectivePermissionMode: "default",
         launchId: input.receipt.launchId, conversationId: input.receipt.conversationId, launched: true,
         retrySafe: false, initialMessage: "delivered", state: "settled" };
     },
-  } as Parameters<typeof POST.withDependencies>[1];
+  } as NonNullable<Parameters<typeof POST.withDependencies>[1]>;
   const attemptId = "retired_model_replay_20261120";
   const post = (clientAttemptId: string, model = "gpt-6.1-sol", prompt = "Continue") => POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
     method: "POST",
@@ -4734,14 +4734,14 @@ test("retired Codex pin replays a pre-upgrade receipt digest without dispatching
     const first = await post(attemptId);
     expect(first.status).toBe(202);
     const firstBody = await first.json() as { launchId: string };
-    await deferred?.();
-    deferred = null;
+    await deferredWork.current?.();
+    deferredWork.current = null;
     expect(dispatches).toBe(1);
     const receipt = store.spawnReceiptForClientAttempt(attemptId)!;
     const replacementAttemptId = "retired_model_replacement_20261120";
     expect((await post(replacementAttemptId, "gpt-6.2-sol")).status).toBe(202);
-    await deferred?.();
-    deferred = null;
+    await deferredWork.current?.();
+    deferredWork.current = null;
     expect(dispatches).toBe(2);
     const replacementReceipt = store.spawnReceiptForClientAttempt(replacementAttemptId)!;
     const legacyState = store.snapshot();
