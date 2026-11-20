@@ -1,3 +1,5 @@
+import { modelForLaunch } from "@/lib/agent/models";
+import type { LaunchProfile } from "@/lib/accounts/migration/contracts";
 import { serviceTierRefusal } from "@/lib/accounts/codexServiceTiers";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import { StructuredSendRefusedError } from "./engineHost";
@@ -29,6 +31,14 @@ export function codexTurnProfile(settings: RuntimeSendSettings | undefined, defa
 /** Launch tiers belong to the thread, including every adoption and resume. */
 export function launchServiceTier(profile: { serviceTier?: string | null; fast: boolean | null }): string | undefined {
   return profile.serviceTier === "standard" ? "default" : profile.serviceTier ?? (profile.fast === true ? "priority" : undefined);
+}
+
+export function codexThreadLaunchOptions(profile?: Pick<LaunchProfile, "model" | "effort" | "serviceTier" | "fast"> | null) {
+  return {
+    model: modelForLaunch("codex", profile?.model) ?? undefined,
+    effort: profile?.effort ?? undefined,
+    serviceTier: profile ? launchServiceTier(profile) : undefined,
+  };
 }
 
 export function assertCatalogOffersTier(catalog: unknown, model: string | undefined, tier: string | undefined, accountHome?: string): void {

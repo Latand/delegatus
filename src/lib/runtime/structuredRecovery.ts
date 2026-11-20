@@ -1,3 +1,4 @@
+import { codexThreadLaunchOptions } from "./codexTurnProfile";
 import { modelForLaunch } from "@/lib/agent/models";
 import { withHostStopOrigin } from "./hostExit";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
@@ -582,6 +583,7 @@ async function recoverCandidate(
               authorize();
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
+                ...codexThreadLaunchOptions(current.spec.launchProfile),
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
                   || sessionOriginFor(registry.conversation(current.conversationId) ?? {}) === "delegated",
                 cwd: current.spec.cwd, codexHome: account.home,

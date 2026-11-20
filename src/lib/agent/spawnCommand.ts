@@ -502,6 +502,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   });
   if (reasoning.error) return NextResponse.json({ error: reasoning.error }, { status: 400 });
   const selectedModel = modelFromBody({ model: body.model === undefined ? role.value?.config.model : body.model });
+  const requestedModel = selectedModel.model;
   if (selectedModel.error) return NextResponse.json({ error: selectedModel.error }, { status: 400 });
   if (body.model !== undefined && body.model !== null && selectedModel.model) {
     const validation = validateLaunchModel(engine, selectedModel.model);
@@ -813,10 +814,12 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       : mcpServersForSession({ origin: sessionOrigin, requested: requestedMcpServers });
     const grantedServers = telegramLeftOut ? requestedServers.filter((name) => name !== "telegram") : requestedServers;
     const requestDigestForAccount = (accountId: string, preserveOperationalTitleReplay = false) => {
+      // Receipts bind the requested selection, even when a new launch maps
+      // that selection to a replacement model or fills in a default.
       const digests = spawnRequestDigests({
         engine,
         cwd,
-        model: selectedModel.model,
+        model: requestedModel,
         effort: reasoning.effort,
         fast: reasoning.fast,
         ...(tierResolution.tier ? { serviceTier: tierResolution.tier, serviceTierSource: tierResolution.source! } : {}),
@@ -833,6 +836,33 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         prompt,
         images: images.map((image) => ({ mime: image.mime, digest: spawnContentDigest({ image: image.base64 }) })),
       });
+      /* Older receipts hashed the validated launch model. A retired explicit
+         pin therefore has a durable digest for its replacement model even
+         though the replay body still carries the original pin. */
+      const mappedModelDigests = requestedModel !== selectedModel.model
+        ? spawnRequestDigests({
+          engine,
+          cwd,
+          model: selectedModel.model,
+          effort: reasoning.effort,
+          fast: reasoning.fast,
+          ...(tierResolution.tier ? { serviceTier: tierResolution.tier, serviceTierSource: tierResolution.source! } : {}),
+          accountId,
+          role: role.value?.role ?? null,
+          title: launchTitle,
+          mcpServers: requestedServers,
+          ...(plugins.length ? { plugins } : {}),
+          ...(body.allowSubagents === true ? { allowSubagents: true } : {}),
+          ...(explicitProject ? { project: explicitProject } : {}),
+          parent: spawnParentSelector({ parentConversationId: parentConversationId ?? undefined }),
+          ...(reviewedConversationId ? { reviews: spawnParentSelector({ parentConversationId: reviewedConversationId }) } : {}),
+          ...(supersedesConversationId ? { supersedes: spawnParentSelector({ parentConversationId: supersedesConversationId }) } : {}),
+          prompt,
+          images: images.map((image) => ({ mime: image.mime, digest: spawnContentDigest({ image: image.base64 }) })),
+        })
+        : null;
+      if (existingAttempt && mappedModelDigests?.current === existingAttempt.requestDigest) return mappedModelDigests.current;
+      if (existingAttempt && mappedModelDigests?.withoutTitle === existingAttempt.requestDigest) return mappedModelDigests.withoutTitle;
       if (identityWaveTitleReplay) {
         return existingAttempt.requestDigest === digests.current ? digests.current : digests.withoutTitle;
       }

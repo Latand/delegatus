@@ -4685,3 +4685,85 @@ test("structured spawn binds the launch tier as an inherited preference on a pri
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
 });
+
+test("retired Codex pin replays a pre-upgrade receipt digest without dispatching twice", async () => {
+  const { accountManager, resolveHealthySpawnAccount } = await import("@/lib/accounts/manager");
+  const cwd = fs.mkdtempSync(path.join(routeSandbox, "retired-model-digest-replay-"));
+  const store = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const account = createManagedCodexAccount("Retired model replay");
+  fs.writeFileSync(path.join(account.home, "auth.json"), "{}", { mode: 0o600 });
+  fs.writeFileSync(path.join(account.home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.2-sol" }] }));
+  store.setEngineRouting("codex", account.id);
+  const previous = {
+    transport: process.env.LLV_SPAWN_TRANSPORT,
+    hosts: process.env.LLV_STRUCTURED_HOSTS,
+    events: process.env.LLV_RUNTIME_EVENTS,
+    socket: process.env.LLV_RUNTIME_HOST_SOCKET,
+    ui: process.env.NEXT_PUBLIC_RUNTIME_UI,
+  };
+  process.env.LLV_SPAWN_TRANSPORT = "structured";
+  process.env.LLV_STRUCTURED_HOSTS = "1";
+  process.env.LLV_RUNTIME_EVENTS = "1";
+  process.env.LLV_RUNTIME_HOST_SOCKET = path.join(cwd, "runtime.sock");
+  process.env.NEXT_PUBLIC_RUNTIME_UI = "1";
+  let dispatches = 0;
+  let deferred: (() => Promise<void>) | null = null;
+  const accountId = account.id;
+  const dependencies = {
+    ...structuredRouteDependencies(cwd),
+    registry: () => store,
+    engineReadiness: () => "connected" as const,
+    resolveHealthySpawnAccount,
+    resolveSpawnAccount: (engine: "claude" | "codex" | "copilot", id: string | null) => accountManager.resolveSpawn(engine, id),
+    defer: (work: () => Promise<void>) => { deferred = work; },
+    spawnStructuredConversation: async (input: Parameters<NonNullable<Parameters<typeof POST.withDependencies>[1]>["spawnStructuredConversation"]>[0]) => {
+      dispatches += 1;
+      return { ok: true, target: null, path: null, effectivePermissionMode: "default",
+        launchId: input.receipt.launchId, conversationId: input.receipt.conversationId, launched: true,
+        retrySafe: false, initialMessage: "delivered", state: "settled" };
+    },
+  } as Parameters<typeof POST.withDependencies>[1];
+  const attemptId = "retired_model_replay_20261120";
+  const post = (clientAttemptId: string, model = "gpt-6.1-sol", prompt = "Continue") => POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
+    method: "POST",
+    headers: { host: "127.0.0.1", origin: "http://127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    body: JSON.stringify({ engine: "codex", model, accountId, effort: "high", cwd,
+      title: "Continue Codex work", prompt, clientAttemptId }),
+  }), dependencies);
+  try {
+    const first = await post(attemptId);
+    expect(first.status).toBe(202);
+    const firstBody = await first.json() as { launchId: string };
+    await deferred?.();
+    deferred = null;
+    expect(dispatches).toBe(1);
+    const receipt = store.spawnReceiptForClientAttempt(attemptId)!;
+    const replacementAttemptId = "retired_model_replacement_20261120";
+    expect((await post(replacementAttemptId, "gpt-6.2-sol")).status).toBe(202);
+    await deferred?.();
+    deferred = null;
+    expect(dispatches).toBe(2);
+    const replacementReceipt = store.spawnReceiptForClientAttempt(replacementAttemptId)!;
+    const legacyState = store.snapshot();
+    legacyState.receipts[receipt.launchId]!.requestDigest = replacementReceipt.requestDigest;
+    fs.writeFileSync(store.filename, `${JSON.stringify(legacyState, null, 2)}\n`);
+    const restarted = new AgentRegistry(store.filename, undefined, undefined, { sqliteMode: "off" });
+    dependencies.registry = () => restarted;
+
+    const replay = await post(attemptId);
+    expect(replay.status).toBe(202);
+    expect(await replay.json()).toMatchObject({ launchId: firstBody.launchId, conversationId: receipt.conversationId });
+    expect(dispatches).toBe(2);
+    expect((await post(attemptId, "gpt-6.1-sol", "Changed request")).status).toBe(409);
+    expect(dispatches).toBe(2);
+    expect(restarted.spawnReceiptForClientAttempt(attemptId)?.launchProfile.model).toBe("gpt-6.2-sol");
+    restarted.close();
+  } finally {
+    store.close();
+    for (const [key, value] of Object.entries(previous)) {
+      const envKey = ({ transport: "LLV_SPAWN_TRANSPORT", hosts: "LLV_STRUCTURED_HOSTS", events: "LLV_RUNTIME_EVENTS",
+        socket: "LLV_RUNTIME_HOST_SOCKET", ui: "NEXT_PUBLIC_RUNTIME_UI" } as const)[key as keyof typeof previous];
+      if (value === undefined) delete process.env[envKey]; else process.env[envKey] = value;
+    }
+  }
+});

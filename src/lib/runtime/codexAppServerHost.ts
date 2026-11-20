@@ -1626,7 +1626,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
 
   private static async openWithCliGuard(options: CodexAppServerHostOptions, threadId: string | null): Promise<CodexAppServerHost> {
     const model = modelForLaunch("codex", options.model);
-    const threadModel = model ? { model } : {};
+    const threadSettings = { ...(model ? { model } : {}), ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}) };
     let memoryHook: ReturnType<typeof installCodexMemoryHook> = null;
     try { if (!options.socketOwner && options.codexHome && !options.cleanMemory) memoryHook = installCodexMemoryHook(options.codexHome, options.env ?? process.env); }
     catch { /* optional memory must never stop a launch */ }
@@ -1826,11 +1826,10 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         ...(options.omitSkillsInstructions ? { skills: config.skills } : {}),
       };
       const result = threadId
-        ? await provisional.resumeThreadTolerantly(options.socketOwner ? { threadId, ...threadModel, ...(Object.keys(reconnectConfig).length ? { config: reconnectConfig } : {}) } : {
+        ? await provisional.resumeThreadTolerantly(options.socketOwner ? { threadId, ...threadSettings, ...(Object.keys(reconnectConfig).length ? { config: reconnectConfig } : {}) } : {
           threadId,
-          ...threadModel,
+          ...threadSettings,
           ...(options.cleanerDiskWorkspace ? { cwd: options.cwd } : {}),
-          ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}),
           ...launchAccess,
           ...runInstructions,
           config,
@@ -1838,8 +1837,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         : await provisional.rpc("thread/start", {
           cwd: options.cwd,
           ...(protocol.hasRequestField("thread/start", "dynamicTools") ? { dynamicTools: [gateCheckTool] } : {}),
-          ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}),
-          ...threadModel,
+          ...threadSettings,
           ...launchAccess,
           ...runInstructions,
           config,

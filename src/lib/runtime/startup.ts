@@ -87,7 +87,7 @@ import { hostTurnRecordIdentity, hostTurnRecordModifiedAt, readHostTurnRecord } 
 import { holdRestartCutRow, releaseRestartCutRow, setRestartCutHeldRows } from "./restartCutHold";
 import { markStructuredHostStartupProgress, type StructuredHostStartupPhase } from "./startupStatus";
 import { startupDiagnostic } from "../startupDiagnostics";
-import { launchServiceTier } from "./codexTurnProfile";
+import { codexThreadLaunchOptions } from "./codexTurnProfile";
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH } from "./telegramConnectorEnv";
 import {
   interruptionContinuationText,
@@ -3067,6 +3067,7 @@ async function adoptStructuredHostsPass(
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions, env: stageEnvironment,
+            ...codexThreadLaunchOptions(launchProfile),
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], plugins: launchProfile?.plugins ?? [] };
         }
         const capability = (await registry.deliveryWriteOrBusy({ label: "registry.rotateSpawnCapabilityForPath" }, registry.rotateSpawnCapabilityForPath.bind(registry, entry.artifactPath)));
@@ -3081,9 +3082,7 @@ async function adoptStructuredHostsPass(
           cwd: entry.cwd,
           codexHome: owner?.home,
           fileAuthCredentials: owner?.kind === "managed",
-          model: launchProfile?.model ?? undefined,
-          serviceTier: launchProfile ? launchServiceTier(launchProfile) : undefined,
-          effort: launchProfile?.effort ?? undefined,
+          ...codexThreadLaunchOptions(launchProfile),
           approvalPolicy: launchProfile?.permissionMode ?? undefined,
           allowSubagents: launchProfile?.allowSubagents ?? false,
           operatorDecisionForms: operatorDecisionFormsRequired(conversation?.agentRole, entry.artifactPath),

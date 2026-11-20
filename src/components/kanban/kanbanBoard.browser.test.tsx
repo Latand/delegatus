@@ -43625,7 +43625,7 @@ describe("installer guide: old state, project search, newcomer clarity", () => {
           const cheaperStyle = await page.locator("[data-onboarding-cheaper]").evaluate((node) => { const style = getComputedStyle(node); return { border: style.borderTopWidth, fill: style.backgroundColor, width: node.getBoundingClientRect().width, parent: node.parentElement!.getBoundingClientRect().width }; });
           reading.cheaperStyle = cheaperStyle;
           if (cheaperStyle.border !== "0px" || cheaperStyle.fill !== "rgba(0, 0, 0, 0)" || cheaperStyle.width > cheaperStyle.parent + 0.5) failures.push(`${at}: the cheaper choice is drawn as a control: ${JSON.stringify(cheaperStyle)}`);
-          if (!String(reading.cheaper).endsWith("Codex · GPT-6.1-Sol")) failures.push(`${at}: cheaper choice reads ${reading.cheaper}`);
+          if (!String(reading.cheaper).endsWith("Codex · GPT-6.2-Sol")) failures.push(`${at}: cheaper choice reads ${reading.cheaper}`);
           await frame("orchestrator-copy", ["[data-onboarding-permissions]", "[data-onboarding-cost]"]);
           await frame("orchestrator-cheaper", ["[data-onboarding-cost]", "[data-onboarding-cheaper]"]);
           await page.locator("[data-onboarding-orchestrator-change=runs-on]").click();
@@ -43638,6 +43638,7 @@ describe("installer guide: old state, project search, newcomer clarity", () => {
           await page.waitForFunction(() => document.querySelector("[data-onboarding-cost]")?.textContent?.includes("$0.30") || document.querySelector("[data-onboarding-cost]")?.textContent?.includes("$0,30"));
           reading.costAfter = await text("[data-onboarding-cost]");
           reading.runsOnAfter = await text("[data-onboarding-orchestrator-runs-on]");
+          if (!String(reading.runsOnAfter).startsWith("Codex · GPT-6.2-Sol ·")) failures.push(`${at}: selected runtime reads ${reading.runsOnAfter}`);
           reading.cheaperAfter = await page.locator("[data-onboarding-cheaper]").count();
           if (reading.cheaperAfter !== 0) failures.push(`${at}: the cheaper choice is still offered after it was taken`);
           await frame("orchestrator-chosen", ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-cost]"]);
