@@ -650,7 +650,23 @@ async function finishInterruptedCheckout(pipeline: Pipeline, branch: string, sta
   if (stillOwned !== null) return { ok: false, error: `${WORKTREE_INITIALIZATION_HELD} ${stillOwned}` };
   const gitDir = await exec("git", ["rev-parse", "--path-format=absolute", "--git-dir"], pipeline.worktreeDir, signal);
   if (gitDir.code !== 0 || !gitDir.stdout.trim()) return failure("locating the interrupted pipeline checkout", gitDir);
-  fs.rmSync(path.join(gitDir.stdout.trim(), "index.lock"), { force: true });
+  const absoluteGitDir = fs.realpathSync(gitDir.stdout.trim());
+  const recoveryRegistration = worktreeRegistration(pipeline.worktreeDir);
+  if (!recoveryRegistration || fs.realpathSync(recoveryRegistration.admin) !== absoluteGitDir) {
+    return { ok: false, error: "the interrupted pipeline checkout Git directory could not be tied to its registration; preserve its index" };
+  }
+  const recoveryExec: ExecPort = (command, args, cwd, env, options) => exec(command, args, cwd,
+    options?.signal ?? signal, { env, timeoutMs: options?.timeoutMs });
+  const recovery = await recoverLaneIndexLock(pipeline, path.join(absoluteGitDir, "index.lock"), recoveryExec,
+    "interrupted checkout initialization", undefined, { signal }, true, () => {
+      try {
+        const current = worktreeRegistration(pipeline.worktreeDir);
+        return fs.realpathSync(pipeline.worktreeDir) === registeredPath
+          && current !== null && fs.realpathSync(current.admin) === absoluteGitDir
+          && fs.readFileSync(path.join(absoluteGitDir, "HEAD"), "utf8").trim() === `ref: refs/heads/${branch}`;
+      } catch { return false; }
+    });
+  if (recovery) return { ok: false, error: `the interrupted pipeline checkout index could not be safely recovered: ${recovery}` };
   const index = await exec("git", ["read-tree", "HEAD"], pipeline.worktreeDir, signal);
   if (index.code !== 0) return failure("rebuilding the interrupted pipeline checkout index", index);
   // Checkout only files proven missing. If one appears after the scan, Git

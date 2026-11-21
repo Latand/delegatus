@@ -2,7 +2,8 @@ import { once } from "node:events";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { expect, test, fs, path, spawn, stopFixtureProcess, loadPipelines, realWorktreeLane, finishReported, tickPipelines } from "./engine.fixture";
 import { pipelineArtifactsDir } from "./store";
-import { commitPipelineStage } from "./git";
+import { commitPipelineStage, provisionPipelineWorktreeAsync, realProvisionExec } from "./git";
+import { recoverLaneIndexLock } from "./indexLock";
 
 const linuxTest = process.platform === "linux" ? test : test.skip;
 const stages = [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null }];
@@ -64,7 +65,11 @@ linuxTest.each(["reset", "commit", "switch"] as const)("recovers a stale lane in
     expect(await git(origin, "rev-parse", `refs/heads/${lane.branch}`)).toBe(settled.lastPassedCommit);
     if (operation !== "reset") expect(await git(origin, "show", `${settled.lastPassedCommit}:stage.txt`)).toBe("stage work");
     const journal = fs.readFileSync(path.join(pipelineArtifactsDir(id), "git-recovery.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-    expect(journal).toEqual([{ at: expect.any(String), operation, detail: "removed stale index.lock" }]);
+    expect(journal).toHaveLength(2);
+    expect(journal[0]).toMatchObject({ at: expect.any(String), operation, detail: "index.lock removal intent",
+      quarantine: expect.stringMatching(/^\.delegatus-index-lock-recovery-/), dev: expect.any(String), ino: expect.any(String) });
+    expect(journal[1]).toMatchObject({ at: expect.any(String), operation, detail: "removed stale index.lock",
+      quarantine: journal[0].quarantine, dev: journal[0].dev, ino: journal[0].ino });
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
@@ -135,6 +140,142 @@ linuxTest.each(["foreign", "replaced", "retry"] as const)("preserves a %s lock d
     expect(fs.readFileSync(lock, "utf8")).toBe(mode === "foreign" ? "initial lock\n" : "second lock\n");
     const journal = path.join(pipelineArtifactsDir(id), "git-recovery.ndjson");
     const entries = fs.existsSync(journal) ? fs.readFileSync(journal, "utf8").trim().split("\n").filter(Boolean) : [];
-    expect(entries).toHaveLength(mode === "retry" ? 1 : 0);
+    expect(entries).toHaveLength(mode === "retry" ? 2 : 0);
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
+linuxTest("does not attribute a live Git process in a nested repository to the lane lock", async () => {
+  const box = await realWorktreeLane("index-lock-nested-git", stages);
+  let child: ReturnType<typeof spawn> | undefined;
+  try {
+    const lane = loadPipelines().find(row => row.id === box.id)!;
+    const gitDir = await box.git(box.worktree, "rev-parse", "--absolute-git-dir");
+    const lock = path.join(gitDir, "index.lock");
+    fs.writeFileSync(lock, "stale lock\n", { flag: "wx" });
+    const nested = path.join(box.root, "nested-repository");
+    fs.mkdirSync(nested);
+    await box.git(nested, "init", "--initial-branch=main");
+    fs.writeFileSync(path.join(nested, "object.txt"), "nested object\n");
+    const sha = await box.git(nested, "hash-object", "-w", "object.txt");
+    child = spawn("git", ["cat-file", "--batch-check"], { cwd: nested, stdio: ["pipe", "pipe", "inherit"] });
+    child.stdin.write(`${sha}\n`);
+    const [reply] = await once(child.stdout, "data", { signal: AbortSignal.timeout(5_000) });
+    expect(reply.toString()).toContain(`${sha} blob`);
+    expect(processIdentityStatus(captureProcessIdentity(child.pid!))).toBe("alive");
+    expect(await recoverLaneIndexLock(lane, lock, box.h.ports.exec, "nested repository probe")).toBeNull();
+    expect(fs.existsSync(lock)).toBe(false);
+  } finally {
+    if (child) await stopFixtureProcess(child);
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+linuxTest("initializing-checkout recovery reports and preserves a non-Git lock holder", async () => {
+  const box = await realWorktreeLane("index-lock-initializing-holder", stages);
+  let holder: Awaited<ReturnType<typeof holdOpen>> | undefined;
+  try {
+    const lane = loadPipelines().find(row => row.id === box.id)!;
+    await box.git(box.repo, "worktree", "lock", "--reason", "initializing", box.worktree);
+    const gitDir = await box.git(box.worktree, "rev-parse", "--absolute-git-dir");
+    const lock = path.join(gitDir, "index.lock");
+    holder = await holdOpen(lock, "wx");
+    const original = fs.statSync(lock, { bigint: true });
+    const result = await provisionPipelineWorktreeAsync(lane, realProvisionExec);
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining(`PID ${holder.identity.pid} holds index.lock`) });
+    expect(processIdentityStatus(holder.identity)).toBe("alive");
+    expect(fs.statSync(lock, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino, ctimeNs: original.ctimeNs });
+    expect(fs.existsSync(path.join(pipelineArtifactsDir(box.id), "git-recovery.ndjson"))).toBe(false);
+  } finally {
+    if (holder) await stopFixtureProcess(holder.child);
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+linuxTest("catches a descriptor opened on the lock inode at the rename boundary", async () => {
+  const box = await realWorktreeLane("index-lock-boundary-holder", stages);
+  let lateFd: number | undefined;
+  const originalRename = fs.renameSync;
+  try {
+    const lane = loadPipelines().find(row => row.id === box.id)!;
+    const gitDir = await box.git(box.worktree, "rev-parse", "--absolute-git-dir");
+    const lock = path.join(gitDir, "index.lock");
+    fs.writeFileSync(lock, "stale lock\n", { flag: "wx" });
+    const original = fs.statSync(lock, { bigint: true });
+    fs.renameSync = ((source: fs.PathLike, destination: fs.PathLike) => {
+      const result = originalRename(source, destination);
+      if (lateFd === undefined && String(source).endsWith("/index.lock")
+        && String(destination).includes(".delegatus-index-lock-recovery-")) lateFd = fs.openSync(destination, "r");
+      return result;
+    }) as typeof fs.renameSync;
+    const outcome = await recoverLaneIndexLock(lane, lock, box.h.ports.exec, "rename boundary");
+    expect(lateFd).toBeDefined();
+    expect(outcome).toContain(`PID ${process.pid} holds index.lock`);
+    expect(fs.statSync(lock, { bigint: true })).toMatchObject({ ino: original.ino, dev: original.dev, ctimeNs: original.ctimeNs });
+    expect(fs.readFileSync(lock, "utf8")).toBe("stale lock\n");
+  } finally {
+    fs.renameSync = originalRename;
+    if (lateFd !== undefined) fs.closeSync(lateFd);
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+linuxTest("restores the original inode when lane authority is superseded at the rename boundary", async () => {
+  const box = await realWorktreeLane("index-lock-superseded", stages);
+  const controller = new AbortController();
+  const originalRename = fs.renameSync;
+  try {
+    const lane = loadPipelines().find(row => row.id === box.id)!;
+    const gitDir = await box.git(box.worktree, "rev-parse", "--absolute-git-dir");
+    const lock = path.join(gitDir, "index.lock");
+    fs.writeFileSync(lock, "stale lock\n", { flag: "wx" });
+    const original = fs.statSync(lock, { bigint: true });
+    const exec = Object.assign((...args: Parameters<typeof box.h.ports.exec>) => box.h.ports.exec(...args),
+      { authoritySignal: () => controller.signal });
+    fs.renameSync = ((source: fs.PathLike, destination: fs.PathLike) => {
+      const result = originalRename(source, destination);
+      if (String(source).endsWith("/index.lock") && String(destination).includes(".delegatus-index-lock-recovery-")) controller.abort();
+      return result;
+    }) as typeof fs.renameSync;
+    const refusal = await recoverLaneIndexLock(lane, lock, exec, "superseded recovery");
+    expect(refusal).toContain("recovery could not verify or record");
+    expect(fs.statSync(lock, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino, ctimeNs: original.ctimeNs });
+  } finally {
+    fs.renameSync = originalRename;
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+linuxTest.each(["intent", "outcome"] as const)("keeps a durable recovery journal when the %s write fails", async failurePoint => {
+  const box = await realWorktreeLane(`index-lock-journal-${failurePoint}`, stages);
+  const originalWrite = fs.writeFileSync;
+  try {
+    const lane = loadPipelines().find(row => row.id === box.id)!;
+    const gitDir = await box.git(box.worktree, "rev-parse", "--absolute-git-dir");
+    const lock = path.join(gitDir, "index.lock");
+    fs.writeFileSync(lock, "stale lock\n", { flag: "wx" });
+    const journal = path.join(pipelineArtifactsDir(box.id), "git-recovery.ndjson");
+    const failingDetail = failurePoint === "intent" ? "index.lock removal intent" : "removed stale index.lock";
+    fs.writeFileSync = ((file: number | fs.PathLike, data: string | NodeJS.ArrayBufferView, ...rest: unknown[]) => {
+      if (typeof file === "number" && String(data).includes(failingDetail)) {
+        throw Object.assign(new Error("injected journal ENOSPC"), { code: "ENOSPC" });
+      }
+      return (originalWrite as (...args: unknown[]) => void)(file, data, ...rest);
+    }) as typeof fs.writeFileSync;
+    const refusal = await recoverLaneIndexLock(lane, lock, box.h.ports.exec, "journal failure");
+    expect(refusal).toContain("recovery could not verify or record");
+    fs.writeFileSync = originalWrite;
+    if (failurePoint === "intent") {
+      expect(fs.existsSync(lock)).toBe(true);
+      expect(fs.readFileSync(journal, "utf8")).toBe("");
+      return;
+    }
+    expect(fs.existsSync(lock)).toBe(false);
+    expect(fs.readFileSync(journal, "utf8")).toContain("index.lock removal intent");
+    fs.writeFileSync(lock, "next stale lock\n", { flag: "wx" });
+    expect(await recoverLaneIndexLock(lane, lock, box.h.ports.exec, "journal reconciliation")).toBeNull();
+    expect(fs.readFileSync(journal, "utf8")).toContain("reconciled interrupted recovery; original lock removal completed");
+  } finally {
+    fs.writeFileSync = originalWrite;
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
 });
