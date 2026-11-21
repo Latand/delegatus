@@ -15,7 +15,8 @@ const sameInode = (a: fs.BigIntStats, b: fs.BigIntStats) => a.dev === b.dev && a
 const within = (target: string, directory: string) => target === directory || target.startsWith(directory + path.sep);
 const missing = (error: unknown) => ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
 const syncFile = promisify(fs.fsync);
-const INDEX_WRITERS = new Set(["add", "checkout", "checkout-index", "commit", "merge", "read-tree", "reset", "switch", "update-index"]);
+const INDEX_WRITERS = new Set(["add", "am", "apply", "checkout", "checkout-index", "cherry-pick", "commit", "merge", "mv",
+  "read-tree", "rebase", "reset", "restore", "revert", "rm", "stash", "switch", "update-index", "worktree"]);
 
 function gitSubcommand(argv: string[]): string | undefined {
   for (let index = 1; index < argv.length;) {
