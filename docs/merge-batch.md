@@ -76,10 +76,11 @@ Original branches and moved PRs remain available for their lanes.
 
 ## Optional local validation
 
-Run `bun scripts/merge-batch.ts gate --local` between `build` and `land`
-to investigate the candidate with local checks. Add `--browser` for full
-browser campaigns. Landing uses the reviewed patches and hosted verdict
-independently of any local validation receipt.
+Run `bun scripts/merge-batch.ts gate --local` when you want local diagnostic
+results. Add `--browser` for full browser campaigns. These results never alter
+batch membership or authorize a hosted culprit decision. Landing uses the
+reviewed patches and hosted verdict independently of any local validation
+receipt, so this command is optional.
 
 The local command records the tested main and tip, ordered PR numbers,
 reviewed head SHAs and stable patch-ids. It installs frozen dependencies and
@@ -87,6 +88,12 @@ runs TypeScript, comparative ESLint, tests and the trusted privacy scanner.
 The commands run one at a time through `scripts/gate-slot.sh` in isolated
 state. Tests also use isolated home, config and temp roots, a Viewer control
 URL on a closed port, and individual files with JUnit reports.
+
+Local failures and blame results remain diagnostics. Only a required hosted
+check that is red on the batch tip and red with the same GitHub App identity on
+a member's unchanged reviewed head can remove that member during landing.
+Privacy log notices can help explain a red result, but they do not change
+membership or replace the reviewed-head check.
 
 Every validation rebuilds the touched-path union from the current candidate diff
 and every input PR's immutable reviewed patch base and head, including withheld,

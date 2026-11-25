@@ -61,19 +61,18 @@ test("a type-check gate that cannot run stops the batch without accusing a PR", 
   expect(batch.read().gated).toBeNull();
 });
 
-test("batch gate samples fresh native main for every candidate after removal", async () => {
+test("batch gate keeps reviewed membership after local attribution diagnostics", async () => {
   const f = fixture();
   f.seed("existing.test.ts", "baseline test version");
   const a = f.addPr(12, "good.txt", "good");
   const b = f.addPr(13, "bad.txt", "bad");
   const c = f.addPr(14, "existing.test.ts", "candidate test version");
-  let baselineRuns = 0, validatedRemainder = false;
+  let baselineRuns = 0;
   const runner: CommandRunner = async (cwd, args) => {
     if (args[2] === "bun" && args[3] === "test") {
       const file = args[4]!.replace(/^\.\//, "");
       const native = readFileSync(join(cwd, file), "utf8") === "baseline test version";
       if (native) baselineRuns++;
-      else if (!existsSync(join(cwd, "bad.txt"))) validatedRemainder = true;
       return testResult(file, native || !existsSync(join(cwd, "bad.txt")) ? ["pre-existing"] : ["pre-existing", "regression"],
         native || !existsSync(join(cwd, "bad.txt")) ? ["regression"] : []);
     }
@@ -82,10 +81,10 @@ test("batch gate samples fresh native main for every candidate after removal", a
   const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), runner, f.gh);
   await batch.build(`12@${a},13@${b},14@${c}`);
   const state = await batch.gate();
-  expect(state.rows.map(row => row.status)).toEqual(["clean", "culprit", "clean"]);
-  expect(baselineRuns).toBeGreaterThan(1);
-  expect(validatedRemainder).toBeTrue();
-  expect(state.gated?.tip).toBe(state.tip);
+  expect(state.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
+  expect(baselineRuns).toBe(1);
+  expect(state.gated).toBeNull();
+  expect(existsSync(join(state.work, "bad.txt"))).toBeTrue();
   expect(state.rows[1]!.head).toBe(b);
   expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-13"]).split(/\s/)[0]).toBe(b);
 });
@@ -122,13 +121,13 @@ test("full batch gate withholds a regression discovered while the initial failur
   const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), runner, f.gh);
   await batch.build(`12@${healthy},13@${culprit}`);
   const state = await batch.gate();
-  expect(state.rows.map(row => row.status)).toEqual(["clean", "culprit"]);
+  expect(state.rows.map(row => row.status)).toEqual(["clean", "clean"]);
   expect(state.rows[1]!.head).toBe(culprit);
   expect(state.attributionLog[0]!.test.name).toBe("B");
   expect(report(state)).toContain("B; candidate failed; confirmations fail, fail, fail");
   expect(report(state)).toContain("without #13: pass");
-  expect(state.gated?.tip).toBe(state.tip);
-  expect(existsSync(join(state.work, "bad.ts"))).toBeFalse();
+  expect(state.gated).toBeNull();
+  expect(existsSync(join(state.work, "bad.ts"))).toBeTrue();
 }, 30_000);
 
 function betweenTestError(result: ReturnType<typeof testResult>, message: string) {
@@ -169,8 +168,9 @@ test("(a)(c)(d) main's own red never stops the batch; a newly broken case drops 
   const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), runner, f.gh);
   await batch.build(`12@${reviewed},13@${culprit},14@${other}`);
   const state = await batch.gate();
-  expect(state.rows.map(row => row.status)).toEqual(["clean", "culprit", "clean"]);
-  expect(state.gated?.candidate.prs.map(pr => pr.number)).toEqual([12, 14]);
+  expect(state.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
+  expect(state.gated).toBeNull();
+  expect(existsSync(join(state.work, "bad.txt"))).toBeTrue();
   expect(state.attributionLog.map(entry => [entry.test.name, entry.prs, entry.reason])).toEqual([["regression", [13], "test regression"]]);
   const text = report(state);
   expect(text).toContain("Pre-existing failures (permitted):\n- board.test.ts > suite > main red\n- board.test.ts >  > <between-tests error>");
@@ -287,7 +287,7 @@ function compilerShim(root: string, body: string): string {
   return `${bin}:${process.env.PATH}`;
 }
 
-test("explicit local validation still bisects real TypeScript failures", async () => {
+test("explicit local validation records real TypeScript failures without changing membership", async () => {
   const compiler = join(import.meta.dir, "../node_modules/typescript/bin/tsc");
   let bisects = 0;
   const runner: CommandRunner = async (cwd, args, env) => {
@@ -310,9 +310,9 @@ test("explicit local validation still bisects real TypeScript failures", async (
   await f.batch.build(`12@${healthy},13@${bad}`);
   const gated = await f.batch.gate();
   expect(bisects).toBe(1);
-  expect(gated.rows.map(row => row.status)).toEqual(["clean", "culprit"]);
-  expect(gated.rows[1]!.detail).toBe("tsc: first failing batch commit");
-  expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["merged", "culprit"]);
+  expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean"]);
+  expect(gated.attributionLog.at(-1)!.reason).toBe("local diagnostic only");
+  expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["merged", "merged"]);
 }, 30_000);
 
 test.each([
@@ -366,9 +366,9 @@ test("PR removal keeps the reviewed regression test when its author is healthy",
   const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), runner, f.gh);
   const built = await batch.build(`12@${source},13@${detector}`);
   const state = await batch.gate();
-  expect(state.rows.map((row) => row.status)).toEqual(["culprit", "clean"]);
-  expect(state.gated?.tip).toBe(state.tip);
+  expect(state.rows.map((row) => row.status)).toEqual(["clean", "clean"]);
+  expect(state.gated).toBeNull();
   expect(existsSync(join(state.work, "adder.test.ts"))).toBe(true);
-  expect(git(state.work, ["show", `${state.tip}:adder.js`])).toContain("a + b");
+  expect(git(state.work, ["show", `${state.tip}:adder.js`])).toContain("a - b");
   expect(built.gated).toBeNull();
 });

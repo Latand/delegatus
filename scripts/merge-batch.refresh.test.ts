@@ -141,7 +141,7 @@ test("the finite land bound and carried evidence survive a fresh process adapter
   expect(f.commands).toHaveLength(commands);
   expect(f.batch.read().gated!.carried).toEqual(exhausted.gated!.carried);
   expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
-});
+}, 30_000);
 
 test.each([false, true])("a legacy receipt is reusable only on its exact tuple, main moved=%s", async moved => {
   const f = landingFixture();
