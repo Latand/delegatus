@@ -2653,6 +2653,8 @@ test("in-place: an idle Codex stage takes the tier for its next turn; nothing is
 
 test("#3976: an armed tier boundary accepts the running turn's completion", async () => {
   const h = await inPlaceHarness();
+  const originalTurnStartedAt = h.wallClock() - 100;
+  h.setTurn({ turn: "busy", turnStartedAt: originalTurnStartedAt, message: null, lastRecordAt: h.wallClock() });
   h.answer("armed");
   await h.request({ applyNowCut: "boundary" });
   await tickPipelines([], h.ports);
@@ -2661,6 +2663,10 @@ test("#3976: an armed tier boundary accepts the running turn's completion", asyn
   const result = await reportStageCompletion({ verdict: "pass", summary: "Tier boundary work completed" },
     { kind: "agent", role: "architect", conversationId: STAGE_CONVERSATION }, h.ports);
   expect(result.error).toBeUndefined();
+  expect(result.report?.turnStartedAt).toBe(originalTurnStartedAt);
+  const legacy = loadPipelines()[0]!;
+  delete legacy.runs[0]!.attempts[0]!.report!.turnStartedAt;
+  savePipelines([legacy]);
   h.cutState("turn-ended");
   await tickPipelines([], h.ports);
   const after = loadPipelines()[0]!.runs[0]!.attempts[0]!;
@@ -2716,6 +2722,56 @@ test("#3976: a report accepted before a native cut cannot settle the continuatio
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.verdict).toBeNull();
+});
+
+test("#3976: an equal report and cut timestamp fences the predecessor report", async () => {
+  const h = await inPlaceHarness();
+  const originalTurnStartedAt = h.wallClock() - 100;
+  h.setTurn({ turn: "busy", turnStartedAt: originalTurnStartedAt, message: null, lastRecordAt: h.wallClock() });
+  h.answer("armed");
+  await h.request({ applyNowCut: "boundary" });
+  await tickPipelines([], h.ports);
+  const result = await reportStageCompletion({ verdict: "pass", summary: "Predecessor result" },
+    { kind: "agent", role: "builder", conversationId: STAGE_CONVERSATION }, h.ports);
+  expect(result.error).toBeUndefined();
+  expect(result.report?.turnStartedAt).toBe(originalTurnStartedAt);
+
+  h.cutState("cut");
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;
+  expect(attempt.runtimeSwitches![0]!.cutAt).toBe(result.report!.at);
+  expect(h.continuations).toHaveLength(1);
+  expect(attempt.verdict).toBeNull();
+});
+
+test.each(["live host", "exited host"] as const)("#3976: continuation verdict owns settlement with a prior report and %s", async host => {
+  const h = await inPlaceHarness();
+  const originalTurnStartedAt = h.wallClock() - 100;
+  h.setTurn({ turn: "busy", turnStartedAt: originalTurnStartedAt, message: null, lastRecordAt: h.wallClock() });
+  h.answer("armed");
+  await h.request({ applyNowCut: "boundary" });
+  await tickPipelines([], h.ports);
+  expect(await reportStageCompletion({ verdict: "pass", summary: "Predecessor result" },
+    { kind: "agent", role: "builder", conversationId: STAGE_CONVERSATION }, h.ports)).toMatchObject({ report: { turnStartedAt: originalTurnStartedAt } });
+  h.advance(2_000);
+  h.cutState("cut");
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(h.continuations).toHaveLength(1);
+
+  h.advance(2_000);
+  const continuationStartedAt = h.wallClock() + 1;
+  const terminalAt = continuationStartedAt + 1;
+  h.setTurn({ turn: "terminal", turnStartedAt: continuationStartedAt,
+    message: { text: '```json\n{"status":"fail","findings":[]}\n```', ts: terminalAt }, lastRecordAt: terminalAt });
+  if (host === "exited host") h.ports.conversationAgentActive = async () => false;
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;
+  expect(attempt.verdict?.status).toBe("fail");
+  expect(attempt.output).not.toContain("Predecessor result");
+  expect(h.continuations).toHaveLength(1);
 });
 
 test.each(["fresh", "legacy", "legacy with a later cut"] as const)("#3976: retained uncut tier settlement (%s)", async shape => {

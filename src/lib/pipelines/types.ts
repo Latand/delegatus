@@ -340,6 +340,8 @@ export type PipelineStageReport = {
   /** Shared with the pipeline's attributed journal entry for this call. */
   seq: number;
   at: string;
+  /** Native turn that owned this report when its transcript exposed one. */
+  turnStartedAt?: number | null;
   /** The calling conversation, resolved by the server from the call itself. */
   actor: PauseResumeActor;
   verdict: StageVerdict;

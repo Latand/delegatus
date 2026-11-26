@@ -3743,10 +3743,34 @@ function providerAccountRecovered(pipeline: Pipeline, attempt: PipelineStageAtte
         && ports.claudeAccountRecovered?.(accountId, limitedAt, attempt.effectiveRole.model) === true);
 }
 
+function reportBelongsToTurn(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null | undefined): boolean {
+  const report = attempt.report;
+  if (!report) return false;
+  const reportAt = Date.parse(report.at);
+  const cuts = (attempt.runtimeSwitches ?? []).filter(record => !!record.cutAt);
+  if (cuts.length === 0) return true;
+  const handoffSuccessor = cuts.some(record => record.mode === "handoff"
+    && record.launch?.launchId === attempt.launchId
+    && record.launch.conversationId === report.actor.conversationId
+    && report.actor.conversationId === attempt.conversationId
+    && report.actor.conversationId !== record.from.conversationId);
+  if (handoffSuccessor) return true;
+  const crossedCut = cuts.some(record => {
+    if (!record.cutAt) return false;
+    const cutAt = Date.parse(record.cutAt);
+    if (!Number.isFinite(cutAt)) return false;
+    // A persisted native turn start survives clock ties between the report and
+    // the cut. Older reports fall back to their event timestamp, fencing ties.
+    if (report.turnStartedAt != null) return report.turnStartedAt <= cutAt;
+    return cutAt >= reportAt;
+  });
+  if (crossedCut) return false;
+  return report.turnStartedAt == null || durable?.turnStartedAt == null
+    || report.turnStartedAt === durable.turnStartedAt;
+}
+
 function reportTurnFinished(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null | undefined): boolean {
-  const reportAt = Date.parse(attempt.report?.at ?? "");
-  const crossedCut = (attempt.runtimeSwitches ?? []).some(record => record.cutAt && Date.parse(record.cutAt) > reportAt);
-  return Boolean(attempt.report && !crossedCut
+  return Boolean(reportBelongsToTurn(attempt, durable)
     && durable?.turn === "terminal"
     && (durable.lastRecordAt ?? durable.terminalProviderMessage?.ts ?? durable.message?.ts ?? 0) >= unixMs(attempt.report.at));
 }
@@ -3767,9 +3791,10 @@ async function settleOnRecordedReport(
     : attempt.conversationId ? await ports.conversationAgentActive(attempt.conversationId) : null;
   const recovery = stagedLaunchRecovery(receipt);
   const stopped = recovery && (recovery.stopped || unixMs(ports.now()) - recovery.startedAt >= STAGED_RECOVERY_BUDGET_MS);
+  if (!reportBelongsToTurn(attempt, durable)) return false;
   if (!reportTurnFinished(attempt, durable) && active !== false && !(stopped && active !== true)) return false;
   if (active !== false && durable && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length > 0) return false;
-  const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse);
+  const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse, durable);
   if (!parsed) return false;
   if (pathname && durable && !durable.launchOnly && durable.turn !== "unknown"
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(attemptEvidenceFloor(attempt))) attempt.agentPath = pathname;
@@ -7123,9 +7148,10 @@ function reportedStageVerdict(
   text: string,
   backgroundReportedAt: number | null | undefined,
   reportProse: string | null = null,
+  durable?: StageTurnEvidence | null,
 ): ParsedStageVerdict | null {
   const report = attempt.report;
-  if (!report) return null;
+  if (!report || !reportBelongsToTurn(attempt, durable)) return null;
   /* A report filed while background work was still out is interim (#1441):
      the answer that counts is the one given after the work reported. */
   if (backgroundReportedAt && unixMs(report.at) < backgroundReportedAt) return null;
@@ -7720,7 +7746,7 @@ async function replaceInterruptedStageAttempt(
   const ended = attempt.restartRecovery.stopped;
   if (latest?.turn === "terminal" && latest.message && latest.message.ts > unixMs(attemptEvidenceFloor(attempt))) {
     const fenced = parsePipelineStageVerdict(latest.message.text);
-    const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse) ?? fenced;
+    const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse, latest) ?? fenced;
     if (parsed) {
       markVerdictRecoverySucceeded(attempt, ports.now(), latest.message.ts);
       await settleStageVerdict(pipeline, stage, attempt, parsed, ports, persist);
@@ -11298,7 +11324,7 @@ async function tickRunStage(
     if (await settleOnRecordedReport(pipeline, stage, attempt, ports, persist, latest)) return;
     if (latest?.turn === "terminal" && latest.message && latest.message.ts > unixMs(attemptEvidenceFloor(attempt))) {
       const fenced = parsePipelineStageVerdict(latest.message.text);
-      const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse) ?? fenced;
+      const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse, latest) ?? fenced;
       if (parsed) {
         markVerdictRecoverySucceeded(attempt, ports.now(), latest.message.ts);
         await settleStageVerdict(pipeline, stage, attempt, parsed, ports, persist);
@@ -11383,7 +11409,8 @@ async function tickRunStage(
   }
   // A persisted provider wait owns recovery even when startup restores an idle
   // host behind a stale open-turn scan. Let its controller inspect durable progress.
-  if (!attempt.providerWait && entry && structuredActive !== false && paneActive !== false && scanProjectsOpenTurn && !hostUnavailablePastGrace) return;
+  if (!attempt.providerWait && entry && structuredActive !== false && paneActive !== false && scanProjectsOpenTurn && !hostUnavailablePastGrace
+    && !(attempt.report && !reportBelongsToTurn(attempt, null))) return;
 
   if (!canSpendRecoveryCheck()) return;
 
@@ -11406,7 +11433,8 @@ async function tickRunStage(
     }, ports, durable);
   if (await settleOnRecordedReport(pipeline, stage, attempt, ports, persist, durable)) return;
   // Native transcript publication can lag a live turn that already filed its report.
-  if (attempt.report && !reportTurnFinished(attempt, durable) && structuredActive !== false && !hostUnavailablePastGrace) return;
+  if (attempt.report && reportBelongsToTurn(attempt, durable) && !reportTurnFinished(attempt, durable)
+    && structuredActive !== false && !hostUnavailablePastGrace) return;
   /* A recorded service cut owns its fresh attempt even if provider recovery
      observed the abort first. Real operator cancellation retains its fence.
      restartCutOf excludes turns the provider ended before the restart. */
@@ -11534,7 +11562,7 @@ async function tickRunStage(
   const durableTerminal = durable?.turn === "terminal" && durable.message !== null && durable.message.ts > unixMs(attemptEvidenceFloor(attempt));
   if (durable && durableTerminal) {
     const fenced = parsePipelineStageVerdict(durable.message!.text);
-    const parsed = reportedStageVerdict(attempt, fenced, durable.message!.text, durable.backgroundReportedAt, durable.reportProse)
+    const parsed = reportedStageVerdict(attempt, fenced, durable.message!.text, durable.backgroundReportedAt, durable.reportProse, durable)
       ?? fenced;
     if (parsed && (!hostUnavailablePastGrace || "verdict" in parsed)) {
       markVerdictRecoverySucceeded(attempt, ports.now(), durable.message!.ts);
@@ -11652,7 +11680,7 @@ async function tickRunStage(
     return;
   }
   const fenced = parsePipelineStageVerdict(message.text);
-  const parsed = reportedStageVerdict(attempt, fenced, message.text, durable?.backgroundReportedAt, durable?.reportProse)
+  const parsed = reportedStageVerdict(attempt, fenced, message.text, durable?.backgroundReportedAt, durable?.reportProse, durable)
     ?? fenced;
   if (!parsed) {
     if (!canSpendRecoveryCheck()) return;
@@ -18412,7 +18440,7 @@ async function applyPipelinePatch(
           : await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath, undefined, attempt.startedAt);
         if (latest?.turn === "terminal" && latest.message && latest.message.ts > unixMs(attemptEvidenceFloor(attempt))) {
           const fenced = parsePipelineStageVerdict(latest.message.text);
-          const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse) ?? fenced;
+          const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse, latest) ?? fenced;
           if (parsed) {
             markVerdictRecoverySucceeded(attempt, ports.now(), latest.message.ts);
             await settleStageVerdict(pipeline, stage, attempt, parsed, ports, persist);
@@ -19821,9 +19849,18 @@ export async function reportStageCompletion(
       uncommitted: null, pullRequest: null, pullRequestState: "pending",
       outputs: (stage ? attemptStage(stage, attempt).outputs ?? [] : []).map((output) => ({ path: output, present: null })),
     };
+    let reportTurnStartedAt: number | null = null;
+    if (attempt.agentPath && ports.sourcePathAllowed(attempt.agentPath)) {
+      try {
+        reportTurnStartedAt = (await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath,
+          undefined, attemptEvidenceFloor(attempt)))?.turnStartedAt ?? null;
+      } catch { /* Older transcript readers keep timestamp-based report recovery. */ }
+    }
+    const reportedAt = ports.now();
     const report: PipelineStageReport = {
       seq,
-      at: ports.now(),
+      at: reportedAt,
+      ...(reportTurnStartedAt !== null ? { turnStartedAt: reportTurnStartedAt } : {}),
       actor,
       verdict: normalized.verdict,
       summary: normalized.summary,
