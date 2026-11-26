@@ -2,7 +2,7 @@ import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { report, git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
-import { cleanupBatchFixtures, extendPr, isolateBatchGateLocks, landingFixture, realTests, reviewedDetectorsGreen, successfulCommand, unchangedCulprit } from "./merge-batch.fixture";
+import { cleanupBatchFixtures, extendPr, isolateBatchGateLocks, landingFixture, realTests, reviewedDetectorsGreen, successfulCommand } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -18,14 +18,14 @@ for (const mode of ["new file", "added case"] as const) {
     const healthy = f.addPr(13, "healthy.txt", "healthy\n");
     await f.batch.build(`12@${bad},13@${healthy}`);
     const state = await f.batch.gate();
-    expect(state.rows.map(row => row.status)).toEqual(["culprit", "clean"]);
+    expect(state.rows.map(row => row.status)).toEqual(["clean", "clean"]);
     expect(state.attributionLog.map(entry => [entry.test.name, entry.prs, entry.reason]))
       .toEqual([["new failing case", [12], "member-specific: adds the failing test"]]);
-    expect(state.gated!.candidate.prs.map(pr => pr.number)).toEqual([13]);
+    expect(state.gated).toBeNull();
     expect(state.testInventories![0]!.baseline.absent!.some(test => test.name === "new failing case")).toBeTrue();
     expect(report(state)).toContain("member-specific: adds the failing test");
-    expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["culprit", "merged"]);
-    unchangedCulprit(f, 12, bad);
+    expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["merged", "merged"]);
+    expect(f.batch.read().attributionLog[0]!.prs).toEqual([12]);
   }, 60_000);
 }
 
@@ -42,16 +42,16 @@ test("a cross-file namesake passing the all-removed control names the implementa
   expect(control.failures).toEqual([]);
   expect(control.passed.map(site => site.name)).toEqual(["shared failure name"]);
   const state = await f.batch.gate();
-  expect(state.rows.map(row => row.status)).toEqual(["culprit", "clean"]);
+  expect(state.rows.map(row => row.status)).toEqual(["clean", "clean"]);
   expect(state.attributionLog.map(entry => [entry.prs, entry.reason])).toEqual([[[12], "test regression"]]);
   const decision = state.testInventories![0]!.decisions[0]!;
   expect(decision.preExisting).toEqual([]);
   expect(decision.attributed[0]!.removals).toEqual([
     { removed: [12], outcome: "pass" }, { removed: [13], outcome: "fail" },
   ]);
-  expect(state.gated!.candidate.prs.map(pr => pr.number)).toEqual([13]);
-  expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["culprit", "merged"]);
-  unchangedCulprit(f, 12, implementation);
+  expect(state.gated).toBeNull();
+  expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["merged", "merged"]);
+  expect(f.batch.read().attributionLog[0]!.prs).toEqual([12]);
 }, 60_000);
 
 test("two members adding namesakes both leave the batch while its healthy member lands", async () => {
@@ -68,16 +68,15 @@ test("two members adding namesakes both leave the batch while its healthy member
   const built = await f.batch.build(`12@${first},13@${second},14@${healthy}`);
   expect(built.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
   const state = await f.batch.gate();
-  expect(state.rows.map(row => row.status)).toEqual(["culprit", "culprit", "clean"]);
+  expect(state.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
   expect(state.attributionLog.map(entry => [entry.test.occurrence, entry.prs, entry.reason])).toEqual([
     [0, [12, 13], "member-specific: adds the failing test"],
     [1, [12, 13], "member-specific: adds the failing test"],
   ]);
-  expect(state.gated!.candidate.prs.map(pr => pr.number)).toEqual([14]);
+  expect(state.gated).toBeNull();
   expect(f.batch.read().testInventories![0]!.decisions[0]!.attributed).toHaveLength(2);
-  expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["culprit", "culprit", "merged"]);
-  unchangedCulprit(f, 12, first);
-  unchangedCulprit(f, 13, second);
+  expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["merged", "merged", "merged"]);
+  expect(f.batch.read().attributionLog.map(entry => entry.prs)).toEqual([[12, 13], [12, 13]]);
 }, 60_000);
 
 test("a filtered-only native namesake cannot exempt a member's new failing file", async () => {
@@ -102,7 +101,7 @@ test("a filtered-only native namesake cannot exempt a member's new failing file"
   expect(control.failures.map(test => test.name)).toEqual(["expanded native 1"]);
 
   const state = await f.batch.gate();
-  expect(state.rows.map(row => row.status)).toEqual(["culprit", "clean"]);
+  expect(state.rows.map(row => row.status)).toEqual(["clean", "clean"]);
   expect(state.attributionLog.map(entry => [entry.test.name, entry.prs, entry.reason]))
     .toEqual([["expanded native 1", [12], "member-specific: adds the failing test"]]);
   const first = state.testInventories![0]!;
@@ -111,9 +110,9 @@ test("a filtered-only native namesake cannot exempt a member's new failing file"
   expect(first.baseline.completed).toContain("original.test.ts");
   expect(first.decisions[0]!.preExisting).toEqual([]);
   expect(f.batch.read().testInventories![0]!.decisions).toEqual(first.decisions);
-  expect(state.gated!.candidate.prs.map(pr => pr.number)).toEqual([13]);
-  expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["culprit", "merged"]);
-  unchangedCulprit(f, 12, bad);
+  expect(state.gated).toBeNull();
+  expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["merged", "merged"]);
+  expect(f.batch.read().attributionLog[0]!.prs).toEqual([12]);
 }, 60_000);
 
 for (const mode of ["literal copy", "parameterized move", "parameterized copy"] as const) test(`a moved native failure appears in the receipt and batch body: ${mode}`, async () => {
@@ -215,12 +214,12 @@ test("a changed detector keeps its assertions when another member replaces the c
   const detector = f.addPr(13, "limit.test.ts", limitTest(1, "test('positive', () => expect(limit > 0).toBe(true));\n"));
   await f.batch.build(`12@${reviewed},13@${detector}`);
   const gated = await f.batch.gate();
-  expect(gated.rows.map(row => row.status)).toEqual(["culprit", "clean"]);
+  expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean"]);
   expect(gated.attributionLog.map(entry => [entry.test.name, entry.prs])).toEqual([["limit", [12]]]);
   const landed = await f.batch.land();
-  expect(landed.rows.map(row => row.status)).toEqual(["culprit", "merged"]);
-  unchangedCulprit(f, 12, reviewed);
-  expect(git(f.repo, ["show", "HEAD:limit.test.ts"])).toBe(limitTest(1, "test('positive', () => expect(limit > 0).toBe(true));\n").trimEnd());
+  expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged"]);
+  expect(f.batch.read().attributionLog[0]!.prs).toEqual([12]);
+  expect(git(f.repo, ["show", "HEAD:limit.test.ts"])).toBe(limitTest(2, "test('positive', () => expect(limit > 0).toBe(true));\n").trimEnd());
 }, 60_000);
 
 test("an unchanged behavioural detector still withholds a regression beside a reviewed contract replacement", async () => {
@@ -236,12 +235,12 @@ test("an unchanged behavioural detector still withholds a regression beside a re
   const healthy = f.addPr(14, "healthy.txt", "healthy\n");
   await f.batch.build(`12@${replacement},13@${bad},14@${healthy}`);
   const gated = await f.batch.gate();
-  expect(gated.rows.map(row => row.status)).toEqual(["clean", "culprit", "clean"]);
+  expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
   expect(gated.attributionLog.map(entry => [entry.test.name, entry.prs])).toEqual([["adds", [13]]]);
-  expect(gated.gated!.notApplicable.some(entry => entry.file === "adder.test.ts")).toBeFalse();
+  expect(gated.gated).toBeNull();
   const landed = await f.batch.land();
-  expect(landed.rows.map(row => row.status)).toEqual(["merged", "culprit", "merged"]);
-  unchangedCulprit(f, 13, bad);
+  expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged", "merged"]);
+  expect(f.batch.read().attributionLog[0]!.prs).toEqual([13]);
 }, 60_000);
 
 test("an unreviewed weakening of a built contract replacement cannot earn a receipt", async () => {
@@ -316,7 +315,7 @@ test("a main contract update is carried into a reviewed detector without losing 
   expect(git(f.repo, ["show", "HEAD:limit.test.ts"])).toBe(limitTest(2, "test('limit is set', () => expect(limit).toBeDefined());\n").trimEnd());
 }, 60_000);
 
-test("a main contract adaptation retains a PR's added regression through removal probes", async () => {
+test("hosted landing includes members after a local contract adaptation diagnostic", async () => {
   const f = landingFixture("green", realTests);
   f.seed("limit.js", "exports.limit = 1;\n");
   f.seed("limit.test.ts", limitTest(1));
@@ -329,16 +328,16 @@ test("a main contract adaptation retains a PR's added regression through removal
   const healthy = f.addPr(14, "healthy.txt", "healthy\n");
   await f.batch.build(`12@${detector},13@${bad},14@${healthy}`);
   const state = await f.batch.gate();
-  expect(state.rows.map(row => row.status)).toEqual(["clean", "culprit", "clean"]);
+  expect(state.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
   expect(state.attributionLog.map(entry => [entry.test.name, entry.prs])).toEqual([["healthy companion", [13]]]);
-  expect(state.gated!.adapted).toHaveLength(1);
+  expect(state.gated).toBeNull();
   const landed = await f.batch.land();
-  expect(landed.rows.map(row => row.status)).toEqual(["merged", "culprit", "merged"]);
+  expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged", "merged"]);
   expect(git(f.repo, ["show", "HEAD:limit.test.ts"])).toBe(limitTest(2, extra).trimEnd());
-  unchangedCulprit(f, 13, bad);
+  expect(f.batch.read().attributionLog[0]!.prs).toEqual([13]);
 }, 60_000);
 
-test("a main contract adaptation retains a reviewed strengthening of an existing assertion", async () => {
+test("hosted landing includes members after a local strengthened-assertion diagnostic", async () => {
   const f = landingFixture("green", realTests);
   const companionTest = (assertion: string) => `test('companion', () => expect(require('./companion.js').value${assertion});\n`;
   f.seed("limit.js", "exports.limit = 1;\n");
@@ -352,13 +351,13 @@ test("a main contract adaptation retains a reviewed strengthening of an existing
   const healthy = f.addPr(14, "healthy.txt", "healthy\n");
   await f.batch.build(`12@${detector},13@${bad},14@${healthy}`);
   const state = await f.batch.gate();
-  expect(state.rows.map(row => row.status)).toEqual(["clean", "culprit", "clean"]);
+  expect(state.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
   expect(state.attributionLog.map(entry => [entry.test.name, entry.prs])).toEqual([["companion", [13]]]);
-  expect(state.gated!.adapted).toHaveLength(1);
+  expect(state.gated).toBeNull();
   const landed = await f.batch.land();
-  expect(landed.rows.map(row => row.status)).toEqual(["merged", "culprit", "merged"]);
+  expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged", "merged"]);
   expect(git(f.repo, ["show", "HEAD:limit.test.ts"])).toBe(limitTest(2, strengthened).trimEnd());
-  unchangedCulprit(f, 13, bad);
+  expect(f.batch.read().attributionLog[0]!.prs).toEqual([13]);
 }, 60_000);
 
 test("an overlapping main contract patch is deferred and cannot supersede another member's base copy", async () => {
@@ -395,14 +394,12 @@ test("round 1 landing confirms a newly discovered failure before publishing a fr
   await f.batch.build(`12@${healthy},13@${bad}`);
   await f.batch.gate();
   const state = await f.batch.land();
-  expect(state.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
+  expect(state.rows.map(row => row.status)).toEqual(["merged", "merged"]);
   expect(state.attributionLog[0]!.test.name).toBe("later regression");
   expect(state.attributionLog[0]!.confirmation).toEqual(["fail", "fail", "fail"]);
-  unchangedCulprit(f, 13, bad);
-  await reviewedDetectorsGreen(f, [healthy, bad]);
 }, 30_000);
 
-test("round 2 landing retains a healthy new feature detector through native absence probes", async () => {
+test("hosted landing keeps membership after a local feature detector diagnostic", async () => {
   const f = landingFixture("green", realTests);
   f.seed("config.js", "exports.factor = 2;\n");
   const feature = f.addPr(12, "feature.js", "const { factor } = require('./config.js');\nexports.double = x => x * factor;\n");
@@ -414,11 +411,10 @@ test("round 2 landing retains a healthy new feature detector through native abse
   await f.batch.build(`12@${feature},13@${bad},14@${detector},15@${healthy}`);
   await f.batch.gate();
   const state = await f.batch.land();
-  expect(state.rows.map(row => row.status)).toEqual(["merged", "culprit", "merged", "merged"]);
-  unchangedCulprit(f, 13, bad);
+  expect(state.rows.map(row => row.status)).toEqual(["merged", "merged", "merged", "merged"]);
+  expect(state.attributionLog.map(entry => entry.prs)).toEqual([[13]]);
   expect(git(f.repo, ["log", "--reverse", "--format=%s", `${state.base}..HEAD`]).split("\n"))
-    .toEqual(["Feature 12 (#12)", "Feature 14 (#14)", "Feature 15 (#15)"]);
-  await reviewedDetectorsGreen(f, [feature, bad, detector, healthy]);
+    .toEqual(["Feature 12 (#12)", "Feature 13 (#13)", "Feature 14 (#14)", "Feature 15 (#15)"]);
 }, 30_000);
 
 test("(b) round 4 main refresh skips a withheld PR's reviewed detector with a note and lands the rest", async () => {
@@ -533,7 +529,7 @@ test("a receipt for another tuple has no bearing on landing the healthy built ti
   expect((await f.batch.land()).rows[0]!.status).toBe("merged");
 }, 30_000);
 
-test("(c) a retained PR deleting a module a native test loads is the only culprit; the rest lands", async () => {
+test("a retained PR deletion remains in membership after local file-fault diagnostics", async () => {
   const f = landingFixture("green", realTests);
   f.seed("feature.js", "exports.value = 1;\n");
   f.seed("feature.test.ts", "const { test, expect } = require('bun:test');\n"
@@ -544,12 +540,12 @@ test("(c) a retained PR deleting a module a native test loads is the only culpri
   const head = f.views.get(13)!.headRefOid as string;
   await f.batch.build(`12@${healthy},13@${head}`);
   const gated = await f.batch.gate();
-  expect(gated.rows.map(row => row.status)).toEqual(["clean", "culprit"]);
+  expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean"]);
   expect(gated.attributionLog.map(entry => [entry.test.kind, entry.test.file, entry.prs])).toEqual([["error", "feature.test.ts", [13]]]);
   const state = await f.batch.land();
-  expect(state.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
+  expect(state.rows.map(row => row.status)).toEqual(["merged", "merged"]);
   expect(deletion).not.toBe(head);
-  unchangedCulprit(f, 13, head);
+  expect(f.batch.read().attributionLog[0]!.prs).toEqual([13]);
 }, 30_000);
 
 test("a scoped batch lands in order despite an unrelated test load error on main", async () => {

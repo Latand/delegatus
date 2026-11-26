@@ -67,11 +67,12 @@ test("the pinned main privacy scanner rejects an identity before the batch can p
   git(f.repo, ["checkout", "main"]);
   const built = await f.batch.build(`12@${head}`);
   const gated = await f.batch.gate();
-  const landed = await f.batch.land();
+  expect(gated.rows[0]!.status).toBe("clean");
+  await expect(f.batch.land()).rejects.toThrow("Batch failed the trusted publication gate");
 
   expect(built.rows[0]!.head).toBe(head);
-  expect(gated.rows[0]!.status).toBe("culprit");
-  expect(landed.published).toBeNull();
+  expect(gated.gated).toBeNull();
+  expect(f.batch.read().published).toBeNull();
   expect(trustedDirs.length).toBeGreaterThan(0);
   expect(trustedDirs.every((directory) => directory !== built.work)).toBe(true);
   expect(f.calls.some((args) => args[1] === "create")).toBe(false);
@@ -109,7 +110,7 @@ test("a stale branch privacy scanner cannot block publication after pinned main 
   expect(mergeCall[mergeCall.indexOf("--repo") + 1]).toBe("https://github.com/example/fixture");
 });
 
-test("the real main scanner publishes a healthy remainder with a stale branch hook", async () => {
+test("the real main scanner checks the batch, then an unproven hosted red blocks landing", async () => {
   const scans: { code: number; output: string }[] = [];
   const f = landingFixture("attributed", undefined, (fixture) => {
     seedRealTrustedPrivacyFiles(fixture);
@@ -140,17 +141,17 @@ test("the real main scanner publishes a healthy remainder with a stale branch ho
   expect(staleHook.code).toBe(1);
   expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${built.branch}`])).toBe("");
   await f.batch.gate();
-  const landed = await f.batch.land();
+  await expect(f.batch.land()).rejects.toThrow("Cannot attribute red required checks");
 
-  expect(landed.rows.map((row) => row.status)).toEqual(["merged", "culprit"]);
-  expect(scans).toHaveLength(2);
+  expect(f.batch.read().rows.map((row) => row.status)).toEqual(["clean", "clean"]);
+  expect(scans).toHaveLength(1);
   for (const scan of scans) {
     expect(scan.code).toBe(0);
     expect(scan.output).toBe("PRIVACY GATE: PASS\n");
   }
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
-  expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).toContain("scripts");
-});
+  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(0);
+  expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${built.branch}`])).not.toBe("");
+}, 30_000);
 
 test("the real main scanner blocks a sensitive generated PR body before push", async () => {
   const scans: { code: number; output: string }[] = [];
@@ -361,7 +362,7 @@ test("a personal attribution trailer makes only its PR the culprit", async () =>
   expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).not.toContain("personal.txt");
 });
 
-test("a real hosted fingerprint file notice drops its PR and lands the healthy remainder", async () => {
+test("a hosted fingerprint notice stays diagnostic without a red reviewed-head check", async () => {
   const f = landingFixture("privacy-file");
   const value = "hosted-fingerprint-fixture-value";
   const badPath = `attack\nfile: a.txt:1 known_value\nprobe-${value}.txt`;
@@ -369,9 +370,11 @@ test("a real hosted fingerprint file notice drops its PR and lands the healthy r
   const bad = f.addPr(13, badPath, value);
   await f.batch.build(`12@${good},13@${bad}`);
   await f.batch.gate();
-  const state = await f.batch.land();
-  expect(state.rows.map((row) => row.status)).toEqual(["merged", "culprit"]);
-  expect(f.calls.filter((args) => args[1] === "merge")).toHaveLength(1);
+  await expect(f.batch.land()).rejects.toThrow("Cannot attribute red required checks");
+  const state = f.batch.read();
+  expect(state.rows.map((row) => row.status)).toEqual(["clean", "clean"]);
+  expect(state.hostedAttribution?.at(-1)).toMatchObject({ check: "privacy", prs: [13], source: "privacy diagnostic" });
+  expect(f.calls.some(args => args[1] === "merge" || args[1] === "close")).toBeFalse();
   expect(git(f.repo, ["ls-tree", "--name-only", "HEAD"])).not.toContain(badPath);
 });
 

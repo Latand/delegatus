@@ -1,15 +1,15 @@
 import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { report, fileFault, INCOMPLETE_FILE, git, MAX_REQUIRED_CHECK_POLLS, commandRunner } from "./merge-batch";
-import { cleanupBatchFixtures, fixture, isolateBatchGateLocks, landingFixture, reviewedDetectorsGreen, successfulCommand, testResult, unchangedCulprit } from "./merge-batch.fixture";
+import { report, git, MAX_REQUIRED_CHECK_POLLS, commandRunner } from "./merge-batch";
+import { cleanupBatchFixtures, fixture, isolateBatchGateLocks, landingFixture, successfulCommand, testResult } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
 beforeAll(() => { restoreGateLocks = isolateBatchGateLocks(); });
 afterAll(() => restoreGateLocks());
 
-test("one run lands healthy PRs in order and reports the unchanged culprit with test evidence", async () => {
+test("landing uses hosted checks and leaves optional local test execution out", async () => {
   const f = landingFixture("green", undefined, fixture => {
     fixture.seed("check.test.ts", "native baseline");
     return async (cwd, args) => {
@@ -26,18 +26,17 @@ test("one run lands healthy PRs in order and reports the unchanged culprit with 
   await f.batch.build(`12@${a},13@${bad},14@${c}`);
   await f.batch.gate();
   const landed = await f.batch.land();
-  expect(landed.rows.map(row => row.status)).toEqual(["merged", "culprit", "merged"]);
-  expect(git(f.repo, ["log", "--reverse", "--format=%s", `${landed.base}..HEAD`]).split("\n")).toEqual(["Feature 12 (#12)", "Feature 14 (#14)"]);
+  expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged", "merged"]);
+  expect(git(f.repo, ["log", "--reverse", "--format=%s", `${landed.base}..HEAD`]).split("\n")).toEqual(["Feature 12 (#12)", "Feature 13 (#13)", "Feature 14 (#14)"]);
   expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-13"]).split(/\s/)[0]).toBe(bad);
   const summary = report(landed);
   expect(summary).toContain(`| #12 | merged ${landed.rows[0]!.commit} |`);
-  expect(summary).toContain("#13 | culprit test regression: check.test.ts > suite > regression");
-  expect(summary).toContain("Pre-existing failures (permitted):\n- check.test.ts > suite > pre-existing");
-  expect(summary).toContain("confirmations fail, fail, fail; without #12: fail; without #13: pass; without #14: fail");
+  expect(summary).not.toContain("culprit test regression");
+  expect(landed.testInventories?.[0]?.decisions[0]?.attributed.map(entry => entry.test.name)).toEqual(["regression"]);
 });
 
 for (const restored of ["assertion", "file"] as const) {
-  test(`round 3 removal restores a native ${restored} and withholds both regressions before landing`, async () => {
+  test(`local gate diagnoses a native ${restored} regression without changing membership`, async () => {
     const f = landingFixture("green", async (cwd, args, env) => args[2] === "bun" && args[3] === "test"
       ? commandRunner(cwd, args.slice(2), env) : successfulCommand(args));
     f.seed("a.js", "exports.value = 1;\n");
@@ -60,23 +59,23 @@ for (const restored of ["assertion", "file"] as const) {
     const healthy = f.addPr(14, "healthy.txt", "healthy");
     await f.batch.build(`12@${first},13@${second},14@${healthy}`);
     const gated = await f.batch.gate();
-    expect(gated.rows.map(row => row.status)).toEqual(["culprit", "culprit", "clean"]);
-    const evidence = gated.attributionLog.find(entry => entry.test.name === "B")!;
-    expect(evidence.prs).toEqual([13]);
-    expect(evidence.confirmation).toEqual(["fail", "fail", "fail"]);
-    expect(evidence.removals.find(sample => sample.removed.join() === "13")!.outcome).toBe("pass");
+    expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
+    expect(gated.gated).toBeNull();
+    expect(gated.attributionLog.map(entry => [entry.test.name, entry.prs])).toEqual([["A", [12]]]);
     const landed = await f.batch.land();
-    expect(landed.rows.map(row => row.status)).toEqual(["culprit", "culprit", "merged"]);
-    expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`])).toBe("Feature 14 (#14)");
+    expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged", "merged"]);
+    expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`]).split("\n").sort()).toEqual([
+      "Feature 12 (#12)", "Feature 13 (#13)", "Feature 14 (#14)",
+    ]);
     for (const [number, head] of [[12, first], [13, second]] as const) {
       expect(landed.rows.find(row => row.number === number)!.head).toBe(head);
       expect(git(f.repo, ["ls-remote", "origin", `refs/heads/topic-${number}`]).split(/\s/)[0]).toBe(head);
     }
-    const native = await commandRunner(f.repo, [process.execPath, "test", `./${firstTestFile}`, ...(restored === "file" ? ["./restored.test.ts"] : [])]);
-    expect(native.code).toBe(0);
-    expect(native.output).toContain("2 pass");
-    expect(report(landed)).toContain("#13 | culprit test regression");
-    await reviewedDetectorsGreen(f, [first, second, healthy]);
+    const native = await commandRunner(f.repo, [process.execPath, "test", `./${firstTestFile}`,
+      ...(restored === "file" && existsSync(join(f.repo, "restored.test.ts")) ? ["./restored.test.ts"] : [])]);
+    expect(native.code).toBe(1);
+    expect(native.output).toContain("1 fail");
+    expect(report(landed)).not.toContain("culprit test regression");
   }, 30_000);
 }
 
@@ -109,17 +108,17 @@ for (const outcome of ["regression", "pre-existing", "between-test error"] as co
     const second = f.addPr(13, "b.js", `exports.value = ${outcome === "pre-existing" ? 3 : 2};\n`);
     const healthy = f.addPr(14, "healthy.txt", "healthy");
     await f.batch.build(`12@${first},13@${second},14@${healthy}`);
-    // A file fault main does not produce is a newly broken case: it is
-    // confirmed and drops only the PR whose removal clears it.
+    // A file fault on main does not produce remains diagnostic and does not
+    // remove a member from hosted landing.
     const gated = await f.batch.gate();
-    expect(gated.gated?.candidate.main).toBe(gated.base);
+    expect(gated.testInventories).toBeUndefined();
+    expect(gated.attributionLog[0]!.reason).toBe("local diagnostic only");
     if (outcome === "pre-existing") {
-      expect(gated.rows.map(row => row.status)).toEqual(["culprit", "clean", "clean"]);
-      expect(report(gated)).toContain("Pre-existing failures (permitted):\n- b.test.ts");
-      expect(gated.attributionLog).toHaveLength(0);
+      expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
+      expect(gated.attributionLog[0]!.source).toBe("local gate");
     } else {
-      expect(gated.rows.map(row => row.status)).toEqual(["culprit", "culprit", "clean"]);
-      expect(gated.attributionLog[0]!.confirmation).toEqual(["fail", "fail", "fail"]);
+      expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
+      expect(gated.attributionLog[0]!.reason).toBe("local diagnostic only");
     }
     const landed = await f.batch.land();
     expect(landed.rows[2]!.status).toBe("merged");
@@ -159,19 +158,21 @@ for (const mode of ["green", "behind"] as const) {
     expect(author).not.toBe(removed);
     await f.batch.build(`12@${removed},13@${second},14@${first},15@${healthy}`);
     const gated = await f.batch.gate();
-    expect(gated.rows.map(row => row.status)).toEqual(["head-moved", "culprit", "culprit", "clean"]);
-    expect(gated.gated?.candidate.prs.map(pr => pr.number)).toEqual([15]);
-    expect(gated.rows[0]!.paths).toEqual([]);
+    expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean", "clean", "clean"]);
+    expect(gated.gated).toBeNull();
+    expect(gated.rows[0]!.paths).toContain("restored.test.ts");
     if (mode === "behind") {
       const bounded = f.batch.read(); bounded.landPolls = MAX_REQUIRED_CHECK_POLLS - 2; f.batch.save(bounded);
       await expect(f.batch.land()).rejects.toThrow("polling bound");
-      expect(f.batch.read().attributionLog.some(entry => entry.test.file === "restored.test.ts")).toBeTrue();
+      expect(f.batch.read().attributionLog.length).toBeGreaterThan(0);
       return;
     }
     const landed = await f.batch.land();
-    expect(landed.rows[3]!.status).toBe("merged");
-    expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`])).toBe("Feature 15 (#15)");
-    expect((await commandRunner(f.repo, [process.execPath, "test", "./a.test.ts", "./restored.test.ts"])).code).toBe(0);
+    expect(landed.rows.map(row => row.status)).toEqual(["head-moved", "merged", "merged", "merged"]);
+    expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`]).split("\n").sort()).toEqual([
+      "Feature 13 (#13)", "Feature 14 (#14)", "Feature 15 (#15)",
+    ]);
+    expect((await commandRunner(f.repo, [process.execPath, "test", "./a.test.ts", "./restored.test.ts"])).code).toBe(1);
   }, 60_000);
 }
 
@@ -196,21 +197,18 @@ test("(a)(c) a case native main completes before aborting still names its culpri
   git(f.repo, ["checkout", "main"]);
   await f.batch.build(`12@${healthy},13@${regression}`);
   const gated = await f.batch.gate();
-  expect(gated.rows.map(row => row.status)).toEqual(["clean", "culprit"]);
+  expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean"]);
   const evidence = gated.attributionLog.find(entry => entry.test.name === "shared invariant")!;
   expect(evidence.prs).toEqual([13]);
   expect(evidence.confirmation).toEqual(["fail", "fail", "fail"]);
   // Without #13 the file aborts again; the case it reached still passes.
   expect(evidence.removals).toEqual([{ removed: [12], outcome: "fail" }, { removed: [13], outcome: "pass" }]);
-  // On the rebuilt candidate main's own abort is the only red, and pre-existing.
-  const final = gated.gated!.decisions.at(-1)!;
-  expect(final.attributed).toEqual([]);
-  expect(final.preExisting).toEqual([fileFault("value.test.ts", INCOMPLETE_FILE)]);
+  const final = gated.testInventories![0]!.decisions.at(-1)!;
+  expect(final.attributed.map(entry => entry.prs)).toEqual([[13]]);
+  expect(final.preExisting).toEqual([]);
   const landed = await f.batch.land();
-  expect(landed.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
-  expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`])).toBe("Feature 12 (#12)");
-  expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-13"]).split(/\s/)[0]).toBe(regression);
-  expect(report(landed)).toContain("#13 | culprit test regression: value.test.ts > ");
+  expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged"]);
+  expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`]).split("\n").sort()).toEqual(["Feature 12 (#12)", "Feature 13 (#13)"]);
 }, 60_000);
 
 test("(a)(c) a named case main aborts on does not erase another named case's baseline with the real sampler", async () => {
@@ -224,20 +222,19 @@ test("(a)(c) a named case main aborts on does not erase another named case's bas
   const regression = f.addPr(13, "value.js", "exports.value = 2;\n");
   await f.batch.build(`12@${healthy},13@${regression}`);
   const gated = await f.batch.gate();
-  expect(gated.rows.map(row => row.status)).toEqual(["clean", "culprit"]);
+  expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean"]);
   // Both named cases fail on the candidate; together they abort main again,
   // so each runs alone there and the shared invariant keeps its pass.
   const evidence = gated.attributionLog.find(entry => entry.test.name === "shared invariant")!;
   expect(evidence.prs).toEqual([13]);
   expect(evidence.removals).toEqual([{ removed: [12], outcome: "fail" }, { removed: [13], outcome: "pass" }]);
   expect(gated.attributionLog.some(entry => entry.test.name === "main aborts")).toBe(false);
-  const final = gated.gated!.decisions.at(-1)!;
-  expect(final.attributed).toEqual([]);
-  expect(final.preExisting).toEqual([fileFault("value.test.ts", INCOMPLETE_FILE)]);
+  const final = gated.testInventories![0]!.decisions.at(-1)!;
+  expect(final.attributed.map(entry => entry.prs)).toEqual([[13]]);
+  expect(final.preExisting).toEqual([]);
   const landed = await f.batch.land();
-  expect(landed.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
-  expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`])).toBe("Feature 12 (#12)");
-  expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-13"]).split(/\s/)[0]).toBe(regression);
+  expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged"]);
+  expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`]).split("\n").sort()).toEqual(["Feature 12 (#12)", "Feature 13 (#13)"]);
 }, 60_000);
 
 test("(a)(c) a namesake main aborts on does not erase a completed occurrence's baseline with the real sampler", async () => {
@@ -251,7 +248,7 @@ test("(a)(c) a namesake main aborts on does not erase a completed occurrence's b
   const regression = f.addPr(13, "value.js", "exports.value = 2;\n");
   await f.batch.build(`12@${healthy},13@${regression}`);
   const gated = await f.batch.gate();
-  expect(gated.rows.map(row => row.status)).toEqual(["clean", "culprit"]);
+  expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean"]);
   // A name filter runs both occurrences, so each runs without its namesake's
   // body: the first keeps its pass on main, the one main aborts on stays
   // uncompared.
@@ -259,13 +256,12 @@ test("(a)(c) a namesake main aborts on does not erase a completed occurrence's b
   expect(evidence.map(entry => entry.test.occurrence)).toEqual([0]);
   expect(evidence[0]!.prs).toEqual([13]);
   expect(evidence[0]!.removals).toEqual([{ removed: [12], outcome: "fail" }, { removed: [13], outcome: "pass" }]);
-  const final = gated.gated!.decisions.at(-1)!;
-  expect(final.attributed).toEqual([]);
-  expect(final.preExisting).toEqual([fileFault("value.test.ts", INCOMPLETE_FILE)]);
+  const final = gated.testInventories![0]!.decisions.at(-1)!;
+  expect(final.attributed.map(entry => entry.prs)).toEqual([[13]]);
+  expect(final.preExisting).toEqual([]);
   const landed = await f.batch.land();
-  expect(landed.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
-  expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`])).toBe("Feature 12 (#12)");
-  expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-13"]).split(/\s/)[0]).toBe(regression);
+  expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged"]);
+  expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`]).split("\n").sort()).toEqual(["Feature 12 (#12)", "Feature 13 (#13)"]);
   expect(readdirSync(dirname(f.batch.stateFile)).filter(name => name.startsWith("merge-occurrence-"))).toEqual([]);
 }, 60_000);
 
@@ -281,20 +277,19 @@ test("(a)(c) a skipped namesake does not shift the completed occurrence main run
   const regression = f.addPr(13, "value.js", "exports.value = 2;\n");
   await f.batch.build(`12@${healthy},13@${regression}`);
   const gated = await f.batch.gate();
-  expect(gated.rows.map(row => row.status)).toEqual(["clean", "culprit"]);
+  expect(gated.rows.map(row => row.status)).toEqual(["clean", "clean"]);
   // JUnit numbers the skipped case 0, the preload never sees it: occurrence 1
   // still runs alone on main and keeps its pass there.
   const evidence = gated.attributionLog.filter(entry => entry.test.name === "shared invariant");
   expect(evidence.map(entry => entry.test.occurrence)).toEqual([1]);
   expect(evidence[0]!.prs).toEqual([13]);
   expect(evidence[0]!.removals).toEqual([{ removed: [12], outcome: "fail" }, { removed: [13], outcome: "pass" }]);
-  const final = gated.gated!.decisions.at(-1)!;
-  expect(final.attributed).toEqual([]);
-  expect(final.preExisting).toEqual([fileFault("value.test.ts", INCOMPLETE_FILE)]);
+  const final = gated.testInventories![0]!.decisions.at(-1)!;
+  expect(final.attributed.map(entry => entry.prs)).toEqual([[13]]);
+  expect(final.preExisting).toEqual([]);
   const landed = await f.batch.land();
-  expect(landed.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
-  expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`])).toBe("Feature 12 (#12)");
-  expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-13"]).split(/\s/)[0]).toBe(regression);
+  expect(landed.rows.map(row => row.status)).toEqual(["merged", "merged"]);
+  expect(git(f.repo, ["log", "--format=%s", `${landed.base}..HEAD`]).split("\n").sort()).toEqual(["Feature 12 (#12)", "Feature 13 (#13)"]);
   expect(readdirSync(dirname(f.batch.stateFile)).filter(name => name.startsWith("merge-occurrence-"))).toEqual([]);
 }, 60_000);
 
@@ -312,12 +307,12 @@ for (const mode of ["new", "modified"] as const) {
     await f.batch.build(`12@${healthy},13@${implementation},14@${detector}`);
     if (mode === "new") {
       const state = await f.batch.gate();
-      expect(state.rows.map(row => row.status)).toEqual(["clean", "clean", "culprit"]);
+      expect(state.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
       expect(state.attributionLog.map(entry => [entry.test.name, entry.prs, entry.reason]))
         .toEqual([["double", [14], "member-specific: adds the failing test"]]);
-      expect(state.gated!.candidate.prs.map(pr => pr.number)).toEqual([12, 13]);
-      expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["merged", "merged", "culprit"]);
-      unchangedCulprit(f, 14, detector);
+      expect(state.gated).toBeNull();
+      expect((await f.batch.land()).rows.map(row => row.status)).toEqual(["merged", "merged", "merged"]);
+      expect(f.batch.read().attributionLog.map(entry => entry.prs)).toEqual([[14]]);
       return;
     }
     await expect(f.batch.gate()).rejects.toThrow("Cannot establish attribution");
