@@ -3749,11 +3749,12 @@ function reportBelongsToTurn(attempt: PipelineStageAttempt, durable: StageTurnEv
   const reportAt = Date.parse(report.at);
   const cuts = (attempt.runtimeSwitches ?? []).filter(record => !!record.cutAt);
   if (cuts.length === 0) return true;
+  const reportConversationId = report.actor.kind === "agent" ? report.actor.conversationId : null;
   const handoffSuccessor = cuts.some(record => record.mode === "handoff"
     && record.launch?.launchId === attempt.launchId
-    && record.launch.conversationId === report.actor.conversationId
-    && report.actor.conversationId === attempt.conversationId
-    && report.actor.conversationId !== record.from.conversationId);
+    && record.launch.conversationId === reportConversationId
+    && reportConversationId === attempt.conversationId
+    && reportConversationId !== record.from.conversationId);
   if (handoffSuccessor) return true;
   const crossedCut = cuts.some(record => {
     if (!record.cutAt) return false;
@@ -3770,9 +3771,10 @@ function reportBelongsToTurn(attempt: PipelineStageAttempt, durable: StageTurnEv
 }
 
 function reportTurnFinished(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null | undefined): boolean {
-  return Boolean(reportBelongsToTurn(attempt, durable)
+  const report = attempt.report;
+  return Boolean(report && reportBelongsToTurn(attempt, durable)
     && durable?.turn === "terminal"
-    && (durable.lastRecordAt ?? durable.terminalProviderMessage?.ts ?? durable.message?.ts ?? 0) >= unixMs(attempt.report.at));
+    && (durable.lastRecordAt ?? durable.terminalProviderMessage?.ts ?? durable.message?.ts ?? 0) >= unixMs(report.at));
 }
 
 /** Reports settle only after their turn and outstanding background work end. */
