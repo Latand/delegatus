@@ -105,6 +105,7 @@ export class WorktreeSweepWorker {
             : (kind === "temp" && report === null) || (report && Array.isArray(report.removed) && Array.isArray(report.errors)
               && (kind === "worktrees" ? Array.isArray(report.kept)
                 : report.kept && !Array.isArray(report.kept) && typeof report.kept === "object"));
+          this.recycleAfterReply = response?.recycle === true;
           if (!response || response.error || (!valid && !deferred))
             throw new Error(response?.error || "worktree sweep worker returned an invalid report");
           if (this.pending.failure) return;
@@ -118,7 +119,6 @@ export class WorktreeSweepWorker {
             else pending.reject(new SweepWalkDeferred(deferred));
             continue;
           }
-          this.recycleAfterReply = response.recycle === true;
           if (kind === "disk-pressure") {
             this.diskPressureCache = { report: response.report as DiskPressure, observedAt: Date.parse(response.report.at) };
           }
@@ -189,6 +189,12 @@ export class WorktreeSweepWorker {
         leasedHelperInput(child).write(JSON.stringify({ ...request, deadline }) + "\n");
       });
     }));
+    const recycle = async () => {
+      if (this.recycleAfterReply && this.child) {
+        endLeasedHelper(this.child);
+        await this.closed;
+      }
+    };
     const completed = execution.then(async report => {
       const attemptComplete = request.kind === "attempt-temp" && !!(report as { pass?: { ended?: unknown } } | null)?.pass?.ended;
       if ((this.recycleAfterReply || request.kind === "worktrees" && (report as WorktreeSweepReport | null)?.progress?.complete || attemptComplete) && this.child) {
@@ -199,7 +205,7 @@ export class WorktreeSweepWorker {
         await this.closed;
       }
       return report;
-    });
+    }, async error => { await recycle(); throw error; });
     const job = completed.finally(() => { if (this.jobs.get(request.kind) === job) this.jobs.delete(request.kind); });
     this.jobs.set(request.kind, job);
     this.tail = job.then(() => {}, () => {});

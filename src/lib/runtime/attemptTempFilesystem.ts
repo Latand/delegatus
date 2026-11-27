@@ -146,12 +146,14 @@ function resolveObservedPhysicalPaths(candidate: string): string[] {
 const observedTargets = (targets: readonly string[]) =>
   {
     const observed: string[] = [];
+    const unique = new Set<string>();
     let weight = 0;
     const add = (target: string) => {
+      if (unique.has(target)) return;
       weight += target.length * 2 + 32;
       if (weight > REPOSITORY_ACTIVE_BYTES_LIMIT)
         throw new AttemptTempBudgetDeferred("checkout resolved-target inventory exceeded its active memory bound");
-      observed.push(target);
+      unique.add(target); observed.push(target);
     };
     for (const target of targets) {
     checkAttemptTempDeadline();
@@ -360,16 +362,23 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
 async function repositoryLinkTargets(repository: string, timeout?: number, tolerateChange = false): Promise<RepositoryLinkSnapshot> {
   const deadline = performance.now() + attemptTempRemaining(timeout ?? 15_000);
   const inventory = await repositoryLinks(repository, timeout, tolerateChange), lexicalTargets: string[] = [];
+  const uniqueTargets = new Set<string>();
   let lexicalBytes = 0;
   for (const link of inventory.links) {
     checkAttemptTempDeadline();
     let target: string;
     try { target = uncollapsedLinkTarget(repository, link, fs.readlinkSync(link)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-    lexicalBytes += target.length * 2 + 32;
-    if (lexicalBytes > REPOSITORY_ACTIVE_BYTES_LIMIT)
-      throw new AttemptTempBudgetDeferred("checkout lexical-target inventory exceeded its active memory bound");
-    lexicalTargets.push(target);
+    // Repeated dependency links commonly point at one shared cache target.
+    // Their proof is identical, so retain one target and keep the active
+    // snapshot bounded by distinct destinations instead of raw link count.
+    if (!uniqueTargets.has(target)) {
+      lexicalBytes += target.length * 2 + 32;
+      if (lexicalBytes > REPOSITORY_ACTIVE_BYTES_LIMIT)
+        throw new AttemptTempBudgetDeferred("checkout lexical-target inventory exceeded its active memory bound");
+      uniqueTargets.add(target);
+      lexicalTargets.push(target);
+    }
   }
   // A nested directory can change after its own readdir/lstat pair while the
   // remainder of this checkout is still being traversed. Revalidate the full

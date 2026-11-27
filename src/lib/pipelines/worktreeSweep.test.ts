@@ -295,6 +295,16 @@ test("retained-worktree accounting yields at its traversal checkpoint and can re
   expect(bytes).toBeGreaterThan(0);
 });
 
+test("removal size accounting checks pressure during the recursive walk", async () => {
+  const directory = path.join(caseDir, "removal-accounting-pressure"); fs.mkdirSync(directory);
+  for (let index = 0; index < 2048; index++) fs.writeFileSync(path.join(directory, `entry-${index}`), "accounted bytes");
+  let checks = 0;
+  await expect(exclusiveBytes(directory, [], new Set(), { entries: Number.POSITIVE_INFINITY, check: () => {
+    if (++checks === 2) throw Object.assign(new Error("pressure"), { reason: "memory" });
+  } })).rejects.toMatchObject({ reason: "memory" });
+  expect(checks).toBe(2);
+});
+
 test("the lane's PR is found by the delivered number when its head branch differs from the lane branch", async () => {
   const root = repository();
   const { dir, tip } = lane(root, path.join(caseDir, "widgets-pipeline-bbbb"), "pipeline/bbbb");

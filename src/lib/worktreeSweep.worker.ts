@@ -23,7 +23,7 @@ let cache: WorktreeSweepCache | undefined;
 let discovery: WorktreeSweepDiscovery | undefined;
 const lines = createInterface({ input: process.stdin });
 const reply = (report: unknown) => {
-  process.stdout.write(JSON.stringify({ report, recycle: process.memoryUsage.rss() >= 256 * 1024 ** 2 }) + "\n");
+  process.stdout.write(JSON.stringify({ report, ...(process.memoryUsage.rss() >= 224 * 1024 ** 2 ? { recycle: true } : {}) }) + "\n");
 };
 for await (const line of lines) {
   try {
@@ -41,12 +41,14 @@ for await (const line of lines) {
     if (!Number.isFinite(request.deadline)) throw new Error("invalid sweep request deadline");
     const report = await withSweepWalk(request.deadline, () => {
       const pause = sweepPressureCheckpoint(request.kind === "worktrees");
+      if (pause(sweepMonotonicNow())) throw new SweepWalkDeferred("memory");
       return withAttemptTempDeadline(request.deadline, () => runSweep(request, () => pause(sweepMonotonicNow())), pause);
     });
     reply(report);
   } catch (error) {
-    const response = error instanceof SweepWalkDeferred ? { deferred: error.reason }
-      : { error: error instanceof Error ? error.message : String(error) };
+    const recycle = process.memoryUsage.rss() >= 224 * 1024 ** 2 ? { recycle: true } : {};
+    const response = error instanceof SweepWalkDeferred ? { deferred: error.reason, ...recycle }
+      : { error: error instanceof Error ? error.message : String(error), ...recycle };
     process.stdout.write(JSON.stringify(response) + "\n");
   }
 }

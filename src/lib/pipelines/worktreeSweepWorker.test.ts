@@ -57,7 +57,7 @@ function productionFixture() {
       if (String(file) === "/proc/pressure/memory") return "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\\n";
       return realReadFileSync(file, ...args);
     };
-    if (process.env.SWEEP_FIXTURE_HIGH_RSS === "1") process.memoryUsage.rss = () => 257 * 1024 ** 2;
+    if (process.env.SWEEP_FIXTURE_RSS_MIB) process.memoryUsage.rss = () => Number(process.env.SWEEP_FIXTURE_RSS_MIB) * 1024 ** 2;
     const stderr = console.error.bind(console);
     console.error = (...args) => {
       fs.appendFileSync(path.join(root, "diagnostics"), args.join(" ") + "\\n");
@@ -129,6 +129,20 @@ test.skipIf(process.platform !== "linux")("MemAvailable and both PSI thresholds 
   expect(pressured(11_000_000, 5, 5)).toBeTrue();
 });
 
+test.skipIf(process.platform !== "linux")("healthy proc pressure reads are shared for 250 ms", () => {
+  const read = spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathLike) => {
+    if (String(file) === "/proc/meminfo") return "MemTotal: 32768000 kB\nMemAvailable: 12000000 kB\n";
+    if (String(file) === "/proc/pressure/memory") return "some avg10=0\nfull avg10=0\n";
+    throw new Error("unexpected file read");
+  }) as unknown as typeof fs.readFileSync);
+  try {
+    for (let index = 0; index < 1000; index++) expect(sweepMemoryPressured(undefined, 987654321)).toBeFalse();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(sweepMemoryPressured(undefined, 987654571)).toBeFalse();
+    expect(read).toHaveBeenCalledTimes(4);
+  } finally { read.mockRestore(); }
+});
+
 test("an admitted worktree checks its RSS high-water mark at the next traversal checkpoint", () => {
   const rss = spyOn(process.memoryUsage, "rss").mockReturnValue(WORKTREE_SWEEP_RSS_HIGH_WATER_BYTES);
   try {
@@ -184,13 +198,14 @@ test.skipIf(process.platform !== "linux")("production helper serializes walks ac
   try {
     await waitForFile(path.join(root, "walk-ready"));
     expect(await query("disk-pressure")).toMatchObject({ report: { volumes: expect.any(Array) } });
-    expect(await query("attempt-temp")).toEqual({ deferred: "busy" });
+    expect(await query("attempt-temp")).toMatchObject({ deferred: "busy" });
     expect(fs.existsSync(path.join(env.LLV_STATE_DIR, "attempt-temp-report.json"))).toBeFalse();
     holder.stdin.end();
     expect(await holder.exited, await holderError).toBe(0);
     fs.writeFileSync(path.join(root, "pressured"), "present");
-    expect(await query("attempt-temp")).toEqual({ deferred: "memory" });
+    expect(await query("attempt-temp")).toMatchObject({ deferred: "memory" });
     fs.rmSync(path.join(root, "pressured"));
+    await Bun.sleep(260);
     expect(await query("attempt-temp")).toMatchObject({ report: { checked: 0, removed: 0 } });
   } finally {
     if (holder.exitCode === null) { holder.kill(); await holder.exited; }
@@ -229,12 +244,32 @@ test("production helper returns attempt reports and survives its own abandoned l
 test("a helper at its RSS threshold is replaced before the next attempt request", async () => {
   const { root, env, command } = productionFixture();
   const saved = { ...process.env };
-  const settings = { ...env, SWEEP_FIXTURE_HIGH_RSS: "1" };
+  const settings = { ...env, SWEEP_FIXTURE_RSS_MIB: "257" };
   Object.assign(process.env, settings);
   const worker = new WorktreeSweepWorker({ executable: command[0], entry: command[1], args: command.slice(2) }, 20_000);
   try {
     expect(await worker.attemptTemp()).toMatchObject({ checked: 0 });
     expect(await worker.attemptTemp()).toMatchObject({ checked: 0 });
+    const starts = fs.readFileSync(path.join(root, "starts"), "utf8").trim().split("\n");
+    expect(new Set(starts).size).toBe(2);
+  } finally {
+    await worker.close();
+    for (const key of Object.keys(settings)) {
+      if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
+    }
+  }
+}, 30_000);
+
+test("a helper deferred at the RSS guard is recycled before the next continuation request", async () => {
+  const { root, env, command } = productionFixture();
+  const saved = { ...process.env };
+  const settings = { ...env, SWEEP_FIXTURE_RSS_MIB: "230" };
+  Object.assign(process.env, settings);
+  const worker = new WorktreeSweepWorker({ executable: command[0]!, entry: command[1]!, args: command.slice(2) }, 20_000);
+  workers.push(worker);
+  try {
+    await expect(worker.run("on")).rejects.toMatchObject({ reason: "memory" });
+    await expect(worker.run("on")).rejects.toMatchObject({ reason: "memory" });
     const starts = fs.readFileSync(path.join(root, "starts"), "utf8").trim().split("\n");
     expect(new Set(starts).size).toBe(2);
   } finally {

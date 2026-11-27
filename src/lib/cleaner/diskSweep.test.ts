@@ -12,10 +12,41 @@ import { finishedLane } from "@/lib/runtime/attemptTempRetention.testSupport";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { createCleanerJournal, cleanerJournalFile, diskCleanerStateFile } from "./diskJournal";
 import { runCleanerSweep } from "./diskSweep";
+import { diskCleanerAllowed } from "./diskState";
 import { createTask } from "@/lib/tasks/commands";
 import { saveTasks } from "@/lib/tasks/store";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { projectAliasStore } from "@/lib/projects/persistence";
+
+test("a deferred Cleaner pass loses authority when the configured mode changes", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-mode-change-"));
+  const saved = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, PORT: process.env.PORT, LLV_CLEANER: process.env.LLV_CLEANER,
+    LLV_TEMP_SWEEP: process.env.LLV_TEMP_SWEEP };
+  process.env.LLV_STATE_DIR = path.join(root, "state"); delete process.env.PORT;
+  process.env.LLV_TEMP_SWEEP = "on";
+  const id = createHash("sha256").update("cleaner mode-change fixture").digest("hex").slice(0, 36);
+  try {
+    const kept = statePath("scratch", "llv-stage-mode01"); fs.mkdirSync(kept, { recursive: true });
+    fs.writeFileSync(path.join(kept, "payload"), "preserve");
+    createCleanerJournal(id);
+    const writePass = (mode: "on" | "dry-run") => writeJsonDurably(diskCleanerStateFile(), {
+      id, startedAt: 1, project: "fixture", mode, episode: null, before: [],
+    });
+    for (const [stored, current] of [["on", "dry-run"], ["dry-run", "on"]] as const) {
+      writePass(stored);
+      process.env.LLV_CLEANER = stored === "dry-run" ? "dry-run" : "on";
+      expect(diskCleanerAllowed(id, { project: "fixture", mode: stored })).toBeTrue();
+      process.env.LLV_CLEANER = current;
+      expect(diskCleanerAllowed(id, { project: "fixture", mode: stored })).toBeFalse();
+      await runCleanerSweep({ id, class: "attempt-temp", after: "" }, { scan: () => ({ ownNamespace: "fixture", processes: [] }) });
+      expect(fs.readFileSync(path.join(kept, "payload"), "utf8")).toBe("preserve");
+      expect(fs.readFileSync(cleanerJournalFile(id), "utf8")).toBe("");
+    }
+  } finally {
+    for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only quiet, unreferenced roots owned by the pass project", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-scratch-"));

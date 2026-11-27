@@ -26,7 +26,7 @@ export class WorktreeSweepDiscovery {
     if (continuing && saved?.inputs === key && this.stamp(inputs, saved.inventory, checkpoint) === saved.stamp) return saved.inventory;
     this.saved = undefined;
     let before: string | null = null;
-    const inventory = await load(roots => { before = this.stamp(inputs, roots.map(root => ({ root, listed: [] }))); });
+    const inventory = await load(roots => { before = this.stamp(inputs, roots.map(root => ({ root, listed: [] })), checkpoint); });
     if (inventory.every(row => !row.failed) && inventory.reduce((sum, row) => sum + row.listed.length, 0) <= this.maxEntries
       && Buffer.byteLength(JSON.stringify(inventory)) <= this.maxBytes) {
       const stamp = this.stamp(inputs, inventory, checkpoint);

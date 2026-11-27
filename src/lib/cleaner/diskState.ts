@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
+import { diskCleanerMode } from "./mode";
 import { diskCleanerStateFile, type CleanerHold, type DiskCleanerClass } from "./diskJournal";
 
 export type CleanerSpace = { volume: string; roles: string[]; freeBytes: number | null };
@@ -13,7 +14,12 @@ export type DiskCleanerPass = {
   scratchCursor?: string;
   deferredAt?: number;
   evidenceSlices?: number;
-  pressureLevels?: Record<string, "ok" | "warning" | "critical">;
+  pressureLevels?: Record<string, "ok" | "warning" | "critical" | "unknown">;
+  phase?: "releases" | "evidence" | "scratch";
+  kept?: CleanerHold[];
+  errors?: number;
+  incomplete?: boolean;
+  retainedFingerprint?: string;
   finished?: {
     at: number;
     after: CleanerSpace[];
@@ -23,7 +29,7 @@ export type DiskCleanerPass = {
     errors: number;
     incomplete: boolean;
     retained?: { fingerprint: string; stamp: string; retryAt: number };
-    pressureLevels?: Record<string, "ok" | "warning" | "critical">;
+    pressureLevels?: Record<string, "ok" | "warning" | "critical" | "unknown">;
   };
   card?: boolean;
 };
@@ -41,7 +47,9 @@ export function readDiskCleanerPass(): DiskCleanerPass | null {
 }
 
 export function diskCleanerAllowed(id: string, expected?: Pick<DiskCleanerPass, "project" | "mode">) {
+  const currentMode = diskCleanerMode(process.env);
   const pass = readDiskCleanerPass();
-  return viewerReleaseOwnsTraffic() && process.env.LLV_CLEANER !== "off" && pass?.id === id && !pass.finished
+  return viewerReleaseOwnsTraffic() && !!currentMode && process.env.LLV_CLEANER !== "off" && pass?.id === id && !pass.finished
+    && pass.mode === currentMode
     && (!expected || pass.project === expected.project && pass.mode === expected.mode);
 }

@@ -551,6 +551,43 @@ test("reads kept across ticks serve unchanged checkouts; a changed or aged check
   expect(fourth.walks).toHaveLength(3);
 });
 
+test("large unchanged duplicate-link proofs reuse bounded state and a late reference invalidates it", async () => {
+  const parent = root(), repository = path.join(parent, "repository-0"), work = path.join(repository, "work");
+  const target = path.join(parent, "unrelated-target"); fs.mkdirSync(target);
+  const protectedRoot = path.join(parent, "llv-stage-reference-target"); fs.mkdirSync(protectedRoot);
+  const processes = repositoryProcesses(parent, 1), retained: RetainedCheckoutReads = new Map();
+  for (let index = 0; index < 1_000; index++) fs.symlinkSync(target, path.join(work, `link-${index}`), "dir");
+  const clear = (inventory: RepositoryLinkInventory) => attemptReferencesClear(protectedRoot, protectedRoot,
+    { ownNamespace: null, processes }, async () => true, inventory);
+  const first = new RepositoryLinkInventory({ retained, now: () => 10_000 });
+  expect(await clear(first)).toBeTrue();
+  expect(first.walks).toEqual([repository]);
+  expect([...retained.values()][0]!.lexicalTargets).toHaveLength(1);
+  const continued = new RepositoryLinkInventory({ retained, now: () => 11_000 });
+  expect(await clear(continued)).toBeTrue();
+  expect(continued.walks).toEqual([]);
+  fs.symlinkSync(protectedRoot, path.join(work, "late-reference"), "dir");
+  const changed = new RepositoryLinkInventory({ retained, now: () => 12_000 });
+  expect(await clear(changed)).toBeFalse();
+  expect(changed.walks).toEqual([repository]);
+});
+
+test("attempt-temp RSS guard defers in a fresh helper process", async () => {
+  const parent = root(), repository = path.join(parent, "rss-guard-checkout"); fs.mkdirSync(repository);
+  fs.symlinkSync(path.join(parent, "unrelated-target"), path.join(repository, "link"), "dir");
+  const source = path.resolve(import.meta.dir, "attemptTempFilesystem.ts");
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { RepositoryLinkInventory } from ${JSON.stringify(source)};
+    process.memoryUsage.rss = () => 224 * 1024 ** 2;
+    try { await new RepositoryLinkInventory().targets(process.argv[1]); console.log("unexpected success"); }
+    catch (error) { console.log(String(error)); }
+  `, repository], { env: { ...process.env, LLV_STATE_DIR: path.join(parent, "state"), XDG_CONFIG_HOME: path.join(parent, "config"), TMPDIR: parent },
+    stdout: "pipe", stderr: "pipe" });
+  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect(code, err).toBe(0);
+  expect(out).toContain("RSS high-water mark");
+});
+
 test("small checkout proofs coexist under the weighted byte cache bound", async () => {
   const parent = root();
   const retained: RetainedCheckoutReads = new Map();
@@ -650,10 +687,11 @@ test.skipIf(process.platform === "win32")("a large link inventory stays below it
       expect(peak).toBeGreaterThan(0);
       expect(peak).toBeLessThan(224 * 1024 ** 2);
       expect(observed.rss).toBeLessThan(224 * 1024 ** 2);
-      expect(observed.deferred).toContain("active memory bound");
-      expect(observed.initialTargets).toBe(0);
-      expect(observed.initialTargetWeight).toBe(0);
-      expect(observed.targets).toBe(20);
+      expect(observed.deferred).toBe("");
+      expect(observed.initialTargets).toBeLessThanOrEqual(2);
+      expect(observed.initialTargets).toBeGreaterThan(0);
+      expect(observed.initialTargetWeight).toBeLessThan(REPOSITORY_ACTIVE_BYTES_LIMIT);
+      expect(observed.targets).toBeLessThanOrEqual(2);
       expect(observed.targetWeight).toBeLessThan(REPOSITORY_ACTIVE_BYTES_LIMIT);
       expect(observed.walks).toBe(1);
       measured.push({ ...observed, peak });

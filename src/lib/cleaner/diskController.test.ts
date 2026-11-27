@@ -101,11 +101,83 @@ test("a contended slice resumes the same cleaner pass and selection on the short
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
 
+test("a late deferral resumes only the outstanding phase and keeps its accumulated result", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-late-resume-"));
+  const env = isolatedEnvironment(root, process.env);
+  env.LLV_STATE_DIR = path.join(env.TMPDIR!, "state"); delete env.PORT;
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
+    import { readDiskCleanerPass } from "./src/lib/cleaner/diskState";
+    import { SweepWalkDeferred } from "./src/lib/pipelines/sweepWalkAdmission";
+    let at = 100000, releases = 0, evidence = 0, scratch = 0;
+    const pressure = { at: new Date(at).toISOString(), episode: "fixture", volumes: [
+      { volume: "fixture", roles: ["temp"], freeBytes: 1, level: "warning" }], consumers: [], warningBytes: 10, criticalBytes: 1 };
+    const ports = { now: () => at, active: () => true, project: async () => "fixture", card: async () => true,
+      env: { LLV_CLEANER: "dry-run" }, measure: () => [{ volume: "fixture", roles: ["temp"], freeBytes: 1 }],
+      releases: async () => { releases++; return { kept: [{ path: "/held", reason: "release hold", bytes: 4 }], errors: 2 }; },
+      sweep: async request => {
+        if (request.class === "evidence") { evidence++; return { kept: [{ path: "/evidence", reason: "evidence hold", bytes: 5 }], errors: 3, next: null, more: false }; }
+        scratch++;
+        if (scratch === 1) throw new SweepWalkDeferred("busy");
+        return { kept: [{ path: "/scratch", reason: "scratch hold", bytes: 6 }], errors: 4, next: null, more: false };
+      } };
+    await reconcileAutomaticDiskCleaner(pressure, ports);
+    const held = readDiskCleanerPass(); at += 30001; pressure.at = new Date(at).toISOString();
+    await reconcileAutomaticDiskCleaner(pressure, ports);
+    console.log(JSON.stringify({ held, final: readDiskCleanerPass(), releases, evidence, scratch }));
+  `], { env, stdout: "pipe", stderr: "pipe" });
+  try {
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    const result = JSON.parse(out.trim().split("\n").at(-1)!);
+    expect(result.held).toMatchObject({ phase: "scratch", errors: 5 });
+    expect(result.held.kept.map((row: { path: string }) => row.path)).toEqual(expect.arrayContaining(["/evidence", "/held"]));
+    expect(result).toMatchObject({ releases: 1, evidence: 1, scratch: 2, final: { finished: { errors: 9 } } });
+    expect(result.final.finished.kept.map((row: { path: string }) => row.path)).toEqual(expect.arrayContaining(["/held", "/evidence", "/scratch"]));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("a mode change interrupts a deferred pass and starts its continuation under current authority", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-current-mode-"));
+  const env = isolatedEnvironment(root, process.env);
+  env.LLV_STATE_DIR = path.join(env.TMPDIR!, "state"); env.LLV_CLEANER = "on"; delete env.PORT;
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
+    import { readDiskCleanerPass } from "./src/lib/cleaner/diskState";
+    import { SweepWalkDeferred } from "./src/lib/pipelines/sweepWalkAdmission";
+    let at = 100000, attempts = 0;
+    const pressure = { at: new Date(at).toISOString(), episode: "fixture", volumes: [
+      { volume: "fixture", roles: ["temp"], freeBytes: 1, level: "warning" }], consumers: [], warningBytes: 10, criticalBytes: 1 };
+    const settings = { LLV_CLEANER: "on" };
+    process.env.LLV_CLEANER = "on";
+    const ports = { now: () => at, active: () => true, project: async () => "fixture", card: async () => true,
+      env: settings, measure: () => [{ volume: "fixture", roles: ["temp"], freeBytes: 1 }],
+      releases: async () => ({ kept: [], errors: 0 }), sweep: async () => {
+        if (++attempts === 1) throw new SweepWalkDeferred("busy");
+        return { kept: [], errors: 0, next: null, more: false };
+      } };
+    await reconcileAutomaticDiskCleaner(pressure, ports);
+    const interrupted = readDiskCleanerPass(); at += 30001; pressure.at = new Date(at).toISOString();
+    process.env.LLV_CLEANER = settings.LLV_CLEANER = "dry-run";
+    await reconcileAutomaticDiskCleaner(pressure, ports);
+    console.log(JSON.stringify({ interrupted, final: readDiskCleanerPass(), attempts }));
+  `], { env, stdout: "pipe", stderr: "pipe" });
+  try {
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    const result = JSON.parse(out.trim().split("\n").at(-1)!);
+    expect(result.interrupted).toMatchObject({ mode: "on", deferredAt: expect.any(Number) });
+    expect(result.final).toMatchObject({ mode: "dry-run", finished: { incomplete: false } });
+    expect(result.final.id).not.toBe(result.interrupted.id);
+    expect(result.attempts).toBe(3);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
 test("critical pressure wakes the cleaner during unchanged warning backoff", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-critical-wake-"));
   const env = isolatedEnvironment(root, process.env);
   env.LLV_STATE_DIR = path.join(env.TMPDIR!, "state"); delete env.PORT;
-  const run = async (minutes: number, free: number, level: "warning" | "critical", volume = "fixture") => {
+  const run = async (minutes: number, free: number, level: "warning" | "critical" | "unknown", volume = "fixture") => {
     const child = Bun.spawn([process.execPath, "-e", `
       import { reconcileAutomaticDiskCleaner } from "./src/lib/cleaner/diskController";
       import { readDiskCleanerPass } from "./src/lib/cleaner/diskState";
@@ -117,7 +189,8 @@ test("critical pressure wakes the cleaner during unchanged warning backoff", asy
         env: { LLV_CLEANER: "dry-run" }, measure: () => [{ volume, roles: ["temp"], freeBytes: free }],
         releases: async () => { releases++; return { kept: [], errors: 0 }; },
         sweep: async () => ({ kept: [], errors: 0, next: null, more: false }) });
-      console.log(JSON.stringify({ releases, pass: readDiskCleanerPass()?.id }));
+      const pass = readDiskCleanerPass();
+      console.log(JSON.stringify({ releases, pass: pass?.id, pressureLevels: pass?.finished?.pressureLevels }));
     `], { env, stdout: "pipe", stderr: "pipe" });
     const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     expect(code, err).toBe(0);
@@ -132,6 +205,10 @@ test("critical pressure wakes the cleaner during unchanged warning backoff", asy
     expect((await run(20, 1.75 * 1024 ** 3, "critical")).releases).toBe(1);
     expect((await run(21, 1.75 * 1024 ** 3, "warning")).releases).toBe(0);
     expect((await run(22, 1.75 * 1024 ** 3, "critical", "new-critical-volume")).releases).toBe(1);
+    const unreadable = await run(30, 1.75 * 1024 ** 3, "unknown", "unknown-volume");
+    expect(unreadable.releases).toBe(1);
+    expect(unreadable.pressureLevels).toEqual({ "unknown-volume": "unknown" });
+    expect((await run(45, 1.75 * 1024 ** 3, "critical", "unknown-volume")).releases).toBe(1);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
 

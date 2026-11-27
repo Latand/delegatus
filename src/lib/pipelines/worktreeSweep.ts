@@ -524,8 +524,9 @@ export function parseWorktreeList(raw: string): ListedWorktree[] {
 
 /** Bytes a removal frees: allocated blocks of entries with a single link,
     without following symlinks; a lower bound past the entry limit. */
-export function exclusiveBytes(directory: string, excludedDirectories: readonly string[] = [], seenEntries = new Set<string>()): Promise<number> {
-  return measureDirectory(directory, excludedDirectories, seenEntries, true);
+export function exclusiveBytes(directory: string, excludedDirectories: readonly string[] = [], seenEntries = new Set<string>(),
+  budget?: { entries: number; check: () => void }): Promise<number> {
+  return measureDirectory(directory, excludedDirectories, seenEntries, true, MEASURE_ENTRY_LIMIT, Number.POSITIVE_INFINITY, budget);
 }
 
 /** Physical allocations retained or used by owned consumers. Shared inode
@@ -1066,7 +1067,8 @@ export async function sweepMergedWorktrees(ports: WorktreeSweepPorts): Promise<W
 async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise<WorktreeSweepReport> {
   const now = ports.now ?? Date.now;
   const accessible = ports.accessiblePath ?? ((directory: string) => directory);
-  const measure = ports.measure ?? ((directory: string) => exclusiveBytes(accessible(directory)));
+  const measure = ports.measure ?? ((directory: string) => exclusiveBytes(accessible(directory), [], new Set(),
+    { entries: Number.POSITIVE_INFINITY, check: () => { if (ports.pause?.()) throw new SweepWalkDeferred("memory"); } }));
   const maxRemovals = ports.maxRemovals ?? MAX_REMOVALS_PER_SWEEP;
   const dryRun = ports.mode === "dry-run";
   const inspect = (directory: string, git = false, afterQuarantine = false, quietMs = QUIET_FLOOR_MS): WorktreeKeptReason | null => {
