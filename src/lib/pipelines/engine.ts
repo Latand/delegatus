@@ -3746,7 +3746,6 @@ function providerAccountRecovered(pipeline: Pipeline, attempt: PipelineStageAtte
 function reportBelongsToTurn(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null | undefined): boolean {
   const report = attempt.report;
   if (!report) return false;
-  const reportAt = Date.parse(report.at);
   const cuts = (attempt.runtimeSwitches ?? []).filter(record => !!record.cutAt);
   if (cuts.length === 0) return true;
   const reportConversationId = report.actor.kind === "agent" ? report.actor.conversationId : null;
@@ -3756,14 +3755,18 @@ function reportBelongsToTurn(attempt: PipelineStageAttempt, durable: StageTurnEv
     && reportConversationId === attempt.conversationId
     && reportConversationId !== record.from.conversationId);
   if (handoffSuccessor) return true;
+  // In-place switches reuse the conversation, so timestamps cannot identify
+  // which native turn filed a report. Once a confirmed cut exists, a legacy
+  // report without its captured turn start has no authority to settle either
+  // side of the cut; the successor's transcript verdict remains independently
+  // eligible below.
+  if (report.turnStartedAt == null) return false;
   const crossedCut = cuts.some(record => {
     if (!record.cutAt) return false;
     const cutAt = Date.parse(record.cutAt);
     if (!Number.isFinite(cutAt)) return false;
-    // A persisted native turn start survives clock ties between the report and
-    // the cut. Older reports fall back to their event timestamp, fencing ties.
-    if (report.turnStartedAt != null) return report.turnStartedAt <= cutAt;
-    return cutAt >= reportAt;
+    // Native turn identity survives clock ties between the report and the cut.
+    return report.turnStartedAt! <= cutAt;
   });
   if (crossedCut) return false;
   return report.turnStartedAt == null || durable?.turnStartedAt == null

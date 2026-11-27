@@ -2774,6 +2774,44 @@ test.each(["live host", "exited host"] as const)("#3976: continuation verdict ow
   expect(h.continuations).toHaveLength(1);
 });
 
+test("#3976: a report without native turn identity cannot cross a confirmed cut by timestamp", async () => {
+  const h = await inPlaceHarness();
+  h.answer("armed");
+  await h.request({ applyNowCut: "boundary" });
+  await tickPipelines([], h.ports);
+  const reported = await reportStageCompletion({ verdict: "pass", summary: "Predecessor result" },
+    { kind: "agent", role: "builder", conversationId: STAGE_CONVERSATION }, h.ports);
+  expect(reported.error).toBeUndefined();
+
+  // Legacy reports may lack the turn witness. A timestamp just after the cut
+  // cannot establish ownership because the conversation is reused in place.
+  const withoutTurnWitness = loadPipelines()[0]!;
+  const attempt = withoutTurnWitness.runs[0]!.attempts[0]!;
+  delete attempt.report!.turnStartedAt;
+  savePipelines([withoutTurnWitness]);
+  h.advance(2_000);
+  h.cutState("cut");
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  const cut = loadPipelines()[0]!;
+  const cutAttempt = cut.runs[0]!.attempts[0]!;
+  cutAttempt.runtimeSwitches![0]!.cutAt = new Date(Date.parse(reported.report!.at) - 1).toISOString();
+  savePipelines([cut]);
+
+  h.advance(2_000);
+  const continuationStartedAt = h.wallClock() + 1;
+  const terminalAt = continuationStartedAt + 1;
+  h.setTurn({ turn: "terminal", turnStartedAt: continuationStartedAt,
+    message: { text: '```json\n{"status":"fail","findings":[]}\n```', ts: terminalAt }, lastRecordAt: terminalAt });
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+
+  const settled = loadPipelines()[0]!.runs[0]!.attempts[0]!;
+  expect(settled.verdict?.status).toBe("fail");
+  expect(settled.output).not.toContain("Predecessor result");
+  expect(h.continuations).toHaveLength(1);
+});
+
 test.each(["fresh", "legacy", "legacy with a later cut"] as const)("#3976: retained uncut tier settlement (%s)", async shape => {
   const h = await inPlaceHarness();
   h.answer("armed");
