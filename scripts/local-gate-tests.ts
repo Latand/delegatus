@@ -124,10 +124,24 @@ const runnerAbortEvidence = (output: string, root: string, privateRoot: string) 
   .replace(/\x1b\[[0-9;]*m/g, "")
   .split("\n").filter(line => !/^gate-slot:/.test(line) && !/^delegatus-gate-[\w-]+\.service:/.test(line))
   .join("\n").replace(/; elapsed \d+ms/g, "").trim().slice(-12_000);
-export const runnerAbortIdentity = (evidence: string) => evidence.split("\n")
+export const runnerAbortIdentity = (evidence: string, status: string | number) => JSON.stringify([status, evidence.split("\n")
   .filter(line => !/^\s*(?:✓|✔|PASS)\s/.test(line) && !/^\s*\d+ pass(?:ed)?\b/i.test(line)
     && !/^\s*(?:Ran |Finished in |Duration:)/i.test(line))
-  .join("\n").replace(/\b\d+(?:\.\d+)?\s*ms\b/g, "<duration>").trim();
+  .join("\n").trim()]);
+function observedOutputFailures(output: string, file: string, selection: string): TestSite[] {
+  const failures: TestSite[] = [];
+  const lines = output.split("\n");
+  for (let index = 0; index < lines.length; index++) {
+    const match = lines[index]!.match(/^\s*(?:\(fail\)|[✗×])\s+(.+?)(?:\s+\[[\d.]+ms\])?\s*$/);
+    if (!match) continue;
+    const name = match[1]!.trim();
+    if (!name) continue;
+    const occurrence = failures.filter(site => site.name === name).length;
+    failures.push({ file, suite: "", name, kind: "test", occurrence, selection,
+      provenance: lines.slice(index + 1).find(line => /^\s*(?:error|Error|AssertionError|TypeError|RangeError):/.test(line.trim()))?.trim() });
+  }
+  return failures;
+}
 export function observedJUnitFailures(xml: string, file: string, root: string, selection: string): TestSite[] {
   const attrs = (tag: string) => Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map(match => [match[1]!, decodeXML(match[2]!)]));
   const output: TestSite[] = [], counts = new Map<string, number>();
@@ -326,7 +340,8 @@ export async function confirmFailures(base: TestRun, head: TestRun, rerun: (side
       for (const [index, side] of sides.entries()) {
         const run = samples[index]!.value;
         for (const item of pending) {
-          const fail = occurrenceCount(run.failures, item.site), pass = occurrenceCount(run.passed, item.site);
+          const fail = run.failures.filter(site => site.kind === "test" && comparisonKey(site) === comparisonKey(item.site)).length;
+          const pass = occurrenceCount(run.passed, item.site);
           if (side === "base" && fail) item.baseRetryFailed = true;
           if (side === "head" && pass) item.headRetryPassed = true;
           item[side].pass += pass; item[side].fail += fail;
@@ -608,7 +623,8 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
       const task = gateTaskDiagnostics(output);
       taskPeak = task.peak;
       if (exitCode !== 0 && task.failure) throw new Error(task.failure);
-      const observed = existsSync(report) ? observedJUnitFailures(readFileSync(report, "utf8"), file, root, selection) : [];
+      const observed = existsSync(report) ? observedJUnitFailures(readFileSync(report, "utf8"), file, root, selection)
+        : observedOutputFailures(output, file, selection);
       if (cutShort) {
         // Preserve completed assertions from a partial JUnit report. The file
         // remains incomplete, so only an observed candidate failure can be judged.
@@ -625,15 +641,17 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
         }
         if (filtered) throw new Error("runner did not finish (124)");
         failures.push(...observed);
-        failures.push({ file, suite: "", name: `${RUNNER_ERROR}runner did not finish (124)`, kind: "error", selection });
+        failures.push({ file, suite: "", name: `${RUNNER_ERROR}runner did not finish (124)`, kind: "error", selection,
+          identity: runnerAbortIdentity(runnerAbortEvidence(output, root, privateRoot), exitCode) });
         if (survivors) appendOwnershipFailure(failures, file, survivors, selection);
         options.onFailure?.();
       } else if (result.signalCode || ![0, 1].includes(exitCode)) {
         const evidence = runnerAbortEvidence(output, root, privateRoot);
         if (!evidence) throw new Error(`runner did not finish (${result.signalCode ?? exitCode}); cause unavailable`);
         if (filtered) throw new Error(`runner did not finish (${result.signalCode ?? exitCode}): ${evidence}`);
-        const abort = { file, suite: "", name: `${RUNNER_ERROR}runner did not finish (${result.signalCode ?? exitCode}): ${evidence}`,
-          kind: "error" as const, selection, identity: runnerAbortIdentity(evidence) };
+        const status = result.signalCode ?? exitCode;
+        const abort = { file, suite: "", name: `${RUNNER_ERROR}runner did not finish (${status}): ${evidence}`,
+          kind: "error" as const, selection, identity: runnerAbortIdentity(evidence, status) };
         failures.push(...observed, abort);
         options.onFailure?.();
       } else {
@@ -1031,6 +1049,14 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     for (const site of baseline.failures) if (site.kind === "error" && site.name.startsWith(RUNNER_ERROR)) {
       const detail = diagnosticName(site).slice(RUNNER_ERROR.length);
       if (detail.includes("cause unavailable")) throw new Error(`baseline: ${site.file}: ${detail}`);
+      const sameIncompleteHead = head.failures.some(candidate => candidate.kind === "error" && candidate.file === site.file
+        && key(candidate) === key(site)) && !head.completed.includes(site.file);
+      if (!sameIncompleteHead) {
+        const observedHead = head.failures.filter(candidate => candidate.file === site.file)
+          .map(candidate => diagnosticName(candidate)).join("; ");
+        throw new Error(`baseline: ${site.file}: incomplete runner has no matching incomplete head evidence: ${detail}`
+          + (observedHead ? `; head evidence: ${observedHead}` : ""));
+      }
     }
     const retryStarted = performance.now(), deadline = retryStarted - budget.elapsed() + FLAKY_BUDGET_MS;
     let reruns = 0, diagnosticReruns = 0;

@@ -90,7 +90,12 @@ import { existsSync, writeFileSync } from "node:fs";
 const marker = ${JSON.stringify(path.join(f.dir, "head-sample"))};
 const first = !existsSync(marker); writeFileSync(marker, "seen");
 test("initialization diagnostic", () => expect(first).toBe(false));`);
-  await expect(f.run()).rejects.toThrow(/baseline: example\.test\.ts|incomplete runner|runner did not finish/);
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  const output = result.stdout + result.stderr;
+  expect(output).toMatch(/baseline: example\.test\.ts: incomplete runner has no matching incomplete head evidence|baseline: example\.test\.ts: runner did not finish/);
+  expect(output).not.toContain("FLAKY example.test.ts");
+  expect(output).not.toContain("FIXED example.test.ts");
 });
 
 test("a red branch samples only failing files and names only failing assertions", async () => {

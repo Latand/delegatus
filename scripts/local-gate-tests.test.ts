@@ -75,9 +75,12 @@ test("JUnit assertion matching retains failure type, message, and origin", () =>
   expect(observedJUnitFailures(report("Error", "before timeout", 9).replace("</testsuites>", ""), "example.test.ts", "/checkout", "full")).toHaveLength(1);
 });
 
-test("runner abort identity ignores passing-case timings and retains raw evidence", () => {
-  expect(runnerAbortIdentity("✓ prior passing test [130ms]\nError: inherited invariant")).toBe(runnerAbortIdentity("✓ prior passing test [40ms]\nError: inherited invariant"));
-  expect(runnerAbortIdentity("Error: inherited invariant")).not.toBe(runnerAbortIdentity("Error: candidate invariant"));
+test("runner abort identity retains status and diagnostic values while ignoring passing-case timings", () => {
+  expect(runnerAbortIdentity("✓ prior passing test [130ms]\nError: inherited invariant", 2))
+    .toBe(runnerAbortIdentity("✓ prior passing test [40ms]\nError: inherited invariant", 2));
+  expect(runnerAbortIdentity("Error: inherited invariant", 2)).not.toBe(runnerAbortIdentity("Error: candidate invariant", 2));
+  expect(runnerAbortIdentity("Error: inherited invariant", 2)).not.toBe(runnerAbortIdentity("Error: inherited invariant", 3));
+  expect(runnerAbortIdentity("Error: expected 10 ms", 2)).not.toBe(runnerAbortIdentity("Error: expected 900 ms", 2));
   const base: TestSite = { file: "example.test.ts", suite: "", name: "<runner error> runner did not finish (2): prior passing test 130 ms; inherited invariant", kind: "error", identity: "inherited invariant" };
   const same: TestSite = { ...base, name: "<runner error> runner did not finish (2): prior passing test 40 ms; inherited invariant" };
   const different: TestSite = { ...base, name: "<runner error> runner did not finish (2): prior passing test 40 ms; candidate invariant", identity: "candidate invariant" };
@@ -183,9 +186,9 @@ test("a head crash is named and blocks without hiding results from other files",
 test("same-status runner aborts compare their reported causes", async () => {
   const f = fixture('console.error("module import abort"); process.exit(2);');
   writeFileSync(path.join(f.dir, "example.test.ts"), 'console.error("test startup abort"); process.exit(2);');
-  const distinct = await f.run();
-  expect(distinct.introduced.some(site => site.name.includes("test startup abort"))).toBe(true);
-  expect(distinct.preexisting).toHaveLength(0);
+  const distinctError = await f.run().then(() => undefined, error => error);
+  expect(distinctError).toBeInstanceOf(Error);
+  expect(String(distinctError)).toContain("test startup abort");
 
   writeFileSync(path.join(f.dir, "example.test.ts"), 'console.error("module import abort"); process.exit(2);');
   const shared = await f.run();

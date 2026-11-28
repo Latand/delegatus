@@ -25,6 +25,19 @@ test("a failing base retry still requires a complete paired head sample before r
   expect(outcome.introduced).toEqual([diagnostic]);
 });
 
+test("a retry retires only the matching assertion signature", async () => {
+  const matching: TestSite = { file: "example.test.ts", suite: "contract", name: "matching", kind: "test", occurrence: 0,
+    provenance: "Error: shared failure" };
+  const candidate: TestSite = { ...matching, name: "candidate", provenance: "RangeError: candidate fault" };
+  const unrelatedBase: TestSite = { ...candidate, provenance: "TypeError: unrelated base fault" };
+  const run = (failures: TestSite[], passed: TestSite[]): TestRun => ({ failures, passed, completed: [matching.file], elapsedMs: 0 });
+  const base = run([], [matching, candidate]), head = run([matching, candidate], []);
+  const result = await confirmFailures(base, head, side => side === "base"
+    ? run([matching, unrelatedBase], []) : run([matching, candidate], []));
+  expect(result.introduced).toEqual([candidate]);
+  expect(result.flaky.map(site => site.name)).toEqual(["matching"]);
+});
+
 test.each(["accepts", "refuses"] as const)("confirmation sides overlap and await their peer when the base %s", async mode => {
   const refuse = mode === "refuses";
   const site: TestSite = { file: "example.test.ts", suite: "", name: "target", kind: "test", occurrence: 0 };
@@ -318,4 +331,18 @@ if (side === "head" && run > 1) Atomics.wait(new Int32Array(new SharedArrayBuffe
   await expect(touchedTests(f.dir, f.git("rev-parse", "HEAD"), ["./example.test.ts"], {
     env: f.env, log: () => {}, budgets: { fileMs: 5000, runMs: 60000 },
   })).rejects.toBeInstanceOf(BudgetExhausted);
+}, 30000);
+
+test("an owned full-file deadline retains an assertion printed before JUnit exists", async () => {
+  const f = fixture(source(true));
+  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
+import { basename } from "node:path";
+const base = basename(process.cwd()) === "baseline";
+test("branch-only assertion", () => expect(base).toBe(true));
+test("wait for the owned deadline", () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000));`);
+  f.git("add", "example.test.ts"); f.git("commit", "-m", "slow incomplete comparison fixture");
+  const base = f.git("rev-parse", "HEAD");
+  await expect(touchedTests(f.dir, base, ["./example.test.ts"], {
+    env: f.env, log: () => {}, budgets: { fileMs: 2500, runMs: 30000 },
+  })).rejects.toThrow(/head evidence: .*branch-only assertion/);
 }, 30000);
