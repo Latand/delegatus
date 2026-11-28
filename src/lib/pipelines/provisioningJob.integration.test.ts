@@ -1093,6 +1093,7 @@ linuxInstall.each([
         return result;
       };
       let foreignInode: bigint | undefined;
+      let checkoutVerifiedBeforeApply: true | undefined;
       let receiptHeld = false;
       let retainedWorkspaceModulesInode: bigint | undefined;
       const workspaceProbe = path.join(lane.worktreeDir, "packages", "fixture", "node_modules", ".receipt-probe");
@@ -1108,9 +1109,9 @@ linuxInstall.each([
           firstPermit.resolve();
           await release.promise;
         }
-        if (id === lane.id && type === "privateReceipt" && beforeApply) {
-          expect((await read())?.checkoutVerified).toBe(true);
-          if (foreignInode === undefined) replace();
+        if (id === lane.id && type === "privateReceipt" && beforeApply && foreignInode === undefined) {
+          checkoutVerifiedBeforeApply = (await read())?.checkoutVerified;
+          replace();
         }
         if (id === lane.id && type === "privateReceipt" && removeWorkspaceOutput && fs.existsSync(workspaceProbe)) {
           retainedWorkspaceModulesInode = fs.statSync(target, { bigint: true }).ino;
@@ -1197,6 +1198,7 @@ linuxInstall.each([
         expect(fs.existsSync(workspaceProbe)).toBe(false);
       } else {
         expect(row).toMatchObject({ state: "needs_decision", stateDetail: "private-install-unverified" });
+        if (beforeApply) expect(checkoutVerifiedBeforeApply).toBe(true);
         expect(installs).toBe(interrupted ? 2 : 1);
         expect(launches).toBe(0);
         expect(fs.existsSync(marker)).toBe(beforeApply);
@@ -1922,10 +1924,18 @@ test.skipIf(process.platform !== "linux")("consume refuses a possible legacy wri
           expect(() => fs.readlinkSync(`/proc/${writer!.pid}/cwd`)).toThrow();
         } finally { reader.releaseLock(); }
       };
-      await driveProvisioning(h.ports, async () => {
+      const drive = (ready: (row: Awaited<ReturnType<typeof findControllerPipeline>>) => boolean) => driveProvisioning(h.ports, async () => {
         const row = await findControllerPipeline(lane.id);
-        return row?.provisioningJob?.step === "waitingForLegacyInstaller" || row?.state === "running";
+        if (ready(row)) return true;
+        const slot = row?.provisioningJob;
+        // An unrelated process can exit during either real census. Let the
+        // recorded retry resolve it before judging this fixture's writer.
+        if (slot?.step === "waitingForLegacyInstaller" && slot.status === "waiting"
+          && !slot.legacyWriter && slot.retryAt !== undefined && slot.retryAt > wall) wall = slot.retryAt;
+        return false;
       });
+      await drive(row => row?.state === "running"
+        || !!writer && row?.provisioningJob?.waitReason === "private-install-writer-live (working-directory)");
       const waiting = (await findControllerPipeline(lane.id))!;
       expect(waiting.provisioningJob).toMatchObject({
         step: "waitingForLegacyInstaller", status: "waiting", waitReason: "private-install-writer-live (working-directory)",
@@ -1935,7 +1945,7 @@ test.skipIf(process.platform !== "linux")("consume refuses a possible legacy wri
       writer!.stdin.end();
       expect(await writer!.exited).toBe(0);
       wall = waiting.provisioningJob!.retryAt!;
-      await driveProvisioning(h.ports, async () => (await findControllerPipeline(lane.id))?.runs[0]?.attempts[0]?.state === "running");
+      await drive(row => row?.runs[0]?.attempts[0]?.state === "running");
       expect((await findControllerPipeline(lane.id))?.runs[0]?.attempts).toHaveLength(1);
     } finally {
       if (writer && writer.exitCode === null && writer.signalCode === null) {
