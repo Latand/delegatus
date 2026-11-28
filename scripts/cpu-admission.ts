@@ -20,14 +20,14 @@ const [mode, key, pid, extra] = process.argv.slice(2);
 // start (epoch seconds) after `--wait key pid`; managed callers route those
 // wrappers to this helper, so a wait ignores the argument.
 const claimSlot = mode === "--claim" ? extra : undefined;
-function nativeSlotLock() {
+function nativeSlotLock(operation = 2) { // LOCK_EX by default
   const errno = process.platform === "darwin" ? "__error" : "__errno_location";
   const library = dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
     flock: { args: ["i32", "i32"], returns: "i32" },
     [errno]: { args: [], returns: "ptr" },
   });
   return (fd: number) => {
-    if (library.symbols.flock!(fd, 2 | 4) === 0) return true; // LOCK_EX | LOCK_NB
+    if (library.symbols.flock!(fd, operation | 4) === 0) return true; // LOCK_NB
     // Both platform-specific errno accessors have a pointer return ABI.
     const address = library.symbols[errno]!() as Pointer | null;
     if (address && read.i32(address) === (process.platform === "darwin" ? 35 : 11)) return false;
@@ -97,7 +97,10 @@ let queue: CpuAdmissionQueue | undefined;
 const configuredSlots = Number(process.env.LLV_GATE_SLOTS || 6);
 if (!Number.isSafeInteger(configuredSlots) || configuredSlots < 1) throw new Error("LLV_GATE_SLOTS must be a positive safe integer");
 const portable = process.platform === "win32";
-if (claimSlot && (portable ? claimSlot !== "portable" : !/^[1-9]\d*$/.test(claimSlot) || Number(claimSlot) > configuredSlots)) {
+// Match the wrapper's prepared publication search, including when an older
+// wrapper hands its wait and claim to this helper.
+const firstSlotOnly = !portable && Boolean(process.env.LLV_GATE_PUBLICATION_MEMORY_BYTES);
+if (claimSlot && (portable ? claimSlot !== "portable" : !/^[1-9]\d*$/.test(claimSlot) || Number(claimSlot) > (firstSlotOnly ? 1 : configuredSlots))) {
   throw new Error("invalid heavy command slot");
 }
 const flock = Bun.which("flock");
@@ -120,13 +123,15 @@ let lockFd: ReturnType<typeof nativeSlotLock> | undefined;
 let clockTicks: number | undefined;
 function locked(file: string): boolean {
   const filename = path.join(dir, file);
+  // Observers share the lock. Only an exclusive holder counts as ownership,
+  // even if a wait probe overlaps the final claim's capacity check.
   if (flock) {
-    const result = spawnSync(flock, ["-n", filename, "/bin/sh", "-c", ":"], { stdio: "ignore", timeout: 1_000 });
+    const result = spawnSync(flock, ["-sn", filename, "/bin/sh", "-c", ":"], { stdio: "ignore", timeout: 1_000 });
     if (result.status === 0) return false;
     if (result.status === 1) return true;
     throw new Error("could not probe a heavy command slot lock");
   }
-  lockFd ??= nativeSlotLock();
+  lockFd ??= nativeSlotLock(1); // LOCK_SH
   const fd = fs.openSync(filename, "r");
   try { return !lockFd(fd); } finally { fs.closeSync(fd); }
 }
@@ -520,9 +525,10 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
 }
 /** A held slot without a matching cap lock belongs to the older protocol
  * (or to the hand-run gate). Let it finish before sharing the pool. */
-function fullSlotLimit(queue: CpuAdmissionQueue, ownSlot?: string): number | "legacy-drain" | undefined {
+function probeSlots(queue: CpuAdmissionQueue, ownSlot?: string): { busy: number; cap: number; checkLegacy: boolean; firstSlotBusy: boolean } {
   let cap = configuredSlots;
   let busy = 0;
+  let firstSlotBusy = false;
   const gates = queue.activeGateSlots();
   if (portable) {
     for (const gate of gates) {
@@ -530,7 +536,7 @@ function fullSlotLimit(queue: CpuAdmissionQueue, ownSlot?: string): number | "le
       if (cpuOwnerStatus(JSON.parse(gate.owner)) === "dead") queue.releaseGateSlot(gate.key, gate.owner);
       else { busy++; cap = Math.min(cap, gate.cap); }
     }
-    return busy >= cap ? cap : undefined;
+    return { busy, cap, checkLegacy: false, firstSlotBusy };
   }
   const markedSlots = new Set<string>();
   const heldMarkers = new Set<string>();
@@ -551,8 +557,9 @@ function fullSlotLimit(queue: CpuAdmissionQueue, ownSlot?: string): number | "le
   for (const file of files) {
     const match = /^llv-heavy-gate\.slot([1-9]\d*)\.lock$/.exec(file);
     if (match && match[1] !== ownSlot && locked(file)) {
-      if (!markedSlots.has(match[1]!)) return 1;
-      if (++busy >= cap) return cap;
+      if (match[1] === "1") firstSlotBusy = true;
+      if (!markedSlots.has(match[1]!)) return { busy: 1, cap: 1, checkLegacy: false, firstSlotBusy };
+      if (++busy >= cap) return { busy, cap, checkLegacy: false, firstSlotBusy };
     }
   }
   // The held cap lock is the lifetime proof for a current holder's queue
@@ -560,8 +567,7 @@ function fullSlotLimit(queue: CpuAdmissionQueue, ownSlot?: string): number | "le
   // A final claimant's provisional marker is excluded by ownSlot above.
   const transitioned = gates.some(gate => gate.slot !== null && gate.key.startsWith(transitionedGatePrefix) &&
     heldMarkers.has(capLock(gate.slot, gate.cap)));
-  if (!transitioned && process.platform === "linux" && queue.lastAdmission() !== null && legacyLinuxGateRunning(queue)) return "legacy-drain";
-  return undefined;
+  return { busy, cap, checkLegacy: !transitioned && process.platform === "linux", firstSlotBusy };
 }
 const cancel = () => {
   // Dead command owners are reaped by the next successful queue check if
@@ -584,14 +590,25 @@ async function serveQueue(queue: CpuAdmissionQueue) {
     const reason = await pressure.check();
     // Sampling yields: the command must still own its ticket before a write.
     checkOwner();
+    if (mode === "--claim" && !claimSlot) {
+      const wait = queue.check(key!, !reason, owner, true, priority, true);
+      return { reason, wait, slotBlocked: false };
+    }
     // Mark this as a gate ticket in both modes. The queue applies its durable
     // pressure bound, and the shell takes a slot before calling --claim.
-    const gateSlot = mode === "--claim" && claimSlot ? {
-      lastBeforeProbe: queue.lastAdmission(), slot: portable ? null : Number(claimSlot), cap: configuredSlots,
-    } : undefined;
-    if (gateSlot && fullSlotLimit(queue, claimSlot) !== undefined) return { reason, wait: null, slotBlocked: true };
+    const lastBeforeProbe = queue.lastAdmission();
+    const capacity = probeSlots(queue, claimSlot);
+    const blockedByReservation = firstSlotOnly && capacity.firstSlotBusy;
+    const full = capacity.busy >= capacity.cap || blockedByReservation;
+    const legacyBlocks = () => capacity.checkLegacy && queue.lastAdmission() !== null && legacyLinuxGateRunning(queue);
+    if (mode === "--claim" && (full || legacyBlocks())) return { reason, wait: null, slotBlocked: true };
     checkOwner();
-    const wait = queue.check(key!, !reason, owner, mode === "--claim", priority, true, gateSlot);
+    const gate = {
+      lastBeforeProbe, cap: configuredSlots, occupiedSlots: full ? undefined : capacity.busy,
+      firstSlotOnly, firstSlotBusy: capacity.firstSlotBusy,
+      slot: claimSlot ? (portable ? null : Number(claimSlot)) : undefined,
+    };
+    const wait = queue.check(key!, !reason, owner, mode === "--claim", priority, true, gate);
     if (mode === "--wait" && process.env.LLV_GATE_RECORD_WAIT_ONLY &&
       queue.waitingGateTickets().some(ticket => ticket.key === key)) {
       try {
@@ -616,7 +633,10 @@ async function serveQueue(queue: CpuAdmissionQueue) {
         }
       } catch { /* A lost proof remains conservative: the old holder must drain. */ }
     }
-    return { reason, wait, slotBlocked: false };
+    // Legacy observation needs the waiter's registered ticket. Final claims
+    // repeat all capacity checks while holding the shared claim lock.
+    const cap = mode === "--wait" && !wait ? (full ? (blockedByReservation ? 1 : capacity.cap) : legacyBlocks() ? "legacy-drain" as const : undefined) : undefined;
+    return { reason, wait, slotBlocked: false, cap };
   };
   if (mode === "--claim") {
     const { reason, wait, slotBlocked } = await lockWait(check);
@@ -625,14 +645,13 @@ async function serveQueue(queue: CpuAdmissionQueue) {
   } else {
     let shown = "";
     for (;;) {
-      const { reason, wait } = await lockWait(check);
+      const { reason, wait, cap } = await lockWait(check);
       let text;
       if (wait) {
         text = wait.heldBy === "pressure" && reason && !wait.stalledMs
           ? `${reason} · ${ordinal(wait.position)} in CPU queue · waited ${Math.floor(wait.waitedMs / 60_000)} min`
           : cpuQueueDetail(wait.position, wait.waitedMs, wait.stalledMs, wait.priority, wait.heldBy);
       } else {
-        const cap = await lockWait(() => fullSlotLimit(queue));
         if (cap === undefined) break;
         const { waitedMs, stalledMs } = queue.slotWait(key!);
         if (cap === "legacy-drain" && waitedMs > CPU_QUEUE_MAX_WAIT_MS + CPU_QUEUE_STALE_GRACE_MS) {
