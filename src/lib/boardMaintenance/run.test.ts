@@ -91,6 +91,33 @@ test("the launch classifies this project's Waiting cards and the settled run car
     { taskId: "aabbccdd", reason: "lane settled", action: "check the running build" },
   ] } });
 });
+test("maintenance keeps retained task form IDs when its summary collides with an open seat form", async () => {
+  const { clearSeatRoundsForTests, insertSeatRound } = await import("@/lib/prototypeReview/seatRounds");
+  const { prototypeTask } = await import("@/lib/voiceCompanion/prototypeRead.fixture");
+  const h = harness();
+  const at = new Date(NOW).toISOString();
+  const oldId = `pr_abcdef01${"a".repeat(24)}`;
+  const openId = `pr_abcdef01${"b".repeat(24)}`;
+  const held: BoardTask = { id: "history-collision", project: PROJECT, text: "Review fixture status", status: "blocked", placement: "unplaced", assignments: [], createdAt: at, updatedAt: at,
+    hold: { kind: "operator", ref: oldId.slice(0, 11), since: at, note: "Choose the right form", by: "agent" } };
+  const template = prototypeTask("history-owner", PROJECT);
+  const earlier = structuredClone(template.prototypeReviews![0]!);
+  earlier.id = oldId; earlier.publicationKey = "old-task-form"; earlier.createdAt = at;
+  earlier.decision = { chosen: [], comment: "Continue", at, revision: 1, decidedBy: { kind: "operator" },
+    delivery: { state: "sent", clientMessageId: "old-answer", conversationId: null, text: "" } };
+  const latest = structuredClone(template.prototypeReviews![0]!);
+  latest.id = `pr_11111111${"c".repeat(24)}`; latest.publicationKey = "latest-task-form"; latest.createdAt = at;
+  const owner: BoardTask = { ...template, project: PROJECT, status: "assigned", prototypeReviews: [earlier, latest] };
+  clearSeatRoundsForTests();
+  try {
+    insertSeatRound({ id: openId, taskId: null, project: PROJECT, title: "Open seat form", createdAt: at, publicationKey: "open-seat-form", inputDigest: "fixture", source: { conversationId: null }, variants: [] });
+    saveTasks([held, owner], statePath("tasks.json"));
+    await h.controller.launchIfDue(input());
+    const brief = String(h.bodies[0]!.prompt);
+    expect(brief).toContain("0 need the operator, 1 routed to the seat or agents");
+    expect(brief).toContain("history-collision | seat/unowned | Check the intended form");
+  } finally { clearSeatRoundsForTests(); }
+});
 for (const pullRequest of ["open", "merged"] as const) test(`the launch brief classifies waits with the prerequisite evidence the seat tick reads: PR ${pullRequest}`, async () => {
   const { updateForgeCache, emptyRepositoryEntry } = await import("@/lib/forge/cache");
   const { insertSeatRound, clearSeatRoundsForTests } = await import("@/lib/prototypeReview/seatRounds");

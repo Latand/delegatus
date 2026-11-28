@@ -2,7 +2,9 @@ import { forgeCacheView } from "@/lib/forge/cache";
 import { taskRepositoryOrCarrier } from "@/lib/forge/resolve";
 import { normalizeWorkLinkInput } from "@/lib/forge/workLinks";
 import type { Pipeline } from "@/lib/pipelines/types";
-import { findSeatRound } from "@/lib/prototypeReview/seatRounds";
+import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
+import { findSeatRound, seatFormIds } from "@/lib/prototypeReview/seatRounds";
+import { matchesShortId } from "@/lib/shortIds";
 import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import type { BoardTask } from "./types";
 import type { HoldPullRequestState, PublishedRoundLookup } from "./waitingRoute";
@@ -41,15 +43,24 @@ export function holdPullRequestState(
     whatever became of its delivery; the notices say which unanswered rounds
     still wait on the operator (a dismissed one waits on nobody). */
 export function seatRoundLookup(notices: readonly PrototypeReviewNotice[] = []): PublishedRoundLookup {
-  return reviewId => {
-    const notice = notices.find(candidate => candidate.reviewId === reviewId);
+  const byId = new Map(notices.map(notice => [notice.reviewId, notice]));
+  const lookup: PublishedRoundLookup = reviewId => {
+    const notice = byId.get(reviewId);
     let stored: ReturnType<typeof findSeatRound>;
     try { stored = findSeatRound(reviewId); } catch { stored = undefined; }
     if (stored) {
-      if (stored.decision) return { project: stored.project, open: false, answeredBy: reviewId };
-      return notice && !notice.undelivered ? { project: stored.project, open: true } : undefined;
+      if (stored.decision) return { project: stored.project, createdAt: stored.createdAt, open: false, answeredBy: reviewId };
+      return notice && !notice.undelivered ? { project: stored.project, createdAt: stored.createdAt, open: true } : undefined;
     }
     if (!notice) return undefined;
-    return notice.undelivered ? { project: notice.project, open: false, answeredBy: reviewId } : { project: notice.project, open: true };
+    return notice.undelivered ? { project: notice.project, open: false, createdAt: notice.createdAt, answeredBy: reviewId }
+      : { project: notice.project, createdAt: notice.createdAt, open: true };
   };
+  lookup.formIds = function* (project, prefix) {
+    yield* seatFormIds(project, prefix);
+    for (const notice of byId.values()) {
+      if (matchesShortId(notice.reviewId, prefix) && canonicalOrchestratorProject(notice.project) === project) yield notice.reviewId;
+    }
+  };
+  return lookup;
 }

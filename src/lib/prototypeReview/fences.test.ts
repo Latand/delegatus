@@ -478,6 +478,49 @@ test("a task's history keeps a bounded number of rounds: superseded undecided ro
   } finally { Reflect.set(PROTOTYPE_LIMITS,"taskRounds",rounds); }
 });
 
+test("pruned task-round identity keeps a seven-hex hold ambiguous for reads and edits", async () => {
+  const body = await input("history-prefix-evidence");
+  const rounds = PROTOTYPE_LIMITS.taskRounds;
+  try {
+    Reflect.set(PROTOTYPE_LIMITS, "taskRounds", 1);
+    const taskId = await publish({ ...body, clientRequestId: "prefix-original" });
+    const originalId = taskId;
+    const prefix = originalId.slice(0, 10);
+    const holder = { ...task("prefix-holder", "project-a"), status: "blocked" as const,
+      hold: { kind: "operator" as const, ref: prefix, note: "Use this choice", since: "2026-10-01T00:00:00Z", by: "migration" as const } };
+    saveTasks([...loadTasks(), holder]);
+    const { insertSeatRound, clearSeatRoundsForTests } = await import("./seatRounds");
+    const collisionId = `pr_${prefix.slice(3)}${"e".repeat(25)}`;
+    insertSeatRound({ id: collisionId, taskId: null, project: "project-a", title: "Colliding seat form", createdAt: "2026-10-01T00:00:00Z",
+      publicationKey: collisionId, inputDigest: "fixture", source: { conversationId: null }, variants: [] });
+    await publish({ ...body, clientRequestId: "prefix-next" });
+    const retained = loadTasks().find(row => row.id === TASK)!;
+    expect(retained.prototypeReviews?.map(round => round.id)).not.toContain(originalId);
+    expect(retained.prototypeReviewIds).toContain(originalId);
+    const { waitingRoute, waitingRouteIndex } = await import("@/lib/tasks/waitingRoute");
+    const { seatDecisionNotices } = await import("./read");
+    const { seatRoundLookup } = await import("@/lib/tasks/holdEvidence");
+    const rows = loadTasks();
+    const currentHolder = rows.find(row => row.id === holder.id)!;
+    const lookup = seatRoundLookup(seatDecisionNotices("project-a"));
+    expect(waitingRoute(currentHolder, waitingRouteIndex(rows, [], new Set(), {}, undefined, lookup), Date.parse("2026-10-02T00:00:00Z")))
+      .toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("ambiguous") });
+    const { patchTask } = await import("@/lib/tasks/commands");
+    const edited = patchTask(rows, holder.id, { hold: { kind: "operator", ref: prefix, note: "Use this choice" } }, "2026-10-02T00:00:00Z");
+    expect(edited.ok).toBe(true);
+    if (edited.ok) {
+      expect(edited.task.hold?.ref).toBe(prefix);
+      saveTasks(edited.tasks);
+    }
+    expect(loadTasks().find(row => row.id === holder.id)?.hold?.ref).toBe(prefix);
+    expect(loadTasks().find(row => row.id === TASK)?.prototypeReviewIds).toContain(originalId);
+  } finally {
+    const { clearSeatRoundsForTests } = await import("./seatRounds");
+    clearSeatRoundsForTests();
+    Reflect.set(PROTOTYPE_LIMITS, "taskRounds", rounds);
+  }
+});
+
 test("a task's history keeps a bounded size of metadata under the same rule", async () => {
   const body = await input("history-bytes");
   const bytes = PROTOTYPE_LIMITS.taskMetadataBytes;

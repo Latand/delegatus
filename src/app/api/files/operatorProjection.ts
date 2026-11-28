@@ -20,6 +20,7 @@ import { BoardEncoder, boardCursorScope } from "@/lib/boardEncoding";
 import { BoardHistory } from "@/lib/boardHistory";
 import { readStateCollectionRevision, readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { ensureEmptyTaskBoardVisibilityMigration } from "@/lib/tasks/boardVisibilityMigration";
+import { loadTasksForList } from "@/lib/tasks/store";
 import { markBoardViewed } from "@/lib/links/boardPresence";
 import { keysOwnerGate } from "@/lib/keys/access";
 import { secretRequestNotices } from "@/lib/secretRequests/operatorRead";
@@ -881,5 +882,11 @@ export async function operatorBoardRepresentation(signal?: AbortSignal): Promise
 
 /** The exact panel representation, decoded and reduced outside the Viewer. */
 export async function operatorSeatAgenda(project: string, seatConversationId?: string, pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses): Promise<import("@/lib/monitor/types").SeatTickAgendaInput> {
-  return seatAgendaInWorker(await operatorBoardBody(), project, Date.now() / 1000, undefined, seatConversationId, pauses);
+  const body = JSON.parse(await operatorBoardBody()) as import("@/lib/attention/needsYouRead").NeedsYouBody;
+  const taskIds = new Set(body.tasks?.map(task => task.id) ?? []);
+  const storedProjects = Object.fromEntries(loadTasksForList().filter(task => taskIds.has(task.id)).map(task => [task.id, task.project]));
+  // Display consolidation can join distinct stored projects with the same
+  // label. The seat's hold resolver must use the task store's ownership keys.
+  const agendaBody = JSON.stringify({ ...body, taskProjectIdentities: storedProjects });
+  return seatAgendaInWorker(agendaBody, project, Date.now() / 1000, undefined, seatConversationId, pauses);
 }

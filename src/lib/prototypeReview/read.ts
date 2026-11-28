@@ -26,19 +26,21 @@ export function resolvedPrototypeSummary(task: BoardTask, index: ReadonlyMap<str
     ...(record?.kind === "prototype" && record.taskId === task.id ? { waitingDismissal: { at: record.at, by: record.by } } : {}) };
 }
 
-export function withPrototypeReviewSummaries<T extends BoardTask>(tasks: readonly T[], index: ReadonlyMap<string, AttentionDismissalV1> = prototypeDismissals(), now = Date.now()): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica"> & { prototypeReview?: PrototypeReviewSummary }> {
+export function withPrototypeReviewSummaries<T extends BoardTask>(tasks: readonly T[], index: ReadonlyMap<string, AttentionDismissalV1> = prototypeDismissals(), now = Date.now()): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica"> & { prototypeReview?: PrototypeReviewSummary; prototypeReviewIds?: string[] }> {
   return tasks.map(({ prototypeReviews, prototypeReviewReplica, ...task }) => {
     const prototypeReview = resolvedPrototypeSummary({ ...task, prototypeReviews, prototypeReviewReplica }, index, now);
-    return prototypeReview ? { ...task, prototypeReview } : task;
+    const ids = [...new Set([...(task.prototypeReviewIds ?? []),
+      ...(prototypeReviews?.map(round => round.id) ?? prototypeReviewReplica?.rounds.map(round => round.id) ?? [])])];
+    return { ...task, ...(prototypeReview ? { prototypeReview } : {}), ...(ids?.length ? { prototypeReviewIds: ids } : {}) };
   });
 }
 /** What a caller that names itself with a capability gets on a shared board
     read: the task, and nothing of its review. The board has no project fence,
     so an agent reads a review only through the project-scoped review tool. */
-export function withoutPrototypeReviews<T extends BoardTask>(tasks: readonly T[]): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica" | "prototypeReview">> {
+export function withoutPrototypeReviews<T extends BoardTask>(tasks: readonly T[]): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica" | "prototypeReview" | "prototypeReviewIds">> {
   return tasks.map(held => {
     const task = { ...held };
-    delete task.prototypeReviews; delete task.prototypeReviewReplica; delete task.prototypeReview;
+    delete task.prototypeReviews; delete task.prototypeReviewReplica; delete task.prototypeReview; delete task.prototypeReviewIds;
     return task;
   });
 }

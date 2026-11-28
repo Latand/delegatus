@@ -6,6 +6,7 @@ import { initializeStateCollections, SqliteStateCollection, stateCollectionsInit
 import { PrototypeError, PROTOTYPE_LIMITS } from "./input";
 import type { PrototypeReviewRound } from "./types";
 import { prototypeDeliverySettled } from "./deliveryPolicy";
+import { loadTasksForList } from "@/lib/tasks/store";
 
 /*
  * The seat's own questions (docs/design/operator-decision-forms.md §2.2): a
@@ -109,6 +110,13 @@ export function findSeatRound(reviewId: string): PrototypeReviewRound | undefine
   return collection("read")?.get(reviewId) ?? undefined;
 }
 
+/** A normalized short form ID selects a bounded range of retained seat rounds. */
+export function seatFormIds(project: string, prefix: string): string[] {
+  const rounds = collection("read")?.keyRange(prefix, `${prefix}\uffff`, SEAT_ROUNDS_LIMIT) ?? [];
+  const key = canonicalProject(project);
+  return rounds.filter(round => canonicalProject(round.project) === key).map(round => round.id);
+}
+
 /** One round's read-modify-write; nothing is written when the change leaves it as it was. */
 export function mutateSeatRound<T>(reviewId: string, change: (round: PrototypeReviewRound) => T): T {
   const store = collection("write")!;
@@ -129,10 +137,22 @@ export function insertSeatRound(round: PrototypeReviewRound): string[] {
   if (round.taskId !== null) throw new PrototypeError("a seat round has no task");
   const store = collection("write")!;
   const held = store.snapshot().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  // A legacy operator hold may keep only the printed short id. Keep every
+  // matching round while that hold exists, so retention cannot make a later
+  // same-prefix form appear to be its owner.
+  const heldFormRefs = loadTasksForList().filter(task => task.status === "blocked").flatMap(task => [
+    ...(task.hold?.kind === "operator" && task.hold.ref ? [[task.project, task.hold.ref] as const] : []),
+    ...(task.steps ?? []).flatMap(step => step.state === "open" && step.hold?.kind === "operator" && step.hold.ref
+      ? [[task.project, step.hold.ref] as const] : []),
+  ]).map(([project, ref]) => ({ project: canonicalProject(project), ref: ref.toLowerCase() }))
+    .filter(({ ref }) => /^pr_[a-f0-9]{7,32}$/.test(ref));
+  const protectedIds = new Set(held.filter(candidate => heldFormRefs.some(({ project, ref }) =>
+    canonicalProject(candidate.project) === project && candidate.id.toLowerCase().startsWith(ref))).map(candidate => candidate.id));
   const removed: string[] = [];
   let count = held.length + 1;
   for (const old of held) {
     if (count <= SEAT_ROUNDS_LIMIT) break;
+    if (protectedIds.has(old.id)) continue;
     if (!old.decision || !prototypeDeliverySettled(old.decision.delivery)) continue;
     removed.push(old.id); count--;
   }

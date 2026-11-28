@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { laneNeedKind, laneRouteKey } from "@/lib/attention/routeTypes";
+import { seatAgendaAsks } from "@/lib/attention/seatAgenda";
 import { buildPipeline } from "@/lib/pipelines/store";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { PrototypeReviewSummary } from "@/lib/prototypeReview/types";
@@ -191,6 +192,80 @@ test("a seat round answered through the real store points to the saved answer af
   } finally { clearSeatRoundsForTests(); }
 });
 
+const formId = (prefix: string, suffix: string) => `pr_${prefix}${suffix.repeat(24)}`;
+
+test("seven cards referencing two open seat forms by short id stay off the seat agenda", async () => {
+  const { clearSeatRoundsForTests, insertSeatRound, mutateSeatRound } = await import("@/lib/prototypeReview/seatRounds");
+  const { seatDecisionNotices } = await import("@/lib/prototypeReview/read");
+  const { seatRoundLookup } = await import("./holdEvidence");
+  const ids = [formId("10203040", "a"), formId("50607080", "b")];
+  clearSeatRoundsForTests();
+  try {
+    for (const id of ids) {
+      insertSeatRound({ id, taskId: null, project, title: "Choose", createdAt: at(-3), publicationKey: id,
+        inputDigest: "fixture", source: { conversationId: null }, variants: [] });
+    }
+    const tasks = Array.from({ length: 7 }, (_, i) => task(`waiting-${i}`, "operator", { ref: ids[i % 2]!.slice(0, 11), since: at(-1) }));
+    const pipelines = tasks.map(row => lane(row.id, "needs_decision", { dismissedAt: at(-1) }));
+    const seatRound = seatRoundLookup(seatDecisionNotices(project));
+    const index = waitingRouteIndex(tasks, pipelines, new Set(), {}, undefined, seatRound);
+    const routes = (rows: BoardTask[]) => rows.map(row => waitingRoute(row, index, NOW));
+    const fullRefs = tasks.map((row, i) => ({ ...row, hold: { ...row.hold!, ref: ids[i % 2]! } }));
+    expect(routes(fullRefs)).toEqual(tasks.map(() => ({ owner: "operator", rule: "operator-hold" })));
+    expect(routes(tasks)).toEqual(routes(fullRefs));
+    expect(seatAgendaAsks({ files: [], tasks, pipelines, seatRound }, NOW / 1000, project)).toEqual([]);
+
+    const answered = ids[0]!;
+    mutateSeatRound(answered, round => { round.decision = { chosen: [], comment: "Proceed", at: at(-1), revision: 1,
+      delivery: { state: "sent", clientMessageId: "fixture-answer", conversationId: null, text: "" } }; });
+    const refreshed = waitingRouteIndex(tasks, pipelines, new Set(), {}, undefined, seatRoundLookup(seatDecisionNotices(project)));
+    expect(waitingRoute(tasks[0]!, refreshed, NOW)).toMatchObject({
+      owner: "seat", rule: "form-answered", action: expect.stringContaining(answered),
+    });
+  } finally { clearSeatRoundsForTests(); }
+});
+
+test("short form refs stay within the project and report ambiguous and unknown ids", async () => {
+  const { clearSeatRoundsForTests, insertSeatRound } = await import("@/lib/prototypeReview/seatRounds");
+  const { seatDecisionNotices } = await import("@/lib/prototypeReview/read");
+  const { seatRoundLookup } = await import("./holdEvidence");
+  const id = formId("12345678", "a");
+  const sharedPrefix = id.slice(0, 11);
+  const held = task("prefix-hold", "operator", { ref: sharedPrefix });
+  const owner = { ...task("form-owner", null), status: "assigned" as const,
+    prototypeReview: { ...form(), latestReviewId: id, waitingReviewId: id } };
+  const seatId = formId("12345678", "b");
+  clearSeatRoundsForTests();
+  try {
+    insertSeatRound({ id: seatId, taskId: null, project, title: "Choose", createdAt: at(-72), publicationKey: seatId,
+      inputDigest: "fixture", source: { conversationId: null }, variants: [] });
+    const route = (row: BoardTask, carrier: BoardTask) =>
+      waitingRoute(row, waitingRouteIndex([row, carrier], [], new Set(), {}, undefined, seatRoundLookup(seatDecisionNotices(project))), NOW);
+    expect(route(held, owner)).toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("ambiguous") });
+    expect(route(held, { ...owner, project: "other-project" })).toEqual({ owner: "operator", rule: "operator-hold" });
+    expect(route({ ...held, hold: { ...held.hold!, ref: id.slice(0, 12) } }, owner)).toEqual({ owner: "operator", rule: "operator-hold" });
+    expect(route({ ...held, hold: { ...held.hold!, ref: "pr_90807060" } }, owner))
+      .toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("unknown") });
+  } finally { clearSeatRoundsForTests(); }
+});
+
+test("a later published form cannot capture a hold that already had an unknown ref", async () => {
+  const { clearSeatRoundsForTests, insertSeatRound } = await import("@/lib/prototypeReview/seatRounds");
+  const { seatDecisionNotices } = await import("@/lib/prototypeReview/read");
+  const { seatRoundLookup } = await import("./holdEvidence");
+  const id = formId("feed1234", "a");
+  const held = task("older-unknown-form-hold", "operator", { ref: id.slice(0, 11) });
+  clearSeatRoundsForTests();
+  try {
+    const before = waitingRoute(held, waitingRouteIndex([held], []), NOW);
+    expect(before).toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("unknown") });
+    insertSeatRound({ id, taskId: null, project, title: "Later choice", createdAt: at(-1), publicationKey: id,
+      inputDigest: "fixture", source: { conversationId: null }, variants: [] });
+    const after = waitingRoute(held, waitingRouteIndex([held], [], new Set(), {}, undefined, seatRoundLookup(seatDecisionNotices(project))), NOW);
+    expect(after).toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("predates") });
+  } finally { clearSeatRoundsForTests(); }
+});
+
 test("an operator hold on an open step follows only the card's own lanes", () => {
   const row = task("linked-step-hold", "operator", { ref: "step-lane" });
   row.steps = [{ id: "step-lane", text: "Finish linked work", state: "open", ref: "step-lane" }];
@@ -201,6 +276,47 @@ test("an operator hold on an open step follows only the card's own lanes", () =>
   expect(route(unrelated)).toMatchObject({ owner: "operator", rule: "operator-hold" });
   const linked = { ...lane(row.id, "completed"), id: "step-lane" };
   expect(route(linked)).toMatchObject({ owner: "seat", rule: "wait-cleared" });
+});
+
+test("an exact checklist id wins when it is also an open form prefix", () => {
+  const ref = "pr_12345678";
+  const held = task("exact-step-hold", "operator", { ref });
+  held.steps = [{ id: ref, text: "Already completed", state: "done" }];
+  const owner = { ...task("same-prefix-form", null), status: "assigned" as const,
+    prototypeReview: { ...form(), latestReviewId: `${ref}${"a".repeat(24)}`, waitingReviewId: `${ref}${"a".repeat(24)}` } };
+  expect(waitingRoute(held, waitingRouteIndex([held, owner], []), NOW))
+    .toMatchObject({ owner: "seat", rule: "wait-cleared" });
+});
+
+test("summary projections retain task form identity for agenda and maintenance routing", async () => {
+  const { withPrototypeReviewSummaries } = await import("@/lib/prototypeReview/read");
+  const oldId = formId("abcdef01", "a");
+  const openId = formId("abcdef01", "b");
+  const held = task("history-collision", "operator", { ref: oldId.slice(0, 11) });
+  const historyOwner = { ...task("history-owner", null), status: "assigned" as const,
+    prototypeReviews: [
+      { id: oldId, project, title: "Prior choice", createdAt: at(-4), variants: [],
+        decision: { chosen: [], comment: "Continue", at: at(-3), revision: 1, delivery: { state: "sent", clientMessageId: "answer-old", conversationId: null, text: "" } } } as never,
+      { id: formId("11111111", "c"), project, title: "Current choice", createdAt: at(-2), variants: [] } as never,
+    ] };
+  const { clearSeatRoundsForTests, insertSeatRound } = await import("@/lib/prototypeReview/seatRounds");
+  const { seatDecisionNotices } = await import("@/lib/prototypeReview/read");
+  const { seatRoundLookup } = await import("./holdEvidence");
+  clearSeatRoundsForTests();
+  try {
+    insertSeatRound({ id: openId, taskId: null, project, title: "Open choice", createdAt: at(-1), publicationKey: openId,
+      inputDigest: "fixture", source: { conversationId: null }, variants: [] });
+    const summarized = withPrototypeReviewSummaries([held, historyOwner]);
+    expect(summarized[1]?.prototypeReviewIds).toContain(oldId);
+    const notices = seatDecisionNotices(project);
+    const lookup = seatRoundLookup(notices);
+    const index = waitingRouteIndex(summarized, [], new Set(), {}, undefined, lookup);
+    expect(waitingRoute(summarized[0]!, index, NOW)).toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("ambiguous") });
+    expect(seatAgendaAsks({ files: [], tasks: summarized, pipelines: [], seatRound: lookup }, NOW / 1000, project))
+      .toEqual([expect.objectContaining({ id: held.id, label: expect.stringContaining("ambiguous") })]);
+    expect(waitingRoute(held, waitingRouteIndex(summarized, [], new Set(), {}, undefined, lookup), NOW))
+      .toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("ambiguous") });
+  } finally { clearSeatRoundsForTests(); }
 });
 
 test("a lane pause keeps its date and never hides a prerequisite that already cleared", () => {
