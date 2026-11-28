@@ -90,4 +90,31 @@ test("a pending key stays bound to its authorized seat and revision until accept
   await recoverSeatDeploymentRequests(SEAT, async () => { throw new Error("resolved requests need no lookup"); });
   expect(seatDeploymentsFor(SEAT).filter(row => row.deploymentId === "accepted-pending")).toHaveLength(1);
 });
+
+test("a retired deployer request cannot consume the seat pending limit", async () => {
+  const { beginSeatDeployment } = await import("./seatDeployments");
+  fs.writeFileSync(seatDeploymentsFile(), JSON.stringify({ schemaVersion: 1, deployments: [], pending: [] }));
+  const deployerRequest = {
+    conversationId: "conversation_deployer", project: "viewer", revision: "f".repeat(40),
+    requestedAt: "2026-10-09T00:00:00Z", idempotencyKey: "retired-deployer-key",
+    launchId: "launch_retired", grantedBy: { kind: "seat" as const, conversationId: SEAT },
+  };
+
+  // The uncertain request survived the launch's retirement without a route
+  // admission record. It remains durable, but is outside the seat's quota.
+  await beginSeatDeployment(deployerRequest);
+  for (let index = 0; index < SEAT_DEPLOYMENTS_LIMIT; index += 1) {
+    await beginSeatDeployment({ conversationId: SEAT, project: "viewer", revision: "a".repeat(40),
+      requestedAt: "2026-10-09T00:00:00Z", idempotencyKey: `seat-pending-${index}` });
+  }
+
+  const file = JSON.parse(fs.readFileSync(seatDeploymentsFile(), "utf8")) as {
+    pending: { idempotencyKey: string; launchId?: string }[];
+  };
+  expect(file.pending).toHaveLength(SEAT_DEPLOYMENTS_LIMIT + 1);
+  expect(file.pending.find(row => row.idempotencyKey === deployerRequest.idempotencyKey)?.launchId).toBe("launch_retired");
+  await expect(beginSeatDeployment({ conversationId: SEAT, project: "viewer", revision: "a".repeat(40),
+    requestedAt: "2026-10-09T00:00:00Z", idempotencyKey: "seat-pending-over-limit" }))
+    .rejects.toThrow("pending seat deployment attribution is full");
+});
 });

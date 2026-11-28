@@ -162,7 +162,12 @@ export async function beginSeatDeployment(record: PendingSeatDeployment, assertC
         || !sameRevision || previous.project !== record.project) throw new Error("deployment request key is already attributed to another request");
       return;
     }
-    if (pending.length >= SEAT_DEPLOYMENTS_LIMIT) throw new Error("pending seat deployment attribution is full");
+    // A retired launch can leave an uncertain deployer request here
+    // indefinitely, so it must not consume the seat's shared admission quota.
+    const pendingSeatRows = pending.filter(row => row.launchId === undefined).length;
+    if (record.launchId === undefined && pendingSeatRows >= SEAT_DEPLOYMENTS_LIMIT) {
+      throw new Error("pending seat deployment attribution is full");
+    }
     pending.push(record);
     writeJsonDurably(filePath, { schemaVersion: 1, deployments, pending });
   });
