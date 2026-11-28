@@ -17,7 +17,7 @@ export type WaitingRoute =
     { carriedBy: "task" } | { carriedBy: "lane"; laneId: string })
   | { owner: "agents"; rule: "running" | "dated" | "dependency" | "lane"; action: string };
 
-type WaitingTask = Pick<BoardTask, "id" | "project" | "status" | "hold" | "steps" | "prototypeReview" | "prototypeReviews" | "prototypeReviewReplica" | "doneAt" | "updatedAt">;
+type WaitingTask = Pick<BoardTask, "id" | "project" | "status" | "hold" | "steps" | "prototypeReview" | "prototypeReviews" | "prototypeReviewIds" | "prototypeReviewReplica" | "doneAt" | "updatedAt">;
 
 export type HoldPullRequestState = (taskId: string, ref: string) => PullRequestState | undefined;
 
