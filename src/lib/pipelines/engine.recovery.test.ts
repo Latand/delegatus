@@ -841,7 +841,7 @@ test("an unverified first delivery never sends a second prompt where the stage t
   expect(scheduled).toEqual([]);
   expect(parked).toMatchObject({
     state: "needs_decision",
-    stateDetail: `${UNVERIFIED_DELIVERY}; original first-message dispatch outcome is unknown; reconcile the original spawn_message_launch-unverified-live operation; original launch retained, no resend`,
+    stateDetail: `${UNVERIFIED_DELIVERY}; original first-message dispatch outcome is unknown; original launch retained`,
   });
   expect(parked.runs[0]!.attempts[0]!.retiredLaunches).toBeUndefined();
 });

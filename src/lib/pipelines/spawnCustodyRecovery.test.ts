@@ -31,14 +31,15 @@ function retainFirstMessage(journal: RuntimeJournal, launchId: string, conversat
   journal.transitionOperation(operationId, "uncertain");
 }
 
-async function fixture(trigger: "resume" | "takeover" | "retry-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn") {
+async function fixture(trigger: "resume" | "takeover" | "retry-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn",
+  sqliteWriterDeadlineMs?: number) {
   let sequence = 0;
   const ids = spyOn(crypto, "randomUUID").mockImplementation(() =>
     `00007000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`);
   const h = harness();
   h.ports.now = () => NOW;
   const advance = frozenWallClock(h);
-  const storage = sqliteRegistryFixture("spawn-custody");
+  const storage = sqliteRegistryFixture("spawn-custody", { sqliteWriterDeadlineMs });
   const registry = storage.registry;
   setAgentRegistryForTests(registry);
   const holder = registryLockHolder(storage.sqliteFilename, "migration.stop.sweep");
@@ -338,7 +339,12 @@ async function interruptSetupOwner(f: Awaited<ReturnType<typeof fixture>>, recei
 
 test.each([
   ...[false, true].flatMap(explicit => ["absent", "uncertain", "journal-down", "owner-change",
-    "pre-host-writer", "waiter-refused", "waiter-permitted", "waiter-unconfirmed", "native-turn", "compacted-prehost"].map(delivery => ({ explicit, delivery, cut: "setup" }))),
+    "pre-host-writer", "waiter-refused", "waiter-permitted", "waiter-exited-without-cleanup", "native-turn", "compacted-prehost"].map(delivery => ({ explicit, delivery, cut: "setup" }))),
+  { explicit: true, delivery: "writer-cut", cut: "setup" },
+  { explicit: false, delivery: "writer-cut-after-refusal", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-dispatch", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-late-permit", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-failed", cut: "setup" },
   { explicit: true, delivery: "absent", cut: "before-admission" },
   { explicit: true, delivery: "absent", cut: "killed-setup" },
   { explicit: true, delivery: "uncertain", cut: "before-admission" },
@@ -360,7 +366,8 @@ test.each([
   { explicit: true, delivery: "late-first-message", cut: "killed-setup" },
 ])
 ("MCP retry-stage reconciles a stuck replacement: %j", async ({ explicit, delivery, cut }) => {
-  const f = await fixture();
+  const writerCut = delivery.startsWith("writer-cut");
+  const f = await fixture("resume", undefined, writerCut ? 100 : undefined);
   let sdk: Awaited<ReturnType<typeof connect>> | undefined;
   let liveSetup: Bun.Subprocess | undefined;
   try {
@@ -411,20 +418,34 @@ test.each([
         finally { helper.kill("SIGKILL"); await helper.exited; }
         expect(helper.signalCode).toBe("SIGKILL");
       }
-      f.journal.transitionOperation(active.launchId, "failed", {
-        reason: delivery === "different-journal-failure" ? "native session setup failed" : failure,
-      });
-      if (!preHost && !["cleanup-unproven", "waiter-unconfirmed"].includes(delivery) && !interruptedOwner) {
+      if (writerCut) await f.holder.hold();
+      try {
+        if (writerCut) expect(() => f.registry.recordStructuredHostSetup(active.launchId, ownerIdentity)).toThrow(FAILURE);
+        f.journal.transitionOperation(active.launchId, "failed", {
+          reason: delivery === "different-journal-failure" ? "native session setup failed" : failure,
+        });
+        if (writerCut) expect(await f.registry.failStructuredSpawnOffLoop(active.launchId, failure)).toMatchObject({
+          claimed: false, receipt: { state: "starting", hostSetup: { phase: "preparing" } },
+        });
+      } finally { if (writerCut) await f.holder.release(); }
+      if (!preHost && !writerCut && !["cleanup-unproven", "waiter-exited-without-cleanup"].includes(delivery) && !interruptedOwner) {
         expect(f.registry.confirmStructuredHostSetupCleanup(active.launchId, ownerIdentity)).toBe(delivery !== "waiter-permitted");
       }
     }
-    const starting = interruptedRetirement || ["pending-reservation", "unbound-reservation", "killed-owner-starting"].includes(delivery);
+    const starting = interruptedRetirement || writerCut && delivery !== "writer-cut-failed"
+      || ["pending-reservation", "unbound-reservation", "killed-owner-starting"].includes(delivery);
     if (!starting) await f.registry.failStructuredSpawnOffLoop(active.launchId, failure);
-    if (!interruptedOwner && delivery !== "cleanup-unproven") f.registry.releaseStructuredSpawnAdmissionOwner(active.launchId, ownerIdentity);
+    if (!interruptedOwner && !writerCut && delivery !== "cleanup-unproven") f.registry.releaseStructuredSpawnAdmissionOwner(active.launchId, ownerIdentity);
     Object.assign(attempt, { launchId: active.launchId, conversationId: active.conversationId, spawnCalls: 1, error: failure });
+    if (writerCut) {
+      attempt.error = `${failure}; original launch and first-message journal evidence do not prove a safe replacement; use retry-stage with the original launch ID after registry and journal reads recover`;
+      if (delivery === "writer-cut-after-refusal") {
+        attempt.error = `stage launch recovery cannot prove no dispatch began: a reserved receipt is not recorded on the attempt as safely retired; reconcile original operation spawn_message_${active.launchId} (starting), then retry-stage; original launch retained, no resend`;
+      }
+    }
     if (delivery === "unbound-reservation") Object.assign(attempt, { launchId: null, conversationId: null });
     lane.runs[0]!.attempts.push(attempt);
-    lane.state = "needs_decision"; lane.stateDetail = failure; lane.cursor!.state = "spawning";
+    lane.state = "needs_decision"; lane.stateDetail = attempt.error; lane.cursor!.state = "spawning";
     savePipelines([lane]);
     expect(f.registry.conversation(active.conversationId)).toBeNull();
     expect(f.registry.spawnReceipt(active.launchId)).toMatchObject({ key: null, artifactPath: null });
@@ -439,7 +460,7 @@ test.each([
       f.journal.compact(1);
       expect(f.journal.snapshot().retentionFloorSeq).toBeGreaterThan(0);
     }
-    if (delivery === "uncertain") {
+    if (delivery === "uncertain" || delivery === "writer-cut-dispatch") {
       retainFirstMessage(f.journal, active.launchId, active.conversationId, "Review");
       expect(f.journal.operationResult(`spawn_message_${active.launchId}`)?.receipt.status).toBe("uncertain");
     }
@@ -474,6 +495,14 @@ test.each([
         return replay;
       };
     }
+    if (delivery === "writer-cut-late-permit") {
+      const events = f.client.events;
+      f.client.events = async (...args) => {
+        const replay = await events(...args);
+        f.registry.recordStructuredHostSetup(active.launchId, ownerIdentity);
+        return replay;
+      };
+    }
     const production = defaultPipelinePorts({ spawnRecoveryClient: () => delivery === "journal-down" ? null : f.client });
     f.h.ports.spawnReceipt = production.spawnReceipt;
     f.h.ports.failStoppedStageLaunch = production.failStoppedStageLaunch;
@@ -484,9 +513,17 @@ test.each([
     if (cut === "killed-setup" && delivery === "waiter-permitted") {
       expect(f.registry.spawnReceipt(active.launchId)?.hostSetup?.execPermitGranted).toBe(true);
     }
-    if (delivery !== "uncertain") expect(f.journal.operationResult(`spawn_message_${active.launchId}`)).toBeNull();
-    if (["waiter-permitted", "waiter-unconfirmed"].includes(delivery)) {
+    if (!["uncertain", "writer-cut-dispatch"].includes(delivery)) {
+      expect(f.journal.operationResult(`spawn_message_${active.launchId}`)).toBeNull();
+    }
+    if (delivery === "waiter-permitted") {
       expect(await f.h.ports.unpublishedLaunchRetrySafe!(active.launchId)).toBe(false);
+    }
+    if (delivery === "waiter-exited-without-cleanup") {
+      const original = f.registry.spawnReceipt(active.launchId)!;
+      expect(original.admissionOwner).toBeNull();
+      expect(original.hostSetup?.cleanupConfirmed).toBeUndefined();
+      expect(original.hostSetup?.processes).toHaveLength(1);
     }
     const current = { ...f, launch: () => active.launchId };
     sdk = await connect(current);
@@ -511,18 +548,23 @@ test.each([
     const answer = await sdk.retry(explicit, requestId);
     expect(sdk.calls()).toBe(retryCalls);
     if (interruptedRetirement || ["absent", "pending-reservation", "unbound-reservation", "killed-owner", "killed-owner-starting",
-      "pre-host-writer", "compacted-prehost", "waiter-refused"].includes(delivery)) {
+      "pre-host-writer", "compacted-prehost", "waiter-refused", "waiter-exited-without-cleanup",
+      "writer-cut", "writer-cut-after-refusal", "writer-cut-failed"].includes(delivery)) {
       expect(answer.isError, JSON.stringify(answer)).not.toBe(true);
       expect(f.row().cursor!.state).toBe("pending");
       expect(f.row().runs[0]!.attempts[1]).toMatchObject({ n: 2, state: "failed", launchId: active.launchId });
       if (cut !== "setup") expect(f.row().runs[0]!.attempts.at(-1)).toMatchObject({ n: 3, state: "pending", launchId: null });
       expect(f.registry.spawnReceipt(active.launchId)?.retryClaim?.claimId).toBe(`${lane.id}:plan:${active.launchId}`);
-      if (interruptedOwner) expect(f.registry.spawnReceipt(active.launchId)).toMatchObject({
+      if (interruptedOwner || writerCut) expect(f.registry.spawnReceipt(active.launchId)).toMatchObject({
         state: "failed", admissionOwner: null, hostSetup: { cleanupConfirmed: true },
       });
+      if (writerCut) {
+        expect(() => f.registry.recordStructuredHostSetup(active.launchId, ownerIdentity)).toThrow();
+        expect(f.journal.operationResult(`spawn_message_${active.launchId}`)).toBeNull();
+      }
       expect((await sdk.retry(explicit, requestId)).isError).not.toBe(true);
       expect(sdk.calls()).toBe(retryCalls);
-      if (explicit && cut !== "setup") {
+      if (explicit && (cut !== "setup" || writerCut)) {
         expect((await sdk.retry(true, "custody-stale-launch")).isError).toBe(true);
         expect(f.row().runs[0]!.attempts).toHaveLength(3);
       }
@@ -530,6 +572,10 @@ test.each([
       await tickPipelines([], f.h.ports);
       expect(f.row().runs[0]!.attempts.at(-1)).toMatchObject({ n: 3, state: "running" });
       expect(f.tries()).toBe(2);
+      if (writerCut) {
+        expect((await sdk.retry(false, "custody-after-start")).isError).toBe(true);
+        expect(f.tries()).toBe(2);
+      }
     } else {
       expect(answer.isError).toBe(true);
       expect(f.row().cursor!.state).toBe("spawning");
@@ -539,6 +585,12 @@ test.each([
         if (delivery === "setup-owner-change") expect(f.registry.spawnReceipt(active.launchId)?.hostSetup?.cleanupConfirmed).toBeUndefined();
       } else expect(f.registry.spawnReceipt(active.launchId)?.retryClaim).toBeUndefined();
       expect(f.tries()).toBe(1);
+      if (writerCut) {
+        expect(JSON.stringify(answer)).not.toContain("reconcile original operation");
+        expect(f.registry.spawnReceipt(active.launchId)?.state).toBe("starting");
+      }
+      if (delivery === "writer-cut-dispatch") expect(JSON.stringify(answer)).toContain("runtime journal does not establish");
+      if (delivery === "writer-cut-late-permit") expect(f.registry.spawnReceipt(active.launchId)?.hostSetup?.execPermitGranted).toBe(true);
       if (delivery === "waiter-permitted") {
         if (cut === "killed-setup") expect(JSON.stringify(answer)).toContain("admission owner");
         expect(f.registry.spawnReceipt(active.launchId)?.hostSetup?.cleanupConfirmed).toBeUndefined();

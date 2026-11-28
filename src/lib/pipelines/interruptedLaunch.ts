@@ -6,11 +6,14 @@ import { readRuntimeSnapshot } from "@/lib/runtime/snapshotReads";
 import { readRuntimeSession, type RuntimeHostClient } from "@/lib/runtime/client";
 
 const BEFORE_ADMISSION = "structured spawn interrupted before runtime admission: ";
-const SETUP_WRITER_BUSY = `${REGISTRY_WRITER_BUSY} (spawn.setup-custody)`;
+export const SETUP_WRITER_BUSY = `${REGISTRY_WRITER_BUSY} (spawn.setup-custody)`;
 
-export function interruptedStageLaunch(failure: string): "before-admission" | "setup" | null {
+type StageLaunchCut = "before-admission" | "setup" | "setup-writer";
+
+export function interruptedStageLaunch(failure: string): StageLaunchCut | null {
   if (failure.includes(BEFORE_ADMISSION)) return "before-admission";
   if (failure.includes(SETUP_WRITER_BUSY) && failure.includes("; exit: signal SIGKILL")) return "setup";
+  if (failure === SETUP_WRITER_BUSY || failure.startsWith(`${SETUP_WRITER_BUSY}; `)) return "setup-writer";
   return null;
 }
 
@@ -21,9 +24,9 @@ export function interruptedStageLaunchFailure(attemptError?: string | null, lane
 
 /** A setup that got as far as native exec needs confirmed cleanup of the
  * recorded processes. The disappearance of the Viewer alone proves nothing. */
-function unstartedStageProcessRefusal(receipt: SpawnReceipt, cut: "before-admission" | "setup",
+function unstartedStageProcessRefusal(receipt: SpawnReceipt, cut: StageLaunchCut,
   failure: string, reconcileCleanup: boolean): string | null {
-  if (receipt.admissionOwner && processIdentityStatus(receipt.admissionOwner) !== "dead") {
+  if (receipt.admissionOwner && (cut === "setup-writer" ? !reconcileCleanup : processIdentityStatus(receipt.admissionOwner) !== "dead")) {
     return "the original launch still has an admission owner";
   }
   const setup = receipt.hostSetup;
@@ -34,8 +37,16 @@ function unstartedStageProcessRefusal(receipt: SpawnReceipt, cut: "before-admiss
     return "native setup custody is unavailable";
   }
   if (setup.execPermitGranted) return "the original setup granted the engine permission to start";
-  if (setup.processes.some(setupProcessMayOwn)
-    || setup.phase === "executing" && (!setup.processes.length
+  if (setup.processes.some(setupProcessMayOwn)) return "native setup process cleanup is unconfirmed";
+  if (cut === "setup-writer") {
+    // While preparing, recorded processes can only be waiters. The failed
+    // receipt fences the old admission at the same writer as the exec permit.
+    if (setup.phase !== "preparing" || setup.execProcessRecorded) {
+      return "the original setup may have started a native session";
+    }
+    return null;
+  }
+  if (setup.phase === "executing" && (!setup.processes.length
       || !setup.cleanupConfirmed && (missingSetupProcess(setup) || !(reconcileCleanup && receipt.admissionOwner)))) {
     return "native setup process cleanup is unconfirmed";
   }
@@ -92,7 +103,7 @@ export async function prepublicationStageJournalProof(
   } else if (!launch || launch.operationId !== id || launch.receipt.operationId !== id
     || launch.receipt.kind !== "spawn" || launch.receipt.conversationId !== receipt.conversationId
     || !["failed", "rejected"].includes(launch.receipt.status)) return false;
-  if (cut === "setup" && (interruptedStageLaunch(launch?.receipt.reason ?? "") !== "setup"
+  if (cut !== "before-admission" && (interruptedStageLaunch(launch?.receipt.reason ?? "") !== cut
     || receipt.hostSetup?.phase === "executing" && !launch?.receipt.reason?.includes("bwrap: setting up uid map"))) return false;
   // Runtime admission files its own placeholder before the native process
   // can provide a session identity. A real session or writer always wins.
