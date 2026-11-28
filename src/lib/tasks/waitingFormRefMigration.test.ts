@@ -6,11 +6,13 @@ import { statePath } from "@/lib/configDir";
 import { buildPipeline } from "@/lib/pipelines/store";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { seatDecisionNotices } from "@/lib/prototypeReview/read";
-import { clearSeatRoundsForTests, insertSeatRound, mutateSeatRound } from "@/lib/prototypeReview/seatRounds";
+import { clearSeatRoundsForTests, insertSeatRound, loadSeatRounds, mutateSeatRound, SEAT_DECISIONS_COLLECTION,
+  SEAT_DECISION_HISTORY_COLLECTION, SEAT_ROUNDS_LIMIT } from "@/lib/prototypeReview/seatRounds";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
 import * as durability from "@/lib/state/durability";
-import { readStateCollectionRows } from "@/lib/state/sqliteStateStore";
+import { readStateCollectionRows, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
 import * as ownership from "@/lib/stateOwnership";
+import { readTaskHold } from "./hold";
 import { seatRoundLookup } from "./holdEvidence";
 import { taskRevision } from "./revision";
 import { isTask, loadTasksFile, prepareTaskRows, saveTasksFile } from "./store";
@@ -47,6 +49,9 @@ beforeEach(() => {
   save([]);
   clearSeatRoundsForTests();
   prepareTaskRows();
+  using db = new Database(statePath("state.sqlite"));
+  db.exec("PRAGMA foreign_keys = ON");
+  db.query("DELETE FROM state_collections WHERE collection IN (?, ?)").run(SEAT_DECISIONS_COLLECTION, SEAT_DECISION_HISTORY_COLLECTION);
   fs.rmSync(backupDir(), { recursive: true, force: true });
 });
 afterEach(() => fs.rmSync(backupDir(), { recursive: true, force: true }));
@@ -91,6 +96,7 @@ test("startup repairs seven abbreviated Waiting cards from the persisted forms a
 test("startup requires a unique older form in scope and preserves exact checklist refs", async () => {
   const own = form("a", { taskId: "own-form", project: "old-waiting-fixture" });
   expect(persistProjectAliases([{ source: own.project, target: PROJECT, displayName: "Waiting fixture" }])).toBe(true);
+  const aliased = form("6", { project: own.project });
   const ambiguous = form("b");
   const later = form("c", { createdAt: RUN_AT });
   const sameTime = form("7", { createdAt: HOLD_AT });
@@ -99,8 +105,9 @@ test("startup requires a unique older form in scope and preserves exact checklis
   const otherCard = form("f", { taskId: "carrier" });
   const mismatched = form("8", { taskId: "deleted-carrier" });
   const missing = form("0", { taskId: "missing-history", project: PROJECT });
-  for (const round of [ambiguous, { ...ambiguous, id: `${prefix("b")}${"b".repeat(24)}` }, later, sameTime, foreign, stepForm]) insertSeatRound(round);
+  for (const round of [aliased, ambiguous, { ...ambiguous, id: `${prefix("b")}${"b".repeat(24)}` }, later, sameTime, foreign, stepForm]) insertSeatRound(round);
   const cases = [
+    card("aliased-project", prefix("6")),
     card("own-form", prefix("a"), { prototypeReviews: [own] }),
     card("ambiguous", prefix("b")),
     card("later", prefix("c")),
@@ -118,13 +125,14 @@ test("startup requires a unique older form in scope and preserves exact checklis
     expect(await migrateWaitingFormRefsAtStartup(RUN_AT)).toBe(1);
     const after = loadTasksFile();
     expect(after.migrations?.[WAITING_FORM_REF_MIGRATION]).toBe(RUN_AT);
-    expect(after.tasks.map(task => task.hold?.ref)).toEqual([own.id, ...cases.slice(1).map(task => task.hold?.ref)]);
+    expect(after.tasks.map(task => task.hold?.ref)).toEqual([aliased.id, ...cases.slice(1).map(task => task.hold?.ref)]);
     const unowned = after.tasks.filter(task => ["ambiguous", "later", "same-time", "foreign", "other-task", "missing-history"].includes(task.id));
     for (const task of unowned) expect(route(after.tasks, task)).toMatchObject({ owner: "seat", rule: "unowned" });
     expect(route(after.tasks, after.tasks.find(task => task.id === "checklist")!)).toEqual({ owner: "operator", rule: "operator-hold" });
     const kept = warn.mock.calls.filter(([message]) => message === "[tasks waiting-form-refs] kept reference").map(([, detail]) => detail);
-    expect(kept).toHaveLength(8);
+    expect(kept).toHaveLength(9);
     expect(kept).toEqual(expect.arrayContaining([
+      { taskId: "own-form", reason: "unproven-task-retention-history" },
       { taskId: "ambiguous", reason: "ambiguous" },
       { taskId: "later", reason: "form-not-older-than-hold" },
       { taskId: "same-time", reason: "form-not-older-than-hold" },
@@ -184,6 +192,114 @@ test("an evicted seat form without a retained carrier cannot bind a hold", async
     expect(task.hold?.ref).toBe(prefix("a"));
     expect(route(loadTasksFile().tasks, task)).toMatchObject({ owner: "seat", rule: "unowned" });
     expect(warn.mock.calls.map(([, detail]) => detail)).toContainEqual({ taskId: task.id, reason: "evicted-form-history" });
+  } finally { warn.mockRestore(); }
+});
+
+const decidedRound = (digit: string) => form(digit, {
+  createdAt: "2026-09-01T00:00:00.000Z",
+  decision: { chosen: [], comment: "Done", at: FORM_AT,
+    delivery: { state: "sent", conversationId: null, clientMessageId: "original-answer", text: "Done" } },
+});
+const collisionWith = (round: PrototypeReviewRound, createdAt = FORM_AT) => {
+  const id = `${round.id.slice(0, 11)}${"b".repeat(24)}`;
+  return { ...form(round.id[3]!), id, publicationKey: id, createdAt };
+};
+
+test("an eviction written by the pre-upgrade retention path cannot bind to the surviving collision", async () => {
+  const original = decidedRound("b");
+  const survivor = collisionWith(original);
+  insertSeatRound(original);
+  insertSeatRound(survivor);
+  const items = Array.from({ length: SEAT_ROUNDS_LIMIT - 1 }, (_, index) =>
+    form("c", { id: `pr_${(index + 1).toString(16).padStart(32, "0")}`, publicationKey: `legacy-fill-${index}` }));
+  for (const round of items.slice(0, -1)) insertSeatRound(round);
+  // The old retention writer removed the old round and inserted the new one
+  // in a normal collection patch, without an eviction-identity collection.
+  const legacy = new SqliteStateCollection<PrototypeReviewRound>(statePath("state.sqlite"), {
+    collection: SEAT_DECISIONS_COLLECTION, schemaVersion: 1, busyMessage: "fixture seat store is busy",
+    key: round => round.id, decode: raw => raw as PrototypeReviewRound, clone: structuredClone,
+  });
+  try {
+    legacy.boundedPatch(3, tx => { tx.delete(original.id); tx.put(items.at(-1)!); });
+  } finally { legacy.close(); }
+  expect(loadSeatRounds()).toHaveLength(SEAT_ROUNDS_LIMIT);
+  expect(loadSeatRounds().some(round => round.id === original.id)).toBe(false);
+  expect(readStateCollectionRows(statePath("state.sqlite"), SEAT_DECISION_HISTORY_COLLECTION)).toBeNull();
+  const held = card("upgraded-eviction", prefix("b"));
+  save([held]);
+  expect(route([held], held)).toMatchObject({ owner: "seat", rule: "unowned" });
+  const warn = spyOn(console, "warn");
+  try {
+    expect(await migrateWaitingFormRefsAtStartup(RUN_AT)).toBe(0);
+    const [after] = loadTasksFile().tasks;
+    expect(after?.hold?.ref).toBe(prefix("b"));
+    expect(route([after!], after!)).toMatchObject({ owner: "seat", rule: "unowned" });
+    expect(warn).toHaveBeenCalledWith("[tasks waiting-form-refs] kept reference", { taskId: held.id, reason: "unscoped-seat-eviction" });
+  } finally { warn.mockRestore(); }
+});
+
+test("a pruned legacy seat change log cannot prove prefix uniqueness", async () => {
+  const round = form("b");
+  insertSeatRound(round);
+  using db = new Database(statePath("state.sqlite"));
+  db.query("DELETE FROM state_changes WHERE collection=?").run(SEAT_DECISIONS_COLLECTION);
+  db.query("UPDATE state_collections SET change_floor=revision WHERE collection=?").run(SEAT_DECISIONS_COLLECTION);
+  const held = card("pruned-seat-log", prefix("b"));
+  save([held]);
+  const warn = spyOn(console, "warn");
+  try {
+    expect(await migrateWaitingFormRefsAtStartup(RUN_AT)).toBe(0);
+    expect(loadTasksFile().tasks[0]?.hold?.ref).toBe(prefix("b"));
+    expect(warn).toHaveBeenCalledWith("[tasks waiting-form-refs] kept reference", { taskId: held.id, reason: "incomplete-seat-history" });
+  } finally { warn.mockRestore(); }
+});
+
+test.each(["retained seat", "evicted seat", "retained task"] as const)(
+  "a matching %s form with unknown creation time keeps and logs the short ref", async carrier => {
+    const id = "unknown-created-at";
+    const original = decidedRound("b");
+    const survivor = collisionWith(original);
+    insertSeatRound(survivor);
+    let taskRounds: PrototypeReviewRound[] | undefined;
+    if (carrier === "retained seat") insertSeatRound({ ...original, createdAt: "unknown" });
+    else if (carrier === "retained task") taskRounds = [{ ...original, taskId: id, createdAt: "unknown" }];
+    else {
+      insertSeatRound(original);
+      for (let index = 1; index < SEAT_ROUNDS_LIMIT; index++) {
+        insertSeatRound(form("c", { id: `pr_${index.toString(16).padStart(32, "0")}`, publicationKey: `unknown-fill-${index}` }));
+      }
+      expect(loadSeatRounds().some(round => round.id === original.id)).toBe(false);
+      using db = new Database(statePath("state.sqlite"));
+      db.query("UPDATE state_rows SET value_json=json_set(value_json,'$.createdAt','unknown') WHERE collection=?")
+        .run(SEAT_DECISION_HISTORY_COLLECTION);
+    }
+    save([card(id, prefix("b"), { prototypeReviews: taskRounds })]);
+    const warn = spyOn(console, "warn");
+    try {
+      expect(await migrateWaitingFormRefsAtStartup(RUN_AT)).toBe(0);
+      expect(loadTasksFile().tasks[0]?.hold?.ref).toBe(prefix("b"));
+      expect(warn).toHaveBeenCalledWith("[tasks waiting-form-refs] kept reference", { taskId: id, reason: "unknown-form-creation-time" });
+    } finally { warn.mockRestore(); }
+});
+
+test("an edited legacy ref with an older hold date cannot resolve across a later collision", async () => {
+  const older = form("b");
+  const intended = collisionWith(older, RUN_AT);
+  const before = card("edited-ref", "initial-checklist-step");
+  const editedAt = "2026-10-01T04:00:00.000Z";
+  insertSeatRound(older);
+  insertSeatRound(intended);
+  // Replay the hold record produced by a legacy ref edit with an unchanged note.
+  const edited = readTaskHold({ ...before.hold!, ref: intended.id.slice(0, 11) }, editedAt, "agent", before.hold);
+  expect(edited?.since).toBe(HOLD_AT);
+  save([{ ...before, updatedAt: editedAt, hold: edited }]);
+  const warn = spyOn(console, "warn");
+  try {
+    expect(await migrateWaitingFormRefsAtStartup(editedAt)).toBe(0);
+    const [after] = loadTasksFile().tasks;
+    expect(after?.hold?.ref).toBe(prefix("b"));
+    expect(route([after!], after!)).toMatchObject({ owner: "seat", rule: "unowned" });
+    expect(warn).toHaveBeenCalledWith("[tasks waiting-form-refs] kept reference", { taskId: before.id, reason: "ambiguous" });
   } finally { warn.mockRestore(); }
 });
 

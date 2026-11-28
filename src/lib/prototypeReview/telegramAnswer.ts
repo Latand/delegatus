@@ -2,6 +2,8 @@ import { loadTasksForList } from "@/lib/tasks/store";
 import { runsElsewhere } from "@/lib/links/linked";
 import { prototypeReviewSummary } from "./model";
 import { normalizePrototypeAnswers, recommendedAnswers } from "./questions";
+import { FULL_TELEGRAM_PROTOTYPE_REFERENCE as fullReference, LEGACY_TELEGRAM_PROTOTYPE_REFERENCE as legacyReference,
+  hasTelegramPrototypeReference, unescapeTelegramPrototypeReply } from "./reference";
 import { loadSeatRounds } from "./seatRounds";
 import { prototypeTextLength } from "./textLength";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -10,9 +12,6 @@ import type { DecidePrototypeInput, PrototypeAnswer, PrototypeReviewRound } from
 export function prototypeReference(round: Pick<PrototypeReviewRound, "id">): string {
   return `#proto-${round.id}`;
 }
-
-const fullReference = /#proto-pr_[a-f0-9]{32}\b/gi;
-const legacyReference = /#proto-[a-f0-9]{8}\b/gi;
 
 /** Human-readable titles never supply identity or grammar. */
 export function prototypeCopyLine(round: PrototypeReviewRound, variant?: number): string {
@@ -28,7 +27,7 @@ export function prototypeCopyLine(round: PrototypeReviewRound, variant?: number)
 }
 
 export function normalizeTelegramAnswer(text: string): string {
-  return text.normalize("NFC").replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]^_`{|}~])/g, "$1")
+  return unescapeTelegramPrototypeReply(text)
     .split(/\r?\n/).map(line => line.replace(/[^\S\n]+/g, " ").trim()).join("\n");
 }
 export type PrototypeAnswerMatch = { round: PrototypeReviewRound; input: DecidePrototypeInput; error?: never }
@@ -36,7 +35,7 @@ export type PrototypeAnswerMatch = { round: PrototypeReviewRound; input: DecideP
 
 /** Structured choices are conveniences; every remaining word is an owner note. */
 export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, replyContext = false): PrototypeAnswerMatch {
-  const originalReply = text.normalize("NFC").replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\]^_`{|}~])/g, "$1");
+  const originalReply = unescapeTelegramPrototypeReply(text);
   const refs = originalReply.match(fullReference) ?? [];
   if ((originalReply.match(legacyReference) ?? []).length) return { round, error: "це старе посилання не підтверджує раунд; відкрийте повний раунд у Delegatus" };
   if (!refs.length && !replyContext) return { round, error: "додайте посилання на раунд" };
@@ -132,7 +131,7 @@ export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, 
     Only the runner's saved request record admits replay of an already recorded decision. */
 export function matchPrototypeAnswer(text: string, tasks: readonly BoardTask[] = loadTasksForList(), replayReviewId?: string,
   seatRounds: readonly PrototypeReviewRound[] = loadSeatRounds(), replyToText?: string): PrototypeAnswerMatch | null {
-  const explicit = /#proto-(?:pr_[a-f0-9]{32}|[a-f0-9]{8})\b/i.test(normalizeTelegramAnswer(text));
+  const explicit = hasTelegramPrototypeReference(normalizeTelegramAnswer(text));
   const identity = explicit ? text : replyToText ?? "";
   const normalizedIdentity = normalizeTelegramAnswer(identity);
   const allReferences = normalizedIdentity.match(fullReference) ?? [];
@@ -142,15 +141,15 @@ export function matchPrototypeAnswer(text: string, tasks: readonly BoardTask[] =
   // Current forms reserve line 2 for the canonical reference, independently
   // of the project and task lines. Keep project text out
   // of identity parsing even when its valid display name contains a ref.
-  const currentHeaderReference = /^#?\s*🧪 /.test(identityLines[0] ?? "")
-    && /^#proto-pr_[a-f0-9]{32}$/i.test(identityLines[1] ?? "") ? identityLines[1] : undefined;
-  const headerReference = currentHeaderReference;
+  const headerLine = identityLines[1];
+  const headerReference = /^#?\s*🧪 /.test(identityLines[0] ?? "") && headerLine
+    && headerLine.match(fullReference)?.[0] === headerLine ? headerLine : undefined;
   if (explicit && (normalizedIdentity.match(legacyReference) ?? []).length) return null;
   if (!explicit && !headerReference && (normalizedIdentity.match(legacyReference) ?? []).length) return null;
   const references = !explicit && headerReference ? [headerReference] : allReferences;
   if (!explicit && new Set(references.map(ref => ref.toLowerCase())).size !== 1) return null;
   const line = !explicit && headerReference ? headerReference : references[0];
-  const ref = line?.match(/#proto-pr_[a-f0-9]{32}\b/i)?.[0].toLowerCase();
+  const ref = line?.match(fullReference)?.[0].toLowerCase();
   if (!ref) return null;
   const matches: Array<{ task?: BoardTask; round: PrototypeReviewRound }> = [
     ...tasks.flatMap(task => (task.prototypeReviews ?? []).filter(round => prototypeReference(round) === ref).map(round => ({ task, round }))),

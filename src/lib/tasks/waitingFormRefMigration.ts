@@ -21,8 +21,7 @@ type Form = { id: string; createdAt: string };
 type LegacyHold = TaskHold & { ref: string };
 
 function resolveLegacyHold(task: BoardTask, hold: LegacyHold, seatForms: readonly Form[], evictedSeatForms: readonly Form[],
-  canonical: (project: string) => string): { id: string } | { reason: string } {
-  if (task.steps?.some(step => step.id === hold.ref)) return { reason: "exact-checklist-step" };
+  deletedSeatPrefix: boolean, canonical: (project: string) => string): { id: string } | { reason: string } {
   const matches = [...seatForms];
 
   // Task forms need the actual carrier and its binding. A summary alone
@@ -38,15 +37,25 @@ function resolveLegacyHold(task: BoardTask, hold: LegacyHold, seatForms: readonl
     if (round.taskId !== task.id || canonical(round.project) !== task.project) return { reason: "task-form-binding" };
     matches.push(round);
   }
-  const heldAt = Date.parse(hold.since);
-  const evictedTaskForms = task.prototypeReviewEvictions ?? [];
-  const evictedBeforeHold = evictedSeatForms.some(form => form.id.startsWith(hold.ref) && Date.parse(form.createdAt) < heldAt)
-    || evictedTaskForms.some(form => fullFormId.test(form.id) && canonical(form.project) === task.project
-      && form.id.startsWith(hold.ref) && Date.parse(form.createdAt) < heldAt);
-  if (evictedBeforeHold) return { reason: "evicted-form-history" };
-  const older = matches.filter(form => Date.parse(form.createdAt) < Date.parse(hold.since));
-  if (older.length !== 1) return { reason: older.length > 1 ? "ambiguous" : matches.length ? "form-not-older-than-hold" : "no-matching-form" };
-  return { id: older[0]!.id };
+  const evicted = [...evictedSeatForms, ...(task.prototypeReviewEvictions ?? []).filter(form =>
+    form.id.startsWith(hold.ref) && canonical(form.project) === task.project)];
+  if ([...matches, ...evicted].some(form => typeof form.createdAt !== "string" || !Number.isFinite(Date.parse(form.createdAt)))) {
+    return { reason: "unknown-form-creation-time" };
+  }
+  if (evicted.length) return { reason: "evicted-form-history" };
+  // A legacy deletion records the identity but has no project or timestamp.
+  // It can disqualify a prefix even if that ID was subsequently republished.
+  if (deletedSeatPrefix) return { reason: "unscoped-seat-eviction" };
+  if (matches.length > 1) return { reason: "ambiguous" };
+  const [form] = matches;
+  if (!form) return { reason: "no-matching-form" };
+  // Older task writers dropped rounds inside the task row. The task change
+  // log contains the task key, so it cannot prove which round IDs survived.
+  if (history.length) return { reason: "unproven-task-retention-history" };
+  // The hold's start is not a timestamp for ref edits. Use it only as a
+  // conservative bound on a candidate, never to eliminate a collision.
+  if (!(Date.parse(form.createdAt) < Date.parse(hold.since))) return { reason: "form-not-older-than-hold" };
+  return { id: form.id };
 }
 
 /** Run in the leased startup worker. Commit the replacements and receipt in
@@ -64,6 +73,7 @@ export async function migrateWaitingFormRefsAtStartup(now = new Date().toISOStri
   const canonical = projectAliasResolver();
   const seatByPrefix = new Map<string, Form[]>();
   const evictedSeatByPrefix = new Map<string, Form[]>();
+  const deletedSeatPrefixes = new Set<string>();
   let seatEvidenceComplete = true;
   const key = (project: string, ref: string) => JSON.stringify([project, ref]);
   const candidates = initial.tasks.flatMap(task => {
@@ -74,6 +84,7 @@ export async function migrateWaitingFormRefsAtStartup(now = new Date().toISOStri
   if (candidates.length) {
     const evidence = loadSeatRoundMigrationEvidence();
     seatEvidenceComplete = evidence.complete;
+    for (const id of evidence.deletedIds) deletedSeatPrefixes.add(id.slice(0, 11));
     for (const round of evidence.rounds) {
       const group = key(canonical(round.project), round.id.slice(0, 11));
       const forms = seatByPrefix.get(group) ?? [];
@@ -92,8 +103,9 @@ export async function migrateWaitingFormRefsAtStartup(now = new Date().toISOStri
   const skipped = new Map<string, string>();
   for (const { task, hold } of candidates) {
     const group = key(task.project, hold.ref);
-    const result = !seatEvidenceComplete ? { reason: "incomplete-seat-history" } : resolveLegacyHold(task, hold, seatByPrefix.get(group) ?? [],
-      evictedSeatByPrefix.get(group) ?? [], canonical);
+    const result = task.steps?.some(step => step.id === hold.ref) ? { reason: "exact-checklist-step" }
+      : !seatEvidenceComplete ? { reason: "incomplete-seat-history" }
+      : resolveLegacyHold(task, hold, seatByPrefix.get(group) ?? [], evictedSeatByPrefix.get(group) ?? [], deletedSeatPrefixes.has(hold.ref), canonical);
     if ("id" in result) replacements.set(task.id, result.id);
     else skipped.set(task.id, result.reason);
   }

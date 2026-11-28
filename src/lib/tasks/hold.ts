@@ -1,3 +1,4 @@
+import { ABBREVIATED_PROTOTYPE_ID } from "@/lib/prototypeReview/reference";
 import { textLengthError } from "@/lib/textLimits";
 import { TASK_HOLD_KINDS, type TaskHold, type TaskHoldKind } from "./types";
 
@@ -18,7 +19,7 @@ export function validateTaskHoldInput(value: unknown, field = "hold", exactStepR
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   if (normalizeHoldKind(raw.kind) === "operator" && typeof raw.ref === "string"
-    && /^pr_[a-f0-9]{8}$/i.test(raw.ref) && !exactStepRefs.includes(raw.ref)) {
+    && ABBREVIATED_PROTOTYPE_ID.test(raw.ref) && !exactStepRefs.includes(raw.ref)) {
     return { ok: false, status: 400, code: "TASK_INVALID_FIELD", field: `${field}.ref`, error: `${field}.ref must use a full review ID` };
   }
   for (const [key, max] of [["note", TASK_HOLD_NOTE_LIMIT], ["ref", TASK_HOLD_REF_LIMIT]] as const) {

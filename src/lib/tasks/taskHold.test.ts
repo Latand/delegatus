@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import { createTask, patchTask } from "./commands";
 import { holdEditorDraft, holdEditorPatch } from "./hold";
 import { TASK_HOLD_KINDS, type BoardTask, type TaskHold } from "./types";
+import { uniqueShortId } from "@/lib/shortIds";
 
 const NOW = "2026-10-02T10:00:00.000Z";
 const LATER = "2026-10-02T11:00:00.000Z";
@@ -125,6 +126,39 @@ test("new form holds require full review IDs while exact checklist refs remain v
   const checklist = createTask([], { ...input, steps: [{ id: short, text: "Confirm exact step", state: "open" }], hold: input.hold }, [],
     { actor: "agent", now: () => NOW, id: () => "checklist-create" });
   expect(checklist).toMatchObject({ ok: true, task: { hold: { ref: short }, steps: [{ id: short }] } });
+});
+
+test.each(["add", "remove"] as const)("a task patch that %ss a checklist step validates the hold against the resulting checklist", action => {
+  const ref = "pr_12345678";
+  const step = { id: ref, text: "Confirm exact step", state: "open" as const };
+  const hold = { kind: "operator", note: "Choose an option", ref };
+  const original = task(action === "remove" ? { steps: [step] } : {});
+  const result = patchTask([original], original.id, { steps: action === "add" ? [step] : null, hold }, NOW, { actor: "agent" });
+  if (action === "add") {
+    expect(result).toMatchObject({ ok: true, task: { hold: { ref }, steps: [step] } });
+  } else {
+    expect(result).toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", field: "hold.ref" });
+    expect(original.steps).toEqual([step]);
+    expect(original.hold).toBeUndefined();
+  }
+});
+
+test("a prefix emitted by collision formatting cannot be written as a form hold", () => {
+  const stem = "pr_12345678";
+  const full = `${stem}${"a".repeat(24)}`;
+  const ref = uniqueShortId(full, [full, `${stem}${"b".repeat(24)}`]);
+  expect(ref).toBe(`${stem}a`);
+  const hold = { kind: "operator", note: "Choose an option", ref };
+  const original = task();
+  expect(patchTask([original], original.id, { hold }, NOW)).toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", field: "hold.ref" });
+  const step = { id: ref, text: "Confirm exact step", state: "open" as const };
+  expect(patchTask([{ ...original, steps: [step] }], original.id, { hold }, NOW)).toMatchObject({ ok: true, task: { hold: { ref } } });
+});
+
+test.each([1, 7, 31])("a new hold refuses a form prefix with %i hex digits", digits => {
+  const original = task();
+  const hold = { kind: "operator", note: "Choose an option", ref: `pr_${"a".repeat(digits)}` };
+  expect(patchTask([original], original.id, { hold }, NOW)).toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", field: "hold.ref" });
 });
 
 test("explicit blocked writes are clamped with their reason and completion always clears it", () => {

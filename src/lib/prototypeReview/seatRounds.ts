@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject } from "@/lib/projects/aliases";
-import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, readStateCollectionRevisions, SqliteStateCollection, stateCollectionsInitialized, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
 import { PrototypeError, PROTOTYPE_LIMITS } from "./input";
 import type { PrototypeReviewRound } from "./types";
 import { prototypeDeliverySettled } from "./deliveryPolicy";
@@ -90,7 +90,12 @@ export function loadEvictedSeatRoundIdentities(project?: string): EvictedRoundId
 
 /** Migration evidence must account for rejected rows too: a malformed retained
  * round can still be a prefix collision even though normal readers skip it. */
-export function loadSeatRoundMigrationEvidence(): { rounds: PrototypeReviewRound[]; evicted: EvictedRoundIdentity[]; complete: boolean } {
+export function loadSeatRoundMigrationEvidence(): {
+  rounds: PrototypeReviewRound[];
+  evicted: EvictedRoundIdentity[];
+  deletedIds: ReadonlySet<string>;
+  complete: boolean;
+} {
   const readAll = <T>(store: SqliteStateCollection<T> | null): { rows: T[]; complete: boolean } => {
     if (!store) return { rows: [], complete: true };
     const rows: T[] = [];
@@ -109,12 +114,44 @@ export function loadSeatRoundMigrationEvidence(): { rounds: PrototypeReviewRound
     return { rows, complete };
   };
   try {
-    const live = readAll(collection("read"));
-    const history = readAll(fs.existsSync(statePath("state.sqlite")) && stateCollectionsInitialized(statePath("state.sqlite"), [HISTORY_SEED])
-      ? historyStore() : null);
-    return { rounds: live.rows, evicted: history.rows, complete: live.complete && history.complete };
+    const filename = statePath("state.sqlite");
+    const revisions = readStateCollectionRevisions(filename, [SEAT_DECISIONS_COLLECTION, SEAT_DECISION_HISTORY_COLLECTION]);
+    const liveStore = collection("read", filename);
+    const history = stateCollectionsInitialized(filename, [HISTORY_SEED]) ? historyStore(filename) : null;
+    const live = readAll(liveStore);
+    const evicted = readAll(history);
+    const deletedIds = new Set<string>();
+    const liveRevision = revisions.get(SEAT_DECISIONS_COLLECTION) ?? null;
+    const historyRevision = revisions.get(SEAT_DECISION_HISTORY_COLLECTION) ?? null;
+    let complete = live.complete && evicted.complete
+      && evicted.rows.every(row => row.taskId === null && /^pr_[a-f0-9]{32}$/.test(row.id))
+      && (liveStore !== null) === (liveRevision !== null)
+      && (history !== null) === (historyRevision !== null);
+    if (liveStore && complete) {
+      // The collection started empty. Older writers recorded retention deletes
+      // in SQLite's change log before they began keeping eviction identities.
+      // A pruned or discontinuous log cannot exclude earlier collisions.
+      let revision = 0;
+      let key = "";
+      while (true) {
+        const page = liveStore.changesAfter(revision, key, 128, false);
+        if (page.changeFloor !== 0 || page.revision !== liveRevision) {
+          complete = false;
+          break;
+        }
+        for (const entry of page.entries) {
+          if (entry.revision > revision + 1 || !/^pr_[a-f0-9]{32}$/.test(entry.key)) complete = false;
+          if (entry.operation === "delete") deletedIds.add(entry.key);
+          revision = entry.revision;
+          key = entry.key;
+        }
+        if (!complete || page.entries.length < 128) break;
+      }
+      complete &&= revision === liveRevision;
+    }
+    return { rounds: live.rows, evicted: evicted.rows, deletedIds, complete };
   } catch {
-    return { rounds: [], evicted: [], complete: false };
+    return { rounds: [], evicted: [], deletedIds: new Set(), complete: false };
   }
 }
 
