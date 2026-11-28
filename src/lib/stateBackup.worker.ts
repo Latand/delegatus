@@ -22,10 +22,14 @@ process.stdin.on("end", async () => {
     return;
   }
   const response = request.operation === "checkpoint" ? await (async () => {
-    const { checkpointHotStateRollbackMirrorsForDemotion } = await import("./state/checkpointRollbackMirrors");
-    const { withStateMutationActivation } = await import("./state/stateMutationBarrier");
     try {
-      return { outcomes: [], checkpoint: await withStateMutationActivation(checkpointHotStateRollbackMirrorsForDemotion) };
+      if (!request.fence) throw new Error("rollback checkpoint worker requires a hot-state fence");
+      const { checkpointHotStateRollbackMirrorsForDemotion } = await import("./state/checkpointRollbackMirrors");
+      const { withStateMutationActivation } = await import("./state/stateMutationBarrier");
+      const { withStateFenceCheckpoint } = await import("./state/sqliteStateStore");
+      const checkpoint = await withStateFenceCheckpoint(request.stateDirectory, request.fence,
+        () => withStateMutationActivation(checkpointHotStateRollbackMirrorsForDemotion));
+      return { outcomes: [], checkpoint };
     } catch (error) {
       // The caller's record has to name the refusal; stderr only holds the trace.
       console.error(error);
