@@ -343,6 +343,8 @@ test.each([
   { explicit: true, delivery: "writer-cut", cut: "setup" },
   { explicit: false, delivery: "writer-cut-after-refusal", cut: "setup" },
   { explicit: true, delivery: "writer-cut-retained-history", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-compaction-race", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-compaction-lost", cut: "setup" },
   { explicit: true, delivery: "writer-cut-dispatch", cut: "setup" },
   { explicit: true, delivery: "writer-cut-late-permit", cut: "setup" },
   { explicit: true, delivery: "writer-cut-failed", cut: "setup" },
@@ -374,6 +376,10 @@ test.each([
   try {
     // Preserve the old controller's exact park, before automatic retirement.
     f.h.ports.unpublishedLaunchRetrySafe = async () => false;
+    if (delivery === "writer-cut-compaction-race" || delivery === "writer-cut-compaction-lost") {
+      f.journal.append({ scope: { type: "operation", id: "compaction-race-prefix" },
+        kind: "fixture-marker", payload: { case: delivery } });
+    }
     await f.launchOnce();
     const lane = f.row();
     const first = lane.runs[0]!.attempts[0]!;
@@ -516,6 +522,27 @@ test.each([
         return replay;
       };
     }
+    if (delivery === "writer-cut-compaction-race" || delivery === "writer-cut-compaction-lost") {
+      const admission = f.journal.replay(0).events.find(event => event.scope.type === "operation"
+        && event.scope.id === active.launchId && event.producer.kind === "viewer-command");
+      expect(admission).toBeDefined();
+      const events = f.client.events;
+      let compacted = false;
+      f.client.events = async (...args) => {
+        if (!compacted) {
+          compacted = true;
+          f.journal.append({ scope: { type: "operation", id: "compaction-race-fixture" },
+            kind: "fixture-marker", payload: { case: delivery } });
+          const snapshot = f.journal.snapshot();
+          const oldFloor = snapshot.retentionFloorSeq;
+          const targetFloor = delivery === "writer-cut-compaction-race" ? oldFloor + 1 : admission!.seq;
+          const remove = targetFloor - oldFloor;
+          f.journal.compact(snapshot.snapshotSeq - oldFloor - remove);
+          expect(f.journal.snapshot().retentionFloorSeq).toBe(targetFloor);
+        }
+        return events(...args);
+      };
+    }
     const production = defaultPipelinePorts({ spawnRecoveryClient: () => delivery === "journal-down" ? null : f.client });
     f.h.ports.spawnReceipt = production.spawnReceipt;
     f.h.ports.failStoppedStageLaunch = production.failStoppedStageLaunch;
@@ -560,9 +587,18 @@ test.each([
     const retryCalls = interruptedRetirement ? 2 : 1;
     const answer = await sdk.retry(explicit, requestId);
     expect(sdk.calls()).toBe(retryCalls);
+    if (delivery === "writer-cut-compaction-lost") {
+      expect(answer.isError).toBe(true);
+      expect(JSON.stringify(answer)).toContain("runtime journal does not establish");
+      expect(f.row().runs[0]!.attempts).toHaveLength(2);
+      expect(f.registry.spawnReceipt(active.launchId)?.retryClaim).toBeUndefined();
+      expect(f.tries()).toBe(1);
+      return;
+    }
     if (interruptedRetirement || ["absent", "pending-reservation", "unbound-reservation", "killed-owner", "killed-owner-starting",
       "pre-host-writer", "compacted-prehost", "waiter-refused", "waiter-exited-without-cleanup",
-      "writer-cut", "writer-cut-after-refusal", "writer-cut-retained-history", "writer-cut-failed"].includes(delivery)) {
+      "writer-cut", "writer-cut-after-refusal", "writer-cut-retained-history", "writer-cut-compaction-race",
+      "writer-cut-failed"].includes(delivery)) {
       expect(answer.isError, JSON.stringify(answer)).not.toBe(true);
       expect(f.row().cursor!.state).toBe("pending");
       expect(f.row().runs[0]!.attempts[1]).toMatchObject({ n: 2, state: "failed", launchId: active.launchId });
@@ -644,4 +680,4 @@ test.each([
     }
     await sdk?.close(); await f.close();
   }
-});
+}, 15_000);

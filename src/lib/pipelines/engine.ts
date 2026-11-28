@@ -2471,29 +2471,38 @@ export function defaultPipelinePorts(
       // Null lookup can also mean compaction. Require the original admission
       // in a contiguous retained journal tail through a fixed current cursor,
       // with neither a first-message receipt nor a native turn after it.
-      const snapshot = await readRuntimeSnapshot(client, "metadata");
-      // The admission may precede the newest page while remaining retained.
-      // Scan from the durable floor so retry safety uses the original proof.
-      let after = snapshot.retentionFloorSeq;
+      // A concurrent compaction can invalidate the sampled cursor before the
+      // first page. Refresh the floor and replay once; if admission itself has
+      // left retention, the refreshed scan cannot authorize a replacement.
       let admitted = false;
-      let covered = after === snapshot.snapshotSeq;
-      while (!covered) {
-        const replay = await client.events(after, signal);
-        if (replay.reset || replay.events.length === 0) return false;
-        for (const event of replay.events) {
-          if (event.seq > snapshot.snapshotSeq) break;
-          if (event.scope.type === "operation" && event.scope.id === launchId
-            && event.producer.kind === "viewer-command"
-            && launch && event.producer.eventKey === `operation:${before.conversationId}:${launch.receipt.idempotencyKey}`) admitted = true;
-          if ((event.scope.type === "operation" && event.scope.id === `spawn_message_${launchId}`)
-            || ((event.kind === "turn-started" || event.kind === "turn-ended")
-              && (event.payload.conversationId === before.conversationId
-                || event.scope.type === "session" && event.scope.id === before.conversationId))) return false;
+      let covered = false;
+      for (let window = 0; window < 2 && !covered; window++) {
+        const snapshot = await readRuntimeSnapshot(client, "metadata");
+        let after = snapshot.retentionFloorSeq;
+        admitted = false;
+        let reset = false;
+        covered = after === snapshot.snapshotSeq;
+        while (!covered) {
+          const replay = await client.events(after, signal);
+          if (signal.aborted) return false;
+          if (replay.reset) { reset = true; break; }
+          if (replay.events.length === 0) return false;
+          for (const event of replay.events) {
+            if (event.seq > snapshot.snapshotSeq) break;
+            if (event.scope.type === "operation" && event.scope.id === launchId
+              && event.producer.kind === "viewer-command"
+              && launch && event.producer.eventKey === `operation:${before.conversationId}:${launch.receipt.idempotencyKey}`) admitted = true;
+            if ((event.scope.type === "operation" && event.scope.id === `spawn_message_${launchId}`)
+              || ((event.kind === "turn-started" || event.kind === "turn-ended")
+                && (event.payload.conversationId === before.conversationId
+                  || event.scope.type === "session" && event.scope.id === before.conversationId))) return false;
+          }
+          const last = replay.events.at(-1)!.seq;
+          if (last <= after) return false;
+          after = last;
+          covered = after >= snapshot.snapshotSeq;
         }
-        const last = replay.events.at(-1)!.seq;
-        if (last <= after) return false;
-        after = last;
-        covered = after >= snapshot.snapshotSeq;
+        if (reset) { covered = false; continue; }
       }
       if ((!admitted && !durablePreHostProof) || !covered) return false;
       const evidence = registry.deliverySnapshotForOperation(`spawn_message_${launchId}`, { recipientEvidence: true });
