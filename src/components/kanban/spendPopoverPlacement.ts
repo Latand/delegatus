@@ -7,9 +7,10 @@
  * stacked arrangement and in a compact one, the providers side by side, which
  * is wide and short and can be narrowed a little to fit a gap. Among the
  * places that keep clear of the seat the one that covers the least wins,
- * ranked: the controls a person can press (the tab row's and the column
- * headers' buttons, the card's own buttons, state button and stage chips: a
- * place covering fewer wins), then the card's own title and state line, then
+ * ranked: the card's own title and state line (never covered while a place
+ * avoids them), then the controls a person can press (the tab row's and the
+ * column headers' buttons, the card's own buttons, state button and stage
+ * chips: a place covering fewer wins), then
  * the board's own chrome (the tab row's text), then a neighbouring card's
  * controls, then column headers' text and other cards' titles, then the rest
  * of the neighbouring cards' text, then the compact arrangement (the stacked
@@ -168,8 +169,8 @@ export function spendCandidates(input: SpendPlacementInput, measure: (maxWidth: 
     for (const w of widthsIn(left)) place("left", card.left, anchor.top, w, true);
     const wide = Math.min(maxWidth, area.right - area.left);
     for (const w of wide >= minWidth || !compact ? widthsIn(wide).length ? widthsIn(wide) : [wide] : []) {
-      place("below", card.left, card.bottom, w);
       place("above", card.right, card.top, w, true, true);
+      place("below", card.left, card.bottom, w);
       /* The place above the card, slid along it: the bubble still touches the card, and what it covers changes with where it stands. */
       const { width } = sizeAt(w, compact);
       along(card.left - width + TOUCH, card.right - TOUCH).forEach((x, step) => place(`above-at-${step}`, x, card.top, w, false, true));
@@ -190,14 +191,7 @@ export function spendCandidates(input: SpendPlacementInput, measure: (maxWidth: 
       const name = body > card.right - card.left - 2 * EDGE + 0.5 ? "over-wide-at" : "over-at";
       if (height < card.bottom - card.top) along(card.top, card.bottom - height).forEach((y, step) => place(`${name}-${step}`, card.left + EDGE, y, body));
     }
-    /* Two places that clamp to the same box are one place. */
-    const seen = new Set<string>();
-    return out.filter((c) => {
-      const key = `${Math.round(c.left)}:${Math.round(c.top)}:${Math.round(c.width)}:${Math.round(c.height)}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+    return out;
   };
   /** A place is kept when it stands whole inside the area and clear of every box to avoid. */
   const clear = (c: SpendCandidate) => c.height <= room + 0.5 && (input.avoid ?? []).every(box => overlapArea(boxOf(c), box) === 0);
@@ -285,9 +279,8 @@ export function settleSpendPlacement(candidate: SpendCandidate, text: readonly B
 /**
  * The candidate that covers the least, a tie going to the earlier one. Any
  * overlap with the seat loses to every place with none, however small, then
- * the number of controls covered (the tab row's, the column headers', the
- * card's own), then any overlap with the card's own title and state line,
- * then the board's chrome (the tab row's text), then a neighbouring card's
+ * any overlap with the card's own title and state line, then the number of
+ * controls covered (the tab row's, the column headers', the card's own), then the board's chrome (the tab row's text), then a neighbouring card's
  * controls, then other cards' titles and column headers, then the rest of the
  * neighbouring cards' text, then the compact arrangement (a tie goes to the
  * stacked one), then the marks; the card's own other text,
@@ -299,14 +292,19 @@ export function chooseSpendPlacement(candidates: SpendCandidate[], text: WindowT
   let best: SpendCandidate | null = null;
   let bestScore: number[] = [];
   const cuttable = [...text.own, ...(text.ownTitle ?? []), ...(text.ownState ?? [])];
+  /* Two places that clamp to the same box are one place: the earlier is scored and the later is skipped. Both keep their names, which a scroll looks the choice up by. */
+  const boxes = new Set<string>();
   for (const raw of candidates) {
+    const key = `${Math.round(raw.left)}:${Math.round(raw.top)}:${Math.round(raw.width)}:${Math.round(raw.height)}`;
+    if (boxes.has(key)) continue;
+    boxes.add(key);
     const candidate = frame ? settleSpendPlacement(raw, cuttable, frame) : raw;
     const box = boxOf(candidate);
     const covered = (boxes: readonly Box[] = []) => boxes.reduce((sum, other) => sum + overlapArea(box, other), 0);
     const touched = (boxes: readonly Box[] = []) => boxes.filter(other => overlapArea(box, other) > 0).length;
     /* Each rank is read only when the ranks before it tie with the best place so far: most places lose at the first. */
     const ranks: (() => number)[] = [
-      () => (covered(text.keepOut) > 0 ? 1 : 0), () => touched(text.controls), () => (covered(text.ownTitle) + covered(text.ownState) > 0 ? 1 : 0), () => covered(text.chrome),
+      () => (covered(text.keepOut) > 0 ? 1 : 0), () => (covered(text.ownTitle) + covered(text.ownState) > 0 ? 1 : 0), () => touched(text.controls), () => covered(text.chrome),
       () => touched(text.neighbourControls), () => covered(text.foreign), () => covered(text.neighbours), () => (candidate.kind.endsWith(COMPACT_SUFFIX) ? 1 : 0),
       () => (text.anchor ? overlapArea(box, text.anchor) : 0), () => covered(text.own),
     ];

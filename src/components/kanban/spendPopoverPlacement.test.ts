@@ -18,11 +18,11 @@ test("the overlap of two boxes is their shared area, and touching boxes share no
   expect(overlapArea(box(0, 0, 10, 10), box(30, 30, 40, 40))).toBe(0);
 });
 
-test("a wide card offers its own area first, then each side, below and above", () => {
+test("a wide card offers its own area first, then each side, above and below", () => {
   const found = spendCandidates({ viewport, card, anchor }, sizeAt);
   const names = kinds(found);
   expect(names[0]).toBe("over");
-  expect(names.filter((name) => !name.includes("-at-")).slice(-4)).toEqual(["right", "left", "below", "above"]);
+  expect(names.filter((name) => !name.includes("-at-")).slice(-4)).toEqual(["right", "left", "above", "below"]);
   /* The place above is also offered slid along the card, after the five. */
   expect(names.filter((name) => name.includes("-at-")).length).toBeGreaterThan(0);
   const over = found[0]!;
@@ -334,11 +334,16 @@ test("a place covering a control loses to one covering none, whatever else the f
     own: [], controls: [box(10, 110, 30, 130)], ownTitle: [box(210, 110, 250, 120)], chrome: [box(410, 110, 450, 120)],
     foreign: [box(610, 110, 650, 120)], neighbours: [box(810, 110, 850, 120)],
   };
-  /* A control outranks the card's own title, the board's chrome, a header's text and a neighbour's text. */
-  for (const other of [onTitle, onChrome, onHeader, onNeighbourText]) expect(chooseSpendPlacement([onControl, other], text)!.kind).toBe(other.kind);
+  /* A control outranks the board's chrome, a header's text and a neighbour's text. */
+  for (const other of [onChrome, onHeader, onNeighbourText]) expect(chooseSpendPlacement([onControl, other], text)!.kind).toBe(other.kind);
+  /* The card's own title outranks a control: a place over the title loses to one over a control, in either order. */
+  expect(chooseSpendPlacement([onTitle, onControl], text)!.kind).toBe("a");
+  expect(chooseSpendPlacement([onControl, onTitle], text)!.kind).toBe("a");
   /* The fewer controls a place covers, the better. */
-  const twice = { ...text, controls: [box(10, 110, 30, 130), box(40, 110, 60, 130), box(210, 110, 230, 130)] };
-  expect(chooseSpendPlacement([onControl, onTitle], twice)!.kind).toBe("b");
+  const twice = { ...text, controls: [box(10, 110, 30, 130), box(40, 110, 60, 130), box(410, 110, 430, 130)] };
+  expect(chooseSpendPlacement([onControl, onChrome], twice)!.kind).toBe("c");
+  /* The card's state line ranks with its title. */
+  expect(chooseSpendPlacement([onTitle, onControl], { own: [], controls: text.controls, ownState: text.ownTitle })!.kind).toBe("a");
   /* A neighbouring card's controls rank right after the chrome: before a header's text and a neighbour's text. */
   const beside = { own: [], neighbourControls: [box(10, 110, 30, 130)], foreign: [box(610, 110, 650, 120)], neighbours: [box(810, 110, 850, 120)] };
   expect(chooseSpendPlacement([onControl, onHeader], beside)!.kind).toBe("d");
@@ -378,4 +383,41 @@ test("a place is found in a gap between two controls only a few pixels wider tha
   const controls = [box(600, 200, 680, 230), box(1160, 200, 1240, 230), box(575, 300, 1010, 340), box(1011, 300, 1100, 560), box(480, 300, 569, 560), box(575, 345, 1010, 560)];
   const picked = chooseSpendPlacement(found, { own: [], controls }, { card: cardBox, area: board })!;
   for (const control of controls) expect(overlapArea(inside(picked), control)).toBe(0);
+});
+
+test("when the place above and the place below are both clean, the place above wins", () => {
+  const board = box(248, 0, 1440, 900);
+  const cardBox = box(570, 300, 1010, 560);
+  const where = { viewport, card: cardBox, anchor: box(930, 346, 1000, 358), bounds: board };
+  const found = spendCandidates(where, arranged);
+  const named = (kind: string) => found.find((c) => c.kind === kind)!;
+  expect(found.findIndex((c) => c.kind === "above")).toBeLessThan(found.findIndex((c) => c.kind === "below"));
+  /* Only the five first-choice places are clean: over and both sides are covered. */
+  const covered = [named("over"), named("right"), named("left")].map(inside);
+  const text = { own: [], controls: covered };
+  const picked = chooseSpendPlacement(found.filter((c) => ["over", "right", "left", "below", "above"].includes(c.kind)), text)!;
+  expect(picked.kind).toBe("above");
+});
+
+test("a place chosen once is found again by its name after the card moves and the places clamp onto one another", () => {
+  const board = box(248, 0, 1440, 900);
+  const seat = box(317, 60, 1357, 500);
+  const at = (shift: number) => {
+    const cardBox = box(570, 760 + shift, 880, 920 + shift);
+    return spendCandidates({ viewport, card: cardBox, anchor: box(800, 860 + shift, 870, 872 + shift), bounds: board, avoid: [seat], compactable: true }, arranged);
+  };
+  const first = at(0);
+  for (const shift of [8, 20]) {
+    const moved = at(shift);
+    const names = new Set(kinds(moved));
+    /* Every name offered before is offered after, so a scroll never falls back to the first place. */
+    expect(kinds(first).filter((name) => !names.has(name))).toEqual([]);
+  }
+  /* A place that clamps onto an earlier one is still offered under its own name; the chooser scores the box once. */
+  const moved = at(20);
+  const keys = moved.map((c) => `${Math.round(c.left)}:${Math.round(c.top)}:${Math.round(c.width)}:${Math.round(c.height)}`);
+  expect(new Set(keys).size).toBeLessThan(keys.length);
+  const text = { own: [], controls: [box(570, 780, 880, 800)], keepOut: [seat], anchor: box(800, 880, 870, 892) };
+  const picked = chooseSpendPlacement(moved, text)!;
+  expect(moved.some((c) => c.kind === picked.kind)).toBe(true);
 });
