@@ -1017,7 +1017,12 @@ export async function runStructuredHostStartup(
     if (finished) return;
     markStructuredHostStartupFailed();
     // An executing attempt must settle before retirement can checkpoint.
-    if (retryPending) rejectReady?.(options.signal?.reason);
+    if (retryPending) {
+      retryPending = false;
+      finished = true;
+      options.signal?.removeEventListener("abort", aborted);
+      rejectReady?.(options.signal?.reason);
+    }
   };
   options.signal?.addEventListener("abort", aborted, { once: true });
 
@@ -1402,7 +1407,7 @@ export async function registerViewerRuntime(): Promise<void> {
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       await releaseHosts();
       const { checkpointHotStateRollbackMirrorsInWorker } = await import("@/lib/state/durability");
-      const revisions = await viewerLoopMonitor.run("state.rollback-checkpoint", () => checkpointHotStateRollbackMirrorsInWorker(hotStateDirectory));
+      const revisions = await viewerLoopMonitor.run("state.rollback-checkpoint", () => checkpointHotStateRollbackMirrorsInWorker(hotStateDirectory, request));
       acknowledgeHotStateFence(hotStateDirectory, request, revisions);
     },
     /* A cancelled deployment restores this release's authority but leaves the

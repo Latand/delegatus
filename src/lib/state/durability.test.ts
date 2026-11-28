@@ -33,6 +33,7 @@ import {
   type StorageIncident,
 } from "./durability";
 import { readJsonCache, writeJsonDurably } from "./durableJson";
+import { HOT_STATE_RELEASE_REVISION_ENV, publishHotStateAuthority } from "./hotStateAuthority";
 
 /* #1870 slice 10 (docs/design/state-sqlite-migration.md §7). Every case runs in
    an mkdtemp state directory; the damaged database is a copy made here, never
@@ -57,6 +58,31 @@ function sandbox(): string {
   process.env.LLV_STATE_DIR = directory;
   return directory;
 }
+
+test.each(["missing", "stale"] as const)("checkpoint worker refuses a %s fence before opening SQLite", (fault) => {
+  const directory = sandbox();
+  const revision = "6".repeat(40);
+  const targetFile = path.join(directory, "viewer-release.json");
+  writeJsonDurably(targetFile, { revision, endpoint: "http://127.0.0.1:1" });
+  const { epoch } = publishHotStateAuthority(directory, "fencing", revision);
+  publishHotStateAuthority(directory, "fencing", revision);
+  const child = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "../stateBackup.worker.ts")], {
+    env: { ...process.env, LLV_VIEWER_DEPLOY_TARGET: targetFile, [HOT_STATE_RELEASE_REVISION_ENV]: revision },
+    stdin: Buffer.from(JSON.stringify({
+      stateDirectory: directory, operation: "checkpoint", lastRevisions: [],
+      ...(fault === "stale" ? { fence: { epoch, releaseRevision: revision } } : {}),
+    })),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(JSON.parse(child.stdout.toString())).toEqual({
+    outcomes: [],
+    checkpointFailure: fault === "stale" ? "hot-state fence changed during rollback checkpoint"
+      : "rollback checkpoint worker requires a hot-state fence",
+  });
+  expect(fs.existsSync(path.join(directory, "state.sqlite"))).toBe(false);
+});
 
 /** Write tasks through the production store in a child, which exits and
     leaves no connection behind in this process. */
