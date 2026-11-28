@@ -1407,7 +1407,7 @@ export async function registerViewerRuntime(): Promise<void> {
       await (await import("@/lib/pipelines/provisioningJob")).stopProvisioningJobsForDemotion();
       await releaseHosts();
       const { checkpointHotStateRollbackMirrorsInWorker } = await import("@/lib/state/durability");
-      const revisions = await viewerLoopMonitor.run("state.rollback-checkpoint", () => checkpointHotStateRollbackMirrorsInWorker(hotStateDirectory));
+      const revisions = await viewerLoopMonitor.run("state.rollback-checkpoint", () => checkpointHotStateRollbackMirrorsInWorker(hotStateDirectory, request));
       acknowledgeHotStateFence(hotStateDirectory, request, revisions);
     },
     /* A cancelled deployment restores this release's authority but leaves the

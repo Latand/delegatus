@@ -25,6 +25,7 @@ import { RuntimeHostFence } from "../src/runtime-host/runtimeHostFence";
 import { HostCommandViewerDeploymentAdapter } from "../src/runtime-host/deploymentAdapter";
 import { adapterFailureReason } from "../src/runtime-host/deploymentFailureReport";
 import { serveRuntimeHost } from "../src/runtime-host/socket";
+import { processIdentityStatus } from "../src/lib/processIdentity";
 import {
   completeHotStatePreparation,
   HOT_STATE_BACKEND,
@@ -38,7 +39,9 @@ import {
 import { flowStateCollectionSeed } from "../src/lib/flows/store";
 import { pipelineStateCollectionSeeds } from "../src/lib/pipelines/store";
 import { workflowStateCollectionSeed } from "../src/lib/workflows/store";
-import { initializeStateCollections } from "../src/lib/state/sqliteStateStore";
+import { initializeStateCollections, readStateImport } from "../src/lib/state/sqliteStateStore";
+import { pipelineEvidenceSchemaReady } from "../src/lib/state/pipelineEvidenceIndex";
+import { importLegacyTasks } from "../src/lib/tasks/store";
 import { VIEWER_CONTROL_TOKEN_ENV } from "../src/lib/mcp/controlEndpoint";
 import { candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease } from "./runtime-host-viewer-adapter";
 import { CANDIDATE_PERFORMANCE_BOUNDS } from "../src/runtime-host/candidatePerformance";
@@ -907,6 +910,7 @@ async function runAction(options: {
 function initializeHotStateFixture(
   state: string,
   candidate: typeof release & { hotStateBackend: typeof HOT_STATE_BACKEND },
+  afterInitialize?: () => void,
 ): void {
   const previousState = process.env.LLV_STATE_DIR;
   const previousRevision = process.env[HOT_STATE_RELEASE_REVISION_ENV];
@@ -920,6 +924,7 @@ function initializeHotStateFixture(
       ...pipelineStateCollectionSeeds(),
       workflowStateCollectionSeed(),
     ]);
+    afterInitialize?.();
   } finally {
     if (previousState === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = previousState;
@@ -1030,6 +1035,165 @@ function sqliteCandidate(revision: string, releaseId: string) {
     },
   };
 }
+
+function pipelineEvidenceTriggers(db: Database) {
+  return db.query<{ name: string; sql: string }, []>(
+    "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name GLOB 'pipeline_evidence_*' ORDER BY name",
+  ).all();
+}
+
+function installIncumbentEvidenceSchema(db: Database): void {
+  db.exec(`
+    DROP TRIGGER pipeline_evidence_insert;
+    DROP TRIGGER pipeline_evidence_update;
+    DROP TRIGGER pipeline_evidence_delete;
+    DROP TRIGGER pipeline_stage_authority_before_insert;
+    DROP TRIGGER pipeline_stage_authority_update;
+    DROP TABLE pipeline_stage_authority;
+    DROP TABLE pipeline_stage_authority_lane_scopes;
+  `);
+  db.exec(fs.readFileSync(path.join(root, "scripts/fixtures/pipeline-evidence-before-4553.sql"), "utf8"));
+}
+
+test.each(["before target publication", "through candidate activation"] as const)(
+  "promotion across the pipeline evidence schema change %s",
+  async (boundary) => {
+    const stopBeforeTarget = boundary === "before target publication";
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-older-evidence-promotion-"));
+    mirrorSandboxes.push(sandbox);
+    const incumbent = { ...sqliteIncumbent, revision: "c38535d43308f13c59e47b6f225e6e55e84beb72" };
+    const candidate = sqliteCandidate("6".repeat(40), "deploy-evidence-upgrade");
+    const owner = { pid: 2_147_483_647, startIdentity: null, bootEpoch: null };
+    expect(processIdentityStatus(owner)).toBe("dead");
+    const revisions = { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 };
+    let oldTriggers: ReturnType<typeof pipelineEvidenceTriggers>;
+    let newTriggers: ReturnType<typeof pipelineEvidenceTriggers>;
+
+    const assertCheckpoint = (state: string) => {
+      expect(readHotStateAuthority(state)).toMatchObject({
+        mode: "sqlite", releaseRevision: candidate.revision,
+        checkpoint: { acknowledgedAt: expect.any(String), revisions },
+      });
+      for (const filename of ["flows.json", "pipelines.json", "pipelines-archive.json", "workflows.json"]) {
+        expect(JSON.parse(fs.readFileSync(path.join(state, filename), "utf8"))).toMatchObject({ _sqliteRevision: 0 });
+      }
+      const database = path.join(state, "state.sqlite");
+      using db = new Database(database, { readonly: true });
+      expect(pipelineEvidenceTriggers(db)).toEqual(oldTriggers);
+      expect(db.query("SELECT collection FROM state_leases").all()).toEqual([]);
+      expect(readStateImport(database, "tasks")).toMatchObject({
+        mirrorRevision: expect.any(Number),
+        mirrorSha256: new Bun.CryptoHasher("sha256").update(fs.readFileSync(path.join(state, "tasks.json"))).digest("hex"),
+      });
+    };
+
+    const result = await runAction({
+      action: "promote",
+      input: { candidate },
+      sandbox,
+      preserveSandbox: true,
+      environment: {
+        LLV_HOT_STATE_ACTIVATION_TIMEOUT_MS: "8000",
+        LLV_HOT_STATE_ACTIVATION_POLL_MS: "5",
+        ...(stopBeforeTarget ? { NODE_ENV: "test", LLV_TEST_EXIT_AFTER_HOT_STATE_AUTHORITY: "1" } : {}),
+      },
+      setupState: (state) => {
+        const tasks = path.join(state, "tasks.json");
+        initializeHotStateFixture(state, incumbent, () => {
+          fs.writeFileSync(tasks, JSON.stringify({ tasks: [] }));
+          expect(importLegacyTasks(tasks)).toMatchObject({ state: "imported" });
+        });
+        expect(fs.statSync(tasks).isDirectory()).toBe(true);
+        publishHotStateAuthority(state, "sqlite", incumbent.revision, { activationOwner: owner });
+        for (const filename of ["flows.json", "pipelines.json", "pipelines-archive.json", "workflows.json"]) {
+          expect(fs.existsSync(path.join(state, filename))).toBe(false);
+        }
+        using db = new Database(path.join(state, "state.sqlite"));
+        newTriggers = pipelineEvidenceTriggers(db);
+        installIncumbentEvidenceSchema(db);
+        oldTriggers = pipelineEvidenceTriggers(db);
+        expect(oldTriggers).toHaveLength(3);
+        expect(oldTriggers).not.toEqual(newTriggers);
+        expect(pipelineEvidenceSchemaReady(db)).toBe(false);
+      },
+      observe: stopBeforeTarget ? undefined : async (state, child) => {
+        const targetFile = path.join(state, "viewer-release.json");
+        const exited = child.exited.then(() => true);
+        while (JSON.parse(fs.readFileSync(targetFile, "utf8")).revision !== candidate.revision) {
+          if (await Promise.race([exited, Bun.sleep(5).then(() => false)])) return;
+        }
+        assertCheckpoint(state);
+        const activation = Bun.spawn([process.execPath, "-e", `
+          import { openStateMutationActivation } from "./src/lib/state/stateMutationBarrier";
+          import { establishHotStateCutoverBoundary, initializeHotStateStoresAtStartup } from "./src/lib/viewerInstrumentation";
+          import { markHotStateActivationReady } from "./src/lib/state/hotStateAuthority";
+          import { viewerReleaseOwnsTraffic } from "./src/lib/viewerReleaseTraffic";
+          openStateMutationActivation();
+          const boundary = await establishHotStateCutoverBoundary(viewerReleaseOwnsTraffic);
+          const authority = await initializeHotStateStoresAtStartup(boundary);
+          markHotStateActivationReady(process.env.LLV_STATE_DIR!, authority!);
+        `], {
+          cwd: root,
+          env: { ...process.env, LLV_STATE_DIR: state, LLV_VIEWER_DEPLOY_TARGET: targetFile,
+            PORT: new URL(candidate.endpoint).port,
+            [HOT_STATE_RELEASE_REVISION_ENV]: candidate.revision },
+          stdout: "ignore",
+          stderr: "pipe",
+        });
+        const [code, stderr] = await Promise.all([activation.exited, new Response(activation.stderr).text()]);
+        expect(code, stderr).toBe(0);
+      },
+      dockerScript: liveIncumbentDocker,
+    });
+
+    if (stopBeforeTarget) {
+      expect(result.code, result.stderr).toBe(86);
+      expect(result.target).toEqual(incumbent);
+      assertCheckpoint(result.state);
+    } else {
+      expectAdapterSuccess(result);
+      expect(result.target).toEqual(candidate);
+      expect(result.authority?.activationReadyAt).toEqual(expect.any(String));
+      using db = new Database(path.join(result.state, "state.sqlite"), { readonly: true });
+      expect(pipelineEvidenceTriggers(db)).toEqual(newTriggers!);
+      expect(pipelineEvidenceSchemaReady(db)).toBe(true);
+    }
+  },
+  20_000,
+);
+
+test.each([
+  ["missing", "DELETE FROM state_collections WHERE collection = 'flows'"],
+  ["incompatible version", "UPDATE state_collections SET schema_version = 999 WHERE collection = 'flows'"],
+  ["incompatible migration", "UPDATE state_collections SET migration_id = 'other' WHERE collection = 'flows'"],
+])("promotion refuses a %s hot-state marker without acknowledging the fence", async (_fault, sql) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-incompatible-marker-"));
+  mirrorSandboxes.push(sandbox);
+  const result = await runAction({
+    action: "promote",
+    input: { candidate: sqliteCandidate("6".repeat(40), "deploy-invalid-marker") },
+    sandbox,
+    preserveSandbox: true,
+    setupState: (state) => {
+      initializeHotStateFixture(state, sqliteIncumbent);
+      using db = new Database(path.join(state, "state.sqlite"));
+      db.exec(sql!);
+    },
+    dockerScript: liveIncumbentDocker,
+  });
+
+  expect(result.code).toBe(1);
+  expect(adapterFailureReason(result.stderr)).toBe(
+    `hot-state fence checkpoint for release ${sqliteIncumbent.revision.slice(0, 12)} failed: `
+      + "missing or incompatible flows SQLite marker during rollback checkpoint",
+  );
+  expect(result.target).toEqual(sqliteIncumbent);
+  expect(result.authority).toMatchObject({ mode: "sqlite", releaseRevision: sqliteIncumbent.revision });
+  expect(result.authority?.checkpoint).toBeUndefined();
+  expect(fs.existsSync(path.join(result.state, "flows.json"))).toBe(false);
+  using db = new Database(path.join(result.state, "state.sqlite"), { readonly: true });
+  expect(db.query("SELECT collection FROM state_leases").all()).toEqual([]);
+});
 
 test("promote that never sees hot-state activation fails with a named reason", async () => {
   const candidate = sqliteCandidate("5".repeat(40), "deploy-1216-never");

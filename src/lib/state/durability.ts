@@ -10,6 +10,7 @@ import { databaseFileIdentity, databaseSwapMarker } from "./currentDatabase";
 import { fsyncPath, writeJsonDurably } from "./durableJson";
 import { PIPELINE_REFERENCE_TRIGGERS } from "./pipelineControllerReferences";
 import { describeSchemaCompileFailure, IncompatibleSchemaError, schemaCompileFailure, sqliteRuntimeVersion } from "./schemaCompatibility";
+import type { HotStateAuthority } from "./hotStateAuthority";
 
 /**
  * The state databases survive a crash (#1870 slice 10,
@@ -1148,6 +1149,7 @@ export interface BackupWorkerRequest {
   stateDirectory: string;
   lastRevisions: [string, string][];
   operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery";
+  fence?: Pick<HotStateAuthority, "epoch" | "releaseRevision">;
   revision?: string;
   owner?: import("@/lib/processIdentity").ProcessIdentity;
 }
@@ -1224,8 +1226,14 @@ export async function checkStateDatabasesInWorker(stateDirectory: string, onData
 
 /** Rollback mirrors can contain retained history. Their encoding and fsync
     run in the leased worker while the Viewer remains able to acknowledge. */
-export async function checkpointHotStateRollbackMirrorsInWorker(stateDirectory: string, timeoutMs = 10_000) {
-  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "checkpoint" }, { timeoutMs });
+export async function checkpointHotStateRollbackMirrorsInWorker(
+  stateDirectory: string,
+  { epoch, releaseRevision }: Pick<HotStateAuthority, "epoch" | "releaseRevision">,
+  timeoutMs = 10_000,
+) {
+  const response = await runDurabilityWorker({
+    stateDirectory, lastRevisions: [], operation: "checkpoint", fence: { epoch, releaseRevision },
+  }, { timeoutMs });
   if (response.checkpointFailure) throw new Error(response.checkpointFailure);
   if (!response.checkpoint) throw new Error("the checkpoint worker returned no revisions");
   return response.checkpoint;

@@ -1258,7 +1258,7 @@ async function checkpointHotStateFence(
        so the barrier (#1905) admits the mirror writes — and only these. */
     const remaining = deadline - Date.now() - 2_000; // Reserve helper cleanup.
     if (remaining <= 0) throw new Error("hot-state checkpoint exhausted its quiescence deadline");
-    const revisions = await checkpointHotStateRollbackMirrorsInWorker(stateDir, Math.min(10_000, remaining))
+    const revisions = await checkpointHotStateRollbackMirrorsInWorker(stateDir, request, Math.min(10_000, remaining))
       .catch((error: unknown) => {
         throw new Error(`hot-state fence checkpoint for release ${revision.slice(0, 12)} failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
       });
