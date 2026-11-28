@@ -2472,10 +2472,12 @@ export function defaultPipelinePorts(
       // in a contiguous retained journal tail through a fixed current cursor,
       // with neither a first-message receipt nor a native turn after it.
       const snapshot = await readRuntimeSnapshot(client, "metadata");
-      let after = Math.max(snapshot.retentionFloorSeq, snapshot.snapshotSeq - 4_096);
+      // The admission may precede the newest page while remaining retained.
+      // Scan from the durable floor so retry safety uses the original proof.
+      let after = snapshot.retentionFloorSeq;
       let admitted = false;
       let covered = after === snapshot.snapshotSeq;
-      for (let page = 0; page < 64 && !covered; page += 1) {
+      while (!covered) {
         const replay = await client.events(after, signal);
         if (replay.reset || replay.events.length === 0) return false;
         for (const event of replay.events) {

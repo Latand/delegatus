@@ -342,6 +342,7 @@ test.each([
     "pre-host-writer", "waiter-refused", "waiter-permitted", "waiter-exited-without-cleanup", "native-turn", "compacted-prehost"].map(delivery => ({ explicit, delivery, cut: "setup" }))),
   { explicit: true, delivery: "writer-cut", cut: "setup" },
   { explicit: false, delivery: "writer-cut-after-refusal", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-retained-history", cut: "setup" },
   { explicit: true, delivery: "writer-cut-dispatch", cut: "setup" },
   { explicit: true, delivery: "writer-cut-late-permit", cut: "setup" },
   { explicit: true, delivery: "writer-cut-failed", cut: "setup" },
@@ -464,6 +465,18 @@ test.each([
       retainFirstMessage(f.journal, active.launchId, active.conversationId, "Review");
       expect(f.journal.operationResult(`spawn_message_${active.launchId}`)?.receipt.status).toBe("uncertain");
     }
+    if (delivery === "writer-cut-retained-history") {
+      const admission = f.journal.replay(0).events.find(event => event.scope.type === "operation"
+        && event.scope.id === active.launchId && event.producer.kind === "viewer-command");
+      expect(admission).toBeDefined();
+      for (let n = 0; n < 4_100; n++) f.journal.append({ scope: { type: "operation", id: "unrelated-retained-history" },
+        kind: "fixture-marker", payload: { n } });
+      const snapshot = f.journal.snapshot();
+      expect(snapshot.retentionFloorSeq).toBe(0);
+      expect(snapshot.snapshotSeq - admission!.seq).toBeGreaterThan(4_096);
+      expect(f.journal.replay(snapshot.snapshotSeq - 4_096).events.some(event => event.seq === admission!.seq)).toBe(false);
+      expect(f.journal.operationResult(active.launchId)?.receipt.status).toBe("failed");
+    }
     if (delivery === "compacted-prehost") f.client.operationStatus = async () => null;
     if (delivery === "native-turn") {
       f.journal.append({ scope: { type: "session", id: active.conversationId }, kind: "turn-started",
@@ -549,7 +562,7 @@ test.each([
     expect(sdk.calls()).toBe(retryCalls);
     if (interruptedRetirement || ["absent", "pending-reservation", "unbound-reservation", "killed-owner", "killed-owner-starting",
       "pre-host-writer", "compacted-prehost", "waiter-refused", "waiter-exited-without-cleanup",
-      "writer-cut", "writer-cut-after-refusal", "writer-cut-failed"].includes(delivery)) {
+      "writer-cut", "writer-cut-after-refusal", "writer-cut-retained-history", "writer-cut-failed"].includes(delivery)) {
       expect(answer.isError, JSON.stringify(answer)).not.toBe(true);
       expect(f.row().cursor!.state).toBe("pending");
       expect(f.row().runs[0]!.attempts[1]).toMatchObject({ n: 2, state: "failed", launchId: active.launchId });

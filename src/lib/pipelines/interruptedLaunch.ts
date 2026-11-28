@@ -112,11 +112,14 @@ export async function prepublicationStageJournalProof(
     || session.host !== "dead" || session.turn !== "idle")) return false;
 
   const snapshot = await readRuntimeSnapshot(client, "metadata");
-  let cursor = Math.max(snapshot.retentionFloorSeq, snapshot.snapshotSeq - 4_096);
+  // Admission can be much older than the newest page while still retained.
+  // Start at the journal's durable retention boundary and page the full
+  // contiguous history so the original admission remains provable.
+  let cursor = snapshot.retentionFloorSeq;
   let beforeAdmission = cursor === 0;
   let admitted = false;
   let first = true;
-  for (let page = 0; page < 64 && cursor < snapshot.snapshotSeq; page++) {
+  while (cursor < snapshot.snapshotSeq) {
     const previous = cursor;
     const replay = await client.events(cursor, signal);
     if (replay.reset || !replay.events.length || signal.aborted) return false;
