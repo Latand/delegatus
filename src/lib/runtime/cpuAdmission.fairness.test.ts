@@ -184,10 +184,12 @@ test("V2 and current connections preserve legacy rows and spacing while each cla
   expect(upgraded.slice(columns.length)).toMatchObject([
     { name: "linux_poll", type: "TEXT", notnull: 0, dflt_value: null },
     { name: "aging", type: "INTEGER", notnull: 1, dflt_value: "0" },
+    { name: "gate_cap", type: "INTEGER", notnull: 0, dflt_value: null },
   ]);
   const reopened = new V2CpuAdmissionQueue(f.file, () => clock, GAP, T, Infinity);
   cleanup.push(() => reopened.close());
   f.priority("normal", "normal"); old.check("normal", true, f.owner, false, f.source("normal"), true);
+  expect(f.db.query("SELECT gate_cap FROM tickets WHERE key = 'normal'").get()).toEqual({ gate_cap: null });
   f.at(T); clock = T;
   f.priority("urgent", "high"); f.check("urgent");
   const rows = f.rows();

@@ -520,7 +520,7 @@ function legacyLinuxGateRunning(queue: CpuAdmissionQueue): boolean {
 }
 /** A held slot without a matching cap lock belongs to the older protocol
  * (or to the hand-run gate). Let it finish before sharing the pool. */
-function fullSlotLimit(queue: CpuAdmissionQueue, ownSlot?: string): number | "legacy-drain" | undefined {
+function probeSlots(queue: CpuAdmissionQueue, ownSlot?: string): { busy: number; cap: number; checkLegacy: boolean } {
   let cap = configuredSlots;
   let busy = 0;
   const gates = queue.activeGateSlots();
@@ -530,7 +530,7 @@ function fullSlotLimit(queue: CpuAdmissionQueue, ownSlot?: string): number | "le
       if (cpuOwnerStatus(JSON.parse(gate.owner)) === "dead") queue.releaseGateSlot(gate.key, gate.owner);
       else { busy++; cap = Math.min(cap, gate.cap); }
     }
-    return busy >= cap ? cap : undefined;
+    return { busy, cap, checkLegacy: false };
   }
   const markedSlots = new Set<string>();
   const heldMarkers = new Set<string>();
@@ -551,8 +551,8 @@ function fullSlotLimit(queue: CpuAdmissionQueue, ownSlot?: string): number | "le
   for (const file of files) {
     const match = /^llv-heavy-gate\.slot([1-9]\d*)\.lock$/.exec(file);
     if (match && match[1] !== ownSlot && locked(file)) {
-      if (!markedSlots.has(match[1]!)) return 1;
-      if (++busy >= cap) return cap;
+      if (!markedSlots.has(match[1]!)) return { busy: 1, cap: 1, checkLegacy: false };
+      if (++busy >= cap) return { busy, cap, checkLegacy: false };
     }
   }
   // The held cap lock is the lifetime proof for a current holder's queue
@@ -560,8 +560,7 @@ function fullSlotLimit(queue: CpuAdmissionQueue, ownSlot?: string): number | "le
   // A final claimant's provisional marker is excluded by ownSlot above.
   const transitioned = gates.some(gate => gate.slot !== null && gate.key.startsWith(transitionedGatePrefix) &&
     heldMarkers.has(capLock(gate.slot, gate.cap)));
-  if (!transitioned && process.platform === "linux" && queue.lastAdmission() !== null && legacyLinuxGateRunning(queue)) return "legacy-drain";
-  return undefined;
+  return { busy, cap, checkLegacy: !transitioned && process.platform === "linux" };
 }
 const cancel = () => {
   // Dead command owners are reaped by the next successful queue check if
@@ -584,14 +583,23 @@ async function serveQueue(queue: CpuAdmissionQueue) {
     const reason = await pressure.check();
     // Sampling yields: the command must still own its ticket before a write.
     checkOwner();
+    if (mode === "--claim" && !claimSlot) {
+      const wait = queue.check(key!, !reason, owner, true, priority, true);
+      return { reason, wait, slotBlocked: false };
+    }
     // Mark this as a gate ticket in both modes. The queue applies its durable
     // pressure bound, and the shell takes a slot before calling --claim.
-    const gateSlot = mode === "--claim" && claimSlot ? {
-      lastBeforeProbe: queue.lastAdmission(), slot: portable ? null : Number(claimSlot), cap: configuredSlots,
-    } : undefined;
-    if (gateSlot && fullSlotLimit(queue, claimSlot) !== undefined) return { reason, wait: null, slotBlocked: true };
+    const lastBeforeProbe = queue.lastAdmission();
+    const capacity = probeSlots(queue, claimSlot);
+    const full = capacity.busy >= capacity.cap;
+    const legacyBlocks = () => capacity.checkLegacy && queue.lastAdmission() !== null && legacyLinuxGateRunning(queue);
+    if (mode === "--claim" && (full || legacyBlocks())) return { reason, wait: null, slotBlocked: true };
     checkOwner();
-    const wait = queue.check(key!, !reason, owner, mode === "--claim", priority, true, gateSlot);
+    const gate = {
+      lastBeforeProbe, cap: configuredSlots, occupiedSlots: full ? undefined : capacity.busy,
+      slot: claimSlot ? (portable ? null : Number(claimSlot)) : undefined,
+    };
+    const wait = queue.check(key!, !reason, owner, mode === "--claim", priority, true, gate);
     if (mode === "--wait" && process.env.LLV_GATE_RECORD_WAIT_ONLY &&
       queue.waitingGateTickets().some(ticket => ticket.key === key)) {
       try {
@@ -616,7 +624,10 @@ async function serveQueue(queue: CpuAdmissionQueue) {
         }
       } catch { /* A lost proof remains conservative: the old holder must drain. */ }
     }
-    return { reason, wait, slotBlocked: false };
+    // Legacy observation needs the waiter's registered ticket. Final claims
+    // repeat all capacity checks while holding the shared claim lock.
+    const cap = mode === "--wait" && !wait ? (full ? capacity.cap : legacyBlocks() ? "legacy-drain" as const : undefined) : undefined;
+    return { reason, wait, slotBlocked: false, cap };
   };
   if (mode === "--claim") {
     const { reason, wait, slotBlocked } = await lockWait(check);
@@ -625,14 +636,13 @@ async function serveQueue(queue: CpuAdmissionQueue) {
   } else {
     let shown = "";
     for (;;) {
-      const { reason, wait } = await lockWait(check);
+      const { reason, wait, cap } = await lockWait(check);
       let text;
       if (wait) {
         text = wait.heldBy === "pressure" && reason && !wait.stalledMs
           ? `${reason} · ${ordinal(wait.position)} in CPU queue · waited ${Math.floor(wait.waitedMs / 60_000)} min`
           : cpuQueueDetail(wait.position, wait.waitedMs, wait.stalledMs, wait.priority, wait.heldBy);
       } else {
-        const cap = await lockWait(() => fullSlotLimit(queue));
         if (cap === undefined) break;
         const { waitedMs, stalledMs } = queue.slotWait(key!);
         if (cap === "legacy-drain" && waitedMs > CPU_QUEUE_MAX_WAIT_MS + CPU_QUEUE_STALE_GRACE_MS) {

@@ -111,6 +111,7 @@ function linuxPollAge(row: Ticket, clock: LinuxGatePoll | null): number | null {
   return Number.isFinite(ms) && ms >= 0 && ms <= clock.ms ? clock.ms - ms : null;
 }
 type GateSlot = { slot: number | null; cap: number };
+type GateCheck = { cap: number; slot?: number | null; lastBeforeProbe: number | null; occupiedSlots?: number };
 type ActiveGateSlot = GateSlot & { key: string; owner: string };
 /** The queue judges owners with these; `log` receives one line for each ticket
  * it removes or passes over because of its owner. */
@@ -145,8 +146,8 @@ export function inheritedCpuSlot(env = process.env): CpuSlotLease | null {
   try {
     const lease = JSON.parse(env.LLV_GATE_SLOT_LEASE ?? "null") as CpuSlotLease | null;
     if (!lease || typeof lease.slot !== "string" || !path.isAbsolute(lease.slot) || !lease.owner || !Number.isSafeInteger(lease.owner.pid) || lease.owner.pid < 1) return null;
-    const match = /^llv-heavy-gate\.slot([1-9]\d*)\.lock$/.exec(path.basename(lease.slot));
-    if (!match || Number(match[1]) > Number(env.LLV_GATE_SLOTS ?? 6)
+    // The cap applies to new admissions. This slot is already counted.
+    if (!/^llv-heavy-gate\.slot[1-9]\d*\.lock$/.test(path.basename(lease.slot))
       || fs.realpathSync(path.dirname(lease.slot)) !== fs.realpathSync(env.LLV_GATE_LOCK_DIR ?? "/var/tmp")) return null;
     const context = signalSandboxContext(env);
     const proc = context?.hostProc ?? "/proc";
@@ -254,7 +255,7 @@ export class CpuAdmissionQueue {
         const columns = new Set(this.db.query<{ name: string }, []>("PRAGMA table_info(tickets)").all().map(row => row.name));
         const cutoverColumns = new Set(this.db.query<{ name: string }, []>("PRAGMA table_info(legacy_gate_cutover)").all().map(row => row.name));
         return triggers.has("legacy_gate_retired") && triggers.has("tickets_linux_poll_reset") && triggers.get("tickets_fifo") === TICKETS_FIFO && triggers.get("tickets_poll") === TICKETS_POLL
-          && ["priority", "source", "low_pressure", "aging", "fifo_seq", "linux_poll"].every(name => columns.has(name)) && cutoverColumns.has("admission");
+          && ["priority", "source", "low_pressure", "aging", "fifo_seq", "linux_poll", "gate_cap"].every(name => columns.has(name)) && cutoverColumns.has("admission");
       };
       if (!schemaReady()) {
         const opened = this.now();
@@ -304,6 +305,9 @@ export class CpuAdmissionQueue {
             this.db.exec("ALTER TABLE tickets ADD COLUMN fifo_seq INTEGER");
             this.db.exec("UPDATE tickets SET fifo_seq = seq");
           }
+          // An older wrapper leaves this NULL and retains its place under the
+          // ordering it knows. Only a waiter with a known cap can be skipped.
+          if (!columns.some(column => column.name === "gate_cap")) this.db.exec("ALTER TABLE tickets ADD COLUMN gate_cap INTEGER");
           this.db.exec("CREATE TABLE IF NOT EXISTS ticket_order (id INTEGER PRIMARY KEY CHECK (id = 1), next INTEGER NOT NULL)");
           if (!this.db.query("SELECT 1 FROM ticket_order WHERE id = 1").get()) {
             const next = this.db.query<{ next: number }, []>("SELECT COALESCE(MAX(fifo_seq), 0) + 1 AS next FROM tickets").get()!.next;
@@ -381,7 +385,7 @@ export class CpuAdmissionQueue {
     const elapsed = now - Math.max(headSince + this.maxWaitMs, last ?? 0);
     return elapsed > CPU_QUEUE_STALE_GRACE_MS ? elapsed : undefined;
   }
-  /** A ready command stays at the head while its outer slot is unavailable. */
+  /** An unavailable slot holds a command without changing its FIFO age. */
   slotWait(key: string): { waitedMs: number; stalledMs?: number } {
     const row = this.db.query<{ since: number; last: number | null }, [string]>(
       "SELECT since, last FROM tickets CROSS JOIN admission WHERE key = ? AND admission.id = 1",
@@ -537,7 +541,7 @@ export class CpuAdmissionQueue {
     }).immediate();
   }
   check(key: string, pressureAllows: boolean, owner?: ProcessIdentity, consume = true, source?: CpuPrioritySource, requireLowPressure = false,
-    gateSlot?: GateSlot & { lastBeforeProbe: number | null }, urgentStage?: UrgentStageDecision): CpuQueueWait | null {
+    gate?: GateCheck, urgentStage?: UrgentStageDecision): CpuQueueWait | null {
     // Process probes and reads of the task database must not hold this
     // queue's writer. Re-read the rows under the lock and match observations
     // by their exact owner/binding and observed rank. Peers may poll or reorder
@@ -628,6 +632,9 @@ export class CpuAdmissionQueue {
       }
       this.db.query("UPDATE tickets SET aging = 1 WHERE key = ? AND aging = 0").run(key);
       this.db.query("UPDATE tickets SET low_pressure = ? WHERE key = ? AND low_pressure IS NOT ?").run(requireLowPressure ? 1 : 0, key, requireLowPressure ? 1 : 0);
+      if (gate) {
+        this.db.query("UPDATE tickets SET gate_cap = ? WHERE key = ? AND gate_cap IS NOT ?").run(gate.cap, key, gate.cap);
+      }
       if (source) {
         const binding = JSON.stringify(source);
         this.db.query("UPDATE tickets SET source = ? WHERE key = ? AND source IS NOT ?").run(binding, key, binding);
@@ -685,18 +692,22 @@ export class CpuAdmissionQueue {
       // older pressure-only shells, which cannot act on an expired hold.
       const passLegacyGates = key.startsWith(BOUNDED_GATE_PREFIX) && budget === 0;
       const gateFilter = passLegacyGates ? `AND (low_pressure = 0 OR key GLOB '${BOUNDED_GATE_PREFIX}*')` : "";
-      const counted = `${lane} AND key NOT GLOB '${ACTIVE_GATE_PREFIX}*' ${gateFilter} AND (${agedClass} < ? OR (${agedClass} = ? AND fifo_seq <= ?)) AND (? = 0 OR low_pressure = 0 OR key = ?) AND key NOT IN (SELECT key FROM suspended) AND key NOT IN (SELECT key FROM stage_admissions)`;
-      const args: [number, number, number, number, number, number, number, number, string] = [now, this.maxWaitMs, effectiveClass, now, this.maxWaitMs, effectiveClass, ticket.fifo_seq, passesLowPressure, key];
+      const last = this.lastAdmission();
+      const slotObservationChanged = gate !== undefined && gate.lastBeforeProbe !== last;
+      // A waiter with a full cap keeps its ticket and is counted again as soon
+      // as capacity returns. Equal-cap peers always keep their existing order.
+      const fullThrough = gate && !slotObservationChanged ? Math.min(gate.occupiedSlots ?? 0, gate.cap - 1) : 0;
+      const counted = `${lane} AND key NOT GLOB '${ACTIVE_GATE_PREFIX}*' ${gateFilter} AND (gate_cap IS NULL OR gate_cap > ?) AND (${agedClass} < ? OR (${agedClass} = ? AND fifo_seq <= ?)) AND (? = 0 OR low_pressure = 0 OR key = ?) AND key NOT IN (SELECT key FROM suspended) AND key NOT IN (SELECT key FROM stage_admissions)`;
+      const args: [number, number, number, number, number, number, number, number, number, string] =
+        [fullThrough, now, this.maxWaitMs, effectiveClass, now, this.maxWaitMs, effectiveClass, ticket.fifo_seq, passesLowPressure, key];
       const ahead = this.db.query<{ n: number }, typeof args>(`SELECT COUNT(*) AS n FROM tickets WHERE ${counted}`).get(...args)!;
       const head = this.db.query<{ since: number }, [...typeof args, number, number]>(`SELECT since FROM tickets WHERE ${counted} ORDER BY ${agedClass}, fifo_seq LIMIT 1`).get(...args, now, this.maxWaitMs)!;
       const position = ahead.n;
-      const last = this.lastAdmission();
       const spacing = last === null ? 0 : Math.max(0, last + this.spacingMs - now);
       // The durable wait bound lifts the pressure hold in both lanes.
       // Readiness and claim still require the same queue position and spacing.
-      const slotObservationChanged = gateSlot !== undefined && gateSlot.lastBeforeProbe !== last;
-      const portableSlots = gateSlot?.slot === null ? activeSlots.filter(gate => gate.slot === null) : [];
-      const portableFull = gateSlot?.slot === null && portableSlots.length >= Math.min(gateSlot.cap, ...portableSlots.map(gate => gate.cap));
+      const portableSlots = gate?.slot === null ? activeSlots.filter(active => active.slot === null) : [];
+      const portableFull = gate?.slot === null && portableSlots.length >= Math.min(gate.cap, ...portableSlots.map(active => active.cap));
       const ready = !observationChanged && !slotObservationChanged && !portableFull && position === 1 && spacing === 0;
       const evidence = urgentStage?.evidence;
       const canStartUrgently = ready && !pressureAllows && budget > 0 && consume && evidence?.hasCapacity === true
@@ -711,14 +722,14 @@ export class CpuAdmissionQueue {
           if (!owner && (key.startsWith("stage:") || key.startsWith("workflow:"))) {
             this.db.query("INSERT OR IGNORE INTO stage_admissions VALUES (?)").run(key);
           } else this.cancel(key);
-          if (gateSlot && owner) {
+          if (gate?.slot !== undefined && owner) {
             // Earlier legacy claims are covered by the probe and last check.
             // A later legacy claim sees this head until the owner exits. Its
             // negative FIFO sequence keeps it ahead even when peers age to 0.
             this.db.query(`INSERT INTO tickets (key, since, owner, priority, low_pressure, fifo_seq)
               VALUES (?, ?, ?, -1, 1, -(SELECT next FROM ticket_order WHERE id = 1))`)
               .run(`${ACTIVE_GATE_PREFIX}${key}`, now, JSON.stringify(owner));
-            this.recordGateSlot(`${ACTIVE_GATE_PREFIX}${key}`, gateSlot);
+            this.recordGateSlot(`${ACTIVE_GATE_PREFIX}${key}`, { slot: gate.slot, cap: gate.cap });
             this.db.exec("UPDATE ticket_order SET next = next + 1 WHERE id = 1");
           }
           this.db.query("UPDATE admission SET last = ? WHERE id = 1").run(now);
