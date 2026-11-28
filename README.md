@@ -262,17 +262,93 @@ usage endpoint requires **Direct Anthropic API calls with my subscription** unde
 existing installations with recorded direct usage keep it on.
 
 Voice Delegatus can run its text turns on a connected ChatGPT plan. Connecting
-is optional and the owner does it in the Keys section. For an eligible turn the
-backend sends ChatGPT the call's transcript text, the results of earlier
-registry reads in the call and the selected project context. It also sends
-the context of the call it continues, on a resumed call; with call memory on,
-notes from other earlier calls, which on a resumed call fill what the
-continued call leaves of the same budget, so both can travel together; the
-context of requests sent to the orchestrator during the call that still await
-its report; the instruction of a request that has not been sent and awaits your
-confirmation; the directory of known projects beside the selected one; and the
-output of any configured tool, in the next round of the same turn. It sends no
-image on this path.
+is optional and the owner does it in the Keys section. Eligible text turns use
+the connected account's access token on the owner's API-backend call while plan
+billing remains active. If a plan request fails for a reason eligible for
+fallback, Delegatus resends that same inference input to the API-key
+endpoint and switches the rest of that call to the key, but only when the call
+still allows it and the API-key budget admits the request; later calls start
+from their own billing choice. Policy-denied and account-ineligible responses
+stop before key fallback, including a denial that a concurrent turn of the same
+call recorded first, and then no API-key request is sent. A refused budget also
+sends no API-key request. Other plan errors can fall back when both conditions
+hold. Each plan request carries
+the model and response controls (`store:false`, streaming, no reasoning or
+parallel calls, and automatic tool choice; the answer-only round sets tool
+choice to none), backend instructions and interface language. It defines the
+`delegatus` namespace (description “Voice Delegatus tools”), built-in
+function names, descriptions and strict schemas. An API-key fallback sends
+those tool definitions as flat functions without the namespace wrapper. At
+call start, Delegatus snapshots serving, approved added-tool servers and
+enabled tools; the first request includes each tool's name, server title,
+description and non-strict schema, even when unused, plus added-tool
+instructions. The same definitions go on every later request, including the
+answer-only round. Disabling a tool during the call
+prevents execution while its snapshotted definition remains. If token
+renewal is permitted, OpenAI's sign-in service receives the refresh-token
+grant, client ID, refresh token and target resource. A cold OpenID discovery
+cache can first trigger a public configuration GET; validating an ID token returned by rotation or resuming a
+pending rotation can also fetch the issuer's public signing keys. These GETs
+carry no turn body or credentials. A new token exchange (the token POST) occurs
+only when the access token is within the 60-second refresh window, no rotation
+is pending and the earliest-refresh time allows it. A pending rotation resumes
+by verifying the saved rotation's ID token and sends no token POST, because the
+rotation was already checkpointed. The bounded directory of known project names and
+handles is selected at call start.
+
+Each plan request includes the local date and time, IANA time zone (UTC if
+unknown), elapsed call time, interface language, selected project, and recent
+timestamped call transcript with the latest operator words when transcribed.
+It can include up to six earlier non-private registry reads as summaries,
+arguments and ages. Waiting-report context lists this call's bounded set of
+orchestrator requests still awaiting reports, with handles, project,
+instruction gist, age, progress-report count and whether the orchestrator asked
+back. Confirmation context is the last pending instruction whose confirmation
+remains unexpired when delegation starts. A resumed call includes connection-
+drop timing and a bounded record of earlier dialogue, requests and reports,
+including which speech was heard or unheard and operator turns left
+unanswered. A private-part-omitted marker appears when that history crosses a
+private read, and the saved-history cut excludes the triggering operator turn
+and everything after it. A saved summary of omitted lines is included only
+when call memory is enabled and a usable summary is available and needed.
+Separately, enabled call memory can add up to five eligible summaries from
+same-owner calls in the previous seven days, within a shared 2,400-character
+budget with resumed history. Notes include each call's date and age, duration,
+project names and summary; private material is omitted. A reconnect still sends
+its safe bounded continuation when call memory is off, without the saved
+summary or earlier-call notes.
+
+Later requests repeat this context and replay tool calls with names, scrubbed
+arguments, call references and JSON results when a later plan round is sent.
+Built-in results can carry board, pipeline, agent, prototype-review,
+orchestrator report, action and delivery, clock and timer data. For example,
+`conversation_messages` can add a selected project's paged speaker, timestamp
+and text excerpts, and `orchestrator_messages` can add whole replies. Added
+tools can return text, structured data or errors. When owner access to
+Telegram history is enabled, a successful group listing replay includes group
+titles, identifiers and privacy metadata. A successful message-page replay
+includes its chat title, privacy metadata, page-level edit-reporting flag,
+message text and author details, message IDs, topic and reply-to IDs,
+assistant-origin and edit or truncation flags, timestamps, attachment
+metadata, time zone, date range, oldest stored time and a continuation cursor
+encoding the chat and filters. Refusals can replay their code, reason and
+retry-after time. These fields enter the next request only when the tool
+returns them and another plan round is sent.
+
+A successful Telegram listing or message read, and a private added-tool result
+whose status is `done` or whose content is a string (even on failure), marks
+the call's later delegations with the private-source kind. Within the same
+delegation, that private tool result is replayed to ChatGPT immediately and
+without the private-source notice; the notice first appears on the first
+request of the next delegation. The call
+transcript retains operator speech and withholds affected voice replies;
+private reads are excluded from earlier-read summaries. Earlier-call notes
+also obey the private-history cut. Tool output reaches ChatGPT only when a
+later plan request is sent. An image-returning tool stops the connected-plan
+turn before the next request, including its text result; a blocked private
+history send or hangup can also end the turn before replay. When the tool
+budget runs out, the final request asks for an answer with tools off. This path
+sends text only.
 
 ## License
 
