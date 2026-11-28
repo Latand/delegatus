@@ -1183,10 +1183,11 @@ test.each([
   });
 
   expect(result.code).toBe(1);
-  expect(adapterFailureReason(result.stderr)).toBe(
+  expect(adapterFailureReason(result.stderr)).toStartWith(
     `hot-state fence checkpoint for release ${sqliteIncumbent.revision.slice(0, 12)} failed: `
       + "missing or incompatible flows SQLite marker during rollback checkpoint",
   );
+  expect(adapterFailureReason(result.stderr)).toMatch(/origin=adapter-fallback collection=flows elapsed=\d+ms prior-bytes=unknown outcome=failed$/);
   expect(result.target).toEqual(sqliteIncumbent);
   expect(result.authority).toMatchObject({ mode: "sqlite", releaseRevision: sqliteIncumbent.revision });
   expect(result.authority?.checkpoint).toBeUndefined();
@@ -1283,7 +1284,14 @@ test("hand-over budgets configured past the host deadline still expire inside it
   const result = await runAction({
     action: "promote",
     input: { candidate },
-    setupState: (state) => { initializeHotStateFixture(state, sqliteIncumbent); },
+    setupState: (state) => {
+      initializeHotStateFixture(state, sqliteIncumbent);
+      // Isolate the activation budget. This synthetic host allowance cannot
+      // fit a checkpoint worker plus its reap reserve.
+      publishHotStateAuthority(state, "fencing", sqliteIncumbent.revision, {
+        checkpoint: { acknowledgedAt: "2026-01-01T00:00:00Z", revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
+      });
+    },
     environment: {
       LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS: "3000",
       LLV_HOT_STATE_ACTIVATION_TIMEOUT_MS: "600000",
@@ -1302,6 +1310,28 @@ test("hand-over budgets configured past the host deadline still expire inside it
   expect(waited).not.toBeNull();
   expect(Number(waited![2])).toBeLessThanOrEqual(3);
 }, 30_000);
+
+test("a short host publication allowance refuses before launching a fallback checkpoint worker", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-clamped-checkpoint-"));
+  mirrorSandboxes.push(sandbox);
+  const result = await runAction({
+    action: "promote",
+    input: { candidate: sqliteCandidate("6".repeat(40), "deploy-clamped-checkpoint") },
+    setupState: (state) => { initializeHotStateFixture(state, sqliteIncumbent); },
+    environment: { LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS: "3000" },
+    dockerScript: liveIncumbentDocker,
+    sandbox,
+    preserveSandbox: true,
+  });
+
+  expect(result.code).toBe(1);
+  expect(adapterFailureReason(result.stderr)).toContain("hot-state checkpoint exhausted its quiescence deadline before launch");
+  expect(fs.existsSync(path.join(result.state, "helpers"))).toBe(false);
+  expect(result.releaseSwitchIntentExists).toBe(false);
+  expect(result.target).toEqual(sqliteIncumbent);
+  expect(result.authority).toMatchObject({ mode: "sqlite", releaseRevision: sqliteIncumbent.revision });
+  expect(result.authority?.checkpoint).toBeUndefined();
+});
 
 test("promotion from SQLite to a legacy release checkpoints rollback mirrors first", async () => {
   const current = { ...release, hotStateBackend: HOT_STATE_BACKEND };
@@ -1333,6 +1363,78 @@ test("promotion from SQLite to a legacy release checkpoints rollback mirrors fir
     checkpoint: { revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
   });
 });
+
+test("fallback checkpoint reaps one worker past ten seconds and acknowledges its fence epoch", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-sized-checkpoint-"));
+  mirrorSandboxes.push(sandbox);
+  const preload = path.join(sandbox, "slow-checkpoint.ts");
+  const receipt = path.join(sandbox, "checkpoint-worker.jsonl");
+  const budgetFile = path.join(sandbox, "checkpoint-budget");
+  const releaseFile = path.join(sandbox, "release-checkpoint");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    import path from "node:path";
+    const receipt = ${JSON.stringify(receipt)};
+    const releaseFile = ${JSON.stringify(releaseFile)};
+    if (process.argv[1]?.endsWith("/runtime-host-viewer-adapter.ts")) {
+      let clockMs = 0;
+      Object.defineProperty(performance, "now", { value: () => clockMs });
+      const schedule = globalThis.setTimeout;
+      globalThis.setTimeout = (expire, timeoutMs, ...args) => {
+        if (!new Error().stack?.includes("runDurabilityWorker")) return schedule(expire, timeoutMs, ...args);
+        fs.writeFileSync(${JSON.stringify(budgetFile)}, String(timeoutMs));
+        // Advance the fixture clock once the worker reaches its barrier.
+        // Only this timer fires from the simulated clock.
+        const timer = setInterval(() => {
+          if (!fs.existsSync(receipt + ".ready")) return;
+          clearInterval(timer);
+          clockMs = 11_000;
+          if (timeoutMs <= clockMs) expire(...args);
+          else fs.writeFileSync(releaseFile, "");
+        }, 5);
+        return timer;
+      };
+    }
+    if (process.argv[1]?.endsWith("/stateBackup.worker.ts")) {
+      const authority = JSON.parse(fs.readFileSync(path.join(process.env.LLV_STATE_DIR, "hot-state-authority.json"), "utf8"));
+      fs.appendFileSync(receipt, JSON.stringify({ pid: process.pid, mode: authority.mode, epoch: authority.epoch }) + "\\n");
+      fs.writeFileSync(receipt + ".ready", "");
+      while (!fs.existsSync(releaseFile)) await Bun.sleep(5);
+    }
+  `);
+  const candidate = { ...sqliteCandidate("3".repeat(40), "deploy-sized-checkpoint"), hotStateBackend: undefined };
+  const result = await runAction({
+    action: "promote",
+    input: { candidate },
+    sandbox,
+    preserveSandbox: true,
+    environment: { BUN_OPTIONS: `--preload=${preload}` },
+    setupState: (state) => {
+      initializeHotStateFixture(state, sqliteIncumbent);
+      for (const [file, bytes] of Object.entries({
+        "flows.json": 2_600_000, "pipelines.json": 11_900_000,
+        "pipelines-archive.json": 108_157_821, "workflows.json": 1_400,
+      })) {
+        const mirror = path.join(state, file);
+        fs.writeFileSync(mirror, "");
+        fs.truncateSync(mirror, bytes);
+      }
+    },
+    dockerScript: "#!/bin/sh\nexit 1\n",
+  });
+
+  const workers = fs.readFileSync(receipt, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  expect(workers).toEqual([{ pid: expect.any(Number), mode: "fencing", epoch: 2 }]);
+  expect(() => process.kill(workers[0].pid, 0)).toThrow("ESRCH");
+  expect(fs.readdirSync(path.join(result.state, "helpers"))).toEqual([]);
+  expectAdapterSuccess(result);
+  expect(fs.readFileSync(budgetFile, "utf8")).toBe("25000");
+  expect(result.target).toEqual(candidate);
+  expect(result.authority).toMatchObject({
+    mode: "legacy", epoch: workers[0].epoch + 1, releaseRevision: candidate.revision,
+    checkpoint: { revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
+  });
+}, 40_000);
 
 /** A deployed package tree as the successor generation's own image carries it.
     `node_modules` is a symlink so staging copies the link, not 33k files. */
@@ -1887,7 +1989,7 @@ exit 1
   expect(lines.at(-1)).toBe("line-230");
 });
 
-test("rollback starts and health-checks the retained release before switching the stable target", async () => {
+test("rollback publishes the stable target before starting and health-checking the retained release", async () => {
   let probes = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -1930,7 +2032,11 @@ set -eu
 printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
 if [ "$1 $2" = "container inspect" ]; then exit 0; fi
 if [ "$1" = "inspect" ]; then printf 'running\n'; exit 0; fi
-if [ "$1" = "start" ]; then exit 0; fi
+if [ "$1" = "start" ]; then
+  grep -q '"container":"viewer-rollback"' "$LLV_STATE_DIR/viewer-release.json"
+  grep -q '"mode":[[:space:]]*"legacy"' "$LLV_STATE_DIR/hot-state-authority.json"
+  exit 0
+fi
 exit 1
 `,
     });
@@ -1949,6 +2055,177 @@ exit 1
     server.stop(true);
   }
 });
+
+test.each([
+  "fresh", "failed-next", "failed-prepare", "failed-preload", "failed-bare", "outgoing-fenced",
+  "healthy-with-fence-log", "fence-log-with-503", "unrelated-500", "changed-fence-during-http",
+  "changed-fence", "changed-target", "changed-container", "changed-generation",
+  "changed-fence-during-inspect", "changed-target-during-reinspect", "changed-fence-during-restart", "logs-unavailable", "unverifiable",
+] as const)(
+  "rollback handles an incumbent with %s startup evidence", async (scenario) => {
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-fenced-incumbent-"));
+    mirrorSandboxes.push(sandbox);
+    const state = path.join(sandbox, "state");
+    const bootFile = path.join(state, "incumbent-boot.json");
+    const fixture = path.join(sandbox, "docker.fixture.ts");
+    const id = "b".repeat(64);
+    const bootFailure = "hot-state cutover cannot replace an active rollback fence";
+    const server = Bun.serve({ hostname: "127.0.0.2", port: 0, fetch(request) {
+      const boot = fs.existsSync(bootFile) ? JSON.parse(fs.readFileSync(bootFile, "utf8")) : null;
+      const pathname = new URL(request.url).pathname;
+      if (!boot?.ready && scenario !== "healthy-with-fence-log") {
+        if (scenario === "changed-fence-during-http" && pathname === "/" && readHotStateAuthority(state)?.mode === "sqlite") {
+          publishHotStateAuthority(state, "fencing", sqliteIncumbent.revision);
+        }
+        const status = scenario === "fence-log-with-503" ? 503 : 500;
+        return new Response(scenario === "unrelated-500" ? "Internal Server Error" : bootFailure, { status });
+      }
+      if (pathname === "/api/runtime/deployments/capabilities/v1") {
+        return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
+      }
+      if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
+      return new Response('<script src="/_next/static/app.js"></script>');
+    } });
+    try {
+      const previous = { ...sqliteIncumbent, endpoint: server.url.origin };
+      const candidate = sqliteCandidate("3".repeat(40), "deploy-fenced-incumbent");
+      fs.writeFileSync(fixture, `
+        import fs from "node:fs";
+        const [action, subcommand, ...args] = process.argv.slice(2);
+        const state = process.env.LLV_STATE_DIR;
+        const file = state + "/incumbent-boot.json";
+        const authorityFile = state + "/hot-state-authority.json";
+        const targetFile = state + "/viewer-release.json";
+        const previous = ${JSON.stringify(previous)};
+        const id = ${JSON.stringify(id)};
+        const scenario = ${JSON.stringify(scenario)};
+        const failure = ${JSON.stringify(bootFailure)};
+        const authority = JSON.parse(fs.readFileSync(authorityFile, "utf8"));
+        const target = JSON.parse(fs.readFileSync(targetFile, "utf8"));
+        const boot = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+        const generations = ["0001-01-01T00:00:00Z", "2026-01-01T00:00:00.000000001Z", "2026-01-01T00:00:00.000000002Z"];
+        const identity = { id, image: previous.image, revision: previous.revision, managed: "1",
+          status: boot ? "running" : "exited", startedAt: generations[boot?.number ?? 0] };
+        if (process.env.FAKE_DOCKER_LOG) fs.appendFileSync(process.env.FAKE_DOCKER_LOG, process.argv.slice(2).join(" ") + "\\n");
+        if (action === "seed" || action === "start" || action === "restart") {
+          if (action !== "seed") {
+            fs.appendFileSync(state + "/docker-start.jsonl", JSON.stringify({
+              action, container: [subcommand, ...args].at(-1), authority: authority.mode, epoch: authority.epoch,
+              revision: authority.releaseRevision, target: target.revision,
+            }) + "\\n");
+          }
+          if (action === "restart" && ![subcommand, ...args].includes(id)) process.exit(1);
+          if (action === "start" && boot) process.exit(0);
+          const ready = authority.mode === "sqlite" && authority.releaseRevision === previous.revision
+            && target.revision === previous.revision;
+          fs.writeFileSync(file, JSON.stringify({ ready, number: (boot?.number ?? 0) + 1 }));
+          if (scenario === "changed-fence-during-restart" && action === "restart") changeFence();
+        } else if (action === "container" && subcommand === "inspect") {
+          if (args[0] !== "--format") process.exit(0);
+          if (scenario === "unverifiable") { console.log("{}"); process.exit(0); }
+          if (scenario === "changed-fence-during-inspect") changeFence();
+          if (fs.existsSync(state + "/logs-read")) {
+            if (scenario === "changed-container") identity.id = "e".repeat(64);
+            if (scenario === "changed-generation") identity.startedAt = generations[2];
+            if (scenario === "changed-target-during-reinspect") changeTarget();
+          }
+          console.log(JSON.stringify(identity));
+        } else if (action === "inspect") {
+          console.log(identity.status);
+        } else if (action === "logs" || (action === "container" && subcommand === "logs")) {
+          const argv = [subcommand, ...args];
+          if (!argv.includes(id) || argv[argv.indexOf("--since") + 1] !== identity.startedAt) process.exit(1);
+          if (scenario === "logs-unavailable") process.exit(1);
+          fs.writeFileSync(state + "/logs-read", "");
+          if (scenario === "changed-fence") changeFence();
+          if (scenario === "changed-target") changeTarget();
+          if (!boot?.ready) {
+            const wrapped = "Error: An error occurred while loading instrumentation hook: " + failure;
+            const line = {
+              "failed-prepare": "Failed to prepare server " + wrapped,
+              "failed-preload": "⨯ Failed to preload entries: " + wrapped,
+              "failed-bare": failure,
+              "unrelated-500": "Error: unrelated startup failure",
+            }[scenario] ?? wrapped;
+            console.error(line + "\\n    at async registerInstrumentation (instrumentation-globals.external.js:143:27)");
+          }
+        } else process.exit(1);
+        function changeFence() {
+          fs.writeFileSync(authorityFile, JSON.stringify({ ...authority, mode: "fencing", epoch: authority.epoch + 1 }));
+        }
+        function changeTarget() {
+          fs.writeFileSync(targetFile, JSON.stringify({ ...target, container: "other-viewer" }));
+        }
+      `);
+      const options = {
+        action: "rollback" as const,
+        input: { previous, candidate, previousMcpRuntime: {
+          source: "legacy", revision: previous.revision, releaseId: null, artifactDigest: "a".repeat(64), stagedAt: null,
+        } },
+        sandbox, preserveSandbox: true,
+        snapshots: [previous.container],
+        environment: { LLV_ROLLBACK_READINESS_TIMEOUT_MS: "1500" },
+        dockerScript: `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`,
+      };
+      const alreadyFailed = scenario !== "fresh" && scenario !== "outgoing-fenced";
+      const result = await runAction({ ...options, setupState: (directory) => {
+        const outgoing = scenario === "outgoing-fenced" ? candidate : previous;
+        initializeHotStateFixture(directory, outgoing);
+        publishHotStateAuthority(directory, "fencing", outgoing.revision, {
+          checkpoint: { acknowledgedAt: "2026-01-01T00:00:01Z", revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
+        });
+        if (alreadyFailed) {
+          const seeded = Bun.spawnSync([process.execPath, fixture, "seed"], {
+            env: { LLV_STATE_DIR: directory }, stdout: "pipe", stderr: "pipe",
+          });
+          expect(seeded.exitCode).toBe(0);
+          expect(JSON.parse(fs.readFileSync(bootFile, "utf8"))).toEqual({ ready: false, number: 1 });
+        }
+      } });
+      const dockerStartFile = path.join(state, "docker-start.jsonl");
+      if (scenario === "healthy-with-fence-log") {
+        expectAdapterSuccess(result);
+        expect(fs.existsSync(dockerStartFile)).toBe(false);
+        const replay = await runAction(options);
+        expectAdapterSuccess(replay);
+        expect(fs.existsSync(dockerStartFile)).toBe(false);
+      } else if (scenario === "fresh" || scenario.startsWith("failed-") || scenario === "outgoing-fenced") {
+        expectAdapterSuccess(result);
+        const expected = {
+          action: alreadyFailed ? "restart" : "start", container: id,
+          authority: "sqlite", epoch: 3, revision: previous.revision, target: previous.revision,
+        };
+        const starts = () => fs.readFileSync(dockerStartFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+        expect(starts()).toEqual([expected]);
+        const replay = await runAction(options);
+        expectAdapterSuccess(replay);
+        expect(starts()).toEqual([expected]);
+      } else if (scenario === "fence-log-with-503" || scenario === "unrelated-500") {
+        expect(result.code).toBe(1);
+        expect(adapterFailureReason(result.stderr)).toContain(scenario === "fence-log-with-503" ? "HTTP 503" : "HTTP 500");
+        expect(fs.existsSync(dockerStartFile)).toBe(false);
+      } else {
+        expect(result.code).toBe(1);
+        expect(adapterFailureReason(result.stderr)).toContain(
+          scenario.startsWith("changed-fence") ? "rollback authority changed"
+            : scenario.startsWith("changed-target") ? "rollback target changed"
+              : "rollback incumbent identity",
+        );
+        if (scenario === "changed-fence-during-restart") {
+          expect(JSON.parse(fs.readFileSync(dockerStartFile, "utf8"))).toEqual({
+            action: "restart", container: id, authority: "sqlite", epoch: 3,
+            revision: previous.revision, target: previous.revision,
+          });
+          expect(result.dockerCalls.some(call => call.startsWith("inspect "))).toBe(false);
+        } else {
+          expect(fs.existsSync(dockerStartFile)).toBe(false);
+        }
+      }
+    } finally {
+      server.stop(true);
+    }
+  }, 15_000,
+);
 
 test("rollback checkpoints hot state before publishing a legacy target", async () => {
   const server = Bun.serve({
@@ -2183,7 +2460,16 @@ test("SQLite rollback recovers an interrupted promotion before health and keeps 
   previousWriterReady = () => writerReady(previous.revision);
   const dockerScript = `#!/bin/sh
 set -eu
-if [ "$1 $2" = "container inspect" ]; then exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then
+  if [ "$3" = "--format" ]; then
+    printf '%s\n' '${JSON.stringify({
+      id: "2".repeat(64), image: previous.image, revision: previous.revision, managed: "1", status: "running",
+      startedAt: "2026-01-01T00:00:00Z",
+    })}'
+  fi
+  exit 0
+fi
+if [ "$1" = "logs" ]; then exit 0; fi
 if [ "$1" = "inspect" ]; then printf 'running\n'; exit 0; fi
 if [ "$1" = "start" ]; then exit 0; fi
 exit 1
@@ -2635,8 +2921,9 @@ exec '${process.execPath}' '${adapter}' "$1"
     holder.exec("BEGIN IMMEDIATE");
     const refusal = await host.promote(sqliteCandidate("3".repeat(40), "deploy-refusal"))
       .then(() => "promoted", (error: Error) => error.message);
-    expect(refusal).toBe(`hot-state fence checkpoint for release ${sqliteIncumbent.revision.slice(0, 12)} failed: `
-      + "the backup worker ran past 10000 ms and was stopped");
+    expect(refusal).toStartWith(`hot-state fence checkpoint for release ${sqliteIncumbent.revision.slice(0, 12)} failed: `
+      + "the backup worker ran past 25000 ms and was stopped");
+    expect(refusal).toMatch(/origin=adapter-fallback collection=flows elapsed=\d+ms prior-bytes=unknown outcome=timeout$/);
   } finally {
     holder.close();
   }
