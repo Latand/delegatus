@@ -15,7 +15,7 @@ import { LINE_EDGE, ReserveBar, type SidebarFooterDensity } from "./railFooterDe
 import { engineTintOf } from "./utils";
 
 /**
- * Antigravity CLI quota row in the sidebar footer (docs/design/antigravity-engine.md §3.6).
+ * Sidebar quota row for the single account exposed by `listAntigravityAccounts()` in `src/lib/accounts/antigravity.ts`.
  *
  * Antigravity exposes quota state when a 5-hour window is exhausted (`RESOURCE_EXHAUSTED`).
  * The quota line appears when an active session quota reading is present and disappears

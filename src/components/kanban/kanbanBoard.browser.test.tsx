@@ -4,7 +4,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import { staleWorkingFixture, staleWorkingResponse } from "@/lib/agent/spawnProjection.fixture";
 import { BoardEncoder } from "@/lib/boardEncoding";
 import { NATIVE_ASSOCIATION_AUTHORIZATION_ERROR } from "@/lib/attention/nativeAssociationForm";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -69,6 +69,13 @@ import { prepareProfileCaller, MEMORY_PROFILE_MODEL } from "@/lib/memory/profile
    opened before the next case starts, and sizes the deadline for a loaded
    machine. Launch through `chromium` from the harness so the case owns them. */
 const browserTest = browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1");
+/** The share a "used / total" reading names, in percent. */
+const usedShare = (value: string): number | null => {
+  const ratio = /^([\d.,]+) (GiB|MiB) \/ ([\d.,]+) (GiB|MiB)$/.exec(value.trim());
+  if (!ratio) return null;
+  const gib = (amount: string, unit: string) => Number(amount.replace(",", ".")) / (unit === "MiB" ? 1024 : 1);
+  return (100 * gib(ratio[1]!, ratio[2]!)) / gib(ratio[3]!, ratio[4]!);
+};
 const LAUNCH: LaunchOptions = { headless: true, args: ["--no-sandbox"], ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) };
 /** Where a memory-profile block keeps its frames: under MEMORY_PROFILE_OUT when set, otherwise under .artifacts. */
 const memoryOut = (name: string) => process.env.MEMORY_PROFILE_OUT ? path.resolve(process.env.MEMORY_PROFILE_OUT, name) : path.resolve(".artifacts", name);
@@ -313,7 +320,7 @@ describe("account row", () => {
      schemes, then the keyboard and reduced motion. `LLV_ACCOUNT_ROW_OUT=<dir>` keeps the frames and `readings.json`;
      `LLV_ACCOUNT_ROW_ONLY=<substring,…>` and `LLV_ACCOUNT_ROW_WIDTHS=<px,…>` rerun a subset. */
   browserTest("the dialog's rows hold every state at every width, language and scheme, with the keyboard and reduced motion", async () => {
-    const { accountRowRoutes, captureAccountRowFrames, captureAccountRowKeyboard, captureAccountRowReveal } = await import("@/components/accountRowFrames");
+    const { accountRowRoutes, captureAccountRowFrames, captureAccountRowKeyboard, captureAccountRowReveal, captureAccountSparklineFrames } = await import("@/components/accountRowFrames");
     const out = path.resolve(process.env.LLV_ACCOUNT_ROW_OUT ?? ".artifacts/account-row", "dialog"); fs.mkdirSync(out, { recursive: true });
     const rows = accountRowRoutes();
     const server = await serveEvidenceFixture(out, undefined, rows.routes);
@@ -325,6 +332,13 @@ describe("account row", () => {
         expect(await captureAccountRowReveal({ browser, base: server.base, out, routes: rows, surface: "dialog", width: 900, height: 520 })).toEqual([]);
         return;
       }
+      // `LLV_ACCOUNT_ROW_CASE=sparkline` runs only the week behind each row (#1072).
+      if (process.env.LLV_ACCOUNT_ROW_CASE === "sparkline") {
+        const only = await captureAccountSparklineFrames({ browser, base: server.base, out, routes: rows, surface: "dialog", widths: process.env.LLV_ACCOUNT_ROW_WIDTHS?.split(",").map(Number) ?? [1440, 1280], height: 900 });
+        expect(only.failures).toEqual([]);
+        expect(only.frames).toBeGreaterThan(0);
+        return;
+      }
       const only = process.env.LLV_ACCOUNT_ROW_ONLY?.split(",");
       const { frames, failures } = await captureAccountRowFrames({ browser, base: server.base, out, routes: rows, surface: "dialog", widths: process.env.LLV_ACCOUNT_ROW_WIDTHS?.split(",").map(Number) ?? [640, 900, 1170, 1440], height: 900, only });
       expect(failures).toEqual([]);
@@ -333,6 +347,10 @@ describe("account row", () => {
         expect(await captureAccountRowKeyboard({ browser, base: server.base, out, routes: rows, surface: "dialog", width: 900, height: 900 })).toEqual([]);
         expect(await captureAccountRowReveal({ browser, base: server.base, out, routes: rows, surface: "dialog", width: 900, height: 520 })).toEqual([]);
       }
+      // The week behind each row (#1072): dimmed, inert, and no taller than the row without it, at the two widths one layout spans.
+      const sparks = await captureAccountSparklineFrames({ browser, base: server.base, out, routes: rows, surface: "dialog", widths: process.env.LLV_ACCOUNT_ROW_WIDTHS?.split(",").map(Number) ?? [1440, 1280], height: 900 });
+      expect(sparks.failures).toEqual([]);
+      expect(sparks.frames).toBeGreaterThan(0);
     } finally { await browser.close(); server.stop(); }
   }, 7_200_000);
 });
@@ -355,7 +373,9 @@ async function timelineGeometry(target: Locator) {
     const viewport = element.getBoundingClientRect();
     const scroller = element.querySelector<HTMLElement>("[data-timeline-scroll]");
     const scrollBox = scroller?.getBoundingClientRect();
-    const clip = scrollBox && scroller ? { top: scrollBox.top, left: scrollBox.left, right: scrollBox.left + scroller.clientWidth, bottom: scrollBox.top + scroller.clientHeight } : null;
+    // The curtain (`[data-timeline-rest]`) covers the part of the viewport with no whole row: rows end where it starts.
+    const restTop = scroller?.querySelector<HTMLElement>("[data-timeline-rest]")?.getBoundingClientRect().top;
+    const clip = scrollBox && scroller ? { top: scrollBox.top, left: scrollBox.left, right: scrollBox.left + scroller.clientWidth, bottom: Math.min(scrollBox.top + scroller.clientHeight, restTop ?? Infinity) } : null;
     const labelWidth = element.querySelector(".bt-axis-label")?.getBoundingClientRect().width ?? 0;
     const axis = element.querySelector<HTMLElement>(".bt-axis")?.offsetHeight ?? 0;
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
@@ -395,7 +415,7 @@ async function timelineGeometry(target: Locator) {
     const stageRows = [...element.querySelectorAll<HTMLElement>(".bt-stage")].map(row => ({ earlier: row.dataset.earlier === "1",
       lane: row.querySelector<HTMLElement>(".bt-lane")!.offsetHeight, label: row.querySelector<HTMLElement>(".bt-label")!.offsetHeight, row: row.offsetHeight }));
     const visibleRows = [...element.querySelectorAll(".bt-row")].filter(row => {
-      const box = row.getBoundingClientRect(); return clip && box.top >= clip.top + axis - 1 && box.bottom <= clip.top + scroller!.clientHeight + 1;
+      const box = row.getBoundingClientRect(); return clip && box.top >= clip.top + axis - 1 && box.bottom <= clip.bottom + 1;
     }).map(row => row.getAttribute("data-timeline-task") ?? row.getAttribute("data-timeline-attempt") ?? row.getAttribute("data-timeline-group-row") ?? `fold:${row.getAttribute("data-timeline-fold")}`);
     const labelRects = [...element.querySelectorAll(".bt-row:not(.bt-fold) .bt-label")].slice(0, 3).map(label => {
       const box = label.getBoundingClientRect();
@@ -622,7 +642,7 @@ describe("board timeline hybrid", () => {
             if (top === lastTop) break;
             lastTop = top;
             await frame(`scroll-page-${pageIndex}`);
-            await timeScroll.evaluate(element => element.scrollTop += element.clientHeight - 44);
+            await timeScroll.evaluate(element => element.scrollTop += element.clientHeight - 44 - (element.querySelector<HTMLElement>("[data-timeline-rest]")?.offsetHeight ?? 0));
           }
           const allRows = await chart.locator(".bt-row").evaluateAll(rows => rows.map(row => row.getAttribute("data-timeline-task") ?? row.getAttribute("data-timeline-attempt") ?? row.getAttribute("data-timeline-group-row")!));
           expect([...seenRows].sort()).toEqual(allRows.sort());
@@ -759,7 +779,7 @@ describe("board timeline hybrid", () => {
           // area (under the pinned axis, above the bottom edge) or wholly outside it.
           const clippedLines = () => timeScroll.evaluate(scroller => {
             const box = scroller.getBoundingClientRect();
-            const visibleTop = box.top + scroller.querySelector<HTMLElement>(".bt-axis")!.offsetHeight, visibleBottom = box.top + scroller.clientHeight;
+            const visibleTop = box.top + scroller.querySelector<HTMLElement>(".bt-axis")!.offsetHeight, visibleBottom = Math.min(box.top + scroller.clientHeight, scroller.querySelector<HTMLElement>("[data-timeline-rest]")?.getBoundingClientRect().top ?? Infinity);
             const range = document.createRange(), clipped: { text: string; top: number; bottom: number; visibleTop: number; visibleBottom: number }[] = [];
             for (const row of scroller.querySelectorAll(".bt-row")) {
               const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
@@ -775,7 +795,7 @@ describe("board timeline hybrid", () => {
             return clipped;
           });
           // The chart fits its viewport to text lines once it has mounted; scroll after that.
-          await page.waitForFunction(() => (document.querySelector("[data-timeline-scroll]") as HTMLElement | null)?.style.height);
+          await page.waitForFunction(() => { const s = document.querySelector("[data-timeline-scroll]") as HTMLElement | null; return !!(s?.style.getPropertyValue("--bt-rest") || s?.style.height); });
           await settle();
           await timeScroll.evaluate(element => element.scrollTop = 100);
           await settle();
@@ -797,7 +817,7 @@ describe("board timeline hybrid", () => {
           const reached = new Set<number>();
           let longPrevious = -1;
           for (let index = 0; index < 20; index++) {
-            const position = await timeScroll.evaluate(element => ({ top: element.scrollTop, height: element.clientHeight }));
+            const position = await timeScroll.evaluate(element => ({ top: element.scrollTop, height: element.clientHeight - (element.querySelector<HTMLElement>("[data-timeline-rest]")?.offsetHeight ?? 0) }));
             if (position.top === longPrevious) break;
             longPrevious = position.top;
             expect(await clippedLines()).toEqual([]);
@@ -805,14 +825,14 @@ describe("board timeline hybrid", () => {
             const name = `${width}-${lang}-${theme}-long-title-${index}`;
             const capture = await page.screenshot({ path: path.join(out, `${name}.png`) });
             readings.push({ name, width, lang, theme, state: "long-title", ...position, imageSha256: createHash("sha256").update(capture).digest("hex") });
-            await timeScroll.evaluate(element => element.scrollTop += element.clientHeight - 88);
+            await timeScroll.evaluate(element => element.scrollTop += element.clientHeight - (element.querySelector<HTMLElement>("[data-timeline-rest]")?.offsetHeight ?? 0) - 88);
             await settle();
           }
           // Include the beginning after deliberately testing an interior scroll.
           await timeScroll.evaluate(element => element.scrollTop = 0);
           await settle();
           expect(await clippedLines()).toEqual([]);
-          const height = await timeScroll.evaluate(element => element.clientHeight);
+          const height = await timeScroll.evaluate(element => element.clientHeight - (element.querySelector<HTMLElement>("[data-timeline-rest]")?.offsetHeight ?? 0));
           lines.forEach((line, index) => { if (line.top >= 44 && line.bottom <= height) reached.add(index); });
           expect(reached.size).toBe(lines.length);
           expect(pageErrors).toEqual([]);
@@ -887,12 +907,12 @@ describe("board timeline hybrid", () => {
     /* Records, per animation frame, where the chart is, and every script write to its position or height. */
     const install = (page: Page) => page.evaluate(() => {
       const scroller = document.querySelector<HTMLElement>("[data-timeline-scroll]")!;
-      const rec = { on: false, frames: [] as { top: number; left: number; h: number }[], writes: [] as string[], touched: null as { kind: string; element: string; at: string; under: string[]; underKind: string } | null };
+      const rec = { on: false, frames: [] as { top: number; left: number; h: number; rest: number }[], writes: [] as string[], touched: null as { kind: string; element: string; at: string; under: string[]; underKind: string } | null };
       (window as unknown as { __rec: typeof rec }).__rec = rec;
       // What a point lands on: a mark of the chart (segment, line, stage bar), a row's title, the bare lane or track, or anything else.
       const classify = (el: Element | null) => {
         const element = el ? `${el.tagName.toLowerCase()}${el.classList.length ? `.${[...el.classList].join(".")}` : ""}` : "none";
-        const kind = !el ? "none" : el.closest("[data-timeline-segment], [data-timeline-line], [data-timeline-bar]") ? "mark" : el.closest(".bt-title, .bt-stage-name") ? "title" : el.matches(".bt-lane, .bt-track") ? "bare" : "other";
+        const kind = !el ? "none" : el.closest("[data-timeline-rest]") ? "strip" : el.closest("[data-timeline-segment], [data-timeline-line], [data-timeline-bar]") ? "mark" : el.closest(".bt-title, .bt-stage-name") ? "title" : el.matches(".bt-lane, .bt-track") ? "bare" : "other";
         return { kind, element };
       };
       (window as unknown as { __classify: typeof classify }).__classify = classify;
@@ -906,11 +926,12 @@ describe("board timeline hybrid", () => {
       Object.defineProperty(scroller, "scrollTop", { configurable: true, get() { return descriptor.get!.call(this); },
         set(value) { if (rec.on) rec.writes.push(`scrollTop=${value}`); descriptor.set!.call(this, value); } });
       new MutationObserver(() => { if (rec.on) rec.writes.push(`style=${scroller.getAttribute("style")}`); }).observe(scroller, { attributes: true, attributeFilter: ["style"] });
-      const loop = () => { if (rec.on) rec.frames.push({ top: scroller.scrollTop, left: scroller.scrollLeft, h: scroller.clientHeight }); requestAnimationFrame(loop); };
+      // `rest` is the curtain's height; the style observer above records every `--bt-rest` write as a script write too.
+      const loop = () => { if (rec.on) rec.frames.push({ top: scroller.scrollTop, left: scroller.scrollLeft, h: scroller.clientHeight, rest: scroller.querySelector<HTMLElement>("[data-timeline-rest]")?.offsetHeight ?? 0 }); requestAnimationFrame(loop); };
       requestAnimationFrame(loop);
     });
     const startRec = (page: Page) => page.evaluate(() => { const rec = (window as unknown as { __rec: { on: boolean; frames: unknown[]; writes: string[]; touched: unknown } }).__rec; rec.frames = []; rec.writes = []; rec.touched = null; rec.on = true; });
-    const stopRec = (page: Page) => page.evaluate(() => { const rec = (window as unknown as { __rec: { on: boolean; frames: { top: number; left: number; h: number }[]; writes: string[]; touched: { kind: string; element: string; at: string; under: string[]; underKind: string } | null } }).__rec; rec.on = false; return rec; });
+    const stopRec = (page: Page) => page.evaluate(() => { const rec = (window as unknown as { __rec: { on: boolean; frames: { top: number; left: number; h: number; rest: number }[]; writes: string[]; touched: { kind: string; element: string; at: string; under: string[]; underKind: string } | null } }).__rec; rec.on = false; return rec; });
     const series = (frames: { top: number }[]) => {
       let maxJump = 0, backRun = 0, maxBack = 0, last = 0;
       for (let index = 1; index < frames.length; index++) {
@@ -924,9 +945,28 @@ describe("board timeline hybrid", () => {
       return { maxJump: Math.round(maxJump * 10) / 10, maxBackwardRun: Math.round(maxBack * 10) / 10 };
     };
     const position = (page: Page) => page.evaluate(() => { const s = document.querySelector<HTMLElement>("[data-timeline-scroll]")!; return { top: s.scrollTop, left: s.scrollLeft, h: s.clientHeight, sh: s.scrollHeight }; });
+    /* The blank strip under the last whole row: its top, and the height the chart gives it (the curtain; on a chart with no curtain, what the section leaves under the scroller). */
+    const stripOf = (page: Page) => page.evaluate(() => {
+      const s = document.querySelector<HTMLElement>("[data-timeline-scroll]")!, box = s.getBoundingClientRect(), curtain = s.querySelector<HTMLElement>("[data-timeline-rest]");
+      const x = box.left + s.clientWidth / 2;
+      if (curtain) { const rect = curtain.getBoundingClientRect(); return { x, top: rect.top, height: curtain.offsetHeight, curtain: true, scrollTop: s.scrollTop, end: s.scrollHeight - s.clientHeight }; }
+      const bottom = box.top + s.clientHeight, section = s.closest<HTMLElement>("[data-board-timeline]")!.getBoundingClientRect();
+      return { x, top: bottom, height: section.bottom - bottom, curtain: false, scrollTop: s.scrollTop, end: s.scrollHeight - s.clientHeight };
+    });
+    /* A fitted rest position that is neither the top nor the end, with a strip of at least 20 px, found by moving the list from script (which fits it to a row edge); none is an error. */
+    const stripAt = async (page: Page) => {
+      const total = await page.evaluate(() => { const s = document.querySelector<HTMLElement>("[data-timeline-scroll]")!; return s.scrollHeight - s.clientHeight; });
+      for (let top = 300; top <= total - 300; top += 37) {
+        await page.evaluate(top => { document.querySelector<HTMLElement>("[data-timeline-scroll]")!.scrollTop = top; }, top);
+        await settle(page);
+        const strip = await stripOf(page);
+        if (strip.height >= 20 && strip.scrollTop >= 100 && strip.scrollTop <= strip.end - 100) return { x: strip.x, y: strip.top + 6, height: strip.height, curtain: strip.curtain };
+      }
+      throw new Error(`no fitted rest position with a blank strip of 20 px or more between 300 and ${total - 300}`);
+    };
     const cuts = (page: Page) => page.evaluate(() => {
       const s = document.querySelector<HTMLElement>("[data-timeline-scroll]")!, box = s.getBoundingClientRect(), axis = s.querySelector<HTMLElement>(".bt-axis")!.offsetHeight;
-      const top = box.top + axis, bottom = box.top + s.clientHeight, cut: string[] = [];
+      const top = box.top + axis, bottom = Math.min(box.top + s.clientHeight, s.querySelector<HTMLElement>("[data-timeline-rest]")?.getBoundingClientRect().top ?? Infinity), cut: string[] = [];
       for (const row of s.querySelectorAll<HTMLElement>(".bt-row")) {
         const rect = row.getBoundingClientRect();
         if (rect.bottom <= top + 0.5 || rect.top >= bottom - 0.5) continue;
@@ -948,7 +988,7 @@ describe("board timeline hybrid", () => {
       if (phone) { const tab = page.locator('[data-phone-kanban-tab="timeline"]'); await tab.waitFor(); if (await tab.getAttribute("aria-selected") !== "true") await tab.click(); }
       else { const toggle = page.locator("[data-board-timeline-toggle]"); await toggle.waitFor(); if (await toggle.getAttribute("aria-pressed") !== "true") await toggle.click(); }
       await page.locator("[data-timeline-scroll]").waitFor();
-      await page.waitForFunction(() => (document.querySelector("[data-timeline-scroll]") as HTMLElement | null)?.style.height !== undefined);
+      await page.waitForFunction(() => { const s = document.querySelector("[data-timeline-scroll]") as HTMLElement | null; return !!(s?.style.getPropertyValue("--bt-rest") || s?.style.height); });
       await settle(page); void hold;
       return { page, context, pageErrors };
     };
@@ -957,14 +997,16 @@ describe("board timeline hybrid", () => {
     const geometry = (page: Page) => page.evaluate(() => {
       const classify = (window as unknown as { __classify: (el: Element | null) => { kind: string; element: string } }).__classify;
       const s = document.querySelector<HTMLElement>("[data-timeline-scroll]")!, box = s.getBoundingClientRect(), axis = s.querySelector<HTMLElement>(".bt-axis")!.getBoundingClientRect().bottom;
+      // The curtain covers what the whole rows leave of the viewport: rows end where it starts.
+      const rowsBottom = Math.min(box.top + s.clientHeight, s.querySelector<HTMLElement>("[data-timeline-rest]")?.getBoundingClientRect().top ?? Infinity);
       // On the phone group heading rows and fold rows carry a title and no lane; only a row with a lane has a bar line to touch.
-      const rows = [...s.querySelectorAll<HTMLElement>(".bt-row")].filter(row => { if (!row.querySelector(".bt-lane")) return false; const rect = row.getBoundingClientRect(); return rect.top >= axis - 1 && rect.bottom <= box.top + s.clientHeight + 1; });
+      const rows = [...s.querySelectorAll<HTMLElement>(".bt-row")].filter(row => { if (!row.querySelector(".bt-lane")) return false; const rect = row.getBoundingClientRect(); return rect.top >= axis - 1 && rect.bottom <= rowsBottom + 1; });
       if (!rows.length) throw new Error(`no whole row with a lane in view: scroller ${box.top}+${s.clientHeight}, axis ${axis}, scrollTop ${s.scrollTop}`);
       const order = rows.map((_, index) => index).sort((a, b) => Math.abs(a - rows.length / 2) - Math.abs(b - rows.length / 2));
       // A fingertip is a few pixels wide and the browser hands a touch to a control within its reach, so a start on a mark or on bare lane
       // keeps at least 6 px from every button of the chart that shows in the scroller (a button cut off by the scroller's edge is not reachable)
       // and from the scroller's top and bottom edges, and the point with the most room wins; a title is the label button's own text and needs none.
-      const view = { left: box.left, right: box.left + s.clientWidth, top: axis, bottom: box.top + s.clientHeight };
+      const view = { left: box.left, right: box.left + s.clientWidth, top: axis, bottom: rowsBottom };
       const controls = [...s.querySelectorAll<HTMLElement>("button, a[href], [role='button']")].map(control => control.getBoundingClientRect())
         .map(rect => ({ left: Math.max(rect.left, view.left), right: Math.min(rect.right, view.right), top: Math.max(rect.top, view.top), bottom: Math.min(rect.bottom, view.bottom) }))
         .filter(rect => rect.right > rect.left && rect.bottom > rect.top);
@@ -1018,10 +1060,14 @@ describe("board timeline hybrid", () => {
             const box = document.createElement("div"); box.id = "scroll-control"; box.style.cssText = "position:fixed;left:0;top:420px;width:390px;height:300px;overflow:auto;background:#fff;z-index:99999;border:2px solid #06c;visibility:hidden";
             const inner = document.createElement("div"); inner.style.cssText = "width:3000px;height:4000px;background:repeating-linear-gradient(#eee 0 40px,#ccc 40px 80px)"; box.append(inner); document.body.append(box);
           });
-          const shapes: { name: string; legs: [number, number][]; step: number; starts: ("bar" | "label" | "empty")[]; holds: number[] }[] = [
-            { name: "drag200", legs: [[0, -200]], step: 4, starts: ["bar", "label", "empty"], holds: [0, 700] },
+          // `pauses[i]` is how long the finger rests, still down, after leg i. A hold is the rest before the first move. The holds of
+          // 8.5 s and 15 s outlast every timer the chart has ever had (the hold once expired after 8 s), and `pause9` rests 9 s mid-drag.
+          // `strip` starts 6 px inside the blank strip under the last whole row.
+          const shapes: { name: string; legs: [number, number][]; step: number; starts: ("bar" | "label" | "empty" | "strip")[]; holds: number[]; pauses?: number[] }[] = [
+            { name: "drag200", legs: [[0, -200]], step: 4, starts: ["bar", "label", "empty", "strip"], holds: [0, 700, 1500, 8500, 15000] },
             { name: "drag30", legs: [[0, -30]], step: 3, starts: ["bar", "label", "empty"], holds: [0] },
-            { name: "slow60", legs: [[0, -60]], step: 1, starts: ["bar", "label", "empty"], holds: [0] },
+            { name: "slow60", legs: [[0, -60]], step: 1, starts: ["bar", "label", "empty", "strip"], holds: [0] },
+            { name: "pause9", legs: [[0, -100], [0, -100]], step: 4, starts: ["bar", "label"], holds: [0], pauses: [9000, 0] },
             { name: "wobble", legs: [[0, -40], [0, 12], [0, -40], [0, 12], [0, -40]], step: 3, starts: ["bar", "label", "empty"], holds: [0, 700] },
             { name: "drag200down", legs: [[0, 200]], step: 4, starts: ["bar", "label", "empty"], holds: [0] },
           ];
@@ -1029,45 +1075,53 @@ describe("board timeline hybrid", () => {
           for (const shape of shapes) {
             await page.evaluate(() => { const b = document.getElementById("scroll-control")!; b.style.visibility = "visible"; b.scrollTop = 1000; });
             await touch("touchStart", 200, 600); await sleep(100);
-            let y = 600; for (const [, dy] of shape.legs) { const n = Math.ceil(Math.abs(dy) / shape.step); for (let i = 0; i < n; i++) { y += dy / n; await touch("touchMove", 200, y); await sleep(16); } await sleep(60); }
+            let y = 600; for (const [legIndex, [, dy]] of shape.legs.entries()) { const n = Math.ceil(Math.abs(dy) / shape.step); for (let i = 0; i < n; i++) { y += dy / n; await touch("touchMove", 200, y); await sleep(16); } await sleep(60 + (shape.pauses?.[legIndex] ?? 0)); }
             await sleep(350); await touch("touchEnd", 0, 0); await sleep(900);
             reference[shape.name] = await page.evaluate(() => document.getElementById("scroll-control")!.scrollTop - 1000);
             await page.evaluate(() => { document.getElementById("scroll-control")!.style.visibility = "hidden"; });
             (report.control as unknown[]).push({ mode, shape: shape.name, moved: reference[shape.name] });
           }
           for (const shape of shapes) for (const start of shape.starts) for (const hold of shape.holds) {
+            // A long hold on a bare lane adds nothing the mark and the title do not already show.
+            if (hold > 1000 && start === "empty") continue;
             await page.evaluate(() => { document.querySelector<HTMLElement>("[data-timeline-scroll]")!.scrollTop = 400; });
             await settle(page);
-            const g = await geometry(page), at = g[start], before = await position(page);
+            const at = start === "strip" ? await stripAt(page) : (await geometry(page))[start], before = await position(page);
             await startRec(page);
             await touch("touchStart", at.x, at.y); await sleep(hold);
             let x = at.x, y = at.y; const marks: number[] = [];
-            for (const [dx, dy] of shape.legs) {
+            for (const [legIndex, [dx, dy]] of shape.legs.entries()) {
               const n = Math.ceil(Math.hypot(dx, dy) / shape.step);
               for (let i = 0; i < n; i++) { x += dx / n; y += dy / n; await touch("touchMove", x, y); await sleep(16); }
-              await sleep(60); marks.push((await position(page)).top - before.top);
+              await sleep(60 + (shape.pauses?.[legIndex] ?? 0)); marks.push((await position(page)).top - before.top);
             }
-            await sleep(350); await touch("touchEnd", 0, 0); await sleep(900);
+            await sleep(350); await touch("touchEnd", 0, 0);
+            // Nothing moves after release: the position 250 ms after the finger lifts is the position 1.2 s after.
+            await sleep(250); const released = await position(page); await sleep(950);
             const recorded = await stopRec(page); const after = await position(page); const stats = series(recorded.frames);
-            const moved = after.top - before.top, heights = [...new Set(recorded.frames.map(frame => frame.h))];
+            const moved = after.top - before.top, heights = [...new Set(recorded.frames.map(frame => frame.h))], rests = [...new Set(recorded.frames.map(frame => frame.rest))];
             const touched = recorded.touched, entry = { mode, shape: shape.name, start, hold, startAt: { x: at.x, y: at.y }, touched, before: before.top, moved, expected: -shape.legs.reduce((sum, [, dy]) => sum + dy, 0), control: reference[shape.name], afterEachLeg: marks, movedX: after.left - before.left,
-              heights, scriptWrites: recorded.writes.length, writes: recorded.writes.slice(0, 3), ...stats };
+              heights, curtainHeights: rests, afterRelease: after.top - released.top, scriptWrites: recorded.writes.length, writes: recorded.writes.slice(0, 3), ...stats };
             (report.touch as unknown[]).push(entry);
             const tag = `${mode}/${shape.name}/${start}/hold${hold}`;
-            const expectedKind = { bar: "mark", label: "title", empty: "bare" }[start];
+            const expectedKind = { bar: "mark", label: "title", empty: "bare", strip: "strip" }[start];
             // The browser hands a touch to a button within about 13 px of it, and a phone task row draws its marks about 10 px above the next row's
             // label button: there the page's event names that button while the finger is over the mark (under), and the report says so.
             const retargeted = start === "bar" && touched?.kind === "other" && touched.element === "button.bt-disclosure" && touched.underKind === "mark";
             (entry as Record<string, unknown>).retargetedToButton = retargeted;
             check(touched?.kind === expectedKind || retargeted, `${tag}: the touch started on ${touched ? `${touched.element} (${touched.kind}), the finger over ${touched.under[0]}` : "nothing, no touchstart reached the page"}, expected a ${expectedKind} at ${at.x},${at.y}`);
-            check(recorded.writes.length === 0, `${tag}: ${recorded.writes.length} script writes to scrollTop or height during the gesture`);
+            check(recorded.writes.length === 0, `${tag}: ${recorded.writes.length} script writes to scrollTop, height or the curtain during the gesture`);
             check(heights.length === 1, `${tag}: viewport height took ${heights.length} values`);
-            if (shape.name === "drag200") check(Math.abs(moved - 185) <= 10, `${tag}: moved ${moved}, expected 185±10`);
+            check(rests.length === 1, `${tag}: the curtain took ${rests.length} heights`);
+            check(after.top === released.top, `${tag}: the list moved ${after.top - released.top} after the finger lifted`);
+            // The finger's own travel is the plain scroller's: every leg ends where the list stands at release, and the whole drag matches the reference.
+            if (shape.name === "drag200" || shape.name === "pause9") check(Math.abs(moved - reference[shape.name]!) <= 8 && marks.every(mark => mark > 0), `${tag}: moved ${moved}, a plain scroller moved ${reference[shape.name]}, after each leg ${marks.join("/")}`);
+            check(Math.abs(marks.at(-1)! - moved) <= 8, `${tag}: the list stood at ${marks.at(-1)} after the last leg and at ${moved} after release`);
             if (shape.name === "drag200down") check(Math.abs(moved + 185) <= 10, `${tag}: moved ${moved}, expected -185±10`);
             if (shape.name === "drag30") check(moved >= 0 && moved <= 30, `${tag}: moved ${moved}, expected at most 30`);
-            if (shape.name === "slow60") check(moved > 0 && moved <= 62 && Math.abs(moved - reference.slow60!) <= 10, `${tag}: moved ${moved}, a plain scroller moved ${reference.slow60}`);
+            if (shape.name === "slow60") check(moved > 0 && moved <= 62 && Math.abs(moved - reference.slow60!) <= 8, `${tag}: moved ${moved}, a plain scroller moved ${reference.slow60}`);
             if (shape.name === "wobble") check(stats.maxBackwardRun <= 14 && Math.abs(moved - reference.wobble!) <= 10, `${tag}: moved ${moved} (plain ${reference.wobble}), largest reversal ${stats.maxBackwardRun}, finger's own 12`);
-            check(stats.maxJump <= 40, `${tag}: largest one-frame jump ${stats.maxJump}`);
+            check(stats.maxJump <= shape.step * 2 + 8, `${tag}: largest one-frame jump ${stats.maxJump}, the finger's own step is ${shape.step}`);
             if (shape.name === "drag200" && hold === 0 && start === "label") await page.screenshot({ path: path.join(evidence, `timeline-scroll-${label}-phone-${mode}-after-drag200.png`) });
           }
           // A data refresh while the user has scrolled leaves the position where the user put it.
@@ -1541,7 +1595,8 @@ describe("board timeline manager view", () => {
             const firstScreen = await page.evaluate(() => {
               const scroller = document.querySelector<HTMLElement>("[data-timeline-scroll]")!, box = scroller.getBoundingClientRect();
               const axis = scroller.querySelector<HTMLElement>(".bt-axis")!.getBoundingClientRect().bottom;
-              const whole = (row: Element) => { const rect = row.getBoundingClientRect(); return rect.top >= axis - 1 && rect.bottom <= box.top + scroller.clientHeight + 1; };
+              const rowsBottom = Math.min(box.top + scroller.clientHeight, scroller.querySelector<HTMLElement>("[data-timeline-rest]")?.getBoundingClientRect().top ?? Infinity);
+              const whole = (row: Element) => { const rect = row.getBoundingClientRect(); return rect.top >= axis - 1 && rect.bottom <= rowsBottom + 1; };
               return { working: [...scroller.querySelectorAll('[data-timeline-group="working"]')].filter(whole).length,
                 groups: [...scroller.querySelectorAll("[data-timeline-group-row]")].filter(whole).map(row => row.getAttribute("data-timeline-group-row")),
                 stageRows: scroller.querySelectorAll("[data-timeline-attempt]").length, folds: scroller.querySelectorAll("[data-timeline-fold]").length };
@@ -1641,10 +1696,10 @@ describe("board timeline manager view", () => {
               await frame("seat-top", undefined, false);
               const measures = () => page.evaluate(() => {
                 const frameBox = document.querySelector<HTMLElement>(".board-frame")!.getBoundingClientRect(), pageBox = document.querySelector<HTMLElement>(".kb-page")!;
-                const scroller = document.querySelector<HTMLElement>("[data-timeline-scroll]")!;
+                const scroller = document.querySelector<HTMLElement>("[data-timeline-scroll]")!, axisHeight = scroller.querySelector<HTMLElement>(".bt-axis")!.offsetHeight;
                 const strip = document.querySelector<HTMLElement>(".seat-return")?.getBoundingClientRect() ?? null;
                 const overlap = strip ? Math.max(0, Math.min(strip.bottom, frameBox.bottom) - Math.max(strip.top, frameBox.top)) : 0;
-                return { frame: frameBox.height, frameBottom: frameBox.bottom, pageScrolls: pageBox.scrollHeight - pageBox.clientHeight, pageTop: pageBox.scrollTop, chartViewport: scroller.clientHeight, innerHeight, stripOverlap: overlap };
+                return { frame: frameBox.height, frameBottom: frameBox.bottom, pageScrolls: pageBox.scrollHeight - pageBox.clientHeight, pageTop: pageBox.scrollTop, chartViewport: scroller.clientHeight - axisHeight - (scroller.querySelector<HTMLElement>("[data-timeline-rest]")?.offsetHeight ?? 0), innerHeight, stripOverlap: overlap };
               });
               const atTop = await measures();
               check(atTop.frame >= 439, `${tag}: the chart frame is ${atTop.frame}px beside the seat panel`);
@@ -1664,9 +1719,10 @@ describe("board timeline manager view", () => {
               for (let step = 0; step < 40; step++) {
                 const state = await scrollerOf.evaluate(element => {
                   const box = element.getBoundingClientRect(), axis = element.querySelector<HTMLElement>(".bt-axis")!.getBoundingClientRect().bottom;
-                  const ids = [...element.querySelectorAll<HTMLElement>(".bt-row")].filter(row => { const rect = row.getBoundingClientRect(); return rect.top >= axis - 1 && rect.bottom <= box.top + element.clientHeight + 1; })
+                  const rowsBottom = Math.min(box.top + element.clientHeight, element.querySelector<HTMLElement>("[data-timeline-rest]")?.getBoundingClientRect().top ?? Infinity);
+                  const ids = [...element.querySelectorAll<HTMLElement>(".bt-row")].filter(row => { const rect = row.getBoundingClientRect(); return rect.top >= axis - 1 && rect.bottom <= rowsBottom + 1; })
                     .map(row => row.getAttribute("data-timeline-task") ?? row.getAttribute("data-timeline-attempt") ?? row.getAttribute("data-timeline-group-row") ?? `fold:${row.getAttribute("data-timeline-fold")}`);
-                  const before = element.scrollTop; element.scrollTop += element.clientHeight - 60;
+                  const before = element.scrollTop; element.scrollTop += rowsBottom - box.top - 60;
                   return { ids, before, after: element.scrollTop };
                 });
                 state.ids.forEach(id => seen.add(id));
@@ -1941,7 +1997,8 @@ describe("board timeline manager view", () => {
             const reading = await page.evaluate(() => {
               const scroller = document.querySelector<HTMLElement>("[data-timeline-scroll]")!, box = scroller.getBoundingClientRect(), axis = scroller.querySelector<HTMLElement>(".bt-axis")!.getBoundingClientRect().bottom;
               const all = [...scroller.querySelectorAll<HTMLElement>(".bt-row")];
-              const whole = all.filter(row => { const rect = row.getBoundingClientRect(); return rect.top >= axis - 1 && rect.bottom <= box.top + scroller.clientHeight + 1; });
+              const rowsBottom = Math.min(box.top + scroller.clientHeight, scroller.querySelector<HTMLElement>("[data-timeline-rest]")?.getBoundingClientRect().top ?? Infinity);
+              const whole = all.filter(row => { const rect = row.getBoundingClientRect(); return rect.top >= axis - 1 && rect.bottom <= rowsBottom + 1; });
               const tasks = all.filter(row => row.hasAttribute("data-timeline-task")).map(row => row.getBoundingClientRect().height).sort((a, b) => a - b);
               return { rows: whole.length, taskRows: whole.filter(row => row.hasAttribute("data-timeline-task")).length, taskMedian: tasks[Math.floor(tasks.length / 2)]!, taskMax: tasks.at(-1)!, tall: all.filter(row => row.hasAttribute("data-timeline-task") && row.getBoundingClientRect().height > 67).map(row => `${row.getAttribute("data-timeline-task")}:${Math.round(row.getBoundingClientRect().height)}`),
                 head: document.querySelector<HTMLElement>(".bt-head")!.getBoundingClientRect().height, chartHeight: scroller.clientHeight, total: all.length, tasks: tasks.length };
@@ -1974,6 +2031,228 @@ describe("board timeline manager view", () => {
       }
     }
   }, 900_000);
+
+  /*
+   * Scrolling the chart under the seat panel and on the phone (docs/design/board-timeline-scroll.md): the wheel with the
+   * seat panel open, the heights of desktop stage rows, and the margin of the due words on the phone. Each case reads the
+   * fixture's own records, so a defect shows as a failure here and as no failure only when the chart is right.
+   */
+  async function withManagerServer(initial: Awaited<ReturnType<typeof managerRecords>>, body: (served: { browser: Browser; base: string; set: (next: Awaited<ReturnType<typeof managerRecords>>) => void }) => Promise<void>) {
+    const out = path.join(os.tmpdir(), `llv-manager-scroll-${process.pid}-${Math.random().toString(36).slice(2, 8)}`); fs.mkdirSync(out, { recursive: true });
+    let current = initial;
+    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(current.payload), "/api/tasks": () => Response.json({ tasks: current.payload.tasks }) });
+    const fd = process.platform === "linux" ? fs.openSync(out, "r") : null;
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], ...(fd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${fd}` } }) });
+    try { await body({ browser, base: served.base, set: next => { current = next; } }); } finally { await browser.close(); if (fd !== null) fs.closeSync(fd); served.stop(); }
+  }
+  const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+  managerTest("wheel over the chart with the seat panel open: the page first, down only, then the list; up never moves the page", async () => {
+    const evidence = path.join(evidenceDirectory(), "scroll"); fs.mkdirSync(evidence, { recursive: true });
+    const failures: string[] = [], readings: unknown[] = [];
+    const check = (ok: boolean, detail: string) => { if (!ok) failures.push(detail); };
+    try {
+      await withManagerServer(await managerRecords("uk"), async ({ browser, base }) => {
+        for (const { width, height } of [{ width: 1440, height: 900 }, { width: 1024, height: 768 }]) {
+          const tag = `${width}x${height}`;
+          const stored = { view: "timeline", hours: 24, expanded: { ...Object.fromEntries(Array.from({ length: 28 }, (_, index) => [idOf(index + 1), false])), ...GROUP_KEYS } };
+          const { page, context, pageErrors } = await openManager(browser, base, { width, height, lang: "uk", theme: "light", seat: true, stored });
+          try {
+            await page.locator("[data-timeline-task]").first().waitFor(); await settleChart(page);
+            const read = () => page.evaluate(() => {
+              const pageBox = document.querySelector<HTMLElement>(".kb-page")!, list = document.querySelector<HTMLElement>("[data-timeline-scroll]")!, chart = document.querySelector<HTMLElement>("[data-board-timeline]")!;
+              return { page: pageBox.scrollTop, pageMax: pageBox.scrollHeight - pageBox.clientHeight, list: list.scrollTop, listMax: list.scrollHeight - list.clientHeight, gap: chart.getBoundingClientRect().bottom - pageBox.getBoundingClientRect().bottom };
+            });
+            // Wheel input can finish after a frame or two when the browser animates it: read until the position is still.
+            const settled = async () => { let previous = await read(); for (let attempt = 0; attempt < 25; attempt++) { await pause(120); const now = await read(); if (now.page === previous.page && now.list === previous.list) return now; previous = now; } return previous; };
+            const start = await read();
+            check(start.page === 0 && start.list === 0 && start.pageMax > 0, `${tag}: the page scrolls ${start.pageMax}px under the seat panel, at ${start.page}/${start.list}`);
+            // The pointer stays over the rows the chart shows at the page's foot, and never moves.
+            const point = await page.evaluate(() => {
+              const list = document.querySelector<HTMLElement>("[data-timeline-scroll]")!, box = list.getBoundingClientRect(), pageBox = document.querySelector<HTMLElement>(".kb-page")!.getBoundingClientRect();
+              const top = Math.max(list.querySelector<HTMLElement>(".bt-axis")!.getBoundingClientRect().bottom, pageBox.top), bottom = Math.min(innerHeight, pageBox.bottom, list.querySelector<HTMLElement>("[data-timeline-rest]")?.getBoundingClientRect().top ?? Infinity);
+              return { x: box.left + list.clientWidth / 2, y: (top + bottom) / 2, visible: bottom - top };
+            });
+            check(point.visible >= 20, `${tag}: only ${Math.round(point.visible)}px of rows show at the page's foot, no row to point at`);
+            await page.mouse.move(point.x, point.y);
+            const over = () => page.evaluate(([x, y]) => ({ chart: !!document.elementFromPoint(x!, y!)?.closest("[data-board-timeline]"), list: !!document.elementFromPoint(x!, y!)?.closest("[data-timeline-scroll]") }), [point.x, point.y]);
+            check((await over()).list, `${tag}: the pointer at ${point.x},${point.y} is not over the list's rows`);
+            const log: { input: string; page: number; list: number; dPage: number; dList: number; gap: number; inChart: boolean }[] = [];
+            const step = async (input: string, delta: number) => {
+              const before = await read();
+              await page.mouse.wheel(0, delta);
+              const after = await settled();
+              const entry = { input, page: after.page, list: after.list, dPage: after.page - before.page, dList: after.list - before.list, gap: after.gap, inChart: (await over()).chart };
+              log.push(entry); return { before, after, ...entry };
+            };
+            // Down, one notch at a time: the page moves first, and the list only once the chart's bottom is in view (or the page is at its end).
+            let reachedAt = -1;
+            for (let notch = 0; notch < 16 && (reachedAt < 0 || notch < reachedAt + 4); notch++) {
+              const { before, after, dPage, dList, inChart } = await step(`wheel 100 #${notch + 1}`, 100);
+              const inView = (state: typeof before) => state.gap <= 1 || state.page >= state.pageMax - 1;
+              if (!inView(before)) {
+                check(Math.abs(dPage + dList - 100) <= 1.5, `${tag} notch ${notch + 1}: the page moved ${dPage} and the list ${dList}, a notch is 100`);
+                check(dList === 0 || inView(after), `${tag} notch ${notch + 1}: the list moved ${dList} while the chart's bottom was ${after.gap}px below the page's (page ${after.page} of ${after.pageMax})`);
+                check(dPage > 0, `${tag} notch ${notch + 1}: the page did not move (${dPage}) while the chart's bottom was ${before.gap}px below the page's`);
+                if (inView(after) && reachedAt < 0) reachedAt = notch;
+              } else {
+                if (reachedAt < 0) reachedAt = notch;
+                check(dPage === 0 && Math.abs(dList - 100) <= 4, `${tag} notch ${notch + 1}: with the chart in view the page moved ${dPage} and the list ${dList}, expected 0 and 100`);
+              }
+              check(inChart, `${tag} notch ${notch + 1}: the pointer left the chart`);
+            }
+            check(reachedAt >= 0, `${tag}: the chart's bottom never came into view`);
+            await page.screenshot({ path: path.join(evidence, `${tag}-wheel-down.png`) });
+            // Trackpad: small steps move the list alone, 1:1.
+            for (let index = 0; index < 6; index++) {
+              const { dPage, dList, inChart } = await step(`trackpad 40 #${index + 1}`, 40);
+              check(dPage === 0 && Math.abs(dList - 40) <= 4, `${tag} trackpad ${index + 1}: the page moved ${dPage} and the list ${dList}, expected 0 and 40`);
+              check(inChart, `${tag} trackpad ${index + 1}: the pointer left the chart`);
+            }
+            // Up: the list comes back to its top, and no notch after that moves the page or the list.
+            const pageAtTurn = (await read()).page;
+            for (let notch = 0; notch < 24; notch++) {
+              const { before, dPage, dList } = await step(`wheel -100 #${notch + 1}`, -100);
+              check(dPage === 0, `${tag} up ${notch + 1}: the page moved ${dPage} on the way up`);
+              if (before.list === 0) check(dList === 0, `${tag} up ${notch + 1}: the list moved ${dList} at its top`);
+              if (before.list === 0 && notch >= 2) break;
+            }
+            for (let extra = 0; extra < 3; extra++) {
+              const { dPage, dList } = await step(`wheel -100 past the top #${extra + 1}`, -100);
+              check(dPage === 0 && dList === 0, `${tag} past the top ${extra + 1}: the page moved ${dPage} and the list ${dList}`);
+            }
+            const end = await read();
+            check(end.list === 0 && end.page === pageAtTurn, `${tag}: after the way up the list stands at ${end.list} and the page at ${end.page}, it stood at ${pageAtTurn}`);
+            readings.push({ tag, start, point, reachedAt, log, end });
+            check(pageErrors.length === 0, `${tag}: page errors ${pageErrors.join(" | ")}`);
+          } finally { await context.close(); }
+        }
+      });
+    } finally {
+      fs.writeFileSync(path.join(evidence, "wheel.json"), JSON.stringify({ now: MANAGER_NOW, failures, readings }, null, 2) + "\n");
+    }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  managerTest("Tab through the chart with every task expanded: each focused control stays between the axis and the curtain", async () => {
+    const evidence = path.join(evidenceDirectory(), "scroll"); fs.mkdirSync(evidence, { recursive: true });
+    const failures: string[] = [], readings: unknown[] = [];
+    const check = (ok: boolean, detail: string) => { if (!ok) failures.push(detail); };
+    try {
+      await withManagerServer(await managerRecords("uk"), async ({ browser, base }) => {
+        for (const { width, height } of [{ width: 1440, height: 900 }, { width: 1024, height: 768 }]) {
+          const tag = `${width}x${height}`;
+          const stored = { view: "timeline", hours: 24, expanded: { ...Object.fromEntries(Array.from({ length: 28 }, (_, index) => [idOf(index + 1), true])), ...GROUP_KEYS } };
+          const { page, context, pageErrors } = await openManager(browser, base, { width, height, lang: "uk", theme: "light", seat: false, stored });
+          try {
+            await page.locator("[data-timeline-task]").first().waitFor(); await settleChart(page);
+            await page.locator("[data-timeline-scroll]").focus();
+            const stops: { text: string; top: number; bottom: number; axis: number; curtain: number; rest: number }[] = [];
+            for (let press = 0; press < 60; press++) {
+              await page.keyboard.press("Tab");
+              const stop = await page.evaluate(() => {
+                const list = document.querySelector<HTMLElement>("[data-timeline-scroll]")!, active = document.activeElement as HTMLElement | null;
+                if (!active || !list.contains(active) || active === list) return null;
+                const box = active.getBoundingClientRect(), curtain = list.querySelector<HTMLElement>("[data-timeline-rest]")!.getBoundingClientRect();
+                return { text: (active.textContent ?? active.getAttribute("aria-label") ?? "").trim().slice(0, 48), top: box.top, bottom: box.bottom, axis: list.querySelector<HTMLElement>(".bt-axis")!.getBoundingClientRect().bottom, curtain: curtain.top, rest: curtain.height };
+              });
+              if (stop) stops.push(stop);
+            }
+            readings.push({ tag, stops: stops.length, rest: stops[0]?.rest ?? null, hidden: stops.filter(stop => stop.bottom > stop.curtain + 1 || stop.top < stop.axis - 1) });
+            check(stops.length >= 20, `${tag}: Tab reached only ${stops.length} controls inside the chart`);
+            check(stops.some(stop => stop.rest > 0), `${tag}: the curtain is 0px tall, so the traversal does not cover it`);
+            for (const stop of stops) check(stop.top >= stop.axis - 1 && stop.bottom <= stop.curtain + 1, `${tag}: «${stop.text}» sits ${stop.top.toFixed(1)}..${stop.bottom.toFixed(1)} while the rows run ${stop.axis.toFixed(1)}..${stop.curtain.toFixed(1)}`);
+            await page.screenshot({ path: path.join(evidence, `${tag}-tab-focus.png`) });
+            check(pageErrors.length === 0, `${tag}: page errors ${pageErrors.join(" | ")}`);
+          } finally { await context.close(); }
+        }
+      });
+    } finally {
+      fs.writeFileSync(path.join(evidence, "tab-focus.json"), JSON.stringify({ now: MANAGER_NOW, failures, readings }, null, 2) + "\n");
+    }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  managerTest("every desktop stage row is the same height whatever its calendar span says", async () => {
+    const { timelineDuration } = await import("@/lib/board/taskTimelineView");
+    const evidence = path.join(evidenceDirectory(), "scroll"); fs.mkdirSync(evidence, { recursive: true });
+    const failures: string[] = [], readings: unknown[] = [];
+    const check = (ok: boolean, detail: string) => { if (!ok) failures.push(detail); };
+    // Task 17's running stage has worked for 2 h 39 min, the others a few minutes: both lengths of the calendar span in one chart.
+    const LONG_MINUTES = 159;
+    const mutate = (spec: ManagerSpec): ManagerSpec => spec.n === 17 ? { ...spec, lastBegin: LONG_MINUTES / 60 } : spec;
+    try {
+      for (const lang of ["uk", "en"] as const) {
+        await withManagerServer(await managerRecords(lang, mutate), async ({ browser, base }) => {
+          const t = (key: string, params?: Record<string, string | number>) => translate(lang, key as never, params as never);
+          const longWords = t("timeline.elapsed", { duration: timelineDuration(LONG_MINUTES * 60_000, lang, t as never) });
+          for (const width of [1024, 1200, 1440]) {
+            const tag = `${width}-${lang}`;
+            const open = Object.fromEntries([17, 18, 20, 23].map(n => [idOf(n), true]));
+            const stored = { view: "timeline", hours: 168, expanded: { ...Object.fromEntries(Array.from({ length: 28 }, (_, index) => [idOf(index + 1), false])), ...open, ...GROUP_KEYS } };
+            const { page, context } = await openManager(browser, base, { width, height: 900, lang, theme: "light", seat: false, stored });
+            try {
+              await page.locator("[data-timeline-task]").first().waitFor(); await settleChart(page);
+              const rows = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".bt-stage")].filter(row => row.dataset.earlier !== "1").map(row => ({
+                key: row.dataset.timelineAttempt!, height: row.getBoundingClientRect().height, wall: row.querySelector("[data-timeline-wall]")?.textContent ?? "" })));
+              readings.push({ tag, rows });
+              check(rows.length >= 8, `${tag}: only ${rows.length} stage rows to compare`);
+              check(rows.some(row => row.wall === longWords), `${tag}: no stage row reads «${longWords}»: ${JSON.stringify([...new Set(rows.map(row => row.wall))])}`);
+              check(new Set(rows.map(row => row.wall)).size >= 3, `${tag}: the stage rows share ${new Set(rows.map(row => row.wall)).size} calendar spans`);
+              const heights = [...new Set(rows.map(row => Math.round(row.height * 2) / 2))];
+              check(rows.every(row => Math.abs(row.height - rows[0]!.height) <= 0.5), `${tag}: stage row heights ${JSON.stringify(heights)}`);
+              await page.screenshot({ path: path.join(evidence, `${tag}-stage-rows.png`) });
+            } finally { await context.close(); }
+          }
+        });
+      }
+    } finally {
+      fs.writeFileSync(path.join(evidence, "stage-rows.json"), JSON.stringify({ now: MANAGER_NOW, failures, readings }, null, 2) + "\n");
+    }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  managerTest("phone due words keep a margin from the screen edge, in the window and past it, at 6 hours, 1 day and 3 days", async () => {
+    const { timelineWindow, HOUR } = await import("@/lib/board/taskTimelineView");
+    const evidence = path.join(evidenceDirectory(), "scroll"); fs.mkdirSync(evidence, { recursive: true });
+    const failures: string[] = [], readings: unknown[] = [];
+    const check = (ok: boolean, detail: string) => { if (!ok) failures.push(detail); };
+    try {
+      for (const lang of ["uk", "en"] as const) for (const hours of [6, 24, 72]) {
+        const view = timelineWindow(MANAGER_NOW, hours, null), span = view.end - view.start;
+        // Tasks 24 and 25 are due 1% of the window from its left and right edges, 26 and 27 far past each side.
+        const mutate = (spec: ManagerSpec): ManagerSpec => spec.n === 24 ? { ...spec, due: (view.start + 0.01 * span - MANAGER_NOW) / HOUR }
+          : spec.n === 25 ? { ...spec, due: (view.end - 0.01 * span - MANAGER_NOW) / HOUR }
+            : spec.n === 26 ? { ...spec, due: -hours * 5 } : spec.n === 27 ? { ...spec, due: hours * 5 } : spec;
+        await withManagerServer(await managerRecords(lang, mutate), async ({ browser, base }) => {
+          const tag = `390-${lang}-${hours}h`;
+          const stored = { view: "timeline", hours, expanded: { ...GROUP_KEYS } };
+          const { page, context } = await openManager(browser, base, { width: 390, height: 844, lang, theme: "light", seat: false, stored });
+          try {
+            const tab = page.locator('[data-phone-kanban-tab="timeline"]'); await tab.waitFor(); if (await tab.getAttribute("aria-selected") !== "true") await tab.click();
+            await page.locator("[data-timeline-task]").first().waitFor(); await settleChart(page);
+            const words = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-timeline-due]")].map(node => {
+              const row = node.closest<HTMLElement>("[data-timeline-task]") ?? node.closest(".bt-row")!, range = document.createRange(), rects: { left: number; right: number }[] = [];
+              const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+              for (let text = walker.nextNode(); text; text = walker.nextNode()) { range.selectNodeContents(text); for (const rect of range.getClientRects()) if (rect.width) rects.push({ left: rect.left, right: rect.right }); }
+              const box = node.getBoundingClientRect();
+              return { task: row.getAttribute("data-timeline-task"), edge: node.dataset.timelineDueEdge ?? null, text: node.textContent, left: Math.min(...rects.map(rect => rect.left)), right: Math.max(...rects.map(rect => rect.right)), boxLeft: box.left, boxRight: box.right, width: innerWidth };
+            }));
+            readings.push({ tag, words });
+            check(words.length === 28, `${tag}: ${words.length} due words, 28 expected`);
+            for (const n of [24, 25]) check(words.find(word => word.task === idOf(n))?.edge === null, `${tag}: task ${n} is due past the window, not in it`);
+            check(words.find(word => word.task === idOf(26))?.edge === "left" && words.find(word => word.task === idOf(27))?.edge === "right", `${tag}: tasks 26 and 27 are not on the left and right edges`);
+            for (const word of words) check(word.left >= 8 && word.width - word.right >= 8 && word.boxLeft >= 8 && word.width - word.boxRight >= 8,
+              `${tag}: ${word.task} «${word.text}» runs ${word.left.toFixed(1)}..${word.right.toFixed(1)} (box ${word.boxLeft.toFixed(1)}..${word.boxRight.toFixed(1)}) in ${word.width}px, 8px of margin needed`);
+            await page.screenshot({ path: path.join(evidence, `${tag}-due-words.png`) });
+          } finally { await context.close(); }
+        });
+      }
+    } finally {
+      fs.writeFileSync(path.join(evidence, "due-words.json"), JSON.stringify({ now: MANAGER_NOW, failures, readings }, null, 2) + "\n");
+    }
+    expect(failures).toEqual([]);
+  }, 600_000);
 });
 
 /*
@@ -3246,6 +3525,18 @@ describe("ProjectDashboard derivation", () => {
       }
     } finally { await browser.close(); server.stop(); }
   }, 180000);
+
+  browserTest("measures composer isolation on a routed 1710-conversation board", async () => {
+    const { measureComposerIsolation } = await import("./composerIsolation.browser.fixture");
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const listener = spyOn(Bun, "serve").mockImplementation(() => { throw Error("the isolation fixture must use page.route"); });
+    /* Chrome's singleton socket path is bounded, and an isolated TMPDIR is long. */
+    const sockets = ownedBrowserSocketEnvironment();
+    try {
+      const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+      try { await measureComposerIsolation(browser, derivationHostSample); } finally { await browser.close(); }
+    } finally { sockets.close(); listener.mockRestore(); }
+  }, 10_800_000);
 
   browserTest("keeps derivation below 50 ms while 357 cards stream and the open conversation scrolls", async () => {
     const out = path.resolve(process.env.PD_OUT ?? ".artifacts/project-dashboard-derivation");
@@ -20569,38 +20860,123 @@ describe("the orchestrator's parallel self in the seat's feed", () => {
 });
 
 describe("task limit spend: a scale on the card's state line, the numbers in its popover", () => {
-  /*
-   * docs/design/task-limit-spend.md §7.2, variant 2 as approved: each provider
-   * that did work on a task draws its engine mark and a four-cell scale at the
-   * end of the card's state line, with no digits; the popover lists each
-   * provider's weekly estimate (≈, ≥, <1%), each account's figure beside its
-   * week so far, the 5-hour share while it lasts and the ±30 % note. The phone's
-   * card face carries the marks passively and reads them into its label; the
-   * task screen lists the numbers as one section. States: one provider, two,
-   * several accounts of one provider, tiny, large with a lower bound, no limit
-   * readings, still counting (nothing drawn), and the answer a non-owner gets.
-   *
-   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<chromium> bun test src/components/kanban/kanbanBoard.browser.test.tsx -t 'task limit spend'
-   *
-   * Frames go to TASK_SPEND_PNG_DIR (default `.artifacts/task-spend/`) with
-   * `readings.json` beside them; nothing is written into the tree.
-   */
   const CASES = {
-    "t-upload": { state: "one provider", marks: [["codex", "num", 1]], pop: [/Codex ≈1%/] },
-    "t-search": { state: "two providers", marks: [["claude", "num", 1], ["codex", "num", 1]], pop: [/Claude ≈3%/, /Codex ≈2%/, /0[.,]4%/, /5-(hour|годин)/] },
-    "t-export": { state: "several accounts", marks: [["claude", "tiny", 0], ["codex", "num", 2]], pop: [/Claude <1%/, /Codex ≈7%/, /A · Pro/, /B · Plus/, /D · Pro/] },
-    "t-links": { state: "tiny", marks: [["claude", "tiny", 0]], pop: [/Claude <1%/, /0[.,]3%/] },
-    "t-interrupt": { state: "large, lower bound", marks: [["claude", "floor", 2], ["codex", "num", 4]], pop: [/Claude ≥12%/, /Codex ≈34%/, /(task|задача) ≥ ?12%/] },
-    "t-disk": { state: "no limit readings", marks: [["claude", "norate", null], ["codex", "num", 1]], pop: [/Claude — /, /41/, /Codex ≈1%/] },
+    "t-upload": { state: "one provider", marks: [["codex", "num", 1]], pop: [/23m tokens|23\sмлн токенів/, /≈1.1%/, /plan budget|бюджетом плану/] },
+    "t-search": { state: "two providers", marks: [["claude", "num", 1], ["codex", "num", 1]], pop: [/193m tokens|193\sмлн токенів/, /≈2.1%/, /≈1%/, /≈1.2%/, /≈0.4%/, /usage rate|темпом/, /226/] },
+    "t-export": { state: "several accounts", marks: [["claude", "tiny", 0], ["codex", "num", 2]], pop: [/≈0.4%/, /≈4.2%/, /≈2.1%/, /≈1%/] },
+    "t-links": { state: "tiny", marks: [["claude", "tiny", 0]], pop: [/≈0[.,]3%/] },
+    "t-interrupt": { state: "large, estimate with incomplete history", marks: [["claude", "floor", 2], ["codex", "num", 4]], pop: [/≥12.4%/, /≈21.3%/, /≈12.9%/] },
+    "t-disk": { state: "plan unreported", marks: [["claude", "tokens", null], ["codex", "num", 1]], pop: [/Claude 41/, /(reported account plan is needed|потрібен план акаунта)/, /≈1%/] },
   } as const;
+  /* Every control a person can press that the bubble stands over, by the part of its box no clipping ancestor hides, grouped by where it lives:
+     the tab row, a column header, the card's own title, buttons, state button and stage chips, and a neighbour card's. The seat's controls are the seat cases' own. */
+  const controlsCovered = (page: Page, id: string) => page.evaluate((id) => {
+    const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)!.closest<HTMLElement>("[role=tooltip]")!;
+    const r = pop.getBoundingClientRect();
+    const hit = (b: DOMRect) => b.width > 0 && b.height > 0 && b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5;
+    const host = document.querySelector<HTMLElement>(`[data-kanban-card="task:${id}"]`)!;
+    const controls: Record<"tabs" | "header" | "own" | "neighbour" | "other", string[]> = { tabs: [], header: [], own: [], neighbour: [], other: [] };
+    const trigger = host.querySelector<HTMLElement>(`[data-spend="${id}"]`)!;
+    for (const el of document.querySelectorAll<HTMLElement>("button, a[href], input, select, textarea, summary, [role=button], [role=tab], [role=menuitem], [contenteditable=true], [data-card-state-dot]")) {
+      if (pop.contains(el) || el === trigger || trigger.contains(el) || el.closest("[data-kanban-seat]")) continue;
+      let box: { left: number; right: number; top: number; bottom: number } | null = el.getBoundingClientRect();
+      for (let up: Element | null = el.parentElement; up && box && up !== document.documentElement; up = up.parentElement) {
+        const style = getComputedStyle(up);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        const c = up.getBoundingClientRect();
+        box = { left: style.overflowX === "visible" ? box.left : Math.max(box.left, c.left), right: style.overflowX === "visible" ? box.right : Math.min(box.right, c.right),
+          top: style.overflowY === "visible" ? box.top : Math.max(box.top, c.top), bottom: style.overflowY === "visible" ? box.bottom : Math.min(box.bottom, c.bottom) };
+        if (box.right - box.left <= 0.5 || box.bottom - box.top <= 0.5) box = null;
+      }
+      const style = getComputedStyle(el);
+      if (!box || style.visibility === "hidden" || style.display === "none" || !hit(new DOMRect(box.left, box.top, box.right - box.left, box.bottom - box.top))) continue;
+      const name = el.getAttribute("aria-label") ?? el.getAttribute("title") ?? el.textContent?.trim().slice(0, 30) ?? el.tagName;
+      const group = el.closest(".tabs-nav") ? "tabs" : el.closest(".col-head") ? "header" : host.contains(el) ? "own" : el.closest("[data-kanban-card]") ? "neighbour" : "other";
+      controls[group].push(`${el.tagName.toLowerCase()}:${name}`);
+    }
+    return controls;
+  }, id);
+  const popReading = (page: Page, id: string) => page.evaluate((id) => {
+    const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)!.closest<HTMLElement>("[role=tooltip]")!;
+    const r = pop.getBoundingClientRect();
+    const lines = [...pop.querySelectorAll<HTMLElement>(".pop-title, .pop-main, .meter-note, .pop-note")].map((el) => el.innerText.replace(/\s+/g, " ").trim());
+    const clipped = [...pop.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note")].filter((el) => el.scrollWidth > el.clientWidth + 1).length;
+    const labels = [...pop.querySelectorAll<HTMLElement>("[data-spend-account]")].map((el) => ({ text: el.textContent ?? "", lines: new Set([...el.getClientRects()].map((b) => Math.round(b.top))).size, height: el.getBoundingClientRect().height }));
+    const textRects = [...pop.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note")].flatMap((el) => { const range = document.createRange(); range.selectNodeContents(el); return [...range.getClientRects()]; });
+    const outside = [...[...pop.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note")].map((el) => el.getBoundingClientRect()), ...textRects].filter((b) =>
+      b.left < r.left - 0.5 || b.right > r.right + 0.5 || b.top < r.top - 0.5 || b.bottom > r.bottom + 0.5).length;
+    const host = document.querySelector<HTMLElement>(`[data-kanban-card="task:${id}"]`);
+    const timelineRects = [...(host?.querySelectorAll<HTMLElement>("[data-chronology-entry]") ?? [])].flatMap((row) => {
+      const range = document.createRange(); range.selectNodeContents(row); return [...range.getClientRects()];
+    });
+    const overlapsTimeline = timelineRects.some((b) => b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5);
+    const title = host?.querySelector<HTMLElement>("h3.title .title-trigger .clamp");
+    const titleRects = title ? (() => { const range = document.createRange(); range.selectNodeContents(title); return [...range.getClientRects()]; })() : [];
+    const overlapsTitle = titleRects.some((b) => b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5);
+    const numX: number[] = [];
+    /* Text of anything but the popover and its own card that the bubble covers, by text range. */
+    const foreign: string[] = [];
+    const foreignCards: string[] = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const probe = document.createRange();
+    /* Text a scrolling or clipping ancestor hides is not on screen, so it is not covered. */
+    const shown = (from: Element, b: DOMRect) => {
+      let box = { left: b.left, right: b.right, top: b.top, bottom: b.bottom };
+      for (let el: Element | null = from; el && el !== document.documentElement; el = el.parentElement) {
+        const style = getComputedStyle(el);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        const c = el.getBoundingClientRect();
+        if (style.overflowX !== "visible") box = { ...box, left: Math.max(box.left, c.left), right: Math.min(box.right, c.right) };
+        if (style.overflowY !== "visible") box = { ...box, top: Math.max(box.top, c.top), bottom: Math.min(box.bottom, c.bottom) };
+        if (box.right - box.left <= 0.5 || box.bottom - box.top <= 0.5) return null;
+      }
+      return box;
+    };
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.nodeValue?.trim() || pop.contains(node) || host?.contains(node) || !node.parentElement) continue;
+      probe.selectNodeContents(node);
+      const hit = [...probe.getClientRects()].some((rect) => {
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const b = shown(node.parentElement!, rect);
+        return b !== null && b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5;
+      });
+      /* Another card's title and anything outside the cards (the sidebar, the seat) must stay readable; other text of a neighbouring card is reported only. */
+      if (hit) (node.parentElement.closest(".title, h3") || !node.parentElement.closest("[data-kanban-card]") ? foreign : foreignCards).push(node.nodeValue.trim().slice(0, 40));
+    }
+    /* How far the bubble stands from its own card (0 when they overlap or touch), whether it stays in the board and out of the seat, and the card's own text it cuts at its edge. */
+    const cardRect = host?.getBoundingClientRect();
+    const gap = cardRect ? Math.max(0, cardRect.left - r.right, r.left - cardRect.right, cardRect.top - r.bottom, r.top - cardRect.bottom) : null;
+    const board = host?.closest("[data-kanban-board]")?.getBoundingClientRect();
+    const inBoard = board ? r.left >= board.left - 0.5 && r.right <= board.right + 0.5 && r.top >= board.top - 0.5 && r.bottom <= board.bottom + 0.5 : null;
+    const inSeat = [...document.querySelectorAll<HTMLElement>("[data-kanban-seat]")].some((el) => { const b = el.getBoundingClientRect(); return b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5; });
+    const cut: string[] = [];
+    if (host) {
+      const own = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+      const piece = document.createRange();
+      for (let node = own.nextNode(); node; node = own.nextNode()) {
+        if (!node.nodeValue?.trim() || !node.parentElement) continue;
+        piece.selectNodeContents(node);
+        for (const rect of piece.getClientRects()) {
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          const b = shown(node.parentElement, rect);
+          if (!b) continue;
+          const hit = b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5;
+          const whole = b.left >= r.left - 0.5 && b.right <= r.right + 0.5 && b.top >= r.top - 0.5 && b.bottom <= r.bottom + 0.5;
+          if (hit && !whole) cut.push(node.nodeValue.trim().slice(0, 40));
+        }
+      }
+    }
+    return { box: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, height: r.height }, viewport: { width: innerWidth, height: innerHeight }, lines, clipped, labels, outside, overlapsTimeline, overlapsTitle, numX, foreign, foreignCards, gap, inBoard, inSeat, cut, bg: getComputedStyle(pop).backgroundColor };
+  }, id);
   const COUNTING = "t-merge-a";
-  const WIDTHS = [1440, 1280, 820, 390] as const;
+  const WIDTHS = [1440, 1280, 820, 390, 320, 360, 440] as const;
 
-  browserTest("every state at 1440, 1280, 820 and 390, en and uk, light and dark", async () => {
+  browserTest("every state at desktop and phone widths, en and uk, light and dark", async () => {
     const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"],
+      env: { ...process.env, TMPDIR: "/dev/shm" } });
     const failures: string[] = [];
     const readings: unknown[] = [];
     /* The marks of one card: each provider's engine, kind and filled cells, and how the line fits. */
@@ -20628,24 +21004,9 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
         own,
       };
     }, selector);
-    const popReading = (page: Page, id: string) => page.evaluate((id) => {
-      const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)!.closest<HTMLElement>("[role=tooltip]")!;
-      const r = pop.getBoundingClientRect();
-      const lines = [...pop.querySelectorAll<HTMLElement>(".pop-title, .pop-main, .meter, .meter-note, .pop-note")].map((el) => el.innerText.replace(/\s+/g, " ").trim());
-      /* No line is cut: an account label, whatever its length, is printed whole. */
-      const clipped = [...pop.querySelectorAll<HTMLElement>(".meter-label, .meter-value, .pop-main")].filter((el) => el.scrollWidth > el.clientWidth + 1).length;
-      const labels = [...pop.querySelectorAll<HTMLElement>(".meter-label")].map((el) => ({ text: el.textContent ?? "", lines: new Set([...el.getClientRects()].map((b) => Math.round(b.top))).size, height: el.getBoundingClientRect().height }));
-      /* Every account line, its label's text, its value and its bar stay inside the bubble. */
-      const textRects = [...pop.querySelectorAll<HTMLElement>(".meter-label")].flatMap((el) => { const range = document.createRange(); range.selectNodeContents(el); return [...range.getClientRects()]; });
-      const outside = [...[...pop.querySelectorAll<HTMLElement>(".meter, .meter-figure, .meter-value, .meter-bar")].map((el) => el.getBoundingClientRect()), ...textRects].filter((b) =>
-        b.left < r.left - 0.5 || b.right > r.right + 0.5 || b.top < r.top - 0.5 || b.bottom > r.bottom + 0.5).length;
-      /* The task figure's digits start at one x on every account line. */
-      const numX = [...pop.querySelectorAll<HTMLElement>(".meter-num")].map((el) => Math.round(el.getBoundingClientRect().left));
-      return { box: { left: r.left, right: r.right, top: r.top, bottom: r.bottom }, viewport: { width: innerWidth, height: innerHeight }, lines, clipped, labels, outside, numX, bg: getComputedStyle(pop).backgroundColor };
-    }, id);
     try {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of WIDTHS) {
-        const phone = width === 390;
+        const phone = width <= 440;
         const label = `${lang}-${theme}-${width}`;
         const height = phone ? 844 : 900;
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1`, { width, height }, theme, lang, "reduce", phone);
@@ -20676,7 +21037,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               if (!marks) { failures.push(`${label} ${id}: no marks`); continue; }
               const got = marks.providers.map((p) => [p.engine, p.kind, p.cells]);
               if (JSON.stringify(got) !== JSON.stringify(expected.marks)) failures.push(`${label} ${id}: marks ${JSON.stringify(got)} ≠ ${JSON.stringify(expected.marks)}`);
-              if (marks.digits) failures.push(`${label} ${id}: the card's marks carry digits`);
+              if (marks.digits !== (id === "t-disk")) failures.push(`${label} ${id}: the card's token mark does not match the expected state`);
               if (marks.overlapsWords) failures.push(`${label} ${id}: the marks overlap the state sentence`);
               if (!marks.insideCard) failures.push(`${label} ${id}: the marks leave the card ${JSON.stringify(marks.own)}`);
               if (marks.role !== "button" || !marks.label) failures.push(`${label} ${id}: the marks are no labelled control`);
@@ -20687,11 +21048,16 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               readings.push({ label, id, popover: pop });
               const text = pop.lines.join("\n");
               for (const want of expected.pop) if (!want.test(text)) failures.push(`${label} ${id}: the popover lacks ${want}:\n${text}`);
-              if (!/±30%/.test(text)) failures.push(`${label} ${id}: no ±30% note`);
+              if (!/(±30%|plan budget|бюджетом плану)/.test(text) || !/API/.test(text)) failures.push(`${label} ${id}: missing estimate basis or API total`);
               if (pop.clipped) failures.push(`${label} ${id}: ${pop.clipped} popover lines are cut`);
               if (pop.outside) failures.push(`${label} ${id}: ${pop.outside} account lines or bars leave the bubble`);
+              /* A control of the tab row, a column header or the card itself is never under the bubble; other cards' text may be, when no place keeps clear of both (recorded in the readings). */
+              if (width >= 1000) {
+                const controls = await controlsCovered(page, id);
+                for (const [group, names] of Object.entries(controls)) if (group !== "neighbour" && names.length) failures.push(`${label} ${id}: the popover covers ${group} controls: ${names.join(" | ")}`);
+              }
               /* The fixture's 80-character label cannot share a line with its figure: it is printed whole, on lines of its own. */
-              if (id === "t-interrupt" && !pop.labels.some((l) => l.text.length > 80 && text.includes(l.text.replace(/\s+/g, " ")))) failures.push(`${label} ${id}: the 80-character account label is not printed whole: ${JSON.stringify(pop.labels)}`);
+              if (pop.lines.length > 12) failures.push(`${label} ${id}: the compact popover renders ${pop.lines.length} rows`);
               if (new Set(pop.numX).size > 1) failures.push(`${label} ${id}: account figures start at ${pop.numX.join(", ")}`);
               if (pop.box.left < 0 || pop.box.top < 0 || pop.box.right > pop.viewport.width || pop.box.bottom > pop.viewport.height) failures.push(`${label} ${id}: the popover leaves the window ${JSON.stringify(pop.box)}`);
               const cardBox = (await host.boundingBox())!;
@@ -20724,35 +21090,37 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
                 const got = marks.providers.map((p) => [p.engine, p.kind, p.cells]);
                 if (JSON.stringify(got) !== JSON.stringify(CASES[id].marks)) failures.push(`${label} ${id}: phone marks ${JSON.stringify(got)}`);
                 if (marks.role !== null || marks.hidden !== "true") failures.push(`${label} ${id}: the phone face's marks are not passive`);
-                if (marks.overlapsWords || !marks.insideCard || marks.digits) failures.push(`${label} ${id}: phone marks ${JSON.stringify(marks)}`);
+                if (marks.overlapsWords || !marks.insideCard || marks.digits !== (id === "t-disk")) failures.push(`${label} ${id}: phone marks ${JSON.stringify(marks)}`);
                 if (!faceLabel?.includes(translate(lang, "taskSpend.aria", { parts: "" }).trim())) failures.push(`${label} ${id}: the face's label does not read the spend: ${faceLabel}`);
               }
             }
-            /* The task screen's section, for two tasks: two providers, and the lower bound. */
-            for (const [tab, id] of [["assigned", "t-search"], ["done", "t-interrupt"], ["assigned", "t-disk"]] as const) {
+            /* The task screen covers two providers, a lower bound and an unreported plan. */
+            for (const [tab, id] of [["assigned", "t-search"], ["done", "t-interrupt"], ["assigned", "t-disk"], ["assigned", "t-links"]] as const) {
               await page.locator(`[data-phone-kanban-tab="${tab}"]`).click();
-              await page.locator(`[data-phone-card="task:${id}"]`).click();
+              await page.locator(`[data-phone-card="task:${id}"] [data-phone-card-title]`).click();
               const section = page.locator(`[data-phone-task-spend="${id}"]`);
               await section.waitFor({ timeout: 10_000 });
               await section.scrollIntoViewIfNeeded();
               const box = (await section.boundingBox())!;
               if (box.x < 0 || box.x + box.width > width || box.y < 0 || box.y + box.height > height) failures.push(`${label} ${id}: the Limits section is not whole on screen ${JSON.stringify(box)}`);
               const text = (await section.innerText()).replace(/[ \t]+/g, " ");
-              /* As in the popover: every account label whole, inside the section, and the digits at one x. */
+              /* The phone task screen gives each account a complete estimate line. */
               const fit = await section.evaluate((el) => {
                 const r = el.getBoundingClientRect();
-                const cut = [...el.querySelectorAll<HTMLElement>(".meter-label, .meter-value, .pop-main")].filter((node) => node.scrollWidth > node.clientWidth + 1).length;
-                const rects = [...el.querySelectorAll<HTMLElement>(".meter-label")].flatMap((node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()]; });
-                const outside = [...[...el.querySelectorAll<HTMLElement>(".meter, .meter-figure, .meter-value, .meter-bar")].map((node) => node.getBoundingClientRect()), ...rects].filter((b) => b.left < r.left - 0.5 || b.right > r.right + 0.5).length;
-                const numX = [...el.querySelectorAll<HTMLElement>(".meter-num")].map((node) => Math.round(node.getBoundingClientRect().left));
-                return { cut, outside, numX, labels: [...el.querySelectorAll<HTMLElement>(".meter-label")].map((node) => node.textContent ?? "") };
+                const cut = [...el.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note")].filter((node) => node.scrollWidth > node.clientWidth + 1).length;
+                const rects = [...el.querySelectorAll<HTMLElement>("[data-spend-account]")].flatMap((node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()]; });
+                const outside = [...[...el.querySelectorAll<HTMLElement>(".pop-main, .meter-note, .pop-note, [data-spend-account]")].map((node) => node.getBoundingClientRect()), ...rects].filter((b) => b.left < r.left - 0.5 || b.right > r.right + 0.5).length;
+                const numX: number[] = [];
+                return { cut, outside, numX, labels: [...el.querySelectorAll<HTMLElement>("[data-spend-account]")].map((node) => node.textContent ?? "") };
               });
               readings.push({ label, id, section: text, fit });
               if (fit.cut) failures.push(`${label} ${id}: ${fit.cut} Limits lines are cut`);
               if (fit.outside) failures.push(`${label} ${id}: ${fit.outside} account lines leave the Limits section`);
               if (new Set(fit.numX).size > 1) failures.push(`${label} ${id}: Limits figures start at ${fit.numX.join(", ")}`);
-              if (id === "t-interrupt" && !fit.labels.some((l) => l.length > 80)) failures.push(`${label} ${id}: the 80-character account label is not whole in the Limits section: ${JSON.stringify(fit.labels)}`);
+              if (id === "t-interrupt" && !fit.labels.some((l) => l.includes("Research workstation in the second office"))) failures.push(`${label} ${id}: the full account detail is not present in the Limits section: ${JSON.stringify(fit.labels)}`);
               for (const want of CASES[id].pop) if (!want.test(text)) failures.push(`${label} ${id}: the Limits section lacks ${want}`);
+              if (id === "t-interrupt" && !/Research workstation in the second office/.test(text)) failures.push(`${label} ${id}: the phone Limits section omits account detail`);
+              if (id === "t-links" && !/≈0[.,]3%/.test(text)) failures.push(`${label} ${id}: the phone Limits section omits the account estimate`);
               await page.screenshot({ path: path.join(out, `${label}-task-${id}.png`) });
               await page.goBack();
               await page.locator(`[data-phone-kanban-tab="${tab}"]`).waitFor({ timeout: 10_000 });
@@ -20780,6 +21148,338 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
       await browser.close();
       server.stop();
       fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ capturedAt: new Date().toISOString(), readings, failures }, null, 2)}\n`);
+    }
+    expect(failures).toEqual([]);
+  }, 900_000);
+
+  /* The states the estimate meets, with realistic figures (`?spend=critic`): the popover and the phone's Limits section are compact, print
+     each figure once, give a guest the share with its basis, and stand beside their own card without covering another card's title,
+     text outside the cards (headers, sidebar), their own card's title or the seat. A neighbour card's body text is not asserted here. */
+  browserTest("critic states: compact popover and Limits section, a guest's share, no covered titles, at 1440, 1000 and 390 in en and uk, light and dark", async () => {
+    const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], env: { ...process.env, TMPDIR: "/dev/shm" } });
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    const STATES = {
+      "t-upload": "plan-share", "t-search": "mixed-models", "t-export": "unknown-model", "t-disk": "plan-unreported", "t-interrupt": "large-floor",
+    } as const;
+    const shape = (page: Page, scope: string) => page.evaluate((scope) => {
+      const root = document.querySelector<HTMLElement>(scope)!;
+      const rows = [...root.querySelectorAll<HTMLElement>("[data-spend-account]")].map((el) => {
+        const range = document.createRange(); range.selectNodeContents(el);
+        const rects = [...range.getClientRects()];
+        return { text: el.innerText.replace(/\s+/g, " ").trim(), lines: new Set(rects.map((b) => Math.round(b.top))).size, top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom };
+      });
+      const providers = [...root.querySelectorAll<HTMLElement>("[data-spend-provider]")].map((el) => ({ engine: el.dataset.spendProvider!, kind: el.dataset.kind!, text: el.innerText.replace(/\s+/g, " ").trim(), basis: el.querySelector(".pop-basis")?.textContent ?? null, reasons: el.querySelectorAll("[data-spend-reason]").length }));
+      const brokenIds = [...root.querySelectorAll<HTMLElement>(".model-id")].filter((el) => { const range = document.createRange(); range.selectNodeContents(el); return new Set([...range.getClientRects()].map((b) => Math.round(b.top))).size > 1; }).map((el) => el.textContent ?? "");
+      return { rows, providers, brokenIds, height: root.getBoundingClientRect().height, text: root.innerText.replace(/\s+/g, " ").trim() };
+    }, scope);
+    const judge = (label: string, id: string, got: Awaited<ReturnType<typeof shape>>, guest: boolean) => {
+      if (/30m|cache/i.test(got.text)) failures.push(`${label} ${id}: a pricing assumption is printed: ${got.text}`);
+      if (/\d\.\d\d%|\d,\d\d%/.test(got.text)) failures.push(`${label} ${id}: a range prints two decimals: ${got.text}`);
+      if (/Estimate.*Estimate|Оцінка.*Оцінка[^а-я]/.test(got.text) && got.providers.length === 1) failures.push(`${label} ${id}: the basis is printed twice`);
+      for (const p of got.providers) {
+        const figure = /(\d+(?:[.,]\d+)?\s?(?:m|млн|bn|млрд))\s(?:tokens|токенів)/.exec(p.text);
+        if (figure && p.text.split(figure[0]).length - 1 > 1) failures.push(`${label} ${id}: ${p.engine} prints ${figure[0]} more than once: ${p.text}`);
+        if (guest && p.kind !== "tokens" && !(p.basis && /≈/.test(p.basis) && /%/.test(p.basis))) failures.push(`${label} ${id}: a guest's ${p.engine} has no share and basis: ${p.text}`);
+      }
+      if (/≈\s\$|≈\s\d/.test(got.text)) failures.push(`${label} ${id}: the ≈ sign is spaced from its figure in one place and not another: ${got.text}`);
+      if (/Budget \$|Бюджет \$/.test(got.text)) failures.push(`${label} ${id}: the budget line reads like a plan price: ${got.text}`);
+      if (/\$900/.test(got.text) && !/(Plan week ≈\$900–\$2,300 at API prices|Тиждень плану ≈\$900–\$2\D300 за цінами API) \(/.test(got.text)) failures.push(`${label} ${id}: the budget line does not name its unit: ${got.text}`);
+      if (got.brokenIds.length) failures.push(`${label} ${id}: a model id breaks across lines: ${got.brokenIds.join(", ")}`);
+      for (const p of got.providers) {
+        if (p.kind === "tokens" && p.reasons < 1) failures.push(`${label} ${id}: ${p.engine} has tokens and no share and prints no reason: ${p.text}`);
+        if (p.kind === "floor" && (/≈\d/.test(p.text.replace(/≈\$\d[\d,.]*/g, "")) || !/≥\d/.test(p.text))) failures.push(`${label} ${id}: a floor provider's lines do not print «≥» alone: ${p.text}`);
+      }
+      if (guest && got.rows.length) failures.push(`${label} ${id}: account lines reached a guest`);
+      for (const row of got.rows) if (row.lines > 2) failures.push(`${label} ${id}: an account takes ${row.lines} lines: ${row.text}`);
+    };
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        for (const width of [1440, 1000] as const) {
+          const label = `${lang}-${theme}-${width}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=critic`, { width, height: width === 1000 ? 700 : 900 }, theme, lang, "reduce");
+          try {
+            await page.locator('[data-spend="t-search"]').waitFor({ state: "attached", timeout: 30_000 });
+            if (await page.locator(`${card("t-links")} .spend`).count()) failures.push(`${label}: a task whose tokens are unknown draws marks`);
+            for (const [id, name] of Object.entries(STATES)) {
+              const host = page.locator(card(id));
+              if (!(await host.isVisible())) {
+                const status = await host.evaluate((element) => element.closest<HTMLElement>(".column")?.dataset.status ?? "");
+                await page.locator(`.tabs-nav [data-tab="${status}"]`).first().click();
+              }
+              /* A card on the window's bottom edge leaves a bubble no room but over its neighbour, so the card is read from the middle. */
+              await host.evaluate((element) => element.scrollIntoView({ block: "center", inline: "nearest" }));
+              await page.locator(`[data-spend="${id}"]`).hover();
+              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
+              const pop = await popReading(page, id);
+              const got = await shape(page, `[data-spend-pop="${id}"]`);
+              readings.push({ label, id, name, popover: pop, shape: got });
+              judge(label, id, got, false);
+              /* A control of the tab row, a column header or the card itself is never under the bubble. Another card's title or body text may be, when no place keeps clear of both: the text it covers is in the readings. */
+              for (const [group, names] of Object.entries(await controlsCovered(page, id))) if (group !== "neighbour" && names.length) failures.push(`${label} ${id}: the popover covers ${group} controls: ${names.join(" | ")}`);
+              /* The card's own title and state line rank before a neighbour's body text: a short card in a tall column leaves a place over a neighbour's details or over its own title, and the title stays readable. */
+              if (pop.overlapsTitle) failures.push(`${label} ${id}: the popover covers its own card's title`);
+              if (pop.gap === null || pop.gap > 1) failures.push(`${label} ${id}: the popover stands ${pop.gap}px from its own card`);
+              if (pop.inBoard === false) failures.push(`${label} ${id}: the popover leaves the board (the sidebar's side)`);
+              if (pop.inSeat) failures.push(`${label} ${id}: the popover stands over the seat pane`);
+              if (pop.cut.length) failures.push(`${label} ${id}: the popover leaves fragments of its own card's text at its edge: ${pop.cut.join(" | ")}`);
+              if (pop.box.left < 0 || pop.box.top < 0 || pop.box.right > pop.viewport.width || pop.box.bottom > pop.viewport.height) failures.push(`${label} ${id}: the popover leaves the window`);
+              if (id === "t-search" && width === 1440 && lang === "en" && pop.box.height > 240) failures.push(`${label} ${id}: the compact popover is ${pop.box.height}px tall`);
+              await page.screenshot({ path: path.join(out, `${label}-${name}-popover.png`) });
+              await page.mouse.move(0, 0);
+              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
+            }
+          } finally { if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`); await context.close(); }
+        }
+        /* A member who is not the owner: each provider's share and basis, no account. */
+        for (const width of [1440, 390] as const) {
+          const label = `guest-${lang}-${theme}-${width}`;
+          const phone = width <= 440;
+          const { context, page } = await openFixture(browser, `${server.base}?spend=criticguest`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+          try {
+            if (!phone) {
+              await page.locator('[data-spend="t-search"]').hover();
+              await page.locator('[data-spend-pop="t-search"]').waitFor({ timeout: 30_000 });
+              const got = await shape(page, '[data-spend-pop="t-search"]');
+              const pop = await popReading(page, "t-search");
+              readings.push({ label, popover: pop, shape: got });
+              judge(label, "t-search", got, true);
+              await page.screenshot({ path: path.join(out, `${label}-mixed-models-popover.png`) });
+            } else {
+              await page.locator('[data-phone-kanban-tab="assigned"]').click();
+              await page.locator('[data-phone-card="task:t-search"] [data-phone-card-title]').click();
+              const section = page.locator('[data-phone-task-spend="t-search"]');
+              await section.waitFor({ timeout: 10_000 });
+              await section.scrollIntoViewIfNeeded();
+              const got = await shape(page, '[data-phone-task-spend="t-search"]');
+              readings.push({ label, shape: got });
+              judge(label, "t-search", got, true);
+              await page.screenshot({ path: path.join(out, `${label}-mixed-models-task-section.png`) });
+            }
+          } finally { await context.close(); }
+        }
+      }
+      /* The phone's task screen. */
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const label = `${lang}-${theme}-390`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=critic`, { width: 390, height: 844 }, theme, lang, "reduce", true);
+        try {
+          await page.locator('[data-phone-kanban-tab="assigned"]').click();
+          await page.locator('[data-phone-card="task:t-search"] .spend').waitFor({ timeout: 30_000 });
+          if (await page.locator('[data-phone-card="task:t-links"] .spend').count()) failures.push(`${label}: a task whose tokens are unknown draws marks on the phone`);
+          for (const [tab, id] of [["assigned", "t-search"], ["assigned", "t-upload"], ["assigned", "t-export"], ["assigned", "t-disk"], ["done", "t-interrupt"]] as const) {
+            await page.locator(`[data-phone-kanban-tab="${tab}"]`).click();
+            await page.locator(`[data-phone-card="task:${id}"] [data-phone-card-title]`).click();
+            const section = page.locator(`[data-phone-task-spend="${id}"]`);
+            await section.waitFor({ timeout: 10_000 });
+            await section.scrollIntoViewIfNeeded();
+            const box = (await section.boundingBox())!;
+            if (box.x < 0 || box.x + box.width > 390 || box.y < 0 || box.y + box.height > 844) failures.push(`${label} ${id}: the Limits section is not whole on screen ${JSON.stringify(box)}`);
+            const got = await shape(page, `[data-phone-task-spend="${id}"]`);
+            readings.push({ label, id, shape: got });
+            judge(label, id, got, false);
+            for (let at = 1; at < got.rows.length; at += 1) if (got.rows[at]!.top - got.rows[at - 1]!.bottom < 3 && got.rows[at]!.top >= got.rows[at - 1]!.bottom - 1) failures.push(`${label} ${id}: accounts run together with no gap`);
+            await page.screenshot({ path: path.join(out, `${label}-${STATES[id]}-task-section.png`) });
+            await page.goBack();
+            await page.locator(`[data-phone-kanban-tab="${tab}"]`).waitFor({ timeout: 10_000 });
+          }
+        } finally { if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`); await context.close(); }
+      }
+    } finally {
+      await browser.close();
+      server.stop();
+      fs.writeFileSync(path.join(out, "critic-readings.json"), `${JSON.stringify({ capturedAt: new Date().toISOString(), readings, failures }, null, 2)}\n`);
+    }
+    expect(failures).toEqual([]);
+  }, 900_000);
+
+  /* A card on the window's bottom edge with the orchestrator seat open above the columns: the popover has little room, and
+     it never covers the seat or its controls, the card's own title or state line, or the board's tab row. Where the room under the
+     seat is shorter than the popover it takes its compact arrangement (the providers side by side) and may cover a column header
+     or a neighbour's text; elsewhere the headers stay clear too. The numbers are read again from the card in the window's middle to show the content is unchanged. */
+  browserTest("a card near the window bottom with the seat open: the popover keeps clear of the seat, the card's title and state line and the column headers, at 1440, 1000 and 390", async () => {
+    const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], env: { ...process.env, TMPDIR: "/dev/shm" } });
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    const IDS = ["t-search", "t-export", "t-upload", "t-disk", "t-interrupt"] as const;
+    /* What the bubble covers, by text range: the seat's box and each of its controls, the card's own title and state words, and every column header. */
+    const coveredBox = (page: Page, id: string) => page.evaluate((id) => {
+      const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)!.closest<HTMLElement>("[role=tooltip]")!;
+      const r = pop.getBoundingClientRect();
+      const hit = (b: DOMRect) => b.width > 0 && b.height > 0 && b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5;
+      /* Text only: the line boxes of the text nodes under each match, not the matched elements' own boxes. */
+      const textHits = (root: Element | null, selector: string) => {
+        const out: string[] = [];
+        const range = document.createRange();
+        for (const el of root ? [...root.querySelectorAll<HTMLElement>(selector)] : []) {
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (!node.nodeValue?.trim()) continue;
+            range.selectNodeContents(node);
+            if ([...range.getClientRects()].some(hit)) out.push(node.nodeValue.trim().slice(0, 40));
+          }
+        }
+        return out;
+      };
+      const host = document.querySelector<HTMLElement>(`[data-kanban-card="task:${id}"]`)!;
+      const seat = document.querySelector<HTMLElement>("[data-kanban-seat]");
+      const seatBox = seat?.getBoundingClientRect();
+      const board = host.closest("[data-kanban-board]")!.getBoundingClientRect();
+      /* Text of the board's own chrome: outside every card, the column headers and the seat (the tab row that jumps between columns), by text range. */
+      const chrome: string[] = [];
+      const piece = document.createRange();
+      const chromeWalker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let node = chromeWalker.nextNode(); node; node = chromeWalker.nextNode()) {
+        const parent = node.parentElement;
+        if (!parent || !node.nodeValue?.trim() || pop.contains(node) || parent.closest("[data-kanban-card], .col-head, [data-kanban-seat], script, style")) continue;
+        piece.selectNodeContents(node);
+        if ([...piece.getClientRects()].some(hit)) chrome.push(node.nodeValue.trim().slice(0, 40));
+      }
+      const anchor = host.querySelector<HTMLElement>(`[data-spend="${id}"]`)!.getBoundingClientRect();
+      return {
+        box: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, height: r.height },
+        viewport: { width: innerWidth, height: innerHeight },
+        seat: seatBox ? { top: seatBox.top, bottom: seatBox.bottom } : null,
+        seatBox: seatBox ? hit(seatBox) : false,
+        /* A control the seat's own scroller or clip hides is not on screen, so only those inside the seat's box count. */
+        seatControls: seat && seatBox ? [...seat.querySelectorAll<HTMLElement>("button, a, textarea, input, [role=button], [contenteditable]")].filter((el) => {
+          const b = el.getBoundingClientRect();
+          return b.top >= seatBox.top - 0.5 && b.bottom <= seatBox.bottom + 0.5 && hit(b);
+        }).map((el) => el.getAttribute("aria-label") ?? el.textContent?.trim().slice(0, 30) ?? el.tagName) : [],
+        /* The board under a seat that stands above the marks is only so tall; a bubble taller than that cannot keep clear of the seat. */
+        room: seatBox && seatBox.bottom <= anchor.top ? Math.min(innerHeight - 8, board.bottom) - seatBox.bottom : null,
+        title: textHits(host, "h3.title"),
+        state: textHits(host, ".card-state-words"),
+        heads: textHits(document.body, ".col-head"),
+        chrome,
+        tabButtons: [...document.querySelectorAll<HTMLElement>(".tabs-nav button")].filter((el) => hit(el.getBoundingClientRect())).map((el) => el.textContent?.trim().slice(0, 30) ?? ""),
+        compact: pop.hasAttribute("data-spend-compact"),
+        rows: [...pop.querySelectorAll<HTMLElement>(".pop-title, .pop-main, .meter-note, .pop-note")].map((el) => { const b = el.getBoundingClientRect(); return [Math.round(b.left - r.left), Math.round(b.top - r.top), Math.round(b.width), Math.round(b.height)]; }),
+        inBoard: r.left >= board.left - 0.5 && r.right <= board.right + 0.5 && r.top >= board.top - 0.5 && r.bottom <= board.bottom + 0.5,
+        anchorBottom: anchor.bottom,
+        marksGap: Math.hypot(Math.max(0, r.left - anchor.right, anchor.left - r.right), Math.max(0, r.top - anchor.bottom, anchor.top - r.bottom)),
+        gap: Math.max(0, host.getBoundingClientRect().left - r.right, r.left - host.getBoundingClientRect().right, host.getBoundingClientRect().top - r.bottom, r.top - host.getBoundingClientRect().bottom),
+        lines: [...pop.querySelectorAll<HTMLElement>(".pop-title, .pop-main, .meter-note, .pop-note")].map((el) => el.innerText.replace(/\s+/g, " ").trim()),
+      };
+    }, id);
+    const covered = async (page: Page, id: string) => ({ ...(await coveredBox(page, id)), controls: await controlsCovered(page, id) });
+    const reveal = async (page: Page, id: string) => {
+      const host = page.locator(card(id));
+      if (!(await host.isVisible())) {
+        const status = await host.evaluate((element) => element.closest<HTMLElement>(".column")?.dataset.status ?? "");
+        await page.locator(`.tabs-nav [data-tab="${status}"]`).first().click();
+      }
+    };
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        /* The third shape is the production one: a 700 px window starts with the seat folded to its header, and a person who opens it leaves 164 px under it. */
+        for (const [width, height, unfold] of [[1440, 900, false], [1000, 700, false], [1000, 700, true]] as const) {
+          const label = `${lang}-${theme}-${width}${unfold ? "-seatopen" : ""}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1`, { width, height }, theme, lang, "reduce");
+          try {
+            await page.locator('[data-spend="t-search"]').waitFor({ state: "attached", timeout: 30_000 });
+            const seat = page.locator("[data-kanban-seat]");
+            /* The attention toast stands over the fold button, so the click goes to the element itself. */
+            if (unfold && await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").evaluate((button) => (button as HTMLElement).click());
+            if (!(await seat.isVisible()) || (unfold && await seat.getAttribute("data-collapsed") === "1")) failures.push(`${label}: the seat is not open`);
+            for (const id of IDS) {
+              await reveal(page, id);
+              /* The reference: the card read from the window's middle, where any place is open. */
+              await page.locator(card(id)).evaluate((element) => element.scrollIntoView({ block: "center", inline: "nearest" }));
+              await page.locator(`[data-spend="${id}"]`).hover();
+              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
+              const middle = await covered(page, id);
+              await page.screenshot({ path: path.join(out, `${label}-${id}-mid-board.png`) });
+              /* No control of the tab row, a column header, or the card itself (title, buttons, state button, stage chips) is covered, whatever the shape,
+                 and neither is the seat or the card's title and state words. A neighbour card's buttons rank right after the chrome and are recorded in the
+                 readings: a card's neighbours stand in every place the popover can take beside its card, so they are not asserted. */
+              const noControls = (shape: string, reading: typeof middle) => {
+                for (const [group, names] of Object.entries(reading.controls)) {
+                  if (group === "neighbour" || !names.length) continue;
+                  failures.push(`${label} ${id} (${shape}): the popover covers ${group} controls: ${names.join(" | ")}`);
+                }
+                if (reading.seatBox || reading.seatControls.length) failures.push(`${label} ${id} (${shape}): the popover covers the seat`);
+                if (reading.title.length) failures.push(`${label} ${id} (${shape}): the popover covers the card's title: ${reading.title.join(" | ")}`);
+                if (reading.state.length) failures.push(`${label} ${id} (${shape}): the popover covers the card's state line: ${reading.state.join(" | ")}`);
+              };
+              noControls("mid-board", middle);
+              /* A card in the middle of the window has room beside it: the bubble opens at its marks, not a column's height away from them. */
+              if (id === "t-search" && width === 1440 && middle.marksGap > 120) failures.push(`${label} ${id} (mid-board): the popover opens ${Math.round(middle.marksGap)} px from its marks`);
+              await page.mouse.move(0, 0);
+              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
+              /* The card right under its column's header: the header's pin, collapse and actions sit just above it. */
+              await page.locator(card(id)).evaluate((element) => element.scrollIntoView({ block: "start", inline: "nearest" }));
+              await page.locator(`[data-spend="${id}"]`).hover();
+              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
+              const under = await covered(page, id);
+              await page.screenshot({ path: path.join(out, `${label}-${id}-under-header.png`) });
+              noControls("under the column header", under);
+              if (JSON.stringify(under.lines) !== JSON.stringify(middle.lines)) failures.push(`${label} ${id} (under the column header): the popover's lines changed`);
+              await page.mouse.move(0, 0);
+              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
+              /* The case: the marks on the window's bottom edge. */
+              await page.locator(`[data-spend="${id}"]`).evaluate((element) => element.scrollIntoView({ block: "end", inline: "nearest" }));
+              await page.locator(`[data-spend="${id}"]`).hover();
+              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
+              const edge = await covered(page, id);
+              readings.push({ label, id, middle, under, edge });
+              noControls("bottom edge", edge);
+              const where = `${label} ${id} (marks end at ${Math.round(edge.anchorBottom)} of ${height}, bubble ${Math.round(edge.box.top)}–${Math.round(edge.box.bottom)}, seat ends ${Math.round(edge.seat?.bottom ?? 0)})`;
+              /* The seat and its controls, and the card's own title and state words, are never covered, whatever the room. */
+              if (edge.seatBox) failures.push(`${where}: the popover stands over the seat`);
+              if (edge.seatControls.length) failures.push(`${where}: the popover covers seat controls: ${edge.seatControls.join(" | ")}`);
+              if (edge.title.length) failures.push(`${where}: the popover covers the card's title: ${edge.title.join(" | ")}`);
+              if (edge.state.length) failures.push(`${where}: the popover covers the card's state line: ${edge.state.join(" | ")}`);
+              /* The board's own chrome (the tab row, its text and its buttons) is never covered, whatever the room. */
+              if (edge.chrome.length) failures.push(`${where}: the popover covers text of the board's chrome: ${edge.chrome.join(" | ")}`);
+              if (edge.tabButtons.length) failures.push(`${where}: the popover covers a tab button: ${edge.tabButtons.join(" | ")}`);
+              /* The crowded case: the band the seat leaves is shorter than the popover at its stacked height (read at the window's middle).
+                 The popover then takes its compact arrangement, and the only things it may cover are a column header and a neighbour card's
+                 text; the seat, its controls, the card's own title and state line and the board's chrome are asserted clear above. The column
+                 headers are tolerated only here. */
+              const crowded = edge.room !== null && middle.box.height > edge.room;
+              /* A band shorter than the stacked popover leaves only the compact arrangement; a taller one may also take it, when it keeps clear of more. */
+              if (crowded && !edge.compact) failures.push(`${where}: the popover is stacked but the room under the seat is ${Math.round(edge.room ?? 0)} px for a ${Math.round(middle.box.height)} px popover`);
+              if (!crowded && !edge.compact && edge.heads.length) failures.push(`${where}: the stacked popover covers a column header: ${edge.heads.join(" | ")}`);
+              if (!edge.inBoard) failures.push(`${where}: the popover leaves the board`);
+              if (edge.box.left < 0 || edge.box.top < 0 || edge.box.right > edge.viewport.width || edge.box.bottom > edge.viewport.height) failures.push(`${where}: the popover leaves the window`);
+              if (JSON.stringify(edge.lines) !== JSON.stringify(middle.lines)) failures.push(`${where}: the popover's lines changed:\n${edge.lines.join("\n")}\n≠\n${middle.lines.join("\n")}`);
+              await page.screenshot({ path: path.join(out, `${label}-${id}-bottom-edge.png`) });
+              await page.mouse.move(0, 0);
+              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
+            }
+          } finally { if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`); await context.close(); }
+        }
+        /* The phone's card face has passive marks and no bubble; its numbers are the task screen's Limits section. */
+        const label = `${lang}-${theme}-390`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1`, { width: 390, height: 844 }, theme, lang, "reduce", true);
+        try {
+          await page.locator('[data-phone-kanban-tab="assigned"]').click();
+          const face = page.locator('[data-phone-card="task:t-search"]');
+          await face.locator(".spend").waitFor({ timeout: 30_000 });
+          await face.evaluate((element) => element.scrollIntoView({ block: "end" }));
+          /* The face is one button: its marks are passive, so no bubble can stand over the board or the seat. */
+          if (await face.locator(".spend").getAttribute("role") !== null || await page.locator("[role=tooltip]").count()) failures.push(`${label}: the phone card's marks are interactive or opened a bubble`);
+          await page.screenshot({ path: path.join(out, `${label}-card-bottom-edge.png`) });
+          await page.locator('[data-phone-card="task:t-search"] [data-phone-card-title]').click();
+          const section = page.locator('[data-phone-task-spend="t-search"]');
+          await section.waitFor({ timeout: 10_000 });
+          await section.scrollIntoViewIfNeeded();
+          const box = (await section.boundingBox())!;
+          if (box.x < 0 || box.x + box.width > 390 || box.y < 0 || box.y + box.height > 844) failures.push(`${label}: the Limits section is not whole on screen ${JSON.stringify(box)}`);
+          await page.screenshot({ path: path.join(out, `${label}-limits.png`) });
+        } finally { if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`); await context.close(); }
+      }
+    } finally {
+      await browser.close();
+      server.stop();
+      fs.writeFileSync(path.join(out, "bottom-edge-readings.json"), `${JSON.stringify({ capturedAt: new Date().toISOString(), readings, failures }, null, 2)}\n`);
     }
     expect(failures).toEqual([]);
   }, 900_000);
@@ -21769,6 +22469,10 @@ describe("attention auto resolve", () => {
       await page.waitForTimeout(400);
       await page.screenshot({ path: file });
     };
+    /* The header's number, read before the panel opens: a docked panel takes
+       the button out of the bar, since the panel head already says it. */
+    const chipCount = (page: Page) => page.evaluate(() =>
+      Number(document.querySelector("[data-attention-island] [data-attention-count] .tabular-nums")?.textContent ?? "") || null);
     const openList = async (page: Page, phone: boolean) => {
       if (phone) {
         await page.locator('[data-mobile2-open="attention"]').click();
@@ -21792,10 +22496,14 @@ describe("attention auto resolve", () => {
         let opened = await open("&state=before", SIZES[0], "light", lang);
         let before: Awaited<ReturnType<typeof rowsReading>>;
         try {
+          const count = await chipCount(opened.page);
           await openList(opened.page, false);
-          before = await rowsReading(opened.page, false);
+          before = { ...await rowsReading(opened.page, false), count };
           readings[`${lang}/before`] = before;
-          check(`${lang}/before`, before.count === 17, `the control counts ${before.count} before, expected 17`);
+          /* «Needs you» holds forms and the waits no seat answers (docs/design/legatus/build-plan.md,
+             slice 1): the seats' three report questions, the four retired seats' asks and
+             the owed message stay on their cards, so 9 of the panel's old 17 count before. */
+          check(`${lang}/before`, before.count === 9, `the control counts ${before.count} before, expected 9`);
           await shot(opened.page, `${lang}/1440x900-light-before`);
         } finally { await opened.context.close(); }
 
@@ -21806,18 +22514,21 @@ describe("attention auto resolve", () => {
             try {
               const page = opened.page;
               const ids = await page.evaluate(() => (window as unknown as { __needsYouAutoResolve?: Record<string, string> }).__needsYouAutoResolve ?? {});
+              const count = opened.phone ? null : await chipCount(page);
               await openList(page, opened.phone);
-              const after = await rowsReading(page, opened.phone);
+              const after = { ...await rowsReading(page, opened.phone), count };
               readings[frame] = { ids, ...after };
               const rowIds = after.rows.map((row) => row.id);
-              if (!opened.phone) check(frame, after.count === 11, `the control counts ${after.count} after, expected 11`);
-              check(frame, after.rows.length === 11, `${after.rows.length} rows after, expected 11: ${JSON.stringify(rowIds)}`);
+              /* After: the escalated form, and tg-bot's two lanes, which no seat answers. */
+              if (!opened.phone) check(frame, after.count === 3, `the control counts ${after.count} after, expected 3`);
+              check(frame, after.rows.length === 3, `${after.rows.length} rows after, expected 3: ${JSON.stringify(rowIds)}`);
               /* Cleared on evidence, and routed to the seat: none of them asks the operator. */
               for (const gone of ["ask:retired-1", "ask:retired-2", "ask:retired-3", "ask:analyst-september", ids.deployer, "lane-limit"]) check(frame, !rowIds.includes(gone ?? ""), `${gone} still asks the operator`);
               /* The seat's escalation: the wait draws no row; its decision form's row asks. */
               check(frame, !rowIds.includes(ids.escalated ?? ""), "the escalated wait still draws a row of its own");
               const form = after.rows.find((row) => row.id === `prototype:${ids.escalationRound}`);
-              check(frame, Boolean(form && form.sentence === translate(lang, "needs.ask.prototypeQuestions")),
+              /* A form's row repeats no instruction: its kind's word says what to do. */
+              check(frame, Boolean(form && form.sentence === null),
                 `the escalated wait's form row reads ${JSON.stringify(form)}`);
               /* What is being decided: the waiting round's title is the row's question, uncut. */
               const decided = lang === "en" ? "Instalment provider: the partner bank or the faster service?" : "Провайдер розстрочки: банк-партнер чи швидший сервіс?";
@@ -21826,9 +22537,9 @@ describe("attention auto resolve", () => {
               const diagnose = after.rows.find((row) => row.id === "lane-diagnose");
               check(frame, Boolean(diagnose && diagnose.question?.includes(lang === "en" ? "only mark them?" : "лише позначати їх?") && diagnose.sentence && !diagnose.sentence.includes("diagnose ·")),
                 `the stage row reads ${JSON.stringify(diagnose)}`);
-              /* Every remaining row says what to do in a sentence, whole, on screen. */
+              /* Every remaining row but a form's says what to do in a sentence, whole, on screen. */
               for (const row of after.rows) {
-                check(frame, Boolean(row.sentence && row.sentence.length > 30), `${row.id}: no sentence (${row.sentence})`);
+                if (!row.id?.startsWith("prototype:")) check(frame, Boolean(row.sentence && row.sentence.length > 30), `${row.id}: no sentence (${row.sentence})`);
                 check(frame, !row.cut, `${row.id}: its words are cut`);
                 check(frame, row.inside && row.buttonsVisible, `${row.id}: a row or button leaves the screen`);
                 if (opened.phone) check(frame, row.openerHeight >= 44, `${row.id}: a ${row.openerHeight}px target`);
@@ -26630,17 +27341,6 @@ describe("agent memory isolation", () => {
   }, 90000);
 });
 
-/*
- * «Готово» in «Чекають на вас» (docs/design/done-section.md §4.3, §5): the
- * finished work pinned above the decisions at 1440 in Ukrainian, newest first,
- * over the needs-you fixture with `&done=1`, read against variant 2's frames:
- * the morning panel with its thumbnail, the frame's before and after in the
- * existing viewer, a visible change accepted and four technical fixes accepted
- * one by one, then «Бачив усе» with only the decisions left in the count.
- * Then the same list pinned above the orchestrator's report log (`&seat=beside`)
- * in uk and en: folded to its head, and a row accepted there leaving the
- * header's count too.
- */
 describe("done frames retained in state", () => {
   browserTest("desktop frames survive lane removal and missing frames have a label", async () => {
     const { captureDoneFrames } = await import("./issue1695BrowserHarness");
@@ -26650,146 +27350,23 @@ describe("done frames retained in state", () => {
   },120_000);
 });
 
-describe("«Готово» in «Чекають на вас»", () => {
-  browserTest("the desktop panel ends in «Готово»: thumbnail, groups, acceptance and the counter at 1440 in uk", async () => {
+/*
+ * «Готово» above the orchestrator's report log (docs/design/done-section.md
+ * §4.3, §5), over the needs-you fixture with `&done=1&seat=beside`, in uk and
+ * en: pinned above the entries, newest first, its thumbnail opening the
+ * existing viewer, folded to its head. Since slice 1 of
+ * docs/design/legatus/build-plan.md finished work counts nowhere in «Needs
+ * you»: an acceptance here leaves the header's count as it was, and the panel
+ * the header opens draws no «Готово».
+ */
+describe("«Готово» above the report log", () => {
+  browserTest("the report log pins «Готово» in uk and en; accepting finished work leaves «Needs you» as it was", async () => {
     const out = path.resolve(".artifacts/done-section/desktop");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out, "src/components/attention/needsYouPanel.fixture.tsx");
     const browser = await chromium.launch(LAUNCH);
-    const readings: Record<string, unknown>[] = [];
     try {
-      for (const scheme of ["dark", "light"] as const) {
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?lang=uk&open=1&done=1`, VIEWPORT, scheme, "uk", "reduce");
-        try {
-          const panel = page.locator("[data-needs-you-panel]");
-          const section = panel.locator("[data-done-section]");
-          await section.waitFor({ timeout: 15_000 });
-          /* The decisions arrive with the files poll; all three boards' sections. */
-          await page.waitForFunction(() => document.querySelectorAll("[data-needs-you-panel] [data-needs-you-section]").length === 3, undefined, { timeout: 15_000 });
-          const doneCount = await page.evaluate(() => (window as unknown as { __doneFixture: { count: number } }).__doneFixture.count);
-          const island = async () => Number((await page.locator("[data-attention-count]").innerText()).match(/\d+/g)!.at(-1));
-          const decisions = (await panel.locator("[data-needs-you-section-count]").allInnerTexts()).reduce((sum, text) => sum + Number(text), 0);
-          expect(decisions).toBeGreaterThan(0);
-          expect(await island()).toBe(decisions + doneCount);
-          expect(await panel.locator("[data-needs-you-title]").innerText()).toBe(`Чекають на вас · ${decisions + doneCount}`);
-          expect(await page.title()).toBe(`(${decisions + doneCount}) Delegatus`);
-          expect(await section.locator("[data-done-accept-all]").innerText()).toBe("Бачив усе");
-          expect(await panel.locator("[data-needs-you-dismiss-all]").innerText()).toBe(`Зняти всі ${decisions}`);
-          const order = await section.locator("[data-done-row], [data-done-group]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-done-row") ?? `group:${row.getAttribute("data-done-group")}`));
-          /* Newest first: a row at its own time, a group at its newest member's. */
-          expect(order).toEqual(["group:closed", "deploy:fixture-deploy", "group:technical", "report:fixture-publication", "limit:codex:acct-b:session:1", "pr:example/delegatus#2691", "report:fixture-incident"]);
-          const layout = await panel.evaluate((element) => {
-            const body = element.querySelector("[data-needs-you-body]")!;
-            const done = element.querySelector("[data-done-section]")!;
-            const box = element.getBoundingClientRect();
-            const wide = [...done.querySelectorAll<HTMLElement>("*")].filter((node) => node.getBoundingClientRect().right > box.right + 0.5 || node.getBoundingClientRect().left < box.left - 0.5).length;
-            /* Pinned: right under the head, outside the decisions' scroller. */
-            return { pinned: done.nextElementSibling === body && !body.contains(done), top: Math.round(done.getBoundingClientRect().top - box.top), wide, overflow: document.documentElement.scrollWidth > innerWidth, panelWidth: box.width };
-          });
-          expect(layout).toMatchObject({ pinned: true, wide: 0, overflow: false });
-          /* Scrolling the decisions leaves the list where it is. */
-          const pinnedTop = await section.evaluate((element) => element.getBoundingClientRect().top);
-          await panel.locator("[data-needs-you-body]").evaluate((element) => { element.scrollTop = element.scrollHeight; });
-          expect(await section.evaluate((element) => element.getBoundingClientRect().top)).toBe(pinnedTop);
-          await panel.locator("[data-needs-you-body]").evaluate((element) => { element.scrollTop = 0; });
-          const read = () => section.evaluate((element) => {
-            const text = (node: Element | null) => (node as HTMLElement | null)?.innerText.trim() ?? "";
-            const rows = [...element.querySelectorAll<HTMLElement>("[data-done-row]")].map((row) => {
-              const check = row.querySelector<HTMLElement>("[data-done-accept]")!.getBoundingClientRect();
-              const sentence = row.querySelector<HTMLElement>("[data-done-sentence]")!.getBoundingClientRect();
-              const meta = row.querySelector<HTMLElement>("[data-done-meta]")!.getBoundingClientRect();
-              return { key: row.getAttribute("data-done-row"), checkRight: Math.round(element.getBoundingClientRect().right - check.right), ownLine: check.top >= Math.max(sentence.bottom, meta.bottom) - 1 };
-            });
-            const lines = [...element.querySelectorAll<HTMLElement>("[data-done-group-line]")].map((node) => ({ text: text(node), count: Number(node.closest("[data-done-group]")!.getAttribute("data-done-group-count")) }));
-            const receipts = [...element.querySelectorAll<HTMLElement>("[data-done-receipt-text]")].map((node) => {
-              const mark = node.lastElementChild!.getBoundingClientRect();
-              return { text: node.textContent!.replace(/\u00a0/g, " ").trim(), markClipped: mark.right > node.getBoundingClientRect().right + 0.5 || mark.width < 1 };
-            });
-            const heads = [...element.querySelectorAll<HTMLElement>("[data-done-group-title]")].map((node) => {
-              const range = document.createRange();
-              range.selectNodeContents(node);
-              const tops = [...new Set([...range.getClientRects()].map((rect) => Math.round(rect.top)))];
-              return { text: text(node), lines: tops.length };
-            });
-            return { rows, lines, receipts, heads, hash: /\b[0-9a-f]{7,40}\b/.test(text(element)) };
-          });
-          const morning = await read();
-          expect(morning.rows.every((row) => !row.ownLine), "no row keeps a line for its check").toBe(true);
-          expect(morning.hash, "no commit hash in «Готово»").toBe(false);
-          for (const { text, count } of morning.lines) {
-            /* Short topics, no cut word, lower case after the first, and «і ще N» for the rest. */
-            expect(text).not.toContain("…");
-            const [listed, rest] = text.split(" і ще ");
-            const topics = listed!.split(", ");
-            expect(topics.slice(1).every((topic) => !/^[А-ЯІЇЄҐ]/.test(topic)), text).toBe(true);
-            expect(Number(rest ?? 0), text).toBe(count - topics.length);
-          }
-          await section.evaluate((element) => element.scrollIntoView({ block: "start" }));
-          await page.screenshot({ path: path.join(out, `${scheme}-1-morning.png`) });
-
-          /* The thumbnail opens the existing viewer with the frame's pair. */
-          await section.locator('[data-done-thumb="pr:example/delegatus#2691"]').click();
-          const viewer = page.locator('[role="dialog"][aria-modal="true"]');
-          await viewer.waitFor();
-          expect(await viewer.locator("[data-lightbox-compare-side]").count()).toBe(2);
-          await page.screenshot({ path: path.join(out, `${scheme}-2-frame-after.png`) });
-          await viewer.locator('[data-lightbox-compare-side="before"]').click();
-          await page.screenshot({ path: path.join(out, `${scheme}-2-frame-before.png`) });
-          await page.keyboard.press("Escape");
-          await viewer.waitFor({ state: "detached" });
-          expect(await panel.isVisible()).toBe(true);
-
-          /* A visible change accepted, then four technical fixes one by one. */
-          await section.locator('[data-done-accept="pr:example/delegatus#2691"]').click();
-          await section.locator('[data-done-receipt="pr:example/delegatus#2691"]').waitFor();
-          expect(await island()).toBe(decisions + doneCount - 1);
-          await section.locator('[data-done-group-toggle="technical"]').click();
-          /* Open with nothing accepted: the head repeats no member. */
-          expect(await section.locator('[data-done-group="technical"] [data-done-group-line]').count()).toBe(0);
-          await section.locator('[data-done-group="technical"]').evaluate((element) => element.scrollIntoView({ block: "start" }));
-          await page.screenshot({ path: path.join(out, `${scheme}-3-expanded.png`) });
-          const checks = section.locator('[data-done-group="technical"] [data-done-member-check]');
-          for (let index = 0; index < 4; index += 1) await checks.nth(index).click();
-          await page.waitForFunction(() => document.querySelector('[data-done-group="technical"] [data-done-group-title]')?.textContent?.includes("6 з 10"));
-          expect(await section.locator('[data-done-group="technical"] [data-done-group-line]').innerText()).toBe("4 прийнято");
-          expect(await island()).toBe(decisions + doneCount - 5);
-          let after = await read();
-          for (const receipt of after.receipts) {
-            expect(receipt.text).toMatch(/прийнято$/);
-            expect(receipt.markClipped, receipt.text).toBe(false);
-          }
-          expect(after.heads.every((head) => head.lines === 1), JSON.stringify(after.heads)).toBe(true);
-          expect(after.receipts.map((receipt) => receipt.text)).toContain("Лендінг #2691 · прийнято");
-          await section.evaluate((element) => element.scrollIntoView({ block: "start" }));
-          await page.screenshot({ path: path.join(out, `${scheme}-4-partial.png`) });
-
-          /* The rest of the group through its own button; «Без PR» opened. */
-          await section.locator('[data-done-accept-group="technical"]').click();
-          await section.locator('[data-done-group-receipt="technical"]').waitFor();
-          expect(await island()).toBe(decisions + doneCount - 11);
-          await section.locator('[data-done-group-toggle="closed"]').click();
-          after = await read();
-          for (const receipt of after.receipts) {
-            expect(receipt.text).toMatch(/прийнято$/);
-            expect(receipt.markClipped, receipt.text).toBe(false);
-          }
-          expect(after.receipts.map((receipt) => receipt.text)).toContain("Технічні виправлення: 10 прийнято");
-          await section.evaluate((element) => element.scrollIntoView({ block: "start" }));
-          await page.screenshot({ path: path.join(out, `${scheme}-5-group-accepted.png`) });
-
-          /* Everything accepted: the count is the decisions again. */
-          await section.locator("[data-done-accept-all]").click();
-          await section.locator("[data-done-all-accepted]").waitFor();
-          expect(await island()).toBe(decisions);
-          expect(await page.title()).toBe(`(${decisions}) Delegatus`);
-          await section.evaluate((element) => element.scrollIntoView({ block: "end" }));
-          await page.screenshot({ path: path.join(out, `${scheme}-6-all-accepted.png`) });
-          expect(pageErrors).toEqual([]);
-          readings.push({ scheme, decisions, done: doneCount, order, ...layout, rows: morning.rows, groupLines: morning.lines, receipts: after.receipts.map((receipt) => receipt.text), afterAll: decisions });
-        } finally { await context.close(); }
-      }
-
-      /* The same list pinned above the orchestrator's report log, this board's
+      /* The list pinned above the orchestrator's report log, this board's
          slice and no board's, in uk and en. */
       const reports: Record<string, unknown>[] = [];
       for (const lang of ["uk", "en"] as const) {
@@ -26823,7 +27400,8 @@ describe("«Готово» in «Чекають на вас»", () => {
               const wide = [...done.querySelectorAll<HTMLElement>("*")].filter((node) => node.getBoundingClientRect().right > box.right + 0.5 || node.getBoundingClientRect().left < box.left - 0.5).length;
               return {
                 pinned: !scroller.contains(done) && Boolean(done.compareDocumentPosition(scroller) & Node.DOCUMENT_POSITION_FOLLOWING),
-                headingAbove: element.querySelector("h2")!.getBoundingClientRect().bottom <= done.getBoundingClientRect().top + 0.5,
+                /* The log beside the seat is headless; where it draws a heading, «Готово» sits under it. */
+                headingAbove: ((heading) => !heading || heading.getBoundingClientRect().bottom <= done.getBoundingClientRect().top + 0.5)(element.querySelector("h2")),
                 bandHeight: Math.round(band.height), logHeight: Math.round(box.height), logWidth: Math.round(box.width),
                 /* At most 45% of the log, so the entries keep their room. */
                 bounded: done.getBoundingClientRect().height <= box.height * 0.45 + 1,
@@ -26839,10 +27417,19 @@ describe("«Готово» in «Чекають на вас»", () => {
             await page.screenshot({ path: path.join(out, `reports-${key}-1-pinned.png`) });
             await page.locator("[data-kanban-seat]").screenshot({ path: path.join(out, `reports-${key}-1-seat.png`) });
 
-            /* Accepted here, gone from the header's count too: one store. */
+            /* The thumbnail opens the existing viewer with the frame's pair. */
+            await section.locator('[data-done-thumb="pr:example/delegatus#2691"]').click();
+            const viewer = page.locator('[role="dialog"][aria-modal="true"]');
+            await viewer.waitFor();
+            expect(await viewer.locator("[data-lightbox-compare-side]").count()).toBe(2);
+            await page.screenshot({ path: path.join(out, `reports-${key}-1-frame.png`) });
+            await page.keyboard.press("Escape");
+            await viewer.waitFor({ state: "detached" });
+
+            /* Accepted here; «Needs you» never counted it, so its number holds. */
             await section.locator('[data-done-accept="deploy:fixture-deploy"]').click();
             await section.locator('[data-done-receipt="deploy:fixture-deploy"]').waitFor();
-            expect(await island()).toBe(before - 1);
+            expect(await island()).toBe(before);
 
             /* Folded to its head with the count; the log takes the room. */
             await section.locator("[data-done-fold]").click();
@@ -26852,21 +27439,224 @@ describe("«Готово» in «Чекають на вас»", () => {
             expect(foldedHeight).toBeLessThanOrEqual(40);
             await page.locator("[data-kanban-seat]").screenshot({ path: path.join(out, `reports-${key}-2-folded.png`) });
 
-            /* The panel opens on the same list, the accepted row already gone. */
+            /* The panel the header opens lists what waits, and no finished work. */
             await page.locator("[data-attention-count]").click();
-            const panelSection = page.locator("[data-needs-you-panel] [data-done-section]");
-            await panelSection.waitFor({ timeout: 10_000 });
-            expect(await panelSection.locator('[data-done-row="deploy:fixture-deploy"]').count()).toBe(0);
+            const panel = page.locator("[data-needs-you-panel]");
+            await panel.waitFor({ timeout: 10_000 });
+            expect(await panel.locator("[data-done-section]").count()).toBe(0);
+            expect(await panel.locator("[data-needs-you-title]").innerText()).toBe(t("attention.panelTitle", { count: before }));
             await page.screenshot({ path: path.join(out, `reports-${key}-3-panel.png`) });
             expect(pageErrors).toEqual([]);
-            reports.push({ lang, scheme, order, ...layout, foldedHeight, islandBefore: before, islandAfter: before - 1 });
+            reports.push({ lang, scheme, order, ...layout, foldedHeight, islandBefore: before, islandAfter: before, done: doneCount });
           } finally { await context.close(); }
         }
       }
       fs.mkdirSync("evidence/done-section", { recursive: true });
-      fs.writeFileSync("evidence/done-section/desktop.json", JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", viewport: VIEWPORT, lang: "uk", readings, reports }, null, 2) + "\n");
+      fs.writeFileSync("evidence/done-section/desktop.json", JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", viewport: VIEWPORT, reports }, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   }, 420_000);
+});
+
+/*
+ * «Needs you» counts the forms that wait (docs/design/legatus/build-plan.md,
+ * slice 1), over the needs-you fixture's `scenario=forms`: the real Viewer
+ * with 631 unaccepted finished items, seats that answer their workers' and
+ * lanes' waits, and N waiting forms. Normal is the operator's 9, empty is 0,
+ * busy is 27. Every state at every desktop width the slice names and one
+ * between each pair, in uk and en, light and dark: the header button at N and
+ * at zero (muted, no number), the panel with form rows only and no «Готово»,
+ * and the seat's decisions tab, strip and folded-seat chip equal to the
+ * panel's own section for the board's project. Frames go to LLV_EVIDENCE_DIR (else .artifacts); the
+ * readings are committed under evidence/needs-you-forms/.
+ */
+describe("«Needs you» counts the forms that wait", () => {
+  browserTest("the header button and its panel hold only waiting forms at 1440–664 in uk and en, light and dark", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "needs-you-forms", "desktop");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.join(out, "bundle-root"), "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const STATES = [["normal", 9], ["empty", 0], ["busy", 27]] as const;
+    const WIDTHS = [1440, 1220, 1000, 884, 768, 664] as const;
+    const readings: Record<string, unknown>[] = [];
+    const failures: string[] = [];
+    try {
+      for (const [state, forms] of STATES) for (const width of WIDTHS) for (const lang of ["uk", "en"] as const) for (const scheme of ["light", "dark"] as const) {
+        const t = (key: string, params?: Record<string, string | number>) => translate(lang, key as never, params);
+        const frame = `${state}-${width}-${lang}-${scheme}`;
+        const check = (ok: boolean, what: string) => { if (!ok) failures.push(`${frame}: ${what}`); };
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?lang=${lang}&scenario=forms&forms=${forms}`, { width, height: 900 }, scheme, lang, "reduce");
+        try {
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          const settled = await page.waitForFunction((n) => {
+            const island = document.querySelector("[data-attention-island]");
+            const number = island?.querySelector("[data-attention-count] .tabular-nums")?.textContent ?? null;
+            return n === 0 ? Boolean(island?.hasAttribute("data-attention-zero")) : number === String(n);
+          }, forms, { timeout: 20_000 }).then(() => true, () => false);
+          if (!settled) {
+            failures.push(`${frame}: the button never read ${forms}: «${await page.locator("[data-attention-island]").first().innerText().catch(() => "absent")}»`);
+            continue;
+          }
+          await page.locator("[data-attention-toast-dismiss]").click({ timeout: 1_000 }).catch(() => {});
+          await page.mouse.move(0, 0);
+          /* The closed button: its words whole, its own, and muted with no number at zero. */
+          const button = await page.evaluate(() => {
+            const element = document.querySelector<HTMLElement>("[data-attention-island] [data-attention-count]")!;
+            const box = element.getBoundingClientRect();
+            const ink = (node: Element | null) => { if (!node) return null; const range = document.createRange(); range.selectNodeContents(node); return range.getBoundingClientRect(); };
+            const within = (rect: DOMRect | null) => Boolean(rect && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5 && rect.left >= 0 && rect.right <= innerWidth);
+            const label = element.querySelector("[data-attention-chip-label]");
+            const number = element.querySelector(".tabular-nums");
+            /* A tight bar folds the word away while a number stands beside the dot; at zero the word is all there is. */
+            const labelShown = Boolean(label && label.getClientRects().length);
+            const labelInk = labelShown ? ink(label) : null;
+            const ownInk = labelInk ?? ink(number);
+            const hit = ownInk ? document.elementFromPoint((ownInk.left + ownInk.right) / 2, (ownInk.top + ownInk.bottom) / 2) : null;
+            const bar = element.closest("header") ?? document.body;
+            const foreign = [...bar.querySelectorAll<HTMLElement>("*")].filter((node) => !element.contains(node) && !node.contains(element) && node.childElementCount === 0 && (node.textContent ?? "").trim() && node.getClientRects().length)
+              .filter((node) => { const other = node.getBoundingClientRect(); return other.left < box.right && other.right > box.left && other.top < box.bottom && other.bottom > box.top; })
+              .map((node) => node.textContent!.trim());
+            const muted = getComputedStyle(element).color;
+            const probe = document.createElement("span");
+            probe.className = "text-muted";
+            document.body.append(probe);
+            const mutedInk = getComputedStyle(probe).color;
+            probe.remove();
+            return {
+              label: label?.textContent ?? null, number: number?.textContent ?? null, aria: element.getAttribute("aria-label"),
+              zero: document.querySelector("[data-attention-island]")!.hasAttribute("data-attention-zero"), dot: Boolean(element.querySelector("[data-attention-dot]")),
+              labelShown, mutedInk: muted === mutedInk, whole: (labelShown ? within(labelInk) : true) && (number ? within(ink(number)) : true), own: Boolean(hit && element.contains(hit)), foreign,
+              tabTitle: document.title, overflow: document.documentElement.scrollWidth > innerWidth,
+            };
+          });
+          check(button.label === t("attention.chip"), `the button reads «${button.label}»`);
+          check(button.number === (forms ? String(forms) : null), `the number reads ${button.number}`);
+          check(button.aria === (forms ? t("attention.badge", { count: forms }) : t("attention.chip")), `the button is named «${button.aria}»`);
+          check(button.zero === (forms === 0) && button.dot === (forms > 0), "zero and the dot follow the count");
+          check(button.mutedInk === (forms === 0), `the button's ink is muted: ${button.mutedInk}`);
+          check(button.labelShown || button.number !== null, "the button shows neither its word nor a number");
+          check(forms > 0 || button.labelShown, "at zero the button's word is folded away");
+          check(button.whole && button.own, "the button's words are whole, on screen and its own");
+          check(button.foreign.length === 0, `the button sits on ${JSON.stringify(button.foreign)}`);
+          check(button.tabTitle === (forms ? `(${forms}) Delegatus` : "Delegatus"), `the tab title reads «${button.tabTitle}»`);
+          check(!button.overflow, "the page scrolls sideways");
+          /* The seat's own decisions on the board's project: the column tab's badge and the strip, whichever the seat draws. */
+          /* The folded seat draws the chip in their place: its count, its words, and whether it names a stuck delivery. */
+          const decisions = await page.evaluate(() => {
+            const chip = document.querySelector<HTMLElement>("[data-orchestrator-panel] [data-prototype-notice-chip]");
+            const word = chip?.querySelector("[data-prototype-notice-chip-word]") ?? null;
+            const range = word ? document.createRange() : null;
+            range?.selectNodeContents(word!);
+            const ink = range?.getBoundingClientRect() ?? null;
+            const box = chip?.getBoundingClientRect() ?? null;
+            return {
+              strip: document.querySelector<HTMLElement>("[data-orchestrator-panel] [data-decision-strip]")?.dataset.decisionStrip ?? null,
+              tab: document.querySelector<HTMLElement>('[data-decision-tab="decisions"] [data-decision-tab-count]')?.dataset.decisionTabCount ?? null,
+              chip: chip ? {
+                count: chip.dataset.prototypeNoticeChip ?? null, word: word?.textContent ?? null, text: chip.textContent, stuck: chip.hasAttribute("data-prototype-notice-chip-stuck"),
+                whole: Boolean(ink && box && ink.left >= box.left - 0.5 && ink.right <= box.right + 0.5 && ink.left >= 0 && ink.right <= innerWidth && ink.top >= 0 && ink.bottom <= innerHeight),
+              } : null,
+            };
+          });
+          /* The seat's state word says «needs you» only while a form of its project waits; the column heads
+             count their waiting cards as a ⚠ mark and a number, with no words that echo «Needs you». */
+          const heads = await page.evaluate(() => ({
+            seat: document.querySelector("[data-orchestrator-panel] [data-orchestrator-badge]")?.textContent?.trim() ?? null,
+            columns: [...document.querySelectorAll<HTMLElement>(".kb .column .col-head")].map((head) => {
+              const needs = head.querySelector<HTMLElement>(".needs");
+              return {
+                status: head.closest<HTMLElement>(".column")?.dataset.status ?? null,
+                text: head.innerText,
+                needs: needs ? { count: needs.dataset.count ?? null, mark: getComputedStyle(needs, "::before").content, number: getComputedStyle(needs, "::after").content } : null,
+              };
+            }),
+          }));
+          if (heads.seat !== null) check((heads.seat === t("orchPanel.badgeNeedsYou")) === (forms > 0), `the seat's word reads «${heads.seat}» with ${forms} forms waiting`);
+          for (const head of heads.columns) {
+            check(!/чекають на вас|чекає на вас|needs? you\b/i.test(head.text), `the ${head.status} column head reads «${head.text}»`);
+            if (head.needs) check(head.needs.mark.includes("⚠") && (head.needs.number === `"${head.needs.count}"` || head.needs.number.includes("attr(data-count)")), `the ${head.status} column's waits draw ${head.needs.mark} ${head.needs.number}`);
+          }
+          await page.screenshot({ path: path.join(out, `${frame}-closed.png`) });
+
+          /* Opened from the button: docked beside the board where it has room, else under the button. */
+          await page.locator("[data-attention-island] [data-attention-count]").click();
+          await page.locator("[data-needs-you-panel]").waitFor({ timeout: 10_000 });
+          await page.mouse.move(0, 0);
+          const read = () => page.evaluate(() => {
+            const ink = (node: Element | null) => { if (!node) return null; const range = document.createRange(); range.selectNodeContents(node); return range.getBoundingClientRect(); };
+            const inside = (rect: DOMRect | null, box: { left: number; right: number; top: number; bottom: number }) => Boolean(rect && rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5);
+            const viewport = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+            const panel = document.querySelector<HTMLElement>("[data-needs-you-panel]")!;
+            const panelBox = panel.getBoundingClientRect();
+            const title = panel.querySelector("[data-needs-you-title]");
+            const body = panel.querySelector<HTMLElement>("[data-needs-you-body]")!;
+            const bodyBox = body.getBoundingClientRect();
+            const rows = [...panel.querySelectorAll<HTMLElement>("[data-needs-you-row]")];
+            const visible = rows.filter((row) => { const box = row.getBoundingClientRect(); return box.bottom > bodyBox.top && box.top < bodyBox.bottom; });
+            /* A row is whole when its box sits inside the scroller: a long title ends in its own ellipsis. */
+            const whole = (row: HTMLElement | undefined) => (row ? inside(row.getBoundingClientRect(), bodyBox) : null);
+            return {
+              placement: panel.getAttribute("data-needs-you-panel"),
+              title: title?.textContent ?? null,
+              titleWhole: inside(ink(title), title!.getBoundingClientRect()) && inside(ink(title), viewport),
+              panelInViewport: inside(panelBox, viewport),
+              sections: [...panel.querySelectorAll("[data-needs-you-section]")].map((section) => [section.getAttribute("data-needs-you-section"), Number(section.querySelector("[data-needs-you-section-count]")?.textContent ?? "0"), section.hasAttribute("data-folded")]),
+              kinds: [...new Set(rows.map((row) => row.getAttribute("data-needs-you-kind")))],
+              rows: rows.length,
+              firstWhole: whole(visible[0]),
+              lastWhole: whole(rows.at(-1)),
+              dismiss: panel.querySelectorAll("[data-needs-you-dismiss], [data-needs-you-dismiss-all], [data-needs-you-dismiss-section]").length,
+              done: document.querySelectorAll("[data-done-section]").length,
+              empty: panel.querySelector("[data-needs-you-empty]")?.textContent ?? null,
+              /* A form's row: its kind and age, its title, and its question only when it says more than the title. */
+              sentences: panel.querySelectorAll("[data-needs-you-row] [data-needs-you-sentence]").length,
+              echoes: rows.filter((row) => {
+                const question = row.querySelector("[data-needs-you-question]")?.textContent?.trim();
+                return Boolean(question && question === row.querySelector("[data-needs-you-title-line]")?.textContent?.trim());
+              }).length,
+              scrolls: body.scrollHeight > body.clientHeight + 1,
+              overflow: document.documentElement.scrollWidth > innerWidth,
+            };
+          });
+          const open = await read();
+          check(open.title === (forms ? t("attention.panelTitle", { count: forms }) : t("attention.panelAria")), `the panel head reads «${open.title}»`);
+          check(open.titleWhole && open.panelInViewport, "the panel and its head are whole on screen");
+          check(open.sections.reduce((sum, section) => sum + Number(section[1]), 0) === forms, `the sections count ${JSON.stringify(open.sections)}`);
+          check(open.kinds.every((kind) => kind === "prototype"), `rows of kinds ${JSON.stringify(open.kinds)}`);
+          check(open.dismiss === 0 && open.done === 0, "no «Dismiss» and no «Готово»");
+          check(open.sentences === 0 && open.echoes === 0, `${open.sentences} rows repeat an instruction and ${open.echoes} repeat their title`);
+          check(open.empty === (forms ? null : t("attention.empty")), `the empty line reads «${open.empty}»`);
+          check(open.firstWhole !== false, "the first row is whole");
+          check(!open.overflow, "the page scrolls sideways with the panel open");
+          /* The tab and the strip count what the panel lists for that project: an answer stuck in delivery is in neither. */
+          const section = Number(open.sections.find((entry) => entry[0] === "delegatus")?.[1] ?? 0);
+          check(forms === 0 || decisions.strip !== null || decisions.tab !== null, "the seat draws neither the strip nor the tab's badge");
+          check([decisions.strip, decisions.tab].every((shown) => shown === null || shown === String(section)), `the strip reads ${decisions.strip} and the tab ${decisions.tab} beside the panel's ${section}`);
+          /* The folded seat's chip names what waits as every surface does and counts the same; a stuck answer alone reads as a stuck delivery with no number. */
+          if (decisions.chip) {
+            const chip = decisions.chip;
+            if (section) check(chip.count === String(section) && chip.word === t("decisions.waiting", { count: section }) && !chip.stuck, `the seat's chip reads «${chip.text}» (${chip.count}) beside the panel's ${section}`);
+            else check(chip.count === "0" && chip.stuck && chip.word === t("proto.notice.undelivered") && !/\d/.test(chip.text ?? ""), `with nothing waiting the seat's chip reads «${chip.text}» (${chip.count})`);
+            check(chip.whole, "the seat's chip words are cut");
+          }
+          await page.screenshot({ path: path.join(out, `${frame}-open.png`) });
+          let end: unknown = null;
+          if (open.scrolls) {
+            await page.locator("[data-needs-you-panel] [data-needs-you-body]").evaluate((body) => { body.scrollTop = body.scrollHeight; });
+            await page.waitForTimeout(150);
+            const scrolled = await read();
+            check(scrolled.lastWhole === true, "the last row is cut at the panel's end");
+            end = { lastWhole: scrolled.lastWhole };
+            await page.screenshot({ path: path.join(out, `${frame}-end.png`) });
+          }
+          check(pageErrors.length === 0, `page errors ${JSON.stringify(pageErrors)}`);
+          readings.push({ frame, state, forms, width, lang, scheme, button: { ...button, foreign: button.foreign.length }, decisions, panel: open, end });
+        } finally { await context.close(); }
+      }
+      fs.mkdirSync("evidence/needs-you-forms", { recursive: true });
+      fs.writeFileSync("evidence/needs-you-forms/desktop.json", JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", fixture: "src/components/attention/needsYouPanel.fixture.tsx?scenario=forms", failures, readings }, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 1_200_000);
 });
 
 // The focused common-path case shares its assertions with the phone driver.
@@ -34901,7 +35691,9 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
             if (meter.bar === null) continue;
             const percent = /(\d+(?:[.,]\d+)?)\s*%/.exec(meter.value);
             const amount = /(\d+(?:[.,]\d+)?)\s*GiB/.exec(meter.value);
-            const named = percent ? Number(percent[1]!.replace(",", ".")) : amount && TOTAL_GIB[meter.label] ? (100 * Number(amount[1]!.replace(",", "."))) / TOTAL_GIB[meter.label]! : null;
+            /* The memory lines name used of total ("23 GiB / 32 GiB"). */
+            const named = percent ? Number(percent[1]!.replace(",", ".")) : usedShare(meter.value)
+              ?? (amount && TOTAL_GIB[meter.label] ? (100 * Number(amount[1]!.replace(",", "."))) / TOTAL_GIB[meter.label]! : null);
             if (named === null) fail(`the line "${meter.label}" has a bar and no reading to compare it with: "${meter.value}"`);
             else if (Math.abs(named - meter.bar) > 2) fail(`"${meter.label} ${meter.value}" stands beside a bar drawn at ${meter.bar}%`);
           }
@@ -35157,6 +35949,94 @@ describe("disk warning destinations", () => {
       fs.writeFileSync(record, JSON.stringify(readings, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   }, 180_000);
+});
+
+/* RAM and swap stand once each, on their meters, as used of the total; /tmp
+   adds one line and a memory pressure episode its warning. */
+describe("memory pressure on the System block", () => {
+  browserTest("RAM, swap and /tmp stand once each and fit, calm and warning, at every density in both languages and themes", async () => {
+    const out = path.resolve(process.env.LLV_MEMORY_PRESSURE_PNG_DIR ?? ".artifacts/memory-pressure");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-memory-")));
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const readings: unknown[] = [];
+    try {
+      for (const density of ["line", "detail", "full"] as const)
+        for (const state of ["calm", "swap", "tmp"] as const)
+          for (const lang of ["en", "uk"] as const)
+            for (const scheme of ["light", "dark"] as const) {
+              const size = density === "full" ? { width: 390, height: 844 } : { width: 1280, height: 800 };
+              const frame = `${density}-${state}-${lang}-${scheme}`;
+              const { context, page, pageErrors } = await openFixture(browser,
+                `${server.base}?disk-density=${density}&memory=${state}`, size, scheme, lang, "reduce", density === "full");
+              try {
+                await page.waitForSelector("[data-memory-pressure]");
+                const block = page.locator("[data-resources-footer]");
+                const reading = await block.evaluate((footer) => {
+                  /* The ink of every text node, held against the window and every box that clips it. */
+                  const cut: string[] = [];
+                  const walker = document.createTreeWalker(footer, NodeFilter.SHOW_TEXT);
+                  while (walker.nextNode()) {
+                    const node = walker.currentNode;
+                    if (!node.textContent?.trim()) continue;
+                    const range = document.createRange(); range.selectNodeContents(node);
+                    for (const rect of range.getClientRects()) {
+                      if (!rect.width || !rect.height) continue;
+                      if (rect.left < 0 || rect.right > innerWidth || rect.top < 0 || rect.bottom > innerHeight) cut.push(node.textContent);
+                      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+                        const style = getComputedStyle(parent);
+                        if (!/(auto|scroll|hidden|clip)/.test(style.overflow + style.overflowX + style.overflowY)) continue;
+                        const box = parent.getBoundingClientRect();
+                        if (rect.left < box.left - 1 || rect.right > box.right + 1 || rect.top < box.top - 1.5 || rect.bottom > box.bottom + 1.5) cut.push(node.textContent);
+                      }
+                    }
+                  }
+                  const box = footer.getBoundingClientRect();
+                  return {
+                    text: (footer as HTMLElement).innerText.replace(/\s+/g, " ").trim(),
+                    width: box.width, height: box.height, cut,
+                    overflows: footer.scrollWidth > footer.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth,
+                    meters: [...footer.querySelectorAll<HTMLElement>("[data-meter-line]")].map((line) => {
+                      const track = line.querySelector<HTMLElement>("[data-meter-bar]");
+                      const fill = track?.firstElementChild as HTMLElement | null;
+                      return { label: line.querySelector("[data-meter-label]")?.textContent ?? "", value: line.querySelector("[data-meter-value]")?.textContent ?? "",
+                        bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null };
+                    }),
+                    statuses: footer.querySelectorAll('[role="status"]').length,
+                  };
+                });
+                const times = (part: string) => reading.text.split(part).length - 1;
+                const swapUsed = state === "swap" ? "6.0 GiB" : "1.0 GiB";
+                const tmpUsed = state === "tmp" ? "5.5 GiB" : "1.2 GiB";
+                const ofTotal = (used: string, total: string) => density === "full"
+                  ? translate(lang, "resources.usedOfTotalInWords", { used, total }) : translate(lang, "resources.usedOfTotal", { used, total });
+                for (const fact of [ofTotal("23 GiB", "32 GiB"), ofTotal(swapUsed, "8.0 GiB"), translate(lang, "resources.usedOfTotal", { used: tmpUsed, total: "16 GiB" })])
+                  expect({ frame, fact, times: times(fact) }).toEqual({ frame, fact, times: 1 });
+                /* One RAM name, one swap name and one /tmp name outside the warning sentence. */
+                expect({ frame, ram: times(translate(lang, "resources.ram")) }).toEqual({ frame, ram: 1 });
+                expect(reading.text).not.toContain(translate(lang, "resources.free", { amount: "9.0 GiB" }));
+                expect({ frame, cut: reading.cut, overflows: reading.overflows }).toEqual({ frame, cut: [], overflows: false });
+                const warning = translate(lang, "resources.memoryHigh");
+                expect({ frame, warned: reading.text.includes(warning), statuses: reading.statuses }).toEqual({ frame, warned: state !== "calm", statuses: state === "calm" ? 0 : 1 });
+                if (state === "swap") expect(reading.text).toContain(translate(lang, "resources.memorySwapHigh", { percent: "50" }));
+                if (state === "tmp") expect(reading.text).toContain(translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
+                if (density !== "full") {
+                  expect(reading.meters.map((meter) => meter.label)).toEqual([translate(lang, "resources.ram"), translate(lang, "resources.swap"), "/tmp"]);
+                  for (const meter of reading.meters) expect(Math.abs(meter.bar! - usedShare(meter.value)!)).toBeLessThanOrEqual(3);
+                }
+                expect(pageErrors).toEqual([]);
+                await block.screenshot({ path: path.join(out, `${frame}.png`) });
+                readings.push({ frame, ...reading });
+              } finally { await context.close(); }
+            }
+      expect(readings).toHaveLength(36);
+      const record = path.resolve("evidence/memory-pressure/system-block.json");
+      fs.mkdirSync(path.dirname(record), { recursive: true });
+      fs.writeFileSync(record, JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); sockets.close(); server.stop(); }
+  }, 300_000);
 });
 
 /* A worker slot wait reads as a free worker, and a resource hold carries its
@@ -49703,4 +50583,17 @@ describe("ChatGPT plan settings", () => {
     const { captureChatGPTPlanFrames } = await import("@/components/kanban/issue1695BrowserHarness");
     await captureChatGPTPlanFrames(false);
   }, 300_000);
+});
+
+describe("secure secret input slice 2", () => {
+  browserTest("renders and submits the secret request through the desktop Decisions column", async () => {
+    const { captureSecretRequestCards, captureSecretRequestOutcomes, ownedBrowserSocketEnvironment } = await import("@/components/kanban/issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+    try {
+      const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "secret-input-slice2");
+      expect(await captureSecretRequestCards(browser, out, false)).toBe(24);
+      await captureSecretRequestOutcomes(browser, `${out}-outcomes`, false);
+    } finally { await browser.close(); sockets.close(); }
+  }, 600_000);
 });

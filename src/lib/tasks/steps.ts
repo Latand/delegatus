@@ -79,6 +79,8 @@ export function readTaskSteps(value: unknown, now: string, by: TaskHold["by"], c
   const old = new Map(previous.map((step) => [step.id, step]));
   const seen = new Set<string>();
   const steps: TaskStep[] = [];
+  const exactStepRefs = value.flatMap(item => item && typeof item === "object" && !Array.isArray(item)
+    && typeof (item as Record<string, unknown>).id === "string" ? [(item as Record<string, unknown>).id as string] : []);
   for (const item of value) {
     if (!item || typeof item !== "object" || Array.isArray(item)) return fail();
     const raw = item as Record<string, unknown>;
@@ -89,7 +91,7 @@ export function readTaskSteps(value: unknown, now: string, by: TaskHold["by"], c
         : `steps.${steps.length}.id must contain 1–40 ASCII letters/digits/underscore/hyphen; copy the exact valid id`,
     };
     if (typeof raw.text === "string" && raw.text.trim().length > 120) return { ok: false, status: 400, code: "TASK_INVALID_FIELD", field: `steps.${steps.length}.text`, error: textLengthError(`steps.${steps.length}.text`, raw.text.trim().length, 120, "UTF-16 code units") };
-    const holdError = validateTaskHoldInput(raw.hold, `steps.${steps.length}.hold`);
+    const holdError = validateTaskHoldInput(raw.hold, `steps.${steps.length}.hold`, exactStepRefs);
     if (holdError) return holdError;
     if (seen.has(raw.id)
       || typeof raw.text !== "string" || !raw.text.trim() || raw.text.trim().length > 120

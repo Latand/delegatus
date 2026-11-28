@@ -94,7 +94,7 @@ function claudeConversations(dirs: Record<DemoProject, string>): Conversation[] 
         { user: "Take the open harbor-api work: idempotent refunds first, then the webhook retries and the key rotation. The ledger move waits for finance." },
         { say: "On it. I opened a pipeline for **Idempotent refunds** (Build, Review, Verify) and started the webhook retries and the key rotation beside it. The ledger task waits until finance answers.\n\nI'll report each stage as it lands, and bring you any decision the spec leaves open." },
         { user: "Where are the retries and refunds now?" },
-        { say: "**Back off webhook retries** stopped on a choice the spec leaves open: how long a failed delivery keeps retrying. That one is yours, so it waits in Decisions with two related questions, and I sent it to Telegram.\n\n**Idempotent refunds** is still in Build; I'll report when it reaches Review." },
+        { say: "**Back off webhook retries** stopped on a choice the spec leaves open: how long a failed delivery keeps retrying. That one is yours, so it waits in Needs you with two related questions, and I sent it to Telegram.\n\n**Idempotent refunds** is still in Build; I'll report when it reaches Review." },
       ],
     },
     {
@@ -341,6 +341,12 @@ function codexReviewRollout(cwd: string, sessionId: string, now: number): { line
     { type: "event_msg", timestamp: step(9), payload: { type: "agent_message", message: "Reading the diff against main first, then the tests that claim each criterion.", phase: "commentary" } },
     { type: "response_item", timestamp: step(4), payload: { type: "function_call", name: "shell", call_id: "call-review-1", arguments: JSON.stringify({ command: "git diff --stat main...HEAD" }) } },
     { type: "response_item", timestamp: step(2), payload: { type: "function_call_output", call_id: "call-review-1", output: " migrations/0042_idempotency_keys.sql |  6 ++++\n src/refunds/handler.test.ts          | 58 +++++++++++++++\n src/refunds/handler.ts               | 19 ++++-\n src/refunds/idempotency.ts           | 41 ++++++++++\n 4 files changed, 122 insertions(+), 2 deletions(-)" } },
+    { type: "event_msg", timestamp: step(6), payload: { type: "agent_message", message: "Four files changed: the handler, the new idempotency module, its migration and the tests. Reading the module first.", phase: "commentary" } },
+    { type: "response_item", timestamp: step(3), payload: { type: "function_call", name: "shell", call_id: "call-review-3", arguments: JSON.stringify({ command: "cat src/refunds/idempotency.ts" }) } },
+    { type: "response_item", timestamp: step(1), payload: { type: "function_call_output", call_id: "call-review-3", output: "export async function lookup(key: string, body: unknown) {\n  const stored = await db.get(key);\n  if (stored && stored.hash !== hash(body)) throw new Conflict(409);\n  return stored ?? null;\n}" } },
+    { type: "event_msg", timestamp: step(8), payload: { type: "agent_message", message: "A reused key with another body is compared by hash and answers 409. Now the transaction boundary in the handler.", phase: "commentary" } },
+    { type: "response_item", timestamp: step(3), payload: { type: "function_call", name: "shell", call_id: "call-review-4", arguments: JSON.stringify({ command: "grep -n transaction src/refunds/handler.ts" }) } },
+    { type: "response_item", timestamp: step(1), payload: { type: "function_call_output", call_id: "call-review-4", output: "31:  await db.transaction(async (tx) => {" } },
     { type: "event_msg", timestamp: step(20), payload: { type: "agent_message", message: "The lookup and the insert share one transaction. Checking what happens when two requests with the same key arrive together.", phase: "commentary" } },
     { type: "response_item", timestamp: step(3), payload: { type: "function_call", name: "shell", call_id: "call-review-2", arguments: JSON.stringify({ command: "bun test src/refunds" }) } },
   ];
@@ -704,7 +710,7 @@ export async function seedDemoOrchestrator(layout: DemoLayout & { files: Record<
      decide it hands it on as a decision form, which is then the operator's
      only row for it. Seeded as already handed on: the seat owes no wake for
      it during the capture (a wake would resume the seat in a pane, a stray
-     card), and the form waits in Decisions, sent to Telegram. The form is the
+     card), and the form waits in Needs you, sent to Telegram. The form is the
      task's own (a task form asks three to seven questions), so the card is
      the one that needs the operator: it counts in its column and comes first
      on the phone. */

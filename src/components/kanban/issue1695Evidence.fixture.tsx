@@ -1,3 +1,4 @@
+import { installIsolationStream, isolationCorpus } from "./composerIsolation.fixture";
 import { AccountsPanel, MobileAccountsPanel } from "@/components/AccountsPanel";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import type { Flow as ArchivedReview } from "@/lib/reviewHistory/types";
@@ -92,6 +93,7 @@ import { WorkspacePage } from "@/components/team/WorkspacePage";
 import { FIXTURE_WORKSPACE_IDS, workspacesFixture } from "@/components/team/workspacesEvidence.fixture";
 import { WORKSPACE_STORAGE_KEY } from "@/components/team/workspacesClient";
 import { pushSoundCaption } from "@/lib/audio/captions";
+import { secretTarget } from "@/lib/secretRequests/view";
 import { readObstacles } from "@/components/soundCaptionPlacement";
 
 /*
@@ -119,7 +121,8 @@ import { readObstacles } from "@/components/soundCaptionPlacement";
  */
 
 const SCENARIO = new URLSearchParams(location.search).get("scenario");
-const PROJECT_DERIVATION = SCENARIO === "project-derivation";
+const COMPOSER_ISOLATION = SCENARIO === "composer-isolation";
+const PROJECT_DERIVATION = SCENARIO === "project-derivation" || COMPOSER_ISOLATION;
 const OVERVIEW_PERFORMANCE = SCENARIO === "overview-performance";
 const COLD_BOARD = SCENARIO === "cold-board";
 let releaseColdBoard!: () => void;
@@ -743,8 +746,8 @@ let snapshotReads = 0;
 function structuredSnapshot() {
   snapshotReads += 1;
   return {
-    schemaVersion: 1, snapshotSeq: snapshotReads, retentionFloorSeq: 0, structuredHostsEnabled: true, runtime: { hostEpoch: 1, health: "ready" }, filesRevision: 1,
-    sessions: [{
+    schemaVersion: 1, snapshotSeq: isolation ? 0 : snapshotReads, retentionFloorSeq: 0, structuredHostsEnabled: true, runtime: { hostEpoch: 1, health: "ready" }, filesRevision: 1,
+    sessions: isolation?.sessions ?? [{
       conversationId: searchVer2.conversationId, sessionKey: { engine: "claude", sessionId: "search-ver-2-session" }, hostKind: "claude-broker", host: "hosted",
       turn: FEED_RELOAD ? "idle" : FEED_CONTINUITY && feedContinuityStep >= 2 ? "unknown" : "running", provenance: "structured", revision: snapshotReads, attentionIds: [], recentReceipts: [], accountId: "default",
       ...(FEED_RELOAD ? { liveTurn: { turnId: "reload-turn", text: "", items: Array.from({ length: 12 }, (_, index) => ({
@@ -3488,6 +3491,8 @@ const evidence = {
   },
 };
 Object.assign(window, { evidence });
+const isolation = COMPOSER_ISOLATION ? isolationCorpus(files, PROJECT, orchestrator, exportImpl) : null;
+if (isolation) board.prefs.hidden.push(...isolation.hiddenPaths);
 if (PROJECT_DERIVATION) Object.assign(window, {
   projectCorpus: { files: files.length, flows: flows.length, tasks: tasks.length, liveIds: files.filter(f => f.activity === "live").map(f => f.conversationId) },
   projectPoll: () => {
@@ -3546,6 +3551,12 @@ Object.assign(window, {
   EventSource: STREAMING ? StreamEventSource : QuietEventSource,
   runtimeEmit: (envelope: unknown) => streamSource?.onmessage?.({ data: JSON.stringify(envelope) }),
 });
+
+const isolationStream = isolation ? installIsolationStream(isolation, files, getRuntimeBus(),
+  envelope => streamSource?.onmessage?.({ data: JSON.stringify(envelope) }),
+  () => [board.prefs, tasks.map(t => [t.id,t.project,t.status,t.assignments.map(a => a.path)]),
+    pipelines.map(p => [p.id,p.taskIds]), flows.map(f => f.id)]) : null;
+if (isolationStream) Object.assign(window, { composerIsolation: isolationStream });
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -3645,16 +3656,24 @@ const ALBUM = params.get("album") === "1";
    member who is not the owner: no account detail. */
 const SPEND = params.get("spend");
 function spendAccount(key: string, label: string, plan: string | null, weeklyPp: number | null, tokens: number, used: number | null, taskPp: number | null, sessionPp: number | null = null): TaskSpendAccount {
-  return { key, label, plan, weeklyPp, tokens, week: used === null ? null : { usedPercent: used, taskPp }, sessionPp };
+  return { key, label, plan, planTier: key === "claude:a" ? "default_claude_max_20x" : null,
+    weeklyPp, tokens, basis: weeklyPp === null ? null : "measured", range: null, budget: null,
+    apiUsd: tokens / 10e6, apiPricedTokens: tokens, week: used === null ? null : { usedPercent: used, taskPp }, sessionPp };
 }
 function spendProvider(engine: "claude" | "codex", accounts: TaskSpendAccount[], bound: TaskSpendProvider["bound"] = "approx", floor: TaskSpendProvider["floor"] = null): TaskSpendProvider {
-  return { engine, bound, floor, accounts, weeklyPp: accounts.reduce((sum, a) => sum + (a.weeklyPp ?? 0), 0), tokens: accounts.reduce((sum, a) => sum + a.tokens, 0) };
+  const weeklyPp = accounts.reduce((sum, a) => sum + (a.weeklyPp ?? 0), 0);
+  const tokens = accounts.reduce((sum, a) => sum + a.tokens, 0);
+  return { engine, bound, floor, accounts, weeklyPp, tokens, apiUsd: tokens / 10e6, apiPricedTokens: tokens,
+    basis: bound === "tokens" ? null : "measured", range: bound === "tokens" ? null : { low: weeklyPp * 0.7, high: weeklyPp * 1.3 },
+    budgets: engine === "claude" && bound !== "tokens" ? [{ low: 900, mid: 1600, high: 2300, grade: "measured" }] : [],
+    outsideBudget: false, unpricedModels: [], unpricedTokens: 0, issues: bound === "tokens" ? ["planMissing"] : [] };
 }
 const SPEND_TASKS: Record<string, TaskSpendSummary> = {
   /* Two providers, the measured lane of the research rounded; Claude's first
      account, named as an operator names one, is in its current 5-hour window. */
   "t-search": { providers: [
-    spendProvider("claude", [spendAccount("claude:a", "Research workstation", "max", 2.1, 132_000_000, 53, 2.1, 12), spendAccount("claude:b", "B", "max", 1, 61_000_000, 31, 1)]),
+    { ...spendProvider("claude", [spendAccount("claude:a", "Research workstation", "max", 2.1, 132_000_000, 53, 2.1, 12),
+      spendAccount("claude:b", "B", "max", 1, 61_000_000, 31, 1)]), basis: "mixed" },
     spendProvider("codex", [spendAccount("codex:a", "A", "pro", 1.2, 24_000_000, 47, 1.2), spendAccount("codex:b", "B", "pro", 0.4, 9_000_000, 22, 0.4)]),
   ] },
   /* Several accounts of one provider, and a tiny Claude share. */
@@ -3663,12 +3682,15 @@ const SPEND_TASKS: Record<string, TaskSpendSummary> = {
     spendProvider("codex", [spendAccount("codex:a", "A", "pro", 4.2, 88_000_000, 61, 4.2), spendAccount("codex:b", "B", "plus", 2.1, 12_000_000, 38, 2.1), spendAccount("codex:d", "D", "pro", 1, 19_000_000, 12, 1)]),
   ] },
   /* One provider. */
-  "t-upload": { providers: [spendProvider("codex", [spendAccount("codex:a", "A", "pro", 1.1, 23_000_000, 47, 1.1)])] },
+  "t-upload": { providers: [
+    { ...spendProvider("codex", [spendAccount("codex:a", "A", "pro", 1.1, 23_000_000, 47, null)]), basis: "plan",
+      budgets: [{ low: 650, mid: 900, high: 1200, grade: "measured" }] },
+  ] },
   /* A tiny spend. */
   "t-links": { providers: [spendProvider("claude", [spendAccount("claude:b", "B", "max", 0.3, 17_000_000, 31, 0.3)])] },
   /* A Claude account with no limit readings: tokens only. */
   "t-disk": { providers: [
-    spendProvider("claude", [spendAccount("claude:c", "C", "max", null, 41_000_000, null, null)], "norate"),
+    spendProvider("claude", [spendAccount("unknown", "unknown", null, null, 41_000_000, null, null)], "tokens"),
     spendProvider("codex", [spendAccount("codex:a", "A", "pro", 1, 21_000_000, 47, 1)]),
   ] },
   /* Still being counted: the task is known and has no rows yet, so the card draws nothing. */
@@ -3680,11 +3702,63 @@ const SPEND_TASKS: Record<string, TaskSpendSummary> = {
     spendProvider("codex", [spendAccount("codex:a", "A", "pro", 21.3, 402_000_000, 74, 21.3), spendAccount("codex:d", "D", "pro", 12.9, 250_000_000, 40, 12.9)]),
   ] },
 };
+/* `&spend=critic` (and `&spend=criticguest` for a member who is not the owner):
+   the states the estimate meets with realistic figures: a plan share with the
+   full API price, two models and two bases across two providers, a model with
+   no API price, an account with no reported plan, a task whose tokens are not
+   known yet (nothing is drawn), and a large lower bound. */
+const PLAN_BUDGET = { low: 900, mid: 1600, high: 2300, grade: "inferred" } as const;
+function criticAccount(key: string, label: string, plan: string | null, tier: string | null, share: [number, number, number] | null, basis: "plan" | "measured" | null,
+  tokens: number, apiUsd: number | null, week: number | null, priced = tokens): TaskSpendAccount {
+  return { key, label, plan, planTier: tier, weeklyPp: share?.[0] ?? null, basis, range: share ? { low: share[1], high: share[2] } : null,
+    budget: basis === "plan" ? PLAN_BUDGET : null, apiUsd, apiPricedTokens: apiUsd === null ? 0 : priced, tokens,
+    week: week === null ? null : { usedPercent: week, taskPp: share?.[0] ?? null }, sessionPp: null };
+}
+function criticProvider(engine: "claude" | "codex", accounts: TaskSpendAccount[], extra: Partial<TaskSpendProvider> = {}): TaskSpendProvider {
+  const shared = accounts.filter(a => a.weeklyPp !== null);
+  const bases = new Set(shared.map(a => a.basis));
+  const api = accounts.some(a => a.apiUsd !== null) ? accounts.reduce((sum, a) => sum + (a.apiUsd ?? 0), 0) : null;
+  return { engine, bound: shared.length ? "approx" : "tokens", floor: null, accounts,
+    weeklyPp: shared.reduce((sum, a) => sum + a.weeklyPp!, 0), tokens: accounts.reduce((sum, a) => sum + a.tokens, 0),
+    basis: !shared.length ? null : bases.size > 1 ? "mixed" : shared[0]!.basis,
+    range: shared.length ? { low: shared.reduce((sum, a) => sum + a.range!.low, 0), high: shared.reduce((sum, a) => sum + a.range!.high, 0) } : null,
+    budgets: shared.some(a => a.budget) ? [PLAN_BUDGET] : [], outsideBudget: false, apiUsd: api,
+    apiPricedTokens: accounts.reduce((sum, a) => sum + a.apiPricedTokens, 0), unpricedModels: [], unpricedTokens: 0, issues: [], ...extra };
+}
+const MAX20 = "default_claude_max_20x";
+const SPEND_CRITIC: Record<string, TaskSpendSummary> = {
+  "t-upload": { providers: [criticProvider("codex", [criticAccount("codex:a", "Workstation", "pro", null, [1, 0.65, 1.75], "plan", 45_000_000, 8.52, 47)])] },
+  "t-search": { providers: [
+    criticProvider("claude", [
+      criticAccount("claude:a", "Workstation", "max", MAX20, [1.5, 0.98, 2.63], "plan", 70_000_000, 23, 53),
+      criticAccount("claude:b", "Laptop", "max", "default_claude_max_5x", [2.1, 1.37, 3.68], "measured", 45_000_000, 15, 31),
+    ]),
+    criticProvider("codex", [criticAccount("codex:a", "Workstation", "pro", null, [1.4, 0.91, 2.45], "measured", 45_000_000, 8.52, 61)]),
+  ] },
+  "t-export": { providers: [
+    criticProvider("claude", [criticAccount("claude:a", "Workstation", "max", MAX20, null, null, 18_000_000, null, 53)],
+      { unpricedTokens: 18_000_000, unpricedModels: ["claude-preview-x"] }),
+    criticProvider("codex", [criticAccount("codex:a", "Workstation", "pro", null, [2.4, 1.56, 4.2], "plan", 62_000_000, 9.87, 61, 50_000_000)],
+      { unpricedTokens: 12_000_000, unpricedModels: ["gpt-6.3-sol-preview"] }),
+  ] },
+  "t-disk": { providers: [
+    criticProvider("claude", [criticAccount("claude:a", "Server", null, null, null, null, 41_000_000, 12, null)], { issues: ["planMissing"] }),
+  ] },
+  /* The task's tokens are not known: the card draws nothing. */
+  "t-links": { providers: [] },
+  "t-interrupt": { providers: [
+    criticProvider("claude", [criticAccount("claude:a", "Workstation", "max", MAX20, [12.4, 8.06, 21.7], "measured", 610_000_000, 196, 66)], { floor: "before-counting", bound: "floor" }),
+    criticProvider("codex", [
+      criticAccount("codex:a", "Workstation", "pro", null, [21.3, 13.85, 37.28], "measured", 402_000_000, 75, 74),
+      criticAccount("codex:b", "Laptop", "plus", null, [12.9, 8.39, 22.58], "measured", 250_000_000, 47, 40),
+    ]),
+  ] },
+};
 function spendAnswer(ids: readonly string[]): { generatedAt: number; tasks: Record<string, TaskSpendSummary> } {
   const tasks: Record<string, TaskSpendSummary> = {};
   for (const id of ids) {
-    const summary = SPEND_TASKS[id];
-    if (summary) tasks[id] = SPEND === "guest" ? { providers: summary.providers.map((provider) => ({ ...provider, accounts: null })) } : summary;
+    const summary = (SPEND === "critic" || SPEND === "criticguest" ? SPEND_CRITIC : SPEND_TASKS)[id];
+    if (summary) tasks[id] = SPEND === "guest" || SPEND === "criticguest" ? { providers: summary.providers.map((provider) => ({ ...provider, accounts: null })) } : summary;
   }
   return { generatedAt: Date.now(), tasks };
 }
@@ -3908,6 +3982,31 @@ if (PROTO) {
    frames, a taskless round with no review window to open them in. `&decisions=long`
    gives the first seat question a ninety-character title and a long recommended option. */
 const DECISIONS = params.get("decisions");
+let secretRequests: import("@/lib/secretRequests/view").SecretRequestView[] = [];
+if (DECISIONS === "secrets") {
+  const common = {
+    project: PROJECT, state: "pending", expiresAt: Date.parse(iso(-55 * MIN)), format: "token", minLength: 12,
+    requester: { title: L("Integration stage", "Етап налаштування інтеграції"), engine: "codex", role: "stage",
+      stage: { id: "configure", pipelineId: "integration" },
+      seatTitle: L("Project orchestrator", "Оркестратор проєкту") },
+    purpose: L("Authenticate the scheduled report service. The deployment reads this credential before sending reports.",
+      "Під’єднати сервіс планових звітів. Під час розгортання сервіс зчитує цей секрет перед надсиланням звітів."),
+  } as const;
+  secretRequests = [
+    { ...common, id: `sr_${"1".repeat(32)}`, createdAt: Date.parse(iso(10)), destinationRevision: "a".repeat(64),
+      destination: { kind: "file", path: "/workspace/atlas/integrations/report-service/local/report-token.txt", effect: "file-create", git: "ignored" } },
+    { ...common, id: `sr_${"2".repeat(32)}`, createdAt: Date.parse(iso(20)), destinationRevision: "b".repeat(64),
+      destination: { kind: "env", path: "/workspace/atlas/integrations/report-service/.env", key: "REPORT_SERVICE_TOKEN", effect: "env-add", git: "ignored" } },
+  ];
+  window.addEventListener("fixture-secret-closed", (event) => {
+    secretRequests = secretRequests.filter(({ id }) => id !== (event as CustomEvent<string>).detail);
+  });
+  window.addEventListener("fixture-secret-destination-changed", () => {
+    const previous = secretRequests[1]!;
+    secretRequests[1] = { ...previous, destinationRevision: "c".repeat(64), destination: { ...previous.destination,
+      path: "/workspace/atlas/integrations/report-service/local/.env", effect: "env-replace" } };
+  });
+}
 const decisionPosts: unknown[] = [];
 const seatRounds: PrototypeRoundView[] = [];
 const SEAT_ASK_ID = `pr_${"d".repeat(32)}`;
@@ -3933,6 +4032,10 @@ if (DECISIONS) {
       { id: "variant", text: L("Which variant do we build?", "Який варіант будуємо?"), options: [{ label: L("1 — List by project", "1 — Список за проєктами"), recommended: true }, { label: L("2 — Summary and «Show»", "2 — Підсумок і «Показати»") }] },
       { id: "phone", text: L("On the phone: a bottom sheet or a centred window?", "На телефоні: шторка знизу чи вікно по центру?"), options: [{ label: L("Bottom sheet", "Шторка знизу"), recommended: true }, { label: L("Centred window", "Вікно по центру") }] },
     ] }];
+  if (DECISIONS === "secrets") {
+    seatRounds.splice(1);
+    delete protoRounds["t-search"];
+  }
   if (DECISIONS === "seat-frames") seatRounds[1]!.variants = [
     { number: 1, name: L("Account A for every lane", "Акаунт A на всі лейни"), description: "", videos: [], frames: [{ image: frame(265, "account A · 1440"), caption: L("Night", "Ніч"), width: 1440 }] },
     { number: 2, name: L("Split by engine", "Розподіл за рушієм"), description: "", videos: [], frames: [{ image: frame(32, "split · 1440"), caption: L("Night", "Ніч"), width: 1440 }] },
@@ -4499,6 +4602,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
   if (SCENARIO === "spend-credits" && url.pathname.startsWith("/api/accounts")) return serverFetch(input, init);
   if (SCENARIO === "account-row" && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
+  if (DECISIONS === "secrets" && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
   const method = (init?.method ?? "GET").toUpperCase();
   if (FIRST_RUN) {
     const answered = firstRunAnswer(url, method, init);
@@ -4642,7 +4746,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     const review = url.searchParams.get("review");
     const round = review ? [...seatRounds, ...Object.values(protoRounds).flat()].find((entry) => entry.id === review) ?? null : undefined;
-    return json({ project: PROJECT, decisions: fixtureDecisions(), ...(round === undefined ? {} : { round }) });
+    return json({ project: PROJECT, decisions: fixtureDecisions(), ...(DECISIONS === "secrets" ? { secretRequests } : {}),
+      ...(round === undefined ? {} : { round }) });
   }
   if (url.pathname === "/api/prototype-reviews/telegram" && init?.method === "POST") {
     const body = JSON.parse(String(init.body)); protoTelegramPosts.push(body);
@@ -4799,6 +4904,16 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     });
   }
   if (url.pathname === "/api/files") {
+    if (isolationStream) {
+      const probe = isolationStream.fileProbe(method, url.searchParams);
+      if (probe) return probe;
+      const revision = isolationStream.routedRevision();
+      if (revision !== null) {
+        const headers = new Headers(init?.headers);
+        headers.set("x-isolation-revision", String(revision));
+        return serverFetch(input, { ...init, headers });
+      }
+    }
     if (COLD_BOARD && method === "HEAD") return new Response(null, { status: 204 });
     if (COLD_BOARD && url.searchParams.get("view") === "storage-health") return json({ state: "ok", since: null, freeBytes: 1024 ** 3, registryIssues: [] });
     launchAdvance();
@@ -4852,7 +4967,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const retiredBoard = SCENARIO === "retired-review" && params.get("surface") === "direct-board"
       ? { files: [orchestrator, ...directFiles], flows: [], pipelines: [], tasks: [], conversationAliases: { "old-direct-subject": "direct-subject" },
         projectCatalog: [{ project: PROJECT, conversations: directFiles.length + 1, smt: now }] } : {};
-    const body = JSON.stringify({ ...scoped, ...retiredBoard, ...((DECISIONS || REPORT_PREVIEW || FIRST_RUN_FORM) && seatDecisionNotices().length ? { seatDecisions: seatDecisionNotices() } : {}), workflows: [], systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) }, ...(workLinks ? { workLinks } : {}) });
+    isolationStream?.admitCatalog(scoped.files);
+    const body = JSON.stringify({ ...scoped, ...retiredBoard,
+      ...(isolationStream ? { boardProtocol: 2, boardScope: "fixture.global" } : {}),
+      ...((DECISIONS || REPORT_PREVIEW || FIRST_RUN_FORM) && seatDecisionNotices().length ? { seatDecisions: seatDecisionNotices() } : {}),
+      ...(DECISIONS === "secrets" ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}), workflows: [], systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) }, ...(workLinks ? { workLinks } : {}) });
     if (COLD_BOARD) {
       const headers = new Headers(init?.headers);
       const required = headers.get("x-llv-files-generation");
@@ -4872,6 +4991,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         "x-llv-files-projection-cache": required ? "miss" : "bootstrap",
       } });
     }
+    if (isolationStream) {
+      isolationStream.saveCatalog(body);
+      return new Response(body, { headers: { "content-type":"application/json", ETag:'"isolation-1"', "x-llv-board-protocol":"2" } });
+    }
     if (evidence.filesDelayMs) await new Promise((resolve) => setTimeout(resolve, evidence.filesDelayMs));
     if (pollTransport) return pollResponse(body, init);
     return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
@@ -4888,13 +5011,17 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (!url.searchParams.get("deviceId")) return json({ ok: true, records });
     return json({ ok: true, rootId: "root-fixture", offer: null, live: [], expired: [], records });
   }
-  if (url.pathname === "/api/runtime/snapshot" && STRUCTURED) return json(structuredSnapshot());
+  if (url.pathname === "/api/runtime/snapshot" && STRUCTURED) {
+    if (isolationStream) isolationStream.reads.snapshots++;
+    return json(structuredSnapshot());
+  }
   if (url.pathname === "/api/runtime/snapshot") return json({ code: RUNTIME_PLANE_ABSENT }, 503);
   if (STRUCTURED && url.pathname === "/api/conversation-host" && method === "POST") {
     evidence.pillRequests.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
     return json({ ok: true, structured: true });
   }
   if (url.pathname === "/api/board") {
+    if (isolationStream && method === "GET") isolationStream.reads.board++;
     if (method === "PATCH") {
       const body = JSON.parse(String(init?.body)) as { mutations?: BoardMutationV1[] };
       evidence.boardMutations.push(...(body.mutations ?? []));
@@ -5556,6 +5683,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === "/api/resources") {
     const diskRole = new URLSearchParams(location.search).get("disk-role");
     const diskWarning = new URLSearchParams(location.search).get("disk-level") === "warning";
+    /* `memory=calm|swap|tmp`: RAM, swap and a tmpfs /tmp, quiet or over one warning line. */
+    const memory = new URLSearchParams(location.search).get("memory");
+    const swapUsed = (memory === "swap" ? 6 : 1) * 1024 ** 3;
     const host = (target: string, title: string, over: Record<string, unknown>) => ({
       target, panePid: 4_100, kind: "structured", path: null, engine: "claude", title, project: LEDGER, activity: "idle", lastActiveAt: iso(6 * 60 * MIN), cwd: "/repo/ledger",
       rssBytes: 600 * 1024 ** 2, swapBytes: 0, procCount: 3, model: "opus", role: "builder", conversationId: null, stage: "implement", ownership: "owned", seat: false, turnBusy: false, ...over,
@@ -5575,7 +5705,13 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
           ? [{ kind: "state", bytes: 2.1 * 1024 ** 3, measuredAt: iso(0) }, { kind: "worktrees", bytes: 187 * 1024 ** 3, measuredAt: iso(0) }, { kind: "temp", bytes: 15 * 1024 ** 3, measuredAt: iso(0) }]
           : [{ kind: "worktrees", bytes: 90 * 1024 ** 3, measuredAt: iso(0) }],
       } } : {}),
-      system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3, swapUsed: 1024 ** 3, capturedAt: iso(30) },
+      system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3, swapUsed, capturedAt: iso(30) },
+      ...(memory ? { memoryPressure: {
+        at: iso(0), swapWarnPercent: 50, tmpWarnBytes: 4e9,
+        episode: memory === "calm" ? null : iso(MIN), reasons: memory === "calm" ? [] : [memory],
+        ram: { usedBytes: 23 * 1024 ** 3, totalBytes: 32 * 1024 ** 3 }, swap: { usedBytes: swapUsed, totalBytes: 8 * 1024 ** 3 },
+        tmp: { usedBytes: (memory === "tmp" ? 5.5 : 1.2) * 1024 ** 3, totalBytes: 16 * 1024 ** 3, tmpfs: true, view: "host" },
+      } } : {}),
       sessions: RAIL ? [
         host("host-ledger-build", "Reconciling the ledger export", { activity: "live", lastActiveAt: iso(20), rssBytes: 1_400 * 1024 ** 2, turnBusy: true }),
         host("host-harbor-index", "Indexed the handbook", { project: "harbor-docs", cwd: "/repo/harbor", engine: "codex", model: "gpt-5.6", role: "reviewer", stage: "review" }),

@@ -12,6 +12,7 @@ import crypto from "node:crypto";
 import { viewerLoopMonitor, withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { forEachCooperatively, mapCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { StateLockDeferredError, stateLockAttempt, stateLockDeferral, stateLockProcessKind, waitForStateLock } from "./lockWait";
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -153,12 +154,15 @@ import {
   hotStateWriterRevision,
   readHotStateAuthority,
   readHotStateReleaseTarget,
+  type HotStateAuthority,
 } from "./hotStateAuthority";
 
 const CHANGE_READ_CHUNK = 400;
 const CHANGE_RETENTION_REVISIONS = 1_024;
 const CHANGE_PRUNE_BATCH = 1_000;
 const cutoverReadyDatabases = new Set<string>();
+type StateFence = Pick<HotStateAuthority, "epoch" | "releaseRevision">;
+const stateFenceCheckpoint = new AsyncLocalStorage<StateFence & { filename: string }>();
 let readonlyConnectionCount = 0;
 type Database = BunDatabase;
 
@@ -377,6 +381,38 @@ function assertSqliteInitializationAuthority(filename: string, allowFencedExisti
   throw new FileTransactionBusyError("hot state migration is waiting for release promotion");
 }
 
+function checkpointFenceFor(filename: string) {
+  const fence = stateFenceCheckpoint.getStore();
+  return fence && fence.filename === path.resolve(filename) ? fence : undefined;
+}
+
+function assertCheckpointFence(filename: string): boolean {
+  const fence = checkpointFenceFor(filename);
+  if (!fence) return false;
+  const directory = path.dirname(fence.filename);
+  const current = readHotStateAuthority(directory);
+  if (current?.mode !== "fencing" || current.epoch !== fence.epoch
+    || current.releaseRevision !== fence.releaseRevision || fence.releaseRevision === null
+    || hotStateWriterRevision(directory) !== fence.releaseRevision) {
+    throw new Error("hot-state fence changed during rollback checkpoint");
+  }
+  return true;
+}
+
+/** A checkpoint reads the incumbent's committed schema. The appointed release
+    repairs derived indexes during activation, after the fence is acknowledged. */
+export async function withStateFenceCheckpoint<T>(
+  directory: string, fence: StateFence, checkpoint: () => Promise<T>,
+): Promise<T> {
+  const filename = path.resolve(directory, "state.sqlite");
+  return stateFenceCheckpoint.run({ ...fence, filename }, async () => {
+    assertCheckpointFence(filename);
+    const result = await checkpoint();
+    assertCheckpointFence(filename);
+    return result;
+  });
+}
+
 /* Every connection stays bound to the file at its name: a database the
    activation fallback replaced is reopened, never written through the moved
    handle (currentDatabase.ts). */
@@ -506,11 +542,12 @@ export function stateWriterSynchronousForTests(filename: string): number | null 
 
 function connectRawDatabase(filename: string): Database {
   return stateLockAttempt("state.connection", () => {
-    fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+    const checkpoint = checkpointFenceFor(filename);
+    if (!checkpoint) fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
     /* The call site is read when each write transaction begins: a kept
        connection serves many operations. */
     const db = observeRegistryWriter(
-      observeSqlite(new (sqliteDatabase())(filename, { create: true, strict: true }), "state"),
+      observeSqlite(new (sqliteDatabase())(filename, { readwrite: true, create: !checkpoint, strict: true }), "state"),
       filename, () => viewerLoopMonitor.current() ?? "state database write",
     );
     try {
@@ -539,7 +576,10 @@ function connectRawReadonlyDatabase(filename: string): Database {
 }
 
 function openDatabase(filename: string): Database {
-  try { return openCurrentDatabase(filename, () => openRawDatabase(filename)); }
+  try {
+    if (assertCheckpointFence(filename)) return connectReadonlyDatabase(filename);
+    return openCurrentDatabase(filename, () => openRawDatabase(filename));
+  }
   catch (error) { throw classifyStateError(error, "state database initialization"); }
 }
 
@@ -1067,6 +1107,16 @@ export function initializeStateCollections(
     afterCollectionImport?: (collection: string) => void;
   } = {},
 ): void {
+  if (assertCheckpointFence(filename)) {
+    if (options.reimportExisting) throw new Error("cannot reimport SQLite collections during a rollback checkpoint");
+    const db = sharedStateReadonlyDatabase(filename);
+    for (const seed of seeds) {
+      if (!collectionMarkersMatch(db, [seed])) {
+        throw new Error(`missing or incompatible ${seed.collection} SQLite marker during rollback checkpoint`);
+      }
+    }
+    return;
+  }
   ensureFirstSqliteCutover(filename, seeds);
   const allowFencedExisting = !options.reimportExisting && stateCollectionsInitialized(filename, seeds);
   // Hooks and other readers may use committed collections while a newer
@@ -1373,6 +1423,7 @@ export function reimportStateCollection(filename: string, input: {
     it is written during a release fence, when collection writes are refused. */
 export function recordStateImportMirror(filename: string, collection: string, mirrorSha256: string | null, mirrorRevision: number | null): void {
   withStateWriter(filename, (db) => withImmediateTransaction(db, `${collection} import is busy`, () => {
+    assertCheckpointFence(filename);
     db.query("UPDATE state_imports SET mirror_sha256 = ?, mirror_revision = ? WHERE collection = ?")
       .run(mirrorSha256, mirrorRevision, collection);
   }));
@@ -1588,6 +1639,31 @@ function pipelineIndexRevision(filename: string, table: "pipeline_evidence_clock
   if (!evidenceIndexReadyAt(db, `${identity}:${schema}`)) return null;
   const clock = db.query<{ revision: number }, []>(`SELECT revision FROM ${table} WHERE id=1`).get();
   return clock ? `${identity.slice(filename.length + 1)}:${schema}:${clock.revision}` : null;
+}
+
+type StageAuthorityChange = { revision: number; lane_id: string; operation: string; fields: string | null };
+
+/** One snapshot of the global clock and the newest write to any selected key.
+ * Every lookup is by primary key; registry size and unrelated writes do not
+ * affect the number of rows read. */
+export function pipelineStageAuthority(filename: string, keys: string): {
+  identity: string; revision: number; change: StageAuthorityChange | null;
+} | null {
+  const reader = evidenceVersions.reader;
+  if (!reader || !reader.identity.startsWith(`${filename}:`)) return null;
+  const { db, identity } = reader;
+  const schema = db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()!.schema_version;
+  if (!evidenceIndexReadyAt(db, `${identity}:${schema}`)) return null;
+  const row = db.query<{ schema_version: number; clock: number; revision: number | null } & Omit<StageAuthorityChange, "revision">, [string]>(`
+    SELECT schema_version,clock.revision AS clock,latest.* FROM pragma_schema_version,pipeline_authority_clock clock LEFT JOIN (
+      SELECT a.revision,a.lane_id,a.operation,a.fields FROM json_each(?) keys
+      CROSS JOIN pipeline_stage_authority a ON a.key=keys.value
+      ORDER BY a.revision DESC,a.lane_id LIMIT 1
+    ) latest ON true WHERE clock.id=1`).get(keys);
+  if (!row || row.schema_version !== schema) return null;
+  const { clock, revision, lane_id, operation, fields } = row;
+  return { identity: `${identity.slice(filename.length + 1)}:${schema}`, revision: clock,
+    change: revision === null ? null : { revision, lane_id, operation, fields } };
 }
 
 export type PipelineRecipientSelection = { ids: readonly string[]; conversationIds: readonly string[];
@@ -2821,10 +2897,11 @@ export class SqliteStateCollection<T> {
 
   /** One read transaction over the change log strictly after `(revision,
       key)`, in `(revision, row_key)` order, joined to each row's current
-      value (null once deleted). An empty `key` means the whole of `revision`
+      value (null once deleted, or skipped by a caller that only needs the
+      identities). An empty `key` means the whole of `revision`
       is behind the caller. Reads nothing when the collection revision equals
       `revision` and no key is given. */
-  changesAfter(revision: number, key: string, limit: number): ChangeLogPage {
+  changesAfter(revision: number, key: string, limit: number, includeValues = true): ChangeLogPage {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 4096) throw new Error("invalid state page limit");
     this.readDb.exec("BEGIN");
     try {
@@ -2833,8 +2910,10 @@ export class SqliteStateCollection<T> {
       ).get(this.options.collection);
       if (!meta) throw new Error(`SQLite state collection disappeared: ${this.options.collection}`);
       const entries = meta.revision === revision && !key ? [] : this.readDb.query<{ revision: number; row_key: string; operation: "upsert" | "delete"; value_json: string | null; row_revision: number | null }, [string, number, number, string, number, number]>(`
-        SELECT c.revision, c.row_key, c.operation, r.value_json, r.row_revision FROM state_changes c
-        LEFT JOIN state_rows r ON r.collection = c.collection AND r.row_key = c.row_key
+        SELECT c.revision, c.row_key, c.operation,
+          ${includeValues ? "r.value_json, r.row_revision" : "NULL AS value_json, NULL AS row_revision"}
+        FROM state_changes c
+        ${includeValues ? "LEFT JOIN state_rows r ON r.collection = c.collection AND r.row_key = c.row_key" : ""}
         WHERE c.collection = ? AND (c.revision > ? OR (c.revision = ? AND c.row_key > ?)) AND c.revision <= ?
         ORDER BY c.revision, c.row_key LIMIT ?
       `).all(this.options.collection, revision, key ? revision : -1, key, meta.revision, limit).map((row) => ({
@@ -3456,7 +3535,9 @@ export class SqliteStateCollection<T> {
     } = {},
   ): void {
     const authorize = options.fenceOwner
-      ? () => assertSqliteInitializationAuthority(this.filename, true)
+      ? () => {
+        if (!assertCheckpointFence(this.filename)) assertSqliteInitializationAuthority(this.filename, true);
+      }
       : () => assertSqliteWriteAuthority(this.filename);
     authorize();
     const companion = options.companion;
@@ -3685,6 +3766,7 @@ export class SqliteStateCollection<T> {
   checkpointMirror(write: (records: readonly T[], revision: number, schemaVersion: number) => void): void {
     const lease = this.acquireLeaseSync();
     try {
+      assertCheckpointFence(this.filename);
       const records = this.mirrorSnapshot();
       write(records, this.revision(), this.collectionMeta()!.schema_version);
     } finally {
@@ -3710,6 +3792,7 @@ export class SqliteStateCollection<T> {
       const lease = await this.acquireLease();
       let revision: number, schemaVersion: number;
       try {
+        assertCheckpointFence(this.filename);
         const records = this.mirrorSnapshot();
         revision = this.revision(); schemaVersion = this.collectionMeta()!.schema_version;
         write(records, revision, schemaVersion);
@@ -4306,6 +4389,7 @@ export class SqliteStateCollection<T> {
   }
 
   private acquireLeaseSync(_waitMs?: number): string {
+    assertCheckpointFence(this.filename);
     return stateLockAttempt("state.lease", () => withStateWriter(this.filename, (db) => {
       const ownerToken = crypto.randomUUID();
       const acquired = withLeaseDurability(db, () => this.tryAcquireLease(db, ownerToken));
