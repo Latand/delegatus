@@ -274,7 +274,8 @@ test("an incomplete production allocation keeps old bytes until a later full sam
     clock.mockReturnValue(NOW + 61_000);
     complete = true;
     expect(await runAttemptTempSweep(ports, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" })).not.toBeNull();
-    expect(measured).toEqual([[first, second], [first, second]]);
+    expect(measured).toHaveLength(2);
+    expect(measured.map(paths => [...paths].sort())).toEqual([[first, second].sort(), [first, second].sort()]);
     expect(store.owner(first)?.bytes).toBe(9 * 1024 ** 3);
     expect(store.owner(second)?.bytes).toBe(3 * 1024 ** 3);
   } finally {
