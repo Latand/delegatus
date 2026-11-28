@@ -1770,7 +1770,8 @@ test("list_pipelines abandons the read when the caller's deadline has already pa
 
 test("task read tools expose the pipeline-linked durable read model", async () => {
   const tasks = [
-    { id: "task_viewer", project: "viewer", status: "assigned", placement: "pinned", text: "Ship #608" },
+    { id: "task_viewer", project: "viewer", status: "assigned", placement: "pinned", text: "Ship #608",
+      prototypeReviewEvictions: [{ id: `pr_${"a".repeat(32)}`, project: "viewer", createdAt: "2026-10-01T00:00:00.000Z" }], prototypeReviewHistoryTruncated: true },
     { id: "task_other", project: "other", status: "inbox", placement: "unplaced", text: "Other" },
   ];
   const bindings = viewerMcpBindings(undefined, undefined, {
@@ -1778,13 +1779,15 @@ test("task read tools expose the pipeline-linked durable read model", async () =
     getPipelines: () => ({ pipelines: [{ id: "pipeline_608", taskIds: ["task_viewer"] }] }),
   } as never);
 
+  const publicTask = { id: tasks[0]!.id, project: tasks[0]!.project, status: tasks[0]!.status,
+    placement: tasks[0]!.placement, text: tasks[0]!.text, pipelineIds: ["pipeline_608"] };
   expect(await bindings.list_tasks({ clientRequestId: "list-tasks", project: "viewer", full: true })).toMatchObject({
     count: 1,
-    tasks: [{ ...tasks[0], pipelineIds: ["pipeline_608"] }],
+    tasks: [publicTask],
   });
   expect(await bindings.get_task({ clientRequestId: "get-task", taskId: "task_viewer" })).toEqual({
     taskId: "task_viewer",
-    task: { ...tasks[0], pipelineIds: ["pipeline_608"] },
+    task: publicTask,
     remoteAgents: [],
     workLinks: { links: [], noPr: false },
   });
