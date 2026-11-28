@@ -16063,4 +16063,62 @@ describe("a closed conversation does not come back through Forward or a reload o
       fs.writeFileSync(path.join(out, "url-sequence.json"), JSON.stringify(sequences, null, 2) + "\n");
     } finally { await browser.close(); stop(); }
   }, 240_000);
+
+  browserTest("the switch sheet's Board control, then Forward twice and F5, leaves the conversation closed from the board and from a task at 390x844 (en and uk, light and dark)", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "phone-close-from-sheet");
+    fs.mkdirSync(out, { recursive: true });
+    const { base, stop } = await serveFixture();
+    const browser = await launchChromium();
+    const sequences: Record<string, string[]> = {};
+    try {
+      for (const origin of ["board", "task"] as const) for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${origin}-${locale}-${scheme}`;
+        const { page, context, pageErrors } = await openFixture(browser, `${base}/${origin === "task" ? "?kanban=1" : ""}#p=atlas`, { width: 390, height: 844 }, scheme, locale, "reduce", true);
+        const urls: string[] = [];
+        const hash = async (label: string) => { urls.push(`${label}: ${await page.evaluate(() => location.hash)}`); console.log(`[url ${tag}] ${urls.at(-1)}`); };
+        const closed = async (label: string) => {
+          await hash(label);
+          expect(urls.at(-1)).not.toContain("#c=");
+          expect(await page.locator('[data-testid="mobile-chat-shell"]').count()).toBe(0);
+          expect(await page.locator('[data-mobile2-go="board"]').count()).toBe(0);
+        };
+        try {
+          if (origin === "task") {
+            await page.locator('[data-phone-card="task:t-long"]').waitFor();
+            await page.locator('[data-phone-card="task:t-long"]').click();
+            await page.waitForSelector('[data-mobile2-task="t-long"] [data-phone-task-body="t-long"]', { timeout: 10_000 });
+            await page.locator("[data-phone-task-agent] button").first().click();
+          } else {
+            await page.locator('[data-phone-kanban-tab="inbox"]').click();
+            const row = page.locator(`[data-phone-card-agent="${RUNNING_PATH}"]`);
+            await row.waitFor();
+            await row.click();
+          }
+          await page.locator('[data-testid="mobile-chat-shell"]').waitFor();
+          await hash("conversation open");
+          expect(urls.at(-1)).toContain("#c=");
+          await page.locator('[data-mobile2-open="switch"]').click();
+          await page.locator('[data-mobile2-go="board"]').waitFor();
+          await page.screenshot({ path: path.join(out, `${tag}-sheet.png`) });
+          await page.locator('[data-mobile2-go="board"]').click();
+          await page.locator('[data-testid="mobile-chat-shell"]').waitFor({ state: "detached" });
+          await page.waitForTimeout(600);
+          await closed("Board closed it");
+          await page.goForward();
+          await page.waitForTimeout(600);
+          await closed("Forward");
+          await page.goForward();
+          await page.waitForTimeout(600);
+          await closed("Forward again");
+          await page.reload();
+          await page.waitForTimeout(1200);
+          await closed("F5");
+          await page.screenshot({ path: path.join(out, `${tag}-reloaded.png`) });
+          expect(pageErrors).toEqual([]);
+          sequences[tag] = urls;
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "url-sequence.json"), JSON.stringify(sequences, null, 2) + "\n");
+    } finally { await browser.close(); stop(); }
+  }, 360_000);
 });

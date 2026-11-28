@@ -308,6 +308,16 @@ describe("closing a conversation", () => {
     h.nav.push(chat);
     return h;
   };
+  /** Every entry from the board's to the end of the history: none names the closed conversation. */
+  const noneNamesChat = (b: ReturnType<typeof phone>["b"]) => {
+    for (const entry of b.entries()) {
+      expect(entry.url).not.toContain("#c=");
+      expect(entry.state).not.toMatchObject({ llvFocus: expect.anything() });
+      const read = readMobileNavEntry(entry.state);
+      expect(read?.stack.some((screen) => screen.kind === "chat") ?? false).toBe(false);
+      expect(read?.sheet ?? null).toBeNull();
+    }
+  };
 
   test("‹ rewrites the conversation's entry to the board, so Forward and a reload leave it closed", async () => {
     const { nav, b } = open();
@@ -339,7 +349,7 @@ describe("closing a conversation", () => {
     expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD, { kind: "task", id: "t1" }]);
   });
 
-  test("a close from a sheet over the conversation passes its entry on the way down and rewrites it", async () => {
+  test("a close from a sheet over the conversation rewrites the sheet's entry and the conversation's, so no Forward reaches either", async () => {
     const { nav, b } = open();
     nav.openSheet("switch");
     expect(b.length()).toBe(3);
@@ -350,10 +360,15 @@ describe("closing a conversation", () => {
     b.forward();
     expect(b.hash()).toBe("#p=atlas");
     expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD]);
-    expect(b.state()).not.toMatchObject({ llvFocus: expect.anything() });
+    b.forward();
+    expect(b.hash()).toBe("#p=atlas");
+    expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD]);
+    noneNamesChat(b);
+    /* A reload on the last entry reads the board, never the conversation. */
+    expect(createMobileNav(b.host).getState()).toMatchObject({ stack: [BOARD], sheet: null });
   });
 
-  test("the sheet's own «close, then ‹» in one gesture rewrites the conversation's entry as well", async () => {
+  test("the sheet's own «close, then ‹» in one gesture leaves no entry naming the conversation", async () => {
     const { nav, b } = open();
     nav.openSheet("switch");
     nav.closeSheet();
@@ -363,6 +378,31 @@ describe("closing a conversation", () => {
     b.forward();
     expect(b.hash()).toBe("#p=atlas");
     expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD]);
+    b.forward();
+    expect(b.hash()).toBe("#p=atlas");
+    noneNamesChat(b);
+    expect(createMobileNav(b.host).getState().stack).toEqual([BOARD]);
+  });
+
+  test("the switch sheet's Board control over a conversation opened from a task leaves the task and no conversation", async () => {
+    const { nav, b } = phone();
+    nav.push({ kind: "task", id: "t1" });
+    nav.mark({ path: chat.id, keys: focus(chat.id, "c-agent"), url: "#c=c-agent" });
+    nav.push(chat);
+    nav.openSheet("switch");
+    nav.closeSheet();
+    nav.back();
+    await settle();
+    expect(b.hash()).toBe("#task=t1");
+    b.forward();
+    expect(b.hash()).toBe("#task=t1");
+    b.forward();
+    expect(b.hash()).toBe("#task=t1");
+    expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD, { kind: "task", id: "t1" }]);
+    expect(b.entries().some((entry) => entry.url.includes("#c="))).toBe(false);
+    expect(b.entries().some((entry) => entry.state && JSON.stringify(entry.state).includes("llvFocus"))).toBe(false);
+    expect(readMobileNavEntry(b.state())?.sheet ?? null).toBeNull();
+    expect(createMobileNav(b.host).getState().stack).toEqual([BOARD, { kind: "task", id: "t1" }]);
   });
 
   test("a pop that lands late still leaves the conversation's entry rewritten", async () => {
@@ -381,6 +421,10 @@ describe("closing a conversation", () => {
     expect(b.index()).toBe(1);
     expect(b.hash()).toBe("#p=atlas");
     expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD]);
+    b.forward();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(b.hash()).toBe("#p=atlas");
+    noneNamesChat(b);
   });
 
   test("a sibling screen's ‹ keeps its entry reachable: only a conversation is taken out of reach", async () => {

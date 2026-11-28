@@ -343,8 +343,9 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
      it has passed through on the way (see `back`). */
   let backTo: readonly MobileScreen[] | null = null;
   let passes = 0;
-  /* A conversation a ‹ closes from under a sheet: its own entry is passed on
-     the way down and rewritten there, so Forward cannot reach it (see `back`). */
+  /* A conversation a ‹ closes from under a sheet: the sheet's entry is
+     rewritten first and the conversation's own entry as it is passed on the
+     way down, so Forward cannot reach either (see `back`). */
   let closing: { screen: MobileScreen; under: readonly MobileScreen[] } | null = null;
   /* What each traversal event landed on, so every reader of one event reads
      the same answer, even when a pass-through lands the next inside it. */
@@ -615,6 +616,10 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
         if (closesChat && !current?.sheet && pendingPops === 0) {
           writeEntry("replace", { stack: under, sheet: null, project: projectNow() });
         } else if (closesChat && current?.sheet && pendingPops <= 1) {
+          /* The sheet's own entry also names the conversation: it is rewritten
+             before the pop leaves it, and the conversation's entry under it
+             is rewritten as the pop passes. */
+          writeEntry("replace", { stack: under, sheet: null, project: projectNow() });
           closing = { screen: leaving, under };
           backTo = under;
           passes = 0;
