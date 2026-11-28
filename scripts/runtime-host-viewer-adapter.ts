@@ -16,6 +16,8 @@ import { captureProcessIdentity, processIdentityStatus } from "../src/lib/proces
 import { retireFencedManagedViewer, type ManagedContainerIdentity } from "../src/runtime-host/managedRetirement";
 import { managedNativePreservationArgs } from "../src/runtime-host/managedNativePreservation";
 import { writeJsonDurably } from "../src/lib/state/durableJson";
+import { CORE_ROLLBACK_MIRRORS } from "../src/lib/state/checkpointRollbackMirrors";
+import { FileTransactionBusyError } from "../src/lib/state/fileTransaction";
 
 import type {
   ViewerHealthEvidence,
@@ -106,6 +108,8 @@ import {
   INCUMBENT_RELEASE_POLL_MS,
   INCUMBENT_RELEASE_TIMEOUT_MS,
   PROMOTE_ACTION_TIMEOUT_MS,
+  PROMOTE_PUBLICATION_BUDGET_MS,
+  ROLLBACK_ACTION_TIMEOUT_MS,
   ROLLBACK_READINESS_TIMEOUT_MS,
 } from "../src/runtime-host/deploymentHotState";
 import { adapterFailureOutput } from "../src/runtime-host/deploymentFailureReport";
@@ -165,6 +169,7 @@ function removeDurableFile(filename: string): void {
 
 let reportedAdapterPhase: string | null = null;
 let adapterAction = "unknown";
+let adapterActionStarted = 0;
 
 function reportAdapterPhase(action: string, phase: string): void {
   if (!adapterPhaseFile) return;
@@ -1194,33 +1199,69 @@ function authorityMatchesRelease(authority: HotStateAuthority | null, target: Vi
     && (target.hotStateBackend === HOT_STATE_BACKEND ? authority.mode === "sqlite" : authority.mode === "legacy");
 }
 
+// Keep a slice of publication for durable authority, intent and target writes.
+const FENCE_PUBLICATION_RESERVE_MS = 15_000;
+// The lease guardian may spend 1.5s on TERM and another 1s on KILL.
+const CHECKPOINT_REAP_RESERVE_MS = 3_000;
+const MIRROR_BUDGET_UNIT = 8 * 1024 * 1024;
+const MISSING_MIRROR_BYTES = 15 * MIRROR_BUDGET_UNIT; // Rounded up from the observed four-mirror total.
+
+function checkpointFenceDeadline(): number {
+  const now = performance.now();
+  const defaultDeadline = adapterAction === "rollback" ? ROLLBACK_ACTION_TIMEOUT_MS : PROMOTE_ACTION_TIMEOUT_MS;
+  const window = Math.min(1, hostActionDeadlineMs() / defaultDeadline)
+    * (PROMOTE_PUBLICATION_BUDGET_MS - FENCE_PUBLICATION_RESERVE_MS);
+  const started = adapterAction === "promote" || adapterAction === "rollback" ? adapterActionStarted : now;
+  return started + window;
+}
+
+async function priorRollbackMirrorSizes() {
+  const sizes: Partial<Record<keyof typeof CORE_ROLLBACK_MIRRORS, number>> = {};
+  await Promise.all((Object.keys(CORE_ROLLBACK_MIRRORS) as Array<keyof typeof CORE_ROLLBACK_MIRRORS>).map(async collection => {
+    try {
+      const file = await fs.promises.lstat(path.join(stateDir, CORE_ROLLBACK_MIRRORS[collection]));
+      if (file.isFile() && Number.isSafeInteger(file.size)) sizes[collection] = file.size;
+    } catch { /* An unreadable or missing mirror contributes the measured default. */ }
+  }));
+  return sizes;
+}
+
 async function checkpointHotStateFence(
   request: HotStateAuthority,
   revision: string,
+  deadline: number,
   candidate?: ViewerReleaseIdentity,
 ): Promise<HotStateAuthority> {
-  const deadline = Date.now() + 30_000;
+  const readFence = () => {
+    const current = readHotStateAuthority(stateDir);
+    if (current?.mode !== "fencing" || current.epoch !== request.epoch
+      || current.releaseRevision !== revision) throw new Error("hot-state fence changed while awaiting Viewer quiescence or checkpoint");
+    return current;
+  };
+  const withinFence = (ceilingMs: number, step: string) => {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error(`hot-state fence deadline exhausted during ${step}`);
+    return Math.min(ceilingMs, remaining);
+  };
   if (request.activationOwner) {
-    const started = Date.now();
+    const started = performance.now();
     for (;;) {
-      const current = readHotStateAuthority(stateDir);
-      if (!current || current.mode !== "fencing" || current.epoch !== request.epoch
-        || current.releaseRevision !== revision) throw new Error("hot-state fence changed while awaiting Viewer quiescence");
+      const current = readFence();
       if (current.checkpoint) return current;
       // Only positive death permits the adapter to checkpoint for the Viewer.
       // A live or unreadable identity keeps its startup/release barrier.
       if (processIdentityStatus(request.activationOwner) === "dead") break;
-      if (candidate && Date.now() - started >= 10_000) {
+      if (candidate && performance.now() - started >= 10_000) {
         reportAdapterPhase("rollback", "retiring the unresponsive managed Viewer");
         await retireFencedManagedViewer(candidate, request.activationOwner, {
           inspect: async container => {
             const result = await command(["docker", "container", "inspect", "--format",
-              '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"running":{{json .State.Running}}}', container], { timeoutMs: 2_000 });
+              '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"running":{{json .State.Running}}}', container], { timeoutMs: withinFence(2_000, "container inspection") });
             return JSON.parse(result) as ManagedContainerIdentity;
           },
-          stop: async id => { await command(["docker", "container", "stop", "--time", "5", id], { timeoutMs: 8_000 }); },
+          stop: async id => { await command(["docker", "container", "stop", "--time", "5", id], { timeoutMs: withinFence(8_000, "managed Viewer stop") }); },
           preserveNativeProcesses: async (owner, id) => {
-            await command(["docker", "exec", "--user", "0", id, ...managedNativePreservationArgs(owner)], { timeoutMs: 5_000 });
+            await command(["docker", "exec", "--user", "0", id, ...managedNativePreservationArgs(owner)], { timeoutMs: withinFence(5_000, "native process preservation") });
           },
           fenceStands: () => {
             const current = readHotStateAuthority(stateDir);
@@ -1231,6 +1272,7 @@ async function checkpointHotStateFence(
             const [{ SqliteAgentRegistryStore }, { normalizeRegistry }] = await Promise.all([
               import("../src/lib/agent/sqliteRegistryStore"), import("../src/lib/agent/registry"),
             ]);
+            withinFence(Infinity, "managed retirement boundary");
             const registry = new SqliteAgentRegistryStore(path.join(stateDir, "agent-registry.sqlite"), {
               readOnly: true, normalize: normalizeRegistry, initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }),
             });
@@ -1245,37 +1287,44 @@ async function checkpointHotStateFence(
         });
         break;
       }
-      if (Date.now() - started >= 30_000) throw new Error("Viewer did not acknowledge hot-state quiescence within 30000 ms");
-      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      if (performance.now() - started >= 30_000) throw new Error("Viewer did not acknowledge hot-state quiescence within 30000 ms");
+      await Bun.sleep(withinFence(25, "Viewer quiescence"));
     }
   }
   const previousExplicitRevision = process.env[HOT_STATE_RELEASE_REVISION_ENV];
   process.env[HOT_STATE_RELEASE_REVISION_ENV] = revision;
   try {
-    const { checkpointHotStateRollbackMirrorsInWorker } = await import("../src/lib/state/durability");
+    const [{ checkpointHotStateRollbackMirrorsInWorker }, mirrorSizes] = await Promise.all([
+      import("../src/lib/state/durability"), priorRollbackMirrorSizes(),
+    ]);
     /* The adapter reaches this only for a Viewer it has established is dead,
        carrying that release's own revision. It owns the fence for this step,
        so the barrier (#1905) admits the mirror writes — and only these. */
-    const remaining = deadline - Date.now() - 2_000; // Reserve helper cleanup.
-    if (remaining <= 0) throw new Error("hot-state checkpoint exhausted its quiescence deadline");
-    const revisions = await checkpointHotStateRollbackMirrorsInWorker(stateDir, request, Math.min(10_000, remaining))
+    const ready = readFence();
+    if (ready.checkpoint) return ready;
+    const sizes = Object.values(mirrorSizes);
+    const totalBytes = sizes.reduce((total, bytes) => total + bytes, 0);
+    const sizedBytes = sizes.length === Object.keys(CORE_ROLLBACK_MIRRORS).length
+      ? totalBytes : Math.max(totalBytes, MISSING_MIRROR_BYTES);
+    const timeoutMs = 10_000 + 1_000 * Math.ceil(sizedBytes / MIRROR_BUDGET_UNIT);
+    const revisions = await checkpointHotStateRollbackMirrorsInWorker(stateDir, request, {
+      timeoutMs, mirrorSizes, workerDeadline: deadline - CHECKPOINT_REAP_RESERVE_MS,
+    })
       .catch((error: unknown) => {
         throw new Error(`hot-state fence checkpoint for release ${revision.slice(0, 12)} failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
       });
-    const current = readHotStateAuthority(stateDir);
-    if (current?.mode === "fencing"
-      && current.epoch === request.epoch
-      && current.releaseRevision === revision
-      && current.checkpoint) return current;
-    try {
-      return acknowledgeHotStateFence(stateDir, request, revisions);
-    } catch (error) {
-      const acknowledged = readHotStateAuthority(stateDir);
-      if (acknowledged?.mode === "fencing"
-        && acknowledged.epoch === request.epoch
-        && acknowledged.releaseRevision === revision
-        && acknowledged.checkpoint) return acknowledged;
-      throw error;
+    for (;;) {
+      withinFence(Infinity, "checkpoint acknowledgement");
+      const current = readFence();
+      if (current.checkpoint) return current;
+      try {
+        return acknowledgeHotStateFence(stateDir, request, revisions, { wait: false });
+      } catch (error) {
+        const acknowledged = readFence();
+        if (acknowledged.checkpoint) return acknowledged;
+        if (!(error instanceof FileTransactionBusyError)) throw error;
+        await Bun.sleep(withinFence(25, "checkpoint acknowledgement"));
+      }
     }
   } finally {
     if (previousExplicitRevision === undefined) delete process.env[HOT_STATE_RELEASE_REVISION_ENV];
@@ -1294,6 +1343,7 @@ async function fenceCurrentSqliteRelease(
   if (previous.releaseRevision !== revision) {
     throw new Error("active hot-state authority differs from the rollback source release");
   }
+  const deadline = checkpointFenceDeadline();
   const request = publishHotStateAuthority(stateDir, "fencing", revision,
     {
       ...(previous.activationReadyAt ? { activationReadyAt: previous.activationReadyAt } : {}),
@@ -1301,7 +1351,7 @@ async function fenceCurrentSqliteRelease(
       ...(retiringCandidate ? { retirementOwner: captureProcessIdentity(process.pid) } : {}),
     });
   try {
-    return await checkpointHotStateFence(request, revision, retiringCandidate);
+    return await checkpointHotStateFence(request, revision, deadline, retiringCandidate);
   } catch (error) {
     // A failed containment attempt retains the fence. Unknown owner death
     // cannot restore writer authority or authorize the rollback checkpoint.
@@ -1320,8 +1370,9 @@ function budgetMs(name: string, fallback: number, floor: number): number {
     that number, so a configured budget cannot restore the inversion of #1216
     where the host killed the adapter before the adapter could report. */
 function hostActionDeadlineMs(): number {
-  const published = Number(process.env.LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS || PROMOTE_ACTION_TIMEOUT_MS);
-  return Number.isFinite(published) && published > 0 ? published : PROMOTE_ACTION_TIMEOUT_MS;
+  const fallback = adapterAction === "rollback" ? ROLLBACK_ACTION_TIMEOUT_MS : PROMOTE_ACTION_TIMEOUT_MS;
+  const published = Number(process.env.LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS || fallback);
+  return Number.isFinite(published) && published > 0 ? published : fallback;
 }
 
 /* #1216. An SQLite promote hands hot state from a live incumbent to the
@@ -1540,6 +1591,7 @@ async function main(): Promise<unknown> {
   if (process.env.LLV_DEPLOYMENT_ADAPTER_PROTOCOL !== "1") throw new Error("deployment adapter protocol is required");
   const action = process.argv[2];
   adapterAction = String(action ?? "unknown");
+  adapterActionStarted = performance.now();
   const input = JSON.parse(await Bun.stdin.text()) as Record<string, unknown>;
   reportAdapterPhase(String(action ?? "unknown"), "recovering an interrupted Viewer release switch");
   recoverInterruptedReleaseSwitch();

@@ -1183,10 +1183,11 @@ test.each([
   });
 
   expect(result.code).toBe(1);
-  expect(adapterFailureReason(result.stderr)).toBe(
+  expect(adapterFailureReason(result.stderr)).toStartWith(
     `hot-state fence checkpoint for release ${sqliteIncumbent.revision.slice(0, 12)} failed: `
       + "missing or incompatible flows SQLite marker during rollback checkpoint",
   );
+  expect(adapterFailureReason(result.stderr)).toMatch(/origin=adapter-fallback collection=flows elapsed=\d+ms prior-bytes=unknown outcome=failed$/);
   expect(result.target).toEqual(sqliteIncumbent);
   expect(result.authority).toMatchObject({ mode: "sqlite", releaseRevision: sqliteIncumbent.revision });
   expect(result.authority?.checkpoint).toBeUndefined();
@@ -1333,6 +1334,53 @@ test("promotion from SQLite to a legacy release checkpoints rollback mirrors fir
     checkpoint: { revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
   });
 });
+
+test("fallback checkpoint reaps one worker past ten seconds and acknowledges its fence epoch", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-sized-checkpoint-"));
+  mirrorSandboxes.push(sandbox);
+  const preload = path.join(sandbox, "slow-checkpoint.ts");
+  const receipt = path.join(sandbox, "checkpoint-worker.jsonl");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    import path from "node:path";
+    if (process.argv[1]?.endsWith("/stateBackup.worker.ts")) {
+      const authority = JSON.parse(fs.readFileSync(path.join(process.env.LLV_STATE_DIR, "hot-state-authority.json"), "utf8"));
+      fs.appendFileSync(${JSON.stringify(receipt)}, JSON.stringify({ pid: process.pid, mode: authority.mode, epoch: authority.epoch }) + "\\n");
+      await Bun.sleep(11_000);
+    }
+  `);
+  const candidate = { ...sqliteCandidate("3".repeat(40), "deploy-sized-checkpoint"), hotStateBackend: undefined };
+  const result = await runAction({
+    action: "promote",
+    input: { candidate },
+    sandbox,
+    preserveSandbox: true,
+    environment: { BUN_OPTIONS: `--preload=${preload}` },
+    setupState: (state) => {
+      initializeHotStateFixture(state, sqliteIncumbent);
+      for (const [file, bytes] of Object.entries({
+        "flows.json": 2_600_000, "pipelines.json": 11_900_000,
+        "pipelines-archive.json": 108_157_821, "workflows.json": 1_400,
+      })) {
+        const mirror = path.join(state, file);
+        fs.writeFileSync(mirror, "");
+        fs.truncateSync(mirror, bytes);
+      }
+    },
+    dockerScript: "#!/bin/sh\nexit 1\n",
+  });
+
+  const workers = fs.readFileSync(receipt, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  expect(workers).toEqual([{ pid: expect.any(Number), mode: "fencing", epoch: 2 }]);
+  expect(() => process.kill(workers[0].pid, 0)).toThrow("ESRCH");
+  expect(fs.readdirSync(path.join(result.state, "helpers"))).toEqual([]);
+  expectAdapterSuccess(result);
+  expect(result.target).toEqual(candidate);
+  expect(result.authority).toMatchObject({
+    mode: "legacy", epoch: workers[0].epoch + 1, releaseRevision: candidate.revision,
+    checkpoint: { revisions: { flows: 0, pipelines: 0, pipelinesArchive: 0, workflows: 0 } },
+  });
+}, 40_000);
 
 /** A deployed package tree as the successor generation's own image carries it.
     `node_modules` is a symlink so staging copies the link, not 33k files. */
@@ -2635,8 +2683,9 @@ exec '${process.execPath}' '${adapter}' "$1"
     holder.exec("BEGIN IMMEDIATE");
     const refusal = await host.promote(sqliteCandidate("3".repeat(40), "deploy-refusal"))
       .then(() => "promoted", (error: Error) => error.message);
-    expect(refusal).toBe(`hot-state fence checkpoint for release ${sqliteIncumbent.revision.slice(0, 12)} failed: `
-      + "the backup worker ran past 10000 ms and was stopped");
+    expect(refusal).toStartWith(`hot-state fence checkpoint for release ${sqliteIncumbent.revision.slice(0, 12)} failed: `
+      + "the backup worker ran past 25000 ms and was stopped");
+    expect(refusal).toMatch(/origin=adapter-fallback collection=flows elapsed=\d+ms prior-bytes=unknown outcome=timeout$/);
   } finally {
     holder.close();
   }

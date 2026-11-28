@@ -285,8 +285,10 @@ export function acknowledgeHotStateFence(
   directory: string,
   request: Pick<HotStateAuthority, "epoch" | "releaseRevision">,
   revisions: HotStateCheckpoint["revisions"],
+  { wait = true }: { wait?: boolean } = {},
 ): HotStateAuthority {
-  return withFileTransactionSync(authorityFile(directory), "hot-state authority is busy", () => {
+  const transaction = wait ? withFileTransactionSync : withFileTransactionAttempt;
+  return transaction(authorityFile(directory), "hot-state authority is busy", () => {
     const current = readHotStateAuthority(directory);
     if (!current
       || current.mode !== "fencing"
