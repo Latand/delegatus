@@ -27,7 +27,9 @@ compatibility raises the major version.
   than a policy denial or an ineligible plan, the same request is resent to the
   API key, but only while the call still allows it and the API-key budget admits
   the request; a refused budget sends no key request. Voice settings show the
-  reason for the switch to the key, and the reply forwards the model's output.
+  reason for the switch to the key, and the key model's output goes through the
+  normal reply handling, which can replace it with an application reply, for
+  example when it claims a delivery that has no receipt.
   A policy denial or an ineligible plan stops the request with a blocked reply
   before any key call, so nothing is billed to the key. It stays
   off until the installation owner configures a client ID, and it is not
@@ -57,9 +59,11 @@ compatibility raises the major version.
 - **Disk and memory self-care.** Stage attempts keep their temporary files on
   disk ([#4517]). Expired scratch of stages that have no registry row is deleted
   by age and liveness, and sooner when free space runs low ([#4509]). Stray
-  entries in `/tmp` and `/var/tmp` are swept once nothing in them has been
-  written for the stray age, 12 hours by default (`LLV_TEMP_STRAY_MAX_AGE_HOURS`
-  changes it), and a process that references an entry keeps it. The System
+  entries in `/tmp` and `/var/tmp` become eligible for removal once nothing in
+  them has been written for the stray age, 12 hours by default
+  (`LLV_TEMP_STRAY_MAX_AGE_HOURS` changes it). Age is one prerequisite: a
+  process that references an entry keeps it, and pinned entries and entries
+  under inspection hold are kept as well. The System
   panel and the seat's machine line warn when swap use passes 50 % or a `/tmp`
   held in memory passes 4 GB ([#4517]).
 
