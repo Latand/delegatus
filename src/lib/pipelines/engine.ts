@@ -5222,7 +5222,7 @@ function passedStagePublicationPark(pipeline: Pipeline, attempt: PipelineStageAt
 }
 
 const DROPPED_STAGE_START = /^settling the stage push: commit [0-9a-f]{40} dropped the attempt's starting history;/;
-const CUSTODY_ACCEPTANCE_RECOVERY = "The lane creator, project seat or operator can review the clean lane HEAD and call pipeline_action publish with acceptedSha set to HEAD.";
+const CUSTODY_ACCEPTANCE_RECOVERY = "The lane creator, project seat or operator can review the clean lane HEAD. If the configured delivery branch has an exact ref that is an ancestor of HEAD, call pipeline_action publish with acceptedSha set to HEAD. If the branch has no ref, call resolve-decision after the current producer turn ends to start a fresh attempt; the live producer fence still applies.";
 
 /** Custody can refuse a pass before its head is accepted or completedAt is
  * recorded. A guarded answer may retire that attempt for a fresh repair, or
@@ -5232,6 +5232,18 @@ function passedStageCustodyPark(pipeline: Pipeline, attempt: PipelineStageAttemp
   return pipeline.cursor?.state === "committing" && attempt?.state === "needs_decision"
     && attempt.verdict?.status === "pass" && (detail?.startsWith("settling the stage push:") === true
       || detail?.startsWith("stage push refused:") === true);
+}
+
+/** A rewritten unpublished commit is eligible only when the current passing
+ * attempt itself reported this exact clean lane head. The report provenance
+ * is captured by the server and cannot be supplied by the publish caller. */
+function hasDroppedStartCustodyEvidence(pipeline: Pipeline, attempt: PipelineStageAttempt | null, accepted: string): boolean {
+  const report = attempt?.report;
+  const provenance = report?.provenance;
+  return !!attempt && attempt.verdict?.status === "pass" && report?.verdict.status === "pass"
+    && report.actor.kind === "agent" && report.actor.conversationId === attempt.conversationId
+    && provenance.state === "complete" && provenance.head === accepted && provenance.branch === pipeline.branch
+    && Array.isArray(provenance.uncommitted) && provenance.uncommitted.length === 0;
 }
 
 function awaitingPassedPublication(pipeline: Pipeline): boolean {
@@ -6027,16 +6039,20 @@ function publicationRepairProducerRefusal(pipeline: Pipeline, attempt: PipelineS
   // and this repair's original window has elapsed, that older reservation
   // cannot keep the accepted head parked forever. Keep it in the registry so
   // its own lifecycle can settle it later.
-  if (outstanding && !canProceedWithUnrelatedHeldDelivery) return refusal;
   if (active === true) return refusal;
-  if (active === false && evidence.hostGone !== false && (repair || !custodyPark)) return abandon("the producer is gone or idle.");
   const background = liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(now));
+  // Transcript tails and old queue reservations are historical evidence. An
+  // explicit idle turn or the bounded repair deadline releases them, while a
+  // confirmed active producer and its live background work remain fenced.
+  if (background.length > 0) return refusal;
+  if (outstanding && !canProceedWithUnrelatedHeldDelivery) return refusal;
+  if (evidence.idle) return abandon("the producer host is idle with no recent repair work.");
+  if (expired) return abandon("the 20-minute repair window expired without a confirmed running producer.");
+  if (active === false && evidence.hostGone !== false && (repair || !custodyPark)) return abandon("the producer is gone or idle.");
   const progressAt = durable?.lastRecordAt ?? durable?.message?.ts;
   if ((durable?.turn === "busy" && typeof progressAt === "number"
     && unixMs(now) - progressAt < IDLE_TURN_QUIET_MS)
-    || background.some(task => unixMs(now) - task.startedAt < IDLE_TURN_QUIET_MS)) return refusal;
-  if (evidence.idle) return abandon("the producer host is idle with no recent repair work.");
-  if (expired) return abandon("the 20-minute repair window expired without a confirmed running producer.");
+    ) return refusal;
   const custodyFloor = custodyPark && !repair ? attemptEvidenceFloor(attempt) : null;
   const repairStartedAt = repair?.requestedAt ?? repair?.sendingAt ?? (!repair ? attempt.completedAt ?? custodyFloor : undefined);
   const finished = !!repairStartedAt && durable?.turn === "terminal"
@@ -6083,8 +6099,12 @@ function publicationProducerRepairReady(pipeline: Pipeline, attempt: PipelineSta
   // The existing recovery guard above owns expiry and delivery admission.
   // A fresh writer also waits for any work the old harness still owns, even
   // when its foreground host is idle or gone.
-  return liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(ports.now())).length === 0
-    && !(durable?.turn === "busy" && unixMs(ports.now()) - (durable.lastRecordAt ?? durable.message?.ts ?? 0) < IDLE_TURN_QUIET_MS);
+  const now = unixMs(ports.now());
+  const startedAt = unixMs(attempt.publicationRepair?.refusedAt ?? attempt.completedAt ?? attempt.startedAt);
+  const expired = startedAt > 0 && now - startedAt >= COMMIT_REPAIR_WAIT_MS;
+  if (liveBackgroundTasks(durable?.backgroundTasks ?? [], now).length > 0) return false;
+  if (evidence.idle || expired) return true;
+  return !(durable?.turn === "busy" && now - (durable.lastRecordAt ?? durable.message?.ts ?? 0) < IDLE_TURN_QUIET_MS);
 }
 
 /** Shared by automatic recovery and retry-stage. No Git reset or publication:
@@ -17376,6 +17396,17 @@ async function applyPipelinePatch(
       const rewroteUnpublishedStart = ancestor.code === 1 && custodyAcceptance
         && DROPPED_STAGE_START.test(pipeline.stateDetail ?? "");
       if (rewroteUnpublishedStart) {
+        const attempt = pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null;
+        if (!hasDroppedStartCustodyEvidence(pipeline, attempt, accepted)) {
+          return { error: "acceptedSha must match the current passing attempt's server-captured clean lane head", status: 409 };
+        }
+        if (pipeline.publishedCommit) {
+          const retainsPublished = await ports.exec("git", ["merge-base", "--is-ancestor", pipeline.publishedCommit, accepted],
+            pipeline.worktreeDir, pipelineLiteralGitEnv());
+          if (retainsPublished.code !== 0) return { error: retainsPublished.code === 1
+            ? "acceptedSha drops the last recorded published commit; both tips are preserved"
+            : "could not verify acceptedSha retains the last recorded published commit; both tips are preserved", status: 409 };
+        }
         const remote = await currentPipelineRemoteBranchHead(pipeline, ports.exec);
         if (!remote.ok) return { error: remote.error, status: 409 };
         const fastForward = await ports.exec("git", ["merge-base", "--is-ancestor", remote.sha, accepted],
