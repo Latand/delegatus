@@ -127,8 +127,8 @@ change, another reviews it, and the builder fixes what the review found. The pip
 request open for you to merge, or merged for you once you turn on **Merge when
 the review passes**. The orchestrator files a short report each time a piece
 lands, and the task's card says so when it needs a decision from you. Pipeline
-stages run on Claude Code or Codex, on your own accounts; you and the
-orchestrator can also start single agents, Copilot included.
+stages run on Claude Code, Codex or Antigravity, on your own accounts; you and
+the orchestrator can also start single agents, Copilot included.
 [Core concepts](docs/guide/concepts.md) explains each part.
 
 ### The orchestrator
@@ -178,10 +178,14 @@ one search across all of them.
 
 ![A Claude Code conversation: an edit shown as a diff, a test run with its output, and the answer](docs/media/readme/conversation.svg)
 
-Each account shows its five-hour, weekly and per-model limits.
+Each account shows the limits its engine reports. Claude and Codex show a
+five-hour and a weekly window as the plan reports them, so a Codex plan that
+reports only a weekly window shows only that; Claude adds per-model windows.
+Antigravity shows a five-hour window only, and Copilot shows its monthly
+allowance.
 
 <p align="center">
-  <img src="docs/media/readme/accounts.svg" width="343" alt="Claude accounts with their five-hour, weekly and per-model limits">
+  <img src="docs/media/readme/accounts.svg" width="343" alt="Claude accounts with their five-hour, weekly and per-model limits (Codex shows the five-hour and weekly windows its plan reports, Antigravity a five-hour window only, Copilot a monthly allowance)">
 </p>
 
 More: [Conversations](docs/guide/interface.md#conversations) ·
@@ -262,13 +266,21 @@ usage endpoint requires **Direct Anthropic API calls with my subscription** unde
 existing installations with recorded direct usage keep it on.
 
 Voice Delegatus can run its text turns on a connected ChatGPT plan. Connecting
-is optional and the owner does it in the Keys section. Eligible text turns use
-the connected account's access token on the owner's API-backend call while plan
-billing remains active. If a plan request fails for a reason eligible for
+is optional and the owner does it in the Keys section. The first sign-in
+creates a persistent installation UUID, stored in a private file in the state
+directory and reused on every later sign-in, including the one retry after a
+rejected grant. Delegatus puts it in the sign-in authorization request as
+`ext_agent_host_id`, which your browser sends to OpenAI's sign-in service.
+Eligible text turns use the connected account's access token on the owner's
+API-backend call while plan billing remains active. If a plan request fails for a reason eligible for
 fallback, Delegatus resends that same inference input to the API-key
-endpoint and switches the rest of that call to the key; later calls start from
-their own billing choice. Policy-denied and account-ineligible responses stop
-before key fallback. Other plan errors can fall back. Each plan request carries
+endpoint and switches the rest of that call to the key, but only when the call
+still allows it and the API-key budget admits the request; later calls start
+from their own billing choice. Policy-denied and account-ineligible responses
+stop before key fallback, including a denial that a concurrent turn of the same
+call recorded first, and then no API-key request is sent. A refused budget also
+sends no API-key request. Other plan errors can fall back when both conditions
+hold. Each plan request carries
 the model and response controls (`store:false`, streaming, no reasoning or
 parallel calls, and automatic tool choice; the answer-only round sets tool
 choice to none), backend instructions and interface language. It defines the
@@ -285,9 +297,11 @@ renewal is permitted, OpenAI's sign-in service receives the refresh-token
 grant, client ID, refresh token and target resource. A cold OpenID discovery
 cache can first trigger a public configuration GET; validating an ID token returned by rotation or resuming a
 pending rotation can also fetch the issuer's public signing keys. These GETs
-carry no turn body or credentials. The token POST occurs when renewal is due
-within the 60-second refresh window and the earliest-refresh time allows it,
-or a rotation is pending. The bounded directory of known project names and
+carry no turn body or credentials. A new token exchange (the token POST) occurs
+only when the access token is within the 60-second refresh window, no rotation
+is pending and the earliest-refresh time allows it. A pending rotation resumes
+by verifying the saved rotation's ID token and sends no token POST, because the
+rotation was already checkpointed. The bounded directory of known project names and
 handles is selected at call start.
 
 Each plan request includes the local date and time, IANA time zone (UTC if
@@ -331,7 +345,10 @@ returns them and another plan round is sent.
 
 A successful Telegram listing or message read, and a private added-tool result
 whose status is `done` or whose content is a string (even on failure), marks
-the call's later requests with the private-source kind before replay. The call
+the call's later delegations with the private-source kind. Within the same
+delegation, that private tool result is replayed to ChatGPT immediately and
+without the private-source notice; the notice first appears on the first
+request of the next delegation. The call
 transcript retains operator speech and withholds affected voice replies;
 private reads are excluded from earlier-read summaries. Earlier-call notes
 also obey the private-history cut. Tool output reaches ChatGPT only when a
