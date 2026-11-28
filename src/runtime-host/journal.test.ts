@@ -3123,7 +3123,7 @@ test.each(["new send", "existing receipt"] as const)("staged first-prompt deadli
   try {
     await new Promise<void>(resolve => server.once("listening", resolve));
     const outgoing = command();
-    const client = new UnixRuntimeHostClient(socketPath, 2_000);
+    const client = new UnixRuntimeHostClient(socketPath);
     let beforeCount = 0;
     if (scenario === "existing receipt") {
       journal.executeOperation(outgoing);
@@ -3131,7 +3131,12 @@ test.each(["new send", "existing receipt"] as const)("staged first-prompt deadli
     }
     const deadline = 1_010;
     const sent = client.command(outgoing, () => { admittedBefore = clock < deadline; }, deadline);
-    await frameReceived;
+    // The injected journal clock drives the admission cutoff. Observe the RPC
+    // immediately so transport failures also settle the frame barrier.
+    await Promise.race([
+      frameReceived,
+      sent.then(() => { throw new Error("staged command completed before its frame was received"); }),
+    ]);
     expect(admittedBefore).toBeTrue();
     clock = deadline;
     continueHandler();
