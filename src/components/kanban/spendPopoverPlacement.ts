@@ -221,8 +221,10 @@ export interface WindowText {
   foreign?: readonly Box[];
   /** The rest of the neighbouring cards' text. */
   neighbours?: readonly Box[];
-  /** Every control a person can press outside the seat and outside the neighbouring cards: the tab row's buttons, a column header's buttons, the card's own buttons, state button and stage chips. A place covering one loses to any that covers none. */
+  /** The controls a person can press that a place must not cover while another place exists: the tab row's buttons and the card's own buttons, state button and stage chips. A place covering one loses to any that covers none, and to any that covers fewer, whatever it covers of the headers. */
   controls?: readonly Box[];
+  /** The buttons of the column headers: given up only after the board's other controls are clear, and before the chrome's text. */
+  headerControls?: readonly Box[];
   /** The controls of the neighbouring cards: they rank right after the board's chrome. */
   neighbourControls?: readonly Box[];
   /** The marks the bubble belongs to. */
@@ -280,7 +282,7 @@ export function settleSpendPlacement(candidate: SpendCandidate, text: readonly B
  * The candidate that covers the least, a tie going to the earlier one. Any
  * overlap with the seat loses to every place with none, however small, then
  * any overlap with the card's own title and state line, then the number of
- * controls covered (the tab row's, the column headers', the card's own), then the board's chrome (the tab row's text), then a neighbouring card's
+ * controls covered (the tab row's and the card's own), then the column headers' buttons covered, then the board's chrome (the tab row's text), then a neighbouring card's
  * controls, then other cards' titles and column headers, then the rest of the
  * neighbouring cards' text, then the compact arrangement (a tie goes to the
  * stacked one), then the marks; the card's own other text,
@@ -304,7 +306,7 @@ export function chooseSpendPlacement(candidates: SpendCandidate[], text: WindowT
     const touched = (boxes: readonly Box[] = []) => boxes.filter(other => overlapArea(box, other) > 0).length;
     /* Each rank is read only when the ranks before it tie with the best place so far: most places lose at the first. */
     const ranks: (() => number)[] = [
-      () => (covered(text.keepOut) > 0 ? 1 : 0), () => (covered(text.ownTitle) + covered(text.ownState) > 0 ? 1 : 0), () => touched(text.controls), () => covered(text.chrome),
+      () => (covered(text.keepOut) > 0 ? 1 : 0), () => (covered(text.ownTitle) + covered(text.ownState) > 0 ? 1 : 0), () => touched(text.controls), () => touched(text.headerControls), () => covered(text.chrome),
       () => touched(text.neighbourControls), () => covered(text.foreign), () => covered(text.neighbours), () => (candidate.kind.endsWith(COMPACT_SUFFIX) ? 1 : 0),
       () => (text.anchor ? overlapArea(box, text.anchor) : 0), () => covered(text.own),
     ];
@@ -348,8 +350,8 @@ export function shownPart(from: Element, rect: DOMRect, clips: Map<Element, Box 
 /** What a person can press. The card itself is inert (its pointer events belong to its own buttons), so it is not listed. */
 const CONTROLS = "button, a[href], input, select, textarea, summary, [role=button], [role=tab], [role=menuitem], [contenteditable=true], [data-card-state-dot]";
 
-/** The window's text boxes, split into the card's own title, the words of its state line, text outside the cards that is not a column header (the tab row, the sidebar), every other card's title with the column headers, the card's own other text, and the neighbouring cards' other text, as many nodes as `limit`; and the boxes of the controls a person can press, apart from the marks (`trigger`) and the seat: the neighbouring cards' controls on their own, every other control (tabs, column headers, the card's own) together. */
-export function windowTextBoxes(card: Element, skip: Element, limit = 8000, trigger?: Element): { own: Box[]; ownTitle: Box[]; ownState: Box[]; chrome: Box[]; foreign: Box[]; neighbours: Box[]; controls: Box[]; neighbourControls: Box[] } {
+/** The window's text boxes, split into the card's own title, the words of its state line, text outside the cards that is not a column header (the tab row, the sidebar), every other card's title with the column headers, the card's own other text, and the neighbouring cards' other text, as many nodes as `limit`; and the boxes of the controls a person can press, apart from the marks (`trigger`) and the seat: the neighbouring cards' controls on their own, the column headers' controls on their own, and every other control (the tab row's, the card's own) together. */
+export function windowTextBoxes(card: Element, skip: Element, limit = 8000, trigger?: Element): { own: Box[]; ownTitle: Box[]; ownState: Box[]; chrome: Box[]; foreign: Box[]; neighbours: Box[]; controls: Box[]; headerControls: Box[]; neighbourControls: Box[] } {
   const own: Box[] = [];
   const chrome: Box[] = [];
   const ownTitle: Box[] = [];
@@ -357,6 +359,7 @@ export function windowTextBoxes(card: Element, skip: Element, limit = 8000, trig
   const foreign: Box[] = [];
   const neighbours: Box[] = [];
   const controls: Box[] = [];
+  const headerControls: Box[] = [];
   const neighbourControls: Box[] = [];
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const range = document.createRange();
@@ -389,7 +392,7 @@ export function windowTextBoxes(card: Element, skip: Element, limit = 8000, trig
     const shown = shownPart(el, rect, clips);
     if (!shown) continue;
     const owner = el.closest("[data-kanban-card]");
-    (owner && !card.contains(owner) ? neighbourControls : controls).push(shown);
+    (owner && !card.contains(owner) ? neighbourControls : !owner && el.closest(".col-head") ? headerControls : controls).push(shown);
   }
-  return { own, ownTitle, ownState, chrome, foreign, neighbours, controls, neighbourControls };
+  return { own, ownTitle, ownState, chrome, foreign, neighbours, controls, headerControls, neighbourControls };
 }

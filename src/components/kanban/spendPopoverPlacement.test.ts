@@ -351,6 +351,21 @@ test("a place covering a control loses to one covering none, whatever else the f
   expect(chooseSpendPlacement([onChrome, onControl], { own: [], chrome: [box(410, 110, 450, 120)], neighbourControls: [box(10, 110, 30, 130)] })!.kind).toBe("a");
 });
 
+test("a place over a tab or the card's own button loses to one over several header buttons", () => {
+  const at = (kind: string, left: number): ReturnType<typeof spendCandidates>[number] => ({ kind, left, top: 0, width: 100, height: 50, maxWidth: 100 });
+  const header = at("header", 200);
+  const tab = at("tab", 0);
+  const text = { own: [], controls: [box(10, 10, 40, 30)], headerControls: [box(210, 10, 240, 30), box(250, 10, 280, 30)] };
+  expect(chooseSpendPlacement([header, tab], text)!.kind).toBe("header");
+  expect(chooseSpendPlacement([tab, header], text)!.kind).toBe("header");
+  /* Among places covering only header buttons the fewer wins, and header buttons rank before the chrome's text. */
+  const one = at("one", 400);
+  const withOne = { ...text, controls: [], headerControls: [...text.headerControls, box(410, 10, 440, 30)] };
+  expect(chooseSpendPlacement([header, one], withOne)!.kind).toBe("one");
+  const onChrome = at("chrome", 600);
+  expect(chooseSpendPlacement([one, onChrome], { own: [], headerControls: [box(410, 10, 440, 30)], chrome: [box(610, 10, 650, 20)] })!.kind).toBe("chrome");
+});
+
 test("the compact arrangement is chosen when the stacked one cannot avoid the controls, and never otherwise", () => {
   /* A seat that ends at 300 leaves 592 px, so the stacked bubble (190 tall) fits; rows of controls at 440, 560 and 708 leave gaps of 92, 120 and 156 px
      under and between them, so every stacked place covers a row and the compact one (115 tall) fits in the 120. */
