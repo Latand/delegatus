@@ -442,17 +442,89 @@ async function containerExists(container: string): Promise<boolean> {
   }
 }
 
-async function startCandidate(candidate: ViewerReleaseIdentity): Promise<void> {
+async function startCandidate(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
   const port = Number(new URL(candidate.endpoint).port);
   if (await containerExists(candidate.container)) {
     const state = await command(["docker", "inspect", "--format", "{{.State.Status}}", candidate.container]);
     if (state !== "running" && !await isCandidatePortAvailable(port)) throw new Error("candidate Viewer port is unavailable before restart");
+    beforeStart?.();
     await command(["docker", "start", candidate.container]);
     return;
   }
-  if (!await isCandidatePortAvailable(port)) throw new Error("candidate Viewer port is unavailable before start");
+  await createCandidateContainer(candidate, beforeStart);
+}
+
+async function createCandidateContainer(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
+  if (!await isCandidatePortAvailable(Number(new URL(candidate.endpoint).port))) throw new Error("candidate Viewer port is unavailable before start");
   const composeService = viewerComposeServiceFromConfig(fs.readFileSync(composeConfigFile(candidate.container), "utf8"));
+  beforeStart?.();
   await command(viewerCandidateDockerArgs(candidate, composeService, { runtimeSocket }));
+}
+
+interface RollbackIncumbent {
+  id: string;
+  startedAt: string;
+  status: "created" | "exited" | "restarting" | "running";
+}
+
+async function inspectRollbackIncumbent(previous: ViewerReleaseIdentity): Promise<RollbackIncumbent | null> {
+  const result = await commandResult(["docker", "container", "inspect", "--format",
+    '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"status":{{json .State.Status}},"startedAt":{{json .State.StartedAt}}}',
+    previous.container], { timeoutMs: PROBE_TIMEOUT_MS });
+  if (result.code !== 0 && /No such (?:container|object)/.test(result.stderr)) return null;
+  try {
+    if (result.code !== 0) throw new Error("container inspection failed");
+    const value = JSON.parse(result.stdout) as Partial<RollbackIncumbent & ManagedContainerIdentity>;
+    if (typeof value.id !== "string" || !/^[a-f0-9]{64}$/.test(value.id)
+      || value.image !== previous.image || value.revision !== previous.revision || value.managed !== "1"
+      || typeof value.startedAt !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(value.startedAt)
+      || !Number.isFinite(Date.parse(value.startedAt))
+      || (value.status !== "created" && value.status !== "exited" && value.status !== "restarting" && value.status !== "running")
+      || (value.status === "running" && value.startedAt.startsWith("0001-"))) throw new Error("container identity did not match");
+    return { id: value.id, startedAt: value.startedAt, status: value.status };
+  } catch (error) {
+    throw new Error("rollback incumbent identity is unverifiable", { cause: error });
+  }
+}
+
+async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRestored: () => void): Promise<void> {
+  if (previous.hotStateBackend !== HOT_STATE_BACKEND) {
+    await startCandidate(previous, assertRestored);
+    return;
+  }
+  const incumbent = await inspectRollbackIncumbent(previous);
+  assertRestored();
+  if (!incumbent) {
+    await createCandidateContainer(previous, assertRestored);
+    return;
+  }
+  if (incumbent.status === "restarting") return;
+  const running = incumbent.status === "running";
+  let restart = false;
+  if (running) {
+    // Older instrumentation fails once for the lifetime of its process. Use
+    // the current Docker generation's logs so a successful restart erases the
+    // authorization to restart again, even if the adapter itself restarts.
+    const logs = await commandResult(["docker", "logs", "--since", incumbent.startedAt, "--tail", "200", incumbent.id],
+      { timeoutMs: PROBE_TIMEOUT_MS });
+    assertRestored();
+    if (logs.code !== 0) throw new Error("rollback incumbent identity has no verifiable generation logs");
+    const fenceFailure = /(?:^|\n)\s*Error: hot-state cutover cannot replace an active rollback fence(?:\s|$)/;
+    restart = [logs.stdout, logs.stderr].some(output => fenceFailure.test(output));
+  } else {
+    const port = Number(new URL(previous.endpoint).port);
+    const available = await isCandidatePortAvailable(port);
+    assertRestored();
+    if (!available) throw new Error("rollback incumbent port is unavailable before start");
+  }
+  const current = await inspectRollbackIncumbent(previous);
+  assertRestored();
+  if (current?.id !== incumbent.id || current.startedAt !== incumbent.startedAt || current.status !== incumbent.status) {
+    throw new Error("rollback incumbent identity changed before start or restart");
+  }
+  if (running && !restart) return;
+  await command(restart ? ["docker", "restart", "--time", "5", incumbent.id] : ["docker", "start", incumbent.id],
+    { timeoutMs: restart ? 12_000 : PROBE_TIMEOUT_MS });
 }
 
 async function retireRelease(candidate: ViewerReleaseIdentity): Promise<void> {
@@ -690,11 +762,21 @@ async function verifyViewer(
   expectedAssetsEndpoint?: string,
   reportPhase?: (phase: string) => void,
   restartBudgetMs?: number,
+  assertRestored?: () => void,
 ): Promise<ViewerHealthEvidence> {
   const evidence = await waitForViewerReadiness({
     endpoint,
-    inspect: () => containerState(candidate.container),
-    probe: () => probeRoutes(candidate, endpoint, expectedAssetsEndpoint, reportPhase),
+    inspect: async () => {
+      assertRestored?.();
+      const state = await containerState(candidate.container);
+      assertRestored?.();
+      return state;
+    },
+    probe: async () => {
+      const health = await probeRoutes(candidate, endpoint, expectedAssetsEndpoint, reportPhase);
+      assertRestored?.();
+      return health;
+    },
     ...(expectedAssetsEndpoint ? {
       // The host bounds the entire verify-promoted action, including MCP
       // retries. Individual probes can keep retrying while startup progresses.
@@ -1087,7 +1169,8 @@ function switchTarget(
   fallbackRuntime?: ViewerMcpRuntimeIdentity,
   fence?: HotStateAuthority | null,
   phase?: (value: string) => void,
-): ViewerMcpRuntimePublicationEvidence {
+  rollbackBoundary?: Pick<ViewerReleaseSwitchIntent, "previousTarget" | "previousAuthority">,
+): { publication: ViewerMcpRuntimePublicationEvidence; authority: HotStateAuthority | null } {
   const runtime = target.mcpRuntime ?? fallbackRuntime;
   if (!runtime) throw new Error("release MCP runtime identity is missing");
   if (runtime.source === "managed" && runtime.revision !== target.revision) {
@@ -1095,6 +1178,10 @@ function switchTarget(
   }
   const currentTarget = readCurrentRelease();
   const previousAuthority = readHotStateAuthority(stateDir);
+  if (rollbackBoundary) {
+    if (JSON.stringify(currentTarget) !== JSON.stringify(rollbackBoundary.previousTarget)) throw new Error("rollback target changed before restore");
+    if (!sameAuthority(previousAuthority, rollbackBoundary.previousAuthority)) throw new Error("rollback authority changed before restore");
+  }
   const sameRelease = currentTarget?.revision === target.revision
     && currentTarget.endpoint === target.endpoint && authorityMatchesRelease(previousAuthority, target);
   if (!sameRelease && currentTarget?.hotStateBackend === HOT_STATE_BACKEND
@@ -1119,6 +1206,7 @@ function switchTarget(
     phase?.("recording the Viewer release switch intent");
     writeDurableJson(releaseSwitchIntentFile, intent);
   }
+  let targetWriteAttempted = false;
   try {
     if (!sameRelease) {
       phase?.("publishing hot-state authority");
@@ -1129,12 +1217,13 @@ function switchTarget(
           stateDir,
           target.hotStateBackend === HOT_STATE_BACKEND ? "sqlite" : "legacy",
           target.revision,
-          fence?.checkpoint ? {
-            checkpoint: fence.checkpoint,
+          {
+            expectedCurrent: previousAuthority,
+            ...(fence?.checkpoint ? { checkpoint: fence.checkpoint } : {}),
             ...(restoresFencedRelease && fence.activationReadyAt ? { activationReadyAt: fence.activationReadyAt } : {}),
             ...(restoresFencedRelease && fence.releaseReadyAt ? { releaseReadyAt: fence.releaseReadyAt } : {}),
             ...(restoresFencedRelease && fence.activationOwner ? { activationOwner: fence.activationOwner } : {}),
-          } : {},
+          },
         );
       } else if (target.hotStateBackend === HOT_STATE_BACKEND) {
         const acknowledgedFence = fence?.mode === "fencing"
@@ -1157,13 +1246,22 @@ function switchTarget(
       && process.env.NODE_ENV === "test"
       && process.env.LLV_TEST_EXIT_AFTER_HOT_STATE_AUTHORITY === "1") process.exit(86);
     phase?.("publishing the Viewer release target");
+    if (rollbackBoundary) {
+      if (!sameAuthority(readHotStateAuthority(stateDir), transitionAuthority ?? previousAuthority)) {
+        throw new Error("rollback authority changed before target publication");
+      }
+      if (JSON.stringify(readCurrentRelease()) !== JSON.stringify(currentTarget)) throw new Error("rollback target changed before publication");
+    }
+    targetWriteAttempted = true;
     writeReleaseTarget(targetFile, target);
     if (intent) removeDurableFile(releaseSwitchIntentFile);
   } catch (error) {
     let restoreError: unknown = null;
     try {
-      if (currentTarget) writeReleaseTarget(targetFile, currentTarget);
-      else removeReleaseTarget(targetFile);
+      if (targetWriteAttempted) {
+        if (currentTarget) writeReleaseTarget(targetFile, currentTarget);
+        else removeReleaseTarget(targetFile);
+      }
     } catch (failure) {
       restoreError = failure;
     }
@@ -1187,10 +1285,13 @@ function switchTarget(
     throw error;
   }
   return {
-    action,
-    ...runtime,
-    publishedAt: new Date().toISOString(),
-    durable: true,
+    publication: {
+      action,
+      ...runtime,
+      publishedAt: new Date().toISOString(),
+      durable: true,
+    },
+    authority: transitionAuthority ?? previousAuthority,
   };
 }
 
@@ -1343,9 +1444,11 @@ async function fenceCurrentSqliteRelease(
   if (previous.releaseRevision !== revision) {
     throw new Error("active hot-state authority differs from the rollback source release");
   }
+  if (previous.mode === "fencing" && previous.checkpoint) return previous;
   const deadline = checkpointFenceDeadline();
   const request = publishHotStateAuthority(stateDir, "fencing", revision,
     {
+      expectedCurrent: previous,
       ...(previous.activationReadyAt ? { activationReadyAt: previous.activationReadyAt } : {}),
       ...(previous.releaseReadyAt ? { releaseReadyAt: previous.releaseReadyAt } : {}),
       ...(retiringCandidate ? { retirementOwner: captureProcessIdentity(process.pid) } : {}),
@@ -1433,7 +1536,7 @@ async function promoteTarget(
   const fence = current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision
     ? await fenceCurrentSqliteRelease(current.revision, candidate)
     : null;
-  const publication = switchTarget(candidate, "activate", undefined, fence, phase);
+  const { publication } = switchTarget(candidate, "activate", undefined, fence, phase);
   const hotStateHandOver = await handOverHotState(candidate, current, phase);
   /* The hand-over outcome travels with the publication evidence so the
      deployment journal keeps it even when the promote finishes between two
@@ -1470,7 +1573,7 @@ async function reconcileMcpRuntime(
   const runtime = mcpRuntimeStore.stagePreparedPackage(deploymentPackageRoot, `runtime-host-bootstrap-${revision}`, revision);
   try {
     mcpRuntimeStore.installStableLauncher(deploymentPackageRoot);
-    const publication = switchTarget({ ...previous, mcpRuntime: runtime }, "activate");
+    const { publication } = switchTarget({ ...previous, mcpRuntime: runtime }, "activate");
     const probeEnvironment = mcpProbeEnvironment(stableEndpoint, targetFile, process.env, optionalServiceToken(previous));
     const health = await probeMcpRuntime({
       command: process.execPath,
@@ -1651,26 +1754,43 @@ async function main(): Promise<unknown> {
   if (action === "candidate-log") return candidateContainerLog(release(input.candidate).container, 200);
   if (action === "rollback") {
     const previous = release(input.previous);
-    reportAdapterPhase(action, "starting the rollback Viewer release");
-    await startCandidate(previous);
     const previousMcpRuntime = mcpRuntime(input.previousMcpRuntime);
     const candidate = release(input.candidate);
     reportAdapterPhase(action, "fencing the promoted SQLite release");
+    const currentTarget = readCurrentRelease();
+    if (currentTarget && !targetMatches(currentTarget, candidate) && !targetMatches(currentTarget, previous)) {
+      throw new Error("rollback target belongs to a different release");
+    }
     const currentAuthority = readHotStateAuthority(stateDir);
     const restoredFence = currentAuthority?.mode === "fencing"
       && currentAuthority.releaseRevision === previous.revision && currentAuthority.checkpoint
+      && targetMatches(currentTarget, previous)
       ? currentAuthority : null;
     const fence = restoredFence ?? await fenceCurrentSqliteRelease(candidate.revision, previous, candidate);
-    const publication = switchTarget(
+    const { publication, authority } = switchTarget(
       previous,
       "restore",
       previousMcpRuntime,
       fence,
       (phase) => reportAdapterPhase(action, phase),
+      { previousTarget: currentTarget, previousAuthority: fence ?? currentAuthority },
     );
+    const assertRestored = () => {
+      const current = readHotStateAuthority(stateDir);
+      if (!authorityMatchesRelease(current, previous) || current?.epoch !== authority?.epoch) {
+        throw new Error("rollback authority changed after restore");
+      }
+      if (JSON.stringify(readCurrentRelease()) !== JSON.stringify(previous)) throw new Error("rollback target changed after restore");
+    };
+    assertRestored();
+    reportAdapterPhase(action, "starting the rollback Viewer release");
+    await startRollbackIncumbent(previous, assertRestored);
+    assertRestored();
     reportAdapterPhase(action, "verifying the rollback Viewer release");
+    const remaining = Math.max(1, hostActionDeadlineMs() - (performance.now() - adapterActionStarted) - PROBE_TIMEOUT_MS);
     const evidence = await verifyViewer(previous, previous.endpoint, undefined, undefined,
-      budgetMs("LLV_ROLLBACK_READINESS_TIMEOUT_MS", ROLLBACK_READINESS_TIMEOUT_MS, 100));
+      Math.min(remaining, budgetMs("LLV_ROLLBACK_READINESS_TIMEOUT_MS", ROLLBACK_READINESS_TIMEOUT_MS, 100)), assertRestored);
+    assertRestored();
     if (!evidence.ok) throw new Error(evidence.detail ?? "rollback release health gate failed");
     return publication;
   }
