@@ -1,7 +1,7 @@
 import path from "node:path";
 import { projectAliasResolver } from "@/lib/projects/aliases";
 import { WORKTREE_RECOVERY_COLLECTION } from "@/lib/projects/worktreeRecoveryStore";
-import { loadEvictedSeatRoundIdentities, loadSeatRounds, SEAT_DECISIONS_COLLECTION, SEAT_DECISION_HISTORY_COLLECTION } from "@/lib/prototypeReview/seatRounds";
+import { loadSeatRoundMigrationEvidence, SEAT_DECISIONS_COLLECTION, SEAT_DECISION_HISTORY_COLLECTION } from "@/lib/prototypeReview/seatRounds";
 import { BACKUP_DIRECTORY, backupDatabase, stateDatabases } from "@/lib/state/durability";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
@@ -64,6 +64,7 @@ export async function migrateWaitingFormRefsAtStartup(now = new Date().toISOStri
   const canonical = projectAliasResolver();
   const seatByPrefix = new Map<string, Form[]>();
   const evictedSeatByPrefix = new Map<string, Form[]>();
+  let seatEvidenceComplete = true;
   const key = (project: string, ref: string) => JSON.stringify([project, ref]);
   const candidates = initial.tasks.flatMap(task => {
     const hold = task.hold;
@@ -71,13 +72,15 @@ export async function migrateWaitingFormRefsAtStartup(now = new Date().toISOStri
       ? [{ task, hold: { ...hold, ref: hold.ref } }] : [];
   });
   if (candidates.length) {
-    for (const round of loadSeatRounds()) {
+    const evidence = loadSeatRoundMigrationEvidence();
+    seatEvidenceComplete = evidence.complete;
+    for (const round of evidence.rounds) {
       const group = key(canonical(round.project), round.id.slice(0, 11));
       const forms = seatByPrefix.get(group) ?? [];
       forms.push(round);
       seatByPrefix.set(group, forms);
     }
-    for (const round of loadEvictedSeatRoundIdentities()) {
+    for (const round of evidence.evicted) {
       const group = key(canonical(round.project), round.id.slice(0, 11));
       const forms = evictedSeatByPrefix.get(group) ?? [];
       forms.push(round);
@@ -89,7 +92,7 @@ export async function migrateWaitingFormRefsAtStartup(now = new Date().toISOStri
   const skipped = new Map<string, string>();
   for (const { task, hold } of candidates) {
     const group = key(task.project, hold.ref);
-    const result = resolveLegacyHold(task, hold, seatByPrefix.get(group) ?? [],
+    const result = !seatEvidenceComplete ? { reason: "incomplete-seat-history" } : resolveLegacyHold(task, hold, seatByPrefix.get(group) ?? [],
       evictedSeatByPrefix.get(group) ?? [], canonical);
     if ("id" in result) replacements.set(task.id, result.id);
     else skipped.set(task.id, result.reason);

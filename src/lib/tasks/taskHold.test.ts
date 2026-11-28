@@ -108,6 +108,25 @@ test.each([...TASK_HOLD_KINDS])("agent %s holds preserve the work column and mig
   }
 });
 
+test("new form holds require full review IDs while exact checklist refs remain valid", () => {
+  const short = "pr_12345678";
+  const full = `${short}${"a".repeat(24)}`;
+  const input = { project: "fixture", text: "Wait for a decision", placement: "unplaced", hold: { kind: "operator", note: "Choose an option", ref: short } };
+  expect(createTask([], input, [], { actor: "agent", now: () => NOW, id: () => "short-create" }))
+    .toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", field: "hold.ref" });
+  const original = task();
+  expect(patchTask([original], original.id, { hold: input.hold }, NOW, { actor: "agent" }))
+    .toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", field: "hold.ref" });
+  expect(original.hold).toBeUndefined();
+  const created = createTask([], { ...input, hold: { ...input.hold, ref: full } }, [], { actor: "agent", now: () => NOW, id: () => "full-create" });
+  expect(created).toMatchObject({ ok: true, task: { hold: { ref: full } } });
+  const updated = patchTask([original], original.id, { hold: { ...input.hold, ref: full } }, NOW, { actor: "agent" });
+  expect(updated).toMatchObject({ ok: true, task: { hold: { ref: full } } });
+  const checklist = createTask([], { ...input, steps: [{ id: short, text: "Confirm exact step", state: "open" }], hold: input.hold }, [],
+    { actor: "agent", now: () => NOW, id: () => "checklist-create" });
+  expect(checklist).toMatchObject({ ok: true, task: { hold: { ref: short }, steps: [{ id: short }] } });
+});
+
 test("explicit blocked writes are clamped with their reason and completion always clears it", () => {
   const options = { actor: "agent" as const, now: () => NOW, id: () => "clamped-hold" };
   const input = { project: "fixture", text: "Record a wait", placement: "unplaced", status: "blocked" };

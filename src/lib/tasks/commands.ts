@@ -542,7 +542,7 @@ export function createTask(
     return boardFullError("project");
   }
 
-  const holdError = validateTaskHoldInput(input.hold);
+  const holdError = validateTaskHoldInput(input.hold, "hold", (steps.steps ?? []).map(step => step.id));
   if (holdError) return holdError;
   const hold = readTaskHold(input.hold ?? (input.status === "blocked" ? { kind: "unstated" } : undefined),
     now, deps.actor ?? "operator", undefined, deps.conversationId, notes);
@@ -768,7 +768,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     if (patch.status === "blocked" && (!patch.hold || !(holdParks(patch.hold) || hasCurrentDecision))) patch.status = ownerColumn();
   }
   if (writingHold) {
-    const holdError = validateTaskHoldInput(input.hold);
+    const holdError = validateTaskHoldInput(input.hold, "hold", (task.steps ?? []).map(step => step.id));
     if (holdError) return holdError;
     patch.hold = readTaskHold(input.hold, now, options.actor ?? "operator", task.hold, options.conversationId, notes);
     // A new operator action must not inherit the age of a form already answered.

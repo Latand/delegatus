@@ -88,6 +88,36 @@ export function loadEvictedSeatRoundIdentities(project?: string): EvictedRoundId
   return rows.filter(row => row.taskId === null && (!key || canonicalProject(row.project) === key));
 }
 
+/** Migration evidence must account for rejected rows too: a malformed retained
+ * round can still be a prefix collision even though normal readers skip it. */
+export function loadSeatRoundMigrationEvidence(): { rounds: PrototypeReviewRound[]; evicted: EvictedRoundIdentity[]; complete: boolean } {
+  const readAll = <T>(store: SqliteStateCollection<T> | null): { rows: T[]; complete: boolean } => {
+    if (!store) return { rows: [], complete: true };
+    const rows: T[] = [];
+    let cursor = "";
+    let complete = true;
+    while (true) {
+      const page = store.keyRangeEntries(cursor, "\uffff", 16);
+      if (!page.length) break;
+      for (const entry of page) {
+        if (entry.value === null) complete = false;
+        else rows.push(entry.value);
+      }
+      cursor = page.at(-1)!.key;
+      if (page.length < 16) break;
+    }
+    return { rows, complete };
+  };
+  try {
+    const live = readAll(collection("read"));
+    const history = readAll(fs.existsSync(statePath("state.sqlite")) && stateCollectionsInitialized(statePath("state.sqlite"), [HISTORY_SEED])
+      ? historyStore() : null);
+    return { rounds: live.rows, evicted: history.rows, complete: live.complete && history.complete };
+  } catch {
+    return { rounds: [], evicted: [], complete: false };
+  }
+}
+
 /** The collection, created on its first write. A read before any seat asked
     creates nothing: no collection yet means no seat round yet. */
 function collection(purpose: "read" | "write", filename = statePath("state.sqlite")): SqliteStateCollection<PrototypeReviewRound> | null {

@@ -211,8 +211,9 @@ test("the exact owner reservation is saved, acknowledged and delivered to the as
   const round = tasks[0]!.prototypeReviews!.find(r => r.id === publishedId)!;
   round.id = "pr_20fbd832000000000000000000000000";
   saveTasks(tasks);
+  const ownerReply = ownerTelegramReply.replace("#proto-20fbd832", prototypeReference(round));
   const before = runtime.delivered.length;
-  const result = await runPrototypeAnswer(parsePrototypeAnswer(round, ownerTelegramReply), "owner-message", () => {}, { world, delivery }).done;
+  const result = await runPrototypeAnswer(parsePrototypeAnswer(round, ownerReply), "owner-message", () => {}, { world, delivery }).done;
   expect(result.status).toBe("done");
   expect((result.answer as ExternalRelayAnswer).text).toContain("рекомендовані з застереженням");
   const reservation = ", але по тому що показувати в кадрі- є питання. нам ж треба реальний інтерфейс телеги";
@@ -222,7 +223,7 @@ test("the exact owner reservation is saved, acknowledged and delivered to the as
   resetLegacyDocumentStoresForTests();
   const task = loadTasks()[0]!;
   const decision = task.prototypeReviews!.find(r => r.id === round.id)!.decision!;
-  expect(decision.originalReply).toBe(ownerTelegramReply);
+  expect(decision.originalReply).toBe(ownerReply);
   expect(decision.comment).toBe(reservation);
   expect(decision.recommendedWithReservation).toBe(true);
   expect(decision.skipped).toBeUndefined();
@@ -232,7 +233,7 @@ test("the exact owner reservation is saved, acknowledged and delivered to the as
   expect(runtime.delivered.at(-1)!.text).toContain(reservation);
   const replica = prototypeReviewReplica(task)!;
   expect(isPrototypeReplica(replica, task.id, task.project)).toBe(true);
-  expect(replica.rounds.at(-1)!.decision!.originalReply).toBe(ownerTelegramReply);
+  expect(replica.rounds.at(-1)!.decision!.originalReply).toBe(ownerReply);
   expect((await read()).rounds.find(r => r.id === round.id)!.decision!.recommendedWithReservation).toBe(true);
 });
 

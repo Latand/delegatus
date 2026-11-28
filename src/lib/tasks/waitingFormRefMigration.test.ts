@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
@@ -184,6 +185,32 @@ test("an evicted seat form without a retained carrier cannot bind a hold", async
     expect(route(loadTasksFile().tasks, task)).toMatchObject({ owner: "seat", rule: "unowned" });
     expect(warn.mock.calls.map(([, detail]) => detail)).toContainEqual({ taskId: task.id, reason: "evicted-form-history" });
   } finally { warn.mockRestore(); }
+});
+
+test("a malformed retained seat row makes prefix uniqueness incomplete", async () => {
+  const first = form("b");
+  insertSeatRound(first);
+  const collision = { ...first, id: `${prefix("b")}${"b".repeat(24)}`, publicationKey: "malformed-collision" };
+  insertSeatRound(collision);
+  const db = new Database(statePath("state.sqlite"));
+  db.query("UPDATE state_rows SET value_json=json_set(value_json,'$.title',7) WHERE collection='seat-decisions' AND row_key=?").run(collision.id);
+  db.query("UPDATE state_collections SET revision=revision+1 WHERE collection='seat-decisions'").run();
+  db.close();
+  save([card("malformed-collision", prefix("b"))]);
+  const warn = spyOn(console, "warn");
+  try {
+    expect(await migrateWaitingFormRefsAtStartup(RUN_AT)).toBe(0);
+    const task = loadTasksFile().tasks[0]!;
+    expect(task.hold?.ref).toBe(prefix("b"));
+    expect(route(loadTasksFile().tasks, task)).toMatchObject({ owner: "seat", rule: "unowned" });
+    expect(warn.mock.calls.map(([, detail]) => detail)).toContainEqual({ taskId: task.id, reason: "incomplete-seat-history" });
+  } finally {
+    warn.mockRestore();
+    const restore = new Database(statePath("state.sqlite"));
+    restore.query("UPDATE state_rows SET value_json=json_set(value_json,'$.title','Choose a follow-up') WHERE collection='seat-decisions' AND row_key=?").run(collision.id);
+    restore.query("UPDATE state_collections SET revision=revision+1 WHERE collection='seat-decisions'").run();
+    restore.close();
+  }
 });
 
 test("an evicted task form prevents a short hold from binding to retained or recreated history", async () => {

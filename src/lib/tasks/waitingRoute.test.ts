@@ -185,18 +185,20 @@ test("a seat round answered through the real store points to the saved answer af
     expect(route([notice])).toEqual({ owner: "operator", rule: "operator-hold" });
     const prefix = id.slice(0, 11);
     const edit = patchTask([row], row.id, { hold: { ...row.hold, ref: prefix } }, at(0), { actor: "agent" });
-    expect(edit.ok).toBe(true);
-    if (!edit.ok) throw new Error(edit.error);
-    expect(edit.task.hold?.ref).toBe(prefix);
-    const abbreviated = () => waitingRoute(edit.task,
-      waitingRouteIndex([edit.task], [dismissed], new Set(), {}, undefined, seatRoundLookup([notice])), NOW);
-    expect(abbreviated()).toMatchObject({ owner: "seat", rule: "unowned" });
+    expect(edit).toMatchObject({ ok: false, field: "hold.ref", code: "TASK_INVALID_FIELD" });
+    expect(row.hold?.ref).toBe(id);
+    const fullEdit = patchTask([row], row.id, { hold: { ...row.hold, ref: id } }, at(0), { actor: "agent" });
+    expect(fullEdit.ok).toBe(true);
+    if (!fullEdit.ok) throw new Error(fullEdit.error);
+    expect(fullEdit.task.hold?.ref).toBe(id);
+    const exactStep = { ...row, steps: [{ id: prefix, text: "Retained checklist", state: "open" as const }] };
+    const checklistEdit = patchTask([exactStep], exactStep.id, { hold: { ...exactStep.hold, ref: prefix } }, at(0), { actor: "agent" });
+    expect(checklistEdit.ok).toBe(true);
     expect(route([])).toMatchObject({ owner: "seat", rule: "unowned" });
     mutateSeatRound(id, round => { round.decision = { chosen: [], comment: "Proceed", at: at(-1), delivery: { state: "pending", clientMessageId: "a", conversationId: null, text: "" } } as never; });
     mutateSeatRound(id, round => { round.decision!.delivery = { ...round.decision!.delivery, state: "sent" } as never; });
     // A delivered answer leaves no notice behind; the store still holds it.
     expect(route([])).toMatchObject({ owner: "seat", rule: "form-answered", action: expect.stringContaining(id) });
-    expect(abbreviated()).toMatchObject({ owner: "seat", rule: "unowned" });
   } finally { clearSeatRoundsForTests(); }
 });
 
