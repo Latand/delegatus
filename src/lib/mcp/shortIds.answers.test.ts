@@ -188,7 +188,7 @@ test("default answers contain short ids, with a repeatable service size census",
     rows.push({ tool, scenario, outcome: result.ok ? "success" : "refusal", bytes, observedCalls: frequencies[tool] ?? 0, observedScenarioCalls: scenarioCalls, hashChars: (JSON.stringify(result).match(/[a-f0-9]{20,}/gi) ?? []).reduce((sum, value) => sum + value.length, 0), weightedBytes: result.ok ? bytes * scenarioCalls : null });
     if (!process.env.MCP_SIZE_OUTPUT && scenario === "unconfigured census") expect(bytes, `${tool} census response budget`).toBeLessThan(3000);
     if (!process.env.MCP_SIZE_OUTPUT) {
-      expect(JSON.stringify(result), `${tool} ${scenario} leaks a long hash`).not.toMatch(/[a-f0-9]{20,}|task-v1:[a-f0-9]{9,}/i);
+      expect(JSON.stringify(result).replace(/\bpr_[a-f0-9]{32}\b/g, ""), `${tool} ${scenario} leaks a long hash`).not.toMatch(/[a-f0-9]{20,}|task-v1:[a-f0-9]{9,}/i);
     }
     if (!process.env.MCP_SIZE_OUTPUT && scenario !== "unconfigured census") {
       expect(result.ok, `${tool}: ${JSON.stringify(result)}`).toBe(true);
@@ -209,17 +209,24 @@ test("default answers contain short ids, with a repeatable service size census",
   const { emptySeatTickState } = await import("@/lib/monitor/types");
   const { seatTickDecision } = await import("@/lib/monitor/seatTick");
   const { DEFAULT_SEAT_TICK_POLICY } = await import("@/lib/monitor/seatTick");
+  const reviewId = `pr_${hash.slice(0, 32)}`;
   const wake = seatTickDecision({ project: pipelines[0]!.project, now, policy: DEFAULT_SEAT_TICK_POLICY,
     seat: { conversationId: "conversation_seat", seatEpoch: 1, path: null, designatedAt: null, turn: "idle", activity: null },
     settings: effectiveSeatTickSettings(settings, now, 3_600_000), state: emptySeatTickState(), pipelines: [], tasks: [], events: [], pullRequests: [], pullRequestsUnavailable: null, signals: [], ownLanes: [], children: [], childrenUnavailable: null, changeFingerprint: "fixture",
+    decisionForms: { count: 1, rows: [{ id: `prototype:${reviewId}`, kind: "prototype", title: "Choose a follow-up",
+      taskId: null, line: "Choose a follow-up", since: new Date(now).toISOString(), subject: { reviewId }, target: { kind: "prototype", taskId: null, reviewId },
+      stale: false, evidence: [] }] },
     settledDeploys: [{ sha: head, phase: "succeeded", deploymentId: "deployment-fixture", error: null, settledAt: new Date(now).toISOString() }],
   });
   const { seatTickWakeMessage } = await import("@/lib/monitor/report");
   if (wake.verdict.kind !== "wake") throw new Error("fixture must produce a deploy wake");
   const wakeText = seatTickWakeMessage({ project: "Fixture board", now, ...wake.verdict, signals: [] });
-  if (!process.env.MCP_SIZE_OUTPUT) expect(wakeText).toContain("sha 23456789");
+  if (!process.env.MCP_SIZE_OUTPUT) {
+    expect(wakeText).toContain("sha 23456789");
+    expect(wakeText).toContain(`prototype ${reviewId} |`);
+  }
   rows.push({ tool: "seat_wake", scenario: "settled deploy", outcome: "success", bytes: Buffer.byteLength(wakeText), observedCalls: 0, observedScenarioCalls: 0, hashChars: (wakeText.match(/[a-f0-9]{20,}/gi) ?? []).reduce((n, h) => n+h.length, 0), weightedBytes: null });
-  if (!process.env.MCP_SIZE_OUTPUT) expect(wakeText).not.toMatch(/[a-f0-9]{20,}/i);
+  if (!process.env.MCP_SIZE_OUTPUT) expect(wakeText.replaceAll(reviewId, "")).not.toMatch(/[a-f0-9]{20,}/i);
   // Frequencies come from a bounded manager transcript sample; each scenario has its own matched call count.
   console.log(rows.map(row => `${row.tool} [${row.scenario}]: ${row.bytes} bytes (${row.outcome})`).join("\n"));
   if (process.env.MCP_SIZE_OUTPUT) fs.writeFileSync(process.env.MCP_SIZE_OUTPUT, "[\n" + rows.map(row => "  " + JSON.stringify(row)).join(",\n") + "\n]\n");
@@ -274,7 +281,7 @@ test("tools/list shortens hashes in input-field descriptions", async () => {
   }
 });
 
-test("default prototype media references shorten and retain resolvable ids", async () => {
+test("default prototype media references retain the full review ID and shorten media hashes", async () => {
   if (process.env.MCP_SIZE_OUTPUT) return;
   const { createMcpToolService, MemoryMcpReceiptStore } = await import("./server");
   const review = `pr_${"a".repeat(32)}`;
@@ -286,12 +293,11 @@ test("default prototype media references shorten and retain resolvable ids", asy
   }) } as never, new MemoryMcpReceiptStore());
   const result = await answer.callTool("read_prototype_review", { clientRequestId: "short-media", taskId: "task" });
   const payload = JSON.stringify(result);
-  expect(payload).not.toMatch(/[a-f0-9]{20,}/i);
-  expect(payload).toContain("prototype=pr_aaaaaaaa");
+  expect(payload.replaceAll(review, "")).not.toMatch(/[a-f0-9]{20,}/i);
+  expect(payload).toContain(`prototype=${review}&`);
   expect(payload).toContain("media=bbbbbbbb");
-  expect(payload).toContain("/prototypes/pr_aaaaaaaa/video/dddddddd");
-  expect(payload).toContain("/video/dddddddd");
-  expect(result).toMatchObject({ ok: true, rounds: [{ variants: [{ frames: [{ image: { id: "bbbbbbbb" }, original: { id: "cccccccc" } }], videos: [{ media: { id: "dddddddd" } }] }] }] });
+  expect(payload).toContain(`/prototypes/${review}/video/dddddddd`);
+  expect(result).toMatchObject({ ok: true, rounds: [{ reviewId: review, variants: [{ frames: [{ image: { id: "bbbbbbbb" }, original: { id: "cccccccc" } }], videos: [{ media: { id: "dddddddd" } }] }] }] });
 });
 
 test("pipeline revision receipt replay accepts full and displayed references after the record changes", async () => {

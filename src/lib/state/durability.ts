@@ -1148,7 +1148,7 @@ export function backupsDue(stateDirectory: string, lastRevisions: ReadonlyMap<st
 export interface BackupWorkerRequest {
   stateDirectory: string;
   lastRevisions: [string, string][];
-  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery";
+  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery" | "waiting-form-refs";
   fence?: Pick<HotStateAuthority, "epoch" | "releaseRevision">;
   revision?: string;
   owner?: import("@/lib/processIdentity").ProcessIdentity;
@@ -1160,6 +1160,7 @@ export interface BackupWorkerResponse {
   recoveryFailure?: string;
   worktreeRecoveryFinished?: true;
   worktreeRecovery?: { folded: number; leftAlone: number };
+  waitingFormRefsFinished?: true;
   checkpoint?: import("./hotStateAuthority").HotStateCheckpoint["revisions"];
   checkpointFailure?: string;
 }
@@ -1253,6 +1254,12 @@ export async function recoverWorktreesInWorker(stateDirectory: string, signal: A
   return recovery;
 }
 
+export async function migrateWaitingFormRefsInWorker(stateDirectory: string, signal: AbortSignal): Promise<void> {
+  assertStateStartupMutation(stateDirectory, "Waiting form reference migration");
+  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "waiting-form-refs" }, { signal });
+  if (response.waitingFormRefsFinished !== true) throw new Error("the Waiting form reference migration worker returned no verdict");
+}
+
 async function runDurabilityWorker(
   request: BackupWorkerRequest,
   options: {
@@ -1268,7 +1275,7 @@ async function runDurabilityWorker(
   options.signal?.throwIfAborted();
   // Readiness waits for the activation verdict, so that worker inherits the
   // Viewer's scheduling priority. Background backups can yield CPU.
-  const useNice = request.operation !== "activation" && fs.existsSync("/usr/bin/nice");
+  const useNice = request.operation !== "activation" && request.operation !== "waiting-form-refs" && fs.existsSync("/usr/bin/nice");
   /* Under a lease: a pass that outlives its Viewer would keep the service's
      cgroup populated after it (src/lib/helperLease.ts). */
   const child = spawnLeasedHelper("state-backup", {

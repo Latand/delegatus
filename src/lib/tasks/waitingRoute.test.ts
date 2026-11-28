@@ -183,11 +183,20 @@ test("a seat round answered through the real store points to the saved answer af
     insertSeatRound({ id, taskId: null, project, title: "Choose", createdAt: at(-3), publicationKey: "seat-hold", inputDigest: "fixture", source: { conversationId: null }, variants: [] });
     const route = (notices: readonly (typeof notice)[]) => waitingRoute(row, waitingRouteIndex([row], [dismissed], new Set(), {}, undefined, seatRoundLookup(notices)), NOW);
     expect(route([notice])).toEqual({ owner: "operator", rule: "operator-hold" });
+    const prefix = id.slice(0, 11);
+    const edit = patchTask([row], row.id, { hold: { ...row.hold, ref: prefix } }, at(0), { actor: "agent" });
+    expect(edit.ok).toBe(true);
+    if (!edit.ok) throw new Error(edit.error);
+    expect(edit.task.hold?.ref).toBe(prefix);
+    const abbreviated = () => waitingRoute(edit.task,
+      waitingRouteIndex([edit.task], [dismissed], new Set(), {}, undefined, seatRoundLookup([notice])), NOW);
+    expect(abbreviated()).toMatchObject({ owner: "seat", rule: "unowned" });
     expect(route([])).toMatchObject({ owner: "seat", rule: "unowned" });
     mutateSeatRound(id, round => { round.decision = { chosen: [], comment: "Proceed", at: at(-1), delivery: { state: "pending", clientMessageId: "a", conversationId: null, text: "" } } as never; });
     mutateSeatRound(id, round => { round.decision!.delivery = { ...round.decision!.delivery, state: "sent" } as never; });
     // A delivered answer leaves no notice behind; the store still holds it.
     expect(route([])).toMatchObject({ owner: "seat", rule: "form-answered", action: expect.stringContaining(id) });
+    expect(abbreviated()).toMatchObject({ owner: "seat", rule: "unowned" });
   } finally { clearSeatRoundsForTests(); }
 });
 

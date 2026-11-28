@@ -627,6 +627,11 @@ export function loadTasksFile(filePath = TASKS_FILE): TasksFileState {
   return structuredClone(baseline.state);
 }
 
+/** Check a startup receipt without decoding task history. */
+export function hasTaskMigration(name: string, filePath = TASKS_FILE): boolean {
+  return !!taskCollection(filePath, "read")?.get(`m:${name}`);
+}
+
 /** The tick reads only overdue payloads, independently of the board snapshot. */
 export type OverdueBoardTask = BoardTask & { overdueSweep?: string };
 export function overdueTasks(project: string, nowMs: number, filePath = TASKS_FILE, shown: readonly string[] = [], cursor: OverdueTaskCursor | null = null, known: readonly string[] = shown): OverdueBoardTask[] {

@@ -1,0 +1,182 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
+import { statePath } from "@/lib/configDir";
+import { buildPipeline } from "@/lib/pipelines/store";
+import { persistProjectAliases } from "@/lib/projects/aliases";
+import { seatDecisionNotices } from "@/lib/prototypeReview/read";
+import { clearSeatRoundsForTests, insertSeatRound, mutateSeatRound } from "@/lib/prototypeReview/seatRounds";
+import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
+import * as durability from "@/lib/state/durability";
+import { readStateCollectionRows } from "@/lib/state/sqliteStateStore";
+import * as ownership from "@/lib/stateOwnership";
+import { seatRoundLookup } from "./holdEvidence";
+import { loadTasksFile, prepareTaskRows, saveTasksFile } from "./store";
+import type { BoardTask } from "./types";
+import { migrateWaitingFormRefsAtStartup, WAITING_FORM_REF_MIGRATION } from "./waitingFormRefMigration";
+import { waitingRoute, waitingRouteIndex } from "./waitingRoute";
+
+const PROJECT = "waiting-fixture";
+const FORM_AT = "2026-10-01T01:00:00.000Z";
+const HOLD_AT = "2026-10-01T02:00:00.000Z";
+const RUN_AT = "2026-10-01T03:00:00.000Z";
+const prefix = (digit: string) => `pr_${digit.repeat(8)}`;
+function form(digit: string, options: Partial<PrototypeReviewRound> = {}): PrototypeReviewRound {
+  const id = `${prefix(digit)}${"a".repeat(24)}`;
+  return { id, taskId: null, project: PROJECT, createdAt: FORM_AT, title: "Choose a follow-up", source: { conversationId: null },
+    publicationKey: id, inputDigest: "fixture", questions: [{ id: "choose", text: "Proceed?", options: [{ label: "Proceed" }] }], variants: [], ...options };
+}
+function card(id: string, ref: string, options: Partial<BoardTask> = {}): BoardTask {
+  return { id, text: "Continue fixture work", project: PROJECT, status: "blocked", placement: "unplaced", assignments: [],
+    createdAt: HOLD_AT, updatedAt: HOLD_AT, hold: { kind: "operator", note: "Choose a follow-up", by: "agent", since: HOLD_AT, ref }, ...options };
+}
+function route(tasks: readonly BoardTask[], task: BoardTask) {
+  const lane = { ...buildPipeline({ id: `lane-${task.id}`, project: PROJECT, taskIds: [task.id], task: "Work",
+    repoDir: "/fixture/repo", stages: [], srcPath: null, srcConversationId: "fixture-seat", now: FORM_AT }),
+    state: "needs_decision" as const, dismissedAt: HOLD_AT };
+  return waitingRoute(task, waitingRouteIndex(tasks, [lane], new Set(), {}, undefined, seatRoundLookup(seatDecisionNotices(PROJECT))), Date.parse(RUN_AT));
+}
+const save = (tasks: BoardTask[]) => saveTasksFile({ tasks, recentCreates: [], migrations: {} });
+const backupDir = () => statePath(durability.BACKUP_DIRECTORY);
+const backupNames = () => fs.existsSync(backupDir()) ? fs.readdirSync(backupDir()).sort() : [];
+const startWorker = () => durability.migrateWaitingFormRefsInWorker(path.dirname(statePath("state.sqlite")), AbortSignal.timeout(20_000));
+
+beforeEach(() => {
+  save([]);
+  clearSeatRoundsForTests();
+  prepareTaskRows();
+  fs.rmSync(backupDir(), { recursive: true, force: true });
+});
+afterEach(() => fs.rmSync(backupDir(), { recursive: true, force: true }));
+
+test("startup repairs seven abbreviated Waiting cards from the persisted forms and backs up the original refs", async () => {
+  const forms = [form("1"), form("2")];
+  const roundsByCard = Array.from({ length: 7 }, (_, index) => forms[index % 2]!);
+  const cards = roundsByCard.map((round, index) => card(`waiting-${index + 1}`, round.id.slice(0, 11)));
+  for (const round of forms) insertSeatRound(round);
+  save(cards);
+  const before = loadTasksFile().tasks;
+  for (const task of before) expect(route(before, task)).toMatchObject({ owner: "seat", rule: "unowned" });
+
+  await startWorker();
+  const after = loadTasksFile();
+  expect(after.migrations?.[WAITING_FORM_REF_MIGRATION]).toBeDefined();
+  expect(after.tasks.map(task => task.hold?.ref)).toEqual(roundsByCard.map(round => round.id));
+  for (const [index, task] of after.tasks.entries()) {
+    expect(task.hold).toEqual({ ...before[index]!.hold, ref: roundsByCard[index]!.id });
+    expect(task.updatedAt).toBe(before[index]!.updatedAt);
+    expect(task.revision).not.toBe(before[index]!.revision);
+    expect(route(after.tasks, task)).toEqual({ owner: "operator", rule: "operator-hold" });
+  }
+  expect(backupNames()).toHaveLength(1);
+  const backup = readStateCollectionRows(path.join(backupDir(), backupNames()[0]!), "tasks") as Array<BoardTask | { name: string }>;
+  expect(backup.filter(row => "hold" in row).map(row => row.hold?.ref)).toEqual(cards.map(task => task.hold?.ref));
+  expect(backup.some(row => "name" in row && row.name === WAITING_FORM_REF_MIGRATION)).toBe(false);
+
+  await startWorker();
+  expect(loadTasksFile()).toEqual(after);
+  expect(backupNames()).toHaveLength(1);
+  mutateSeatRound(forms[0]!.id, round => {
+    round.decision = { chosen: [], comment: "Continue", at: RUN_AT,
+      delivery: { state: "sent", conversationId: null, clientMessageId: "answer-fixture", text: "Continue" } };
+  });
+  expect(route(after.tasks, after.tasks[0]!)).toMatchObject({ owner: "seat", rule: "form-answered", action: expect.stringContaining(forms[0]!.id) });
+});
+
+test("startup requires a unique older form in scope and preserves exact checklist refs", async () => {
+  const own = form("a", { taskId: "own-form", project: "old-waiting-fixture" });
+  expect(persistProjectAliases([{ source: own.project, target: PROJECT, displayName: "Waiting fixture" }])).toBe(true);
+  const ambiguous = form("b");
+  const later = form("c", { createdAt: RUN_AT });
+  const sameTime = form("7", { createdAt: HOLD_AT });
+  const foreign = form("d", { project: "foreign-fixture" });
+  const stepForm = form("e");
+  const otherCard = form("f", { taskId: "carrier" });
+  const mismatched = form("8", { taskId: "deleted-carrier" });
+  const missing = form("0", { taskId: "missing-history", project: PROJECT });
+  for (const round of [ambiguous, { ...ambiguous, id: `${prefix("b")}${"b".repeat(24)}` }, later, sameTime, foreign, stepForm]) insertSeatRound(round);
+  const cases = [
+    card("own-form", prefix("a"), { prototypeReviews: [own] }),
+    card("ambiguous", prefix("b")),
+    card("later", prefix("c")),
+    card("same-time", prefix("7")),
+    card("foreign", prefix("d")),
+    card("checklist", prefix("e"), { steps: [{ id: prefix("e"), text: "Exact step", state: "open" }] }),
+    card("other-task", prefix("f")),
+    card("wrong-carrier", prefix("8"), { prototypeReviews: [mismatched], status: "inbox" }),
+    card("missing-history", prefix("0"), { prototypeReview: { latestReviewId: missing.id, waitingReviewId: null, createdAt: FORM_AT, title: missing.title, rounds: 1 } }),
+    card("carrier", "", { hold: undefined, status: "inbox", prototypeReviews: [otherCard] }),
+  ];
+  save(cases);
+  const warn = spyOn(console, "warn");
+  try {
+    expect(await migrateWaitingFormRefsAtStartup(RUN_AT)).toBe(1);
+    const after = loadTasksFile();
+    expect(after.migrations?.[WAITING_FORM_REF_MIGRATION]).toBe(RUN_AT);
+    expect(after.tasks.map(task => task.hold?.ref)).toEqual([own.id, ...cases.slice(1).map(task => task.hold?.ref)]);
+    const unowned = after.tasks.filter(task => ["ambiguous", "later", "same-time", "foreign", "other-task", "missing-history"].includes(task.id));
+    for (const task of unowned) expect(route(after.tasks, task)).toMatchObject({ owner: "seat", rule: "unowned" });
+    expect(route(after.tasks, after.tasks.find(task => task.id === "checklist")!)).toEqual({ owner: "operator", rule: "operator-hold" });
+    const kept = warn.mock.calls.filter(([message]) => message === "[tasks waiting-form-refs] kept reference").map(([, detail]) => detail);
+    expect(kept).toHaveLength(8);
+    expect(kept).toEqual(expect.arrayContaining([
+      { taskId: "ambiguous", reason: "ambiguous" },
+      { taskId: "later", reason: "form-not-older-than-hold" },
+      { taskId: "same-time", reason: "form-not-older-than-hold" },
+      { taskId: "foreign", reason: "no-matching-form" },
+      { taskId: "checklist", reason: "exact-checklist-step" },
+      { taskId: "other-task", reason: "no-matching-form" },
+      { taskId: "wrong-carrier", reason: "task-form-binding" },
+      { taskId: "missing-history", reason: "incomplete-task-history" },
+    ]));
+    clearSeatRoundsForTests();
+    insertSeatRound(ambiguous);
+    await startWorker();
+    expect(loadTasksFile()).toEqual(after);
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+test("startup refusal and backup failure both leave the old hold and migration receipt untouched", async () => {
+  const round = form("9");
+  insertSeatRound(round);
+  save([card("waiting", prefix("9"))]);
+  const before = loadTasksFile();
+  const guard = spyOn(ownership, "assertStateStartupMutation").mockImplementation((directory, step) => {
+    throw new ownership.StateStartupMutationRefused(step, directory, {});
+  });
+  try {
+    await expect(migrateWaitingFormRefsAtStartup(RUN_AT)).rejects.toBeInstanceOf(ownership.StateStartupMutationRefused);
+  } finally {
+    guard.mockRestore();
+  }
+  expect(loadTasksFile()).toEqual(before);
+  expect(backupNames()).toEqual([]);
+  fs.mkdirSync(path.dirname(backupDir()), { recursive: true });
+  fs.writeFileSync(backupDir(), "fixture blocks backup creation");
+  await expect(migrateWaitingFormRefsAtStartup(RUN_AT)).rejects.toThrow();
+  expect(loadTasksFile()).toEqual(before);
+});
+
+test("a matching form written after the backup invalidates the migration evidence", async () => {
+  const round = form("9");
+  insertSeatRound(round);
+  save([card("waiting", prefix("9"))]);
+  const before = loadTasksFile();
+  const backup = durability.backupDatabase;
+  const addCollision = spyOn(durability, "backupDatabase").mockImplementation((...args) => {
+    const verdict = backup(...args);
+    insertSeatRound({ ...round, id: `${prefix("9")}${"b".repeat(24)}` });
+    return verdict;
+  });
+  try {
+    await expect(migrateWaitingFormRefsAtStartup(RUN_AT)).rejects.toThrow("evidence changed");
+    expect(loadTasksFile()).toEqual(before);
+  } finally {
+    addCollision.mockRestore();
+  }
+  expect(await migrateWaitingFormRefsAtStartup(RUN_AT)).toBe(0);
+  expect(loadTasksFile().tasks).toEqual(before.tasks);
+  expect(loadTasksFile().migrations?.[WAITING_FORM_REF_MIGRATION]).toBe(RUN_AT);
+});

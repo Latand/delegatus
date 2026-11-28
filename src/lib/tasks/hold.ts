@@ -26,7 +26,8 @@ export function validateTaskHoldInput(value: unknown, field = "hold"): { ok: fal
 
 /** Waiting reasons normalize bad kinds to unstated. Writers validate length
     separately; readers preserve retained text, including legacy overages.
-    Provenance and first-write time belong to the server. */
+    Provenance and first-write time belong to the server. A form or step
+    reference is stored as supplied and compared by exact identity. */
 export function readTaskHold(value: unknown, now: string, by: TaskHold["by"], previous?: TaskHold, conversationId?: string, notes?: string[]): TaskHold | undefined {
   if (value === null || value === undefined) return undefined;
   const raw = typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};

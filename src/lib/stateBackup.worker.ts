@@ -21,6 +21,13 @@ process.stdin.on("end", async () => {
     process.stdout.write(`${JSON.stringify({ outcomes: [], worktreeRecoveryFinished: true, worktreeRecovery: recovery })}\n`);
     return;
   }
+  if (request.operation === "waiting-form-refs") {
+    const { withStateMutationActivation } = await import("./state/stateMutationBarrier");
+    const { migrateWaitingFormRefsAtStartup } = await import("./tasks/waitingFormRefMigration");
+    await withStateMutationActivation(() => migrateWaitingFormRefsAtStartup());
+    process.stdout.write(`${JSON.stringify({ outcomes: [], waitingFormRefsFinished: true })}\n`);
+    return;
+  }
   const response = request.operation === "checkpoint" ? await (async () => {
     try {
       if (!request.fence) throw new Error("rollback checkpoint worker requires a hot-state fence");
