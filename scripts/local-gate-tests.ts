@@ -1049,13 +1049,21 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     for (const site of baseline.failures) if (site.kind === "error" && site.name.startsWith(RUNNER_ERROR)) {
       const detail = diagnosticName(site).slice(RUNNER_ERROR.length);
       if (detail.includes("cause unavailable")) throw new Error(`baseline: ${site.file}: ${detail}`);
-      const sameIncompleteHead = head.failures.some(candidate => candidate.kind === "error" && candidate.file === site.file
-        && key(candidate) === key(site)) && !head.completed.includes(site.file);
-      if (!sameIncompleteHead) {
+      const incompleteHeadAbort = head.failures.some(candidate => candidate.kind === "error" && candidate.file === site.file
+        && candidate.name.startsWith(RUNNER_ERROR)) && !head.completed.includes(site.file);
+      // Another incomplete runner abort is comparable by its concrete identity:
+      // a mismatch remains NEW in compareTests. A between-tests diagnostic or a
+      // completed head file cannot make this incomplete baseline usable.
+      if (!incompleteHeadAbort) {
         const observedHead = head.failures.filter(candidate => candidate.file === site.file)
           .map(candidate => diagnosticName(candidate)).join("; ");
         throw new Error(`baseline: ${site.file}: incomplete runner has no matching incomplete head evidence: ${detail}`
           + (observedHead ? `; head evidence: ${observedHead}` : ""));
+      }
+      const observedHeadAssertions = head.failures.filter(candidate => candidate.kind === "test" && candidate.file === site.file);
+      if (observedHeadAssertions.length) {
+        throw new Error(`baseline: ${site.file}: incomplete runner cannot confirm candidate assertions: ${detail}; head evidence: `
+          + observedHeadAssertions.map(diagnosticName).join("; "));
       }
     }
     const retryStarted = performance.now(), deadline = retryStarted - budget.elapsed() + FLAKY_BUDGET_MS;

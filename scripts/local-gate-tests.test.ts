@@ -186,9 +186,9 @@ test("a head crash is named and blocks without hiding results from other files",
 test("same-status runner aborts compare their reported causes", async () => {
   const f = fixture('console.error("module import abort"); process.exit(2);');
   writeFileSync(path.join(f.dir, "example.test.ts"), 'console.error("test startup abort"); process.exit(2);');
-  const distinctError = await f.run().then(() => undefined, error => error);
-  expect(distinctError).toBeInstanceOf(Error);
-  expect(String(distinctError)).toContain("test startup abort");
+  const distinct = await f.run();
+  expect(distinct.introduced.some(site => site.name.includes("test startup abort"))).toBe(true);
+  expect(distinct.preexisting).toHaveLength(0);
 
   writeFileSync(path.join(f.dir, "example.test.ts"), 'console.error("module import abort"); process.exit(2);');
   const shared = await f.run();

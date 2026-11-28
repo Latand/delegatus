@@ -344,5 +344,5 @@ test("wait for the owned deadline", () => Atomics.wait(new Int32Array(new Shared
   const base = f.git("rev-parse", "HEAD");
   await expect(touchedTests(f.dir, base, ["./example.test.ts"], {
     env: f.env, log: () => {}, budgets: { fileMs: 2500, runMs: 30000 },
-  })).rejects.toThrow(/head evidence: .*branch-only assertion/);
+  })).rejects.toThrow(/incomplete runner cannot confirm candidate assertions: .*head evidence: branch-only assertion/);
 }, 30000);
