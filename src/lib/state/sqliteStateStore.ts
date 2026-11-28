@@ -2897,10 +2897,11 @@ export class SqliteStateCollection<T> {
 
   /** One read transaction over the change log strictly after `(revision,
       key)`, in `(revision, row_key)` order, joined to each row's current
-      value (null once deleted). An empty `key` means the whole of `revision`
+      value (null once deleted, or skipped by a caller that only needs the
+      identities). An empty `key` means the whole of `revision`
       is behind the caller. Reads nothing when the collection revision equals
       `revision` and no key is given. */
-  changesAfter(revision: number, key: string, limit: number): ChangeLogPage {
+  changesAfter(revision: number, key: string, limit: number, includeValues = true): ChangeLogPage {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 4096) throw new Error("invalid state page limit");
     this.readDb.exec("BEGIN");
     try {
@@ -2909,8 +2910,10 @@ export class SqliteStateCollection<T> {
       ).get(this.options.collection);
       if (!meta) throw new Error(`SQLite state collection disappeared: ${this.options.collection}`);
       const entries = meta.revision === revision && !key ? [] : this.readDb.query<{ revision: number; row_key: string; operation: "upsert" | "delete"; value_json: string | null; row_revision: number | null }, [string, number, number, string, number, number]>(`
-        SELECT c.revision, c.row_key, c.operation, r.value_json, r.row_revision FROM state_changes c
-        LEFT JOIN state_rows r ON r.collection = c.collection AND r.row_key = c.row_key
+        SELECT c.revision, c.row_key, c.operation,
+          ${includeValues ? "r.value_json, r.row_revision" : "NULL AS value_json, NULL AS row_revision"}
+        FROM state_changes c
+        ${includeValues ? "LEFT JOIN state_rows r ON r.collection = c.collection AND r.row_key = c.row_key" : ""}
         WHERE c.collection = ? AND (c.revision > ? OR (c.revision = ? AND c.row_key > ?)) AND c.revision <= ?
         ORDER BY c.revision, c.row_key LIMIT ?
       `).all(this.options.collection, revision, key ? revision : -1, key, meta.revision, limit).map((row) => ({

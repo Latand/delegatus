@@ -111,6 +111,22 @@ test("current main: failed delivery blocks completion; dismissal clears the row 
   } finally { await p.close(); }
 });
 
+test("dismiss_attention resolves a known abbreviation and refuses an unresolved one", async () => {
+  seed();
+  const p = await protocol();
+  try {
+    const unknown = { ...target, reviewId: `pr_${"b".repeat(9)}` };
+    for (const undo of [false, true]) {
+      expect(await p.call("dismiss_attention", { target: unknown, undo })).toMatchObject({ ok: false, details: { code: "REVIEW_NOT_FOUND" } });
+    }
+    expect(readAttentionDismissals().records).toEqual([]);
+    const known = { ...target, reviewId: ID.slice(0, 12) };
+    expect(await p.call("dismiss_attention", { target: known, undo: true })).toMatchObject({ ok: true, alreadyClear: [target] });
+    expect(await p.call("dismiss_attention", { target: known })).toMatchObject({ ok: true, dismissed: [target] });
+    expect(await p.call("dismiss_attention", { target: known, undo: true })).toMatchObject({ ok: true, dismissed: [target] });
+  } finally { await p.close(); }
+});
+
 const evidence = "The correction was delivered separately; its durable delivery receipt confirms completion.";
 test.each(["seat", "operator", "taskless"])("%s acknowledges carried-out work once and releases every delivery consumer", async kind => {
   seed();
