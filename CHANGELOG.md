@@ -24,9 +24,11 @@ compatibility raises the major version.
 - **Sign in with ChatGPT for Voice Delegatus.** The owner can connect a ChatGPT
   plan from the Keys section, and eligible text turns of the voice backend run
   on the plan instead of an API key. When the plan call fails for a reason other
-  than a policy denial or an ineligible plan, the turn continues on the API key
-  and shows why. A policy denial or an ineligible plan stops the request with a
-  blocked reply before any key call, so nothing is billed to the key. It stays
+  than a policy denial or an ineligible plan, the same request is resent to the
+  API key and the turn shows why, but only while the call still allows it and
+  the API-key budget admits the request; a refused budget sends no key request.
+  A policy denial or an ineligible plan stops the request with a blocked reply
+  before any key call, so nothing is billed to the key. It stays
   off until the installation owner configures a client ID, and it is not
   available on Windows ([#4416]).
 - **An agent's HTML evidence report opens in the preview.** The report renders
