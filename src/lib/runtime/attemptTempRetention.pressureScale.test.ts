@@ -20,8 +20,10 @@ test.skipIf(process.platform !== "linux")("a thousand roots progress through rea
   let worker: ReturnType<typeof realParentWorker> | undefined;
   try {
     const ended = finishedLane(root, new Date(NOW - 2 * 86400_000).toISOString());
-    const live = finishedLane(root, new Date(NOW - 2 * 86400_000).toISOString());
+    // The open lane's checkout inventory is disjoint from the scratch it protects.
+    const live = finishedLane(path.join(root, "repo"), new Date(NOW - 2 * 86400_000).toISOString());
     live.id = "live-lane"; Object.assign(live, pipelineIdentity(live.id, live.task, live.repoDir));
+    fs.mkdirSync(path.join(live.repoDir, ".git"), { recursive: true });
     fs.mkdirSync(path.join(live.worktreeDir!, ".git"), { recursive: true });
     live.state = "running"; live.closedAt = null;
     live.cursor = { stageId: "build", state: "running", input: null, activatedBy: null };
