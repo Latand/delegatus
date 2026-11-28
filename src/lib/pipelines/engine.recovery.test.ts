@@ -804,8 +804,11 @@ test("an unverified first delivery retains its receipt when the stage transcript
 
 test("an unverified first delivery never sends a second prompt where the stage transcript exists (#1750)", async () => {
   const h = harness();
+  const now = h.ports.now();
+  h.ports.drainHold = () => ({ id: "fixture-drain", target: "a".repeat(40), since: now, until: Date.parse(now) + 60_000 });
   await create(h.ports);
   await tickPipelines([], h.ports);
+  delete h.ports.drainHold;
   const scheduled: number[] = [];
   const claims: string[] = [];
   let spawnCalls = 0;
@@ -833,6 +836,7 @@ test("an unverified first delivery never sends a second prompt where the stage t
   });
 
   await tickPipelines([], h.ports);
+  await engineModule.drainStageActivations(h.ports);
 
   const parked = loadPipelines()[0]!;
   expect(spawnCalls).toBe(1);
@@ -841,7 +845,7 @@ test("an unverified first delivery never sends a second prompt where the stage t
   expect(scheduled).toEqual([]);
   expect(parked).toMatchObject({
     state: "needs_decision",
-    stateDetail: `${UNVERIFIED_DELIVERY}; original first-message dispatch outcome is unknown; reconcile the original spawn_message_launch-unverified-live operation; original launch retained, no resend`,
+    stateDetail: `${UNVERIFIED_DELIVERY}; original first-message dispatch outcome is unknown; original launch retained`,
   });
   expect(parked.runs[0]!.attempts[0]!.retiredLaunches).toBeUndefined();
 });

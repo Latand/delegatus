@@ -50,7 +50,7 @@ import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntim
 import { hardenedRedact } from "@/lib/view/compactText";
 import { resolveSendReceipt, SEND_LOST_REASON } from "@/lib/runtime/sendSettlement";
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
-import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, unstartedStageLaunchRefusal } from "./interruptedLaunch";
+import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, SETUP_WRITER_BUSY, unstartedStageLaunchRefusal } from "./interruptedLaunch";
 import { stageRepairDelivery } from "./repairDelivery";
 import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import type { RuntimeSwitchDelivery } from "./runtimeSwitch";
@@ -2396,23 +2396,24 @@ export function defaultPipelinePorts(
         !signal.aborted && eligible() && custody(current) === custody(before)
           && unstartedStageLaunchRefusal(currentFile, current, failure, true) === null;
       if (before.state === "starting") {
-        // End admission before releasing the dead owner's lease. A restart
+        // End admission before releasing the owner's lease. A restart
         // after this write can still reconcile setup on the failed receipt.
         const failed = await registry.failStructuredSpawnOffLoop(launchId, failure, { announce: false,
           recoveryFence: safe });
         invalidateRegistryProjection();
-        if (!failed.claimed || !failed.receipt) return "the original reservation or its ownership changed";
+        if (!failed.claimed || !failed.receipt) return "the original reservation could not be terminalized; use retry-stage to recheck its custody";
         before = failed.receipt;
       }
       const owner = before.admissionOwner;
       if (owner) {
-        // The interrupted owner could not write its cleanup receipt. Record
-        // the proven exit while holding the same writer as the ownership release.
+        // Record the setup cleanup under the same writer as the ownership
+        // release. The failed receipt already fences any later exec permit.
         const reconciled = await registry.deliveryWriteBatchOrBusy({ label: "pipeline.setup-recovery", operationId: launchId }, () => {
           const currentFile = registry.readOnlySnapshot();
           const current = currentFile.receipts[launchId];
           if (!current || !safe(currentFile, current)) return false;
-          if (current.hostSetup && !current.hostSetup.cleanupConfirmed) registry.confirmStructuredHostSetupCleanup(launchId, owner);
+          if (current.hostSetup && !current.hostSetup.cleanupConfirmed
+            && !registry.confirmStructuredHostSetupCleanup(launchId, owner)) return false;
           return registry.releaseStructuredSpawnAdmissionOwner(launchId, owner).released;
         });
         if (!reconciled) return "the original setup reservation or its ownership changed";
@@ -2470,27 +2471,38 @@ export function defaultPipelinePorts(
       // Null lookup can also mean compaction. Require the original admission
       // in a contiguous retained journal tail through a fixed current cursor,
       // with neither a first-message receipt nor a native turn after it.
-      const snapshot = await readRuntimeSnapshot(client, "metadata");
-      let after = Math.max(snapshot.retentionFloorSeq, snapshot.snapshotSeq - 4_096);
+      // A concurrent compaction can invalidate the sampled cursor before the
+      // first page. Refresh the floor and replay once; if admission itself has
+      // left retention, the refreshed scan cannot authorize a replacement.
       let admitted = false;
-      let covered = after === snapshot.snapshotSeq;
-      for (let page = 0; page < 64 && !covered; page += 1) {
-        const replay = await client.events(after, signal);
-        if (replay.reset || replay.events.length === 0) return false;
-        for (const event of replay.events) {
-          if (event.seq > snapshot.snapshotSeq) break;
-          if (event.scope.type === "operation" && event.scope.id === launchId
-            && event.producer.kind === "viewer-command"
-            && launch && event.producer.eventKey === `operation:${before.conversationId}:${launch.receipt.idempotencyKey}`) admitted = true;
-          if ((event.scope.type === "operation" && event.scope.id === `spawn_message_${launchId}`)
-            || ((event.kind === "turn-started" || event.kind === "turn-ended")
-              && (event.payload.conversationId === before.conversationId
-                || event.scope.type === "session" && event.scope.id === before.conversationId))) return false;
+      let covered = false;
+      for (let window = 0; window < 2 && !covered; window++) {
+        const snapshot = await readRuntimeSnapshot(client, "metadata");
+        let after = snapshot.retentionFloorSeq;
+        admitted = false;
+        let reset = false;
+        covered = after === snapshot.snapshotSeq;
+        while (!covered) {
+          const replay = await client.events(after, signal);
+          if (signal.aborted) return false;
+          if (replay.reset) { reset = true; break; }
+          if (replay.events.length === 0) return false;
+          for (const event of replay.events) {
+            if (event.seq > snapshot.snapshotSeq) break;
+            if (event.scope.type === "operation" && event.scope.id === launchId
+              && event.producer.kind === "viewer-command"
+              && launch && event.producer.eventKey === `operation:${before.conversationId}:${launch.receipt.idempotencyKey}`) admitted = true;
+            if ((event.scope.type === "operation" && event.scope.id === `spawn_message_${launchId}`)
+              || ((event.kind === "turn-started" || event.kind === "turn-ended")
+                && (event.payload.conversationId === before.conversationId
+                  || event.scope.type === "session" && event.scope.id === before.conversationId))) return false;
+          }
+          const last = replay.events.at(-1)!.seq;
+          if (last <= after) return false;
+          after = last;
+          covered = after >= snapshot.snapshotSeq;
         }
-        const last = replay.events.at(-1)!.seq;
-        if (last <= after) return false;
-        after = last;
-        covered = after >= snapshot.snapshotSeq;
+        if (reset) { covered = false; continue; }
       }
       if ((!admitted && !durablePreHostProof) || !covered) return false;
       const evidence = registry.deliverySnapshotForOperation(`spawn_message_${launchId}`, { recipientEvidence: true });
@@ -3179,10 +3191,14 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
     || attempt.report || attempt.verdict || attempt.activation)) {
     return "stage launch recovery cannot prove no dispatch began: the attempt retains conversation or turn evidence";
   }
-  const cutFailure = interruptedStageLaunchFailure(attempt.error, pipeline.stateDetail);
   const originalLaunch = bound && attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
+  const cutFailure = interruptedStageLaunchFailure(attempt.error, pipeline.stateDetail);
+  // Older retries could overwrite the park's writer failure with the generic
+  // reservation diagnostic. The runtime journal must still prove the cut.
+  const lostCut = !cutFailure && originalLaunch?.state === "starting"
+    && attempt.error?.startsWith("stage launch recovery cannot prove no dispatch began:");
   const interrupted = interruptedStageLaunch(originalLaunch?.error ?? "")
-    || originalLaunch?.state === "starting" && cutFailure !== null;
+    || originalLaunch?.state === "starting" && (cutFailure !== null || lostCut);
   if (interrupted && (attempt.sessionId || attempt.agentPath || attempt.paneId || attempt.activation || attempt.historical
     || openRuntimeSwitch(attempt) || attempt.cloud)) {
     return "stage launch recovery cannot prove no dispatch began: the attempt retains session, transcript or execution evidence";
@@ -3252,7 +3268,7 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
   try {
     const registry = agentRegistry();
     const original = bound && attempt.launchId ? registry.spawnReceipt(attempt.launchId) : null;
-    const interruption = original?.error ?? cutFailure;
+    const interruption = original?.error ?? cutFailure ?? (lostCut && original?.hostSetup ? SETUP_WRITER_BUSY : null);
     if (original && !stopHosts && interruption && interruptedStageLaunch(interruption) && ports.retireInterruptedStageLaunch
       && (original.state === "starting" || original.state === "failed" && original.admissionOwner)) {
       if (!original?.clientAttemptId || original.conversationId !== attempt.conversationId
@@ -3262,7 +3278,7 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
       if (original.retryClaim && original.retryClaim.claimId !== `${pipeline.id}:${stage.id}:${original.launchId}`) {
         return "stage launch recovery cannot prove no dispatch began: the original reservation belongs to another retry";
       }
-      const failure = interruption.replace(PREPUBLICATION_RETRY_REFUSAL_SUFFIX, "");
+      const failure = interruption.split(PREPUBLICATION_RETRY_REFUSAL_SUFFIX, 1)[0]!;
       const refusal = await ports.retireInterruptedStageLaunch(original.launchId, failure, currentAttemptMatches, deadline);
       if (refusal) return `stage launch recovery cannot prove no dispatch began: ${refusal}; original launch retained`;
     }
@@ -3290,7 +3306,7 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
       const receipt = registry.spawnReceipt(retained.launchId);
       if (!receipt?.clientAttemptId || receipt.conversationId !== retained.conversationId
         || stageReservationReceipt(pipeline, stage.id, attempt, receipt.clientAttemptId)?.launchId !== receipt.launchId) {
-        return `stage launch recovery cannot prove no dispatch began: retained operation ${retained.launchId} is unavailable or conflicts; reconcile its original receipt`;
+        return `stage launch recovery cannot prove no dispatch began: retained operation ${retained.launchId} is unavailable or conflicts; original launch retained`;
       }
       receipts.set(receipt.launchId, receipt);
     }
@@ -3338,7 +3354,7 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
           const refusal = unstartedStageLaunchRefusal(registry.readOnlySnapshot(), receipt, receipt.error!);
           return `stage launch recovery cannot prove no dispatch began: ${refusal ?? "the original launch and first-message journal could not prove a safe retirement"}; original launch retained`;
         }
-        const reason = `stage launch recovery cannot prove no dispatch began: a reserved receipt is not recorded on the attempt as safely retired; reconcile original operation spawn_message_${receipt.launchId} (${receipt.state}${receipt.error ? `; ${redactBounded(receipt.error, 200)}` : ""}), then retry-stage; original launch retained, no resend`;
+        const reason = `stage launch recovery cannot prove no dispatch began: a reserved receipt is not recorded on the attempt as safely retired (${receipt.state}${receipt.error ? `; ${redactBounded(receipt.error, 200)}` : ""}); original launch retained`;
         attempt.error = reason;
         pipeline.stateDetail = reason;
         return reason;
@@ -9304,7 +9320,7 @@ async function spawnCorrelatedRunStage(
           throw new Error(controllerWaitParkDetail(attempt, failedAt, controllerFailure));
         }
         if (deferred === "exhausted") throw new SpawnAdmissionBudgetExhausted(spawnAdmissionFailure(attempt) ?? controllerFailure);
-        if (deferred === "delivered") throw new Error(unverifiedLaunchRetryRefusal(controllerFailure, failedReceipt.launchId));
+        if (deferred === "delivered") throw new Error(unverifiedLaunchRetryRefusal(controllerFailure));
         if (deferred === "settled") throw new Error(controllerFailure);
         if (attempt.activation) attempt.activation.phase = "settled";
         await persist();
@@ -11330,7 +11346,7 @@ async function tickRunStage(
           return;
         }
         if (deferred === "delivered") {
-          await park(pipeline, unverifiedLaunchRetryRefusal(receipt.error, receipt.launchId), attempt);
+          await park(pipeline, unverifiedLaunchRetryRefusal(receipt.error), attempt);
           return;
         }
       }
@@ -11382,7 +11398,7 @@ async function tickRunStage(
       const retry = await deferRetiredLaunchRetry(pipeline, stage, attempt, spawnReceipt, now, now, ports);
       if (retry === "waiting") return;
       if (retry === "exhausted") { await park(pipeline, controllerWaitParkDetail(attempt, now, terminalSpawnFailure), attempt); return; }
-      if (retry === "delivered") { await park(pipeline, unverifiedLaunchRetryRefusal(terminalSpawnFailure, spawnReceipt?.launchId), attempt); return; }
+      if (retry === "delivered") { await park(pipeline, unverifiedLaunchRetryRefusal(terminalSpawnFailure), attempt); return; }
     }
     await park(pipeline, terminalSpawnFailure, attempt);
     return;
@@ -13237,12 +13253,12 @@ function controllerFailureReason(failure: string): string {
 
 const PREPUBLICATION_RETRY_REFUSAL_SUFFIX = "; original launch and first-message journal evidence do not prove a safe replacement";
 
-function unverifiedLaunchRetryRefusal(failure: string, launchId?: string | null): string {
+function unverifiedLaunchRetryRefusal(failure: string): string {
   if (failure === SEND_LOST_REASON) return `${failure}; original first-message journal fence could not be verified; original launch retained`;
   if (isPrepublicationSpawnFailure(failure)) {
     return `${controllerFailureReason(failure)}${PREPUBLICATION_RETRY_REFUSAL_SUFFIX}; use retry-stage with the original launch ID after registry and journal reads recover`;
   }
-  return `${controllerFailureReason(failure)}; original first-message dispatch outcome is unknown; reconcile the original ${launchId ? `spawn_message_${launchId}` : "spawn_message"} operation; original launch retained, no resend`;
+  return `${controllerFailureReason(failure)}; original first-message dispatch outcome is unknown; original launch retained`;
 }
 
 function syncControllerWaitStateDetail(
@@ -13280,8 +13296,7 @@ function isPreHostWriterRefusal(failure: string): boolean {
 }
 
 function isLaunchWriterRefusal(failure: string): boolean {
-  const setup = `${REGISTRY_WRITER_BUSY} (spawn.setup-custody)`;
-  return failure === setup || failure.startsWith(`${setup}; `) || isPreHostWriterRefusal(failure);
+  return failure === SETUP_WRITER_BUSY || failure.startsWith(`${SETUP_WRITER_BUSY}; `) || isPreHostWriterRefusal(failure);
 }
 
 function isPrepublicationSpawnFailure(failure: string): boolean {

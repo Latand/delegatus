@@ -6,11 +6,14 @@ import { readRuntimeSnapshot } from "@/lib/runtime/snapshotReads";
 import { readRuntimeSession, type RuntimeHostClient } from "@/lib/runtime/client";
 
 const BEFORE_ADMISSION = "structured spawn interrupted before runtime admission: ";
-const SETUP_WRITER_BUSY = `${REGISTRY_WRITER_BUSY} (spawn.setup-custody)`;
+export const SETUP_WRITER_BUSY = `${REGISTRY_WRITER_BUSY} (spawn.setup-custody)`;
 
-export function interruptedStageLaunch(failure: string): "before-admission" | "setup" | null {
+type StageLaunchCut = "before-admission" | "setup" | "setup-writer";
+
+export function interruptedStageLaunch(failure: string): StageLaunchCut | null {
   if (failure.includes(BEFORE_ADMISSION)) return "before-admission";
   if (failure.includes(SETUP_WRITER_BUSY) && failure.includes("; exit: signal SIGKILL")) return "setup";
+  if (failure === SETUP_WRITER_BUSY || failure.startsWith(`${SETUP_WRITER_BUSY}; `)) return "setup-writer";
   return null;
 }
 
@@ -21,9 +24,9 @@ export function interruptedStageLaunchFailure(attemptError?: string | null, lane
 
 /** A setup that got as far as native exec needs confirmed cleanup of the
  * recorded processes. The disappearance of the Viewer alone proves nothing. */
-function unstartedStageProcessRefusal(receipt: SpawnReceipt, cut: "before-admission" | "setup",
+function unstartedStageProcessRefusal(receipt: SpawnReceipt, cut: StageLaunchCut,
   failure: string, reconcileCleanup: boolean): string | null {
-  if (receipt.admissionOwner && processIdentityStatus(receipt.admissionOwner) !== "dead") {
+  if (receipt.admissionOwner && (cut === "setup-writer" ? !reconcileCleanup : processIdentityStatus(receipt.admissionOwner) !== "dead")) {
     return "the original launch still has an admission owner";
   }
   const setup = receipt.hostSetup;
@@ -34,8 +37,16 @@ function unstartedStageProcessRefusal(receipt: SpawnReceipt, cut: "before-admiss
     return "native setup custody is unavailable";
   }
   if (setup.execPermitGranted) return "the original setup granted the engine permission to start";
-  if (setup.processes.some(setupProcessMayOwn)
-    || setup.phase === "executing" && (!setup.processes.length
+  if (setup.processes.some(setupProcessMayOwn)) return "native setup process cleanup is unconfirmed";
+  if (cut === "setup-writer") {
+    // While preparing, recorded processes can only be waiters. The failed
+    // receipt fences the old admission at the same writer as the exec permit.
+    if (setup.phase !== "preparing" || setup.execProcessRecorded) {
+      return "the original setup may have started a native session";
+    }
+    return null;
+  }
+  if (setup.phase === "executing" && (!setup.processes.length
       || !setup.cleanupConfirmed && (missingSetupProcess(setup) || !(reconcileCleanup && receipt.admissionOwner)))) {
     return "native setup process cleanup is unconfirmed";
   }
@@ -92,7 +103,7 @@ export async function prepublicationStageJournalProof(
   } else if (!launch || launch.operationId !== id || launch.receipt.operationId !== id
     || launch.receipt.kind !== "spawn" || launch.receipt.conversationId !== receipt.conversationId
     || !["failed", "rejected"].includes(launch.receipt.status)) return false;
-  if (cut === "setup" && (interruptedStageLaunch(launch?.receipt.reason ?? "") !== "setup"
+  if (cut !== "before-admission" && (interruptedStageLaunch(launch?.receipt.reason ?? "") !== cut
     || receipt.hostSetup?.phase === "executing" && !launch?.receipt.reason?.includes("bwrap: setting up uid map"))) return false;
   // Runtime admission files its own placeholder before the native process
   // can provide a session identity. A real session or writer always wins.
@@ -100,39 +111,50 @@ export async function prepublicationStageJournalProof(
     || session.artifactPath || session.activeTurnId || session.writerClaim || session.writerStatus
     || session.host !== "dead" || session.turn !== "idle")) return false;
 
-  const snapshot = await readRuntimeSnapshot(client, "metadata");
-  let cursor = Math.max(snapshot.retentionFloorSeq, snapshot.snapshotSeq - 4_096);
-  let beforeAdmission = cursor === 0;
-  let admitted = false;
-  let first = true;
-  for (let page = 0; page < 64 && cursor < snapshot.snapshotSeq; page++) {
-    const previous = cursor;
-    const replay = await client.events(cursor, signal);
-    if (replay.reset || !replay.events.length || signal.aborted) return false;
-    for (const event of replay.events) {
-      if (event.seq > snapshot.snapshotSeq) break;
-      if (event.seq !== cursor + 1) return false;
-      cursor = event.seq;
-      if (first) {
-        beforeAdmission ||= Date.parse(event.recordedAt) < Date.parse(receipt.createdAt);
-        first = false;
+  let proven = false;
+  // A writer can advance the retention floor after metadata is read but
+  // before the first page. Restart once from a fresh floor; admission must
+  // still be present in that retained window for the scan to prove coverage.
+  for (let window = 0; window < 2 && !proven; window++) {
+    const snapshot = await readRuntimeSnapshot(client, "metadata");
+    let cursor = snapshot.retentionFloorSeq;
+    let beforeAdmission = cursor === 0;
+    let admitted = false;
+    let first = true;
+    let reset = false;
+    while (cursor < snapshot.snapshotSeq) {
+      const previous = cursor;
+      const replay = await client.events(cursor, signal);
+      if (signal.aborted) return false;
+      if (replay.reset) { reset = true; break; }
+      if (!replay.events.length) return false;
+      for (const event of replay.events) {
+        if (event.seq > snapshot.snapshotSeq) break;
+        if (event.seq !== cursor + 1) return false;
+        cursor = event.seq;
+        if (first) {
+          beforeAdmission ||= Date.parse(event.recordedAt) < Date.parse(receipt.createdAt);
+          first = false;
+        }
+        const placeholder = !!launch && event.kind === "session-status" && (
+          event.producer.kind === "runtime-host" && event.producer.eventKey === `operation:${id}:session-placeholder`
+          || event.producer.kind === "runtime-effect" && event.producer.eventKey === `operation:${id}:spawn-${launch.receipt.status}-session-dead`);
+        const sessionEvent = event.scope.type === "session" && event.scope.id === receipt.conversationId;
+        if (sessionEvent && !placeholder
+          || (event.kind === "turn-started" || event.kind === "turn-ended") && event.payload.conversationId === receipt.conversationId
+          || event.scope.type === "operation" && event.scope.id === messageId) return false;
+        if (event.scope.type === "operation" && event.scope.id === id) {
+          if (!launch) return false;
+          if (event.producer.kind === "viewer-command"
+            && event.producer.eventKey === `operation:${receipt.conversationId}:${launch.receipt.idempotencyKey}`) admitted = true;
+        }
       }
-      const placeholder = !!launch && event.kind === "session-status" && (
-        event.producer.kind === "runtime-host" && event.producer.eventKey === `operation:${id}:session-placeholder`
-        || event.producer.kind === "runtime-effect" && event.producer.eventKey === `operation:${id}:spawn-${launch.receipt.status}-session-dead`);
-      const sessionEvent = event.scope.type === "session" && event.scope.id === receipt.conversationId;
-      if (sessionEvent && !placeholder
-        || (event.kind === "turn-started" || event.kind === "turn-ended") && event.payload.conversationId === receipt.conversationId
-        || event.scope.type === "operation" && event.scope.id === messageId) return false;
-      if (event.scope.type === "operation" && event.scope.id === id) {
-        if (!launch) return false;
-        if (event.producer.kind === "viewer-command"
-          && event.producer.eventKey === `operation:${receipt.conversationId}:${launch.receipt.idempotencyKey}`) admitted = true;
-      }
+      if (cursor === previous) return false;
     }
-    if (cursor === previous) return false;
+    if (reset) continue;
+    proven = !signal.aborted && cursor === snapshot.snapshotSeq && (launch ? admitted : beforeAdmission);
   }
-  if (signal.aborted || cursor !== snapshot.snapshotSeq || !(launch ? admitted : beforeAdmission)) return false;
+  if (!proven) return false;
   // Replay may yield while a first message or native session is recorded past
   // its watermark. Recheck the original identities before returning proof.
   const [currentLaunch, currentMessage, currentSession] = await readTarget();
