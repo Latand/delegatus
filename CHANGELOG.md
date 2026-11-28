@@ -25,8 +25,11 @@ compatibility raises the major version.
   plan from the Keys section, and eligible text turns of the voice backend run
   on the plan instead of an API key. When the plan call fails for a reason other
   than a policy denial or an ineligible plan, the same request is resent to the
-  API key and the turn shows why, but only while the call still allows it and
-  the API-key budget admits the request; a refused budget sends no key request.
+  API key, but only while the call still allows it and the API-key budget admits
+  the request; a refused budget sends no key request. Voice settings show the
+  reason for the switch to the key, and the key model's output goes through the
+  normal reply handling, which can replace it with an application reply, for
+  example when it claims a delivery that has no receipt.
   A policy denial or an ineligible plan stops the request with a blocked reply
   before any key call, so nothing is billed to the key. It stays
   off until the installation owner configures a client ID, and it is not
@@ -56,10 +59,14 @@ compatibility raises the major version.
 - **Disk and memory self-care.** Stage attempts keep their temporary files on
   disk ([#4517]). Expired scratch of stages that have no registry row is deleted
   by age and liveness, and sooner when free space runs low ([#4509]). Stray
-  entries in `/tmp` and `/var/tmp` are swept only when every write in them is
-  older than 12 hours and no process references them, and the System panel and the
-  seat's machine line warn when swap use passes 50 % or a `/tmp` held in memory
-  passes 4 GB ([#4517]).
+  entries in `/tmp` and `/var/tmp` become eligible for removal once neither
+  their contents nor their tracked metadata (modification and status-change
+  times) have changed for the stray age, 12 hours by default
+  (`LLV_TEMP_STRAY_MAX_AGE_HOURS` changes it). Age is one prerequisite: a
+  process that references an entry keeps it, and pinned entries and entries
+  under inspection hold are kept as well. The System
+  panel and the seat's machine line warn when swap use passes 50 % or a `/tmp`
+  held in memory passes 4 GB ([#4517]).
 
 ### Changed
 - **Self-update waits while startup advances.** The Viewer reports completed
@@ -70,9 +77,10 @@ compatibility raises the major version.
 - **A stage that Codex refuses as a cybersecurity risk continues.** The first
   refusal starts a fresh Codex attempt and the second moves the stage to the
   role's Claude equivalent at Opus. The count covers the stage's earlier
-  attempts in the lane. The lane parks when that move cannot run, when the
-  refused attempt's host cannot be stopped, or when newer stage activity cancels
-  the relaunch ([#4520]).
+  attempts in the lane. The lane parks when that move cannot run or when the
+  refused attempt's host cannot be stopped. Newer stage activity cancels the
+  relaunch and parks the lane only if the provider notice still applies on that
+  tick; an operator's newer turn continues in the same attempt ([#4520]).
 - **Onboarding.** While the setup dialog is open, the first-run install notice
   sits inside it, and with neither Claude nor Codex able to run, the
   orchestrator step says "Connect Claude or Codex first." with a link to
@@ -121,9 +129,12 @@ compatibility raises the major version.
   restarted only when its current container logs show the fence failure and a
   fresh request to it still answers 500; otherwise it is left running. A
   container whose identity cannot be verified stops that rollback ([#4587]).
-- **Stage launches survive a deploy.** A launch interrupted before admission is
-  retired by one `retry-stage` action and a fresh attempt starts, provided it
-  never reached native setup and its admission owner is gone ([#4548]).
+- **Stage launches survive a deploy.** For a launch interrupted before runtime
+  admission, one `retry-stage` action starts a fresh attempt only with durable
+  evidence that the original launch never started: native setup never began, its
+  admission owner is gone and that evidence is still retained. When the evidence
+  is missing, for example after the journal was compacted, `retry-stage` refuses
+  and keeps the original launch ([#4548]).
   A launch whose publication reply was lost is recovered from its durable
   receipt ([#4198]). Provisioning keeps a due retry's remaining time through
   disk, repository and pool holds and controller restarts ([#4460]), and installs
