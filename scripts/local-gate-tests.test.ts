@@ -1,4 +1,4 @@
-import { appendOwnershipFailure, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, parseReport, path, readFileSync, root, roots, source, spawnSync, spyOn, symlinkSync, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
+import { appendOwnershipFailure, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, observedJUnitFailures, parseReport, path, readFileSync, root, roots, runnerAbortIdentity, source, spawnSync, spyOn, symlinkSync, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
 import { chmodSync, existsSync, rmSync } from "node:fs";
 import { GATE_TASKS_MAX } from "./gate-tasks";
 import { BudgetExhausted, comparatorEnding, comparisonFileWorkers, comparisonPhaseBudgetMs, confirmedFileCleanup, confirmFailures } from "./local-gate-tests";
@@ -61,6 +61,30 @@ test("a new failure blocks by file and full test identity", async () => {
   expect(f.logs.at(-1)).toContain("1 new failures, 0 pre-existing failures");
   const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", f.base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
   expect(cli.status).toBe(1); expect(cli.stdout).toContain("NEW example.test.ts");
+});
+
+test("JUnit assertion matching retains failure type, message, and origin", () => {
+  const report = (type: string, message: string, line: number) => `<testsuites tests="1" failures="1"><testsuite><testcase classname="suite" name="same test" file="example.test.ts"><failure type="${type}" message="${message}">Error: ${message}\n    at fault (/checkout/example.test.ts:${line}:2)</failure></testcase></testsuite></testsuites>`;
+  const base = observedJUnitFailures(report("Error", "inherited invariant", 8), "example.test.ts", "/checkout", "full");
+  const different = observedJUnitFailures(report("RangeError", "candidate invariant", 12), "example.test.ts", "/checkout", "full");
+  const matching = observedJUnitFailures(report("Error", "inherited invariant", 8), "example.test.ts", "/checkout", "full");
+  const run = (failures: TestSite[]): TestRun => ({ failures, passed: [], elapsedMs: 0, completed: ["example.test.ts"] });
+  expect(compareTests(run(base), run(different)).introduced).toHaveLength(1);
+  expect(compareTests(run(base), run(matching)).preexisting).toHaveLength(1);
+  expect(observedJUnitFailures(report("Error", "timed assertion", 9), "example.test.ts", "/checkout", "full")[0]?.provenance).toContain("timed assertion");
+  expect(observedJUnitFailures(report("Error", "before timeout", 9).replace("</testsuites>", ""), "example.test.ts", "/checkout", "full")).toHaveLength(1);
+});
+
+test("runner abort identity ignores passing-case timings and retains raw evidence", () => {
+  expect(runnerAbortIdentity("✓ prior passing test [130ms]\nError: inherited invariant")).toBe(runnerAbortIdentity("✓ prior passing test [40ms]\nError: inherited invariant"));
+  expect(runnerAbortIdentity("Error: inherited invariant")).not.toBe(runnerAbortIdentity("Error: candidate invariant"));
+  const base: TestSite = { file: "example.test.ts", suite: "", name: "<runner error> runner did not finish (2): prior passing test 130 ms; inherited invariant", kind: "error", identity: "inherited invariant" };
+  const same: TestSite = { ...base, name: "<runner error> runner did not finish (2): prior passing test 40 ms; inherited invariant" };
+  const different: TestSite = { ...base, name: "<runner error> runner did not finish (2): prior passing test 40 ms; candidate invariant", identity: "candidate invariant" };
+  const run = (site: TestSite): TestRun => ({ failures: [site], passed: [], elapsedMs: 0, completed: [] });
+  expect(compareTests(run(base), run(same)).preexisting).toHaveLength(1);
+  expect(compareTests(run(base), run(different)).introduced).toHaveLength(1);
+  expect(same.name).toContain("40 ms");
 });
 
 test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(

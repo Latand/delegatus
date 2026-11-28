@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
-import { appendOwnershipFailure, compareTests, confirmFailures, FLAKY_RERUNS, FLAKY_BUDGET_MS, parseReport, touchedTests, type TestSite, type TestRun } from "./local-gate-tests";
+import { appendOwnershipFailure, compareTests, confirmFailures, FLAKY_RERUNS, FLAKY_BUDGET_MS, observedJUnitFailures, parseReport, runnerAbortIdentity, touchedTests, type TestSite, type TestRun } from "./local-gate-tests";
 import { gateTemporaryRoot, isolatedEnvironment } from "./local-gate";
 import { fixtureCheckAdmissionEnv } from "./local-gate.fixture";
 
@@ -61,4 +61,4 @@ ${message === null ? "" : `describe("broken", () => { test("inner", () => {}); t
 const cliAt = (f: ReturnType<typeof fixture>, base: string, files = ["./example.test.ts"]) => spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, ...files], { cwd: f.dir, env: f.env, encoding: "utf8" });
 const SAME_WAY = "(the base run of this file is broken the same way)";
 
-export { appendOwnershipFailure, betweenTests, cliAt, compareTests, confirmFailures, cpSync, createServer, execFileSync, expect, fixture, FLAKY_BUDGET_MS, FLAKY_RERUNS, gateTemporaryRoot, mkdirSync, mkdtempSync, parseReport, path, readFileSync, rmSync, root, roots, SAME_WAY, scheduledFixture, scheduledSource, source, spawn, spawnSync, spyOn, symlinkSync, test, type TestRun, type TestSite, touchedTests, writeFileSync };
+export { appendOwnershipFailure, betweenTests, cliAt, compareTests, confirmFailures, cpSync, createServer, execFileSync, expect, fixture, FLAKY_BUDGET_MS, FLAKY_RERUNS, gateTemporaryRoot, mkdirSync, mkdtempSync, observedJUnitFailures, parseReport, path, readFileSync, rmSync, root, roots, runnerAbortIdentity, SAME_WAY, scheduledFixture, scheduledSource, source, spawn, spawnSync, spyOn, symlinkSync, test, type TestRun, type TestSite, touchedTests, writeFileSync };

@@ -83,6 +83,16 @@ test("a red branch with an incomplete main sample fails closed", async () => {
   await expect(f.run()).rejects.toThrow("baseline: example.test.ts");
 });
 
+test("an unrelated candidate diagnostic cannot excuse a persistent aborted baseline", async () => {
+  const f = fixture("console.error('base-only abort'); process.exit(2);");
+  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
+import { existsSync, writeFileSync } from "node:fs";
+const marker = ${JSON.stringify(path.join(f.dir, "head-sample"))};
+const first = !existsSync(marker); writeFileSync(marker, "seen");
+test("initialization diagnostic", () => expect(first).toBe(false));`);
+  await expect(f.run()).rejects.toThrow(/baseline: example\.test\.ts|incomplete runner|runner did not finish/);
+});
+
 test("a red branch samples only failing files and names only failing assertions", async () => {
   const f = fixture('import { test, expect } from "bun:test"; test("red", () => expect(false).toBe(true)); test("unrelated", () => {});');
   writeFileSync(path.join(f.dir, "good.test.ts"), "process.exit(0);");
