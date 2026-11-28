@@ -107,12 +107,17 @@ beforeEach(async () => {
 afterEach(async () => { savePipelines([]); for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true }); });
 
 test("another project's caller replaying a review read under the same key learns nothing of it", async () => {
-  const published = await as(CAPABILITY.a, async () => service().callTool("publish_prototype_review", await input("publish-a", "task-a")));
-  expect(published).toMatchObject({ ok: true, taskId: "task-a" });
+  const publication = await input("publish-a", "task-a");
+  const published = await as(CAPABILITY.a, () => service().callTool("publish_prototype_review", publication));
+  const reviewId = rounds("task-a")[0]!.id;
+  expect(published).toMatchObject({ ok: true, taskId: "task-a", reviewId });
+  expect(await as(CAPABILITY.a, () => service().callTool("publish_prototype_review", publication)))
+    .toMatchObject({ ok: true, replayed: true, reviewId });
   const decided = await reviewPOST(request("/api/tasks/task-a/prototypes", { reviewId: published.reviewId, chosen: [1], comment: "Private comment of project A" }, { cookie: `llv_operator=${soloBrowserSession()}` }), "task-a", world());
   expect(decided.status).toBe(200);
   const args = { clientRequestId: "read-review", taskId: "task-a" };
   const first = await as(CAPABILITY.a, () => service().callTool("read_prototype_review", args));
+  expect(first).toMatchObject({ ok: true, rounds: [{ id: reviewId }] });
   expect(JSON.stringify(first)).toContain("Private comment of project A");
 
   // A new MCP service over the reopened receipt store, as another agent's process would be.
@@ -125,7 +130,7 @@ test("another project's caller replaying a review read under the same key learns
 
   // The caller that read it gets the same answer again.
   const again = await as(CAPABILITY.a, () => service().callTool("read_prototype_review", args));
-  expect(again).toMatchObject({ ok: true, replayed: true });
+  expect(again).toMatchObject({ ok: true, replayed: true, rounds: [{ id: reviewId }] });
   expect(JSON.stringify(again)).toContain("Private comment of project A");
 });
 

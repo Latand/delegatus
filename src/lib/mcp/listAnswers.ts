@@ -51,7 +51,8 @@ export function changedFieldNames(before: Map<string, string | undefined>, after
 
 export function taskAcknowledgement(task: BoardTask, args: Record<string, unknown>, fields: string[]) {
   const full = fullAnswer(args);
-  const { prototypeReviews: _reviews, prototypeReviewReplica: _replica, prototypeReview: _summary, ...publicTask } = task;
+  const { prototypeReviews: _reviews, prototypeReviewReplica: _replica, prototypeReview: _summary,
+    prototypeReviewEvictions: _evictions, prototypeReviewHistoryTruncated: _historyTruncated, ...publicTask } = task;
   return {
     taskId: task.id, revision: taskRevision(task), task: full ? publicTask : compactTask(task),
     changedFields: fields,

@@ -542,7 +542,7 @@ export function createTask(
     return boardFullError("project");
   }
 
-  const holdError = validateTaskHoldInput(input.hold);
+  const holdError = validateTaskHoldInput(input.hold, "hold", (steps.steps ?? []).map(step => step.id));
   if (holdError) return holdError;
   const hold = readTaskHold(input.hold ?? (input.status === "blocked" ? { kind: "unstated" } : undefined),
     now, deps.actor ?? "operator", undefined, deps.conversationId, notes);
@@ -753,6 +753,11 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     if (!status) return { ok: false, error: "invalid task status", status: 400 };
     patch.status = status;
   }
+  if (Object.hasOwn(input, "steps")) {
+    const steps = readTaskSteps(input.steps, now, options.actor ?? "operator", options.conversationId, task.steps, notes);
+    if (!steps.ok) return steps;
+    patch.steps = steps.steps;
+  }
   const restoringHold = Object.hasOwn(input, "restoreHold");
   const writingHold = Object.hasOwn(input, "hold");
   const ownerColumn = (): TaskStatus => task.assignments.some(a => ["delivered", "spawning", "handoff", "linked"].includes(a.state)) ? "assigned" : "inbox";
@@ -768,7 +773,8 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     if (patch.status === "blocked" && (!patch.hold || !(holdParks(patch.hold) || hasCurrentDecision))) patch.status = ownerColumn();
   }
   if (writingHold) {
-    const holdError = validateTaskHoldInput(input.hold);
+    const resultingSteps = Object.hasOwn(patch, "steps") ? patch.steps : task.steps;
+    const holdError = validateTaskHoldInput(input.hold, "hold", (resultingSteps ?? []).map(step => step.id));
     if (holdError) return holdError;
     patch.hold = readTaskHold(input.hold, now, options.actor ?? "operator", task.hold, options.conversationId, notes);
     // A new operator action must not inherit the age of a form already answered.
@@ -795,11 +801,6 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     } else if (writingHold && !patch.status && task.status === "blocked") {
       patch.status = ownerColumn();
     }
-  }
-  if (Object.hasOwn(input, "steps")) {
-    const steps = readTaskSteps(input.steps, now, options.actor ?? "operator", options.conversationId, task.steps, notes);
-    if (!steps.ok) return steps;
-    patch.steps = steps.steps;
   }
   if ((patch.status ?? task.status) === "done" ||
     (patch.status && patch.status !== "blocked" && !Object.hasOwn(patch, "hold"))) patch.hold = undefined;
