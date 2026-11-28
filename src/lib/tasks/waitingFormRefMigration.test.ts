@@ -11,7 +11,8 @@ import * as durability from "@/lib/state/durability";
 import { readStateCollectionRows } from "@/lib/state/sqliteStateStore";
 import * as ownership from "@/lib/stateOwnership";
 import { seatRoundLookup } from "./holdEvidence";
-import { loadTasksFile, prepareTaskRows, saveTasksFile } from "./store";
+import { taskRevision } from "./revision";
+import { isTask, loadTasksFile, prepareTaskRows, saveTasksFile } from "./store";
 import type { BoardTask } from "./types";
 import { migrateWaitingFormRefsAtStartup, WAITING_FORM_REF_MIGRATION } from "./waitingFormRefMigration";
 import { waitingRoute, waitingRouteIndex } from "./waitingRoute";
@@ -63,15 +64,18 @@ test("startup repairs seven abbreviated Waiting cards from the persisted forms a
   expect(after.migrations?.[WAITING_FORM_REF_MIGRATION]).toBeDefined();
   expect(after.tasks.map(task => task.hold?.ref)).toEqual(roundsByCard.map(round => round.id));
   for (const [index, task] of after.tasks.entries()) {
-    expect(task.hold).toEqual({ ...before[index]!.hold, ref: roundsByCard[index]!.id });
-    expect(task.updatedAt).toBe(before[index]!.updatedAt);
-    expect(task.revision).not.toBe(before[index]!.revision);
+    const original = before[index];
+    if (!original?.hold) throw new Error(`missing original hold for ${task.id}`);
+    expect(task.hold).toEqual({ ...original.hold, ref: roundsByCard[index]!.id });
+    expect(task.updatedAt).toBe(original.updatedAt);
+    expect(taskRevision(task)).not.toBe(taskRevision(original));
     expect(route(after.tasks, task)).toEqual({ owner: "operator", rule: "operator-hold" });
   }
   expect(backupNames()).toHaveLength(1);
-  const backup = readStateCollectionRows(path.join(backupDir(), backupNames()[0]!), "tasks") as Array<BoardTask | { name: string }>;
-  expect(backup.filter(row => "hold" in row).map(row => row.hold?.ref)).toEqual(cards.map(task => task.hold?.ref));
-  expect(backup.some(row => "name" in row && row.name === WAITING_FORM_REF_MIGRATION)).toBe(false);
+  const backup = readStateCollectionRows(path.join(backupDir(), backupNames()[0]!), "tasks");
+  if (!backup) throw new Error("missing task collection in backup");
+  expect(backup.filter(isTask).map(row => row.hold?.ref)).toEqual(cards.map(task => task.hold?.ref));
+  expect(backup.some(row => row !== null && typeof row === "object" && "name" in row && row.name === WAITING_FORM_REF_MIGRATION)).toBe(false);
 
   await startWorker();
   expect(loadTasksFile()).toEqual(after);
@@ -143,8 +147,8 @@ test("startup refusal and backup failure both leave the old hold and migration r
   insertSeatRound(round);
   save([card("waiting", prefix("9"))]);
   const before = loadTasksFile();
-  const guard = spyOn(ownership, "assertStateStartupMutation").mockImplementation((directory, step) => {
-    throw new ownership.StateStartupMutationRefused(step, directory, {});
+  const guard = spyOn(ownership, "assertStateStartupMutation").mockImplementation((directory, step, env = process.env) => {
+    throw new ownership.StateStartupMutationRefused(step, directory, env);
   });
   try {
     await expect(migrateWaitingFormRefsAtStartup(RUN_AT)).rejects.toBeInstanceOf(ownership.StateStartupMutationRefused);
