@@ -1097,7 +1097,7 @@ linuxInstall.each([
       let checkoutVerifiedBeforeApply: true | undefined;
       let receiptHeld = false;
       let retainedWorkspaceModulesInode: bigint | undefined;
-      let installsAtWorkspaceRemoval: number | undefined;
+      let installsAtWorkspaceRemoval = 0;
       const workspaceProbe = path.join(lane.worktreeDir, "packages", "fixture", "node_modules", ".receipt-probe");
       const replace = () => {
         fs.renameSync(target, target + ".previous");
