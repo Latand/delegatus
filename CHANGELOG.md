@@ -59,8 +59,9 @@ compatibility raises the major version.
 - **Disk and memory self-care.** Stage attempts keep their temporary files on
   disk ([#4517]). Expired scratch of stages that have no registry row is deleted
   by age and liveness, and sooner when free space runs low ([#4509]). Stray
-  entries in `/tmp` and `/var/tmp` become eligible for removal once nothing in
-  them has been written for the stray age, 12 hours by default
+  entries in `/tmp` and `/var/tmp` become eligible for removal once neither
+  their contents nor their tracked metadata (modification and status-change
+  times) have changed for the stray age, 12 hours by default
   (`LLV_TEMP_STRAY_MAX_AGE_HOURS` changes it). Age is one prerequisite: a
   process that references an entry keeps it, and pinned entries and entries
   under inspection hold are kept as well. The System
