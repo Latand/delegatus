@@ -638,7 +638,7 @@ function gateJobs(f: ReturnType<typeof fixture>) {
   const marker = (name: string) => path.join(f.dir, name);
   const ready = (name: string) => fs.existsSync(marker(`${name}-ready`));
   const release = (name: string) => fs.writeFileSync(marker(`${name}-release`), "");
-  const hold = (name: string, cap: number, extraEnv?: NodeJS.ProcessEnv) => run([
+  const hold = (name: string, cap: number, extraEnv?: Partial<NodeJS.ProcessEnv>) => run([
     "scripts/gate-slot.sh", "bash", "-c", 'touch "$1"; while [[ ! -f "$2" ]]; do sleep 0.02; done',
     "gate-holder", marker(`${name}-ready`), marker(`${name}-release`),
   ], process.cwd(), { ...f.env, LLV_GATE_SLOTS: String(cap), ...extraEnv });
