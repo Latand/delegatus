@@ -775,3 +775,12 @@ line…» runs the fixture with five tasks changed to the shapes above at 390, 1
 1200 and 1440 px, in both languages and themes, and frames the closed and open
 groups, the waiting and live rows expanded, a running stage, 6 hours, 3 days and
 1 week, and the paged and returned window.
+
+## 21. Revised by the work-truth change (2026-11-28)
+
+`docs/design/board-timeline-work-truth.md` revises two statements of §20. F2: a
+settled attempt is no longer one segment from its start to its end; thick shapes are
+drawn only where the transcript's turns ran, and the stage row's lifecycle is the thin
+line. F5: the work-time read answers from the registry and the conversation roots with
+no filesystem scan, in batches, and also carries each task's first start, which the
+chart uses in place of the earliest attempt in the board payload.

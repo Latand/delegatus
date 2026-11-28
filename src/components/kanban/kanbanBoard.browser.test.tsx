@@ -1295,6 +1295,8 @@ async function managerRecords(lang: "en" | "uk", mutate?: (spec: ManagerSpec) =>
   const tasks: BoardTask[] = [], pipelines: Pipeline[] = [], files: FileEntry[] = [];
   /** What each task's records say about when its work ran, for the expectations. */
   const truth: Record<string, { startMs: number | null; segments: { startMs: number; endMs: number | null }[] }> = {};
+  /** The turn windows each recorded conversation holds, as the work-time route answers them: thick segments are drawn from these and from observed turns only. */
+  const windows: Record<string, Array<[number, number | null]>> = {};
   const stageIds = ["builder", "reviewer", "fix"];
   const workingFile = (id: string, ago: number, extra: Partial<FileEntry> = {}): FileEntry => ({ path: `/fixture/${id}.jsonl`, conversationId: id, project: "atlas", projectName: "Atlas",
     root: "codex-sessions", name: `${id}.jsonl`, title: id, kind: "session", fmt: "codex", parent: null, engine: "claude", model: "fable", mtime: MANAGER_NOW / 1000, size: 100,
@@ -1340,8 +1342,16 @@ async function managerRecords(lang: "en" | "uk", mutate?: (spec: ManagerSpec) =>
         if (started) {
           const end = running ? null : spec.stopped && index === 3 ? MANAGER_NOW - (begin - 0.25) * 3_600_000 : completed ? MANAGER_NOW - (begin - minutes / 60) * 3_600_000 : null;
           const startMs = MANAGER_NOW - begin * 3_600_000;
-          // A running attempt with no working file is waiting: only its start is evidenced. One whose turn ended works up to that turn's end.
-          truth[id]!.segments.push({ startMs, endMs: running ? !spec.working ? null : spec.working === "stage-ended" ? MANAGER_NOW - 12 * 60_000 : MANAGER_NOW : spec.stopped && index === 3 ? MANAGER_NOW - (begin - 0.25) * 3_600_000 : end });
+          // A running attempt with no working file is waiting: only its start is evidenced. One whose turn ended works within that turn;
+          // a settled attempt holds one turn across its whole lifecycle in its transcript, so its segment is that span.
+          const turnStart = spec.working === "stage-ended" ? MANAGER_NOW - 0.4 * 3_600_000 : startMs;
+          const segmentEnd = running ? !spec.working ? null : spec.working === "stage-ended" ? MANAGER_NOW - 12 * 60_000 : MANAGER_NOW : spec.stopped && index === 3 ? MANAGER_NOW - (begin - 0.25) * 3_600_000 : end;
+          truth[id]!.segments.push({ startMs: running && spec.working ? turnStart : startMs, endMs: segmentEnd });
+          if (!running && segmentEnd !== null) {
+            const conversationId = `mgr-conv-${spec.n}-${stageIndex}-${attempt.n}`;
+            attempt.conversationId = conversationId;
+            windows[conversationId] = [[startMs, segmentEnd]];
+          }
           truth[id]!.startMs = Math.min(truth[id]!.startMs ?? Infinity, startMs);
         }
         if (running && spec.working) {
@@ -1371,7 +1381,15 @@ async function managerRecords(lang: "en" | "uk", mutate?: (spec: ManagerSpec) =>
       }
     }
   }
-  return { payload: { ...filesReadSummary([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: MANAGER_NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, truth };
+  return { payload: { ...filesReadSummary([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: MANAGER_NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, truth, windows };
+}
+/** The work-time route over a manager fixture: each task's first start from its records and each recorded conversation's turn windows. */
+function managerWorkRoute(current: { truth: Record<string, { startMs: number | null }>; windows: Record<string, Array<[number, number | null]>> }) {
+  return (request: Request) => {
+    const params = new URL(request.url).searchParams;
+    const work = Object.fromEntries(params.getAll("conversationId").map(id => [id, current.windows[id] ? { windows: current.windows[id], lastRecordAt: MANAGER_NOW, complete: true } : null]));
+    return Response.json({ work, tasks: Object.fromEntries(params.getAll("taskId").map(id => [id, { firstStartedAtMs: current.truth[id]?.startMs ?? null }])) });
+  };
 }
 
 describe("board timeline manager view", () => {
@@ -1422,7 +1440,7 @@ describe("board timeline manager view", () => {
     const out = path.join(os.tmpdir(), `llv-manager-${process.pid}`); fs.mkdirSync(out, { recursive: true });
     const evidence = evidenceDirectory(); fs.mkdirSync(evidence, { recursive: true });
     let current = await managerRecords("en");
-    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(current.payload), "/api/tasks": () => Response.json({ tasks: current.payload.tasks }) });
+    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(current.payload), "/api/tasks": () => Response.json({ tasks: current.payload.tasks }), "/api/board/work-time": (request: Request) => managerWorkRoute(current)(request) });
     const fd = process.platform === "linux" ? fs.openSync(out, "r") : null;
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], ...(fd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${fd}` } }) });
     const readings: unknown[] = [];
@@ -1533,9 +1551,9 @@ describe("board timeline manager view", () => {
             check(JSON.stringify(rows.filter(row => row.groupRow).map(row => [row.groupRow, row.expanded])) === JSON.stringify([["needs-you", "0"], ["still", "0"]]), `${tag}: groups on fresh storage ${JSON.stringify(rows.filter(row => row.groupRow).map(row => [row.groupRow, row.expanded]))}`);
             const header = await chart.locator("[data-timeline-count]").innerText();
             check(header.includes(t("kanban.columnWorking", { count: green })) && header.includes(t("timeline.needsCount", { count: 6 })) && header.includes(t("timeline.stillCount", { count: 14 })), `${tag}: header «${header}»`);
-            // The count of overdue tasks and the greatest lateness sit in the header, whatever is folded (the two overdue tasks are 96 h and 92 h late).
+            // The count of overdue tasks and the greatest lateness stand on the closed group's own line (the two overdue tasks are 96 h and 92 h late); the header does not repeat them.
             const overdueWords = t("timeline.group.overdue", { count: 2, duration: days(96) });
-            check(header.includes(overdueWords), `${tag}: header lacks «${overdueWords}»: «${header}»`);
+            check(!header.includes(overdueWords), `${tag}: header repeats «${overdueWords}»: «${header}»`);
             check(lang === "uk" || ((await page.locator("body").innerText()).match(/need(s)? you/gi)?.length ?? 0) <= 1, `${tag}: «needs you» is on the screen twice`);
             check(Number(await chart.locator("[data-timeline-count]").getAttribute("data-working")) === green, `${tag}: the header's working number differs from the kanban's ${green}`);
             const closedStill = rows.find(row => row.groupRow === "still")!;
@@ -1710,7 +1728,7 @@ describe("board timeline manager view", () => {
           : spec.n === 26 ? { ...spec, agent: 0.5 + 39 / 3600 }
             : spec.n === 27 ? { ...spec, startUnknown: true } : spec;
     let current = await managerRecords("en", mutate);
-    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(current.payload), "/api/tasks": () => Response.json({ tasks: current.payload.tasks }) });
+    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(current.payload), "/api/tasks": () => Response.json({ tasks: current.payload.tasks }), "/api/board/work-time": (request: Request) => managerWorkRoute(current)(request) });
     const fd = process.platform === "linux" ? fs.openSync(out, "r") : null;
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], ...(fd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${fd}` } }) });
     const readings: unknown[] = [];
@@ -1768,11 +1786,14 @@ describe("board timeline manager view", () => {
                 const notes = [...document.querySelectorAll<HTMLElement>(".bt-overdue-note")].map(note => ({ text: note.textContent ?? "", color: getComputedStyle(note).color, weight: getComputedStyle(note).fontWeight }));
                 return { danger, due: due ? getComputedStyle(due).color : null, notes };
               });
-              check(ink.notes.length >= 1, `${tag}-${state}: no overdue note on screen`);
+              // The lateness is on screen once: a closed group's note, or the overdue row's own words once the group is open.
+              check(ink.notes.length >= 1 || ink.due !== null, `${tag}-${state}: neither an overdue note nor an overdue row on screen`);
               for (const note of ink.notes) {
                 check(note.color === ink.danger && (ink.due === null || note.color === ink.due), `${tag}-${state}: note «${note.text}» is ${note.color}, danger ${ink.danger}, due word ${ink.due}`);
                 check(!note.text.includes(" · до "), `${tag}-${state}: ambiguous maximum in «${note.text}»`);
-                check(note.text.includes(t("timeline.group.overdue", { count: 0, duration: "" }).split("·")[1]!.trim().split(" ")[0]!), `${tag}-${state}: note «${note.text}» lacks the maximum word`);
+                // One overdue task reads «by 18 h»; several read «up to …»: the wording follows the count the note itself states.
+                const count = Number(note.text.match(/\d+/)?.[0] ?? NaN);
+                check(note.text.includes(t("timeline.group.overdue", { count, duration: "" }).split("·")[1]!.trim().split(" ")[0]!), `${tag}-${state}: note «${note.text}» lacks the wording for ${count}`);
               }
               return ink.notes.map(note => note.text);
             };
@@ -1797,7 +1818,7 @@ describe("board timeline manager view", () => {
             // 1. Fresh storage: collapsed, groups closed.
             let rows = await readRows(page);
             const notesClosed = await noteInk("default");
-            check(notesClosed.length >= 3, `${tag}-default: ${notesClosed.length} overdue notes, the header and two closed groups expected`);
+            check(notesClosed.length === 2, `${tag}-default: ${notesClosed.length} overdue notes, the two closed groups expected (the header carries none)`);
             await noSeconds("default");
             const r27 = rowsOf(rows, 27), r26 = rowsOf(rows, 26);
             check(r27.since === t("timeline.startUnknown") && r27.line === 0 && r27.segments === 0, `${tag}-default: task 27 reads «${r27.since}», line ${r27.line}, segments ${r27.segments}`);
@@ -1930,7 +1951,7 @@ describe("board timeline manager view", () => {
     const out = path.join(os.tmpdir(), `llv-density-${process.pid}`); fs.mkdirSync(out, { recursive: true });
     const evidence = evidenceDirectory(); fs.mkdirSync(evidence, { recursive: true });
     let current = await managerRecords("en");
-    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(current.payload), "/api/tasks": () => Response.json({ tasks: current.payload.tasks }) });
+    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(current.payload), "/api/tasks": () => Response.json({ tasks: current.payload.tasks }), "/api/board/work-time": (request: Request) => managerWorkRoute(current)(request) });
     const fd = process.platform === "linux" ? fs.openSync(out, "r") : null;
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], ...(fd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${fd}` } }) });
     const result: Record<string, { rows: number; taskRows: number; taskMedian: number; taskMax: number; head: number; chartHeight: number; tall?: string[] }> = {};
@@ -2038,11 +2059,15 @@ describe("board timeline attempt rows: open the conversation, show real working 
       "/api/files": () => Response.json(current.payload),
       "/api/tasks": () => Response.json({ tasks: current.payload.tasks }),
       "/api/board/work-time": (request: Request) => {
-        const id = new URL(request.url).searchParams.get("conversationId") ?? "";
-        asked.push(id);
-        const spec = ATTEMPTS.find(candidate => conversationOf(candidate.n) === id);
-        const work = spec?.turns ? { windows: spec.turns.map(([from, to]) => [ago(from), to === null ? null : ago(to)]), lastRecordAt: NOW, complete: true } : null;
-        return Response.json({ work: { [id]: work } });
+        // The chart batches a step's attempts and its tasks into one request.
+        const params = new URL(request.url).searchParams;
+        const answer: Record<string, unknown> = {};
+        for (const id of params.getAll("conversationId")) {
+          asked.push(id);
+          const spec = ATTEMPTS.find(candidate => conversationOf(candidate.n) === id);
+          answer[id] = spec?.turns ? { windows: spec.turns.map(([from, to]) => [ago(from), to === null ? null : ago(to)]), lastRecordAt: NOW, complete: true } : null;
+        }
+        return Response.json({ work: answer, tasks: Object.fromEntries(params.getAll("taskId").map(id => [id, { firstStartedAtMs: ago(54) }])) });
       },
     });
     const fd = process.platform === "linux" ? fs.openSync(out, "r") : null;
@@ -2135,7 +2160,7 @@ describe("board timeline attempt rows: open the conversation, show real working 
               return { text: node.textContent ?? "", whole: box.left >= host.left - 0.5 && box.right <= host.right + 0.5 && box.right <= window.innerWidth && box.bottom <= window.innerHeight + 0.5 };
             });
             check(legendRead.text === t("timeline.legend"), `${tag}: legend «${legendRead.text}»`);
-            check(legendRead.text.includes(lang === "uk" ? "товста лінія — етапи йшли (календарний час)" : "Thick line: stages ran (calendar time)"), `${tag}: legend does not name the thick task segment`);
+            check(legendRead.text.includes(lang === "uk" ? "товста — агент працював (його ходи)" : "Thick: the agent worked (its turns)"), `${tag}: legend does not name the thick task segment`);
             check(legendRead.whole, `${tag}: legend cut by an edge`);
             await legend.screenshot({ path: path.join(evidence, `${tag}-legend.png`) });
             readings.push({ name: tag, rows, legend: legendRead, failures: geometry.failures });
@@ -2151,6 +2176,172 @@ describe("board timeline attempt rows: open the conversation, show real working 
             await page.waitForFunction(id => document.body.outerHTML.includes(id), conversationOf(11));
             await page.waitForTimeout(600);
             await page.screenshot({ path: path.join(evidence, `${tag}-opened-live.png`) });
+          } catch (error) {
+            failures.push(`${tag}: ${error instanceof Error ? error.message : String(error)}`);
+          } finally { await context.close(); }
+        }
+      }
+      fs.writeFileSync(path.join(evidence, "readings.json"), JSON.stringify(readings, null, 1));
+    } finally {
+      await browser.close(); if (fd !== null) fs.closeSync(fd); served.stop();
+    }
+    expect(failures).toEqual([]);
+  }, 900_000);
+});
+
+/*
+ * Thick only where an agent's turns ran (docs/design/board-timeline-work-truth.md §11, cases 25-31). One working
+ * task holds a 25-hour fix attempt with two 20-minute turns, a standing overdue task slipped 15 times, a task
+ * slipped once, and a live task whose lanes are all archived (the work-time route answers its first start).
+ */
+describe("board timeline work truth: thick segments are turns, the start is stable, slips and lateness read", () => {
+  const NOW = Date.parse("2026-11-28T12:00:00Z");
+  const H = 3_600_000, MIN = 60_000;
+  const ago = (hours: number) => NOW - hours * H;
+  const FIRST_START = ago(15 * 24);
+  const TURNS: Array<[number, number]> = [[ago(20), ago(20) + 20 * MIN], [ago(5), ago(5) + 20 * MIN]];
+
+  async function records(lang: "en" | "uk") {
+    const { buildPipeline } = await import("@/lib/pipelines/store");
+    const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
+    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const role = { roleId: "builder" as const };
+    const resolved = resolvePipelineRole({ role, engine: "codex", model: "gpt-6.2-astra", effort: "high", access: "read-write" }, "run", pipelineRoleLookup);
+    if (!resolved.role) throw new Error(resolved.error);
+    const lane = (id: string, taskId: string, state: Pipeline["state"], attempts: Array<{ n: number; from: number; to: number | null }>) => {
+      const built = buildPipeline({ id, task: id, taskIds: [taskId], project: "atlas", repoDir: "/fixture/atlas", srcPath: null, srcConversationId: null, now: iso(ago(30)),
+        stages: [{ id: "fix", kind: "run", role, effectiveRole: resolved.role!, next: null, prompt: "{{task}}" }] });
+      built.state = state; built.createdAt = iso(ago(30));
+      built.cursor = state === "running" ? { stageId: "fix", state: "running", input: null, activatedBy: null } : null;
+      for (const spec of attempts) built.runs[0]!.attempts.push({ n: spec.n, state: spec.to === null ? "running" : "passed", effectiveRole: structuredClone(resolved.role!), launchId: null, conversationId: `conversation_${id}_${spec.n}`, sessionId: null,
+        agentPath: `/fixture/${id}-${spec.n}.jsonl`, paneId: null, flowId: null, startedAt: iso(spec.from), completedAt: spec.to === null ? null : iso(spec.to), input: null, output: null, activatedBy: null, verdict: null, error: null } as never);
+      return built;
+    };
+    const member = (id: string, since: number) => ({ path: `/fixture/${id}.jsonl`, conversationId: `conversation_${id}`, project: "atlas", projectName: "Atlas", root: "codex-sessions", name: `${id}.jsonl`, title: id, kind: "session", fmt: "codex",
+      parent: null, engine: "codex", model: "gpt-6.2-astra", mtime: NOW / 1000, size: 100, proc: "running", activity: "live", pendingQuestion: null, waitingInput: null,
+      lastTurn: { startedAt: since, endedAt: null }, agentActivity: { lastRecordAt: NOW, checking: false, check: null } }) as unknown as FileEntry;
+    const task = (id: string, extra: Record<string, unknown>, file?: FileEntry) => ({ id, project: "atlas", text: `${lang === "uk" ? "Завдання" : "Task"} ${id}`, status: "assigned", placement: "unplaced", createdAt: iso(ago(16 * 24)), updatedAt: iso(ago(1)),
+      dueTz: "UTC", assignments: file ? [{ path: file.path, conversationId: file.conversationId, panePid: null, state: "linked", error: null, at: iso(ago(1.5)) }] : [], ...extra }) as unknown as BoardTask;
+    const working = member("working", ago(1.4)), live = member("live", ago(0.2));
+    const tasks = [
+      task("working", { dueAt: iso(NOW + 8 * H) }, working),
+      task("standing", { dueAt: iso(NOW - 18 * H - 6 * MIN), dueHistory: { slips: 15 } }),
+      task("once", { dueAt: iso(NOW + 30 * H), dueHistory: { slips: 1 } }),
+      task("live", { dueAt: iso(NOW + 40 * H) }, live),
+    ];
+    const lanes = [
+      lane("working", "working", "running", [{ n: 4, from: ago(26), to: ago(1) }, { n: 5, from: ago(1.5), to: null }]),
+      lane("standing", "standing", "paused", [{ n: 1, from: ago(30), to: ago(6) }]),
+      lane("once", "once", "paused", [{ n: 1, from: ago(10), to: ago(8) }]),
+    ];
+    return { payload: { ...filesReadSummary([], lanes), files: [working, live], tasks, pipelines: lanes, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 2, smt: NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } } };
+  }
+
+  browserTest("collapsed rows draw only turns, the stage line is thin, the live start survives a reload, slips and lateness read, and day lines stand at local midnight; 1440 and 390, uk and en", async () => {
+    const out = path.join(os.tmpdir(), `llv-work-truth-${process.pid}`); fs.mkdirSync(out, { recursive: true });
+    const evidence = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "board-timeline-work-truth"); fs.mkdirSync(evidence, { recursive: true });
+    let current = await records("en");
+    const served = await serveEvidenceFixture(out, undefined, {
+      "/api/files": () => Response.json(current.payload),
+      "/api/tasks": () => Response.json({ tasks: current.payload.tasks }),
+      "/api/board/work-time": (request: Request) => {
+        const params = new URL(request.url).searchParams;
+        const work: Record<string, unknown> = {};
+        for (const id of params.getAll("conversationId")) {
+          work[id] = id === "conversation_working_4" ? { windows: TURNS, lastRecordAt: NOW, complete: true } : id === "conversation_working_5" ? { windows: [[ago(1.4), null]], lastRecordAt: NOW, complete: true } : null;
+        }
+        return Response.json({ work, tasks: Object.fromEntries(params.getAll("taskId").map(id => [id, { firstStartedAtMs: id === "live" ? FIRST_START : ago(30) }])) });
+      },
+    });
+    const fd = process.platform === "linux" ? fs.openSync(out, "r") : null;
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], ...(fd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${fd}` } }) });
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    const check = (ok: boolean, detail: string) => { if (!ok) failures.push(detail); };
+    try {
+      for (const lang of ["uk", "en"] as const) {
+        current = await records(lang);
+        const t = (key: string, params?: Record<string, string | number>) => translate(lang, key as never, params as never);
+        for (const theme of ["light", "dark"] as const) for (const width of [1440, 390]) for (const hours of [72, 168]) {
+          const tag = `${width}-${lang}-${theme}-${hours}h`;
+          const phone = width === 390;
+          const opened = await openFixture(browser, "about:blank", { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, new Date(NOW));
+          const { page, context, pageErrors } = opened;
+          try {
+            const groups = { "group:needs-you": true, "group:still": true, "group:still-long": true };
+            const store = (expanded: Record<string, boolean>) => ({ view: "timeline", hours, expanded: { ...groups, ...expanded } });
+            await context.addInitScript(({ stored }) => {
+              localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ collapsed: { atlas: true }, placement: "top", height: null, width: null }));
+              if (!localStorage.getItem("llv:board-timeline:v1:atlas")) localStorage.setItem("llv:board-timeline:v1:atlas", JSON.stringify(stored));
+            }, { stored: store({}) });
+            await page.goto(`${served.base}?scenario=board-timeline#p=atlas`);
+            await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+            await page.locator("[data-timeline-task]").first().waitFor();
+            await page.waitForFunction(() => document.querySelectorAll("[data-timeline-since][data-pending]").length === 0);
+            const read = () => page.evaluate(() => {
+              const scroll = document.querySelector<HTMLElement>("[data-timeline-scroll]")!;
+              const viewStart = Number(scroll.dataset.viewStart), viewEnd = Number(scroll.dataset.viewEnd);
+              const lane = document.querySelector<HTMLElement>(".bt-lane")!;
+              const perMs = lane.offsetWidth / (viewEnd - viewStart);
+              const row = (id: string) => document.querySelector<HTMLElement>(`[data-timeline-task="${id}"]`);
+              const thick = (id: string) => [...(row(id)?.querySelectorAll<HTMLElement>("[data-timeline-segment]:not([data-timeline-tick])") ?? [])].map(node => ({ width: node.offsetWidth, ms: Number(node.dataset.endMs) - Number(node.dataset.startMs) }));
+              const probe = document.createElement("i"); probe.style.color = "var(--color-danger)"; document.body.appendChild(probe);
+              const danger = getComputedStyle(probe).color; probe.remove();
+              const slips = (id: string) => { const node = row(id)?.querySelector<HTMLElement>("[data-timeline-slips]"); return node ? { text: node.textContent, color: getComputedStyle(node).color, weight: getComputedStyle(node).fontWeight } : null; };
+              const flag = row("standing")?.querySelector<HTMLElement>(".bt-flag") ?? row("working")?.querySelector<HTMLElement>(".bt-flag");
+              return { perMs, viewStart, viewEnd, laneWidth: lane.offsetWidth, working: thick("working"), standing: thick("standing"), danger, slipsLoud: slips("standing"), slipsOnce: slips("once"),
+                liveSince: row("live")?.querySelector("[data-timeline-since]")?.textContent ?? null,
+                overdueNotes: document.querySelectorAll("[data-timeline-group-overdue]").length, overdueRows: [...document.querySelectorAll("[data-timeline-due='overdue']")].map(node => node.textContent),
+                midnights: [...(row("working")?.querySelectorAll<HTMLElement>("[data-timeline-midnight]") ?? [])].map(node => node.offsetLeft),
+                flagShadow: flag ? getComputedStyle(flag).boxShadow : null, flagZ: flag ? getComputedStyle(flag).zIndex : null };
+            });
+            const first = await read();
+            // 25: the collapsed row's thick width is the two turns' pixels, never the lifecycle's; the standing task draws no thick segment.
+            // The working task holds two 20-minute turns of its settled attempt and the open turn of its live one (1.4 h to the clock).
+            const expectedMs = [20 * MIN, 20 * MIN, NOW - ago(1.4)].sort((a, b) => a - b);
+            check(JSON.stringify(first.working.map(item => item.ms).sort((a, b) => a - b)) === JSON.stringify(expectedMs), `${tag}: working thick ${JSON.stringify(first.working)}, expected ${expectedMs.join(",")} ms of turns`);
+            check(first.working.every(item => Math.abs(item.width - Math.max(3, item.ms * first.perMs)) <= 2), `${tag}: working thick widths ${JSON.stringify(first.working)} against ${first.perMs} px/ms`);
+            check(!first.working.some(item => item.width > 26 * H * first.perMs - 1), `${tag}: a thick segment as wide as the lifecycle`);
+            check(first.standing.length === 0, `${tag}: standing overdue task draws ${first.standing.length} thick segments`);
+            // 27: the live task's start words are the durable first start, before and after a reload.
+            const startDate = new Intl.DateTimeFormat(lang === "uk" ? "uk-UA" : "en-GB", { day: "2-digit", month: "2-digit" }).format(FIRST_START);
+            check(!!first.liveSince && first.liveSince.includes(startDate), `${tag}: live start «${first.liveSince}» lacks ${startDate}`);
+            await page.reload();
+            await page.locator("[data-timeline-task]").first().waitFor();
+            await page.waitForFunction(() => document.querySelectorAll("[data-timeline-since][data-pending]").length === 0);
+            const after = await read();
+            check(after.liveSince === first.liveSince, `${tag}: live start moved across a reload («${first.liveSince}» → «${after.liveSince}»)`);
+            // 28: five or more slips in danger ink at weight 600; one slip is neither.
+            check(first.slipsLoud?.text === t("timeline.slips", { count: 15 }) && first.slipsLoud.color === first.danger && Number(first.slipsLoud.weight) >= 600, `${tag}: 15 slips read ${JSON.stringify(first.slipsLoud)}`);
+            check(!!first.slipsOnce && first.slipsOnce.color !== first.danger && Number(first.slipsOnce.weight) < 600, `${tag}: 1 slip reads ${JSON.stringify(first.slipsOnce)}`);
+            // 29: with every group open the summary is on the row only; collapsed, it is on the group line only.
+            check(first.overdueNotes === 0 && first.overdueRows.length === 1, `${tag}: open groups show ${first.overdueNotes} notes and ${first.overdueRows.length} overdue rows`);
+            check(!first.overdueRows.some(text => /\d+ (хв|m)\b/.test(text ?? "") && /\d+ (год|h)\b/.test(text ?? "")), `${tag}: hour-scale lateness carries minutes «${first.overdueRows.join("|")}»`);
+            // 30: the flag stands above the segments with a canvas edge.
+            check(Number(first.flagZ) >= 3 && !!first.flagShadow && first.flagShadow !== "none", `${tag}: flag z ${first.flagZ} shadow ${first.flagShadow}`);
+            // 31: a day line at each local midnight in the window.
+            const midnights = new Set<number>();
+            for (let day = new Date(first.viewStart); day.setHours(0, 0, 0, 0), day.getTime() < first.viewEnd; day.setDate(day.getDate() + 1)) if (day.getTime() > first.viewStart) midnights.add(Math.round((day.getTime() - first.viewStart) * first.perMs));
+            check(first.midnights.length === midnights.size && [...midnights].every(px => first.midnights.some(found => Math.abs(found - px) <= 1)), `${tag}: day lines ${first.midnights.join(",")}, expected ${[...midnights].join(",")}`);
+            // 26: expanded, the stage row's lifecycle is the thin line and its work fill is present.
+            await page.evaluate(({ stored }) => localStorage.setItem("llv:board-timeline:v1:atlas", JSON.stringify(stored)), { stored: store({ working: true }) });
+            await page.reload();
+            await page.locator("[data-timeline-attempt]").first().waitFor();
+            await page.waitForFunction(() => document.querySelectorAll("[data-timeline-work-time='loading']").length === 0);
+            const bars = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-timeline-attempt] [data-timeline-bar]")].map(bar => bar.getBoundingClientRect().height));
+            const fills = await page.locator("[data-timeline-attempt] [data-timeline-work]").count();
+            check(bars.length > 0 && bars.every(height => height <= 2.01) && fills > 0, `${tag}: stage lines ${JSON.stringify(bars)}, fills ${fills}`);
+            await page.screenshot({ path: path.join(evidence, `${tag}-expanded.png`) });
+            // 29 (collapsed group): the summary is written once, on the group line.
+            await page.evaluate(({ hours: scale }) => localStorage.setItem("llv:board-timeline:v1:atlas", JSON.stringify({ view: "timeline", hours: scale, expanded: {} })), { hours });
+            await page.reload();
+            await page.locator("[data-timeline-group-row]").first().waitFor();
+            const notes = await page.locator("[data-timeline-group-overdue]").allTextContents();
+            check(notes.length === 1 && notes[0] === t("timeline.group.overdue", { count: 1, duration: lang === "uk" ? "18 год" : "18h" }), `${tag}: collapsed group notes ${JSON.stringify(notes)}`);
+            await page.screenshot({ path: path.join(evidence, `${tag}-collapsed.png`) });
+            check(pageErrors.length === 0, `${tag}: page errors ${pageErrors.join(" | ")}`);
+            readings.push({ name: tag, working: first.working, standing: first.standing.length, liveSince: first.liveSince, notes });
           } catch (error) {
             failures.push(`${tag}: ${error instanceof Error ? error.message : String(error)}`);
           } finally { await context.close(); }
@@ -2195,7 +2386,7 @@ describe("board header chart toggle", () => {
     const evidence = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "board-header-chart-toggle"); fs.mkdirSync(evidence, { recursive: true });
     const out = path.join(os.tmpdir(), `llv-header-chart-${process.pid}`); fs.mkdirSync(out, { recursive: true });
     let current = await managerRecords("en");
-    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(current.payload), "/api/tasks": () => Response.json({ tasks: current.payload.tasks }) });
+    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(current.payload), "/api/tasks": () => Response.json({ tasks: current.payload.tasks }), "/api/board/work-time": (request: Request) => managerWorkRoute(current)(request) });
     const fd = process.platform === "linux" ? fs.openSync(out, "r") : null;
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], ...(fd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${fd}` } }) });
     const readings: unknown[] = [];

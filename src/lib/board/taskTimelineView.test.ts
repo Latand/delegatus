@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { translate } from "@/lib/i18n";
-import { DAY, HOUR, anchorShift, attemptSegment, clipSpan, compareTimelineRows, dueMark, pageTo, startWords, timelineDuration, timelineWindow } from "./taskTimelineView";
+import type { TranscriptWork } from "./attemptWork";
+import { DAY, HOUR, LOUD_SLIPS, anchorShift, attemptSegment, clipSpan, compareTimelineRows, dueMark, lateDuration, localDays, pageTo, startWords, tickOrigin, timelineDuration, timelineWindow, workSegments } from "./taskTimelineView";
 
 const NOW = Date.parse("2026-11-13T08:10:00Z");
 const t = (locale: "en" | "uk") => ((key: string, params?: Record<string, string | number>) => translate(locale, key as never, params as never)) as never;
@@ -103,4 +104,83 @@ test("rows order by due date, overdue first, no date last, then start and id", (
     { id: "f", dueAt: undefined, startMs: null },
   ];
   expect(rows.sort(compareTimelineRows).map(row => row.id)).toEqual(["a", "b", "e", "c", "d", "f"]);
+});
+
+const MIN = 60_000;
+const lifecycle = { startedAtMs: NOW - 26 * HOUR, endAtMs: NOW - HOUR, live: false, workEndAtMs: NOW - HOUR, observedTurn: null };
+const evidence = (windows: TranscriptWork["windows"], lastRecordAt: number | null = null, complete = true): TranscriptWork => ({ windows, lastRecordAt, complete });
+
+test("work segments: a 25-hour lifecycle with two 20-minute turns is two spans of 40 minutes in all, and the lifecycle itself is never a span", () => {
+  const first = NOW - 20 * HOUR, second = NOW - 5 * HOUR;
+  const result = workSegments(lifecycle, evidence([[first, first + 20 * MIN], [second, second + 20 * MIN]]), NOW);
+  expect(result).toEqual({ kind: "windows", spans: [[first, first + 20 * MIN], [second, second + 20 * MIN]] });
+  if (result.kind !== "windows") throw new Error("windows expected");
+  expect(result.spans.reduce((sum, [from, to]) => sum + (to - from), 0)).toBe(40 * MIN);
+  expect(result.spans.some(([from, to]) => from === lifecycle.startedAtMs && to === lifecycle.endAtMs)).toBe(false);
+});
+
+test("work segments: turns partly outside the lifecycle are clipped to it, and a transcript with no turn inside it draws nothing thick", () => {
+  const start = lifecycle.startedAtMs!;
+  expect(workSegments(lifecycle, evidence([[start - HOUR, start + 10 * MIN], [lifecycle.endAtMs! - 10 * MIN, lifecycle.endAtMs! + HOUR]]), NOW))
+    .toEqual({ kind: "windows", spans: [[start, start + 10 * MIN], [lifecycle.endAtMs! - 10 * MIN, lifecycle.endAtMs!]] });
+  expect(workSegments(lifecycle, evidence([[start - 5 * HOUR, start - 4 * HOUR]]), NOW)).toEqual({ kind: "windows", spans: [] });
+});
+
+test("work segments: no evidence and no observed turn on a settled attempt is none; an observed closed turn is one span equal to that turn", () => {
+  expect(workSegments(lifecycle, undefined, NOW)).toEqual({ kind: "none" });
+  expect(workSegments(lifecycle, null, NOW)).toEqual({ kind: "none" });
+  const turn = { startedAtMs: NOW - 3 * HOUR, endAtMs: NOW - 2 * HOUR };
+  expect(workSegments({ ...lifecycle, observedTurn: turn }, null, NOW)).toEqual({ kind: "windows", spans: [[turn.startedAtMs, turn.endAtMs]] });
+});
+
+test("work segments: a live attempt's open turn runs from its start to now, with no start and no evidence it is the fixed live mark, and an unread transcript counts as no evidence", () => {
+  const live = { startedAtMs: NOW - 2 * HOUR, endAtMs: null, live: true, workEndAtMs: NOW, observedTurn: null };
+  expect(workSegments(live, evidence([[NOW - 30 * MIN, null]]), NOW)).toEqual({ kind: "windows", spans: [[NOW - 30 * MIN, NOW]] });
+  expect(workSegments({ ...live, startedAtMs: null }, null, NOW)).toEqual({ kind: "live" });
+  expect(workSegments(live, evidence([[NOW - 30 * MIN, NOW - 10 * MIN]], NOW, false), NOW)).toEqual({ kind: "live" });
+  expect(workSegments(lifecycle, evidence([[NOW - 20 * HOUR, NOW - 19 * HOUR]], NOW, false), NOW)).toEqual({ kind: "none" });
+});
+
+test("lateness is whole minutes under an hour, whole hours under two days and whole days after, in both languages", () => {
+  for (const locale of ["uk", "en"] as const) {
+    const words = (ms: number) => lateDuration(ms, locale, t(locale));
+    expect(words(59 * MIN + 40_000)).toBe(locale === "uk" ? "59 хв" : "59m");
+    expect(words(18 * HOUR + 6 * MIN)).toBe(locale === "uk" ? "18 год" : "18h");
+    expect(words(2 * DAY + 3 * HOUR)).toBe(timelineDuration(2 * DAY, locale, t(locale)));
+    expect(words(2 * DAY + 3 * HOUR)).not.toContain("3");
+  }
+  expect(lateDuration(30_000, "en", t("en"))).toBe(timelineDuration(30_000, "en", t("en")));
+  expect(LOUD_SLIPS).toBe(5);
+});
+
+test("the overdue summary reads one for a single task and a maximum for several, in both languages", () => {
+  for (const locale of ["uk", "en"] as const) {
+    const one = translate(locale, "timeline.group.overdue" as never, { count: 1, duration: "18 год" } as never);
+    const many = translate(locale, "timeline.group.overdue" as never, { count: 4, duration: "18 год" } as never);
+    expect(one).toContain("1");
+    expect(many).toContain("4");
+    expect(one).not.toBe(many.replace("4", "1"));
+    expect(one).not.toContain("найдовше");
+  }
+});
+
+test("tick origin: with a six-hour step the ticks land on 00, 06, 12 and 18 in the viewer's zone, and the local days keep their midnights across a DST change", () => {
+  const previous = process.env.TZ;
+  process.env.TZ = "Europe/Kyiv";
+  try {
+    const start = Date.parse("2026-11-13T05:17:00Z");
+    const ticks: number[] = [];
+    for (let ms = tickOrigin(start, 6); ms <= start + 24 * HOUR; ms += 6 * HOUR) ticks.push(ms);
+    expect(ticks.map(ms => new Date(ms).getHours())).toEqual([12, 18, 0, 6]);
+    for (const ms of ticks) expect(new Date(ms).getHours() % 6).toBe(0);
+    expect(tickOrigin(start, 6)).toBeGreaterThanOrEqual(start);
+    // Across the last-Sunday-of-October change (2026-10-25) a 72 h window still has a midnight line on each local day.
+    const crossing = { start: Date.parse("2026-10-24T08:00:00Z"), end: Date.parse("2026-10-27T08:00:00Z"), liveEnd: 0, paged: false };
+    const days = localDays(crossing);
+    expect(days.map(day => new Date(day.start).getHours())).toEqual([0, 0, 0, 0]);
+    expect(days.map(day => new Date(day.start).getDate())).toEqual([24, 25, 26, 27]);
+    expect((days[1]!.end - days[1]!.start) / HOUR).toBe(25);
+  } finally {
+    if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous;
+  }
 });
