@@ -1436,6 +1436,8 @@ test.each(["claude", "codex"] as const)("a %s account row draws its week as a di
     expect(stops.map((stop) => stop.getAttribute("stop-color"))).toEqual(["var(--color-muted)", "var(--color-muted)"]);
     expect(stops.map((stop) => stop.getAttribute("stop-opacity"))).toEqual(["1", "0"]);
     expect(area.getAttribute("fill")).toBe(`url(#${chart.querySelector("linearGradient")!.getAttribute("id")})`);
+    // The area rests on the row's bottom edge, so no strip of plain card shows between it and the row divider.
+    expect(area.getAttribute("d")).toMatch(/^M [\d.]+,100\.00 .* L [\d.]+,100\.00 Z$/);
     // The row's own content is still there, unchanged.
     expect(rowOf("with-series").querySelector('[data-account-limits="with-series"]')).not.toBeNull();
     // The default account's row carries its own tint: its chart is the line and the guide, without the area.

@@ -725,6 +725,8 @@ type SparkRow = {
     /** The area's fill reference and the last stop of its horizontal fade (null when the area is flat). */
     areaFill: string;
     fadeEnd: number | null;
+    /** The lowest y of the area's outline in the chart's 0–100 box: 100 when it rests on the row's bottom edge. */
+    areaFloorY: number | null;
     hasGuide: boolean;
     guideDash: string | null;
     last: { x: number; y: number };
@@ -772,6 +774,7 @@ function readSparklines(): SparkRow[] {
           const stops = svg.querySelectorAll("linearGradient[data-sparkline-fade] stop");
           return stops.length ? Number(stops[stops.length - 1]!.getAttribute("stop-opacity")) : null;
         })(),
+        areaFloorY: area ? Math.max(...(area.getAttribute("d") ?? "").split(/[ML]/).map((pair) => Number(pair.replace("Z", "").trim().split(",")[1])).filter(Number.isFinite)) : null,
         hasGuide: guide !== null,
         guideDash: guide?.getAttribute("stroke-dasharray") ?? null,
         last: { x: last[0], y: last[1] },
@@ -873,6 +876,8 @@ export async function captureAccountSparklineFrames(options: Pick<FrameOptions, 
       // The strokes sit in the dimmed 8–15% band as painted, so neither strikes through a name, a figure or a date.
       if (!(spark.lineOpacity >= 0.04 && spark.lineOpacity <= 0.15 + 1e-9)) failures.push(`${key}: ${row.id}'s line is painted at ${spark.lineOpacity} opacity`);
       if (!(spark.guideOpacity >= 0.04 && spark.guideOpacity <= 0.15 + 1e-9)) failures.push(`${key}: ${row.id}'s guide is painted at ${spark.guideOpacity} opacity`);
+      // The area rests on the row's bottom edge, so no strip of plain card shows between it and the divider.
+      if (spark.areaOpacity > 0 && spark.areaFloorY !== 100) failures.push(`${key}: ${row.id}'s area stops at y=${spark.areaFloorY} above the row's bottom edge`);
       // The area fades to nothing at "now": no edge of it crosses a word.
       if (spark.areaOpacity > 0 && spark.fadeEnd !== 0) failures.push(`${key}: ${row.id}'s area ends in an edge at "now" (last stop opacity ${spark.fadeEnd})`);
       if (!(spark.last.x > 0 && spark.last.x < 100)) failures.push(`${key}: ${row.id}'s line ends at x=${spark.last.x}, not at "now"`);

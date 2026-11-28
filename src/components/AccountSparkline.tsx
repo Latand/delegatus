@@ -43,7 +43,8 @@ export function AccountSparkline({ series, color, stale = false, active = false 
   const shape = sparklineGeometry(series);
   const fade = `spark-fade-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   if (!shape) return null;
-  const floor = 100 - INSET;
+  // The area rests on the row's bottom edge (the divider), not on the inset floor: a flat edge above the divider reads as a second rule.
+  const floor = 100;
   const first = shape.line[0]!;
   const last = shape.line[shape.line.length - 1]!;
   const area = `M ${at({ x: first.x, y: floor })} ${shape.line.map((p) => `L ${at(p)}`).join(" ")} L ${at({ x: last.x, y: floor })} Z`;
