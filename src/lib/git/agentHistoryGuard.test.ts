@@ -220,6 +220,45 @@ test("body examples stay attributable while split footer credits normalize", () 
   } finally { f.close(); }
 });
 
+const codexCredit = `Co-Authored-By: Codex <${["noreply", "openai.com"].join("@")}>`;
+
+test.each([
+  ["Change-Id", ["Change-Id: fixture-change", codexCredit], ["Change-Id: fixture-change", codexCredit, DELEGATUS_COAUTHOR]],
+  ["Bug", ["Bug: fixture-42", codexCredit, DELEGATUS_COAUTHOR], ["Bug: fixture-42", codexCredit, DELEGATUS_COAUTHOR]],
+  ["See-also", ["See-also: related change"], ["See-also: related change", DELEGATUS_COAUTHOR]],
+] as const)("a %s footer keeps one managed credit through commit and amend", async (_key, input, expected) => {
+  const f = fixture();
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(f.root, "state");
+  try {
+    seedForgeCommitAccount();
+    f.ok(["config", "user.name", "Repository Fixture"]);
+    const source = await repositoryPublicationSource(f.root, f.source);
+    Object.assign(f.env, agentPublicationIdentityEnv(source), {
+      GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z",
+    });
+    const base = f.ok(["rev-parse", "HEAD"]);
+    const subject = "record agent work";
+    f.ok(["commit", "--allow-empty", "-m", subject, "-m", input.join("\n")]);
+    const commit = f.ok(["rev-parse", "HEAD"]);
+    const message = f.ok(["show", "-s", "--format=%B"]);
+    const trailers = f.ok(["show", "-s", "--format=%(trailers:only)"]);
+    const findings = [...commitMessageFindings(f.root, base)];
+
+    f.ok(["commit", "--amend", "--allow-empty", "--no-edit"]);
+    expect({ message, trailers, findings, unchanged: f.ok(["rev-parse", "HEAD"]) === commit }).toEqual({
+      message: `${subject}\n\n${expected.join("\n")}`,
+      trailers: expected.join("\n"),
+      findings: [],
+      unchanged: true,
+    });
+  } finally {
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousState;
+    f.close();
+  }
+});
+
 test("ref guard permits historical branch creation and fast-forward but checks an edited commit", () => {
   const f = fixture();
   try {

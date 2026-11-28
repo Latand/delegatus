@@ -49,14 +49,15 @@ const normalizeAttribution = String.raw`render_attribution() {
         mailbox !~ /^(noreply|no-reply)@([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z]+$/) return ""
     return kind ": " name " <" address ">"
   }
-  function trailer_line(text) {
-    return text ~ /^(Refs|Fixes|Closes|Resolves|Reviewed-by|Acked-by|Tested-by|Reported-by|Link)[ \t]*:[ \t]*[^ \t\r]/ ||
+  function trailer_line(text, generic) {
+    return (generic && text ~ /^[A-Za-z0-9][A-Za-z0-9-]*[ \t]*:[ \t]*[^[:space:]]/) ||
+      text ~ /^(Refs|Fixes|Closes|Resolves|Reviewed-by|Acked-by|Tested-by|Reported-by|Link)[ \t]*:[ \t]*[^ \t\r]/ ||
       tolower(text) ~ /^(co-authored-by|signed-off-by)[ \t]*:[ \t]*[^<>]+$/ ||
       text ~ /^\(cherry picked from commit [0-9a-f]+\)[ \t]*$/ || machine_trailer(text)
   }
-  function trailer_paragraph(start, finish,    i, continuation) {
+  function trailer_paragraph(start, finish, generic,    i) {
     for (i=start; i<=finish; i++) {
-      if (trailer_line(line[i])) continue
+      if (trailer_line(line[i], generic)) continue
       if (line[i] ~ /^[ \t]/ && i>start && (trailer_line(line[i-1]) || line[i-1] ~ /^[ \t]/)) continue
       return 0
     }
@@ -72,9 +73,10 @@ const normalizeAttribution = String.raw`render_attribution() {
     first=end
     while (first>1 && !blank(line[first-1])) first--
 
-    # Separate -m options can put a complete trailer block in consecutive
-    # paragraphs, including metadata paragraphs between machine credits.
-    footer=first>1 && trailer_paragraph(first,end)
+    # The publication gate accepts any trailer token in the last paragraph.
+    # Only fold known trailer paragraphs from separate -m options so a body
+    # example with a label and a quoted credit stays in the body.
+    footer=first>1 && trailer_paragraph(first,end,1)
     if (footer) {
       while (first>1) {
         previous=first-1
