@@ -244,11 +244,17 @@ test("input string bounds count Unicode code points", () => {
   }
 });
 
-test("a verified owner's addressed prototype reply reaches the parser up to its 20000-character cap", () => {
-  const words = `#proto-20fbd832 ${"🙂".repeat(20_000 - [..."#proto-20fbd832 "].length)}`;
+test.each([
+  `#proto-pr_${"a".repeat(32)}`,
+  `\\#proto\\-pr\\_${"a".repeat(32)}`,
+  "#proto-20fbd832",
+])("a verified owner's addressed prototype reply with %s reaches the parser up to its 20000-character cap", ref => {
+  const reply = (length: number) => `${ref} ${"🙂".repeat(length - ref.length - 1)}`;
+  const words = reply(20_000);
   const input = { ...contextRequest.input, requester: { ...contextRequest.input.requester!, is_owner: true },
     conversation: [{ ...contextRequest.input.conversation[0]!, text: words }] };
   const passes = (change: Partial<ExternalRelayRequest["input"]> = {}) => requestSchema.safeParse({ ...contextRequest, input: { ...input, ...change } }).success;
+  expect(passes({ conversation: [{ ...input.conversation[0]!, text: reply(16_001) }] })).toBe(true);
   expect(passes()).toBe(true);
   expect(passes({ conversation: [{ ...input.conversation[0]!, text: words + "я" }] })).toBe(false);
   expect(passes({ requester: { ...input.requester, is_owner: false } })).toBe(false);

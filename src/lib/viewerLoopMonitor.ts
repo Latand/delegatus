@@ -18,7 +18,7 @@ export type ViewerOperation = "pipelines.from-conversation.preview" | "pipelines
   | "memory.source-read" | "memory.source-write" | "memory.select" | "memory.history-drain"
   | "transfer.export" | "transfer.preview" | "transfer.apply" | "transfer.recover" | "transfer.verify"
   | "memory.import.status" | "memory.import.advance" | "memory.import.sync" | "memory.import.curation" | "memory.import" | "memory.import.backup" | "memory.import.candidates" | "memory.import.retention"
-  | "tasks.seat-recovery-cleanup" | "tasks.system-run" | "telegram.report-task-settle" | "memory.curation-cleanup"
+  | "tasks.seat-recovery-cleanup" | "tasks.waiting-form-refs" | "tasks.system-run" | "telegram.report-task-settle" | "memory.curation-cleanup"
   | "delivery.inbox-batch" | "composer.upload"
   | "http.render" | "http.stream" | "links.task-export" | "role-memory.view"
   | "registry.delivery-key" | "orchestrator.relay-recovery" | "orchestrator.authority" | "memory.delivery-evidence"
