@@ -105,13 +105,15 @@ compatibility raises the major version.
 - **A rollback restores Viewer authority before it starts the previous
   release.** The release fence's checkpoint budget grows with the size of the
   rollback mirrors it has to write and stays inside the action's own deadline,
-  and every wait after the fence checks that the fence and the release target
-  are still the ones the rollback started from. The rollback publishes the
-  previous release's authority and target first and verifies both again before
-  and while it starts the previous release. A running previous release is
+  and every wait while the fence checkpoints re-reads the fence and refuses to
+  continue when it is no longer the one the rollback started from. The rollback
+  captures the release target at its start and compares it again before it
+  restores authority, and it publishes the previous release's authority and
+  target first and verifies both again before and while it starts the previous
+  release. For a SQLite-backed previous release, a running container is
   restarted only when its current container logs show the fence failure and a
   fresh request to it still answers 500; otherwise it is left running. A
-  container whose identity cannot be verified stops the rollback ([#4587]).
+  container whose identity cannot be verified stops that rollback ([#4587]).
 - **Stage launches survive a deploy.** A launch interrupted before admission is
   retired by one `retry-stage` action and a fresh attempt starts ([#4548]).
   A launch whose publication reply was lost is recovered from its durable
