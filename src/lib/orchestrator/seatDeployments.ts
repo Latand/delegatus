@@ -4,7 +4,7 @@ import { statePath } from "@/lib/configDir";
 import { readJsonCache, writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransaction } from "@/lib/state/fileTransaction";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { deployerLauncherFrom, type DeployerLauncher } from "./deployerGrant";
+import { DEPLOYER_GRANT_TTL_MS, deployerLauncherFrom, type DeployerLauncher } from "./deployerGrant";
 
 /**
  * Which seat started which deployment (#2063).
@@ -152,7 +152,13 @@ export async function beginSeatDeployment(record: PendingSeatDeployment, assertC
   await seatDeploymentTransaction(filePath, "the seat deployment record is busy", () => {
     assertCaller?.();
     const deployments = readRecords(filePath);
-    const pending = readPending(filePath);
+    const now = Date.now();
+    const storedPending = readPending(filePath);
+    const pending = storedPending.filter(row => row.launchId === undefined
+      || Number.isFinite(Date.parse(row.requestedAt)) && now - Date.parse(row.requestedAt) < DEPLOYER_GRANT_TTL_MS);
+    if (pending.length !== storedPending.length) {
+      writeJsonDurably(filePath, { schemaVersion: 1, deployments, pending });
+    }
     const previous = [...deployments, ...pending].find(row => row.idempotencyKey === record.idempotencyKey
       || "idempotencyKeys" in row && row.idempotencyKeys?.includes(record.idempotencyKey));
     if (previous) {
@@ -162,11 +168,11 @@ export async function beginSeatDeployment(record: PendingSeatDeployment, assertC
         || !sameRevision || previous.project !== record.project) throw new Error("deployment request key is already attributed to another request");
       return;
     }
-    // A retired launch can leave an uncertain deployer request here
-    // indefinitely, so it must not consume the seat's shared admission quota.
-    const pendingSeatRows = pending.filter(row => row.launchId === undefined).length;
-    if (record.launchId === undefined && pendingSeatRows >= SEAT_DEPLOYMENTS_LIMIT) {
-      throw new Error("pending seat deployment attribution is full");
+    const pendingForCaller = pending.filter(row => (row.launchId !== undefined) === (record.launchId !== undefined)).length;
+    if (pendingForCaller >= SEAT_DEPLOYMENTS_LIMIT) {
+      throw new Error(record.launchId === undefined
+        ? "pending seat deployment attribution is full"
+        : "pending deployer deployment attribution is full");
     }
     pending.push(record);
     writeJsonDurably(filePath, { schemaVersion: 1, deployments, pending });

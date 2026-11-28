@@ -13,9 +13,16 @@ afterAll(() => {
 });
 
 const { recordSeatDeployment, SEAT_DEPLOYMENTS_LIMIT, seatDeploymentsFile, seatDeploymentsFor } = await import("./seatDeployments");
+const { DEPLOYER_GRANT_TTL_MS } = await import("./deployerGrant");
 
 const SEAT = "conversation_seat_a";
 const OTHER = "conversation_seat_b";
+async function atFixedTime<T>(iso: string, run: () => Promise<T>): Promise<T> {
+  const originalNow = Date.now;
+  Date.now = () => Date.parse(iso);
+  try { return await run(); }
+  finally { Date.now = originalNow; }
+}
 const row = (deploymentId: string, conversationId = SEAT) => ({
   deploymentId, conversationId, project: "viewer", revision: "a".repeat(40), requestedAt: "2026-09-23T06:00:00.000Z",
 });
@@ -92,29 +99,72 @@ test("a pending key stays bound to its authorized seat and revision until accept
 });
 
 test("a retired deployer request cannot consume the seat pending limit", async () => {
-  const { beginSeatDeployment } = await import("./seatDeployments");
-  fs.writeFileSync(seatDeploymentsFile(), JSON.stringify({ schemaVersion: 1, deployments: [], pending: [] }));
-  const deployerRequest = {
-    conversationId: "conversation_deployer", project: "viewer", revision: "f".repeat(40),
-    requestedAt: "2026-10-09T00:00:00Z", idempotencyKey: "retired-deployer-key",
-    launchId: "launch_retired", grantedBy: { kind: "seat" as const, conversationId: SEAT },
-  };
+  await atFixedTime("2026-11-28T12:00:00.000Z", async () => {
+    const { beginSeatDeployment } = await import("./seatDeployments");
+    fs.writeFileSync(seatDeploymentsFile(), JSON.stringify({ schemaVersion: 1, deployments: [], pending: [] }));
+    const requestedAt = new Date(Date.now()).toISOString();
+    const deployerRequest = {
+      conversationId: "conversation_deployer", project: "viewer", revision: "f".repeat(40),
+      requestedAt, idempotencyKey: "retired-deployer-key",
+      launchId: "launch_retired", grantedBy: { kind: "seat", conversationId: SEAT } as const,
+    };
 
-  // The uncertain request survived the launch's retirement without a route
-  // admission record. It remains durable, but is outside the seat's quota.
-  await beginSeatDeployment(deployerRequest);
-  for (let index = 0; index < SEAT_DEPLOYMENTS_LIMIT; index += 1) {
-    await beginSeatDeployment({ conversationId: SEAT, project: "viewer", revision: "a".repeat(40),
-      requestedAt: "2026-10-09T00:00:00Z", idempotencyKey: `seat-pending-${index}` });
-  }
+    // The uncertain request survived the launch's retirement without a route
+    // admission record. It remains durable, but is outside the seat's quota.
+    await beginSeatDeployment(deployerRequest);
+    for (let index = 0; index < SEAT_DEPLOYMENTS_LIMIT; index += 1) {
+      await beginSeatDeployment({ conversationId: SEAT, project: "viewer", revision: "a".repeat(40),
+        requestedAt, idempotencyKey: `seat-pending-${index}` });
+    }
 
-  const file = JSON.parse(fs.readFileSync(seatDeploymentsFile(), "utf8")) as {
-    pending: { idempotencyKey: string; launchId?: string }[];
-  };
-  expect(file.pending).toHaveLength(SEAT_DEPLOYMENTS_LIMIT + 1);
-  expect(file.pending.find(row => row.idempotencyKey === deployerRequest.idempotencyKey)?.launchId).toBe("launch_retired");
-  await expect(beginSeatDeployment({ conversationId: SEAT, project: "viewer", revision: "a".repeat(40),
-    requestedAt: "2026-10-09T00:00:00Z", idempotencyKey: "seat-pending-over-limit" }))
-    .rejects.toThrow("pending seat deployment attribution is full");
+    const file = JSON.parse(fs.readFileSync(seatDeploymentsFile(), "utf8")) as {
+      pending: { idempotencyKey: string; launchId?: string }[];
+    };
+    expect(file.pending).toHaveLength(SEAT_DEPLOYMENTS_LIMIT + 1);
+    expect(file.pending.find(row => row.idempotencyKey === deployerRequest.idempotencyKey)?.launchId).toBe("launch_retired");
+    await expect(beginSeatDeployment({ conversationId: SEAT, project: "viewer", revision: "a".repeat(40),
+      requestedAt, idempotencyKey: "seat-pending-over-limit" }))
+      .rejects.toThrow("pending seat deployment attribution is full");
+  });
+});
+
+test("expired deployer pending rows are pruned and do not consume the seat limit", async () => {
+  await atFixedTime("2026-11-28T12:00:00.000Z", async () => {
+    const { beginSeatDeployment } = await import("./seatDeployments");
+    const now = Date.now();
+    const expired = { conversationId: "conversation_deployer", project: "viewer", revision: "f".repeat(40),
+      requestedAt: new Date(now - DEPLOYER_GRANT_TTL_MS).toISOString(), idempotencyKey: "expired-deployer-key",
+      launchId: "launch_expired", grantedBy: { kind: "seat", conversationId: SEAT } as const };
+    fs.writeFileSync(seatDeploymentsFile(), JSON.stringify({ schemaVersion: 1, deployments: [], pending: [expired] }));
+
+    for (let index = 0; index < SEAT_DEPLOYMENTS_LIMIT; index += 1) {
+      await beginSeatDeployment({ conversationId: SEAT, project: "viewer", revision: "a".repeat(40),
+        requestedAt: new Date(now).toISOString(), idempotencyKey: `seat-pending-${index}` });
+    }
+    const file = JSON.parse(fs.readFileSync(seatDeploymentsFile(), "utf8")) as {
+      pending: { idempotencyKey: string; launchId?: string }[];
+    };
+    expect(file.pending).toHaveLength(SEAT_DEPLOYMENTS_LIMIT);
+    expect(file.pending.some(row => row.idempotencyKey === expired.idempotencyKey)).toBe(false);
+    await expect(beginSeatDeployment({ conversationId: SEAT, project: "viewer", revision: "a".repeat(40),
+      requestedAt: new Date(now).toISOString(), idempotencyKey: "seat-pending-over-limit" }))
+      .rejects.toThrow("pending seat deployment attribution is full");
+  });
+});
+
+test("live deployer pending rows have an independent bound", async () => {
+  await atFixedTime("2026-11-28T12:00:00.000Z", async () => {
+    const { beginSeatDeployment } = await import("./seatDeployments");
+    const now = new Date(Date.now()).toISOString();
+    for (let index = 0; index < SEAT_DEPLOYMENTS_LIMIT; index += 1) {
+      await beginSeatDeployment({ conversationId: "conversation_deployer", project: "viewer", revision: "f".repeat(40),
+        requestedAt: now, idempotencyKey: `deployer-pending-${index}`, launchId: "launch_live",
+        grantedBy: { kind: "seat", conversationId: SEAT } as const });
+    }
+    await expect(beginSeatDeployment({ conversationId: "conversation_deployer", project: "viewer", revision: "f".repeat(40),
+      requestedAt: now, idempotencyKey: "deployer-pending-over-limit", launchId: "launch_live",
+      grantedBy: { kind: "seat", conversationId: SEAT } as const }))
+      .rejects.toThrow("pending deployer deployment attribution is full");
+  });
 });
 });
