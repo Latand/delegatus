@@ -1464,11 +1464,14 @@ export function checkpointPipelineRollbackMirrorsForDemotion(): { pipelines: num
   return { pipelines, pipelinesArchive };
 }
 
-export async function checkpointPipelineRollbackMirrorsForDemotionAsync(): Promise<{ pipelines: number; pipelinesArchive: number }> {
+export async function checkpointPipelineRollbackMirrorsForDemotionAsync(
+  beforeArchive?: () => void,
+): Promise<{ pipelines: number; pipelinesArchive: number }> {
   const { active, archive } = stores();
   const pipelines = await active.checkpointMirrorForDemotionAsync((pipelines, revision, schemaVersion) => {
     atomicWriteJson(pipelinesFile(), { schemaVersion, _sqliteRevision: revision, pipelines });
   });
+  beforeArchive?.();
   const pipelinesArchive = await archive.checkpointMirrorForDemotionAsync((pipelines, revision, schemaVersion) => {
     atomicWriteJson(pipelinesArchiveFile(), { schemaVersion, _sqliteRevision: revision, pipelines });
   });

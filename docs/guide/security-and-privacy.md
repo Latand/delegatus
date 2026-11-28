@@ -67,3 +67,10 @@ an installation already using that path. A saved off choice always wins. A
 corrupt consent file fails closed. Turning it off stops subsequent direct
 requests; a request already sent can finish. Memory summaries always use Claude
 Code regardless of this switch.
+
+Connecting a ChatGPT plan for Voice Delegatus text turns is optional. The first
+sign-in creates a persistent installation UUID and stores it in a private file
+in the state directory. Delegatus reuses the same UUID on every later sign-in,
+including the one retry it starts after a rejected grant. The sign-in
+authorization request carries it as `ext_agent_host_id`, and your browser sends
+that request to OpenAI's sign-in service.

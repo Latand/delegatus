@@ -27,8 +27,12 @@ process.stdin.on("end", async () => {
       const { checkpointHotStateRollbackMirrorsForDemotion } = await import("./state/checkpointRollbackMirrors");
       const { withStateMutationActivation } = await import("./state/stateMutationBarrier");
       const { withStateFenceCheckpoint } = await import("./state/sqliteStateStore");
+      const reportStep = process.env.LLV_CHECKPOINT_TIMING === "1"
+        ? (step: string) => { process.stderr.write(`[checkpoint-step] ${step}\n`); }
+        : undefined;
       const checkpoint = await withStateFenceCheckpoint(request.stateDirectory, request.fence,
-        () => withStateMutationActivation(checkpointHotStateRollbackMirrorsForDemotion));
+        () => withStateMutationActivation(() => checkpointHotStateRollbackMirrorsForDemotion(reportStep)));
+      reportStep?.("worker-exit");
       return { outcomes: [], checkpoint };
     } catch (error) {
       // The caller's record has to name the refusal; stderr only holds the trace.
