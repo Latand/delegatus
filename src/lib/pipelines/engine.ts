@@ -5240,8 +5240,8 @@ function passedStageCustodyPark(pipeline: Pipeline, attempt: PipelineStageAttemp
 function hasDroppedStartCustodyEvidence(pipeline: Pipeline, attempt: PipelineStageAttempt | null, accepted: string): boolean {
   const report = attempt?.report;
   const provenance = report?.provenance;
-  return !!attempt && attempt.verdict?.status === "pass" && report?.verdict.status === "pass"
-    && report.actor.kind === "agent" && report.actor.conversationId === attempt.conversationId
+  if (!attempt || attempt.verdict?.status !== "pass" || !report || report.verdict.status !== "pass" || !provenance) return false;
+  return report.actor.kind === "agent" && report.actor.conversationId === attempt.conversationId
     && provenance.state === "complete" && provenance.head === accepted && provenance.branch === pipeline.branch
     && Array.isArray(provenance.uncommitted) && provenance.uncommitted.length === 0;
 }
