@@ -22,8 +22,8 @@ export const SEAT_DECISION_HISTORY_COLLECTION = "seat-decision-history";
 export const SEAT_ROUNDS_LIMIT = PROTOTYPE_LIMITS.storedRounds;
 
 const collections = new Map<string, { identity: string; collection: SqliteStateCollection<PrototypeReviewRound> }>();
-type SeatRoundIdentity = Pick<PrototypeReviewRound, "id" | "project" | "createdAt">;
-const histories = new Map<string, { identity: string; collection: SqliteStateCollection<SeatRoundIdentity> }>();
+export type EvictedRoundIdentity = Pick<PrototypeReviewRound, "id" | "project" | "createdAt" | "taskId"> & { recordKey?: string };
+const histories = new Map<string, { identity: string; collection: SqliteStateCollection<EvictedRoundIdentity> }>();
 
 function identity(filename: string): string {
   try {
@@ -50,39 +50,42 @@ const SEED: StateCollectionSeed<unknown> = {
   key: (raw) => (raw as PrototypeReviewRound).id,
   loadRecords: () => [],
 };
-const HISTORY_SEED: StateCollectionSeed<SeatRoundIdentity> = {
+const HISTORY_SEED: StateCollectionSeed<EvictedRoundIdentity> = {
   collection: SEAT_DECISION_HISTORY_COLLECTION,
   schemaVersion: 1,
   migrationId: "seat-decision-history-v1",
-  key: raw => (raw as SeatRoundIdentity).id,
+  key: raw => (raw as EvictedRoundIdentity).recordKey ?? (raw as EvictedRoundIdentity).id,
   loadRecords: () => [],
 };
 
-function historyStore(filename = statePath("state.sqlite")): SqliteStateCollection<SeatRoundIdentity> {
+function historyStore(filename = statePath("state.sqlite")): SqliteStateCollection<EvictedRoundIdentity> {
   const held = histories.get(filename);
   if (held && held.identity === identity(filename)) return held.collection;
   initializeStateCollections(filename, [HISTORY_SEED]);
-  const store = new SqliteStateCollection<SeatRoundIdentity>(filename, { collection: SEAT_DECISION_HISTORY_COLLECTION,
-    schemaVersion: 1, busyMessage: "seat decision history is busy", key: row => row.id,
-    decode: (raw): SeatRoundIdentity | null => {
+  const store = new SqliteStateCollection<EvictedRoundIdentity>(filename, { collection: SEAT_DECISION_HISTORY_COLLECTION,
+    schemaVersion: 1, busyMessage: "prototype review history is busy", key: row => row.recordKey ?? row.id,
+    decode: (raw): EvictedRoundIdentity | null => {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-      const row = raw as Partial<SeatRoundIdentity>;
+      const row = raw as Partial<EvictedRoundIdentity>;
       return typeof row.id === "string" && typeof row.project === "string" && typeof row.createdAt === "string"
-        ? { id: row.id, project: row.project, createdAt: row.createdAt } : null;
+        && (row.taskId === undefined || row.taskId === null || typeof row.taskId === "string")
+        && (row.recordKey === undefined || typeof row.recordKey === "string")
+        ? { id: row.id, project: row.project, createdAt: row.createdAt, taskId: row.taskId ?? null,
+          ...(row.recordKey ? { recordKey: row.recordKey } : {}) } : null;
     },
     clone: structuredClone, strictDecode: false, preserveRejectedRecords: true });
   histories.set(filename, { identity: identity(filename), collection: store });
   return store;
 }
 
-/** Evicted seat forms keep a compact identity record so later migrations can
- * prove prefix uniqueness after the full round leaves normal retention. */
-export function loadEvictedSeatRoundIdentities(project?: string): SeatRoundIdentity[] {
+/** Evicted forms keep a compact identity record so migrations can prove
+ * prefix uniqueness after full rounds leave normal retention. */
+export function loadEvictedSeatRoundIdentities(project?: string): EvictedRoundIdentity[] {
   const filename = statePath("state.sqlite");
   if (!fs.existsSync(filename) || !stateCollectionsInitialized(filename, [HISTORY_SEED])) return [];
   const rows = historyStore(filename).snapshot();
   const key = project ? canonicalProject(project) : null;
-  return rows.filter(row => !key || canonicalProject(row.project) === key);
+  return rows.filter(row => row.taskId === null && (!key || canonicalProject(row.project) === key));
 }
 
 /** The collection, created on its first write. A read before any seat asked
@@ -112,9 +115,10 @@ export function clearSeatRoundsForTests(): void {
   const store = collection("read");
   const ids = store?.snapshot().map(round => round.id) ?? [];
   if (store && ids.length) store.boundedPatch(ids.length, tx => { for (const id of ids) tx.delete(id); });
-  const history = histories.get(statePath("state.sqlite"))?.collection;
-  const old = history?.snapshot().map(round => round.id) ?? [];
-  if (history && old.length) history.boundedPatch(old.length, tx => { for (const id of old) tx.delete(id); });
+  const filename = statePath("state.sqlite");
+  const history = fs.existsSync(filename) && stateCollectionsInitialized(filename, [HISTORY_SEED]) ? historyStore(filename) : null;
+  const old = history?.snapshot().map(round => round.recordKey ?? round.id) ?? [];
+  if (history && old.length) history.boundedPatch(old.length, tx => { for (const key of old) tx.delete(key); });
   collections.clear();
   histories.clear();
 }
@@ -178,10 +182,11 @@ export function insertSeatRound(round: PrototypeReviewRound): string[] {
     removed.push(old.id); count--;
   }
   if (count > SEAT_ROUNDS_LIMIT) throw new PrototypeError(`the orchestrator already has ${SEAT_ROUNDS_LIMIT} questions waiting; nothing was published`, 409);
-  if (removed.length) historyStore().boundedPatch(removed.length, tx => {
+  if (removed.length) historyStore().boundedPatch(removed.length * 2, tx => {
     for (const id of removed) {
       const old = held.find(item => item.id === id)!;
-      tx.put({ id, project: old.project, createdAt: old.createdAt });
+      const recordKey = JSON.stringify([old.project, id]);
+      if (!tx.get(recordKey)) tx.put({ id, project: old.project, createdAt: old.createdAt, taskId: null, recordKey });
     }
   });
   store.boundedPatch(removed.length + 2, tx => {

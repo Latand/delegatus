@@ -30,9 +30,24 @@ import {
   type McpReceiptStore,
   type McpToolResult,
 } from "./server";
+
 import { fixturePidAlive, ownFixtureChild, ownedFixturePids, reapFixtureChildren } from "./ownedFixtureChildren";
 
 const scratch: string[] = [];
+
+test("generic MCP task replies suppress local review eviction evidence", async () => {
+  const bindings = {
+    list_tasks: async () => ({ tasks: [{
+      id: "task-private", project: "project-private", status: "blocked",
+      prototypeReviewEvictions: [{ id: `pr_${"a".repeat(32)}`, project: "project-private", createdAt: "2026-10-01T00:00:00.000Z" }],
+      prototypeReviewHistoryTruncated: true,
+    }] }),
+  } as never;
+  const result = await createMcpToolService(bindings, new MemoryMcpReceiptStore()).callTool("list_tasks", { clientRequestId: "private-review-history" });
+  const task = (result as { tasks: Record<string, unknown>[] }).tasks[0]!;
+  expect(task).not.toHaveProperty("prototypeReviewEvictions");
+  expect(task).not.toHaveProperty("prototypeReviewHistoryTruncated");
+});
 afterEach(async () => {
   await reapFixtureChildren();
   for (const directory of scratch.splice(0)) fs.rmSync(directory, { recursive: true, force: true });

@@ -161,7 +161,51 @@ test("an evicted seat form remains collision evidence for an unresolved Waiting 
     const task = loadTasksFile().tasks[0]!;
     expect(task.hold?.ref).toBe(prefix("b"));
     expect(route(loadTasksFile().tasks, task)).toMatchObject({ owner: "seat", rule: "unowned" });
-    expect(warn.mock.calls.map(([, detail]) => detail)).toContainEqual({ taskId: task.id, reason: "ambiguous" });
+    expect(warn.mock.calls.map(([, detail]) => detail)).toContainEqual({ taskId: task.id, reason: "evicted-form-history" });
+  } finally { warn.mockRestore(); }
+});
+
+test("an evicted seat form without a retained carrier cannot bind a hold", async () => {
+  const original = form("a", { createdAt: "2026-09-01T00:00:00.000Z", decision: { chosen: [], comment: "Done", at: FORM_AT,
+    delivery: { state: "sent", conversationId: null, clientMessageId: "delivered-alone", text: "Done" } } });
+  insertSeatRound(original);
+  for (let index = 0; index < 200; index++) {
+    const id = `pr_${(index + 1).toString(16).padStart(32, "0")}`;
+    insertSeatRound({ ...form("c"), id, publicationKey: `alone-filler-${index}`, createdAt: new Date(Date.parse(FORM_AT) + index * 1000).toISOString(),
+      decision: { chosen: [], comment: "Done", at: FORM_AT, delivery: { state: "sent", conversationId: null, clientMessageId: `alone-filler-${index}`, text: "Done" } } });
+  }
+  expect((await import("@/lib/prototypeReview/seatRounds")).loadSeatRounds()).not.toContainEqual(expect.objectContaining({ id: original.id }));
+  save([card("evicted-seat-only", prefix("a"))]);
+  const warn = spyOn(console, "warn");
+  try {
+    expect(await migrateWaitingFormRefsAtStartup(RUN_AT)).toBe(0);
+    const task = loadTasksFile().tasks[0]!;
+    expect(task.hold?.ref).toBe(prefix("a"));
+    expect(route(loadTasksFile().tasks, task)).toMatchObject({ owner: "seat", rule: "unowned" });
+    expect(warn.mock.calls.map(([, detail]) => detail)).toContainEqual({ taskId: task.id, reason: "evicted-form-history" });
+  } finally { warn.mockRestore(); }
+});
+
+test("an evicted task form prevents a short hold from binding to retained or recreated history", async () => {
+  const evicted = form("d", { taskId: "task-evicted" });
+  const taskForm = { ...evicted, createdAt: RUN_AT };
+  save([
+    card("task-evicted", prefix("d"), { prototypeReviews: [taskForm], prototypeReview: { latestReviewId: taskForm.id,
+      waitingReviewId: null, createdAt: RUN_AT, title: taskForm.title, rounds: 1 },
+      prototypeReviewEvictions: [{ id: evicted.id, project: PROJECT, createdAt: FORM_AT }] }),
+    card("task-truncated", prefix("e"), { prototypeReviewHistoryTruncated: true }),
+  ]);
+  const warn = spyOn(console, "warn");
+  try {
+    expect(await migrateWaitingFormRefsAtStartup(RUN_AT)).toBe(0);
+    const task = loadTasksFile().tasks[0]!;
+    expect(task.hold?.ref).toBe(prefix("d"));
+    expect(route(loadTasksFile().tasks, task)).toMatchObject({ owner: "seat", rule: "unowned" });
+    const truncatedTask = loadTasksFile().tasks.find(row => row.id === "task-truncated")!;
+    expect(truncatedTask.hold?.ref).toBe(prefix("e"));
+    expect(route(loadTasksFile().tasks, truncatedTask)).toMatchObject({ owner: "seat", rule: "unowned" });
+    expect(warn.mock.calls.map(([, detail]) => detail)).toContainEqual({ taskId: task.id, reason: "evicted-form-history" });
+    expect(warn.mock.calls.map(([, detail]) => detail)).toContainEqual({ taskId: truncatedTask.id, reason: "incomplete-task-history" });
   } finally { warn.mockRestore(); }
 });
 

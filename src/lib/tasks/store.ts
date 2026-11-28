@@ -52,7 +52,7 @@ import { isTaskAttachment } from "./attachments";
 import { withTaskCompletion } from "./completion";
 import type { RecentCreate } from "./commands";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
-import type { AssignmentState, BoardTask, TaskAssignment, TaskBoardVisibility, TaskPlacement, TaskSource, TaskStatus, TaskStatusBy, TaskOrigin } from "./types";
+import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT, type AssignmentState, type BoardTask, type TaskAssignment, type TaskBoardVisibility, type TaskPlacement, type TaskSource, type TaskStatus, type TaskStatusBy, type TaskOrigin } from "./types";
 
 export const TASKS_FILE = statePath("tasks.json");
 
@@ -287,6 +287,19 @@ function coerceTask(value: unknown, canonical = canonicalProject): BoardTask | n
     createdAt: raw.createdAt!,
     updatedAt: raw.updatedAt!,
   };
+  if (raw.prototypeReviewEvictions !== undefined) {
+    const evictions = raw.prototypeReviewEvictions;
+    const valid = Array.isArray(evictions) && evictions.length <= TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT && evictions.every(item => !!item && typeof item === "object"
+      && typeof item.id === "string" && /^pr_[a-f0-9]{32}$/.test(item.id)
+      && typeof item.project === "string" && typeof item.createdAt === "string" && Number.isFinite(Date.parse(item.createdAt)));
+    if (!valid) {
+      delete task.prototypeReviewEvictions;
+      task.prototypeReviewHistoryTruncated = true;
+    }
+  }
+  if (task.prototypeReviewHistoryTruncated !== undefined && typeof task.prototypeReviewHistoryTruncated !== "boolean") {
+    task.prototypeReviewHistoryTruncated = true;
+  }
   if (task.accounting !== undefined && !taskAccountingSchema.safeParse(task.accounting).success) delete task.accounting;
   if (task.findingKey !== undefined) {
     const key = readFindingKey(task.findingKey);

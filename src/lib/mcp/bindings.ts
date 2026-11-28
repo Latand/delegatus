@@ -6897,7 +6897,8 @@ function taskWithLinks(task: import("@/lib/tasks/types").BoardTask, dependencies
 
 /** Prototype contents have their own project-scoped read capability. */
 function taskWithoutPrototypeDetails(task: import("@/lib/tasks/types").BoardTask) {
-  const { prototypeReviews: _rounds, prototypeReviewReplica: _replica, prototypeReview: _summary, ...publicTask } = task;
+  const { prototypeReviews: _rounds, prototypeReviewReplica: _replica, prototypeReview: _summary,
+    prototypeReviewEvictions: _evictions, prototypeReviewHistoryTruncated: _historyTruncated, ...publicTask } = task;
   return publicTask;
 }
 

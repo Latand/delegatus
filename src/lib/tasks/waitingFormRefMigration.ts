@@ -20,7 +20,7 @@ const fullFormId = /^pr_[a-f0-9]{32}$/;
 type Form = { id: string; createdAt: string };
 type LegacyHold = TaskHold & { ref: string };
 
-function resolveLegacyHold(task: BoardTask, hold: LegacyHold, seatForms: readonly Form[],
+function resolveLegacyHold(task: BoardTask, hold: LegacyHold, seatForms: readonly Form[], evictedSeatForms: readonly Form[],
   canonical: (project: string) => string): { id: string } | { reason: string } {
   if (task.steps?.some(step => step.id === hold.ref)) return { reason: "exact-checklist-step" };
   const matches = [...seatForms];
@@ -30,13 +30,20 @@ function resolveLegacyHold(task: BoardTask, hold: LegacyHold, seatForms: readonl
   const replica = task.prototypeReviews ? undefined : task.prototypeReviewReplica;
   const history = task.prototypeReviews ?? replica?.rounds ?? [];
   const summary = replica?.summary ?? task.prototypeReview;
-  if (!Array.isArray(history) || replica?.historyTruncated || (summary && summary.rounds > history.length)) return { reason: "incomplete-task-history" };
+  if (!Array.isArray(history) || replica?.historyTruncated || task.prototypeReviewHistoryTruncated
+    || (summary && summary.rounds > history.length)) return { reason: "incomplete-task-history" };
   for (const round of history) {
     if (typeof round?.id !== "string") return { reason: "incomplete-task-history" };
     if (!fullFormId.test(round.id) || !round.id.startsWith(hold.ref)) continue;
     if (round.taskId !== task.id || canonical(round.project) !== task.project) return { reason: "task-form-binding" };
     matches.push(round);
   }
+  const heldAt = Date.parse(hold.since);
+  const evictedTaskForms = task.prototypeReviewEvictions ?? [];
+  const evictedBeforeHold = evictedSeatForms.some(form => form.id.startsWith(hold.ref) && Date.parse(form.createdAt) < heldAt)
+    || evictedTaskForms.some(form => fullFormId.test(form.id) && canonical(form.project) === task.project
+      && form.id.startsWith(hold.ref) && Date.parse(form.createdAt) < heldAt);
+  if (evictedBeforeHold) return { reason: "evicted-form-history" };
   const older = matches.filter(form => Date.parse(form.createdAt) < Date.parse(hold.since));
   if (older.length !== 1) return { reason: older.length > 1 ? "ambiguous" : matches.length ? "form-not-older-than-hold" : "no-matching-form" };
   return { id: older[0]!.id };
@@ -56,6 +63,7 @@ export async function migrateWaitingFormRefsAtStartup(now = new Date().toISOStri
   const initial = loadTasksFile();
   const canonical = projectAliasResolver();
   const seatByPrefix = new Map<string, Form[]>();
+  const evictedSeatByPrefix = new Map<string, Form[]>();
   const key = (project: string, ref: string) => JSON.stringify([project, ref]);
   const candidates = initial.tasks.flatMap(task => {
     const hold = task.hold;
@@ -71,16 +79,18 @@ export async function migrateWaitingFormRefsAtStartup(now = new Date().toISOStri
     }
     for (const round of loadEvictedSeatRoundIdentities()) {
       const group = key(canonical(round.project), round.id.slice(0, 11));
-      const forms = seatByPrefix.get(group) ?? [];
+      const forms = evictedSeatByPrefix.get(group) ?? [];
       forms.push(round);
-      seatByPrefix.set(group, forms);
+      evictedSeatByPrefix.set(group, forms);
     }
   }
 
   const replacements = new Map<string, string>();
   const skipped = new Map<string, string>();
   for (const { task, hold } of candidates) {
-    const result = resolveLegacyHold(task, hold, seatByPrefix.get(key(task.project, hold.ref)) ?? [], canonical);
+    const group = key(task.project, hold.ref);
+    const result = resolveLegacyHold(task, hold, seatByPrefix.get(group) ?? [],
+      evictedSeatByPrefix.get(group) ?? [], canonical);
     if ("id" in result) replacements.set(task.id, result.id);
     else skipped.set(task.id, result.reason);
   }
