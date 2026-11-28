@@ -14,6 +14,7 @@ import { prepareAgentPublicationSpec, shellQuote, withSpawnCapability } from "@/
 import { prepareHeadlessPublication } from "@/lib/agent/headless";
 import { applyClaudeSpawnPolicy } from "@/lib/agent/spawnPolicy";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
+import { commitMessageFindings } from "../../../scripts/privacy-publication-gate";
 
 async function fixture(repositoryName = "renamed-project") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "repository-identity-"));
@@ -36,6 +37,32 @@ async function fixture(repositoryName = "renamed-project") {
   } };
 }
 const email = ["fixture", "example.invalid"].join("@");
+
+const attributionAddress = ["noreply", "openai.com"].join("@");
+const attribution = `Co-Authored-By: Build Agent <${attributionAddress}>`;
+const signoff = `Signed-Off-By: Build Agent <${attributionAddress}>`;
+
+test.each([
+  ["plain", [`Co-Authored-By: Build Agent ${attributionAddress}`], [attribution, DELEGATUS_COAUTHOR]],
+  ["bracketed", [attribution], [attribution, DELEGATUS_COAUTHOR]],
+  ["doubled", [`Co-Authored-By: Build Agent <<${attributionAddress}>>`], [attribution, DELEGATUS_COAUTHOR]],
+  ["separate message paragraphs", [attribution, DELEGATUS_COAUTHOR], [attribution, DELEGATUS_COAUTHOR]],
+  ["duplicate trailers", [`${attribution}\n${attribution.toLowerCase()}\n${signoff}\n${signoff}\n${DELEGATUS_COAUTHOR}\n${DELEGATUS_COAUTHOR}`],
+    [attribution, signoff, DELEGATUS_COAUTHOR]],
+] as const)("repository commits normalize %s attribution", async (_shape, paragraphs, expected) => {
+  const f = await fixture();
+  try {
+    await f.run(["commit", "--allow-empty", "-qm", "base"]);
+    const base = await f.run(["rev-parse", "HEAD"]);
+    const env = { ...f.source, ...agentPublicationIdentityEnv(await repositoryPublicationSource(f.repo, f.source)) };
+    await f.run(["commit", "--allow-empty", "-m", "agent work", ...paragraphs.flatMap(value => ["-m", value])], env);
+    expect([...commitMessageFindings(f.repo, base)]).toEqual([]);
+    const message = ["agent work", "", ...expected].join("\n");
+    expect(await f.run(["log", "-1", "--format=%B"])).toBe(message);
+    await f.run(["commit", "--amend", "--allow-empty", "--no-edit"], env);
+    expect(await f.run(["log", "-1", "--format=%B"])).toBe(message);
+  } finally { f.close(); }
+});
 
 test.each(["configured", "privacy"] as const)("generated merger instruction honors the %s publication policy and bound commit identity", async policy => {
   const f = await fixture();

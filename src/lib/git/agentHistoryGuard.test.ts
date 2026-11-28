@@ -84,8 +84,8 @@ function fixture(engine?: "claude" | "codex", worktree = false) {
   return { root: cwd, source, machine, env, run, ok, close: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
-function mailbox(root: string, name: string, email: string): string {
-  const repo = path.join(root, "mailbox-source"); fs.mkdirSync(repo);
+function mailbox(root: string, name: string, email: string, footer?: string): string {
+  const repo = fs.mkdtempSync(path.join(root, "mailbox-source-"));
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, "missing-mailbox-config"),
     GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email,
     GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z" };
@@ -96,7 +96,8 @@ function mailbox(root: string, name: string, email: string): string {
   };
   run(["init", "-q", "-b", "mailbox"]);
   fs.writeFileSync(path.join(repo, "change.txt"), "mailbox change\n");
-  run(["add", "change.txt"]); run(["commit", "-q", "-m", "mailbox change"]);
+  run(["add", "change.txt"]);
+  run(["commit", "-q", "-m", "mailbox change", ...(footer ? ["-m", footer] : [])]);
   return run(["format-patch", "--stdout", "-1"]);
 }
 
@@ -120,9 +121,21 @@ test("git am adds one repository coauthor and --no-verify refuses to publish wit
     const before = f.ok(["rev-parse", "HEAD"]);
     const bypass = f.run(["am", "--no-verify", patchFile]);
     expect(bypass.exitCode).not.toBe(0);
-    expect(bypass.stderr.toString()).toContain("add a new commit on top");
+    expect(bypass.stderr.toString()).toContain("run git am without --no-verify");
     expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
     f.run(["am", "--abort"]);
+
+    const address = ["noreply", "tools.example.invalid"].join("@");
+    const expected = `Co-Authored-By: Build Agent <${address}>`;
+    const doubled = expected.replace("<", "<<").replace(">", ">>");
+    fs.writeFileSync(patchFile, mailbox(f.root, userName, userEmail, `${doubled}\n${DELEGATUS_COAUTHOR}`));
+    const malformed = f.run(["am", "--no-verify", patchFile]);
+    expect(malformed.exitCode).not.toBe(0);
+    expect(malformed.stderr.toString()).toContain("run git am without --no-verify");
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
+    f.ok(["am", "--abort"]);
+    f.ok(["am", patchFile]);
+    expect(f.ok(["log", "-1", "--format=%(trailers:only)"])).toBe(`${expected}\n${DELEGATUS_COAUTHOR}`);
   } finally {
     if (previousState === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = previousState;
@@ -140,6 +153,24 @@ test("machine-policy git am keeps its existing identity and trailer behavior und
     expect(bypass.exitCode, bypass.stderr.toString()).toBe(0);
     expect(f.ok(["log", "-1", "--format=%an%n%ae"])).toBe(`${machine.GIT_AUTHOR_NAME}\n${machine.GIT_AUTHOR_EMAIL}`);
     expect(f.ok(["log", "-1", "--format=%B"])).not.toContain(DELEGATUS_COAUTHOR);
+  } finally { f.close(); }
+});
+
+test("machine-policy commits normalize attribution before a no-verify commit and after a repository hook", () => {
+  const f = fixture();
+  try {
+    const address = ["no-reply", "tools.example.invalid"].join("@");
+    const engine = `Co-Authored-By: Engine <${address}>`;
+    const signoff = `Signed-Off-By: Engine <${address}>`;
+    const plain = `Co-Authored-By: Engine ${address}`;
+    const doubled = `Signed-Off-By: Engine <<${address}>>`;
+    const other = `Reviewed-by: Reviewer <${["reviewer", "tools.example.invalid"].join("@")}>`;
+    f.ok(["commit", "--no-verify", "--allow-empty", "-m", "agent work", "-m", plain, "-m", `${other}\n${engine}`]);
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(`agent work\n\n${engine}\n${other}`);
+    fs.writeFileSync(path.join(f.root, ".git/hooks/commit-msg"),
+      `#!/bin/sh\nprintf '\\n%s\\n%s\\n' '${doubled}' '${doubled}' >> "$1"\n`, { mode: 0o700 });
+    f.ok(["commit", "--amend", "--allow-empty", "--no-edit"]);
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(`agent work\n\n${engine}\n${other}\n${signoff}`);
   } finally { f.close(); }
 });
 
