@@ -26,7 +26,7 @@ const normalizeAttribution = String.raw`render_attribution() {
   LC_ALL=C awk -v comment_char="$comment_char" -v managed="$managed_attribution" -v enabled="$enabled" '
   function blank(text) { return text ~ /^[ \t\r]*$/ }
   function machine_trailer(text,    colon, kind, value, name, address, mailbox) {
-    sub(/^[ \t]+/, "", text)
+    if (text ~ /^[ \t]/) return ""
     colon=index(text, ":")
     if (!colon) return ""
     kind=tolower(substr(text, 1, colon-1))
@@ -37,9 +37,10 @@ const normalizeAttribution = String.raw`render_attribution() {
     value=substr(text, colon+1)
     sub(/^[ \t]+/, "", value)
     sub(/[ \t\r]+$/, "", value)
-    if (!match(value, /[ \t]+<*[^<> \t]+>*$/)) return ""
+    if (!match(value, /<*[^<> \t]+>*$/)) return ""
     name=substr(value, 1, RSTART-1)
-    if (name ~ /[<>[:cntrl:]]/) return ""
+    sub(/[ \t]+$/, "", name)
+    if (!name || name ~ /[<>[:cntrl:]]/) return ""
     address=substr(value, RSTART)
     gsub(/^[ \t<]+|>+$/, "", address)
     mailbox=tolower(address)
@@ -52,6 +53,14 @@ const normalizeAttribution = String.raw`render_attribution() {
     return text ~ /^[A-Za-z0-9][A-Za-z0-9-]*[ \t]*:[ \t]*[^ \t\r]/ ||
       text ~ /^\(cherry picked from commit [0-9a-f]+\)[ \t]*$/ || machine_trailer(text)
   }
+  function trailer_paragraph(start, finish,    i, continuation) {
+    for (i=start; i<=finish; i++) {
+      if (trailer_line(line[i])) continue
+      if (line[i] ~ /^[ \t]/ && i>start && (trailer_line(line[i-1]) || line[i-1] ~ /^[ \t]/)) continue
+      return 0
+    }
+    return 1
+  }
   {
     line[NR]=$0
     if (!scissors && index($0, comment_char) == 1 && $0 ~ /------------------------ >8 ------------------------/) scissors=NR
@@ -62,11 +71,9 @@ const normalizeAttribution = String.raw`render_attribution() {
     first=end
     while (first>1 && !blank(line[first-1])) first--
 
-    # Git uses the final paragraph for trailers. Separate -m options can
-    # put trailers in separate paragraphs. Also take preceding trailer
-    # paragraphs that carry machine attribution.
-    footer=first>1
-    for (i=first; footer && i<=end; i++) if (!trailer_line(line[i])) footer=0
+    # Separate -m options can put a complete trailer block in consecutive
+    # paragraphs, including metadata paragraphs between machine credits.
+    footer=first>1 && trailer_paragraph(first,end)
     if (footer) {
       while (first>1) {
         previous=first-1
@@ -74,11 +81,7 @@ const normalizeAttribution = String.raw`render_attribution() {
         start=previous
         while (start>1 && !blank(line[start-1])) start--
         if (start<=1) break
-        machine=0
-        for (i=start; i<=previous && trailer_line(line[i]); i++) {
-          if (machine_trailer(line[i])) machine=1
-        }
-        if (i<=previous || !machine) break
+        if (!trailer_paragraph(start,previous)) break
         first=start
       }
     }
@@ -92,11 +95,18 @@ const normalizeAttribution = String.raw`render_attribution() {
       if (i>NR) break
       if (footer && i>=first && i<=end) {
         if (blank(line[i])) continue
-        canonical=machine_trailer(line[i])
+        candidate=line[i]
+        continuation=i+1
+        while (continuation<=end && line[continuation] ~ /^[ \t]/) {
+          candidate=candidate " " line[continuation]
+          continuation++
+        }
+        canonical=machine_trailer(candidate)
         if (canonical) {
           key=tolower(canonical)
-          if ((!enabled && key == managed_key) || seen[key]++) continue
+          if ((!enabled && key == managed_key) || seen[key]++) { i=continuation-1; continue }
           print key == managed_key ? managed : canonical
+          i=continuation-1
           continue
         }
       }
@@ -111,7 +121,28 @@ normalize_attribution() {
   if ! cmp -s "$temporary" "$1"; then cat "$temporary" > "$1" || exit 1; fi
   rm -f "$temporary"
   trap - EXIT
-}`;
+}
+attribution_semantics() {
+  printf '%s\n' "$1" | LC_ALL=C awk '{
+    key=tolower($0); sub(/:.*/, "", key)
+    if (key == "co-authored-by") sub(/^[^:]*:/, "co-authored-by:")
+    else if (key == "signed-off-by") sub(/^[^:]*:/, "signed-off-by:")
+    print
+  }'
+}
+check_attribution() {
+  message=$(git show -s --no-show-signature --no-color --no-notes --format=%B "$1") || refuse
+  normalized=$(printf '%s\n' "$message" | render_attribution) || refuse
+  [ "$(attribution_semantics "$message")" = "$(attribution_semantics "$normalized")" ] || {
+    if [ -f "$applying" ]; then
+      echo "Delegatus: refusing a patch with noncanonical commit attribution; run git am without --no-verify." >&2
+    else
+      echo "Delegatus: refusing a commit with noncanonical commit attribution." >&2
+    fi
+    exit 1
+  }
+}
+`;
 
 /** Read at most one generated body. Foreign files can be arbitrarily large;
  * links and nonregular files never qualify as a cached executable. */
@@ -230,24 +261,25 @@ if [ "$hook" = reference-transaction ]; then
       # Git so linked worktrees use their own sequencer. An abort restores an
       # older tip rather than appending a patch, and must remain available.
       applying=$(git rev-parse --git-path rebase-apply/applying) || refuse
+      validate_new=1
+      case "$old" in
+        *[!0]*) if git merge-base --is-ancestor "$new" "$old"; then validate_new=0; fi ;;
+      esac
       if [ -f "$applying" ]; then
         check_applied_identity() {
           ${refusal || ":"}
           check_author "$1"
           ${policy.verifyCommitter ? `committer=$(git show -s --no-show-signature --no-color --no-notes --format='%cn%n%ce' "$1") || refuse
           [ "$committer" = ${quote(name + "\n" + email)} ] || refuse` : ""}
-          message=$(git show -s --no-show-signature --no-color --no-notes --format=%B "$1") || refuse
-          normalized=$(printf '%s\\n' "$message" | render_attribution) || refuse
-          [ "$message" = "$normalized" ] || {
-            echo "Delegatus: refusing a patch with noncanonical commit attribution; run git am without --no-verify." >&2
-            exit 1
-          }
+          check_attribution "$1"
         }
         parents=$(git show -s --no-show-signature --no-color --no-notes --format=%P "$new") || refuse
         case "$old" in
           *[!0]*) [ "$parents" != "$old" ] || check_applied_identity "$new" ;;
           *) check_applied_identity "$new" ;;
         esac
+      else
+        if [ "$validate_new" = 1 ]; then check_attribution "$new"; fi
       fi
       case "$old" in *[!0]*) ;; *) continue ;; esac
       git cat-file -e "$old^{commit}" || refuse

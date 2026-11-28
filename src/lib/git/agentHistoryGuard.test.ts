@@ -174,6 +174,33 @@ test("machine-policy commits normalize attribution before a no-verify commit and
   } finally { f.close(); }
 });
 
+test("trailer blocks span metadata paragraphs and validate editor output at the ref boundary", () => {
+  const f = fixture();
+  try {
+    const address = ["no-reply", "tools.example.invalid"].join("@");
+    const canonical = `Co-Authored-By: Engine <${address}>`;
+    const doubledContinuation = `Co-Authored-By: Engine\n  <<${address}>>`;
+    f.ok(["commit", "--no-verify", "--allow-empty", "-m", "agent work", "-m", doubledContinuation,
+      "-m", "Refs: test-123", "-m", canonical]);
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(`agent work\n\n${canonical}\nRefs: test-123`);
+    const before = f.ok(["rev-parse", "HEAD"]);
+
+    const editor = path.join(f.root, "fixture-editor");
+    fs.writeFileSync(editor, `#!/bin/sh\nprintf '%s\\n' 'edited subject' '' '${canonical.replaceAll("'", "'\\''").replace("<", "<<").replace(">", ">>")}' > "$1"\n`, { mode: 0o700 });
+    const refused = f.run(["commit", "--no-verify", "--allow-empty", "-e", "-m", "placeholder"], { ...f.env, GIT_EDITOR: editor });
+    expect(refused.exitCode).not.toBe(0);
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
+
+    fs.writeFileSync(editor, `#!/bin/sh\nprintf '%s\\n' 'edited subject' '' '${canonical}' '# editor note' '${DELEGATUS_COAUTHOR}' > "$1"\n`, { mode: 0o700 });
+    f.ok(["commit", "--no-verify", "--allow-empty", "-e", "-m", "placeholder"], { ...f.env, GIT_EDITOR: editor });
+    const committed = f.ok(["log", "-1", "--format=%B"]);
+    expect(committed).toBe(`edited subject\n\n${canonical}\n${DELEGATUS_COAUTHOR}`);
+    expect(f.ok(["log", "-1", "--format=%(trailers:only)"])).toBe(`${canonical}\n${DELEGATUS_COAUTHOR}`);
+    f.ok(["commit", "--amend", "--allow-empty", "--no-edit"], { ...f.env, GIT_EDITOR: editor });
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(committed);
+  } finally { f.close(); }
+});
+
 test.each(["default", "relative", "absolute", "environment"])("forwards %s repository hooks, including transaction input and rejection", (kind) => {
   const f = fixture();
   try {

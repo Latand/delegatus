@@ -5305,6 +5305,12 @@ describe("mergeBoundaryReview", () => {
       .toEqual({ attributable: [], exempt: [vendor] });
   });
 
+  test("an indented trailer example in body prose remains attributable", () => {
+    const vendor = ["noreply", "vendor.example.com"].join("@");
+    const message = `feat: something\n\nExample:\n    Co-Authored-By: Some Model <${vendor}>\n\nCo-Authored-By: Delegatus <${["noreply", "delegatus.invalid"].join("@")}>`;
+    expect(commitMessageAddressReview(message)).toEqual({ attributable: [vendor], exempt: [] });
+  });
+
   test("a role-shaped local part on the forge account host still needs squash evidence", () => {
     const email = ["noreply", forgeAccountDomain].join("@");
     const message = `Squash subject\n\nCo-authored-by: Fixture Contributor <${email}>`;

@@ -46,6 +46,7 @@ test.each([
   ["plain", [`Co-Authored-By: Build Agent ${attributionAddress}`], [attribution, DELEGATUS_COAUTHOR]],
   ["bracketed", [attribution], [attribution, DELEGATUS_COAUTHOR]],
   ["doubled", [`Co-Authored-By: Build Agent <<${attributionAddress}>>`], [attribution, DELEGATUS_COAUTHOR]],
+  ["doubled continuation", [`Co-Authored-By: Build Agent\n  <<${attributionAddress}>>`], [attribution, DELEGATUS_COAUTHOR]],
   ["separate message paragraphs", [attribution, DELEGATUS_COAUTHOR], [attribution, DELEGATUS_COAUTHOR]],
   ["duplicate trailers", [`${attribution}\n${attribution.toLowerCase()}\n${signoff}\n${signoff}\n${DELEGATUS_COAUTHOR}\n${DELEGATUS_COAUTHOR}`],
     [attribution, signoff, DELEGATUS_COAUTHOR]],
@@ -338,6 +339,10 @@ test("a running stage applies both attribution toggle directions and preserves b
       expect(rejected.code).not.toBe(0);
       expect(rejected.stderr).toContain("configured identity");
     }
+    updateOperatorSettings({ commitAttribution: false }, "2026-11-26T16:13:00Z");
+    const compactManaged = DELEGATUS_COAUTHOR.replace(" <", "<");
+    await f.run(["commit", "--allow-empty", "-m", "compact opt-out", "-m", compactManaged], env);
+    expect(await f.run(["log", "-1", "--format=%B"])).toBe("compact opt-out");
   } finally { f.close(); }
 });
 
