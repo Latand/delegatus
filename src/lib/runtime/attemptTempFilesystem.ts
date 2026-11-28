@@ -11,6 +11,7 @@ import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
 import { AttemptProtectionInventory } from "./attemptProtectionInventory";
+import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
 
 const exec = promisify(execFile);
 const inside = (file: string, root: string) => file === root || file.startsWith(root + path.sep);
@@ -1492,75 +1493,37 @@ export async function measureAttemptAllocation(directory: string, settings: Name
   return { bytes, unreadable: true, ...(reason ? { reason } : {}) };
 }
 
-/** Measure a bounded allocation page in one du process. GNU du tracks inode
- * identities across all operands, so a hardlinked payload shared by two stage
- * roots contributes once to the ledger total. A timed-out walk yields no full
- * observations; callers keep the prior sizes and schedule another attempt. */
-export async function measureAttemptAllocations(directories: readonly string[], settings: NamespaceBudget = {}): Promise<Map<string, number>> {
-  const result = new Map<string, number>();
+/** Each emitted row is a full root walk. A killed helper can leave verified
+ * rows for completed roots and a start marker for the interrupted operand. */
+export async function measureAttemptAllocations(directories: readonly string[], settings: NamespaceBudget = {}): Promise<Map<string, AttemptAllocationSample | null>> {
+  const result = new Map<string, AttemptAllocationSample | null>();
   if (!directories.length) return result;
-  if (directories.length === 1 || process.platform === "win32") {
+  if (process.platform === "win32") {
     for (const directory of directories) {
-      const measured = await measureAttemptAllocation(directory, settings);
-      if (measured.unreadable) throw new AttemptTempBudgetDeferred("attempt allocation observation incomplete");
-      result.set(directory, measured.bytes);
+      result.set(directory, null);
+      try {
+        const stat = fs.lstatSync(directory);
+        const sample = await measureAttemptAllocation(directory, settings);
+        if (!sample.unreadable) result.set(directory, { identity: `${stat.dev}:${stat.ino}`, bytes: sample.bytes, links: [] });
+      } catch { /* Keep the prior sample for this operand. */ }
     }
     return result;
   }
-  const until = performance.now() + attemptTempRemaining(Math.max(0, Math.min(30_000, settings.budgetMs ?? 30_000)));
-  let stdout = "", failedOperands: string[] = [];
-  try { stdout = (await run("du", ["-skx", "--", ...directories], Math.max(1, Math.floor(attemptTempRemaining(until - performance.now()))))).stdout; }
-  catch (error) {
-    // GNU du can print a root's partial total and then exit nonzero for an
-    // unreadable descendant. None of those rows is a complete observation.
-    const stderr = typeof (error as { stderr?: unknown }).stderr === "string" ? (error as { stderr: string }).stderr : "";
-    failedOperands = directories.filter(directory => stderr.split("\n").some(line => line.includes(directory)));
-    if (!failedOperands.length) failedOperands = [...directories];
-  }
-  const parse = (output: string) => {
-    const rows = new Map<string, number>();
-    for (const line of output.trimEnd().split("\n")) {
-      const tab = line.indexOf("\t"), kibibytes = Number(line.slice(0, tab));
-      if (tab > 0 && Number.isFinite(kibibytes) && kibibytes >= 0) rows.set(line.slice(tab + 1), kibibytes * 1024);
+  const budget = attemptTempRemaining(Math.min(30_000, settings.budgetMs ?? 30_000));
+  if (budget <= 0) return result;
+  let stdout: string;
+  try { stdout = (await run(process.execPath, [path.join(import.meta.dir, "attemptTempAllocationWorker.ts"), ...directories], budget)).stdout; }
+  catch (error) { stdout = (error as { stdout?: string }).stdout ?? ""; }
+  // A killed helper may stop mid-write. Only parse newline-terminated rows.
+  let directory: string | undefined;
+  for (const line of stdout.slice(0, stdout.lastIndexOf("\n") + 1).split("\n")) {
+    if (/^\d+$/.test(line)) {
+      directory = directories[Number(line)];
+      if (directory !== undefined) result.set(directory, null);
+    } else if (directory !== undefined && line.startsWith("{")) {
+      result.set(directory, JSON.parse(line) as AttemptAllocationSample);
+      directory = undefined;
     }
-    return rows;
-  };
-  if (failedOperands.length) {
-    const failed = new Set(failedOperands), healthy = directories.filter(directory => !failed.has(directory));
-    if (healthy.length && attemptTempRemaining(until - performance.now()) > 0) {
-      try {
-        const rows = parse((await run("du", ["-skx", "--", ...healthy], Math.max(1, Math.floor(attemptTempRemaining(until - performance.now()))))).stdout);
-        for (const directory of healthy) if (rows.has(directory)) result.set(directory, rows.get(directory)!);
-      } catch { /* A second incomplete batch contributes no measurements. */ }
-    }
-    // Confirm suspect roots individually. A clean exit is required before
-    // their value can replace the last complete ledger sample.
-    for (const directory of failedOperands) {
-      const remaining = attemptTempRemaining(until - performance.now());
-      if (remaining <= 0) break;
-      try {
-        const isolatedRun = await run("du", ["-skx", "--", directory], Math.max(1, Math.floor(remaining)));
-        const isolated = parse(isolatedRun.stdout);
-        if (isolated.has(directory)) result.set(directory, isolated.get(directory)!);
-      } catch { /* Keep the prior complete sample for this operand. */ }
-    }
-    return result;
-  }
-  const byPath = parse(stdout);
-  const missing = directories.filter(directory => byPath.get(directory) === undefined);
-  const missingIndex = new Map(missing.map((directory, index) => [directory, index]));
-  for (const directory of directories) {
-    let bytes = byPath.get(directory);
-    const remaining = attemptTempRemaining(until - performance.now());
-    if (bytes === undefined && remaining > 0) {
-      try {
-        const index = missingIndex.get(directory)!;
-        const isolated = await measureAttemptAllocation(directory, { ...settings,
-          budgetMs: Math.max(1, Math.floor(remaining / Math.max(1, missing.length - index))) });
-        if (!isolated.unreadable) bytes = isolated.bytes;
-      } catch { /* Leave this root due for its own bounded retry. */ }
-    }
-    if (bytes !== undefined) result.set(directory, bytes);
   }
   return result;
 }

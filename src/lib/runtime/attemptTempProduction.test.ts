@@ -796,7 +796,7 @@ test("absent allocation entries and recurring deferrals leave a path to the tail
   let deepObservation: number | undefined;
   measureBatch.mockImplementation(async (...args) => {
     const result = await realMeasureBatch(...args);
-    deepObservation = result.get(deep);
+    deepObservation = result.get(deep)?.bytes;
     return result;
   });
   try {
@@ -1779,10 +1779,10 @@ test("a planned checkout on an unrelated draft does not delay an expired scratch
   } finally { store.close(); clock.mockRestore(); }
 });
 
-test("an established paused checkout that becomes unreadable keeps the referenced root", async () => {
+test.each(["warm", "cold", "cold during provisioning"] as const)("an absent established paused checkout holds scratch after a %s start", async start => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-missing-paused-checkout-")); roots.push(root); isolateState(root);
   const now = Date.parse("2035-01-15T00:02:00.000Z"), clock = spyOn(Date, "now").mockReturnValue(now);
-  const producer = buildPipeline({ id: "missing-checkout-producer", task: "Expired producer", project: "fixture", repoDir: root,
+  const producer = buildPipeline({ id: "missing-checkout-producer", task: "Expired producer", project: "fixture", repoDir: path.join(root, "producer"),
     stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
       effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
     srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
@@ -1790,7 +1790,14 @@ test("an established paused checkout that becomes unreadable keeps the reference
     stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
       effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
     srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
-  consumer.state = "paused"; consumer.pausedState = "running";
+  consumer.state = "paused";
+  if (start === "cold during provisioning") {
+    consumer.pausedState = "provisioning"; consumer.checkoutVerified = true;
+  } else {
+    consumer.pausedState = "running"; consumer.lastPassedCommit = "a".repeat(40);
+  }
+  fs.mkdirSync(path.join(producer.repoDir, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(producer.worktreeDir, ".git"), { recursive: true });
   fs.mkdirSync(path.join(consumer.repoDir, ".git"), { recursive: true });
   fs.mkdirSync(path.join(consumer.worktreeDir, ".git"), { recursive: true });
   const completedAt = "2035-01-15T00:01:00.000Z";
@@ -1801,7 +1808,8 @@ test("an established paused checkout that becomes unreadable keeps the reference
   savePipelines([producer, consumer]);
   const directory = path.join(statePath("scratch"), "llv-stage-unresolved-consumer"); fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, "payload"), "keep");
-  const link = path.join(consumer.repoDir, "node_modules", "producer-payload");
+  const retainedCheckout = start === "cold during provisioning" ? consumer.worktreeDir : consumer.repoDir;
+  const link = path.join(retainedCheckout, "node_modules", "producer-payload");
   fs.mkdirSync(path.dirname(link), { recursive: true }); fs.symlinkSync(directory, link, "dir");
   const store = new AttemptTempStore();
   try {
@@ -1812,12 +1820,21 @@ test("an established paused checkout that becomes unreadable keeps the reference
     const first = await runAttemptTempSweep(ports, env);
     expect(first).toMatchObject({ removed: 0 });
     expect(first?.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "checkout_link_reference" }));
-    fs.rmSync(consumer.repoDir, { recursive: true });
+    const unavailable = retainedCheckout + "-offline";
+    fs.renameSync(retainedCheckout, unavailable);
     clock.mockReturnValue(now + 60_000);
-    const report = await runAttemptTempSweep(ports, env);
+    const report = start === "warm" ? await runAttemptTempSweep(ports, env) : await productionFixtureTick(Date.now());
     expect(report).toMatchObject({ removed: 0, errors: 0 });
     expect(report?.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "checkout_unreadable" }));
     expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("keep");
+    fs.renameSync(unavailable, retainedCheckout);
+    clock.mockReturnValue(store.owner(directory)!.checkedAt + 1);
+    const restored = await productionFixtureTick(Date.now());
+    expect(restored.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "checkout_link_reference" }));
+    fs.unlinkSync(link);
+    const cleared = await productionFixtureTick(store.owner(directory)!.checkedAt + 1);
+    expect(cleared).toMatchObject({ removed: 1, errors: 0 });
+    expect(fs.existsSync(directory)).toBeFalse();
   } finally { store.close(); clock.mockRestore(); }
 });
 
@@ -1886,11 +1903,12 @@ test.each(["first launch", "rehost"])("production schedules scratch on attempt c
   let now = start;
   const clock = spyOn(Date, "now").mockImplementation(() => now);
   const role = { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } as const;
-  const pipeline = buildPipeline({ id: "temp-lane", task: "Temp lifetime", project: "fixture", repoDir: root,
+  const pipeline = buildPipeline({ id: "temp-lane", task: "Temp lifetime", project: "fixture", repoDir: path.join(root, "repo"),
     stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null, effectiveRole: role }],
     srcPath: null, srcConversationId: null, now: "2026-10-22T12:00:00Z" });
   pipeline.state = "running";
   pipeline.cursor = null;
+  fs.mkdirSync(path.join(pipeline.repoDir, ".git"), { recursive: true });
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const begun = beginLegacySpawnFixture(registry, { engine: "codex", cwd: pipeline.worktreeDir!, transport: "structured" });
   if (begun.kind !== "created") throw new Error("fixture receipt missing");

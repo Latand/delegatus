@@ -12,6 +12,7 @@ import { attemptScratchAuthority as attemptTempAuthority, backfillAttemptTempRet
 import { finishedLane } from "./attemptTempRetention.testSupport";
 import { savePipelines } from "../pipelines/store";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
+import { ATTEMPT_TEMP_REPLY_MARGIN_MS, sweepMonotonicNow, withAttemptTempDeadline } from "./attemptTempDeadline";
 
 const roots: string[] = [], NOW = Date.parse("2035-01-15T00:00:00Z");
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -31,6 +32,121 @@ function fixture() {
   };
   return { root, filename, store, pipeline, make, legacyRelease };
 }
+
+const MiB = 1024 ** 2;
+function allocationFixture(names: string[]) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "allocation-fault-")); roots.push(root);
+  const previous = process.env.LLV_STATE_DIR, clock = spyOn(Date, "now").mockReturnValue(NOW);
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  const lane = finishedLane(root, "2035-01-14T00:00:00Z"); lane.state = "running"; savePipelines([lane]);
+  const store = new AttemptTempStore();
+  const directories = names.map(name => {
+    const directory = statePath("scratch", `llv-stage-${name}`);
+    fs.mkdirSync(directory, { recursive: true });
+    store.register({ directory, pipelineId: lane.id, launchId: name, retainUntilClose: false, createdAt: NOW - 61_000 });
+    return directory;
+  });
+  const tick = (at: number, cap = 10 * MiB, budget = 5000) => {
+    clock.mockReturnValue(at);
+    return withAttemptTempDeadline(sweepMonotonicNow() + budget + ATTEMPT_TEMP_REPLY_MARGIN_MS, () =>
+      runAttemptTempSweep({ scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true, availableBytes: () => 412e9 },
+        { NODE_ENV: "test", LLV_TEMP_SWEEP: "on", LLV_ATTEMPT_TEMP_CAP_BYTES: String(cap) }));
+  };
+  const close = () => {
+    store.close(); clock.mockRestore(); closeAgentRegistryForTests(); savePipelines([]);
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+  };
+  return { root, store, directories, tick, close };
+}
+
+// Apply the same per-operand fault to the native utility and the owned walker.
+// Healthy operands use the real filesystem, including real allocation and links.
+function faultAllocation(root: string, operand: string, fault: "stall" | "unreadable") {
+  const bin = path.join(root, "bin"), preload = path.join(root, "allocation-preload.ts");
+  fs.mkdirSync(bin);
+  const realDu = Bun.which("du")!;
+  fs.writeFileSync(path.join(bin, "du"), `#!/bin/sh
+shift 2
+for operand do
+  if [ "$operand" = "$FIXTURE_ALLOCATION_OPERAND" ]; then
+    ${fault === "stall" ? "exec sleep 30" : `echo "du: cannot read directory '$operand': Permission denied" >&2; exit 1`}
+  fi
+  "${realDu}" -skx -- "$operand" || exit
+done
+`, { mode: 0o700 });
+  fs.writeFileSync(preload, `import fs from "node:fs";
+const opendir = fs.opendirSync;
+const stalled = fs.realpathSync(process.env.FIXTURE_ALLOCATION_OPERAND);
+fs.opendirSync = (directory, ...args) => {
+  if (fs.realpathSync(directory) === stalled) {
+    ${fault === "stall" ? "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);" :
+      'throw Object.assign(new Error("Permission denied"), { code: "EACCES" });'}
+  }
+  return opendir(directory, ...args);
+};`);
+  const bindings = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, FIXTURE_ALLOCATION_OPERAND: operand,
+    BUN_OPTIONS: [process.env.BUN_OPTIONS, `--preload=${preload}`].filter(Boolean).join(" ") };
+  const previous = Object.fromEntries(Object.keys(bindings).map(name => [name, process.env[name]]));
+  Object.assign(process.env, bindings);
+  return () => { for (const [key, value] of Object.entries(previous)) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  } };
+}
+
+test.skipIf(process.platform === "win32").each([0, 1])("persistent allocation timeout in operand %i leaves the other root measurable", async slowIndex => {
+  const f = allocationFixture(["timeout-a", "timeout-b"]);
+  const slow = f.directories[slowIndex]!, healthy = f.directories[1 - slowIndex]!;
+  const payload = path.join(healthy, "payload");
+  fs.writeFileSync(payload, Buffer.alloc(MiB, 1));
+  const restore = faultAllocation(f.root, slow, "stall");
+  try {
+    await f.tick(NOW, 10 * MiB, 750);
+    expect(f.store.owner(slow)?.measuredAt).toBe(0);
+    fs.appendFileSync(payload, Buffer.alloc(MiB, 2));
+    await f.tick(NOW + 61_000, 10 * MiB, 750);
+    expect(f.store.owner(healthy)?.bytes).toBeGreaterThanOrEqual(2 * MiB);
+    expect(f.store.owner(healthy)?.measuredAt).toBeGreaterThanOrEqual(NOW + 61_000);
+    expect(f.store.owner(slow)?.measuredAt).toBe(0);
+  } finally { restore(); f.close(); }
+}, 15_000);
+
+test.skipIf(process.platform === "win32")("partial allocation retries charge a shared inode once until its physical allocation grows", async () => {
+  const f = allocationFixture(["linked-a", "linked-b"]);
+  const [first, second] = f.directories as [string, string];
+  const payload = path.join(second, "payload");
+  fs.writeFileSync(payload, Buffer.alloc(8 * MiB, 3)); fs.linkSync(payload, path.join(first, "payload"));
+  try {
+    expect((await f.tick(NOW))?.overCapBytes).toBe(0);
+    const restore = faultAllocation(f.root, first, "unreadable");
+    try {
+      expect((await f.tick(NOW + 61_000))?.overCapBytes).toBe(0);
+      expect(f.store.owner(second)?.measuredAt).toBeGreaterThanOrEqual(NOW + 61_000);
+      expect((await f.tick(NOW + 122_000))?.overCapBytes).toBe(0);
+      fs.appendFileSync(payload, Buffer.alloc(4 * MiB, 4));
+      expect((await f.tick(NOW + 183_000))?.overCapBytes).toBeGreaterThan(0);
+      expect(f.store.bytes()).toBeLessThan(13 * MiB);
+    } finally { restore(); }
+  } finally { f.close(); }
+});
+
+test("a swapped root keeps its prior sample while other allocation results commit", async () => {
+  const f = allocationFixture(["swap-a", "swap-b"]);
+  const [swapped, healthy] = f.directories as [string, string];
+  const original = path.join(f.root, "original"), realMeasure = attemptTempFilesystem.measureAttemptAllocations;
+  f.store.measure(swapped, 4096, NOW - 61_000);
+  fs.writeFileSync(path.join(healthy, "payload"), Buffer.alloc(MiB, 5));
+  const measurement = spyOn(attemptTempFilesystem, "measureAttemptAllocations").mockImplementation(async (...args) => {
+    fs.renameSync(swapped, original);
+    fs.mkdirSync(swapped);
+    fs.writeFileSync(path.join(swapped, "replacement"), Buffer.alloc(2 * MiB, 6));
+    return realMeasure(...args);
+  });
+  try {
+    await f.tick(NOW);
+    expect(f.store.owner(swapped)).toMatchObject({ bytes: 4096, measuredAt: NOW - 61_000 });
+    expect(f.store.owner(healthy)?.bytes).toBeGreaterThanOrEqual(MiB);
+  } finally { measurement.mockRestore(); f.close(); }
+});
 
 test.each(["closed", "completed"] as const)("release immediately records the %s lane deadline", async state => {
   const f = fixture(); f.pipeline.state = state; savePipelines([f.pipeline]);
@@ -162,27 +278,26 @@ test.skipIf(process.platform === "win32")("one allocation page charges shared ha
   const f = fixture(), first = f.make("linked-a"), second = f.make("linked-b"), MiB = 1024 ** 2;
   const shared = path.join(first, "probe", "registry.sqlite"), alias = path.join(second, "probe", "registry.sqlite");
   fs.mkdirSync(path.dirname(shared)); fs.mkdirSync(path.dirname(alias)); fs.writeFileSync(shared, Buffer.alloc(8 * MiB, 7)); fs.linkSync(shared, alias);
+  const sample = async (at: number) => {
+    const owners = f.store.allocationObservationRoots();
+    const observations = await measureAttemptAllocations(owners.map(owner => owner.directory), { budgetMs: 5000 });
+    f.store.recordAllocationPage(owners, observations, at);
+  };
   try {
-    const initial = await measureAttemptAllocations([first, second], { budgetMs: 5000 });
-    expect(initial.get(first)! + initial.get(second)!).toBeLessThan(10 * MiB);
-    expect(initial.get(first)! + initial.get(second)!).toBeGreaterThanOrEqual(8 * MiB);
-    f.store.measure(first, initial.get(first)!, NOW); f.store.measure(second, initial.get(second)!, NOW);
+    await sample(NOW);
     expect(f.store.bytes()).toBeGreaterThanOrEqual(8 * MiB);
     expect(f.store.bytes()).toBeLessThan(10 * MiB);
     fs.rmSync(shared);
-    const oneLink = await measureAttemptAllocations([first, second], { budgetMs: 5000 });
-    f.store.measure(first, oneLink.get(first)!, NOW + 1); f.store.measure(second, oneLink.get(second)!, NOW + 1);
+    await sample(NOW + 1);
     expect(f.store.bytes()).toBeGreaterThanOrEqual(8 * MiB);
     fs.rmSync(first, { recursive: true });
     f.store.forget(first);
-    const remaining = await measureAttemptAllocations([second], { budgetMs: 5000 });
-    expect(remaining.get(second)).toBeGreaterThanOrEqual(8 * MiB);
-    f.store.measure(second, remaining.get(second)!, NOW + 2);
+    await sample(NOW + 2);
+    expect(f.store.owner(second)?.bytes).toBeGreaterThanOrEqual(8 * MiB);
     expect(f.store.bytes()).toBeGreaterThanOrEqual(8 * MiB);
     fs.rmSync(alias);
-    const released = await measureAttemptAllocations([second], { budgetMs: 5000 });
-    expect(released.get(second)).toBeLessThan(8 * MiB);
-    f.store.measure(second, released.get(second)!, NOW + 3);
+    await sample(NOW + 3);
+    expect(f.store.owner(second)?.bytes).toBeLessThan(8 * MiB);
     expect(f.store.bytes()).toBeLessThan(8 * MiB);
   } finally { f.store.close(); }
 });
@@ -370,6 +485,7 @@ test("retained change rows below the feed floor cannot restart the audit every t
   try {
     const completedAt = "2035-01-13T00:00:00Z", lane = finishedLane(path.join(root, "repo"), completedAt);
     lane.state = "needs_decision";
+    fs.mkdirSync(path.join(lane.repoDir, ".git"), { recursive: true });
     fs.mkdirSync(path.join(lane.worktreeDir!, ".git"), { recursive: true });
     lane.runs = [{ stageId: "build", attempts: [{ n: 1, state: "failed", launchId: "finished", effectiveRole: lane.stages[0]!.effectiveRole,
       conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null, startedAt: completedAt,

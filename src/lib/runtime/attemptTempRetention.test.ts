@@ -260,9 +260,12 @@ test("an incomplete production allocation keeps old bytes until a later full sam
   let complete = false;
   const allocation = spyOn(filesystem, "measureAttemptAllocations").mockImplementation(async directories => {
     measured.push([...directories]);
-    const result = new Map<string, number>();
+    const result = new Map();
     for (const directory of directories) {
-      if (directory !== first || complete) result.set(directory, directory === first ? 9 * 1024 ** 3 : 3 * 1024 ** 3);
+      const stat = fs.lstatSync(directory);
+      result.set(directory, directory !== first || complete
+        ? { identity: `${stat.dev}:${stat.ino}`, bytes: (directory === first ? 9 : 3) * 1024 ** 3, links: [] }
+        : null);
     }
     return result;
   });

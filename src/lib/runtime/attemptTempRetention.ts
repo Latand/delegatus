@@ -12,6 +12,7 @@ import { allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attempt
   type BlockedSubtree, type RetainedCheckoutReads, type AttemptNamespaceProtection, type AttemptProtection } from "./attemptTempFilesystem";
 import { AttemptTempBudgetDeferred, attemptTempDeferralCode, attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import * as attemptTempFilesystem from "./attemptTempFilesystem";
+import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
 import { preserveAttemptEvidence, type AttemptEvidenceSelection } from "./attemptTempEvidence";
 import { attemptEvidenceKey } from "./attemptEvidenceBinding";
 import { recordedRootHeld, readRecorded, recordRootRetirement, expireRecordedRootHolds, type CheckRow } from "@/lib/recordedChecks/store";
@@ -194,6 +195,11 @@ export class AttemptTempStore {
       this.db.exec("INSERT OR IGNORE INTO totals VALUES (1,0)");
       this.db.exec("CREATE TRIGGER IF NOT EXISTS roots_bytes_update AFTER UPDATE OF bytes ON roots BEGIN UPDATE totals SET bytes=bytes+NEW.bytes-OLD.bytes WHERE id=1; END");
       this.db.exec("CREATE TRIGGER IF NOT EXISTS roots_bytes_delete AFTER DELETE ON roots BEGIN UPDATE totals SET bytes=bytes-OLD.bytes WHERE id=1; END");
+      if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='root_allocation_links' AND type='table'").get()) {
+        assertStateStartupMutation(path.dirname(filename), "attempt temp allocation link inventory");
+        this.db.exec(`CREATE TABLE IF NOT EXISTS root_allocation_links (
+          directory TEXT PRIMARY KEY, bytes REAL NOT NULL, links TEXT NOT NULL)`);
+      }
       this.db.exec("CREATE TABLE IF NOT EXISTS adoption (id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT NOT NULL)");
       if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='pressure_pass_last' AND type='table'").get()) {
         assertStateStartupMutation(path.dirname(filename), "attempt temp pressure pass");
@@ -617,13 +623,14 @@ export class AttemptTempStore {
   forget(directory: string) {
     forgetAttemptProtection(directory);
     this.db.transaction(() => {
-      // A root may have carried GNU du's shared-inode charge. Reassign all
-      // surviving names on the next host-wide allocation sample after unlink.
+      // Older samples may have carried a shared-inode charge without a link
+      // inventory. Refresh the surviving names after unlink.
       this.db.query("UPDATE roots SET allocationAttemptAt=0 WHERE directory<>? AND allocationAttemptAt<>0").run(directory);
       this.db.query("DELETE FROM root_retention WHERE directory=?").run(directory);
       this.db.query("DELETE FROM root_expiry_admission WHERE directory=?").run(directory);
       this.db.query("DELETE FROM root_blocked WHERE directory=?").run(directory);
       this.db.query("DELETE FROM roots WHERE directory=?").run(directory);
+      if (this.db.query("DELETE FROM root_allocation_links WHERE directory=?").run(directory).changes) this.attributeSharedAllocation();
       this.recovery.forget(directory);
     })();
   }
@@ -761,21 +768,65 @@ export class AttemptTempStore {
     this.db.query("INSERT INTO copy_eligibility VALUES(?,?) ON CONFLICT(destination) DO UPDATE SET eligible=excluded.eligible").run(destination, Number(eligible));
   }
   measure(directory: string, bytes: number, at = Date.now()) {
-    this.db.query("UPDATE roots SET bytes=?,measuredAt=?,allocationAttemptAt=? WHERE directory=?").run(bytes, at, at, directory);
+    this.db.transaction(() => {
+      // A single-root du is useful to the retirement proof. It cannot
+      // replace an inode-aware ledger sample at the same pathname.
+      if (bytes > 0 && this.db.query("SELECT 1 FROM root_allocation_links WHERE directory=?").get(directory)) return;
+      this.db.query("UPDATE roots SET bytes=?,measuredAt=?,allocationAttemptAt=? WHERE directory=?").run(bytes, at, at, directory);
+      if (bytes === 0 && this.db.query("DELETE FROM root_allocation_links WHERE directory=?").run(directory).changes)
+        this.attributeSharedAllocation();
+    })();
+  }
+  private writeAllocation(owner: AllocationRoot, bytes: number | null, at: number, complete: boolean) {
+    return this.db.query(`UPDATE roots SET allocationAttemptAt=?${complete ? ",measuredAt=?" : ""}${bytes === null ? "" : ",bytes=?"} WHERE directory=? AND identity=?
+      AND launchId=? AND pipelineId IS ? AND createdAt=? AND retainUntilClose=? AND released=? AND measuredAt=? AND allocationAttemptAt=?`)
+      .run(at, ...(complete ? [at] : []), ...(bytes === null ? [] : [bytes]), owner.directory, owner.identity, owner.launchId, owner.pipelineId, owner.createdAt,
+        Number(owner.retainUntilClose), owner.released, owner.measuredAt ?? 0, owner.allocationAttemptAt ?? 0).changes > 0;
   }
   recordAllocation(owner: AllocationRoot, bytes: number | null, at: number, complete = true) {
-    this.db.query(`UPDATE roots SET allocationAttemptAt=?${complete ? ",measuredAt=?" : ""}${bytes === null ? "" : ",bytes=?"} WHERE directory=? AND identity=?
-      AND launchId=? AND pipelineId IS ? AND createdAt=? AND retainUntilClose=? AND released=? AND measuredAt=?`)
-      .run(at, ...(complete ? [at] : []), ...(bytes === null ? [] : [bytes]), owner.directory, owner.identity, owner.launchId, owner.pipelineId, owner.createdAt,
-        Number(owner.retainUntilClose), owner.released, owner.measuredAt ?? 0);
-  }
-  recordAllocationPage(owners: readonly AllocationRoot[], observations: ReadonlyMap<string, number>, at: number) {
+    if (bytes !== 0) { this.writeAllocation(owner, bytes, at, complete); return; }
     this.db.transaction(() => {
-      for (const [index, owner] of owners.entries()) {
-        const bytes = observations.get(owner.directory);
-        this.recordAllocation(owner, bytes ?? null, at + index, bytes !== undefined);
-      }
+      if (this.writeAllocation(owner, bytes, at, complete)
+        && this.db.query("DELETE FROM root_allocation_links WHERE directory=?").run(owner.directory).changes)
+        this.attributeSharedAllocation();
     })();
+  }
+  recordAllocationPage(owners: readonly AllocationRoot[], observations: ReadonlyMap<string, AttemptAllocationSample | null>, at: number) {
+    this.db.transaction(() => {
+      let linksChanged = false;
+      for (const [index, owner] of owners.entries()) {
+        const observed = observations.get(owner.directory);
+        if (observed === undefined) continue; // The helper never reached this operand.
+        let sample: AttemptAllocationSample | null = null;
+        if (observed?.identity === owner.identity) try {
+          const stat = fs.lstatSync(owner.directory, { throwIfNoEntry: false });
+          if (stat?.isDirectory() && `${stat.dev}:${stat.ino}` === owner.identity) sample = observed;
+        } catch { /* Keep the previous complete sample for an unavailable root. */ }
+        if (!this.writeAllocation(owner, sample && !sample.links.length ? sample.bytes : null, at + index, sample !== null) || !sample) continue;
+        if (sample.links.length) {
+          this.db.query("INSERT OR REPLACE INTO root_allocation_links VALUES(?,?,?)")
+            .run(owner.directory, sample.bytes, JSON.stringify(sample.links));
+          linksChanged = true;
+        } else if (this.db.query("DELETE FROM root_allocation_links WHERE directory=?").run(owner.directory).changes) linksChanged = true;
+      }
+      if (linksChanged) this.attributeSharedAllocation();
+    })();
+  }
+  /** Keep the last complete inode set for every held or interrupted root.
+   * Attribute each inode once, in stable pathname order across retries. */
+  private attributeSharedAllocation() {
+    const assigned = new Map<string, number>();
+    const update = this.db.query("UPDATE roots SET bytes=? WHERE directory=? AND bytes<>?");
+    for (const row of this.db.query<{ directory: string; bytes: number; links: string }, []>(
+      "SELECT * FROM root_allocation_links ORDER BY directory").iterate()) {
+      let bytes = row.bytes;
+      for (const [inode, allocated] of JSON.parse(row.links) as AttemptAllocationSample["links"]) {
+        const prior = assigned.get(inode) ?? 0;
+        bytes -= Math.min(prior, allocated);
+        assigned.set(inode, Math.max(prior, allocated));
+      }
+      update.run(bytes, row.directory, bytes);
+    }
   }
   bytes() { return this.db.query<{ bytes: number }, []>("SELECT bytes FROM totals WHERE id=1").get()!.bytes; }
   close() { this.db.close(); this.releaseMemoryTracking?.(); this.releaseMemoryTracking = undefined; }

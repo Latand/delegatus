@@ -23,27 +23,25 @@ const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { removeKeepMarkers(); for (const cleanup of cleanups.splice(0)) await cleanup(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(reportMediaRoot(), { recursive: true, force: true }); });
 const root = () => { const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-filesystem-")); roots.push(directory); return directory; };
 
-test.skipIf(process.platform === "win32")("a failed du operand does not discard completed allocation measurements", async () => {
+test.skipIf(process.platform === "win32")("a missing operand does not discard completed allocation measurements", async () => {
   const parent = root(), healthy = path.join(parent, "healthy"), missing = path.join(parent, "missing");
   fs.mkdirSync(healthy); fs.writeFileSync(path.join(healthy, "payload"), Buffer.alloc(1024 * 1024, 4));
   const measurements = await measureAttemptAllocations([healthy, missing], { budgetMs: 5000 });
-  expect(measurements.get(healthy)).toBeGreaterThanOrEqual(1024 * 1024);
-  expect(measurements.has(missing)).toBeFalse();
+  expect(measurements.get(healthy)?.bytes).toBeGreaterThanOrEqual(1024 * 1024);
+  expect(measurements.get(missing)).toBeNull();
 });
 
-test.skipIf(process.platform === "win32")("partial du rows are rejected while a healthy operand is independently sampled", async () => {
-  const parent = root(), bin = path.join(parent, "bin"), healthy = path.join(parent, "healthy"), broken = path.join(parent, "broken");
-  fs.mkdirSync(bin); fs.mkdirSync(healthy); fs.mkdirSync(path.join(broken, "unreadable"), { recursive: true });
-  const previousPath = process.env.PATH;
-  fs.writeFileSync(path.join(bin, "du"), `#!/bin/sh\nfor value in "$@"; do\n  case "$value" in\n    ${broken}) printf '12\\t%s\\n' "$value"; echo "du: cannot read directory '${broken}/unreadable': Permission denied" >&2; exit 1;;\n    --) ;;\n    *) printf '1024\\t%s\\n' "$value";;\n  esac\ndone\n`, { mode: 0o700 });
-  process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ""}`;
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("an unreadable descendant invalidates only its own operand", async () => {
+  const parent = root(), healthy = path.join(parent, "healthy"), broken = path.join(parent, "broken");
+  const unreadable = path.join(broken, "unreadable");
+  fs.mkdirSync(healthy); fs.mkdirSync(unreadable, { recursive: true });
+  fs.writeFileSync(path.join(healthy, "payload"), Buffer.alloc(1024 * 1024, 4));
+  fs.chmodSync(unreadable, 0);
   try {
     const measured = await measureAttemptAllocations([broken, healthy], { budgetMs: 5000 });
-    expect(measured.has(broken)).toBeFalse();
-    expect(measured.get(healthy)).toBe(1024 * 1024);
-  } finally {
-    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
-  }
+    expect(measured.get(broken)).toBeNull();
+    expect(measured.get(healthy)?.bytes).toBeGreaterThanOrEqual(1024 * 1024);
+  } finally { fs.chmodSync(unreadable, 0o700); }
 });
 
 test.skipIf(process.platform !== "linux")("a long process command line holds only the attempt it references", async () => {

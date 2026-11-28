@@ -6,7 +6,8 @@ import { attemptTempEffectiveCapBytes, AttemptTempStore, sweepAttemptTemps,
   type AttemptTempAuthority, type AttemptTempOwner, type AttemptTempState, type AttemptTempSweepOptions } from "./attemptTempRetention";
 import { loadPipelinesForList, pipelineChangeSource, pipelineRecordReader } from "@/lib/pipelines/store";
 import { laneFinish, FINISHED_LANE_RETENTION_MS } from "@/lib/pipelines/laneFinish";
-import type { PipelineStageAttempt } from "@/lib/pipelines/types";
+import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
+import type { ProvisionStep } from "@/lib/pipelines/provisioningRecord";
 import { attemptTempJournalPath, tempSweepMode } from "@/lib/tempSweep";
 import { attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { runUnregisteredScratchPass, unregisteredScratchSummary, type UnregisteredScratchReport } from "./unregisteredScratch";
@@ -28,22 +29,35 @@ const checkoutReads: RetainedCheckoutReads = new Map();
 const ALLOCATION_WINDOW_MS = 5_000;
 /** Root work of one tick, shared by the expiry page and over-cap reclaim. */
 const ROOT_BUDGET_MS = 40_000;
-let openLaneCheckoutSnapshot: { stateFile: string; revision: number; candidates: readonly string[]; paths: readonly string[] } | undefined;
+let openLaneCheckoutSnapshot: { stateFile: string; revision: number; candidates: Map<string, boolean>; paths: readonly string[] } | undefined;
+
+// These steps follow checkout verification. A lane can reach one before it
+// has a launch receipt, including when dependency preparation is paused.
+const verifiedCheckoutSteps = new Set<ProvisionStep>(["checkingDependencies", "validatingSealedGraph",
+  "preparingToolchain", "waitingForCache", "installingPrivateDependencies", "waitingForLegacyInstaller", "applyingCheckout"]);
+function establishedCheckout(lane: Pipeline): boolean {
+  const state = lane.state === "paused" ? lane.pausedState : lane.state;
+  return lane.checkoutVerified === true
+    || lane.runs.some(run => run.attempts.some(attempt => !attempt.historical && (!!attempt.launchId || !!attempt.retiredLaunches?.length)))
+    || !!lane.provisioningJob && verifiedCheckoutSteps.has(lane.provisioningJob.step)
+    || !!lane.lastPassedCommit && (state === "running" || state === "needs_review");
+}
 
 function openLaneCheckouts(stateFile: string, revision: number): readonly string[] {
   const sameRevision = !!openLaneCheckoutSnapshot && openLaneCheckoutSnapshot.stateFile === stateFile
     && openLaneCheckoutSnapshot.revision === revision;
-  const candidates = sameRevision ? openLaneCheckoutSnapshot!.candidates : [...new Set(loadPipelinesForList()
-      // Drafts have planned paths only; they have never supplied a checkout
-      // dependency. Established lanes keep both durable repository roots.
-      .filter(candidate => candidate.state !== "draft" && candidate.state !== "closed" && candidate.state !== "completed")
-      .flatMap(candidate => [candidate.worktreeDir, candidate.repoDir]).filter((value): value is string => !!value))].sort();
-  const previouslyEstablished = new Set(sameRevision ? openLaneCheckoutSnapshot!.paths : []);
-  const paths = candidates.filter(value => {
-    if (checkoutReads.has(value) || previouslyEstablished.has(value)) return true;
-    try { return !!fs.lstatSync(value, { throwIfNoEntry: false }) && !!fs.lstatSync(path.join(value, ".git"), { throwIfNoEntry: false }); }
+  const candidates = sameRevision ? openLaneCheckoutSnapshot!.candidates : new Map<string, boolean>();
+  if (!sameRevision) for (const lane of loadPipelinesForList()) {
+    if (lane.state === "draft" || lane.state === "closed" || lane.state === "completed") continue;
+    const established = establishedCheckout(lane);
+    for (const root of [lane.worktreeDir, lane.repoDir]) if (root) candidates.set(root, established || candidates.get(root) === true);
+  }
+  const previouslyEstablished = new Set(openLaneCheckoutSnapshot?.stateFile === stateFile ? openLaneCheckoutSnapshot.paths : []);
+  const paths = [...candidates].filter(([root, established]) => {
+    if (established || checkoutReads.has(root) || previouslyEstablished.has(root)) return true;
+    try { return !!fs.lstatSync(path.join(root, ".git"), { throwIfNoEntry: false }); }
     catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
-  });
+  }).map(([root]) => root).sort();
   openLaneCheckoutSnapshot = { stateFile, revision, candidates, paths };
   return openLaneCheckoutSnapshot.paths;
 }
@@ -276,28 +290,18 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
           } catch { store.recordAllocation(owner, null, Date.now() + index, false); }
         }
         if (measurable.length && remaining() > 0) {
-          // Every bounded tick samples the registered roots in one GNU du
-          // inode set, then updates the due identities. This keeps attribution
-          // stable even when linked names fall on different queue pages.
-          const observationRoots = store.allocationObservationRoots();
-          const observed = new Map<string, typeof observationRoots[number]>();
-          for (const owner of observationRoots) {
+          // The worker reports one complete inode sample per operand. Keep
+          // samples across timeouts, including links into roots it cannot read.
+          const observed = store.allocationObservationRoots().filter(owner => {
             try {
               const current = fs.lstatSync(owner.directory, { throwIfNoEntry: false });
-              if (current?.isDirectory() && !current.isSymbolicLink() && `${current.dev}:${current.ino}` === owner.identity)
-                observed.set(owner.directory, owner);
-            } catch { /* An unreadable path remains charged at its last full sample. */ }
-          }
-          // Keep fully sampled roots ahead of roots whose last walk was
-          // incomplete. A slow early pathname then cannot starve later roots
-          // on every tick; the complete set still goes through one du so
-          // hardlink attribution remains shared and deterministic.
-          const ordered = [...observed.values()].sort((a, b) => {
-            const aIncomplete = (a.allocationAttemptAt ?? 0) > (a.measuredAt ?? 0) ? 1 : 0;
-            const bIncomplete = (b.allocationAttemptAt ?? 0) > (b.measuredAt ?? 0) ? 1 : 0;
-            return aIncomplete - bIncomplete || (aIncomplete ? (b.allocationAttemptAt ?? 0) - (a.allocationAttemptAt ?? 0) : 0)
-              || a.directory.localeCompare(b.directory);
+              return current?.isDirectory() && `${current.dev}:${current.ino}` === owner.identity;
+            } catch { return false; } // Keep the last sample for an unavailable path.
           });
+          // Only started operands move back. An interrupted root cannot keep
+          // the same unvisited suffix behind it on the next tick.
+          const ordered = observed.sort((a, b) =>
+            (a.allocationAttemptAt ?? 0) - (b.allocationAttemptAt ?? 0) || a.directory.localeCompare(b.directory));
           const attemptedAt = Date.now();
           try {
             const observations = await attemptTempFilesystem.measureAttemptAllocations(ordered.map(owner => owner.directory), { budgetMs: Math.max(1, remaining()) });
