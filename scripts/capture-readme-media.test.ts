@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { alignFeedsToWholeLines, assertFrameLayout, assertTextWhole, buildCaptureEnvironment, SHOTS, cropSvg, freezeFrameClock, judgeRenderBack, openTarget, RENDER_BACK_TILE, RENDER_BACK_TILE_LIMIT, ringClipPath, type RingBox, snapCrop, waitForFrameText, withPointSize } from "./capture-readme-media";
+import { alignFeedsToWholeLines, assertFrameLayout, assertTextWhole, buildCaptureEnvironment, captureTempRoot, SCRATCH_ROOT, SHOTS, cropSvg, freezeFrameClock, judgeRenderBack, openTarget, RENDER_BACK_TILE, RENDER_BACK_TILE_LIMIT, ringClipPath, type RingBox, snapCrop, waitForFrameText, withPointSize } from "./capture-readme-media";
 import { seatTickPolicy } from "../src/lib/monitor/seatTick";
 import { seedDemoHome } from "./readme-demo-state";
 
@@ -124,6 +124,24 @@ test("the README orchestrator frame requires the Needs you tab and rejects the o
   const shot = SHOTS.find(candidate => candidate.id === "orchestrator")!;
   expect(shot.requiredText).toContain("it waits in Needs you with two related questions");
   expect(shot.absentText).toContain("Decisions");
+});
+
+test("normal README captures ignore an ambient TMPDIR nested under HOME", () => {
+  const previous = process.env.TMPDIR;
+  const previousHome = process.env.HOME;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "readme-home-")).replaceAll("\\", "/");
+  try {
+    process.env.HOME = home;
+    process.env.TMPDIR = path.join(home, "tmp");
+    expect(captureTempRoot(false)).toBe(SCRATCH_ROOT);
+    expect(captureTempRoot(true)).toBe(os.tmpdir());
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("the complete README capture seed finishes in a fresh process and private state", () => {

@@ -4,7 +4,8 @@
  *   bun run build && bun scripts/capture-readme-media.ts
  *
  * The driver seeds an invented home (scripts/readme-demo-state.ts) under a
- * fresh capture directory under TMPDIR (default /var/tmp). The run allocates it
+ * fresh capture directory under /var/tmp for normal captures (seed/layout
+ * checks use TMPDIR). The run allocates it
  * beneath an existing `llv-readme-*` parent if LLV_README_CAPTURE_ROOT names one.
  * It serves the production build against that home on a port the OS assigns
  * and captures each shot twice: a PNG for human
@@ -51,6 +52,11 @@ export const README_MEDIA_DIR = "docs/media/readme";
     existing `llv-readme-*` directory beneath it to hold them instead. */
 export const SCRATCH_ROOT = "/var/tmp";
 export const EVIDENCE_DIR = process.env.LLV_README_EVIDENCE_DIR ?? "/var/tmp/llv-readme-evidence";
+
+/** Normal capture storage is independent of caller TMPDIR; checks use their isolated temp root. */
+export function captureTempRoot(checkOnly: boolean): string {
+  return checkOnly ? os.tmpdir() : SCRATCH_ROOT;
+}
 
 type Target =
   | { kind: "overview" }
@@ -971,7 +977,7 @@ async function main(): Promise<void> {
     prefix: "llv-readme",
     raw: process.env.LLV_README_CAPTURE_ROOT,
     repoRoot,
-    tempRoot: checkOnly || process.env.TMPDIR?.trim() ? os.tmpdir() : SCRATCH_ROOT,
+    tempRoot: captureTempRoot(checkOnly),
   });
   process.stdout.write(`capture root ${captureRoot}\n`);
   const env = buildCaptureEnvironment(captureRoot);

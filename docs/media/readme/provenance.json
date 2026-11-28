@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "classification": "synthetic",
   "generator": "scripts/capture-readme-media.ts",
-  "generatorSha256": "53cb0d8ef2118fd59cf992f62287fa6616e1702b7094e183b556367933860b7a",
+  "generatorSha256": "3d8d6d3334f58cd626a8f4e753d184e52edb51b5ba1b6ae9296b2918d44bc131",
   "seed": "scripts/readme-demo-state.ts",
   "seedSha256": "591ffb9ebec6872c8999e3eecd810ebc11046f211ebb47bb7f47735d2d0a4848",
   "command": "bun run build && bun scripts/capture-readme-media.ts",
