@@ -66,7 +66,8 @@ function portableFixture(manager: "missing" | "unreachable") {
 }
 
 export function portableLifetimeCases(entry: "direct" | "runner" | "gate") {
-for (const mode of ["complete", "exit", "deadline", "TERM", "INT", "KILL", "test-KILL", "supervisor-KILL"] as const) {
+for (const mode of ["complete", "slow-ready", "exit", "deadline", "TERM", "INT", "KILL", "test-KILL", "supervisor-KILL"] as const) {
+  if (mode === "slow-ready" && entry !== "direct") continue;
   // A direct test binds its supervising runner to its own dispatch process;
   // only the runner and gate interfaces accept an explicit supervisor identity.
   if (entry === "direct" && mode === "supervisor-KILL") continue;
@@ -106,6 +107,7 @@ if (process.argv[1] === ${JSON.stringify(path.join(repo, "scripts/owned-runner.t
 }`);
       env.BUN_OPTIONS = "--preload=./shutdown-tail.ts";
     }
+    const completes = mode === "complete" || mode === "slow-ready";
     fs.writeFileSync(path.join(root, "example.test.ts"), `import { test } from "bun:test";
 import { spawn } from "node:child_process"; import fs from "node:fs";
 import { captureProcessIdentity } from ${JSON.stringify(path.join(repo, "src/lib/processIdentity.ts"))};
@@ -113,16 +115,17 @@ for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130]]) process.on(sig
   fs.writeFileSync(${JSON.stringify(received)}, signal); process.exit(code);
 });
 test("portable lifetime", async () => {
+  if (${mode === "slow-ready"}) await Bun.sleep(5500);
   const child = spawn("/bin/sleep", ["300"], { detached: true, stdio: "ignore" }); child.unref();
   const ready = ${JSON.stringify(record)};
   fs.writeFileSync(ready + ".tmp", JSON.stringify([captureProcessIdentity(process.pid), captureProcessIdentity(child.pid)]));
   fs.renameSync(ready + ".tmp", ready);
   while (!fs.existsSync(${JSON.stringify(release)})) await Bun.sleep(20);
-  if (${mode === "complete"}) {
+  if (${completes}) {
     const ended = new Promise(resolve => child.once("exit", resolve));
     child.kill("SIGTERM"); await ended;
   }
-});`);
+}, ${mode === "slow-ready" ? 10000 : 5000});`);
     const bystander = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
     const other = captureProcessIdentity(bystander.pid!);
     const supervisor = mode === "supervisor-KILL" ? spawn("/bin/sleep", ["300"], { stdio: "ignore" }) : undefined;
@@ -147,8 +150,11 @@ test("portable lifetime", async () => {
         expect(fs.existsSync(portableOwner)).toBe(false);
         fs.writeFileSync(portableOwnerRelease, "publish");
       }
-      await until(() => fs.existsSync(record) || closed);
-      if (!fs.existsSync(record)) throw new Error(diagnostic);
+      // The test publishes readiness after installing handlers and recording
+      // its child. Give startup the runner's own bound and observe dispatcher
+      // death without waiting for inherited pipes to close.
+      await until(() => fs.existsSync(record) || dispatcherExited, Number(env.LLV_OWNED_RUN_TIMEOUT_MS));
+      if (!fs.existsSync(record)) throw new Error(`portable runner exited before readiness: ${diagnostic}`);
       owned = JSON.parse(fs.readFileSync(record, "utf8"));
       if (heldShutdown) {
         await until(() => publishedPid(portableOwner) !== undefined);
@@ -156,7 +162,7 @@ test("portable lifetime", async () => {
         expect(processIdentityStatus(portableRunner)).toBe("alive");
         expect(portableRunner.pid).not.toBe(runner.pid!);
       }
-      if (mode === "exit" || mode === "complete") fs.writeFileSync(release, "go");
+      if (mode === "exit" || completes) fs.writeFileSync(release, "go");
       if (mode === "TERM" || mode === "INT" || mode === "KILL") runner.kill(mode === "TERM" ? "SIGTERM" : mode === "INT" ? "SIGINT" : "SIGKILL");
       if (mode === "test-KILL") signalFixtureIdentity(owned[0]!, "SIGKILL");
       if (supervisor) {
@@ -183,7 +189,7 @@ test("portable lifetime", async () => {
       }
       expect(processIdentityStatus(other)).toBe("alive");
       if (mode === "TERM" || mode === "INT") expect(fs.readFileSync(received, "utf8")).toBe(mode === "INT" ? "SIGINT" : "SIGTERM");
-      expect(runner.exitCode).toBe(mode === "complete" ? 0 : mode === "exit" ? 1 : mode === "deadline" ? 124 : mode === "TERM" ? 143 : mode === "INT" ? 130 : mode === "KILL" ? null : 137);
+      expect(runner.exitCode).toBe(completes ? 0 : mode === "exit" ? 1 : mode === "deadline" ? 124 : mode === "TERM" ? 143 : mode === "INT" ? 130 : mode === "KILL" ? null : 137);
     } finally {
       if (heldShutdown) fs.writeFileSync(shutdownRelease, "release");
       const stopped = await Promise.allSettled([runner, bystander, ...(supervisor ? [supervisor] : [])].map(child => stopFixtureProcess(child)));

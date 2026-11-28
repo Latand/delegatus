@@ -137,7 +137,7 @@ test("a failure on both first samples is PRE-EXISTING and its first observation 
   // One process per side: the base sample and the head sample, nothing more.
   expect(samples()).toBe(2);
   f.env.INVOCATION_ID = "another-systemd-scope";
-  const again = await f.run(); expect(again.preexisting).toHaveLength(1); expect(again.flaky).toHaveLength(0); expect(again.introduced).toHaveLength(0);
+  const again = await f.run(); expect(again.preexisting).toHaveLength(1); expect(again.introduced).toHaveLength(0);
   expect(samples()).toBe(4);
   expect(f.logs.join("\n")).toContain("baseline run");
 });
@@ -151,7 +151,7 @@ test("a fresh main sample uses the current origin before classifying a regressio
   const check = (extra = "true") => `import { test, expect } from "bun:test"; import { execFileSync } from "node:child_process"; const origin = execFileSync("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).trim(); test("origin contract", () => expect(origin.endsWith("green.git") && ${extra}).toBe(true));`;
   const f = fixture(check());
   f.git("remote", "set-url", "origin", "https://example.invalid/red.git");
-  const red = await f.run(); expect(red.preexisting).toHaveLength(1); expect(red.flaky).toHaveLength(0);
+  const red = await f.run(); expect(red.preexisting).toHaveLength(1);
   f.git("remote", "set-url", "origin", "https://example.invalid/green.git");
   writeFileSync(path.join(f.dir, "example.test.ts"), check("false"));
   f.logs.length = 0;
@@ -462,7 +462,6 @@ test("an unnamed teardown failure remains a named blocking diagnostic without a 
   expect(result.introduced).toHaveLength(1);
   expect(result.introduced[0]!.kind).toBe("error");
   expect(result.introduced[0]!.name).toContain("synthetic owned child survived teardown");
-  expect(result.flaky).toHaveLength(0);
   expect(f.logs.join("\n")).not.toContain("flaky confirmation");
 });
 
@@ -537,7 +536,7 @@ test("real pre-push entry permits PRE-EXISTING and refuses NEW after privacy/typ
   expect(newFile.stdout).toContain("NEW new.test.ts: contract > same name & Unicode Ω");
   expect(newFile.stdout).toContain("1 new file(s), judged on head alone");
   expect(newFile.stdout).toContain("1 new failures, 1 pre-existing failures");
-  // A deterministic first-run failure recovers in the existing retry path.
+  // A new file has no base evidence, even if its failure would later clear.
   const counter = path.join(f.dir, "env", "head-runs");
   writeFileSync(path.join(f.dir, "new.test.ts"), `import { test, expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -545,10 +544,10 @@ const counter = ${JSON.stringify(counter)};
 const run = existsSync(counter) ? Number(readFileSync(counter, "utf8")) + 1 : 1;
 writeFileSync(counter, String(run));
 test("recovers", () => expect(run).toBeGreaterThan(1));`);
-  const flaky = hook(); expect(flaky.status, flaky.stdout).toBe(0);
-  expect(flaky.stdout).toContain("FLAKY new.test.ts: recovers (base 0 pass/0 fail; head 1 pass/1 fail)");
-  expect(flaky.stdout).toContain("0 new failures, 1 pre-existing failures, 0 fixed, 0 removed/skipped, 1 flaky");
-  expect(readFileSync(counter, "utf8")).toBe("2");
+  const transient = hook(); expect(transient.status, transient.stdout).toBe(1);
+  expect(transient.stdout).toContain("NEW new.test.ts: recovers");
+  expect(transient.stdout).toContain("1 new failures, 1 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky");
+  expect(readFileSync(counter, "utf8")).toBe("1");
 }, 60000);
 
 

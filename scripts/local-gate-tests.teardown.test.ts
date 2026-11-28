@@ -30,11 +30,13 @@ exec "$REAL_SYSTEMD_RUN" "$@"
   const driver = path.join(f.dir, "driver.ts");
   writeFileSync(driver, `import { touchedTests, comparatorEnding } from ${JSON.stringify(path.join(root, "scripts/local-gate-tests.ts"))};
 import { publicationDeadlineOnly } from ${JSON.stringify(path.join(root, "src/lib/pipelines/publication.ts"))};
-try { await touchedTests(${JSON.stringify(f.dir)}, ${JSON.stringify(base)}, ["example.test.ts"], { budgets: { fileMs: 8000, runMs: 60000 } }); }
+const lines: string[] = [];
+const log = (line: string) => { lines.push(line); console.log(line); };
+try { await touchedTests(${JSON.stringify(f.dir)}, ${JSON.stringify(base)}, ["example.test.ts"], { budgets: { fileMs: 8000, runMs: 60000 }, log }); }
 catch (error) {
   const ending = comparatorEnding(error);
-  console.log(ending.line);
-  console.log("retryable=" + publicationDeadlineOnly(ending.line));
+  log(ending.line);
+  console.log("retryable=" + publicationDeadlineOnly(lines.join("\\n")));
   process.exitCode = ending.code;
 }`);
   const result = spawnSync(process.execPath, [driver], { cwd: f.dir,
@@ -43,12 +45,13 @@ catch (error) {
     encoding: "utf8", timeout: 45_000 });
   expect(readFileSync(marker, "utf8")).toBe("started");
   expect(readFileSync(serviceLog, "utf8")).toContain("owned runner: deadline expired");
-  expect(result.status, result.stdout + result.stderr).toBe(75);
-  expect(result.stdout).toContain("retryable=true");
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("retryable=false");
+  expect(result.stdout).toContain("runner did not finish (124)");
   expect(result.stdout).not.toContain("surviving owned processes:");
 }, 60_000);
 
-serviceTest.each(["timeout first", "cleanup first", "only timeouts"] as const)("filtered worker refusals survive comparator restarts: %s", mode => {
+serviceTest.each(["timeout first", "cleanup first", "only timeouts"] as const)("whole-file worker refusals survive comparator restarts: %s", mode => {
   const timeout = 'import { test } from "bun:test"; test("contract", () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000));';
   const cleanup = `import { test } from "bun:test";
 test("contract", async () => {
@@ -60,21 +63,23 @@ test("contract", async () => {
   const files = ["a.test.ts", "b.test.ts"];
   const cleanupFile = mode === "cleanup first" ? files[0]! : files[1]!;
   for (const file of files) writeFileSync(path.join(f.dir, file), mode !== "only timeouts" && file === cleanupFile ? cleanup : timeout);
-  f.git("add", "."); f.git("commit", "-m", "Filtered worker refusal baseline");
+  f.git("add", "."); f.git("commit", "-m", "Baseline worker refusals");
   const base = f.git("rev-parse", "HEAD");
   for (const file of files) writeFileSync(path.join(f.dir, file), 'import { test, expect } from "bun:test"; test("contract", () => expect(false).toBe(true));');
   const driver = path.join(f.dir, "driver.ts");
   writeFileSync(driver, `import { touchedTests, comparatorEnding } from ${JSON.stringify(path.join(root, "scripts/local-gate-tests.ts"))};
 import { publicationDeadlineOnly } from ${JSON.stringify(path.join(root, "src/lib/pipelines/publication.ts"))};
-try { await touchedTests(${JSON.stringify(f.dir)}, ${JSON.stringify(base)}, ${JSON.stringify(files)}, { budgets: { fileMs: 3500, runMs: 60000 } }); }
-catch (error) { const ending = comparatorEnding(error); console.log(ending.line); console.log("retryable=" + publicationDeadlineOnly(ending.line)); process.exitCode = ending.code; }`);
+const lines: string[] = [];
+const log = (line: string) => { lines.push(line); console.log(line); };
+try { await touchedTests(${JSON.stringify(f.dir)}, ${JSON.stringify(base)}, ${JSON.stringify(files)}, { budgets: { fileMs: 3500, runMs: 60000 }, log }); }
+catch (error) { const ending = comparatorEnding(error); log(ending.line); console.log("retryable=" + publicationDeadlineOnly(lines.join("\\n"))); process.exitCode = ending.code; }`);
   // Restart the real comparator: no in-memory state may conceal a refusal on
   // the next publication attempt. The owned runners reap the fixture children.
   for (let attempt = 0; attempt < 2; attempt++) {
     const outcome = spawnSync(process.execPath, [driver], { cwd: f.dir, env: f.env, encoding: "utf8", timeout: 30000 });
-    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "only timeouts" ? 75 : 1);
-    expect(outcome.stdout).toContain(`retryable=${mode === "only timeouts"}`);
-    if (mode === "only timeouts") expect(outcome.stdout).toContain("nothing was judged");
+    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(1);
+    expect(outcome.stdout).toContain("retryable=false");
+    if (mode === "only timeouts") expect(outcome.stdout).toContain("runner did not finish (124)");
     else {
       expect(outcome.stdout).toContain(`baseline: ${cleanupFile}:`);
       expect(outcome.stdout).toContain("owned runner: surviving owned processes:");
@@ -108,18 +113,17 @@ test("contract", async () => {
   const driver = path.join(f.dir, "driver.ts");
   writeFileSync(driver, `import { touchedTests, comparatorEnding } from ${JSON.stringify(path.join(root, "scripts/local-gate-tests.ts"))};
 import { publicationDeadlineOnly } from ${JSON.stringify(path.join(root, "src/lib/pipelines/publication.ts"))};
-try { const result = await touchedTests(${JSON.stringify(f.dir)}, ${JSON.stringify(base)}, ["example.test.ts"], { budgets: { fileMs: 2500, runMs: 60000 } }); process.exitCode = result.introduced.length ? 1 : 0; }
+try { const result = await touchedTests(${JSON.stringify(f.dir)}, ${JSON.stringify(base)}, ["example.test.ts"], { budgets: { fileMs: 2500, runMs: 60000 } }); console.log("retryable=false"); process.exitCode = result.introduced.length ? 1 : 0; }
 catch (error) { const ending = comparatorEnding(error); console.log(ending.line); console.log("retryable=" + publicationDeadlineOnly(ending.line)); process.exitCode = ending.code; }`);
   const invoke = () => spawnSync(process.execPath, [driver], { cwd: f.dir, env: f.env, encoding: "utf8", timeout: 30000 });
   for (let attempt = 0; attempt < 2; attempt++) {
     writeFileSync(marker + "-head", "0"); writeFileSync(marker + "-base", "0");
     const outcome = invoke();
-    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "head-only cleanup" ? 1 : 75);
-    expect(outcome.stdout).toContain(`retryable=${mode !== "head-only cleanup"}`);
-    expect(outcome.stdout).toContain("head rerun: example.test.ts: runner did not finish (124)");
+    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(1);
+    expect(outcome.stdout).toContain("retryable=false");
+    expect(outcome.stdout).toContain("NEW example.test.ts: <runner error> runner did not finish (124)");
     if (mode === "head-only cleanup") {
       expect(outcome.stdout).toContain("NEW example.test.ts: <ownership error> owned runner: surviving owned processes:");
-      expect(outcome.stdout).toContain("gate error (blocking)");
     }
     const next = invoke();
     expect(next.status, next.stdout + next.stderr).toBe(0);

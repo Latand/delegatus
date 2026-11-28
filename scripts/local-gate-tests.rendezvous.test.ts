@@ -1,7 +1,7 @@
 import { createServer, expect, fixture, path, readFileSync, root, source, spawn, test, writeFileSync } from "./local-gate-tests.fixture";
 import { ownFixtureTree, stopFixtureTree } from "../src/lib/testing/fixtureProcess";
 
-test.each(["recovers", "stable", "withheld-release"] as const)("real confirmation processes rendezvous on both sides: %s", async mode => {
+test.each(["reproduces", "stable", "withheld-release"] as const)("real confirmation processes rendezvous on both sides: %s", async mode => {
   const f = fixture(source(true));
   const marker = path.join(f.dir, "paired-samples");
   const scheduled = `import { test, expect } from "bun:test";
@@ -13,7 +13,7 @@ const prefix = ${JSON.stringify(marker)} + "-" + process.env.GATE_CONFIRMATION_F
 const counter = prefix + "-" + side;
 const run = existsSync(counter) ? Number(readFileSync(counter, "utf8")) + 1 : 1;
 writeFileSync(counter, String(run));
-if (run === 2 && side === "head" && process.env.GATE_CONFIRMATION_FIXTURE_RUN === "0" && ${JSON.stringify(mode)} === "recovers") await Bun.sleep(31000);
+if (run === 2 && side === "head" && process.env.GATE_CONFIRMATION_FIXTURE_RUN === "0" && ${JSON.stringify(mode)} === "reproduces") await Bun.sleep(31000);
 if (run > 1) {
   await new Promise<void>((resolve, reject) => {
     const socket = createConnection({ host: "127.0.0.1", port: Number(process.env.GATE_RENDEZVOUS_PORT) });
@@ -22,7 +22,7 @@ if (run > 1) {
     socket.once("data", chunk => { socket.end(); if (chunk.toString() === "release") resolve(); else reject(new Error("invalid rendezvous release")); });
   });
 }
-test("paired target", () => expect(side === "base" || (${JSON.stringify(mode)} === "recovers" && run > 1)).toBe(true));`;
+test("paired target", () => expect(side === "base" && (${JSON.stringify(mode)} !== "reproduces" || run === 1)).toBe(true));`;
   writeFileSync(path.join(f.dir, "example.test.ts"), scheduled);
   f.git("add", "example.test.ts"); f.git("commit", "-m", "paired process schedule");
   const base = f.git("rev-parse", "HEAD");
@@ -83,7 +83,7 @@ test("paired target", () => expect(side === "base" || (${JSON.stringify(mode)} =
         });
         // Allow the two services to start before the deliberate 31-second wait.
         watchdog = setTimeout(() => reject(new Error("rendezvous control exceeded its outer watchdog")),
-          mode === "recovers" && attempt === 0 ? 80_000 : 45_000);
+          mode === "reproduces" && attempt === 0 ? 80_000 : 45_000);
       });
     } finally {
       clearTimeout(watchdog);
@@ -96,10 +96,10 @@ test("paired target", () => expect(side === "base" || (${JSON.stringify(mode)} =
       expect(outputWhileHeld).toBeDefined();
       expect(outputWhileHeld).not.toMatch(/(?:NEW|PRE-EXISTING|FLAKY) example\.test\.ts/);
     }
-    expect(status, stdout + stderr).toBe(mode === "recovers" ? 0 : 1);
+    expect(status, stdout + stderr).toBe(mode === "reproduces" ? 0 : 1);
     expect(stderr).not.toContain("gate error");
-    expect(stdout).toContain(mode === "recovers" ? "FLAKY example.test.ts: paired target (base 2 pass/0 fail; head 1 pass/1 fail)" : "NEW example.test.ts: paired target");
+    expect(stdout).toContain(mode === "reproduces" ? "PRE-EXISTING example.test.ts: paired target" : "NEW example.test.ts: paired target");
     expect(ready.size).toBe(0);
-    for (const side of ["base", "head"]) expect(readFileSync(`${marker}-${attempt}-${side}`, "utf8")).toBe(mode === "recovers" ? "2" : "4");
+    for (const side of ["base", "head"]) expect(readFileSync(`${marker}-${attempt}-${side}`, "utf8")).toBe(mode === "reproduces" ? "2" : "4");
   }
 }, 135_000);
