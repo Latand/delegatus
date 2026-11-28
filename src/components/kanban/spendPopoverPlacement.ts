@@ -282,7 +282,8 @@ export function settleSpendPlacement(candidate: SpendCandidate, text: readonly B
  * The candidate that covers the least, a tie going to the earlier one. Any
  * overlap with the seat loses to every place with none, however small, then
  * any overlap with the card's own title and state line, then the number of
- * controls covered (the tab row's and the card's own), then the column headers' buttons covered, then the board's chrome (the tab row's text), then a neighbouring card's
+ * controls covered (the tab row's and the card's own), then the column headers' buttons covered, then the board's chrome (the tab row's text), then a place farther
+ * than NEAR_MARKS_PX from the marks (a nearer one that costs only a neighbour's controls or text wins), then a neighbouring card's
  * controls, then other cards' titles and column headers, then the rest of the
  * neighbouring cards' text, then the compact arrangement (a tie goes to the
  * stacked one), then the marks; the card's own other text,
@@ -291,6 +292,28 @@ export function settleSpendPlacement(candidate: SpendCandidate, text: readonly B
  * of any line of the card's text it would cut.
  */
 export function chooseSpendPlacement(candidates: SpendCandidate[], text: WindowText, frame?: SpendFrame): SpendCandidate | null {
+  return rankSpendPlacement(candidates, text, frame)?.candidate ?? null;
+}
+
+/** How far from the marks a place may open and still count as «at» them: a farther one loses to any nearer place that costs only neighbouring cards' controls or text. */
+export const NEAR_MARKS_PX = 120;
+
+/** What a place covers, as the ranks read it: the seat, the card's title and state line, controls, header buttons, the tab row's text, how far from the marks, a neighbour's controls, headers' text, neighbours' text, the compact flag, the marks, the card's own text. */
+export type SpendScore = number[];
+/** The ranks that hold what must stay clear: the seat, the card's title and state words, controls, column headers' buttons and the tab row's text. */
+const FORBIDDEN_RANKS = 5;
+/** Whether a place covers nothing that must stay clear. */
+export const coversNothingForbidden = (score: SpendScore) => score.slice(0, FORBIDDEN_RANKS).every(value => value === 0);
+
+/** The distance between a place and the marks: zero when they touch or overlap. */
+export function distanceFrom(box: Box, anchor: Box): number {
+  const dx = Math.max(0, box.left - anchor.right, anchor.left - box.right);
+  const dy = Math.max(0, box.top - anchor.bottom, anchor.top - box.bottom);
+  return Math.hypot(dx, dy);
+}
+
+/** The winning place with its score, so a caller can tell a clean place from one that still covers a control. */
+export function rankSpendPlacement(candidates: SpendCandidate[], text: WindowText, frame?: SpendFrame): { candidate: SpendCandidate; score: SpendScore } | null {
   let best: SpendCandidate | null = null;
   let bestScore: number[] = [];
   const cuttable = [...text.own, ...(text.ownTitle ?? []), ...(text.ownState ?? [])];
@@ -307,6 +330,7 @@ export function chooseSpendPlacement(candidates: SpendCandidate[], text: WindowT
     /* Each rank is read only when the ranks before it tie with the best place so far: most places lose at the first. */
     const ranks: (() => number)[] = [
       () => (covered(text.keepOut) > 0 ? 1 : 0), () => (covered(text.ownTitle) + covered(text.ownState) > 0 ? 1 : 0), () => touched(text.controls), () => touched(text.headerControls), () => covered(text.chrome),
+      () => (text.anchor && distanceFrom(box, text.anchor) > NEAR_MARKS_PX ? 1 : 0),
       () => touched(text.neighbourControls), () => covered(text.foreign), () => covered(text.neighbours), () => (candidate.kind.endsWith(COMPACT_SUFFIX) ? 1 : 0),
       () => (text.anchor ? overlapArea(box, text.anchor) : 0), () => covered(text.own),
     ];
@@ -323,7 +347,7 @@ export function chooseSpendPlacement(candidates: SpendCandidate[], text: WindowT
     }
     if (beats) { best = candidate; bestScore = score; }
   }
-  return best;
+  return best ? { candidate: best, score: bestScore } : null;
 }
 
 /** The part of `rect` that no scrolling or clipping ancestor of `from` hides; null when none of it shows. */
@@ -395,4 +419,32 @@ export function windowTextBoxes(card: Element, skip: Element, limit = 8000, trig
     (owner && !card.contains(owner) ? neighbourControls : !owner && el.closest(".col-head") ? headerControls : controls).push(shown);
   }
   return { own, ownTitle, ownState, chrome, foreign, neighbours, controls, headerControls, neighbourControls };
+}
+
+/** How far, and in what steps, the card's scrollers are tried when no place avoids everything that must stay clear: far enough to lift the card clear of the band the popover needs, a little the other way. */
+export const SCROLL_TRY_PX = 480;
+export const SCROLL_BACK_PX = 64;
+export const SCROLL_STEP_PX = 32;
+
+/** The offsets a scroller is tried at, the smallest first and the way that moves the card up before the way that moves it down. */
+export function scrollOffsets(range = SCROLL_TRY_PX, step = SCROLL_STEP_PX, back = SCROLL_BACK_PX): number[] {
+  const out: number[] = [];
+  for (let at = step; at <= range; at += step) {
+    out.push(at);
+    if (at <= back) out.push(-at);
+  }
+  return out;
+}
+
+/** The card's ancestors that scroll vertically, the nearest first, ending with the page. */
+export function scrollersOf(card: Element): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  for (let el = card.parentElement; el; el = el.parentElement) {
+    if (el === document.body || el === document.documentElement) break;
+    const style = getComputedStyle(el);
+    if (/(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight + 1) out.push(el);
+  }
+  const page = document.scrollingElement;
+  if (page instanceof HTMLElement && page.scrollHeight > page.clientHeight + 1) out.push(page);
+  return out;
 }

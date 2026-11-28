@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { COMPACT_SUFFIX, chooseSpendPlacement, clearOf, cutBy, overlapArea, settleSpendPlacement, spendCandidates, type Box } from "./spendPopoverPlacement";
+import { COMPACT_SUFFIX, NEAR_MARKS_PX, chooseSpendPlacement, clearOf, coversNothingForbidden, cutBy, distanceFrom, overlapArea, rankSpendPlacement, scrollOffsets, settleSpendPlacement, spendCandidates, type Box, type SpendCandidate } from "./spendPopoverPlacement";
 
 const viewport = { width: 1440, height: 900 };
 /* A bubble that wraps taller the narrower it is: 60 000 px² of text, at most 320 wide. */
@@ -435,4 +435,40 @@ test("a place chosen once is found again by its name after the card moves and th
   const text = { own: [], controls: [box(570, 780, 880, 800)], keepOut: [seat], anchor: box(800, 880, 870, 892) };
   const picked = chooseSpendPlacement(moved, text)!;
   expect(moved.some((c) => c.kind === picked.kind)).toBe(true);
+});
+
+const place = (kind: string, left: number, top: number, width = 300, height = 100): SpendCandidate => ({ kind, left, top, width, height, maxWidth: width });
+
+test("a place far from the marks loses to a near one that costs only a neighbour's controls", () => {
+  const marks = box(930, 228, 1000, 244);
+  const near = place("near", 930, 252);
+  const far = place("far", 930, 600);
+  /* The near place covers a neighbouring card's button; the far one covers nothing. */
+  const text = { own: [], anchor: marks, neighbourControls: [box(940, 260, 980, 290)], neighbours: [box(900, 255, 1010, 300)] };
+  expect(distanceFrom(box(930, 252, 1230, 352), marks)).toBeLessThan(NEAR_MARKS_PX);
+  expect(distanceFrom(box(930, 600, 1230, 700), marks)).toBeGreaterThan(NEAR_MARKS_PX);
+  expect(chooseSpendPlacement([far, near], text)!.kind).toBe("near");
+  /* A place that covers a control the card owns still loses to the far one: nearness ranks after everything that must stay clear. */
+  expect(chooseSpendPlacement([far, near], { ...text, controls: [box(940, 260, 980, 290)] })!.kind).toBe("far");
+  expect(chooseSpendPlacement([near, far], { ...text, headerControls: [box(940, 260, 980, 290)] })!.kind).toBe("far");
+});
+
+test("a ranked place says whether it covers anything that must stay clear", () => {
+  const marks = box(930, 228, 1000, 244);
+  const clean = place("clean", 100, 600);
+  const dirty = place("dirty", 930, 252);
+  const text = { own: [], anchor: marks, controls: [box(940, 260, 980, 290)] };
+  const best = rankSpendPlacement([dirty], text)!;
+  expect(coversNothingForbidden(best.score)).toBe(false);
+  expect(coversNothingForbidden(rankSpendPlacement([dirty, clean], text)!.score)).toBe(true);
+  expect(rankSpendPlacement([], text)).toBeNull();
+  /* The tab row's text and the seat count too. */
+  expect(coversNothingForbidden(rankSpendPlacement([dirty], { own: [], anchor: marks, chrome: [box(940, 260, 980, 290)] })!.score)).toBe(false);
+  expect(coversNothingForbidden(rankSpendPlacement([dirty], { own: [], anchor: marks, keepOut: [box(0, 250, 2000, 400)] })!.score)).toBe(false);
+});
+
+test("scroll offsets run from the smallest, the way that moves the card up first", () => {
+  expect(scrollOffsets(48, 16, 32)).toEqual([16, -16, 32, -32, 48]);
+  expect(scrollOffsets()[0]).toBe(32);
+  expect(Math.max(...scrollOffsets())).toBeGreaterThanOrEqual(400);
 });

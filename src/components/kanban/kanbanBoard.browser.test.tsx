@@ -21307,12 +21307,6 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
     const failures: string[] = [];
     const readings: unknown[] = [];
     const IDS = ["t-search", "t-export", "t-upload", "t-disk", "t-interrupt"] as const;
-    /* Shapes where no place the popover can take avoids every control. The band under the seat at 1440 holds, between the seat and the card's own title row,
-       the tab row (to x 574) and the column headers' buttons: the clean corridor between them is 420 px wide and 113 px tall, and the compact arrangement
-       needs 467 px for 114 px (at 420 it wraps a line longer and then covers the card's own title row). It covers the header's button, never the card's title. */
-    const NO_CLEAN_SPOT: Record<string, { groups: string[] }> = {
-      "t-export@1440:bottom edge": { groups: ["header"] },
-    };
     /* What the bubble covers, by text range: the seat's box and each of its controls, the card's own title and state words, and every column header. */
     const coveredBox = (page: Page, id: string) => page.evaluate((id) => {
       const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)!.closest<HTMLElement>("[role=tooltip]")!;
@@ -21368,6 +21362,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
         rows: [...pop.querySelectorAll<HTMLElement>(".pop-title, .pop-main, .meter-note, .pop-note")].map((el) => { const b = el.getBoundingClientRect(); return [Math.round(b.left - r.left), Math.round(b.top - r.top), Math.round(b.width), Math.round(b.height)]; }),
         inBoard: r.left >= board.left - 0.5 && r.right <= board.right + 0.5 && r.top >= board.top - 0.5 && r.bottom <= board.bottom + 0.5,
         anchorBottom: anchor.bottom,
+        marksGap: Math.hypot(Math.max(0, r.left - anchor.right, anchor.left - r.right), Math.max(0, r.top - anchor.bottom, anchor.top - r.bottom)),
         gap: Math.max(0, host.getBoundingClientRect().left - r.right, r.left - host.getBoundingClientRect().right, host.getBoundingClientRect().top - r.bottom, r.top - host.getBoundingClientRect().bottom),
         lines: [...pop.querySelectorAll<HTMLElement>(".pop-title, .pop-main, .meter-note, .pop-note")].map((el) => el.innerText.replace(/\s+/g, " ").trim()),
       };
@@ -21382,12 +21377,16 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
     };
     try {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
-        for (const [width, height] of [[1440, 900], [1000, 700]] as const) {
-          const label = `${lang}-${theme}-${width}`;
+        /* The third shape is the production one: a 700 px window starts with the seat folded to its header, and a person who opens it leaves 164 px under it. */
+        for (const [width, height, unfold] of [[1440, 900, false], [1000, 700, false], [1000, 700, true]] as const) {
+          const label = `${lang}-${theme}-${width}${unfold ? "-seatopen" : ""}`;
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1`, { width, height }, theme, lang, "reduce");
           try {
             await page.locator('[data-spend="t-search"]').waitFor({ state: "attached", timeout: 30_000 });
-            if (!(await page.locator("[data-kanban-seat]").isVisible())) failures.push(`${label}: the seat is not open`);
+            const seat = page.locator("[data-kanban-seat]");
+            /* The attention toast stands over the fold button, so the click goes to the element itself. */
+            if (unfold && await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").evaluate((button) => (button as HTMLElement).click());
+            if (!(await seat.isVisible()) || (unfold && await seat.getAttribute("data-collapsed") === "1")) failures.push(`${label}: the seat is not open`);
             for (const id of IDS) {
               await reveal(page, id);
               /* The reference: the card read from the window's middle, where any place is open. */
@@ -21399,18 +21398,17 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
                  and neither is the seat or the card's title and state words. A neighbour card's buttons rank right after the chrome and are recorded in the
                  readings: a card's neighbours stand in every place the popover can take beside its card, so they are not asserted. */
               const noControls = (shape: string, reading: typeof middle) => {
-                const exempt = NO_CLEAN_SPOT[`${id}@${width}:${shape}`];
                 for (const [group, names] of Object.entries(reading.controls)) {
                   if (group === "neighbour" || !names.length) continue;
-                  if (exempt?.groups.includes(group)) continue;
                   failures.push(`${label} ${id} (${shape}): the popover covers ${group} controls: ${names.join(" | ")}`);
                 }
-                if (exempt && lang === "en" && theme === "light" && !exempt.groups.some((group) => reading.controls[group as "header"].length)) failures.push(`${label} ${id} (${shape}): ${id}@${width}:${shape} is named as leaving no clean spot and covers none of ${exempt.groups.join(", ")}; remove it from NO_CLEAN_SPOT`);
                 if (reading.seatBox || reading.seatControls.length) failures.push(`${label} ${id} (${shape}): the popover covers the seat`);
                 if (reading.title.length) failures.push(`${label} ${id} (${shape}): the popover covers the card's title: ${reading.title.join(" | ")}`);
                 if (reading.state.length) failures.push(`${label} ${id} (${shape}): the popover covers the card's state line: ${reading.state.join(" | ")}`);
               };
               noControls("mid-board", middle);
+              /* A card in the middle of the window has room beside it: the bubble opens at its marks, not a column's height away from them. */
+              if (id === "t-search" && width === 1440 && middle.marksGap > 120) failures.push(`${label} ${id} (mid-board): the popover opens ${Math.round(middle.marksGap)} px from its marks`);
               await page.mouse.move(0, 0);
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
               /* The card right under its column's header: the header's pin, collapse and actions sit just above it. */
