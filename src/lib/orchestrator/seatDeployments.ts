@@ -96,7 +96,9 @@ export async function recordSeatDeployment(record: SeatDeploymentRecord, assertC
 function writeRecord(filePath: string, record: SeatDeploymentRecord): void {
   const previous = readRecords(filePath);
   const existing = previous.find(row => row.deploymentId === record.deploymentId && row.launchId === record.launchId);
-  if (existing && existing.conversationId !== record.conversationId) throw new Error("deployment is attributed to another caller");
+  if (existing && existing.conversationId !== record.conversationId) {
+    throw new Error(record.launchId ? "deployment is attributed to another launch caller" : "deployment is attributed to another seat");
+  }
   const requestKeys = new Set([
     ...(existing?.idempotencyKeys ?? (existing?.idempotencyKey ? [existing.idempotencyKey] : [])),
     ...(record.idempotencyKeys ?? []),

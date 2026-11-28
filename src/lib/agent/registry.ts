@@ -7721,7 +7721,9 @@ export class AgentRegistry {
       // Stop updates the host row before the receipt adopts its exit evidence.
       const exitProcess = host?.hostExitProcess ?? host?.structuredHost?.exitProcess ?? host?.structuredHost?.process;
       const retired = !!receipt.hostExit || receipt.state === "failed" || receipt.state === "conflicted"
-        || host?.status === "dead" || host?.status === "unhosted" || !!readHostExit(exitProcess)?.exit
+        || host?.status === "dead" || host?.status === "unhosted"
+        || !!exitProcess && processIdentityStatus(exitProcess) === "dead"
+        || !!readHostExit(exitProcess)?.exit
         || !!conversation?.supersededBy
         || registryReceiptsForConversation(file, canonical).some(other => other.launchId !== receipt.launchId
           && (other.createdAt > receipt.createdAt || other.createdAt === receipt.createdAt && other.purpose !== "launch"));

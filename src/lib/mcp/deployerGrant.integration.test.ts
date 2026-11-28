@@ -8,6 +8,7 @@ import { NextRequest } from "next/server";
 
 import { installSpawnCapabilityResolver, internalServiceClaim } from "@/lib/agent/callerClaims";
 import { agentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
+import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { seatDeploymentsFor } from "@/lib/orchestrator/seatDeployments";
 import { POST as deploymentPost } from "@/app/api/runtime/deployments/route";
@@ -101,6 +102,7 @@ test("the real stdio deploy command admits and attributes only a live grant for 
     { name: "foreign", reason: "absent", ungranted: true, foreign: true },
     { name: "exited", reason: "retired", exited: true },
     { name: "stopped", reason: "retired", stopped: true },
+    { name: "dead-process", reason: "retired", deadProcess: true },
     { name: "expired", reason: "expired", expired: true },
     { name: "successor", reason: "absent", successor: true },
   ] as const;
@@ -156,6 +158,24 @@ test("the real stdio deploy command admits and attributes only a live grant for 
         if ("stopped" in scenario) {
           expect(registry.terminateStructuredHost(key)).toBe(true);
           expect(registry.spawnReceipt(launchId)?.hostExit).toBeUndefined();
+        }
+      }
+      if ("deadProcess" in scenario) {
+        const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
+        try {
+          const identity = captureProcessIdentity(child.pid);
+          const key = { engine: "codex", sessionId: "fixture-dead-process" } as const;
+          expect(registry.settleSpawn(launchId, {
+            key, artifactPath: path.join(cwd, `${key.sessionId}.jsonl`), cwd, accountId: "fixture",
+            host: null, status: "live", claimEpoch: 0, claimOwner: null, pendingAction: null,
+            hostExitProcess: identity,
+          }).kind).toBe("settled");
+          child.kill();
+          await child.exited;
+          expect(processIdentityStatus(identity)).toBe("dead");
+          expect(registry.spawnReceipt(launchId)?.hostExit).toBeUndefined();
+        } finally {
+          if (child.exitCode === null) { child.kill(); await child.exited; }
         }
       }
       if ("expired" in scenario) registry["mutate"](file => {

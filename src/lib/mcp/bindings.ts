@@ -4243,7 +4243,7 @@ async function deployExactSha(
   const admittedReceipt = (): Record<string, unknown> | null => {
     const priorAdmission = seatDeploymentForRequestKey(idempotencyKey);
     if (!priorAdmission) return null;
-    assertActor();
+    assertSettlementActor();
     if (priorAdmission.conversationId !== actor.conversationId || priorAdmission.project !== actor.project || priorAdmission.launchId !== actor.launchId
       || !priorAdmission.revision.toLowerCase().startsWith(revision.toLowerCase())) {
       throw new McpToolRefusal("the deployment request key is attributed to a different caller or revision", {
@@ -4289,7 +4289,6 @@ async function deployExactSha(
     } } : undefined;
     receipt = await control.post("/api/runtime/deployments", { revision, idempotencyKey }, undefined, dispatchContext);
   } catch (error) {
-    if (error instanceof McpDeploymentPendingError) throw error;
     if (error instanceof McpToolRefusal || error instanceof ProactiveExecutionFenced) {
       await forgetSeatDeploymentRequest(idempotencyKey, actor.conversationId);
       throw error;
@@ -9127,9 +9126,15 @@ async function recoverSpawn(
   if (receipts.length === 0) {
     if (legacy || !args || typeof args.role !== "string" || !args.role.trim() || !dependencies.validateSpawnAdmission) return unknown();
     let body: Record<string, unknown>;
+    let unstampedDigest: string | undefined;
+    let launcherRefused = false;
     try {
-      const deployerLauncher = requireMcpDeployerCaller(args, binding.target.project, dependencies);
-      body = spawnDispatchBody(args, key, mcpSpawnLauncher(dependencies), deployerLauncher);
+      const launcher = mcpSpawnLauncher(dependencies);
+      let deployerLauncher: DeployerLauncher | null = null;
+      try { deployerLauncher = requireMcpDeployerCaller(args, binding.target.project, dependencies); }
+      catch { launcherRefused = true; }
+      body = spawnDispatchBody(args, key, launcher, deployerLauncher);
+      if (deployerLauncher) unstampedDigest = spawnAdmissionBodyDigest(spawnDispatchBody(args, key, launcher));
     } catch (error) {
       return unknown(`the spawn admission request could not be reconstructed (${error instanceof Error ? error.message : String(error)})`);
     }
@@ -9142,9 +9147,11 @@ async function recoverSpawn(
       return unknown(`the spawn admission fence could not be read (${error instanceof Error ? error.message : String(error)})`);
     }
     if (existingFence) {
-      if (existingFence.requestDigest === requestDigest) return fencedEvidence(existingFence);
+      // A durable refusal from before launcher attestation can still settle its original key.
+      if (existingFence.requestDigest === requestDigest || existingFence.requestDigest === unstampedDigest) return fencedEvidence(existingFence);
       return unknown("the downstream admission fence contradicts the bound request");
     }
+    if (launcherRefused) return unknown("the deployer launcher could not be verified for the spawn admission probe");
     let probe: Record<string, unknown>;
     try {
       probe = await dependencies.validateSpawnAdmission(body, context);

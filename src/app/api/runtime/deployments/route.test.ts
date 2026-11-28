@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +15,9 @@ import { PATCH, POST } from "./route";
 import { POST as reconcilePost } from "./reconcile/route";
 import { beginSeatDeployment, seatDeploymentsFile, seatDeploymentsFor } from "@/lib/orchestrator/seatDeployments";
 import { closeAgentRegistryForTests } from "@/lib/agent/registry";
+import { rotateOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
+import { DELETE as cancelDeployment } from "@/app/api/runtime/deployments/[deploymentId]/route";
 
 /**
  * The HTTP deploy door, at parity with the MCP binding and the raw socket
@@ -123,6 +126,48 @@ test.each(["adopted", "rejected", "granted"] as const)("deployment and reconcili
     expect(await response.json()).toMatchObject({ code: "deploy_caller_not_designated" });
   }
   expect(requested).toEqual([]);
+});
+
+test("an operator capability remains admitted for deployment POST", async () => {
+  const capability = rotateOperatorSpawnCapability();
+  const request = deployRequest({ revision: SHA, idempotencyKey: "operator-capability-post" });
+  request.headers.set(VIEWER_SPAWN_CAPABILITY_HEADER, capability);
+  expect((await POST(request)).status).toBe(202);
+  expect(requested).toEqual([{ revision: SHA, idempotencyKey: "operator-capability-post" }]);
+});
+
+test("deployment cancellation refuses agent capabilities before calling the runtime client", async () => {
+  const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const begun = beginLegacySpawnFixture(agentRegistry(), {
+    engine: "codex", cwd: sandboxes[0]!, role: "builder", origin: { kind: "operator" },
+  });
+  if (begun.kind !== "created") throw new Error("expected a fresh launch");
+  const capability = agentRegistry().rotateSpawnCapabilityForReceipt(begun.receipt.launchId);
+  const cancel = mock(async () => ({ deploymentId: "deployment_1", state: "cancelled" }));
+  const runtime = await import("@/lib/runtime/client");
+  const clientSpy = spyOn(runtime, "runtimeHostClient").mockReturnValue({ cancelViewerDeployment: cancel } as never);
+  try {
+    for (const grant of [false, true]) {
+      if (grant) agentRegistry()["mutate"](file => { file.receipts[begun.receipt.launchId]!.deployGrant = {
+        project: "viewer", revision: SHA, grantedBy: { kind: "seat", conversationId: "conversation_seat" },
+        issuedAt: "2026-11-28T00:00:00.000Z", expiresAt: "2026-11-28T06:00:00.000Z",
+      }; });
+      const request = new NextRequest("http://127.0.0.1/api/runtime/deployments/deployment_1", {
+        method: "DELETE", headers: { host: "127.0.0.1", [VIEWER_SPAWN_CAPABILITY_HEADER]: capability },
+      });
+      const response = await cancelDeployment(request, { params: Promise.resolve({ deploymentId: "deployment_1" }) });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ code: "deploy_caller_not_designated" });
+    }
+    expect(cancel).not.toHaveBeenCalled();
+    const operatorCapability = rotateOperatorSpawnCapability();
+    const request = new NextRequest("http://127.0.0.1/api/runtime/deployments/deployment_1", {
+      method: "DELETE", headers: { host: "127.0.0.1", [VIEWER_SPAWN_CAPABILITY_HEADER]: operatorCapability },
+    });
+    expect((await cancelDeployment(request, { params: Promise.resolve({ deploymentId: "deployment_1" }) })).status).toBe(200);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  } finally { clientSpy.mockRestore(); }
 });
 
 test("admission records the pending seat before a lost HTTP reply, including checkout installs", async () => {
