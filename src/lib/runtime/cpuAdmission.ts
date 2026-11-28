@@ -111,7 +111,14 @@ function linuxPollAge(row: Ticket, clock: LinuxGatePoll | null): number | null {
   return Number.isFinite(ms) && ms >= 0 && ms <= clock.ms ? clock.ms - ms : null;
 }
 type GateSlot = { slot: number | null; cap: number };
-type GateCheck = { cap: number; slot?: number | null; lastBeforeProbe: number | null; occupiedSlots?: number };
+type GateCheck = {
+  cap: number;
+  slot?: number | null;
+  lastBeforeProbe: number | null;
+  occupiedSlots?: number;
+  firstSlotOnly?: boolean;
+  firstSlotBusy?: boolean;
+};
 type ActiveGateSlot = GateSlot & { key: string; owner: string };
 /** The queue judges owners with these; `log` receives one line for each ticket
  * it removes or passes over because of its owner. */
@@ -255,7 +262,7 @@ export class CpuAdmissionQueue {
         const columns = new Set(this.db.query<{ name: string }, []>("PRAGMA table_info(tickets)").all().map(row => row.name));
         const cutoverColumns = new Set(this.db.query<{ name: string }, []>("PRAGMA table_info(legacy_gate_cutover)").all().map(row => row.name));
         return triggers.has("legacy_gate_retired") && triggers.has("tickets_linux_poll_reset") && triggers.get("tickets_fifo") === TICKETS_FIFO && triggers.get("tickets_poll") === TICKETS_POLL
-          && ["priority", "source", "low_pressure", "aging", "fifo_seq", "linux_poll", "gate_cap"].every(name => columns.has(name)) && cutoverColumns.has("admission");
+          && ["priority", "source", "low_pressure", "aging", "fifo_seq", "linux_poll", "gate_cap", "gate_first_slot_only"].every(name => columns.has(name)) && cutoverColumns.has("admission");
       };
       if (!schemaReady()) {
         const opened = this.now();
@@ -308,6 +315,7 @@ export class CpuAdmissionQueue {
           // An older wrapper leaves this NULL and retains its place under the
           // ordering it knows. Only a waiter with a known cap can be skipped.
           if (!columns.some(column => column.name === "gate_cap")) this.db.exec("ALTER TABLE tickets ADD COLUMN gate_cap INTEGER");
+          if (!columns.some(column => column.name === "gate_first_slot_only")) this.db.exec("ALTER TABLE tickets ADD COLUMN gate_first_slot_only INTEGER NOT NULL DEFAULT 0");
           this.db.exec("CREATE TABLE IF NOT EXISTS ticket_order (id INTEGER PRIMARY KEY CHECK (id = 1), next INTEGER NOT NULL)");
           if (!this.db.query("SELECT 1 FROM ticket_order WHERE id = 1").get()) {
             const next = this.db.query<{ next: number }, []>("SELECT COALESCE(MAX(fifo_seq), 0) + 1 AS next FROM tickets").get()!.next;
@@ -633,7 +641,9 @@ export class CpuAdmissionQueue {
       this.db.query("UPDATE tickets SET aging = 1 WHERE key = ? AND aging = 0").run(key);
       this.db.query("UPDATE tickets SET low_pressure = ? WHERE key = ? AND low_pressure IS NOT ?").run(requireLowPressure ? 1 : 0, key, requireLowPressure ? 1 : 0);
       if (gate) {
-        this.db.query("UPDATE tickets SET gate_cap = ? WHERE key = ? AND gate_cap IS NOT ?").run(gate.cap, key, gate.cap);
+        const firstSlotOnly = Number(gate.firstSlotOnly === true);
+        this.db.query("UPDATE tickets SET gate_cap = ?, gate_first_slot_only = ? WHERE key = ? AND (gate_cap IS NOT ? OR gate_first_slot_only IS NOT ?)")
+          .run(gate.cap, firstSlotOnly, key, gate.cap, firstSlotOnly);
       }
       if (source) {
         const binding = JSON.stringify(source);
@@ -697,9 +707,12 @@ export class CpuAdmissionQueue {
       // A waiter with a full cap keeps its ticket and is counted again as soon
       // as capacity returns. Equal-cap peers always keep their existing order.
       const fullThrough = gate && !slotObservationChanged ? Math.min(gate.occupiedSlots ?? 0, gate.cap - 1) : 0;
-      const counted = `${lane} AND key NOT GLOB '${ACTIVE_GATE_PREFIX}*' ${gateFilter} AND (gate_cap IS NULL OR gate_cap > ?) AND (${agedClass} < ? OR (${agedClass} = ? AND fifo_seq <= ?)) AND (? = 0 OR low_pressure = 0 OR key = ?) AND key NOT IN (SELECT key FROM suspended) AND key NOT IN (SELECT key FROM stage_admissions)`;
-      const args: [number, number, number, number, number, number, number, number, number, string] =
-        [fullThrough, now, this.maxWaitMs, effectiveClass, now, this.maxWaitMs, effectiveClass, ticket.fifo_seq, passesLowPressure, key];
+      // A first-slot reservation still keeps its full lifetime cap. Skip its
+      // ticket only with a fresh observation of slot one busy and room elsewhere.
+      const skipFirstSlotOnly = gate?.occupiedSlots !== undefined && !slotObservationChanged && !gate.firstSlotOnly && gate.firstSlotBusy === true;
+      const counted = `${lane} AND key NOT GLOB '${ACTIVE_GATE_PREFIX}*' ${gateFilter} AND (gate_cap IS NULL OR gate_cap > ?) AND (? = 0 OR gate_first_slot_only = 0) AND (${agedClass} < ? OR (${agedClass} = ? AND fifo_seq <= ?)) AND (? = 0 OR low_pressure = 0 OR key = ?) AND key NOT IN (SELECT key FROM suspended) AND key NOT IN (SELECT key FROM stage_admissions)`;
+      const args: [number, number, number, number, number, number, number, number, number, number, string] =
+        [fullThrough, Number(skipFirstSlotOnly), now, this.maxWaitMs, effectiveClass, now, this.maxWaitMs, effectiveClass, ticket.fifo_seq, passesLowPressure, key];
       const ahead = this.db.query<{ n: number }, typeof args>(`SELECT COUNT(*) AS n FROM tickets WHERE ${counted}`).get(...args)!;
       const head = this.db.query<{ since: number }, [...typeof args, number, number]>(`SELECT since FROM tickets WHERE ${counted} ORDER BY ${agedClass}, fifo_seq LIMIT 1`).get(...args, now, this.maxWaitMs)!;
       const position = ahead.n;

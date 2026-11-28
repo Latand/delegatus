@@ -638,10 +638,10 @@ function gateJobs(f: ReturnType<typeof fixture>) {
   const marker = (name: string) => path.join(f.dir, name);
   const ready = (name: string) => fs.existsSync(marker(`${name}-ready`));
   const release = (name: string) => fs.writeFileSync(marker(`${name}-release`), "");
-  const hold = (name: string, cap: number) => run([
+  const hold = (name: string, cap: number, extraEnv?: NodeJS.ProcessEnv) => run([
     "scripts/gate-slot.sh", "bash", "-c", 'touch "$1"; while [[ ! -f "$2" ]]; do sleep 0.02; done',
     "gate-holder", marker(`${name}-ready`), marker(`${name}-release`),
-  ], process.cwd(), { ...f.env, LLV_GATE_SLOTS: String(cap) });
+  ], process.cwd(), { ...f.env, LLV_GATE_SLOTS: String(cap), ...extraEnv });
   const slots = () => f.db.query<{ slot: number; cap: number }, []>("SELECT slot, cap FROM gate_slots ORDER BY slot").all();
   const close = async () => {
     for (const child of children) if (child.exitCode === null) child.kill("SIGTERM");
@@ -754,6 +754,94 @@ test.skipIf(process.platform !== "linux")("a full narrower cap yields to eligibl
     expect(gates.slots()).toEqual([]);
   } finally { await gates.close(); f.close(); }
 }, 45_000);
+
+test.skipIf(process.platform !== "linux")("a prepared publication keeps its age and lifetime cap while waiting for slot one", async () => {
+  const f = fixture(), gates = gateJobs(f);
+  const pressureOff = { DELEGATUS_CPU_PRESSURE: "off" };
+  const tickets = () => f.db.query(`SELECT key, since, fifo_seq ${queuedTickets} ORDER BY fifo_seq`).all();
+  try {
+    const holder = gates.hold("holder", 6, pressureOff);
+    await until(() => gates.ready("holder"));
+    const prepared = gates.hold("prepared", 2, { ...pressureOff, LLV_GATE_PUBLICATION_MEMORY_BYTES: "1024" });
+    await until(() => f.count() === 1);
+    const reservation = tickets();
+    const independent = gates.hold("independent", 3, pressureOff);
+    await until(() => gates.ready("independent"));
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }, { slot: 2, cap: 3 }]);
+    expect(gates.ready("prepared")).toBe(false);
+    expect(tickets()).toEqual(reservation);
+
+    gates.release("holder");
+    expect((await holder).code).toBe(0);
+    await until(() => gates.ready("prepared"));
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 2 }, { slot: 2, cap: 3 }]);
+    expect(tickets()).toEqual([]);
+    gates.release("prepared");
+    gates.release("independent");
+    expect((await Promise.all([prepared, independent])).map(result => result.code)).toEqual([0, 0]);
+    expect(gates.slots()).toEqual([]);
+  } finally { await gates.close(); f.close(); }
+}, 30_000);
+
+test.skipIf(process.platform !== "linux")("an overlapping wait probe of an idle cap marker allows the first eligible claim", async () => {
+  const f = fixture(), gates = gateJobs(f);
+  const marker = path.join(f.dir, "llv-heavy-gate.slot1.cap1.lock");
+  const preload = path.join(f.dir, "observe.ts"), gateBun = path.join(f.dir, "gate-bun");
+  const verdict = path.join(f.dir, "claim-verdict");
+  const env = { ...f.env, CPU_PROBE_ROOT: f.dir, CPU_PROBE_MARKER: marker, CPU_SLOT_REAL_BUN: process.execPath };
+  // Pause the real wait helper after its native probe acquires the idle cap
+  // marker. The claim helper uses the flock command against the same inode.
+  fs.writeFileSync(preload, `import fs from "node:fs";
+const close = fs.closeSync;
+const root = process.env.CPU_PROBE_ROOT;
+fs.closeSync = fd => {
+  if (fs.readlinkSync("/proc/self/fd/" + fd) === process.env.CPU_PROBE_MARKER) {
+    fs.writeFileSync(root + "/observer-ready", "");
+    while (!fs.existsSync(root + "/observer-release")) Bun.sleepSync(10);
+  }
+  close(fd);
+};
+`);
+  fs.writeFileSync(gateBun, `#!/bin/bash
+case "$2" in
+  --wait)
+    "$CPU_SLOT_REAL_BUN" "$@" || exit $?
+    touch "$CPU_PROBE_ROOT/claim-ready"
+    while [[ ! -f "$CPU_PROBE_ROOT/claim-release" ]]; do sleep 0.02; done ;;
+  --claim)
+    code=0; "$CPU_SLOT_REAL_BUN" "$@" || code=$?
+    printf '%s\\n' "$code" >> "$CPU_PROBE_ROOT/claim-verdict"
+    exit "$code" ;;
+  *) exec "$CPU_SLOT_REAL_BUN" "$@" ;;
+esac
+`, { mode: 0o755 });
+  try {
+    const holder = gates.hold("holder", 6, { DELEGATUS_CPU_PRESSURE: "off" });
+    await until(() => gates.ready("holder"));
+    fs.writeFileSync(marker, "");
+    const entrant = gates.hold("entrant", 6, { ...env, DELEGATUS_CPU_PRESSURE: "off", LLV_GATE_BUN: gateBun });
+    await until(() => gates.ready("claim"));
+    void gates.run(["-c", 'exec "$@"', "observer", process.execPath, "--preload", preload, "scripts/cpu-admission.ts",
+      "--wait", "command:bounded:drained:observer", String(process.pid)], process.cwd(), { ...env, PATH: pathWithoutFlock(f.dir), LLV_GATE_SLOTS: "6" });
+    await until(() => gates.ready("observer"));
+    const markerHeld = () => Bun.spawnSync(["flock", "-n", marker, "true"]).exitCode;
+    expect(markerHeld()).toBe(1);
+    gates.release("claim");
+    await until(() => fs.existsSync(verdict) && fs.statSync(verdict).size > 0);
+    expect(fs.readFileSync(verdict, "utf8").split("\n")[0]).toBe("0");
+    await until(() => gates.ready("entrant"));
+    expect(markerHeld()).toBe(1);
+    expect(gates.slots()).toEqual([{ slot: 1, cap: 6 }, { slot: 2, cap: 6 }]);
+    gates.release("entrant");
+    gates.release("holder");
+    expect((await Promise.all([entrant, holder])).map(result => result.code)).toEqual([0, 0]);
+  } finally {
+    gates.release("observer");
+    gates.release("claim");
+    await gates.close();
+    f.close();
+  }
+}, 30_000);
 
 test("pre-push keeps completed admission waits outside its budget across later steps", async () => {
   const f = fixture();
