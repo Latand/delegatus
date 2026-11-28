@@ -6,7 +6,8 @@ import { normalizePrototypeAnswers } from "./questions";
 test("the owner's recommended answer keeps the reservation verbatim", () => {
   const round = telegramRound();
   round.id = "pr_20fbd832000000000000000000000000";
-  const text = ownerTelegramReply;
+  const text = ownerTelegramReply.replace("#proto-20fbd832", prototypeReference(round));
+  expect(parsePrototypeAnswer(round, ownerTelegramReply)).toHaveProperty("error");
   const match = parsePrototypeAnswer(round, text);
   expect(match).toHaveProperty("input");
   expect(match.input).toMatchObject({ chosen: [], originalReply: text,
@@ -18,6 +19,7 @@ test("the owner's recommended answer keeps the reservation verbatim", () => {
 
 test("copy lines round trip recommendations and each variant within the clipboard limit", () => {
   const round = telegramRound();
+  expect(prototypeReference(round)).toBe(`#proto-${round.id}`);
   round.title = "Довга назва · #proto- title «quoted» ".repeat(8);
   expect(prototypeCopyLine(round).length).toBeLessThanOrEqual(256);
   expect(parsePrototypeAnswer(round, prototypeCopyLine(round))).toMatchObject({ input: { chosen: [], skip: true, comment: "" } });
@@ -29,6 +31,20 @@ test("copy lines round trip recommendations and each variant within the clipboar
   }
   delete round.questions;
   expect(parsePrototypeAnswer(round, prototypeCopyLine(round, 2))).toMatchObject({ input: { chosen: [2] } });
+});
+
+test("full Telegram references survive a removed collision while legacy prefixes cannot select its survivor", () => {
+  const removed = telegramRound("removed");
+  removed.id = `pr_12345678${"a".repeat(24)}`;
+  const survivor = telegramRound("survivor");
+  survivor.id = `pr_12345678${"b".repeat(24)}`;
+  const survivorTask = telegramTask([survivor]);
+  const current = prototypeReference(removed);
+  const legacy = "#proto-12345678";
+  expect(matchPrototypeAnswer("1b", [survivorTask], undefined, [], `🧪 Review\n${current}\nПроєкт: Former project`)).toBeNull();
+  expect(matchPrototypeAnswer("1b", [survivorTask], undefined, [], `🧪 Review\n${legacy}\nПроєкт: Former project`)).toBeNull();
+  expect(matchPrototypeAnswer("1b", [survivorTask], undefined, [], `🧪 Review\n${prototypeReference(survivor)}\nПроєкт: Other project`)).toHaveProperty("input");
+  expect(parsePrototypeAnswer(survivor, `${legacy} · Відповіді 1b`)).toHaveProperty("error");
 });
 
 test("edited multiple answers, Other, comments, combinations and escaped Markdown survive relay normalization", () => {

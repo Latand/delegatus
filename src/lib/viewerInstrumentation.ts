@@ -1320,6 +1320,11 @@ export async function registerViewerRuntime(): Promise<void> {
     await startupBarrier.run(() => retireSeatRecoveryPlaceholdersAtStartup(undefined, assertStartupActive));
     assertStartupActive();
     activationStep();
+    const { migrateWaitingFormRefsInWorker } = await import("@/lib/state/durability");
+    await startupBarrier.run(() => viewerLoopMonitor.run("tasks.waiting-form-refs", () =>
+      migrateWaitingFormRefsInWorker(hotStateDirectory, startupAbort.signal)));
+    assertStartupActive();
+    activationStep();
     await completeViewerRuntimeActivation({
       initializeOperatorCapability: initializeOperatorSpawnCapabilityAtStartup,
       runClaudeLoginRecovery: async () => {

@@ -88,21 +88,22 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
     expect((wire.publish as { text: string }).text).not.toContain("<tg-");
     const sentText = rich.plainText!;
     expect(sentText).toContain("Питання 1/3 · Where should this live?");
-    expect(sentText.split("\n")[1]).toBe(`#proto-${round.id.slice(3, 11)}`);
+    expect(sentText.split("\n")[1]).toBe(`#proto-${round.id}`);
     expect(sentText).toContain("Проєкт: Orchard");
     expect(sentText).not.toMatch(/Review layout · #proto-/);
     await service.sendOwnerReview({ clientRequestId: round.id, message: rich });
     expect(publishes).toBe(1);
     expect(transport.callsOf("sendPoll")).toHaveLength(0);
     wire.copied_answer = copied;
+    const reply = copied.padEnd(16_001);
     const request: ExternalRelayRequest = requestSchema.parse({ ...sampleRequest, request_id: `owner_private_${ownerTier}`, chat: { key: "private_chat_fixture" },
       answer: { max_chars: 4000, progress: "notes" }, input: { ...sampleRequest.input,
         requester: { key: "owner", is_owner: true, is_admin: false, is_anonymous_admin: false, can_restrict_members: false, can_delete_messages: false },
         tools: [{ name: "owner_get_clone", summary: "Owner read", mode: "handoff" }],
         conversation: [{ id: "m_review", author: { key: "bot", name: "Clone", self: true }, sent_at: (wire.publish as { sent_at: string }).sent_at, text: rich.plainText!, reply_to: null },
-          { id: "m_answer", author: { key: "owner", name: "Owner", self: false }, sent_at: "2026-10-11T13:21:00Z", text: copied, reply_to: "m_review" }], respond_to: "m_answer" } });
+          { id: "m_answer", author: { key: "owner", name: "Owner", self: false }, sent_at: "2026-10-11T13:21:00Z", text: reply, reply_to: "m_review" }], respond_to: "m_answer" } });
     expect(request.chat).toEqual({ key: "private_chat_fixture" });
-    expect(ownerTierFor(paired.targets[0]!, request)?.text ?? null).toBe(ownerTier ? copied : null);
+    expect(ownerTierFor(paired.targets[0]!, request)?.text ?? null).toBe(ownerTier ? reply : null);
     expect(callableTools(request)).toEqual([]);
     const loop = createToolLoop(paired, request, { signal: new AbortController().signal, lose: () => {}, ack: async () => true });
     expect(loop.tools).toEqual([]);
@@ -119,12 +120,11 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
     finally { clock.mockRestore(); }
     expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", reply_to: "m_answer" } });
     expect(completeCount).toBe(1);
-    expect(loadTasks()[0]!.prototypeReviews![0]!.decision).toMatchObject({ chosen: [2] });
+    expect(loadTasks()[0]!.prototypeReviews![0]!.decision).toMatchObject({ chosen: [2], originalReply: reply });
     captures[String(ownerTier)] = wire;
     if (process.env.LLV_RELAY_PRIVATE_LOOP_OUTPUT) fs.writeFileSync(process.env.LLV_RELAY_PRIVATE_LOOP_OUTPUT, JSON.stringify(captures, null, 2) + "\n");
     else {
-      const expected = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "fixtures/relay_v1/install_owner_private_loop.json"), "utf8"))[String(ownerTier)];
-      expected.claim.features.push("relay_guest_answers");
+      const expected = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "fixtures/relay_v1/install_owner_private_full_reference.json"), "utf8"))[String(ownerTier)];
       expect(wire).toEqual(expected);
     }
   } finally { await service.remove(); await server.close(); }
