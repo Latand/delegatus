@@ -1043,9 +1043,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       completed: samples.flatMap(run => run.completed), elapsedMs: fresh.elapsedMs };
     log(`touched-tests: baseline run ${(performance.now() - baselineStarted).toFixed(0)}ms (tests ${baseline.elapsedMs.toFixed(0)}ms; ${oldFiles.length} failing file(s))`);
     log(`touched-tests: ${files.filter(file => !baseFiles.has(file)).length} new file(s), judged on head alone`);
-    // A base file that did not finish certifies nothing, unless the head fails
-    // to finish the same file with the same diagnostic: then the push changed
-    // nothing there and the comparison below lists it as PRE-EXISTING.
+    // An incomplete base can be compared only with an incomplete head abort;
+    // compareTests uses concrete identity so a changed cause remains NEW.
     for (const site of baseline.failures) if (site.kind === "error" && site.name.startsWith(RUNNER_ERROR)) {
       const detail = diagnosticName(site).slice(RUNNER_ERROR.length);
       if (detail.includes("cause unavailable")) throw new Error(`baseline: ${site.file}: ${detail}`);
