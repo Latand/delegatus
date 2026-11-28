@@ -430,6 +430,11 @@ function holdFormIds(existing: readonly BoardTask[], project: string, stored?: T
   };
 }
 
+function exactStepIds(value: unknown, current: BoardTask["steps"] = []): ReadonlySet<string> {
+  return new Set([...current.map(step => step.id), ...(Array.isArray(value) ? value.flatMap(item => item && typeof item === "object" && !Array.isArray(item)
+    && typeof (item as Record<string, unknown>).id === "string" ? [(item as Record<string, unknown>).id as string] : []) : [])]);
+}
+
 export function createTask(
   existing: BoardTask[],
   input: CreateTaskInput,
@@ -561,7 +566,7 @@ export function createTask(
   const holdError = validateTaskHoldInput(input.hold);
   if (holdError) return holdError;
   const hold = readTaskHold(input.hold ?? (input.status === "blocked" ? { kind: "unstated" } : undefined),
-    now, deps.actor ?? "operator", undefined, deps.conversationId, notes, formIds);
+    now, deps.actor ?? "operator", undefined, deps.conversationId, notes, formIds, exactStepIds(input.steps));
   const parks = hold && holdParks(hold);
   if (input.status === "blocked" && !parks && deps.actor === "agent") notes.push(WAITING_OPERATOR_NOTE);
   const declaration = taskDeclaration(input.accounting, project, now, hold, existing, canonicalProject);
@@ -788,7 +793,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   if (writingHold) {
     const holdError = validateTaskHoldInput(input.hold);
     if (holdError) return holdError;
-    patch.hold = readTaskHold(input.hold, now, options.actor ?? "operator", task.hold, options.conversationId, notes, formIds);
+    patch.hold = readTaskHold(input.hold, now, options.actor ?? "operator", task.hold, options.conversationId, notes, formIds, exactStepIds(input.steps, task.steps));
     // A new operator action must not inherit the age of a form already answered.
     if (patch.hold?.kind === "operator" && (task.hold?.kind !== "operator" || patch.hold.note !== task.hold.note)) {
       patch.hold.since = now;

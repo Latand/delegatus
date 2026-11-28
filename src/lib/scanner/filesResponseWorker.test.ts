@@ -561,6 +561,25 @@ test("seat agenda worker preserves asks and ordering from the exact board repres
       .toEqual(seatAgendaAsks(body as never, now, "project-a"));
     await expect(seatAgendaInWorker("{torn", "project-a", now, runtimeFor(state))).rejects.toThrow();
     expect((await seatAgendaInWorker(JSON.stringify({ files: [], pipelines: [] }), "project-a", now, runtimeFor(state))).asks).toEqual([]);
+    const prefix = "pr_abcdef01";
+    const collisionBody = {
+      files: [], pipelines: [],
+      tasks: [
+        { id: "history-collision", project: "project-a", status: "blocked", text: "Wait", assignments: [], updatedAt: "2026-10-18T10:00:00Z",
+          hold: { kind: "operator", ref: prefix, since: "2026-10-18T10:00:00Z", note: "Choose a form", by: "agent" } },
+        { id: "history-owner", project: "project-a", status: "assigned", text: "History", assignments: [], updatedAt: "2026-10-18T10:00:00Z",
+          prototypeReview: { latestReviewId: "pr_11111111cccccccccccccccccccccccc", waitingReviewId: "pr_11111111cccccccccccccccccccccccc", rounds: 2 },
+          prototypeReviewIds: ["pr_abcdef01aaaaaaaaaaaaaaaaaaaaaaaa"] },
+      ],
+      seatDecisions: [{ id: `prototype:${"pr_abcdef01"}${"b".repeat(24)}`, project: "project-a", taskId: null,
+        reviewId: `pr_abcdef01${"b".repeat(24)}`, title: "Open choice", createdAt: "2026-10-18T10:00:00Z",
+        target: { kind: "seat-decision", project: "project-a", reviewId: `pr_abcdef01${"b".repeat(24)}` } }],
+    };
+    const collisionResult = await seatAgendaInWorker(JSON.stringify(collisionBody), "project-a", now, runtimeFor(state));
+    expect(collisionResult.asks).toHaveLength(1);
+    expect(collisionResult.asks[0]).toMatchObject({ id: "history-collision", label: expect.stringContaining("ambiguous form ID prefix") });
+    const { seatRoundLookup } = await import("@/lib/tasks/holdEvidence");
+    expect(collisionResult.asks).toEqual(seatAgendaAsks({ ...collisionBody, seatRound: seatRoundLookup(collisionBody.seatDecisions as never) } as never, now, "project-a"));
   } finally { await stopTestWorker(); fs.rmSync(state, { recursive: true, force: true }); }
 });
 

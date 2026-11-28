@@ -207,6 +207,9 @@ export interface BoardTask {
   prototypeReviews?: import("@/lib/prototypeReview/types").PrototypeReviewRound[];
   /** Derived by server reads; never supplied by a task update. */
   prototypeReview?: import("@/lib/prototypeReview/types").PrototypeReviewSummary;
+  /** Identity-only task review history retained in summary projections so
+      abbreviated references cannot become unique after an older round drops. */
+  prototypeReviewIds?: string[];
   prototypeReviewReplica?: import("@/lib/prototypeReview/types").PrototypeReviewReplica;
   /** Current situation, replaced by each writer; no thread. */
   note?: TaskNote;

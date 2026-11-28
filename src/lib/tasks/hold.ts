@@ -50,7 +50,7 @@ export function validateTaskHoldInput(value: unknown, field = "hold"): { ok: fal
 /** Waiting reasons normalize bad kinds to unstated. Writers validate length
     separately; readers preserve retained text, including legacy overages.
     Provenance and first-write time belong to the server. */
-export function readTaskHold(value: unknown, now: string, by: TaskHold["by"], previous?: TaskHold, conversationId?: string, notes?: string[], formIds?: HoldFormIds): TaskHold | undefined {
+export function readTaskHold(value: unknown, now: string, by: TaskHold["by"], previous?: TaskHold, conversationId?: string, notes?: string[], formIds?: HoldFormIds, exactRefs?: ReadonlySet<string>): TaskHold | undefined {
   if (value === null || value === undefined) return undefined;
   const raw = typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const normalized = normalizeHoldKind(raw.kind);
@@ -58,7 +58,7 @@ export function readTaskHold(value: unknown, now: string, by: TaskHold["by"], pr
   const kind: TaskHoldKind = known ? normalized as TaskHoldKind : "unstated";
   if (!known && raw.kind !== undefined) notes?.push(`Unknown hold kind ${JSON.stringify(raw.kind)} normalized to unstated.`);
   let ref = typeof raw.ref === "number" && Number.isSafeInteger(raw.ref) && raw.ref > 0 ? String(raw.ref) : (typeof raw.ref === "string" ? raw.ref : "");
-  if (kind === "operator" && ref && formIds) {
+  if (kind === "operator" && ref && formIds && !exactRefs?.has(ref)) {
     const resolved = resolveHoldFormRef(ref, formIds);
     if (resolved?.kind === "match") ref = resolved.value;
   }

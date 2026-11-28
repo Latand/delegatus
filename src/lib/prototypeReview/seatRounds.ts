@@ -6,6 +6,7 @@ import { initializeStateCollections, SqliteStateCollection, stateCollectionsInit
 import { PrototypeError, PROTOTYPE_LIMITS } from "./input";
 import type { PrototypeReviewRound } from "./types";
 import { prototypeDeliverySettled } from "./deliveryPolicy";
+import { loadTasksForList } from "@/lib/tasks/store";
 
 /*
  * The seat's own questions (docs/design/operator-decision-forms.md §2.2): a
@@ -136,10 +137,19 @@ export function insertSeatRound(round: PrototypeReviewRound): string[] {
   if (round.taskId !== null) throw new PrototypeError("a seat round has no task");
   const store = collection("write")!;
   const held = store.snapshot().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  // A legacy operator hold may keep only the printed short id. Keep every
+  // matching round while that hold exists, so retention cannot make a later
+  // same-prefix form appear to be its owner.
+  const heldFormRefs = loadTasksForList().flatMap(task => [
+    ...(task.hold?.kind === "operator" && task.hold.ref ? [task.hold.ref] : []),
+    ...(task.steps ?? []).flatMap(step => step.hold?.kind === "operator" && step.hold.ref ? [step.hold.ref] : []),
+  ]).map(ref => ref.toLowerCase()).filter(ref => /^pr_[a-f0-9]{8,32}$/.test(ref));
+  const protectedIds = new Set(held.filter(candidate => heldFormRefs.some(ref => candidate.id.toLowerCase().startsWith(ref))).map(candidate => candidate.id));
   const removed: string[] = [];
   let count = held.length + 1;
   for (const old of held) {
     if (count <= SEAT_ROUNDS_LIMIT) break;
+    if (protectedIds.has(old.id)) continue;
     if (!old.decision || !prototypeDeliverySettled(old.decision.delivery)) continue;
     removed.push(old.id); count--;
   }

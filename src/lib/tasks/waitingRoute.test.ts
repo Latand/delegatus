@@ -261,6 +261,47 @@ test("an operator hold on an open step follows only the card's own lanes", () =>
   expect(route(linked)).toMatchObject({ owner: "seat", rule: "wait-cleared" });
 });
 
+test("an exact checklist id wins when it is also an open form prefix", () => {
+  const ref = "pr_12345678";
+  const held = task("exact-step-hold", "operator", { ref });
+  held.steps = [{ id: ref, text: "Already completed", state: "done" }];
+  const owner = { ...task("same-prefix-form", null), status: "assigned" as const,
+    prototypeReview: { ...form(), latestReviewId: `${ref}${"a".repeat(24)}`, waitingReviewId: `${ref}${"a".repeat(24)}` } };
+  expect(waitingRoute(held, waitingRouteIndex([held, owner], []), NOW))
+    .toMatchObject({ owner: "seat", rule: "wait-cleared" });
+});
+
+test("summary projections retain task form identity for agenda and maintenance routing", async () => {
+  const { withPrototypeReviewSummaries } = await import("@/lib/prototypeReview/read");
+  const oldId = formId("abcdef01", "a");
+  const openId = formId("abcdef01", "b");
+  const held = task("history-collision", "operator", { ref: oldId.slice(0, 11) });
+  const historyOwner = { ...task("history-owner", null), status: "assigned" as const,
+    prototypeReviews: [
+      { id: oldId, project, title: "Prior choice", createdAt: at(-4), variants: [],
+        decision: { chosen: [], comment: "Continue", at: at(-3), revision: 1, delivery: { state: "sent", clientMessageId: "answer-old", conversationId: null, text: "" } } } as never,
+      { id: formId("11111111", "c"), project, title: "Current choice", createdAt: at(-2), variants: [] } as never,
+    ] };
+  const { clearSeatRoundsForTests, insertSeatRound } = await import("@/lib/prototypeReview/seatRounds");
+  const { seatDecisionNotices } = await import("@/lib/prototypeReview/read");
+  const { seatRoundLookup } = await import("./holdEvidence");
+  clearSeatRoundsForTests();
+  try {
+    insertSeatRound({ id: openId, taskId: null, project, title: "Open choice", createdAt: at(-1), publicationKey: openId,
+      inputDigest: "fixture", source: { conversationId: null }, variants: [] });
+    const summarized = withPrototypeReviewSummaries([held, historyOwner]);
+    expect(summarized[1]?.prototypeReviewIds).toContain(oldId);
+    const notices = seatDecisionNotices(project);
+    const lookup = seatRoundLookup(notices);
+    const index = waitingRouteIndex(summarized, [], new Set(), {}, undefined, lookup);
+    expect(waitingRoute(summarized[0]!, index, NOW)).toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("ambiguous") });
+    expect(seatAgendaAsks({ files: [], tasks: summarized, pipelines: [], seatRound: lookup }, NOW / 1000, project))
+      .toEqual([expect.objectContaining({ id: held.id, label: expect.stringContaining("ambiguous") })]);
+    expect(waitingRoute(held, waitingRouteIndex(summarized, [], new Set(), {}, undefined, lookup), NOW))
+      .toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("ambiguous") });
+  } finally { clearSeatRoundsForTests(); }
+});
+
 test("a lane pause keeps its date and never hides a prerequisite that already cleared", () => {
   const dismissed = (id: string) => lane(id, "needs_decision", { dismissedAt: at(-1) });
   const operatorPause = (id: string) => ({ ...lane(id, "paused", { pause: { reason: "Operator pause", resumeCondition: { kind: "date", at: at(5) } } }), id: `pause-${id}` });

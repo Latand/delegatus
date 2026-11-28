@@ -64,12 +64,13 @@ export function waitingRouteIndex(
     if (roundsIndexed) return;
     roundsIndexed = true;
     for (const task of tasks) {
-      if ((!task.prototypeReview && !task.prototypeReviews?.length && !task.prototypeReviewReplica) || !task.project) continue;
+      if ((!task.prototypeReview && !task.prototypeReviews?.length && !task.prototypeReviewReplica && !task.prototypeReviewIds?.length) || !task.project) continue;
       for (const [id, state] of taskRounds(task as WaitingTask)) roundOwners.set(id, { project: task.project, ...state });
       const project = canonicalOrchestratorProject(task.project);
       let ids = formIdsByProject.get(project);
       if (!ids) formIdsByProject.set(project, ids = new Set());
       for (const id of taskFormIds(task)) ids.add(id);
+      for (const id of task.prototypeReviewIds ?? []) ids.add(id);
     }
   }
   const publishedRound = (reviewId: string) => {
@@ -167,6 +168,14 @@ export function waitingRoute(task: WaitingTask, input: ReturnType<typeof waiting
     if (decision && !hold.ref && Date.parse(decision.at) > Date.parse(hold.since)) return answered(decision.id);
     if (hold.ref) {
       const ref = hold.ref;
+      // Checklist IDs are exact task-local references. Do this before the
+      // short form lookup: a step can itself look like a form prefix.
+      const step = task.steps?.find(step => step.id === ref);
+      if (step) {
+        // The card's own lanes decide a linked step, as on the board.
+        const derived = deriveTaskSteps([step], lanes, now).steps[0];
+        return derived?.effectiveState === "open" ? { owner: "operator", rule: "operator-hold" } : cleared();
+      }
       const resolved = input.resolveFormRef(ref, task.project);
       if (resolved?.kind === "ambiguous") return seat("unowned", "its operator hold has an ambiguous form ID prefix",
         "Check the intended form and record its full ID.");
@@ -179,12 +188,6 @@ export function waitingRoute(task: WaitingTask, input: ReturnType<typeof waiting
       const published = input.publishedRound(formId);
       if (published && canonicalOrchestratorProject(published.project) === canonicalOrchestratorProject(task.project)) {
         return published.open ? { owner: "operator", rule: "operator-hold" } : answered(published.answeredBy);
-      }
-      const step = task.steps?.find(step => step.id === formId);
-      if (step) {
-        // The card's own lanes decide a linked step, as on the board.
-        const derived = deriveTaskSteps([step], lanes, now).steps[0];
-        return derived?.effectiveState === "open" ? { owner: "operator", rule: "operator-hold" } : cleared();
       }
       if (resolved?.kind === "none") return seat("unowned", "its operator hold has an unknown form ID prefix",
         "Check the intended form and record its full ID, or resume the task.");
