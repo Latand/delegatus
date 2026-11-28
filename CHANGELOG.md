@@ -85,6 +85,15 @@ compatibility raises the major version.
 - **Resource reads stay responsive on macOS and Windows.** Cold process
   discovery runs off the event loop, and a pending Darwin response uses the
   latest memory sample ([#4506]).
+- **The README and the privacy guide match the engines and the sign-in.** Stage
+  engines now list Antigravity beside Claude Code and Codex, and the account
+  limits are described per engine: Claude and Codex show the five-hour and
+  weekly windows their plan reports, Claude adds per-model windows, Antigravity
+  shows a five-hour window and Copilot its monthly allowance. Both documents
+  disclose that the first ChatGPT sign-in for Voice Delegatus creates a
+  persistent installation UUID in a private file in the state directory, reuses
+  it on every later sign-in and sends it to OpenAI's sign-in service in the
+  authorization request ([#4588]).
 
 ### Fixed
 - **Rollback no longer leaves the previous release broken.** A restarted release
@@ -93,6 +102,16 @@ compatibility raises the major version.
   adapter's own refusal reaches the failure record ([#4538]). The candidate state check also
   finishes inside the readiness bound under load, because its worker runs at the
   Viewer's priority ([#4522]).
+- **A rollback restores Viewer authority before it starts the previous
+  release.** The release fence's checkpoint budget grows with the size of the
+  rollback mirrors it has to write and stays inside the action's own deadline,
+  and every wait after the fence checks that the fence and the release target
+  are still the ones the rollback started from. The rollback publishes the
+  previous release's authority and target first and verifies both again before
+  and while it starts the previous release. A running previous release is
+  restarted only when its current container logs show the fence failure and a
+  fresh request to it still answers 500; otherwise it is left running. A
+  container whose identity cannot be verified stops the rollback ([#4587]).
 - **Stage launches survive a deploy.** A launch interrupted before admission is
   retired by one `retry-stage` action and a fresh attempt starts ([#4548]).
   A launch whose publication reply was lost is recovered from its durable
@@ -7716,3 +7735,5 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#4545]: https://github.com/Latand/delegatus/pull/4545
 [#4546]: https://github.com/Latand/delegatus/pull/4546
 [#4548]: https://github.com/Latand/delegatus/pull/4548
+[#4587]: https://github.com/Latand/delegatus/pull/4587
+[#4588]: https://github.com/Latand/delegatus/pull/4588
