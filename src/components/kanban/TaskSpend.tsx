@@ -272,7 +272,7 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
             const frame = { card: input.card, area: clearOf(outer, anchor, input.avoid) };
             /* The covered text is measured once per opening; a scroll or resize keeps that choice. */
             if (!kind.current) {
-              const text = windowTextBoxes(card, bubble);
+              const text = windowTextBoxes(card, bubble, undefined, ref.current ?? undefined);
               kind.current = chooseSpendPlacement(candidates, { ...text, anchor, keepOut: input.avoid }, frame)?.kind ?? "over";
               ownText.current = { card: input.card, boxes: [...text.own, ...text.ownTitle, ...text.ownState] };
             }

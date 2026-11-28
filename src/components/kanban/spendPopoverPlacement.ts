@@ -3,22 +3,27 @@
  * sidebar or the seat pane) and touches its own card: over the card, beside
  * it, or above or below it. The seat's box is a hard exclusion: the board
  * area the bubble is clamped to ends where the seat does, and no place that
- * reaches into the seat is ever offered. When the room the seat leaves is
- * shorter than the bubble, the same rows are offered in a compact
- * arrangement, the providers side by side, which is wide and short. Among
- * the places that keep clear of the seat the one that covers the least wins,
- * ranked: the card's own title and state line (a place covering any of them
- * loses to one covering none), then the board's own chrome (the tab row that
- * jumps between columns), then column headers and other cards' titles, then
- * the rest of the neighbouring cards' text; a tie goes to the earlier
- * candidate. The place above the card is also offered at several offsets
- * along the card, so a short band can keep clear of the chrome by standing
- * beside it instead of over it. A card at the window's bottom edge therefore
- * flips above itself instead of covering its own title; where the band the
- * seat leaves holds only the card's top, the column header is what it covers.
- * A place that leaves a line of the card's own text cut at its edge is
- * widened or lowered to take the whole line. The geometry is pure so a test can drive it with
- * boxes; the page supplies the text boxes it measured.
+ * reaches into the seat is ever offered. The same rows are offered in a
+ * stacked arrangement and in a compact one, the providers side by side, which
+ * is wide and short and can be narrowed a little to fit a gap. Among the
+ * places that keep clear of the seat the one that covers the least wins,
+ * ranked: the controls a person can press (the tab row's and the column
+ * headers' buttons, the card's own buttons, state button and stage chips: a
+ * place covering fewer wins), then the card's own title and state line, then
+ * the board's own chrome (the tab row's text), then a neighbouring card's
+ * controls, then column headers' text and other cards' titles, then the rest
+ * of the neighbouring cards' text, then the compact arrangement (the stacked
+ * one wins a tie), then the marks; a tie goes to the earlier candidate. So the
+ * compact arrangement is used whenever the stacked one cannot avoid what the
+ * compact one can. Each place is offered at several offsets along the card (the
+ * places above and below it, beside it and over it), a few pixels apart, so a
+ * band between two controls is found where one stands. Header text or a
+ * neighbouring card's text is covered only when no place avoids them all; a
+ * control never is, unless no place avoids every control, when the place that
+ * covers the fewest wins. A place that leaves a line of the card's own text
+ * cut at its edge is widened or lowered to take the whole line. The geometry
+ * is pure so a test can drive it with boxes; the page supplies the text and
+ * control boxes it measured.
  */
 
 export interface Box { left: number; top: number; right: number; bottom: number }
@@ -43,11 +48,13 @@ const GAP = 8;
 /** Narrower than this the lines wrap into a tall column; the candidate is not offered. */
 const MIN_WIDTH = 220;
 const MAX_WIDTH = 320;
-/** The compact arrangement sets the providers side by side: twice the room of one column, each at least a normal bubble's minimum. */
-const COMPACT_MIN_WIDTH = 2 * MIN_WIDTH;
+/** The compact arrangement sets the providers side by side: twice the room of one column. */
 const COMPACT_MAX_WIDTH = 2 * MAX_WIDTH;
-/** How far the place above the card slides along it, in steps, and the least of the card its bubble keeps under it. */
-const SWEEP_STEPS = 12;
+/** A compact bubble can be narrower, each provider's column wrapping a little more, so that it fits between two controls it would otherwise cover; the widths it is offered at, widest first. */
+const COMPACT_LADDER = [2 * MIN_WIDTH, 420, 400, 380, 360] as const;
+const COMPACT_MIN_WIDTH = COMPACT_LADDER[COMPACT_LADDER.length - 1];
+/** A slide along the card moves the place by this many pixels at a time, and the least of the card its bubble keeps under it. */
+const SWEEP_PX = 8;
 const TOUCH = 5 * EDGE;
 /** What a compact place's name ends in. */
 export const COMPACT_SUFFIX = "-compact";
@@ -85,10 +92,11 @@ export function clearOf(board: Box, anchor: Box, avoid: readonly Box[] = []): Bo
  * right, to its left, below it and above it. `sizeAt` answers how big the
  * bubble is at a given width, since a narrower bubble wraps more, in its
  * normal or its compact arrangement. A place is offered only inside the board
- * area the seat leaves; when the bubble is too tall for that area at every
- * normal place the compact places are offered instead, and when even they
- * are too tall the places stay out of the seat and run past the board's edge
- * farthest from it.
+ * area the seat leaves. The stacked places come first and the compact ones
+ * (when the bubble has them) after, so a tie goes to the stacked arrangement;
+ * when the bubble is too tall for the area at every stacked place only the
+ * compact ones are offered, and when even they are too tall the places stay out
+ * of the seat and run past the board's edge farthest from it.
  */
 export function spendCandidates(input: SpendPlacementInput, measure: (maxWidth: number, compact?: boolean) => { width: number; height: number }): SpendCandidate[] {
   const { viewport, card, anchor } = input;
@@ -114,13 +122,17 @@ export function spendCandidates(input: SpendPlacementInput, measure: (maxWidth: 
     const minWidth = compact ? COMPACT_MIN_WIDTH : MIN_WIDTH;
     const maxWidth = compact ? COMPACT_MAX_WIDTH : MAX_WIDTH;
     /** `anchorRight` places the bubble's right edge at `left` instead of its left edge; `above` its bottom edge at `top`. */
+    const named = new Set<string>();
     const place = (kind: SpendKind, left: number, top: number, wanted: number, anchorRight = false, above = false) => {
       const { width, height } = sizeAt(wanted, compact);
       const x = anchorRight ? left - width : left;
       const y = above ? top - height : top;
       const tooTall = height > room + 0.5;
+      /* The same place at another width is a place of its own. */
+      const name = named.has(kind) ? `${kind}~${Math.round(wanted)}` : kind;
+      named.add(name);
       out.push({
-        kind: `${kind}${suffix}`,
+        kind: `${name}${suffix}`,
         left: clamp(x, area.left, area.right - width),
         /* Too tall for the room, it keeps to the seat's side of the room and runs past the board's own edge. */
         top: tooTall ? (fromBottom ? area.bottom - height : area.top) : clamp(y, area.top, area.bottom - height),
@@ -128,7 +140,9 @@ export function spendCandidates(input: SpendPlacementInput, measure: (maxWidth: 
       });
     };
     const inner = card.right - card.left - 2 * EDGE;
-    const widths = [...new Set([Math.min(maxWidth, inner), Math.min(maxWidth, area.right - area.left)].filter(w => w >= minWidth))];
+    /** The widths a compact bubble is offered at, widest first. */
+    const ladder = compact ? COMPACT_LADDER.filter(w => w < Math.min(maxWidth, area.right - area.left)) : [];
+    const widths = [...new Set([Math.min(maxWidth, inner), Math.min(maxWidth, area.right - area.left), ...ladder].filter(w => w >= minWidth))];
     for (const width of widths) {
       /* A bubble wider than the card reaches over its gutter, and over what is beyond it. */
       const wide = width > inner + 0.5;
@@ -143,30 +157,56 @@ export function spendCandidates(input: SpendPlacementInput, measure: (maxWidth: 
     }
     const right = area.right - card.right;
     const left = card.left - area.left;
-    if (right >= minWidth) place("right", card.right, anchor.top, Math.min(maxWidth, right));
-    if (left >= minWidth) place("left", card.left, anchor.top, Math.min(maxWidth, left), true);
+    /** The positions of a slide from `from` to `to`, a few pixels apart: a gap between two controls can be as narrow as the bubble. */
+    const along = (from: number, to: number) => {
+      const steps = Math.max(1, Math.ceil((to - from) / SWEEP_PX));
+      return Array.from({ length: steps + 1 }, (_, step) => from + ((to - from) * step) / steps);
+    };
+    /** The widths one place is offered at: the room it has, then the ladder's. */
+    const widthsIn = (space: number) => [...new Set([Math.min(maxWidth, space), ...ladder.filter(w => w < space)])].filter(w => w >= minWidth);
+    for (const w of widthsIn(right)) place("right", card.right, anchor.top, w);
+    for (const w of widthsIn(left)) place("left", card.left, anchor.top, w, true);
     const wide = Math.min(maxWidth, area.right - area.left);
-    if (wide >= minWidth || !compact) {
-      place("below", card.left, card.bottom, wide);
-      place("above", card.right, card.top, wide, true, true);
+    for (const w of wide >= minWidth || !compact ? widthsIn(wide).length ? widthsIn(wide) : [wide] : []) {
+      place("below", card.left, card.bottom, w);
+      place("above", card.right, card.top, w, true, true);
       /* The place above the card, slid along it: the bubble still touches the card, and what it covers changes with where it stands. */
-      const { width } = sizeAt(wide, compact);
-      for (let step = 0; step <= SWEEP_STEPS; step += 1) {
-        const from = card.left - width + TOUCH;
-        const to = card.right - TOUCH;
-        place(`above-at-${step}`, from + ((to - from) * step) / SWEEP_STEPS, card.top, wide, false, true);
+      const { width } = sizeAt(w, compact);
+      along(card.left - width + TOUCH, card.right - TOUCH).forEach((x, step) => place(`above-at-${step}`, x, card.top, w, false, true));
+      /* The same below the card. */
+      along(card.left - width + TOUCH, card.right - TOUCH).forEach((x, step) => place(`below-at-${step}`, x, card.bottom, w));
+    }
+    /* Beside the card, slid down it: between two rows of the neighbouring column's controls there is room a fixed place misses. */
+    for (const [name, space, edge, anchorRight] of [["right", right, card.right, false], ["left", left, card.left, true]] as const) {
+      for (const w of widthsIn(space)) {
+        const { height } = sizeAt(w, compact);
+        along(card.top - height + TOUCH, card.bottom - TOUCH).forEach((y, step) => place(`${name}-at-${step}`, edge, y, w, anchorRight));
       }
     }
-    return out;
+    /* Over the card, slid down it: between its own rows of text and controls. */
+    const body = widths[0];
+    if (body !== undefined) {
+      const { height } = sizeAt(body, compact);
+      const name = body > card.right - card.left - 2 * EDGE + 0.5 ? "over-wide-at" : "over-at";
+      if (height < card.bottom - card.top) along(card.top, card.bottom - height).forEach((y, step) => place(`${name}-${step}`, card.left + EDGE, y, body));
+    }
+    /* Two places that clamp to the same box are one place. */
+    const seen = new Set<string>();
+    return out.filter((c) => {
+      const key = `${Math.round(c.left)}:${Math.round(c.top)}:${Math.round(c.width)}:${Math.round(c.height)}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   };
   /** A place is kept when it stands whole inside the area and clear of every box to avoid. */
   const clear = (c: SpendCandidate) => c.height <= room + 0.5 && (input.avoid ?? []).every(box => overlapArea(boxOf(c), box) === 0);
   const normal = make(false);
   const fits = normal.filter(clear);
-  if (fits.length) return fits;
   const compact = input.compactable ? make(true) : [];
   const compactFits = compact.filter(clear);
-  if (compactFits.length) return compactFits;
+  /* The stacked places come first, so a tie goes to them; a compact one is chosen only for covering less. */
+  if (fits.length || compactFits.length) return [...fits, ...compactFits];
   /* Nothing fits whole: keep out of the seat all the same, and run past the board's far edge. */
   const rest = [...compact, ...normal].filter(c => (input.avoid ?? []).every(box => overlapArea(boxOf(c), box) === 0));
   return rest.length ? rest : [...compact, ...normal];
@@ -187,6 +227,10 @@ export interface WindowText {
   foreign: readonly Box[];
   /** The rest of the neighbouring cards' text. */
   neighbours?: readonly Box[];
+  /** Every control a person can press outside the seat and outside the neighbouring cards: the tab row's buttons, a column header's buttons, the card's own buttons, state button and stage chips. A place covering one loses to any that covers none. */
+  controls?: readonly Box[];
+  /** The controls of the neighbouring cards: they rank right after the board's chrome. */
+  neighbourControls?: readonly Box[];
   /** The marks the bubble belongs to. */
   anchor?: Box;
 }
@@ -241,24 +285,43 @@ export function settleSpendPlacement(candidate: SpendCandidate, text: readonly B
 /**
  * The candidate that covers the least, a tie going to the earlier one. Any
  * overlap with the seat loses to every place with none, however small, then
- * any overlap with the card's own title and state line, then the board's
- * chrome (the tab row), then other cards' titles and column headers, then the rest of the
- * neighbouring cards' text, then the marks; the card's own other text,
+ * the number of controls covered (the tab row's, the column headers', the
+ * card's own), then any overlap with the card's own title and state line,
+ * then the board's chrome (the tab row's text), then a neighbouring card's
+ * controls, then other cards' titles and column headers, then the rest of the
+ * neighbouring cards' text, then the compact arrangement (a tie goes to the
+ * stacked one), then the marks; the card's own other text,
  * which the reader is already looking at, only breaks a tie between places
  * that cover none of the others. With a frame a place first takes the whole
  * of any line of the card's text it would cut.
  */
 export function chooseSpendPlacement(candidates: SpendCandidate[], text: WindowText, frame?: SpendFrame): SpendCandidate | null {
   let best: SpendCandidate | null = null;
-  let bestScore: number[] = [Infinity];
+  let bestScore: number[] = [];
   const cuttable = [...text.own, ...(text.ownTitle ?? []), ...(text.ownState ?? [])];
   for (const raw of candidates) {
     const candidate = frame ? settleSpendPlacement(raw, cuttable, frame) : raw;
     const box = boxOf(candidate);
     const covered = (boxes: readonly Box[] = []) => boxes.reduce((sum, other) => sum + overlapArea(box, other), 0);
-    const score = [covered(text.keepOut) > 0 ? 1 : 0, covered(text.ownTitle) + covered(text.ownState) > 0 ? 1 : 0, covered(text.chrome), covered(text.foreign), covered(text.neighbours), text.anchor ? overlapArea(box, text.anchor) : 0, covered(text.own)];
-    const better = score.findIndex((value, at) => value !== (bestScore[at] ?? Infinity));
-    if (better >= 0 && score[better]! < (bestScore[better] ?? Infinity)) { best = candidate; bestScore = score; }
+    const touched = (boxes: readonly Box[] = []) => boxes.filter(other => overlapArea(box, other) > 0).length;
+    /* Each rank is read only when the ranks before it tie with the best place so far: most places lose at the first. */
+    const ranks: (() => number)[] = [
+      () => (covered(text.keepOut) > 0 ? 1 : 0), () => touched(text.controls), () => (covered(text.ownTitle) + covered(text.ownState) > 0 ? 1 : 0), () => covered(text.chrome),
+      () => touched(text.neighbourControls), () => covered(text.foreign), () => covered(text.neighbours), () => (candidate.kind.endsWith(COMPACT_SUFFIX) ? 1 : 0),
+      () => (text.anchor ? overlapArea(box, text.anchor) : 0), () => covered(text.own),
+    ];
+    const score: number[] = [];
+    let beats = !best;
+    for (let at = 0; at < ranks.length; at += 1) {
+      const value = ranks[at]!();
+      score.push(value);
+      if (best) {
+        if (value > bestScore[at]!) break;
+        if (value < bestScore[at]!) { beats = true; for (let rest = at + 1; rest < ranks.length; rest += 1) score.push(ranks[rest]!()); break; }
+      }
+      if (at === ranks.length - 1 && !best) beats = true;
+    }
+    if (beats) { best = candidate; bestScore = score; }
   }
   return best;
 }
@@ -284,14 +347,19 @@ export function shownPart(from: Element, rect: DOMRect, clips: Map<Element, Box 
   return box;
 }
 
-/** The window's text boxes, split into the card's own title, the words of its state line, text outside the cards that is not a column header (the tab row, the sidebar), every other card's title with the column headers, the card's own other text, and the neighbouring cards' other text, as many nodes as `limit`. */
-export function windowTextBoxes(card: Element, skip: Element, limit = 8000): { own: Box[]; ownTitle: Box[]; ownState: Box[]; chrome: Box[]; foreign: Box[]; neighbours: Box[] } {
+/** What a person can press. The card itself is inert (its pointer events belong to its own buttons), so it is not listed. */
+const CONTROLS = "button, a[href], input, select, textarea, summary, [role=button], [role=tab], [role=menuitem], [contenteditable=true], [data-card-state-dot]";
+
+/** The window's text boxes, split into the card's own title, the words of its state line, text outside the cards that is not a column header (the tab row, the sidebar), every other card's title with the column headers, the card's own other text, and the neighbouring cards' other text, as many nodes as `limit`; and the boxes of the controls a person can press, apart from the marks (`trigger`) and the seat: the neighbouring cards' controls on their own, every other control (tabs, column headers, the card's own) together. */
+export function windowTextBoxes(card: Element, skip: Element, limit = 8000, trigger?: Element): { own: Box[]; ownTitle: Box[]; ownState: Box[]; chrome: Box[]; foreign: Box[]; neighbours: Box[]; controls: Box[]; neighbourControls: Box[] } {
   const own: Box[] = [];
   const chrome: Box[] = [];
   const ownTitle: Box[] = [];
   const ownState: Box[] = [];
   const foreign: Box[] = [];
   const neighbours: Box[] = [];
+  const controls: Box[] = [];
+  const neighbourControls: Box[] = [];
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const range = document.createRange();
   const clips = new Map<Element, Box | null>();
@@ -315,5 +383,15 @@ export function windowTextBoxes(card: Element, skip: Element, limit = 8000): { o
     }
   }
   range.detach();
-  return { own, ownTitle, ownState, chrome, foreign, neighbours };
+  for (const el of document.querySelectorAll<HTMLElement>(CONTROLS)) {
+    if (skip.contains(el) || trigger?.contains(el) || el.closest("[data-kanban-seat]")) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) continue;
+    if (getComputedStyle(el).visibility === "hidden") continue;
+    const shown = shownPart(el, rect, clips);
+    if (!shown) continue;
+    const owner = el.closest("[data-kanban-card]");
+    (owner && !card.contains(owner) ? neighbourControls : controls).push(shown);
+  }
+  return { own, ownTitle, ownState, chrome, foreign, neighbours, controls, neighbourControls };
 }

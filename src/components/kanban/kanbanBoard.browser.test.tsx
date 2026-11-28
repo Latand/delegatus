@@ -20867,6 +20867,34 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
     "t-interrupt": { state: "large, estimate with incomplete history", marks: [["claude", "floor", 2], ["codex", "num", 4]], pop: [/≥12.4%/, /≈21.3%/, /≈12.9%/] },
     "t-disk": { state: "plan unreported", marks: [["claude", "tokens", null], ["codex", "num", 1]], pop: [/Claude 41/, /(reported account plan is needed|потрібен план акаунта)/, /≈1%/] },
   } as const;
+  /* Every control a person can press that the bubble stands over, by the part of its box no clipping ancestor hides, grouped by where it lives:
+     the tab row, a column header, the card's own title, buttons, state button and stage chips, and a neighbour card's. The seat's controls are the seat cases' own. */
+  const controlsCovered = (page: Page, id: string) => page.evaluate((id) => {
+    const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)!.closest<HTMLElement>("[role=tooltip]")!;
+    const r = pop.getBoundingClientRect();
+    const hit = (b: DOMRect) => b.width > 0 && b.height > 0 && b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5;
+    const host = document.querySelector<HTMLElement>(`[data-kanban-card="task:${id}"]`)!;
+    const controls: Record<"tabs" | "header" | "own" | "neighbour" | "other", string[]> = { tabs: [], header: [], own: [], neighbour: [], other: [] };
+    const trigger = host.querySelector<HTMLElement>(`[data-spend="${id}"]`)!;
+    for (const el of document.querySelectorAll<HTMLElement>("button, a[href], input, select, textarea, summary, [role=button], [role=tab], [role=menuitem], [contenteditable=true], [data-card-state-dot]")) {
+      if (pop.contains(el) || el === trigger || trigger.contains(el) || el.closest("[data-kanban-seat]")) continue;
+      let box: { left: number; right: number; top: number; bottom: number } | null = el.getBoundingClientRect();
+      for (let up: Element | null = el.parentElement; up && box && up !== document.documentElement; up = up.parentElement) {
+        const style = getComputedStyle(up);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        const c = up.getBoundingClientRect();
+        box = { left: style.overflowX === "visible" ? box.left : Math.max(box.left, c.left), right: style.overflowX === "visible" ? box.right : Math.min(box.right, c.right),
+          top: style.overflowY === "visible" ? box.top : Math.max(box.top, c.top), bottom: style.overflowY === "visible" ? box.bottom : Math.min(box.bottom, c.bottom) };
+        if (box.right - box.left <= 0.5 || box.bottom - box.top <= 0.5) box = null;
+      }
+      const style = getComputedStyle(el);
+      if (!box || style.visibility === "hidden" || style.display === "none" || !hit(new DOMRect(box.left, box.top, box.right - box.left, box.bottom - box.top))) continue;
+      const name = el.getAttribute("aria-label") ?? el.getAttribute("title") ?? el.textContent?.trim().slice(0, 30) ?? el.tagName;
+      const group = el.closest(".tabs-nav") ? "tabs" : el.closest(".col-head") ? "header" : host.contains(el) ? "own" : el.closest("[data-kanban-card]") ? "neighbour" : "other";
+      controls[group].push(`${el.tagName.toLowerCase()}:${name}`);
+    }
+    return controls;
+  }, id);
   const popReading = (page: Page, id: string) => page.evaluate((id) => {
     const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)!.closest<HTMLElement>("[role=tooltip]")!;
     const r = pop.getBoundingClientRect();
@@ -21022,8 +21050,11 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               if (!/(±30%|plan budget|бюджетом плану)/.test(text) || !/API/.test(text)) failures.push(`${label} ${id}: missing estimate basis or API total`);
               if (pop.clipped) failures.push(`${label} ${id}: ${pop.clipped} popover lines are cut`);
               if (pop.outside) failures.push(`${label} ${id}: ${pop.outside} account lines or bars leave the bubble`);
-              /* The card's own title may sit under the bubble when that is the only place that covers no other card's text (the placement judges it last). */
-              if (width >= 1000 && pop.foreign.length) failures.push(`${label} ${id}: the popover covers text of other cards or the sidebar: ${pop.foreign.join(" | ")}`);
+              /* A control of the tab row, a column header or the card itself is never under the bubble; other cards' text may be, when no place keeps clear of both (recorded in the readings). */
+              if (width >= 1000) {
+                const controls = await controlsCovered(page, id);
+                for (const [group, names] of Object.entries(controls)) if (group !== "neighbour" && names.length) failures.push(`${label} ${id}: the popover covers ${group} controls: ${names.join(" | ")}`);
+              }
               /* The fixture's 80-character label cannot share a line with its figure: it is printed whole, on lines of its own. */
               if (pop.lines.length > 12) failures.push(`${label} ${id}: the compact popover renders ${pop.lines.length} rows`);
               if (new Set(pop.numX).size > 1) failures.push(`${label} ${id}: account figures start at ${pop.numX.join(", ")}`);
@@ -21133,10 +21164,6 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
     const STATES = {
       "t-upload": "plan-share", "t-search": "mixed-models", "t-export": "unknown-model", "t-disk": "plan-unreported", "t-interrupt": "large-floor",
     } as const;
-    /* States whose popover covers a neighbouring card's body text, and why: no place beside the card clears the card's own title and state line and a neighbour's text, and the ranking takes the neighbour's body text over the card's own title. */
-    const NEIGHBOUR_TEXT: Record<string, string> = {
-      "t-interrupt@1440": "the card is short and the card above it in the Done column fills the room beside it, so every place covers the card's own title or state line, another card's title, or the card above's body text; the ranking takes the body text",
-    };
     const shape = (page: Page, scope: string) => page.evaluate((scope) => {
       const root = document.querySelector<HTMLElement>(scope)!;
       const rows = [...root.querySelectorAll<HTMLElement>("[data-spend-account]")].map((el) => {
@@ -21190,10 +21217,8 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               const got = await shape(page, `[data-spend-pop="${id}"]`);
               readings.push({ label, id, name, popover: pop, shape: got });
               judge(label, id, got, false);
-              if (pop.foreign.length) failures.push(`${label} ${id}: the popover covers another card's title or text outside the cards: ${pop.foreign.join(" | ")}`);
-              /* A neighbour's body text is covered only in a state NEIGHBOUR_TEXT names; its title, a column header and the seat are asserted clear above for every state. */
-              if (pop.foreignCards.length && !(`${id}@${width}` in NEIGHBOUR_TEXT)) failures.push(`${label} ${id}: the popover covers text of a neighbouring card: ${pop.foreignCards.join(" | ")}`);
-              if (!pop.foreignCards.length && `${id}@${width}` in NEIGHBOUR_TEXT && lang === "en" && theme === "light") failures.push(`${label} ${id}: ${id}@${width} is named as covering a neighbour's body text and covers none; remove it from NEIGHBOUR_TEXT`);
+              /* A control of the tab row, a column header or the card itself is never under the bubble. Another card's title or body text may be, when no place keeps clear of both: the text it covers is in the readings. */
+              for (const [group, names] of Object.entries(await controlsCovered(page, id))) if (group !== "neighbour" && names.length) failures.push(`${label} ${id}: the popover covers ${group} controls: ${names.join(" | ")}`);
               /* The card's own title and state line rank before a neighbour's body text: a short card in a tall column leaves a place over a neighbour's details or over its own title, and the title stays readable. */
               if (pop.overlapsTitle) failures.push(`${label} ${id}: the popover covers its own card's title`);
               if (pop.gap === null || pop.gap > 1) failures.push(`${label} ${id}: the popover stands ${pop.gap}px from its own card`);
@@ -21282,8 +21307,14 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
     const failures: string[] = [];
     const readings: unknown[] = [];
     const IDS = ["t-search", "t-export", "t-upload", "t-disk", "t-interrupt"] as const;
+    /* Shapes where no place the popover can take avoids every control. The band under the seat at 1440 holds, between the seat and the card's own title row,
+       the tab row (to x 574) and the column headers' buttons: the clean corridor between them is 420 px wide and 113 px tall, and the compact arrangement
+       needs 467 px for 114 px (at 420 it wraps a line longer and then covers the card's own title row). It covers the header's button, never the card's title. */
+    const NO_CLEAN_SPOT: Record<string, { groups: string[] }> = {
+      "t-export@1440:bottom edge": { groups: ["header"] },
+    };
     /* What the bubble covers, by text range: the seat's box and each of its controls, the card's own title and state words, and every column header. */
-    const covered = (page: Page, id: string) => page.evaluate((id) => {
+    const coveredBox = (page: Page, id: string) => page.evaluate((id) => {
       const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)!.closest<HTMLElement>("[role=tooltip]")!;
       const r = pop.getBoundingClientRect();
       const hit = (b: DOMRect) => b.width > 0 && b.height > 0 && b.left < r.right - 0.5 && r.left < b.right - 0.5 && b.top < r.bottom - 0.5 && r.top < b.bottom - 0.5;
@@ -21341,6 +21372,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
         lines: [...pop.querySelectorAll<HTMLElement>(".pop-title, .pop-main, .meter-note, .pop-note")].map((el) => el.innerText.replace(/\s+/g, " ").trim()),
       };
     }, id);
+    const covered = async (page: Page, id: string) => ({ ...(await coveredBox(page, id)), controls: await controlsCovered(page, id) });
     const reveal = async (page: Page, id: string) => {
       const host = page.locator(card(id));
       if (!(await host.isVisible())) {
@@ -21363,6 +21395,31 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               await page.locator(`[data-spend="${id}"]`).hover();
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
               const middle = await covered(page, id);
+              /* No control of the tab row, a column header, or the card itself (title, buttons, state button, stage chips) is covered, whatever the shape,
+                 and neither is the seat or the card's title and state words. A neighbour card's buttons rank right after the chrome and are recorded in the
+                 readings: a card's neighbours stand in every place the popover can take beside its card, so they are not asserted. */
+              const noControls = (shape: string, reading: typeof middle) => {
+                const exempt = NO_CLEAN_SPOT[`${id}@${width}:${shape}`];
+                for (const [group, names] of Object.entries(reading.controls)) {
+                  if (group === "neighbour" || !names.length) continue;
+                  if (exempt?.groups.includes(group)) continue;
+                  failures.push(`${label} ${id} (${shape}): the popover covers ${group} controls: ${names.join(" | ")}`);
+                }
+                if (exempt && lang === "en" && theme === "light" && !exempt.groups.some((group) => reading.controls[group as "header"].length)) failures.push(`${label} ${id} (${shape}): ${id}@${width}:${shape} is named as leaving no clean spot and covers none of ${exempt.groups.join(", ")}; remove it from NO_CLEAN_SPOT`);
+                if (reading.seatBox || reading.seatControls.length) failures.push(`${label} ${id} (${shape}): the popover covers the seat`);
+                if (reading.title.length) failures.push(`${label} ${id} (${shape}): the popover covers the card's title: ${reading.title.join(" | ")}`);
+                if (reading.state.length) failures.push(`${label} ${id} (${shape}): the popover covers the card's state line: ${reading.state.join(" | ")}`);
+              };
+              noControls("mid-board", middle);
+              await page.mouse.move(0, 0);
+              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
+              /* The card right under its column's header: the header's pin, collapse and actions sit just above it. */
+              await page.locator(card(id)).evaluate((element) => element.scrollIntoView({ block: "start", inline: "nearest" }));
+              await page.locator(`[data-spend="${id}"]`).hover();
+              await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
+              const under = await covered(page, id);
+              noControls("under the column header", under);
+              if (JSON.stringify(under.lines) !== JSON.stringify(middle.lines)) failures.push(`${label} ${id} (under the column header): the popover's lines changed`);
               await page.mouse.move(0, 0);
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
               /* The case: the marks on the window's bottom edge. */
@@ -21370,7 +21427,8 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               await page.locator(`[data-spend="${id}"]`).hover();
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
               const edge = await covered(page, id);
-              readings.push({ label, id, middle, edge });
+              readings.push({ label, id, middle, under, edge });
+              noControls("bottom edge", edge);
               const where = `${label} ${id} (marks end at ${Math.round(edge.anchorBottom)} of ${height}, bubble ${Math.round(edge.box.top)}–${Math.round(edge.box.bottom)}, seat ends ${Math.round(edge.seat?.bottom ?? 0)})`;
               /* The seat and its controls, and the card's own title and state words, are never covered, whatever the room. */
               if (edge.seatBox) failures.push(`${where}: the popover stands over the seat`);
@@ -21385,8 +21443,9 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
                  text; the seat, its controls, the card's own title and state line and the board's chrome are asserted clear above. The column
                  headers are tolerated only here. */
               const crowded = edge.room !== null && middle.box.height > edge.room;
-              if (crowded !== edge.compact) failures.push(`${where}: the popover is ${edge.compact ? "compact" : "stacked"} but the room under the seat is ${Math.round(edge.room ?? 0)} px for a ${Math.round(middle.box.height)} px popover`);
-              if (!crowded && edge.heads.length) failures.push(`${where}: the popover covers a column header: ${edge.heads.join(" | ")}`);
+              /* A band shorter than the stacked popover leaves only the compact arrangement; a taller one may also take it, when it keeps clear of more. */
+              if (crowded && !edge.compact) failures.push(`${where}: the popover is stacked but the room under the seat is ${Math.round(edge.room ?? 0)} px for a ${Math.round(middle.box.height)} px popover`);
+              if (!crowded && !edge.compact && edge.heads.length) failures.push(`${where}: the stacked popover covers a column header: ${edge.heads.join(" | ")}`);
               if (!edge.inBoard) failures.push(`${where}: the popover leaves the board`);
               if (edge.box.left < 0 || edge.box.top < 0 || edge.box.right > edge.viewport.width || edge.box.bottom > edge.viewport.height) failures.push(`${where}: the popover leaves the window`);
               if (JSON.stringify(edge.lines) !== JSON.stringify(middle.lines)) failures.push(`${where}: the popover's lines changed:\n${edge.lines.join("\n")}\n≠\n${middle.lines.join("\n")}`);
