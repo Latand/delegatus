@@ -142,6 +142,29 @@ test("startup requires a unique older form in scope and preserves exact checklis
   }
 });
 
+test("an evicted seat form remains collision evidence for an unresolved Waiting hold", async () => {
+  const original = form("b", { createdAt: "2026-09-01T00:00:00.000Z", decision: { chosen: [], comment: "Done", at: FORM_AT,
+    delivery: { state: "sent", conversationId: null, clientMessageId: "delivered-original", text: "Done" } } });
+  insertSeatRound(original);
+  const collision = { ...form("b"), id: `${prefix("b")}${"b".repeat(24)}`, publicationKey: "collision-round" };
+  insertSeatRound(collision);
+  for (let index = 0; index < 199; index++) {
+    const id = `pr_${(index + 1).toString(16).padStart(32, "0")}`;
+    insertSeatRound({ ...form("c"), id, publicationKey: `filler-${index}`, createdAt: new Date(Date.parse(FORM_AT) + index * 1000).toISOString(),
+      decision: { chosen: [], comment: "Done", at: FORM_AT, delivery: { state: "sent", conversationId: null, clientMessageId: `filler-${index}`, text: "Done" } } });
+  }
+  expect((await import("@/lib/prototypeReview/seatRounds")).loadSeatRounds()).not.toContainEqual(expect.objectContaining({ id: original.id }));
+  save([card("evicted-collision", prefix("b"))]);
+  const warn = spyOn(console, "warn");
+  try {
+    expect(await migrateWaitingFormRefsAtStartup(RUN_AT)).toBe(0);
+    const task = loadTasksFile().tasks[0]!;
+    expect(task.hold?.ref).toBe(prefix("b"));
+    expect(route(loadTasksFile().tasks, task)).toMatchObject({ owner: "seat", rule: "unowned" });
+    expect(warn.mock.calls.map(([, detail]) => detail)).toContainEqual({ taskId: task.id, reason: "ambiguous" });
+  } finally { warn.mockRestore(); }
+});
+
 test("startup refusal and backup failure both leave the old hold and migration receipt untouched", async () => {
   const round = form("9");
   insertSeatRound(round);

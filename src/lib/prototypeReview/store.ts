@@ -1,4 +1,4 @@
-import { resolveShortId } from "@/lib/shortIds";
+import { matchesShortId } from "@/lib/shortIds";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -220,7 +220,7 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
 }
 
 export function resolvePrototypeReviewId(rounds: readonly Pick<PrototypeReviewRound, "id">[], given: string): string | null {
-  const result = resolveShortId(rounds.map(round => round.id), given);
-  if (result.kind === "ambiguous") throw Object.assign(new PrototypeError("reviewId is ambiguous; pass more characters", 409), { code: "short_id_ambiguous", candidates: result.candidates });
-  return result.kind === "match" ? result.value : null;
+  const matches = [...new Set(rounds.map(round => round.id).filter(id => matchesShortId(id, given)))].sort();
+  if (matches.length > 1) throw Object.assign(new PrototypeError("reviewId is ambiguous; pass more characters", 409), { code: "short_id_ambiguous", candidates: matches.slice(0, 8) });
+  return matches[0] ?? null;
 }

@@ -17,10 +17,13 @@ import { prototypeDeliverySettled } from "./deliveryPolicy";
  */
 
 export const SEAT_DECISIONS_COLLECTION = "seat-decisions";
+export const SEAT_DECISION_HISTORY_COLLECTION = "seat-decision-history";
 /** Rounds the collection keeps; past it the oldest delivered one leaves first. */
 export const SEAT_ROUNDS_LIMIT = PROTOTYPE_LIMITS.storedRounds;
 
 const collections = new Map<string, { identity: string; collection: SqliteStateCollection<PrototypeReviewRound> }>();
+type SeatRoundIdentity = Pick<PrototypeReviewRound, "id" | "project" | "createdAt">;
+const histories = new Map<string, { identity: string; collection: SqliteStateCollection<SeatRoundIdentity> }>();
 
 function identity(filename: string): string {
   try {
@@ -47,6 +50,36 @@ const SEED: StateCollectionSeed<unknown> = {
   key: (raw) => (raw as PrototypeReviewRound).id,
   loadRecords: () => [],
 };
+const HISTORY_SEED: StateCollectionSeed<unknown> = {
+  collection: SEAT_DECISION_HISTORY_COLLECTION,
+  schemaVersion: 1,
+  migrationId: "seat-decision-history-v1",
+  key: raw => (raw as SeatRoundIdentity).id,
+  loadRecords: () => [],
+};
+
+function historyStore(filename = statePath("state.sqlite")): SqliteStateCollection<SeatRoundIdentity> {
+  const held = histories.get(filename);
+  if (held && held.identity === identity(filename)) return held.collection;
+  initializeStateCollections(filename, [HISTORY_SEED]);
+  const store = new SqliteStateCollection(filename, { collection: SEAT_DECISION_HISTORY_COLLECTION,
+    schemaVersion: 1, busyMessage: "seat decision history is busy", key: row => row.id,
+    decode: (raw): SeatRoundIdentity | null => raw && typeof raw.id === "string" && typeof raw.project === "string" && typeof raw.createdAt === "string"
+      ? { id: raw.id, project: raw.project, createdAt: raw.createdAt } : null,
+    clone: structuredClone, strictDecode: false, preserveRejectedRecords: true });
+  histories.set(filename, { identity: identity(filename), collection: store });
+  return store;
+}
+
+/** Evicted seat forms keep a compact identity record so later migrations can
+ * prove prefix uniqueness after the full round leaves normal retention. */
+export function loadEvictedSeatRoundIdentities(project?: string): SeatRoundIdentity[] {
+  const filename = statePath("state.sqlite");
+  if (!fs.existsSync(filename) || !stateCollectionsInitialized(filename, [HISTORY_SEED])) return [];
+  const rows = historyStore(filename).snapshot();
+  const key = project ? canonicalProject(project) : null;
+  return rows.filter(row => !key || canonicalProject(row.project) === key);
+}
 
 /** The collection, created on its first write. A read before any seat asked
     creates nothing: no collection yet means no seat round yet. */
@@ -75,7 +108,11 @@ export function clearSeatRoundsForTests(): void {
   const store = collection("read");
   const ids = store?.snapshot().map(round => round.id) ?? [];
   if (store && ids.length) store.boundedPatch(ids.length, tx => { for (const id of ids) tx.delete(id); });
+  const history = histories.get(statePath("state.sqlite"))?.collection;
+  const old = history?.snapshot().map(round => round.id) ?? [];
+  if (history && old.length) history.boundedPatch(old.length, tx => { for (const id of old) tx.delete(id); });
   collections.clear();
+  histories.clear();
 }
 
 /** Every seat round, oldest first; one project's when named. */
@@ -137,6 +174,12 @@ export function insertSeatRound(round: PrototypeReviewRound): string[] {
     removed.push(old.id); count--;
   }
   if (count > SEAT_ROUNDS_LIMIT) throw new PrototypeError(`the orchestrator already has ${SEAT_ROUNDS_LIMIT} questions waiting; nothing was published`, 409);
+  if (removed.length) historyStore().boundedPatch(removed.length, tx => {
+    for (const id of removed) {
+      const old = held.find(item => item.id === id)!;
+      tx.put({ id, project: old.project, createdAt: old.createdAt });
+    }
+  });
   store.boundedPatch(removed.length + 2, tx => {
     for (const id of removed) tx.delete(id);
     if (tx.get(round.id)) throw new PrototypeError("publication key already belongs to another payload", 409);

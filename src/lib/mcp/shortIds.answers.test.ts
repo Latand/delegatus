@@ -239,14 +239,15 @@ test("review ambiguity survives the real Viewer-control transport", async () => 
   const oldUrl = process.env.LLV_VIEWER_CONTROL_URL;
   const { VIEWER_SPAWN_CAPABILITY_ENV } = await import("@/lib/agent/spawnPolicy");
   const oldCapability = process.env[VIEWER_SPAWN_CAPABILITY_ENV];
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ error: "reviewId is ambiguous; pass more characters", code: "short_id_ambiguous", field: "reviewId", candidates: ["pr_12345678a", "pr_12345678b"] }, { status: 409 }) });
+  const candidates = [`pr_12345678a${"0".repeat(23)}`, `pr_12345678b${"0".repeat(23)}`];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ error: "reviewId is ambiguous; pass more characters", code: "short_id_ambiguous", field: "reviewId", candidates }, { status: 409 }) });
   try {
     process.env.LLV_VIEWER_CONTROL_URL = `http://127.0.0.1:${server.port}`;
     process.env[VIEWER_SPAWN_CAPABILITY_ENV] = "a".repeat(43);
     const { productionViewerControlDependencies } = await import("./bindings");
     const service = createMcpToolService(viewerMcpBindings(undefined, productionViewerControlDependencies()), new MemoryMcpReceiptStore());
     const answer = await service.callTool("resend_prototype_review_telegram", { clientRequestId: "ambiguous-review-transport", reviewId: "pr_12345678" });
-    expect(answer).toMatchObject({ ok: false, code: "short_id_ambiguous", retryable: false, details: { field: "reviewId", candidates: ["pr_12345678a", "pr_12345678b"] } });
+    expect(answer).toMatchObject({ ok: false, code: "short_id_ambiguous", retryable: false, details: { field: "reviewId", candidates } });
   } finally {
     server.stop(true);
     process.env.LLV_VIEWER_CONTROL_URL = oldUrl;

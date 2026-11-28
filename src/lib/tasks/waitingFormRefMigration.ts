@@ -1,7 +1,7 @@
 import path from "node:path";
 import { projectAliasResolver } from "@/lib/projects/aliases";
 import { WORKTREE_RECOVERY_COLLECTION } from "@/lib/projects/worktreeRecoveryStore";
-import { loadSeatRounds, SEAT_DECISIONS_COLLECTION } from "@/lib/prototypeReview/seatRounds";
+import { loadEvictedSeatRoundIdentities, loadSeatRounds, SEAT_DECISIONS_COLLECTION, SEAT_DECISION_HISTORY_COLLECTION } from "@/lib/prototypeReview/seatRounds";
 import { BACKUP_DIRECTORY, backupDatabase, stateDatabases } from "@/lib/state/durability";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
@@ -12,7 +12,7 @@ import type { BoardTask, TaskHold } from "./types";
 
 export const WAITING_FORM_REF_MIGRATION = "waiting-form-refs-v1";
 const operation = "Waiting form reference migration";
-const evidenceCollections = ["tasks", SEAT_DECISIONS_COLLECTION, "project_aliases", WORKTREE_RECOVERY_COLLECTION];
+const evidenceCollections = ["tasks", SEAT_DECISIONS_COLLECTION, SEAT_DECISION_HISTORY_COLLECTION, "project_aliases", WORKTREE_RECOVERY_COLLECTION];
 // The old MCP formatter emitted exactly eight hexadecimal digits after the tag.
 const abbreviatedFormId = /^pr_[a-f0-9]{8}$/;
 const fullFormId = /^pr_[a-f0-9]{32}$/;
@@ -37,10 +37,9 @@ function resolveLegacyHold(task: BoardTask, hold: LegacyHold, seatForms: readonl
     if (round.taskId !== task.id || canonical(round.project) !== task.project) return { reason: "task-form-binding" };
     matches.push(round);
   }
-  if (matches.length !== 1) return { reason: matches.length ? "ambiguous" : "no-matching-form" };
-  const { id, createdAt } = matches[0]!;
-  if (!(Date.parse(createdAt) < Date.parse(hold.since))) return { reason: "form-not-older-than-hold" };
-  return { id };
+  const older = matches.filter(form => Date.parse(form.createdAt) < Date.parse(hold.since));
+  if (older.length !== 1) return { reason: older.length > 1 ? "ambiguous" : matches.length ? "form-not-older-than-hold" : "no-matching-form" };
+  return { id: older[0]!.id };
 }
 
 /** Run in the leased startup worker. Commit the replacements and receipt in
@@ -65,6 +64,12 @@ export async function migrateWaitingFormRefsAtStartup(now = new Date().toISOStri
   });
   if (candidates.length) {
     for (const round of loadSeatRounds()) {
+      const group = key(canonical(round.project), round.id.slice(0, 11));
+      const forms = seatByPrefix.get(group) ?? [];
+      forms.push(round);
+      seatByPrefix.set(group, forms);
+    }
+    for (const round of loadEvictedSeatRoundIdentities()) {
       const group = key(canonical(round.project), round.id.slice(0, 11));
       const forms = seatByPrefix.get(group) ?? [];
       forms.push(round);

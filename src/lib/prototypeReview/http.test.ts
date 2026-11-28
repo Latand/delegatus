@@ -6,7 +6,7 @@ import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { saveTasks, loadTasks } from "@/lib/tasks/store";
 import { patchTask } from "@/lib/tasks/commands";
-import { publishPOST as gatedPublishPOST, reviewGET, reviewPOST, reviewReadPOST } from "./http";
+import { publishPOST as gatedPublishPOST, reviewGET, reviewPOST, reviewReadPOST, resendTelegramPOST } from "./http";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { GET as imageGET } from "@/app/api/image/route";
@@ -31,6 +31,7 @@ import { MCP_TOOL_NAMES, TOOL_INPUT_SCHEMAS, createMcpToolService, MemoryMcpRece
 
 import * as prototypeHttp from "./http";
 import { PrototypeError } from "./input";
+import { clearSeatRoundsForTests, insertSeatRound } from "./seatRounds";
 
 import { questions } from "./questionnaire.fixture";
 
@@ -644,6 +645,17 @@ test("ambiguous short review IDs return retryable guidance and bounded candidate
     retryable: false,
     candidates: ["pr_00000001", "pr_00000002"],
   });
+});
+
+test("the resend endpoint returns full IDs for colliding stored review rounds", async () => {
+  const prefix = "pr_12345678";
+  for (const suffix of ["a", "b"]) insertSeatRound({ id: `${prefix}${suffix}${"0".repeat(23)}`, taskId: null, project: "project-a", title: "Collision",
+    createdAt: "2026-10-01T00:00:00.000Z", source: { conversationId: null }, publicationKey: `collision-${suffix}`, inputDigest: "fixture", variants: [] });
+  try {
+    const response = await resendTelegramPOST(request("/telegram", { reviewId: prefix, clientRequestId: "collision-endpoint" }), reviewedWorld);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "short_id_ambiguous", candidates: [`${prefix}a${"0".repeat(23)}`, `${prefix}b${"0".repeat(23)}`] });
+  } finally { clearSeatRoundsForTests(); }
 });
 
 test("every prototype HTTP fallback identifies its route in the journal", async () => {
