@@ -406,7 +406,7 @@ describe("closing a conversation", () => {
   });
 
   test("a pop that lands late still leaves the conversation's entry rewritten", async () => {
-    const b = fakeHistory("http://phone/#p=atlas", { lateMs: 5 });
+    const b = fakeHistory("http://phone/#p=atlas", { manual: true, settleMs: 60_000 });
     const nav = createMobileNav(b.host);
     nav.configure(viewer());
     nav.attach();
@@ -414,17 +414,79 @@ describe("closing a conversation", () => {
     nav.push(chat);
     nav.openSheet("switch");
     nav.back();
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await settle();
+    /* Nothing has landed yet: the pop is on its way. */
+    expect(b.index()).toBe(2);
+    b.release();
     expect(b.index()).toBe(0);
     b.forward();
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    b.release();
     expect(b.index()).toBe(1);
     expect(b.hash()).toBe("#p=atlas");
     expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD]);
     b.forward();
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    b.release();
     expect(b.hash()).toBe("#p=atlas");
     noneNamesChat(b);
+  });
+
+  test("a sheet closed on its own before the ‹ leaves no Forward that brings the conversation back", async () => {
+    const { nav, b } = open();
+    nav.openSheet("switch");
+    nav.closeSheet();
+    await settle();
+    expect(b.index()).toBe(1);
+    expect(nav.getState().sheet).toBeNull();
+    nav.back();
+    await settle();
+    expect(b.index()).toBe(0);
+    expect(b.hash()).toBe("#p=atlas");
+    b.forward();
+    expect(b.hash()).toBe("#p=atlas");
+    b.forward();
+    expect(b.hash()).toBe("#p=atlas");
+    expect(b.url()).not.toContain("#c=");
+    expect(readMobileNavEntry(b.state())).toMatchObject({ stack: [BOARD], sheet: null });
+    expect(nav.getState()).toMatchObject({ stack: [BOARD], sheet: null });
+    noneNamesChat(b);
+    expect(createMobileNav(b.host).getState()).toMatchObject({ stack: [BOARD], sheet: null });
+  });
+
+  test("the same close survives a reload before Forward: the entries carry what was closed", async () => {
+    const { nav, b } = open();
+    nav.openSheet("switch");
+    nav.closeSheet();
+    await settle();
+    nav.back();
+    await settle();
+    expect(b.index()).toBe(0);
+    const reloaded = createMobileNav(b.host);
+    reloaded.configure(viewer());
+    reloaded.attach();
+    b.forward();
+    b.forward();
+    expect(b.url()).not.toContain("#c=");
+    expect(reloaded.getState()).toMatchObject({ stack: [BOARD], sheet: null });
+    noneNamesChat(b);
+  });
+
+  test("a conversation opened again after its close stays reachable by Back and Forward", async () => {
+    const { nav, b } = open();
+    nav.openSheet("switch");
+    nav.closeSheet();
+    await settle();
+    nav.back();
+    await settle();
+    b.forward();
+    expect(b.index()).toBe(1);
+    nav.mark({ path: chat.id, keys: focus(chat.id, "c-agent"), url: "#c=c-agent" });
+    nav.push(chat);
+    expect(b.hash()).toBe("#c=c-agent");
+    b.back();
+    expect(b.hash()).toBe("#p=atlas");
+    b.forward();
+    expect(b.hash()).toBe("#c=c-agent");
+    expect(nav.getState().stack).toEqual([BOARD, chat]);
   });
 
   test("a sibling screen's ‹ keeps its entry reachable: only a conversation is taken out of reach", async () => {
