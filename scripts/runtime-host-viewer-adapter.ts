@@ -509,8 +509,15 @@ async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRes
       { timeoutMs: PROBE_TIMEOUT_MS });
     assertRestored();
     if (logs.code !== 0) throw new Error("rollback incumbent identity has no verifiable generation logs");
-    const fenceFailure = /(?:^|\n)\s*Error: hot-state cutover cannot replace an active rollback fence(?:\s|$)/;
-    restart = [logs.stdout, logs.stderr].some(output => fenceFailure.test(output));
+    const fenceFailure = "hot-state cutover cannot replace an active rollback fence";
+    if ([logs.stdout, logs.stderr].some(output => output.includes(fenceFailure))) {
+      // Next can wrap the error, and a newer Viewer can recover after logging
+      // it. Require a fresh 500 from this release before restarting it.
+      const { root } = viewerHealthRequestPlan(previous.endpoint, optionalServiceToken(previous), probeHeadersFrom(stateDir));
+      const response = await fetchStatus(root.url, root.headers, { readBody: false });
+      assertRestored();
+      restart = response.status === 500;
+    }
   } else {
     const port = Number(new URL(previous.endpoint).port);
     const available = await isCandidatePortAvailable(port);
@@ -609,11 +616,16 @@ function probeFailureReason(error: unknown): string {
   return "transport failure";
 }
 
-async function fetchStatus(url: string, headers: Record<string, string> = {}): Promise<ProbeResponse> {
+async function fetchStatus(
+  url: string,
+  headers: Record<string, string> = {},
+  { readBody = true }: { readBody?: boolean } = {},
+): Promise<ProbeResponse> {
   const startedAt = Date.now();
   try {
     const response = await fetch(url, { headers: { connection: "close", ...headers }, redirect: "manual", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
-    const text = await response.text();
+    const text = readBody ? await response.text() : "";
+    if (!readBody) await response.body?.cancel();
     return { status: response.status, text, elapsedMs: Date.now() - startedAt };
   } catch (error) {
     return { status: 0, text: "", elapsedMs: Date.now() - startedAt, error: probeFailureReason(error) };

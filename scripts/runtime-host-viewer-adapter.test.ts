@@ -1369,13 +1369,37 @@ test("fallback checkpoint reaps one worker past ten seconds and acknowledges its
   mirrorSandboxes.push(sandbox);
   const preload = path.join(sandbox, "slow-checkpoint.ts");
   const receipt = path.join(sandbox, "checkpoint-worker.jsonl");
+  const budgetFile = path.join(sandbox, "checkpoint-budget");
+  const releaseFile = path.join(sandbox, "release-checkpoint");
   fs.writeFileSync(preload, `
     import fs from "node:fs";
     import path from "node:path";
+    const receipt = ${JSON.stringify(receipt)};
+    const releaseFile = ${JSON.stringify(releaseFile)};
+    if (process.argv[1]?.endsWith("/runtime-host-viewer-adapter.ts")) {
+      let clockMs = 0;
+      Object.defineProperty(performance, "now", { value: () => clockMs });
+      const schedule = globalThis.setTimeout;
+      globalThis.setTimeout = (expire, timeoutMs, ...args) => {
+        if (!new Error().stack?.includes("runDurabilityWorker")) return schedule(expire, timeoutMs, ...args);
+        fs.writeFileSync(${JSON.stringify(budgetFile)}, String(timeoutMs));
+        // Advance the fixture clock once the worker reaches its barrier.
+        // Only this timer fires from the simulated clock.
+        const timer = setInterval(() => {
+          if (!fs.existsSync(receipt + ".ready")) return;
+          clearInterval(timer);
+          clockMs = 11_000;
+          if (timeoutMs <= clockMs) expire(...args);
+          else fs.writeFileSync(releaseFile, "");
+        }, 5);
+        return timer;
+      };
+    }
     if (process.argv[1]?.endsWith("/stateBackup.worker.ts")) {
       const authority = JSON.parse(fs.readFileSync(path.join(process.env.LLV_STATE_DIR, "hot-state-authority.json"), "utf8"));
-      fs.appendFileSync(${JSON.stringify(receipt)}, JSON.stringify({ pid: process.pid, mode: authority.mode, epoch: authority.epoch }) + "\\n");
-      await Bun.sleep(11_000);
+      fs.appendFileSync(receipt, JSON.stringify({ pid: process.pid, mode: authority.mode, epoch: authority.epoch }) + "\\n");
+      fs.writeFileSync(receipt + ".ready", "");
+      while (!fs.existsSync(releaseFile)) await Bun.sleep(5);
     }
   `);
   const candidate = { ...sqliteCandidate("3".repeat(40), "deploy-sized-checkpoint"), hotStateBackend: undefined };
@@ -1404,6 +1428,7 @@ test("fallback checkpoint reaps one worker past ten seconds and acknowledges its
   expect(() => process.kill(workers[0].pid, 0)).toThrow("ESRCH");
   expect(fs.readdirSync(path.join(result.state, "helpers"))).toEqual([]);
   expectAdapterSuccess(result);
+  expect(fs.readFileSync(budgetFile, "utf8")).toBe("25000");
   expect(result.target).toEqual(candidate);
   expect(result.authority).toMatchObject({
     mode: "legacy", epoch: workers[0].epoch + 1, releaseRevision: candidate.revision,
@@ -2032,7 +2057,9 @@ exit 1
 });
 
 test.each([
-  "fresh", "failed", "outgoing-fenced", "changed-fence", "changed-target", "changed-container", "changed-generation",
+  "fresh", "failed-next", "failed-prepare", "failed-preload", "failed-bare", "outgoing-fenced",
+  "healthy-with-fence-log", "fence-log-with-503", "unrelated-500", "changed-fence-during-http",
+  "changed-fence", "changed-target", "changed-container", "changed-generation",
   "changed-fence-during-inspect", "changed-target-during-reinspect", "changed-fence-during-restart", "logs-unavailable", "unverifiable",
 ] as const)(
   "rollback handles an incumbent with %s startup evidence", async (scenario) => {
@@ -2045,11 +2072,18 @@ test.each([
     const bootFailure = "hot-state cutover cannot replace an active rollback fence";
     const server = Bun.serve({ hostname: "127.0.0.2", port: 0, fetch(request) {
       const boot = fs.existsSync(bootFile) ? JSON.parse(fs.readFileSync(bootFile, "utf8")) : null;
-      if (!boot?.ready) return new Response(bootFailure, { status: 500 });
-      if (new URL(request.url).pathname === "/api/runtime/deployments/capabilities/v1") {
+      const pathname = new URL(request.url).pathname;
+      if (!boot?.ready && scenario !== "healthy-with-fence-log") {
+        if (scenario === "changed-fence-during-http" && pathname === "/" && readHotStateAuthority(state)?.mode === "sqlite") {
+          publishHotStateAuthority(state, "fencing", sqliteIncumbent.revision);
+        }
+        const status = scenario === "fence-log-with-503" ? 503 : 500;
+        return new Response(scenario === "unrelated-500" ? "Internal Server Error" : bootFailure, { status });
+      }
+      if (pathname === "/api/runtime/deployments/capabilities/v1") {
         return Response.json({ capability: "viewer-deployments", version: 1, registryBackendMode: "sqlite" });
       }
-      if (new URL(request.url).pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
+      if (pathname === "/_next/static/app.js") return new Response("self.__viewer=true");
       return new Response('<script src="/_next/static/app.js"></script>');
     } });
     try {
@@ -2105,7 +2139,16 @@ test.each([
           fs.writeFileSync(state + "/logs-read", "");
           if (scenario === "changed-fence") changeFence();
           if (scenario === "changed-target") changeTarget();
-          if (!boot?.ready) console.error("Error: " + failure);
+          if (!boot?.ready) {
+            const wrapped = "Error: An error occurred while loading instrumentation hook: " + failure;
+            const line = {
+              "failed-prepare": "Failed to prepare server " + wrapped,
+              "failed-preload": "⨯ Failed to preload entries: " + wrapped,
+              "failed-bare": failure,
+              "unrelated-500": "Error: unrelated startup failure",
+            }[scenario] ?? wrapped;
+            console.error(line + "\\n    at async registerInstrumentation (instrumentation-globals.external.js:143:27)");
+          }
         } else process.exit(1);
         function changeFence() {
           fs.writeFileSync(authorityFile, JSON.stringify({ ...authority, mode: "fencing", epoch: authority.epoch + 1 }));
@@ -2140,7 +2183,13 @@ test.each([
         }
       } });
       const dockerStartFile = path.join(state, "docker-start.jsonl");
-      if (scenario === "fresh" || scenario === "failed" || scenario === "outgoing-fenced") {
+      if (scenario === "healthy-with-fence-log") {
+        expectAdapterSuccess(result);
+        expect(fs.existsSync(dockerStartFile)).toBe(false);
+        const replay = await runAction(options);
+        expectAdapterSuccess(replay);
+        expect(fs.existsSync(dockerStartFile)).toBe(false);
+      } else if (scenario === "fresh" || scenario.startsWith("failed-") || scenario === "outgoing-fenced") {
         expectAdapterSuccess(result);
         const expected = {
           action: alreadyFailed ? "restart" : "start", container: id,
@@ -2151,6 +2200,10 @@ test.each([
         const replay = await runAction(options);
         expectAdapterSuccess(replay);
         expect(starts()).toEqual([expected]);
+      } else if (scenario === "fence-log-with-503" || scenario === "unrelated-500") {
+        expect(result.code).toBe(1);
+        expect(adapterFailureReason(result.stderr)).toContain(scenario === "fence-log-with-503" ? "HTTP 503" : "HTTP 500");
+        expect(fs.existsSync(dockerStartFile)).toBe(false);
       } else {
         expect(result.code).toBe(1);
         expect(adapterFailureReason(result.stderr)).toContain(
