@@ -10,7 +10,7 @@ import { cacheSizes } from "./cacheTelemetry";
 import { observeCooperativeQueue } from "./cooperative";
 
 export type ViewerOperation = "pipelines.from-conversation.preview" | "pipelines.from-conversation.capture" | "pipelines.from-conversation.create" | "state.index-repair" | "temp.sweep" | "resources.read" | "worktrees.sweep" | "history.prepare" | "history.read" | "history.project-row" | "memory.curation-admission" | "pipelines.repository-initialization" | "memory.curation-panel" | "tasks.note" | "mcp.receipts" | "mcp.tasks.executor" | "memory.engine-start" | "memory.curation-status" | "runtime.startup-row" | "controller.account-migration" | "orchestrator.deputy" | "voice.orchestrator-read" | "telegram.review-polls" | "accounts.migration-target" | "pipelines.startup-admission" | "pipelines.mutation" | "pipelines.controller-mutation" | "runtime.delivery.deputy-authority"
-  | "loop-profiler.collect" | "loop-profiler.trim" | "loop-profiler.settings" | "diagnostics.heap"
+  | "loop-profiler.collect" | "loop-profiler.trim" | "loop-profiler.settings" | "diagnostics.heap" | "telegram.dm-task-recovery"
   | "cloud.environment-preparation"
   | "voice-tools.catalog"
   | "transcript.index" | "catalog.search" | "memory.discovery" | "memory.refresh" | "scanner.worker"
@@ -26,6 +26,7 @@ export type ViewerOperation = "pipelines.from-conversation.preview" | "pipelines
   | "pipelines.controller-read" | "pipelines.controller-decode" | "pipelines.controller-materialize"
   | "pipelines.controller-checkpoint" | "pipelines.controller-select" | "pipelines.delivery-liveness"
   | "memory.curation-authority"
+  | "memory.curation-panel.metadata" | "mcp.tasks.indexed-page"
   | "recorded-check.observe" | "pipelines.retirement-evidence" | "pipelines.retirement-check" | "pipelines.prior-writer-stop" | "pipelines.evidence" | "pipelines.get" | "pipelines.laneChanges" | "files.get" | "files.health" | "controller.scan" | "controller.pipelines" | "controller.flows" | "activity.ingest" | "controller.account-quota" | "controller.account-credit-guard" | "account-credit-guard.store"
   | "runtime-journal.maintenance"
   | "orchestrator.deploy-attribution" | "orchestrator.deploy-attribution.write"
@@ -100,7 +101,7 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
   watchdogFactory: () => ReturnType<typeof startLoopWatchdog> = () => startLoopWatchdog()) {
   const sink = createLoopLogSink();
   let writeLog = log ?? sink.enqueue;
-  const context = new AsyncLocalStorage<ViewerOperation>();
+  const context = new AsyncLocalStorage<Operation>();
   const active = new Set<Operation>();
   let completed: Operation[] = [];
   let last = now();
@@ -261,7 +262,7 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       lastSummary = at;
     }
     readAttribution.clear();
-    spans.clear();
+    spans.clearSpans();
     activeDropped = completedDropped = 0;
     last = at;
   };
@@ -286,7 +287,11 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
           memoryUsage: { ...sample.memoryUsage, ...(sample.memoryUsage.bun ? { bun: { ...sample.memoryUsage.bun } } : {}) },
           caches: sample.caches.map(row => ({ ...row })), gaps: { ...sample.gaps, operations: [...sample.gaps.operations], sites: [...sample.gaps.sites] } })) };
     },
-    current: () => context.getStore(),
+    current(lifetime?: "active") {
+      const op = context.getStore();
+      // A detached callback still inherits the name after the operation has settled.
+      return lifetime === "active" && op?.end !== undefined ? undefined : op?.name;
+    },
     setProfiler(next: ReturnType<typeof createLoopProfiler>) { profiler?.stop(); profiler = next; },
     setLogSink(sink: (line: string) => void) {
       const previous = writeLog;
@@ -299,6 +304,8 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       const finish = () => {
         active.delete(op);
         op.end = now();
+        // Detached callbacks can retain this context after the pass finishes.
+        op.lease = undefined;
         completed.push(op);
         if (completed.length <= 128) return;
         let shortest = 0;
@@ -308,7 +315,7 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
         completed.splice(shortest, 1);
         completedDropped++;
       };
-      return readAttribution.run(name, () => context.run(name, () => {
+      return readAttribution.run(name, () => context.run(op, () => {
         try {
           const result = work();
           if (result && typeof (result as unknown as Promise<unknown>).then === "function") {

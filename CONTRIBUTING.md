@@ -44,13 +44,13 @@ run tells you where to look without republishing what it found.
 
 ## Commits from launched agents
 
-Delegatus sets the author and committer environment for every launched agent,
-including pipeline stages and plain spawns. User repositories use their
-configured Git user identity with Delegatus as a no-reply co-author. Missing or
-incomplete user configuration retains the Delegatus machine identity. This
-repository's checked-in publication configuration retains its machine identity
-and existing attribution policy. Git configuration stays untouched. See
-[Pipeline dependencies and commit identity](docs/design/pipeline-package-installs.md).
+Delegatus sets the Git author and committer for lane commits to the GitHub
+noreply address of the installation's active GitHub CLI account. Sign in with
+`gh auth login --hostname github.com` to enable commits. Settings → Privacy
+controls the Delegatus co-author trailer, which is on by default. Standalone
+tools such as the batch merger keep this repository's machine policy.
+Delegatus leaves Git configuration untouched.
+See [Pipeline dependencies and commit identity](docs/design/pipeline-package-installs.md).
 
 An agent must add a new commit on top of work authored by someone else. The
 launch environment installs Git hooks that refuse
@@ -96,7 +96,7 @@ the Deployer's `mode=release` stage can publish. A moved checkout requires revie
 
 Run `bun scripts/release-verify.ts --preflight --cut <cut-sha> --tag vX.Y.Z --pr <number>`.
 An open PR stops publication. Preflight refreshes `origin/main` and requires the
-merged commit to be an ancestor of main with the reviewed checkout's tree. It
+reviewed checkout to be at the PR's exact integrated commit on main. It
 checks release-only changes against the merge's first parent so inherited main
 changes do not block an older cut. Create the annotated tag on its explicit
 `tagCommit`, then use `git push origin refs/tags/vX.Y.Z`. The native stage guard
@@ -217,12 +217,12 @@ alias the operator defined with `gh alias set` is not expanded.
 - **The engine** (`src/lib/forge/autoMerge.ts`) merges through
   `AutoMergePorts.write`: `forgeAppWriter` for a declared repository,
   the plain `gh` runner for any other. A refusal blocks the merge with the
-  refusal as its reason. A branch that is only behind is updated by the
-  runner itself: a merge of the base tip under the machine identity, pushed
-  as a fast-forward with hooks skipped, gated by the required checks on that
+  refusal as its reason. When a branch is only behind, the runner merges the
+  base tip with the owner's GitHub noreply identity and pushes it as a
+  fast-forward with hooks skipped. The required checks run on the updated
   head. A conflicting branch refreshes through an owned pipeline that merges
-  the base locally under the enforced machine identity and publishes through
-  the gate; the runner never calls GitHub update-branch. The push that publishes a lane's branch
+  the base locally with the same owner identity and publishes through the gate.
+  The runner never calls GitHub update-branch. The push that publishes a lane's branch
   (`src/lib/pipelines/git.ts`) and the push and `gh pr create` that finish a
   workflow (`src/lib/workflows/provision.ts`) run with `engineForgeWriteEnv()`,
   the same push rewrite and the same `gh` and `git` shims.
@@ -383,7 +383,11 @@ On Unix the sandbox lives under `/var/tmp`, including when a pipeline inherits
 a `TMPDIR` under the operator's scratch tree. Browser tests keep their rendered
 capture drivers and are not selected by the hook.
 
-Touched tests run the branch first. Selections with gate-harness or privacy suites use at most two file workers, or one when Linux portable runners share their parent service. Other selections use up to eight explicit head files, each
+Touched tests run the branch first, with up to eight file workers on the head.
+Gate-harness and privacy files share a limit of two workers because they launch
+nested commands. Ordinary files can use the remaining workers in the same
+selection. When Linux portable runners share their parent service, a selection
+containing gate-harness or privacy files uses one worker. Each file runs
 in its own owned process and isolated roots. A green branch skips the baseline
 entirely. For a red branch, only failing files run on the merge base, filtered
 to failing assertions; runner diagnostics need the whole file. Both kinds share
@@ -578,6 +582,19 @@ settings take precedence. The slot locks live in
 `/var/tmp`, the files the installed `/var/tmp/llv-gate` uses, so both gates
 share one set of slots; `LLV_GATE_LOCK_DIR` overrides the directory. Stage starts and gates share a durable FIFO CPU queue. After ten minutes,
 the head can start under sustained pressure, with two seconds between admissions.
+A prepared push gives its pre-push hook 180 seconds because the remote closes
+an idle SSH push after about 360 seconds.
+
+The Viewer sees the same lock inodes through its read-only `/var/tmp` bind.
+On a new host, provision the claim file and at least one slot and matching
+cap file from the writable host side using the configured `LLV_GATE_SLOTS`
+value. For the default cap of six, those files are
+`llv-heavy-gate.claim.lock`, `llv-heavy-gate.slot1.lock` and
+`llv-heavy-gate.slot1.cap6.lock`. Each additional pair gives the Viewer
+another slot to use. The hook reports an unavailable lock pool if it cannot
+use the claim file or any pair. Container checks use the image's Bun and the
+portable owned runner when a user systemd manager is unavailable.
+
 A test, a driver or any instance on a state directory of its own queues its
 stage starts in `<state>/cpu-gate`, never in the machine queue; a stage ticket
 nobody polls for a minute is passed over, and so is a command ticket whose

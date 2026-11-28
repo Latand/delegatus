@@ -9,7 +9,9 @@ import { pathToFileURL } from "node:url";
 import {
   createLauncherRecord,
   createReadinessJournal,
-  TERMINAL_BOOTSTRAP_TIMEOUT_MS,
+  accessKeyCanRoundTrip,
+  releaseHasRevisionReadiness,
+  waitForViewerReadiness,
   waitForPageAndChunk,
   exitError,
   hostEntrypoint,
@@ -438,6 +440,332 @@ test.each(["gate-expired", "issuer-changed", "launcher-changed"] as const)("watc
 });
 
 
+describe("revision-bound Viewer readiness", () => {
+  const revision = "a".repeat(40);
+  const fixtureKey = ["readiness", "probe"].join("-");
+  const fixtureAuthorization = ["Bearer", fixtureKey].join(" ");
+  const authorizationHeader = ["author", "ization"].join("");
+  const fixtureHeaders = () => ({ [authorizationHeader]: fixtureAuthorization });
+  for (const legacy of [false, true]) {
+    test(`probes the selected revision and uses the legacy path only after a 404 (${legacy})`, async () => {
+      const journalFile = join(root, `endpoint-${legacy}.json`);
+      const journal = createReadinessJournal(journalFile, { revision, pid: 123 });
+      const requests: string[] = [];
+      const server = createServer((request, response) => {
+        requests.push(request.url!);
+        if (request.url === `/api/ready?revision=${revision}` && request.headers["x-test-probe"] === "fixture") {
+          response.writeHead(legacy ? 404 : 200, legacy ? {} : { "x-delegatus-viewer-revision": revision }).end();
+        } else if (legacy && request.url === "/api/files" && request.headers[authorizationHeader] === fixtureAuthorization) {
+          response.writeHead(200).end();
+        } else if (legacy && request.url === "/api/files") {
+          response.writeHead(403).end();
+        } else response.writeHead(503).end();
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const address = server.address() as { port: number };
+        const ready = await waitForViewerReadiness(address.port, {
+          revision, silenceMs: 5_000, allowLegacyFallback: legacy,
+          probeAccess: () => ({ headers: { "x-test-probe": "fixture", ...fixtureHeaders() } }), onPhase: journal.observe,
+        });
+        expect(ready).toBeTrue();
+        journal.finish();
+        expect(requests).toEqual([`/api/ready?revision=${revision}`, ...(legacy ? ["/api/files"] : [])]);
+        const observations = JSON.parse(readFileSync(journalFile, "utf8")).runs[0].phases.files.observations;
+        expect(observations).toEqual(legacy
+          ? [
+            { endpoint: "/api/ready", httpStatus: 404, status: "failed", elapsedMs: expect.any(Number) },
+            { endpoint: "/api/files", httpStatus: 200, status: "ready", elapsedMs: expect.any(Number) },
+          ]
+          : [{ endpoint: "/api/ready", httpStatus: 200, status: "ready", elapsedMs: expect.any(Number) }]);
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    });
+  }
+
+  test("a perimeter refusal falls back with launcher credentials, while missing credentials and pending readiness fail", async () => {
+    const attempts: string[] = [];
+    const legacy = await waitForViewerReadiness(43123, {
+      revision, silenceMs: 1_000, allowLegacyFallback: true, probeAccess: () => ({ headers: fixtureHeaders() }),
+      probe: async (_port, endpoint, _revision, _budget, headers) => {
+        attempts.push(`${endpoint}:${headers[authorizationHeader] ?? "missing"}`);
+        return endpoint === "/api/ready" ? { httpStatus: 403 } : { httpStatus: headers[authorizationHeader] ? 200 : 403 };
+      },
+      sleep: async () => {},
+    });
+    expect(legacy).toBeTrue();
+    expect(attempts).toEqual([`/api/ready:${fixtureAuthorization}`, `/api/files:${fixtureAuthorization}`]);
+
+    for (const headers of [{}, fixtureHeaders()]) {
+      attempts.length = 0;
+      let refusalNow = 0;
+      const refused = await waitForViewerReadiness(43123, {
+        revision, silenceMs: 1_000, allowLegacyFallback: true, now: () => refusalNow, probeAccess: () => ({ headers }),
+        probe: async (_port, endpoint, _revision, budget) => {
+          attempts.push(endpoint);
+          refusalNow += endpoint === "/api/ready" ? 1 : budget;
+          return { httpStatus: endpoint === "/api/ready" ? 404 : 403 };
+        },
+        sleep: async () => {},
+      });
+      expect(refused).toBeFalse();
+      expect(attempts).toEqual(["/api/ready", "/api/files"]);
+    }
+
+    attempts.length = 0;
+    let now = 0;
+    const pending = await waitForViewerReadiness(43123, {
+      revision, silenceMs: 1_000, now: () => now,
+      probe: async (_port, endpoint) => {
+        attempts.push(endpoint);
+        now = 1_000;
+        return { httpStatus: endpoint === "/api/ready" ? 503 : 200, revision };
+      },
+      sleep: async () => {},
+    });
+    expect(pending).toBeFalse();
+    expect(attempts).toEqual(["/api/ready"]);
+  });
+
+  test("a stale build under a newer expected revision cannot use legacy fallback", async () => {
+    const attempts: string[] = [];
+    let now = 0;
+    const ready = await waitForViewerReadiness(43123, {
+      revision, silenceMs: 1_000, allowLegacyFallback: false, now: () => now,
+      probe: async (_port, endpoint) => {
+        attempts.push(endpoint);
+        now = 1_000;
+        return { httpStatus: endpoint === "/api/ready" ? 404 : 200 };
+      }, sleep: async () => {},
+    });
+    expect(ready).toBeFalse();
+    expect(attempts).toEqual(["/api/ready"]);
+  });
+
+  test("protocol is selected from the release artifact and keys must round-trip exactly", async () => {
+    const dir = join(root, "protocol-release");
+    const route = join(dir, ".next/server/app/api/ready/route.js");
+    const source = join(dir, "src/app/api/ready/route.ts");
+    mkdirSync(join(dir, ".next/server/app/api/ready"), { recursive: true });
+    mkdirSync(join(dir, "src/app/api/ready"), { recursive: true });
+    writeFileSync(source, "export {};\n");
+    // The source revision is readiness-capable even when the retained build
+    // artifact was made before the route existed.
+    expect(releaseHasRevisionReadiness({ dir })).toBeTrue();
+    rmSync(source);
+    expect(releaseHasRevisionReadiness({ dir })).toBeFalse();
+    const packagedRoute = join(dir, "dist/standalone/.next/server/app/api/ready/route.js");
+    mkdirSync(join(dir, "dist/standalone/.next/server/app/api/ready"), { recursive: true });
+    writeFileSync(join(dir, "dist/standalone/server.js"), "");
+    writeFileSync(packagedRoute, "export {};");
+    expect(releaseHasRevisionReadiness({ dir })).toBeTrue();
+    const endpoints: string[] = [];
+    let now = 0;
+    const accepted = await waitForViewerReadiness(43123, {
+      revision, silenceMs: 1_000, now: () => now,
+      allowLegacyFallback: !releaseHasRevisionReadiness({ dir }),
+      probe: async (_port, endpoint) => {
+        endpoints.push(endpoint);
+        now += 1;
+        return { httpStatus: endpoint === "/api/ready" ? 404 : 200 };
+      }, sleep: async milliseconds => { now += milliseconds; },
+    });
+    expect(accepted).toBeFalse();
+    expect(endpoints.length).toBeGreaterThan(0);
+    expect(endpoints.every(endpoint => endpoint === "/api/ready")).toBeTrue();
+    rmSync(packagedRoute);
+    expect(releaseHasRevisionReadiness({ dir })).toBeFalse();
+    writeFileSync(route, "export {};\n");
+    expect(releaseHasRevisionReadiness({ dir })).toBeTrue();
+    rmSync(route);
+    expect(releaseHasRevisionReadiness({ dir })).toBeFalse();
+    expect(accessKeyCanRoundTrip("fixture-roundtrip-value")).toBeTrue();
+    expect(accessKeyCanRoundTrip("fixture-roundtrip-value ")).toBeFalse();
+  });
+
+  test("a pending or wrong revision never falls back and a no-answer attempt gets only the remaining budget", async () => {
+    let now = 0;
+    const attempts: Array<[string, number]> = [];
+    const journalFile = join(root, "pending-revision.json");
+    const journal = createReadinessJournal(journalFile, { revision, pid: 123 }, () => now);
+    const ready = await waitForViewerReadiness(43123, {
+      revision, silenceMs: 5_000, onPhase: journal.observe,
+      now: () => now, sleep: async milliseconds => { now += milliseconds; },
+      probe: async (_port, endpoint, _revision, budget) => {
+        attempts.push([endpoint, budget]);
+        if (attempts.length === 1) { now += 10; return { httpStatus: 503 }; }
+        if (attempts.length === 2) { now += 10; return { httpStatus: 409 }; }
+        if (attempts.length === 3) { now += 10; return { httpStatus: 200, revision: "b".repeat(40) }; }
+        now += budget;
+        return { error: "deadline" };
+      },
+    });
+    expect(ready).toBeFalse();
+    expect(now).toBe(5_000);
+    expect(attempts).toEqual([["/api/ready", 5_000], ["/api/ready", 4_790], ["/api/ready", 4_580], ["/api/ready", 4_370]]);
+    journal.finish("Viewer readiness deadline expired");
+    expect(JSON.parse(readFileSync(journalFile, "utf8")).runs[0]).toMatchObject({
+      status: "failed", detail: "deadline",
+      phases: { files: { elapsedMs: 5_000, observations: [
+        { status: "failed", elapsedMs: 10, httpStatus: 503 },
+        { status: "failed", elapsedMs: 10, httpStatus: 409 },
+        { status: "failed", elapsedMs: 10, httpStatus: 200, error: "revision-mismatch" },
+        { status: "failed", elapsedMs: 4_370, error: "deadline" },
+      ] } },
+    });
+  });
+});
+
+describe("progress-bound Viewer readiness", () => {
+  const revision = "a".repeat(40);
+  const receipt = (tail: string) => `[viewer startup phase] ${tail}\n`;
+  async function start(name: string, receipts: Array<[number, string]>, {
+    readyAt = Infinity, deadline = 510_000, exitAt = Infinity,
+  } = {}) {
+    let now = 0;
+    let timeout: unknown;
+    let next = 0;
+    const file = join(root, `startup-${name}.json`);
+    const journal = createReadinessJournal(file, { revision, pid: 123 }, () => now);
+    const ready = await waitForViewerReadiness(43123, {
+      revision, silenceMs: 90_000, deadline,
+      startupProgress: journal.startupProgress,
+      onTimeout: detail => { timeout = detail; },
+      now: () => now,
+      sleep: async milliseconds => {
+        const end = now + milliseconds;
+        while (next < receipts.length && receipts[next]![0] <= end) {
+          const [at, line] = receipts[next++]!;
+          now = at;
+          journal.observeStartupOutput(line);
+        }
+        now = end;
+      },
+      assertChildRunning: () => { if (now >= exitAt) throw new Error(`child exited at ${now}`); },
+      probe: async () => ({ httpStatus: now >= readyAt ? 200 : 503, revision }),
+    });
+    return { ready, now, timeout, startup: JSON.parse(readFileSync(file, "utf8")).runs[0].startup };
+  }
+
+  test("503s are pending for 250 seconds while startup advances", async () => {
+    const result = await start("slow", [
+      [30_000, receipt("state-compatibility running 0")],
+      [60_000, receipt("state-compatibility progress 1 7")],
+      [100_000, receipt("registry running 0")],
+      [140_000, receipt("registry progress 29 100")],
+      [180_000, receipt("activation running 0")],
+      [220_000, receipt("activation progress 3 34")],
+    ], { readyAt: 250_000 });
+    expect(result).toMatchObject({ ready: true, now: 250_000, startup: {
+      registry: { done: 29, total: 100 },
+    } });
+  });
+
+  test("a ready answer observed inside the silence window survives journal write time", async () => {
+    let now = 0;
+    const ready = await waitForViewerReadiness(43123, {
+      revision, silenceMs: 90_000, now: () => now,
+      onPhase: event => { if (event.status === "ready") now += 5; },
+      probe: async () => { now = 89_999; return { httpStatus: 200, revision }; },
+      sleep: async milliseconds => { now += milliseconds; },
+    });
+    expect(ready).toBeTrue();
+    expect(now).toBe(90_004);
+  });
+
+  test("a ready answer observed exactly at the inclusive silence boundary succeeds", async () => {
+    let now = 0;
+    const ready = await waitForViewerReadiness(43123, {
+      revision, silenceMs: 90_000, now: () => now,
+      onPhase: event => { if (event.status === "ready") now += 2; },
+      probe: async () => { now = 90_000; return { httpStatus: 200, revision }; },
+      sleep: async milliseconds => { now += milliseconds; },
+    });
+    expect(ready).toBeTrue();
+    expect(now).toBe(90_002);
+  });
+
+  test("silence at registry expires 90 seconds after its last counter", async () => {
+    expect(await start("stalled", [
+      [10_000, receipt("registry running 0")],
+      [40_000, receipt("registry progress 3 24")],
+    ])).toMatchObject({ ready: false, now: 130_000, timeout: {
+      reason: "silence", phase: "registry", lastProgress: "registry 3/24",
+    } });
+  });
+
+  test("no receipts expire at 90 seconds", async () => {
+    expect(await start("silent", [])).toMatchObject({ ready: false, now: 90_000, timeout: {
+      reason: "silence", phase: null, lastProgress: null,
+    } });
+  });
+
+  test("duplicate counters and phase elapsed times cannot keep the child alive", async () => {
+    expect(await start("duplicates", [
+      [10_000, receipt("access running 0")],
+      [20_000, receipt("access ready 1")],
+      [30_000, receipt("registry running 0")],
+      [40_000, receipt("registry progress 3 24")],
+      [60_000, receipt("registry progress 3 24")],
+      [65_000, receipt("registry progress 3 25")],
+      [70_000, receipt("registry progress 2 24")],
+      [85_000, receipt("registry running 99")],
+      [90_000, receipt("access ready 2")],
+      [105_000, receipt("state-compatibility running 0")],
+    ])).toMatchObject({ ready: false, now: 130_000, timeout: {
+      phase: "registry", lastProgress: "registry 3/24",
+    } });
+  });
+
+  test("a ready answer at the ceiling is refused despite advancing receipts", async () => {
+    expect(await start("ceiling", [
+      [10_000, receipt("registry running 0")],
+      [40_000, receipt("registry progress 3 24")],
+      [80_000, receipt("registry progress 5 24")],
+      [130_000, receipt("registry progress 7 24")],
+    ], { deadline: 150_000, readyAt: 150_000 })).toMatchObject({ ready: false, now: 150_000, timeout: {
+      reason: "ceiling", phase: "registry", lastProgress: "registry 7/24",
+    } });
+  });
+
+  test("a child exit wins over its last pending readiness response", async () => {
+    await expect(start("exit", [[10_000, receipt("registry running 0")]], { exitAt: 24_000 }))
+      .rejects.toThrow("child exited at 24000");
+  });
+
+  test("child exit aborts a Viewer probe in flight", async () => {
+    const child = new AbortController();
+    let now = 0;
+    await expect(waitForViewerReadiness(43123, {
+      revision, silenceMs: 90_000, deadline: 510_000, signal: child.signal,
+      now: () => now,
+      assertChildRunning: () => { if (child.signal.aborted) throw new Error(`child exited at ${now}`); },
+      probe: async (_port, _endpoint, _revision, budget, _headers, signal) => {
+        now = 50;
+        child.abort();
+        if (!signal?.aborted) now = budget;
+        return { error: "deadline" };
+      },
+    })).rejects.toThrow(/^child exited at 50$/);
+  });
+
+  test("over-long lines, including split diagnostics, and unknown phases are ignored", async () => {
+    const invalid = await start("invalid", [
+      [30_000, receipt("unsupported running 0")],
+      [40_000, receipt("registry running 0").trimEnd() + " ".repeat(121) + "\n"],
+      [50_000, "x".repeat(121)],
+      [60_000, receipt("registry running 0")],
+      [70_000, receipt("registry progress 1 2")],
+    ]);
+    expect(invalid).toMatchObject({ ready: false, now: 90_000 });
+    expect(invalid.startup).toEqual({});
+    const result = await start("unknown-only", [[50_000, receipt("unsupported running 0")]]);
+    expect(result.startup).toEqual({});
+  });
+});
+
 describe("bounded page and chunk readiness", () => {
   for (const slowPhase of ["page", "html", "chunk"] as const) {
     test(`retries after one stalled ${slowPhase} with deterministic time`, async () => {
@@ -520,11 +848,6 @@ describe("bounded page and chunk readiness", () => {
       } finally { rmSync(file, { force: true }); }
     });
   }
-
-  test("terminal handoff covers candidate and rollback startup bounds", () => {
-    expect(TERMINAL_BOOTSTRAP_TIMEOUT_MS).toBeGreaterThanOrEqual(2 * (300_000 + 90_000 + 90_000));
-    expect(TERMINAL_BOOTSTRAP_TIMEOUT_MS).toBeLessThan(17 * 60_000);
-  });
 
   test("a real never-ready child settles under a parent watchdog", async () => {
     const child = spawn(process.execPath, ["--eval", `

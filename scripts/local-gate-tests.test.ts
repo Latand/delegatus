@@ -1,7 +1,12 @@
 import { appendOwnershipFailure, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, parseReport, path, readFileSync, root, roots, source, spawnSync, spyOn, symlinkSync, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, rmSync } from "node:fs";
 import { GATE_TASKS_MAX } from "./gate-tasks";
-import { BudgetExhausted, comparatorEnding, comparisonFileWorkers } from "./local-gate-tests";
+import { BudgetExhausted, comparatorEnding, comparisonFileWorkers, comparisonPhaseBudgetMs, confirmedFileCleanup } from "./local-gate-tests";
+
+test("comparison phase allowance scales from 15 minutes up to 40", () => {
+  expect([1, 30, 31, 51, 102, 130, 1_000].map(comparisonPhaseBudgetMs))
+    .toEqual([15, 15, 16, 21, 33, 40, 40].map(minutes => minutes * 60_000));
+});
 
 test("only an exhausted comparator budget returns no verdict", () => {
   const message = "head: test run exceeded its 15 minute budget; 8 of 12 files completed";
@@ -13,6 +18,16 @@ test("only an exhausted comparator budget returns no verdict", () => {
       line: `touched-tests: ${error instanceof Error ? error.message : error}; gate error (blocking)`, code: 1,
     });
   }
+});
+
+test("Cloud file checkpoints require the owned runner's matching cleanup receipt", () => {
+  const cloud = { platform: "linux", exitCode: 0, output: "portable cleanup", cloudCleanup: true, token: "run-token" };
+  expect(confirmedFileCleanup({ ...cloud, receipt: "run-token" })).toBeTrue();
+  expect(confirmedFileCleanup({ ...cloud, receipt: "other-run" })).toBeFalse();
+  expect(confirmedFileCleanup({ ...cloud, receipt: undefined })).toBeFalse();
+  expect(confirmedFileCleanup({ ...cloud, receipt: "run-token", survivors: "owned child" })).toBeFalse();
+  expect(confirmedFileCleanup({ ...cloud, platform: "darwin", receipt: "run-token" })).toBeFalse();
+  expect(confirmedFileCleanup({ ...cloud, exitCode: 1, receipt: "run-token" })).toBeFalse();
 });
 
 
@@ -47,6 +62,42 @@ test("a new failure blocks by file and full test identity", async () => {
   const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", f.base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
   expect(cli.status).toBe(1); expect(cli.stdout).toContain("NEW example.test.ts");
 });
+
+test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
+  "the comparator judges a file that leaves a sealed dependency cache", async () => {
+    const f = fixture(source(true));
+    const marker = path.join(f.dir, "sealed-cache");
+    writeFileSync(path.join(f.dir, "example.test.ts"), `
+import { test } from "bun:test";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+test("leaves sealed directories", () => {
+  const modules = join(process.env.TMPDIR, "node_modules");
+  const pkg = join(modules, "fixture");
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(${JSON.stringify(marker)}, modules);
+  writeFileSync(join(pkg, "index.js"), "export {};");
+  chmodSync(pkg, 0o555);
+  chmodSync(modules, 0o555);
+});
+`);
+    try {
+      const result = await f.run();
+      expect(result.introduced).toEqual([]);
+      expect(f.logs.join("\n")).toContain("0 failures; complete");
+      expect(f.logs.at(-1)).toContain("green head");
+    } finally {
+      // Let the deliberately broken control retire its own sandbox too.
+      if (existsSync(marker)) {
+        const modules = readFileSync(marker, "utf8");
+        for (const directory of [modules, path.join(modules, "fixture")]) {
+          if (existsSync(directory)) chmodSync(directory, 0o700);
+        }
+        rmSync(modules, { recursive: true, force: true });
+      }
+    }
+  });
+
 test("a failure on both first samples is PRE-EXISTING and its first observation cannot be reused", async () => {
   const marker = path.join(gateTemporaryRoot(), `gate-marker-${process.pid}-${Math.random()}`); roots.push(marker);
   const f = fixture(`import { test, expect } from "bun:test"; import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(marker)}, ${JSON.stringify("run\n")}); test("old red", () => expect(false).toBe(true));`);
@@ -358,12 +409,53 @@ test("between-test errors match across private roots without hiding a changed pa
 
 test("gate harness selections limit nested workers while ordinary head and baseline files retain their parallelism", () => {
   const regular = Array.from({ length: 12 }, (_, n) => "src/example" + n + ".test.ts");
+  const nested = ["scripts/local-gate-tests.baseline.test.ts", "scripts/local-gate.binding.test.ts", "scripts/privacy-commit-input.test.ts"];
+  const publication = [
+    "scripts/merge-batch.refresh.test.ts", "scripts/merge-batch.sampling.test.ts", "scripts/merge-batch.landing.test.ts",
+    "src/lib/pipelines/stageAttemptPush.rehost.test.ts", "src/lib/pipelines/publicationRecovery.producer.test.ts",
+    "src/lib/pipelines/git.test.ts", "src/lib/pipelines/parkedPublication.test.ts", "src/lib/git/agentHistoryGuard.test.ts",
+    "src/lib/pipelines/stageCommitRepair.git.test.ts", "src/lib/pipelines/stagePublicationRepair.custody.test.ts",
+  ];
   expect(comparisonFileWorkers(regular, 8)).toBe(8);
   expect(comparisonFileWorkers(regular, 3)).toBe(3);
-  for (const nested of ["scripts/local-gate-tests.baseline.test.ts", "scripts/local-gate.binding.test.ts", "scripts/privacy-commit-input.test.ts"]) {
-    expect(comparisonFileWorkers([...regular, nested], 8)).toBe(2);
-    expect(comparisonFileWorkers([nested], 8)).toBe(1);
-    expect(comparisonFileWorkers([...regular, nested], 8, true)).toBe(1);
-    expect(comparisonFileWorkers([...regular, nested], 1)).toBe(1);
-  }
+  expect(comparisonFileWorkers(nested, 8)).toBe(2);
+  expect(comparisonFileWorkers(publication, 8)).toBe(2);
+  expect(comparisonFileWorkers([...publication, regular[0]!], 8)).toBe(3);
+  expect(comparisonFileWorkers([...nested, regular[0]!], 8)).toBe(3);
+  expect(comparisonFileWorkers([...nested, ...regular], 8)).toBe(8);
+  expect(comparisonFileWorkers([...nested, ...regular], 3)).toBe(3);
+  expect(comparisonFileWorkers([...nested, ...regular], 8, true)).toBe(1);
+  expect(comparisonFileWorkers([...nested, ...regular], 1)).toBe(1);
 });
+
+test.skipIf(process.platform === "linux" && Number(process.env.LLV_PORTABLE_TEST_RUNNER_PID) > 0)(
+  "ordinary files make progress while the two nested file workers are busy",
+  async () => {
+    const f = fixture(source(true));
+    mkdirSync(path.join(f.dir, "scripts"));
+    const files = ["scripts/privacy-a.test.ts", "scripts/privacy-b.test.ts", "scripts/privacy-c.test.ts", "source.test.ts"];
+    const coordination = `import { existsSync, writeFileSync } from "node:fs";
+import { expect, test } from "bun:test";
+const mark = (name: string) => writeFileSync(${JSON.stringify(f.dir)} + "/" + name, "");
+const marked = (name: string) => existsSync(${JSON.stringify(f.dir)} + "/" + name);
+async function waitFor(marks: string[]) {
+  const deadline = performance.now() + 30_000;
+  while (!marks.every(marked) && performance.now() < deadline) await Bun.sleep(20);
+  expect(marks.filter(marked)).toEqual(marks);
+}`;
+    for (const [index, file] of files.entries()) {
+      const body = index === 3
+        ? 'await waitFor(["a", "b"]); expect(marked("c")).toBe(false); mark("source");'
+        : index === 2
+          ? 'mark("c"); expect(marked("a-done") || marked("b-done")).toBe(true);'
+          : `mark(${JSON.stringify(index === 0 ? "a" : "b")}); await waitFor(["source"]); mark(${JSON.stringify(index === 0 ? "a-done" : "b-done")});`;
+      writeFileSync(path.join(f.dir, file), `${coordination}\ntest("worker coordination", async () => { ${body} });`);
+    }
+    f.git("add", ...files);
+    f.git("commit", "-m", "Mixed worker fixtures");
+    const result = await f.run(files);
+    expect(result.introduced).toEqual([]);
+    expect(f.logs).toContain("touched-tests: head selected 4 files with 3 file workers");
+    expect(f.logs).toContain("touched-tests: green head; no baseline checkout or sample needed");
+  },
+);

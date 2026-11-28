@@ -1998,15 +1998,18 @@ describe("MCP tool service", () => {
         "telegram_bot_send",
         "telegram_bot_send_media",
         "telegram_bot_send_document",
+        "telegram_bot_reactions",
+        "telegram_bot_set_reaction",
         "telegram_bot_messages",
         "relay_owner_history",
+        "relay_trusted_requesters",
         "relay_answer",
         "relay_service_tools",
         "issue_report",
         "github_app_connect",
       ]);
       expect(listed.tools.map(tool => tool.name)).not.toContain("suggest_replies");
-      const optionalReadKeys = new Set(["claude_cloud_task", "codex_cloud_environment", "relay_owner_history", "relay_answer", "relay_service_tools", "backfill_worktree_projects", "message_receipt", "list_conversations", "search_transcripts", "get_conversation", "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "get_flow", "list_pipelines", "list_tasks", "get_task", "deployment_status", "resources", "get_orchestrator", "account_limits", "read_prototype_review", "agent_fleet"]);
+      const optionalReadKeys = new Set(["claude_cloud_task", "codex_cloud_environment", "relay_owner_history", "relay_trusted_requesters", "relay_answer", "relay_service_tools", "backfill_worktree_projects", "message_receipt", "list_conversations", "search_transcripts", "get_conversation", "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "get_flow", "list_pipelines", "list_tasks", "get_task", "deployment_status", "resources", "get_orchestrator", "account_limits", "read_prototype_review", "agent_fleet"]);
       for (const tool of listed.tools) {
         if (optionalReadKeys.has(tool.name)) expect(tool.inputSchema.required ?? []).not.toContain("clientRequestId");
         else expect(tool.inputSchema.required).toContain("clientRequestId");
@@ -2087,7 +2090,7 @@ test("a real MCP client sees typed graph edits and forwards their JSON values", 
       maxRounds: { type: "integer" },
       onExhausted: { enum: ["advance", "stop-after-fix", "park"] },
       role: {},
-      engine: { enum: ["claude", "codex"] },
+      engine: { enum: ["claude", "codex", "antigravity"] },
       access: { enum: ["read-only", "read-write"] },
     });
     expect(JSON.stringify(schema.properties!.to)).toContain("null");
@@ -2452,6 +2455,10 @@ describe("original-key recovery (#1490)", () => {
     }, store, {
       evidence: { outcome: "accepted", evidence: "delivery-record", reason: "accepted", ids: { operationId: "op_lineage" } },
     });
+    expect(await successor.service.callTool("spawn_agent", SPAWN)).toMatchObject({
+      ok: false, code: "recovery_not_permitted", retryable: false,
+    });
+    expect(successor.recoverCalls).toHaveLength(0);
     expect(await successor.service.callTool("spawn_agent", { ...SPAWN, recoveryOnly: true })).toMatchObject({
       ok: true,
       recovered: true,
@@ -2939,7 +2946,7 @@ describe("original-key recovery (#1490)", () => {
     expect(deadHarness.bindingCalls).toHaveLength(0);
   });
 
-  test("a legacy claim without a binding discloses its result only when downstream evidence establishes ownership", async () => {
+  test("legacy recovery reports only downstream evidence that establishes ownership", async () => {
     const store = new MemoryMcpReceiptStore();
     /* Seed the row a pre-#1490 server wrote, without today's custody fields. */
     const digest = requestDigest("send_message", SEND);
@@ -2964,7 +2971,10 @@ describe("original-key recovery (#1490)", () => {
     const owned = recoveryHarness(OWNER, store, {
       evidence: { outcome: "settled", evidence: "spawn-receipt", reason: null, ids: { launchId: "launch_legacy" }, ownership: "established" },
     });
-    expect(await owned.service.callTool("send_message", SEND)).toMatchObject({ ok: true, operationId: "op_legacy", replayed: true });
+    const recovered = await owned.service.callTool("send_message", SEND);
+    expect(recovered).toMatchObject({ ok: true, recovered: true, launchId: "launch_legacy", replayed: true });
+    expect(recovered).not.toHaveProperty("operationId");
+    expect(recovered).not.toHaveProperty("original");
     expect(await owned.service.callTool("send_message", { ...SEND, recoveryOnly: true })).toMatchObject({ ok: true, recovered: true, outcome: "settled", launchId: "launch_legacy" });
     expect(await owned.service.callTool("send_message", { ...SEND, text: "changed" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
   });

@@ -1,3 +1,4 @@
+import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { afterAll, expect, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
@@ -33,6 +34,7 @@ import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity"
 import { prepareStageGitGuard } from "@/lib/git/stageAttemptGuard";
 
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-engine-"));
+seedForgeCommitAccount();
 const engineModule = await import("./engine");
 // Native Git and reserved-host fixtures model their forge separately;
 // PR delivery regressions use a GitHub target and execute the real helper.
@@ -1280,7 +1282,7 @@ async function deliveryRefusalPark() {
   return { h, box, pipeline: parked, id: pipeline.id };
 }
 
-async function interruptedPublication() {
+async function interruptedPublication(beforeInterrupt?: (ports: PipelinePorts) => Promise<void>) {
   const h = harness();
   const box = publishHarness(h, { remoteReadFails: true });
   await create(h.ports, PUBLISH_STAGES as never, REMOTE_BRANCH);
@@ -1306,7 +1308,10 @@ async function interruptedPublication() {
   box.setRemoteReadFails(false);
   const { publishPipelineBranch } = await import("./git");
   await publishPipelineBranch(pipeline, async (command, args, cwd, env, options) => {
-    if (args[0] === "push") throw new Error("publisher interrupted during the remote write");
+    if (args[0] === "push") {
+      if (beforeInterrupt) await beforeInterrupt(h.ports);
+      throw new Error("publisher interrupted during the remote write");
+    }
     return await h.ports.exec(command, args, cwd, env, options);
   }, { acceptedSha: box.passedSha });
   return { h, box, pipeline: loadPipelines()[0]! };
@@ -1716,7 +1721,7 @@ function productionHostSeams(f: Awaited<ReturnType<typeof stagedRecoveryHarness>
 async function activationDrainFixture(afterPermit = false) {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  // Provisioning can dispatch the first stage in the same controller tick.
   process.env.LLV_PIPELINE_ACTIVATION_DRAIN = "1";
   let release!: () => void;
   let entered!: () => void;
@@ -1733,7 +1738,15 @@ async function activationDrainFixture(afterPermit = false) {
     return { launchId: "activation-launch", conversationId: "conversation_activation", sessionId: "activation-session", transcript: "/codex/activation.jsonl", paneId: null };
   };
   const ticking = tickPipelines([], h.ports);
-  await started;
+  try {
+    await Promise.race([started, ticking.then(() => {
+      throw new Error("controller tick completed before reaching the activation fixture");
+    })]);
+  } catch (error) {
+    release();
+    delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN;
+    throw error;
+  }
   return { h, release, ticking, calls: () => calls, launches: () => launches, id: loadPipelines()[0]!.id };
 }
 
@@ -1984,7 +1997,8 @@ async function idleStageHostFixture(h: ReturnType<typeof harness>) {
   ] });
   return {
     registry, key, claimOwner, transcriptPath, attempt, host, child, hostPid: identity.pid, termination, signals, row, journal, target, snapshot,
-    bind: (cursorDebounceMs: number) => bindClaudeHostPersistence(registry, key, host as never, claimOwner, 1, "unhosted", { cursorDebounceMs }),
+    bind: (cursorDebounceMs: number, onCheckpoint?: (entry: import("@/lib/agent/registry").AgentRegistryEntry) => void) =>
+      bindClaudeHostPersistence(registry, key, host as never, claimOwner, 1, "unhosted", { cursorDebounceMs, onCheckpoint }),
     end: async () => {
       setAgentRegistryForTests(null);
       await stopFixtureProcess(child);

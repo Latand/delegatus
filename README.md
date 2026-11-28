@@ -15,7 +15,7 @@ what passes review as well. It runs on its own and stops to ask you only when
 a decision is yours. You watch and steer from a board in your browser or on
 your phone.
 
-![A pipeline opened from its task: Build, Review and Verify stages, with Review's loop back to Build folded under it, and the builder's and the reviewer's conversations side by side](docs/media/readme/pipeline.svg)
+![A pipeline opened from its task: Build, Review and Verify as stage tabs, the rule that sends a failed Review back to Build under them, and the selected stage's conversation](docs/media/readme/pipeline.svg)
 
 New here? The [Delegatus guide](docs/guide/README.md) takes you from installation to your first pipeline.
 
@@ -139,8 +139,8 @@ opens a task, starts a pipeline in a worktree of its own for work that needs
 agents and keeps the task's card up to date. You can state only an outcome: it
 checks the scope first and chooses direct work, a pipeline or research itself.
 A decision it cannot make alone reaches you as a form with a recommended answer
-for each question, in the **Decisions** tab beside its chat
-and under **Needs you**.
+for each question, in the **Needs you** tab beside its chat
+(the **Reports** tab sits next to it) and in the board's **Needs you** queue.
 
 ![A project's orchestrator: its chat with you, its worker count against the limit, and beside it a task's three-question decision form waiting for your answer, already sent to Telegram with a link to send it again](docs/media/readme/orchestrator.svg)
 
@@ -260,6 +260,19 @@ Claude Code `/usage`. Delegatus's direct subscription-token request to Anthropic
 usage endpoint requires **Direct Anthropic API calls with my subscription** under
 **Settings → Privacy**. It starts off on new installs;
 existing installations with recorded direct usage keep it on.
+
+Voice Delegatus can run its text turns on a connected ChatGPT plan. Connecting
+is optional and the owner does it in the Keys section. For an eligible turn the
+backend sends ChatGPT the call's transcript text, the results of earlier
+registry reads in the call and the selected project context. It also sends
+the context of the call it continues, on a resumed call; with call memory on,
+notes from other earlier calls, which on a resumed call fill what the
+continued call leaves of the same budget, so both can travel together; the
+context of requests sent to the orchestrator during the call that still await
+its report; the instruction of a request that has not been sent and awaits your
+confirmation; the directory of known projects beside the selected one; and the
+output of any configured tool, in the next round of the same turn. It sends no
+image on this path.
 
 ## License
 

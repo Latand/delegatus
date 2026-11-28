@@ -70,7 +70,16 @@ export const STUB_ADMISSION = `if (pathname === "/api/self-update/launcher-admis
       if (fs.existsSync(state + "/${WORK_STARTED}")) return Response.json({ admitted: false });
     }`;
 
-export const STUB_NEXT = (exitAtOnce: boolean, tokenProtected = false) => exitAtOnce ? "process.exit(3);\n" : `
+export const STUB_READY = `
+    if (pathname === "/api/ready") {
+      const revision = process.env.LLV_DIAGNOSTIC_REVISION;
+      return revision && new URL(request.url).searchParams.get("revision") === revision
+        ? new Response(null, { headers: { "x-delegatus-viewer-revision": revision } })
+        : new Response(null, { status: 409 });
+    }
+`;
+
+export const STUB_NEXT = (exitAtOnce: boolean, tokenProtected = false, revisionReadiness = false) => exitAtOnce ? "process.exit(3);\n" : `
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 export const config = join(process.env.XDG_CONFIG_HOME, "delegatus");
@@ -90,12 +99,13 @@ export const server = Bun.serve({
   port: Number(process.env.PORT ?? process.argv[process.argv.indexOf("--port") + 1]),
   fetch(request) {
     const pathname = new URL(request.url).pathname;
-    if (${tokenProtected} && (pathname === "/" || pathname === "/api/self-update/launcher-admission")) {
+    if (${tokenProtected}) {
       const key = gateKey();
       if (key && request.headers.get("authorization") !== "Bearer " + key) {
         return new Response("Unauthorized", { status: 401 });
       }
     }
+    ${revisionReadiness ? STUB_READY : 'if (pathname === "/api/ready") return new Response(null, { status: 404 });'}
     ${STUB_ADMISSION}
     if (pathname === "/api/self-update/launcher-admission") return Response.json({ admitted: true });
     return new Response(process.cwd());
@@ -248,7 +258,7 @@ export function version(fixture: ReturnType<typeof install>, extraEnv: Record<st
   });
 }
 
-export type Entry = { state: string; pid: number | null; revision: string | null; requestId: string | null; error: { kind: string; revision?: string; detail?: string; text?: string } | null };
+export type Entry = { state: string; pid: number | null; startIdentity: string | null; revision: string | null; requestId: string | null; error: { kind: string; revision?: string; detail?: string; text?: string } | null };
 export type LauncherRecord = { launcher: { pid: number; startIdentity: string | null; autoAdmission?: number; requestId?: string; state?: string; error?: {kind: string}; revision?: string }; checkout: string | null; releasePointer: string; requestFile: string; socket: string; web: Entry; runtimeHost: Entry };
 
 export async function until<T>(read: () => T | null | undefined | false, timeoutMs = 20_000): Promise<T> {
@@ -279,7 +289,7 @@ export async function served(port: number): Promise<string> {
   return (await fetch(`http://127.0.0.1:${port}/`)).text();
 }
 
-export async function start(fixture: ReturnType<typeof install>, args: string[] = []) {
+export async function start(fixture: ReturnType<typeof install>, args: string[] = [], startupTimeoutMs = 20_000) {
   const port = await availablePort();
   const child = spawn(process.execPath, ["--bun", path.join(fixture.checkout, "bin", "cli.mjs"), "--no-open", "--port", String(port), ...args], {
     cwd: fixture.checkout,
@@ -298,7 +308,7 @@ export async function start(fixture: ReturnType<typeof install>, args: string[] 
     if (!output.includes(`:${port}/`)) return false;
     const record = readRecord(fixture.state);
     return record.web.state === "healthy" && record.runtimeHost.state === "healthy";
-  }, 20_000).catch((error) => { throw new Error(`${String(error)}\n${output}`); });
+  }, startupTimeoutMs).catch((error) => { throw new Error(`${String(error)}\n${output}`); });
   return { port, child, output: () => output };
 }
 
@@ -344,6 +354,7 @@ export async function protectedInstall(shape: "checkout" | "package", alias: "LL
       const result = proxy(new NextRequest(request));
       if (result.headers.get("x-middleware-next") !== "1") return result;
       const pathname = new URL(request.url).pathname;
+      if (pathname === "/api/ready") return new Response(null, { status: 404 });
       ${STUB_ADMISSION}
       if (pathname === "/api/self-update/launcher-admission") return Response.json({ admitted: true });
       return new Response(process.cwd());
@@ -370,7 +381,9 @@ export async function protectedInstall(shape: "checkout" | "package", alias: "LL
   const candidate = release(f, "private-terminal-candidate");
   if (shape === "package") {
     renameSync(path.join(f.checkout, ".git"), path.join(f.root, "saved-git"));
-    writeFileSync(path.join(candidate.dir, "package.json"), JSON.stringify({ type: "module", version: "0.0.1" }));
+    writeFileSync(path.join(candidate.dir, "package.json"), JSON.stringify({ type: "module", version: "0.0.1", gitHead: candidate.sha }));
+    writeFileSync(path.join(candidate.dir, "dist/standalone/server.js"),
+      server.replace("../../dist/perimeter.mjs", "../perimeter.mjs").replace('if (pathname === "/api/ready") return new Response(null, { status: 404 });', STUB_READY));
   }
   const key = randomBytes(32).toString("hex");
   delete f.env.LLV_TOKEN; delete f.env.DELEGATUS_TOKEN;

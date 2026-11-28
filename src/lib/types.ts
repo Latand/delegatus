@@ -11,17 +11,18 @@ export type RootKey =
   | "claude-projects"
   | "claude-tasks"
   | "openclaw-sessions"
-  | "copilot-sessions";
+  | "copilot-sessions"
+  | "antigravity-sessions";
 
-export type Engine = "codex" | "claude" | "shell" | "openclaw" | "copilot";
+export type Engine = "codex" | "claude" | "shell" | "openclaw" | "copilot" | "antigravity";
 export type Activity = "live" | "recent" | "stalled" | "idle";
-export type Fmt = "codex" | "claude" | "plain" | "openclaw" | "copilot";
+export type Fmt = "codex" | "claude" | "plain" | "openclaw" | "copilot" | "antigravity";
 
 /** The engines that write a structured transcript the Viewer parses — every
     `Engine` except `"shell"`, whose background tasks are plain output logs.
     Named once so the readers that must switch on the dialect (title and search
     text, turn state, model, effort, the feed) all agree on the same set. */
-export type TranscriptEngine = Extract<Engine, "codex" | "claude" | "openclaw" | "copilot">;
+export type TranscriptEngine = Extract<Engine, "codex" | "claude" | "openclaw" | "copilot" | "antigravity">;
 
 declare const epochSecondsBrand: unique symbol;
 /**
@@ -458,6 +459,7 @@ export interface ProjectCatalogEntry {
 export interface FilesResponse {
   /** One waiting prototype review per task, for the orchestrator notice and needs-you count. */
   prototypeReviewNotices?: import("@/lib/prototypeReview/types").PrototypeReviewNotice[];
+  secretRequestNotices?: import("@/lib/secretRequests/view").SecretRequestNotice[];
   /** The orchestrators' own open questions, which no task carries. */
   seatDecisions?: import("@/lib/prototypeReview/types").PrototypeReviewNotice[];
   /** Board-only read: execution bodies remain on targeted full endpoints. */
@@ -716,6 +718,8 @@ export interface EngineLimits {
   /** Read compatibility for snapshots persisted before tier lists. */
   flagship?: TierLimitWindow | null;
   plan: string | null;
+  /** Provider rate tier when reported separately from the subscription name. */
+  planTier?: string;
   /** Unix seconds of the oldest selected window observation. Null means the
       provider supplied no observation clock. */
   capturedAt: number | null;
@@ -747,6 +751,8 @@ export interface LimitsPayload {
   codex: EngineLimits | null;
   /** Optional on legacy browser/test payloads; the server now always sends it. */
   copilot?: EngineLimits | null;
+  /** Active Antigravity 5-hour quota exhaustion window, or null when not exhausted. */
+  antigravity?: EngineLimits | null;
   /** The Claude account whose values appear in this payload. */
   claudeAccountId: string | null;
   /** The account whose Codex values appear in this payload. The server always
@@ -755,7 +761,14 @@ export interface LimitsPayload {
   codexAccountId: string | null;
   /** The Copilot account whose latest transcript snapshot appears here. */
   copilotAccountId?: string | null;
-  provenance: { claude: LimitsProvenance; codex: LimitsProvenance; copilot?: LimitsProvenance };
+  /** The Antigravity account whose latest quota observation appears here. */
+  antigravityAccountId?: string | null;
+  provenance: {
+    claude: LimitsProvenance;
+    codex: LimitsProvenance;
+    copilot?: LimitsProvenance;
+    antigravity?: LimitsProvenance;
+  };
   /** ISO timestamp from the first failed refresh behind this fallback payload. */
   staleSince?: string | null;
 }
@@ -784,6 +797,10 @@ export interface BurndownSeries {
       e.g. a Codex plan that reports only a weekly limit. The chart then names
       that reason instead of the generic "no history yet" (issue #606). */
   windowUnreported?: boolean;
+  /** The newest observation of this window, even when it falls before the
+      current window (the quota was read, then the window rolled over). The chart
+      tells "reset since the last reading" from "never observed" by it. */
+  lastReading?: LimitSample | null;
 }
 
 /** Both windows' burndown series for one engine. */
@@ -829,7 +846,7 @@ export interface ResourceSession {
       structured hosts were listed, which only ever held tmux panes. */
   kind?: "tmux" | "structured";
   path: string | null;
-  engine: "claude" | "codex" | "copilot" | null;
+  engine: "claude" | "codex" | "copilot" | "antigravity" | null;
   /** Several live panes claim the same stable conversation identity. */
   hostConflict?: boolean;
   title: string | null;
@@ -897,6 +914,8 @@ export interface ResourcesPayload {
   agentState?: import("./agentState/model").AgentStateMetrics;
   /** Free space on the volumes Delegatus writes to, and the open pressure episode. */
   diskPressure?: import("./state/diskPressure").DiskPressure;
+  /** RAM and swap use, the tmpfs /tmp, and the open memory pressure episode. */
+  memoryPressure?: import("./state/memoryPressure").MemoryPressure;
   /** The last worktree sweep, counts and bytes per reason. */
   worktreeSweep?: ReturnType<typeof import("./pipelines/worktreeSweep").worktreeSweepStatus>;
   /** Release retention counts, reclaimed cache bytes and errors. */

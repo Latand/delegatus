@@ -11,7 +11,7 @@ import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { initializeStateCollections, SqliteStateCollection, stateEvidenceVersion } from "@/lib/state/sqliteStateStore";
 import { writeJsonDurably, fsyncPath } from "@/lib/state/durableJson";
-import { withFileTransaction, withFileTransactionAsync, withFileTransactionAttempt, withFileTransactionSync } from "@/lib/state/fileTransaction";
+import { FileTransactionAdmissionError, FileTransactionBusyError, withFileTransaction, withFileTransactionAsync, withFileTransactionAttempt, withFileTransactionSync } from "@/lib/state/fileTransaction";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 
 import { VIEWER_RELEASE_INTERRUPTION_OPENING, VIEWER_RESTART_INTERRUPTION_OPENING } from "./recoveryNotices";
@@ -100,12 +100,45 @@ export interface InterruptionObligationStore {
   list(): InterruptionObligation[];
   record(input: InterruptionObligationInput): { obligation: InterruptionObligation; created: boolean };
   update(id: string, patch: Partial<Pick<InterruptionObligation,
-    "state" | "operationId" | "attempts" | "resolvedAt" | "resolution">>): InterruptionObligation | null;
+    "state" | "operationId" | "attempts" | "resolvedAt" | "resolution">>,
+    isCurrent?: (record: InterruptionObligation) => boolean): InterruptionObligation | null;
   /** Removes a restart record the evidence no longer supports, from the
       directory and from the pending journal, so nothing continues it, counts
       it or lists it. False when no record was there, or when a copy could not
       be removed: the caller reads the store again to tell which. */
   withdraw(id: string): boolean;
+}
+
+interface InterruptionObligationStoreOptions {
+  /** Runs between reading a claimed journal and deleting it. */
+  afterPendingRead?: () => void;
+  /** Let callers with their own retry schedule defer on a busy journal. */
+  tryAdmission?: boolean;
+}
+
+const JOURNAL_BUSY = "interruption obligation import is busy";
+const JOURNAL_WAIT_MS = 5_000;
+
+export class InterruptionJournalBusyError extends FileTransactionBusyError {
+  constructor() { super(JOURNAL_BUSY); }
+}
+
+interface InterruptionJournalAdmission {
+  deadline?: number;
+  signal?: AbortSignal;
+}
+
+async function queueJournal<T>(directory: string, operation: () => T, options: InterruptionJournalAdmission, deadline: number): Promise<T> {
+  let entered = false;
+  try {
+    return await withFileTransactionAsync(`${directory}.pending.jsonl`, JOURNAL_BUSY, () => {
+      entered = true;
+      return operation();
+    }, { signal: options.signal, waitMs: Math.max(0, deadline - performance.now()) });
+  } catch (error) {
+    if (!entered && error instanceof FileTransactionBusyError) throw new InterruptionJournalBusyError();
+    throw error;
+  }
 }
 
 /** Why a review round's reviewer, cut by a restart, is owed no continuation. */
@@ -232,19 +265,54 @@ function createEmptyPending(directory: string): string {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
+const INCOMPLETE_RECIPIENT_EVIDENCE = "recipient interruption evidence is unavailable or incomplete";
+const RECIPIENT_FILESYSTEM_ERROR_CODES = new Set([
+  "EACCES", "EDQUOT", "EEXIST", "EIO", "EISDIR", "EMFILE", "ENFILE", "ENOENT", "ENOMEM", "ENOSPC", "ENOTDIR",
+  "EPERM", "EROFS", "ETXTBSY", "ELOOP",
+]);
+
+function isRecipientFilesystemError(cause: unknown): cause is NodeJS.ErrnoException {
+  return cause instanceof Error && typeof (cause as NodeJS.ErrnoException).code === "string"
+    && RECIPIENT_FILESYSTEM_ERROR_CODES.has((cause as NodeJS.ErrnoException).code!);
+}
+
 function unavailableRecipientCuts(): never {
-  throw new Error("recipient interruption evidence is unavailable or incomplete");
+  throw new Error(INCOMPLETE_RECIPIENT_EVIDENCE);
+}
+
+export class RecipientInterruptionEvidenceError extends Error {
+  constructor(readonly category: "journal lock busy" | "source marker missing or mismatched"
+    | "pending journal changed" | "pending journal inspection failed" | "journal lock setup failed"
+    | "recipient index invalid or unavailable", options?: ErrorOptions) {
+    super(`${INCOMPLETE_RECIPIENT_EVIDENCE} (${category})`, options);
+    this.name = "RecipientInterruptionEvidenceError";
+  }
+}
+
+function recipientCutSource(directory: string): CutSource {
+  try { return cutSource(directory) ?? unavailableRecipientCuts(); }
+  catch (cause) { throw new RecipientInterruptionEvidenceError("source marker missing or mismatched", { cause }); }
 }
 
 /** Reads only the selected conversations, including resolved cuts used to
  * recognize a repeated restart. A persisted completeness witness is mandatory;
  * a cold recipient never imports journals or backfills other conversations. */
 function readRecipientInterruptionEvidence(directory: string, conversationIds: Iterable<string>) {
-  const source = cutSource(directory);
-  if (!source || fileStamp(`${directory}.pending.jsonl`) !== source.pendingStamp) unavailableRecipientCuts();
-  const records = withCutRows(directory, rows => rows.interruptionRecipients([...new Set(conversationIds)], RECIPIENT_RECORD_LIMIT));
-  if (JSON.stringify(cutSource(directory)) !== JSON.stringify(source)
-    || fileStamp(`${directory}.pending.jsonl`) !== source.pendingStamp) unavailableRecipientCuts();
+  const source = recipientCutSource(directory);
+  const pending = `${directory}.pending.jsonl`;
+  const pendingStamp = () => {
+    try { return fileStamp(pending); }
+    catch (cause) { throw new RecipientInterruptionEvidenceError("pending journal inspection failed", { cause }); }
+  };
+  if (pendingStamp() !== source.pendingStamp) throw new RecipientInterruptionEvidenceError("pending journal changed");
+  let records: InterruptionObligation[];
+  try {
+    records = withCutRows(directory, rows => rows.interruptionRecipients([...new Set(conversationIds)], RECIPIENT_RECORD_LIMIT));
+  } catch (cause) { throw new RecipientInterruptionEvidenceError("recipient index invalid or unavailable", { cause }); }
+  if (JSON.stringify(recipientCutSource(directory)) !== JSON.stringify(source)) {
+    throw new RecipientInterruptionEvidenceError("source marker missing or mismatched");
+  }
+  if (pendingStamp() !== source.pendingStamp) throw new RecipientInterruptionEvidenceError("pending journal changed");
   return { records, revision: digest(JSON.stringify([source.epoch, source.databaseIdentity, records])) };
 }
 
@@ -252,8 +320,13 @@ export function recipientInterruptionEvidence(directory: string, conversationIds
   try {
     return withFileTransactionAttempt(`${directory}.pending.jsonl`, "recipient interruption evidence is busy", () =>
       readRecipientInterruptionEvidence(directory, conversationIds));
-  } catch (error) {
-    throw new Error("recipient interruption evidence is unavailable or incomplete", { cause: error });
+  } catch (cause) {
+    if (cause instanceof RecipientInterruptionEvidenceError) throw cause;
+    if (cause instanceof FileTransactionAdmissionError) {
+      throw new RecipientInterruptionEvidenceError("journal lock busy", { cause });
+    }
+    if (isRecipientFilesystemError(cause)) throw new RecipientInterruptionEvidenceError("journal lock setup failed", { cause });
+    throw new Error(INCOMPLETE_RECIPIENT_EVIDENCE, { cause });
   }
 }
 
@@ -262,19 +335,31 @@ export function recipientInterruptionEvidence(directory: string, conversationIds
  * a missing or changed witness refuses before any writer runs. */
 export function recipientInterruptionObligationStore(directory: string, conversationIds: Iterable<string>): InterruptionObligationStore {
   const ids = new Set(conversationIds);
-  const run = <T>(operation: (store: ReturnType<typeof createInterruptionObligationStore>, records: InterruptionObligation[]) => T) =>
-    withFileTransactionAttempt(`${directory}.pending.jsonl`, "recipient interruption evidence is busy", () => {
-      const { records } = readRecipientInterruptionEvidence(directory, ids);
-      const store = createInterruptionObligationStore(directory, {}, true, false, records);
-      return store.mutation(() => operation(store, records));
-    });
+  const run = <T>(operation: (store: ReturnType<typeof createInterruptionObligationStore>, records: InterruptionObligation[]) => T) => {
+    try {
+      return withFileTransactionAttempt(`${directory}.pending.jsonl`, "recipient interruption evidence is busy", () => {
+        const { records } = readRecipientInterruptionEvidence(directory, ids);
+        const store = createInterruptionObligationStore(directory, {}, true, false, records);
+        return store.mutation(() => operation(store, records));
+      });
+    } catch (cause) {
+      if (cause instanceof RecipientInterruptionEvidenceError) throw cause;
+      if (cause instanceof FileTransactionAdmissionError) {
+        throw new RecipientInterruptionEvidenceError("journal lock busy", { cause });
+      }
+      if (isRecipientFilesystemError(cause)) {
+        throw new RecipientInterruptionEvidenceError("journal lock setup failed", { cause });
+      }
+      throw new Error(INCOMPLETE_RECIPIENT_EVIDENCE, { cause });
+    }
+  };
   return {
     list: () => recipientInterruptionEvidence(directory, ids).records,
     record: input => run(store => {
       if (!ids.has(input.conversationId)) unavailableRecipientCuts();
       return store.record(input);
     }),
-    update: (id, patch) => run((store, records) => records.some(record => record.id === id) ? store.update(id, patch) : null),
+    update: (id, patch, isCurrent) => run((store, records) => records.some(record => record.id === id) ? store.update(id, patch, isCurrent) : null),
     withdraw: id => run((store, records) => records.some(record => record.id === id) ? store.withdraw(id) : false),
   };
 }
@@ -283,25 +368,25 @@ export function recipientInterruptionObligationStore(directory: string, conversa
  * Incomplete cutovers refuse until this owner accounts for all legacy records
  * and claims. A sealed source keeps its transactionally maintained index. */
 export async function initializeRecipientInterruptionIndex(directory: string, options: {
-  signal?: AbortSignal; assertActive?: () => void;
+  signal?: AbortSignal; assertActive?: () => void; deadline?: number; recoverDamaged?: boolean;
 } = {}): Promise<void> {
   const check = () => {
     options.signal?.throwIfAborted(); options.assertActive?.();
     assertStateStartupMutation(directory, "initialize recipient interruption index");
   };
   check();
+  const deadline = Math.min(options.deadline ?? Infinity, performance.now() + JOURNAL_WAIT_MS);
+  const admission = () => ({ signal: options.signal, waitMs: Math.max(0, deadline - performance.now()) });
   let complete = false;
   try { readRecipientInterruptionEvidence(directory, []); complete = true; }
   catch { /* Incomplete sources enter the fenced initializer below. */ }
   if (complete) {
-    // A complete source needs no asynchronous admission or filesystem read.
-    // Revalidate under the shared fence; a synchronous callback releases it
-    // before an in-process global consumer can inspect the same obligations.
-    return withFileTransaction(`${directory}.pending.jsonl`, "interruption index initialization is busy", () => {
+    // Revalidate under the shared fence without reading the journal again.
+    return withFileTransactionAsync(`${directory}.pending.jsonl`, "interruption index initialization is busy", () => {
       check();
       readRecipientInterruptionEvidence(directory, []);
       writeJsonDurably(sourceIntent(directory), { ...cutSource(directory)!, sealed: true });
-    });
+    }, admission());
   }
   await withFileTransactionAsync(`${directory}.pending.jsonl`, "interruption index initialization is busy", async () => {
     check();
@@ -328,12 +413,14 @@ export async function initializeRecipientInterruptionIndex(directory: string, op
         return;
       }
     }
-    for (const name of [path.basename(pending), ...claims()]) {
-      let text: string;
-      try { text = await fs.promises.readFile(path.join(path.dirname(directory), name), "utf8"); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-      check();
-      for (const line of text.split("\n")) if (line.trim() && !completeObligation(JSON.parse(line))) unavailableRecipientCuts();
+    if (!options.recoverDamaged) {
+      for (const name of [path.basename(pending), ...claims()]) {
+        let text: string;
+        try { text = await fs.promises.readFile(path.join(path.dirname(directory), name), "utf8"); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+        check();
+        for (const line of text.split("\n")) if (line.trim() && !completeObligation(JSON.parse(line))) unavailableRecipientCuts();
+      }
     }
     // The marker is the cutover point. A durable intent blocks normal readers
     // and writers if the process dies between importing and sealing the path.
@@ -351,8 +438,8 @@ export async function initializeRecipientInterruptionIndex(directory: string, op
       initializeStateCollections(cutDatabase(directory), [{
         collection: cutCollection(directory), schemaVersion: 2, migrationId: "interruption-source-v2", loadRecords: () => [], key: record => (record as InterruptionObligation).id,
       }]);
-      const store = createInterruptionObligationStore(directory, {}, true);
-      store.importPending();
+      const store = createInterruptionObligationStore(directory, { tryAdmission: true }, true);
+      store.importPending(options.recoverDamaged);
       if (fileStamp(pending) !== cutSource(directory)!.pendingStamp || claims().length) unavailableRecipientCuts();
       // Check every row only in this fenced initializer. Recipient readers use
       // the expression index's bounded unknown bucket instead.
@@ -374,7 +461,7 @@ export async function initializeRecipientInterruptionIndex(directory: string, op
     // Importers below operate under the journal fence. Temporarily admit only
     // this initializer to the pre-cutover source while the intent remains.
     const store = createInterruptionObligationStore(directory, {}, true, false, undefined, true);
-    store.importPending();
+    store.importPending(options.recoverDamaged);
     if (fs.existsSync(pending) || claims().length) unavailableRecipientCuts();
     fs.mkdirSync(directory, { recursive: true });
     const records: InterruptionObligation[] = [];
@@ -421,7 +508,7 @@ export async function initializeRecipientInterruptionIndex(directory: string, op
     const source: CutSource = { ...preparing, format: "interruption-sqlite-v2", databaseIdentity: databaseFileIdentity(cutDatabase(directory))!, pendingStamp };
     writeJsonDurably(directory, source);
     writeJsonDurably(sourceIntent(directory), { ...source, sealed: true });
-  });
+  }, admission());
 }
 
 export function interruptionObligationId(input: Pick<InterruptionObligation,
@@ -492,6 +579,9 @@ export function submittedContinuationOutcome(
     as a severed turn — and must still owe one continuation. */
 function coversSameCut(existing: InterruptionObligation, input: InterruptionObligationInput): boolean {
   if (existing.conversationId !== input.conversationId || existing.hostKey !== input.hostKey) return false;
+  // A checkout census proves a more specific boundary for a standalone
+  // assignment. Its reader reconciles any ordinary pre-stop release record.
+  if (input.boundary.startsWith("checkout-merger:") && existing.reason === "viewer-release" && !existing.seat && !existing.stage) return false;
   /* Between two restart records of a conversation that is no seat, the id is
      the whole identity: each names its cut by the turn that was cut. */
   if (restartRecordOfNoSeat(existing) && restartRecordOfNoSeat(input)) return false;
@@ -552,7 +642,7 @@ function completeObligation(value: unknown): value is InterruptionObligation {
 function appendDurably(filename: string, line: string): void {
   const descriptor = fs.openSync(filename, "a", 0o600);
   try {
-    fs.writeSync(descriptor, line);
+    fs.writeFileSync(descriptor, "\n" + line, "utf8");
     fs.fsyncSync(descriptor);
   } finally {
     fs.closeSync(descriptor);
@@ -576,10 +666,7 @@ function appendDurably(filename: string, line: string): void {
     enough that no import can still be working on it. */
 function createInterruptionObligationStore(
   directory: string,
-  hooks: {
-    /** Runs between reading a claimed journal and deleting it. */
-    afterPendingRead?: () => void;
-  } = {},
+  options: InterruptionObligationStoreOptions = {},
   admitted = false,
   guardOnly = false,
   recipientRecords?: InterruptionObligation[],
@@ -596,9 +683,11 @@ function createInterruptionObligationStore(
   const claimPrefix = `${path.basename(pendingFile)}.claim-`;
   let held = admitted;
   let healthy = true;
+  let journalReadable = true;
   const mutation = <T>(operation: () => T): T => {
     const sealed = source();
     healthy = true;
+    journalReadable = true;
     const result = operation();
     if (sealed && healthy && !fs.existsSync(pendingFile) && activeClaims().length === 0) {
       const pendingStamp = createEmptyPending(directory);
@@ -608,10 +697,16 @@ function createInterruptionObligationStore(
   };
   const transaction = <T>(operation: () => T): T => {
     if (held) return operation();
-    return withFileTransactionSync(pendingFile, "interruption obligation import is busy", () => {
-      held = true;
-      try { return mutation(operation); } finally { held = false; }
-    });
+    const admit = options.tryAdmission ? withFileTransactionAttempt : withFileTransactionSync;
+    try {
+      return admit(pendingFile, JOURNAL_BUSY, () => {
+        held = true;
+        try { return mutation(operation); } finally { held = false; }
+      });
+    } catch (error) {
+      if (options.tryAdmission && error instanceof FileTransactionAdmissionError) throw new InterruptionJournalBusyError();
+      throw error;
+    }
   };
   const indexDirectory = accountGuardIndexDirectory(directory);
   const indexFile = (id: string) => path.join(indexDirectory, `${id}.json`);
@@ -671,28 +766,50 @@ function createInterruptionObligationStore(
       removeCutPointer(obligation);
     }
   };
-  const readJournal = (filename: string): InterruptionObligation[] => {
+  const parseJournal = (filename: string, validate = isObligation) => {
+    const records: InterruptionObligation[] = [];
+    let damaged = false;
     let text: string;
     try {
       text = fs.readFileSync(filename, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      healthy = false;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { records, damaged, unreadable: false };
       console.error("[interruption recovery] unreadable pending obligations", { filename, error });
-      return [];
+      return { records, damaged, unreadable: true };
     }
-    return text.split("\n").flatMap((line) => {
-      if (!line.trim()) return [];
+    const decode = (line: string): InterruptionObligation | null => {
       try {
-        const parsed = JSON.parse(line) as unknown;
-        if (isObligation(parsed)) return [parsed];
-        healthy = false;
-        return [];
-      } catch {
-        healthy = false;
-        return [];
-      }
-    });
+        const value: unknown = JSON.parse(line);
+        return validate(value) ? value : null;
+      } catch { return null; }
+    };
+    const start = `{"version":1,"id":"${OBLIGATION_PREFIX}`;
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      const whole = decode(line);
+      if (whole) { records.push(whole); continue; }
+      damaged = true;
+      // Older fallback writers could append a complete record after a torn
+      // fragment without a newline. Only accept a complete writer record.
+      const suffix = line.lastIndexOf(start);
+      const recovered = suffix > 0 ? decode(line.slice(suffix)) : null;
+      if (recovered && completeObligation(recovered)) records.push(recovered);
+    }
+    return { records, damaged, unreadable: false };
+  };
+  const readJournal = (filename: string): InterruptionObligation[] => {
+    const { records, damaged, unreadable } = parseJournal(filename);
+    if (damaged || unreadable) healthy = journalReadable = false;
+    return records;
+  };
+  const retireClaim = (claimed: string, damaged: boolean) => {
+    if (!damaged) { fs.rmSync(claimed, { force: true }); return; }
+    const artifact = `${pendingFile}.damaged-${path.basename(claimed).slice(claimPrefix.length)}`;
+    // Preserve the exact input bytes for repair outside the active claim
+    // namespace. The complete records have already been accounted for.
+    fs.renameSync(claimed, artifact);
+    fsyncPath(path.dirname(artifact));
+    console.error("[interruption recovery] retained damaged journal for repair", { artifact: path.basename(artifact) });
   };
   const readPending = () => readJournal(pendingFile);
   /* Renames `source` to a claim only this call holds; null when it is gone. */
@@ -730,55 +847,76 @@ function createInterruptionObligationStore(
       }
     });
   };
+  /* Claims are replayed from disk under the same fence as withdrawal. A
+     queued importer may finish a recent claim: an earlier importer will
+     re-read its file and find it gone. */
+  const publishClaims = (sealed: CutSource | null, claims: readonly string[], recoverDamaged = false) => {
+    if (sealed) {
+      const current = source();
+      if (!current || current.epoch !== sealed.epoch || current.databaseIdentity !== sealed.databaseIdentity) unavailableRecipientCuts();
+    }
+    for (const claimed of claims) {
+      try {
+        /* A withdrawal may have consumed this claim while the import was
+           reading. Only the records still on disk can be published. */
+        const waiting: InterruptionObligation[] = [];
+        const { records, damaged, unreadable } = parseJournal(claimed, recoverDamaged ? completeObligation : isObligation);
+        if (unreadable || damaged && !recoverDamaged) {
+          healthy = journalReadable = false;
+          if (sealed || unreadable) continue;
+        }
+        for (const obligation of records) {
+          if (exists(obligation.id)) continue;
+          if (waiting.some((record) => record.id === obligation.id)) continue;
+          try {
+            write(obligation);
+          } catch (error) {
+            healthy = false;
+            console.error("[interruption recovery] pending obligation is not importable yet", { obligation: obligation.id, error });
+            waiting.push(obligation);
+          }
+        }
+        if (waiting.length > 0) {
+          appendDurably(pendingFile, waiting.map((obligation) => `${JSON.stringify(obligation)}\n`).join(""));
+        }
+        retireClaim(claimed, damaged && recoverDamaged);
+      } catch (error) {
+        healthy = false;
+        /* The claim stays on disk; a later read takes it over. */
+        console.error("[interruption recovery] pending obligations could not finish importing", { claimed, error });
+      }
+    }
+    if (sealed && !fs.existsSync(pendingFile) && activeClaims().length === 0 && healthy) {
+      const pendingStamp = createEmptyPending(directory);
+      writeJsonDurably(directory, { ...sealed, pendingStamp });
+    }
+  };
+  const claimPending = (sealed: CutSource | null): string[] => {
+    const claims = activeClaims();
+    if (sealed?.pendingStamp !== fileStamp(pendingFile)) {
+      const claimed = claim(pendingFile);
+      if (claimed) claims.unshift(claimed);
+    }
+    return claims;
+  };
   /* Moves pending records into the directory. Records still waiting remain
      in a claim or go back to the live journal. */
-  const importPending = (): void => {
+  const importPending = (recoverDamaged = false): void => {
     const sealed = source();
+    if (options.tryAdmission || recoverDamaged) {
+      // Synchronous guards run inside a registry decision. Finish under one
+      // admission so a contended journal cannot leave a new claim behind.
+      if (!sealed || sealed.pendingStamp !== fileStamp(pendingFile) || activeClaims().length) {
+        transaction(() => publishClaims(sealed, claimPending(sealed), recoverDamaged));
+      }
+      return;
+    }
     if (sealed && sealed.pendingStamp === fileStamp(pendingFile)) return;
-    const claims = transaction(() => [pendingFile, ...abandonedClaims()].flatMap((source) => claim(source) ?? []));
+    const claims = transaction(() => [pendingFile, ...abandonedClaims()].flatMap((file) => claim(file) ?? []));
     if (claims.length === 0) return;
     claims.forEach(readJournal);
-    hooks.afterPendingRead?.();
-    /* Claim takeover, publication and withdrawal use one fence whose name
-       survives every rename. No hook or awaited read holds it. */
-    transaction(() => {
-      if (sealed) {
-        const current = source();
-        if (!current || current.epoch !== sealed.epoch || current.databaseIdentity !== sealed.databaseIdentity) unavailableRecipientCuts();
-      }
-      for (const claimed of claims) {
-        try {
-          /* A withdrawal may have consumed this claim while the import was
-             reading. Only the records still on disk can be published. */
-          const waiting: InterruptionObligation[] = [];
-          const journalRecords = readJournal(claimed);
-          if (sealed && !healthy) continue;
-          for (const obligation of journalRecords) {
-            if (exists(obligation.id)) continue;
-            if (waiting.some((record) => record.id === obligation.id)) continue;
-            try {
-              write(obligation);
-            } catch (error) {
-              healthy = false;
-              console.error("[interruption recovery] pending obligation is not importable yet", { obligation: obligation.id, error });
-              waiting.push(obligation);
-            }
-          }
-          if (waiting.length > 0) {
-            appendDurably(pendingFile, waiting.map((obligation) => `${JSON.stringify(obligation)}\n`).join(""));
-          }
-          fs.rmSync(claimed, { force: true });
-        } catch (error) {
-          healthy = false;
-          /* The claim stays on disk; a later read takes it over. */
-          console.error("[interruption recovery] pending obligations could not finish importing", { claimed, error });
-        }
-      }
-      if (sealed && !fs.existsSync(pendingFile) && activeClaims().length === 0 && healthy) {
-        const pendingStamp = createEmptyPending(directory);
-        writeJsonDurably(directory, { ...sealed, pendingStamp });
-      }
-    });
+    options.afterPendingRead?.();
+    transaction(() => publishClaims(sealed, claims));
   };
   const read = (filename: string): InterruptionObligation | null => {
     try {
@@ -794,27 +932,32 @@ function createInterruptionObligationStore(
       return null;
     }
   };
-  const list = (page?: { after: string; limit: number; nextCursor: string | null; names?: string[] }): InterruptionObligation[] => {
-    if (recipientRecords) return recipientRecords;
-    if (!guardOnly && !page && !held) {
-      const sealed = source();
-      if (sealed && sealed.pendingStamp === fileStamp(pendingFile) && activeClaims().length === 0) {
-        const now = Date.now();
-        const records = sealedCutList(directory);
-        const hasExpired = records.some((obligation) => {
-          const resolvedAt = obligation.resolvedAt ? Date.parse(obligation.resolvedAt) : NaN;
-          return !interruptionObligationUnresolved(obligation) && now - resolvedAt > RESOLVED_RETENTION_MS;
-        });
-        if (!hasExpired) {
-          const current = source();
-          if (current && JSON.stringify(current) === JSON.stringify(sealed)
-            && fileStamp(pendingFile) === sealed.pendingStamp && activeClaims().length === 0) {
-            return records;
-          }
+  const sealedList = () => {
+    const sealed = source();
+    if (sealed && sealed.pendingStamp === fileStamp(pendingFile) && activeClaims().length === 0) {
+      const now = Date.now();
+      const records = sealedCutList(directory);
+      const hasExpired = records.some((obligation) => {
+        const resolvedAt = obligation.resolvedAt ? Date.parse(obligation.resolvedAt) : NaN;
+        return !interruptionObligationUnresolved(obligation) && now - resolvedAt > RESOLVED_RETENTION_MS;
+      });
+      if (!hasExpired) {
+        const current = source();
+        if (current && JSON.stringify(current) === JSON.stringify(sealed)
+          && fileStamp(pendingFile) === sealed.pendingStamp && activeClaims().length === 0) {
+          return records;
         }
       }
     }
-    importPending();
+    return null;
+  };
+  const list = (page?: { after: string; limit: number; nextCursor: string | null; names?: string[] }, imported = false): InterruptionObligation[] => {
+    if (recipientRecords) return recipientRecords;
+    if (!guardOnly && !page && !held) {
+      const records = sealedList();
+      if (records) return records;
+    }
+    if (!imported) importPending();
     return transaction(() => {
       let names: string[];
       let snapshotByName: Map<string, InterruptionObligation> | null = null;
@@ -888,6 +1031,34 @@ function createInterruptionObligationStore(
   };
   return {
     list,
+    async listQueued(admission: InterruptionJournalAdmission) {
+      admission.signal?.throwIfAborted();
+      const records = sealedList();
+      if (records) return records;
+      const deadline = Math.min(admission.deadline ?? Infinity, performance.now() + JOURNAL_WAIT_MS);
+      const queued = <T>(operation: () => T) => queueJournal(directory, () => {
+        held = true;
+        try { return mutation(operation); } finally { held = false; }
+      }, admission, deadline);
+      const read = () => {
+        const rows = list(undefined, true);
+        if (!journalReadable) throw new RecipientInterruptionEvidenceError("pending journal changed");
+        return rows;
+      };
+      const pending = await queued(() => {
+        const sealed = source();
+        return claimPending(sealed).length ? { sealed } : read();
+      });
+      if (Array.isArray(pending)) return pending;
+      options.afterPendingRead?.();
+      return queued(() => {
+        const current = source();
+        if (pending.sealed && (!current || current.epoch !== pending.sealed.epoch
+          || current.databaseIdentity !== pending.sealed.databaseIdentity)) unavailableRecipientCuts();
+        publishClaims(current, claimPending(current), true);
+        return read();
+      });
+    },
     importPending,
     prepareIndex,
     mutation,
@@ -985,10 +1156,15 @@ function createInterruptionObligationStore(
              go back to the live journal before any claim is removed. */
           const pendingClaim = claim(pendingFile);
           const claims = [...new Set([...(pendingClaim ? [pendingClaim] : []), ...activeClaims()])];
-          const pending = claims.flatMap(readJournal);
+          const journals = claims.map(claimed => ({ claimed, ...parseJournal(claimed) }));
+          if (journals.some(journal => journal.unreadable)) {
+            healthy = false;
+            throw new RecipientInterruptionEvidenceError("pending journal inspection failed");
+          }
+          const pending = journals.flatMap(journal => journal.records);
           const kept = pending.filter((obligation) => obligation.id !== id);
           if (kept.length > 0) appendDurably(pendingFile, kept.map((obligation) => `${JSON.stringify(obligation)}\n`).join(""));
-          for (const claimed of claims) fs.rmSync(claimed, { force: true });
+          for (const { claimed, damaged } of journals) retireClaim(claimed, damaged);
           let removed = kept.length < pending.length;
           for (const current of pending) if (current.id === id) { removeRecipientPointer(current); removeCutPointer(current); }
           if (exists(id)) {
@@ -1002,15 +1178,16 @@ function createInterruptionObligationStore(
           return removed;
         });
       } catch (error) {
+        if (error instanceof InterruptionJournalBusyError) throw error;
         console.error("[interruption recovery] a withdrawn obligation could not be removed", { obligation: id, error });
         return false;
       }
     },
-    update(id: string, patch: Parameters<InterruptionObligationStore["update"]>[1]) {
+    update(id: string, patch: Parameters<InterruptionObligationStore["update"]>[1], isCurrent?: (record: InterruptionObligation) => boolean) {
       return transaction(() => {
         const current = read(fileFor(id))
           ?? (recipientRecords ? undefined : [...readPending(), ...activeClaims().flatMap(readJournal)].find((pending) => pending.id === id)) ?? null;
-        if (!current) return null;
+        if (!current || isCurrent && !isCurrent(current)) return null;
         const next = { ...current, ...patch };
         if (JSON.stringify(current) === JSON.stringify(next)) return current;
         write(next);
@@ -1022,9 +1199,25 @@ function createInterruptionObligationStore(
 
 export function interruptionObligationStore(
   directory: string,
-  hooks: { afterPendingRead?: () => void } = {},
+  options: InterruptionObligationStoreOptions = {},
 ): InterruptionObligationStore {
-  return createInterruptionObligationStore(directory, hooks);
+  return createInterruptionObligationStore(directory, options);
+}
+
+export function readInterruptionObligations(
+  directory: string,
+  options: InterruptionJournalAdmission & Pick<InterruptionObligationStoreOptions, "afterPendingRead"> = {},
+): Promise<InterruptionObligation[]> {
+  return createInterruptionObligationStore(directory, options).listQueued(options);
+}
+
+/** One bounded admission for a synchronous recovery decision and its writes. */
+export function withInterruptionObligationAdmission<T>(
+  directory: string, operation: (store: InterruptionObligationStore) => T, options: InterruptionJournalAdmission = {},
+): Promise<T> {
+  const store = createInterruptionObligationStore(directory, { tryAdmission: true }, true);
+  return queueJournal(directory, () => store.mutation(() => operation(store)), options,
+    Math.min(options.deadline ?? Infinity, performance.now() + JOURNAL_WAIT_MS));
 }
 
 const revisionOwner = process as typeof process & { __llvGuardObligationRevisions?: Map<string, number>; __llvGuardObligationSequence?: number };
@@ -1205,7 +1398,16 @@ export function interruptionObligationDirectory(registryFilename: string): strin
  * more than the Viewer knows: background or external work may have survived
  * the handover, so it asks for inspection before anything is re-run.
  */
-export function interruptionContinuationText(obligation: InterruptionObligation): string {
+export function interruptionContinuationText(obligation: InterruptionObligation, checkoutBatchDirectory?: string): string {
+  if (obligation.boundary.startsWith("checkout-merger:")) {
+    return [
+      "Checkout handover interrupted your standalone merger assignment. Reconcile the original batch under your existing assignment.",
+      checkoutBatchDirectory ? `The original batch uses TMPDIR ${JSON.stringify(checkoutBatchDirectory)}.` : "Locate the original batch directory from your previous turn.",
+      "Read merge-batch.json, its lock, recorder ownership and terminal receipts, then verify the worktree, current main and exact forge state.",
+      "An interrupted gate or a missing receipt grants no pass. Leave live operations with their owners and hold uncertain operations for reconciliation. Use terminal results only for their exact batch tuple.",
+      "Before continuing, establish exclusive batch custody and prove the next action is still owed. Preserve the original batch and report any outcome you cannot establish to the project seat.",
+    ].join(" ");
+  }
   const at = obligation.checkpoint.lastEventAt === null
     ? "an unrecorded time"
     : new Date(obligation.checkpoint.lastEventAt).toISOString();
