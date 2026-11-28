@@ -91,6 +91,8 @@ async function mount(claude: EngineAccountsState, codex: EngineAccountsState, op
   return host;
 }
 
+/** What a node reads as: the no-break spaces that keep a button's name on one line are spaces to a reader. */
+const said = (node: Element | null | undefined) => node?.textContent?.replaceAll("\u00a0", " ");
 const row = (host: HTMLElement, program: string) => host.querySelector<HTMLElement>(`[data-onboarding-programs] > [data-onboarding-engine=${program}]`)!;
 const words = (host: HTMLElement, program: string) => row(host, program).querySelector("[data-onboarding-engine-header]")?.textContent;
 const buttonsNamed = (root: ParentNode, name: string) => Array.from(root.querySelectorAll("button")).filter((button) => button.textContent === name);
@@ -154,16 +156,22 @@ test("with nothing installed one Check again stands on the heading's line, outsi
 test("with every program installed and signed in there is nothing left to look for, so no Check again", async () => {
   const host = await mount(one(), engineState("codex", [account({ id: "cx-main", label: "Main", plan: "pro" })], "cx-main"));
   expect(buttonsNamed(host, "Check again")).toHaveLength(0);
+  expect(host.querySelector("[data-onboarding-recheck-hint]")).toBeNull();
   expect(words(host, "copilot")).toBe("Connected · octo");
 });
 
-test("a program that is not installed shows its command to copy and the sentence that points at the step's Check again", async () => {
+test("a program that is not installed shows its command to copy, and the step says once where to paste it and what to press", async () => {
   const codex = engineState("codex", [signedOut({ id: "cx-main", label: "Main" })], "cx-main");
   const host = await mount(one(), codex, { cli: { claude: "found", codex: "missing" } });
   const item = row(host, "codex");
   expect(item.getAttribute("data-engine-state")).toBe("missing");
   expect(words(host, "codex")).toBe("Not installed");
-  expect(item.querySelector("[data-onboarding-install=codex] p")?.textContent).toBe("Paste this into Terminal on the computer running Delegatus, then press Check again beside this step's heading.");
+  /* The row holds the command and its copy control alone. */
+  expect(item.querySelector("[data-onboarding-install=codex]")?.textContent).toBe("curl -fsSL https://chatgpt.com/codex/install.sh | sh");
+  expect(said(host.querySelector("[data-onboarding-recheck-hint]"))).toBe("Paste a program's command into Terminal on this computer, then press Check again.");
+  /* The button is named twice in the step: on the button and in that one sentence. No row names it. */
+  expect(said(host)?.split("Check again")).toHaveLength(3);
+  expect(said(host.querySelector("[data-onboarding-programs]"))).not.toContain("Check again");
   expect(item.querySelector("code")?.textContent).toBe("curl -fsSL https://chatgpt.com/codex/install.sh | sh");
   expect(item.querySelector("button[aria-label='Copy command']")).not.toBeNull();
   /* A missing command has no sign-in and no account to add: the row's only control besides the dot copies the command. */
@@ -176,7 +184,8 @@ test("a program that is not installed shows its command to copy and the sentence
 test("on Windows a missing row shows the vendor's PowerShell line, and Codex asks for WSL 2 with no command", async () => {
   const host = await mount(none("claude"), none("codex"), { cli: { claude: "missing", codex: "missing", antigravity: "missing" }, antigravity: agyAccount({ cli: "missing", auth: "unknown" }), platform: "win32" });
   expect(row(host, "claude").querySelector("code")?.textContent).toBe(AGENT_INSTALL_COMMANDS_POWERSHELL.claude.command);
-  expect(row(host, "claude").querySelector("[data-onboarding-install] p")?.textContent).toBe("Paste this into PowerShell on the computer running Delegatus, then press Check again beside this step's heading.");
+  expect(row(host, "claude").querySelector("[data-onboarding-install] p")).toBeNull();
+  expect(said(host.querySelector("[data-onboarding-recheck-hint]"))).toBe("Paste a program's command into PowerShell on this computer, then press Check again.");
   expect(row(host, "antigravity").querySelector("code")?.textContent).toBe(AGENT_INSTALL_COMMANDS_POWERSHELL.antigravity.command);
   const codex = row(host, "codex");
   expect(codex.getAttribute("data-engine-state")).toBe("unsupported");
@@ -426,15 +435,18 @@ test("a signed-in agy reads Connected with its tier, offers no sign-in, and coun
   expect(filled(host)).toHaveLength(0);
 });
 
-test("Copilot's row is one sentence and no button: installed and signed out points at its own terminal and the step's Check again", async () => {
+test("Copilot's row holds no button: installed and signed out points at its own terminal and, as the one row that waits, at the step's Check again", async () => {
   copilot = { present: true, accounts: [] };
   const host = await mount(one(), none("codex"));
   const item = row(host, "copilot");
   expect(item.getAttribute("data-engine-state")).toBe("signed-out");
   expect(words(host, "copilot")).toBe("Installed, signed out");
-  expect(item.querySelector("[data-onboarding-copilot-manual]")?.textContent).toBe("Run copilot in a terminal on this computer and sign in there, then press Check again beside this step's heading.");
+  expect(said(item.querySelector("[data-onboarding-copilot-manual]"))).toBe("Run copilot in a terminal on this computer and sign in there. Then press Check again beside this step's heading.");
   expect(Array.from(item.querySelectorAll("button")).filter((button) => !button.hasAttribute("data-settings-dot"))).toHaveLength(0);
   expect(buttonsNamed(host, "Check again")).toHaveLength(1);
+  /* No row shows a command to paste, so no sentence stands under the lead: the button and Copilot's row name it. */
+  expect(host.querySelector("[data-onboarding-recheck-hint]")).toBeNull();
+  expect(said(host)?.split("Check again")).toHaveLength(3);
 });
 
 test("a missing Copilot says to install it yourself, with no command and no button", async () => {
@@ -443,7 +455,7 @@ test("a missing Copilot says to install it yourself, with no command and no butt
   const item = row(host, "copilot");
   expect(item.getAttribute("data-engine-state")).toBe("missing");
   expect(words(host, "copilot")).toBe("Not installed");
-  expect(item.querySelector("[data-onboarding-copilot-manual]")?.textContent).toBe("Install the GitHub Copilot CLI yourself, then press Check again beside this step's heading.");
+  expect(said(item.querySelector("[data-onboarding-copilot-manual]"))).toBe("Install the GitHub Copilot CLI yourself. Then press Check again beside this step's heading.");
   expect(item.querySelector("code")).toBeNull();
   expect(Array.from(item.querySelectorAll("button")).filter((button) => !button.hasAttribute("data-settings-dot"))).toHaveLength(0);
 });
@@ -452,9 +464,33 @@ test("opened from another device, a terminal sentence names the computer running
   dom.dom.happyDOM.setURL("http://box.example:8898/");
   copilot = { present: true, accounts: [] };
   const host = await mount(one(), none("codex"), { antigravity: agyAccount({ auth: "signed_out" }) });
-  expect(row(host, "copilot").querySelector("[data-onboarding-copilot-manual]")?.textContent).toBe("Run copilot in a terminal on the computer running Delegatus and sign in there, then press Check again beside this step's heading.");
+  expect(said(row(host, "copilot").querySelector("[data-onboarding-copilot-manual]"))).toBe("Run copilot in a terminal on the computer running Delegatus and sign in there. Then press Check again beside this step's heading.");
   expect(row(host, "antigravity").querySelector("[data-antigravity-signin] p")?.textContent).toContain("on the computer running Delegatus");
   expect(row(host, "antigravity").textContent).not.toContain("on this computer");
+});
+
+test("opened from another device, the sentence over a command to paste names the computer running Delegatus too", async () => {
+  dom.dom.happyDOM.setURL("http://box.example:8898/");
+  const host = await mount(one(), none("codex"), { cli: { claude: "found", codex: "missing" } });
+  expect(said(host.querySelector("[data-onboarding-recheck-hint]"))).toBe("Paste a program's command into Terminal on the computer running Delegatus, then press Check again.");
+  expect(host.textContent).not.toContain("on this computer");
+});
+
+test("while a row shows a command to paste, the step's one sentence speaks for Copilot's row too", async () => {
+  copilot = { present: false, accounts: [] };
+  const host = await mount(one(), none("codex"), { cli: { claude: "found", codex: "missing" } });
+  expect(said(row(host, "copilot").querySelector("[data-onboarding-copilot-manual]"))).toBe("Install the GitHub Copilot CLI yourself.");
+  expect(said(host.querySelector("[data-onboarding-recheck-hint]"))).toBe("Paste a program's command into Terminal on this computer, then press Check again.");
+  expect(said(host)?.split("Check again")).toHaveLength(3);
+});
+
+test("every program's row leads with a mark, Copilot's among them", async () => {
+  const host = await mount(one(), none("codex"));
+  for (const program of ["claude", "codex", "antigravity", "copilot"]) {
+    const mark = row(host, program).firstElementChild?.firstElementChild;
+    expect(mark?.getAttribute("data-engine-mark")).toBe(program);
+    expect(mark?.querySelector("svg")).not.toBeNull();
+  }
 });
 
 test("in a narrow card a row's action stands under its head, and a dot's words open in the row under the state line", async () => {

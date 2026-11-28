@@ -102,7 +102,17 @@ function rowState(account: AccountOption, activeId: string): RowState {
  * One open row per panel; the state lives in the surface that lists the rows.
  */
 
-const PhoneContext = createContext(false);
+/** Claude's sign-in as the panel sets it, on the desktop and on the phone: its actions, its status and failure lines, the
+    hint under the code field, the field, Submit, and where the hint and Cancel stand in the form that holds all four. */
+const PANEL_LOGIN = {
+  loginText: "text-[11px]",
+  loginNote: "text-[11px] text-muted",
+  loginError: "text-[10.5px]",
+  loginHint: "basis-full text-[10px] text-muted",
+  loginField: "px-2 text-[11.5px]",
+  loginSubmit: "px-2.5 text-[11px]",
+  loginCancel: "flex basis-full justify-end",
+};
 
 /** Sizes: the panel's on the desktop, 44 px targets and the phone's type on the phone screen. The name's line fills the head exactly, so a second line of a long name keeps the gap one line has. */
 const DESK = {
@@ -126,6 +136,7 @@ const DESK = {
   gap: "mt-2",
   tail: "-ml-1 -mr-1.5 w-6",
   chevron: "h-4 w-4",
+  ...PANEL_LOGIN,
 };
 const PHONE: typeof DESK = {
   name: "text-body leading-5",
@@ -147,10 +158,34 @@ const PHONE: typeof DESK = {
   gap: "mt-1.5",
   tail: "-ml-2 -mr-3.5 w-11",
   chevron: "h-4 w-4 -translate-x-0.5",
+  ...PANEL_LOGIN,
+};
+/**
+ * A sign-in drawn inside a program's row of the setup guide (`AccountSignInBlock`): the row's own type, 12 px, where
+ * the panel's is 10 to 11 px, and 44 px targets under 640 px as the guide's buttons have. Under 768 px the row's card
+ * is about 300 px wide, which a code field beside Submit cannot share without cutting its placeholder: there the field
+ * takes the whole line, the hint follows it, and Submit stands on the next line with Cancel. The placeholder is set in
+ * the sans face, so it is whole at 16 px too, the size every field has on a touch screen (`globals.css`).
+ */
+const GUIDE: typeof DESK = {
+  ...DESK,
+  line: "text-ui leading-snug",
+  action: "min-h-8 text-ui max-sm:min-h-11 max-sm:min-w-11",
+  endLine: "",
+  edge: "",
+  loginText: "text-ui",
+  loginNote: "text-ui text-secondary",
+  loginError: "text-ui",
+  loginHint: "basis-full text-ui text-secondary max-md:order-1",
+  loginField: "px-2.5 text-ui placeholder:font-sans max-md:basis-full",
+  loginSubmit: "px-3.5 text-ui max-md:order-2",
+  loginCancel: "flex basis-full justify-end max-md:order-3 max-md:ml-auto max-md:basis-auto",
 };
 
+const SizesContext = createContext<typeof DESK>(DESK);
+
 function useSizes(): typeof DESK {
-  return useContext(PhoneContext) ? PHONE : DESK;
+  return useContext(SizesContext);
 }
 
 const ACTION_BASE = "inline-flex shrink-0 items-center gap-1 rounded-[6px] px-1.5 font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-40";
@@ -716,7 +751,7 @@ function AccountRow({ account, engine, quota, surface }: {
   const challenge = engine === "codex" ? account.deviceAuth ?? (signIn.challenge?.accountId === account.id ? signIn.challenge.deviceAuth : null) : null;
   const creditsOn = facts.credits && account.spendCredits === true;
   return (
-    <PhoneContext.Provider value={phone}>
+    <SizesContext.Provider value={s}>
       <div
         ref={rowRef}
         data-account-row={account.id}
@@ -789,7 +824,7 @@ function AccountRow({ account, engine, quota, surface }: {
           <RowRefusal account={account} state={state} engine={engine} phone={phone} />
         </div>
       </div>
-    </PhoneContext.Provider>
+    </SizesContext.Provider>
   );
 }
 
@@ -944,7 +979,7 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
       <div className="flex items-center gap-2">
         {/* Inside a row the status dot already spins for the sign-in in progress. */}
         {inRow ? null : <Loader2 className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none text-muted" aria-hidden />}
-        <span className="min-w-0 flex-1 text-[11px] text-muted">{t(key)}</span>
+        <span className={`min-w-0 flex-1 ${rowSizes.loginNote}`}>{t(key)}</span>
         {cancelable ? cancelButton : null}
       </div>
     );
@@ -966,10 +1001,12 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
             {/* The link renders only in awaiting_code — it is stale once the code
                 is submitted. The URL is server-vetted; render it verbatim. */}
             {login.loginUrl ? (
-              <a href={login.loginUrl} target="_blank" rel="noreferrer noopener" className="inline-flex min-h-[44px] items-center self-start text-[11px] font-semibold text-accent underline sm:min-h-6">
+              <a href={login.loginUrl} target="_blank" rel="noreferrer noopener" className={`inline-flex min-h-[44px] items-center self-start font-semibold text-accent underline sm:min-h-6 ${rowSizes.loginText}`}>
                 {t("accounts.claudeLogin.openLink")}
               </a>
             ) : null}
+            {/* One form lays out the field, Submit, the hint and Cancel, so a narrow surface can give the field the
+                whole line and stand Submit beside Cancel under the hint (the `login*` sizes say where). */}
             <form
               onSubmit={(event) => {
                 event.preventDefault();
@@ -979,7 +1016,7 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
                   void state.submitLoginCode(login.operationId, code);
                 });
               }}
-              className="flex items-center gap-2"
+              className="flex flex-wrap items-center gap-x-2 gap-y-1.5"
             >
               <input
                 type="text"
@@ -993,19 +1030,19 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
                 aria-label={t("accounts.claudeLogin.codeLabel")}
                 aria-describedby={hintId}
                 placeholder={t("accounts.claudeLogin.codePlaceholder")}
-                className="h-11 min-w-0 flex-1 rounded-[8px] border border-border bg-canvas px-2 font-mono text-[11.5px] outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:h-8"
+                className={`h-11 min-w-0 flex-1 rounded-[8px] border border-border bg-canvas font-mono outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:h-8 ${rowSizes.loginField}`}
               />
               <button
                 type="submit"
                 disabled={busy || submitted || code.trim() === ""}
                 data-account-login-submit={account.id}
-                className={`h-11 shrink-0 rounded-[8px] px-2.5 text-[11px] font-semibold disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:h-8 ${primary ? "bg-brand text-on-brand hover:opacity-90" : "border border-border bg-canvas hover:bg-sunken"}`}
+                className={`h-11 shrink-0 rounded-[8px] font-semibold disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:h-8 ${rowSizes.loginSubmit} ${primary ? "bg-brand text-on-brand hover:opacity-90" : "border border-border bg-canvas hover:bg-sunken"}`}
               >
                 {t("accounts.claudeLogin.submit")}
               </button>
+              <p id={hintId} className={`leading-snug ${rowSizes.loginHint}`}>{t("accounts.claudeLogin.codeHint")}</p>
+              <div className={rowSizes.loginCancel}>{cancelButton}</div>
             </form>
-            <p id={hintId} className="text-[10px] leading-snug text-muted">{t("accounts.claudeLogin.codeHint")}</p>
-            <div className="flex justify-end">{cancelButton}</div>
           </>
         ) : null}
       </div>
@@ -1016,12 +1053,12 @@ function ClaudeLoginRow({ account, state, loginBusy, headSignIn = false, inRow =
   if (login && login.result?.status === "failure") {
     return (
       <div ref={rowRef} tabIndex={-1} role="alert" className={`flex items-center gap-2 ${pad} focus-visible:outline-none`}>
-        <span className="min-w-0 flex-1 text-[10.5px] font-semibold text-danger">{claudeLoginErrorText(t, login.result.code)}</span>
+        <span className={`min-w-0 flex-1 font-semibold text-danger ${rowSizes.loginError}`}>{claudeLoginErrorText(t, login.result.code)}</span>
         <button
           type="button"
           onClick={() => activate(() => void state.retryLogin(account.id))}
           disabled={busy || loginBusy}
-          className="inline-flex min-h-[44px] shrink-0 items-center rounded-[7px] border border-border bg-canvas px-2 py-0.5 text-[11px] font-semibold hover:bg-sunken disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:min-h-6"
+          className={`inline-flex min-h-[44px] shrink-0 items-center rounded-[7px] border border-border bg-canvas px-2 py-0.5 font-semibold hover:bg-sunken disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:min-h-6 ${rowSizes.loginText}`}
         >
           {t("accounts.retry")}
         </button>
@@ -1079,37 +1116,37 @@ export function accountSignInPhase(engine: "claude" | "codex", account: AccountO
 }
 
 /**
- * One account's sign-in as this panel draws it, for a row that embeds it: Claude's
- * link, code field and Cancel (or its failure with Retry), Codex's link, device code
- * and Cancel. It draws nothing while {@link accountSignInPhase} is null.
+ * One account's sign-in as this panel draws it, for a row of the setup guide that
+ * embeds it, at that row's scale (`GUIDE`): Claude's link, code field and Cancel (or
+ * its failure with Retry), Codex's link, device code and Cancel. It draws nothing
+ * while {@link accountSignInPhase} is null.
  */
-export function AccountSignInBlock({ state, account, signIn, phone, primary = false }: {
+export function AccountSignInBlock({ state, account, signIn, primary = false }: {
   state: EngineAccountsState;
   account: AccountOption;
   signIn: AccountSignIn;
-  phone: boolean;
   /** Claude's Submit is the surface's one filled button. */
   primary?: boolean;
 }) {
   const { t } = useLocale();
   const engine = state.engine;
-  const s = phone ? PHONE : DESK;
+  const s = GUIDE;
   const loginBusy = engine === "claude" && state.accounts.some((candidate) => candidate.login != null && NONTERMINAL_CLAUDE_LOGIN_PHASES.has(candidate.login.phase));
   const challenge = engine === "codex" ? account.deviceAuth ?? (signIn.challenge?.accountId === account.id ? signIn.challenge.deviceAuth : null) : null;
   return (
-    <PhoneContext.Provider value={phone}>
+    <SizesContext.Provider value={s}>
       {engine === "claude" ? (
         <ClaudeLoginRow key={account.login?.operationId ?? account.id} account={account} state={state} loginBusy={loginBusy} headSignIn inRow primary={primary} />
       ) : challenge ? (
         <DeviceSignInLine account={account} deviceAuth={challenge} onCancel={() => signIn.cancel(account)} />
       ) : account.loginPending ? (
         /* A device sign-in the page did not start itself (a reload, another tab): its link and code were handed to that press only. */
-        <div data-account-signin={account.id} className={`flex items-center gap-x-2 ${s.line} text-muted`}>
+        <div data-account-signin={account.id} className={`flex items-center gap-x-2 leading-snug ${s.loginNote}`}>
           <span className="min-w-0 flex-1">{t("accounts.pendingLogin")}</span>
           <button type="button" data-account-signin-cancel={account.id} onClick={() => signIn.cancel(account)} className={`${quietAction(s)} ${s.edge}`}>{t("mobile2.accounts.cancelSignIn")}</button>
         </div>
       ) : null}
-    </PhoneContext.Provider>
+    </SizesContext.Provider>
   );
 }
 

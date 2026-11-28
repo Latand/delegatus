@@ -2,7 +2,7 @@
 
 import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { RefreshCw } from "lucide-react";
+import { RectangleGoggles, RefreshCw } from "lucide-react";
 
 import { EngineMark } from "@/components/EngineMark";
 import { CopyButton } from "@/components/feed/CopyButton";
@@ -75,13 +75,15 @@ export function useNarrowRows(): boolean {
   return useSyncExternalStore(subscribeNarrow, narrowNow, () => false);
 }
 
-/** The command a not-installed program shows: the sentence that says where to paste it, then the command and its copy control. */
-export function InstallCommand({ engine, install, sentence }: { engine: string; install: { command: string; segments: readonly string[] }; sentence: string }) {
+/** The command a not-installed program shows, with its copy control. A surface that says nowhere else where the command
+    is pasted (the sidebar footer, the phone's accounts screen) leads it with that sentence; the setup guide says it once
+    for the step. */
+export function InstallCommand({ engine, install, sentence }: { engine: string; install: { command: string; segments: readonly string[] }; sentence?: string }) {
   const { t } = useLocale();
   const { command, segments } = install;
   return (
     <div data-onboarding-install={engine} className="flex min-w-0 flex-col gap-1.5">
-      <p className="text-ui text-secondary">{sentence}</p>
+      {sentence ? <p className="text-ui text-secondary">{sentence}</p> : null}
       <div className="flex min-w-0 items-center gap-1">
         {/* Breaks only after the flags and after the slashes; the copied text is the whole command. */}
         <code data-onboarding-install-command="" className="min-w-0 rounded-[6px] bg-sunken px-2 py-1 font-mono text-ui text-primary">
@@ -234,9 +236,16 @@ export function StateLine({ label, state }: { label: string; state: ProgramState
   );
 }
 
-/** Copilot has no mark in `EngineMark`, whose fallback is a dot that reads as a second status; its slot stays empty so the names line up. */
+/** Copilot has no mark in `EngineMark`, whose fallback is a dot, and in a row whose state is a dot a second one reads as
+    a status: Copilot's own tint is the green of "Connected". So its slot holds goggles, in the neutral ink `EngineMark`
+    gives an engine it has no mark for: an outline beside Claude's spark, Codex's disc and Antigravity's arch. */
 export function ProgramMark({ program }: { program: ProgramId }) {
-  return program === "copilot" ? <span aria-hidden data-program-mark-slot="" className="block h-[18px] w-[18px] shrink-0" /> : <EngineMark engine={program} size={18} />;
+  if (program !== "copilot") return <EngineMark engine={program} size={18} />;
+  return (
+    <span aria-hidden data-engine-mark="copilot" className="inline-grid h-[18px] w-[18px] shrink-0 place-items-center text-muted">
+      <RectangleGoggles className="h-[18px] w-[18px]" strokeWidth={1.75} />
+    </span>
+  );
 }
 
 /** The head of a program's row: the mark, the name and, under it, the state line. A row still loading holds its place.

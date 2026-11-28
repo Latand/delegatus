@@ -45925,6 +45925,11 @@ describe("first-run guide: variant 1 on the real components", () => {
     antigravity: { version: "1.5.17", path: "~/.local/bin/agy" },
     copilot: { version: "1.0.87", path: "~/.bun/bin/copilot" },
   };
+  /* The two ways the guide names the computer its commands run on (design §12.3, "This computer"). */
+  const MACHINE: Record<Lang, { here: string; host: string }> = {
+    en: { here: "on this computer", host: "on the computer running Delegatus" },
+    uk: { here: "на цьому комп’ютері", host: "на комп’ютері, де працює Delegatus" },
+  };
   /* The states of onboarding v2, slice 1. */
   const SLICE_1 = (token: string) => token.startsWith("first-visit") || token === "orchestrator-no-engine";
   /* The states of slice 2: the Accounts rows and the welcome. */
@@ -46201,9 +46206,15 @@ describe("first-run guide: variant 1 on the real components", () => {
   /* The program rows of the Accounts step, or of the welcome: which programs they are, every button the guide shows,
      and what is wrong with a row. A row carries one status dot and its state in words; an account under it carries one
      dot, and words beside any dot that is not green. A dot stands before its words, on their line. Under a finger
-     every control is a 44 px target. */
-  const PROGRAM_ROWS = (args: { coarse: boolean }) => {
-    const out = { programs: [] as string[], problems: [] as string[], buttons: [] as Array<{ text: string; filled: boolean; inRow: boolean }>, states: [] as string[] };
+     every control is a 44 px target. Every row leads with a mark of one size in one column; no words in a row are set
+     under 12 px, a sign-in block's among them; an empty field shows its whole placeholder; and the readings say how
+     often the step names "Check again" and by which words the guide names the computer. */
+  const PROGRAM_ROWS = (args: { coarse: boolean; recheck: string; here: string; host: string }) => {
+    const out = {
+      programs: [] as string[], problems: [] as string[], buttons: [] as Array<{ text: string; filled: boolean; inRow: boolean }>, states: [] as string[],
+      marks: [] as string[], smallest: null as number | null, placeholders: [] as Array<{ text: string; needs: number; has: number }>,
+      recheckNamed: { step: 0, rows: 0 }, machine: { here: false, host: false },
+    };
     const dialog = document.querySelector("[data-onboarding-dialog]");
     if (!dialog) { out.problems.push("the guide is not open"); return out; }
     const rows = [...dialog.querySelectorAll<HTMLElement>("[data-onboarding-programs] > li")];
@@ -46239,6 +46250,70 @@ describe("first-run guide: variant 1 on the real components", () => {
       const box = control.getBoundingClientRect();
       if (box.width && box.height && Math.min(box.width, box.height) < 43.5) out.problems.push(`a target under 44 px: «${(control.textContent || control.getAttribute("aria-label") || control.getAttribute("placeholder") || "").trim().slice(0, 30)}» ${Math.round(box.width)}×${Math.round(box.height)}`);
     }
+    /* The mark column: every row draws a mark, all of one size, all starting at one edge. */
+    const marks = rows.map((row) => {
+      const mark = row.querySelector<HTMLElement>("[data-engine-mark]");
+      const drawn = mark?.querySelector("svg")?.getBoundingClientRect();
+      const box = mark?.getBoundingClientRect();
+      return { name: row.getAttribute("data-onboarding-engine") ?? "", box: box && drawn && drawn.width > 1 && drawn.height > 1 ? box : null };
+    });
+    out.marks = marks.map((mark) => mark.box ? `${mark.name}: ${Math.round(mark.box.width)}×${Math.round(mark.box.height)} at ${Math.round(mark.box.left * 10) / 10}` : `${mark.name}: none`);
+    for (const mark of marks) {
+      if (!mark.box) { out.problems.push(`${mark.name}: the row draws no mark`); continue; }
+      const first = marks.find((other) => other.box)!.box!;
+      if (Math.abs(mark.box.left - first.left) > 0.5 || Math.abs(mark.box.width - first.width) > 0.5 || Math.abs(mark.box.height - first.height) > 0.5) out.problems.push(`${mark.name}: its mark is ${Math.round(mark.box.width)}×${Math.round(mark.box.height)} at ${Math.round(mark.box.left)}px, the first row's ${Math.round(first.width)}×${Math.round(first.height)} at ${Math.round(first.left)}px`);
+    }
+    /* The smallest type a row draws, from the text nodes that take up room, and from each field. */
+    const size = (px: string) => Math.round(Number.parseFloat(px) * 10) / 10;
+    const small = new Map<string, number>();
+    for (const list of dialog.querySelectorAll<HTMLElement>("[data-onboarding-programs]")) {
+      const walker = document.createTreeWalker(list, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const text = (node.textContent ?? "").trim();
+        const parent = node.parentElement;
+        if (!text || !parent || parent.closest("[data-settings-dot-popover]")) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        if (![...range.getClientRects()].some((rect) => rect.width > 0.5 && rect.height > 0.5)) continue;
+        const px = size(getComputedStyle(parent).fontSize);
+        out.smallest = out.smallest === null ? px : Math.min(out.smallest, px);
+        if (px < 12) small.set(text.slice(0, 40), px);
+      }
+      for (const field of list.querySelectorAll<HTMLInputElement>("input")) {
+        for (const px of [size(getComputedStyle(field).fontSize), size(getComputedStyle(field, "::placeholder").fontSize)]) {
+          out.smallest = out.smallest === null ? px : Math.min(out.smallest, px);
+          if (px < 12) small.set(`field «${field.placeholder.slice(0, 30)}»`, px);
+        }
+      }
+    }
+    for (const [text, px] of small) out.problems.push(`«${text}» is set at ${px}px, under the rows' 12 px`);
+    /* An empty field's placeholder against the room the field has for it: the placeholder's own text range, set in the
+       placeholder's own face. */
+    for (const field of dialog.querySelectorAll<HTMLInputElement>("[data-onboarding-body] input[placeholder]")) {
+      if (field.value || !field.placeholder || !field.getClientRects().length) continue;
+      const own = getComputedStyle(field);
+      const shown = getComputedStyle(field, "::placeholder");
+      const probe = document.createElement("span");
+      probe.textContent = field.placeholder;
+      probe.style.cssText = "position:fixed;left:0;top:0;visibility:hidden;white-space:pre";
+      probe.style.font = shown.font;
+      probe.style.letterSpacing = shown.letterSpacing;
+      document.body.append(probe);
+      const range = document.createRange();
+      range.selectNodeContents(probe);
+      const needs = range.getBoundingClientRect().width;
+      probe.remove();
+      const has = field.clientWidth - Number.parseFloat(own.paddingLeft) - Number.parseFloat(own.paddingRight);
+      out.placeholders.push({ text: field.placeholder, needs: Math.round(needs * 10) / 10, has: Math.round(has * 10) / 10 });
+      if (needs > has + 0.5) out.problems.push(`the field cuts its placeholder «${field.placeholder}»: ${Math.round(needs)}px of words in ${Math.round(has)}px`);
+    }
+    /* How often the step names its "Check again" (the button is one), and how often a row does. */
+    const flat = (node: Element | null) => (node instanceof HTMLElement ? node.innerText : "").replaceAll("\u00a0", " ").replace(/\s+/g, " ");
+    const times = (text: string, part: string) => text.split(part).length - 1;
+    out.recheckNamed = { step: times(flat(dialog.querySelector("[data-onboarding-accounts-step]")), args.recheck), rows: times(flat(dialog.querySelector("[data-onboarding-accounts-step] [data-onboarding-programs]")), args.recheck) };
+    /* By which words the open guide names the computer. */
+    const all = flat(dialog);
+    out.machine = { here: all.includes(args.here), host: all.includes(args.host) };
     return out;
   };
 
@@ -46292,15 +46367,17 @@ describe("first-run guide: variant 1 on the real components", () => {
     /* Slice 2. Every Accounts frame is about its heading, its lead and the footer's button, then the rows that carry the state. */
     const row = (program: string) => `[data-onboarding-programs] > [data-onboarding-engine="${program}"]`;
     const head = ["[data-onboarding-accounts-step] h2", "[data-onboarding-accounts-lead]", "[data-onboarding-primary]"];
+    /* Where a row shows a command to paste, the sentence under the lead that says where to paste it and what to press. */
+    const recheck = ["[data-onboarding-recheck]", "[data-onboarding-recheck-hint]"];
     if (token === "engines-both") return [...head, row("claude"), row("codex"), row("antigravity"), row("copilot")];
-    if (token === "engines-claude-only") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity"), row("copilot")];
+    if (token === "engines-claude-only") return [...head, ...recheck, row("claude"), row("codex"), row("antigravity"), row("copilot")];
     if (token === "engines-codex-only") return [...head, row("claude"), row("codex")];
     if (token === "engines-signed-out") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity"), row("copilot")];
-    if (token === "engines-no-cli") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity"), row("copilot")];
+    if (token === "engines-no-cli") return [...head, ...recheck, row("claude"), row("codex"), row("antigravity"), row("copilot")];
     if (token === "accounts-signing-in") return [...head, row("claude"), row("codex")];
     if (token === "accounts-several") return [...head, row("claude"), row("codex")];
     if (token === "accounts-terminal") return [...head, "[data-onboarding-recheck]", row("antigravity"), row("copilot")];
-    if (token === "accounts-windows") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity")];
+    if (token === "accounts-windows") return [...head, ...recheck, row("claude"), row("codex"), row("antigravity")];
     if (token.startsWith("welcome-")) return ["[data-onboarding-welcome] h2", "[data-onboarding-welcome] h2 + p", "[data-onboarding-welcome-programs]", "[data-onboarding-welcome] [data-onboarding-programs]", "[data-onboarding-welcome-question]", "[data-onboarding-welcome-accounts]", ...(token === "welcome-found" ? ["[data-onboarding-welcome-continue]"] : [])];
     if (token === "orchestrator-one-press") return ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-orchestrator-create]"];
     if (token === "orchestrator-claude-only") return ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-orchestrator-roles]", "[data-onboarding-orchestrator-create]"];
@@ -46512,7 +46589,8 @@ describe("first-run guide: variant 1 on the real components", () => {
           }
           let slice2: Record<string, unknown> | null = null;
           if (SLICE_2(spec.token)) {
-            const rows = await page.evaluate(PROGRAM_ROWS, { coarse: phone });
+            const machine = MACHINE[lang];
+            const rows = await page.evaluate(PROGRAM_ROWS, { coarse: phone, recheck: translate(lang, "onboarding.engines.recheck"), here: machine.here, host: machine.host });
             slice2 = { rows };
             const listed = welcome ? PROGRAM_IDS.filter((program) => program !== "copilot") : [...PROGRAM_IDS];
             if (rows.programs.join("|") !== listed.join("|")) failures.push(`${name}: the rows are ${rows.programs.join(", ")} and the program list is ${listed.join(", ")}`);
@@ -46524,6 +46602,13 @@ describe("first-run guide: variant 1 on the real components", () => {
             const owed = !["engines-both", "accounts-several"].includes(spec.token);
             if (!welcome && owed !== (rechecks.length === 1)) failures.push(`${name}: ${rechecks.length} Check again buttons where ${owed ? "one is" : "none is"} owed`);
             if (welcome && rechecks.length) failures.push(`${name}: the welcome offers Check again`);
+            /* The step names the button twice where it stands: on the button, and in the one sentence that says when to
+               press it. That sentence stands under the lead while a row shows a command to paste, and then no row says it. */
+            const hinted = (await page.locator("[data-onboarding-recheck-hint]").count()) > 0;
+            if (!welcome && (rows.recheckNamed.step !== (owed ? 2 : 0) || (hinted && rows.recheckNamed.rows))) failures.push(`${name}: the step names Check again ${rows.recheckNamed.step} times, ${rows.recheckNamed.rows} of them in a row${hinted ? " under a sentence that already says it" : ""}; ${owed ? "the button and one sentence are" : "nothing is"} owed`);
+            /* One name for the computer in a frame: "this computer" in a browser on it, and on a phone the computer running Delegatus. */
+            if (rows.machine.here && rows.machine.host) failures.push(`${name}: the guide names the computer two ways, «${machine.here}» and «${machine.host}»`);
+            if (phone ? rows.machine.here : rows.machine.host) failures.push(`${name}: at ${width} px the guide says «${phone ? machine.here : machine.host}»`);
             /* One filled button, or none where the state waits on something outside the page. */
             const filledOwed: Record<string, string | null> = {
               "engines-both": "onboarding.continue", "engines-claude-only": "onboarding.continue", "engines-codex-only": "onboarding.continue",

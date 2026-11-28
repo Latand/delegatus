@@ -10,7 +10,6 @@ import { DotNotePlace, InstallCommand, ProgramHead, RowDot, TONE_INK, useNarrowR
 import { formatResetClock } from "@/components/rateLimit";
 import type { DotTone } from "@/components/settings/StatusDot";
 import { NONTERMINAL_CLAUDE_LOGIN_PHASES, type AccountOption, type EngineAccountsState } from "@/hooks/useEngineAccounts";
-import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { agentInstallCommand, type HostPlatform } from "@/lib/onboarding/agentInstallCommands";
 
@@ -24,7 +23,9 @@ import { agentInstallCommand, type HostPlatform } from "@/lib/onboarding/agentIn
  * unfold as a list under its row, with "Add an account" last. Antigravity
  * shows its terminal sign-in and "Check sign-in", Copilot one sentence. A
  * program that is not installed shows its command to copy. One "Check again"
- * stands beside the step's heading and looks for all four.
+ * stands beside the step's heading and looks for all four, and the step says
+ * once when to press it: under its lead while a row shows a command to paste,
+ * otherwise at the end of Copilot's sentence, the one row that then waits.
  */
 
 export type CliPresence = "found" | "missing" | null;
@@ -194,7 +195,7 @@ function AddAccountAction({ program, disabled, onClick }: { program: ProgramId; 
 }
 
 /** One account among several: its dot leads its name and plan, and a dot that is not green has its reason in words on a line under the name. */
-function AccountLine({ state, account, now, signIn, phone }: { state: EngineAccountsState; account: AccountOption; now: number; signIn: ReturnType<typeof useAccountSignIn>; phone: boolean }) {
+function AccountLine({ state, account, now, signIn }: { state: EngineAccountsState; account: AccountOption; now: number; signIn: ReturnType<typeof useAccountSignIn> }) {
   const { t } = useLocale();
   const engine = state.engine;
   const connected = accountConnected(account);
@@ -234,13 +235,13 @@ function AccountLine({ state, account, now, signIn, phone }: { state: EngineAcco
           </span>
         ) : null}
       </div>
-      {phase ? <div className="pl-[12.5px] max-sm:pl-0"><AccountSignInBlock state={state} account={account} signIn={signIn} phone={phone} /></div> : null}
+      {phase ? <div className="pl-[12.5px] max-sm:pl-0"><AccountSignInBlock state={state} account={account} signIn={signIn} /></div> : null}
     </li>
   );
 }
 
 /** A Claude Code or Codex row over the engine's account store. */
-function AccountsRow({ state, cli, install, now, platform, primary, lead, phone, stacked }: {
+function AccountsRow({ state, cli, install, now, platform, primary, lead, stacked }: {
   state: EngineAccountsState;
   cli: CliPresence;
   /** Where the program's command was found and its version, for the dot's popover. */
@@ -251,7 +252,6 @@ function AccountsRow({ state, cli, install, now, platform, primary, lead, phone,
   primary: boolean;
   /** No agent is signed in yet, so a code awaited here holds the step's one filled button. */
   lead: boolean;
-  phone: boolean;
   /** The card is narrow: the row's action stands under its head. */
   stacked: boolean;
 }) {
@@ -275,7 +275,7 @@ function AccountsRow({ state, cli, install, now, platform, primary, lead, phone,
   let action: ReactNode = null;
   let body: ReactNode = null;
   if (kind === "missing") {
-    body = <InstallCommand engine={engine} install={agentInstallCommand(engine, platform)} sentence={t(platform === "win32" ? "onboarding.engines.pastePowerShell" : "onboarding.engines.pasteTerminal")} />;
+    body = <InstallCommand engine={engine} install={agentInstallCommand(engine, platform)} />;
   } else if (kind === "unsupported") {
     body = <p className="text-ui text-secondary">{t("onboarding.engines.needsWslHelp")}</p>;
   } else if (kind === "signed-out") {
@@ -287,9 +287,9 @@ function AccountsRow({ state, cli, install, now, platform, primary, lead, phone,
     } else if (!failed && accountSignInAvailable(engine, only)) {
       action = <button type="button" data-onboarding-sign-in={only.id} data-onboarding-row-action="" aria-label={t("mobile2.accounts.signInAria", { label: only.label })} disabled={busy} onClick={() => signIn.start(only)} className={`${BUTTON} ${face}`}>{t("onboarding.engines.signIn")}</button>;
     }
-    body = failed ? <AccountSignInBlock state={state} account={only} signIn={signIn} phone={phone} /> : form;
+    body = failed ? <AccountSignInBlock state={state} account={only} signIn={signIn} /> : form;
   } else if (kind === "signing-in" && only) {
-    body = <AccountSignInBlock state={state} account={only} signIn={signIn} phone={phone} primary={lead} />;
+    body = <AccountSignInBlock state={state} account={only} signIn={signIn} primary={lead} />;
   } else if (kind === "connected") {
     action = adding ? null : add;
     body = form;
@@ -297,7 +297,7 @@ function AccountsRow({ state, cli, install, now, platform, primary, lead, phone,
     body = (
       <>
         <ul data-onboarding-accounts={engine} className="flex flex-col">
-          {state.accounts.map((account) => <AccountLine key={account.id} state={state} account={account} now={now} signIn={signIn} phone={phone} />)}
+          {state.accounts.map((account) => <AccountLine key={account.id} state={state} account={account} now={now} signIn={signIn} />)}
         </ul>
         {form ?? <div>{add}</div>}
       </>
@@ -318,7 +318,7 @@ function AntigravityRow({ agy, cli, install, platform, onHost }: { agy: Antigrav
   return (
     <ProgramRow program="antigravity" kind={state} words={antigravityRowWords(agy, cli, t, install, platform)}>
       {state === "missing" ? (
-        <InstallCommand engine="antigravity" install={agentInstallCommand("antigravity", platform)} sentence={t(platform === "win32" ? "onboarding.engines.pastePowerShell" : "onboarding.engines.pasteTerminal")} />
+        <InstallCommand engine="antigravity" install={agentInstallCommand("antigravity", platform)} />
       ) : state === "signed-out" || state === "unknown" ? <AntigravitySignIn agy={agy} onHost={onHost} /> : null}
     </ProgramRow>
   );
@@ -333,9 +333,12 @@ function copilotKind(accounts: CopilotAccounts): CopilotKind {
   return copilotSignedIn(body) ? "connected" : "signed-out";
 }
 
-/** Copilot's row: the guide starts no install and no sign-in for it, so each state that waits holds one sentence and no button. */
-function CopilotRow({ accounts, install, onHost }: { accounts: CopilotAccounts; install?: ProgramInstall; onHost: boolean }) {
+/** Copilot's row: the guide starts no install and no sign-in for it, so each state that waits says what to do in its
+    terminal and holds no button. `recheckSaid`: the step already says, under its lead, what to press afterwards;
+    otherwise this row is the one that says it. */
+function CopilotRow({ accounts, install, onHost, recheckSaid }: { accounts: CopilotAccounts; install?: ProgramInstall; onHost: boolean; recheckSaid: boolean }) {
   const { t } = useLocale();
+  const then = recheckSaid ? "" : ` ${t("onboarding.engines.thenRecheck")}`;
   const kind = copilotKind(accounts);
   const signedIn = copilotSignedIn(accounts.body);
   const found = installNote(install, t);
@@ -345,8 +348,8 @@ function CopilotRow({ accounts, install, onHost }: { accounts: CopilotAccounts; 
         : { words: t("onboarding.engines.signedOut"), tone: "warn", ...(found !== null ? { note: found } : restated(t("onboarding.engines.note.copilotSignedOut"))) };
   return (
     <ProgramRow program="copilot" kind={kind} words={words}>
-      {kind === "missing" ? <p data-onboarding-copilot-manual="" className="text-ui text-secondary">{t("onboarding.engines.copilotInstall")}</p>
-        : kind === "signed-out" ? <p data-onboarding-copilot-manual="" className="text-ui text-secondary">{t(onHost ? "onboarding.engines.copilotSignInHere" : "onboarding.engines.copilotSignInHost")}</p> : null}
+      {kind === "missing" ? <p data-onboarding-copilot-manual="" className="text-ui text-secondary">{t("onboarding.engines.copilotInstall")}{then}</p>
+        : kind === "signed-out" ? <p data-onboarding-copilot-manual="" className="text-ui text-secondary">{t(onHost ? "onboarding.engines.copilotSignInHere" : "onboarding.engines.copilotSignInHost")}{then}</p> : null}
     </ProgramRow>
   );
 }
@@ -383,7 +386,6 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, no
   onRecheck: () => unknown;
 }) {
   const { t } = useLocale();
-  const phone = useIsMobile();
   const stacked = useNarrowRows();
   const onHost = useOnHost();
   /* Read at the step's level: the one "Check again" looks for all four programs, Copilot among them. */
@@ -403,6 +405,13 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, no
   /* The button stands there while a program can still be installed by hand, and while Copilot waits for a sign-in made in its own terminal. */
   const offersRecheck = cli.claude === "missing" || cli.codex === "missing" || agyCli === "missing" || copilotState === "missing" || copilotState === "signed-out";
   const recheckAll = () => Promise.all([onRecheck(), copilot.load(), antigravity.reload()]);
+  /* When to press it is said once for the step. While a row shows a command to paste, one sentence under the lead says
+     it for every row, naming the shell and the computer by the rule the welcome and the other rows follow ("this
+     computer" only in a browser on the computer that runs Delegatus). Otherwise Copilot's row says it. */
+  const pastes = accountsRowKind(claude, cli.claude, platform, false) === "missing" || accountsRowKind(codex, cli.codex, platform, false) === "missing" || agyCli === "missing";
+  const pasteHint = !pastes ? null
+    : platform === "win32" ? (onHost ? "onboarding.engines.recheckHint.powerShellHere" : "onboarding.engines.recheckHint.powerShellHost")
+      : onHost ? "onboarding.engines.recheckHint.pasteHere" : "onboarding.engines.recheckHint.pasteHost";
   return (
     <div data-onboarding-accounts-step="" className="flex flex-col gap-3">
       <div>
@@ -411,12 +420,13 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, no
           {offersRecheck ? <RecheckAll onClick={recheckAll} /> : null}
         </div>
         <p data-onboarding-accounts-lead="" className="mt-2 text-body leading-[1.45] text-secondary">{t("onboarding.engines.lead")}</p>
+        {pasteHint ? <p data-onboarding-recheck-hint="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t(pasteHint)}</p> : null}
       </div>
       <ul data-onboarding-programs="" className="flex flex-col divide-y divide-border rounded-[12px] border border-border bg-card">
-        <AccountsRow state={claude} cli={cli.claude} install={installs.claude} now={now} platform={platform} primary={next === "claude"} lead={lead} phone={phone} stacked={stacked} />
-        <AccountsRow state={codex} cli={cli.codex} install={installs.codex} now={now} platform={platform} primary={next === "codex"} lead={lead} phone={phone} stacked={stacked} />
+        <AccountsRow state={claude} cli={cli.claude} install={installs.claude} now={now} platform={platform} primary={next === "claude"} lead={lead} stacked={stacked} />
+        <AccountsRow state={codex} cli={cli.codex} install={installs.codex} now={now} platform={platform} primary={next === "codex"} lead={lead} stacked={stacked} />
         <AntigravityRow agy={antigravity} cli={agyCli} install={installs.antigravity} platform={platform} onHost={onHost} />
-        <CopilotRow accounts={copilot} install={installs.copilot} onHost={onHost} />
+        <CopilotRow accounts={copilot} install={installs.copilot} onHost={onHost} recheckSaid={pastes} />
       </ul>
     </div>
   );
