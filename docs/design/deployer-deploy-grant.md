@@ -286,8 +286,8 @@ launch:
    project, when known, equals `grant.project`. Otherwise the existing
    `deploy_foreign_project` or `deploy_cross_project` refusal applies.
 8. The requested revision, at least 7 hex characters, is a prefix of
-   `grant.revision`. Otherwise: reason `revision`. A unique prefix of the
-   approved commit can resolve only to that commit.
+   `grant.revision`. Otherwise: reason `revision`. The binding sends the full
+   approved SHA to deployment admission.
 9. The proactive-task fence runs for the deployer's conversation, as it runs
    for the seat today (`src/lib/mcp/bindings.ts:4106-4108`).
 
@@ -297,7 +297,7 @@ that retires or expires mid-call is therefore refused before anything is
 sent. Everything after authority stays as it is: the capability probe, the
 admission fence, reconciliation, the receipt replay and the POST with the
 `mcp` tag and no agent capability (`src/lib/mcp/bindings.ts:4220-4237`). Each
-call does one indexed receipt read, so no hot path changes.
+authority check uses an indexed lookup for the caller's launch receipts.
 
 ### 3.4 Attribution
 

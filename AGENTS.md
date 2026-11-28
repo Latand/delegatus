@@ -364,6 +364,13 @@ resolved loopback address, and refuses redirects. Keep secrets inside that
 process and out of arguments and output. Tests run the real command against an
 isolated port-0 server; never use a live installation for a regression test.
 
+The operator runs `scripts/rebuild.sh` from the terminal. A deployer launched
+through Delegatus by the project seat or the operator's own session with
+`confirm: "deploy"` uses `deploy_exact_sha` for the SHA approved at launch.
+That confirmation authorizes the deployment for the life of the launch, up to
+six hours. The deployer polls `deployment_status` for the result and keeps its
+launch environment pointed at its isolated state.
+
 A Deployer working on a Delegatus checkout install reads `docs/deploy-checkout.md`
 and runs the committed `scripts/deploy-checkout.py` procedure with its private
 plan: preflight first, then its detached start after approval; it writes no
