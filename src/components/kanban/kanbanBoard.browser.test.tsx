@@ -21394,6 +21394,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               await page.locator(`[data-spend="${id}"]`).hover();
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
               const middle = await covered(page, id);
+              await page.screenshot({ path: path.join(out, `${label}-${id}-mid-board.png`) });
               /* No control of the tab row, a column header, or the card itself (title, buttons, state button, stage chips) is covered, whatever the shape,
                  and neither is the seat or the card's title and state words. A neighbour card's buttons rank right after the chrome and are recorded in the
                  readings: a card's neighbours stand in every place the popover can take beside its card, so they are not asserted. */
@@ -21416,6 +21417,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               await page.locator(`[data-spend="${id}"]`).hover();
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
               const under = await covered(page, id);
+              await page.screenshot({ path: path.join(out, `${label}-${id}-under-header.png`) });
               noControls("under the column header", under);
               if (JSON.stringify(under.lines) !== JSON.stringify(middle.lines)) failures.push(`${label} ${id} (under the column header): the popover's lines changed`);
               await page.mouse.move(0, 0);
