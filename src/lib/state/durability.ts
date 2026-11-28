@@ -1149,7 +1149,7 @@ export function backupsDue(stateDirectory: string, lastRevisions: ReadonlyMap<st
 export interface BackupWorkerRequest {
   stateDirectory: string;
   lastRevisions: [string, string][];
-  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery";
+  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery" | "waiting-form-refs";
   fence?: Pick<HotStateAuthority, "epoch" | "releaseRevision">;
   revision?: string;
   owner?: import("@/lib/processIdentity").ProcessIdentity;
@@ -1161,6 +1161,7 @@ export interface BackupWorkerResponse {
   recoveryFailure?: string;
   worktreeRecoveryFinished?: true;
   worktreeRecovery?: { folded: number; leftAlone: number };
+  waitingFormRefsFinished?: true;
   checkpoint?: import("./hotStateAuthority").HotStateCheckpoint["revisions"];
   checkpointFailure?: string;
 }
@@ -1300,6 +1301,12 @@ export async function recoverWorktreesInWorker(stateDirectory: string, signal: A
   return recovery;
 }
 
+export async function migrateWaitingFormRefsInWorker(stateDirectory: string, signal: AbortSignal): Promise<void> {
+  assertStateStartupMutation(stateDirectory, "Waiting form reference migration");
+  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "waiting-form-refs" }, { signal });
+  if (response.waitingFormRefsFinished !== true) throw new Error("the Waiting form reference migration worker returned no verdict");
+}
+
 async function runDurabilityWorker(
   request: BackupWorkerRequest,
   options: {
@@ -1317,7 +1324,7 @@ async function runDurabilityWorker(
   options.signal?.throwIfAborted();
   // Readiness waits for the activation verdict, so that worker inherits the
   // Viewer's scheduling priority. Background backups can yield CPU.
-  const useNice = request.operation !== "activation" && fs.existsSync("/usr/bin/nice");
+  const useNice = request.operation !== "activation" && request.operation !== "waiting-form-refs" && fs.existsSync("/usr/bin/nice");
   const timeoutMs = Math.min(options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS,
     options.deadline === undefined ? Infinity : Math.floor(options.deadline - performance.now()));
   if (timeoutMs <= 0) throw new DurabilityWorkerTimeoutError("hot-state checkpoint exhausted its quiescence deadline before launch");

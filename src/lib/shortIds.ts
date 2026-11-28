@@ -14,7 +14,8 @@ function parts(value: string): { tag: string; hash: string } | null {
 
 export function shortId(value: string): string {
   const parsed = parts(value);
-  return parsed ? parsed.tag + parsed.hash.slice(0, SHORT_ID_CHARS) : value;
+  // Form IDs are copied into exact references such as Waiting holds.
+  return parsed && parsed.tag.toLowerCase() !== "pr_" ? parsed.tag + parsed.hash.slice(0, SHORT_ID_CHARS) : value;
 }
 
 export function matchesShortId(full: string, given: string): boolean {
@@ -34,7 +35,7 @@ export function resolveShortId(candidates: Iterable<string>, given: string): Sho
 }
 
 export function shortenHashesInText(text: string): string {
-  return text.replace(/(?<![\w/])(?:(?:repo-|dir-|pr_|evt_|rpt_|task-legacy:|roles-\d+-)[a-f0-9]{20,64}|[a-f0-9]{64}|[a-f0-9]{40})(?![\w/])/gi, shortId);
+  return text.replace(/(?<![\w/])(?:(?:repo-|dir-|evt_|rpt_|task-legacy:|roles-\d+-)[a-f0-9]{20,64}|[a-f0-9]{64}|[a-f0-9]{40})(?![\w/])/gi, shortId);
 }
 
 const authored = new Set(["text", "details", "body", "prompt", "spec", "summary", "findings", "snippet", "content", "comment", "answer", "title", "task", "clientRequestId", "idempotencyKey",
@@ -47,8 +48,6 @@ export function shortIdsInAnswer<T>(payload: T): T {
   const visit = (value: unknown, key = ""): unknown => {
     if (typeof value === "string" && key === "label" && /^(Yes, publish report |Так, публікуй звіт )/.test(value)) return shortenHashesInText(value);
     if (typeof value === "string" && key === "url") return value
-      .replace(/(prototype=)(pr_[a-f0-9]{32})/gi, (_all, prefix: string, id: string) => prefix + shortId(id))
-      .replace(/(\/prototypes\/)(pr_[a-f0-9]{32})/gi, (_all, prefix: string, id: string) => prefix + shortId(id))
       .replace(/(media=)([a-f0-9]{64})/gi, (_all, prefix: string, id: string) => prefix + shortId(id))
       .replace(/(\/video\/)([a-f0-9]{64})/gi, (_all, prefix: string, id: string) => prefix + shortId(id));
     if (typeof value === "string") return authored.has(key) ? value : status.has(key) ? shortenHashesInText(value) : shortId(value);
