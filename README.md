@@ -127,8 +127,8 @@ change, another reviews it, and the builder fixes what the review found. The pip
 request open for you to merge, or merged for you once you turn on **Merge when
 the review passes**. The orchestrator files a short report each time a piece
 lands, and the task's card says so when it needs a decision from you. Pipeline
-stages run on Claude Code or Codex, on your own accounts; you and the
-orchestrator can also start single agents, Copilot included.
+stages run on Claude Code, Codex or Antigravity, on your own accounts; you and
+the orchestrator can also start single agents, Copilot included.
 [Core concepts](docs/guide/concepts.md) explains each part.
 
 ### The orchestrator
@@ -178,10 +178,12 @@ one search across all of them.
 
 ![A Claude Code conversation: an edit shown as a diff, a test run with its output, and the answer](docs/media/readme/conversation.svg)
 
-Each account shows its five-hour, weekly and per-model limits.
+Each account shows the limits its engine reports: five-hour and weekly for
+Claude and Codex, plus per-model windows for Claude, and a five-hour window
+only for Antigravity.
 
 <p align="center">
-  <img src="docs/media/readme/accounts.svg" width="343" alt="Claude accounts with their five-hour, weekly and per-model limits">
+  <img src="docs/media/readme/accounts.svg" width="343" alt="Claude accounts with their five-hour, weekly and per-model limits (Codex shows five-hour and weekly, Antigravity a five-hour window only)">
 </p>
 
 More: [Conversations](docs/guide/interface.md#conversations) ·
@@ -262,9 +264,13 @@ usage endpoint requires **Direct Anthropic API calls with my subscription** unde
 existing installations with recorded direct usage keep it on.
 
 Voice Delegatus can run its text turns on a connected ChatGPT plan. Connecting
-is optional and the owner does it in the Keys section. Eligible text turns use
-the connected account's access token on the owner's API-backend call while plan
-billing remains active. If a plan request fails for a reason eligible for
+is optional and the owner does it in the Keys section. The first sign-in
+creates a persistent installation UUID, stored in a private file in the state
+directory and reused on every later sign-in, including the one retry after a
+rejected grant. Delegatus puts it in the sign-in authorization request as
+`ext_agent_host_id`, which your browser sends to OpenAI's sign-in service.
+Eligible text turns use the connected account's access token on the owner's
+API-backend call while plan billing remains active. If a plan request fails for a reason eligible for
 fallback, Delegatus resends that same inference input to the API-key
 endpoint and switches the rest of that call to the key, but only when the call
 still allows it and the API-key budget admits the request; later calls start
