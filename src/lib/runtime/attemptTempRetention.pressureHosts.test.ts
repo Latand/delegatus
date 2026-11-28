@@ -93,9 +93,10 @@ test("real parent and restarted helper reclaim a thousand-root inventory five ti
   const held: string[] = [];
   try {
     const ended = finishedLane(root, new Date(NOW - 2 * 86400_000).toISOString());
-    const live = buildPipeline({ id: "pressure-live", task: "Live pressure fixture", project: "fixture", repoDir: path.join(root, "repo"), state: "running",
+    const live = buildPipeline({ id: "pressure-live", task: "Live pressure fixture", project: "fixture", repoDir: path.join(root, "repo"),
       stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null, effectiveRole: ended.stages[0]!.effectiveRole }],
       srcPath: null, srcConversationId: null, now: "2030-01-19T00:00:00Z" });
+    live.state = "running";
     fs.mkdirSync(path.join(live.repoDir, ".git"), { recursive: true });
     fs.mkdirSync(path.join(live.worktreeDir!, ".git"), { recursive: true });
     live.runs = [{ stageId: "build", attempts: [{ n: 1, state: "running", launchId: "retention-launch", effectiveRole: live.stages[0]!.effectiveRole,
