@@ -50,7 +50,8 @@ const normalizeAttribution = String.raw`render_attribution() {
     return kind ": " name " <" address ">"
   }
   function trailer_line(text) {
-    return text ~ /^[A-Za-z0-9][A-Za-z0-9-]*[ \t]*:[ \t]*[^ \t\r]/ ||
+    return text ~ /^(Refs|Fixes|Closes|Resolves|Reviewed-by|Acked-by|Tested-by|Reported-by|Link)[ \t]*:[ \t]*[^ \t\r]/ ||
+      tolower(text) ~ /^(co-authored-by|signed-off-by)[ \t]*:[ \t]*[^<>]+$/ ||
       text ~ /^\(cherry picked from commit [0-9a-f]+\)[ \t]*$/ || machine_trailer(text)
   }
   function trailer_paragraph(start, finish,    i, continuation) {
@@ -77,7 +78,7 @@ const normalizeAttribution = String.raw`render_attribution() {
     if (footer) {
       while (first>1) {
         previous=first-1
-        while (previous>0 && blank(line[previous])) previous--
+        while (previous>0 && (blank(line[previous]) || index(line[previous], comment_char) == 1)) previous--
         start=previous
         while (start>1 && !blank(line[start-1])) start--
         if (start<=1) break
@@ -98,7 +99,9 @@ const normalizeAttribution = String.raw`render_attribution() {
         candidate=line[i]
         continuation=i+1
         while (continuation<=end && line[continuation] ~ /^[ \t]/) {
-          candidate=candidate " " line[continuation]
+          continuation_text=line[continuation]
+          sub(/^[ \t]+/, "", continuation_text)
+          candidate=candidate " " continuation_text
           continuation++
         }
         canonical=machine_trailer(candidate)
@@ -106,6 +109,15 @@ const normalizeAttribution = String.raw`render_attribution() {
           key=tolower(canonical)
           if ((!enabled && key == managed_key) || seen[key]++) { i=continuation-1; continue }
           print key == managed_key ? managed : canonical
+          i=continuation-1
+          continue
+        }
+        if (candidate ~ /^(Refs|Fixes|Closes|Resolves|Reviewed-by|Acked-by|Tested-by|Reported-by|Link)[ \t]*:/) {
+          key=candidate
+          sub(/[ \t]*:.*/, "", key)
+          value=candidate
+          sub(/^[^:]*:[ \t]*/, "", value)
+          print key ": " value
           i=continuation-1
           continue
         }
@@ -225,9 +237,13 @@ if [ "$hook" = prepare-commit-msg ]; then
   ${committerCheck}
   if picked=$(git rev-parse --verify -q CHERRY_PICK_HEAD); then check_author "$picked"; fi
   normalize_attribution "$1"
+  pending=$(git rev-parse --git-path delegatus-attribution-pending) || refuse
+  printf '%s %s\n' "$PPID" "$(git rev-parse --verify HEAD 2>/dev/null || printf unborn)" > "$pending" || refuse
 fi
 if [ "$hook" = commit-msg ]; then
   normalize_attribution "$1"
+  pending=$(git rev-parse --git-path delegatus-attribution-pending) || refuse
+  printf '%s %s\n' "$PPID" "$(git rev-parse --verify HEAD 2>/dev/null || printf unborn)" > "$pending" || refuse
 fi
 if [ "$hook" = applypatch-msg ]; then
   # git am owns this message hook; amend the mailbox message before commit
@@ -248,6 +264,7 @@ if [ "$hook" = pre-applypatch ]; then
 fi
 if [ "$hook" = reference-transaction ]; then
   if [ "\${1:-}" = prepared ]; then
+    hook_parent=$PPID
     printf '%s\\n' "$input" | while read -r old new ref; do
       case "$ref" in
         refs/heads/*) ;;
@@ -261,10 +278,14 @@ if [ "$hook" = reference-transaction ]; then
       # Git so linked worktrees use their own sequencer. An abort restores an
       # older tip rather than appending a patch, and must remain available.
       applying=$(git rev-parse --git-path rebase-apply/applying) || refuse
-      validate_new=1
-      case "$old" in
-        *[!0]*) if git merge-base --is-ancestor "$new" "$old"; then validate_new=0; fi ;;
-      esac
+      validate_new=0
+      pending=$(git rev-parse --git-path delegatus-attribution-pending) || refuse
+      if [ -f "$pending" ]; then
+        read -r pending_pid pending_head < "$pending" || refuse
+        if [ "$pending_pid" = "$hook_parent" ] && { [ "$pending_head" = "$old" ] || { [ "$pending_head" = unborn ] && [ "\${old#0}" != "$old" ]; }; }; then
+          validate_new=1
+        fi
+      fi
       if [ -f "$applying" ]; then
         check_applied_identity() {
           ${refusal || ":"}
@@ -281,6 +302,7 @@ if [ "$hook" = reference-transaction ]; then
       else
         if [ "$validate_new" = 1 ]; then check_attribution "$new"; fi
       fi
+      if [ "$validate_new" = 1 ]; then rm -f "$pending" || refuse; fi
       case "$old" in *[!0]*) ;; *) continue ;; esac
       git cat-file -e "$old^{commit}" || refuse
       removed=$(git rev-list "$new..$old") || refuse

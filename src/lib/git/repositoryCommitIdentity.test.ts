@@ -343,6 +343,15 @@ test("a running stage applies both attribution toggle directions and preserves b
     const compactManaged = DELEGATUS_COAUTHOR.replace(" <", "<");
     await f.run(["commit", "--allow-empty", "-m", "compact opt-out", "-m", compactManaged], env);
     expect(await f.run(["log", "-1", "--format=%B"])).toBe("compact opt-out");
+    const engine = `Co-Authored-By: Engine <${["no-reply", "tools.example.invalid"].join("@")}>`;
+    await f.run(["commit", "--allow-empty", "--cleanup=verbatim", "-m", "comment opt-out",
+      "-m", `${engine}\n# retained comment\n\n${DELEGATUS_COAUTHOR}`], env);
+    const firstPass = await f.run(["log", "-1", "--format=%B"]);
+    expect(firstPass).toContain(engine);
+    expect(firstPass).toContain("# retained comment");
+    expect(firstPass).not.toContain(DELEGATUS_COAUTHOR);
+    await f.run(["commit", "--amend", "--allow-empty", "--no-edit", "--cleanup=verbatim"], env);
+    expect(await f.run(["log", "-1", "--format=%B"])).toBe(firstPass);
   } finally { f.close(); }
 });
 

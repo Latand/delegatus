@@ -8,6 +8,7 @@ import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
 import { withAgentConfigSandbox } from "@/lib/runtime/agentConfigSandbox";
 import { applyClaudeSpawnPolicy } from "@/lib/agent/spawnPolicy";
 import { DELEGATUS_COAUTHOR, repositoryPublicationSource } from "./repositoryCommitIdentity";
+import { commitMessageFindings } from "../../../scripts/privacy-publication-gate";
 
 test("hooks stay in the shared home across a container-to-host launch and sandbox reapplication", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "guard-shared-home-"));
@@ -180,9 +181,11 @@ test("trailer blocks span metadata paragraphs and validate editor output at the 
     const address = ["no-reply", "tools.example.invalid"].join("@");
     const canonical = `Co-Authored-By: Engine <${address}>`;
     const doubledContinuation = `Co-Authored-By: Engine\n  <<${address}>>`;
+    const base = f.ok(["rev-parse", "HEAD"]);
     f.ok(["commit", "--no-verify", "--allow-empty", "-m", "agent work", "-m", doubledContinuation,
-      "-m", "Refs: test-123", "-m", canonical]);
-    expect(f.ok(["log", "-1", "--format=%B"])).toBe(`agent work\n\n${canonical}\nRefs: test-123`);
+      "-m", "Refs: test-123\n  continued", "-m", canonical]);
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(`agent work\n\n${canonical}\nRefs: test-123 continued`);
+    expect([...commitMessageFindings(f.root, base)]).toEqual([]);
     const before = f.ok(["rev-parse", "HEAD"]);
 
     const editor = path.join(f.root, "fixture-editor");
@@ -198,6 +201,44 @@ test("trailer blocks span metadata paragraphs and validate editor output at the 
     expect(f.ok(["log", "-1", "--format=%(trailers:only)"])).toBe(`${canonical}\n${DELEGATUS_COAUTHOR}`);
     f.ok(["commit", "--amend", "--allow-empty", "--no-edit"], { ...f.env, GIT_EDITOR: editor });
     expect(f.ok(["log", "-1", "--format=%B"])).toBe(committed);
+  } finally { f.close(); }
+});
+
+test("body examples stay attributable while split footer credits normalize", () => {
+  const f = fixture();
+  try {
+    const base = f.ok(["rev-parse", "HEAD"]);
+    const address = ["noreply", "vendor.example.com"].join("@");
+    const engine = `Co-authored-by: Sample Agent <${address}>`;
+    const bodyExample = `Example: literal attribution syntax\n${engine}`;
+    f.ok(["commit", "--allow-empty", "-m", "document attribution", "-m", bodyExample,
+      "-m", "Refs: test-123", "-m", DELEGATUS_COAUTHOR]);
+    const message = f.ok(["log", "-1", "--format=%B"]);
+    expect(message).toContain(bodyExample);
+    expect(message.endsWith(`Refs: test-123\n${DELEGATUS_COAUTHOR}`)).toBe(true);
+    expect(commitMessageFindings(f.root, base).has("email_address")).toBe(true);
+  } finally { f.close(); }
+});
+
+test("ref guard permits historical branch creation and fast-forward but checks an edited commit", () => {
+  const f = fixture();
+  try {
+    f.ok(["checkout", "-q", "-b", "historical"], f.machine);
+    f.ok(["commit", "--allow-empty", "-m", "historical without managed attribution"], f.machine);
+    const historical = f.ok(["rev-parse", "HEAD"]);
+    f.ok(["checkout", "-q", "main"], f.env);
+    expect(f.run(["branch", "historical-tip", historical]).exitCode).toBe(0);
+    f.ok(["merge", "--ff-only", "historical"], f.env);
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(historical);
+
+    f.ok(["commit", "--allow-empty", "-m", "guarded commit for editor test"], f.env);
+    const before = f.ok(["rev-parse", "HEAD"]);
+    const editor = path.join(f.root, "bad-editor");
+    const address = ["no-reply", "tools.example.invalid"].join("@");
+    fs.writeFileSync(editor, `#!/bin/sh\nprintf '%s\\n' 'edited' '' 'Co-Authored-By: Engine <<${address}>>' > "$1"\n`, { mode: 0o700 });
+    const rejected = f.run(["commit", "--no-verify", "--allow-empty", "--amend", "-e", "-m", "placeholder"], { ...f.env, GIT_EDITOR: editor });
+    expect(rejected.exitCode).not.toBe(0);
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
   } finally { f.close(); }
 });
 
