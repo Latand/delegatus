@@ -78,9 +78,10 @@ compatibility raises the major version.
   refusal starts a fresh Codex attempt and the second moves the stage to the
   role's Claude equivalent at Opus. The count covers the stage's earlier
   attempts in the lane. The lane parks when that move cannot run or when the
-  refused attempt's host cannot be stopped. Newer stage activity cancels the
-  relaunch and parks the lane only if the provider notice still applies on that
-  tick; an operator's newer turn continues in the same attempt ([#4520]).
+  refused attempt's host cannot be stopped. When newer activity in the
+  stage, such as an operator's turn, makes a relaunch unsafe, Delegatus cancels
+  it and either lets that turn continue or parks the lane for a decision
+  ([#4520]).
 - **Onboarding.** While the setup dialog is open, the first-run install notice
   sits inside it, and with neither Claude nor Codex able to run, the
   orchestrator step says "Connect Claude or Codex first." with a link to
