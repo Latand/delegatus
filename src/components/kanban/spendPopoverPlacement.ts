@@ -224,7 +224,7 @@ export interface WindowText {
   /** The board's chrome outside the cards and its column headers (the tab row that jumps between columns): ranks before the headers. */
   chrome?: readonly Box[];
   /** Other cards' titles and column headers: these must stay readable. */
-  foreign: readonly Box[];
+  foreign?: readonly Box[];
   /** The rest of the neighbouring cards' text. */
   neighbours?: readonly Box[];
   /** Every control a person can press outside the seat and outside the neighbouring cards: the tab row's buttons, a column header's buttons, the card's own buttons, state button and stage chips. A place covering one loses to any that covers none. */
