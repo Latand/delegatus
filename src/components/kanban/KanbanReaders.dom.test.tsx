@@ -625,3 +625,31 @@ test.each([false, true])("a task's reader offers Retry only for its current laun
     expect(retried).toEqual([file.spawn!.launchId]);
   }
 });
+
+/* A reload reads the address back, so a conversation the operator opened from a
+   tile must be in it while it is open (the same typed entry a catalog click writes). */
+test("a tile's conversation types the address with one history entry, and a second tile moves it", async () => {
+  const first = conversation(1);
+  const second = conversation(2);
+  const tasks = [task("a", "assigned", "Repair old links", [first, second])];
+  const { host } = mount({ tasks, files: [first, second] });
+  /* Earlier cases in this file leave their own entries behind. */
+  dom.history.replaceState(null, "", "/");
+  const before = dom.history.length;
+  expect(dom.location.hash).toBe("");
+
+  const tiles = [...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>(".tile")];
+  expect(tiles.length).toBe(2);
+  click(tiles[0]);
+  await shownIn(host);
+  expect(dom.location.hash).toBe("#c=conversation_fixture_1");
+  expect(dom.history.state).toMatchObject({ llvFocus: { v: 1, conversationId: "conversation_fixture_1", path: first.path, project: "fixture" } });
+  expect(dom.history.length).toBe(before + 1);
+
+  /* The same conversation again coalesces; a different one is its own entry. */
+  click(tiles[0]);
+  expect(dom.history.length).toBe(before + 1);
+  click(tiles[1]);
+  expect(dom.location.hash).toBe("#c=conversation_fixture_2");
+  expect(dom.history.length).toBe(before + 2);
+});

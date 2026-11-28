@@ -8,6 +8,7 @@ import { flushSync } from "react-dom";
 import { selectionInOrder, viewBus } from "@/hooks/viewPresenceBus";
 import { conversationIdentity, formatConversationHash } from "@/lib/accounts/identity";
 import { useLocale } from "@/lib/i18n";
+import { recordFocusNavigation } from "@/lib/navigation/focusHistory";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import { isCurrentSeatConversation, type SeatRefs } from "@/lib/tasks/groupHide";
@@ -2452,7 +2453,14 @@ export function KanbanBoard(props: KanbanBoardProps) {
   }, [startPipelineAction, t]);
   /* Every card holds these, and the dashboard hands the board a new
      `onConversationOpened` on each of its renders. */
-  const cardOpenMember = useStableCallback(openReaderFor);
+  /* A tile's conversation is opened by the operator's own gesture, so it
+     types the address like every other deliberate open: `#c=` while it is
+     open, and a reload reopens it. Closing it takes the entry back out
+     (`onReaderClosed`). */
+  const cardOpenMember = useStableCallback((file: FileEntry) => {
+    recordFocusNavigation(file, project);
+    openReaderFor(file);
+  });
   /* «Answer» on a closed card (§4.3) goes where the answer is given: the
      decision form, the asking conversation, or the lane's menu. */
   const answerCard = useCallback((card: KanbanCardModel, state: CardState, anchor: HTMLElement) => {

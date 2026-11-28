@@ -300,6 +300,99 @@ describe("sheets", () => {
   });
 });
 
+describe("closing a conversation", () => {
+  const chat = { kind: "chat", id: "/repo/agent.jsonl" } as const;
+  const open = () => {
+    const h = phone();
+    h.nav.mark({ path: chat.id, keys: focus(chat.id, "c-agent"), url: "#c=c-agent" });
+    h.nav.push(chat);
+    return h;
+  };
+
+  test("‹ rewrites the conversation's entry to the board, so Forward and a reload leave it closed", async () => {
+    const { nav, b } = open();
+    expect(b.hash()).toBe("#c=c-agent");
+    nav.back();
+    await settle();
+    expect(b.index()).toBe(0);
+    expect(b.hash()).toBe("#p=atlas");
+    b.forward();
+    expect(b.index()).toBe(1);
+    expect(b.hash()).toBe("#p=atlas");
+    expect(b.state()).not.toMatchObject({ llvFocus: expect.anything() });
+    expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD]);
+    /* A reload on that entry reads the board, never the conversation. */
+    const reloaded = createMobileNav(b.host);
+    expect(reloaded.getState().stack).toEqual([BOARD]);
+  });
+
+  test("‹ from a conversation opened over a task leaves the task's address in its place", async () => {
+    const { nav, b } = phone();
+    nav.push({ kind: "task", id: "t1" });
+    nav.mark({ path: chat.id, keys: focus(chat.id, "c-agent"), url: "#c=c-agent" });
+    nav.push(chat);
+    nav.back();
+    await settle();
+    expect(b.hash()).toBe("#task=t1");
+    b.forward();
+    expect(b.hash()).toBe("#task=t1");
+    expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD, { kind: "task", id: "t1" }]);
+  });
+
+  test("a close from a sheet over the conversation passes its entry on the way down and rewrites it", async () => {
+    const { nav, b } = open();
+    nav.openSheet("switch");
+    expect(b.length()).toBe(3);
+    nav.back();
+    await settle();
+    expect(b.index()).toBe(0);
+    expect(b.hash()).toBe("#p=atlas");
+    b.forward();
+    expect(b.hash()).toBe("#p=atlas");
+    expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD]);
+    expect(b.state()).not.toMatchObject({ llvFocus: expect.anything() });
+  });
+
+  test("the sheet's own «close, then ‹» in one gesture rewrites the conversation's entry as well", async () => {
+    const { nav, b } = open();
+    nav.openSheet("switch");
+    nav.closeSheet();
+    nav.back();
+    await settle();
+    expect(b.index()).toBe(0);
+    b.forward();
+    expect(b.hash()).toBe("#p=atlas");
+    expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD]);
+  });
+
+  test("a pop that lands late still leaves the conversation's entry rewritten", async () => {
+    const b = fakeHistory("http://phone/#p=atlas", { lateMs: 5 });
+    const nav = createMobileNav(b.host);
+    nav.configure(viewer());
+    nav.attach();
+    nav.mark({ path: chat.id, keys: focus(chat.id, "c-agent"), url: "#c=c-agent" });
+    nav.push(chat);
+    nav.openSheet("switch");
+    nav.back();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(b.index()).toBe(0);
+    b.forward();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(b.index()).toBe(1);
+    expect(b.hash()).toBe("#p=atlas");
+    expect(readMobileNavEntry(b.state())?.stack).toEqual([BOARD]);
+  });
+
+  test("a sibling screen's ‹ keeps its entry reachable: only a conversation is taken out of reach", async () => {
+    const { nav, b } = phone();
+    nav.push({ kind: "task", id: "t1" });
+    nav.back();
+    await settle();
+    b.forward();
+    expect(b.hash()).toBe("#task=t1");
+  });
+});
+
 describe("the Viewer's own records", () => {
   test("a focus recorded before the open types the conversation's one entry", () => {
     const { nav, b } = phone();

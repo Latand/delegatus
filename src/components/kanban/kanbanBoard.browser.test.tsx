@@ -50203,3 +50203,55 @@ describe("secure secret input slice 2", () => {
     } finally { await browser.close(); sockets.close(); }
   }, 600_000);
 });
+
+describe("a conversation opened from a task tile stays in the address", () => {
+  const card = (id: string) => `.card[data-id="task:${id}"]`;
+  const readerWindow = '[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader="conversation_export-impl"]';
+  browserTest("#c= while it is open, F5 reopens it, and a closed one stays closed after F5 (1440x900, en and uk, light and dark)", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "tile-conversation-address");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    const sequences: Record<string, string[]> = {};
+    try {
+      for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${lang}-${scheme}`;
+        const { context, page, pageErrors } = await openFixture(browser, server.base, VIEWPORT, scheme, lang);
+        const urls: string[] = [];
+        const hash = async (label: string) => { urls.push(`${label}: ${await page.evaluate(() => location.hash)}`); console.log(`[url ${tag}] ${urls.at(-1)}`); };
+        try {
+          await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
+          await page.waitForSelector("[data-kanban-seat] [data-orchestrator-panel]", { state: "attached", timeout: 20_000 });
+          await page.waitForTimeout(600);
+          await hash("board");
+          await page.click(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`);
+          await page.waitForSelector(readerWindow, { timeout: 10_000 });
+          await hash("tile opened");
+          expect(urls.at(-1)).toBe("tile opened: #c=conversation_export-impl");
+          await page.screenshot({ path: path.join(out, `${tag}-open.png`) });
+          /* F5 while it is open lands on the same conversation. */
+          await page.reload();
+          await page.waitForSelector(readerWindow, { timeout: 20_000 });
+          await hash("F5 while open");
+          expect(urls.at(-1)).toBe("F5 while open: #c=conversation_export-impl");
+          await page.screenshot({ path: path.join(out, `${tag}-reloaded.png`) });
+          /* Closing takes it out of the address, and F5 does not bring it back. */
+          await page.click("[data-agent-window] .reader-slot:not([data-incoming]) [data-reader-close]");
+          await page.waitForFunction(() => !document.querySelector("[data-agent-window]"), undefined, { timeout: 5_000 });
+          await hash("closed");
+          expect(urls.at(-1)).not.toContain("#c=");
+          await page.reload();
+          await page.waitForSelector(card("t-export"), { timeout: 20_000 });
+          await page.waitForTimeout(800);
+          await hash("F5 after close");
+          expect(urls.at(-1)).not.toContain("#c=");
+          expect(await page.locator("[data-agent-window]").count()).toBe(0);
+          await page.screenshot({ path: path.join(out, `${tag}-closed-reloaded.png`) });
+          expect(pageErrors).toEqual([]);
+          sequences[tag] = urls;
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "url-sequence.json"), JSON.stringify(sequences, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+  }, 240_000);
+});

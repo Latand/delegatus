@@ -343,6 +343,9 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
      it has passed through on the way (see `back`). */
   let backTo: readonly MobileScreen[] | null = null;
   let passes = 0;
+  /* A conversation a ‹ closes from under a sheet: its own entry is passed on
+     the way down and rewritten there, so Forward cannot reach it (see `back`). */
+  let closing: { screen: MobileScreen; under: readonly MobileScreen[] } | null = null;
   /* What each traversal event landed on, so every reader of one event reads
      the same answer, even when a pass-through lands the next inside it. */
   const landings = new WeakMap<object, MobileNavLanding>();
@@ -437,6 +440,7 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
   const settle = (): void => {
     traversing = false;
     backTo = null;
+    closing = null;
     if (settleTimer !== null) clearTimeout(settleTimer);
     settleTimer = null;
     if (hearing) {
@@ -600,8 +604,24 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
           passes = 0;
           adopt = false;
         }
-        pendingPops += state.sheet && current?.sheet ? 2 : 1;
-        set({ stack: state.stack.slice(0, -1), sheet: null, motion: "pop", bump: null });
+        /* Closing a conversation takes it out of the address and out of
+           reach of Forward: its entry is rewritten, in place, to the screen
+           under it, so a Forward and a reload after the ‹ find that screen
+           and never the conversation the operator closed. A sheet over it
+           covers its entry, which is rewritten as the pop passes through. */
+        const leaving = topScreen(state);
+        const under = state.stack.slice(0, -1);
+        const closesChat = leaving.kind === "chat" && current !== null && sameScreen(topScreen(current), leaving);
+        if (closesChat && !current?.sheet && pendingPops === 0) {
+          writeEntry("replace", { stack: under, sheet: null, project: projectNow() });
+        } else if (closesChat && current?.sheet && pendingPops <= 1) {
+          closing = { screen: leaving, under };
+          backTo = under;
+          passes = 0;
+          pendingPops = 1;
+        }
+        if (!closing) pendingPops += state.sheet && current?.sheet ? 2 : 1;
+        set({ stack: under, sheet: null, motion: "pop", bump: null });
         queueFlush();
         return;
       }
@@ -694,6 +714,10 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
       if (ours && backTo && entry && entry.stack.length > backTo.length && startsWith(entry.stack, backTo) && passes < MAX_PASSES) {
         /* Still above the screen the ‹ is going to: one entry more. */
         passes += 1;
+        if (closing && !entry.sheet && sameScreen(topScreen(entry), closing.screen)) {
+          writeEntry("replace", { stack: closing.under, sheet: null, project: projectNow() });
+          closing = null;
+        }
         result = { kind: "passing" };
         if (event) landings.set(event, result);
         armSettle();
