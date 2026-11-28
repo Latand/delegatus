@@ -1,5 +1,6 @@
 import { FlowPipelineController } from "./controller";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
+import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { settlePipelineControllerJobs, startPipelineControllerJob } from "./controllerJobs";
 import { tickPipelinesController } from "./controllerPass";
 import { settlePipelineStopReadLanes } from "./controllerStopRead";
@@ -1018,7 +1019,7 @@ linuxInstall.each([
     const removeWorkspaceOutput = mode === "remove-workspace-output";
     const interrupted = afterReceipt || mode === "resume" || mode === "replace-on-rerun" || mode === "replace-during-rerun";
     const replaced = during || beforeApply || mode === "replace-before-write" || mode === "replace-on-rerun";
-    let wall = Date.now(), monotonic = 0;
+    let wall = Date.now(), monotonic = 0, wallOffset = 0;
     const timers = new Set<{ at: number; run: () => void }>();
     const advance = (ms: number) => {
       wall += ms;
@@ -1058,7 +1059,7 @@ linuxInstall.each([
       await git(repo, "commit", "-m", "checkout relative fixture inputs");
       await git(repo, "push", "origin", "main");
       delete h.ports.provisionExec;
-      h.ports.now = () => new Date(interrupted ? wall : Date.now()).toISOString();
+      h.ports.now = () => new Date(interrupted ? wall : Date.now() + wallOffset).toISOString();
       if (interrupted) h.ports.provisionClock = { wallMs: () => wall, monotonicMs: () => monotonic,
         arm(delay, run) {
           const timer = { at: monotonic + delay, run };
@@ -1070,11 +1071,12 @@ linuxInstall.each([
       const read = () => findControllerPipeline(lane.id);
       const driveInstall = (done: () => Promise<boolean>) => driveProvisioning(h.ports, async () => {
         const slot = (await read())?.provisioningJob;
-        // A shared-host process can exit during the real census. Let the
-        // frozen clock deliver the ordinary re-probe for an incomplete read.
-        if (interrupted && slot?.step === "waitingForLegacyInstaller" && slot.status === "waiting"
-          && !slot.legacyWriter && slot.retryAt !== undefined && slot.retryAt > wall) {
-          advance(slot.retryAt - wall);
+        // A shared-host process can exit during the real census. Deliver the
+        // ordinary re-probe for an incomplete read within the fixture deadline.
+        if (slot?.step === "waitingForLegacyInstaller" && slot.status === "waiting"
+          && !slot.legacyWriter && slot.retryAt !== undefined) {
+          if (interrupted && slot.retryAt > wall) advance(slot.retryAt - wall);
+          if (!interrupted) wallOffset = Math.max(wallOffset, slot.retryAt - Date.now());
         }
         return done();
       });
@@ -1106,7 +1108,10 @@ linuxInstall.each([
           firstPermit.resolve();
           await release.promise;
         }
-        if (id === lane.id && type === "privateReceipt" && beforeApply) replace();
+        if (id === lane.id && type === "privateReceipt" && beforeApply) {
+          expect((await read())?.checkoutVerified).toBe(true);
+          if (foreignInode === undefined) replace();
+        }
         if (id === lane.id && type === "privateReceipt" && removeWorkspaceOutput && fs.existsSync(workspaceProbe)) {
           retainedWorkspaceModulesInode = fs.statSync(target, { bigint: true }).ino;
           fs.unlinkSync(workspaceProbe);
@@ -1176,6 +1181,7 @@ linuxInstall.each([
           const readonly = await commitPipelineStage(lane, "read-only-fixture", false, h.ports.exec, [], settledHead.trim());
           expect(readonly.ok, readonly.ok ? "" : readonly.error).toBe(true);
           fs.writeFileSync(path.join(lane.worktreeDir, "stage-output.txt"), "stage output\n");
+          seedForgeCommitAccount();
           const writable = await commitPipelineStage(lane, "writable-fixture", true, h.ports.exec);
           expect(writable.ok, writable.ok ? "" : writable.error).toBe(true);
           const committed = await git(lane.worktreeDir, "show", "--format=", "--name-only", "HEAD");
