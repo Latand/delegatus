@@ -184,13 +184,13 @@ test("a head crash is named and blocks without hiding results from other files",
   expect(f.logs.at(-1)).toContain("2 new failures, 0 pre-existing failures");
 });
 test("same-status runner aborts compare their reported causes", async () => {
-  const f = fixture('console.error("module import abort"); process.exit(2);');
-  writeFileSync(path.join(f.dir, "example.test.ts"), 'console.error("test startup abort"); process.exit(2);');
+  const f = fixture('console.error("Error: module import abort"); process.exit(2);');
+  writeFileSync(path.join(f.dir, "example.test.ts"), 'console.error("Error: test startup abort"); process.exit(2);');
   const distinct = await f.run();
   expect(distinct.introduced.some(site => site.name.includes("test startup abort"))).toBe(true);
   expect(distinct.preexisting).toHaveLength(0);
 
-  writeFileSync(path.join(f.dir, "example.test.ts"), 'console.error("module import abort"); process.exit(2);');
+  writeFileSync(path.join(f.dir, "example.test.ts"), 'console.error("Error: module import abort"); process.exit(2);');
   const shared = await f.run();
   expect(shared.introduced).toHaveLength(0);
   expect(shared.preexisting.some(site => site.name.includes("module import abort"))).toBe(true);
@@ -263,11 +263,11 @@ test.each([150_000, 150_001])("head file growth hint uses half the file budget: 
   } finally { launch.mockRestore(); clock.mockRestore(); }
 });
 
-test("duplicate names match occurrences and keep suite ancestry", async () => {
-  const site: TestSite = { file: "f.test.ts", name: "same", suite: "suite", kind: "test" };
+test("comparison keys keep structured suite ancestry", async () => {
+  const site: TestSite = { file: "f.test.ts", name: "same", suite: "outer > inner", suitePath: ["outer", "inner"], kind: "test" };
   const base = { failures: [site], passed: [], elapsedMs: 0, completed: [site.file] };
-  const result = compareTests(base, { ...base, failures: [site, site, { ...site, suite: "other" }] });
-  expect(result.preexisting).toHaveLength(1); expect(result.introduced).toHaveLength(2);
+  const result = compareTests(base, { ...base, failures: [site, { ...site, suite: "outer > other", suitePath: ["outer", "other"] }] });
+  expect(result.preexisting).toHaveLength(1); expect(result.introduced).toHaveLength(1);
 });
 test("between-tests diagnostics retain text after a divider inside the thrown message", () => {
   const xml = `<testsuites tests="1" failures="0"><testsuite><testcase classname="suite" name="anchor" file="example.test.ts"/></testsuite></testsuites>`;
@@ -383,7 +383,7 @@ test("distinct scope identities and unrelated hook failures remain blocking", as
   const empty: TestRun = { failures: [], passed: [], completed: [file], elapsedMs: 0 };
   expect(compareTests(empty, { ...empty, failures }).introduced).toHaveLength(3);
 });
-test("swapped duplicate outcomes report the stable head occurrence NEW and the recovered occurrence FIXED", async () => {
+test("swapped outcomes for duplicate names block on ambiguous JUnit identity", async () => {
   const f = fixture(source(true));
   const duplicateSource = (firstFails: boolean, secondFails: boolean) => `import { test, expect } from "bun:test";
 test("same name", () => expect(${!firstFails}).toBe(true));
@@ -394,9 +394,8 @@ test("same name", () => expect(${!secondFails}).toBe(true));`;
   writeFileSync(path.join(f.dir, "example.test.ts"), duplicateSource(false, true));
   const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
   expect(cli.status).toBe(1);
-  expect(cli.stdout).toContain("NEW example.test.ts: same name");
-  expect(cli.stdout).toContain("FIXED example.test.ts: same name");
-  expect(cli.stdout).toContain("1 new failures, 0 pre-existing failures, 1 fixed, 0 removed/skipped, 0 flaky");
+  expect(cli.stdout).toContain("ambiguous duplicate JUnit testcase identity");
+  expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: same name");
 });
 test("report errors are retained; incomplete reports and unidentifiable errors are refused", async () => {
   const xml = '<testsuites tests="1" failures="0"><testsuite><testcase file="f.test.ts" name="Ω &amp; &quot;quoted&quot;&#10;next" classname="outer &gt; inner" /></testsuite></testsuites>';

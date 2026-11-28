@@ -163,11 +163,11 @@ if (run === 2 && (side === "head" || ${JSON.stringify(mode)} === "shared")) afte
 });
 
 test.each(["distinct", "shared"] as const)("same-status runner aborts require matching concrete cause: %s", mode => {
-  const f = fixture(`process.stderr.write("module import cause\\n"); process.exit(2);`);
+  const f = fixture(`process.stderr.write("Error: module import cause\\n"); process.exit(2);`);
   const base = f.base;
   writeFileSync(path.join(f.dir, "example.test.ts"), mode === "shared"
-    ? `// same cause\nprocess.stderr.write("module import cause\\n"); process.exit(2);`
-    : `import { test } from "bun:test"; test("candidate cause", () => { process.stderr.write("new test cause\\n"); process.exit(2); });`);
+    ? `// same cause\nprocess.stderr.write("Error: module import cause\\n"); process.exit(2);`
+    : `import { test } from "bun:test"; test("candidate cause", () => { process.stderr.write("Error: new test cause\\n"); process.exit(2); });`);
   const outcome = cliAt(f, base);
   expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "distinct" ? 1 : 0);
   if (mode === "distinct") expect(outcome.stdout).toContain("NEW example.test.ts: <runner error> runner did not finish (2):");
@@ -238,9 +238,9 @@ test("stays red", () => expect(side === "base").toBe(true));`;
   expect(refused.status).toBe(1);
 });
 
-test("a file that cannot finish on either side in the same way is PRE-EXISTING from the CLI and is never cached", async () => {
-  const f = fixture('console.error("shared startup abort"); process.exit(0);');
-  writeFileSync(path.join(f.dir, "example.test.ts"), '// harmless edit\nconsole.error("shared startup abort"); process.exit(0);');
+test("a file with the same concrete startup error is PRE-EXISTING from the CLI and is never cached", async () => {
+  const f = fixture('console.error("Error: shared startup abort"); process.exit(0);');
+  writeFileSync(path.join(f.dir, "example.test.ts"), '// harmless edit\nconsole.error("Error: shared startup abort"); process.exit(0);');
   const accepted = cliAt(f, f.base);
   expect(accepted.status).toBe(0);
   expect(accepted.stdout).toMatch(/PRE-EXISTING example\.test\.ts: <runner error> .+ \(the base run of this file is broken the same way\)/);
@@ -345,7 +345,7 @@ test("stable", () => { record("stable"); expect(side === "base").toBe(true); });
   }
 });
 
-test("recovering one duplicate-name occurrence leaves the stable occurrence NEW", async () => {
+test("recovering a distinct second test leaves the first head failure NEW", async () => {
   const f = fixture(source(true));
   const marker = path.join(f.dir, "duplicate-schedule");
   const trace = path.join(f.dir, "duplicate-trace");
@@ -358,20 +358,21 @@ const run = existsSync(counter) ? Number(readFileSync(counter, "utf8")) + 1 : 1;
 writeFileSync(counter, String(run));
 let occurrence = 0;
 const check = () => { const index = occurrence++; appendFileSync(${JSON.stringify(trace)}, side + ":" + run + ":" + index + "\\n"); expect(index === 0 ? side === "base" : side === "base" || run > 1).toBe(true); };
-test("same name", check);
-test("same name", check);`;
+test("primary endpoint", check);
+test("secondary endpoint", check);`;
   writeFileSync(path.join(f.dir, "example.test.ts"), duplicate);
   f.git("add", "example.test.ts"); f.git("commit", "-m", "duplicate identity baseline");
   const base = f.git("rev-parse", "HEAD");
   writeFileSync(path.join(f.dir, "example.test.ts"), duplicate);
   const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
   expect(cli.status).toBe(1);
-  expect(cli.stdout.match(/^NEW example\.test\.ts: same name$/gm)).toHaveLength(2);
+  expect(cli.stdout).toContain("NEW example.test.ts: primary endpoint");
+  expect(cli.stdout).toContain("NEW example.test.ts: secondary endpoint");
   expect(cli.stdout).toContain("2 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky");
   expect(readFileSync(trace, "utf8").trim().split("\n").filter(line => line.startsWith("head:")).length).toBe(8);
 });
 
-test("overlapping base and head retry evidence belongs to separate duplicate occurrences", async () => {
+test("overlapping base and head retry evidence belongs to distinct test identities", async () => {
   const f = fixture(source(true));
   const marker = path.join(f.dir, "overlapping-duplicate-schedule");
   const duplicate = `import { test, expect } from "bun:test";
@@ -383,15 +384,15 @@ const run = existsSync(counter) ? Number(readFileSync(counter, "utf8")) + 1 : 1;
 writeFileSync(counter, String(run));
 let occurrence = 0;
 const check = () => { const index = occurrence++; expect(index === 0 ? side === "base" : side === "base" ? run !== 2 : run > 1).toBe(true); };
-test("same name", check);
-test("same name", check);`;
+test("primary endpoint", check);
+test("secondary endpoint", check);`;
   writeFileSync(path.join(f.dir, "example.test.ts"), duplicate);
   f.git("add", "example.test.ts"); f.git("commit", "-m", "overlapping duplicate schedule");
   const base = f.git("rev-parse", "HEAD");
   const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
   expect(cli.status).toBe(1);
-  expect(cli.stdout).toContain("NEW example.test.ts: same name");
-  expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: same name");
+  expect(cli.stdout).toContain("NEW example.test.ts: primary endpoint");
+  expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: secondary endpoint");
   expect(cli.stdout).toContain("1 new failures, 1 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky");
 });
 
