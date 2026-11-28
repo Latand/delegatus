@@ -44,7 +44,10 @@ test("generic MCP task replies suppress local review eviction evidence", async (
     }] }),
   } as never;
   const result = await createMcpToolService(bindings, new MemoryMcpReceiptStore()).callTool("list_tasks", { clientRequestId: "private-review-history" });
-  const task = (result as { tasks: Record<string, unknown>[] }).tasks[0]!;
+  if (!result.ok) throw new Error(`list_tasks failed: ${result.error}`);
+  if (!Array.isArray(result.tasks)) throw new Error("list_tasks returned no tasks");
+  const task = result.tasks[0];
+  if (!task || typeof task !== "object" || Array.isArray(task)) throw new Error("list_tasks returned an invalid task");
   expect(task).not.toHaveProperty("prototypeReviewEvictions");
   expect(task).not.toHaveProperty("prototypeReviewHistoryTruncated");
 });
