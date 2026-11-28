@@ -50,7 +50,7 @@ const SEED: StateCollectionSeed<unknown> = {
   key: (raw) => (raw as PrototypeReviewRound).id,
   loadRecords: () => [],
 };
-const HISTORY_SEED: StateCollectionSeed<unknown> = {
+const HISTORY_SEED: StateCollectionSeed<SeatRoundIdentity> = {
   collection: SEAT_DECISION_HISTORY_COLLECTION,
   schemaVersion: 1,
   migrationId: "seat-decision-history-v1",
@@ -62,10 +62,14 @@ function historyStore(filename = statePath("state.sqlite")): SqliteStateCollecti
   const held = histories.get(filename);
   if (held && held.identity === identity(filename)) return held.collection;
   initializeStateCollections(filename, [HISTORY_SEED]);
-  const store = new SqliteStateCollection(filename, { collection: SEAT_DECISION_HISTORY_COLLECTION,
+  const store = new SqliteStateCollection<SeatRoundIdentity>(filename, { collection: SEAT_DECISION_HISTORY_COLLECTION,
     schemaVersion: 1, busyMessage: "seat decision history is busy", key: row => row.id,
-    decode: (raw): SeatRoundIdentity | null => raw && typeof raw.id === "string" && typeof raw.project === "string" && typeof raw.createdAt === "string"
-      ? { id: raw.id, project: raw.project, createdAt: raw.createdAt } : null,
+    decode: (raw): SeatRoundIdentity | null => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const row = raw as Partial<SeatRoundIdentity>;
+      return typeof row.id === "string" && typeof row.project === "string" && typeof row.createdAt === "string"
+        ? { id: row.id, project: row.project, createdAt: row.createdAt } : null;
+    },
     clone: structuredClone, strictDecode: false, preserveRejectedRecords: true });
   histories.set(filename, { identity: identity(filename), collection: store });
   return store;
