@@ -285,22 +285,65 @@ test("a hold edit preserves an exact ref to an existing checklist step", async (
   expect(updated.task.hold?.ref).toBe(ref);
 });
 
-test("seat round retention preserves forms named by abbreviated task and checklist holds", async () => {
+test("exact form IDs outrank same-named checklist steps and normalized short refs survive persistence", async () => {
+  const { prototypeTask } = await import("@/lib/voiceCompanion/prototypeRead.fixture");
+  const { waitingRoute, waitingRouteIndex } = await import("./waitingRoute");
+  const fullId = `pr_12345678${"a".repeat(24)}`;
+  const owner = task({ id: "form-owner", project: "fixture", prototypeReviews: [{ ...prototypeTask("form-owner").prototypeReviews![0]!, id: fullId }] });
+  const step = { id: fullId, text: "Completed checklist entry", state: "done" as const };
+  const original = task({ id: "form-step-collision", steps: [step] });
+  const holdWrittenAt = "2026-10-11T00:00:00.000Z";
+  saveTasks([original, owner]);
+  try {
+    for (const ref of [fullId, fullId.slice(0, 11)]) {
+      const edited = ok(patchTask(loadTasks(), original.id, { hold: { kind: "operator", ref, note: "Wait for the form" } }, holdWrittenAt));
+      expect(edited.task.hold?.ref).toBe(fullId);
+      saveTasks(edited.tasks);
+      const persisted = loadTasks().find(row => row.id === original.id)!;
+      expect(waitingRoute(persisted, waitingRouteIndex(loadTasks(), []), Date.parse(holdWrittenAt)))
+        .toMatchObject({ owner: "operator", rule: "operator-hold" });
+    }
+  } finally { saveTasks([]); }
+});
+
+test("removing a held checklist item clears its top-level dependency before form lookup", async () => {
+  const { waitingRoute, waitingRouteIndex } = await import("./waitingRoute");
+  const ref = "pr_12345678";
+  const current = task({ id: "removed-step-hold", status: "blocked",
+    hold: { kind: "operator", ref, note: "Wait for this checklist item", since: NOW, by: "operator" },
+    steps: [{ id: ref, text: "Completed item", state: "done" }] });
+  const owner = task({ id: "unrelated-form", project: "fixture", prototypeReview: {
+    latestReviewId: `${ref}${"a".repeat(24)}`, waitingReviewId: `${ref}${"a".repeat(24)}`, title: "Choose", rounds: 1, createdAt: NOW,
+  } });
+  saveTasks([current, owner]);
+  try {
+    const before = waitingRoute(current, waitingRouteIndex([current, owner], []), Date.parse(NOW));
+    expect(before).toMatchObject({ owner: "seat", rule: "wait-cleared" });
+    const edited = ok(patchTask(loadTasks(), current.id, { steps: [] }, LATER));
+    expect(edited.task.hold).toBeUndefined();
+    saveTasks(edited.tasks);
+    const persisted = loadTasks().find(row => row.id === current.id)!;
+    expect(waitingRoute(persisted, waitingRouteIndex(loadTasks(), []), Date.parse(LATER))).not.toMatchObject({ owner: "operator" });
+  } finally { saveTasks([]); }
+});
+
+test("seat round retention preserves seven-hex form prefixes named by active task and checklist holds", async () => {
   const { clearSeatRoundsForTests, insertSeatRound, loadSeatRounds } = await import("@/lib/prototypeReview/seatRounds");
   const { waitingRoute, waitingRouteIndex } = await import("./waitingRoute");
   const { seatDecisionNotices } = await import("@/lib/prototypeReview/read");
   const { seatRoundLookup } = await import("./holdEvidence");
   const original = loadTasks();
-  const heldId = `pr_00000000${"a".repeat(24)}`;
-  const nextId = `pr_00000000${"b".repeat(24)}`;
+  const heldId = `pr_0000000a${"a".repeat(24)}`;
+  const collidingId = `pr_0000000b${"b".repeat(24)}`;
+  const nextId = `pr_f0000000${"b".repeat(24)}`;
   const held = task({ id: "retained-form-hold", project: "fixture-retention", status: "blocked",
-    hold: { kind: "operator", ref: heldId.slice(0, 11), note: "Use the original choice", since: NOW, by: "migration" },
-    steps: [{ id: "choice-step", text: "Choose", state: "open", hold: { kind: "operator", ref: heldId.slice(0, 11), note: "Use the original choice", since: NOW, by: "migration" } }] });
+    hold: { kind: "operator", ref: heldId.slice(0, 10), note: "Use the original choice", since: NOW, by: "migration" },
+    steps: [{ id: "choice-step", text: "Choose", state: "open", hold: { kind: "operator", ref: heldId.slice(0, 10), note: "Use the original choice", since: NOW, by: "migration" } }] });
   clearSeatRoundsForTests();
   saveTasks([held]);
   try {
     for (let i = 0; i < 200; i++) {
-      const id = i === 0 ? heldId : `pr_${i.toString(16).padStart(8, "0")}${"c".repeat(24)}`;
+      const id = i === 0 ? heldId : i === 1 ? collidingId : `pr_1${i.toString(16).padStart(7, "0")}${"c".repeat(24)}`;
       insertSeatRound({ id, taskId: null, project: held.project, title: "Choice", createdAt: new Date(Date.parse(NOW) + i * 1000).toISOString(),
         publicationKey: id, inputDigest: "fixture", source: { conversationId: null }, variants: [],
         decision: { chosen: [], comment: "Recorded", at: NOW, revision: 1,
@@ -310,10 +353,33 @@ test("seat round retention preserves forms named by abbreviated task and checkli
       publicationKey: nextId, inputDigest: "fixture", source: { conversationId: null }, variants: [] });
     expect(removed).not.toContain(heldId);
     expect(loadSeatRounds(held.project).some(round => round.id === heldId)).toBe(true);
+    expect(loadSeatRounds(held.project).some(round => round.id === collidingId)).toBe(true);
     expect(loadSeatRounds(held.project).some(round => round.id === nextId)).toBe(true);
     const notices = seatDecisionNotices(held.project);
     const route = waitingRoute(held, waitingRouteIndex([held], [], new Set(), {}, undefined, seatRoundLookup(notices)), Date.parse(NOW));
     expect(route).toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("ambiguous") });
+  } finally { clearSeatRoundsForTests(); saveTasks(original); }
+});
+
+test("completed foreign checklist refs do not consume the seat form retention budget", async () => {
+  const { clearSeatRoundsForTests, insertSeatRound, loadSeatRounds } = await import("@/lib/prototypeReview/seatRounds");
+  const original = loadTasks();
+  const projectName = "seat-capacity-project";
+  const ids = Array.from({ length: 200 }, (_, i) => `pr_${i.toString(16).padStart(8, "0")}${"d".repeat(24)}`);
+  const foreign = Array.from({ length: 10 }, (_, taskIndex) => task({ id: `settled-foreign-${taskIndex}`, project: "foreign-project", status: "done",
+    steps: Array.from({ length: 20 }, (_, stepIndex) => ({ id: `step-${stepIndex}`, text: "Old choice", state: "done" as const,
+      hold: { kind: "operator" as const, ref: ids[taskIndex * 20 + stepIndex]!, note: "Historical", since: NOW, by: "migration" as const } })) }));
+  clearSeatRoundsForTests();
+  saveTasks(foreign);
+  try {
+    for (const id of ids) insertSeatRound({ id, taskId: null, project: projectName, title: "Choice", createdAt: NOW,
+      publicationKey: id, inputDigest: "fixture", source: { conversationId: null }, variants: [],
+      decision: { chosen: [], comment: "Recorded", at: NOW, revision: 1,
+        delivery: { state: "sent", clientMessageId: id, conversationId: null, text: "" } } as never });
+    const nextId = `pr_${"f".repeat(32)}`;
+    expect(() => insertSeatRound({ id: nextId, taskId: null, project: projectName, title: "New choice", createdAt: LATER,
+      publicationKey: nextId, inputDigest: "fixture", source: { conversationId: null }, variants: [] })).not.toThrow();
+    expect(loadSeatRounds(projectName).some(round => round.id === nextId)).toBe(true);
   } finally { clearSeatRoundsForTests(); saveTasks(original); }
 });
 

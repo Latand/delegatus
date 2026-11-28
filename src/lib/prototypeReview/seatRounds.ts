@@ -140,11 +140,14 @@ export function insertSeatRound(round: PrototypeReviewRound): string[] {
   // A legacy operator hold may keep only the printed short id. Keep every
   // matching round while that hold exists, so retention cannot make a later
   // same-prefix form appear to be its owner.
-  const heldFormRefs = loadTasksForList().flatMap(task => [
-    ...(task.hold?.kind === "operator" && task.hold.ref ? [task.hold.ref] : []),
-    ...(task.steps ?? []).flatMap(step => step.hold?.kind === "operator" && step.hold.ref ? [step.hold.ref] : []),
-  ]).map(ref => ref.toLowerCase()).filter(ref => /^pr_[a-f0-9]{8,32}$/.test(ref));
-  const protectedIds = new Set(held.filter(candidate => heldFormRefs.some(ref => candidate.id.toLowerCase().startsWith(ref))).map(candidate => candidate.id));
+  const heldFormRefs = loadTasksForList().filter(task => task.status === "blocked").flatMap(task => [
+    ...(task.hold?.kind === "operator" && task.hold.ref ? [[task.project, task.hold.ref] as const] : []),
+    ...(task.steps ?? []).flatMap(step => step.state === "open" && step.hold?.kind === "operator" && step.hold.ref
+      ? [[task.project, step.hold.ref] as const] : []),
+  ]).map(([project, ref]) => ({ project: canonicalProject(project), ref: ref.toLowerCase() }))
+    .filter(({ ref }) => /^pr_[a-f0-9]{7,32}$/.test(ref));
+  const protectedIds = new Set(held.filter(candidate => heldFormRefs.some(({ project, ref }) =>
+    canonicalProject(candidate.project) === project && candidate.id.toLowerCase().startsWith(ref))).map(candidate => candidate.id));
   const removed: string[] = [];
   let count = held.length + 1;
   for (const old of held) {

@@ -49,11 +49,12 @@ export function seatRoundLookup(notices: readonly PrototypeReviewNotice[] = []):
     let stored: ReturnType<typeof findSeatRound>;
     try { stored = findSeatRound(reviewId); } catch { stored = undefined; }
     if (stored) {
-      if (stored.decision) return { project: stored.project, open: false, answeredBy: reviewId };
-      return notice && !notice.undelivered ? { project: stored.project, open: true } : undefined;
+      if (stored.decision) return { project: stored.project, createdAt: stored.createdAt, open: false, answeredBy: reviewId };
+      return notice && !notice.undelivered ? { project: stored.project, createdAt: stored.createdAt, open: true } : undefined;
     }
     if (!notice) return undefined;
-    return notice.undelivered ? { project: notice.project, open: false, answeredBy: reviewId } : { project: notice.project, open: true };
+    return notice.undelivered ? { project: notice.project, open: false, createdAt: notice.createdAt, answeredBy: reviewId }
+      : { project: notice.project, createdAt: notice.createdAt, open: true };
   };
   lookup.formIds = function* (project, prefix) {
     yield* seatFormIds(project, prefix);

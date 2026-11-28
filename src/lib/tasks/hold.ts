@@ -16,11 +16,14 @@ export function normalizeHoldKind(kind: unknown): unknown {
 
 export type HoldFormIds = (prefix: string) => Iterable<string>;
 
-export function* taskFormIds(task: Pick<BoardTask, "prototypeReview" | "prototypeReviews" | "prototypeReviewReplica">): Iterable<string> {
-  for (const round of task.prototypeReviews ?? task.prototypeReviewReplica?.rounds ?? []) yield round.id;
+export function* taskFormIds(task: Pick<BoardTask, "prototypeReview" | "prototypeReviews" | "prototypeReviewIds" | "prototypeReviewReplica">): Iterable<string> {
+  for (const round of task.prototypeReviews ?? task.prototypeReviewReplica?.rounds ?? []) {
+    if (/^pr_[a-f0-9]{32}$/i.test(round.id)) yield round.id;
+  }
+  for (const id of task.prototypeReviewIds ?? []) if (/^pr_[a-f0-9]{32}$/i.test(id)) yield id;
   const summary = task.prototypeReview ?? task.prototypeReviewReplica?.summary;
-  if (summary?.latestReviewId) yield summary.latestReviewId;
-  if (summary?.waitingReviewId) yield summary.waitingReviewId;
+  if (summary?.latestReviewId && /^pr_[a-f0-9]{32}$/i.test(summary.latestReviewId)) yield summary.latestReviewId;
+  if (summary?.waitingReviewId && /^pr_[a-f0-9]{32}$/i.test(summary.waitingReviewId)) yield summary.waitingReviewId;
 }
 
 /** Resolve only the abbreviated form IDs that tools can print. Include

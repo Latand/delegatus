@@ -823,6 +823,13 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     const steps = readTaskSteps(input.steps, now, options.actor ?? "operator", options.conversationId, task.steps, notes, formIds);
     if (!steps.ok) return steps;
     patch.steps = steps.steps;
+    const nextStepIds = new Set(steps.steps?.map(step => step.id) ?? []);
+    if (task.hold?.kind === "operator" && task.hold.ref
+      && task.steps?.some(step => step.id === task.hold!.ref) && !nextStepIds.has(task.hold.ref)) {
+      // The top-level hold was naming this checklist item. Remove that stale
+      // dependency along with the item so its ID cannot become a form prefix.
+      patch.hold = undefined;
+    }
   }
   if ((patch.status ?? task.status) === "done" ||
     (patch.status && patch.status !== "blocked" && !Object.hasOwn(patch, "hold"))) patch.hold = undefined;

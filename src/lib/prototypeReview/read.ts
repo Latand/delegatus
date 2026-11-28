@@ -29,7 +29,8 @@ export function resolvedPrototypeSummary(task: BoardTask, index: ReadonlyMap<str
 export function withPrototypeReviewSummaries<T extends BoardTask>(tasks: readonly T[], index: ReadonlyMap<string, AttentionDismissalV1> = prototypeDismissals(), now = Date.now()): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica"> & { prototypeReview?: PrototypeReviewSummary; prototypeReviewIds?: string[] }> {
   return tasks.map(({ prototypeReviews, prototypeReviewReplica, ...task }) => {
     const prototypeReview = resolvedPrototypeSummary({ ...task, prototypeReviews, prototypeReviewReplica }, index, now);
-    const ids = prototypeReviews?.map(round => round.id) ?? prototypeReviewReplica?.rounds.map(round => round.id) ?? task.prototypeReviewIds;
+    const ids = [...new Set([...(task.prototypeReviewIds ?? []),
+      ...(prototypeReviews?.map(round => round.id) ?? prototypeReviewReplica?.rounds.map(round => round.id) ?? [])])];
     return { ...task, ...(prototypeReview ? { prototypeReview } : {}), ...(ids?.length ? { prototypeReviewIds: ids } : {}) };
   });
 }

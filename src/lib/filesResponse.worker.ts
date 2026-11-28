@@ -164,6 +164,10 @@ async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<stri
     const { seatAgendaAsks } = await import("@/lib/attention/seatAgenda");
     const body = { tasks: [], ...JSON.parse(await fs.promises.readFile(request.bodyFile, "utf8")) } as
       import("@/lib/attention/needsYouRead").NeedsYouBody & { tasks: import("@/lib/tasks/types").BoardTask[] };
+    const taskProjectIdentities = (body as typeof body & { taskProjectIdentities?: Record<string, string> }).taskProjectIdentities;
+    if (taskProjectIdentities) {
+      body.tasks = body.tasks.map(task => ({ ...task, project: taskProjectIdentities[task.id] ?? task.project }));
+    }
     const { needsYouAnswer } = await import("@/lib/attention/needsYouProjection");
     const { canonicalOrchestratorProject } = await import("@/lib/orchestrator/seats");
     const { loadPipelinesForSeatAgenda } = await import("@/lib/pipelines/store");

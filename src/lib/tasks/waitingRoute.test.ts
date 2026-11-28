@@ -205,7 +205,7 @@ test("seven cards referencing two open seat forms by short id stay off the seat 
       insertSeatRound({ id, taskId: null, project, title: "Choose", createdAt: at(-3), publicationKey: id,
         inputDigest: "fixture", source: { conversationId: null }, variants: [] });
     }
-    const tasks = Array.from({ length: 7 }, (_, i) => task(`waiting-${i}`, "operator", { ref: ids[i % 2]!.slice(0, 11) }));
+    const tasks = Array.from({ length: 7 }, (_, i) => task(`waiting-${i}`, "operator", { ref: ids[i % 2]!.slice(0, 11), since: at(-1) }));
     const pipelines = tasks.map(row => lane(row.id, "needs_decision", { dismissedAt: at(-1) }));
     const seatRound = seatRoundLookup(seatDecisionNotices(project));
     const index = waitingRouteIndex(tasks, pipelines, new Set(), {}, undefined, seatRound);
@@ -237,7 +237,7 @@ test("short form refs stay within the project and report ambiguous and unknown i
   const seatId = formId("12345678", "b");
   clearSeatRoundsForTests();
   try {
-    insertSeatRound({ id: seatId, taskId: null, project, title: "Choose", createdAt: at(-3), publicationKey: seatId,
+    insertSeatRound({ id: seatId, taskId: null, project, title: "Choose", createdAt: at(-72), publicationKey: seatId,
       inputDigest: "fixture", source: { conversationId: null }, variants: [] });
     const route = (row: BoardTask, carrier: BoardTask) =>
       waitingRoute(row, waitingRouteIndex([row, carrier], [], new Set(), {}, undefined, seatRoundLookup(seatDecisionNotices(project))), NOW);
@@ -246,6 +246,23 @@ test("short form refs stay within the project and report ambiguous and unknown i
     expect(route({ ...held, hold: { ...held.hold!, ref: id.slice(0, 12) } }, owner)).toEqual({ owner: "operator", rule: "operator-hold" });
     expect(route({ ...held, hold: { ...held.hold!, ref: "pr_90807060" } }, owner))
       .toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("unknown") });
+  } finally { clearSeatRoundsForTests(); }
+});
+
+test("a later published form cannot capture a hold that already had an unknown ref", async () => {
+  const { clearSeatRoundsForTests, insertSeatRound } = await import("@/lib/prototypeReview/seatRounds");
+  const { seatDecisionNotices } = await import("@/lib/prototypeReview/read");
+  const { seatRoundLookup } = await import("./holdEvidence");
+  const id = formId("feed1234", "a");
+  const held = task("older-unknown-form-hold", "operator", { ref: id.slice(0, 11) });
+  clearSeatRoundsForTests();
+  try {
+    const before = waitingRoute(held, waitingRouteIndex([held], []), NOW);
+    expect(before).toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("unknown") });
+    insertSeatRound({ id, taskId: null, project, title: "Later choice", createdAt: at(-1), publicationKey: id,
+      inputDigest: "fixture", source: { conversationId: null }, variants: [] });
+    const after = waitingRoute(held, waitingRouteIndex([held], [], new Set(), {}, undefined, seatRoundLookup(seatDecisionNotices(project))), NOW);
+    expect(after).toMatchObject({ owner: "seat", rule: "unowned", why: expect.stringContaining("predates") });
   } finally { clearSeatRoundsForTests(); }
 });
 

@@ -24,7 +24,7 @@ export type HoldPullRequestState = (taskId: string, ref: string) => PullRequestS
 /** A published decision round as the routing pass reads it: where it lives and
     whether it still waits. An answered or retired round names the round that
     carries the answer. */
-export type PublishedRound = { project: string } & ({ open: true } | { open: false; answeredBy: string });
+export type PublishedRound = { project: string; createdAt?: string } & ({ open: true } | { open: false; answeredBy: string });
 export type PublishedRoundLookup = ((reviewId: string) => PublishedRound | undefined) & {
   formIds?: (project: string, prefix: string) => Iterable<string>;
 };
@@ -65,12 +65,17 @@ export function waitingRouteIndex(
     roundsIndexed = true;
     for (const task of tasks) {
       if ((!task.prototypeReview && !task.prototypeReviews?.length && !task.prototypeReviewReplica && !task.prototypeReviewIds?.length) || !task.project) continue;
-      for (const [id, state] of taskRounds(task as WaitingTask)) roundOwners.set(id, { project: task.project, ...state });
+      for (const [id, state] of taskRounds(task as WaitingTask)) {
+        const createdAt = task.prototypeReviews?.find(round => round.id === id)?.createdAt
+          ?? task.prototypeReviewReplica?.rounds.find(round => round.id === id)?.createdAt
+          ?? (task.prototypeReview?.latestReviewId === id ? task.prototypeReview.createdAt : undefined);
+        roundOwners.set(id, { project: task.project, ...(createdAt ? { createdAt } : {}), ...state });
+      }
       const project = canonicalOrchestratorProject(task.project);
       let ids = formIdsByProject.get(project);
       if (!ids) formIdsByProject.set(project, ids = new Set());
       for (const id of taskFormIds(task)) ids.add(id);
-      for (const id of task.prototypeReviewIds ?? []) ids.add(id);
+      for (const id of task.prototypeReviewIds ?? []) if (/^pr_[a-f0-9]{32}$/i.test(id)) ids.add(id);
     }
   }
   const publishedRound = (reviewId: string) => {
@@ -168,8 +173,19 @@ export function waitingRoute(task: WaitingTask, input: ReturnType<typeof waiting
     if (decision && !hold.ref && Date.parse(decision.at) > Date.parse(hold.since)) return answered(decision.id);
     if (hold.ref) {
       const ref = hold.ref;
-      // Checklist IDs are exact task-local references. Do this before the
-      // short form lookup: a step can itself look like a form prefix.
+      // A complete published ID is authoritative. For abbreviated IDs, an
+      // exact task-local checklist ID wins before prefix expansion.
+      const exactRound = input.publishedRound(ref);
+      const exactTaskRound = taskRounds(task).get(ref);
+      if (exactRound && canonicalOrchestratorProject(exactRound.project) === canonicalOrchestratorProject(task.project)) {
+        if (!exactRound.open) return answered(exactRound.answeredBy);
+        return { owner: "operator", rule: "operator-hold" };
+      }
+      if (exactTaskRound) {
+        if (!exactTaskRound.open) return answered(exactTaskRound.answeredBy);
+        return { owner: "operator", rule: "operator-hold" };
+      }
+      // Checklist IDs are exact task-local references before abbreviated form lookup.
       const step = task.steps?.find(step => step.id === ref);
       if (step) {
         // The card's own lanes decide a linked step, as on the board.
@@ -184,10 +200,18 @@ export function waitingRoute(task: WaitingTask, input: ReturnType<typeof waiting
       const formId = resolved?.kind === "match" ? resolved.value : ref;
       const ownRound = taskRounds(task).get(formId);
       if (ownRound && !ownRound.open) return answered(ownRound.answeredBy);
-      if (formId === form?.latestReviewId) return cleared();
+      if (formId === form?.latestReviewId) {
+        return ref !== formId && Date.parse(form.createdAt) > Date.parse(hold.since)
+          ? seat("unowned", "its operator hold predates the matching published form", "Check the intended form and record its full ID.")
+          : cleared();
+      }
       const published = input.publishedRound(formId);
       if (published && canonicalOrchestratorProject(published.project) === canonicalOrchestratorProject(task.project)) {
-        return published.open ? { owner: "operator", rule: "operator-hold" } : answered(published.answeredBy);
+        if (!published.open) return answered(published.answeredBy);
+        if (ref !== formId && (!published.createdAt || Date.parse(published.createdAt) > Date.parse(hold.since))) {
+          return seat("unowned", "its operator hold predates the matching published form", "Check the intended form and record its full ID.");
+        }
+        return { owner: "operator", rule: "operator-hold" };
       }
       if (resolved?.kind === "none") return seat("unowned", "its operator hold has an unknown form ID prefix",
         "Check the intended form and record its full ID, or resume the task.");

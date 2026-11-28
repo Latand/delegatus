@@ -1,4 +1,4 @@
-import { resolveShortId } from "@/lib/shortIds";
+import { MIN_SHORT_ID_CHARS, resolveShortId } from "@/lib/shortIds";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -187,7 +187,19 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
           if (at < 0) throw new PrototypeError(`this task already holds ${history.length} decided prototype rounds, the most its history keeps (${PROTOTYPE_LIMITS.taskRounds} rounds, ${PROTOTYPE_LIMITS.taskMetadataBytes} bytes of metadata). Nothing was published. Publish the next round on a follow-up task`,409);
           dropped.push(history.splice(at,1)[0]!.id);
         }
-        if (dropped.length) task.prototypeReviews = history;
+        if (dropped.length) {
+          task.prototypeReviews = history;
+          const heldRefs = tasks.filter(row => row.status === "blocked").flatMap(row => [
+            ...(row.hold?.kind === "operator" && row.hold.ref ? [[row.project, row.hold.ref.toLowerCase()] as const] : []),
+            ...(row.steps ?? []).flatMap(step => step.state === "open" && step.hold?.kind === "operator" && step.hold.ref
+              ? [[row.project, step.hold.ref.toLowerCase()] as const] : []),
+          ]);
+          const requiredId = (id: string) => heldRefs.some(([project, ref]) => canonicalProject(project) === canonicalProject(round.project)
+            && id.toLowerCase().startsWith(ref) && ref.length >= "pr_".length + MIN_SHORT_ID_CHARS && /^pr_[a-f0-9]{7,32}$/.test(ref));
+          const evidence = [...new Set([...(task.prototypeReviewIds ?? []), ...dropped])].filter(requiredId);
+          if (evidence.length) task.prototypeReviewIds = evidence;
+          else delete task.prototypeReviewIds;
+        }
         removed.push(...dropped);
         const all = tasks.flatMap(t => (t.prototypeReviews ?? []).map(r => ({ task: t, round: r })));
         const now = Date.now();
