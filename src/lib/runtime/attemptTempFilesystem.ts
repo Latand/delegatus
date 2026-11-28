@@ -1512,7 +1512,10 @@ export async function measureAttemptAllocations(directories: readonly string[], 
   const budget = attemptTempRemaining(Math.min(30_000, settings.budgetMs ?? 30_000));
   if (budget <= 0) return result;
   let stdout: string;
-  try { stdout = (await run(process.execPath, [path.join(import.meta.dir, "attemptTempAllocationWorker.ts"), ...directories], budget)).stdout; }
+  // The sweep itself can run from a compiled server bundle. Resolve this
+  // traced executable from the release root, which the sweep launcher sets.
+  const worker = path.join(process.cwd(), "src/lib/runtime/attemptTempAllocationWorker.ts");
+  try { stdout = (await run(process.execPath, [worker, ...directories], budget)).stdout; }
   catch (error) { stdout = (error as { stdout?: string }).stdout ?? ""; }
   // A killed helper may stop mid-write. Only parse newline-terminated rows.
   let directory: string | undefined;

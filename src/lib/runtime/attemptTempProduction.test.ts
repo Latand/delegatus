@@ -1805,6 +1805,10 @@ test.each(["warm", "cold", "cold during provisioning"] as const)("an absent esta
   producer.runs = [{ stageId: "build", attempts: [{ n: 1, state: "failed", launchId: "unresolved-producer-attempt",
     effectiveRole: producer.stages[0]!.effectiveRole, conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null,
     startedAt: "2035-01-15T00:00:00.000Z", completedAt, input: null, activatedBy: null, output: "done", verdict: null, error: null }] }];
+  if (start === "cold") {
+    consumer.lastPassedCommit = "";
+    consumer.runs = [{ stageId: "build", attempts: [{ ...producer.runs[0]!.attempts[0]!, launchId: "unresolved-consumer-attempt" }] }];
+  }
   savePipelines([producer, consumer]);
   const directory = path.join(statePath("scratch"), "llv-stage-unresolved-consumer"); fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, "payload"), "keep");

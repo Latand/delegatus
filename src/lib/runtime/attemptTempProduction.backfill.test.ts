@@ -102,6 +102,7 @@ test.skipIf(process.platform === "win32").each([0, 1])("persistent allocation ti
   try {
     await f.tick(NOW, 10 * MiB, 750);
     expect(f.store.owner(slow)?.measuredAt).toBe(0);
+    if (slowIndex === 1) expect(f.store.owner(healthy)?.bytes).toBeGreaterThanOrEqual(MiB);
     fs.appendFileSync(payload, Buffer.alloc(MiB, 2));
     await f.tick(NOW + 61_000, 10 * MiB, 750);
     expect(f.store.owner(healthy)?.bytes).toBeGreaterThanOrEqual(2 * MiB);
@@ -129,17 +130,18 @@ test.skipIf(process.platform === "win32")("partial allocation retries charge a s
   } finally { f.close(); }
 });
 
-test("a swapped root keeps its prior sample while other allocation results commit", async () => {
+test.each(["before measurement", "before commit"] as const)("a root swapped %s keeps its prior sample while other results commit", async cut => {
   const f = allocationFixture(["swap-a", "swap-b"]);
   const [swapped, healthy] = f.directories as [string, string];
   const original = path.join(f.root, "original"), realMeasure = attemptTempFilesystem.measureAttemptAllocations;
   f.store.measure(swapped, 4096, NOW - 61_000);
   fs.writeFileSync(path.join(healthy, "payload"), Buffer.alloc(MiB, 5));
   const measurement = spyOn(attemptTempFilesystem, "measureAttemptAllocations").mockImplementation(async (...args) => {
+    const observed = cut === "before commit" ? await realMeasure(...args) : undefined;
     fs.renameSync(swapped, original);
     fs.mkdirSync(swapped);
     fs.writeFileSync(path.join(swapped, "replacement"), Buffer.alloc(2 * MiB, 6));
-    return realMeasure(...args);
+    return observed ?? realMeasure(...args);
   });
   try {
     await f.tick(NOW);
