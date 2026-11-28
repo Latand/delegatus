@@ -9,7 +9,7 @@ import { TooltipBubble } from "@/components/TooltipBubble";
 import type { SpendBudget, SpendRange, TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
 
-import { COMPACT_SUFFIX, chooseSpendPlacement, clearOf, settleSpendPlacement, spendCandidates, windowTextBoxes, type Box, type SpendKind } from "./spendPopoverPlacement";
+import { COMPACT_SUFFIX, clearOf, coversNothingForbidden, rankSpendPlacement, scrollOffsets, scrollersOf, settleSpendPlacement, spendCandidates, windowTextBoxes, type Box, type SpendKind } from "./spendPopoverPlacement";
 import { useTaskSpend } from "./taskSpendSummaries";
 
 /** The bubble's compact arrangement (the providers side by side) is a data attribute the stylesheet reads; the placement sets it while it measures. */
@@ -208,15 +208,25 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
   const pressed = useRef(false);
   const kind = useRef<SpendKind | null>(null);
   const ownText = useRef<{ card: Box; boxes: Box[] } | null>(null);
+  /** Set when the placement scrolled the card to make room: the marks have moved from under a stationary mouse, which the browser reports as a leave. */
+  const scrolled = useRef(false);
+  const pointerAt = useRef<{ x: number; y: number } | null>(null);
   const bubbleId = useId();
   const [open, setOpen] = useState(false);
+  /** A pointer event at the spot where the mouse came in: the browser's report of content moving under it, not a movement of the mouse. */
+  const standing = (event: { clientX: number; clientY: number }) => !!pointerAt.current && Math.hypot(event.clientX - pointerAt.current.x, event.clientY - pointerAt.current.y) < 3;
   useEffect(() => {
-    if (!open) { kind.current = null; ownText.current = null; return; }
+    if (!open) { kind.current = null; ownText.current = null; scrolled.current = false; return; }
     const away = (event: PointerEvent) => {
       if (!ref.current?.contains(event.target as Node)) setOpen(false);
     };
+    /* A scroll that made room leaves the mouse over something else and no leave to wait for: the first real move off the marks closes it. */
+    const moved = (event: PointerEvent) => {
+      if (scrolled.current && event.pointerType === "mouse" && !standing(event) && !ref.current?.contains(event.target as Node)) setOpen(false);
+    };
     document.addEventListener("pointerdown", away, true);
-    return () => document.removeEventListener("pointerdown", away, true);
+    document.addEventListener("pointermove", moved, true);
+    return () => { document.removeEventListener("pointerdown", away, true); document.removeEventListener("pointermove", moved, true); };
   }, [open]);
   if (!summary?.providers.length) return null;
   const label = taskSpendAria(t, summary, locale);
@@ -232,8 +242,8 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
       aria-expanded={open}
       aria-describedby={open ? bubbleId : undefined}
       /* A mouse opens it by hovering; a tap focuses and clicks it, so only the click toggles it. */
-      onPointerEnter={(event) => { if (event.pointerType === "mouse") setOpen(true); }}
-      onPointerLeave={(event) => { if (event.pointerType === "mouse") setOpen(false); }}
+      onPointerEnter={(event) => { if (event.pointerType === "mouse") { pointerAt.current = { x: event.clientX, y: event.clientY }; setOpen(true); } }}
+      onPointerLeave={(event) => { if (event.pointerType === "mouse" && !(scrolled.current && standing(event))) setOpen(false); }}
       onPointerDown={() => { pressed.current = true; }}
       onFocus={() => { if (!pressed.current) setOpen(true); }}
       onBlur={() => { pressed.current = false; setOpen(false); }}
@@ -249,33 +259,64 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
           place={bubble => {
             const card = ref.current?.closest<HTMLElement>("[data-kanban-card]");
             if (!card) return null;
-            const anchor = ref.current!.getBoundingClientRect();
-            const board = card.closest<HTMLElement>("[data-kanban-board]")?.getBoundingClientRect();
-            const seat = [...document.querySelectorAll<HTMLElement>("[data-kanban-seat]")].map(el => el.getBoundingClientRect()).filter(box => box.width > 0 && box.height > 0);
-            const input = {
-              viewport: { width: window.innerWidth, height: window.innerHeight }, card: card.getBoundingClientRect(), anchor,
-              bounds: board, avoid: seat.filter(box => box.bottom <= anchor.top + 1 || box.top >= anchor.bottom - 1),
-              /* Two providers can stand side by side; one has nothing to rearrange. */
-              compactable: summary.providers.length > 1,
+            /** The board, the seat and the bubble's places as they stand now. */
+            const read = () => {
+              const anchor = ref.current!.getBoundingClientRect();
+              const board = card.closest<HTMLElement>("[data-kanban-board]")?.getBoundingClientRect();
+              const seat = [...document.querySelectorAll<HTMLElement>("[data-kanban-seat]")].map(el => el.getBoundingClientRect()).filter(box => box.width > 0 && box.height > 0);
+              const input = {
+                viewport: { width: window.innerWidth, height: window.innerHeight }, card: card.getBoundingClientRect(), anchor,
+                bounds: board, avoid: seat.filter(box => box.bottom <= anchor.top + 1 || box.top >= anchor.bottom - 1),
+                /* Two providers can stand side by side; one has nothing to rearrange. */
+                compactable: summary.providers.length > 1,
+              };
+              const sizeAt = (maxWidth: number, compact = false) => {
+                setCompact(bubble, compact);
+                bubble.style.maxWidth = `${maxWidth}px`;
+                const box = bubble.getBoundingClientRect();
+                return { width: box.width, height: box.height };
+              };
+              const candidates = spendCandidates(input, sizeAt);
+              const outer = {
+                left: Math.max(8, board?.left ?? 8), top: Math.max(8, board?.top ?? 8),
+                right: Math.min(input.viewport.width - 8, board?.right ?? Infinity), bottom: Math.min(input.viewport.height - 8, board?.bottom ?? Infinity),
+              };
+              return { input, anchor, candidates, frame: { card: input.card, area: clearOf(outer, anchor, input.avoid) }, seats: seat.length };
             };
-            const sizeAt = (maxWidth: number, compact = false) => {
-              setCompact(bubble, compact);
-              bubble.style.maxWidth = `${maxWidth}px`;
-              const box = bubble.getBoundingClientRect();
-              return { width: box.width, height: box.height };
+            /** The covered text is measured once per opening; a scroll or resize keeps that choice. */
+            const choose = () => {
+              const view = read();
+              const text = windowTextBoxes(card, bubble, undefined, ref.current ?? undefined);
+              const ranked = rankSpendPlacement(view.candidates, { ...text, anchor: view.anchor, keepOut: view.input.avoid }, view.frame);
+              return { view, text, ranked };
             };
-            const candidates = spendCandidates(input, sizeAt);
-            const outer = {
-              left: Math.max(8, board?.left ?? 8), top: Math.max(8, board?.top ?? 8),
-              right: Math.min(input.viewport.width - 8, board?.right ?? Infinity), bottom: Math.min(input.viewport.height - 8, board?.bottom ?? Infinity),
-            };
-            const frame = { card: input.card, area: clearOf(outer, anchor, input.avoid) };
-            /* The covered text is measured once per opening; a scroll or resize keeps that choice. */
             if (!kind.current) {
-              const text = windowTextBoxes(card, bubble);
-              kind.current = chooseSpendPlacement(candidates, { ...text, anchor, keepOut: input.avoid }, frame)?.kind ?? "over";
-              ownText.current = { card: input.card, boxes: [...text.own, ...text.ownTitle, ...text.ownState] };
+              let chosen = choose();
+              /* Nothing in the window avoids everything that must stay clear (a band between the seat and the window's edge, with the tab row and the card's own title in it):
+                 move what the card stands in by a few pixels, the smallest first, until a place does, and keep the first that works; none, and the card goes back. */
+              if (chosen.ranked && !coversNothingForbidden(chosen.ranked.score)) {
+                search: for (const scroller of scrollersOf(card)) {
+                  const from = scroller.scrollTop;
+                  /* A scroller at its end reaches the same offset from several steps: it is tried once. */
+                  const reached = new Set([Math.round(from)]);
+                  for (const by of scrollOffsets()) {
+                    scroller.scrollTop = from + by;
+                    if (reached.has(Math.round(scroller.scrollTop))) continue;
+                    reached.add(Math.round(scroller.scrollTop));
+                    const next = choose();
+                    /* The marks stay in view, whole and not under the seat, so the bubble still belongs to what is on screen. */
+                    const marks = next.view.anchor;
+                    const top = document.elementFromPoint(marks.left + marks.width / 2, marks.top + marks.height / 2);
+                    if (!next.ranked || next.view.seats !== next.view.input.avoid.length || !top || !ref.current?.contains(top)) continue;
+                    if (coversNothingForbidden(next.ranked.score)) { chosen = next; scrolled.current = true; break search; }
+                  }
+                  scroller.scrollTop = from;
+                }
+              }
+              kind.current = chosen.ranked?.candidate.kind ?? "over";
+              ownText.current = { card: chosen.view.input.card, boxes: [...chosen.text.own, ...chosen.text.ownTitle, ...chosen.text.ownState] };
             }
+            const { input, candidates, frame } = read();
             const raw = candidates.find(c => c.kind === kind.current) ?? candidates[0];
             if (!raw) return null;
             /* The card's own text moves with the card: the lines it cut when the choice was made are cut again from the card's box now. */
