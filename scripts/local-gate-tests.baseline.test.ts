@@ -98,6 +98,25 @@ test("initialization diagnostic", () => expect(first).toBe(false));`);
   expect(output).not.toContain("FIXED example.test.ts");
 });
 
+test("each baseline confirmation starts from the pinned tree after a test mutates tracked config", () => {
+  const f = fixture(`import { expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+const config = "./tracked-config.json";
+test("read then poison config", () => {
+  const value = JSON.parse(readFileSync(config, "utf8")).value;
+  writeFileSync(config, JSON.stringify({ value: "invalid" }));
+  expect(value).toBe("valid");
+});`);
+  writeFileSync(path.join(f.dir, "tracked-config.json"), '{"value":"valid"}');
+  f.git("add", "tracked-config.json"); f.git("commit", "-m", "tracked config");
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(path.join(f.dir, "tracked-config.json"), '{"value":"invalid"}');
+  const result = cliAt(f, base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("NEW example.test.ts: read then poison config");
+  expect(result.stdout).not.toContain("PRE-EXISTING");
+});
+
 test("a red branch samples just the failing files on the base", async () => {
   const f = fixture('import { test, expect } from "bun:test"; test("red", () => expect(false).toBe(true)); test("unrelated", () => {});');
   writeFileSync(path.join(f.dir, "good.test.ts"), "process.exit(0);");

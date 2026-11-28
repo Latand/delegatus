@@ -1,4 +1,4 @@
-import { cliAt, expect, fixture, path, readFileSync, source, spawnSync, test, writeFileSync } from "./local-gate-tests.fixture";
+import { cliAt, expect, fixture, path, readFileSync, runnerAbortIdentity, source, spawnSync, test, writeFileSync } from "./local-gate-tests.fixture";
 
 const sample = (base: string, head: string) => {
   const f = fixture(base);
@@ -85,6 +85,67 @@ test("the CLI retains diagnostic text beginning with Duration", () => {
     'console.error("Duration: head protocol crash"); process.exit(2);');
   expect(result.status, result.output).toBe(1);
   expect(result.output).toContain("Duration: head protocol crash");
+  expect(result.output).not.toContain("PRE-EXISTING");
+});
+
+test("progress-only stderr cannot identify matching runner aborts", () => {
+  const result = sample('console.error("Loading configuration"); process.exit(1);',
+    'console.error("Loading configuration"); process.exit(1);');
+  expect(result.status, result.output).toBe(1);
+  expect(result.output).toContain("cause unavailable");
+  expect(result.output).not.toContain("PRE-EXISTING");
+});
+
+test("nested suite ancestry cannot alias a literal suite name", () => {
+  const base = `import { describe, expect, test } from "bun:test";
+describe("outer", () => describe("inner", () => test("case", () => expect(false).toBe(true))));
+describe("inner > outer", () => test("case", () => expect(true).toBe(true)));`;
+  const head = `import { describe, expect, test } from "bun:test";
+describe("inner > outer", () => test("case", () => expect(false).toBe(true)));
+describe("outer", () => describe("inner", () => test("case", () => expect(true).toBe(true))));`;
+  const result = sample(base, head);
+  expect(result.status, result.output).toBe(1);
+  expect(result.output).toContain("NEW example.test.ts: inner > outer > case");
+  expect(result.output).not.toContain("PRE-EXISTING");
+});
+
+test("reordered duplicate named tests are ambiguous and block comparison", () => {
+  const source = (failing: "primary" | "secondary") => `import { describe, expect, test } from "bun:test";
+const endpoint = (name: string) => { if (name === ${JSON.stringify(failing)}) expect(false).toBe(true); else expect(true).toBe(true); };
+describe("endpoints", () => {
+  test("endpoint ready", () => endpoint("${failing === "primary" ? "primary" : "secondary"}"));
+  test("endpoint ready", () => endpoint("${failing === "primary" ? "secondary" : "primary"}"));
+});`;
+  const f = fixture(source("primary"));
+  writeFileSync(path.join(f.dir, "example.test.ts"), source("secondary"));
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("ambiguous duplicate JUnit testcase identity");
+  expect(result.stdout).not.toContain("PRE-EXISTING");
+});
+
+test("abort timing is normalized only for runner emitted queue records", () => {
+  const abort = (duration: number) => `console.error("gate-slot: CPU admission queue lock acquired after ${duration} ms");
+console.error("teardown stopped"); process.exit(2);`;
+  const result = sample(abort(101), abort(202));
+  expect(result.status, result.output).toBe(1);
+  expect(result.output).toContain("202 ms");
+  expect(result.output).not.toContain("PRE-EXISTING");
+});
+
+test("only pre-test queue timing is normalized across otherwise identical aborts", () => {
+  const runnerEvidence = (duration: number) => `gate-slot: CPU admission queue lock acquired after ${duration} ms\nbun test v1.4.0 (abc1234)\nError: teardown stopped`;
+  expect(runnerAbortIdentity(runnerEvidence(101), 2)).toBe(runnerAbortIdentity(runnerEvidence(202), 2));
+  const testEvidence = (duration: number) => `gate-slot: delegatus-gate-abcdef12-1234-1234-1234-abcdef123456.service: pids.peak=20 pids.max=768 pids.events:max=0\nbun test v1.4.0 (abc1234)\ngate-slot: CPU admission queue lock acquired after ${duration} ms\nError: teardown stopped`;
+  expect(runnerAbortIdentity(testEvidence(101), 2)).not.toBe(runnerAbortIdentity(testEvidence(202), 2));
+});
+
+test("a literal checkout token cannot alias a normalized real checkout path", () => {
+  const result = sample(`import { test } from "bun:test";
+test("same assertion", () => { throw new Error("Cannot reach " + process.cwd()); });`,
+    'import { test } from "bun:test"; test("same assertion", () => { throw new Error("Cannot reach <checkout>"); });');
+  expect(result.status, result.output).toBe(1);
+  expect(result.output).toContain("NEW example.test.ts: same assertion");
   expect(result.output).not.toContain("PRE-EXISTING");
 });
 
