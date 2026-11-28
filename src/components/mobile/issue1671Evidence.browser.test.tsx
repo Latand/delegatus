@@ -1,5 +1,6 @@
 import { captureAppConnectForms, ownedBrowserSocketEnvironment, withAppConnectBrowserTemp, captureTaskDueFrames, captureTaskSummaryFrames, taskSummaryResponses } from "@/components/kanban/issue1695BrowserHarness";
 import { staleWorkingResponse } from "@/lib/agent/spawnProjection.fixture";
+import { MOBILE_NAV_STATE_KEY } from "@/components/mobile/mobileNav";
 import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
@@ -16017,6 +16018,18 @@ describe("secure secret input slice 2", () => {
 });
 
 describe("a closed conversation does not come back through Forward or a reload on the phone", () => {
+  /* Where the tab stands in its history, and the settled end state a close
+     leaves: the entry's place, no conversation in its stack or address, no sheet. */
+  type NavigationWindow = { navigation: { currentEntry: { index: number } } };
+  const historyIndex = (page: Page) => page.evaluate(() => (window as unknown as NavigationWindow).navigation.currentEntry.index);
+  const settledClosedAt = (page: Page, index: number) => page.waitForFunction(({ want, key }) => {
+    const entry = (history.state as Record<string, { stack: Array<{ kind: string }>; sheet: string | null }> | null)?.[key];
+    return (window as unknown as NavigationWindow).navigation.currentEntry.index === want
+      && !!entry && !entry.sheet && !entry.stack.some((screen) => screen.kind === "chat")
+      && !location.hash.includes("#c=")
+      && !document.querySelector('[data-testid="mobile-chat-shell"], [data-mobile2-go="board"]');
+  }, { want: index, key: MOBILE_NAV_STATE_KEY }, { timeout: 15_000 });
+  const settledOpenAt = (page: Page, index: number) => page.waitForFunction((want) => (window as unknown as NavigationWindow).navigation.currentEntry.index === want && location.hash.includes("#c=") && !document.querySelector('[data-mobile2-go="board"]'), index, { timeout: 15_000 });
   browserTest("‹ then Forward then F5 leaves the conversation closed at 390x844 (en and uk, light and dark)", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "phone-close-forward");
     fs.mkdirSync(out, { recursive: true });
@@ -16034,24 +16047,25 @@ describe("a closed conversation does not come back through Forward or a reload o
           const row = page.locator(`[data-phone-card-agent="${RUNNING_PATH}"]`);
           await row.waitFor();
           await hash("board");
+          const stand = await historyIndex(page);
           await row.click();
           await page.locator('[data-testid="mobile-chat-shell"]').waitFor();
           await hash("conversation open");
           expect(urls.at(-1)).toContain("#c=");
           await page.screenshot({ path: path.join(out, `${tag}-open.png`) });
           await page.locator("[data-mobile2-back]").click();
-          await page.locator('[data-testid="mobile-chat-shell"]').waitFor({ state: "detached" });
+          await settledClosedAt(page, stand);
           await hash("‹ closed it");
           expect(urls.at(-1)).not.toContain("#c=");
           await page.screenshot({ path: path.join(out, `${tag}-closed.png`) });
           await page.goForward();
-          await page.waitForTimeout(600);
+          await settledClosedAt(page, stand + 1);
           await hash("Forward");
           expect(urls.at(-1)).not.toContain("#c=");
           expect(await page.locator('[data-testid="mobile-chat-shell"]').count()).toBe(0);
           await page.reload();
           await page.locator('[data-phone-kanban-tab="inbox"]').waitFor();
-          await page.waitForTimeout(800);
+          await settledClosedAt(page, stand + 1);
           await hash("F5");
           expect(urls.at(-1)).not.toContain("#c=");
           expect(await page.locator('[data-testid="mobile-chat-shell"]').count()).toBe(0);
@@ -16082,16 +16096,19 @@ describe("a closed conversation does not come back through Forward or a reload o
           expect(await page.locator('[data-testid="mobile-chat-shell"]').count()).toBe(0);
           expect(await page.locator('[data-mobile2-go="board"]').count()).toBe(0);
         };
+        let stand = -1;
         try {
           if (origin === "task") {
             await page.locator('[data-phone-card="task:t-long"]').waitFor();
             await page.locator('[data-phone-card="task:t-long"]').click();
             await page.waitForSelector('[data-mobile2-task="t-long"] [data-phone-task-body="t-long"]', { timeout: 10_000 });
+            stand = await historyIndex(page);
             await page.locator("[data-phone-task-agent] button").first().click();
           } else {
             await page.locator('[data-phone-kanban-tab="inbox"]').click();
             const row = page.locator(`[data-phone-card-agent="${RUNNING_PATH}"]`);
             await row.waitFor();
+            stand = await historyIndex(page);
             await row.click();
           }
           await page.locator('[data-testid="mobile-chat-shell"]').waitFor();
@@ -16101,17 +16118,16 @@ describe("a closed conversation does not come back through Forward or a reload o
           await page.locator('[data-mobile2-go="board"]').waitFor();
           await page.screenshot({ path: path.join(out, `${tag}-sheet.png`) });
           await page.locator('[data-mobile2-go="board"]').click();
-          await page.locator('[data-testid="mobile-chat-shell"]').waitFor({ state: "detached" });
-          await page.waitForTimeout(600);
+          await settledClosedAt(page, stand);
           await closed("Board closed it");
           await page.goForward();
-          await page.waitForTimeout(600);
+          await settledClosedAt(page, stand + 1);
           await closed("Forward");
           await page.goForward();
-          await page.waitForTimeout(600);
+          await settledClosedAt(page, stand + 2);
           await closed("Forward again");
           await page.reload();
-          await page.waitForTimeout(1200);
+          await settledClosedAt(page, stand + 2);
           await closed("F5");
           await page.screenshot({ path: path.join(out, `${tag}-reloaded.png`) });
           expect(pageErrors).toEqual([]);
@@ -16144,6 +16160,7 @@ describe("a closed conversation does not come back through Forward or a reload o
           await page.locator('[data-phone-kanban-tab="inbox"]').click();
           const row = page.locator(`[data-phone-card-agent="${RUNNING_PATH}"]`);
           await row.waitFor();
+          const stand = await historyIndex(page);
           await row.click();
           await page.locator('[data-testid="mobile-chat-shell"]').waitFor();
           await hash("conversation open");
@@ -16153,21 +16170,20 @@ describe("a closed conversation does not come back through Forward or a reload o
           await page.screenshot({ path: path.join(out, `${tag}-sheet.png`) });
           await page.locator("[data-mobile2-scrim]").click({ position: { x: 195, y: 40 } });
           await page.locator('[data-mobile2-go="board"]').waitFor({ state: "detached" });
-          await page.waitForTimeout(500);
+          await settledOpenAt(page, stand + 1);
           await hash("scrim closed the sheet");
           expect(urls.at(-1)).toContain("#c=");
           await page.locator("[data-mobile2-back]").click();
-          await page.locator('[data-testid="mobile-chat-shell"]').waitFor({ state: "detached" });
-          await page.waitForTimeout(600);
+          await settledClosedAt(page, stand);
           await closed("‹ closed the conversation");
           await page.goForward();
-          await page.waitForTimeout(600);
+          await settledClosedAt(page, stand + 1);
           await closed("Forward");
           await page.goForward();
-          await page.waitForTimeout(600);
+          await settledClosedAt(page, stand + 2);
           await closed("Forward again");
           await page.reload();
-          await page.waitForTimeout(1200);
+          await settledClosedAt(page, stand + 2);
           await closed("F5");
           await page.screenshot({ path: path.join(out, `${tag}-reloaded.png`) });
           expect(pageErrors).toEqual([]);

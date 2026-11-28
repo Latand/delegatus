@@ -50222,7 +50222,7 @@ describe("a conversation opened from a task tile stays in the address", () => {
         try {
           await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
           await page.waitForSelector("[data-kanban-seat] [data-orchestrator-panel]", { state: "attached", timeout: 20_000 });
-          await page.waitForTimeout(600);
+          await page.waitForSelector(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`, { timeout: 20_000 });
           await hash("board");
           await page.click(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`);
           await page.waitForSelector(readerWindow, { timeout: 10_000 });
@@ -50241,8 +50241,10 @@ describe("a conversation opened from a task tile stays in the address", () => {
           await hash("closed");
           expect(urls.at(-1)).not.toContain("#c=");
           await page.reload();
-          await page.waitForSelector(card("t-export"), { timeout: 20_000 });
-          await page.waitForTimeout(800);
+          await page.waitForSelector(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`, { timeout: 20_000 });
+          await page.waitForSelector("[data-kanban-seat] [data-orchestrator-panel]", { state: "attached", timeout: 20_000 });
+          /* The settled address: nothing typed, no conversation to replay. */
+          await page.waitForFunction(() => !location.hash.includes("#c=") && !(history.state as { llvFocus?: unknown } | null)?.llvFocus && document.readyState === "complete", undefined, { timeout: 10_000 });
           await hash("F5 after close");
           expect(urls.at(-1)).not.toContain("#c=");
           expect(await page.locator("[data-agent-window]").count()).toBe(0);

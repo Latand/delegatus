@@ -69,11 +69,19 @@ export interface MobileNavEntry {
   /** The Viewer's project the entry was written on — the Overview's own key
       over the Overview — or null for an entry that did not know it. */
   project: string | null;
-  /** Conversations a ‹ closed from this place, newest last. Entries ahead of
-      the one that carries them can still name such a conversation (a sheet
-      opened over it and closed earlier), so a traversal onto one is
-      rewritten to the screen under it (see `land`). Absent when empty. */
-  closed?: readonly string[];
+  /** Conversations a ‹ closed from this place, newest last, each with the
+      write stamp the close happened at. Entries ahead of the one that carries
+      them can still name such a conversation (a sheet opened over it and
+      closed earlier), so a traversal onto one written before the close is
+      rewritten to the screen under it (see `land`). An entry written after
+      the close (a conversation opened again) is left alone. Absent when empty. */
+  closed?: readonly MobileClosedChat[];
+}
+
+/** A conversation a ‹ closed, and where in the write order it happened. */
+export interface MobileClosedChat {
+  id: string;
+  at: number;
 }
 
 const SCREEN_KINDS: ReadonlySet<string> = new Set(["board", "chat", "task", "pipelines", "pipeline", "accounts", "reports"]);
@@ -109,20 +117,34 @@ export function readMobileNavEntry(state: unknown): MobileNavEntry | null {
   if (typeof state !== "object" || state === null) return null;
   const raw = (state as Record<string, unknown>)[MOBILE_NAV_STATE_KEY];
   if (typeof raw !== "object" || raw === null) return null;
-  const record = raw as { v?: unknown; stack?: unknown; sheet?: unknown; project?: unknown; closed?: unknown; d?: unknown; screen?: unknown };
+  const record = raw as { v?: unknown; stack?: unknown; sheet?: unknown; project?: unknown; closed?: unknown; w?: unknown; d?: unknown; screen?: unknown };
   if (record.v === 2) {
     if (!Array.isArray(record.stack) || record.stack.length === 0 || record.stack.length > MAX_STACK) return null;
     const stack = record.stack.map(readScreen);
     if (stack.some((screen) => screen === null) || stack[0]!.kind !== "board") return null;
     const sheet = typeof record.sheet === "string" && SHEETS.has(record.sheet) ? (record.sheet as MobileSheetName) : null;
     const project = typeof record.project === "string" && record.project.length > 0 ? record.project : null;
-    const closed = Array.isArray(record.closed) ? record.closed.filter((id): id is string => typeof id === "string" && id.length > 0).slice(-MAX_CLOSED) : [];
+    /* A close an earlier version wrote has no stamp: it applies to every entry. */
+    const closed = Array.isArray(record.closed) ? record.closed.flatMap((item): MobileClosedChat[] => {
+      if (typeof item === "string") return item.length > 0 ? [{ id: item, at: Number.MAX_SAFE_INTEGER }] : [];
+      const chat = item as { id?: unknown; at?: unknown } | null;
+      return chat && typeof chat.id === "string" && chat.id.length > 0 && typeof chat.at === "number" && Number.isFinite(chat.at) ? [{ id: chat.id, at: chat.at }] : [];
+    }).slice(-MAX_CLOSED) : [];
     return { stack: stack as MobileScreen[], sheet, project, ...(closed.length > 0 ? { closed } : {}) };
   }
   if (typeof record.d !== "number" || !Number.isInteger(record.d) || record.d < 1) return null;
   const screen = readScreen(record.screen);
   if (!screen) return null;
   return { stack: screen.kind === "board" ? [BOARD] : [BOARD, screen], sheet: null, project: null };
+}
+
+/** Where in the write order the phone wrote the entry in a history state: 0
+    for one an earlier version wrote or one that is not the phone's. */
+export function readMobileNavStamp(state: unknown): number {
+  if (typeof state !== "object" || state === null) return 0;
+  const raw = (state as Record<string, unknown>)[MOBILE_NAV_STATE_KEY];
+  const at = typeof raw === "object" && raw !== null ? (raw as { w?: unknown }).w : undefined;
+  return typeof at === "number" && Number.isFinite(at) && at > 0 ? at : 0;
 }
 
 function fragmentOf(href: string): string {
@@ -359,7 +381,13 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
      still name one; the landing on it takes the conversation out. The entries
      a close rewrites carry the list, so a reload (and a traversal that
      reaches them later) restores it. */
-  const closedChats = new Set<string>(loaded?.closed ?? []);
+  const closedChats = new Map<string, number>((loaded?.closed ?? []).map((chat) => [chat.id, chat.at] as const));
+  /* The order everything is written in: a close applies only to the entries
+     written before it, so a conversation opened again afterwards is not cut by
+     the older entry that still carries the close. Clock-based so a reload
+     continues the order, and never repeating inside one millisecond. */
+  let lastStamp = Math.max(0, readMobileNavStamp(host.history.state), ...(loaded?.closed ?? []).map((chat) => (chat.at === Number.MAX_SAFE_INTEGER ? 0 : chat.at)));
+  const stamp = (): number => (lastStamp = Math.max(lastStamp + 1, Date.now()));
   /* What each traversal event landed on, so every reader of one event reads
      the same answer, even when a pass-through lands the next inside it. */
   const landings = new WeakMap<object, MobileNavLanding>();
@@ -412,7 +440,7 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
   const put = (action: "push" | "replace", keys: Record<string, unknown>, entry: MobileNavEntry, url: string): void => {
     const at = fragmentOf(new URL(url, host.href()).href);
     const closed = entry.closed && entry.closed.length > 0 ? { closed: entry.closed } : {};
-    const next = { ...keys, [MOBILE_NAV_STATE_KEY]: { v: 2, stack: entry.stack, sheet: entry.sheet, project: entry.project, ...closed, at } };
+    const next = { ...keys, [MOBILE_NAV_STATE_KEY]: { v: 2, stack: entry.stack, sheet: entry.sheet, project: entry.project, ...closed, w: stamp(), at } };
     if (action === "push") host.history.pushState(next, "", url);
     else host.history.replaceState(next, "", url);
   };
@@ -425,14 +453,15 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
       store did not write put it on. */
   const own = (): MobileNavEntry | null => (standsOnOwnUrl(host.history.state, host.href()) ? readMobileNavEntry(host.history.state) : null);
 
-  const closedNow = (): readonly string[] => [...closedChats].slice(-MAX_CLOSED);
+  const closedNow = (): readonly MobileClosedChat[] => [...closedChats].map(([id, at]) => ({ id, at })).slice(-MAX_CLOSED);
 
   /** A ‹ closed this conversation: it is out of the address and out of reach
       of every entry the tab can still traverse to. */
-  const closeChat = (id: string): void => {
+  const closeChat = (id: string, at = stamp()): void => {
+    const known = closedChats.get(id);
     closedChats.delete(id);
-    closedChats.add(id);
-    while (closedChats.size > MAX_CLOSED) closedChats.delete(closedChats.values().next().value as string);
+    closedChats.set(id, known === undefined ? at : Math.max(known, at));
+    while (closedChats.size > MAX_CLOSED) closedChats.delete(closedChats.keys().next().value as string);
   };
 
   /** A conversation opened again is no longer closed: nor does the entry the
@@ -441,8 +470,8 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
     if (screen.kind !== "chat") return;
     closedChats.delete(screen.id);
     const current = own();
-    if (current?.closed?.includes(screen.id)) {
-      const closed = current.closed.filter((id) => id !== screen.id);
+    if (current?.closed?.some((chat) => chat.id === screen.id)) {
+      const closed = current.closed.filter((chat) => chat.id !== screen.id);
       put("replace", carried(host.history.state), { stack: current.stack, sheet: current.sheet, project: current.project, ...(closed.length > 0 ? { closed } : {}) }, host.href());
     }
   };
@@ -753,15 +782,20 @@ export function createMobileNav(host: MobileNavHost): MobileNav {
       /* A fragment navigation's event can arrive after the screen it opened
          has already taken its entry over: the entry the tab stands on is the
          place then. */
+      const readFrom = standsOnOwnUrl(landed, host.href()) ? landed : host.history.state;
       const read = standsOnOwnUrl(landed, host.href()) ? readMobileNavEntry(landed) : own();
+      const wrote = read ? readMobileNavStamp(readFrom) : 0;
       let entry = read;
       /* An entry ahead of a conversation's close can still name it: a sheet
          opened over it and closed on its own, before the ‹. The traversal
          that reaches it takes the conversation out of it, in place, so the
          address and every entry after it leave the conversation closed. */
       if (!ours && read) {
-        for (const id of read.closed ?? []) closeChat(id);
-        const at = read.stack.findIndex((screen) => screen.kind === "chat" && closedChats.has(screen.id));
+        for (const chat of read.closed ?? []) closeChat(chat.id, chat.at);
+        /* Only an entry written before the close names a conversation the
+           operator closed: one written after it is the conversation opened
+           again. */
+        const at = read.stack.findIndex((screen) => screen.kind === "chat" && wrote < (closedChats.get(screen.id) ?? 0));
         if (at > 0) {
           const stack = read.stack.slice(0, at);
           entry = { stack, sheet: null, project: read.project, closed: closedNow() };

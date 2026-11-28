@@ -489,6 +489,65 @@ describe("closing a conversation", () => {
     expect(nav.getState().stack).toEqual([BOARD, chat]);
   });
 
+  test("a conversation opened again from the switch sheet stays reachable after an older entry carrying its close", async () => {
+    const agentB = { kind: "chat", id: "/repo/agent-b.jsonl" } as const;
+    const { nav, b } = open();
+    nav.back();
+    await settle();
+    expect(b.index()).toBe(0);
+    b.forward();
+    nav.push({ kind: "task", id: "t1" });
+    nav.mark({ path: agentB.id, keys: focus(agentB.id, "c-b"), url: "#c=c-b" });
+    nav.push(agentB);
+    /* The switch sheet reopens the first conversation over B. */
+    nav.openSheet("switch");
+    nav.mark({ path: chat.id, keys: focus(chat.id, "c-agent"), url: "#c=c-agent" });
+    nav.replace(chat);
+    await settle();
+    const stack = [BOARD, { kind: "task", id: "t1" } as const, chat];
+    expect(nav.getState().stack).toEqual(stack);
+    const top = b.index();
+    b.back();
+    b.back();
+    b.back();
+    expect(b.hash()).toBe("#p=atlas");
+    b.forward();
+    b.forward();
+    b.forward();
+    expect(b.index()).toBe(top);
+    expect(b.hash()).toBe("#c=c-agent");
+    expect(nav.getState().stack).toEqual(stack);
+    expect(readMobileNavEntry(b.state())?.stack).toEqual(stack);
+    /* A reload on it reads the conversation, and a second round still reaches it. */
+    expect(createMobileNav(b.host).getState().stack).toEqual(stack);
+    const reloaded = createMobileNav(b.host);
+    reloaded.configure(viewer());
+    reloaded.attach();
+    b.back();
+    b.back();
+    b.back();
+    b.forward();
+    b.forward();
+    b.forward();
+    expect(b.hash()).toBe("#c=c-agent");
+    expect(reloaded.getState().stack).toEqual(stack);
+  });
+
+  test("a conversation closed again after it was reopened is cut from the entry that reopened it", async () => {
+    const { nav, b } = open();
+    nav.back();
+    await settle();
+    b.forward();
+    nav.mark({ path: chat.id, keys: focus(chat.id, "c-agent"), url: "#c=c-agent" });
+    nav.push(chat);
+    nav.back();
+    await settle();
+    b.forward();
+    b.forward();
+    expect(b.url()).not.toContain("#c=");
+    noneNamesChat(b);
+  });
+
   test("a sibling screen's ‹ keeps its entry reachable: only a conversation is taken out of reach", async () => {
     const { nav, b } = phone();
     nav.push({ kind: "task", id: "t1" });
