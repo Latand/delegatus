@@ -43,7 +43,11 @@ function fixture() {
       runs: [{ stageId: "build", attempts: [{ n: 1, state: "passed", launchId: id, effectiveRole: base.stages[0]!.effectiveRole,
         conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null, startedAt: completedAt, completedAt,
         input: null, activatedBy: null, output: null, verdict: null, error: null }] }] };
-    if (state === "paused") Object.assign(pipeline, { state: "paused", pausedState: "running", closedAt: null });
+    if (state === "paused") {
+      fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+      fs.mkdirSync(path.join(pipeline.worktreeDir!, ".git"), { recursive: true });
+      Object.assign(pipeline, { state: "paused", pausedState: "running", closedAt: null });
+    }
     lanes.push(pipeline); savePipelines(lanes);
     return pipeline;
   };

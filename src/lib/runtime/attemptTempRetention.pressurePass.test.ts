@@ -228,7 +228,7 @@ test.each(["closed", "completed"] as const)("a large %s lane root retires in one
     const payload = fs.openSync(path.join(directory, "data"), "w");
     try { fs.ftruncateSync(payload, 16 * 1024 ** 3); } finally { fs.closeSync(payload); }
     store.register({ directory, pipelineId: lane.id, launchId: "retention-launch", retainUntilClose: false, createdAt: NOW - 1000 });
-    store.measure(directory, 16 * 1024 ** 3);
+    store.measure(directory, 16 * 1024 ** 3, NOW);
     fs.writeFileSync(config, JSON.stringify({ now: NOW, freeBytes: 1e12, realClock: true,
       forbidFullMeasurement: true, measureCost: 1000 }));
     process.env.LLV_TEMP_SWEEP = "on"; process.env.LLV_ATTEMPT_TEMP_CAP_BYTES = "0"; process.env.LLV_PRESSURE_FIXTURE = config;

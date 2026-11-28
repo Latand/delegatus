@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { AgentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
-import { pipelineIdentity, savePipelines } from "@/lib/pipelines/store";
+import { buildPipeline, pipelineIdentity, savePipelines } from "@/lib/pipelines/store";
 import { AttemptTempStore } from "@/lib/runtime/attemptTempRetention";
 import { finishedLane } from "@/lib/runtime/attemptTempRetention.testSupport";
 import { writeJsonDurably } from "@/lib/state/durableJson";
@@ -30,7 +30,7 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
   let openFd: number | undefined;
   try {
     const repo = path.join(root, "repo");
-    fs.mkdirSync(repo);
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
     const closedLane = finishedLane(repo, closed);
     closedLane.runs = [{ stageId: "build", attempts: [{
       n: 1, state: "passed", launchId: "fixture-launch", effectiveRole: closedLane.stages[0]!.effectiveRole,
@@ -39,6 +39,7 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
     }] }];
     const parked = { ...closedLane, ...pipelineIdentity("parked-fixture", closedLane.task, repo),
       id: "parked-fixture", state: "paused", pausedState: "running", closedAt: null } as const;
+    fs.mkdirSync(path.join(parked.worktreeDir!, ".git"), { recursive: true });
     const foreign = { ...closedLane, ...pipelineIdentity("foreign-fixture", closedLane.task, repo),
       id: "foreign-fixture", project: "foreign-project" };
     const alias = { ...closedLane, ...pipelineIdentity("alias-fixture", closedLane.task, repo),
@@ -130,12 +131,18 @@ test.skipIf(process.platform !== "linux")("an open lane working above the scratc
     const directories = Object.fromEntries(names.map((name, index) => [name, statePath("scratch", `llv-stage-lane0${index}`)])) as Record<typeof names[number], string>;
     const openIn = (key: string, repoDir: string) => ({ ...lane, ...pipelineIdentity(key, lane.task, repoDir), id: key, repoDir,
       state: "paused" as const, pausedState: "running" as const, closedAt: null });
-    // A lane whose repository contains the whole state directory, as a home
-    // directory does, beside one working inside a single root.
+    // A planned checkout path above the scratch namespace exercises the
+    // directory-use rule before provisioning, like a lane opened from home.
+    const above = buildPipeline({ id: "lane-above", task: lane.task, project: lane.project, repoDir: root,
+      stages: lane.stages, srcPath: null, srcConversationId: null, now: closed });
+    const inside = openIn("lane-inside", path.join(directories.inside, "checkout"));
     const dependencyRepo = path.join(root, "paused-dependency-repository");
-    fs.mkdirSync(path.join(dependencyRepo, ".git"), { recursive: true });
     const dependencyConsumer = openIn("lane-dependency", dependencyRepo);
-    savePipelines([lane, openIn("lane-above", root), openIn("lane-inside", path.join(directories.inside, "checkout")), dependencyConsumer]);
+    for (const consumer of [inside, dependencyConsumer]) {
+      fs.mkdirSync(path.join(consumer.repoDir, ".git"), { recursive: true });
+      fs.mkdirSync(path.join(consumer.worktreeDir!, ".git"), { recursive: true });
+    }
+    savePipelines([lane, above, inside, dependencyConsumer]);
     const store = new AttemptTempStore();
     try {
       for (const name of names) {

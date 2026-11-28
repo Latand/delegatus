@@ -20,9 +20,11 @@ test.skipIf(process.platform !== "linux")("the ordinary automatic owner retires 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "automatic-attempt-")); roots.push(root);
   const before = { ...process.env }, state = path.join(root, "state"), scratch = path.join(state, "scratch");
   fs.mkdirSync(scratch, { recursive: true }); process.env.LLV_STATE_DIR = state;
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
   const ended = finishedLane(root, "2020-01-01T00:00:00Z");
   const running = (id: string, launchId: string) => {
-    const lane = finishedLane(root, "2020-01-01T00:00:00Z");
+    const lane = finishedLane(repo, "2020-01-01T00:00:00Z");
     lane.id = id; Object.assign(lane, pipelineIdentity(id, lane.task, lane.repoDir)); lane.state = "running"; lane.closedAt = null;
     fs.mkdirSync(path.join(lane.worktreeDir!, ".git"), { recursive: true });
     lane.cursor = { stageId: "build", state: "running", input: null, activatedBy: null };
