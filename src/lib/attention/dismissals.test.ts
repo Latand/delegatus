@@ -460,19 +460,21 @@ test("a task dismissal covers its waiting prototype, keeps its reason, and undo 
   expect(readAttentionDismissals().records).toEqual([]);
 });
 
-test("unresolved prototype dismissals refuse direct requests and omit those rows in a batch", async () => {
+test("unresolved prototype dismissals refuse direct requests and omit the row from a task dismissal", async () => {
   const reviewId = `pr_${"a".repeat(32)}`;
   const task = { id: "task-prototype", project: "project-a", assignments: [], prototypeReview: {
     latestReviewId: reviewId, waitingReviewId: reviewId, title: "Layout", rounds: 1, createdAt: "2026-09-24T09:00:00Z",
   } } as unknown as BoardTask;
-  const h = harness({ tasks: [task] });
+  const parked = lane("review-lane", "needs_decision", { taskIds: [task.id] });
+  const h = harness({ tasks: [task], lanes: [parked] });
   const known = { kind: "prototype" as const, taskId: task.id, reviewId };
   const short = { ...known, reviewId: `pr_${"b".repeat(8)}` };
   const missing = { ...known, reviewId: `pr_${"b".repeat(32)}` };
   await expect(dismissAttention(short, SEAT, { ports: h.ports })).rejects.toMatchObject({ code: "REVIEW_NOT_FOUND" });
   await expect(dismissAttention(missing, SEAT, { ports: h.ports })).rejects.toMatchObject({ code: "REVIEW_NOT_FOUND" });
-  const batch = await dismissAttention({ kind: "subjects", subjects: [short, missing, known] }, SEAT, { ports: h.ports });
-  expect(batch).toMatchObject({ alreadyClear: [], dismissed: [known] });
+  task.prototypeReview = { ...task.prototypeReview!, latestReviewId: short.reviewId, waitingReviewId: short.reviewId };
+  const batch = await dismissAttention({ kind: "task", taskId: task.id }, SEAT, { ports: h.ports });
+  expect(batch).toMatchObject({ alreadyClear: [], dismissed: [{ kind: "pipeline", pipelineId: parked.id }] });
 });
 
 /* docs/design/attention-auto-resolve.md, acceptance 2: Delegatus clears what
