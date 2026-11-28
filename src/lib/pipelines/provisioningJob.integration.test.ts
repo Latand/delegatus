@@ -1032,6 +1032,7 @@ linuxInstall.each([
     let installs = 0, launches = 0, holdPackage = false;
     let supply: (() => Promise<void>) | undefined;
     let unrelated: ReturnType<typeof Bun.spawn<"pipe", "pipe", "ignore">> | undefined;
+    let permitWriter: typeof unrelated;
     try {
       const packageEnv = { ...process.env, BUN_INSTALL_CACHE_DIR: path.join(root, "lockfile-cache") };
       if (during) {
@@ -1096,6 +1097,7 @@ linuxInstall.each([
       let checkoutVerifiedBeforeApply: true | undefined;
       let receiptHeld = false;
       let retainedWorkspaceModulesInode: bigint | undefined;
+      let installsAtWorkspaceRemoval: number | undefined;
       const workspaceProbe = path.join(lane.worktreeDir, "packages", "fixture", "node_modules", ".receipt-probe");
       const replace = () => {
         fs.renameSync(target, target + ".previous");
@@ -1115,6 +1117,7 @@ linuxInstall.each([
         }
         if (id === lane.id && type === "privateReceipt" && removeWorkspaceOutput && fs.existsSync(workspaceProbe)) {
           retainedWorkspaceModulesInode = fs.statSync(target, { bigint: true }).ino;
+          installsAtWorkspaceRemoval = installs;
           fs.unlinkSync(workspaceProbe);
         }
         if (id === lane.id && type === "ready" && inputKind === "file" && mode === "unchanged" && !unrelated) {
@@ -1129,7 +1132,20 @@ linuxInstall.each([
         }
         if (id !== lane.id || type !== "dispatch" || effect !== "install-in-place") return;
         installs++;
-        if (removeWorkspaceOutput) fs.symlinkSync(root, workspaceProbe);
+        // The census after the permit can defer the install before Bun runs.
+        // A replay must keep the original probe and never recreate it after removal.
+        if (removeWorkspaceOutput && installs === 1) {
+          fs.symlinkSync(root, workspaceProbe);
+          permitWriter = Bun.spawn([process.execPath, "--no-env-file", "-e",
+            'console.log("ready"); for await (const chunk of Bun.stdin.stream()) if (chunk.length) break;', "install"],
+          { cwd: lane.worktreeDir, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+          const reader = permitWriter.stdout.getReader();
+          try {
+            await until(reader.read().then(frame => {
+              expect(new TextDecoder().decode(frame.value)).toBe("ready\n");
+            }));
+          } finally { reader.releaseLock(); }
+        }
         if (interrupted && !afterReceipt && installs === 1) {
           firstPermit.resolve();
           await release.promise;
@@ -1161,6 +1177,18 @@ linuxInstall.each([
         replace();
         sendPackage.resolve();
       }
+      if (removeWorkspaceOutput) {
+        await driveInstall(async () => {
+          const slot = (await read())?.provisioningJob;
+          return !!permitWriter && slot?.legacyWriter?.pid === permitWriter.pid;
+        });
+        const waiting = (await read())!.provisioningJob!;
+        expect(waiting).toMatchObject({ status: "waiting", waitReason: "private-install-writer-live (possible-writer)" });
+        expect(installs).toBe(1);
+        permitWriter!.stdin.end();
+        expect(await permitWriter!.exited).toBe(0);
+        wallOffset = Math.max(wallOffset, waiting.retryAt! - Date.now());
+      }
       await driveInstall(async () => {
         const row = await read();
         return row?.state === "needs_decision" || (launches === 1 && row?.runs[0]?.attempts[0]?.state === "running");
@@ -1191,7 +1219,8 @@ linuxInstall.each([
         }
       } else if (removeWorkspaceOutput) {
         expect(row).toMatchObject({ state: "needs_decision", stateDetail: "private-install-unverified" });
-        expect(installs).toBe(1);
+        expect(installsAtWorkspaceRemoval).toBeGreaterThanOrEqual(2);
+        expect(installs).toBe(installsAtWorkspaceRemoval);
         expect(launches).toBe(0);
         expect(fs.existsSync(marker)).toBe(true);
         expect(fs.statSync(target, { bigint: true }).ino).toBe(retainedWorkspaceModulesInode!);
@@ -1209,6 +1238,10 @@ linuxInstall.each([
     } finally {
       release.resolve();
       sendPackage.resolve();
+      if (permitWriter && permitWriter.exitCode === null && permitWriter.signalCode === null) {
+        permitWriter.stdin.end();
+        await permitWriter.exited;
+      }
       if (unrelated && unrelated.exitCode === null && unrelated.signalCode === null) {
         unrelated.stdin.end();
         await unrelated.exited;
