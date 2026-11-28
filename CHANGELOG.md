@@ -24,9 +24,11 @@ compatibility raises the major version.
 - **Sign in with ChatGPT for Voice Delegatus.** The owner can connect a ChatGPT
   plan from the Keys section, and eligible text turns of the voice backend run
   on the plan instead of an API key. When the plan call fails for a reason other
-  than a policy denial or an ineligible plan, the turn continues on the API key
-  and shows why. A policy denial or an ineligible plan stops the request with a
-  blocked reply before any key call, so nothing is billed to the key. It stays
+  than a policy denial or an ineligible plan, the same request is resent to the
+  API key and the turn shows why, but only while the call still allows it and
+  the API-key budget admits the request; a refused budget sends no key request.
+  A policy denial or an ineligible plan stops the request with a blocked reply
+  before any key call, so nothing is billed to the key. It stays
   off until the installation owner configures a client ID, and it is not
   available on Windows ([#4416]).
 - **An agent's HTML evidence report opens in the preview.** The report renders
@@ -54,20 +56,23 @@ compatibility raises the major version.
 - **Disk and memory self-care.** Stage attempts keep their temporary files on
   disk ([#4517]). Expired scratch of stages that have no registry row is deleted
   by age and liveness, and sooner when free space runs low ([#4509]). Stray
-  entries in `/tmp` older than 12 hours are swept, and the System panel and the
+  entries in `/tmp` and `/var/tmp` are swept only when every write in them is
+  older than 12 hours and no process references them, and the System panel and the
   seat's machine line warn when swap use passes 50 % or a `/tmp` held in memory
   passes 4 GB ([#4517]).
 
 ### Changed
 - **Self-update waits while startup advances.** The Viewer reports completed
   database checks, registry slices and controller work, and the launcher fails
-  after 90 seconds without progress or at an absolute ceiling instead of a fixed
-  90 seconds. Errors name the phase and the last progress in English and
+  after 90 seconds without Viewer progress (30 seconds for the runtime host) or
+  at an absolute ceiling instead of a fixed 90 seconds. Errors name the phase and the last progress in English and
   Ukrainian ([#4524]).
 - **A stage that Codex refuses as a cybersecurity risk continues.** The first
   refusal starts a fresh Codex attempt and the second moves the stage to the
-  role's Claude equivalent at Opus; the lane parks only when that move cannot
-  run ([#4520]).
+  role's Claude equivalent at Opus. The count covers the stage's earlier
+  attempts in the lane. The lane parks when that move cannot run, when the
+  refused attempt's host cannot be stopped, or when newer stage activity cancels
+  the relaunch ([#4520]).
 - **Onboarding.** While the setup dialog is open, the first-run install notice
   sits inside it, and with neither Claude nor Codex able to run, the
   orchestrator step says "Connect Claude or Codex first." with a link to
@@ -97,7 +102,8 @@ compatibility raises the major version.
 
 ### Fixed
 - **Rollback no longer leaves the previous release broken.** A restarted release
-  waits up to 120 seconds for a deploy fence to clear instead of failing, a
+  waits up to 120 seconds for a deploy fence to clear and exits for a supervised
+  restart when it does not, instead of answering 500 until restarted, a
   rollback allows the previous release several minutes to become ready, and the
   adapter's own refusal reaches the failure record ([#4538]). The candidate state check also
   finishes inside the readiness bound under load, because its worker runs at the
@@ -105,7 +111,8 @@ compatibility raises the major version.
 - **A rollback restores Viewer authority before it starts the previous
   release.** The release fence's checkpoint budget grows with the size of the
   rollback mirrors it has to write and stays inside the action's own deadline,
-  and every wait while the fence checkpoints re-reads the fence and refuses to
+  and the fence is re-read at each quiescence poll, after the checkpoint worker
+  returns and at each acknowledgement poll, and the checkpoint refuses to
   continue when it is no longer the one the rollback started from. The rollback
   captures the release target at its start and compares it again before it
   restores authority, and it publishes the previous release's authority and
@@ -115,7 +122,8 @@ compatibility raises the major version.
   fresh request to it still answers 500; otherwise it is left running. A
   container whose identity cannot be verified stops that rollback ([#4587]).
 - **Stage launches survive a deploy.** A launch interrupted before admission is
-  retired by one `retry-stage` action and a fresh attempt starts ([#4548]).
+  retired by one `retry-stage` action and a fresh attempt starts, provided it
+  never reached native setup and its admission owner is gone ([#4548]).
   A launch whose publication reply was lost is recovered from its durable
   receipt ([#4198]). Provisioning keeps a due retry's remaining time through
   disk, repository and pool holds and controller restarts ([#4460]), and installs
@@ -125,7 +133,8 @@ compatibility raises the major version.
   host so retry and decision resolution work ([#4511]). `create_pipeline`
   accepts a task from a project reached through an alias ([#4534]).
 - **A conversation kill also stops the older generation** that an account
-  migration left running ([#4546]).
+  migration left running, for structured conversations whose older generation
+  has recorded process custody ([#4546]).
 - **The Telegram file confirmation page names the missing step** (no team, not
   the owner, no relay pairing, no linked Telegram, another linked account, or a
   session not signed in through Telegram) in English and Ukrainian instead of
