@@ -1703,7 +1703,7 @@ test("a checkout link created after the first authority inventory keeps its atte
   } finally { observed.mockRestore(); store.close(); }
 });
 
-test("a paused lane's durable checkout keeps a released producer payload with an empty process scan", async () => {
+test("a paused lane's repository checkout keeps a released producer payload with an empty process scan", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-paused-checkout-owner-")); roots.push(root); isolateState(root);
   const completedAt = "2035-01-15T00:01:00.000Z", now = Date.parse("2035-01-15T00:02:00.000Z");
   const clock = spyOn(Date, "now").mockReturnValue(now);
@@ -1711,43 +1711,113 @@ test("a paused lane's durable checkout keeps a released producer payload with an
     stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
       effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
     srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
-  producer.state = "paused";
+  producer.state = "completed"; producer.closedAt = completedAt; producer.cursor = null;
   const attempt = { n: 1, state: "failed" as const, launchId: "ended-producer-attempt", effectiveRole: producer.stages[0]!.effectiveRole,
     conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null,
     startedAt: "2035-01-15T00:00:00.000Z", completedAt, input: null, activatedBy: null, output: "done", verdict: null, error: null };
   producer.runs = [{ stageId: "build", attempts: [attempt] }];
-  const consumer = buildPipeline({ id: "paused-consumer", task: "Paused checkout consumer", project: "fixture", repoDir: root,
+  const consumerRepo = path.join(root, "consumer-repository"); fs.mkdirSync(path.join(consumerRepo, ".git"), { recursive: true });
+  const consumer = buildPipeline({ id: "paused-consumer", task: "Paused checkout consumer", project: "fixture", repoDir: consumerRepo,
     stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
       effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
     srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
-  consumer.state = "paused";
+  consumer.state = "paused"; consumer.pausedState = "running";
   fs.mkdirSync(path.join(producer.worktreeDir!, ".git"), { recursive: true });
   const checkout = consumer.worktreeDir!;
   fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
-  const directory = path.join(statePath("scratch"), "llv-stage-paused-producer"); fs.mkdirSync(directory, { recursive: true });
-  fs.writeFileSync(path.join(directory, "payload"), "consumer dependency");
-  const link = path.join(checkout, "node_modules", "producer-payload"); fs.mkdirSync(path.dirname(link), { recursive: true }); fs.symlinkSync(directory, link, "dir");
+  const directory = path.join(statePath("scratch"), "llv-stage-Pr0d01"); fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, "payload"), Buffer.alloc(4 * 1024 ** 2, 9));
+  const link = path.join(consumer.repoDir, "node_modules", "producer-payload"); fs.mkdirSync(path.dirname(link), { recursive: true }); fs.symlinkSync(directory, link, "dir");
   savePipelines([producer, consumer]);
   const store = new AttemptTempStore();
   try {
     store.register({ directory, pipelineId: producer.id, launchId: attempt.launchId, retainUntilClose: false,
       createdAt: Date.parse(attempt.startedAt) });
-    store.release(directory);
-    expect(store.retentionExpiry(directory)).toBe(Date.parse(completedAt) + 1);
-    expect((await attemptScratchAuthority(store.owner(directory)!)).state).toBe("expired");
+    expect((await attemptScratchAuthority(store.owner(directory)!)).state).toBe("closed");
     const ports = { scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true, availableBytes: () => 400e9 };
-    expect(await runAttemptTempSweep(ports, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" })).toMatchObject({ liveHeld: 1, removed: 0 });
-    expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("consumer dependency");
+    const sweepEnv: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_TEMP_SWEEP: "on", LLV_ATTEMPT_TEMP_CAP_BYTES: String(2 * 1024 ** 2) };
+    const pressured = await runAttemptTempSweep(ports, sweepEnv);
+    expect(pressured).toMatchObject({ removed: 0,
+      overCap: expect.objectContaining({ held: expect.objectContaining({ checkout_link_reference: expect.anything() }) }) });
+    expect(fs.readFileSync(path.join(directory, "payload")).byteLength).toBe(4 * 1024 ** 2);
     fs.unlinkSync(link);
     clock.mockReturnValue(now + 60_000);
     let released;
     for (let tick = 0; tick < 3; tick++) {
-      released = await runAttemptTempSweep(ports, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" });
+      released = await runAttemptTempSweep(ports, sweepEnv);
       if (released?.removed) break;
       clock.mockReturnValue(now + (tick + 2) * 60_000);
     }
     expect(released).toMatchObject({ removed: 1, errors: 0 });
     expect(fs.existsSync(directory)).toBeFalse();
+  } finally { store.close(); clock.mockRestore(); }
+});
+
+test("a planned checkout on an unrelated draft does not delay an expired scratch root", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-draft-checkout-retirement-")); roots.push(root); isolateState(root);
+  const now = Date.parse("2035-01-15T00:02:00.000Z"), clock = spyOn(Date, "now").mockReturnValue(now);
+  const producer = finishedLane(root, "2035-01-15T00:00:30.000Z");
+  const attempt = { n: 1, state: "passed" as const, launchId: "draft-retirement-attempt", effectiveRole: producer.stages[0]!.effectiveRole,
+    conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null,
+    startedAt: "2035-01-15T00:00:00.000Z", completedAt: "2035-01-15T00:00:30.000Z", input: null, activatedBy: null, output: "done", verdict: { status: "pass" as const }, error: null };
+  producer.runs = [{ stageId: "build", attempts: [attempt] }];
+  const draft = buildPipeline({ id: "unrelated-draft", task: "Unprovisioned draft", project: "fixture", repoDir: root,
+    stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+    srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
+  savePipelines([producer, draft]);
+  const directory = path.join(statePath("scratch"), "llv-stage-draft-independent"); fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, "payload"), "released");
+  const store = new AttemptTempStore();
+  try {
+    store.register({ directory, pipelineId: producer.id, launchId: attempt.launchId, retainUntilClose: false, createdAt: Date.parse(attempt.startedAt) });
+    store.release(directory);
+    const report = await runAttemptTempSweep({ scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true,
+      availableBytes: () => 400e9 }, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" });
+    expect(report).toMatchObject({ removed: 1, errors: 0 });
+    expect(fs.existsSync(directory)).toBeFalse();
+  } finally { store.close(); clock.mockRestore(); }
+});
+
+test("an established paused checkout that becomes unreadable keeps the referenced root", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-missing-paused-checkout-")); roots.push(root); isolateState(root);
+  const now = Date.parse("2035-01-15T00:02:00.000Z"), clock = spyOn(Date, "now").mockReturnValue(now);
+  const producer = buildPipeline({ id: "missing-checkout-producer", task: "Expired producer", project: "fixture", repoDir: root,
+    stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+    srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
+  const consumer = buildPipeline({ id: "unresolved-paused-checkout", task: "Previously established consumer", project: "fixture", repoDir: path.join(root, "gone-repository"),
+    stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+    srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
+  consumer.state = "paused"; consumer.pausedState = "running";
+  fs.mkdirSync(path.join(consumer.repoDir, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(consumer.worktreeDir, ".git"), { recursive: true });
+  const completedAt = "2035-01-15T00:01:00.000Z";
+  producer.state = "paused"; producer.pausedState = "running";
+  producer.runs = [{ stageId: "build", attempts: [{ n: 1, state: "failed", launchId: "unresolved-producer-attempt",
+    effectiveRole: producer.stages[0]!.effectiveRole, conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null,
+    startedAt: "2035-01-15T00:00:00.000Z", completedAt, input: null, activatedBy: null, output: "done", verdict: null, error: null }] }];
+  savePipelines([producer, consumer]);
+  const directory = path.join(statePath("scratch"), "llv-stage-unresolved-consumer"); fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, "payload"), "keep");
+  const link = path.join(consumer.repoDir, "node_modules", "producer-payload");
+  fs.mkdirSync(path.dirname(link), { recursive: true }); fs.symlinkSync(directory, link, "dir");
+  const store = new AttemptTempStore();
+  try {
+    store.register({ directory, pipelineId: producer.id, launchId: "unresolved-producer-attempt", retainUntilClose: false, createdAt: Date.parse("2035-01-15T00:00:00Z") });
+    store.release(directory);
+    const ports = { scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true, availableBytes: () => 400e9 };
+    const env: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" };
+    const first = await runAttemptTempSweep(ports, env);
+    expect(first).toMatchObject({ removed: 0 });
+    expect(first?.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "checkout_link_reference" }));
+    fs.rmSync(consumer.repoDir, { recursive: true });
+    clock.mockReturnValue(now + 60_000);
+    const report = await runAttemptTempSweep(ports, env);
+    expect(report).toMatchObject({ removed: 0, errors: 0 });
+    expect(report?.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "checkout_unreadable" }));
+    expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("keep");
   } finally { store.close(); clock.mockRestore(); }
 });
 
@@ -1882,6 +1952,7 @@ test.each(["first launch", "rehost"])("production schedules scratch on attempt c
     expect((await tick())?.checked).toBe(0);
     now = second;
     const checkout = pipeline.worktreeDir!, saved = checkout + "-saved";
+    fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
     for (const [index, directory] of directories.entries()) fs.symlinkSync(directory, path.join(checkout, `dependency-${index}`), "dir");
     expect(await tick()).toMatchObject({ checked: 2, removed: 0, liveHeld: 2 });
     fs.renameSync(checkout, saved);

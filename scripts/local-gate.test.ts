@@ -8,6 +8,7 @@ import { discover, isolatedEnvironment, pinnedBunVersion, plan, viewerBuildEnvir
 import { type ProcessIdentity } from "../src/lib/processIdentity";
 import { stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
+import { pipelinePublicationHookEnv } from "../src/lib/pipelines/git";
 import { createGateTestFixtures } from "./gateTest.fixture";
 const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
@@ -123,6 +124,19 @@ test("state isolation replaces inherited roots and removes the live owner claim"
   expect(env.LLV_GATE_LOCK_DIR).toBeUndefined();
   expect(isolatedEnvironment(sandbox, { NODE_ENV: "test", LLV_GATE_LOCK_DIR: sandbox }).LLV_GATE_LOCK_DIR).toBe(sandbox);
   expect(env.LLV_VIEWER_CONTROL_URL).toBe("http://127.0.0.1:1");
+});
+test("independent publication workers keep the machine package caches through HOME isolation", () => {
+  const viewer = pipelinePublicationHookEnv({ NODE_ENV: "test", HOME: "/machine/home", XDG_CACHE_HOME: "/machine/cache", GOPATH: "/machine/go" });
+  const firstRoot = mkdtempSync(path.join(tmpdir(), "publication-worker-a-")), secondRoot = mkdtempSync(path.join(tmpdir(), "publication-worker-b-"));
+  roots.push(firstRoot, secondRoot);
+  const first = isolatedEnvironment(firstRoot, { ...viewer, HOME: "/machine/home", NODE_ENV: "test" } as NodeJS.ProcessEnv);
+  const second = isolatedEnvironment(secondRoot, { ...viewer, HOME: "/machine/home", NODE_ENV: "test" } as NodeJS.ProcessEnv);
+  expect(first.HOME).not.toBe(second.HOME);
+  expect([first.BUN_INSTALL_CACHE_DIR, first.UV_CACHE_DIR, first.GOMODCACHE]).toEqual([
+    second.BUN_INSTALL_CACHE_DIR, second.UV_CACHE_DIR, second.GOMODCACHE,
+  ]);
+  expect(first).toMatchObject({ BUN_INSTALL_CACHE_DIR: "/machine/home/.bun/install/cache", UV_CACHE_DIR: "/machine/cache/uv",
+    GOMODCACHE: "/machine/go/pkg/mod" });
 });
 test("isolated publication checks preserve the container host-user lookup shim", () => {
   const sandbox = mkdtempSync(path.join(tmpdir(), "gate-container-env-")); roots.push(sandbox);

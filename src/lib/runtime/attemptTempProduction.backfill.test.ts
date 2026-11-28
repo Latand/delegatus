@@ -117,7 +117,7 @@ test("a slow earlier root cannot hide a live allocation past the next bounded pa
     expect(incomplete?.overCapBytes).toBe(0);
     expect(store.owner(live)?.measuredAt).toBe(now - 60_000);
     clock.mockImplementation(() => now + 61_000);
-    expect(store.allocationDue(now + 61_000).map(owner => owner.directory)).toEqual([slow, live]);
+    expect(store.allocationDue(now + 61_000).map(owner => owner.directory)).toEqual([live, slow]);
     const recovered = await runAttemptTempSweep(ports, sweepEnv);
     expect(recovered?.overCapBytes).toBeGreaterThan(0);
     expect(store.owner(live)?.bytes).toBeGreaterThanOrEqual(64 * MiB);
@@ -456,4 +456,17 @@ test("an expiry retry leaves zero and stale allocations in the measurement queue
     expect(f.store.allocationDue(NOW).map(row => row.directory)).toEqual([zero, stale]);
     expect(f.store.due(NOW, 4, true)).toEqual([]);
   } finally { f.store.close(); }
+});
+
+test("allocation observations include roots beyond the historical observation limit", () => {
+  const f = fixture(), count = 8_205;
+  const db = new Database(f.filename);
+  try {
+    db.transaction(() => {
+      const insert = db.query("INSERT INTO roots(directory,pipelineId,launchId,retainUntilClose,createdAt,identity,checkedAt) VALUES(?,?,?,0,?,?,?)");
+      for (let index = 0; index < count; index++) insert.run(path.join(f.root, `llv-stage-observe-${String(index).padStart(5, "0")}`), f.pipeline.id,
+        `observe-${index}`, index + 1, "1:1", NOW);
+    })();
+    expect(f.store.allocationObservationRoots()).toHaveLength(count);
+  } finally { db.close(); f.store.close(); }
 });

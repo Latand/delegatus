@@ -574,8 +574,8 @@ export class AttemptTempStore {
         SELECT 1 FROM root_retention t WHERE t.directory=r.directory AND t.expiresAt<=?))
       ORDER BY allocationAttemptAt,createdAt,directory LIMIT ?`).all(now - 60_000, now - 60 * 60_000, now, now, limit);
   }
-  allocationObservationRoots(limit = 8192): AllocationRoot[] {
-    return this.db.query<AllocationRoot, [number]>("SELECT * FROM roots ORDER BY directory LIMIT ?").all(limit);
+  allocationObservationRoots(): AllocationRoot[] {
+    return this.db.query<AllocationRoot, []>("SELECT * FROM roots ORDER BY directory").all();
   }
   /** Subtrees of a root that this user cannot remove, as last observed. */
   recordBlocked(directory: string, blocked: { count: number; entries: BlockedSubtree[] } | null, at: number) {

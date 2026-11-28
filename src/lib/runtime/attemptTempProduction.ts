@@ -28,15 +28,23 @@ const checkoutReads: RetainedCheckoutReads = new Map();
 const ALLOCATION_WINDOW_MS = 5_000;
 /** Root work of one tick, shared by the expiry page and over-cap reclaim. */
 const ROOT_BUDGET_MS = 40_000;
-let openLaneCheckoutSnapshot: { stateFile: string; revision: number; paths: readonly string[] } | undefined;
+let openLaneCheckoutSnapshot: { stateFile: string; revision: number; candidates: readonly string[]; paths: readonly string[] } | undefined;
 
 function openLaneCheckouts(stateFile: string, revision: number): readonly string[] {
-  if (!openLaneCheckoutSnapshot || openLaneCheckoutSnapshot.stateFile !== stateFile
-    || openLaneCheckoutSnapshot.revision !== revision) {
-    openLaneCheckoutSnapshot = { stateFile, revision, paths: loadPipelinesForList()
-      .filter(candidate => candidate.state !== "closed" && candidate.state !== "completed")
-      .map(candidate => candidate.worktreeDir).filter((value): value is string => !!value).sort() };
-  }
+  const sameRevision = !!openLaneCheckoutSnapshot && openLaneCheckoutSnapshot.stateFile === stateFile
+    && openLaneCheckoutSnapshot.revision === revision;
+  const candidates = sameRevision ? openLaneCheckoutSnapshot!.candidates : [...new Set(loadPipelinesForList()
+      // Drafts have planned paths only; they have never supplied a checkout
+      // dependency. Established lanes keep both durable repository roots.
+      .filter(candidate => candidate.state !== "draft" && candidate.state !== "closed" && candidate.state !== "completed")
+      .flatMap(candidate => [candidate.worktreeDir, candidate.repoDir]).filter((value): value is string => !!value))].sort();
+  const previouslyEstablished = new Set(sameRevision ? openLaneCheckoutSnapshot!.paths : []);
+  const paths = candidates.filter(value => {
+    if (checkoutReads.has(value) || previouslyEstablished.has(value)) return true;
+    try { return !!fs.lstatSync(value, { throwIfNoEntry: false }) && !!fs.lstatSync(path.join(value, ".git"), { throwIfNoEntry: false }); }
+    catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+  });
+  openLaneCheckoutSnapshot = { stateFile, revision, candidates, paths };
   return openLaneCheckoutSnapshot.paths;
 }
 
@@ -280,15 +288,25 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
                 observed.set(owner.directory, owner);
             } catch { /* An unreadable path remains charged at its last full sample. */ }
           }
+          // Keep fully sampled roots ahead of roots whose last walk was
+          // incomplete. A slow early pathname then cannot starve later roots
+          // on every tick; the complete set still goes through one du so
+          // hardlink attribution remains shared and deterministic.
+          const ordered = [...observed.values()].sort((a, b) => {
+            const aIncomplete = (a.allocationAttemptAt ?? 0) > (a.measuredAt ?? 0) ? 1 : 0;
+            const bIncomplete = (b.allocationAttemptAt ?? 0) > (b.measuredAt ?? 0) ? 1 : 0;
+            return aIncomplete - bIncomplete || (aIncomplete ? (b.allocationAttemptAt ?? 0) - (a.allocationAttemptAt ?? 0) : 0)
+              || a.directory.localeCompare(b.directory);
+          });
           const attemptedAt = Date.now();
           try {
-            const observations = await attemptTempFilesystem.measureAttemptAllocations([...observed.keys()], { budgetMs: Math.max(1, remaining()) });
-            store.recordAllocationPage([...observed.values()], observations, attemptedAt);
+            const observations = await attemptTempFilesystem.measureAttemptAllocations(ordered.map(owner => owner.directory), { budgetMs: Math.max(1, remaining()) });
+            store.recordAllocationPage(ordered, observations, attemptedAt);
           } catch {
             // The attempt time is separate from the last successful sample.
             // Stagger equal-time failures so one oversized root cannot pin the
             // head of the next page indefinitely.
-            for (const [index, owner] of measurable.entries()) store.recordAllocation(owner, null, attemptedAt + index, false);
+            for (const [index, owner] of ordered.entries()) store.recordAllocation(owner, null, attemptedAt + index, false);
           }
         }
       },

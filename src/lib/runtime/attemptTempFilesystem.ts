@@ -1508,19 +1508,45 @@ export async function measureAttemptAllocations(directories: readonly string[], 
     return result;
   }
   const until = performance.now() + attemptTempRemaining(Math.max(0, Math.min(30_000, settings.budgetMs ?? 30_000)));
-  let stdout = "";
+  let stdout = "", failedOperands: string[] = [];
   try { stdout = (await run("du", ["-skx", "--", ...directories], Math.max(1, Math.floor(attemptTempRemaining(until - performance.now()))))).stdout; }
   catch (error) {
-    // GNU du emits completed operands before returning nonzero for an
-    // unreadable operand. Keep those observations and isolate only missing
-    // roots while the shared tick budget remains.
-    stdout = typeof (error as { stdout?: unknown }).stdout === "string" ? (error as { stdout: string }).stdout : "";
+    // GNU du can print a root's partial total and then exit nonzero for an
+    // unreadable descendant. None of those rows is a complete observation.
+    const stderr = typeof (error as { stderr?: unknown }).stderr === "string" ? (error as { stderr: string }).stderr : "";
+    failedOperands = directories.filter(directory => stderr.split("\n").some(line => line.includes(directory)));
+    if (!failedOperands.length) failedOperands = [...directories];
   }
-  const byPath = new Map<string, number>();
-  for (const line of stdout.trimEnd().split("\n")) {
-    const tab = line.indexOf("\t"), kibibytes = Number(line.slice(0, tab));
-    if (tab > 0 && Number.isFinite(kibibytes) && kibibytes >= 0) byPath.set(line.slice(tab + 1), kibibytes * 1024);
+  const parse = (output: string) => {
+    const rows = new Map<string, number>();
+    for (const line of output.trimEnd().split("\n")) {
+      const tab = line.indexOf("\t"), kibibytes = Number(line.slice(0, tab));
+      if (tab > 0 && Number.isFinite(kibibytes) && kibibytes >= 0) rows.set(line.slice(tab + 1), kibibytes * 1024);
+    }
+    return rows;
+  };
+  if (failedOperands.length) {
+    const failed = new Set(failedOperands), healthy = directories.filter(directory => !failed.has(directory));
+    if (healthy.length && attemptTempRemaining(until - performance.now()) > 0) {
+      try {
+        const rows = parse((await run("du", ["-skx", "--", ...healthy], Math.max(1, Math.floor(attemptTempRemaining(until - performance.now()))))).stdout);
+        for (const directory of healthy) if (rows.has(directory)) result.set(directory, rows.get(directory)!);
+      } catch { /* A second incomplete batch contributes no measurements. */ }
+    }
+    // Confirm suspect roots individually. A clean exit is required before
+    // their value can replace the last complete ledger sample.
+    for (const directory of failedOperands) {
+      const remaining = attemptTempRemaining(until - performance.now());
+      if (remaining <= 0) break;
+      try {
+        const isolatedRun = await run("du", ["-skx", "--", directory], Math.max(1, Math.floor(remaining)));
+        const isolated = parse(isolatedRun.stdout);
+        if (isolated.has(directory)) result.set(directory, isolated.get(directory)!);
+      } catch { /* Keep the prior complete sample for this operand. */ }
+    }
+    return result;
   }
+  const byPath = parse(stdout);
   const missing = directories.filter(directory => byPath.get(directory) === undefined);
   const missingIndex = new Map(missing.map((directory, index) => [directory, index]));
   for (const directory of directories) {

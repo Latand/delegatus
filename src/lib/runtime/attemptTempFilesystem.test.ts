@@ -31,6 +31,21 @@ test.skipIf(process.platform === "win32")("a failed du operand does not discard 
   expect(measurements.has(missing)).toBeFalse();
 });
 
+test.skipIf(process.platform === "win32")("partial du rows are rejected while a healthy operand is independently sampled", async () => {
+  const parent = root(), bin = path.join(parent, "bin"), healthy = path.join(parent, "healthy"), broken = path.join(parent, "broken");
+  fs.mkdirSync(bin); fs.mkdirSync(healthy); fs.mkdirSync(path.join(broken, "unreadable"), { recursive: true });
+  const previousPath = process.env.PATH;
+  fs.writeFileSync(path.join(bin, "du"), `#!/bin/sh\nfor value in "$@"; do\n  case "$value" in\n    ${broken}) printf '12\\t%s\\n' "$value"; echo "du: cannot read directory '${broken}/unreadable': Permission denied" >&2; exit 1;;\n    --) ;;\n    *) printf '1024\\t%s\\n' "$value";;\n  esac\ndone\n`, { mode: 0o700 });
+  process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ""}`;
+  try {
+    const measured = await measureAttemptAllocations([broken, healthy], { budgetMs: 5000 });
+    expect(measured.has(broken)).toBeFalse();
+    expect(measured.get(healthy)).toBe(1024 * 1024);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+  }
+});
+
 test.skipIf(process.platform !== "linux")("a long process command line holds only the attempt it references", async () => {
   const parent = root(), proc = path.join(parent, "proc"), pid = path.join(proc, "41");
   const held = path.join(parent, "llv-stage-held"), ended = path.join(parent, "llv-stage-ended");
