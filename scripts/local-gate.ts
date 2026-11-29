@@ -697,7 +697,8 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
               && !outcome.leaked && (outcome.code === 1 || outcome.code === 75) && !comparatorInfrastructureFailure.test(output)) {
               const summary = /^touched-tests: (?:[1-9]\d* new failures, .*|no verdict: .*)$/m.exec(output)?.[0];
               if (summary) {
-                say(`${mode}: WARNING: ${member.name}: ${summary}`);
+                // Keep advisory diagnostics distinct from blocking verdict markers.
+                say(output.replace(/^.+$/gm, line => line === summary ? `${mode}: WARNING: ${member.name}: ${line}` : `  | ${line}`));
                 return outcome;
               }
             }
