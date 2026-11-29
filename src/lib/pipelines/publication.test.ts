@@ -46,6 +46,15 @@ test("a clean owned test-file deadline is retryable execution evidence", () => {
   expect(publicationDeadlineOnly(output)).toBe(true);
 });
 
+test("an admitted check exit 75 without terminal detail is a retryable deadline", () => {
+  const output = ["pre-push: privacy", "PRIVACY GATE: PASS", "pre-push: CPU admission for publication checks",
+    "pre-push: publication checks CPU wait: 83265 ms (excluded from execution budget)", "admitted checks exited 75"].join("\n");
+  expect(publicationDeadlineKind(output)).toBe("execution");
+  expect(publicationDeadlineOnly(output)).toBe(true);
+  expect(publicationDeadlineOnly(`${output}\nNEW scripts/example.test.ts: assertion`)).toBe(false);
+  expect(publicationDeadlineOnly(`${output}\nowned runner: budget cleanup failed: child remains`)).toBe(false);
+});
+
 test.each(["types", "eslint", "touched tests", "frozen install", "touched tests: failed (1)", "Linux tests: failed (1)"])("a started %s phase prevents an admission retry", async phase => {
   const output = await admissionFailureOutput();
   expect(publicationDeadlineOnly(`pre-push: ${phase}\n${output}`)).toBe(false);
