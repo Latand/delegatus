@@ -432,7 +432,12 @@ function AgentsLine({ item, nowMs, remote }: { item: PhoneCard; nowMs: number; r
      lane above says so. The word "no agents yet" would contradict that lane,
      so a remote card keeps the working count and the age and drops the word
      (the desktop card does the same). */
-  const word = agents.conversations ? t("mobile2.kanban.agents", { count: agents.conversations }) : remote ? null : t("mobile2.kanban.noAgents");
+  /* The motion line already says "Working · N" for these agents, so the
+     count word would repeat the same fact; it stays when some agents idle. */
+  const loose = item.kind === "conversation" || item.kind === "flow";
+  const motionCountsAgents = !(loose && item.firstAgent?.agentActivity) && item.card.motion.key === "working"
+    && item.card.working > 0 && !cardWaitsForCpu(item.card.pipelines, item.card.working) && agents.conversations <= item.card.working;
+  const word = agents.conversations ? (motionCountsAgents ? null : t("mobile2.kanban.agents", { count: agents.conversations })) : remote ? null : t("mobile2.kanban.noAgents");
   const showWorking = agents.working > 0 && item.card.motion.key !== "working";
   const lead = Boolean(showWorking || word);
   if (!lead && agents.atMs <= 0) return null;
