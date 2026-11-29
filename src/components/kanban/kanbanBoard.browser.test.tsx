@@ -50318,23 +50318,35 @@ describe("one set of hints and one row of controls: priority hints belong to the
             await toolRow.waitFor({ timeout: 10_000 });
             await toolRow.scrollIntoViewIfNeeded();
             await toolRow.click();
-            await page.waitForSelector('.gsheet [data-command-copy="meta"]', { timeout: 10_000 });
+            await page.waitForSelector('.gsheet .pane[data-stage] button[aria-label="' + t("tools.copyCommand") + '"]', { timeout: 10_000 });
             await page.waitForTimeout(300);
             const copy = await page.evaluate((labels) => {
-              const meta = document.querySelector<HTMLElement>('.gsheet [data-command-copy="meta"]')!;
-              const body = meta.closest<HTMLElement>(".rounded-surface") ?? meta.parentElement!.parentElement!;
+              const first = document.querySelector<HTMLElement>(`.gsheet .pane[data-stage] button[aria-label="${labels.command}"]`)!;
+              const body = first.closest<HTMLElement>(".rounded-surface")!;
               const buttons = [...body.querySelectorAll<HTMLElement>("button")];
               const command = buttons.filter((button) => button.getAttribute("aria-label") === labels.command);
               const output = buttons.filter((button) => [labels.output, labels.stderr].includes(button.getAttribute("aria-label") ?? ""));
               const pre = [...body.querySelectorAll<HTMLElement>("pre")].find((element) => (element.textContent ?? "").includes("rg --files"))!;
-              const preBox = pre.getBoundingClientRect();
               const cmdBox = command[0]?.getBoundingClientRect();
               const outBox = output[0]?.getBoundingClientRect();
-              const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+              const foreignText = (target: DOMRect | undefined, scope: Element, own: Element) => {
+                const hits: string[] = [];
+                if (!target) return hits;
+                const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+                for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                  if (own.contains(node) || !(node.textContent ?? "").trim()) continue;
+                  const range = document.createRange();
+                  range.selectNodeContents(node);
+                  for (const line of range.getClientRects()) {
+                    if (line.width > 0 && line.height > 0 && line.left < target.right && target.left < line.right && line.top < target.bottom && target.top < line.bottom) { hits.push((node.textContent ?? "").trim().slice(0, 24)); break; }
+                  }
+                }
+                return hits;
+              };
+              /* The target's rectangle, painted or not, crosses no line of text outside the command's own block. */
+              const covered = foreignText(cmdBox, body, pre);
               return {
-                commandCopies: command.length, outputCopies: output.length, endsMetaRow: meta.contains(command[0] ?? null),
-                inPre: pre.contains(command[0] ?? null), overlapsCommand: cmdBox ? overlap(cmdBox, preBox) : null,
-                gap: cmdBox && outBox ? Math.round((outBox.top - cmdBox.bottom) * 10) / 10 : null, commandLine: Math.round(preBox.height * 10) / 10,
+                commandCopies: command.length, outputCopies: output.length, inPre: pre.contains(command[0] ?? null), covered,
                 cmdSize: cmdBox ? [Math.round(cmdBox.width), Math.round(cmdBox.height)] : null,
                 /* Two icons stacked in one block share a right edge. */
                 edgeDelta: cmdBox && outBox ? Math.round(Math.abs(cmdBox.right - outBox.right) * 10) / 10 : null,
@@ -50353,12 +50365,11 @@ describe("one set of hints and one row of controls: priority hints belong to the
               };
             }, { command: t("tools.copyCommand"), output: t("tools.copyOutput"), stderr: t("tools.copyStderr") });
             readings[`${label}-copy`] = copy;
-            if (copy.commandCopies !== 1 || !copy.endsMetaRow || copy.inPre) failures.push(`${label}: the command's copy is not one control ending its meta row ${JSON.stringify(copy)}`);
-            if (copy.overlapsCommand) failures.push(`${label}: the command's copy overlaps the command ${JSON.stringify(copy)}`);
-            if (copy.outputCopies >= 1 && (copy.gap === null || copy.gap < copy.commandLine)) failures.push(`${label}: the command's copy and the output's are ${copy.gap}px apart, under the command's line ${copy.commandLine}px`);
-            if (copy.outputCopies >= 1 && (copy.edgeDelta === null || copy.edgeDelta > 1)) failures.push(`${label}: the command's copy and the output's end ${copy.edgeDelta}px apart, not on one right edge`);
+            if (copy.commandCopies !== 1 || !copy.inPre) failures.push(`${label}: the command's copy is not one control on the command's own line ${JSON.stringify(copy)}`);
+            if (copy.covered.length) failures.push(`${label}: the command's copy target covers text outside its command: ${copy.covered.join(" | ")}`);
+            if (copy.outputCopies >= 1 && (copy.edgeDelta === null || copy.edgeDelta <= 1)) failures.push(`${label}: the command's copy and the output's share a right edge (${copy.edgeDelta}px apart), one column of two copy icons`);
             if (copy.dot && Math.abs(copy.dot.before - copy.dot.after) > 1) failures.push(`${label}: the dot sits ${copy.dot.before}px after the duration and ${copy.dot.after}px before the counter`);
-            const body = page.locator('.gsheet [data-command-copy="meta"]').first().locator("xpath=ancestor::div[contains(@class,'rounded-surface')][1]");
+            const body = page.locator(`.gsheet .pane[data-stage] button[aria-label="${t("tools.copyCommand")}"]`).first().locator("xpath=ancestor::div[contains(@class,'rounded-surface')][1]");
             await body.screenshot({ path: path.join(OUT, `${label}-command-copy.png`) });
           }
         } finally {
