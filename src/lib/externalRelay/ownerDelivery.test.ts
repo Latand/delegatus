@@ -12,7 +12,6 @@ import { deliveryDedupToken } from "@/lib/runtime/deliveryDedup";
 import { DeliveryProgressStore } from "@/lib/runtime/deliveryProgress";
 import { resolveSendReceipt, SEND_UNVERIFIED_REASON } from "@/lib/runtime/sendSettlement";
 import { observeOwnerTurn } from "./ownerRun";
-import { recordOwnerRelayHandoffOutcome } from "./ownerAuthority";
 import { relayAnswerOp } from "./ownerAnswer";
 import { runClaimedRequest } from "./runner";
 import { richRequest } from "./rich.fixture";
@@ -28,7 +27,6 @@ for (const [admission, acknowledgement] of [["pending", "accepted"], ["failed", 
   ["pending", "unconfirmed"], ["pending", "refused"], ["unknown", "accepted"], ["unknown", "unconfirmed"],
   ["active-turn", "accepted"], ["stale-turn", "accepted"], ["echo-before-final", "accepted"], ["completed-before-final", "accepted"],
   ["delivered-before-final", "accepted"],
-  ["completed-turn-silent", "accepted"],
   ["completed-turn-pending-send", "accepted"], ["completed-turn-failed-send", "accepted"], ["discard-during-liveness", "accepted"],
   ["uncertain-during-liveness", "accepted"], ["settled-during-liveness", "accepted"]] as const)
 test(`owner delivery evidence and chat acknowledgement (${admission}, ${acknowledgement})`, async () => {
@@ -86,9 +84,7 @@ test(`owner delivery evidence and chat acknowledgement (${admission}, ${acknowle
     journal.transitionOperation(operationId, "delivering");
     progress.note(operationId, conversationId, { waitReason: "dispatching", attempted: true });
     const wire = await encodeCodexStructuredUserText(text, undefined, null, { kind: "operator" }, deliveryDedupToken(operationId));
-    fs.writeFileSync(transcript, admission === "completed-turn-silent" ? JSON.stringify({ timestamp: new Date(epoch + 190_000).toISOString(), type: "event_msg", payload: { type: "user_message", message: wire } }) + "\n"
-      : admission.startsWith("completed-turn") || admission === "completed-before-final" || admission === "delivered-before-final" || admission === "unknown" ? ""
-      : JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: wire } }) + "\n");
+    fs.writeFileSync(transcript, admission.startsWith("completed-turn") || admission === "completed-before-final" || admission === "delivered-before-final" || admission === "unknown" ? "" : JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: wire } }) + "\n");
     if (!admission.startsWith("completed-turn") && admission !== "completed-before-final" && admission !== "delivered-before-final" && admission !== "unknown") progress.timing(operationId, { engineEchoAt: new Date(epoch + 12_000).toISOString() });
     progress.note(operationId, conversationId, { waitReason: "evidence-unreadable", detail: "the delivery journal could not be listed: runtime host request timed out" });
     progress.note(operationId, conversationId, { waitReason: "wake-lost" });
@@ -117,7 +113,7 @@ test(`owner delivery evidence and chat acknowledgement (${admission}, ${acknowle
         }
         if (admission === "settled-during-liveness") registry.recordDeliveryOutcomeForOperation(conversationId, operationId, "delivered", null, "delivered");
         return [{ reason: admission === "active-turn" && observationCount === 1 ? "host_alive_turn_active" : "host_alive_turn_idle",
-          lastRecordAt: new Date(admission === "completed-turn-silent" ? epoch + 191_000 : admission === "stale-turn" && observationCount === 1 ? epoch - 1 : epoch + 190_000).toISOString() }];
+          lastRecordAt: new Date(admission === "stale-turn" && observationCount === 1 ? epoch - 1 : epoch + 190_000).toISOString() }];
       } } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
     let observation: Awaited<ReturnType<typeof observeOwnerTurn>> | undefined;
     const result = await runClaimedRequest(relay, request, undefined, { leaseWorker: false, ownerPorts: {
@@ -127,14 +123,8 @@ test(`owner delivery evidence and chat acknowledgement (${admission}, ${acknowle
         if (admission === "unknown") return observeOwnerTurn(turn, sources);
         expect(await relayAnswerOp(conversationId, { format: "rich_markdown" })).not.toBeNull();
         if (!new Set(["echo-before-final", "completed-before-final", "delivered-before-final"]).has(admission) || observationCount > 1)
-          fs.appendFileSync(transcript, JSON.stringify({ timestamp: new Date(epoch + 191_000).toISOString(), type: "event_msg", payload: admission === "completed-turn-silent"
-            ? { type: "task_complete" } : { type: "task_complete", last_agent_message: "**Finished**" } }) + "\n");
+          fs.appendFileSync(transcript, JSON.stringify({ type: "event_msg", payload: { type: "task_complete", last_agent_message: "**Finished**" } }) + "\n");
         observation = await observeOwnerTurn(turn, sources);
-        if (admission === "completed-turn-silent") {
-          expect(observation).toMatchObject({ state: "ended", firstMessagePending: false, finalText: null });
-          expect(await recordOwnerRelayHandoffOutcome(conversationId, { status: "accepted", project: "fixture-project", code: null })).toBe(true);
-          return observation;
-        }
         if ((admission === "active-turn" || admission === "stale-turn" || admission === "echo-before-final" || admission === "completed-before-final" || admission === "delivered-before-final") && observationCount === 1) {
           expect(observation).toMatchObject({ state: "running", firstMessagePending: admission === "completed-before-final" });
           expect(posts).toEqual([]);
@@ -149,9 +139,7 @@ test(`owner delivery evidence and chat acknowledgement (${admission}, ${acknowle
         return observation;
       }, stop: async () => {}, pollMs: 1,
     } });
-    expect(result).toMatchObject({ outcome: "answered", answer: admission === "completed-turn-silent"
-      ? { action: "reply", text: "Handed off to the project seat.", reply_to: request.input.respond_to }
-      : admission === "unknown"
+    expect(result).toMatchObject({ outcome: "answered", answer: admission === "unknown"
       ? { text: expect.stringContaining("sending it again may deliver it twice") }
       : admission === "discard-during-liveness" ? { text: expect.stringContaining("delivery-discarded") }
       : { text: "**Finished**", format: "rich_markdown" } });

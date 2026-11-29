@@ -223,6 +223,31 @@ test("production owner observation scrubs raw transcript answers before ordinary
   }
 });
 
+test("fresh owner observation waits for a prompt-bound terminal record before settling without text", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-silent-terminal-"));
+  const transcript = path.join(root, "transcript.jsonl");
+  const id = "conversation_silent_terminal_fixture";
+  const startedAt = "2026-10-17T12:00:00Z";
+  const completedAt = "2026-10-17T12:00:02Z";
+  const registry = agentRegistry();
+  const reader = spyOn(registry, "conversation").mockReturnValue({ id, engine: "codex", generations: [{ id: "generation_fixture", path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_silent_terminal_fixture", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-silent-terminal-fixture", claimedAt: startedAt, launchedAt: startedAt };
+  try {
+    fs.writeFileSync(transcript, JSON.stringify({ timestamp: startedAt, type: "event_msg", payload: { type: "user_message", message: "owner prompt" } }) + "\n");
+    expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "running", firstMessagePending: false });
+    fs.appendFileSync(transcript, JSON.stringify({ timestamp: completedAt, type: "event_msg", payload: { type: "task_complete" } }) + "\n");
+    expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "ended", finalText: null, firstMessagePending: false });
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); reader.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("encoded owner output applies provider, opaque credential, armor and path rules", () => {
   const value = ["fixture", "retained", "provider", "value"].join("-");
   retainProviderRedactionSecrets([value]);
