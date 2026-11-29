@@ -59,6 +59,7 @@ export function createCloudTransport(connect: (endpoint: string, headers: Record
       catch { reject(new CloudFailure(true)); return; }
       let sequence = 0, threadId: string | undefined, turnId: string | undefined;
       let started = false, settled = false, output = "";
+      const messageDeltas = new Map<string, string>();
       let cancelTimer: ReturnType<typeof setTimeout> | undefined;
       const pending = new Map<number, { resolve(value: Record<string, unknown>): void; reject(error: Error): void }>();
       const finish = (error?: Error) => {
@@ -99,9 +100,16 @@ export function createCloudTransport(connect: (endpoint: string, headers: Record
             const open = providerOpen(message.params.item, message.method === "item/started" ? "start" : "done");
             if (open) request.onProviderOpen?.(open);
           }
-          if (message.method === "item/agentMessage/delta" && message.params.phase !== "commentary") output += message.params.delta ?? "";
-          if (message.method === "item/completed" && message.params.item?.type === "agentMessage"
-            && message.params.item.phase !== "commentary") output = message.params.item.text ?? output;
+          if (message.method === "item/agentMessage/delta") {
+            const itemId = message.params.itemId;
+            if (typeof itemId === "string") messageDeltas.set(itemId, (messageDeltas.get(itemId) ?? "") + (message.params.delta ?? ""));
+          }
+          if (message.method === "item/completed" && message.params.item?.type === "agentMessage") {
+            const itemId = message.params.item.id;
+            const deltas = typeof itemId === "string" ? messageDeltas.get(itemId) : undefined;
+            if (typeof itemId === "string") messageDeltas.delete(itemId);
+            if (message.params.item.phase !== "commentary") output = message.params.item.text ?? deltas ?? "";
+          }
           if (message.method === "turn/started") { turnId = message.params.turn?.id; request.onProgress?.({}); }
           if (message.method === "turn/completed") {
             const status = message.params.turn?.status;

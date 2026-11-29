@@ -289,6 +289,18 @@ export function ownerTranscriptReply(text: string | null | undefined, firstLineC
   return text.slice(opening.index + opening[0].length, closing.index).replace(/^\r?\n/u, "");
 }
 
+function scrubObservedOwnerText(text: string): { text: string; changed: boolean } {
+  const selected = ownerTranscriptReply(text);
+  if (selected === null || selected === "[ignore]" || selected === "[handoff]") {
+    const clean = scrubOwnerOutput(text);
+    return { text: clean, changed: clean !== text };
+  }
+  const clean = scrubOwnerOutput(selected);
+  const firstLine = text.split(/\r?\n/u).map(line => line.trim()).find(Boolean);
+  const control = firstLine === "[ignore]" || firstLine === "[handoff]" ? `${firstLine}\n` : "";
+  return { text: `${control}<relay_reply>\n${clean}\n</relay_reply>`, changed: clean !== selected };
+}
+
 type OwnerClosingOptions = { hideTools?: boolean; handoffOnly?: boolean; structuredAnswer?: boolean };
 export function ownerClosingRules(request: ExternalRelayRequest, hardCapMinutes: number, owner?: OwnerInstruction, options: OwnerClosingOptions = {}): string {
   return owner?.entry?.tier === "requester" ? requesterClosingRules(request, hardCapMinutes, owner, options)
@@ -699,14 +711,16 @@ export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickS
   allowSilentTerminal = true): Promise<OwnerTurnObservation> {
   let finalTextChanged = false;
   const finalMessage = (child: string) => spawnNoticeFinalMessage(child, text => {
-    const selected = ownerTranscriptReply(text);
-    if (selected !== null) {
-      const clean = scrubOwnerOutput(selected); finalTextChanged ||= clean !== selected;
-      return `<relay_reply>\n${clean}\n</relay_reply>`;
-    }
-    const clean = scrubOwnerOutput(text); finalTextChanged ||= clean !== text; return clean;
+    const result = scrubObservedOwnerText(text); finalTextChanged ||= result.changed; return result.text;
   }, { preserveWhitespace: true });
   let observed: OwnerTurnObservation = { ...await observeSpawnedTurn(run, sources, finalMessage), firstMessagePending: false };
+  if (observed.state === "ended" && observed.conversationId) {
+    const terminal = await readOwnerTurnAnswer(observed.conversationId, run.launchedAt ?? run.claimedAt, sources);
+    observed = { ...observed, finalText: terminal.text };
+    if (terminal.error) observed.turnError = terminal.error;
+    const selected = terminal.text === null ? null : scrubObservedOwnerText(terminal.text);
+    if (selected) { observed.finalText = selected.text; finalTextChanged ||= selected.changed; }
+  }
   const receipt = sources.registry().spawnReceiptForClientAttempt(run.clientAttemptId);
   if (receipt) observed.initialMessageOperationId = `spawn_message_${receipt.launchId}`;
   const initialOperationId = receipt ? `spawn_message_${receipt.launchId}` : null;
@@ -802,6 +816,23 @@ export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickS
   }
   return observed;
 }
+
+async function readOwnerTurnAnswer(conversationId: string, startedAt: string,
+  sources: Pick<SeatTickSources, "registry">): Promise<{ text: string | null; error: string | null }> {
+  const conversation = sources.registry().conversation(conversationId as `conversation_${string}`);
+  const generation = conversation?.generations.at(-1);
+  if (!conversation || !generation || conversation.engine !== "codex" && conversation.engine !== "claude") return { text: null, error: null };
+  try {
+    const stat = await fs.promises.stat(generation.path);
+    const root = conversation.engine === "claude" ? "claude-projects" : "codex-sessions";
+    const terminal = await readDeliveredTurn(generation.path, stat.size, root, conversation.engine, Date.parse(startedAt));
+    const current = sources.registry().conversation(conversationId as `conversation_${string}`);
+    const latest = current?.generations.at(-1);
+    if (current?.engine !== conversation.engine || latest?.id !== generation.id || latest.path !== generation.path)
+      return { text: null, error: null };
+    return { text: terminal.reply?.text ?? null, error: terminal.error };
+  } catch { return { text: null, error: null }; }
+}
 /** Retire the exact first prompt as part of stopping its owner turn. */
 export async function settleOwnerFirstPrompt(clientAttemptId: string, conversationId: string, registry: AgentRegistry): Promise<{ confirmed: boolean; pending: boolean }> {
   const receipt = registry.spawnReceiptForClientAttempt(clientAttemptId);
@@ -873,12 +904,9 @@ export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: P
   }
   // Select a framed reply before scrubbing so credentials in narration cannot
   // erase a clean answer. Unframed text remains subject to the existing checks.
-  const selected = ownerTranscriptReply(transcript.reply.text);
-  const finalText = selected === null
-    ? scrubOwnerOutput(transcript.reply.text)
-    : `<relay_reply>\n${scrubOwnerOutput(selected)}\n</relay_reply>`;
-  return { state: "ended", conversationId: id, finalText,
-    ...(finalText !== transcript.reply.text ? { finalTextChanged: true } : {}), firstMessagePending: false };
+  const final = scrubObservedOwnerText(transcript.reply.text);
+  return { state: "ended", conversationId: id, finalText: final.text,
+    ...(final.changed ? { finalTextChanged: true } : {}), firstMessagePending: false };
 }
 
 const OWNER_TURN_SCAN_LIMIT = 64 * 1024 * 1024;

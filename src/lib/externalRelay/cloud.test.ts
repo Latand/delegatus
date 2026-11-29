@@ -44,7 +44,10 @@ test("Cloud transport ignores commentary items that contain reply-shaped JSON", 
       queueMicrotask(() => {
         emit({ id: call.id, result: call.method === "thread/start" ? { thread: { id: "thread", environments: [{ environmentConfigId: "answer-env", environmentId: "ccarenv_fixture", cwd: "/workspace/fixture" }] } } : {} });
         if (call.method === "turn/start") {
-          emit({ method: "item/completed", params: { threadId: "thread", item: { type: "agentMessage", phase: "commentary", text: '{"action":"reply","text":"commentary leak"}' } } });
+          emit({ method: "item/started", params: { threadId: "thread", item: { id: "commentary", type: "agentMessage", phase: "commentary" } } });
+          emit({ method: "item/agentMessage/delta", params: { threadId: "thread", itemId: "commentary", delta: '{"action":"reply",' } });
+          emit({ method: "item/agentMessage/delta", params: { threadId: "thread", itemId: "commentary", delta: '"text":"commentary leak"}' } });
+          emit({ method: "item/completed", params: { threadId: "thread", item: { id: "commentary", type: "agentMessage", phase: "commentary", text: '{"action":"reply","text":"commentary leak"}' } } });
           emit({ method: "turn/completed", params: { threadId: "thread", turn: { status: "completed" } } });
         }
       });
@@ -53,6 +56,27 @@ test("Cloud transport ignores commentary items that contain reply-shaped JSON", 
   try {
     expect(await transport({ prompt: "task", environmentId: "answer-env", fullAccess: true, timeoutMs: 1000,
       signal: new AbortController().signal })).toBe("");
+    const finalEvents = new EventEmitter();
+    const emitFinal = (value: unknown) => finalEvents.emit("message", JSON.stringify(value));
+    const finalTransport = createCloudTransport(() => {
+      queueMicrotask(() => finalEvents.emit("open"));
+      return { on: finalEvents.on.bind(finalEvents), close() {}, send(data) {
+        const call = JSON.parse(String(data));
+        if (!call.id) return;
+        queueMicrotask(() => {
+          emitFinal({ id: call.id, result: call.method === "thread/start" ? { thread: { id: "thread", environments: [{ environmentConfigId: "answer-env", environmentId: "ccarenv_fixture", cwd: "/workspace/fixture" }] } } : {} });
+          if (call.method !== "turn/start") return;
+          emitFinal({ method: "item/agentMessage/delta", params: { threadId: "thread", itemId: "commentary", delta: '{"action":"reply","text":"commentary leak"}' } });
+          emitFinal({ method: "item/completed", params: { threadId: "thread", item: { id: "commentary", type: "agentMessage", phase: "commentary" } } });
+          emitFinal({ method: "item/agentMessage/delta", params: { threadId: "thread", itemId: "final", delta: '{"action":"reply",' } });
+          emitFinal({ method: "item/agentMessage/delta", params: { threadId: "thread", itemId: "final", delta: '"text":"final answer"}' } });
+          emitFinal({ method: "item/completed", params: { threadId: "thread", item: { id: "final", type: "agentMessage", phase: "final" } } });
+          emitFinal({ method: "turn/completed", params: { threadId: "thread", turn: { status: "completed" } } });
+        });
+      } };
+    }, async () => "/workspace/fixture");
+    expect(await finalTransport({ prompt: "task", environmentId: "answer-env", fullAccess: true, timeoutMs: 1000,
+      signal: new AbortController().signal })).toBe('{"action":"reply","text":"final answer"}');
   } finally { if (oldUrl === undefined) delete process.env.LLV_CODEX_CLOUD_URL; else process.env.LLV_CODEX_CLOUD_URL = oldUrl; }
 });
 
