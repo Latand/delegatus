@@ -48,15 +48,14 @@ from current main. It pushes only the batch branch and opens or updates one PR
 with the original PRs and their closing issue references. The repository's
 tracker audit runs as a required hosted check on the published candidate.
 
-The script reads main's required check contexts from branch protection and
-requires strict updates. It waits for the required checks on the published
-tip to finish green. Optional failures leave the required verdict unchanged.
-When a required check fails on the batch, the script reads the same check on
-each member's reviewed head. A completed red on that head identifies a culprit.
-For privacy checks, a diagnostic that identifies a batch commit or changed
-line or path can also establish attribution. The script records the failing
-tip, context and members, drops the named patches, and rebuilds. An
-unattributable red reports the context and tip and stops the pass.
+The script reads main's required checks and their GitHub App identities from
+branch protection and requires strict updates. It waits for the required
+checks on the published tip to finish green. Optional failures leave the
+required verdict unchanged. When a required check fails on the batch, a
+completed red for that same check on a member's reviewed head identifies a
+culprit. The script records the failing tip, check and members, drops the
+attributed patches, and rebuilds. Privacy log notices are diagnostic. An
+unattributable red reports the check and tip and stops the pass.
 
 Main movement triggers reconstruction from the reviewed patches and another
 trusted scan of the candidate and PR body. Updates use a lease on the owned

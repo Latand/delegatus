@@ -345,12 +345,7 @@ test.each([
 }, 30_000);
 
 
-test("batch gate samples fresh native main for every candidate after removal", async () => {
-  const f = fixture();
-  f.seed("existing.test.ts", "baseline test version");
-  const a = f.addPr(12, "good.txt", "good");
-  const b = f.addPr(13, "bad.txt", "bad");
-  const c = f.addPr(14, "existing.test.ts", "candidate test version");
+test("an explicit diagnostic samples native main again after hosted removal", async () => {
   let baselineRuns = 0, validatedRemainder = false;
   const runner: CommandRunner = async (cwd, args) => {
     if (args[2] === "bun" && args[3] === "test") {
@@ -363,11 +358,35 @@ test("batch gate samples fresh native main for every candidate after removal", a
     }
     return successfulCommand(args);
   };
-  const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), runner, f.gh);
-  await batch.build(`12@${a},13@${b},14@${c}`);
-  const state = await batch.gate();
+  const f = landingFixture("attributed", runner);
+  f.seed("existing.test.ts", "baseline test version");
+  const a = f.addPr(12, "good.txt", "good");
+  const b = f.addPr(13, "bad.txt", "bad");
+  const c = f.addPr(14, "existing.test.ts", "candidate test version");
+  f.views.get(13)!.statusCheckRollup = [{ name: "privacy", status: "COMPLETED", conclusion: "FAILURE" }];
+  await f.batch.build(`12@${a},13@${b},14@${c}`);
+  const initial = await f.batch.gate();
+  expect(initial.rows.map(row => row.status)).toEqual(["clean", "clean", "clean"]);
+  expect(initial.attributionLog.map(entry => entry.prs)).toEqual([[13]]);
+  expect(initial.gated).toBeNull();
+  expect(baselineRuns).toBeGreaterThan(0);
+
+  const pause = "fixture is waiting for the replacement tip's checks";
+  const land = new MergeBatch(f.repo, f.batch.stateFile, f.batch.run, async args => {
+    const result = await f.batch.gh(args);
+    if (args[0] !== "pr" || args[1] !== "view" || args[2] !== "99"
+      || f.batch.read().rows[1]!.status !== "culprit") return result;
+    return JSON.stringify({ ...JSON.parse(result), statusCheckRollup: [{ name: "privacy", status: "IN_PROGRESS" }] });
+  }, async () => { throw new Error(pause); });
+  await expect(land.land()).rejects.toThrow(pause);
+  expect(f.batch.read().published).toBe(f.batch.read().tip);
+  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
+
+  baselineRuns = 0;
+  validatedRemainder = false;
+  const state = await f.batch.gate();
   expect(state.rows.map(row => row.status)).toEqual(["clean", "culprit", "clean"]);
-  expect(baselineRuns).toBeGreaterThan(1);
+  expect(baselineRuns).toBeGreaterThan(0);
   expect(validatedRemainder).toBeTrue();
   expect(state.gated?.tip).toBe(state.tip);
   expect(state.rows[1]!.head).toBe(b);

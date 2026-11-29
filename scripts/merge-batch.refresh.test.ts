@@ -247,9 +247,9 @@ test("random event sequences merge only a current reviewed membership with a gre
   expect(totals.publications).toBeGreaterThanOrEqual(24);
 }, 120_000);
 
-test("T4 carried hosted typecheck red runs full local attribution and real TypeScript bisect once", async () => {
+test("T4 a carried hosted typecheck red stops while an explicit real TypeScript bisect diagnoses it", async () => {
   const compiler = join(import.meta.dir, "../node_modules/typescript/bin/tsc");
-  let fallback = false, types = 0, bisects = 0;
+  let types = 0, bisects = 0;
   const runner: CommandRunner = async (cwd, args, env) => {
     if (args.includes("tsc")) {
       types++;
@@ -280,17 +280,31 @@ test("T4 carried hosted typecheck red runs full local attribution and real TypeS
     }
     if (args[0] === "api" && args[1]!.endsWith("branches/main")) return JSON.stringify({ protection: { required_status_checks: { contexts: ["typecheck"] } } });
     if (args[0] === "api" && args[1]!.endsWith("/protection")) return JSON.stringify({ required_status_checks: { contexts: ["typecheck"], strict: true } });
-    if (args[0] === "run") { fallback = true; return "error TS2345: hosted type mismatch"; }
+    if (args[0] === "run") throw new Error("Unexpected workflow log for typecheck");
     const result = await f.batch.gh(args);
     return args[0] === "pr" && args[1] === "view" && args[2] === "99" ? result.replaceAll('"privacy"', '"typecheck"') : result;
   };
-  const state = await restartBatch(f, gh, runner).land();
-  expect(fallback).toBeTrue(); expect(bisects).toBe(1); expect(types).toBe(4);
-  expect(state.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
-  expect(state.rows[1]!.detail).toBe("tsc: first failing batch commit");
-  expect(state.refreshes).toBe(2);
-  expect(state.gated!.carried).toEqual([]);
-  expect(state.validationHistory![0]!.carried).toHaveLength(1);
+  const land = () => restartBatch(f, gh, runner).land();
+  await expect(land()).rejects.toThrow("Cannot attribute red required checks");
+  expect(types).toBe(1);
+  expect(bisects).toBe(0);
+  expect(f.batch.read().gated!.carried).toHaveLength(1);
+
+  const diagnostics = await restartBatch(f, f.batch.gh, runner).gate();
+  expect(bisects).toBe(1);
+  expect(types).toBeGreaterThan(1);
+  expect(diagnostics.rows.map(row => row.status)).toEqual(["clean", "clean"]);
+  expect(diagnostics.attributionLog.map(entry => [entry.test.file, entry.prs, entry.reason]))
+    .toEqual([["tsc", [13], "local diagnostic only"]]);
+  expect(diagnostics.refreshes).toBe(0);
+  expect(diagnostics.gated).toBeNull();
+  expect(diagnostics.validationHistory![0]!.carried).toHaveLength(1);
+
+  const typesAfterDiagnostics = types;
+  await expect(land()).rejects.toThrow("Cannot attribute red required checks");
+  expect(types).toBe(typesAfterDiagnostics);
+  expect(bisects).toBe(1);
+  expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
 }, 30_000);
 
 const shellArgument = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;

@@ -384,6 +384,7 @@ test("the real main scanner publishes a healthy remainder with a stale branch ho
   git(f.repo, ["push", "--force", "origin", `${movedHead}:refs/pull/12/head`, `${movedHead}:refs/heads/topic-12`]);
   f.views.get(12)!.headRefOid = movedHead;
   const rejected = f.addPr(13, "rejected.txt", "rejected change\n");
+  f.views.get(13)!.statusCheckRollup = [{ name: "privacy", status: "COMPLETED", conclusion: "FAILURE" }];
   mkdirSync(join(f.repo, ".githooks"));
   const hook = join(f.repo, ".githooks/pre-push");
   writeFileSync(hook, "#!/bin/sh\nwhile read local_ref local_sha remote_ref remote_sha; do\n  [ \"$remote_ref\" = refs/heads/main ] && exit 0\ndone\n[ \"${LLV_SKIP_HOOKS:-0}\" = 1 ]\n");
