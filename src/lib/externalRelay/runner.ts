@@ -76,6 +76,7 @@ export { relayRequestInFlight } from "./activity";
 import { answerRecorder, countMemberAnswers, readAnswerRecord, type RelayAnswerDelivery } from "./answers";
 import {
   answerProfileFor,
+  effectiveRequester,
   ownerTierFor,
   type OwnerInstruction,
   elevatedRequesterFor,
@@ -317,7 +318,7 @@ export async function runClaimedRequest(
     targetName: relay.targets.find((item) => item.id === targetId)?.name ?? null,
     claimedAt: rawRequest.claimed_at,
     chatKey: request?.chat?.key ?? null,
-    requester: request?.input.requester ?? null,
+    requester: request ? effectiveRequester(request) ?? null : null,
     input: refusalDetail ? null : redactRequesterCodes(rawRequest.input),
     ...(request?.features ? { features: request.features } : {}),
   });
@@ -926,7 +927,7 @@ export async function runClaimedRequest(
     let repositoryBoundOwner = !intentOwner && cloud && !!owner && !handoffOnly;
     let usingCloud = !intentOwner && cloud && (!owner || repositoryBoundOwner && !!cloudEnvironment(configuredTarget!, true));
     if (repositoryBoundOwner && !usingCloud && !prototype) cloudOwnerDirectory(target.project);
-    const authority = conversationAuthority(request.input.requester, owner?.entry ?? !!owner);
+    const authority = conversationAuthority(request, owner?.entry ?? !!owner);
     const canUseConversation = () => request.delivery !== "guest" && !recovery && !usingCloud && !prototype && readRelaySwitches().chain_conversations && request.chat && authority;
     let usesConversation = !intentOwner && canUseConversation();
     let intentPending = !!intentOwner;
