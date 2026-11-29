@@ -169,6 +169,11 @@ compatibility raises the major version.
 
 ## [2.4.0] — 2026-11-26
 
+The `v2.3.0` tag already contains seven of the pull requests listed below:
+[#4258], [#4345], [#4348], [#4359], [#4364], [#4365] and [#4374]. They merged
+after the 2.3.0 release cut and before its tag, so the 2.3.0 notes do not
+list them and this section does.
+
 ### Added
 - **Antigravity is a supported engine.** Agents can be launched on the
   Antigravity CLI (`agy`, which has to be installed) through a structured ACP
@@ -177,8 +182,11 @@ compatibility raises the major version.
   conversation-host API as the other engines ([#4400]). Board cards, scanner
   discovery, the feed and transcript reader, the timeline and search understand
   its sessions ([#4403]). A "quota reached" answer becomes a five-hour limit
-  window that shows in the limits footer and in the `account_limits` tool; emails,
-  tokens and home paths are removed before it is stored ([#4407]). The engine has
+  window that shows in the limits footer and in the `account_limits` tool. Before
+  the message is stored, email addresses, Google access tokens and API keys
+  (`ya29.…`, `AIza…`), the word "Bearer" and home paths (`/home/…`, `/Users/…`,
+  `C:\Users\…`) are replaced. A bearer value after the word "Bearer" and other
+  credential formats are not recognized ([#4407]). The engine has
   its own periodic-table "Ne" mark with a glow while it works ([#4420]). In the
   agent mapping table the three engines fit one row as icon segments, and every
   engine that is not ready offers a sign-in or install card; for Antigravity,
@@ -205,19 +213,23 @@ compatibility raises the major version.
   whole transcript and label the wall-clock span separately as "Calendar span";
   waits and settlement never count. An unreadable transcript falls back to the
   labelled last-turn text. The transcript is read through the new
-  `GET /api/board/work-time`, which is cached, capped at 128 MiB and limited to
-  the caller's workspace ([#4375]).
+  `GET /api/board/work-time`, which is cached and limited to the caller's
+  workspace. It reads only Claude and Codex `.jsonl` transcripts and skips a
+  transcript larger than 128 MiB, so rows of other engines and of such
+  transcripts use the fallback ([#4375]).
 - **The Telegram bot sends Excel and Word documents** (`.xlsx`, `.xls`,
   `.docx`) under the existing safety checks ([#3585]). `telegram_bot_reactions`
   lists the reactions a chat allows and `telegram_bot_set_reaction` sets one on
   a message, under the seat grant and the chat allowlist ([#4429]).
-- **The quota burndown chart opens for every listed account.** Inactive lines in
-  the limits footer get the same chart button as the active line. The chart is
+- **The quota burndown chart opens for every listed Claude and Codex
+  account.** Inactive lines in the limits footer get the same chart button as the
+  active line. The chart is
   always drawn: observed stretches are solid, and gaps, a late first sample, a
   stale last reading and an unobserved window are dashed, with a readout that
-  says the share is estimated. `GET /api/limits/history` accepts `engine` and
+  says the share is estimated. `GET /api/limits/history` accepts `engine` (`claude` or `codex`) and
   `account`; an inactive account is served from stored history with no provider
-  read. The phone has no account lines, so it has no chart entry ([#4469]).
+  read. Copilot and Antigravity have no burndown chart. The phone has no account
+  lines, so it has no chart entry ([#4469]).
 - **Disk pressure starts a cleanup pass.** On a disk warning or critical
   reading, or below `LLV_CLEANER_FREE_GB` (150 GB by default), the serving
   Viewer starts a guarded cleanup pass. A lease serializes passes across
@@ -284,7 +296,9 @@ compatibility raises the major version.
   of the panel group instead of a separate box ([#4374]).
 - **Seat messages and the seat tick.** A machine label that matches both this
   machine and a linked one is refused with `machine_ambiguous` and the candidate
-  install IDs, and local delivery needs `here` or the local install ID ([#4178]).
+  install IDs. Local delivery takes `here`, and also "this machine", this
+  machine's own label or its install ID when no linked machine answers to the
+  same name ([#4178]).
   Seat task pages keep to the configured wake interval ([#4222]). A tick keeps
   its result when the journal is busy ([#4356]). A wake whose reply was pushed
   beyond the event-log tail by later events is recognized as answered ([#4395]).
@@ -321,8 +335,9 @@ compatibility raises the major version.
   quota probes, which share one CLI launch admission ([#4463]).
 
 ### Security
-- **Next.js moves to 16.4.6.** The first patched 16.4 release for
-  GHSA-f3mh-rxg3-f5g2; `eslint-config-next` moves with it ([#4345]).
+- **Next.js moves from 16.4.2 to 16.4.6.** 16.4.5 is the first 16.4 release patched for
+  GHSA-f3mh-rxg3-f5g2, and 16.4.6 includes it; `eslint-config-next` moves with
+  it ([#4345]).
 - **Relay attachments stay inside the run's outbox.** Files are staged against
   the run's canonical path, links inside that boundary are refused, and a symlink
   to a sibling run is refused. Completion refusals are recorded, sanitized
@@ -353,8 +368,12 @@ compatibility raises the major version.
   composer decoupling and disk cleanliness; they change no behaviour.
 - **macOS newcomer check.** It records first-start retention and accepts the
   receipt contract of an already published package ([#4264], [#4399], [#4450]).
-- **Test stability.** [#4316], [#4388], [#4428] and [#4462] repair fixtures and
+- **Test stability.** [#4316], [#4428] and [#4462] repair fixtures and
   assertions without changing product behaviour.
+- **Linked-install recovery.** While a linked peer recovers, the check for
+  sharing that changed during the sync compares against the sharing list stored
+  locally instead of the empty digest the recovery sends, and the linked-install
+  HTTP tests were restored ([#4388]).
 
 ## [2.3.0] — 2026-11-22
 
