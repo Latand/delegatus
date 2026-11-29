@@ -216,18 +216,20 @@ test("production owner observation scrubs raw transcript answers before ordinary
       reader.mockReturnValue({ engine, generations: [{ path: transcript }] } as ReturnType<AgentRegistry["conversation"]>);
       fs.writeFileSync(transcript, JSON.stringify(engine === "codex"
         ? { payload: { type: "task_complete", last_agent_message: value } }
-        : { type: "assistant", message: { content: [{ type: "text", text: value }] } }) + "\n");
+        : { type: "assistant", message: { stop_reason: "end_turn", content: [{ type: "text", text: value }] } }) + "\n");
       expect(spawnNoticeFinalMessage(id).text).toContain(value.slice(0, 27));
       const observed = await observeOwnerTurn({ clientAttemptId: "relay-owner-reader-fixture", claimedAt: new Date(0).toISOString() }, sources);
       expect(observed).toMatchObject({ state: "ended", finalText: "[redacted]", turnError: null });
       const reply = "  😀 Person  ";
-      const source = "I will write the reply.\n" + relayReply(reply);
+      const source = `I will write the reply. ${value}\n` + relayReply(reply);
       fs.writeFileSync(transcript, JSON.stringify(engine === "codex"
         ? { payload: { type: "task_complete", last_agent_message: source } }
-        : { type: "assistant", message: { content: [{ type: "text", text: source }] } }) + "\n");
-      expect(spawnNoticeFinalMessage(id).text).toBe(source.trim());
+        : { type: "assistant", message: { stop_reason: "end_turn", content: [{ type: "text", text: source }] } }) + "\n");
+      const notice = spawnNoticeFinalMessage(id).text!;
+      expect(notice).toContain(relayReply(reply));
+      expect(notice).not.toContain(value);
       const framed = await observeOwnerTurn({ clientAttemptId: "relay-owner-reader-fixture", claimedAt: new Date(0).toISOString() }, sources);
-      expect(framed).toMatchObject({ state: "ended", finalText: source });
+      expect(framed).toMatchObject({ state: "ended", finalText: `<relay_reply>\n${reply}\n</relay_reply>` });
       expect(ownerTranscriptReply(framed.finalText)).toBe(reply);
       fs.writeFileSync(transcript, JSON.stringify(engine === "codex"
         ? { payload: { type: "turn_aborted", reason: value } }
@@ -708,7 +710,7 @@ test("continuation observation waits for an assistant after the delivered user",
     });
     fs.appendFileSync(transcript, Array.from({ length: 144 }, (_, index) => JSON.stringify({ timestamp: `2026-10-17T12:00:00.${String(index).padStart(3, "0")}Z`,
       payload: { type: "tool_output", message: "x".repeat(64 * 1024) } })).join("\n") + "\n");
-    fs.appendFileSync(transcript, JSON.stringify({ timestamp: "2026-10-17T12:00:01Z", payload: { type: "agent_message", message: "  😀 New answer  " } }) + "\n");
+    fs.appendFileSync(transcript, JSON.stringify({ timestamp: "2026-10-17T12:00:01Z", payload: { type: "task_complete", last_agent_message: "  😀 New answer  " } }) + "\n");
     expect(fs.statSync(transcript).size).toBeGreaterThan(8 * 1024 * 1024);
     expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "ended", finalText: "  😀 New answer  " });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -739,7 +741,7 @@ test("Claude continuation observation retains a delivered turn across large tool
       message: { content: [], stop_reason: "end_turn" } }) + "\n");
     expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "ended", finalText: null });
     fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: "2026-10-17T12:00:01Z",
-      message: { content: [{ type: "text", text: "  😀 New Claude answer  " }] } }) + "\n");
+      message: { stop_reason: "end_turn", content: [{ type: "text", text: "  😀 New Claude answer  " }] } }) + "\n");
     expect(fs.statSync(transcript).size).toBeGreaterThan(8 * 1024 * 1024);
     expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "ended", finalText: "  😀 New Claude answer  " });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -769,8 +771,8 @@ test("Codex and Claude continuation readers skip one oversized record without lo
         ? { timestamp: "2026-10-17T12:00:00.500Z", payload: { type: "tool_output", message: "x".repeat(2 * 1024 * 1024) } }
         : { type: "user", timestamp: "2026-10-17T12:00:00.500Z", message: { content: [{ type: "tool_result", content: "x".repeat(2 * 1024 * 1024) }] } };
       const answer = engine === "codex"
-        ? { timestamp: "2026-10-17T12:00:01Z", payload: { type: "agent_message", message: "New answer" } }
-        : { type: "assistant", timestamp: "2026-10-17T12:00:01Z", message: { content: [{ type: "text", text: "New answer" }] } };
+        ? { timestamp: "2026-10-17T12:00:01Z", payload: { type: "task_complete", last_agent_message: "New answer" } }
+        : { type: "assistant", timestamp: "2026-10-17T12:00:01Z", message: { stop_reason: "end_turn", content: [{ type: "text", text: "New answer" }] } };
       const writeRecords = (...rows: object[]) => fs.writeFileSync(transcript, `${rows.map(row => JSON.stringify(row)).join("\n")}\n`);
       const observation = () => observeOwnerContinuation(turn, sources, () => receipt(id).then(value => ({ ...value, conversationId: id }) as never));
       const olderContext = Array.from({ length: 4 }, (_, index) => engine === "codex"
@@ -800,8 +802,8 @@ test("owner continuation preserves source scalars across a reverse read boundary
       let source = "", content = Buffer.alloc(0);
       for (let pad = 0; pad < 4; pad++) {
         source = "😀".repeat(18000) + " Person" + " ".repeat(pad);
-        const answer = engine === "codex" ? { payload: { type: "task_complete", last_agent_message: source } }
-          : { type: "assistant", message: { content: [{ type: "text", text: source }] } };
+        const answer = engine === "codex" ? { timestamp: at, payload: { type: "task_complete", last_agent_message: source } }
+          : { type: "assistant", timestamp: at, message: { stop_reason: "end_turn", content: [{ type: "text", text: source }] } };
         content = Buffer.from(JSON.stringify(user) + "\n" + JSON.stringify(answer) + "\n");
         if ((content[content.length - 65536]! & 0xc0) === 0x80) break;
       }
