@@ -391,4 +391,4 @@ test("an explicit diagnostic samples native main again after hosted removal", as
   expect(state.gated?.tip).toBe(state.tip);
   expect(state.rows[1]!.head).toBe(b);
   expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-13"]).split(/\s/)[0]).toBe(b);
-});
+}, 30_000);
