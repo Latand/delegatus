@@ -105,6 +105,7 @@ linuxInstall.each([
         }
         return done();
       });
+      let startsAtReplacement: number | undefined;
       const rootModules = path.join(lane.worktreeDir, "node_modules");
       const target = inputKind === "workspace" ? path.join(lane.worktreeDir, "packages", "fixture", "node_modules") : rootModules;
       const launch = h.ports.spawnAgent;
@@ -203,6 +204,8 @@ linuxInstall.each([
         let reachedBun = false;
         void requestedPackage.promise.then(() => { reachedBun = true; });
         await driveInstall(async () => reachedBun);
+        startsAtReplacement = installsStarted();
+        expect(startsAtReplacement - startsFromDeferredWorkers).toBe(1);
         replace();
         sendPackage.resolve();
       }
@@ -225,10 +228,11 @@ linuxInstall.each([
       });
       const row = (await findControllerPipeline(lane.id))!;
       const marker = path.join(rootModules, ".delegatus-install-receipt.json");
-      // A census can defer a worker before launch or before receipt. Check
-      // the final install effect and count each recorded deferral once.
       expect(installPermits).toBeGreaterThanOrEqual(interrupted && !afterReceipt ? 2 : 1);
-      expect(installsStarted() - startsFromDeferredWorkers).toBe(replaced && !during && !beforeApply ? 0 : 1);
+      // A census after replacement can defer the worker that reached Bun.
+      // The replacement must prevent any further bound install.
+      if (startsAtReplacement !== undefined) expect(installsStarted()).toBe(startsAtReplacement);
+      else expect(installsStarted() - startsFromDeferredWorkers).toBe(replaced && !beforeApply ? 0 : 1);
       if (!replaced && !removeWorkspaceOutput) {
         expect(row.state, row.stateDetail ?? "").toBe("running");
         expect(launches).toBe(1);
