@@ -14,7 +14,8 @@ test("a head-only signature that passes in complete paired confirmation is class
       return side === "base" ? green : headRetry;
     });
     expect(retries).toBe(FLAKY_RERUNS);
-    expect(verdict.introduced).toEqual([]);
+    expect(verdict.introduced).toEqual(headRetry === green ? [] : [assertion]);
+    expect(verdict.flaky).toEqual(headRetry === green ? [assertion] : []);
   }
 });
 
@@ -81,7 +82,10 @@ test.each([true, false] as const)("a later deadline retains a diagnostic only wh
     if (++headRounds === 1) return run([assertion, diagnostic]);
     throw new BudgetExhausted("confirmation deadline");
   }).catch(error => error);
-  expect(comparatorEnding(error).code).toBe(matched ? 75 : 1);
+  const ending = comparatorEnding(error);
+  expect(ending.code).toBe(1);
+  expect(ending.line).toContain("NEW example.test.ts: target");
+  expect(ending.line.includes("<hook error> shared tail")).toBe(!matched);
 });
 
 test("an extra candidate diagnostic occurrence remains a refusal after a peer deadline", async () => {
@@ -98,7 +102,7 @@ test("an extra candidate diagnostic occurrence remains a refusal after a peer de
 
 test.each(["deadline", "completed", "no retry refusal", "pre-existing retry refusal"] as const)("diagnostic retry assertions keep their verdict across comparator processes: %s", mode => {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "retry-assertion-runs");
+  const marker = path.join(f.scratch, "retry-assertion-runs");
   const scheduled = `import { test, expect, describe } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -136,12 +140,11 @@ try {
     expect(outcome.stdout).toContain("touched-tests: head rerun file example.test.ts:");
     if (mode === "deadline" || mode === "completed") expect(outcome.stdout).toContain("NEW example.test.ts: B retry regression");
     else expect(outcome.stdout).not.toContain("NEW example.test.ts: B retry regression");
-    if (mode === "completed") expect(outcome.stdout).toContain("FLAKY example.test.ts: <between-tests error>");
-    else expect(outcome.stdout).toContain("NEW example.test.ts: <between-tests error>");
+    expect(outcome.stdout).toContain("NEW example.test.ts: <between-tests error>");
     if (mode !== "completed") {
       expect(outcome.stdout).toContain("flaky rerun budget");
       expect(readFileSync(marker + "-head", "utf8")).toBe("2");
-      expect(outcome.stdout).not.toContain("NEW example.test.ts: A initial assertion");
+      expect(outcome.stdout).toContain("NEW example.test.ts: A initial assertion");
     }
     // The schedule becomes green in a fresh process; it cannot undo the
     // established refusal or turn that refusal into an automatic retry.
@@ -169,7 +172,7 @@ test.each(["base", "head"] as const)("diagnostic retry assertions retain later %
     expect(ending.code).toBe(1);
     expect(ending.line).toContain(cause.message);
     expect(ending.line).toContain("NEW example.test.ts: contract > B retry regression");
-    expect(ending.line).not.toContain("NEW example.test.ts: A initial assertion");
+    expect(ending.line).toContain("NEW example.test.ts: A initial assertion");
   }
 });
 

@@ -65,9 +65,11 @@ test("a new failure blocks by file and full test identity", async () => {
 
 test("JUnit assertion matching retains failure type, message, and origin", () => {
   const report = (type: string, message: string, line: number) => `<testsuites tests="1" failures="1"><testsuite><testcase classname="suite" name="same test" file="example.test.ts"><failure type="${type}" message="${message}">Error: ${message}\n    at fault (/checkout/example.test.ts:${line}:2)</failure></testcase></testsuite></testsuites>`;
-  const base = observedJUnitFailures(report("Error", "inherited invariant", 8), "example.test.ts", "/checkout", "full");
-  const different = observedJUnitFailures(report("RangeError", "candidate invariant", 12), "example.test.ts", "/checkout", "full");
-  const matching = observedJUnitFailures(report("Error", "inherited invariant", 8), "example.test.ts", "/checkout", "full");
+  const failures = (type: string, message: string, line: number) =>
+    parseReport(report(type, message, line), "", "example.test.ts", "/checkout").failures;
+  const base = failures("Error", "inherited invariant", 8);
+  const different = failures("RangeError", "candidate invariant", 12);
+  const matching = failures("Error", "inherited invariant", 8);
   const run = (failures: TestSite[]): TestRun => ({ failures, passed: [], elapsedMs: 0, completed: ["example.test.ts"] });
   expect(compareTests(run(base), run(different)).introduced).toHaveLength(1);
   expect(compareTests(run(base), run(matching)).preexisting).toHaveLength(1);
@@ -93,7 +95,7 @@ test("runner abort identity retains status and diagnostic values while ignoring 
 test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
   "the comparator judges a file that leaves a sealed dependency cache", async () => {
     const f = fixture(source(true));
-    const marker = path.join(f.dir, "sealed-cache");
+    const marker = path.join(f.scratch, "sealed-cache");
     writeFileSync(path.join(f.dir, "example.test.ts"), `
 import { test } from "bun:test";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
@@ -184,13 +186,13 @@ test("a head crash is named and blocks without hiding results from other files",
   expect(f.logs.at(-1)).toContain("2 new failures, 0 pre-existing failures");
 });
 test("same-status runner aborts compare their reported causes", async () => {
-  const f = fixture('console.error("Error: module import abort"); process.exit(2);');
-  writeFileSync(path.join(f.dir, "example.test.ts"), 'console.error("Error: test startup abort"); process.exit(2);');
+  const f = fixture('throw new TypeError("module import abort");');
+  writeFileSync(path.join(f.dir, "example.test.ts"), 'throw new TypeError("test startup abort");');
   const distinct = await f.run();
   expect(distinct.introduced.some(site => site.name.includes("test startup abort"))).toBe(true);
   expect(distinct.preexisting).toHaveLength(0);
 
-  writeFileSync(path.join(f.dir, "example.test.ts"), 'console.error("Error: module import abort"); process.exit(2);');
+  writeFileSync(path.join(f.dir, "example.test.ts"), 'throw new TypeError("module import abort");');
   const shared = await f.run();
   expect(shared.introduced).toHaveLength(0);
   expect(shared.preexisting.some(site => site.name.includes("module import abort"))).toBe(true);
@@ -358,7 +360,7 @@ test("runner abort matching requires the normalized cause as well as its exit st
     name: "<runner error> runner did not finish (2): test body failed: assertion setup crashed" };
   const run = (site: TestSite): TestRun => ({ failures: [site], passed: [], completed: [], elapsedMs: 0 });
   expect(compareTests(run(baseSite), run(candidateSite)).introduced).toEqual([candidateSite]);
-  expect(compareTests(run(baseSite), run({ ...baseSite })).preexisting).toEqual([baseSite]);
+  expect(compareTests(run(baseSite), run({ ...baseSite })).introduced).toEqual([baseSite]);
 });
 test("a paired deadline retains an extra candidate diagnostic occurrence as a refusal", async () => {
   const assertion: TestSite = { file: "f.test.ts", suite: "", name: "alpha", kind: "test", occurrence: 0 };
@@ -488,8 +490,26 @@ spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore"
 });
 test.skipIf(process.platform === "win32")("a surviving test helper fails the run and cannot keep the slot alive", async () => {
   const marker = path.join(gateTemporaryRoot(), `gate-helper-${process.pid}-${Math.random()}`); roots.push(marker);
-  const f = fixture(`import { test } from "bun:test"; import { spawn } from "node:child_process"; import { appendFileSync } from "node:fs"; const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); appendFileSync(${JSON.stringify(marker)}, String(child.pid) + "\\n"); child.unref(); test("helper", () => {});`);
-  expect((await f.run()).preexisting.length).toBeGreaterThan(0);
+  const helper = `const { appendFileSync } = require("node:fs");
+appendFileSync(${JSON.stringify(marker)}, process.pid + "\\n"); setInterval(() => {}, 1000);`;
+  const f = fixture(`import { test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+test("helper", async () => {
+  const child = spawn(process.execPath, ["-e", ${JSON.stringify(helper)}], { detached: true, stdio: "ignore" });
+  const deadline = performance.now() + 5000;
+  while (performance.now() < deadline) {
+    try {
+      if (readFileSync(${JSON.stringify(marker)}, "utf8").split("\\n").includes(String(child.pid))) {
+        child.unref();
+        return;
+      }
+    } catch { /* The child has yet to record readiness. */ }
+    await Bun.sleep(20);
+  }
+  throw new Error("owned helper did not start");
+});`);
+  expect((await f.run()).preexisting.length, f.logs.join("\n")).toBeGreaterThan(0);
   if (process.platform === "linux") expect(f.logs.join("\n")).toMatch(/PRE-EXISTING .+surviving owned processes: \d+ \(\d+:\d+\)/);
   for (const pid of readFileSync(marker, "utf8").trim().split("\n").map(Number)) {
     const probe = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
@@ -503,17 +523,17 @@ test("real pre-push entry permits PRE-EXISTING and refuses NEW after privacy/typ
   for (const name of ["local-gate.ts", "local-gate-tests.ts", "gate-slot.sh", "cpu-admission.ts", "owned-runner.ts", "verify-native-codex-runtime.ts"]) symlinkSync(path.join(root, "scripts", name), path.join(f.dir, "scripts", name));
   writeFileSync(path.join(f.dir, ".githooks/pre-push"), readFileSync(path.join(root, ".githooks/pre-push")));
   for (const name of ["platform-tests.yml", "bun-runtime.yml"]) writeFileSync(path.join(f.dir, ".github/workflows", name), readFileSync(path.join(root, ".github/workflows", name)));
-  const calls = path.join(f.dir, "phases.log");
+  const calls = path.join(f.scratch, "phases.log");
   for (const name of ["bun", "bunx"]) writeFileSync(path.join(f.dir, "shims", name), `#!/bin/bash\nif [[ "$1" == scripts/local-gate.ts || "$1" == scripts/local-gate-tests.ts ]]; then exec "$FIXTURE_BUN" "$@"; fi\nprintf '%s\\n' "$*" >> "$FIXTURE_CALLS"\n`, { mode: 0o700 });
   writeFileSync(path.join(f.dir, ".gitignore"), "env/\nshims/\nphases.log\ncache/\n");
   f.git("add", ".githooks", ".github", "scripts", ".gitignore"); f.git("commit", "-m", "hook fixture");
   const hookBase = f.git("rev-parse", "HEAD");
-  const remote = path.join(f.dir, "env", "remote.git");
+  const remote = path.join(f.scratch, "remote.git");
   execFileSync("git", ["init", "--bare", "-b", "main", remote], { env: f.env, stdio: "pipe" });
   execFileSync("git", ["--git-dir", remote, "fetch", f.dir, "HEAD:main"], { env: f.env, stdio: "pipe" });
   f.git("remote", "set-url", "origin", remote); f.git("update-ref", "refs/remotes/origin/main", hookBase);
   writeFileSync(path.join(f.dir, "example.test.ts"), `// harmless\n${source(false)}`);
-  const env = { ...f.env, PATH: `${path.join(f.dir, "shims")}:${f.env.PATH}`, FIXTURE_BUN: process.execPath, LLV_GATE_BUN: process.execPath, FIXTURE_CALLS: calls, LLV_SKIP_HOOKS: "0", LLV_GATE_LOCK_DIR: f.dir,
+  const env = { ...f.env, PATH: `${path.join(f.dir, "shims")}:${f.env.PATH}`, FIXTURE_BUN: process.execPath, LLV_GATE_BUN: process.execPath, FIXTURE_CALLS: calls, LLV_SKIP_HOOKS: "0", LLV_GATE_LOCK_DIR: f.scratch,
     LLV_GATE_CHECK_ENV: "FIXTURE_BUN,FIXTURE_CALLS" };
   const hook = () => { const result = spawnSync("bash", [".githooks/pre-push"], { cwd: f.dir, env, encoding: "utf8" }); return { ...result, stdout: result.stdout + result.stderr }; };
   const accepted = hook(); if (accepted.status !== 0) throw new Error(accepted.stdout + accepted.stderr); expect(accepted.status).toBe(0);
@@ -536,7 +556,7 @@ test("real pre-push entry permits PRE-EXISTING and refuses NEW after privacy/typ
   expect(newFile.stdout).toContain("1 new file(s), judged on head alone");
   expect(newFile.stdout).toContain("1 new failures, 1 pre-existing failures");
   // A new file has no base evidence, even if its failure would later clear.
-  const counter = path.join(f.dir, "env", "head-runs");
+  const counter = path.join(f.scratch, "head-runs");
   writeFileSync(path.join(f.dir, "new.test.ts"), `import { test, expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 const counter = ${JSON.stringify(counter)};

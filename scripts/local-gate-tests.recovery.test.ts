@@ -24,7 +24,7 @@ test.each([
   ["between-tests", "no diagnostic"],
 ] as const)("paired CLI confirmation judges %s diagnostics (%s)", (kind, mode) => {
   const f = fixture(source(true));
-  const counter = path.join(f.dir, "paired-diagnostics");
+  const counter = path.join(f.scratch, "paired-diagnostics");
   const schedule = `import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -47,10 +47,10 @@ if (run === 2 && (mode === "shared" || (mode === "head-only" && side === "head")
   writeFileSync(path.join(f.dir, "example.test.ts"), schedule);
   f.git("add", "example.test.ts"); f.git("commit", "-m", "Paired confirmation schedule");
   const outcome = cliAt(f, f.git("rev-parse", "HEAD"));
-  expect(outcome.status, outcome.stdout + outcome.stderr).toBe(1);
+  expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "no diagnostic" ? 0 : 1);
   expect(readFileSync(counter + "-base", "utf8")).toBe("4");
   expect(readFileSync(counter + "-head", "utf8")).toBe("4");
-  expect(outcome.stdout).toContain("NEW example.test.ts: contract");
+  expect(outcome.stdout).toContain(`${mode === "no diagnostic" ? "FLAKY" : "NEW"} example.test.ts: contract`);
   if (mode === "no diagnostic") return;
   const expected = kind === "hook" ? "<hook error> Error: owned test scope children survived teardown: 31 (31:1)" : "<between-tests error> TypeError: confirmation tail";
   expect(outcome.stdout).toContain(`${mode === "shared" ? "PRE-EXISTING" : "NEW"} example.test.ts: ${expected}`);
@@ -60,7 +60,7 @@ if (run === 2 && (mode === "shared" || (mode === "head-only" && side === "head")
 
 test("paired full-file confirmation can reproduce an initially head-only diagnostic on base", () => {
   const f = fixture(source(true));
-  const counter = path.join(f.dir, "full-diagnostics");
+  const counter = path.join(f.scratch, "full-diagnostics");
   const schedule = `import { describe, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -80,7 +80,7 @@ if (!base || repeated) describe("diagnostic", () => { throw new Error("repeated 
 
 test.each(["recovers", "changes", "repeats"] as const)("a head-only between-tests error gets one isolated full-file retry: %s", mode => {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "diagnostic-runs");
+  const marker = path.join(f.scratch, "diagnostic-runs");
   writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, describe } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 const marker = ${JSON.stringify(marker)};
@@ -106,7 +106,7 @@ describe("diagnostic", () => {
 
 test("diagnostic retry preserves extra occurrences beyond the base across comparator restarts", () => {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "diagnostic-multiplicity");
+  const marker = path.join(f.scratch, "diagnostic-multiplicity");
   const scheduled = `import { test, describe } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -135,7 +135,7 @@ for (const [index, message] of errors.entries()) describe("diagnostic " + index,
 
 test.each(["head-only", "shared"] as const)("confirmation rounds retain candidate hook diagnostics from the earlier selection: %s", mode => {
   const f = fixture(`import { test, expect } from "bun:test"; test("alpha", () => expect(true).toBe(true)); test("beta", () => expect(true).toBe(true));`);
-  const counter = path.join(f.dir, "round-hook");
+  const counter = path.join(f.scratch, "round-hook");
   const scheduled = `import { afterAll, test, expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -163,15 +163,12 @@ if (run === 2 && (side === "head" || ${JSON.stringify(mode)} === "shared")) afte
 });
 
 test.each(["distinct", "shared"] as const)("same-status runner aborts require matching concrete cause: %s", mode => {
-  const f = fixture(`process.stderr.write("Error: module import cause\\n"); process.exit(2);`);
-  const base = f.base;
-  writeFileSync(path.join(f.dir, "example.test.ts"), mode === "shared"
-    ? `// same cause\nprocess.stderr.write("Error: module import cause\\n"); process.exit(2);`
-    : `import { test } from "bun:test"; test("candidate cause", () => { process.stderr.write("Error: new test cause\\n"); process.exit(2); });`);
-  const outcome = cliAt(f, base);
+  const abort = (cause: string) => `throw new TypeError(${JSON.stringify(cause)});`;
+  const f = fixture(abort("module import cause"));
+  writeFileSync(path.join(f.dir, "example.test.ts"), abort(mode === "shared" ? "module import cause" : "new test cause"));
+  const outcome = cliAt(f, f.base);
   expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "distinct" ? 1 : 0);
-  if (mode === "distinct") expect(outcome.stdout).toContain("NEW example.test.ts: <runner error> runner did not finish (2):");
-  else expect(outcome.stdout).toContain("PRE-EXISTING example.test.ts: <runner error> runner did not finish (2):");
+  expect(outcome.stdout).toContain(`${mode === "distinct" ? "NEW" : "PRE-EXISTING"} example.test.ts: <runner error> runner did not finish (1):`);
 });
 
 test("a between-tests error present on both sides is PRE-EXISTING from the CLI and never blocks", async () => {
@@ -218,7 +215,7 @@ test.each([
 
 test("a retry in a file whose base is broken the same way still confirms its candidates", async () => {
   const f = fixture(source(true));
-  const counter = path.join(f.dir, "between-schedule");
+  const counter = path.join(f.scratch, "between-schedule");
   const recovering = `import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 const side = basename(process.cwd()) === "baseline" ? "base" : "head";
@@ -239,8 +236,7 @@ test("stays red", () => expect(side === "base").toBe(true));`;
 });
 
 test("a file with the same concrete startup error is PRE-EXISTING from the CLI and is never cached", async () => {
-  const f = fixture('console.error("Error: shared startup abort"); process.exit(0);');
-  writeFileSync(path.join(f.dir, "example.test.ts"), '// harmless edit\nconsole.error("Error: shared startup abort"); process.exit(0);');
+  const f = fixture('throw new TypeError("shared startup abort");');
   const accepted = cliAt(f, f.base);
   expect(accepted.status).toBe(0);
   expect(accepted.stdout).toMatch(/PRE-EXISTING example\.test\.ts: <runner error> .+ \(the base run of this file is broken the same way\)/);
@@ -274,11 +270,12 @@ test("a head that cannot finish a file the base finished is NEW from the CLI and
   expect(refused.stdout).not.toContain(SAME_WAY);
 });
 
-test("a head scheduled recovery without a base match still refuses CLI", async () => {
+test("a single failure clears after three complete paired passes of the original case", () => {
   const f = scheduledFixture([], [1]);
   const accepted = f.cli();
-  expect(accepted.status).toBe(1);
-  expect(accepted.stdout).toContain("NEW example.test.ts: inner > outer > target [Ω]");
+  expect(accepted.status, accepted.stdout + accepted.stderr).toBe(0);
+  expect(accepted.stdout).toContain("FLAKY example.test.ts: inner > outer > target [Ω]");
+  for (const side of ["base", "head"]) expect(readFileSync(f.marker + "-" + side, "utf8")).toBe("4");
   // Keep the baseline key and turn only the head into a stable regression.
   writeFileSync(path.join(f.dir, "example.test.ts"), scheduledSource(f.marker, [], [5, 6, 7, 8]));
   const refused = f.cli();
@@ -312,8 +309,8 @@ if (run > 2) throw new Error("settled retry consumed another round");`);
 
 test("later rounds resample the complete file and retain both head-only failures", () => {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "selective-confirmation");
-  const trace = path.join(f.dir, "confirmation-trace");
+  const marker = path.join(f.scratch, "selective-confirmation");
+  const trace = path.join(f.scratch, "confirmation-trace");
   const scheduled = `import { test, expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -347,8 +344,8 @@ test("stable", () => { record("stable"); expect(side === "base").toBe(true); });
 
 test("recovering a distinct second test leaves the first head failure NEW", async () => {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "duplicate-schedule");
-  const trace = path.join(f.dir, "duplicate-trace");
+  const marker = path.join(f.scratch, "duplicate-schedule");
+  const trace = path.join(f.scratch, "duplicate-trace");
   const duplicate = `import { test, expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -374,7 +371,7 @@ test("secondary endpoint", check);`;
 
 test("overlapping base and head retry evidence belongs to distinct test identities", async () => {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "overlapping-duplicate-schedule");
+  const marker = path.join(f.scratch, "overlapping-duplicate-schedule");
   const duplicate = `import { test, expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -405,7 +402,7 @@ test("an intervening head pass leaves the unmatched failure blocking", async () 
 
 test("whole-file confirmation preserves literal describe separators in suite ancestry", async () => {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "literal-separator");
+  const marker = path.join(f.scratch, "literal-separator");
   const literal = `import { test, expect, describe } from "bun:test";
 import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -414,7 +411,7 @@ const file = ${JSON.stringify(marker)} + "-" + side;
 const run = existsSync(file) ? Number(readFileSync(file, "utf8")) + 1 : 1;
 writeFileSync(file, String(run));
 describe("outer", () => describe("one > two", () => {
-  test("case", () => expect(side === "base" || run > 1).toBe(true));
+  test("case", () => expect(side === "base" || run > 2).toBe(true));
   test("unrelated", () => appendFileSync(${JSON.stringify(marker)} + "-unrelated", side + "\\n"));
 }));`;
   writeFileSync(path.join(f.dir, "example.test.ts"), literal);
@@ -426,4 +423,38 @@ describe("outer", () => describe("one > two", () => {
   expect(f.logs.join("\n")).toContain("NEW example.test.ts: one > two > outer > case");
   const observed = readFileSync(marker + "-unrelated", "utf8").trim().split("\n").sort();
   expect(observed).toEqual(["base", "base", "base", "base", "head", "head", "head", "head"]);
+});
+
+test.each(["repeats", "skips"] as const)("an unmatched assertion stays blocking when head %s before the final pass", mode => {
+  const f = fixture('import { test } from "bun:test"; test("original assertion", () => {});');
+  f.env.TEST_ATTEMPT_FILE = path.join(f.env.HOME!, "attempt");
+  writeFileSync(path.join(f.dir, "example.test.ts"), `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { expect, test } from "bun:test";
+const counter = process.env.TEST_ATTEMPT_FILE!;
+const attempt = existsSync(counter) ? Number(readFileSync(counter, "utf8")) + 1 : 1;
+writeFileSync(counter, String(attempt));
+const skips = ${JSON.stringify(mode)} === "skips";
+(skips && attempt > 1 ? test.skip : test)("original assertion", () => expect(attempt > (skips ? 1 : 2)).toBe(true));`);
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("NEW example.test.ts: original assertion");
+});
+
+test("a head sample that rewrites tracked configuration cannot certify a rerun", () => {
+  const f = fixture(`import { readFileSync, writeFileSync } from "node:fs";
+import { expect, test } from "bun:test";
+test("required configuration", () => {
+  const value = readFileSync("value.txt", "utf8");
+  writeFileSync("value.txt", "ready");
+  expect(value).toBe("ready");
+});`);
+  const value = path.join(f.dir, "value.txt");
+  writeFileSync(value, "ready");
+  f.git("add", "value.txt"); f.git("commit", "-m", "Record valid configuration");
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(value, "broken");
+  f.git("add", "value.txt"); f.git("commit", "-m", "Record invalid configuration");
+  const result = cliAt(f, base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stderr).toContain("head inputs changed during sampling");
 });

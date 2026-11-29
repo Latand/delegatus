@@ -262,16 +262,23 @@ serviceTest("a hung file still hits its individual limit on a retry with a warm 
   f.git("add", "."); f.git("commit", "-m", "Hung file fixture");
   const base = f.git("rev-parse", "origin/main");
   const driver = path.join(f.root, "hung-driver.ts");
-  writeFileSync(driver, `import { touchedTests } from ${JSON.stringify(path.join(import.meta.dir, "local-gate-tests.ts"))};
-const result = await touchedTests(${JSON.stringify(f.repo)}, ${JSON.stringify(base)}, ["a.test.ts", "b.test.ts"],
-  { budgets: { fileMs: 5000, runMs: 60_000 } });
-process.exitCode = result.introduced.length ? 1 : 0;
+  writeFileSync(driver, `import { touchedTests, comparatorEnding } from ${JSON.stringify(path.join(import.meta.dir, "local-gate-tests.ts"))};
+try {
+  const result = await touchedTests(${JSON.stringify(f.repo)}, ${JSON.stringify(base)}, ["a.test.ts", "b.test.ts"],
+    { budgets: { fileMs: 5000, runMs: 60_000 } });
+  process.exitCode = result.introduced.length ? 1 : 0;
+} catch (error) {
+  const ending = comparatorEnding(error);
+  console.error(ending.line);
+  process.exitCode = ending.code;
+}
 `);
   const run = () => spawnSync(process.execPath, [driver], { cwd: f.repo, encoding: "utf8", timeout: 25_000 });
   for (const attempt of [1, 2]) {
     const result = run();
-    expect(result.status, result.stdout + result.stderr).toBe(1);
-    expect(result.stdout).toContain("NEW b.test.ts: <runner error> runner did not finish (124)");
+    expect(result.status, result.stdout + result.stderr).toBe(75);
+    expect(result.stderr).toContain("head: b.test.ts: runner did not finish (124)");
+    expect(result.stdout).not.toContain("NEW b.test.ts");
     expect(f.samples()).toEqual({ a: 1, b: attempt });
     if (attempt === 2) expect(result.stdout).toContain("reused complete green head file a.test.ts");
   }
@@ -370,8 +377,8 @@ try {
 `);
   const result = spawnSync(process.execPath, [driver], { cwd: f.repo, encoding: "utf8", timeout: 25_000 });
   expect(result.status, result.stdout + result.stderr).toBe(refused ? 1 : 75);
-  const detail = refused ? "(fail) recorded refusal" : "phase budget exhausted";
-  expect(result.stderr).toContain(`head: a.test.ts: runner did not finish (124); ${detail}`);
+  if (refused) expect(result.stdout).toContain("NEW a.test.ts: recorded refusal");
+  else expect(result.stderr).toContain("head: a.test.ts: runner did not finish (124); phase budget exhausted");
   expect(result.stdout).not.toContain("touched-tests: baseline selected");
   expect(f.samples()).toEqual({ a: 1 });
 }, 60_000);
@@ -418,7 +425,8 @@ console.log("retryable=" + publicationDeadlineOnly(lines.join("\\n") + "\\nowned
       env: { ...f.env, CLEANUP_CONTROL_MODE: mode }, encoding: "utf8", timeout: 30_000 });
     const output = result.stdout + result.stderr;
     expect(result.status, output).toBe(1);
-    expect(output).toContain("<ownership error> owned runner: surviving owned processes:");
+    expect(output).toContain("NEW sample-0.test.ts:");
+    expect(output).toContain("owned runner: surviving owned processes:");
     expect(output).toContain("retryable=false");
     expect(output).not.toContain("touched-tests: no verdict:");
     expect(Object.keys(f.samples())).toHaveLength(mode === "aggregate" ? 8 : 1);

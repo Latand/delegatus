@@ -25,7 +25,7 @@ test("requires setup", () => expect(initialized).toBe(true));`;
 
 test("the CLI retains a new signature after the base reproduces the first failure", () => {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "runs");
+  const marker = path.join(f.scratch, "runs");
   const scheduled = `import { test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -133,11 +133,11 @@ console.error("teardown stopped"); process.exit(2);`;
   expect(result.output).not.toContain("PRE-EXISTING");
 });
 
-test("only pre-test queue timing is normalized across otherwise identical aborts", () => {
-  const runnerEvidence = (duration: number) => `gate-slot: CPU admission queue lock acquired after ${duration} ms\nbun test v1.4.0 (abc1234)\nError: teardown stopped`;
-  expect(runnerAbortIdentity(runnerEvidence(101), 2)).toBe(runnerAbortIdentity(runnerEvidence(202), 2));
-  const testEvidence = (duration: number) => `gate-slot: delegatus-gate-abcdef12-1234-1234-1234-abcdef123456.service: pids.peak=20 pids.max=768 pids.events:max=0\nbun test v1.4.0 (abc1234)\ngate-slot: CPU admission queue lock acquired after ${duration} ms\nError: teardown stopped`;
-  expect(runnerAbortIdentity(testEvidence(101), 2)).not.toBe(runnerAbortIdentity(testEvidence(202), 2));
+test("only supervisor queue timing is normalized across otherwise identical aborts", () => {
+  const queue = (duration: number) => `gate-slot: CPU admission queue lock acquired after ${duration} ms\n`;
+  const child = "TypeError: startup stopped";
+  expect(runnerAbortIdentity(child, 1, queue(101))).toBe(runnerAbortIdentity(child, 1, queue(202)));
+  expect(runnerAbortIdentity(queue(101) + child, 1)).not.toBe(runnerAbortIdentity(queue(202) + child, 1));
 });
 
 test("runner task-limit diagnostics remain semantic evidence", () => {
@@ -145,30 +145,65 @@ test("runner task-limit diagnostics remain semantic evidence", () => {
   expect(runnerAbortIdentity(evidence(32), 2)).not.toBe(runnerAbortIdentity(evidence(64), 2));
 });
 
-test("literal escaped angle text stays distinct from the same literal message", () => {
-  const result = sample(`import { test } from "bun:test"; test("same", () => { throw new Error("Cannot reach <destination>"); });`,
-    String.raw`import { test } from "bun:test"; test("same", () => { throw new Error("Cannot reach \x3cdestination\x3e"); });`);
-  expect(result.status, result.output).toBe(1);
-  expect(result.output).toContain("NEW example.test.ts: same");
+test("literal escape sequences in JUnit stay distinct from angle text", () => {
+  const f = fixture(`import { readFileSync } from "node:fs"; import { test } from "bun:test";
+test("same assertion", () => { throw new Error(readFileSync("value.txt", "utf8")); });`);
+  const value = path.join(f.dir, "value.txt");
+  writeFileSync(value, "Cannot reach <destination>");
+  f.git("add", "value.txt"); f.git("commit", "-m", "Record base message");
+  writeFileSync(value, String.raw`Cannot reach \x3cdestination\x3e`);
+  const result = cliAt(f, f.git("rev-parse", "HEAD"));
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("NEW example.test.ts: same assertion");
 });
 
-test("warning-only incomplete runs with unrelated terminal causes cannot match", () => {
-  const warningOnly = `console.error("Missing optional configuration; using defaults"); process.exit(1);`;
-  const result = sample(warningOnly, warningOnly);
-  expect(result.status, result.output).toBe(1);
-  expect(result.output).not.toContain("PRE-EXISTING");
+test("the same error-shaped warning cannot identify unrelated terminal exits", () => {
+  const f = fixture(`import { readFileSync } from "node:fs";
+console.error("Error: optional configuration missing; using defaults");
+if (readFileSync("value.txt", "utf8") === "missing-port") process.exit(1);
+if (readFileSync("value.txt", "utf8") === "missing-manifest") process.exit(1);`);
+  const value = path.join(f.dir, "value.txt");
+  writeFileSync(value, "missing-port");
+  f.git("add", "value.txt"); f.git("commit", "-m", "Missing port");
+  writeFileSync(value, "missing-manifest");
+  const result = cliAt(f, f.git("rev-parse", "HEAD"));
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).not.toContain("PRE-EXISTING");
 });
 
-test("duplicate failing identities cannot match across incomplete runs", () => {
-  const source = (failing: "primary" | "secondary") => `import { afterAll, expect, test } from "bun:test";
-const endpoint = (name: string) => expect(name === ${JSON.stringify(failing)}).toBe(true);
-test("endpoint ready", () => endpoint("primary"));
-test("endpoint ready", () => endpoint("secondary"));
-afterAll(() => { console.error("Error: teardown stopped"); process.exit(2); });`;
-  const f = fixture(source("primary"));
-  writeFileSync(path.join(f.dir, "example.test.ts"), source("secondary"));
+test("missing JUnit cannot certify a duplicate whose namesake never runs", () => {
+  const f = fixture(`import { readFileSync } from "node:fs"; import { expect, test } from "bun:test";
+const [first, later] = readFileSync("value.txt", "utf8").split(" ");
+const endpoint = (value: string) => expect(value).toBe("ready");
+test("endpoint ready", () => endpoint(first));
+test("interrupt before the second result", () => {
+  console.error("Error: teardown stopped");
+  process.exit(2);
+});
+test("endpoint ready", () => endpoint(later));`);
+  const value = path.join(f.dir, "value.txt");
+  writeFileSync(value, "down ready");
+  f.git("add", "value.txt"); f.git("commit", "-m", "Test primary endpoint first");
+  writeFileSync(value, "down broken");
+  const result = cliAt(f, f.git("rev-parse", "HEAD"));
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("NEW example.test.ts: endpoint ready");
+  expect(result.stdout).not.toContain("PRE-EXISTING");
+});
+
+test("divergent child task metrics remain visible in portable aborts", () => {
+  const abort = (peak: number) => `console.error("gate-slot: delegatus-gate-abcdef123456.service: pids.peak=${peak} pids.max=768 pids.events:max=0");
+console.error("Error: teardown stopped");
+process.exit(2);`;
+  const f = fixture(abort(32));
+  const systemctl = path.join(f.scratch, "systemctl");
+  writeFileSync(systemctl, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  if (process.platform === "linux") f.env.PATH = f.scratch + path.delimiter + f.env.PATH;
+  writeFileSync(path.join(f.dir, "example.test.ts"), abort(64));
   const result = cliAt(f, f.base);
   expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("pids.peak=64");
+  expect(result.stdout).not.toMatch(/touched-tests: head file .*pids\.peak=64/);
   expect(result.stdout).not.toContain("PRE-EXISTING");
 });
 
@@ -189,11 +224,11 @@ test("same assertion", () => { throw new Error("Cannot reach " + process.cwd());
   expect(result.output).not.toContain("PRE-EXISTING");
 });
 
-test.each(["shared", "head-only"] as const)("the CLI compares a %s failure before an identical teardown abort", mode => {
+test.each(["shared", "head-only"] as const)("the CLI compares a %s registered failure alongside an identical unhandled diagnostic", mode => {
   const identical = mode === "shared";
-  const fixtureSource = (passes: boolean) => `import { afterAll, expect, test } from "bun:test";
+  const fixtureSource = (passes: boolean) => `import { describe, expect, test } from "bun:test";
 test("assertion before teardown", () => expect(${passes}).toBe(true));
-afterAll(() => { console.error("teardown aborted"); process.exit(2); });`;
+describe("teardown", () => { throw new TypeError("teardown aborted"); });`;
   const result = sample(fixtureSource(!identical), fixtureSource(false));
   expect(result.status, result.output).toBe(identical ? 0 : 1);
   expect(result.output).toContain(`${identical ? "PRE-EXISTING" : "NEW"} example.test.ts: assertion before teardown`);
@@ -209,4 +244,23 @@ describe("load", () => { throw new TypeError("head diagnostic"); });`);
   expect(result.output).toContain("incomplete runner has no matching incomplete head evidence");
   expect(result.output).toContain("unrelated baseline abort");
   expect(result.output).not.toContain("FIXED example.test.ts");
+});
+
+test.each([false, true])("an explicit child exit 124 blocks as a normal exit (child deadline text: %s)", fakeDeadline => {
+  const f = fixture(source(true));
+  const script = fakeDeadline ? 'console.error("owned runner: deadline expired"); process.exit(124);' : 'process.exit(124);';
+  writeFileSync(path.join(f.dir, "new.test.ts"), script);
+  const result = cliAt(f, f.base, ["new.test.ts"]);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("NEW new.test.ts: <runner error> runner did not finish (124)");
+  expect(result.stderr).not.toContain("runner deadline expired");
+});
+
+
+test("equivalent generated checkout paths match in real JUnit messages", () => {
+  const failing = `import { test } from "bun:test";
+test("same assertion", () => { throw new Error("Cannot reach " + process.cwd() + "/destination"); });`;
+  const result = sample(failing, failing);
+  expect(result.status, result.output).toBe(0);
+  expect(result.output).toContain("PRE-EXISTING example.test.ts: same assertion");
 });

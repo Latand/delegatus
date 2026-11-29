@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
 import { appendOwnershipFailure, compareTests, confirmFailures, FLAKY_RERUNS, FLAKY_BUDGET_MS, observedJUnitFailures, parseReport, runnerAbortIdentity, touchedTests, type TestSite, type TestRun } from "./local-gate-tests";
@@ -12,16 +12,18 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const root = path.resolve(import.meta.dir, "..");
 function fixture(source: string) {
-  const dir = mkdtempSync(path.join(gateTemporaryRoot(), "gate-comparison-fixture-")); roots.push(dir);
-  const env = isolatedEnvironment(path.join(dir, "env"), process.env);
-  Object.assign(env, fixtureCheckAdmissionEnv(dir), { GIT_AUTHOR_NAME: "Test", GIT_COMMITTER_NAME: "Test", GIT_AUTHOR_EMAIL: "noreply@example.invalid", GIT_COMMITTER_EMAIL: "noreply@example.invalid" });
+  const scratch = mkdtempSync(path.join(gateTemporaryRoot(), "gate-comparison-fixture-")); roots.push(scratch);
+  const dir = path.join(scratch, "head");
+  mkdirSync(dir);
+  const env = isolatedEnvironment(path.join(scratch, "env"), process.env);
+  Object.assign(env, fixtureCheckAdmissionEnv(scratch), { GIT_AUTHOR_NAME: "Test", GIT_COMMITTER_NAME: "Test", GIT_AUTHOR_EMAIL: "noreply@example.invalid", GIT_COMMITTER_EMAIL: "noreply@example.invalid" });
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, env, encoding: "utf8", stdio: "pipe" }).trim();
   git("init", "-b", "main"); git("config", "core.hooksPath", "/dev/null"); git("remote", "add", "origin", "https://example.invalid/repository.git");
   writeFileSync(path.join(dir, "example.test.ts"), source);
   git("add", "example.test.ts"); git("commit", "-m", "baseline");
   const base = git("rev-parse", "HEAD"), logs: string[] = [];
   const run = (files = ["./example.test.ts"]) => touchedTests(dir, base, files, { env, log: line => logs.push(line) });
-  return { dir, env, base, git, run, logs };
+  return { dir, scratch, env, base, git, run, logs };
 }
 const source = (pass: boolean) => `import { test, expect, describe } from "bun:test"; describe("contract", () => test("same name & Unicode Ω", () => expect(${pass}).toBe(true)));`;
 
@@ -43,7 +45,7 @@ describe("outer", () => describe("inner", () => {
 }
 function scheduledFixture(baseFailures: number[], headFailures: number[]) {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "schedule");
+  const marker = path.join(f.scratch, "schedule");
   writeFileSync(path.join(f.dir, "example.test.ts"), scheduledSource(marker, baseFailures, headFailures));
   f.git("add", "example.test.ts"); f.git("commit", "-m", "scheduled baseline");
   const base = f.git("rev-parse", "HEAD");

@@ -127,10 +127,14 @@ the branch are sampled as whole files on the merge base with `origin/main`.
 A green branch needs no baseline checkout. Only complete baseline assertion
 samples with two matching fresh observations are cached for 24 hours.
 Confirmation rounds run whole files on both sides and retain each observed
-failure signature. Every unmatched head signature blocks, even after a head
-rerun passes. An incomplete sample can match only a paired sample with the
-same concrete abort, status and observed failures. Output retains the original
-diagnostics, describe ancestry and test names.
+failure signature. An unmatched assertion can clear only after all three
+confirmation pairs finish clean and record a pass for that case on both
+revisions. A repeated unmatched failure, an ambiguous identity, or a skipped
+case blocks. Evidence from rewritten head inputs is refused. Incomplete samples
+can match only when both runs have the same terminal diagnostic and status,
+and each observed failure has an unambiguous registration. A deadline leaves
+the unfinished comparison retryable when there is no independent refusal.
+Output retains the original diagnostics, describe ancestry and test names.
 Samples report elapsed time. Each file has five minutes. Head and baseline
 phases start at 15 minutes and grow by one minute per four files above 30,
 rounded up, within a shared 40-minute comparison ceiling.

@@ -1,12 +1,13 @@
-import { expect, fixture, path, readFileSync, root, source, spawnSync, test, writeFileSync } from "./local-gate-tests.fixture";
+import { comparatorEnding } from "./local-gate-tests";
+import { expect, fixture, path, readFileSync, root, source, spawnSync, test, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
 
 const serviceTest = test.skipIf(process.platform !== "linux"
   || spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore" }).status !== 0);
 
 serviceTest("a delayed service start lets a file deadline complete owned cleanup", () => {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "baseline-started");
-  const serviceLog = path.join(f.dir, "baseline-service.log");
+  const marker = path.join(f.scratch, "baseline-started");
+  const serviceLog = path.join(f.scratch, "baseline-service.log");
   writeFileSync(path.join(f.dir, "example.test.ts"), `import { test } from "bun:test";
 import { writeFileSync } from "node:fs";
 test("contract", () => {
@@ -45,8 +46,8 @@ catch (error) {
     encoding: "utf8", timeout: 45_000 });
   expect(readFileSync(marker, "utf8")).toBe("started");
   expect(readFileSync(serviceLog, "utf8")).toContain("owned runner: deadline expired");
-  expect(result.status, result.stdout + result.stderr).toBe(1);
-  expect(result.stdout).toContain("retryable=false");
+  expect(result.status, result.stdout + result.stderr).toBe(75);
+  expect(result.stdout).toContain("retryable=true");
   expect(result.stdout).toContain("runner did not finish (124)");
   expect(result.stdout).not.toContain("surviving owned processes:");
 }, 60_000);
@@ -77,8 +78,8 @@ catch (error) { const ending = comparatorEnding(error); log(ending.line); consol
   // the next publication attempt. The owned runners reap the fixture children.
   for (let attempt = 0; attempt < 2; attempt++) {
     const outcome = spawnSync(process.execPath, [driver], { cwd: f.dir, env: f.env, encoding: "utf8", timeout: 30000 });
-    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(1);
-    expect(outcome.stdout).toContain("retryable=false");
+    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "only timeouts" ? 75 : 1);
+    expect(outcome.stdout).toContain(`retryable=${mode === "only timeouts"}`);
     if (mode === "only timeouts") expect(outcome.stdout).toContain("runner did not finish (124)");
     else {
       expect(outcome.stdout).toContain(`baseline: ${cleanupFile}:`);
@@ -90,7 +91,7 @@ catch (error) { const ending = comparatorEnding(error); log(ending.line); consol
 
 serviceTest.each(["head-only cleanup", "pre-existing cleanup", "no cleanup"] as const)("initial refusal precedence survives comparator restarts: %s", mode => {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "initial-refusal-runs");
+  const marker = path.join(f.scratch, "initial-refusal-runs");
   const scheduled = `import { test, expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -119,9 +120,9 @@ catch (error) { const ending = comparatorEnding(error); console.log(ending.line)
   for (let attempt = 0; attempt < 2; attempt++) {
     writeFileSync(marker + "-head", "0"); writeFileSync(marker + "-base", "0");
     const outcome = invoke();
-    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(1);
-    expect(outcome.stdout).toContain("retryable=false");
-    expect(outcome.stdout).toContain("NEW example.test.ts: <runner error> runner did not finish (124)");
+    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "head-only cleanup" ? 1 : 75);
+    expect(outcome.stdout).toContain(`retryable=${mode !== "head-only cleanup"}`);
+    expect(outcome.stdout).toContain("runner did not finish (124)");
     if (mode === "head-only cleanup") {
       expect(outcome.stdout).toContain("NEW example.test.ts: <ownership error> owned runner: surviving owned processes:");
     }
@@ -130,3 +131,24 @@ catch (error) { const ending = comparatorEnding(error); console.log(ending.line)
     expect(next.stdout).toContain("green head; no baseline checkout or sample needed");
   }
 }, 60000);
+
+test("a baseline deadline retains a failure in an independent new file", async () => {
+  const f = fixture('import { test } from "bun:test"; test("stall", async () => { await Bun.sleep(60_000); });');
+  const failing = (name: string) => `import { expect, test } from "bun:test"; test("${name}", () => expect(false).toBe(true));`;
+  writeFileSync(path.join(f.dir, "example.test.ts"), failing("stall"));
+  writeFileSync(path.join(f.dir, "new.test.ts"), failing("independent assertion"));
+  const output: string[] = [];
+  let code = 0;
+  try {
+    const result = await touchedTests(f.dir, f.base, ["example.test.ts", "new.test.ts"], {
+      env: f.env, budgets: { fileMs: 6000, runMs: 30_000 }, log: line => output.push(line),
+    });
+    code = result.introduced.length ? 1 : 0;
+  } catch (error) {
+    const ending = comparatorEnding(error);
+    code = ending.code;
+    output.push(ending.line);
+  }
+  expect(code, output.join("\n")).toBe(1);
+  expect(output.join("\n")).toContain("NEW new.test.ts: independent assertion");
+});

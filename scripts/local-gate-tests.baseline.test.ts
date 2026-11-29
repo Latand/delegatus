@@ -3,7 +3,7 @@ import { cliAt, cpSync, expect, fixture, gateTemporaryRoot, mkdirSync, mkdtempSy
 
 test.each(["green", "new failure", "incomplete"] as const)("eight head files rendezvous before the ninth starts and retain its verdict: %s", outcome => {
   const f = fixture(source(true));
-  const markers = path.join(f.dir, "rendezvous"); mkdirSync(markers);
+  const markers = path.join(f.scratch, "rendezvous"); mkdirSync(markers);
   const files = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"].map((word, index) => `${index}-${word}.test.ts`);
   for (const [index, file] of files.slice(0, 8).entries()) writeFileSync(path.join(f.dir, file), `
 import { test, expect } from "bun:test";
@@ -46,7 +46,7 @@ test("last verdict", () => {
 
 test("whole-file baseline samples rendezvous in one bounded pool", () => {
   const f = fixture(source(true));
-  const markers = path.join(f.dir, "baseline-rendezvous"); mkdirSync(markers);
+  const markers = path.join(f.scratch, "baseline-rendezvous"); mkdirSync(markers);
   const files = ["whole.test.ts", "assertions.test.ts"];
   const rendezvous = (own: string, peer: string) => `
   writeFileSync(${JSON.stringify(path.join(markers, own + ".next"))}, process.env.HOME!);
@@ -87,7 +87,7 @@ test("an unrelated candidate diagnostic cannot excuse a persistent aborted basel
   const f = fixture("console.error('base-only abort'); process.exit(2);");
   writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
-const marker = ${JSON.stringify(path.join(f.dir, "head-sample"))};
+const marker = ${JSON.stringify(path.join(f.scratch, "head-sample"))};
 const first = !existsSync(marker); writeFileSync(marker, "seen");
 test("initialization diagnostic", () => expect(first).toBe(false));`);
   const result = cliAt(f, f.base);

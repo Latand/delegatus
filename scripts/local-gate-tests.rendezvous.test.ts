@@ -3,7 +3,7 @@ import { ownFixtureTree, stopFixtureTree } from "../src/lib/testing/fixtureProce
 
 test.each(["reproduces", "stable", "withheld-release"] as const)("real confirmation processes rendezvous on both sides: %s", async mode => {
   const f = fixture(source(true));
-  const marker = path.join(f.dir, "paired-samples");
+  const marker = path.join(f.scratch, "paired-samples");
   const scheduled = `import { test, expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
