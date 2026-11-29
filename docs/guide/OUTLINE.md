@@ -273,8 +273,10 @@ Headings and what each states:
      or installs Bun, checks or installs the agent CLI, installs the package,
      starts Delegatus in the background with `--no-open`, registers the MCP
      server under the name `viewer` for that agent, and returns the link. On
-     native Windows it installs WSL 2 itself when missing (a reboot may be
-     needed) and runs the steps inside it. Link
+     native Windows it checks `wsl --list --verbose` for a WSL 2 distribution,
+     installs one from an elevated PowerShell when missing (the user approves
+     the Windows prompt; a reboot may be needed), and runs the steps inside it
+     once the Linux shell launches. Link
      `docs/macos-newcomer.md` for the macOS specifics (Codex.app's bundled
      CLI, the separate Claude Code CLI).
    - `### Run from a clone` (G18): `bun install`, `bun run build`,

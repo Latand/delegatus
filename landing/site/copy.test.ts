@@ -31,12 +31,17 @@ for (const agent of ["claude", "codex"]) {
   test(`${agent} prompt sets up WSL 2 itself on native Windows instead of stopping`, () => {
     for (const lang of ["en", "uk"]) {
       const prompt = installPrompt(agent, lang);
-      expect(prompt).toContain("On native Windows, check whether WSL 2 is installed (`wsl --status`).");
-      expect(prompt).toContain("install and enable it yourself with `wsl --install`");
-      expect(prompt).toContain("a reboot");
-      expect(prompt).toContain("continue after it");
-      expect(prompt).toContain("run every step above inside WSL 2");
-      expect(prompt).toContain("without asking me to do it by hand");
+      const flat = prompt.replace(/\s+/g, " ");
+      expect(flat).toContain("On native Windows, run `wsl --list --verbose`");
+      expect(flat).toContain("distribution at version 2");
+      expect(flat).toContain("from an elevated Windows PowerShell and ask me to approve the Windows prompt");
+      expect(flat).toContain("`wsl --install` on a fresh setup");
+      expect(flat).toContain("`wsl --install -d Ubuntu` if WSL exists without a distribution");
+      expect(flat).not.toContain("wsl --status");
+      expect(flat).toContain("a reboot may be needed and continue after it as the regular Linux user");
+      expect(flat).toContain("finish any first-run account prompt");
+      expect(flat).toContain("Once its Linux shell launches, run every step above inside WSL 2");
+      expect(flat).toContain("without asking me to do it by hand");
       expect(prompt).not.toContain("stop after step 1");
       expect(prompt).not.toContain("tell me to run this inside WSL 2");
     }
