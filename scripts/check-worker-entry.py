@@ -270,7 +270,7 @@ def cancel_children(sig):
     return signal_children(sig)
 
 
-def finish_children(cancelled):
+def finish_children(cancelled, survivor_record=None):
     def reap():
         while True:
             try:
@@ -323,7 +323,15 @@ def finish_children(cancelled):
             except (FileNotFoundError, ProcessLookupError):
                 identity = "null"
             identities.append(f"{pid} ({identity})")
-        print("owned runner: surviving owned processes: " + ", ".join(identities), file=sys.stderr)
+        diagnostic = "owned runner: surviving owned processes: " + ", ".join(identities)
+        if survivor_record:
+            try:
+                fd = os.open(survivor_record["file"], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as record:
+                    json.dump({"token": survivor_record["token"], "diagnostic": diagnostic}, record)
+            except OSError:
+                print("owned runner: could not record surviving owned processes", file=sys.stderr)
+        print(diagnostic, file=sys.stderr)
     # Finish before the runner's own TERM escalation. Cancellation already
     # signalled the tree while its main command was shutting down.
     grace = 0.3 if cancelled else 0.1
@@ -340,7 +348,7 @@ def finish_children(cancelled):
     raise RuntimeError("worker entry owned children survived cleanup")
 
 
-def reuse_listener():
+def reuse_listener(survivor_record):
     # Keep a nested runner's orphans under that runner. Execing the command
     # here would reparent its daemons to the outer listener, beyond the inner
     # broker's ancestry and cancellation authority. No second filter is set.
@@ -370,7 +378,7 @@ def reuse_listener():
             pid, status = os.waitpid(-1, 0)
             if pid == child:
                 result = os.waitstatus_to_exitcode(status)
-                leaked = finish_children(cancelled)
+                leaked = finish_children(cancelled, survivor_record)
                 return result or int(leaked)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -380,9 +388,12 @@ def reuse_listener():
 def main():
     if platform.machine() not in MACHINES:
         raise RuntimeError("worker entry unsupported Linux architecture; command did not run")
+    # This capability belongs to the subreaper. The command and its
+    # descendants inherit neither the path nor the invocation token.
+    survivor_record = json.loads(os.environ.pop("LLV_OWNED_ENTRY_SURVIVORS", "null"))
     ancestor = ancestor_supervisor()
     if ancestor:
-        return reuse_listener()
+        return reuse_listener(survivor_record)
     group = os.environ.get("LLV_OWNED_TEST_RUN_CGROUP")
     if group and not os.environ.get("LLV_SIGNAL_SANDBOX"):
         with open("/proc/self/cgroup") as file:
@@ -796,7 +807,7 @@ def main():
                 if ticket[3] and time.monotonic() >= ticket[4]:
                     refuse(pid, "admission connect deadline expired")
                     close_ticket(pid)
-        leaked = finish_children(cancelled)
+        leaked = finish_children(cancelled, survivor_record)
         return result or int(leaked)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
