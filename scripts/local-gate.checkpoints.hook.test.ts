@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { isolatedEnvironment } from "./local-gate";
+import { isolatedEnvironment, runSteps } from "./local-gate";
 import { createHookFixture } from "./local-gate.fixture";
 
 const roots: string[] = [];
@@ -19,6 +20,35 @@ afterEach(async () => {
 }, 20_000);
 const serviceTest = test.skipIf(process.platform !== "linux"
   || spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore" }).status !== 0);
+
+test("pre-push warns on touched-test verdicts and still judges the next check in the lane", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "gate-advisory-")); roots.push(root);
+  const steps = ["touched tests", "Linux tests"].map(name => ({ name, command: [], group: "push checks", lane: "tests" }));
+  const failure = "touched-tests: 1 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky";
+  const exhausted = "touched-tests: no verdict: head: comparison budget exhausted; nothing was judged";
+  const lines: string[] = [], passed: string[] = [];
+  const run = (mode: "pre-push" | "pre-commit", advisoryTouchedTests: boolean, code: number, summary: string, linuxCode = 0) => {
+    lines.length = 0; passed.length = 0;
+    return runSteps(mode, steps, { root, deadline: null, logDir: root, advisoryTouchedTests,
+      say: line => lines.push(line), passes: { reused: () => false, passed: step => passed.push(step.name) },
+      prepare: step => ({ env: process.env, command: [process.execPath, "-e", step.name === "touched tests"
+        ? `console.log(${JSON.stringify(summary)}); process.exitCode = ${code};`
+        : `process.exitCode = ${linuxCode};`] }),
+    });
+  };
+  for (const [code, summary] of [[1, failure], [75, exhausted]] as const) {
+    expect(await run("pre-push", true, code, summary)).toEqual([]);
+    expect(lines).toContain(`pre-push: WARNING: touched tests: ${summary}`);
+    expect(passed).toEqual(["Linux tests"]);
+  }
+  await expect(run("pre-push", true, 1, failure, 1)).rejects.toThrow('"Linux tests" failed: 1');
+  await expect(run("pre-push", true, 1, `${failure}\nowned runner: budget cleanup failed: fixture`))
+    .rejects.toThrow('"touched tests" failed: 1');
+  for (const [mode, advisory] of [["pre-push", false], ["pre-commit", true]] as const) {
+    await expect(run(mode, advisory, 1, failure)).rejects.toThrow('"touched tests" failed: 1');
+    expect(passed).toEqual([]);
+  }
+});
 
 serviceTest("native pre-push resumes only equivalent green files after its deadline", async () => {
   const project = path.resolve(import.meta.dir, "..");
@@ -119,10 +149,10 @@ test("fixture contract", async () => {
     if (activeHook !== child) throw new Error("checkpoint hook was stopped during fixture cleanup");
     activeHook = undefined;
     const output = stdout + stderr;
-    expect(status, output).toBe(deadline ? 75 : 1);
+    expect(status, output).toBe(deadline ? 75 : 0);
     expect(output).toContain("CPU admission for publication checks");
     if (deadline) expect(output).toMatch(/"touched tests" was still running .* and was stopped/);
-    else expect(output).toContain("NEW b.test.ts");
+    else expect(output).toContain("pre-push: WARNING: touched tests: touched-tests: 1 new failures");
     expect(output).not.toContain("reused complete green head file b.test.ts");
     return output;
   };

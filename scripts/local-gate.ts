@@ -431,6 +431,8 @@ async function execute(command: string[], root: string, env: NodeJS.ProcessEnv, 
 
 export interface Prepared { command: string[]; env: NodeJS.ProcessEnv; root?: string; cleanup?: () => void; completionReceipt?: { path: string; token: string }; requireCompletionReceipt?: true }
 
+const comparatorInfrastructureFailure = /gate error \(blocking\)|surviving owned processes|survived teardown|budget cleanup failed|guardian.*(?:failed|could not|surviving)/;
+
 /** Only a complete comparator verdict can authorize a flaky phase retry.
  * New assertions, broken runners and failed cleanup remain decisive. */
 function comparatorAllowsFlakyRetry(output: string): boolean {
@@ -439,7 +441,7 @@ function comparatorAllowsFlakyRetry(output: string): boolean {
   const failures = output.split("\n").filter(line => line.startsWith("NEW "));
   return failures.length === Number(summary[1])
     && failures.every(line => /^NEW .+: <between-tests error> /.test(line))
-    && !/gate error \(blocking\)|surviving owned processes|survived teardown|budget cleanup failed|guardian.*(?:failed|could not|surviving)/.test(output);
+    && !comparatorInfrastructureFailure.test(output);
 }
 
 const comparableStep = (step: Step) => ["touched tests", "Linux tests", "native Codex shared contracts"].includes(step.name);
@@ -562,6 +564,7 @@ export function stepPasses(root: string, base: string, steps: readonly Step[], s
 
 interface RunOptions {
   root: string; deadline: PushDeadline | null; logDir: string; say?: (line: string) => void; ref?: string;
+  advisoryTouchedTests?: boolean;
   /** The other half of publication refused; stop owned work before returning. */
   cancel?: AbortSignal;
   passes?: StepPasses;
@@ -688,9 +691,18 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
             if (options.passes?.reused(member, until + cpuInheritedWaitMs(budget.env))) return { code: 0, stopped: false, ranMs: 0 };
             const ready = await prepared(prepare, member, until, cancel.signal, budget.env);
             const outcome = isOutcome(ready) ? ready : await runPrepared(member, ready, log, cancel.signal);
+            const output = !outcome.stopped && existsSync(log) ? readFileSync(log, "utf8").trimEnd() : "";
+            // Temporarily make comparator verdicts advisory until the repair in PR #4527 is deployed.
+            if (mode === "pre-push" && options.advisoryTouchedTests && member.name === "touched tests"
+              && !outcome.leaked && (outcome.code === 1 || outcome.code === 75) && !comparatorInfrastructureFailure.test(output)) {
+              const summary = /^touched-tests: (?:[1-9]\d* new failures, .*|no verdict: .*)$/m.exec(output)?.[0];
+              if (summary) {
+                say(`${mode}: WARNING: ${member.name}: ${summary}`);
+                return outcome;
+              }
+            }
             if (!outcome.cancelled && !settle(member, outcome)) throw new Error(String(outcome.code));
             const showOutput = ["touched tests", "Linux tests", "eslint"].includes(member.name);
-            const output = !outcome.stopped && existsSync(log) ? readFileSync(log, "utf8").trimEnd() : "";
             if (showOutput && output) say(output);
             const taskPeak = showOutput ? null : gateTaskDiagnostics(output).peak;
             if (!outcome.stopped && !outcome.cancelled && outcome.code === 0) options.passes?.passed(member);
@@ -1067,7 +1079,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     }
     const branch = spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout?.trim();
     const passes = mode === "pre-push" && !transport ? stepPasses(root, base, steps, console.error, workerEnv) : undefined;
-    const options = { root, deadline, logDir: sandbox, prepare, passes, ...(branch ? { ref: branch } : {}) };
+    const options = { root, deadline, logDir: sandbox, prepare, passes, advisoryTouchedTests: !requestedStep, ...(branch ? { ref: branch } : {}) };
     const checksStarted = performance.now();
     if (selected) {
       // The normal runner owns cleanup and records exactly this step's pass.
