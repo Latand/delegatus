@@ -185,8 +185,10 @@ list them and this section does.
   window that shows in the limits footer and in the `account_limits` tool. Before
   the message is stored, email addresses, Google access tokens and API keys
   (`ya29.…`, `AIza…`), the word "Bearer" and home paths (`/home/…`, `/Users/…`,
-  `C:\Users\…`) are replaced. A bearer value after the word "Bearer" and other
-  credential formats are not recognized ([#4407]). The engine has
+  `C:\Users\…`) are replaced. The word "Bearer" alone triggers no redaction of
+  the value after it, so a generic bearer value survives, while a value that
+  matches one of the listed patterns is still replaced. Other credential formats
+  are not recognized ([#4407]). The engine has
   its own periodic-table "Ne" mark with a glow while it works ([#4420]). In the
   agent mapping table the three engines fit one row as icon segments, and every
   engine that is not ready offers a sign-in or install card; for Antigravity,
@@ -211,25 +213,30 @@ list them and this section does.
   click on an attempt row, or Enter or Space on its label, opens the
   conversation the attempt recorded. Rows read "Worked" from the turns in the
   whole transcript and label the wall-clock span separately as "Calendar span";
-  waits and settlement never count. An unreadable transcript falls back to the
-  labelled last-turn text. The transcript is read through the new
+  waits and settlement never count. The transcript is read through the new
   `GET /api/board/work-time`, which is cached and limited to the caller's
   workspace. It reads only Claude and Codex `.jsonl` transcripts and skips a
   transcript larger than 128 MiB, so rows of other engines and of such
-  transcripts use the fallback ([#4375]).
+  transcripts take the fallback. An unreadable transcript shows the labelled
+  last-turn text, or, when the attempt has no observed turn, an unknown work
+  time ([#4375]).
 - **The Telegram bot sends Excel and Word documents** (`.xlsx`, `.xls`,
   `.docx`) under the existing safety checks ([#3585]). `telegram_bot_reactions`
   lists the reactions a chat allows and `telegram_bot_set_reaction` sets one on
   a message, under the seat grant and the chat allowlist ([#4429]).
 - **The quota burndown chart opens for every listed Claude and Codex
   account.** Inactive lines in the limits footer get the same chart button as the
-  active line. The chart is
-  always drawn: observed stretches are solid, and gaps, a late first sample, a
-  stale last reading and an unobserved window are dashed, with a readout that
-  says the share is estimated. `GET /api/limits/history` accepts `engine` (`claude` or `codex`) and
-  `account`; an inactive account is served from stored history with no provider
-  read. Copilot and Antigravity have no burndown chart. The phone has no account
-  lines, so it has no chart entry ([#4469]).
+  active line. The chart is drawn for each window the plan reports: observed
+  stretches are solid, and gaps, a late first sample, a stale last reading and an
+  unobserved window are dashed, with a readout that says the share is estimated.
+  For a duration the plan does not report, the panel explains that there is none.
+  `GET /api/limits/history` accepts `engine` (`claude` or `codex`) and
+  `account`; an inactive account is served from stored history with no live
+  provider read, and an inactive Codex account can also backfill from local
+  transcripts.
+  Copilot and Antigravity have no burndown chart. On the phone, the Accounts
+  panel opens the chart from an account row, including a non-active one
+  ([#4469]).
 - **Disk pressure starts a cleanup pass.** On a disk warning or critical
   reading, or below `LLV_CLEANER_FREE_GB` (150 GB by default), the serving
   Viewer starts a guarded cleanup pass. A lease serializes passes across
@@ -6017,7 +6024,7 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 
 [Unreleased]: https://github.com/Latand/delegatus/compare/d77a75c2a94267f88d3438472559cf495e8ebd72...HEAD
 [2.5.0]: https://github.com/Latand/delegatus/compare/9ca90b0e18a402d35cee267ae61e3b00b4b71fab...d77a75c2a94267f88d3438472559cf495e8ebd72
-[2.4.0]: https://github.com/Latand/delegatus/compare/v2.3.0...v2.4.0
+[2.4.0]: https://github.com/Latand/delegatus/compare/49a4246d2d591c06796880bac4f8bec65453bac0...9ca90b0e18a402d35cee267ae61e3b00b4b71fab
 [2.3.0]: https://github.com/Latand/delegatus/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/Latand/delegatus/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Latand/delegatus/compare/v2.0.0...v2.1.0

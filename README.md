@@ -172,9 +172,11 @@ More: [Pipelines in depth](docs/guide/pipelines.md).
 
 ### Read any agent as a chat
 
-Delegatus shows every Claude Code, Codex, Copilot and Antigravity conversation on your
+Delegatus shows every Claude Code, Codex and Copilot conversation on your
 machine as a readable chat, whoever started it, with diffs, command output and
-one search across all of them.
+one search across all of them. Antigravity conversations that Delegatus
+captured through its own agent host appear the same way; a session started
+directly in the `agy` command line is not read.
 
 ![A Claude Code conversation: an edit shown as a diff, a test run with its output, and the answer](docs/media/readme/conversation.svg)
 
