@@ -37,7 +37,7 @@ import { selectOwnerDestination } from "./ownerDestination";
 import { conversationAuthority, releaseConversation, reserveChainConversation } from "./conversations";
 import { requestSchema } from "./protocol";
 import { elevatedRequesterFor } from "./profile";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { richRequest } from "./rich.fixture";
 import { runClaimedRequest } from "./runner";
 import { ownerRunRoot } from "./runDirectory";
@@ -126,7 +126,7 @@ test("only the bound key on its target launches a local elevated run", async () 
   const launches: Record<string, unknown>[] = [];
   const ports = { launch, observe: async (turn: { conversationId?: string | null }) => {
     expect(await relayAnswerOp(turn.conversationId!, { text: "Done", format: "plain", reply_to: "other_message" })).not.toBeNull();
-    return { state: "ended" as const, finalText: "Done" };
+    return { state: "ended" as const, finalText: relayReply("Done") };
   }, stop: async () => {} };
   const previousSocket = process.env.LLV_RUNTIME_HOST_SOCKET;
   process.env.LLV_RUNTIME_HOST_SOCKET = `${process.env.TMPDIR}/unused-fixture.sock`;
@@ -413,11 +413,11 @@ test.each(["configured", "no environment", "oversized context", "owner"] as cons
   const account = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
     engine: "codex", accountId: "fixture", kind: "managed", home: process.env.HOME!, transcriptRoot: process.env.HOME!, env: { NODE_ENV: "test" } } });
   const cloudRun = spyOn(cloud, "runCloudRelay");
-  const transport = mock(async (_input: cloud.CloudRequest) => "Cloud answer");
+  const transport = mock(async (_input: cloud.CloudRequest) => JSON.stringify({ action: "reply", text: "Cloud answer", reply_to: "m1" }));
   const localLaunch = mock(async () => ({ status: 202, body: { conversationId: "conversation_cloud_fallback", initialMessage: "delivered" } }));
   try {
     const result = await runClaimedRequest(relay, raw, undefined, {
-      leaseWorker: false, cloudTransport: transport, ownerPorts: { launch: localLaunch, observe: async () => ({ state: "ended", finalText: "Native answer" }), stop: async () => {} },
+      leaseWorker: false, cloudTransport: transport, ownerPorts: { launch: localLaunch, observe: async () => ({ state: "ended", finalText: relayReply("Native answer") }), stop: async () => {} },
     });
     if (scenario === "owner") {
       expect(result).toMatchObject({ outcome: "answered", answer: { text: "Cloud answer" } });
