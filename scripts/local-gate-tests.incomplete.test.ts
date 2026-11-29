@@ -16,7 +16,7 @@ test.each([["old port", 0, "PRE-EXISTING"], ["ready", 1, "NEW"]] as const)(
   },
 );
 
-test.each(["head", "base", "both", "persistent", "no summary", "owned deadline", "phase cutoff"] as const)(
+test.each(["head", "base", "both", "persistent", "no summary", "head owned deadline", "base owned deadline", "phase cutoff"] as const)(
   "the whole-file retry preserves the verdict after an incomplete %s observation", mode => {
     const f = fixture("");
     const marker = path.join(f.scratch, "samples");
@@ -27,7 +27,7 @@ const allowance = Number(process.env.LLV_OWNED_RUN_TIMEOUT_MS);
 appendFileSync(${JSON.stringify(marker)}, side + ":" + allowance + "\\n");
 const mode = ${JSON.stringify(mode)};
 if (mode === "no summary" && allowance === 4000 && side === "head") process.exit(0);
-if (mode === "owned deadline" && allowance === 4000 && side === "head") {
+if (mode === side + " owned deadline" && allowance === 4000) {
   test("over the first file allowance", () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000));
 }
 if (mode === "persistent" || (allowance === 4000 && (side === mode || mode === "both" || mode === "phase cutoff"))) {
@@ -68,6 +68,25 @@ try {
       expect(output).toContain("PRE-EXISTING example.test.ts: contract > endpoint ready");
       expect(output).not.toContain("touched-tests: warning:");
     }
+  },
+);
+
+test.each([["same count", 2, 0], ["fewer failures", 1, 0], ["extra failure", 3, 1]] as const)(
+  "recorded duplicate assertion verdict with %s", (scenario, failures, code) => {
+    const source = (values: string[]) => `import { describe, expect, test } from "bun:test";
+describe("contract", () => {
+  for (const value of ${JSON.stringify(values)}) test("endpoint ready", () => expect(value).toBe("ready"));
+});`;
+    const f = fixture(source(["base primary", "base secondary", "ready"]));
+    const head = failures === 2 ? ["ready", "head secondary", "head tertiary"]
+      : failures === 1 ? ["ready", "ready", "head tertiary"] : ["head primary", "head secondary", "head tertiary"];
+    writeFileSync(path.join(f.dir, "example.test.ts"), source(head));
+    const result = cliAt(f, f.base);
+    expect(result.status, result.stdout + result.stderr).toBe(code);
+    const verdicts = result.stdout.split("\n");
+    expect(verdicts.filter(line => line.startsWith("PRE-EXISTING example.test.ts: contract > endpoint ready"))).toHaveLength(Math.min(2, failures));
+    expect(verdicts.filter(line => line.startsWith("NEW example.test.ts: contract > endpoint ready"))).toHaveLength(code);
+    if (scenario === "extra failure") expect(result.stdout).toContain("1 new failures, 2 pre-existing failures");
   },
 );
 

@@ -388,7 +388,7 @@ test("distinct scope identities and unrelated hook failures remain blocking", as
   const empty: TestRun = { failures: [], passed: [], completed: [file], elapsedMs: 0 };
   expect(compareTests(empty, { ...empty, failures }).introduced).toHaveLength(3);
 });
-test("swapped outcomes for duplicate names block on ambiguous JUnit identity", async () => {
+test("swapped outcomes for duplicate names retain the same failure count", () => {
   const f = fixture(source(true));
   const duplicateSource = (firstFails: boolean, secondFails: boolean) => `import { test, expect } from "bun:test";
 test("same name", () => expect(${!firstFails}).toBe(true));
@@ -398,9 +398,9 @@ test("same name", () => expect(${!secondFails}).toBe(true));`;
   const base = f.git("rev-parse", "HEAD");
   writeFileSync(path.join(f.dir, "example.test.ts"), duplicateSource(false, true));
   const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(cli.status).toBe(1);
-  expect(cli.stdout).toContain("ambiguous duplicate JUnit testcase identity");
-  expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: same name");
+  expect(cli.status, cli.stdout + cli.stderr).toBe(0);
+  expect(cli.stdout).toContain("duplicate JUnit testcase identity");
+  expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: same name");
 });
 test("report errors are retained; incomplete reports and unidentifiable errors are refused", async () => {
   const xml = '<testsuites tests="1" failures="0"><testsuite><testcase file="f.test.ts" name="Ω &amp; &quot;quoted&quot;&#10;next" classname="outer &gt; inner" /></testsuite></testsuites>';

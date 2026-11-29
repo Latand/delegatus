@@ -109,7 +109,7 @@ describe("outer", () => describe("inner", () => test("case", () => expect(true).
   expect(result.output).not.toContain("PRE-EXISTING");
 });
 
-test("reordered duplicate named tests are ambiguous and block comparison", () => {
+test("reordered duplicate named tests match by failure count in complete reports", () => {
   const source = (failing: "primary" | "secondary") => `import { describe, expect, test } from "bun:test";
 const endpoint = (name: string) => { if (name === ${JSON.stringify(failing)}) expect(false).toBe(true); else expect(true).toBe(true); };
 describe("endpoints", () => {
@@ -119,9 +119,9 @@ describe("endpoints", () => {
   const f = fixture(source("primary"));
   writeFileSync(path.join(f.dir, "example.test.ts"), source("secondary"));
   const result = cliAt(f, f.base);
-  expect(result.status, result.stdout + result.stderr).toBe(1);
-  expect(result.stdout).toContain("NEW example.test.ts: endpoints > endpoint ready");
-  expect(result.stdout).not.toContain("PRE-EXISTING");
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("PRE-EXISTING example.test.ts: endpoints > endpoint ready");
+  expect(result.stdout).not.toMatch(/^NEW /m);
 });
 
 test("abort timing is normalized only for runner emitted queue records", () => {

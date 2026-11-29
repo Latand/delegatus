@@ -34,10 +34,11 @@ const diagnosticProvenance = (site: TestSite) => normalizedOwnedIdentities(site.
 const key = (site: TestSite) => JSON.stringify([site.file, site.suitePath ?? site.suite,
   site.identity ?? (site.kind === "error" ? normalizedOwnedIdentities(diagnosticName(site))
     : diagnosticName(site)), site.kind, site.selection ?? "full", diagnosticProvenance(site)]);
-const occurrenceKey = (site: TestSite) => JSON.stringify([site.file, site.suitePath ?? site.suite, site.name, site.kind, site.selection ?? "full", site.occurrence ?? 0]);
+const testIdentity = (site: TestSite) => [site.file, site.suitePath ?? site.suite, site.name, site.kind, site.selection ?? "full"];
+const occurrenceKey = (site: TestSite) => JSON.stringify([...testIdentity(site), site.occurrence ?? 0]);
 const comparisonKey = (site: TestSite) => site.kind === "test" && site.occurrence !== undefined
   ? JSON.stringify([occurrenceKey(site), site.provenance ?? "", site.ambiguous === true]) : key(site);
-const completedSiteKey = (site: TestSite) => site.kind === "test" && !site.ambiguous ? occurrenceKey(site) : comparisonKey(site);
+const completedSiteKey = (site: TestSite) => site.kind === "test" ? JSON.stringify(testIdentity(site)) : comparisonKey(site);
 const mergeObservedSites = (first: readonly TestSite[], retry: readonly TestSite[], identityOf = comparisonKey) => {
   const merged = [...first];
   const counts = new Map<string, number>();
@@ -46,7 +47,7 @@ const mergeObservedSites = (first: readonly TestSite[], retry: readonly TestSite
   for (const site of retry) retryCounts.set(identityOf(site), (retryCounts.get(identityOf(site)) ?? 0) + 1);
   for (const [identity, count] of retryCounts) {
     const missing = count - (counts.get(identity) ?? 0);
-    if (missing > 0) merged.push(...retry.filter(site => identityOf(site) === identity).slice(0, missing));
+    if (missing > 0) merged.push(...retry.filter(site => identityOf(site) === identity).slice(-missing));
   }
   return merged;
 };
@@ -187,7 +188,7 @@ const withoutIncompleteFailures = (run: TestRun) => run.failures.filter(site => 
 function mergeFileRetry(first: TestRun, retry: TestRun): TestRun {
   return {
     failures: mergeObservedSites(withoutIncompleteFailures(first), withoutIncompleteFailures(retry), completedSiteKey),
-    passed: mergeObservedSites(first.passed, retry.passed, completedSiteKey),
+    passed: mergeObservedSites(first.passed, retry.passed),
     completed: [...new Set([...first.completed, ...retry.completed])],
     elapsedMs: first.elapsedMs + retry.elapsedMs,
   };
@@ -256,12 +257,13 @@ export async function confirmFailures(base: TestRun, head: TestRun,
     const baseRetry = sample(sides[0]!), headRetry = sample(sides[1]!);
     record(baseRetry, headRetry);
     for (const site of headRetry.failures) {
+      if (site.kind === "test" && !headRetry.completed.includes(site.file)) continue;
       const identity = completedSiteKey(site);
       if (originalHead.has(identity)) repeatedHead.add(identity);
     }
     for (const original of head.failures) {
       if (original.kind !== "test" || original.ambiguous) continue;
-      const identity = completedSiteKey(original);
+      const identity = occurrenceKey(original);
       if (passedCleanly(baseRetry, original) && passedCleanly(headRetry, original, true)) {
         cleanConfirmations.set(identity, (cleanConfirmations.get(identity) ?? 0) + 1);
       }
@@ -282,20 +284,22 @@ export async function confirmFailures(base: TestRun, head: TestRun,
     for (const site of sites) confirmedDiagnostics.add(site.file);
   }
   const result = classify();
-  const cleared = (site: TestSite) => cleanConfirmations.get(completedSiteKey(site)) === FLAKY_RERUNS;
+  const cleared = (site: TestSite) => site.kind === "test" && !site.ambiguous
+    && cleanConfirmations.get(occurrenceKey(site)) === FLAKY_RERUNS;
   return { ...result, flaky: result.introduced.filter(cleared), introduced: result.introduced.filter(site => !cleared(site)) };
 }
 
-/** Match occurrences, so a duplicate test name cannot hide an additional failure. */
+/** Complete reports match assertion failures as a multiset of test names. */
 export function compareTests(base: TestRun, head: TestRun) {
   const completeBase = new Set(base.completed), completeHead = new Set(head.completed);
-  const identityOf = (site: TestSite) => completeBase.has(site.file) && completeHead.has(site.file)
-    ? completedSiteKey(site) : comparisonKey(site);
+  const completePair = (site: TestSite) => completeBase.has(site.file) && completeHead.has(site.file);
+  const identityOf = (site: TestSite) => completePair(site) ? completedSiteKey(site) : comparisonKey(site);
+  const canMatch = (site: TestSite) => (site.kind === "test" && completePair(site)) || comparableSite(site);
   const remaining = new Map<string, number>();
-  for (const site of base.failures) if (comparableSite(site)) remaining.set(identityOf(site), (remaining.get(identityOf(site)) ?? 0) + 1);
+  for (const site of base.failures) if (canMatch(site)) remaining.set(identityOf(site), (remaining.get(identityOf(site)) ?? 0) + 1);
   const introduced: TestSite[] = [], preexisting: TestSite[] = [];
   for (const site of head.failures) {
-    const identity = identityOf(site), count = comparableSite(site) ? remaining.get(identity) ?? 0 : 0;
+    const identity = identityOf(site), count = canMatch(site) ? remaining.get(identity) ?? 0 : 0;
     if (count) { preexisting.push(site); remaining.set(identity, count - 1); }
     else introduced.push(site);
   }
@@ -303,7 +307,7 @@ export function compareTests(base: TestRun, head: TestRun) {
   for (const site of head.passed) if (!site.ambiguous) passes.set(occurrenceKey(site), (passes.get(occurrenceKey(site)) ?? 0) + 1);
   const fixed: TestSite[] = [], absent: TestSite[] = [];
   for (const site of base.failures) {
-    const identity = identityOf(site), count = comparableSite(site) ? remaining.get(identity) ?? 0 : 0;
+    const identity = identityOf(site), count = canMatch(site) ? remaining.get(identity) ?? 0 : 0;
     if (!count) continue;
     remaining.set(identity, count - 1);
     const passed = passes.get(occurrenceKey(site)) ?? 0;
@@ -377,8 +381,8 @@ export function parseReport(xml: string, output: string, file: string, root: str
     else passed.push(site);
   });
   parser.write(xml).close();
-  // Merge-batch consumes each occurrence for its own isolation probes.
-  // The touched-test comparator declines matches with ambiguous names.
+  // Complete reports establish multiplicity. Keep the ambiguous registration
+  // marker for incomplete reports and named-case flake confirmations.
   for (const site of [...failures, ...passed]) {
     if (site.kind === "test" && (testcaseOccurrences.get(JSON.stringify([site.suitePath ?? [], site.name])) ?? 0) > 1) {
       site.ambiguous = true;
@@ -580,7 +584,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
         ? parsed.failures.filter(site => site.kind === "error").map(site => site.name).join("\n") : output);
       if (cleanupFailure) throw new Error(cleanupFailure);
       const ambiguous = parsed?.failures.find(site => site.ambiguous);
-      if (ambiguous) options.log(singleTestLine(`touched-tests: ${label}: ${file}: ambiguous duplicate JUnit testcase identity: ${ambiguous.name}`));
+      if (ambiguous) options.log(singleTestLine(`touched-tests: ${label}: ${file}: duplicate JUnit testcase identity: ${ambiguous.name}; comparing failure counts`));
       if (parsed && !result.signalCode && [0, 1].includes(exitCode) && (exitCode === 0) === (parsed.failures.length === 0)) {
         if (options.retryDeadline !== undefined && receipt !== cleanupToken) {
           cleanupFailure = "owned runner: missing cleanup receipt for whole-file retry";
@@ -1094,12 +1098,19 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     });
     verifySourceInputs();
     if (reruns) log(`touched-tests: paired whole-file confirmation ${reruns} round${reruns === 1 ? "" : "s"} (maximum ${FLAKY_RERUNS}; shared budget ${FLAKY_BUDGET_MS}ms)`);
+    const baseAssertions = new Map<string, TestSite[]>();
+    for (const site of comparison.baseAssertions) {
+      const identity = completedSiteKey(site);
+      const matches = baseAssertions.get(identity) ?? [];
+      matches.push(site);
+      baseAssertions.set(identity, matches);
+    }
     for (const [label, sites] of [["NEW", comparison.introduced], ["PRE-EXISTING", comparison.preexisting], ["FLAKY", comparison.flaky], ["FIXED", comparison.fixed], ["REMOVED/SKIPPED", comparison.absent]] as const) {
       for (const site of sites) {
         const evidence = label === "PRE-EXISTING" ? " (base: FAIL; head: FAIL; non-blocking note)" : "";
         log(`${label} ${describeSite(site)}${label === "PRE-EXISTING" && site.kind === "error" ? " (the base run of this file is broken the same way)" : ""}${evidence}`);
         const baseAssertion = label === "PRE-EXISTING" && site.kind === "test"
-          ? comparison.baseAssertions.find(other => completedSiteKey(other) === completedSiteKey(site)) : undefined;
+          ? baseAssertions.get(completedSiteKey(site))?.shift() : undefined;
         if (baseAssertion?.provenance) log(singleTestLine(`  Base diagnostic ${site.file}: ${baseAssertion.provenance}`));
         if (site.provenance) log(singleTestLine(`  Diagnostic ${site.file}: ${site.provenance}`));
         if (site.kind === "error") {
