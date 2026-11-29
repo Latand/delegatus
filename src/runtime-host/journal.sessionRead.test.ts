@@ -79,6 +79,26 @@ test("launch dispatch evidence RPC reads indexed original ids and refuses native
   } finally { journal.close(); }
 });
 
+test("retained native turns remain decisive after compaction removes the launch admission", () => {
+  const journal = new RuntimeJournal(path.join(root, "launch-dispatch-compacted-admission.sqlite"), { structuredHosts: true });
+  const conversationId = "conversation_compacted_launch";
+  const launchId = "compacted-launch-operation";
+  try {
+    journal.executeOperation({ kind: "spawn", operationId: launchId, idempotencyKey: launchId,
+      conversationId, engine: "codex", cwd: "/workspace", prompt: "Review" });
+    journal.transitionOperation(launchId, "failed", { reason: "setup refused before dispatch" });
+    for (let n = 0; n < 5; n++) journal.append({ scope: runtimeScope("operation", `compact-fill-${n}`), kind: "fixture-marker", payload: { n } });
+    journal.append({ scope: runtimeScope("session", conversationId), kind: "turn-started",
+      payload: { conversationId, turnId: "retained-native-turn" } });
+    journal.append({ scope: runtimeScope("session", conversationId), kind: "turn-ended",
+      payload: { conversationId, turnId: "retained-native-turn" } });
+    journal.compact(2, 0);
+    expect(journal.operationResult(launchId)).toBeNull();
+    expect(journal.launchDispatchEvidence(conversationId, launchId, `spawn_message_${launchId}`))
+      .toMatchObject({ admissionSeq: null, complete: true, nativeTurnSeen: true });
+  } finally { journal.close(); }
+});
+
 test("runtime host binds bounded startup evidence to the session checkpoint and journal generation", async () => {
   const filename = path.join(root, "startup-evidence.sqlite");
   const journal = new RuntimeJournal(filename, { structuredHosts: true });

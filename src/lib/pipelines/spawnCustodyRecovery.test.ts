@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, setSystemTime } from "bun:test";
 import { Database } from "bun:sqlite";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
-import { spawnStructuredConversation, type SpawnedStructuredHost } from "@/lib/runtime/structuredSpawn";
+import { captureStructuredSetupCleanupTree, settleFreshLaunchFailure, spawnStructuredConversation, type SpawnedStructuredHost } from "@/lib/runtime/structuredSpawn";
 import { startRetainedCustodyProcess } from "@/lib/runtime/structuredSpawn.custody.fixture";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -35,18 +35,20 @@ function retainFirstMessage(journal: RuntimeJournal, launchId: string, conversat
   journal.transitionOperation(operationId, "uncertain");
 }
 
-async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "following-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn" | "older-native-turn" | "unrelated-volume" | "cleanup-write-refused" | "cleanup-incomplete" | "failure-write-refused") {
+async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "following-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn" | "older-native-turn" | "unrelated-volume" | "cleanup-write-refused" | "cleanup-incomplete" | "failure-write-refused" | "both-writes-refused" | "tree-unverified") {
   let sequence = 0;
   const ids = spyOn(crypto, "randomUUID").mockImplementation(() =>
     `00007000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`);
   const h = harness();
   h.ports.now = () => NOW;
   const advance = frozenWallClock(h);
-  const storage = sqliteRegistryFixture("spawn-custody");
+  const storage = sqliteRegistryFixture("spawn-custody", outcome === "both-writes-refused"
+    ? { sqliteWriterDeadlineMs: 100 } : {});
   const registry = storage.registry;
   setAgentRegistryForTests(registry);
   const holder = registryLockHolder(storage.sqliteFilename, "migration.stop.sweep");
   let retainedWaiter: Bun.Subprocess | null = null;
+  let retainedDescendant: ReturnType<typeof captureProcessIdentity> | null = null;
   const journal = new RuntimeJournal(path.join(storage.root, "runtime.sqlite"),
     { structuredHosts: true, now: () => Date.parse(h.ports.now()) });
   const client = {
@@ -66,6 +68,9 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
   const close = async () => {
     if (retainedWaiter && retainedWaiter.exitCode === null && retainedWaiter.signalCode === null) {
       retainedWaiter.kill("SIGKILL"); await retainedWaiter.exited;
+    }
+    if (retainedDescendant && processIdentityStatus(retainedDescendant) === "alive") {
+      process.kill(retainedDescendant.pid, "SIGKILL");
     }
     await holder.close(); journal.close(); registry.close(); setAgentRegistryForTests(null);
     storage.cleanup(); ids.mockRestore();
@@ -142,7 +147,17 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
       let withheldIdentity: ReturnType<typeof captureProcessIdentity> | null = null;
       let waiter: Bun.Subprocess | null = null;
       if (outcome === "cleanup-write-refused" || outcome === "cleanup-incomplete") {
-        waiter = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+        waiter = outcome === "cleanup-incomplete"
+          ? Bun.spawn([process.execPath, "-e", "const child=Bun.spawn([process.execPath,'-e','setInterval(() => {}, 1000)']); console.log(child.pid); setInterval(() => {}, 1000)"], { stdout: "pipe" })
+          : Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+        if (outcome === "cleanup-incomplete") {
+          const stdout = waiter.stdout;
+          if (!stdout || typeof stdout === "number") throw new Error("the retained waiter has no readable stdout");
+          const reader = stdout.getReader();
+          const line = await reader.read();
+          retainedDescendant = captureProcessIdentity(Number(new TextDecoder().decode(line.value).trim()));
+          await reader.cancel();
+        }
         if (outcome === "cleanup-incomplete") retainedWaiter = waiter;
         withheldIdentity = captureProcessIdentity(waiter.pid);
         registry.recordStructuredHostSetupWaiter(receipt.launchId, receipt.admissionOwner!, withheldIdentity);
@@ -159,8 +174,10 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
       expect((failure as Error).message).toBe(FAILURE);
       const cleanupEvidence = { refused: withheldIdentity ? [{ identity: withheldIdentity, engine: false }] : [],
         startWithheld: withheldIdentity ? [withheldIdentity] : [],
-        ...(outcome === "cleanup-incomplete" ? { cleanupIncomplete: true as const } : {}) };
-      if (outcome === "cleanup-write-refused") {
+        ...(outcome === "cleanup-incomplete" ? captureStructuredSetupCleanupTree([withheldIdentity!]) : {}),
+        ...(outcome === "cleanup-incomplete" ? { cleanupIncomplete: true as const } : {}),
+        ...(outcome === "tree-unverified" ? { cleanupIncomplete: true as const, cleanupTreeUnverified: true as const } : {}) };
+      if (outcome === "cleanup-write-refused" || outcome === "both-writes-refused") {
         await holder.hold();
         await expect(registry.deliveryWriteOrBusy({ label: "spawn.setup-cleanup", operationId: receipt.launchId,
           waitDeadlineAt: Date.now() + 10 }, () => registry.confirmStructuredHostSetupCleanup(
@@ -194,18 +211,31 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
         journal.compact(1, 0);
         expect(journal.snapshot().retentionFloorSeq).toBeGreaterThan(0);
       }
-      if (outcome === "failure-write-refused") {
+      if (outcome === "both-writes-refused") {
+        await holder.hold();
+        const refused = await registry.failStructuredSpawnOffLoop(receipt.launchId, reason, {
+          releaseSetupOwner: receipt.admissionOwner!, setupCleanupEvidence: cleanupEvidence,
+        });
+        expect(refused.claimed).toBe(false);
+        const release = setTimeout(() => { void holder.release(); }, 100);
+        try {
+          expect(await settleFreshLaunchFailure(registry, receipt.launchId, reason, receipt.admissionOwner!, cleanupEvidence)).toBe(true);
+        } finally { clearTimeout(release); await holder.release(); }
+      } else if (outcome === "failure-write-refused") {
+        const fail = registry.failStructuredSpawnOffLoop.bind(registry);
         const refused = spyOn(registry, "failStructuredSpawnOffLoop").mockResolvedValueOnce({
           claimed: false, receipt: registry.spawnReceipt(receipt.launchId)!, cleanup: null,
         });
-        await registry.failStructuredSpawnOffLoop(receipt.launchId, reason);
+        refused.mockImplementation((...args) => fail(...args));
+        expect(await settleFreshLaunchFailure(registry, receipt.launchId, reason, receipt.admissionOwner!, cleanupEvidence)).toBe(true);
         refused.mockRestore();
       } else {
-        await registry.failStructuredSpawnOffLoop(receipt.launchId, reason, outcome === "cleanup-write-refused" || outcome === "cleanup-incomplete" ? {
+        await registry.failStructuredSpawnOffLoop(receipt.launchId, reason, outcome === "cleanup-write-refused" || outcome === "cleanup-incomplete" || outcome === "tree-unverified" ? {
           releaseSetupOwner: receipt.admissionOwner!, setupCleanupEvidence: cleanupEvidence,
         } : {});
       }
-      if (outcome !== "cleanup-write-refused" && outcome !== "cleanup-incomplete" && outcome !== "failure-write-refused") {
+      if (outcome !== "cleanup-write-refused" && outcome !== "cleanup-incomplete"
+        && outcome !== "failure-write-refused" && outcome !== "both-writes-refused" && outcome !== "tree-unverified") {
         registry.releaseStructuredSpawnAdmissionOwner(receipt.launchId, receipt.admissionOwner!);
       }
       // The production adapter invalidates its pass projection when launch
@@ -225,6 +255,7 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
     const row = () => loadPipelines()[0]!;
     return { h, registry, journal, client, production, advance, row, holder, storage, spawn, tries: () => tries,
       launch: () => failedLaunch,
+      retainedDescendant: () => retainedDescendant,
       async launchOnce() {
         await tickPipelines([], h.ports);
         await engineModule.drainStageActivations(h.ports);
@@ -295,9 +326,25 @@ test("incomplete setup cleanup is persisted and custody releases only after its 
     expect(receipt).toMatchObject({ state: "failed", hostSetup: { cleanupIncomplete: true } });
     expect(receipt.hostSetup?.cleanupConfirmed).toBeUndefined();
     expect(receipt.admissionOwner).not.toBeNull();
+    const descendant = f.retainedDescendant();
+    if (!descendant) throw new Error("the retained descendant was not captured");
+    expect(receipt.hostSetup?.cleanupSurvivors).toContainEqual(descendant);
+    expect(processIdentityStatus(descendant)).toBe("alive");
     expect(failedUnstagedLaunchSetup(receipt)).toBe(false);
+    expect(await f.production.unpublishedLaunchRetrySafe!(f.launch())).toBe(false);
     await f.stopRetainedWaiter();
     await f.registry.reconcileFailedLaunchSetup(Date.now() + 1_000);
+    expect(f.registry.spawnReceipt(f.launch())?.admissionOwner).not.toBeNull();
+    expect(f.registry.spawnReceipt(f.launch())?.hostSetup?.cleanupConfirmed).toBeUndefined();
+    if (descendant && processIdentityStatus(descendant) === "alive") {
+      process.kill(descendant.pid, "SIGKILL");
+      const deadline = Date.now() + 2_000;
+      while (processIdentityStatus(descendant) !== "dead" && Date.now() < deadline) await Bun.sleep(10);
+      expect(processIdentityStatus(descendant)).toBe("dead");
+    }
+    for (let pass = 0; pass < 64 && f.registry.spawnReceipt(f.launch())?.admissionOwner; pass++) {
+      await f.registry.reconcileFailedLaunchSetup(Date.now() + 1_000);
+    }
     const reconciled = f.registry.spawnReceipt(f.launch())!;
     expect(reconciled).toMatchObject({ admissionOwner: null, hostSetup: { cleanupConfirmed: true } });
     expect(reconciled.hostSetup?.cleanupIncomplete).toBeUndefined();
@@ -305,16 +352,24 @@ test("incomplete setup cleanup is persisted and custody releases only after its 
   } finally { await f.close(); }
 });
 
-test("a refused failure write is recovered after the confirmed setup settles", async () => {
-  const f = await fixture("resume", "failure-write-refused");
+test("an unverified process tree keeps the failed launch fenced", async () => {
+  const f = await fixture("resume", "tree-unverified");
+  try {
+    await f.launchOnce();
+    const receipt = f.registry.spawnReceipt(f.launch())!;
+    expect(receipt).toMatchObject({ state: "failed", admissionOwner: expect.any(Object),
+      hostSetup: { cleanupTreeUnverified: true } });
+    expect(failedUnstagedLaunchSetup(receipt)).toBe(false);
+    expect(await f.production.unpublishedLaunchRetrySafe!(f.launch())).toBe(false);
+  } finally { await f.close(); }
+});
+
+test.each(["failure-write-refused", "both-writes-refused"] as const)("a %s replays the fenced settlement with retained setup evidence", async outcome => {
+  const f = await fixture("resume", outcome);
   try {
     await f.launchOnce();
     const launchId = f.launch();
-    expect(f.registry.spawnReceipt(launchId)).toMatchObject({ state: "starting", hostSetup: { cleanupConfirmed: true }, admissionOwner: expect.any(Object) });
-    await f.registry.failStructuredSpawnOffLoop(launchId, FAILURE);
-    expect(f.registry.spawnReceipt(launchId)).toMatchObject({ state: "failed", hostSetup: { cleanupConfirmed: true }, admissionOwner: expect.any(Object) });
-    await f.registry.reconcileFailedLaunchSetup(Date.now() + 1_000);
-    expect(f.registry.spawnReceipt(launchId)).toMatchObject({ state: "failed", admissionOwner: null, hostSetup: { cleanupConfirmed: true } });
+    expect(f.registry.spawnReceipt(launchId)).toMatchObject({ state: "failed", hostSetup: { cleanupConfirmed: true }, admissionOwner: null });
     expect(failedUnstagedLaunchSetup(f.registry.spawnReceipt(launchId)!)).toBe(true);
   } finally { await f.close(); }
 });

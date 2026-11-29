@@ -62,7 +62,7 @@ import { uk } from "@/lib/i18n/uk";
 import { fetchClaudeLimits } from "@/lib/limits";
 import { procBackend } from "@/lib/proc";
 import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch } from "@/lib/processIdentity";
-import { signalProcessGroup } from "@/lib/processGroup";
+import { captureProcessTree, signalProcessGroup } from "@/lib/processGroup";
 import { hasUserAuthoredMessage } from "@/lib/session/reader";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 import { hardenedRedact } from "@/lib/view/compactText";
@@ -2939,6 +2939,60 @@ async function cleanupHost(host: SpawnedStructuredHost | null, binding: HostBind
   if (unregisterError) throw unregisterError;
 }
 
+export function captureStructuredSetupCleanupTree(roots: readonly ProcessIdentity[]): Pick<StructuredSetupCleanupEvidence,
+  "cleanupSurvivors" | "cleanupUnresolvedPids" | "cleanupIncomplete" | "cleanupTreeUnverified"> {
+  const evidence: Pick<StructuredSetupCleanupEvidence,
+    "cleanupSurvivors" | "cleanupUnresolvedPids" | "cleanupIncomplete" | "cleanupTreeUnverified"> = {};
+  try {
+    for (const root of roots) {
+      if (processIdentityStatus(root) === "dead") continue;
+      const tree = captureProcessTree(root.pid);
+      evidence.cleanupSurvivors ??= [];
+      evidence.cleanupSurvivors.push(...tree.identities);
+      if (tree.unresolved.length) {
+        evidence.cleanupUnresolvedPids ??= [];
+        evidence.cleanupUnresolvedPids.push(...tree.unresolved);
+        evidence.cleanupIncomplete = true;
+      }
+    }
+    evidence.cleanupSurvivors?.sort((left, right) => left.pid - right.pid
+      || String(left.startIdentity).localeCompare(String(right.startIdentity)));
+    evidence.cleanupUnresolvedPids?.sort((left, right) => left - right);
+  } catch {
+    evidence.cleanupIncomplete = true;
+    evidence.cleanupTreeUnverified = true;
+  }
+  return evidence;
+}
+
+/** A refused terminal write leaves the original receipt starting. Replay that
+ * exact fenced mutation while its owner still holds the captured cleanup proof. */
+export async function settleFreshLaunchFailure(
+  registry: AgentRegistry,
+  launchId: string,
+  reason: string,
+  owner: ProcessIdentity,
+  evidence: StructuredSetupCleanupEvidence,
+): Promise<boolean> {
+  const deadline = Date.now() + 30_000;
+  let backoff = 100;
+  while (Date.now() < deadline) {
+    const result = await registry.failStructuredSpawnOffLoop(launchId, reason, {
+      releaseSetupOwner: owner,
+      setupCleanupEvidence: evidence,
+      recoveryFence: (_file, current) => current.state === "starting" && !current.key && !current.pane
+        && Boolean(current.admissionOwner && sameRecordedProcessIdentity(owner, current.admissionOwner)),
+    });
+    if (result.claimed) return true;
+    const current = registry.spawnReceipt(launchId);
+    if (!current || current.state !== "starting" || !current.admissionOwner
+      || !sameRecordedProcessIdentity(owner, current.admissionOwner)) return false;
+    await new Promise<void>(resolve => setTimeout(resolve, Math.min(backoff, Math.max(1, deadline - Date.now()))));
+    backoff = Math.min(500, backoff * 2);
+  }
+  return false;
+}
+
 export { stagedLaunchRecovery, type StagedLaunchRecovery };
 export const STAGED_RECOVERY_BUDGET_MS = 10 * 60_000;
 export const STAGED_RECOVERY_MAX_CHECKS = 16;
@@ -4100,6 +4154,10 @@ export async function spawnStructuredConversation(
           }
         }
         let cleanupError: unknown = null;
+        if (foregroundAdmissionOwner) {
+          Object.assign(setupCleanupEvidence,
+            captureStructuredSetupCleanupTree(input.registry.spawnReceipt(operationId)?.hostSetup?.processes ?? []));
+        }
         try {
           await cleanupHost(host, binding, input.receipt.launchId);
         } catch (failure) {
@@ -4157,13 +4215,15 @@ export async function spawnStructuredConversation(
               retainRegisteredHost: cleanupError !== null,
             });
           } else {
-            if (foregroundAdmissionOwner && (settlingUnstagedFailure || input.receipt.queuedPinnedSpawn?.admissionDeadlineAt)) {
-              await input.registry.failStructuredSpawnOffLoop(input.receipt.launchId, failureReason, {
-                releaseSetupOwner: foregroundAdmissionOwner,
-                ...(!setupCleanupConfirmed && !nativeSetupPending ? { setupCleanupEvidence } : {}),
-                recoveryFence: (_file, current) => current.state === "starting" && !current.key && !current.pane
-                  && Boolean(current.admissionOwner && sameRecordedProcessIdentity(foregroundAdmissionOwner, current.admissionOwner)),
-              });
+            if (foregroundAdmissionOwner) {
+              const settled = await settleFreshLaunchFailure(input.registry, input.receipt.launchId,
+                failureReason, foregroundAdmissionOwner, setupCleanupEvidence);
+              if (!settled) {
+                spawnDiagnosticErrorFor(input.receipt.clientAttemptId, "[spawn] failed launch settlement remains pending", {
+                  launchId: input.receipt.launchId,
+                  reason: failureReason,
+                });
+              }
             } else {
               await input.registry.failSpawnOffLoop(input.receipt.launchId, failureReason);
             }

@@ -1725,9 +1725,11 @@ export class RuntimeJournal {
       const message = this.db.query<{ present: number }, [string]>(
         "SELECT 1 AS present FROM events WHERE scope = ? LIMIT 1",
       ).get(`operation:${messageOperationId}`);
-      const turn = launch ? this.db.query<{ present: number }, [string, number]>(
-        "SELECT 1 AS present FROM events WHERE scope = ? AND seq > ? AND kind IN ('turn-started','turn-ended') LIMIT 1",
-      ).get(`session:${conversationId}`, launch.seq) : null;
+      // The conversation is launch-specific. Keep positive turn evidence
+      // decisive even after compaction removes the launch admission row.
+      const turn = this.db.query<{ present: number }, [string]>(
+        "SELECT 1 AS present FROM events WHERE scope = ? AND kind IN ('turn-started','turn-ended') LIMIT 1",
+      ).get(`session:${conversationId}`);
       const sessionRow = this.db.query<{ state_json: string }, [string]>(
         "SELECT state_json FROM entities WHERE kind = 'session' AND id = ?",
       ).get(conversationId);

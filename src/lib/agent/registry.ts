@@ -44,6 +44,7 @@ import {
   systemBootEpoch,
   type ProcessIdentity,
 } from "@/lib/processIdentity";
+import { procBackend } from "@/lib/proc";
 import { durableSemanticTitle, firstMeaningfulPromptLine, SPAWN_TITLE_REQUIRED_ERROR } from "@/lib/title";
 import { ACCOUNT_MUTATION_ADMISSION_WAIT_MS, AccountMutationBusyError, withAccountMutationLock, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
@@ -430,6 +431,12 @@ export interface SpawnReceipt {
     cleanupConfirmed?: true;
     /** Cleanup failed; reconciliation must retain the captured process identities. */
     cleanupIncomplete?: true;
+    /** A tree could not be captured; a later dead-root check cannot replace it. */
+    cleanupTreeUnverified?: true;
+    /** Descendants captured before cleanup can orphan them from their setup roots. */
+    cleanupSurvivors?: ProcessIdentity[];
+    /** PIDs whose identity could not be captured; stay fenced while any PID exists. */
+    cleanupUnresolvedPids?: number[];
     execPermitGranted?: true;
     execProcessRecorded?: true;
     /** Reaped waiters whose owner never published permission to start. */
@@ -516,6 +523,9 @@ export interface StructuredSetupCleanupEvidence {
   refused: { identity: ProcessIdentity; engine: boolean }[];
   startWithheld: ProcessIdentity[];
   cleanupIncomplete?: true;
+  cleanupTreeUnverified?: true;
+  cleanupSurvivors?: ProcessIdentity[];
+  cleanupUnresolvedPids?: number[];
 }
 
 interface StructuredSpawnFailureClaim {
@@ -2420,6 +2430,20 @@ export function setupProcessMayOwn(identity: ProcessIdentity): boolean {
 
 function recordSetupCleanupEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>, evidence: StructuredSetupCleanupEvidence): void {
   if (evidence.cleanupIncomplete) setup.cleanupIncomplete = true;
+  if (evidence.cleanupTreeUnverified) setup.cleanupTreeUnverified = true;
+  if (evidence.cleanupSurvivors?.length) {
+    const known = new Set((setup.cleanupSurvivors ?? []).map(identity => `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`));
+    for (const identity of normalizeStructuredTerminationSurvivors(evidence.cleanupSurvivors)!) {
+      const key = `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`;
+      if (!known.has(key)) (setup.cleanupSurvivors ??= []).push(clone(identity));
+      known.add(key);
+    }
+    setup.cleanupSurvivors!.sort((left, right) => left.pid - right.pid
+      || String(left.startIdentity).localeCompare(String(right.startIdentity)));
+  }
+  if (evidence.cleanupUnresolvedPids?.length) {
+    setup.cleanupUnresolvedPids = [...new Set([...(setup.cleanupUnresolvedPids ?? []), ...evidence.cleanupUnresolvedPids])].sort((a, b) => a - b);
+  }
   for (const { identity, engine } of evidence.refused) {
     normalizeStructuredTerminationSurvivors([identity]);
     retainSetupProcess(setup, identity, engine);
@@ -2434,7 +2458,9 @@ function recordSetupCleanupEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]
 
 function confirmSetupCleanupFromEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>, evidence: StructuredSetupCleanupEvidence): boolean {
   recordSetupCleanupEvidence(setup, evidence);
-  if (evidence.cleanupIncomplete || missingSetupProcess(setup) || setup.processes.some(setupProcessMayOwn)) {
+  if (evidence.cleanupIncomplete || missingSetupProcess(setup) || setup.processes.some(setupProcessMayOwn)
+    || setup.cleanupSurvivors?.some(setupProcessMayOwn) || setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid))
+    || setup.cleanupTreeUnverified) {
     delete setup.cleanupConfirmed;
     return false;
   }
@@ -2467,7 +2493,9 @@ function failedUnstagedStructuredSetup(receipt: SpawnReceipt): boolean {
 export function failedUnstagedLaunchSetup(receipt: SpawnReceipt): boolean {
   const setup = receipt.hostSetup;
   return receipt.purpose === "launch" && failedUnstagedStructuredSetup(receipt)
-    && (setup ? setup.cleanupConfirmed === true && !missingSetupProcess(setup) : !receipt.hostSetupStartedAt);
+    && (setup ? setup.cleanupConfirmed === true && !setup.cleanupIncomplete && !setup.cleanupTreeUnverified
+      && !missingSetupProcess(setup) && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
+      && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid)) : !receipt.hostSetupStartedAt);
 }
 
 function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt) {
@@ -2475,7 +2503,10 @@ function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt) {
   // A preparing receipt can predate recording its waiter. Recovery needs
   // recorded process evidence before it writes a cleanup confirmation.
   return failedUnstagedStructuredSetup(receipt) && setup && setup.processes.length > 0
-    && !missingSetupProcess(setup) && !setup.processes.some(setupProcessMayOwn);
+    && !missingSetupProcess(setup) && !setup.processes.some(setupProcessMayOwn)
+    && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
+    && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid))
+    && !setup.cleanupTreeUnverified;
 }
 
 const LAUNCH_SETUP_CLEANUP_BATCH = 32;
@@ -5085,7 +5116,11 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
   if (value.hostSetup && (!["preparing", "executing"].includes(value.hostSetup.phase)
     || !Array.isArray(value.hostSetup.processes)
     || value.hostSetup.startWithheld !== undefined && !Array.isArray(value.hostSetup.startWithheld)
+    || value.hostSetup.cleanupSurvivors !== undefined && !Array.isArray(value.hostSetup.cleanupSurvivors)
+    || value.hostSetup.cleanupUnresolvedPids !== undefined && (!Array.isArray(value.hostSetup.cleanupUnresolvedPids)
+      || value.hostSetup.cleanupUnresolvedPids.some(pid => !Number.isSafeInteger(pid) || pid <= 0))
     || value.hostSetup.cleanupIncomplete !== undefined && value.hostSetup.cleanupIncomplete !== true
+    || value.hostSetup.cleanupTreeUnverified !== undefined && value.hostSetup.cleanupTreeUnverified !== true
     || value.hostSetup.execPermitGranted !== undefined && value.hostSetup.execPermitGranted !== true
     || value.hostSetup.execProcessRecorded !== undefined && value.hostSetup.execProcessRecorded !== true
     || value.hostSetup.adoptionClaimEpoch !== undefined && (!Number.isSafeInteger(value.hostSetup.adoptionClaimEpoch)
@@ -5111,8 +5146,15 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
       ...(value.hostSetup.startWithheld === undefined ? {} : {
         startWithheld: normalizeStructuredTerminationSurvivors(value.hostSetup.startWithheld),
       }),
+      ...(value.hostSetup.cleanupSurvivors === undefined ? {} : {
+        cleanupSurvivors: normalizeStructuredTerminationSurvivors(value.hostSetup.cleanupSurvivors),
+      }),
+      ...(value.hostSetup.cleanupUnresolvedPids === undefined ? {} : {
+        cleanupUnresolvedPids: [...new Set(value.hostSetup.cleanupUnresolvedPids)].sort((a, b) => a - b),
+      }),
       ...(value.hostSetup.cleanupConfirmed === true ? { cleanupConfirmed: true } : {}),
-      ...(value.hostSetup.cleanupIncomplete === true ? { cleanupIncomplete: true } : {}) } : undefined,
+      ...(value.hostSetup.cleanupIncomplete === true ? { cleanupIncomplete: true } : {}),
+      ...(value.hostSetup.cleanupTreeUnverified === true ? { cleanupTreeUnverified: true } : {}) } : undefined,
     memoryCap: memoryCap ?? undefined,
     clientAttemptId: typeof value.clientAttemptId === "string" ? value.clientAttemptId : null,
     requestDigest: typeof value.requestDigest === "string" ? value.requestDigest : null,
@@ -7912,7 +7954,9 @@ export class AgentRegistry {
         if (!receipt) continue;
         const setup = unconfirmedLaunchSetup(receipt);
         const admission = launchSetupAdmissionOwner(receipt);
-        if ((setup && (missingSetupProcess(setup) || setup.processes.some(setupProcessMayOwn)))
+        if ((setup && (missingSetupProcess(setup) || setup.processes.some(setupProcessMayOwn)
+          || setup.cleanupSurvivors?.some(setupProcessMayOwn)
+          || setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid)) || setup.cleanupTreeUnverified))
           || (admission && processIdentityMayOwn(admission))) {
           return receipt.launchId;
         }
@@ -7959,10 +8003,14 @@ export class AgentRegistry {
           || !isDeepStrictEqual(detachedRow(current.hostSetup), observed.setup)
           || !(failedLaunchSetupCanBeConfirmed(current)
             || current.state === "failed" && current.hostSetup?.cleanupConfirmed
-              && !current.hostSetup.cleanupIncomplete && current.admissionOwner)) continue;
+              && !current.hostSetup.cleanupIncomplete && current.admissionOwner
+              && !current.hostSetup.cleanupSurvivors?.some(setupProcessMayOwn)
+              && !current.hostSetup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid))
+              && !current.hostSetup.cleanupTreeUnverified)) continue;
         if (current.hostSetup) {
           current.hostSetup.cleanupConfirmed = true;
           delete current.hostSetup.cleanupIncomplete;
+          current.hostSetup.cleanupUnresolvedPids = current.hostSetup.cleanupUnresolvedPids?.filter(pid => procBackend.pidAlive(pid));
         }
         if (failedUnstagedLaunchSetup(current)
           && current.admissionOwner
@@ -9094,7 +9142,9 @@ export class AgentRegistry {
       }
       const missing = missingSetupProcess(setup);
       if (!evidence && missing) return false;
-      const possiblyAlive = setup.processes.some(setupProcessMayOwn);
+      const possiblyAlive = setup.processes.some(setupProcessMayOwn)
+        || setup.cleanupSurvivors?.some(setupProcessMayOwn)
+        || setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid));
       if (!evidence && possiblyAlive) throw new Error("structured setup process cleanup is not confirmed");
       if (evidence?.cleanupIncomplete || missing || possiblyAlive) {
         if (evidence?.cleanupIncomplete) setup.cleanupIncomplete = true;
