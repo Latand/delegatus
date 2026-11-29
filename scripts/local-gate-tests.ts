@@ -477,7 +477,7 @@ interface FileRunOptions {
   allowIncomplete?: boolean;
   workers?: number;
   reserveFileBudget?: boolean;
-  onFile?: (run: TestRun, cleanup: { headCheckpoint: boolean; receipt: boolean }) => void;
+  onFile?: (run: TestRun, observation: { headCheckpoint: boolean; receipt: boolean; fullFileBudget: boolean }) => void;
   rootForFile?: (file: string) => string | Promise<string>;
   afterFile?: (file: string, root: string) => void;
 }
@@ -659,7 +659,9 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
     const hint = label === "head" && elapsedMs > budgets.fileMs / 2
       ? `; over half the ${budgets.fileMs / 1000} s file budget; split it` : "";
     results[index] = { failures, passed, completed, elapsedMs: 0, ...(incomplete ? { incomplete: { [file]: incomplete } } : {}) };
-    options.onFile?.(results[index]!, { headCheckpoint: cleanupConfirmed, receipt: cleanupReceiptConfirmed });
+    options.onFile?.(results[index]!, {
+      headCheckpoint: cleanupConfirmed, receipt: cleanupReceiptConfirmed, fullFileBudget: fileMs === budgets.fileMs,
+    });
     options.log(singleTestLine(`touched-tests: ${label} file ${file}: ${elapsedMs.toFixed(0)}ms wall; ${failures.length} failures; ${completed.length ? "complete" : "incomplete"}${incomplete ? `; ${incomplete}` : ""}${hint}${taskPeak ? `; ${taskPeak}` : ""}`));
   };
   const parallelism = comparisonFileWorkers(files, options.workers ?? 3, sharesPortableRunner());
@@ -1015,8 +1017,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       }
     }
     const freshFiles = oldFiles.filter(file => !cached.has(file));
-    const recordBaseline = (run: TestRun, cleanup: { receipt: boolean }) => {
-      if (!cleanup.receipt || !graph.shareable || !installed || run.completed.length !== 1
+    const recordBaseline = (run: TestRun, observation: { receipt: boolean; fullFileBudget: boolean }) => {
+      if (!observation.receipt || !observation.fullFileBudget || !graph.shareable || !installed || run.completed.length !== 1
         || [...run.failures, ...run.passed].some(site => site.kind !== "test")) return;
       try {
         // Shared dependencies were checked immediately before this callback.
