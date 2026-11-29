@@ -1,3 +1,4 @@
+import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type IncomingDeliveryHealth } from "@/lib/runtime/incomingDeliveryHealth";
 import { invalidateAgentState } from "@/lib/agentState/invalidation";
@@ -413,6 +414,8 @@ export interface SpawnReceipt {
   parentSource: "explicit" | "inferred-caller" | null;
   /** Admission-attested explicit Telegram grant from an operator seat. */
   telegramSeatGrant?: boolean;
+  /** Authority to deploy one commit for the life of this launch. */
+  deployGrant?: DeployerGrant | null;
   createdAt: string;
   /** Runtime admission acknowledged; the host's setup ceiling starts here. */
   hostSetupStartedAt?: string;
@@ -611,6 +614,8 @@ export interface SpawnRequest {
   parentSource?: "explicit" | "inferred-caller" | null;
   /** Requested by the launch route only after it checks the parent seat. */
   telegramSeatGrant?: boolean;
+  /** Attested by the spawn route and timestamped when it reserves the receipt. */
+  deployGrant?: DeployerGrantApproval | null;
   parentSessionKey?: SessionKey | null;
   parentArtifactPath?: string | null;
   role?: string | null;
@@ -5084,6 +5089,8 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
       : null,
     parentSource: value.parentSource === "explicit" || value.parentSource === "inferred-caller" ? value.parentSource : null,
     telegramSeatGrant: value.telegramSeatGrant === true,
+    deployGrant: value.agentRole === "deployer" && (!value.purpose || value.purpose === "launch")
+      ? normalizeDeployerGrant(value.deployGrant) : null,
     state,
     artifactLifecycle: value.artifactLifecycle === "materialized" ? "materialized" : "pending",
     key: value.key && typeof value.key === "object" && (value.key.engine === "claude" || value.key.engine === "codex" || value.key.engine === "copilot" || value.key.engine === "antigravity") && typeof value.key.sessionId === "string" ? value.key : null,
@@ -7696,6 +7703,38 @@ export class AgentRegistry {
     });
   }
 
+  /** Check the current capability and its launch history in one keyed read.
+      Pending successor capabilities can identify a caller without holding a grant. */
+  deployerLaunchForDigest(digest: string, callerId: ViewerConversationId): {
+    launchId: string; grant: DeployerGrant | null; retired: boolean; project: string | null; cwd: string | null;
+  } | null {
+    return this.readKeyed(file => {
+      const receipt = registryRowsMatching(file, "receipts", "spawnCapabilityDigest", digest)[0];
+      if (receipt?.agentRole !== "deployer") return null;
+      const canonical = resolveConversationAlias(file, receipt.conversationId);
+      if (canonical !== resolveConversationAlias(file, callerId)) return null;
+      if (receipt.purpose !== "launch" || !receipt.deployGrant) {
+        return { launchId: receipt.launchId, grant: null, retired: false, project: null, cwd: null };
+      }
+      const conversation = file.conversations[canonical];
+      const host = receipt.key ? file.entries[sessionKeyId(receipt.key)] : null;
+      // Stop updates the host row before the receipt adopts its exit evidence.
+      const exitProcess = host?.hostExitProcess ?? host?.structuredHost?.exitProcess ?? host?.structuredHost?.process;
+      const retired = !!receipt.hostExit || receipt.state === "failed" || receipt.state === "conflicted"
+        || host?.status === "dead" || host?.status === "unhosted"
+        || !!exitProcess && processIdentityStatus(exitProcess) === "dead"
+        || !!readHostExit(exitProcess)?.exit
+        || !!conversation?.supersededBy
+        || registryReceiptsForConversation(file, canonical).some(other => other.launchId !== receipt.launchId
+          && (other.createdAt > receipt.createdAt || other.createdAt === receipt.createdAt && other.purpose !== "launch"));
+      return {
+        launchId: receipt.launchId, grant: clone(receipt.deployGrant), retired,
+        project: conversation?.projectOwnership?.project ?? null,
+        cwd: conversation?.generations.at(-1)?.launchProfile?.cwd ?? receipt.cwd,
+      };
+    }, { skipColdKeyInitialization: true });
+  }
+
   /** One startup host and its membership identities, under a keyed read
       transaction. Linked-task admission optionally includes path identities.
       No lazy row or lookup escapes into the ownership callback. */
@@ -8705,6 +8744,13 @@ export class AgentRegistry {
           ? input.parentSource
           : null,
         telegramSeatGrant,
+        deployGrant: !rejection && !conversationId && purpose === "launch" && childRole === "deployer" && input.deployGrant
+          ? normalizeDeployerGrant({
+            ...input.deployGrant,
+            issuedAt: createdAt,
+            expiresAt: new Date(Date.parse(createdAt) + DEPLOYER_GRANT_TTL_MS).toISOString(),
+          })
+          : null,
         createdAt,
         ...(profile.workspace && !profile.workspace.fromMessage
           ? { memberRevocationId: memberLaunchRevocationId(profile.workspace.memberId) } : {}),

@@ -18,7 +18,7 @@ import { runtimeEventsRolledBack, RUNTIME_PLANE_ABSENT } from "@/lib/runtime/fla
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { authenticatedAgentSpawnCaller } from "@/app/api/spawn/admission";
 import { agentRegistry } from "@/lib/agent/registry";
-import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
+import { ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -115,6 +115,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> { return
  * route and therefore cannot mistake reconciliation for deployment admission. */
 export async function PATCH(request: NextRequest): Promise<NextResponse> { return deploymentPost(request, true); }
 
+class AgentDeploymentRefused extends Error {}
+
 async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Promise<NextResponse> {
   const rejection = rejectCrossOrigin(request);
   if (rejection) return rejection;
@@ -176,10 +178,7 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
       const registry = agentRegistry();
       const caller = authenticatedAgentSpawnCaller(request, undefined, registry);
       if ("error" in caller) throw new ProactiveExecutionFenced(caller.error);
-      if (caller.kind !== "agent") return;
-      const context = proactiveConversationContext(caller.conversationId, registry);
-      assertProactiveTaskExecution(proactiveConversationTaskIds([caller.conversationId], registry), undefined,
-        context ? { ...context, phase: "effect" } : undefined);
+      if (caller.kind === "agent") throw new AgentDeploymentRefused("an agent requests a deployment through deploy_exact_sha");
     };
     authorize();
     const service = selfUpdateService();
@@ -206,6 +205,9 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
     // entry points. Its Error constructor can belong to a different bundle.
     if (error && typeof error === "object" && "code" in error && error.code === "deploy_not_admitted") {
       return NextResponse.json({ error: "Deployment was not admitted; this request key is permanently closed. A new key is permitted.", code: "deploy_not_admitted", outcome: "not-executed", evidence: "not-admitted", retryable: false, nextAction: "new-request-permitted" }, { status: 409 });
+    }
+    if (error instanceof AgentDeploymentRefused) {
+      return NextResponse.json({ error: error.message, code: "deploy_caller_not_designated" }, { status: 403 });
     }
     if (error instanceof ProactiveExecutionFenced) return NextResponse.json({ error: error.message }, { status: 403 });
     if (error instanceof DeploymentRuntimeUnavailableError) {
