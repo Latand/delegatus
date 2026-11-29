@@ -1239,7 +1239,7 @@ test("workspace callers read a durable check through the MCP fence and HTTP rout
     expect(await call(successor, { ...read, cursor: 16 })).toMatchObject({ ok: true, ...binding, nextCursor: null, result: { evidence: evidence.slice(16) } });
     const denied = await call(foreign);
     expect(denied).toMatchObject({ ok: false, code: "workspace_forbidden", retryable: false });
-    expect(denied?.receiptId).toBeUndefined();
+    expect(denied).not.toHaveProperty("receiptId");
     const foreignHttp = await direct(foreign);
     expect(foreignHttp.status).toBe(403);
     const foreignBody = await foreignHttp.json();
@@ -1277,7 +1277,7 @@ test("workspace callers read a durable check through the MCP fence and HTTP rout
     const revoked = await call(origin);
     afterRoute = undefined;
     expect(revoked).toMatchObject({ ok: false, code: "workspace_forbidden" });
-    expect(revoked?.result).toBeUndefined();
+    expect(revoked).not.toHaveProperty("result");
     expect((await direct(origin)).status).toBe(403);
     team.putWorkspaceMember(workspace.id, member.id, "member", owner.id, at);
     expect(await call(origin)).toMatchObject({ ok: true, ...binding });
@@ -1286,7 +1286,7 @@ test("workspace callers read a durable check through the MCP fence and HTTP rout
     const settledAfterRead = await call(successor, { ...read, cursor: 16 });
     afterRoute = undefined;
     expect(settledAfterRead).toMatchObject({ ok: false, code: "workspace_forbidden" });
-    expect(settledAfterRead?.result).toBeUndefined();
+    expect(settledAfterRead).not.toHaveProperty("result");
     expect(await call(successor, { ...read, cursor: 16 })).toMatchObject({ ok: false });
     expect((await direct(successor)).status).toBe(403);
     expect(await call(origin)).toMatchObject({ ok: true, ...binding });
