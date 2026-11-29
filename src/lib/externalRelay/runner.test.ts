@@ -3839,8 +3839,11 @@ for (const worker of [false, true]) test(`owner ${seam} failure keeps its runtim
     }
     const record = readAnswerRecord(paired.id, "target_1", requestId);
     expect(record).toMatchObject({ diagnostic: { source: "observation", message: expect.stringContaining(reason) } });
-    expect(completion).toMatchObject({ outcome: "answered", answer: { action: "reply", text: "Your request could not be completed. Please try again." } });
+    const text = seam === "continuation-receipt" ? "The agent session could not start." : "Your request could not be completed. Please try again.";
+    const expected = { outcome: "answered", answer: { action: "reply", text, reply_to: request.input.respond_to } };
+    expect(completion).toMatchObject(expected);
     expect(completions).toHaveLength(1);
+    expect(completions).toMatchObject([expected]);
     expect(JSON.stringify(journal)).toContain(requestId);
     expect(JSON.stringify(journal)).toContain(reason);
     for (const surface of [completion, record, journal, completions]) {

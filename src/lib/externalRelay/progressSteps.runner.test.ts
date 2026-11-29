@@ -12,7 +12,7 @@ import { updateRelayStore, type PairedRelay } from "./store";
 import { startTestRelay } from "./testRelay";
 import { observeOwnerTurn, type OwnerTurnObservation } from "./ownerRun";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
-import type { AgentRegistry } from "@/lib/agent/registry";
+import { AgentRegistry } from "@/lib/agent/registry";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-steps-"));
 process.env.LLV_STATE_DIR = path.join(root, "state");
@@ -55,24 +55,44 @@ function checkSteps(beats: Beat[]) {
 
 test("owner observation reads current tools and final boundaries only with steps enabled", async () => {
   const file = path.join(root, "owner.jsonl");
-  const conversation = spyOn({ read: () => null as ReturnType<AgentRegistry["conversation"]> }, "read");
-  conversation.mockReturnValue({ engine: "codex", generations: [{ path: file }] } as ReturnType<AgentRegistry["conversation"]>);
-  const sources = {
-    registry: () => ({ spawnReceiptForClientAttempt: () => ({ state: "completed", conversationId: "conversation_progress", launchId: "launch_progress", artifactPath: file }),
-      readOnlySnapshot: () => ({ heldDeliveries: {} }), conversation }),
-    now: Date.now,
-    liveness: async () => [{ reason: "host_alive_turn_active", lastRecordAt: new Date().toISOString() }],
-  } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
-  const turn = { clientAttemptId: "relay-owner-progress", claimedAt: new Date(0).toISOString() };
-  fs.writeFileSync(file, JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "board", name: "mcp__viewer__get_task", arguments: "private content" } }) + "\n");
-  const off = await observeOwnerTurn(turn, sources);
-  expect(off.currentTool).toBeUndefined(); expect(conversation).not.toHaveBeenCalled();
-  expect(await observeOwnerTurn(turn, sources, true)).toMatchObject({ state: "running", currentTool: "mcp__viewer__get_task", writingAnswer: false });
-  fs.appendFileSync(file, JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "board", output: "private content" } }) + "\n");
-  expect(await observeOwnerTurn(turn, sources, true)).toMatchObject({ currentTool: null });
-  fs.appendFileSync(file, JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ text: "private content" }] } }) + "\n");
-  const final = await observeOwnerTurn(turn, sources, true);
-  expect(final.writingAnswer).toBe(true); expect(JSON.stringify(final)).not.toContain("private content");
+  const registry = new AgentRegistry(path.join(root, "observation-registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const at = "2026-11-01T12:00:00.000Z";
+  const clientAttemptId = "relay-owner-progress";
+  const conversation = spyOn(registry, "conversation");
+  try {
+    fs.writeFileSync(file, JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "board", name: "mcp__viewer__get_task", arguments: "private content" } }) + "\n");
+    const begun = registry.beginSpawnRequest({ engine: "codex", cwd: root, transport: "structured", clientAttemptId,
+      launchProfile: { title: "Observe relay progress fixture" } });
+    if (begun.kind !== "created") throw new Error("progress spawn fixture unavailable");
+    const { conversationId, launchId } = begun.receipt;
+    const key = { engine: "codex" as const, sessionId: "progress-session" };
+    const entry = { key, artifactPath: file, cwd: root, accountId: null,
+      claimEpoch: 0, status: "idle" as const, host: null, structuredHost: null, claimOwner: null, pendingAction: null };
+    expect(registry.stageStructuredSpawn(launchId, entry).kind).toBe("settled");
+    registry.completeSpawn(launchId, entry);
+    conversation.mockClear();
+    const sources: Pick<SeatTickSources, "registry" | "liveness" | "now"> = {
+      registry: () => registry,
+      now: () => Date.parse(at),
+      liveness: async () => [{
+        conversationId, transcriptPath: file, project: "fixture", engine: "codex", title: "Progress fixture",
+        lastRecordAt: at, turnState: "busy", host: { state: "alive", kind: "structured", pid: null },
+        lifecycle: "running", reason: "host_alive_turn_active", silentForMs: 0, stalledForMs: null,
+        pipeline: null, evidenceSource: "transcript",
+      }],
+    };
+    const turn = { clientAttemptId, claimedAt: at };
+    const off = await observeOwnerTurn(turn, sources);
+    expect(off.currentTool).toBeUndefined(); expect(conversation).not.toHaveBeenCalled();
+    expect(await observeOwnerTurn(turn, sources, true)).toMatchObject({ state: "running", currentTool: "mcp__viewer__get_task", writingAnswer: false });
+    fs.appendFileSync(file, JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "board", output: "private content" } }) + "\n");
+    expect(await observeOwnerTurn(turn, sources, true)).toMatchObject({ currentTool: null });
+    fs.appendFileSync(file, JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ text: "private content" }] } }) + "\n");
+    const final = await observeOwnerTurn(turn, sources, true);
+    expect(final.writingAnswer).toBe(true); expect(JSON.stringify(final)).not.toContain("private content");
+  } finally {
+    conversation.mockRestore(); registry.close();
+  }
 });
 
 test("record owner heartbeats through the real runner, with every step and a regular null beat", async () => {
