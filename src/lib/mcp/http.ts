@@ -225,6 +225,13 @@ export async function handleMcpHttpRequest(request: NextRequest): Promise<Respon
     return refusal(400, -32700, "Parse error: the request body is not JSON.");
   }
   const messages = jsonRpcMessages(body);
+  if (messages.length > 1 && messages.some(message => {
+    if (message.method !== "tools/call") return false;
+    const params = message.params as { name?: unknown; arguments?: { action?: unknown } } | undefined;
+    return params?.name === "recorded_check" && params.arguments?.action === "read";
+  })) {
+    return refusal(400, -32600, "recorded_check receipt reads must be sent outside a JSON-RPC batch.");
+  }
   const connectionId = request.headers.get(CONNECTION_HEADER) ?? "";
   if (connectionId && !CONNECTION_PATTERN.test(connectionId)) {
     return refusal(400, -32600, "The MCP connection identifier is malformed.");

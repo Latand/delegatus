@@ -344,31 +344,32 @@ test.each([
   expect(git(batch.read().work, ["symbolic-ref", "--short", "HEAD"])).toBe(batch.read().branch);
 }, 30_000);
 
-test("PR removal keeps the reviewed regression test when its author is healthy", async () => {
+
+test("batch gate samples fresh native main for every candidate after removal", async () => {
   const f = fixture();
-  f.seed("adder.js", "exports.add = (a, b) => a + b;\n");
-  const source = f.addPr(12, "adder.js", "exports.add = (a, b) => a - b;\n");
-  const detector = f.addPr(13, "adder.test.ts", [
-    "const { add } = require('./adder');",
-    "const { test, expect } = require('bun:test');",
-    "test('adds', () => expect(add(5, 3)).toBe(8));",
-    "",
-  ].join("\n"));
-  const runner: CommandRunner = async (cwd, args, env) => {
-    if (args[0] === "git" && args[1] === "bisect") {
-      return commandRunner(cwd, args, env);
-    }
+  f.seed("existing.test.ts", "baseline test version");
+  const a = f.addPr(12, "good.txt", "good");
+  const b = f.addPr(13, "bad.txt", "bad");
+  const c = f.addPr(14, "existing.test.ts", "candidate test version");
+  let baselineRuns = 0, validatedRemainder = false;
+  const runner: CommandRunner = async (cwd, args) => {
     if (args[2] === "bun" && args[3] === "test") {
-      return commandRunner(cwd, args.slice(2), env);
+      const file = args[4]!.replace(/^\.\//, "");
+      const native = readFileSync(join(cwd, file), "utf8") === "baseline test version";
+      if (native) baselineRuns++;
+      else if (!existsSync(join(cwd, "bad.txt"))) validatedRemainder = true;
+      return testResult(file, native || !existsSync(join(cwd, "bad.txt")) ? ["pre-existing"] : ["pre-existing", "regression"],
+        native || !existsSync(join(cwd, "bad.txt")) ? ["regression"] : []);
     }
-    return { code: 0, output: "" };
+    return successfulCommand(args);
   };
   const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), runner, f.gh);
-  const built = await batch.build(`12@${source},13@${detector}`);
+  await batch.build(`12@${a},13@${b},14@${c}`);
   const state = await batch.gate();
-  expect(state.rows.map((row) => row.status)).toEqual(["clean", "clean"]);
-  expect(state.gated).toBeNull();
-  expect(existsSync(join(state.work, "adder.test.ts"))).toBe(true);
-  expect(git(state.work, ["show", `${state.tip}:adder.js`])).toContain("a - b");
-  expect(built.gated).toBeNull();
+  expect(state.rows.map(row => row.status)).toEqual(["clean", "culprit", "clean"]);
+  expect(baselineRuns).toBeGreaterThan(1);
+  expect(validatedRemainder).toBeTrue();
+  expect(state.gated?.tip).toBe(state.tip);
+  expect(state.rows[1]!.head).toBe(b);
+  expect(git(f.repo, ["ls-remote", "origin", "refs/heads/topic-13"]).split(/\s/)[0]).toBe(b);
 });

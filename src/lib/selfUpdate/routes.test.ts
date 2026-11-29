@@ -27,6 +27,7 @@ import { GreenReader, type GreenVerdict } from "./green";
 import { buildEnv } from "./env";
 import { checkForUpdate, readRevision, runGit } from "./git";
 import { launcherControlFile, readLauncherRecord, requestRestart } from "./launcher";
+import { releaseDirFor } from "./release";
 import { deploymentsEnabled, detectMode } from "./mode";
 import { readStartIdentity, sameProcess } from "./pid";
 import { getEvents, getSnapshot, getStepLog, postAuto, postCheck, postRestart, postUpdate, postInstallAction } from "./routes";
@@ -741,6 +742,188 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     await wait(() => existsSync(readLauncherRecord(h.recordFile)!.requestFile));
   }
 
+  test.each(["settles", "times out", "appears at final dispatch"] as const)("a checkout update holds fresh stage reservations while the original setup %s", async outcome => {
+    const h = harness({ relaunch: outcome !== "appears at final dispatch", holdBuild: true });
+    const sawSetup = Promise.withResolvers<void>();
+    let pending = outcome !== "appears at final dispatch";
+    let blockerReads = 0;
+    const clock = spyOn(performance, "now");
+    const drainFile = join(h.deps.dir, "auto-drain.json");
+    h.deps.quiet = { runtimeSnapshot: async () => ({ sessions: [] }), pipelines: () => [], presence: () => [],
+      launchSetupBlocker: () => {
+        if (!existsSync(drainFile)) return null;
+        blockerReads++;
+        if (pending && outcome === "times out") clock.mockReturnValueOnce(performance.now() + 60_001);
+        sawSetup.resolve();
+        return outcome === "appears at final dispatch" ? blockerReads >= 3 ? "stage-launch" : null : pending ? "stage-launch" : null;
+      } };
+    setSelfUpdateServiceForTests(h.service);
+    const record = readLauncherRecord(h.recordFile)!;
+    const priorPointer = existsSync(record.releasePointer) ? readFileSync(record.releasePointer, "utf8") : null;
+    try {
+      await postCheck(post("/check"));
+      await until(snapshot => snapshot.check.state === "update-available");
+      expect((await updatePost(post("/update", { key: "wait-for-stage-setup" }))).status).toBe(202);
+      await until(() => h.releaseBuild !== null);
+      h.releaseBuild!(); h.releaseBuild = null;
+      await sawSetup.promise;
+      expect(existsSync(record.requestFile)).toBe(false);
+      if (outcome === "times out" || outcome === "appears at final dispatch") {
+        const applyFile = join(h.deps.dir, "apply.json");
+        await until(() => JSON.parse(readFileSync(applyFile, "utf8")).state === "failed");
+        expect(JSON.parse(readFileSync(applyFile, "utf8")).detail).toContain("launch stage-launch");
+        expect(existsSync(record.requestFile)).toBe(false);
+        expect(existsSync(drainFile)).toBe(false);
+        if (priorPointer === null) expect(existsSync(record.releasePointer)).toBe(false);
+        else expect(readFileSync(record.releasePointer, "utf8")).toBe(priorPointer);
+      } else {
+        const intent = JSON.parse(readFileSync(join(h.deps.dir, "apply.json"), "utf8"));
+        expect(intent.state).toBe("ready");
+        expect(JSON.parse(readFileSync(drainFile, "utf8"))).toMatchObject({ id: intent.requestId });
+        pending = false;
+        await until(() => existsSync(record.requestFile));
+        expect(JSON.parse(readFileSync(record.requestFile, "utf8"))).toMatchObject({ requestId: intent.requestId, role: "relaunch" });
+      }
+    } finally { clock.mockRestore(); pending = false; h.releaseBuild?.(); h.service.stop(); }
+  });
+
+  test("a manual restart launch refusal settles its building apply and admits the next attempt", async () => {
+    const h = harness();
+    const record = readLauncherRecord(h.recordFile)!;
+    h.deps.bun = join(h.deps.dir, "bun-fixture");
+    mkdirSync(h.deps.dir, { recursive: true });
+    writeFileSync(h.deps.bun, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    const candidate = releaseDirFor(record.releasesDir, tipSha);
+    await git(checkout, "fetch", "origin");
+    const added = await runGit(["worktree", "add", "--detach", candidate, tipSha], checkout);
+    if (added.code !== 0) throw new Error(added.stderr);
+    mkdirSync(join(candidate, ".next"), { recursive: true });
+    writeFileSync(join(candidate, ".next", "BUILD_ID"), "fixture\n");
+    mkdirSync(join(candidate, "bin"), { recursive: true });
+    writeFileSync(join(candidate, "bin", "cli.mjs"), 'process.stdout.write("fixture\\n");\n');
+    writeFileSync(record.releasePointer, JSON.stringify({ sha: tipSha, dir: candidate, checkoutHead: firstSha }));
+    let restartRuns = 0;
+    h.deps.install = { action: () => ({ id: "restart-service", button: true, unit: "fixture.service" }),
+      run: () => { restartRuns++; }, entry: () => join(checkout, "bin", "cli.mjs"), unit: () => "fixture.service" };
+    const clock = spyOn(performance, "now");
+    let pending = true;
+    h.deps.quiet = { runtimeSnapshot: async () => ({ sessions: [] }), pipelines: () => [], presence: () => [],
+      launchSetupBlocker: () => {
+        if (pending) clock.mockReturnValueOnce(performance.now() + 60_001);
+        return pending ? "manual-restart-launch" : null;
+      } };
+    h.service.stop(); h.service = new SelfUpdateService(h.deps); setSelfUpdateServiceForTests(h.service);
+    const drainFile = join(h.deps.dir, "auto-drain.json");
+    try {
+      const refused = await postInstallAction(post("/install-action"));
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({ error: expect.stringContaining("manual-restart-launch") });
+      const failed = JSON.parse(readFileSync(join(h.deps.dir, "apply.json"), "utf8"));
+      expect(failed).toMatchObject({ state: "failed", externalRestart: true, detail: expect.stringContaining("manual-restart-launch") });
+      expect(existsSync(record.requestFile)).toBe(false);
+      expect(restartRuns).toBe(0);
+      expect(existsSync(drainFile)).toBe(false);
+      expect(existsSync(record.releasePointer)).toBe(false);
+
+      pending = false;
+      expect(await h.service.performInstallAction()).toMatchObject({ ok: true });
+      expect(restartRuns).toBe(1);
+      expect(JSON.parse(readFileSync(join(h.deps.dir, "apply.json"), "utf8"))).toMatchObject({ state: "switching", externalRestart: true });
+    } finally { clock.mockRestore(); pending = false; h.service.stop(); }
+  });
+
+  test("a late launch refusal preserves a newer apply and its drain", async () => {
+    const h = harness({ relaunch: false, holdBuild: true });
+    const drainFile = join(h.deps.dir, "auto-drain.json");
+    const applyFile = join(h.deps.dir, "apply.json");
+    let blockerReads = 0;
+    h.deps.quiet = { runtimeSnapshot: async () => ({ sessions: [] }), pipelines: () => [], presence: () => [],
+      launchSetupBlocker: () => existsSync(drainFile) && ++blockerReads >= 3 ? "stage-launch" : null };
+    const internals = h.service as unknown as {
+      apply: { current: Record<string, unknown> | null };
+      failApply(error: unknown): void;
+    };
+    const originalFail = internals.failApply.bind(h.service);
+    internals.failApply = error => {
+      if (error instanceof Error && error.message.includes("launch stage-launch")) {
+        const newer = { ...internals.apply.current!, requestId: "newer-stage-apply" };
+        internals.apply.current = newer;
+        writeFileSync(applyFile, JSON.stringify(newer));
+        writeFileSync(drainFile, JSON.stringify({ id: "newer-stage-apply", target: tipSha,
+          since: new Date().toISOString(), until: Date.now() + 60_000 }));
+      }
+      originalFail(error);
+    };
+    setSelfUpdateServiceForTests(h.service);
+    try {
+      await postCheck(post("/check"));
+      await until(snapshot => snapshot.check.state === "update-available");
+      expect((await updatePost(post("/update", { key: "newer-apply-survives-launch-refusal" }))).status).toBe(202);
+      await until(() => h.releaseBuild !== null);
+      h.releaseBuild!(); h.releaseBuild = null;
+      await until(() => JSON.parse(readFileSync(applyFile, "utf8")).requestId === "newer-stage-apply");
+      expect(JSON.parse(readFileSync(applyFile, "utf8"))).toMatchObject({ requestId: "newer-stage-apply", state: "ready" });
+      expect(JSON.parse(readFileSync(drainFile, "utf8")).id).toBe("newer-stage-apply");
+      expect(JSON.parse(readFileSync(readLauncherRecord(h.recordFile)!.releasePointer, "utf8")).sha).toBe(tipSha);
+    } finally { h.releaseBuild?.(); h.service.stop(); }
+  });
+
+  test.each(["optional-red", "empty-required-optional-red", "required-red", "unreadable-protection", "ruleset-required-red", "ruleset-required-green", "malformed-protection", "set-less-protection", "null-protection", "unreadable-rules"] as const)("manual checkout Update uses required CI on the equal-tree PR head: %s", async scenario => {
+    const h = harness({ relaunch: true, remote: "https://github.com/example/project.git" });
+    const head = "a".repeat(40), tree = "b".repeat(40);
+    const target = { sha: tipSha, short: tipSha.slice(0, 7), version: "1.0.1", date: "" };
+    const checkReads: string[] = [];
+    let builds = 0;
+    h.deps.check = async () => ({ ok: true, installed: { ...target, sha: firstSha, short: firstSha.slice(0, 7) }, available: target,
+      relation: "behind", ahead: 0, behind: 1, delta: null });
+    h.deps.createRunner = () => ({ state: idleUpdate(["fetch", "install", "build", "ready"]), restore() {}, logPath: () => "",
+      async start() { builds++; }, async retry() { throw new Error("unexpected retry"); } });
+    h.deps.green = new GreenReader({ now: () => 1000, treeOf: async () => tree, fetch: (async input => {
+      const url = String(input);
+      if (url.includes("/pulls")) return Response.json([{ merged_at: "2026-01-01", merge_commit_sha: tipSha, base: { ref: "main" }, head: { sha: head } }]);
+      // The ruleset-only branch confirms its requirement through the active
+      // rules; classic protection is protected and requires nothing.
+      if (url.includes("/rules/branches/")) return scenario === "unreadable-rules" ? new Response(null, { status: 403 })
+        : Response.json(scenario.startsWith("ruleset-required") ? [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "typecheck", integration_id: 15368 }] } }] : []);
+      if (url.includes("/branches/")) return scenario === "unreadable-protection" ? new Response(null, { status: 403 })
+        : scenario === "empty-required-optional-red" ? Response.json({ protected: false })
+        : scenario === "malformed-protection" ? Response.json({ protected: true, protection: { required_status_checks: "unreadable" } })
+        : scenario === "set-less-protection" ? Response.json({ protected: true, protection: { required_status_checks: { enforcement_level: "everyone" } } })
+        : scenario === "null-protection" ? Response.json({ protected: false, protection: null })
+        : scenario.startsWith("ruleset-required") ? Response.json({ protected: true, protection: { required_status_checks: { contexts: [], checks: [] } } })
+        : Response.json({ protected: true, protection: { required_status_checks: { checks: [{ context: "typecheck", app_id: 15368 }] } } });
+      if (url.includes("/statuses")) return Response.json([]);
+      if (url.includes("/check-runs")) {
+        checkReads.push(url);
+        return Response.json({ check_runs: [
+          { name: "Windows (native)", status: "completed", conclusion: "failure", app: { id: 15368 } },
+          { name: "typecheck", status: "completed", conclusion: ["required-red", "ruleset-required-red", "malformed-protection"].includes(scenario) ? "failure" : "success", app: { id: 15368 } },
+          { name: "Minimum macOS SQLite", status: "completed", conclusion: "failure", app: { id: 15368 } },
+        ] });
+      }
+      return Response.json({ commit: { tree: { sha: tree } } });
+    }) as typeof fetch });
+    h.service.stop(); h.service = new SelfUpdateService(h.deps); setSelfUpdateServiceForTests(h.service);
+    try {
+      await h.service.check();
+      const response = await postUpdate(post("/update", { key: "manual-required-ci" }));
+      const body = await response.json();
+      expect(checkReads).toEqual([`https://api.github.com/repos/example/project/commits/${head}/check-runs?per_page=100`]);
+      if (["optional-red", "empty-required-optional-red", "ruleset-required-green"].includes(scenario)) {
+        expect(response.status).toBe(202);
+        expect(body.optionalCheckFailures).toEqual(["Minimum macOS SQLite", "Windows (native)"]);
+        expect(builds).toBe(1);
+      } else {
+        expect(response.status).toBe(409);
+        expect(body).toMatchObject(["required-red", "ruleset-required-red"].includes(scenario)
+          ? { code: "deployment-refused", detail: "red", green: { state: "red", checks: ["typecheck"] } }
+          : { code: "deployment-refused", detail: "unknown", green: { state: "unknown" } });
+        expect(builds).toBe(0);
+        expect(existsSync(join(h.deps.dir, "apply.json"))).toBe(false);
+      }
+    } finally { h.service.stop(); }
+  });
+
   test("exact admission reports target CI pending and retries while the equal-tree PR head remains red", async () => {
     const h = harness({ relaunch: true, holdBuild: true });
     const head = "a".repeat(40), tree = "b".repeat(40);
@@ -752,7 +935,8 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
           { id: 12, name: "runtime-gate", status: green ? "completed" : "in_progress", conclusion: green ? "success" : null, app: { id: 15368 } },
           { id: 13, name: "build", status: "in_progress", conclusion: null, app: { id: 15368 } },
         ] : [{ name: "Minimum macOS SQLite", status: "completed", conclusion: "failure", app: { id: 15368 } }] }
-        : url.includes("/statuses") ? [] : url.includes("/branches/") ? { protected: true, protection: { required_status_checks: { checks: [{ context: "runtime-gate", app_id: 15368 }] } } }
+        : url.includes("/statuses") ? [] : url.includes("/rules/branches/") ? []
+        : url.includes("/branches/") ? { protected: true, protection: { required_status_checks: { checks: [{ context: "runtime-gate", app_id: 15368 }] } } }
         : { commit: { tree: { sha: tree } } };
       return Response.json(body);
     }) as typeof fetch });
@@ -2004,7 +2188,7 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     expect(existsSync(record.releasePointer)).toBe(false);
     const result = await h.service.startUpdate("legacy-prerequisite-build");
     expect(result).toMatchObject(verdict === "green" ? { ok: true } : { ok: false, code: "deployment-refused", detail: verdict });
-    expect(reads).toEqual([[h.deps.remote, h.deps.branch, target.sha, checkout]]);
+    expect(reads).toEqual([[h.deps.remote, h.deps.branch, target.sha, checkout, undefined, true, "manual-update"]]);
     expect(builds).toBe(verdict === "green" ? 1 : 0);
     await Bun.sleep(10);
   });
@@ -2025,7 +2209,7 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     expect((await h.service.snapshot()).auto?.availability).toBe(legacyToken ? "launcher-upgrade" : "hand-managed");
     const result = await h.service.startUpdate("manual-rebuild");
     expect(result).toMatchObject(verdict === "green" ? { ok: true } : { ok: false, status: 409, code: "deployment-refused", detail: "red" });
-    expect(reads).toEqual([[h.deps.remote, h.deps.branch, target.sha, checkout]]);
+    expect(reads).toEqual([[h.deps.remote, h.deps.branch, target.sha, checkout, undefined, true, "manual-update"]]);
     expect(builds).toBe(verdict === "green" ? 1 : 0);
     await Bun.sleep(10);
   });
@@ -2302,6 +2486,8 @@ for (const operation of ["update", "retry", "deploy", "rebuild"] as const) test.
   const update = operation === "retry" ? { ...idleUpdate(["fetch", "install", "ready"]), state: "failed", target: tipSha, targetVersion: target.version } : null;
   writeFileSync(join(dir, "state.json"), JSON.stringify({ slice: { ...initialCheck(), installed: operation === "rebuild" ? target : null, available: operation === "rebuild" ? null : target, check: { ...initialCheck().check, state: operation === "rebuild" ? "up-to-date" : "update-available", relation: operation === "rebuild" ? "equal" : "behind" } }, update }));
   const tree = await git(work, "rev-parse", `${targetSha}^{tree}`);
+  // The branch requires `test`, so a red `test` refuses the manual operations and the exact deploy alike.
+  const requiredTest = { protected: true, protection: { required_status_checks: { checks: [{ context: "test", app_id: null }] } } };
   const reader = new GreenReader({ now: Date.now, treeOf: async (directory, sha) => {
     const result = await runGit(["rev-parse", "--verify", `${sha}^{tree}`], directory);
     if (result.code !== 0) throw new Error("target tree is unreadable"); return result.stdout.trim();
@@ -2309,7 +2495,7 @@ for (const operation of ["update", "retry", "deploy", "rebuild"] as const) test.
     const url = String(input);
     return Response.json(url.includes("/pulls") ? [{ merged_at: "2026-01-01", merge_commit_sha: targetSha, base: { ref: "main" }, head: { sha: targetSha } }]
       : url.includes("/check-runs") ? { check_runs: [{ name: "test", status: "completed", conclusion: verdict === "green" ? "success" : "failure" }] }
-      : url.includes("/statuses") ? [] : url.includes("/branches/") ? { protected: false } : { commit: { tree: { sha: tree } } });
+      : url.includes("/statuses") ? [] : url.includes("/rules/branches/") ? [] : url.includes("/branches/") ? requiredTest : { commit: { tree: { sha: tree } } });
   }) as typeof fetch });
   const service = new SelfUpdateService(baseDeps(dir, { remote: forge, mode: async () => ({ mode: "package", reason: null, record }), prepareCheckRepo: async () => repo, green: reader }));
   let deliveryReads = 0;
@@ -2355,7 +2541,7 @@ for (const operation of ["update", "retry"] as const) {
     try {
       const result = operation === "update" ? await service.startUpdate("package-update") : await service.retry("package-retry");
       expect(result).toMatchObject(verdict === "green" ? { ok: true } : { ok: false, status: 409, code: "deployment-refused", detail: verdict });
-      expect(reads).toEqual([[deps.remote, deps.branch, target.sha, checkout]]);
+      expect(reads).toEqual([[deps.remote, deps.branch, target.sha, checkout, undefined, true, "manual-update"]]);
       expect(registry.mock.calls.length).toBe(verdict === "green" ? 1 : 0);
       await Bun.sleep(10);
       expect(existsSync(record.releasePointer)).toBe(false);

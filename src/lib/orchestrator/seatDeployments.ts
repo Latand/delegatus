@@ -4,6 +4,7 @@ import { statePath } from "@/lib/configDir";
 import { readJsonCache, writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransaction } from "@/lib/state/fileTransaction";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { DEPLOYER_GRANT_TTL_MS, deployerLauncherFrom, type DeployerLauncher } from "./deployerGrant";
 
 /**
  * Which seat started which deployment (#2063).
@@ -23,14 +24,16 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
 export interface SeatDeploymentRecord {
   deploymentId: string;
-  /** The seat conversation whose `deploy_exact_sha` call started it. */
+  /** The conversation whose `deploy_exact_sha` call started or joined it. */
   conversationId: string;
-  /** The seat's project, null when the seat record names none. */
+  /** The caller's project, null when a legacy seat record names none. */
   project: string | null;
   revision: string;
   requestedAt: string;
   idempotencyKey?: string;
-  /** Every seat request key that joined this deployment. */
+  launchId?: string;
+  grantedBy?: DeployerLauncher;
+  /** Every request key for this caller that joined the deployment. */
   idempotencyKeys?: string[];
 }
 
@@ -67,6 +70,9 @@ function isRecord(value: unknown): value is SeatDeploymentRecord {
     && (row.project === null || typeof row.project === "string")
     && typeof row.revision === "string"
     && typeof row.requestedAt === "string"
+    && (row.launchId === undefined
+      ? row.grantedBy === undefined
+      : typeof row.launchId === "string" && row.launchId.length > 0 && deployerLauncherFrom(row.grantedBy) !== null)
     && (row.idempotencyKeys === undefined || Array.isArray(row.idempotencyKeys)
       && row.idempotencyKeys.every(key => typeof key === "string" && key.length > 0));
 }
@@ -89,14 +95,16 @@ export async function recordSeatDeployment(record: SeatDeploymentRecord, assertC
 /** The caller holds this file's transaction. */
 function writeRecord(filePath: string, record: SeatDeploymentRecord): void {
   const previous = readRecords(filePath);
-  const existing = previous.find(row => row.deploymentId === record.deploymentId);
-  if (existing && existing.conversationId !== record.conversationId) throw new Error("deployment is attributed to another seat");
+  const existing = previous.find(row => row.deploymentId === record.deploymentId && row.launchId === record.launchId);
+  if (existing && existing.conversationId !== record.conversationId) {
+    throw new Error(record.launchId ? "deployment is attributed to another launch caller" : "deployment is attributed to another seat");
+  }
   const requestKeys = new Set([
     ...(existing?.idempotencyKeys ?? (existing?.idempotencyKey ? [existing.idempotencyKey] : [])),
     ...(record.idempotencyKeys ?? []),
     ...(record.idempotencyKey ? [record.idempotencyKey] : []),
   ]);
-  const rows = previous.filter((row) => row.deploymentId !== record.deploymentId);
+  const rows = previous.filter(row => row !== existing);
   rows.push({ ...existing, ...record, idempotencyKeys: [...requestKeys] });
   const pending = readPending(filePath).filter(row => row.idempotencyKey !== record.idempotencyKey);
   const file: SeatDeploymentFile = { schemaVersion: 1, deployments: rows.slice(-SEAT_DEPLOYMENTS_LIMIT), pending };
@@ -120,9 +128,9 @@ export async function recordSeatDeploymentAdmission(idempotencyKey: string, rece
   });
 }
 
-/** The deployments one seat conversation started, oldest first. */
-export function seatDeploymentsFor(conversationId: string): SeatDeploymentRecord[] {
-  return readRecords(seatDeploymentsFile()).filter((row) => row.conversationId === conversationId);
+/** Deployment attribution for a seat, or for a specific deployer launch. */
+export function seatDeploymentsFor(conversationId: string, launchId?: string): SeatDeploymentRecord[] {
+  return readRecords(seatDeploymentsFile()).filter(row => row.conversationId === conversationId && row.launchId === launchId);
 }
 
 /** Resolve a request key already attached to an admitted deployment. */
@@ -144,17 +152,28 @@ export async function beginSeatDeployment(record: PendingSeatDeployment, assertC
   await seatDeploymentTransaction(filePath, "the seat deployment record is busy", () => {
     assertCaller?.();
     const deployments = readRecords(filePath);
-    const pending = readPending(filePath);
+    const now = Date.now();
+    const storedPending = readPending(filePath);
+    const pending = storedPending.filter(row => row.launchId === undefined
+      || Number.isFinite(Date.parse(row.requestedAt)) && now - Date.parse(row.requestedAt) < DEPLOYER_GRANT_TTL_MS);
+    if (pending.length !== storedPending.length) {
+      writeJsonDurably(filePath, { schemaVersion: 1, deployments, pending });
+    }
     const previous = [...deployments, ...pending].find(row => row.idempotencyKey === record.idempotencyKey
       || "idempotencyKeys" in row && row.idempotencyKeys?.includes(record.idempotencyKey));
     if (previous) {
       const sameRevision = previous.revision === record.revision
         || "deploymentId" in previous && previous.revision.startsWith(record.revision);
-      if (previous.conversationId !== record.conversationId || !sameRevision
-        || previous.project !== record.project) throw new Error("deployment request key is already attributed to another request");
+      if (previous.conversationId !== record.conversationId || previous.launchId !== record.launchId
+        || !sameRevision || previous.project !== record.project) throw new Error("deployment request key is already attributed to another request");
       return;
     }
-    if (pending.length >= SEAT_DEPLOYMENTS_LIMIT) throw new Error("pending seat deployment attribution is full");
+    const pendingForCaller = pending.filter(row => (row.launchId !== undefined) === (record.launchId !== undefined)).length;
+    if (pendingForCaller >= SEAT_DEPLOYMENTS_LIMIT) {
+      throw new Error(record.launchId === undefined
+        ? "pending seat deployment attribution is full"
+        : "pending deployer deployment attribution is full");
+    }
     pending.push(record);
     writeJsonDurably(filePath, { schemaVersion: 1, deployments, pending });
   });
@@ -182,7 +201,7 @@ export async function recoverSeatDeploymentRequests(
   lookup: (key: string) => Promise<ViewerDeploymentStatus | null> = findSeatDeploymentByKey,
   record: (row: SeatDeploymentRecord) => void | Promise<void> = recordSeatDeployment,
 ): Promise<void> {
-  for (const pending of readPending(seatDeploymentsFile()).filter(row => row.conversationId === conversationId)) {
+  for (const pending of readPending(seatDeploymentsFile()).filter(row => row.conversationId === conversationId && row.launchId === undefined)) {
     try {
       const status = await lookup(pending.idempotencyKey);
       if (!status || !status.deploymentId || status.idempotencyKey !== pending.idempotencyKey

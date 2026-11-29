@@ -1,13 +1,20 @@
-import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync, existsSync, readFileSync } from "node:fs";
+import { afterAll, afterEach, expect } from "bun:test";
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync, existsSync, readFileSync, copyFileSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { report, git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
 
-const roots: string[] = [];
+import type { TestRun, TestSite } from "./local-gate-tests";
 
-function githubFailedLog(output: string): string {
+export const site = (name: string, file = "example.test.ts"): TestSite => ({ file, suite: "suite", name, kind: "test", occurrence: 0 });
+export const recorded = (failures: TestSite[] = [], passed: TestSite[] = []): TestRun => ({
+  failures, passed, completed: [...new Set([...failures, ...passed].map(test => test.file))], elapsedMs: 0,
+});
+
+export const roots: string[] = [];
+
+export function githubFailedLog(output: string): string {
   return output.split("\n").map((line) => `privacy\tScan\t2026-10-02T08:45:12Z ${line}`).join("\n");
 }
 
@@ -68,6 +75,10 @@ export function fixture() {
   };
   const good: CommandRunner = async (_cwd, args) => successfulCommand(args);
   return { root, repo, get base() { return base; }, views, addPr, seed, gh, good };
+}
+
+export function betweenTestError(result: ReturnType<typeof testResult>, message: string) {
+  return { ...result, code: 1, output: `# Unhandled error between tests\n-------------------------------\nerror: ${message}\n-------------------------------\n 1 error\n` };
 }
 
 export function landingFixture(mode: "green" | "attributed" | "unknown" | "privacy-file" | "behind" | "lost-response" = "green", runOverride?: CommandRunner,
@@ -198,6 +209,26 @@ export function seedTrustedPrivacyFiles(f: ReturnType<typeof fixture>): void {
   }));
 }
 
+/** The scanner's own runtime files: every relative module reachable from its imports and re-exports. */
+function privacyScannerRuntimeFiles(entry = "scripts/privacy-publication-gate.ts", seen = new Set<string>()): string[] {
+  if (seen.has(entry)) return [...seen];
+  seen.add(entry);
+  const source = readFileSync(join(import.meta.dir, "..", entry), "utf8");
+  for (const match of source.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g)) {
+    privacyScannerRuntimeFiles(join(dirname(entry), `${match[1]!}.ts`).replaceAll("\\", "/"), seen);
+  }
+  return [...seen];
+}
+
+export function seedRealTrustedPrivacyFiles(f: ReturnType<typeof fixture>): void {
+  for (const file of [...privacyScannerRuntimeFiles(), "scripts/privacy-known-value-fingerprints.json"]) {
+    mkdirSync(dirname(join(f.repo, file)), { recursive: true });
+    copyFileSync(join(import.meta.dir, "..", file), join(f.repo, file));
+  }
+  f.seed("scripts/privacy-publication-gate.ts", readFileSync(join(f.repo, "scripts/privacy-publication-gate.ts"), "utf8"));
+  symlinkSync(join(import.meta.dir, "../node_modules"), join(f.repo, "node_modules"), "dir");
+}
+
 export function trustedPrivacyRunner(f: ReturnType<typeof fixture>, rejectedIdentity?: string, observed: string[] = [], candidates: string[] = []): CommandRunner {
   return async (cwd, args, env) => {
     if (args[2] === "bun" && args[3] === "scripts/privacy-publication-gate.ts") {
@@ -231,8 +262,29 @@ export function restartBatch(f: ReturnType<typeof landingFixture>, gh = f.batch.
   return new MergeBatch(f.repo, f.batch.stateFile, run, gh, async () => {}, () => FIXED_CARRY_TIME);
 }
 
+export function realBodyPrivacyRunner(results: { code: number; output: string }[] = []): CommandRunner {
+  return async (cwd, args, env) => {
+    if (args[2] === "bun" && args[3] === "scripts/privacy-publication-gate.ts" && args.includes("--paths")) {
+      const result = Bun.spawnSync({
+        cmd: [process.execPath, join(cwd, args[3]!), ...args.slice(4)],
+        cwd,
+        env: { ...process.env, ...env },
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      const scan = { code: result.exitCode ?? 1, output: result.stdout.toString() + result.stderr.toString() };
+      results.push(scan);
+      return scan;
+    }
+    return { code: 0, output: "" };
+  };
+}
+
 export const realTests: CommandRunner = async (cwd, args, env) => args[2] === "bun" && args[3] === "test"
   ? commandRunner(cwd, args.slice(2), env) : successfulCommand(args);
+
+export const limitTest = (expected: number, extra = "") => "const { test, expect } = require('bun:test');\n"
+  + `const { limit } = require('./limit.js');\ntest('limit', () => expect(limit).toBe(${expected}));\n// one\n// two\n// three\n${extra}`;
 
 export function extendPr(f: ReturnType<typeof fixture>, number: number, changes: Record<string, string | null>): string {
   git(f.repo, ["checkout", `topic-${number}`]);
@@ -300,4 +352,10 @@ export function isolateBatchGateLocks() {
     else process.env.LLV_GATE_LOCK_DIR = previous;
     rmSync(directory, { recursive: true, force: true });
   };
+}
+
+export function installMergeBatchFixtures() {
+  const restoreGateLocks = isolateBatchGateLocks();
+  afterEach(cleanupBatchFixtures);
+  afterAll(restoreGateLocks);
 }

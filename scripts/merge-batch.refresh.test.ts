@@ -246,3 +246,57 @@ test("random event sequences merge only a current reviewed membership with a gre
   expect(totals.culprit).toBe(12); expect(totals.main).toBe(24); expect(totals.head).toBe(12);
   expect(totals.publications).toBeGreaterThanOrEqual(24);
 }, 120_000);
+
+test("T4 carried hosted typecheck red runs full local attribution and real TypeScript bisect once", async () => {
+  const compiler = join(import.meta.dir, "../node_modules/typescript/bin/tsc");
+  let fallback = false, types = 0, bisects = 0;
+  const runner: CommandRunner = async (cwd, args, env) => {
+    if (args.includes("tsc")) {
+      types++;
+      return commandRunner(cwd, args.slice(2), { ...(env ?? process.env), PATH: compilerPath });
+    }
+    if (args[0] === "git" && args[1] === "bisect") {
+      bisects++;
+      expect(args.slice(2, 4)).toEqual(["run", process.execPath]);
+      return commandRunner(cwd, args, { ...(env ?? process.env), PATH: compilerPath });
+    }
+    return successfulCommand(args);
+  };
+  const f = landingFixture("green", runner);
+  const compilerPath = compilerShim(f.root, `exec ${shellArgument(process.execPath)} ${shellArgument(compiler)} --noEmit\n`);
+  f.seed("tsconfig.json", JSON.stringify({ compilerOptions: { strict: true, types: [], skipLibCheck: true }, include: ["*.ts"] }));
+  f.seed("contract.ts", "export const requireCount = (value: number) => value;\n");
+  const a = f.addPr(12, "healthy.ts", "export const healthy = true;\n");
+  const b = f.addPr(13, "feature.ts", 'import { requireCount } from "./contract"; requireCount(1);\n');
+  await f.batch.build(`12@${a},13@${b}`); await f.batch.gate();
+  let moved = false;
+  const gh = async (args: string[]) => {
+    if (args[0] === "pr" && args[1] === "view" && args[2] === "99") {
+      if (!moved) {
+        moved = true; f.seed("contract.ts", "export const requireCount = (value: string) => value;\n");
+        return batchView(f, "SUCCESS", "BEHIND");
+      }
+      if (f.batch.read().rows[1]!.status === "clean") return batchView(f, "FAILURE").replaceAll('"privacy"', '"typecheck"');
+    }
+    if (args[0] === "api" && args[1]!.endsWith("branches/main")) return JSON.stringify({ protection: { required_status_checks: { contexts: ["typecheck"] } } });
+    if (args[0] === "api" && args[1]!.endsWith("/protection")) return JSON.stringify({ required_status_checks: { contexts: ["typecheck"], strict: true } });
+    if (args[0] === "run") { fallback = true; return "error TS2345: hosted type mismatch"; }
+    const result = await f.batch.gh(args);
+    return args[0] === "pr" && args[1] === "view" && args[2] === "99" ? result.replaceAll('"privacy"', '"typecheck"') : result;
+  };
+  const state = await restartBatch(f, gh, runner).land();
+  expect(fallback).toBeTrue(); expect(bisects).toBe(1); expect(types).toBe(4);
+  expect(state.rows.map(row => row.status)).toEqual(["merged", "culprit"]);
+  expect(state.rows[1]!.detail).toBe("tsc: first failing batch commit");
+  expect(state.refreshes).toBe(2);
+  expect(state.gated!.carried).toEqual([]);
+  expect(state.validationHistory![0]!.carried).toHaveLength(1);
+}, 30_000);
+
+const shellArgument = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+function compilerShim(root: string, body: string): string {
+  const bin = join(root, "compiler-bin"); mkdirSync(bin);
+  const file = join(bin, "bunx");
+  writeFileSync(file, `#!/bin/sh\n${body}`); chmodSync(file, 0o755);
+  return `${bin}:${process.env.PATH}`;
+}

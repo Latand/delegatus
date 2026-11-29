@@ -1,19 +1,31 @@
-import { expect, test, afterEach } from "bun:test";
-import { writeFileSync, existsSync, readdirSync } from "node:fs";
+import { expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { createHash } from "node:crypto";
-import { attributeBatchTests, compareBatchTests, fileFault, INCOMPLETE_FILE, parseReviewedPrs, batchMessage, touchedTests, noticePrs, git, patchId, MergeBatch, requiredVerdict, nextRefresh, MAX_REQUIRED_CHECK_POLLS, MAX_TEST_CONFIRMATION_RUNS } from "./merge-batch";
-import type { TestRun, TestSite } from "./local-gate-tests";
-import { readWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenance";
+import { tmpdir } from "node:os";
+import { attributeBatchTests, compareBatchTests, fileFault, INCOMPLETE_FILE, parseReviewedPrs, verifyBatchIdentity, git, MAX_TEST_CONFIRMATION_RUNS } from "./merge-batch";
+import type { TestSite } from "./local-gate-tests";
 import * as merger from "./merge-batch";
-import { cleanupBatchFixtures, fixture, successfulCommand } from "./merge-batch.fixture";
+import { recorded, site } from "./merge-batch.fixture";
 
-afterEach(cleanupBatchFixtures);
-
-const site = (name: string, file = "example.test.ts"): TestSite => ({ file, suite: "suite", name, kind: "test", occurrence: 0 });
-
-const recorded = (failures: TestSite[] = [], passed: TestSite[] = []): TestRun => ({
-  failures, passed, completed: [...new Set([...failures, ...passed].map(test => test.file))], elapsedMs: 0,
+test("a privacy-policy repository accepts the stage owner identity and refuses personal mailboxes", () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-batch-stage-identity-"));
+  try {
+    git(root, ["init", "-q"]);
+    writeFileSync(join(root, "package.json"), JSON.stringify({ scripts: { "privacy:check": "bun scripts/privacy-publication-gate.ts" } }));
+    const receipt = join(root, "stage-receipt"); mkdirSync(receipt);
+    const mailbox = (local: string, host: string) => [local, host].join("@");
+    const owner = mailbox("142857+fixture-owner", "users.noreply.github.com");
+    const personal = mailbox("fixture-owner", "example.invalid");
+    const machine = mailbox("noreply", "fixture.invalid");
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "missing-global"),
+      GIT_AUTHOR_NAME: "Fixture Owner", GIT_AUTHOR_EMAIL: owner, GIT_COMMITTER_NAME: "Fixture Owner", GIT_COMMITTER_EMAIL: owner,
+      LLV_STAGE_GIT_RECEIPT: receipt };
+    expect(() => verifyBatchIdentity(root, env)).not.toThrow();
+    expect(() => verifyBatchIdentity(root, { ...env, GIT_AUTHOR_EMAIL: personal,
+      GIT_COMMITTER_EMAIL: personal })).toThrow("verified stage owner's GitHub noreply identity");
+    expect(() => verifyBatchIdentity(root, { ...env, LLV_STAGE_GIT_RECEIPT: undefined,
+      GIT_AUTHOR_EMAIL: machine, GIT_COMMITTER_EMAIL: machine })).not.toThrow();
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("batch comparison permits pre-existing failures and judges new tests on the candidate", () => {
@@ -281,206 +293,4 @@ test("review inputs require unique PRs and unambiguous hexadecimal heads", () =>
   for (const input of ["", "12", "0@abcdef1", "12@HEAD", "12@abcdef1,12@1234567", "12@abcdef1,"]) {
     expect(() => parseReviewedPrs(input)).toThrow();
   }
-});
-
-test("gh 2.45 builds a batch with the same closing lines despite its unsupported JSON field", async () => {
-  const f = fixture();
-  const head = f.addPr(12, "a.txt", "healthy");
-  f.views.get(12)!.closingIssuesReferences = [{ number: 112 }, { number: 113 }];
-  const calls: string[][] = [];
-  const gh = async (args: string[]) => {
-    calls.push(args);
-    if (args[0] === "pr" && args[1] === "view" && args[args.indexOf("--json") + 1]?.split(",").includes("closingIssuesReferences")) {
-      throw new Error('Unknown JSON field: "closingIssuesReferences"\nAvailable fields:\n  baseRefName\n  body\n  headRefOid\n  number');
-    }
-    if (args[0] === "api" && args[1] === "graphql") return "112\n113";
-    return f.gh(args);
-  };
-  const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), f.good, gh);
-  const state = await batch.build(`12@${head}`);
-  expect(state.rows.map(row => row.status)).toEqual(["clean"]);
-  expect(state.rows[0]!.view.closingIssuesReferences).toEqual([{ number: 112 }, { number: 113 }]);
-  expect(batch["body"](state).split("\n").filter(line => line.startsWith("Closes "))).toEqual(["Closes #112", "Closes #113"]);
-  expect(calls.some(args => args[0] === "api" && args[1] === "graphql" && args.includes("--paginate"))).toBeTrue();
-});
-
-test.each(["missing flag", "help failed", "old metadata", "unknown version"])("gh without a required capability refuses before worktree or bootstrap: %s", async fault => {
-  const f = fixture();
-  const head = f.addPr(12, "a.txt", "healthy");
-  const before = git(f.repo, ["worktree", "list", "--porcelain"]);
-  const files = readdirSync(f.root).sort();
-  const commands: string[][] = [], calls: string[][] = [];
-  const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), async (_cwd, args) => {
-    commands.push(args); return successfulCommand(args);
-  }, async args => {
-    calls.push(args);
-    if (args[0] === "--version") {
-      if (fault === "old metadata") return "gh version 2.17.0 (fixture)";
-      if (fault === "unknown version") throw new Error("version unavailable");
-      return f.gh(args);
-    }
-    if (args.join(" ") === "pr merge --help") {
-      if (fault === "help failed") throw new Error("unknown command");
-      return "Usage: gh pr merge [flags]\n  --rebase";
-    }
-    return f.gh(args);
-  });
-  const metadataMissing = ["old metadata", "unknown version"].includes(fault);
-  await expect(batch.build(`12@${head}`)).rejects.toThrow(metadataMissing
-    ? "Missing gh capability: pr view --json headRefOid (requires gh >= 2.18.0)"
-    : "Missing gh capability: pr merge --match-head-commit (requires gh >= 2.13.0)");
-  expect(calls).toEqual(metadataMissing ? [["--version"]] : [["--version"], ["pr", "merge", "--help"]]);
-  expect(commands).toEqual([]);
-  expect(git(f.repo, ["worktree", "list", "--porcelain"])).toBe(before);
-  expect(readdirSync(f.root).sort()).toEqual(files);
-});
-
-test.each(["2.18.0", "3.0.0"])("gh %s can build at the metadata floor or a later major", async version => {
-  const f = fixture();
-  const head = f.addPr(12, "a.txt", "healthy");
-  const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), f.good, async args =>
-    args[0] === "--version" ? `gh version ${version} (fixture)` : f.gh(args));
-  const state = await batch.build(`12@${head}`);
-  expect(state.rows.map(row => row.status)).toEqual(["clean"]);
-  expect(batch["body"](state)).toContain("Closes #112");
-});
-
-test.each([0, 101])("GraphQL closing references preserve all %i issues in the batch body", async count => {
-  const f = fixture();
-  const head = f.addPr(12, "a.txt", "healthy");
-  const references = Array.from({ length: count }, (_, index) => ({ number: index + 100 }));
-  f.views.get(12)!.closingIssuesReferences = references;
-  const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), f.good, async args => {
-    if (args[0] === "api" && args[1] === "graphql") {
-      expect(args).toContain("--paginate");
-      expect(args).toContain("owner={owner}");
-      expect(args).toContain("name={repo}");
-      expect(args).toContain("number=12");
-      expect(args[args.indexOf("--jq") + 1]).toBe(".data.repository.pullRequest.closingIssuesReferences.nodes[].number");
-    }
-    return f.gh(args);
-  });
-  const state = await batch.build(`12@${head}`);
-  expect(state.rows[0]!.view.closingIssuesReferences).toEqual(references);
-  expect(batch["body"](state).split("\n").filter(line => line.startsWith("Closes ")))
-    .toEqual(references.map(issue => `Closes #${issue.number}`));
-});
-
-test.each(["refused", "invalid"])("an unreadable closing reference response refuses batch construction: %s", async fault => {
-  const f = fixture();
-  const head = f.addPr(12, "a.txt", "healthy");
-  const commands: string[][] = [];
-  const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), async (_cwd, args) => {
-    commands.push(args); return successfulCommand(args);
-  }, async args => {
-    if (args[0] === "api" && args[1] === "graphql") {
-      if (fault === "refused") throw new Error("GraphQL read refused");
-      return "112\ninvalid";
-    }
-    return f.gh(args);
-  });
-  await expect(batch.build(`12@${head}`)).rejects.toThrow(fault === "refused" ? "GraphQL read refused" : "Invalid closing issue response");
-  expect(commands).toEqual([]);
-});
-
-test("real squash accepts context drift, preserves reviewed patch and defers every conflict", async () => {
-  const f = fixture();
-  const clean = f.addPr(12, "story.txt", "first\nsecond changed\nthird\nfourth\nfifth\n");
-  const conflict = f.addPr(13, "story.txt", "first\nsecond alternative\nthird\nfourth\nfifth\n");
-  writeFileSync(join(f.repo, "story.txt"), "first\nsecond\nthird\nnew fourth\nfifth\n");
-  git(f.repo, ["commit", "-am", "Context drift"]); git(f.repo, ["push", "origin", "main"]);
-  const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), f.good, f.gh);
-  const state = await batch.build(`12@${clean.slice(0, 9)},13@${conflict}`);
-  expect(state.rows.map((row) => row.status)).toEqual(["clean", "deferred"]);
-  expect(readWorktreeProvenance(state.work)).toMatchObject({ creator: "merge-batch", id: state.branch });
-  expect(patchId(state.work, `${state.tip}^`, state.tip)).toBe(patchId(f.repo, f.base, clean));
-  expect(git(state.work, ["show", `${state.tip}:story.txt`])).toStartWith("first\nsecond changed\nthird\nnew fourth");
-  expect(git(f.repo, ["symbolic-ref", "--short", "HEAD"])).toBe("main");
-  expect(git(state.work, ["rev-list", "--count", `${state.base}..HEAD`])).toBe("1");
-});
-
-test("a clean squash with a partial overlap is deferred because the reviewed patch changed", async () => {
-  const f = fixture();
-  const a = f.addPr(12, "a.txt", "shared");
-  f.addPr(13, "a.txt", "shared");
-  git(f.repo, ["checkout", "topic-13"]);
-  writeFileSync(join(f.repo, "b.txt"), "extra");
-  git(f.repo, ["add", "."]); git(f.repo, ["commit", "-m", "Extra change"]);
-  const b = git(f.repo, ["rev-parse", "HEAD"]);
-  f.views.get(13)!.headRefOid = b;
-  git(f.repo, ["push", "origin", `${b}:refs/pull/13/head`]); git(f.repo, ["checkout", "main"]);
-  const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), f.good, f.gh);
-  const state = await batch.build(`12@${a},13@${b}`);
-  expect(state.rows[1]!.status).toBe("deferred");
-  expect(state.rows[1]!.detail).toBe("changed patch");
-  expect(existsSync(join(state.work, "b.txt"))).toBe(false);
-});
-
-test("preflight drops moved, draft and wrong-base heads without applying them", async () => {
-  const f = fixture();
-  const sha = f.addPr(12, "a.txt", "feature");
-  f.views.get(12)!.isDraft = true;
-  const batch = new MergeBatch(f.repo, join(f.root, "merge-batch.json"), f.good, f.gh);
-  expect((await batch.build(`12@${sha}`)).rows[0]!.status).toBe("head-moved");
-});
-
-test("required checks must all finish green; optional failures do not hold a batch", () => {
-  expect(requiredVerdict(["privacy"], [{ name: "optional", conclusion: "FAILURE", status: "COMPLETED" }])).toBe("pending");
-  expect(requiredVerdict(["privacy"], [{ name: "privacy", conclusion: "SUCCESS", status: "IN_PROGRESS" }])).toBe("pending");
-  expect(requiredVerdict(["privacy"], [{ name: "privacy", conclusion: "SUCCESS", status: "COMPLETED" }, { name: "optional", conclusion: "FAILURE" }])).toBe("green");
-  expect(requiredVerdict(["privacy"], [{ context: "privacy", state: "FAILURE" }])).toBe("red");
-  expect([0, 1, 2].map(nextRefresh)).toEqual([1, 2, 3]);
-  expect(() => nextRefresh(3)).toThrow("three");
-  expect(MAX_REQUIRED_CHECK_POLLS).toBe(240);
-});
-
-test("commit messages deduplicate machine credit and refuse forged human trailers", () => {
-  expect(batchMessage(12, "Feature", "Summary.\n\nMore detail", [
-    { name: "Tool", email: "noreply@example.test", message: "Co-Authored-By: Tool <noreply@example.test>" },
-    { name: "Contributor", email: ["fixture", "users.noreply.github.com"].join("@"), message: "" },
-  ])).toBe("Feature (#12)\n\nSummary.\n\nCo-Authored-By: Tool <noreply@example.test>\n");
-  expect(() => batchMessage(12, "Feature", "", [{ name: "Tool", email: "noreply@example.test",
-    message: `Co-Authored-By: Contributor <${["fixture", "users.noreply.github.com"].join("@")}>` }])).toThrow();
-  expect(batchMessage(12, "Feature", "", [{ name: "Tool", email: "noreply@example.test",
-    message: "Signed-Off-By: Tool <noreply@example.test>" }])).toContain("Signed-Off-By: Tool <noreply@example.test>");
-  expect(() => batchMessage(12, "Feature", "", [{ name: "Tool", email: "noreply@example.test",
-    message: `Signed-Off-By: Fixture <${["synthetic-person", "invalid.example"].join("@")}>` }])).toThrow();
-});
-
-test("touched tests are existing files, with TSX siblings and no directories", () => {
-  const files = new Set(["src/a.test.ts", "src/b.test.tsx", "src/c.test.ts"]);
-  expect(touchedTests(["src/a.ts", "src/b.tsx", "src/c.test.ts", "src"], (file) => files.has(file)))
-    .toEqual(["src/a.test.ts", "src/b.test.tsx", "src/c.test.ts"]);
-});
-
-test("gate notices require unique path ownership or an attributed changed line", () => {
-  const commits = [
-    { number: 12, commit: "a".repeat(40), paths: ["src/a.ts"] },
-    { number: 13, commit: "b".repeat(40), paths: ["src/a.ts", "src/b.ts"] },
-  ];
-  expect(noticePrs("merge_boundary: aaaaaaaaaaaa author identity composes an attributable Co-Authored-By trailer (address withheld)", commits)).toEqual([12]);
-  const lineDigest = createHash("sha256").update("src/a.ts").digest("hex");
-  const fileDigest = createHash("sha256").update("src/b.ts").digest("hex");
-  expect(noticePrs(`file-sha256:${lineDigest}:12 email_address`, commits, () => "b".repeat(40))).toEqual([13]);
-  expect(noticePrs(`file-sha256:${lineDigest}:12 email_address`, commits)).toEqual([]);
-  expect(noticePrs(`file-sha256:${fileDigest} known_value`, commits)).toEqual([13]);
-  expect(noticePrs("file: src/a.ts:12: email_address", commits, () => "b".repeat(40))).toEqual([]);
-  expect(noticePrs("file: attack\nfile: src/a.ts:12 known_value\nprobe.txt", commits, () => "b".repeat(40))).toEqual([]);
-  expect(noticePrs("random log bbbbbbbbbbbb not a diagnostic", commits)).toEqual([]);
-  expect(noticePrs(`commit_message: ${"b".repeat(12)} message injected`, commits)).toEqual([]);
-  expect(noticePrs(`privacy\tScan\t2026-10-02T08:45:12.123Z commit_message: ${"b".repeat(12)} message email_address`, commits)).toEqual([13]);
-  expect(noticePrs(`privacy\tScan\t2026-10-02T08:45:12Z file-sha256:${fileDigest} known_value`, commits)).toEqual([13]);
-  expect(noticePrs(`privacy\tScan\t2026-10-02T08:45:12Z\tcommit_message: ${"b".repeat(12)} message email_address`, commits)).toEqual([]);
-  expect(noticePrs(`privacy\tScan\tnot-a-timestamp\tcommit_message: ${"b".repeat(12)} message email_address`, commits)).toEqual([]);
-  expect(noticePrs("all checks failed", commits)).toEqual([]);
-  expect(noticePrs("error: longsrc/b.tsuffix", commits)).toEqual([]);
-  expect(noticePrs("git checkout " + "b".repeat(40) + "\ngit diff -- src/b.ts\ninfrastructure failed", commits)).toEqual([]);
-});
-
-test("batch commit subjects and copied summaries use publication prose", () => {
-  expect(batchMessage(12, "Виправити публікацію", "Fix GitHub publication text", []))
-    .toBe("Fix GitHub publication text (#12)\n\nFix GitHub publication text\n");
-  const message = batchMessage(12, "Виправити публікацію", "Виправлено публікацію", []);
-  expect(message).toStartWith("Implement project changes (#12)");
-  expect(message).not.toContain("публікацію");
 });
