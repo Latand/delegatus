@@ -28,6 +28,7 @@ import { runAttemptTempSweep } from "./attemptTempProduction";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
 import { writeEnvelope } from "@/lib/recordedChecks/wire";
 import { realParentPass, restoreEnvironment } from "./attemptTempPressure.testSupport";
+import { oldestWorkExpiry, seedWorkScratchFixture, WORK_TICK } from "./attemptTempProduction.testSupport";
 
 test("a production tick schedules a parked terminal failure and retains a passed reopened cursor", async () => {
   const { AttemptTempStore } = await import("./attemptTempRetention");
@@ -652,8 +653,6 @@ test("hourly reclaim model includes sweep duration before the scheduler's minute
 const references = (original: string, current: string, scan: ProcessScan) =>
   attemptReferencesClear(original, current, scan, async () => true);
 
-const WORK_TICK = Date.parse("2026-11-24T17:53:00Z");
-const oldestWorkExpiry = WORK_TICK - 624_407_000;
 const emptyScan = () => ({ ownNamespace: null, processes: [] });
 const workPorts = { scan: emptyScan, availableBytes: () => 412e9 };
 const workMode: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" };
@@ -671,28 +670,7 @@ function workScratchFixture(total: number, overdue: number) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "retention-work-shape-"));
   roots.push(root);
   isolateState(root);
-  const store = new AttemptTempStore();
-  const lane = finishedLane(root, new Date(WORK_TICK - 3 * 86400_000).toISOString());
-  const closedLane = (id: string, at: number) => ({
-    ...lane, ...pipelineIdentity(id, lane.task, lane.repoDir), id, closedAt: new Date(at).toISOString(),
-  });
-  const oldestLane = closedLane("oldest-lane", oldestWorkExpiry - ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS);
-  const youngLane = closedLane("young-lane", WORK_TICK - 3_600_000);
-  savePipelines([lane, oldestLane, youngLane]);
-  const scratch = statePath("scratch");
-  fs.mkdirSync(scratch);
-  const directories = Array.from({ length: total }, (_, index) => {
-    const directory = path.join(scratch, `llv-stage-${String(index).padStart(6, "0")}`);
-    fs.mkdirSync(directory, { mode: 0o700 });
-    fs.writeFileSync(path.join(directory, "payload"), "fixture");
-    const owner = index === overdue - 1 ? oldestLane : index < overdue ? lane : youngLane;
-    store.register({ directory, pipelineId: owner.id, launchId: `fixture-launch-${index}`,
-      retainUntilClose: true, createdAt: WORK_TICK - 10 * 86400_000 });
-    store.measure(directory, index === overdue - 1 ? 12_288 : 1_950_000, WORK_TICK);
-    store.retainRoot(directory, Date.parse(owner.closedAt!) + ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS);
-    return directory;
-  });
-  return { store, directories };
+  return seedWorkScratchFixture(root, total, overdue);
 }
 
 test.each([
@@ -917,47 +895,6 @@ test("production allocation deduplicates links across root pages and reassigns t
     expect(fs.existsSync(survivor)).toBeTrue();
   } finally { clock.mockRestore(); store.close(); }
 });
-
-test("work-shaped backlog visits beyond four and drains the 279 overdue registered roots", async () => {
-  const { store, directories } = workScratchFixture(812, 279);
-  let now = WORK_TICK;
-  const clock = spyOn(Date, "now").mockImplementation(() => now);
-  try {
-    const ticks: { ms: number; cpu: number; checked: number; removed: number }[] = [];
-    let firstCheckoutDeferral = true;
-    const tick = async (injectDeferral = false) => {
-      const start = performance.now();
-      const report = (await runAttemptTempSweep({ ...workPorts, references: async (original, current, scan) => {
-        if (injectDeferral && original === directories[0] && firstCheckoutDeferral) {
-          firstCheckoutDeferral = false;
-          throw new AttemptTempBudgetDeferred("checkout link inventory exceeded its time budget");
-        }
-        return references(original, current, scan);
-      } }, workMode))!;
-      ticks.push({ ms: performance.now() - start, cpu: report.cleanup.sweepCpuSeconds, checked: report.checked, removed: report.removed });
-      return report;
-    };
-    const first = await tick(true);
-    // Keep the first-tick sample even when the fix is absent on the baseline.
-    if (process.env.LLV_ATTEMPT_TEMP_WORK_BENCHMARK === "1")
-      console.log(JSON.stringify({ fixture: "work-drain-first-tick", ...ticks[0] }));
-    expect(first.checked).toBeGreaterThan(4);
-    expect(first.outcomes).toContainEqual(expect.objectContaining({ directory: directories[0], reasonCode: "checkout_budget" }));
-    const horizon = WORK_TICK + 2 * 60 * 60_000;
-    while (now < horizon && directories.slice(0, 279).some(directory => fs.existsSync(directory))) {
-      const pendingRetries = directories.slice(0, 279).map(directory => store.owner(directory)?.checkedAt ?? now)
-        .filter(retryAt => retryAt > now);
-      now = Math.max(now + 120_000, pendingRetries.length ? Math.min(...pendingRetries) : now + 120_000);
-      await tick();
-    }
-    if (process.env.LLV_ATTEMPT_TEMP_WORK_BENCHMARK === "1")
-      console.log(JSON.stringify({ fixture: "work-drain", ticks: ticks.length, maxMs: Math.max(...ticks.map(tick => tick.ms)),
-        cpuSeconds: ticks.reduce((sum, tick) => sum + tick.cpu, 0), removed: ticks.reduce((sum, tick) => sum + tick.removed, 0) }));
-    expect(directories.slice(0, 279).filter(directory => fs.existsSync(directory))).toHaveLength(0);
-    expect(firstCheckoutDeferral).toBeFalse();
-    expect(directories.slice(279).every(directory => store.has(directory) && fs.existsSync(directory))).toBeTrue();
-  } finally { clock.mockRestore(); store.close(); }
-}, 300_000);
 
 test("work-shaped zero-reclaim page reaches the root overdue by 624407 seconds", async () => {
   const { store, directories } = workScratchFixture(5, 5);
