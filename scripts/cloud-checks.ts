@@ -18,13 +18,19 @@ export interface CloudDiagnostic {
   reason: string;
   taskUrl?: string;
 }
-export type CloudResult = ({ kind: "verdict"; head: string; tree: string; base: string; inputs: string; code: number }
+export type CloudResult = ({ kind: "verdict"; head: string; tree: string; base: string; inputs: string; code: number; advisorySummary?: string }
   | { kind: "invalid"; code?: number }
   | { kind: "unavailable" | "cloud-limit" | "account-limit" }) & { diagnostic?: CloudDiagnostic };
 export interface CloudTransport { run(job: CloudJob, signal?: AbortSignal): Promise<CloudResult> }
 function validCloudReceipt(job: CloudJob, result: Extract<CloudResult, { kind: "verdict" }>): boolean {
   return result.head === job.head && result.tree === job.tree && result.base === job.base && result.inputs === cloudInputDigest(job.inputs)
-    && Number.isInteger(result.code) && result.code >= 0 && result.code <= 255;
+    && Number.isInteger(result.code) && result.code >= 0 && result.code <= 255
+    && (result.advisorySummary === undefined || validAdvisorySummary(result.advisorySummary));
+}
+function validAdvisorySummary(value: string): boolean {
+  return value.length <= 180 && (/^touched-tests: \d+ new failures, \d+ pre-existing failures, \d+ fixed, \d+ removed\/skipped, \d+ flaky$/.test(value)
+    || /^touched-tests: no verdict: (?:head: )?(?:comparison|head|baseline|flaky rerun) budget exhausted(?: during setup)?; nothing was judged$/.test(value)
+    || value === "touched-tests: no verdict: comparison budget exhausted with retained test diagnostic; nothing was judged");
 }
 export async function runCloudChecks(job: CloudJob, transport: CloudTransport, local: () => Promise<number>, signal?: AbortSignal, report: (line: string) => void = console.error): Promise<number> {
   const until = Date.now() + job.timeoutMs;
@@ -34,6 +40,7 @@ export async function runCloudChecks(job: CloudJob, transport: CloudTransport, l
     if (signal?.aborted) { report(cloudRefusalLine({ ...result.diagnostic, category: "cancelled", reason: "publication cancelled" })); return 75; }
     if (result.kind === "verdict") {
       const valid = validCloudReceipt(job, result);
+      if (valid && result.code === 0 && result.advisorySummary) report(`pre-push: WARNING: touched tests: ${result.advisorySummary}`);
       if (!valid || result.code !== 0) report(cloudRefusalLine({ ...result.diagnostic,
         category: valid ? "test failure" : "invalid receipt",
         reason: valid ? result.diagnostic?.reason ?? `admitted checks exited ${result.code}` : "receipt does not bind the requested head, tree, base, inputs and exit" }));
@@ -349,7 +356,9 @@ export class AppServerCloudTransport implements CloudTransport {
         // The raw command log can contain private test output; the bound exit
         // and reduced diagnostic are the publication record.
         const failedStep = item.aggregatedOutput?.match(/^pre-push: (types|eslint|touched tests|Linux tests|Linux backend|runtime verdict tests|Viewer build|MCP size budgets|Viewer runtime|runtime host|runtime negative controls|supply chain|frozen install): failed \(/m)?.[1];
+        const advisorySummary = output.match(/^pre-push: WARNING: touched tests: (touched-tests: (?:\d+ new failures, \d+ pre-existing failures, \d+ fixed, \d+ removed\/skipped, \d+ flaky|no verdict: (?:head: )?(?:comparison|head|baseline|flaky rerun) budget exhausted(?: during setup)?; nothing was judged|no verdict: comparison budget exhausted with retained test diagnostic; nothing was judged))$/m)?.[1];
         return { kind: "verdict", head: match[1]!, tree: match[2]!, base: match[3]!, inputs: match[4]!, code: item.exitCode!,
+          ...(item.exitCode === 0 && advisorySummary && validAdvisorySummary(advisorySummary) ? { advisorySummary } : {}),
           ...(item.exitCode !== 0 ? { diagnostic: { category: "test failure" as const, reason: `admitted checks exited ${item.exitCode}${failedStep ? ` (${failedStep})` : ""}` } } : {}) };
       }
       // Terminal exact-command evidence is decisive before another page or RPC.

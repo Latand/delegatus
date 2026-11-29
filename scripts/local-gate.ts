@@ -431,7 +431,8 @@ async function execute(command: string[], root: string, env: NodeJS.ProcessEnv, 
 
 export interface Prepared { command: string[]; env: NodeJS.ProcessEnv; root?: string; cleanup?: () => void; completionReceipt?: { path: string; token: string }; requireCompletionReceipt?: true }
 
-const comparatorInfrastructureFailure = /gate error \(blocking\)|surviving owned processes|survived teardown|budget cleanup failed|guardian.*(?:failed|could not|surviving)/;
+const comparatorInfrastructureFailure = /^(?:owned runner: (?:surviving owned processes|budget cleanup failed|portable cleanup failed):|head checkpoint inputs changed during this run;|touched-tests: head checkpoint inputs changed during this run;)|(?:^|: )<ownership error> owned runner: surviving owned processes:|(?:^|: )<hook error> owned test (?:scope )?children survived teardown:/m;
+const mixedComparatorBudgetDiagnostic = /^touched-tests: .*<between-tests error>.*budget exhausted.*; gate error \(blocking\)$/m;
 
 /** Only a complete comparator verdict can authorize a flaky phase retry.
  * New assertions, broken runners and failed cleanup remain decisive. */
@@ -599,12 +600,8 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         }
         cleanupSafe = completionConfirmed && !outcome.leaked && outcome.code !== 137 && outcome.code !== 255 && !outcome.signal;
         if (!completionConfirmed) throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
-        // A runner's deadline cannot erase a refusal it already printed. Use
-        // the same full-output veto as publication, before logs are truncated.
-        if (outcome.stopped && destination && existsSync(destination)
-          && !publicationDeadlineOnly(`${readFileSync(destination, "utf8")}\nowned runner: deadline expired`)) {
-          return { ...outcome, stopped: false, cancelled: false, code: 1 };
-        }
+        // Keep an outer supervisor stop distinguishable from a completed
+        // comparator exit, even when the comparator already printed a summary.
         return outcome;
       };
       try {
@@ -694,11 +691,18 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
             const output = !outcome.stopped && existsSync(log) ? readFileSync(log, "utf8").trimEnd() : "";
             // Temporarily make comparator verdicts advisory until the repair in PR #4527 is deployed.
             if (mode === "pre-push" && options.advisoryTouchedTests && member.name === "touched tests"
-              && !outcome.leaked && (outcome.code === 1 || outcome.code === 75) && !comparatorInfrastructureFailure.test(output)) {
-              const summary = /^touched-tests: (?:[1-9]\d* new failures, .*|no verdict: .*)$/m.exec(output)?.[0];
-              if (summary) {
+              && !outcome.stopped && !outcome.cancelled && !outcome.leaked
+              && (outcome.code === 1 || outcome.code === 75) && !comparatorInfrastructureFailure.test(output)) {
+              const directSummary = /^touched-tests: (?:[1-9]\d* new failures, .*|no verdict: .*)$/m.exec(output)?.[0];
+              const mixedSummary = mixedComparatorBudgetDiagnostic.test(output)
+                ? /^touched-tests: .*<between-tests error>.*budget exhausted.*; gate error \(blocking\)$/m.exec(output)?.[0] : undefined;
+              const warningSummary = directSummary ?? (mixedSummary
+                ? "touched-tests: no verdict: comparison budget exhausted with retained test diagnostic; nothing was judged" : undefined);
+              const summaryLine = directSummary ?? mixedSummary;
+              if (warningSummary && summaryLine) {
                 // Keep advisory diagnostics distinct from blocking verdict markers.
-                say(output.replace(/^.+$/gm, line => line === summary ? `${mode}: WARNING: ${member.name}: ${line}` : `  | ${line}`));
+                say(output.replace(/^.+$/gm, line => line === summaryLine
+                  ? `${mode}: WARNING: ${member.name}: ${warningSummary}` : `  | ${line}`));
                 return outcome;
               }
             }

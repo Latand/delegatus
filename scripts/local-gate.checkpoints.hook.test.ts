@@ -42,12 +42,36 @@ test("pre-push warns on touched-test verdicts and still judges the next check in
     expect(passed).toEqual(["Linux tests"]);
   }
   await expect(run("pre-push", true, 1, failure, 1)).rejects.toThrow('"Linux tests" failed: 1');
-  await expect(run("pre-push", true, 1, `${failure}\nowned runner: budget cleanup failed: fixture`))
-    .rejects.toThrow('"touched tests" failed: 1');
+  for (const marker of ["owned runner: budget cleanup failed: fixture", "owned runner: portable cleanup failed: fixture",
+    "owned runner: surviving owned processes: fixture", "NEW suite.test.ts: <ownership error> owned runner: surviving owned processes: fixture",
+    "touched-tests: head checkpoint inputs changed during this run; fresh checks required"]) {
+    await expect(run("pre-push", true, 1, `${failure}\n${marker}`)).rejects.toThrow('"touched tests" failed: 1');
+  }
+  expect(await run("pre-push", true, 1, `${failure}\nNEW spec.test.ts: guardian reports a failed assertion`)).toEqual([]);
+  expect(lines.some(line => line.includes(`pre-push: WARNING: touched tests: ${failure}`))).toBe(true);
+  const mixed = "touched-tests: flaky rerun retained <between-tests error> confirmation diagnostic; comparison budget exhausted; gate error (blocking)";
+  expect(await run("pre-push", true, 1, mixed)).toEqual([]);
+  expect(lines.some(line => line.includes("pre-push: WARNING: touched tests: touched-tests: no verdict: comparison budget exhausted with retained test diagnostic; nothing was judged"))).toBe(true);
   for (const [mode, advisory] of [["pre-push", false], ["pre-commit", true]] as const) {
     await expect(run(mode, advisory, 1, failure)).rejects.toThrow('"touched tests" failed: 1');
     expect(passed).toEqual([]);
   }
+  await expect(runSteps("pre-push", [{ name: "types", command: [] }], { root, deadline: null, logDir: root,
+    advisoryTouchedTests: true, say: () => {}, prepare: () => ({ env: process.env, command: [process.execPath, "-e", "process.exit(1)"] }),
+  })).rejects.toThrow("failed (1)");
+});
+
+test("an outer push deadline cannot turn a printed comparator summary into an advisory verdict", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "gate-advisory-deadline-")); roots.push(root);
+  const summary = "touched-tests: 1 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky";
+  const lines: string[] = [];
+  const error = await runSteps("pre-push", [{ name: "touched tests", command: [], group: "push checks", lane: "tests" }], {
+    root, deadline: { startedAt: Date.now(), at: Date.now() + 300 }, logDir: root, advisoryTouchedTests: true,
+    say: line => lines.push(line),
+    prepare: () => ({ env: process.env, command: [process.execPath, "-e", `console.log(${JSON.stringify(summary)}); setInterval(() => {}, 1000);`] }),
+  }).then(() => null, caught => caught);
+  expect(error).not.toBeNull();
+  expect(lines.join("\n")).not.toContain("WARNING: touched tests");
 });
 
 serviceTest("native pre-push resumes only equivalent green files after its deadline", async () => {

@@ -195,6 +195,15 @@ test("hosted launch uses the required Cloud profile and exact tree command", asy
   expect(cloudCommand(job)).toContain("LLV_GATE_RUNNER=off");
   expect(cloudCommand(job)).toContain('LLV_GATE_CANONICAL_TOOLS=1');
 });
+test.each([
+  "touched-tests: 1 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky",
+  "touched-tests: no verdict: comparison budget exhausted with retained test diagnostic; nothing was judged",
+])("Cloud transports the bounded touched-test advisory to the outer hook: %s", async summary => {
+  const fake = fakeRpc(`pre-push: WARNING: touched tests: ${summary}\nDELEGATUS_GATE ${job.head} ${job.tree} ${job.base} ${cloudInputDigest(job.inputs)} 0\n`);
+  const lines: string[] = [];
+  expect(await runCloudChecks(job, new AppServerCloudTransport(config, async () => fake.rpc, () => {}), async () => 1, undefined, line => lines.push(line))).toBe(0);
+  expect(lines).toEqual([`pre-push: WARNING: touched tests: ${summary}`]);
+});
 test("model prose cannot supply a Cloud verdict", async () => {
   const fake = fakeRpc("All checks passed");
   expect(await new AppServerCloudTransport(config, async () => fake.rpc).run(job)).toMatchObject({ kind: "invalid" });
