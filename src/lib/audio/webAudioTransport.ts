@@ -1,7 +1,7 @@
 "use client";
 
 import type { LoopTransport, LoopVoiceHandle } from "./ambientLoop";
-import type { CueTransport, CueVoiceHandle, EventVoiceHandle } from "./cuePlayer";
+import type { CallTonesRequest, CueTransport, CueVoiceHandle, EventVoiceHandle } from "./cuePlayer";
 import { playSlice, playSound, soundGraphFor, type PlaySliceOptions, type SoundId } from "./synth";
 
 /**
@@ -104,7 +104,12 @@ export interface CueEngine {
   settledAt(context: AudioContextLike): number;
   slice(context: AudioContextLike, buffer: AudioBufferLike, options: PlaySliceOptions): { stop(): void; onEnded(run: () => void): void };
   sound(context: AudioContextLike, id: SoundId, options: { at: number; volume: number; pan: number; batch: number }): { cut(at: number): void };
+  /** One run of call tones, scheduled from the context's current time. */
+  tones(context: AudioContextLike, request: CallTonesRequest): void;
 }
+
+/** The floor of a tone's envelope: an exponential ramp cannot reach zero. */
+const TONE_FLOOR = 0.0001;
 
 /** The real engine: the context's one {@link soundGraphFor} graph. */
 export function synthCueEngine(): CueEngine {
@@ -121,6 +126,24 @@ export function synthCueEngine(): CueEngine {
     sound(context, id, options) {
       const playing = playSound(graphOf(context), id, options);
       return { cut: (at) => playing.cut(at) };
+    },
+    tones(context, request) {
+      const audio = context as unknown as BaseAudioContext;
+      const gain = audio.createGain();
+      gain.connect(audio.destination);
+      const begin = audio.currentTime;
+      request.frequencies.forEach((frequency, index) => {
+        const at = begin + index * (request.toneSeconds + request.gapSeconds);
+        const oscillator = audio.createOscillator();
+        oscillator.type = "sine";
+        oscillator.frequency.value = frequency;
+        oscillator.connect(gain);
+        gain.gain.setValueAtTime(TONE_FLOOR, at);
+        gain.gain.linearRampToValueAtTime(request.peak, at + request.attackSeconds);
+        gain.gain.exponentialRampToValueAtTime(TONE_FLOOR, at + request.toneSeconds);
+        oscillator.start(at);
+        oscillator.stop(at + request.toneSeconds + 0.01);
+      });
     },
   };
 }
@@ -289,6 +312,20 @@ export function createWebAudioTransports(
           };
         } catch {
           return null;
+        }
+      },
+
+      startTones(request): boolean {
+        const context = getContext();
+        if (!context) return false;
+        /* A call sound scheduled on a context still waking up sounds as soon as it
+           runs, which is how the companion's own context behaved. */
+        if (context.state !== "running") void context.resume().catch(() => undefined);
+        try {
+          engine.tones(context, request);
+          return true;
+        } catch {
+          return false;
         }
       },
     },

@@ -62,6 +62,22 @@ export interface EventStartRequest {
   batch: number;
 }
 
+/**
+ * One call sound: a run of sine tones through one gain (the voice companion's
+ * connect, disconnect, timer, tick and give-up). Its envelope is the caller's
+ * and is played as given: the device volume and the call's attenuation do not
+ * apply, because these sounds are part of the call and were tuned against it.
+ */
+export interface CallTonesRequest {
+  /** One sine tone each, in order. */
+  frequencies: readonly number[];
+  /** Peak gain of every tone. */
+  peak: number;
+  toneSeconds: number;
+  gapSeconds: number;
+  attackSeconds: number;
+}
+
 export interface CueTransport {
   /**
    * Start one voice, or answer `null` when this device will not play audio
@@ -70,6 +86,8 @@ export interface CueTransport {
    */
   startTyping(request: TypingStartRequest): CueVoiceHandle | null;
   startEvent(request: EventStartRequest): EventVoiceHandle | null;
+  /** Play one call sound at once; false when the device will not (no audio graph). Never throws. */
+  startTones(request: CallTonesRequest): boolean;
 }
 
 export type CueOutcome =
@@ -163,6 +181,13 @@ export interface CuePlayer {
   activeVoices(): readonly AudioCue[];
   /** Empty the event lane's queue: mute, the master switch, a call connecting. */
   clearQueue(): void;
+  /** A voice is audible (or fell silent): event sounds wait for it and 300 ms after. */
+  setSpeaking(speaking: boolean): void;
+  /**
+   * A call sound, at once and on the shared transport. Only the master switch
+   * governs it; the lane's rules (window, gap, priority, the voice hold) do not.
+   */
+  playTones(request: CallTonesRequest): CueOutcome;
   /** Drops every remembered identity and stops every voice (page teardown). */
   reset(): void;
 }
@@ -271,6 +296,15 @@ export function createCuePlayer(options: CuePlayerOptions): CuePlayer {
 
     clearQueue(): void {
       lane.clear();
+    },
+
+    setSpeaking(speaking: boolean): void {
+      lane.setSpeaking(speaking);
+    },
+
+    playTones(request: CallTonesRequest): CueOutcome {
+      if (!options.prefs().cuesEnabled) return "disabled";
+      return options.transport.startTones(request) ? "played" : "blocked";
     },
 
     reset(): void {
