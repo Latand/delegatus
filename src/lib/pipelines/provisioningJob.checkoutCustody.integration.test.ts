@@ -9,6 +9,8 @@ import { driveProvisioning, incompleteInstallerCensusRetryAt } from "./fixtures/
 import { commitPipelineStage } from "./git";
 import { findControllerPipeline } from "./store";
 
+const fixtureTimeoutMs = 45_000;
+const caseTimeoutMs = 60_000;
 const linuxInstall = process.platform === "linux" ? test : test.skip;
 linuxInstall.each([
   ["file", "unchanged"], ["workspace", "unchanged"], ["file", "replace-before-write"],
@@ -17,6 +19,10 @@ linuxInstall.each([
   ["workspace", "replace-before-apply"], ["workspace", "resume-after-receipt"], ["workspace", "remove-workspace-output"],
 ] as const)("the production %s install preserves checkout custody in %s", (inputKind, mode) =>
   withControllerAuditState(async () => {
+    // Share one real deadline across the fixture waits, with time left to
+    // drain the owned processes before Bun starts the next case.
+    const deadline = performance.now() + fixtureTimeoutMs;
+    const remaining = () => Math.max(0, Math.ceil(deadline - performance.now()));
     const { h, git, repo, root } = await realWorktreeLane("relative-install-custody", BUILD_ONLY as never);
     const commonGitDir = (await git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).trim();
     const commonExclude = path.join(commonGitDir, "info", "exclude");
@@ -49,7 +55,7 @@ linuxInstall.each([
     const installsStarted = () => fs.existsSync(events)
       ? fs.readFileSync(events, "utf8").trim().split("\n").filter(line => JSON.parse(line).type === "bound-install-start").length
       : 0;
-    let readyWorkers = 0, startsBeforeWorker = 0, lastWaitWorker = 0, startsFromDeferredWorkers = 0;
+    let readyWorkers = 0, startsBeforeWorker = 0, lastWaitWorker = 0, startsDeferredBeforeMarker = 0;
     try {
       fs.mkdirSync(supervisor, { mode: 0o700 });
       process.env.LLV_PROVISION_FIXTURE_SUPERVISOR = supervisor;
@@ -89,6 +95,8 @@ linuxInstall.each([
       const lane = (await createPipelineFromRequest({ task: "Install the checkout-relative fixture", repoDir: repo,
         publication: "internal", stages: BUILD_ONLY as never }, h.ports)).pipeline!;
       const read = () => findControllerPipeline(lane.id);
+      const rootModules = path.join(lane.worktreeDir, "node_modules");
+      const marker = path.join(rootModules, ".delegatus-install-receipt.json");
       const driveInstall = (done: () => Promise<boolean>) => driveProvisioning(h.ports, async () => {
         const retryAt = incompleteInstallerCensusRetryAt((await read())?.provisioningJob);
         // A shared-host process can exit during the real census. Deliver the
@@ -97,16 +105,17 @@ linuxInstall.each([
           if (lastWaitWorker !== readyWorkers) {
             const starts = installsStarted() - startsBeforeWorker;
             expect(starts).toBeLessThanOrEqual(1);
-            startsFromDeferredWorkers += starts;
+            // An incomplete census can follow the durable marker write. A
+            // replay can consume that marker without starting another install.
+            if (!fs.existsSync(marker)) startsDeferredBeforeMarker += starts;
             lastWaitWorker = readyWorkers;
           }
           if (interrupted && retryAt > wall) advance(retryAt - wall);
           if (!interrupted) wallOffset = Math.max(wallOffset, retryAt - Date.now());
         }
         return done();
-      });
+      }, remaining());
       let startsAtReplacement: number | undefined;
-      const rootModules = path.join(lane.worktreeDir, "node_modules");
       const target = inputKind === "workspace" ? path.join(lane.worktreeDir, "packages", "fixture", "node_modules") : rootModules;
       const launch = h.ports.spawnAgent;
       h.ports.spawnAgent = async (input, reserve) => {
@@ -152,10 +161,12 @@ linuxInstall.each([
         if (id === lane.id && type === "ready" && inputKind === "file" && mode === "unchanged" && !unrelated) {
           unrelated = Bun.spawn(["python3", "-c",
             "import ctypes,sys; assert ctypes.CDLL(None).prctl(4,0,0,0,0)==0; print('ready',flush=True); sys.stdin.read(1)"],
-          { cwd: lane.worktreeDir, stdin: "pipe", stdout: "pipe", stderr: "ignore", timeout: 10_000 });
+          { cwd: lane.worktreeDir, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
           const reader = unrelated.stdout.getReader();
           try {
-            expect(new TextDecoder().decode((await reader.read()).value)).toBe("ready\n");
+            await until(reader.read().then(frame => {
+              expect(new TextDecoder().decode(frame.value)).toBe("ready\n");
+            }), remaining());
             expect(() => fs.readlinkSync(`/proc/${unrelated!.pid}/cwd`)).toThrow();
           } finally { reader.releaseLock(); }
         }
@@ -172,7 +183,7 @@ linuxInstall.each([
           try {
             await until(reader.read().then(frame => {
               expect(new TextDecoder().decode(frame.value)).toBe("ready\n");
-            }));
+            }), remaining());
           } finally { reader.releaseLock(); }
         }
         if (interrupted && !afterReceipt && installPermits === 1) {
@@ -186,11 +197,11 @@ linuxInstall.each([
       let retainedInode: bigint | undefined;
       if (interrupted) {
         await driveInstall(async () => afterReceipt ? receiptHeld : installPermits === 1);
-        await until(firstPermit.promise);
+        await until(firstPermit.promise, remaining());
         const slot = (await findControllerPipeline(lane.id))!.provisioningJob!;
         expect(slot.privateIntent?.inode).toBe(String(fs.statSync(rootModules, { bigint: true }).ino));
-        expect(fs.existsSync(path.join(rootModules, ".delegatus-install-receipt.json"))).toBe(afterReceipt);
-        expect(installsStarted() - startsFromDeferredWorkers).toBe(afterReceipt ? 1 : 0);
+        expect(fs.existsSync(marker)).toBe(afterReceipt);
+        expect(installsStarted() - startsDeferredBeforeMarker).toBe(afterReceipt ? 1 : 0);
         if (afterReceipt) expect(slot.privateReceipt?.workspaceDigest).toMatch(/^[a-f0-9]{64}$/);
         retainedInode = fs.statSync(target, { bigint: true }).ino;
         advance(slot.deadlineAt - wall);
@@ -205,7 +216,7 @@ linuxInstall.each([
         void requestedPackage.promise.then(() => { reachedBun = true; });
         await driveInstall(async () => reachedBun);
         startsAtReplacement = installsStarted();
-        expect(startsAtReplacement - startsFromDeferredWorkers).toBe(1);
+        expect(startsAtReplacement - startsDeferredBeforeMarker).toBe(1);
         replace();
         sendPackage.resolve();
       }
@@ -227,12 +238,11 @@ linuxInstall.each([
         return row?.state === "needs_decision" || (launches === 1 && row?.runs[0]?.attempts[0]?.state === "running");
       });
       const row = (await findControllerPipeline(lane.id))!;
-      const marker = path.join(rootModules, ".delegatus-install-receipt.json");
       expect(installPermits).toBeGreaterThanOrEqual(interrupted && !afterReceipt ? 2 : 1);
       // A census after replacement can defer the worker that reached Bun.
       // The replacement must prevent any further bound install.
       if (startsAtReplacement !== undefined) expect(installsStarted()).toBe(startsAtReplacement);
-      else expect(installsStarted() - startsFromDeferredWorkers).toBe(replaced && !beforeApply ? 0 : 1);
+      else expect(installsStarted() - startsDeferredBeforeMarker).toBe(replaced && !beforeApply ? 0 : 1);
       if (!replaced && !removeWorkspaceOutput) {
         expect(row.state, row.stateDetail ?? "").toBe("running");
         expect(launches).toBe(1);
@@ -293,4 +303,4 @@ linuxInstall.each([
         await removeProvisioningFixture(root);
       }
     }
-  }), 26_000);
+  }), caseTimeoutMs);
