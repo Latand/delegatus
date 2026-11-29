@@ -29,7 +29,7 @@ import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { spawnNoticeFinalMessage, transcriptErrorFromRecords } from "@/lib/spawnNotice/production";
 import { scrubOwnerOutput } from "./ownerOutput";
 import { changeRun, changeRunAsync, ownerRelayStoreDeadline, readRunLedger, runHoldsConversation, type OwnerStopRelease, type RunRecord } from "./store";
-import { ownerRelayAuthorized } from "./ownerAuthority";
+import { ownerRelayAuthorized, ownerRelayHandoffOutcome } from "./ownerAuthority";
 import { noteRelayOutcome } from "./activity";
 import { offersHandoff, type ExternalRelayRequest, type ExternalRelayDecision, type ExternalRelayAnswer } from "./protocol";
 import type { OwnerInstruction } from "./profile";
@@ -336,28 +336,29 @@ export function ownerInitialCursor(request: ExternalRelayRequest, owner: OwnerIn
   return { seen, digest };
 }
 
-export function ownerAnswer(text: string | null, request: ExternalRelayRequest, owner: OwnerInstruction, credentials: readonly string[] = [], conciseAfterHandoff = false): ExternalRelayDecision | null {
+export function ownerAnswer(text: string | null, request: ExternalRelayRequest, owner: OwnerInstruction, credentials: readonly string[] = [], handoffControl = false): ExternalRelayDecision | null {
   const parts = sealOwnerAnswer(request.request_id);
   const original = parts?.mentions?.length ? text ?? "" : text?.trim() ?? "";
   const scrub = (value: string) => scrubOwnerOutput(value, credentials);
   const scrubbed = scrub(original);
   const caps = answerCapabilities(request, "");
-  // A handoff acknowledgment and a guest reply each fit on one short line.
-  const singleLine = conciseAfterHandoff || request.delivery === "guest";
-  const controlText = singleLine ? scrubbed.split(/\r?\n/u).map(line => line.trim()).find(Boolean) ?? "" : scrubbed;
-  let answer = caps.rich ? controlText : relayPlainText(controlText, scrub);
+  const singleLine = request.delivery === "guest";
+  // The opening line still controls handoff and ignore decisions after a handoff.
+  const controlText = singleLine || handoffControl ? scrubbed.split(/\r?\n/u).map(line => line.trim()).find(Boolean) ?? "" : scrubbed;
+  const replyText = singleLine ? controlText : scrubbed;
+  let answer = caps.rich ? replyText : relayPlainText(replyText, scrub);
   if (singleLine) {
     const points = Array.from(answer);
     if (points.length > 240) answer = points.slice(0, 239).join("") + "…";
   }
-  if (parts?.mentions?.length && answer !== original && !conciseAfterHandoff) throw new ExternalRelayError("malformed", 400);
-  if (parts?.mentions?.length && ["[ignore]", "[handoff]"].includes(answer)) throw new ExternalRelayError("malformed", 400);
+  if (parts?.mentions?.length && answer !== original && !handoffControl) throw new ExternalRelayError("malformed", 400);
+  if (parts?.mentions?.length && ["[ignore]", "[handoff]"].includes(handoffControl ? controlText : answer)) throw new ExternalRelayError("malformed", 400);
   if (!answer && !parts?.attachments.length) return null;
   if (controlText === "[ignore]" && request.delivery === "guest") return null;
   if (controlText === "[ignore]") return { action: "ignore", text: "", reply_to: null };
   if (controlText === "[handoff]") return offersHandoff(request) ? { action: "handoff", text: "", reply_to: null } : null;
   if (caps.rich) {
-    const raw = { action: "reply", text: answer, reply_to: owner.messageId, format: parts?.format ?? "rich_markdown", ...(!conciseAfterHandoff && parts?.mentions ? { mentions: parts.mentions } : {}), buttons: parts?.buttons ?? [], attachments: parts?.attachments.map(f => ({attachment_id:f.id})) ?? [] };
+    const raw = { action: "reply", text: answer, reply_to: owner.messageId, format: parts?.format ?? "rich_markdown", ...(!handoffControl && parts?.mentions ? { mentions: parts.mentions } : {}), buttons: parts?.buttons ?? [], attachments: parts?.attachments.map(f => ({attachment_id:f.id})) ?? [] };
     const options = { handoff: true, ignore: true, stagedAttachments: parts?.attachments.length ?? 0, scrubPlain: scrub };
     const drops = ownerAnswerDrops(request.request_id);
     if (raw.format === "rich_markdown") {
@@ -374,8 +375,9 @@ export function ownerAnswer(text: string | null, request: ExternalRelayRequest, 
   return { action: "reply", text: points.length > caps.plainMax ? points.slice(0, caps.plainMax - 1).join("") + "…" : answer, reply_to: request.delivery === "guest" ? null : owner.messageId };
 }
 
-function ownerMissingOutcomeAnswer(request: ExternalRelayRequest, owner: OwnerInstruction) {
+function ownerMissingOutcomeAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, handoffAccepted: boolean) {
   const ukrainian = /[а-яіїєґ]/iu.test(owner.text);
+  if (handoffAccepted) return ownerAnswer(ukrainian ? "Передано оркестратору проєкту." : "Handed off to the project seat.", request, owner);
   const explanation = ukrainian
     ? "Агент завершив роботу без звіту про виконання чи успішну передачу. Відкрийте місце оркестратора потрібного проєкту й надішліть запит туди ще раз."
     : "The agent ended without reporting completion or a successful handoff. Open the project's orchestrator seat and resend your request there.";
@@ -1466,11 +1468,12 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
           // relay_answer; its last message is the chat reply only without one.
           const parts = sealOwnerAnswer(input.request.request_id);
           if (parts?.text === undefined && observed.finalTextChanged && parts?.mentions?.length) throw new ExternalRelayError("malformed", 400);
-          const answer = ownerAnswer(parts?.text ?? observed.finalText ?? null, input.request, input.owner, input.credentials,
-            input.conciseAfterHandoff?.() ?? false);
-          // A silent final message cannot discharge the owner's request. A
-          // service handoff continues it through the service's own assistant.
-          finish("done", !answer || answer.action === "ignore" ? ownerMissingOutcomeAnswer(input.request, input.owner) : answer);
+          const text = parts?.text ?? observed.finalText ?? null;
+          const handoffControl = input.conciseAfterHandoff?.() ?? false;
+          const answer = ownerAnswer(text, input.request, input.owner, input.credentials, handoffControl);
+          const handoffAccepted = !answer && !text?.trim() && handoffControl && input.request.delivery !== "guest" && !!custody
+            && ownerRelayHandoffOutcome(custody.relayId, custody.targetId, input.request.request_id)?.status === "accepted";
+          finish("done", !answer || answer.action === "ignore" ? ownerMissingOutcomeAnswer(input.request, input.owner, handoffAccepted) : answer);
           break;
         }
         await new Promise<void>(r => {
