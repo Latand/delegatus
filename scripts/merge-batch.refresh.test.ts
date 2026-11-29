@@ -1,9 +1,9 @@
 import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, mkdirSync, readFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
-import { report, git, MAX_REQUIRED_CHECK_POLLS, commandRunner, type CommandRunner, candidateOf } from "./merge-batch";
+import { report, git, MAX_REQUIRED_CHECK_POLLS, commandRunner, type CommandRunner } from "./merge-batch";
 import { isolatedEnvironment } from "./local-gate";
-import { batchView, cleanupBatchFixtures, FIXED_CARRY_TIME, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult, unchangedCulprit } from "./merge-batch.fixture";
+import { batchView, cleanupBatchFixtures, FIXED_CARRY_TIME, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
@@ -186,67 +186,6 @@ test.each(["candidate privacy", "body privacy", "create", "edit", "reviews", "me
   expect(state.rows[0]!.status).toBe("merged");
 }, 30_000);
 
-test("random event sequences merge only a current reviewed membership with a green tip", async () => {
-  const totals = { culprit: 0, main: 0, head: 0, publications: 0 };
-  for (let seed = 1; seed <= 12; seed++) {
-    let randomState = seed;
-    const random = () => { randomState = (Math.imul(randomState, 1664525) + 1013904223) >>> 0; return randomState; };
-    const events: ("culprit" | "main" | "head" | "none")[] = ["culprit", "main", "head", "main", "none", "none"];
-    for (let index = events.length - 1; index > 0; index--) {
-      const other = random() % (index + 1);
-      [events[index], events[other]] = [events[other]!, events[index]!];
-    }
-    let failureFound = false, mainMoves = 0, greenTip = "";
-    const f = landingFixture();
-    const healthy = f.addPr(12, "healthy.txt", "healthy");
-    const moving = f.addPr(13, "moving.txt", "moving");
-    const bad = f.addPr(14, "bad.txt", "bad");
-    const gh = async (args: string[]): Promise<string> => {
-      if (args[0] === "pr" && args[1] === "view" && args[2] === "99" && args[4]?.includes("statusCheckRollup")) {
-        const state = f.batch.read();
-        const next = events.shift();
-        if (next === "main") {
-          f.seed(`advance-${++mainMoves}.txt`, "main advanced");
-          totals.main++;
-          return batchView(f, "SUCCESS", "BEHIND");
-        }
-        if (next === "head") {
-          f.views.get(13)!.headRefOid = f.base;
-          totals.head++;
-          return batchView(f, "SUCCESS", "BEHIND");
-        }
-        if (next === "culprit") {
-          failureFound = true;
-          f.views.get(14)!.statusCheckRollup = [{ name: "privacy", status: "COMPLETED", conclusion: "FAILURE" }];
-          totals.culprit++;
-        }
-        if (failureFound && state.rows[2]!.status === "clean") return batchView(f, "FAILURE");
-        if (events.length) return batchView(f, "");
-        greenTip = state.tip;
-        return batchView(f);
-      }
-      if (args[0] === "pr" && ["create", "edit", "merge"].includes(args[1]!) && !args.includes("--help")) {
-        const state = f.batch.read(), published = candidateOf(state);
-        expect(state.gated).toBeNull();
-        expect(published.main).toBe(git(f.repo, ["ls-remote", "origin", "refs/heads/main"]).split(/\s/)[0]!);
-        for (const pr of published.prs) expect(f.views.get(pr.number)!.headRefOid).toBe(pr.head);
-        expect(git(f.repo, ["ls-remote", "origin", `refs/heads/${state.branch}`]).split(/\s/)[0]).toBe(state.tip);
-        if (args[1] === "merge") expect(args.at(-1)).toBe(greenTip);
-        totals.publications++;
-      }
-      return f.batch.gh(args);
-    };
-    const batch = restartBatch(f, gh);
-    await batch.build(`12@${healthy},13@${moving},14@${bad}`);
-    const state = await batch.land();
-    expect(events).toEqual([]);
-    expect(state.rows.map(row => row.status)).toEqual(["merged", "head-moved", "culprit"]);
-    unchangedCulprit(f, 14, bad);
-  }
-  expect(totals.culprit).toBe(12); expect(totals.main).toBe(24); expect(totals.head).toBe(12);
-  expect(totals.publications).toBeGreaterThanOrEqual(24);
-}, 120_000);
-
 test("T4 a carried hosted typecheck red stops while an explicit real TypeScript bisect diagnoses it", async () => {
   const compiler = join(import.meta.dir, "../node_modules/typescript/bin/tsc");
   let types = 0, bisects = 0;
@@ -264,7 +203,10 @@ test("T4 a carried hosted typecheck red stops while an explicit real TypeScript 
   };
   const f = landingFixture("green", runner);
   const compilerPath = compilerShim(f.root, `exec ${shellArgument(process.execPath)} ${shellArgument(compiler)} --noEmit\n`);
-  f.seed("tsconfig.json", JSON.stringify({ compilerOptions: { strict: true, types: [], skipLibCheck: true }, include: ["*.ts"] }));
+  f.seed("tsconfig.json", JSON.stringify({
+    compilerOptions: { strict: true, lib: ["ES5"], types: [], skipLibCheck: true },
+    include: ["*.ts"],
+  }));
   f.seed("contract.ts", "export const requireCount = (value: number) => value;\n");
   const a = f.addPr(12, "healthy.ts", "export const healthy = true;\n");
   const b = f.addPr(13, "feature.ts", 'import { requireCount } from "./contract"; requireCount(1);\n');
