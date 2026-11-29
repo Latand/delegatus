@@ -9,7 +9,7 @@
 
 Delegatus lets you hand software work to AI coding agents and get it back
 done. You tell an orchestrator what you want. It plans the work, starts
-Claude Code, Codex and GitHub Copilot agents to do it, has other agents
+Claude Code, Codex, GitHub Copilot and Antigravity agents to do it, has other agents
 review and check the result, and reports back. Turn on merging and it merges
 what passes review as well. It runs on its own and stops to ask you only when
 a decision is yours. You watch and steer from a board in your browser or on
@@ -174,7 +174,9 @@ More: [Pipelines in depth](docs/guide/pipelines.md).
 
 Delegatus shows every Claude Code, Codex and Copilot conversation on your
 machine as a readable chat, whoever started it, with diffs, command output and
-one search across all of them.
+one search across all of them. Antigravity conversations that Delegatus
+captured through its own agent host appear the same way; a session started
+directly in the `agy` command line is not read.
 
 ![A Claude Code conversation: an edit shown as a diff, a test run with its output, and the answer](docs/media/readme/conversation.svg)
 
