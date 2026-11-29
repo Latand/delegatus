@@ -5,8 +5,8 @@ export function incompleteInstallerCensusRetryAt(slot: ProvisioningRecord | unde
   if (slot?.step === "waitingForLegacyInstaller" && slot.status === "waiting" && !slot.legacyWriter) return slot.retryAt;
 }
 
-export async function driveProvisioning(ports: Parameters<typeof tickPipelinesController>[1], done: () => Promise<boolean>) {
-  const stop = performance.now() + 8_000;
+export async function driveProvisioning(ports: Parameters<typeof tickPipelinesController>[1], done: () => Promise<boolean>, timeoutMs = 8_000) {
+  const stop = performance.now() + timeoutMs;
   while (!await done()) {
     if (performance.now() >= stop) throw new Error("fixture did not converge");
     await tickPipelinesController([], ports);

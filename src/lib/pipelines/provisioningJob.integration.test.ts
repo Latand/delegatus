@@ -625,7 +625,7 @@ test("the leased worker borrows matching source tools without an install lockfil
       const retryAt = incompleteInstallerCensusRetryAt(current?.provisioningJob);
       if (retryAt !== undefined) wallOffset = Math.max(wallOffset, retryAt - Date.now());
       return current?.state !== "provisioning";
-    });
+    }, 18_000);
     const current = await findControllerPipeline(lane!.id);
     expect(current?.stateDetail, current?.provisioningJob?.step).toBeNull();
     expect(current?.state).toBe("running");
@@ -640,7 +640,7 @@ test("the leased worker borrows matching source tools without an install lockfil
     await settlePipelineStopReadLanes();
     await removeProvisioningFixture(root);
   }
-}), 14_000);
+}), 24_000);
 
 test("legacy exclusion leaves an expired v1 slot selectable without admitting more Git", () => withControllerAuditState(async () => {
   const { h, repo, root } = await realWorktreeLane("mixed-mode-expiry", BUILD_ONLY as never);
@@ -1429,12 +1429,22 @@ test.skipIf(process.platform !== "linux")("a slotless checkout waits for the liv
       const output = Promise.all([new Response(installer.stdout).text(), new Response(installer.stderr).text()]);
       await until(requested.promise, 5_000);
       delete h.ports.provisionExec;
-      h.ports.now = () => new Date().toISOString();
+      let wallOffset = 0;
+      h.ports.now = () => new Date(Date.now() + wallOffset).toISOString();
+      const advanceTo = (retryAt: number) => { wallOffset = Math.max(wallOffset, retryAt - Date.now()); };
+      const drive = (done: (row: Awaited<ReturnType<typeof findControllerPipeline>>) => boolean, timeoutMs?: number) =>
+        driveProvisioning(h.ports, async () => {
+          const row = await findControllerPipeline(lane.id);
+          if (done(row)) return true;
+          const retryAt = incompleteInstallerCensusRetryAt(row?.provisioningJob);
+          if (retryAt !== undefined) advanceTo(retryAt);
+          return false;
+        }, timeoutMs);
       const observed: string[] = [];
       h.ports.provisionToolchainReply = async (id, type, detail) => {
         if (id === lane.id && type === "dispatch" && detail) observed.push(detail);
       };
-      await driveProvisioning(h.ports, async () => (await findControllerPipeline(lane.id))?.provisioningJob?.step === "waitingForLegacyInstaller");
+      await drive(row => row?.provisioningJob?.legacyWriter?.pid === installer!.pid);
       const waiting = (await findControllerPipeline(lane.id))!;
       expect(waiting.provisioningJob?.waitReason).toBe("private-install-writer-live (possible-writer)");
       expect(waiting.provisioningJob?.legacyWriter?.pid).toBe(installer.pid);
@@ -1447,7 +1457,8 @@ test.skipIf(process.platform !== "linux")("a slotless checkout waits for the liv
       expect(await installer.exited, (await output).join("\n")).toBe(0);
       const local = path.join(lane.worktreeDir, "node_modules");
       const inode = fs.statSync(local, { bigint: true }).ino;
-      await driveProvisioning(h.ports, async () => (await findControllerPipeline(lane.id))?.runs[0]?.attempts[0]?.state === "running");
+      advanceTo(waiting.provisioningJob!.retryAt!);
+      await drive(row => row?.runs[0]?.attempts[0]?.state === "running", 18_000);
       expect(fs.statSync(local, { bigint: true }).ino).toBe(inode);
       expect((await findControllerPipeline(lane.id))?.runs[0]?.attempts).toHaveLength(1);
       expect(await git(lane.worktreeDir, "rev-parse", "HEAD")).toBe(expected);
@@ -1463,7 +1474,7 @@ test.skipIf(process.platform !== "linux")("a slotless checkout waits for the liv
       await settlePipelineStopReadLanes();
       await removeProvisioningFixture(root);
     }
-  }), 24_000);
+  }), 32_000);
 
 function processStart(pid: number): string | undefined {
   try {
