@@ -185,10 +185,14 @@ list them and this section does.
   window that shows in the limits footer and in the `account_limits` tool. Before
   the message is stored, email addresses, Google access tokens and API keys
   (`ya29.…`, `AIza…`), the word "Bearer" and home paths (`/home/…`, `/Users/…`,
-  `C:\Users\…`) are replaced. The word "Bearer" alone triggers no redaction of
-  the value after it, so a generic bearer value survives, while a value that
-  matches one of the listed patterns is still replaced. Other credential formats
-  are not recognized ([#4407]). The engine has
+  `C:\Users\…`) are replaced in two steps. The ACP host first replaces an
+  email, a `ya29.…` or `AIza…` token and "Bearer" followed by whitespace and a
+  value, and cuts the error to 500 characters. The quota parser then replaces
+  any email, token pattern or home path still present and the bare word
+  "Bearer", and caps the stored message. A bearer value that does not directly
+  follow "Bearer" and whitespace (after a colon, for instance), the tail of a
+  value past its first character outside letters, digits, `.`, `_` and `-`, and
+  other credential formats can survive ([#4407]). The engine has
   its own periodic-table "Ne" mark with a glow while it works ([#4420]). In the
   agent mapping table the three engines fit one row as icon segments, and every
   engine that is not ready offers a sign-in or install card; for Antigravity,
@@ -224,19 +228,22 @@ list them and this section does.
   `.docx`) under the existing safety checks ([#3585]). `telegram_bot_reactions`
   lists the reactions a chat allows and `telegram_bot_set_reaction` sets one on
   a message, under the seat grant and the chat allowlist ([#4429]).
-- **The quota burndown chart opens for every listed Claude and Codex
-  account.** Inactive lines in the limits footer get the same chart button as the
-  active line. The chart is drawn for each window the plan reports: observed
+- **The quota burndown chart opens for every Claude and Codex account listed
+  in the limits footer.** Inactive lines in the footer get the same chart button
+  as the active line. The chart has a weekly and a session tab: observed
   stretches are solid, and gaps, a late first sample, a stale last reading and an
   unobserved window are dashed, with a readout that says the share is estimated.
-  For a duration the plan does not report, the panel explains that there is none.
+  When the plan reports no weekly or no session limit, the panel explains that
+  there is none. A per-model weekly limit of a Claude plan has no tab of its own.
   `GET /api/limits/history` accepts `engine` (`claude` or `codex`) and
   `account`; an inactive account is served from stored history with no live
   provider read, and an inactive Codex account can also backfill from local
   transcripts.
   Copilot and Antigravity have no burndown chart. On the phone, the Accounts
-  panel opens the chart from an account row, including a non-active one
-  ([#4469]).
+  panel opens the chart from the row of a Claude or Codex account, including a
+  non-active one, through its window lines, or through its "no data yet" or
+  "checked" line when the account is signed in and has no reading. A signed-out
+  account has no quota to chart and its row offers no chart press ([#4469]).
 - **Disk pressure starts a cleanup pass.** On a disk warning or critical
   reading, or below `LLV_CLEANER_FREE_GB` (150 GB by default), the serving
   Viewer starts a guarded cleanup pass. A lease serializes passes across
@@ -301,11 +308,13 @@ list them and this section does.
   reopens a conversation the operator closed ([#4497]).
 - **The board header's Timeline button joins its neighbours** as the last segment
   of the panel group instead of a separate box ([#4374]).
-- **Seat messages and the seat tick.** A machine label that matches both this
-  machine and a linked one is refused with `machine_ambiguous` and the candidate
-  install IDs. Local delivery takes `here`, and also "this machine", this
-  machine's own label or its install ID when no linked machine answers to the
-  same name ([#4178]).
+- **Seat messages and the seat tick.** The selector `here` always selects
+  this installation, even when a linked machine is also labelled Here, and a
+  linked machine is addressed by its install ID. Any other label that matches
+  both this machine and a linked one, or several linked ones, is refused with
+  `machine_ambiguous` and the candidate install IDs. Local delivery also takes
+  "this machine", this machine's own label or its install ID when no linked
+  machine answers to the same name ([#4178]).
   Seat task pages keep to the configured wake interval ([#4222]). A tick keeps
   its result when the journal is busy ([#4356]). A wake whose reply was pushed
   beyond the event-log tail by later events is recognized as answered ([#4395]).
