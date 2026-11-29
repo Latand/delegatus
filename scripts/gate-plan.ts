@@ -87,7 +87,7 @@ export function plan(mode: Mode, changedFiles: readonly string[], env: PlanEnvir
   if (changedFiles.includes("scripts/local-gate-tests.fixture.ts")) {
     for (const test of env.tests) if (test.startsWith("scripts/local-gate-tests.") && isTest(test)) touched.add(test);
   }
-  if (changedFiles.includes("scripts/local-gate-tests.ts")) {
+  if (changedFiles.some(file => file === "scripts/local-gate-tests.ts" || file === "scripts/local-gate.checkpoints.fixture.ts")) {
     for (const test of env.tests) if (checkpointTest.test(test)) touched.add(test);
   }
   if (changedFiles.includes("src/lib/pipelines/engine.roleMemoryDispatch.fixture.ts")) {
