@@ -1,3 +1,4 @@
+import { relayReply } from "./request.fixture";
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -159,7 +160,7 @@ else {const sid=a[a.indexOf(a.includes('--resume')?'--resume':'--session-id')+1]
       return { status: 202, body: { conversationId: "conversation_history" } };
     },
     continue: async (turn, prompt) => { inspect(prompt); return { ok: true, structured: true, target: turn.conversationId!, outcome: "held", operationId: turn.clientAttemptId }; },
-    observe: async () => ({ state: "ended", finalText: "Done." }), stop: async () => {}, pollMs: 1,
+    observe: async () => ({ state: "ended", finalText: relayReply("Done.") }), stop: async () => {}, pollMs: 1,
   };
   let cloudCalls = 0;
   const run = async (input: ExternalRelayRequest) => {

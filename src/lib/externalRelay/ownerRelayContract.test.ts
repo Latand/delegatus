@@ -3,22 +3,22 @@ import { accountManager } from "@/lib/accounts/manager";
 import { recordOwnerRelayHandoffOutcome } from "./ownerAuthority";
 import { ownerTierFor } from "./profile";
 import { requestSchema } from "./protocol";
-import { contextRequest } from "./request.fixture";
+import { contextRequest, relayReply } from "./request.fixture";
 import { ownerAnswer, runOwnerAgent } from "./ownerRun";
 import { richRequest } from "./rich.fixture";
 import { runClaimedRequest } from "./runner";
 import { updateRelayStore, type PairedRelay } from "./store";
 import { startTestRelay } from "./testRelay";
 
-for (const text of ["**Вітаю**", "*Вітаю*", "[Опис](https://example.com/)", "- **Перший**\n- *Другий*", "Звичайна відповідь", "x".repeat(4001)])
-test(`owner chat replies preserve negotiated Markdown without selecting answer parts (${text.length} chars)`, async () => {
+for (const text of ["**Вітаю**", "*Вітаю*", "[Опис](https://example.com/)", "- **Перший**\n- *Другий*", "Звичайна відповідь", "Перший рядок.\r\nДругий рядок.", "x".repeat(4001)])
+test(`owner chat replies preserve negotiated Markdown in an explicit reply block (${text.length} chars)`, async () => {
   const request = richRequest();
   const owner = { messageId: request.input.respond_to!, text: "Привіт", requestText: null };
   const result = await runOwnerAgent({ request, owner, accountId: "fixture",
     target: { id: "target", name: "Target", answered_by: "install", fallback: "service", enabled: true, engine: "claude", model: "auto", effort: "low", project: null, concurrency: 1, hardCapMinutes: 3 },
     hardCapMs: 2000, onConversation: () => {}, ports: {
       launch: async () => ({ status: 202, body: { conversationId: "conversation_chat_reply" } }),
-      observe: async () => ({ state: "ended", finalText: text }),
+      observe: async () => ({ state: "ended", finalText: "I will draft the reply.\n" + relayReply(text) + "\nDraft complete." }),
       stop: async () => { throw new Error("a settled reply needs no cancellation"); }, pollMs: 1,
     },
   }).done;
@@ -30,6 +30,14 @@ test("the default rich reply retains the existing bounded fallback for unsupport
   const owner = { messageId: request.input.respond_to!, text: "Привіт", requestText: null };
   const text = "<b>unsupported</b>" + "x".repeat(4000);
   expect(ownerAnswer(text, request, owner)).toMatchObject({ format: "plain", text: text.slice(0, 3999) + "…" });
+});
+
+test("a rich group reply after a project handoff keeps the complete outcome", () => {
+  const request = richRequest();
+  const owner = { messageId: request.input.respond_to!, text: "Please forward this.", requestText: null };
+  const text = "Queued for the project seat.\n\n**Result**\n" + "The record remains available to the group. ".repeat(9).trimEnd();
+  const answer = ownerAnswer(text, request, owner, [], true);
+  expect(answer).toMatchObject({ action: "reply", format: "rich_markdown", text, reply_to: owner.messageId });
 });
 
 async function completeGroupHandoff(requestId: string, finalText: string | null) {
@@ -82,16 +90,18 @@ test("the group completion after an owner handoff preserves the full multiline r
   const text = `${firstLine}\n${detail}\n${marker}`;
   expect(text).toHaveLength(407);
   expect(text.indexOf(marker)).toBeGreaterThan(300);
-  expect(await completeGroupHandoff("group_handoff_reply", text)).toMatchObject({
+  expect(await completeGroupHandoff("group_handoff_reply", "I will compose the handoff update.\n" + relayReply(text))).toMatchObject({
     outcome: "answered", answer: { action: "reply", text, reply_to: contextRequest.input.respond_to },
   });
 });
 
-test("a group handoff without an agent reply sends a short acknowledgement", async () => {
-  expect(await completeGroupHandoff("group_handoff_missing_reply", null)).toMatchObject({
-    outcome: "answered", answer: { action: "reply", text: "Handed off to the project seat.", reply_to: contextRequest.input.respond_to },
+for (const [kind, finalText] of [["silent", null], ["narration", "I will decide how to report the handoff."]] as const) {
+  test(`a group handoff with ${kind} output sends a short acknowledgement`, async () => {
+    expect(await completeGroupHandoff(`group_handoff_${kind}`, finalText)).toMatchObject({
+      outcome: "answered", answer: { action: "reply", text: "Handed off to the project seat.", reply_to: contextRequest.input.respond_to },
+    });
   });
-});
+}
 
 const request = requestSchema.parse({ ...contextRequest, answer: { ...contextRequest.answer, max_chars: 4000 },
   input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } },
@@ -111,30 +121,34 @@ test("owner run delivers the refusal outcome and queued board destination to the
       launch: async () => {
         return { status: 202, body: { conversationId: "conversation_fixture" } };
       },
-      observe: async () => ({ state: "ended", finalText: reply }),
+      observe: async () => ({ state: "ended", finalText: relayReply(reply) }),
       stop: async () => { throw new Error("a settled reply needs no cancellation"); }, pollMs: 1,
     },
   }).done;
   expect(result).toMatchObject({ status: "done", answer: { action: "reply", text: reply, reply_to: owner.messageId } });
 });
 
-for (const text of ["Proceed with the change", "Виконай зміну"])
-test(`a missing owner outcome remains actionable within a small reply budget for ${text}`, async () => {
+for (const [text, finalText] of [
+  ["Proceed with the change", null],
+  ["Виконай зміну", "Спочатку перевірю стан запиту."],
+  ["Proceed with the change", "<relay_reply>\nAn unfinished reply."],
+  ["Proceed with the change", relayReply("First draft.") + "\n" + relayReply("Second draft.")],
+  ["Proceed with the change", "Status update.\n[handoff]"],
+  ["Proceed with the change", relayReply("[ignore]")],
+] as const)
+test(`an absent or unusable answer falls back within a small reply budget (${finalText ?? "empty transcript"})`, async () => {
   const boundedRequest = requestSchema.parse({ ...request, answer: { ...request.answer, max_chars: 20 } });
   const result = await runOwnerAgent({ request: boundedRequest, owner: { ...owner, text }, accountId: "fixture",
     target: { id: "target", name: "Target", answered_by: "install", fallback: "service", enabled: true, engine: "codex", model: "auto", effort: "low", project: null, concurrency: 1, hardCapMinutes: 3 },
     hardCapMs: 2000, onConversation: () => {}, ports: {
       launch: async () => ({ status: 202, body: { conversationId: "conversation_fixture" } }),
-      observe: async () => ({ state: "ended", finalText: null }),
+      observe: async () => ({ state: "ended", finalText }),
       stop: async () => {},
     },
   }).done;
   expect(result).toMatchObject({ status: "done", answer: { action: "reply", reply_to: owner.messageId } });
   const answer = result.answer as { text: string };
-  expect(answer.text).toContain(/[а-яіїєґ]/iu.test(text) ? "Повтори" : "Retry");
-  expect(answer.text).not.toContain("…");
-  expect(Array.from(answer.text).length).toBeLessThanOrEqual(20);
-  expect(/[а-яіїєґ]/iu.test(answer.text)).toBe(/[а-яіїєґ]/iu.test(text));
+  expect(answer.text).toBe(/[а-яіїєґ]/iu.test(text) ? "Без звіту. Повтори." : "No report. Retry.");
 });
 
 test("chat operations can still continue through the service's assistant", async () => {
