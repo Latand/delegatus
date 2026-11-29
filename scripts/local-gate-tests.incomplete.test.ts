@@ -105,6 +105,31 @@ test("endpoint ready", () => expect("offline head port").toBe("ready"));`;
   expect(result.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoint ready");
 });
 
+test("a skipped duplicate registration cannot hide the head-only failing case", () => {
+  const code = `import { test, expect } from "bun:test";
+import { basename } from "node:path";
+const base = basename(process.cwd()) === "baseline";
+test.skipIf(base)("same identity", () => expect(false).toBe(true));
+test.skipIf(!base)("same identity", () => expect(false).toBe(true));`;
+  const f = fixture(code);
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("NEW example.test.ts: same identity");
+  expect(result.stdout).not.toContain("PRE-EXISTING example.test.ts: same identity");
+});
+
+test("a mixed duplicate failure matches across diagnostic changes when registration is unchanged", () => {
+  const code = `import { test, expect } from "bun:test";
+import { basename } from "node:path";
+test("same identity", () => { throw new Error(basename(process.cwd())); });
+test("same identity", () => expect(true).toBe(true));`;
+  const f = fixture(code);
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("PRE-EXISTING example.test.ts: same identity");
+  expect(result.stdout).not.toContain("NEW example.test.ts: same identity");
+});
+
 test("duplicate failures with different diagnostics preserve their failure multiplicity", () => {
   const failing = (a: string, b: string) => `import { test, expect } from "bun:test";
 test("endpoint ready", () => expect(${JSON.stringify(a)}).toBe("ready"));

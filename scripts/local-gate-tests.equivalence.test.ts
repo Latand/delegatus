@@ -30,6 +30,22 @@ test("duplicate assertion matching uses registrations for mixed outcomes and cou
   expect(equivalent.introduced).toHaveLength(0);
 });
 
+test("a duplicate failure on the old source line cannot match a shifted registration", () => {
+  const site = (registration: string, occurrence: number): TestSite => ({
+    file: "example.test.ts", suite: "suite", suitePath: ["suite"], name: "same identity",
+    kind: "test", occurrence, registration,
+  });
+  const run = (failures: TestSite[], passed: TestSite[]): TestRun => ({
+    failures, passed, completed: ["example.test.ts"], elapsedMs: 1,
+  });
+  const result = compareTests(
+    run([site("10", 0)], [site("20", 1)]),
+    run([site("10", 1)], [site("20", 0)]),
+  );
+  expect(result.introduced).toEqual([site("10", 1)]);
+  expect(result.preexisting).toEqual([]);
+});
+
 test("the CLI compares the full file when setup is itself a test", () => {
   const setup = (ready: boolean) => `import { expect, test } from "bun:test";
 let initialized = false;

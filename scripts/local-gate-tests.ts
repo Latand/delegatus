@@ -13,7 +13,7 @@ import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
 import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
 
 export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string }
-export interface TestRun { failures: TestSite[]; passed: TestSite[]; elapsedMs: number; completed: string[]; selections?: Record<string, string>; incomplete?: Record<string, string> }
+export interface TestRun { failures: TestSite[]; passed: TestSite[]; skipped?: TestSite[]; elapsedMs: number; completed: string[]; selections?: Record<string, string>; incomplete?: Record<string, string> }
 const escapedTemporaryRoot = path.join(gateTemporaryRoot(), "delegatus-test-comparison-").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const privateTestRoot = new RegExp(`${escapedTemporaryRoot}[a-zA-Z0-9]{6}[/\\\\]test-[a-zA-Z0-9]{6}`, "g");
 const diagnosticName = (site: TestSite) => site.kind === "error" ? site.name.replace(privateTestRoot, "<sandbox>") : site.name;
@@ -38,7 +38,9 @@ const testIdentity = (site: TestSite) => [site.file, site.suitePath ?? site.suit
 const occurrenceKey = (site: TestSite) => JSON.stringify([...testIdentity(site), site.occurrence ?? 0]);
 const comparisonKey = (site: TestSite) => site.kind === "test" && site.occurrence !== undefined
   ? JSON.stringify([occurrenceKey(site), site.provenance ?? "", site.ambiguous === true]) : key(site);
-const completedSiteKey = (site: TestSite) => site.kind === "test" ? JSON.stringify(testIdentity(site)) : comparisonKey(site);
+const completedSiteKey = (site: TestSite) => site.kind === "test"
+  ? JSON.stringify([...testIdentity(site), ...(site.ambiguous ? [site.registration ?? "", site.occurrence ?? 0] : [])])
+  : comparisonKey(site);
 const mergeObservedSites = (first: readonly TestSite[], retry: readonly TestSite[], identityOf = comparisonKey) => {
   const merged = [...first];
   const counts = new Map<string, number>();
@@ -189,6 +191,7 @@ function mergeFileRetry(first: TestRun, retry: TestRun): TestRun {
   return {
     failures: mergeObservedSites(withoutIncompleteFailures(first), withoutIncompleteFailures(retry), completedSiteKey),
     passed: mergeObservedSites(first.passed, retry.passed),
+    skipped: mergeObservedSites(first.skipped ?? [], retry.skipped ?? []),
     completed: [...new Set([...first.completed, ...retry.completed])],
     elapsedMs: first.elapsedMs + retry.elapsedMs,
   };
@@ -225,7 +228,9 @@ export async function confirmFailures(base: TestRun, head: TestRun,
     }
     observedBase.completed = [...new Set([...observedBase.completed, ...baseRun.completed])];
     observedBase.passed = mergeObservedSites(observedBase.passed, baseRun.passed);
+    observedBase.skipped = mergeObservedSites(observedBase.skipped ?? [], baseRun.skipped ?? []);
     observedHead.passed = mergeObservedSites(observedHead.passed, headRun.passed);
+    observedHead.skipped = mergeObservedSites(observedHead.skipped ?? [], headRun.skipped ?? []);
     observedHead.completed = [...new Set([...observedHead.completed, ...headRun.completed])];
   };
   const classify = () => {
@@ -296,14 +301,28 @@ export function compareTests(base: TestRun, head: TestRun) {
   const completePair = (site: TestSite) => completeBase.has(site.file) && completeHead.has(site.file);
   const identityOf = (site: TestSite) => completePair(site) ? completedSiteKey(site) : comparisonKey(site);
   const duplicateGroup = (site: TestSite) => JSON.stringify(testIdentity(site));
-  const groupSites = (run: TestRun, site: TestSite) => [...run.failures, ...run.passed]
+  const groupSites = (run: TestRun, site: TestSite) => [...run.failures, ...run.passed, ...(run.skipped ?? [])]
     .filter(candidate => candidate.kind === "test" && duplicateGroup(candidate) === duplicateGroup(site));
   const equivalentDuplicate = (site: TestSite) => {
     const allFail = (run: TestRun, sites: TestSite[]) => sites.length > 0 && sites.every(candidate => run.failures.includes(candidate));
     return allFail(base, groupSites(base, site)) && allFail(head, groupSites(head, site));
   };
+  const registeredDuplicate = (site: TestSite) => {
+    const registrations = (sites: TestSite[]) => {
+      if (!sites.length || !sites.every(candidate => !!candidate.registration)) return undefined;
+      const cases = new Map<string, string>();
+      for (const candidate of sites) cases.set(JSON.stringify([candidate.registration, candidate.occurrence ?? 0]), candidate.registration!);
+      const values = [...cases.entries()].map(([identity, registration]) => [registration, JSON.parse(identity)[1]] as const);
+      return new Set(values.map(([registration]) => registration)).size === values.length
+        ? values.map(([registration, occurrence]) => JSON.stringify([registration, occurrence])).sort() : undefined;
+    };
+    const baseRegistrations = registrations(groupSites(base, site));
+    const headRegistrations = registrations(groupSites(head, site));
+    return !!baseRegistrations && !!headRegistrations
+      && JSON.stringify(baseRegistrations) === JSON.stringify(headRegistrations);
+  };
   const canMatch = (site: TestSite) => (site.kind === "test" && completePair(site)
-    && (!site.ambiguous || equivalentDuplicate(site))) || comparableSite(site);
+    && (!site.ambiguous || equivalentDuplicate(site) || registeredDuplicate(site))) || comparableSite(site);
   const identity = (site: TestSite) => {
     if (site.kind !== "test" || !completePair(site)) return identityOf(site);
     const group = duplicateGroup(site);
@@ -311,15 +330,11 @@ export function compareTests(base: TestRun, head: TestRun) {
     const headGroup = groupSites(head, site);
     const mixed = (run: TestRun, sites: TestSite[]) => sites.some(candidate => run.failures.includes(candidate))
       && sites.some(candidate => run.passed.includes(candidate));
-    if (!mixed(base, baseGroup) && !mixed(head, headGroup)) return group;
-    const distinctRegistrations = (sites: TestSite[]) => {
-      if (!sites.every(candidate => !!candidate.registration)) return false;
-      const registrations = new Set(sites.map(candidate => candidate.registration));
-      const testcases = new Set(sites.map(candidate => JSON.stringify([candidate.registration, candidate.occurrence ?? 0])));
-      return registrations.size === testcases.size;
-    };
-    if (!distinctRegistrations(baseGroup) || !distinctRegistrations(headGroup)) return `ambiguous:${group}`;
-    return JSON.stringify([group, site.registration]);
+    const hasSkipped = (sites: TestSite[]) => sites.some(candidate => (base.skipped ?? []).includes(candidate))
+      || sites.some(candidate => (head.skipped ?? []).includes(candidate));
+    if (!mixed(base, baseGroup) && !mixed(head, headGroup) && !hasSkipped(baseGroup) && !hasSkipped(headGroup)) return group;
+    if (!registeredDuplicate(site)) return `ambiguous:${group}`;
+    return JSON.stringify([group, site.registration, site.occurrence ?? 0]);
   };
   const remaining = new Map<string, number>();
   for (const site of base.failures) if (canMatch(site)) remaining.set(identity(site), (remaining.get(identity(site)) ?? 0) + 1);
@@ -353,7 +368,9 @@ export function compareTests(base: TestRun, head: TestRun) {
  */
 export function parseReport(xml: string, output: string, file: string, root: string, filtered: boolean | string = false): Omit<TestRun, "elapsedMs" | "completed"> {
   const selection = typeof filtered === "string" ? filtered : filtered ? "filtered" : "full";
-  const failures: TestSite[] = [], passed: TestSite[] = [];
+  const failures: TestSite[] = [], passed: TestSite[] = [], skippedSites: TestSite[] = [];
+  const sourcePath = path.resolve(root, file);
+  const sourceLines = existsSync(sourcePath) ? readFileSync(sourcePath, "utf8").split(/\r?\n/) : [];
   let tests = 0, namedFailures = 0, skipped = 0;
   let totals: Record<string, string> | undefined;
   const testcaseOccurrences = new Map<string, number>();
@@ -392,7 +409,9 @@ export function parseReport(xml: string, output: string, file: string, root: str
     const identity = JSON.stringify([suitePath, attrs.name]);
     const occurrence = testcaseOccurrences.get(identity) ?? 0;
     testcaseOccurrences.set(identity, occurrence + 1);
-    const site: TestSite = { file, suite: attrs.classname ?? "", suitePath, name: attrs.name, kind: "test", occurrence, registration: attrs.line, ...(filtered ? { selection } : {}) };
+    const line = attrs.line && /^\d+$/.test(attrs.line) ? Number(attrs.line) : 0;
+    const registration = line > 0 && sourceLines[line - 1] !== undefined ? digest(sourceLines[line - 1]!.trim()) : undefined;
+    const site: TestSite = { file, suite: attrs.classname ?? "", suitePath, name: attrs.name, kind: "test", occurrence, registration, ...(filtered ? { selection } : {}) };
     if (diagnostic) {
       const message = diagnostic.message ?? body;
       if (!message.trim()) throw new Error("unidentified JUnit failure");
@@ -403,13 +422,13 @@ export function parseReport(xml: string, output: string, file: string, root: str
           selection, provenance: signature.join("\n") });
       } else failures.push({ ...site, provenance: JSON.stringify(signature) });
       namedFailures++;
-    } else if (outcome === "skipped") skipped++;
+    } else if (outcome === "skipped") { skipped++; skippedSites.push(site); }
     else passed.push(site);
   });
   parser.write(xml).close();
   // Complete reports establish multiplicity. Keep the ambiguous registration
   // marker for incomplete reports and named-case flake confirmations.
-  for (const site of [...failures, ...passed]) {
+  for (const site of [...failures, ...passed, ...skippedSites]) {
     if (site.kind === "test" && (testcaseOccurrences.get(JSON.stringify([site.suitePath ?? [], site.name])) ?? 0) > 1) {
       site.ambiguous = true;
     }
@@ -442,7 +461,7 @@ export function parseReport(xml: string, output: string, file: string, root: str
   }
   const reportedErrors = Number([...output.matchAll(/^[ \t]*(\d+) errors?[ \t]*$/gm)].at(-1)?.[1] ?? 0);
   if (errors !== reportedErrors) throw new Error("incomplete between-tests error diagnostics");
-  return { failures, passed };
+    return { failures, passed, skipped: skippedSites };
 }
 
 function command(command: string[], cwd: string, env: NodeJS.ProcessEnv, timeout = FILE_BUDGET_MS, deadlineMessage?: string): string {
@@ -529,7 +548,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
     }
     const workingRoot = await options.rootForFile?.(file) ?? root;
     const fileStarted = performance.now();
-    const failures: TestSite[] = [], passed: TestSite[] = [], completed: string[] = [];
+    const failures: TestSite[] = [], passed: TestSite[] = [], skipped: TestSite[] = [], completed: string[] = [];
     const remaining = Math.floor(deadline - now());
     if (remaining <= 0) throw new BudgetExhausted(`${label}: test run exceeded its ${budgetLabel} budget; ${results.filter(run => run?.completed.length).length} of ${files.length} files completed`);
     if ((options.reserveFileBudget || options.retryDeadline !== undefined) && remaining < budgets.fileMs + SUPERVISOR_MARGIN_MS) {
@@ -621,7 +640,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
         cleanupConfirmed = confirmedFileCleanup({ platform: process.platform, exitCode, survivors, taskPeak: task.peak, output: runner,
           cloudCleanup: env.LLV_GATE_CHECKPOINT_CLEANUP === "cloud-owned-runner",
           receipt, token: cleanupToken });
-        failures.push(...parsed.failures); passed.push(...parsed.passed); completed.push(file);
+        failures.push(...parsed.failures); passed.push(...parsed.passed); skipped.push(...(parsed.skipped ?? [])); completed.push(file);
       } else {
         const observed = parsed?.failures ?? mergeObservedSites(observedOutputFailures(output, file, "full"),
           xml === undefined ? [] : observedJUnitFailures(xml, file, workingRoot, "full"));
@@ -638,7 +657,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
             if (assertion) failures.push({ file, suite: "", kind: "error",
               name: `${RUNNER_ERROR}runner did not finish (124); ${assertion.trim()}` });
           }
-          results[index] = { failures, passed, completed, elapsedMs: 0 };
+          results[index] = { failures, passed, skipped, completed, elapsedMs: 0 };
           throw new BudgetExhausted(`${label}: ${singleTestLine(file)}: runner did not finish (124); ${budgetLabel} budget exhausted (runner deadline expired)`);
         }
         const reason = reportProblem || "runner exit disagrees with its report";
@@ -685,7 +704,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
     const elapsedMs = performance.now() - fileStarted;
     const hint = label === "head" && elapsedMs > budgets.fileMs / 2
       ? `; over half the ${budgets.fileMs / 1000} s file budget; split it` : "";
-    results[index] = { failures, passed, completed, elapsedMs: 0, ...(incomplete ? { incomplete: { [file]: incomplete } } : {}) };
+    results[index] = { failures, passed, skipped, completed, elapsedMs: 0, ...(incomplete ? { incomplete: { [file]: incomplete } } : {}) };
     options.onFile?.(results[index]!, {
       headCheckpoint: cleanupConfirmed, receipt: cleanupReceiptConfirmed, fullFileBudget: fileMs === budgets.fileMs,
     });
@@ -723,7 +742,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
   }
   if (rejected.length && rejected.every(worker => worker.reason instanceof BudgetExhausted)) {
     const partial: TestRun = { failures: results.flatMap(run => run?.failures ?? []),
-      passed: results.flatMap(run => run?.passed ?? []), completed: results.flatMap(run => run?.completed ?? []),
+      passed: results.flatMap(run => run?.passed ?? []), skipped: results.flatMap(run => run?.skipped ?? []), completed: results.flatMap(run => run?.completed ?? []),
       incomplete: Object.assign({}, ...results.map(run => run?.incomplete)),
       elapsedMs: performance.now() - started };
     const deadline = rejected[0]!.reason as BudgetExhausted;
@@ -731,8 +750,9 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
     throw deadline;
   }
   assertWorkersSucceeded(workers, diagnostics.map(site => `${label}: ${describeSite(site)}`));
+  const skipped = results.flatMap(run => run.skipped ?? []);
   for (const run of results) { failures.push(...run.failures); passed.push(...run.passed); completed.push(...run.completed); }
-  return { failures, passed, completed, elapsedMs: performance.now() - started, incomplete: Object.assign({}, ...results.map(run => run.incomplete)) };
+  return { failures, passed, skipped, completed, elapsedMs: performance.now() - started, incomplete: Object.assign({}, ...results.map(run => run.incomplete)) };
 }
 
 function dependencyGraph(root: string) {
