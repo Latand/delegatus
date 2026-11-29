@@ -3,15 +3,14 @@
 import "./launcher-inherited-children.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import http from "node:http";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { constants, homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { agentStartupMessage } from "./agent-binaries.mjs";
-import { boundedWait, startupHandoffSucceeded, STOP_TIMEOUT_MS, switchDeadline, SWITCH_OVERRUN, TERMINAL_BOOTSTRAP_TIMEOUT_MS, writeLauncherRefusal } from "./launcher-deadline.mjs";
+import { boundedWait, launcherStartupDeadline, rollbackSelectionMatches, startupHandoffSucceeded, STOP_TIMEOUT_MS, switchDeadline, SWITCH_OVERRUN, TERMINAL_BOOTSTRAP_TIMEOUT_MS, VIEWER_PAGE_CHECK_TIMEOUT_MS, writeLauncherRefusal } from "./launcher-deadline.mjs";
 
 /* The checkout may be older than this file. No checkout sibling is linked
    until the release decision has completed. */
@@ -31,7 +30,7 @@ let browserOpenCommand, cliRuntimeHostConfig, cliRuntimeHostEnvironment,
   newlyBoundNonLoopbackAddress, readNonLoopbackBindState, viewerChildProcessOptions,
   viewerServerBunRuntime, viewerExitStatus, runtimeHostStartupProgress, waitForRuntimeHostStartup;
 let createLauncherRecord, exitError, hostEntrypoint, installedRelease, isGitCheckout,
-  waitForPageAndChunk, createReadinessJournal, selfUpdatePaths, watchRestartRequests, runtimeHostStartIdentity;
+  waitForViewerReadiness, releaseHasRevisionReadiness, accessKeyCanRoundTrip, waitForPageAndChunk, createReadinessJournal, selfUpdatePaths, watchRestartRequests, runtimeHostStartIdentity;
 let probeHeadersFrom, viewerBootGateKey, findLegacySystemdUnits, legacySystemdNotice, linkSkills;
 let createRelaunch, relaunch;
 let assertLauncherAvailable, ensureWebPortFree, takeOverOrphanHost;
@@ -47,19 +46,11 @@ if (!process.env.LLV_STATE_OWNER) process.env.LLV_STATE_OWNER = "launcher";
 
 const DEFAULT_PORT = 8898;
 const DEFAULT_HOSTNAME = "127.0.0.1";
-const READINESS_TIMEOUT_MS = 90_000;
-const READINESS_INTERVAL_MS = 200;
-// Socket timeout for a single readiness probe. The probe hits /api/files,
-// which scans every log under ~/.claude and ~/.codex; with a few hundred
-// conversations that scan takes 250-600ms, well past the 200ms poll cadence.
-// Reusing READINESS_INTERVAL_MS here made every probe abort before the healthy
-// server could answer, so startup always "timed out" and killed its own server.
-const READINESS_PROBE_TIMEOUT_MS = 5_000;
+const VIEWER_READINESS_SILENCE_MS = 90_000;
+const WEB_RECOVERY_TIMEOUT_MS = 10 * 60_000;
 const RUNTIME_HOST_RESTART_BASE_MS = 500;
 const RUNTIME_HOST_RESTART_MAX_MS = 10_000;
 const RUNTIME_HOST_STABLE_UPTIME_MS = 30_000;
-/* A freshly built release and a reboot both start `next start` cold. */
-const RESTART_READINESS_TIMEOUT_MS = 90_000;
 
 const cliPath = fileURLToPath(import.meta.url);
 const cliDir = dirname(cliPath);
@@ -112,7 +103,9 @@ Commands:
     noServer: () => "No standalone server.js or local next found.",
     portBusy: (port) => `Port ${port} is busy. Try: bunx delegatus-cli --port ${port + 1}`,
     serverStartFail: (detail) => `Couldn't start the server: ${detail}`,
-    serverTimeout: (seconds) => `The server didn't respond within ${seconds} seconds.`,
+    serverStartupSilent: (seconds) => `The server made no startup progress for ${seconds} ${seconds === 1 ? "second" : "seconds"}.`,
+    serverStartupBudget: () => "The server reached its startup deadline.",
+    serverStartupProgress: (phase, progress) => `[${phase ?? "HTTP readiness"}] Last progress: ${progress ?? "none"}.`,
     bannerOpened: (url) => `  Opened:    ${url}`,
     bannerOpening: (url) => `  Opening:   ${url}`,
     bannerOpenUrl: (url) => `  Open ${url} in your browser.`,
@@ -170,7 +163,9 @@ Commands:
     noServer: () => "Не знайдено standalone server.js або локальний next.",
     portBusy: (port) => `Порт ${port} зайнятий. Спробуйте: bunx delegatus-cli --port ${port + 1}`,
     serverStartFail: (detail) => `Не вдалося запустити сервер: ${detail}`,
-    serverTimeout: (seconds) => `Сервер не відповів за ${seconds} секунд.`,
+    serverStartupSilent: (seconds) => `Запуск сервера не просувався протягом ${seconds} с.`,
+    serverStartupBudget: () => "Сервер вичерпав час на запуск.",
+    serverStartupProgress: (phase, progress) => `[${phase ?? "готовність HTTP"}] Останній поступ: ${progress ?? "немає"}.`,
     bannerOpened: (url) => `  Відкрито:  ${url}`,
     bannerOpening: (url) => `  Відкриваю: ${url}`,
     bannerOpenUrl: (url) => `  Відкрийте ${url} у браузері.`,
@@ -208,7 +203,7 @@ const m = MESSAGES[LANG];
    print their startup diagnostics (`src/lib/startupDiagnostics.ts`). An error
    is never dropped: it waits for the banner, or for the launcher to fail. */
 const NEXT_STARTUP_PREFIXES = ["▲ Next.js ", "- Local:", "- Network:", "- Environments:", "- Experiments:", "✓ Starting", "✓ Ready in", "✓ Running next.config"];
-const TERMINAL_DIAGNOSTIC_PREFIXES = ["[viewer loop-gap] ", "[performance summary] ", "[state transaction-hold] "];
+const TERMINAL_DIAGNOSTIC_PREFIXES = ["[viewer loop-gap] ", "[performance summary] ", "[state transaction-hold] ", "[viewer startup phase] "];
 const HELD_OUTPUT_LIMIT_BYTES = 1024 * 1024;
 /* The name `src/lib/startupDiagnostics.ts` reads. */
 const QUIET_DIAGNOSTICS_ENV = "LLV_QUIET_DIAGNOSTICS";
@@ -622,6 +617,7 @@ function startServer(server, options, runtime, tailscaleProcessRef, runtimeHostS
   const stderr = startupOutput.source(process.stderr, child.stderr);
   child.stdout?.on("data", (chunk) => stdout.write(chunk));
   child.stderr?.on("data", (chunk) => {
+    launch.onStartupOutput?.(chunk);
     const text = chunk.toString("utf8");
     if (text.includes("EADDRINUSE")) {
       state.sawAddressInUse = true;
@@ -901,52 +897,6 @@ function createRuntimeHostSupervisor(config, bunRuntime, environment, packageRoo
       }
     },
   };
-}
-
-function probe(url, timeoutMs = READINESS_PROBE_TIMEOUT_MS) {
-  return new Promise((resolve) => {
-    const request = http.get(url, (response) => {
-      response.resume();
-      resolve(response.statusCode !== undefined && response.statusCode >= 200 && response.statusCode < 500);
-    });
-
-    request.on("error", () => {
-      resolve(false);
-    });
-
-    const timer = setTimeout(() => {
-      request.destroy();
-      resolve(false);
-    }, timeoutMs);
-    request.once("close", () => clearTimeout(timer));
-  });
-}
-
-/* `processHandle`, when given, is the child the readiness belongs to: its exit
-   ends the wait at once, since a port answered by anyone else is no proof. */
-async function waitForReadiness(port, timeoutMs = READINESS_TIMEOUT_MS, processHandle = null, onPhase = () => {}) {
-  const deadline = performance.now() + timeoutMs;
-  const url = `http://127.0.0.1:${port}/api/files`;
-
-  while (performance.now() < deadline) {
-    if (processHandle?.state.spawnError) {
-      onPhase({ phase: "files", status: "running" });
-      onPhase({ phase: "files", status: "failed", detail: "Viewer readiness probe failed" });
-      throw new Error(`could not start (${processHandle.state.spawnError.message})`);
-    }
-    if (processHandle && (processHandle.child.exitCode !== null || processHandle.child.signalCode !== null)) {
-      onPhase({ phase: "files", status: "running" });
-      onPhase({ phase: "files", status: "failed", detail: "Viewer readiness probe failed" });
-      throw new Error(`exited before it answered (${processHandle.child.signalCode ? `signal ${processHandle.child.signalCode}` : `exit code ${processHandle.child.exitCode}`})`);
-    }
-    onPhase({ phase: "files", status: "running" });
-    const ready = await probe(url, Math.max(1, Math.min(READINESS_PROBE_TIMEOUT_MS, deadline - performance.now())));
-    onPhase({ phase: "files", status: ready ? "ready" : "failed" });
-    if (ready) return;
-    await wait(Math.max(0, Math.min(READINESS_INTERVAL_MS, deadline - performance.now())));
-  }
-
-  throw new Error(m.serverTimeout(timeoutMs / 1000));
 }
 
 /* The key rides in the local link too when this start gates on one: the
@@ -1236,20 +1186,22 @@ async function main() {
     if (webRestartTimer) clearTimeout(webRestartTimer);
     webRestartTimer = null;
   };
-    const probeHeaders = () => {
-      /* The key the serving Viewer asks for, by the rule its own boot follows:
-         the one this launcher hands it, else the key file while the
-         phone-access flag or a links gate is present. The files are read on
-         every probe, because the Viewer can turn its gate on while this
-         launcher keeps running. A key no header can carry never reaches
-         fetch: its header error would include the rejected value. */
-      const childEnv = buildChildEnv(options, runtime, packageRoot, runtimeHostEnvironment);
-      const key = viewerBootGateKey({ ...childEnv, LLV_STATE_DIR: childEnv.LLV_STATE_DIR || runtimeHostConfig.stateDirectory });
-      const value = typeof key === "string" ? key.trim() : "";
-      const headers = probeHeadersFrom(runtimeHostConfig.stateDirectory);
-      if (value && !/[^\t\x20-\x7e]/.test(value)) headers.authorization = `Bearer ${value}`;
-      return headers;
-    };
+  const probeAccess = () => {
+    /* The key the serving Viewer asks for, by the rule its own boot follows:
+       the one this launcher hands it, else the key file while the
+       phone-access flag or a links gate is present. The files are read on
+       every probe, because the Viewer can turn its gate on while this
+       launcher keeps running. A key no header can carry never reaches
+       fetch: its header error would include the rejected value. */
+    const childEnv = buildChildEnv(options, runtime, packageRoot, runtimeHostEnvironment);
+    const key = viewerBootGateKey({ ...childEnv, LLV_STATE_DIR: childEnv.LLV_STATE_DIR || runtimeHostConfig.stateDirectory });
+    const value = typeof key === "string" ? key : "";
+    const headers = probeHeadersFrom(runtimeHostConfig.stateDirectory);
+    const accessKeyUnsendable = Boolean(key) && !accessKeyCanRoundTrip(value);
+    if (value && !accessKeyUnsendable) headers.authorization = `Bearer ${value}`;
+    return { headers, accessKeyUnsendable };
+  };
+  const probeHeaders = () => probeAccess().headers;
   relaunch = createRelaunch({ paths: selfUpdate, installRoot: packageRoot, entry: cliPath,
     release: serverRef.release, servingRelease: () => serverRef.release, record: {
       set: (...input) => record?.set(...input), remove: () => record?.remove(),
@@ -1384,7 +1336,8 @@ async function main() {
       {
         restarting,
         stateDirectory: runtimeHostConfig.stateDirectory,
-        extraEnv: { LLV_SELF_UPDATE_RECORD: selfUpdate.record },
+        extraEnv: { LLV_SELF_UPDATE_RECORD: selfUpdate.record, LLV_VIEWER_STARTUP_PHASES: "1" },
+        onStartupOutput: chunk => handle.readiness.observeStartupOutput(chunk),
         onUnexpectedExit: (child) => {
           record.set("web", { state: "failed", error: exitError(child, handle.startedAt) });
           if (recoverWeb) {
@@ -1396,11 +1349,40 @@ async function main() {
         },
       },
     );
+    handle.readiness = createReadinessJournal(selfUpdate.readiness, { revision: release.sha, pid: handle.child.pid });
     handle.startedAt = Date.now();
     serverRef.current = handle;
     serverRef.release = release;
     record.started("web", handle.child, release);
     return handle;
+  };
+  const waitForReadiness = async (expiry, { child, state, readiness }, release) => {
+    const deadline = performance.now() + (expiry - Date.now());
+    const lifetime = new AbortController();
+    const onChildEnd = () => lifetime.abort();
+    child.once("exit", onChildEnd);
+    child.once("error", onChildEnd);
+    try {
+      const ready = await waitForViewerReadiness(options.port, {
+        revision: release.sha, silenceMs: VIEWER_READINESS_SILENCE_MS, deadline,
+        allowLegacyFallback: !releaseHasRevisionReadiness(release), signal: lifetime.signal,
+        probeAccess, onPhase: readiness.observe, startupProgress: readiness.startupProgress,
+        onTimeout: ({ reason, phase, lastProgress }) => {
+          const message = reason === "ceiling" ? m.serverStartupBudget() : m.serverStartupSilent(VIEWER_READINESS_SILENCE_MS / 1000);
+          throw new Error(`${message} ${m.serverStartupProgress(phase, lastProgress)}`);
+        },
+        assertChildRunning: () => {
+          if (state.spawnError) throw new Error(`could not start (${state.spawnError.message})`);
+          if (child.exitCode !== null || child.signalCode !== null) {
+            throw new Error(`exited before it answered (${child.signalCode ? `signal ${child.signalCode}` : `exit code ${child.exitCode}`})`);
+          }
+        },
+      });
+      if (!ready) throw new Error(m.serverNotReady());
+    } finally {
+      child.off("exit", onChildEnd);
+      child.off("error", onChildEnd);
+    }
   };
   const serverProcess = launchWeb(serverRef.release, relaunch.isReplacementStart());
 
@@ -1411,9 +1393,9 @@ async function main() {
     tailscaleProcessRef.current = serveTailscale(runtime.tailscalePath, options.port);
   }
 
-  const readiness = createReadinessJournal(selfUpdate.readiness, { revision: serverRef.release.sha, pid: serverProcess.child.pid });
+  const { readiness } = serverProcess;
   try {
-    await waitForReadiness(options.port, relaunch.isReplacementStart() ? RESTART_READINESS_TIMEOUT_MS : READINESS_TIMEOUT_MS, serverProcess, readiness.observe);
+    await waitForReadiness(relaunch.startupExpiry() - VIEWER_PAGE_CHECK_TIMEOUT_MS, serverProcess, serverRef.release);
     if (relaunch.isReplacementStart()) {
       const page = await waitForPageAndChunk(options.port, { headers: probeHeaders(), onPhase: readiness.observe });
       if (page) throw new Error(page);
@@ -1481,6 +1463,7 @@ async function main() {
      packaged installs whose launcher supports relaunch. */
   {
     const attemptWeb = async (release, verifyPage = true, keepWhenRefused = false) => {
+      const expiry = Date.now() + WEB_RECOVERY_TIMEOUT_MS - (verifyPage ? VIEWER_PAGE_CHECK_TIMEOUT_MS : 0);
       if (!await ensureWebPortFree(selfUpdate, options.port, runtimeHostConfig.socketPath, options.hostname, packageRoot)) {
         return "port-in-use";
       }
@@ -1489,9 +1472,9 @@ async function main() {
       await boundedWait(serverRef.current?.state.retired, STOP_TIMEOUT_MS, "Viewer retirement timed out");
       if (!recoverWeb) return "shutdown";
       const handle = launchWeb(release, true);
-      const readiness = createReadinessJournal(selfUpdate.readiness, { revision: release.sha, pid: handle.child.pid });
+      const { readiness } = handle;
       try {
-        await waitForReadiness(options.port, RESTART_READINESS_TIMEOUT_MS, handle, readiness.observe);
+        await waitForReadiness(expiry, handle, release);
         if (verifyPage) {
           const page = await waitForPageAndChunk(options.port, { headers: probeHeaders(), onPhase: readiness.observe });
           if (page && keepWhenRefused && /^GET \/ answered 40[13]$/.test(page)) {
@@ -1706,12 +1689,15 @@ function handOffLauncher({ checkout, entry, record }) {
       cwd: checkout, env, stdio: ["inherit", "inherit", "inherit", "ipc"],
     });
     let forwarded = false;
+    let shutdownRequested = false;
     let startupSettled = false;
+    let deadlineHandling = false;
     let signalStopTimer;
     let signalKillTimer;
     const forward = (signal) => {
       if (forwarded) return;
       forwarded = true;
+      shutdownRequested = true;
       if (child.exitCode === null && child.signalCode === null) {
         child.kill(signal);
         if (startupSettled) {
@@ -1754,13 +1740,21 @@ function handOffLauncher({ checkout, entry, record }) {
       done(started);
     };
     child.once("error", (error) => { spawnError = error; });
+    const exitStatus = (code, signal) => code ?? (signal ? 128 + (constants.signals[signal] ?? 0) : 1);
+    const oneShot = ["team", "stop", "export", "import"].includes(process.argv[2]) || process.argv.slice(2).some((arg) => ["-v", "--version", "-h", "--help"].includes(arg));
     child.once("close", (code, signal) => {
-      const status = code ?? (signal ? 128 + (constants.signals[signal] ?? 0) : 1);
+      // While the deadline owner performs rollback, bounded cleanup, and the
+      // verified fallback decision, it alone settles the handoff.
+      if (deadlineHandling) return;
+      // A replacement that ends during startup after its switch expired still
+      // leaves a pointer and services to account for. Decide that now: a
+      // rescheduled timer would hold this launcher with no child to watch.
+      if (!startupSettled && !oneShot && active && Date.now() >= deadline) { onDeadline(); return; }
+      const status = exitStatus(code, signal);
       let recorded = false;
       if (child.pid) {
         try { recorded = JSON.parse(readFileSync(record, "utf8"))?.launcher?.pid === child.pid; } catch { /* no record */ }
       }
-      const oneShot = ["team", "stop", "export", "import"].includes(process.argv[2]) || process.argv.slice(2).some((arg) => ["-v", "--version", "-h", "--help"].includes(arg));
       if (!recorded && !startupSettled && !forwarded && !oneShot) {
         console.error(`[self-update] installed launcher could not start (${spawnError?.message || `exit ${status}`}); using the checkout launcher.`);
         finish(false);
@@ -1786,29 +1780,53 @@ function handOffLauncher({ checkout, entry, record }) {
     const persistedDeadline = active
       ? Math.min(switchDeadline(apply), Number.isFinite(trial.switchDeadlineAt) ? trial.switchDeadlineAt : Infinity)
       : Infinity;
-    const deadline = Math.min(Date.now() + TERMINAL_BOOTSTRAP_TIMEOUT_MS,
+    const bootstrapDeadline = Date.now() + TERMINAL_BOOTSTRAP_TIMEOUT_MS;
+    const deadline = Math.min(bootstrapDeadline,
       Number.isFinite(persistedDeadline) ? persistedDeadline : Infinity);
-    timer = setTimeout(() => { void (async () => {
+    const scheduleDeadline = at => {
+      timer = setTimeout(onDeadline, Math.max(1, at - Date.now()));
+      timer.unref?.();
+    };
+    const onDeadline = () => { void (async () => {
+      clearTimeout(timer);
       timer = undefined;
+      const running = child.exitCode == null && child.signalCode == null;
       const observed = json(record);
-      const childIsHealthy = startupHandoffSucceeded(child.pid, child.exitCode == null && child.signalCode == null, forwarded, observed);
       // The startup bound ends when this exact child has published a complete
       // healthy generation. Its normal lifetime is then governed by close.
-      if (childIsHealthy) { startupSettled = true; return; }
-      const switchOverrun = active && Date.now() >= persistedDeadline;
-      const detail = switchOverrun
+      if (startupHandoffSucceeded(child.pid, running, forwarded, observed)) { settled(); return; }
+      const currentTrial = json(trialFile);
+      const matchingTrial = currentTrial?.requestId === trial?.requestId && currentTrial?.target === trial?.target;
+      const decision = launcherStartupDeadline({ active, switchDeadline: persistedDeadline,
+        trial: matchingTrial ? currentTrial : null, requestId: trial?.requestId, target: trial?.target,
+        bootstrapDeadline, teardownGraceMs: 2 * STOP_TIMEOUT_MS });
+      if (!decision.expired && running) {
+        scheduleDeadline(decision.deadline);
+        return;
+      }
+      deadlineHandling = true;
+      clearInterval(healthTimer);
+      const terminalTrial = matchingTrial ? currentTrial : trial;
+      // A replacement that restored the prior selection and ended inside the
+      // rollback window leaves that rollback to the next start.
+      const rollbackPending = !decision.expired && decision.phase === "rollback";
+      const rollbackExpired = decision.expired && decision.phase === "rollback";
+      const switchOverrun = decision.phase === "switch";
+      const detail = decision.phase === "refused" ? terminalTrial?.detail ?? "The launcher refused startup"
+        : switchOverrun
         ? SWITCH_OVERRUN
-        : "The replacement launcher did not become ready before its startup deadline";
-      if (active) {
-        const refusedTrial = switchOverrun ? { ...trial, switchOverrun: trial.switchOverrun ?? SWITCH_OVERRUN } : trial;
+        : rollbackExpired ? "The launcher rollback exceeded its 10 minute deadline"
+          : "The replacement launcher did not become ready before its startup deadline";
+      if (active && !rollbackPending) {
+        const refusedTrial = switchOverrun ? { ...terminalTrial, switchOverrun: terminalTrial.switchOverrun ?? SWITCH_OVERRUN } : terminalTrial;
         if (switchOverrun) writeFileSync(trialFile, `${JSON.stringify(refusedTrial)}\n`, { mode: 0o600 });
         const pointer = join(directory, `release-${suffix}`);
-        if (json(pointer)?.sha === trial.target) {
-          if (trial.rollbackPointer === null) {
+        if (json(pointer)?.sha === terminalTrial.target) {
+          if (terminalTrial.rollbackPointer === null) {
             try { rmSync(pointer, { force: true }); } catch { /* refusal remains durable */ }
-          } else if (typeof trial.rollbackPointer === "string") {
+          } else if (typeof terminalTrial.rollbackPointer === "string") {
             const temporary = `${pointer}.${process.pid}.rollback`;
-            try { writeFileSync(temporary, trial.rollbackPointer, { mode: 0o600 }); renameSync(temporary, pointer); }
+            try { writeFileSync(temporary, terminalTrial.rollbackPointer, { mode: 0o600 }); renameSync(temporary, pointer); }
             catch { try { rmSync(temporary, { force: true }); } catch { /* refusal remains durable */ } }
           }
         }
@@ -1841,9 +1859,17 @@ function handOffLauncher({ checkout, entry, record }) {
         try { await boundedWait(closed, STOP_TIMEOUT_MS, "The replacement launcher did not exit after SIGKILL"); }
         catch (error) { console.error(`[self-update] replacement launcher cleanup exceeded its deadline: ${error.message}`); }
       }
-      finish(true);
-    })(); }, Math.max(1, deadline - Date.now()));
-    timer.unref?.();
+      // Only resume the checkout path after proving that the failed candidate
+      // is no longer selected. Shutdown owns the handoff when requested.
+      let selected = null;
+      try { selected = readFileSync(join(directory, `release-${suffix}`), "utf8"); } catch { /* absent pointer */ }
+      const restored = !active || rollbackSelectionMatches(selected, terminalTrial.rollbackPointer);
+      const resume = active && (switchOverrun || rollbackPending) && restored && !shutdownRequested;
+      // A service manager restarts on the replacement's own failure status.
+      if (!resume) process.exitCode = exitStatus(child.exitCode, child.signalCode);
+      finish(!resume);
+    })(); };
+    scheduleDeadline(deadline);
   });
 }
 
@@ -1879,7 +1905,7 @@ async function checkoutLauncher() {
     viewerServerBunRuntime, viewerExitStatus, runtimeHostStartupProgress, waitForRuntimeHostStartup } = runtime);
   runtime.discardUnsupportedApiCredentials();
   ({ createLauncherRecord, exitError, hostEntrypoint, installedRelease, isGitCheckout,
-    waitForPageAndChunk, createReadinessJournal, selfUpdatePaths, watchRestartRequests, runtimeHostStartIdentity } = await import("./self-update-supervisor.mjs"));
+    waitForViewerReadiness, releaseHasRevisionReadiness, accessKeyCanRoundTrip, waitForPageAndChunk, createReadinessJournal, selfUpdatePaths, watchRestartRequests, runtimeHostStartIdentity } = await import("./self-update-supervisor.mjs"));
   ({ probeHeadersFrom } = await import("./internalService.mjs"));
   ({ viewerBootGateKey } = await import("./viewerGateKey.mjs").catch(() => ({ viewerBootGateKey: (environment) => environment.LLV_TOKEN || null })));
   ({ findLegacySystemdUnits, legacySystemdNotice } = await import("./legacySystemd.mjs"));

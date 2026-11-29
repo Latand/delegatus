@@ -108,6 +108,21 @@ test("candidate readiness stops immediately after container exit", async () => {
   expect(sleeps).toBe(0);
 });
 
+test.each([
+  { state: "missing" as const, detail: "candidate container disappeared before readiness", waited: 0 },
+  { state: "exited" as const, detail: "candidate readiness timed out", waited: 5_000 },
+])("a restart-tolerant wait over a $state container ends as it should", async ({ state, detail, waited }) => {
+  let now = 0;
+  const result = await waitForViewerReadiness({
+    endpoint: "http://127.0.0.1:18001", inspect: async () => state, probe: async () => evidence(true),
+    now: () => now, sleep: async (delay) => { now += delay; },
+    timeoutMs: 5_000, awaitRestart: true,
+  });
+  expect(result.ok).toBe(false);
+  expect(result.detail).toContain(detail);
+  expect(now).toBe(waited);
+});
+
 test("explicitly bounded readiness callers retain their wall-clock bound", async () => {
   let now = 0;
   const probe = (readyAt: number) => waitForViewerReadiness({
@@ -219,15 +234,18 @@ test("issue 1268: a failed structured-host adoption pass makes the serving Viewe
     const progress = viewerDeploymentStructuredHostStartup(response.status, body);
     expect(promotedViewerReadinessPhase(progress)).toContain("adopting Claude hosts - runtime-host-unavailable");
 
-    expect(response.status).toBe(503);
+    expect(hasViewerDeploymentCapability(response.status, body)).toBe(true);
+    expect(viewerDeploymentReleaseReady(response.status, body)).toBe(false);
     expect(JSON.parse(body)).toMatchObject({
-      error: "structured host startup adoption is retrying after a failed pass",
+      admissionFence: true,
+      releaseReady: false,
       structuredDeliveryController: "ready",
       structuredHostStartup: {
         state: "failed",
         phase: "adopting Claude hosts",
         completedHosts: 7,
         totalHosts: 19,
+        remainingHosts: 12,
         failureCategory: "runtime-host-unavailable",
       },
     });
@@ -247,9 +265,11 @@ test("issue 572: serving health follows the process delivery controller", async 
     markStructuredHostStartupReady();
 
     const absent = deploymentCapability();
-    expect(absent.status).toBe(503);
-    expect(await absent.json()).toMatchObject({
-      error: "structured delivery controller is unavailable",
+    const absentBody = await absent.text();
+    expect(hasViewerDeploymentCapability(absent.status, absentBody)).toBe(true);
+    expect(viewerDeploymentReleaseReady(absent.status, absentBody)).toBe(false);
+    expect(JSON.parse(absentBody)).toMatchObject({
+      structuredDeliveryController: "unavailable",
       structuredHostStartup: { state: "ready" },
     });
 
@@ -267,7 +287,8 @@ test("issue 572: serving health follows the process delivery controller", async 
     });
 
     await bindStructuredDeliveryQueue([], { registry, client: null });
-    expect(deploymentCapability().status).toBe(503);
+    const again = deploymentCapability();
+    expect(viewerDeploymentReleaseReady(again.status, await again.text())).toBe(false);
 
     process.env.LLV_STATE_DIR = directory;
     process.env.PORT = "19002";

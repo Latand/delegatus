@@ -7,9 +7,11 @@ import path from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 
 import { databaseFileIdentity, databaseSwapMarker } from "./currentDatabase";
+import { CORE_ROLLBACK_MIRRORS, type RollbackMirrorStep } from "./checkpointRollbackMirrors";
 import { fsyncPath, writeJsonDurably } from "./durableJson";
 import { PIPELINE_REFERENCE_TRIGGERS } from "./pipelineControllerReferences";
 import { describeSchemaCompileFailure, IncompatibleSchemaError, schemaCompileFailure, sqliteRuntimeVersion } from "./schemaCompatibility";
+import type { HotStateAuthority } from "./hotStateAuthority";
 
 /**
  * The state databases survive a crash (#1870 slice 10,
@@ -72,6 +74,9 @@ export interface StateDatabase {
   name: string;
   filename: string;
   check: "integrity_check" | "quick_check";
+  /** A bounded activation check may be sufficient before stores open. Full
+      integrity checks still validate backups and other recovery candidates. */
+  activationCheck?: "integrity_check" | "quick_check";
   backup: { intervalMs: number; retention: BackupRetention } | null;
   /** A content revision, so an unchanged database is not copied again. When it
       is null or fails, the file signature stands in. */
@@ -96,6 +101,14 @@ export function stateDatabases(stateDirectory: string): StateDatabase[] {
       name: "agent-registry.sqlite",
       filename: at("agent-registry.sqlite"),
       check: "integrity_check",
+      // Verifying every index against every row is O(N log N) and made a
+      // multi-gigabyte registry consume the entire 90-second deploy window.
+      // quick_check validates B-tree structure and page integrity, but it does
+      // not detect index-to-table or uniqueness mismatches. Those remain in
+      // place at activation; the next backup pass reports and refuses a bad
+      // copy, without automatically repairing the live registry. Recovery
+      // candidates continue to require the full integrity_check.
+      activationCheck: "quick_check",
       backup: { intervalMs: LARGE_STORE_BACKUP_INTERVAL_MS, retention: { kind: "tiered" } },
       revisionSql: "SELECT value AS revision FROM registry_meta WHERE key = 'revision'",
       rebuiltTriggers: [],
@@ -351,13 +364,20 @@ export type SwapStepHook = (step: "recovery-lock" | "set-aside-main" | "set-asid
 
 export function checkDatabaseAtActivation(
   database: StateDatabase,
-  options: { stateDirectory: string; backupDirectory?: string; now?: Date; beforeSwapStep?: SwapStepHook },
+  options: {
+    stateDirectory: string; backupDirectory?: string; now?: Date; beforeSwapStep?: SwapStepHook;
+    testHooks?: {
+      inspect?: (filename: string, pragma: StateDatabase["check"], readonly: boolean) => Verdict;
+      dropRebuiltTriggers?: typeof dropRebuiltTriggers;
+    };
+  },
 ): DatabaseCheckOutcome {
   /* A marker left by a swap that died would refuse every open until it aged. */
   fs.rmSync(databaseSwapMarker(database.filename), { force: true });
   if (!exists(database.filename)) return { state: "absent" };
   const now = options.now ?? new Date();
-  let verdict = inspect(database.filename, database.check, true);
+  const inspectActivation = options.testHooks?.inspect ?? inspect;
+  let verdict = inspectActivation(database.filename, database.activationCheck ?? database.check, true);
   let repaired: StorageIncident | null = null;
   if (verdict.verdict === "incompatible") {
     const first = verdict;
@@ -374,12 +394,12 @@ export function checkDatabaseAtActivation(
     if (!database.rebuiltTriggers.includes(first.object)) return incompatible(first);
     let kept: string[];
     try {
-      kept = dropRebuiltTriggers(database.filename, database.rebuiltTriggers, `${database.filename}.schema-${stamp(now)}`);
+      kept = (options.testHooks?.dropRebuiltTriggers ?? dropRebuiltTriggers)(database.filename, database.rebuiltTriggers, `${database.filename}.schema-${stamp(now)}`);
     } catch (error) {
       console.error(`[state durability] ${database.name}: dropping the triggers its store rebuilds failed: ${errorText(error)}`);
       return incompatible(first);
     }
-    verdict = inspect(database.filename, database.check, true);
+    verdict = inspectActivation(database.filename, database.activationCheck ?? database.check, true);
     if (verdict.verdict === "incompatible") return incompatible(verdict, kept);
     repaired = {
       kind: "database-schema-repaired", database: database.name, at: now.toISOString(), detail: first.detail,
@@ -786,17 +806,22 @@ export function recoverSchemaSetAside(
   return null;
 }
 
+type DatabaseCheckProgress = (done: number, total: number) => void;
+
 /** Check every state database before any store opens one. Returns the
     fallbacks taken; each is already recorded durably. */
 export function checkStateDatabasesAtActivation(
   stateDirectory: string,
-  options: { now?: Date; backupDirectory?: string; beforeSwapStep?: SwapStepHook } = {},
+  { onDatabaseChecked, ...options }: {
+    now?: Date; backupDirectory?: string; beforeSwapStep?: SwapStepHook; onDatabaseChecked?: DatabaseCheckProgress;
+  } = {},
 ): StorageIncident[] {
   /* Swapping a damaged database aside is a startup mutation: against the
      operator's own directory it belongs to the activating Viewer (#1905). */
   assertStateStartupMutation(stateDirectory, "state database activation check");
   const incidents: StorageIncident[] = [];
-  for (const database of stateDatabases(stateDirectory)) {
+  const databases = stateDatabases(stateDirectory);
+  for (const [index, database] of databases.entries()) {
     try {
       const outcome = checkDatabaseAtActivation(database, { stateDirectory, ...options });
       if ("incident" in outcome) incidents.push(outcome.incident);
@@ -808,6 +833,7 @@ export function checkStateDatabasesAtActivation(
       if (error instanceof SchemaRecoveryError) throw error;
       console.error(`[state durability] ${database.name} check failed: ${errorText(error)}`);
     }
+    onDatabaseChecked?.(index + 1, databases.length);
   }
   return incidents;
 }
@@ -1123,7 +1149,8 @@ export function backupsDue(stateDirectory: string, lastRevisions: ReadonlyMap<st
 export interface BackupWorkerRequest {
   stateDirectory: string;
   lastRevisions: [string, string][];
-  operation?: "activation" | "checkpoint" | "retirement-guard";
+  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery" | "waiting-form-refs";
+  fence?: Pick<HotStateAuthority, "epoch" | "releaseRevision">;
   revision?: string;
   owner?: import("@/lib/processIdentity").ProcessIdentity;
 }
@@ -1132,14 +1159,18 @@ export interface BackupWorkerResponse {
   outcomes: [string, BackupOutcome][];
   incidents?: StorageIncident[];
   recoveryFailure?: string;
+  worktreeRecoveryFinished?: true;
+  worktreeRecovery?: { folded: number; leftAlone: number };
+  waitingFormRefsFinished?: true;
   checkpoint?: import("./hotStateAuthority").HotStateCheckpoint["revisions"];
+  checkpointFailure?: string;
 }
 
 /** The worker's side: one pass over the request, answered as one JSON line. */
-export function answerBackupWorkerRequest(request: BackupWorkerRequest): BackupWorkerResponse {
+export function answerBackupWorkerRequest(request: BackupWorkerRequest, onDatabaseChecked?: DatabaseCheckProgress): BackupWorkerResponse {
   if (request.operation === "activation") {
     try {
-      return { outcomes: [], incidents: checkStateDatabasesAtActivation(request.stateDirectory) };
+      return { outcomes: [], incidents: checkStateDatabasesAtActivation(request.stateDirectory, { onDatabaseChecked }) };
     } catch (error) {
       if (error instanceof SchemaRecoveryError) return { outcomes: [], recoveryFailure: error.message };
       throw error;
@@ -1150,6 +1181,41 @@ export function answerBackupWorkerRequest(request: BackupWorkerRequest): BackupW
 }
 
 const BACKUP_WORKER_TIMEOUT_MS = 15 * MINUTE;
+
+class DurabilityWorkerTimeoutError extends Error {}
+
+type CheckpointStep = RollbackMirrorStep | "worker-start" | "worker-exit";
+type MirrorSizes = Partial<Record<keyof typeof CORE_ROLLBACK_MIRRORS, number>>;
+
+/** Keep only an allowlisted step and its observed start. Arbitrary stderr
+    never enters the deployment record, even if a line spans several chunks. */
+function checkpointTiming(sizes: MirrorSizes) {
+  let step: CheckpointStep = "worker-start";
+  let started = performance.now();
+  let line = "";
+  let oversized = false;
+  return {
+    read(chunk: string) {
+      const parts = chunk.split("\n");
+      for (const [index, part] of parts.entries()) {
+        if (line.length + part.length > 64) oversized = true;
+        if (!oversized) line += part;
+        if (index === parts.length - 1) break;
+        const match = /^\[checkpoint-step\] (flows|pipelines|pipelines_archive|workflows|legacy-mirrors|worker-exit)$/.exec(line);
+        if (!oversized && match) {
+          step = match[1] as CheckpointStep;
+          started = performance.now();
+        }
+        line = "";
+        oversized = false;
+      }
+    },
+    summary(outcome: "timeout" | "failed") {
+      const bytes = sizes[step as keyof MirrorSizes] ?? "unknown";
+      return `checkpoint timing origin=adapter-fallback collection=${step} elapsed=${Math.round(performance.now() - started)}ms prior-bytes=${bytes} outcome=${outcome}`;
+    },
+  };
+}
 
 export function stateBackupWorkerLaunch(cwd = process.cwd()): { executable: string; workerPath: string } {
   const source = path.join(cwd, "src/lib/stateBackup.worker.ts");
@@ -1183,9 +1249,9 @@ export async function runBackupPassInWorker(
 }
 
 /** Activation awaits the same recovery decisions, with SQLite work off-thread. */
-export async function checkStateDatabasesInWorker(stateDirectory: string): Promise<StorageIncident[]> {
+export async function checkStateDatabasesInWorker(stateDirectory: string, onDatabaseChecked?: DatabaseCheckProgress): Promise<StorageIncident[]> {
   assertStateStartupMutation(stateDirectory, "state database activation check");
-  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "activation" }).catch(error => {
+  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "activation" }, { onDatabaseChecked }).catch(error => {
     // A missing verdict can follow a partial recovery. Even a launch refusal
     // leaves any eligible set-aside state unchecked, so stores must not open.
     throw new SchemaRecoveryError(`The activation worker returned no recovery verdict: ${errorText(error)}. Startup stopped before initializing stores.`, { cause: error });
@@ -1197,28 +1263,82 @@ export async function checkStateDatabasesInWorker(stateDirectory: string): Promi
 
 /** Rollback mirrors can contain retained history. Their encoding and fsync
     run in the leased worker while the Viewer remains able to acknowledge. */
-export async function checkpointHotStateRollbackMirrorsInWorker(stateDirectory: string, timeoutMs = 10_000) {
-  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "checkpoint" }, { timeoutMs });
-  if (!response.checkpoint) throw new Error("the checkpoint worker returned no revisions");
-  return response.checkpoint;
+export async function checkpointHotStateRollbackMirrorsInWorker(
+  stateDirectory: string,
+  { epoch, releaseRevision }: Pick<HotStateAuthority, "epoch" | "releaseRevision">,
+  fallback?: { timeoutMs: number; workerDeadline: number; mirrorSizes: MirrorSizes },
+) {
+  const timing = fallback && checkpointTiming(fallback.mirrorSizes);
+  try {
+    const response = await runDurabilityWorker({
+      stateDirectory, lastRevisions: [], operation: "checkpoint", fence: { epoch, releaseRevision },
+    }, {
+      timeoutMs: fallback?.timeoutMs ?? 10_000,
+      deadline: fallback?.workerDeadline,
+      onCheckpointStderr: timing?.read,
+    });
+    if (response.checkpointFailure) throw new Error(response.checkpointFailure);
+    if (!response.checkpoint) throw new Error("the checkpoint worker returned no revisions");
+    return response.checkpoint;
+  } catch (error) {
+    if (!timing) throw error;
+    const outcome = error instanceof DurabilityWorkerTimeoutError ? "timeout" : "failed";
+    throw new Error(`${errorText(error).slice(0, 240)}; ${timing.summary(outcome)}`, { cause: error });
+  }
+}
+
+/** The catalog and transcript evidence are read synchronously. Run recovery
+    and its follow-up scan on the leased worker, outside the HTTP thread. */
+export async function recoverWorktreesInWorker(stateDirectory: string, signal: AbortSignal): Promise<{ folded: number; leftAlone: number }> {
+  assertStateStartupMutation(stateDirectory, "worktree project recovery");
+  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "worktree-recovery" }, { signal });
+  const recovery = response.worktreeRecovery;
+  if (response.worktreeRecoveryFinished !== true || !recovery
+    || !Number.isSafeInteger(recovery.folded) || recovery.folded < 0
+    || !Number.isSafeInteger(recovery.leftAlone) || recovery.leftAlone < 0) {
+    throw new Error("the worktree recovery worker returned no commit or verified no-op result");
+  }
+  return recovery;
+}
+
+export async function migrateWaitingFormRefsInWorker(stateDirectory: string, signal: AbortSignal): Promise<void> {
+  assertStateStartupMutation(stateDirectory, "Waiting form reference migration");
+  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "waiting-form-refs" }, { signal });
+  if (response.waitingFormRefsFinished !== true) throw new Error("the Waiting form reference migration worker returned no verdict");
 }
 
 async function runDurabilityWorker(
   request: BackupWorkerRequest,
-  options: { launch?: { executable: string; workerPath: string }; timeoutMs?: number } = {},
+  options: {
+    launch?: { executable: string; workerPath: string };
+    timeoutMs?: number;
+    deadline?: number;
+    signal?: AbortSignal;
+    onDatabaseChecked?: DatabaseCheckProgress;
+    onCheckpointStderr?: (chunk: string) => void;
+  } = {},
 ): Promise<BackupWorkerResponse> {
   const { stateDirectory } = request;
   const launch = options.launch ?? stateBackupWorkerLaunch();
   const { endLeasedHelper, leasedHelperInput, spawnLeasedHelper } = await import("@/lib/helperLease");
-  const useNice = fs.existsSync("/usr/bin/nice");
+  options.signal?.throwIfAborted();
+  // Readiness waits for the activation verdict, so that worker inherits the
+  // Viewer's scheduling priority. Background backups can yield CPU.
+  const useNice = request.operation !== "activation" && request.operation !== "waiting-form-refs" && fs.existsSync("/usr/bin/nice");
+  const timeoutMs = Math.min(options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS,
+    options.deadline === undefined ? Infinity : Math.floor(options.deadline - performance.now()));
+  if (timeoutMs <= 0) throw new DurabilityWorkerTimeoutError("hot-state checkpoint exhausted its quiescence deadline before launch");
   /* Under a lease: a pass that outlives its Viewer would keep the service's
      cgroup populated after it (src/lib/helperLease.ts). */
   const child = spawnLeasedHelper("state-backup", {
     command: useNice ? "/usr/bin/nice" : launch.executable,
     args: [...(useNice ? ["-n", "10", launch.executable] : []), launch.workerPath],
     cwd: process.cwd(),
-    env: { ...process.env, LLV_STATE_DIR: stateDirectory },
-  }, stateDirectory, { input: true, stdout: "pipe", stderr: "inherit", followRelease: false });
+    env: { ...process.env, LLV_STATE_DIR: stateDirectory, LLV_CHECKPOINT_TIMING: options.onCheckpointStderr ? "1" : undefined },
+  }, stateDirectory, { input: true, stdout: "pipe", stderr: options.onCheckpointStderr ? "pipe" : "inherit", followRelease: false });
+  if (options.onCheckpointStderr) {
+    child.stderr!.setEncoding("utf8").on("data", options.onCheckpointStderr);
+  }
   const input = leasedHelperInput(child);
   const response = await new Promise<BackupWorkerResponse>((resolve, reject) => {
     let output = "";
@@ -1228,25 +1348,48 @@ async function runDurabilityWorker(
       endLeasedHelper(child);
       // Activation may open stores next; wait for the guardian to reap the
       // worker before reporting its timeout, so recovery cannot race imports.
-    }, options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS);
+    }, timeoutMs);
     timeout.unref?.();
+    const abort = () => endLeasedHelper(child);
+    options.signal?.addEventListener("abort", abort, { once: true });
+    const cleanup = () => {
+      clearTimeout(timeout);
+      options.signal?.removeEventListener("abort", abort);
+    };
     child.stdout!.setEncoding("utf8");
-    child.stdout!.on("data", (chunk: string) => { output += chunk; });
+    let nextLine = 0;
+    let checked = 0;
+    const databaseCount = options.onDatabaseChecked ? stateDatabases(stateDirectory).length : 0;
+    child.stdout!.on("data", (chunk: string) => {
+      output += chunk;
+      if (!options.onDatabaseChecked) return;
+      for (let end = output.indexOf("\n", nextLine); end !== -1; end = output.indexOf("\n", nextLine)) {
+        const match = /^\{"activationProgress":\[(\d+),(\d+)\]\}$/.exec(output.slice(nextLine, end));
+        nextLine = end + 1;
+        if (!match) continue;
+        const done = Number(match[1]), total = Number(match[2]);
+        if (done !== checked + 1 || done > total || total !== databaseCount) continue;
+        checked = done;
+        options.onDatabaseChecked(done, total);
+      }
+    });
     input.on("error", () => { /* the exit below reports it */ });
     child.once("error", (error) => {
-      clearTimeout(timeout);
+      cleanup();
       reject(error);
     });
     child.once("close", (code, signal) => {
-      clearTimeout(timeout);
+      cleanup();
       try {
-        if (timedOut) throw new Error(`the backup worker ran past ${options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS} ms and was stopped`);
+        options.signal?.throwIfAborted();
+        if (timedOut) throw new DurabilityWorkerTimeoutError(`the backup worker ran past ${timeoutMs} ms and was stopped`);
         if (code !== 0) throw new Error(`the backup worker exited with ${code ?? signal}`);
         resolve(JSON.parse(output.trim().split("\n").at(-1) ?? "") as BackupWorkerResponse);
       } catch (error) {
         reject(error);
       }
     });
+    if (options.signal?.aborted) abort();
     input.end(JSON.stringify(request));
   });
   return response;

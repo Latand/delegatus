@@ -6,7 +6,8 @@ import { normalizePrototypeAnswers } from "./questions";
 test("the owner's recommended answer keeps the reservation verbatim", () => {
   const round = telegramRound();
   round.id = "pr_20fbd832000000000000000000000000";
-  const text = ownerTelegramReply;
+  const text = ownerTelegramReply.replace("#proto-20fbd832", prototypeReference(round));
+  expect(parsePrototypeAnswer(round, ownerTelegramReply)).toHaveProperty("error");
   const match = parsePrototypeAnswer(round, text);
   expect(match).toHaveProperty("input");
   expect(match.input).toMatchObject({ chosen: [], originalReply: text,
@@ -18,6 +19,7 @@ test("the owner's recommended answer keeps the reservation verbatim", () => {
 
 test("copy lines round trip recommendations and each variant within the clipboard limit", () => {
   const round = telegramRound();
+  expect(prototypeReference(round)).toBe(`#proto-${round.id}`);
   round.title = "Довга назва · #proto- title «quoted» ".repeat(8);
   expect(prototypeCopyLine(round).length).toBeLessThanOrEqual(256);
   expect(parsePrototypeAnswer(round, prototypeCopyLine(round))).toMatchObject({ input: { chosen: [], skip: true, comment: "" } });
@@ -29,6 +31,20 @@ test("copy lines round trip recommendations and each variant within the clipboar
   }
   delete round.questions;
   expect(parsePrototypeAnswer(round, prototypeCopyLine(round, 2))).toMatchObject({ input: { chosen: [2] } });
+});
+
+test("full Telegram references survive a removed collision while legacy prefixes cannot select its survivor", () => {
+  const removed = telegramRound("removed");
+  removed.id = `pr_12345678${"a".repeat(24)}`;
+  const survivor = telegramRound("survivor");
+  survivor.id = `pr_12345678${"b".repeat(24)}`;
+  const survivorTask = telegramTask([survivor]);
+  const current = prototypeReference(removed);
+  const legacy = "#proto-12345678";
+  expect(matchPrototypeAnswer("1b", [survivorTask], undefined, [], `🧪 Review\n${current}\nПроєкт: Former project`)).toBeNull();
+  expect(matchPrototypeAnswer("1b", [survivorTask], undefined, [], `🧪 Review\n${legacy}\nПроєкт: Former project`)).toBeNull();
+  expect(matchPrototypeAnswer("1b", [survivorTask], undefined, [], `🧪 Review\n${prototypeReference(survivor)}\nПроєкт: Other project`)).toHaveProperty("input");
+  expect(parsePrototypeAnswer(survivor, `${legacy} · Відповіді 1b`)).toHaveProperty("error");
 });
 
 test("edited multiple answers, Other, comments, combinations and escaped Markdown survive relay normalization", () => {
@@ -68,6 +84,20 @@ test("free text without an Answers segment covers every unanswered question", ()
   expect(input.originalReply).toBe(text);
   expect(input.comment).toBe("Моя  відповідь\nБеремо справжній інтерфейс.");
   expect(input.answers).toEqual(round.questions!.map(q => ({ questionId: q.id, options: [], other: true })));
+});
+
+test.each([
+  "Show 2 GIF previews in the first video.",
+  "Show 2  GIF previews.\nKeep  the original captions.",
+  "2: Add a caption.",
+  "Use 2 examples, then 3 GIF previews.",
+])("numbered prose remains full custom text: %s", comment => {
+  const round = telegramRound();
+  const text = `${prototypeReference(round)} · ${comment}`;
+  expect(parsePrototypeAnswer(round, text).input).toMatchObject({
+    originalReply: text, comment,
+    answers: round.questions!.map(q => ({ questionId: q.id, options: [], other: true })),
+  });
 });
 
 test("mixed shorthand and words keep selected options and the addressed custom answer", () => {
@@ -230,6 +260,18 @@ test("seat and task short references share collision checks while only waiting r
   expect(matchPrototypeAnswer(text, [], round.id, [decided])).toHaveProperty("input");
 });
 
+test("owner reply identity uses the current header and rejects ambiguous legacy parents", () => {
+  const round = telegramRound();
+  const parent = `🧪 Форма рішення · Review\n${prototypeReference(round)}\nПроєкт: Orchard\nОписание варианта\n#proto-deadcafe`;
+  expect(matchPrototypeAnswer("1b, 2a, 3b", [telegramTask([round])], undefined, [], parent)).toMatchObject({ input: {
+    answers: [{ options: [1] }, { options: [0] }, { options: [1] }],
+  } });
+  const legacy = `Прототип · Review\nПроєкт: Orchard\n\n${prototypeReference(round)}\nОписание варианта\n#proto-deadcafe`;
+  expect(matchPrototypeAnswer("1b", [telegramTask([round])], undefined, [], legacy)).toBeNull();
+  const legacyUnique = `Прототип · Review\nПроєкт: Orchard\n\n${prototypeReference(round)}\nОписание варианта`;
+  expect(matchPrototypeAnswer("1b", [telegramTask([round])], undefined, [], legacyUnique)).toHaveProperty("input");
+});
+
 test("owner free text is explicit while ordinary web answer validation keeps its published constraints", () => {
   const round = telegramRound();
   const custom = parsePrototypeAnswer(round, `${prototypeReference(round)} · 1: Моє місце.\n2: Мої поверхні.\n3: Мій час.`).input!;
@@ -260,13 +302,31 @@ test("contextual answers preserve recommendations, custom comments, authority bo
   expect(matchPrototypeAnswer("1b", [telegramTask([round])], undefined, [], `${prototypeReference(round)} #proto-aaaaaaaa`)).toBeNull();
 });
 
+test("explicit Answers lists parse colon bundles and reject an invalid single-choice bundle", () => {
+  const round = telegramRound();
+  expect(parsePrototypeAnswer(round, `${prototypeReference(round)} · Відповіді 1b, 2: ab, 3b`)).toMatchObject({
+    input: { chosen: [], answers: [
+      { questionId: "place", options: [1] },
+      { questionId: "scope", options: [0, 1] },
+      { questionId: "timing", options: [1] },
+    ] },
+  });
+  expect(parsePrototypeAnswer(round, `${prototypeReference(round)} · Відповіді 1: ab, 2a, 3b`)).toHaveProperty("error");
+});
+
 test.each(["1b, 2", "1b 2", "1b; 2:", "1b\n2", "1b, 2m", "1b, 2: m", "1b, 2mn", "1b, 12a"])("mixed shorthand refuses incomplete or invalid fragments: %s", text => {
   expect(parsePrototypeAnswer(telegramRound(), text, true)).toHaveProperty("error");
 });
 
-test.each(["1b, 2a", "1b, wait 2 days", "1b, 2 days should be enough", "1b · 2: Почнемо завтра."])("mixed shorthand preserves choices and ordinary comments: %s", text => {
+test.each(["1b, 2a", "1b, wait 2 days", "1b, 2 days should be enough", "1b, 2 GIF previews are enough", "1b · 2: Почнемо завтра."])("mixed shorthand preserves choices and ordinary comments: %s", text => {
   const input = parsePrototypeAnswer(telegramRound(), text, true).input!;
   expect(input.answers?.[0]).toMatchObject({ questionId: "place", options: [1] });
   if (text === "1b, 2a") expect(input.answers?.[1]).toMatchObject({ questionId: "scope", options: [0] });
   else expect(input.comment).toContain(text.slice(4).trim());
+});
+
+test.each(["Hold 2 s between clips.", "Run 2 A/B tests on the landing page.", "Use 2 mm+ of padding.", "Maybe 2b is best."])("numeric prose remains an unselected custom reply: %s", text => {
+  const input = parsePrototypeAnswer(telegramRound(), text, true).input!;
+  expect(input.comment).toBe(text);
+  expect(input.answers).toEqual(telegramRound().questions!.map(q => ({ questionId: q.id, options: [], other: true })));
 });

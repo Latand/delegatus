@@ -136,11 +136,12 @@ test.each([
 
 test("the target project's seat passes top-level confirm to the role check and replays the same key once", async () => {
   const { service, posts } = harness();
-  const args = deployArgs();
+  const args = { ...deployArgs(), deployerLauncher: { kind: "operator-session", conversationId: "conversation_forged" } };
   const first = await service.callTool("spawn_agent", args);
   expect(first).toMatchObject({ ok: true, replayed: false, conversationId: "conversation_deployer" });
   expect(posts).toHaveLength(1);
   expect(posts[0]).toMatchObject({ confirm: "deploy", role: "deployer", roleParams: args.roleParams });
+  expect(posts[0]?.deployerLauncher).toEqual({ kind: "seat", conversationId: SEAT.conversationId });
   expect(await service.callTool("spawn_agent", args)).toEqual({ ...first, replayed: true });
   expect(await service.callTool("spawn_agent", { ...args, recoveryOnly: true }))
     .toMatchObject({ ok: true, replayed: true, outcome: "settled" });
@@ -156,6 +157,7 @@ test("the operator's identified own session may confirm a deployer", async () =>
   expect(await service.callTool("spawn_agent", deployArgs())).toMatchObject({ ok: true });
   expect(posts).toHaveLength(1);
   expect(posts[0]).toHaveProperty("confirm", "deploy");
+  expect(posts[0]?.deployerLauncher).toEqual({ kind: "operator-session", conversationId: OPERATOR.conversationId });
 });
 
 test("the original caller can replay and recover its deployer receipt after seat rotation, but cannot claim a new key", async () => {
@@ -268,6 +270,7 @@ function aliasHarness(direction: "cwd" | "seat" | "chain" = "cwd") {
     conversationAuthorityFacts: (id: string) => id === SEAT.conversationId && known
       ? { project: factsProject, superseded, hasGeneration, directories: [sandbox] } : null,
     canonicalConversationId: (id: string) => id,
+    withConversationAliases: (read: (resolve: (id: string) => string) => unknown) => read(id => id),
   } as unknown as AgentRegistry;
   const seats = () => authorizedManagerSeats(productionManagerAuthoritySources(registry));
   const authority = () => attentionCallerAuthority({

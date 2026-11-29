@@ -5,7 +5,8 @@ import path from "node:path";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 
-import { initializeStateCollections, SqliteStateCollection, visitStateCollectionsRows, stateCollectionsInitialized } from "./sqliteStateStore";
+import { initializeStateCollections, SqliteStateCollection, visitStateCollectionsRows, stateCollectionsInitialized, withStateFenceCheckpoint } from "./sqliteStateStore";
+import { HOT_STATE_RELEASE_REVISION_ENV, publishHotStateAuthority } from "./hotStateAuthority";
 
 test("publication readers leave an older schema to its startup owner", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "publication-state-reader-"));
@@ -76,6 +77,64 @@ test("publication readers leave an older schema to its startup owner", async () 
       try { await store.mutate(async (rows, persist) => { rows.push({ id: "owner" }); await persist(); }); if (!store.get("owner")) throw new Error("owner write lost"); } finally { store.close(); }
     `, true);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("only the scoped checkpoint can open the old schema during its fence epoch", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "state-checkpoint-scope-"));
+  const filename = path.join(directory, "state.sqlite");
+  const targetFile = path.join(directory, "target.json");
+  const revision = "6".repeat(40);
+  const previousTarget = process.env.LLV_VIEWER_DEPLOY_TARGET;
+  const previousRevision = process.env[HOT_STATE_RELEASE_REVISION_ENV];
+  process.env.LLV_VIEWER_DEPLOY_TARGET = targetFile;
+  process.env[HOT_STATE_RELEASE_REVISION_ENV] = revision;
+  const seed = { collection: "fixture", schemaVersion: 1, migrationId: "one",
+    key: (row: { id: string }) => row.id, loadRecords: () => [{ id: "kept" }] };
+  try {
+    fs.writeFileSync(targetFile, JSON.stringify({ revision, endpoint: "http://127.0.0.1:1" }));
+    publishHotStateAuthority(directory, "sqlite", revision);
+    initializeStateCollections(filename, [seed]);
+    using db = new Database(filename);
+    db.exec("DROP INDEX pipeline_evidence_changed");
+    const hasIndex = () => Boolean(db.query("SELECT 1 FROM sqlite_schema WHERE name = 'pipeline_evidence_changed'").get());
+    const fence = publishHotStateAuthority(directory, "fencing", revision);
+
+    const paused = Promise.withResolvers<void>();
+    const checkpoint = withStateFenceCheckpoint(directory, fence, async () => {
+      initializeStateCollections(filename, [seed]);
+      expect(() => initializeStateCollections(filename, [seed], { reimportExisting: true }))
+        .toThrow("cannot reimport SQLite collections during a rollback checkpoint");
+      const collection = new SqliteStateCollection(filename, {
+        ...seed, decode: row => row as { id: string }, clone: structuredClone, busyMessage: "fixture is busy",
+      });
+      try { expect(collection.get("kept")).toEqual({ id: "kept" }); }
+      finally { collection.close(); }
+      await paused.promise;
+      initializeStateCollections(filename, [seed]);
+    });
+    try {
+      expect(hasIndex()).toBe(false);
+      expect(() => initializeStateCollections(filename, [seed])).toThrow("hot state migration is waiting for release promotion");
+      publishHotStateAuthority(directory, "fencing", revision);
+    } finally {
+      paused.resolve();
+      await expect(checkpoint).rejects.toThrow("hot-state fence changed during rollback checkpoint");
+    }
+
+    expect(hasIndex()).toBe(false);
+    await expect(withStateFenceCheckpoint(directory, fence, async () => {
+      throw new Error("stale checkpoint ran");
+    })).rejects.toThrow("hot-state fence changed during rollback checkpoint");
+    publishHotStateAuthority(directory, "sqlite", revision);
+    initializeStateCollections(filename, [seed]);
+    expect(hasIndex()).toBe(true);
+  } finally {
+    if (previousTarget === undefined) delete process.env.LLV_VIEWER_DEPLOY_TARGET;
+    else process.env.LLV_VIEWER_DEPLOY_TARGET = previousTarget;
+    if (previousRevision === undefined) delete process.env[HOT_STATE_RELEASE_REVISION_ENV];
+    else process.env[HOT_STATE_RELEASE_REVISION_ENV] = previousRevision;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test.skipIf(process.platform !== "linux")("a refused collection releases its SQLite descriptors immediately", () => {
@@ -174,9 +233,12 @@ test("reopening repairs every core index before indexed queries can run", () => 
       ).all();
       const complete = schema();
       const indexes = complete.filter(row => row.type === "index" && ["state_rows", "state_changes"].includes(row.tbl_name) && !row.name.startsWith("sqlite_autoindex_"));
-      expect(indexes.filter(row => row.name.startsWith("state_rows_task_"))).toHaveLength(11);
-      expect(indexes.some(row => row.name === "state_rows_task_finding")).toBe(true);
-      expect(indexes.some(row => row.name === "state_rows_task_due")).toBe(true);
+      const taskIndexes = indexes.map(row => row.name).filter(name => name.startsWith("state_rows_task_"));
+      expect(taskIndexes).toHaveLength(13);
+      expect(taskIndexes).toContain("state_rows_task_finding");
+      expect(taskIndexes).toContain("state_rows_task_due");
+      expect(taskIndexes).toContain("state_rows_task_list_v1");
+      expect(taskIndexes).toContain("state_rows_task_list_project_v1");
       for (const { name } of indexes) {
         db.exec(`DROP INDEX "${name}"`);
         initializeStateCollections(filename, seed);

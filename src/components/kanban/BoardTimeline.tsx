@@ -1,10 +1,11 @@
 "use client";
 
-import { ChartGantt, ChevronLeft, ChevronRight, Flag, Minus, Plus } from "lucide-react";
+import { ArrowUpRight, ChartGantt, ChevronLeft, ChevronRight, Flag, Minus, Plus } from "lucide-react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { BAR_CONTROL, BAR_OUTLINED, BAR_PRESSED } from "@/components/ProjectBar";
 import { useLocale } from "@/lib/i18n";
 import { projectTaskTimelines, type TaskTimeline, type TimelineAttempt, type TimelineMember } from "@/lib/board/taskTimeline";
+import { attemptWork, attemptWorkWindows, mergeWorkWindows } from "@/lib/board/attemptWork";
 import { HOUR, anchorShift, attemptSegment, clipSpan, compareTimelineRows, dueMark, pageTo, startWords, timelineDuration, timelineWindow, type DueMark } from "@/lib/board/taskTimelineView";
 import { formatDue } from "@/lib/tasks/helpers";
 import { timelineGroup, type KanbanCard, type TimelineGroup } from "./kanbanModel";
@@ -14,6 +15,7 @@ import type { Pipeline, PipelineRoleId } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import { STAGE_TONES, stageDisplayName, type StageChipState } from "@/components/pipelines/pipelineModel";
 import { StageGlyph } from "./StageGlyph";
+import { useAttemptWork, loadAttemptWork, type WorkLoader, type WantedWork } from "./useAttemptWork";
 import { TIMELINE_HOURS, earlierKey, earlierOpen, groupKey, groupOpen, timelineExpanded, type TimelinePreference } from "./boardTimelineStore";
 
 const STILL_LONG_DAYS = DONE_TASK_BOARD_RETENTION_MS / 86_400_000;
@@ -21,6 +23,8 @@ const STILL_LONG_DAYS = DONE_TASK_BOARD_RETENTION_MS / 86_400_000;
 const BACK_WIDTH = 104;
 /** The room a flag's head needs to the right of its pole. */
 const FLAG_HEAD = 6;
+// The phone's due words keep the label's own inset from the screen edge.
+const DUE_INSET = 12;
 const chipState = (attempt: TimelineAttempt): StageChipState => attempt.state === "spawning" || attempt.stopped
   || !attempt.live && ["running", "reviewing", "committing"].includes(attempt.state) ? "pending" : attempt.state;
 // Offsets inside a row, from its top, where no text line is cut in two.
@@ -49,10 +53,17 @@ export function BoardTimelineToggle({ active, onToggle }: { active: boolean; onT
   </button>;
 }
 
-export function BoardTimeline({ project, cards, pipelines, members, nowMs, preference, onPreference, phone = false }: {
+/** What a stage row records of the conversation it ran in; the board's own open-conversation action takes it. */
+export interface AttemptConversation { conversationId: string | null; agentPath: string | null }
+
+export function BoardTimeline({ project, cards, pipelines, members, nowMs, preference, onPreference, phone = false, onOpenConversation, loadWork = loadAttemptWork }: {
   project: string; cards: readonly KanbanCard[]; pipelines: readonly Pipeline[]; nowMs: number;
   members?: readonly TimelineMember[];
   preference: TimelinePreference; onPreference: (patch: Partial<TimelinePreference>) => void; phone?: boolean;
+  /** Opens the conversation of a stage row, the way a stage chip on a card does. A row without one is not a control. */
+  onOpenConversation?: (target: AttemptConversation) => void;
+  /** Reads the turn windows behind a stage's working time; replaceable for tests. */
+  loadWork?: WorkLoader;
 }) {
   const { t, locale } = useLocale();
   const tasks = useMemo(() => cards.flatMap(card => card.task ? [card.task] : []), [cards]);
@@ -124,7 +135,7 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   const fitRows = useCallback(() => {
     const measured = measureRows();
     if (!measured) return;
-    const { element, axis, scrollbar, available, heights, offsets } = measured;
+    const { element, available, heights, offsets } = measured;
     gesture.current.placed = false;
     const atEnd = element.scrollTop > 0 && element.scrollTop + element.clientHeight >= element.scrollHeight - 1;
     let first = offsets.findIndex(offset => offset >= element.scrollTop - 1);
@@ -137,14 +148,14 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
     } else {
       for (let index = first; index < heights.length && used + heights[index]! <= available; index++) used += heights[index]!;
     }
+    // The scroller always fills the section. The part of the viewport that holds no whole row is covered by the sticky curtain
+    // (`.bt-rest`), so a finger on that strip still scrolls the list, and the list's height never changes during a gesture.
     if (!used || first >= heights.length) {
-      element.style.flex = "";
-      element.style.height = "";
+      element.style.setProperty("--bt-rest", "0px");
       previousTop.current = element.scrollTop;
       return;
     }
-    element.style.flex = "0 0 auto";
-    element.style.height = `${axis + used + scrollbar}px`;
+    element.style.setProperty("--bt-rest", `${Math.max(0, available - used)}px`);
     element.scrollTop = offsets[first]!;
     previousTop.current = element.scrollTop;
   }, [measureRows]);
@@ -164,13 +175,13 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
     const pending = state.pending; state.pending = "";
     if (pending === "force" || pending === "soft" && !state.placed) fitRows();
   }, [fitRows]);
-  // The movement is over 200 ms after the last scroll or input event with
-  // nothing held down; a held finger or button keeps it going, up to 8 s of silence.
+  // The movement is over 200 ms after the last scroll or input event with nothing held down. A held finger or button
+  // has no deadline: a rest of any length is still a gesture, and only a release event ends it.
   const keepGesture = useCallback(() => {
     const state = gesture.current;
     state.active = true;
     if (state.timer) clearTimeout(state.timer);
-    state.timer = setTimeout(endGesture, state.held ? 8000 : 200);
+    state.timer = state.held ? 0 : setTimeout(endGesture, 200);
   }, [endGesture]);
   const press = useCallback(() => { gesture.current.held = true; gesture.current.moved = false; keepGesture(); }, [keepGesture]);
   const keyStep = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
@@ -197,11 +208,37 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
     };
     const events = ["pointerup", "pointercancel", "touchend", "touchcancel", "mouseup", "blur"] as const;
     for (const type of events) window.addEventListener(type, release, { passive: true });
+    // A page that goes to the background releases whatever was held, as its touch events may never arrive.
+    const hidden = (event: Event) => { if (document.visibilityState === "hidden") release(event); };
+    document.addEventListener("visibilitychange", hidden, { passive: true });
     return () => {
       for (const type of events) window.removeEventListener(type, release);
+      document.removeEventListener("visibilitychange", hidden);
       if (state.timer) clearTimeout(state.timer);
     };
   }, [keepGesture, endGesture]);
+  // With the seat's panel open the chart sits in the scrolling page (`.kb-page`) and keeps its minimum height, so the wheel over its rows
+  // scrolls the page down first, until the chart's bottom is in view, and the list after that. Scrolling up never chains to the page
+  // (`overscroll-behavior-y: contain` stays). The listener is native because React registers `onWheel` as passive.
+  useEffect(() => {
+    const list = scroll.current, container = root.current;
+    if (!list || !container) return;
+    const onWheel = (event: WheelEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.deltaY <= 0 || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      const page = container.closest<HTMLElement>(".kb-page");
+      if (!page) return;
+      const room = page.scrollHeight - page.clientHeight - page.scrollTop;
+      const need = container.getBoundingClientRect().bottom - page.getBoundingClientRect().bottom;
+      if (need <= 0.5 || room <= 0.5) return;
+      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * page.clientHeight : event.deltaY;
+      const step = Math.min(delta, need, room);
+      event.preventDefault();
+      page.scrollTop += step;
+      if (delta - step > 0) { keepGesture(); list.scrollTop += delta - step; }
+    };
+    list.addEventListener("wheel", onWheel, { passive: false });
+    return () => list.removeEventListener("wheel", onWheel);
+  }, [hasRows, keepGesture]);
   useLayoutEffect(() => {
     const element = root.current;
     if (!element) return;
@@ -236,9 +273,22 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   // A task's start in words that do not depend on the window, with how long it has been open.
   const since = (start: number | null, end: number | null) => start === null ? t("timeline.startUnknown") : end === null ? elapsed(null, null)
     : t("timeline.since", { start: startWords(start, nowMs, locale), duration: duration(start, end) });
+  const attemptIdentity = (attempt: TimelineAttempt) => attempt.conversationId || attempt.agentPath || null;
   const turnDuration = (attempt: TimelineAttempt) => attempt.observedTurn
     ? t("timeline.lastTurn", { duration: duration(attempt.observedTurn.startedAtMs, attempt.observedTurn.endAtMs) })
     : t("timeline.workUnknown");
+  // The agent's own working time: the turn windows of its transcript, clipped to the attempt. Until the first read answers it says so,
+  // and when the transcript cannot be read it falls back to the one observed turn, labelled as such, or to «unknown».
+  const workOf = (attempt: TimelineAttempt) => {
+    const identity = attemptIdentity(attempt);
+    const read = identity ? workReads.get(identity) : undefined;
+    return { read, work: attemptWork(attempt, read?.work, nowMs), pending: !!identity && !read };
+  };
+  const workText = (attempt: TimelineAttempt) => {
+    const { work, pending } = workOf(attempt);
+    return work.kind === "known" ? t("timeline.worked", { duration: timelineDuration(work.ms, locale, t) })
+      : pending ? t("timeline.workLoading") : turnDuration(attempt);
+  };
   const tone = (attempt: TimelineAttempt) => STAGE_TONES[chipState(attempt)];
   // Engine identity stays constant when an attempt's outcome changes.
   const agentColor = (attempt: TimelineAttempt) => attempt.engine === "claude" ? "var(--color-claude)"
@@ -260,6 +310,15 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   // A history control above the visible range grows a phone stage row, so the fitted viewport is measured again when the count changes.
   const earlierCount = shown.reduce((count, row) => timelineExpanded(preference, row.task.taskId) && earlierOpen(preference, row.task.taskId)
     ? count + [...row.task.pipelines.flatMap(pipeline => pipeline.attempts), ...row.task.agents].filter(hiddenBefore).length : count, 0);
+  // The working time of every open stage row is read from its transcript; closed tasks cost nothing.
+  const wanted: WantedWork[] = shown.flatMap(row => timelineExpanded(preference, row.task.taskId)
+    ? [...row.task.pipelines.flatMap(pipeline => pipeline.attempts), ...row.task.agents].flatMap(attempt => {
+      const identity = attemptIdentity(attempt);
+      return identity ? [{ identity, settled: !attempt.live && attempt.endAtMs !== null }] : [];
+    }) : []);
+  const workReads = useAttemptWork(wanted, nowMs, loadWork);
+  // A read that lands rewrites a stage row's words and fill, so the fitted viewport is measured again, without moving a chart someone scrolled.
+  useLayoutEffect(() => fit(false), [fit, workReads]);
   useLayoutEffect(() => fit(false), [fit, earlierCount]);
   // Paging back changes which phone stage rows carry the «‹ date» lane, and so their height.
   useLayoutEffect(() => fit(true), [fit, view.paged]);
@@ -303,7 +362,7 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
     // In the window they hang from the flag, shifted left by the share of their width the flag stands across the lane.
     if (mark.place === "in") return <>
       <div className="bt-due-slot"><span className="bt-due-words text-label" data-timeline-due={tone} title={title}
-        style={{ marginLeft: mark.x, transform: `translateX(-${anchorShift(mark.x, laneWidth)}%)` }}>{words}</span></div>
+        style={{ marginLeft: phone ? mark.x * (laneWidth - 2 * DUE_INSET) / laneWidth : mark.x, transform: `translateX(-${anchorShift(mark.x, laneWidth)}%)` }}>{words}</span></div>
       <i className="bt-flag" data-timeline-flag={tone} data-flag-head={mark.x > laneWidth - FLAG_HEAD - 1 ? "left" : undefined}
         style={{ left: Math.min(Math.max(1, mark.x), laneWidth - 1) }} aria-hidden />
     </>;
@@ -388,7 +447,15 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
       </div> : null}
       {open ? attempts.filter(attempt => foldOpen || !folded.includes(attempt)).map(attempt => {
         const bounds = bar(attempt.startedAtMs, attempt.endAtMs);
-        const work = attempt.observedTurn ? bar(attempt.observedTurn.startedAtMs, attempt.observedTurn.endAtMs) : null;
+        // The fill is the agent's turn time from its transcript; one observed turn stands in until that is read, and when it cannot be.
+        const found = workOf(attempt);
+        const turns = attemptWorkWindows(attempt, found.read?.work, nowMs);
+        const observedBox = attempt.observedTurn ? bar(attempt.observedTurn.startedAtMs, attempt.observedTurn.endAtMs) : null;
+        const works = turns ? mergeWorkWindows(turns, 2 / pxPerMs).flatMap(([from, to]) => {
+          const box = clipSpan(from, to, view, laneWidth, 2);
+          return box ? [{ ...box, startMs: from, endMs: to }] : [];
+        }) : attempt.observedTurn && observedBox ? [{ ...observedBox, startMs: attempt.observedTurn.startedAtMs, endMs: attempt.observedTurn.endAtMs }] : [];
+        const target = onOpenConversation && attemptIdentity(attempt) ? { conversationId: attempt.conversationId, agentPath: attempt.agentPath } : null;
         const model = attempt.engine && attempt.model ? { engine: attempt.engine, model: attempt.model } : null;
         const earlier = hiddenBefore(attempt);
         // A start without an end draws the same 3 px tick the task row draws.
@@ -396,16 +463,20 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
         // A waiting stage has a lifecycle box and no tick; only a start with no lifecycle end draws one.
         const tickBox = segment?.kind === "tick" && attempt.endAtMs === null ? clipSpan(segment.startMs, segment.startMs, view, laneWidth, 3) : null;
         const stageLive = segment?.kind === "live" ? liveMark(nowX) : null;
-        return <div className="bt-row bt-stage" key={attempt.key} data-timeline-attempt={attempt.key} data-live={attempt.live ? "1" : "0"} data-earlier={earlier ? "1" : "0"}>
-          <div className="bt-label">
-            <div className="bt-stage-name text-body font-semibold text-primary"><StageGlyph state={chipState(attempt)} model={model} fallback="mark" badge={false} live={attempt.live} /><span>{name(attempt)}</span></div>
-            <div className="bt-meta text-label text-secondary"><span>{stateWord(attempt)}</span><span>{elapsed(attempt.startedAtMs, attempt.endAtMs)}</span><span>{turnDuration(attempt)}</span></div>
+        // The whole row opens the stage's conversation; the label is its keyboard stop, and the earlier-work button keeps its own click.
+        const open = target ? () => onOpenConversation!(target) : null;
+        return <div className="bt-row bt-stage" key={attempt.key} data-timeline-attempt={attempt.key} data-live={attempt.live ? "1" : "0"} data-earlier={earlier ? "1" : "0"} data-openable={open ? "1" : undefined}
+          onClick={open ? event => { if (!(event.target as Element).closest("button")) open(); } : undefined}>
+          <div className="bt-label" {...(open ? { role: "button", tabIndex: 0, "data-timeline-open": "", "aria-label": t("timeline.openAttempt", { stage: name(attempt) }),
+            onKeyDown: (event: KeyboardEvent<HTMLElement>) => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); open(); } } } : {})}>
+            <div className="bt-stage-name text-body font-semibold text-primary"><StageGlyph state={chipState(attempt)} model={model} fallback="mark" badge={false} live={attempt.live} motion={attempt.live ? "ordinary" : "still"} /><span>{name(attempt)}</span>{open ? <ArrowUpRight size={13} className="bt-open-cue" data-timeline-open-cue="" aria-hidden /> : null}</div>
+            <div className="bt-meta text-label text-secondary"><span>{stateWord(attempt)}</span><span data-timeline-work-time={found.work.kind === "known" ? "known" : found.pending ? "loading" : "unknown"}>{workText(attempt)}</span><span data-timeline-wall="">{elapsed(attempt.startedAtMs, attempt.endAtMs)}</span></div>
             <div className="bt-runtime text-caption text-secondary">{[attempt.engine, attempt.model].filter(Boolean).join(" · ")}</div>
           </div>
           {lane(<>
             {bounds ? <>
-            <span className="bt-stage-bar" data-timeline-bar="" data-start-ms={attempt.startedAtMs ?? undefined} data-end-ms={attempt.endAtMs ?? undefined} style={{ ...bounds, background: "transparent", borderColor: `color-mix(in srgb, ${tone(attempt).color} 60%, transparent)` }} title={`${name(attempt)} · ${elapsed(attempt.startedAtMs, attempt.endAtMs)} · ${turnDuration(attempt)}`} />
-            {work ? <span className="bt-stage-work" data-timeline-work="" data-start-ms={attempt.observedTurn?.startedAtMs} data-end-ms={attempt.observedTurn?.endAtMs} style={{ ...work, background: agentColor(attempt) }} title={turnDuration(attempt)} /> : null}
+            <span className="bt-stage-bar" data-timeline-bar="" data-start-ms={attempt.startedAtMs ?? undefined} data-end-ms={attempt.endAtMs ?? undefined} style={{ ...bounds, background: "transparent", borderColor: `color-mix(in srgb, ${tone(attempt).color} 60%, transparent)` }} title={`${name(attempt)} · ${workText(attempt)} · ${elapsed(attempt.startedAtMs, attempt.endAtMs)}`} />
+            {works.map(work => <span key={work.startMs} className="bt-stage-work" data-timeline-work="" data-start-ms={work.startMs} data-end-ms={work.endMs} style={{ left: work.left, width: work.width, background: agentColor(attempt) }} title={workText(attempt)} />)}
             </> : null}
             {stageLive ? <span className="bt-live-mark bt-stage-live" data-timeline-live="" style={{ left: stageLive.left, width: stageLive.width, background: `linear-gradient(to right, transparent, ${tone(attempt).color})` }}
               title={`${name(attempt)} · ${stateWord(attempt)} · ${t("timeline.startUnknown")}`} /> : null}
@@ -492,6 +563,7 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
             {longOpen ? stillLong.map(taskRow) : null}
           </> : null}
         </> : null}
+        <div className="bt-rest" aria-hidden data-timeline-rest="" />
       </div>
     </div>}
   </section>;

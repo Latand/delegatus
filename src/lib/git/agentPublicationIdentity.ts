@@ -2,9 +2,13 @@ import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
 import { agentHistoryGuardEnv, type AgentEnvironment } from "./agentHistoryGuard";
 import { agentForgeWriteEnv } from "./agentForgeCredentials";
 import { agentLessonPublicationEnv } from "@/lib/memory/roleStore";
-import { DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, type RepositoryCommitIdentity } from "./repositoryCommitIdentity";
+import { DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, validRepositoryAuthorName, type RepositoryCommitIdentity } from "./repositoryCommitIdentity";
+import { COMMIT_ACCOUNT_REFUSAL, isOwnerNoreplyAddress } from "./forgeCommitAccount";
 import { GATE_CHECK_LAUNCH_ROOT_ENV, GATE_CHECK_ROOT_ENV, GATE_CHECK_ROOT_IDENTITY_ENV } from "../runtime/gateCheckRecord";
 import type { GateCheckRoot } from "../runtime/gateCheckTool";
+import { installedGateAdmissionEnv } from "../runtime/agentSignalSandbox";
+import path from "node:path";
+import { appDirIn } from "../../../bin/appDir.mjs";
 
 /** Publication settings belong to the launching process, before child-env
     filtering. Git identity variables from that process never choose an agent's
@@ -15,16 +19,29 @@ export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<st
     try { repository = JSON.parse(source[REPOSITORY_IDENTITY]!); }
     catch { throw new Error("Invalid repository Git identity (values withheld)"); }
     const name = repository?.env?.GIT_AUTHOR_NAME, email = repository?.env?.GIT_AUTHOR_EMAIL;
-    if (repository?.coauthor !== DELEGATUS_COAUTHOR || typeof name !== "string" || typeof email !== "string"
-      || !name || !email || name.length > 1024 || email.length > 1024 || /[\x00-\x1f\x7f<>]/.test(name + email)
+    const defaults = controllerCommitIdentityEnv();
+    const refused = repository?.refusal === COMMIT_ACCOUNT_REFUSAL;
+    if (repository?.policy !== "repository"
+      || (repository.coauthor !== undefined && repository.coauthor !== DELEGATUS_COAUTHOR)
+      || (repository.refusal !== undefined && !refused)
+      || typeof name !== "string" || typeof email !== "string"
+      || (refused ? name !== defaults.GIT_AUTHOR_NAME || email !== defaults.GIT_AUTHOR_EMAIL || repository.coauthor !== undefined
+        : !validRepositoryAuthorName(name) || !isOwnerNoreplyAddress(email))
       || repository.env.GIT_COMMITTER_NAME !== name || repository.env.GIT_COMMITTER_EMAIL !== email) {
       throw new Error("Invalid repository Git identity (values withheld)");
     }
     const forge = agentForgeWriteEnv(source);
+    const configRoot = source.XDG_CONFIG_HOME || (source.HOME ? path.join(source.HOME, ".config") : null);
+    const settingsState = source.LLV_STATE_DIR || process.env.LLV_STATE_DIR || (configRoot ? path.join(appDirIn(configRoot), "state") : undefined);
+    const guard = agentHistoryGuardEnv({ ...source, ...forge }, name, email, repository.coauthor ?? DELEGATUS_COAUTHOR, {
+      refusal: repository.refusal,
+      omitCoauthor: DELEGATUS_COAUTHOR,
+      verifyCommitter: true,
+      settingFile: settingsState ? path.join(settingsState, "operator-settings.json") : undefined,
+    });
     return { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email,
       [REPOSITORY_IDENTITY]: source[REPOSITORY_IDENTITY],
-      ...agentLessonPublicationEnv(), ...forge,
-      ...agentHistoryGuardEnv({ ...source, ...forge }, name, email, repository.coauthor) };
+      ...agentLessonPublicationEnv(), ...forge, ...guard, ...installedGateAdmissionEnv({ ...source, ...forge, ...guard }) };
   }
   const defaults = controllerCommitIdentityEnv();
   const configuredName = source.DELEGATUS_PUBLICATION_NAME ?? source.LLV_PUBLICATION_NAME ?? defaults.GIT_AUTHOR_NAME!;
@@ -40,6 +57,7 @@ export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<st
      come first: the history guard appends its own after them and has to stay
      the last one. */
   const forge = agentForgeWriteEnv(source);
+  const guard = agentHistoryGuardEnv({ ...source, ...forge }, name, email);
   return {
     GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email,
     GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email,
@@ -47,7 +65,8 @@ export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<st
        role-memory lesson (src/lib/memory/roleStore.ts). */
     ...agentLessonPublicationEnv(),
     ...forge,
-    ...agentHistoryGuardEnv({ ...source, ...forge }, name, email),
+    ...guard,
+    ...installedGateAdmissionEnv({ ...source, ...forge, ...guard }),
   };
 }
 

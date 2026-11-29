@@ -8,6 +8,7 @@ import { startLeaderExitedChild, startUnreapedChild } from "@/lib/testing/unreap
 
 import {
   captureProcessIdentity,
+  bootEpochProvesExit,
   sameRecordedProcessIdentity,
   processIdentityMayRun,
   processIdentityProvenDead,
@@ -32,6 +33,14 @@ test("a matching pid and start token from an earlier boot is provably dead", () 
     startIdentity: "42:start",
     bootEpoch: "boot-earlier",
   }, probe())).toBe("dead");
+});
+
+test("a PID namespace change on the same Linux boot keeps a live process unverified", () => {
+  const previous = "linux:boot-a:pidns:pid:[4026531836]";
+  const current = "linux:boot-a:pidns:pid:[4026532999]";
+  expect(bootEpochProvesExit(previous, current)).toBeFalse();
+  expect(processIdentityStatus({ pid: 42, startIdentity: "42:start", bootEpoch: previous }, probe({ bootEpoch: () => current }))).toBe("unverified");
+  expect(bootEpochProvesExit(previous, "linux:boot-b:pidns:pid:[4026531836]")).toBeTrue();
 });
 
 test("a recycled pid with a different start token is provably dead", () => {
@@ -62,6 +71,18 @@ test("an unreadable live pid stays outside proven-dead authority", () => {
 test("an absent pid is proven dead", () => {
   const identity = { pid: 42, startIdentity: "42:start", bootEpoch: "boot-current" };
   expect(processIdentityProvenDead(identity, probe({ pidAlive: () => false }))).toBeTrue();
+});
+
+test("pid absence and reuse still expire identities without a boot epoch", () => {
+  for (const identity of [
+    { pid: 42, startIdentity: "42:start" },
+    { pid: 42, startIdentity: "42:start", bootEpoch: null },
+  ]) {
+    expect(processIdentityStatus(identity, probe({ pidAlive: () => false }))).toBe("dead");
+    expect(processIdentityStatus(identity, probe({ processIdentity: () => "42:reused" }))).toBe("dead");
+  }
+  expect(processIdentityStatus({ pid: 42, startIdentity: "42:start", bootEpoch: "boot-current" },
+    probe({ bootEpoch: () => null, pidAlive: () => false }))).toBe("dead");
 });
 
 test("capture records pid, start token, and boot epoch together", () => {

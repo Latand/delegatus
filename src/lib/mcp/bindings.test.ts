@@ -1770,7 +1770,8 @@ test("list_pipelines abandons the read when the caller's deadline has already pa
 
 test("task read tools expose the pipeline-linked durable read model", async () => {
   const tasks = [
-    { id: "task_viewer", project: "viewer", status: "assigned", placement: "pinned", text: "Ship #608" },
+    { id: "task_viewer", project: "viewer", status: "assigned", placement: "pinned", text: "Ship #608",
+      prototypeReviewEvictions: [{ id: `pr_${"a".repeat(32)}`, project: "viewer", createdAt: "2026-10-01T00:00:00.000Z" }], prototypeReviewHistoryTruncated: true },
     { id: "task_other", project: "other", status: "inbox", placement: "unplaced", text: "Other" },
   ];
   const bindings = viewerMcpBindings(undefined, undefined, {
@@ -1778,13 +1779,15 @@ test("task read tools expose the pipeline-linked durable read model", async () =
     getPipelines: () => ({ pipelines: [{ id: "pipeline_608", taskIds: ["task_viewer"] }] }),
   } as never);
 
+  const publicTask = { id: tasks[0]!.id, project: tasks[0]!.project, status: tasks[0]!.status,
+    placement: tasks[0]!.placement, text: tasks[0]!.text, pipelineIds: ["pipeline_608"] };
   expect(await bindings.list_tasks({ clientRequestId: "list-tasks", project: "viewer", full: true })).toMatchObject({
     count: 1,
-    tasks: [{ ...tasks[0], pipelineIds: ["pipeline_608"] }],
+    tasks: [publicTask],
   });
   expect(await bindings.get_task({ clientRequestId: "get-task", taskId: "task_viewer" })).toEqual({
     taskId: "task_viewer",
-    task: { ...tasks[0], pipelineIds: ["pipeline_608"] },
+    task: publicTask,
     remoteAgents: [],
     workLinks: { links: [], noPr: false },
   });
@@ -4227,12 +4230,14 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
     roleParams: { sha: "a".repeat(40), pr: "26" },
   };
   const downstreamKey = `mcp_spawn_${crypto.createHash("sha256").update(args.clientRequestId).digest("hex")}`;
-  const body = spawnDispatchBody(args, downstreamKey);
+  const conversationId = "conversation_caller";
+  const body = spawnDispatchBody(args, downstreamKey, null, { kind: "operator-session", conversationId });
+  const callerAttribution = () => ({ kind: "gateway", conversationId, role: null });
   const binding = {
     version: 1,
     toolName: "spawn_agent",
     clientRequestId: args.clientRequestId,
-    caller: { kind: "worker", conversationId: "conversation_caller", project: null },
+    caller: { kind: "root", conversationId, project: null },
     target: { project: null, identity: sandbox },
     downstreamKey,
     owner: { pid: process.pid, startIdentity: null },
@@ -4241,6 +4246,7 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
   let fence: SpawnAdmissionFence | null = null;
   let probes = 0;
   const recoverable = viewerMcpRecoverableTools({
+    callerAttribution,
     registrySnapshot: () => registry.readOnlySnapshot(),
     readSpawnAdmissionFence: () => fence,
     validateSpawnAdmission: async (actual: Record<string, unknown>) => {
@@ -4272,7 +4278,24 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
   expect(replay).toMatchObject({ outcome: "not-executed", evidence: "spawn-admission-fence" });
   expect(probes).toBe(1);
 
+  const oldFence: SpawnAdmissionFence = {
+    version: 1, clientAttemptId: downstreamKey, requestDigest: spawnAdmissionBodyDigest(spawnDispatchBody(args, downstreamKey)),
+    status: 400, error: "deployer requires confirm: deploy", rejectedAt: "2026-09-08T12:00:00.000Z",
+  };
+  const readOldFence = (identified: boolean, storedFence: SpawnAdmissionFence | null) => viewerMcpRecoverableTools({
+    ...(identified ? { callerAttribution } : {}),
+    registrySnapshot: () => registry.readOnlySnapshot(),
+    readSpawnAdmissionFence: () => storedFence,
+    validateSpawnAdmission: async () => { probes++; throw new Error("unexpected spawn admission probe"); },
+  } as never).spawn_agent!.recover(binding, { legacy: false, args });
+  for (const identified of [true, false]) {
+    expect(await readOldFence(identified, oldFence)).toMatchObject({ outcome: "not-executed", evidence: "spawn-admission-fence" });
+  }
+  expect(await readOldFence(false, null)).toMatchObject({ outcome: "unknown", evidence: "none" });
+  expect(probes).toBe(1);
+
   const bareRefusal = viewerMcpRecoverableTools({
+    callerAttribution,
     registrySnapshot: () => registry.readOnlySnapshot(),
     readSpawnAdmissionFence: () => null,
     validateSpawnAdmission: async () => ({ admissible: false, fenced: false }),
@@ -4587,20 +4610,27 @@ test("MCP task writes normalize holds, preserve step operator reasons and server
     });
     const operatorRead = await call("get_task", { clientRequestId: "step-operator-read", taskId: normalizedCreate.taskId });
     const statuses = [];
+    let clamped;
     for (const status of ["inbox", "assigned", "blocked", "done"]) {
       const changed = await call("update_task", { clientRequestId: "legacy-status-" + status, taskId: created.taskId, full: true, status });
       statuses.push(changed.task.status);
+      if (status === "blocked") clamped = changed;
     }
+    const parked = await call("update_task", {
+      clientRequestId: "operator-task-hold", taskId: normalizedCreate.taskId, full: true, hold: { kind: "operator", note: "Choose release" },
+    });
     console.log(JSON.stringify({ createdTask, updatedTask: updated.task, readTask: read.task,
       createNotes: normalizedCreate.notes, updateNotes: unknownUpdate.notes, normalizedCreate: normalizedCreate.task, unknownUpdate: unknownUpdate.task, normalizedUpdate: normalizedUpdate.task,
-      operatorUpdate: operatorUpdate.task, operatorRead: operatorRead.task, statuses, overageRefusals, overageNoWrites }));
+      operatorUpdate: operatorUpdate.task, operatorRead: operatorRead.task, statuses, clamped, parked: parked.task, overageRefusals, overageNoWrites }));
     } finally { await client.close(); await server.close(); }
   `], { cwd: process.cwd(), env, stdout: "pipe", stderr: "pipe" });
   const output = await new Response(child.stdout).text();
   const error = await new Response(child.stderr).text();
   // Cold schema admission can finish successfully after the telemetry threshold.
   assertStateChildSuccess(await child.exited, error);
-  const result = JSON.parse(output) as { createNotes: string[]; updateNotes: string[]; createdTask: BoardTask; updatedTask: BoardTask; readTask: BoardTask; normalizedCreate: BoardTask; unknownUpdate: BoardTask; normalizedUpdate: BoardTask; operatorUpdate: BoardTask; operatorRead: BoardTask; statuses: string[]; overageRefusals: Array<{ ok: boolean; code: string; retryable: boolean; error: string; details: { field: string } }>; overageNoWrites: boolean[] };
+  const result = JSON.parse(output) as { createNotes: string[]; updateNotes: string[]; createdTask: BoardTask; updatedTask: BoardTask; readTask: BoardTask; normalizedCreate: BoardTask; unknownUpdate: BoardTask; normalizedUpdate: BoardTask; operatorUpdate: BoardTask; operatorRead: BoardTask; statuses: string[]; clamped: { task: BoardTask; notes: string[] }; parked: BoardTask; overageRefusals: Array<{ ok: boolean; code: string; retryable: boolean; error: string; details: { field: string } }>; overageNoWrites: boolean[] };
+  expect(result.createdTask.status).toBe("inbox");
+  expect(result.updatedTask.status).toBe("inbox");
   expect(result.createdTask.hold).toMatchObject({ kind: "pr", by: "agent", conversationId: "conversation_create_bound", note: "Waiting for capacity" });
   expect(result.updatedTask.hold).toMatchObject({ kind: "issue", by: "agent", conversationId: "conversation_update_bound", note: "Capacity is still full" });
   expect(result.updatedTask.hold?.since).toBe(result.createdTask.hold?.since);
@@ -4628,7 +4658,10 @@ test("MCP task writes normalize holds, preserve step operator reasons and server
     expect(refusal.error).toContain("200 UTF-16 code units");
     expect(refusal.error).toContain("actual length is 201");
   }
-  expect(result.statuses).toEqual(["inbox", "assigned", "blocked", "done"]);
+  expect(result.statuses).toEqual(["inbox", "assigned", "inbox", "done"]);
+  expect(result.clamped.task.hold).toMatchObject({ kind: "unstated", by: "agent" });
+  expect(result.clamped.notes).toEqual([expect.stringContaining('Use hold kind "operator"')]);
+  expect(result.parked).toMatchObject({ status: "blocked", hold: { kind: "operator", by: "agent", note: "Choose release" } });
 });
 
 
@@ -4884,6 +4917,43 @@ test("list_pipelines names the successor carrying an automatic refresh", async (
   const bindings = viewerMcpBindings(undefined, undefined, { getPipelines: () => ({ pipelines: [pipeline] }) } as never);
   const answer = await bindings.list_pipelines({ clientRequestId: "list-refresh-successor", compact: false, project: "fixture" });
   expect(answer.pipelines).toMatchObject([{ id: "refresh-parent", merge: { state: "refreshing", refresh: "refresh-successor" } }]);
+});
+
+test("send_message immediately explains a hold behind a running Codex turn", async () => {
+  const notice = "Delivery waits until the current turn ends and the account switch completes.";
+  const bindings = viewerMcpBindings(undefined, { post: async () => ({ ok: true, outcome: "held", operationId: "busy-codex-send",
+    waitReason: "switch-after-turn", detail: notice, deadlineAt: "2026-11-17T12:10:00.000Z" }) });
+  expect(await bindings.send_message({ clientRequestId: "busy-codex-send", conversationId: "conversation_busy_codex", text: "new requirement" }))
+    .toMatchObject({ outcome: "held", settled: false, notice, waitReason: "switch-after-turn", deadlineAt: "2026-11-17T12:10:00.000Z" });
+});
+
+test("board reads keep main's exact-key selection only for a domain without a catalog source", async () => {
+  const tasks = [{ id: "task_unlisted", project: "unlisted-key", status: "inbox", placement: "unplaced", text: "Unlisted" }];
+  const pipelines = [{ id: "pipeline_unlisted", project: "unlisted-key", state: "running" }];
+  let rowReads = 0;
+  const bindings = (extra: Record<string, unknown> = {}) => viewerMcpBindings(undefined, undefined, {
+    listTaskRecords: () => { rowReads++; return tasks; }, loadTasks: () => tasks,
+    listPipelineRecords: () => { rowReads++; return pipelines; }, getPipelines: () => ({ pipelines }),
+    ...extra,
+  } as never);
+  const seat = { callerAttribution: () => ({ kind: "manager", conversationId: "conversation_seat" }),
+    authorizedSeats: () => [{ conversationId: "conversation_seat", project: "viewer" }] };
+  const catalog = { lastCompletedCatalog: () => ({ files: [], projectCatalog: [{ project: "viewer", smt: 1, conversations: 1 }] }) };
+
+  // No catalog source: a key the resolver cannot name reads exactly, as on main.
+  await expect(bindings().list_tasks({ project: "unlisted-key" })).resolves.toMatchObject({ count: 1, tasks: [{ id: "task_unlisted" }] });
+  await expect(bindings().list_pipelines({ project: "unlisted-key" })).resolves.toMatchObject({ count: 1, pipelines: [{ id: "pipeline_unlisted" }] });
+
+  rowReads = 0;
+  for (const tool of ["list_tasks", "list_pipelines"] as const) {
+    // The seat fence still compares that key before any row is read.
+    await expect((async () => bindings(seat)[tool]({ project: "unlisted-key" }))()).rejects.toMatchObject({ details: { code: "cross_project_refused", retryable: false } });
+    // A catalog source keeps the unknown-name refusal, also before any row is read.
+    for (const extra of [catalog, { ...catalog, ...seat }]) {
+      await expect((async () => bindings(extra)[tool]({ project: "unlisted-key" }))()).rejects.toMatchObject({ details: { code: "unknown_project", retryable: false } });
+    }
+  }
+  expect(rowReads).toBe(0);
 });
 
 for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
