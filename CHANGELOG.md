@@ -169,6 +169,11 @@ compatibility raises the major version.
 
 ## [2.4.0] — 2026-11-26
 
+The `v2.3.0` tag already contains seven of the pull requests listed below:
+[#4258], [#4345], [#4348], [#4359], [#4364], [#4365] and [#4374]. They merged
+after the 2.3.0 release cut and before its tag, so the 2.3.0 notes do not
+list them and this section does.
+
 ### Added
 - **Antigravity is a supported engine.** Agents can be launched on the
   Antigravity CLI (`agy`, which has to be installed) through a structured ACP
@@ -177,8 +182,17 @@ compatibility raises the major version.
   conversation-host API as the other engines ([#4400]). Board cards, scanner
   discovery, the feed and transcript reader, the timeline and search understand
   its sessions ([#4403]). A "quota reached" answer becomes a five-hour limit
-  window that shows in the limits footer and in the `account_limits` tool; emails,
-  tokens and home paths are removed before it is stored ([#4407]). The engine has
+  window that shows in the limits footer and in the `account_limits` tool. Before
+  the message is stored, email addresses, Google access tokens and API keys
+  (`ya29.…`, `AIza…`), the word "Bearer" and home paths (`/home/…`, `/Users/…`,
+  `C:\Users\…`) are replaced in two steps. The ACP host first replaces an
+  email, a `ya29.…` or `AIza…` token and "Bearer" followed by whitespace and a
+  value, and cuts the error to 500 characters. The quota parser then replaces
+  any email, token pattern or home path still present and the bare word
+  "Bearer", and caps the stored message. A bearer value that does not directly
+  follow "Bearer" and whitespace (after a colon, for instance), the tail of a
+  value past its first character outside letters, digits, `.`, `_` and `-`, and
+  other credential formats can survive ([#4407]). The engine has
   its own periodic-table "Ne" mark with a glow while it works ([#4420]). In the
   agent mapping table the three engines fit one row as icon segments, and every
   engine that is not ready offers a sign-in or install card; for Antigravity,
@@ -203,21 +217,33 @@ compatibility raises the major version.
   click on an attempt row, or Enter or Space on its label, opens the
   conversation the attempt recorded. Rows read "Worked" from the turns in the
   whole transcript and label the wall-clock span separately as "Calendar span";
-  waits and settlement never count. An unreadable transcript falls back to the
-  labelled last-turn text. The transcript is read through the new
-  `GET /api/board/work-time`, which is cached, capped at 128 MiB and limited to
-  the caller's workspace ([#4375]).
+  waits and settlement never count. The transcript is read through the new
+  `GET /api/board/work-time`, which is cached and limited to the caller's
+  workspace. It reads only Claude and Codex `.jsonl` transcripts and skips a
+  transcript larger than 128 MiB, so rows of other engines and of such
+  transcripts take the fallback. An unreadable transcript shows the labelled
+  last-turn text, or, when the attempt has no observed turn, an unknown work
+  time ([#4375]).
 - **The Telegram bot sends Excel and Word documents** (`.xlsx`, `.xls`,
   `.docx`) under the existing safety checks ([#3585]). `telegram_bot_reactions`
   lists the reactions a chat allows and `telegram_bot_set_reaction` sets one on
   a message, under the seat grant and the chat allowlist ([#4429]).
-- **The quota burndown chart opens for every listed account.** Inactive lines in
-  the limits footer get the same chart button as the active line. The chart is
-  always drawn: observed stretches are solid, and gaps, a late first sample, a
-  stale last reading and an unobserved window are dashed, with a readout that
-  says the share is estimated. `GET /api/limits/history` accepts `engine` and
-  `account`; an inactive account is served from stored history with no provider
-  read. The phone has no account lines, so it has no chart entry ([#4469]).
+- **The quota burndown chart opens for every Claude and Codex account listed
+  in the limits footer.** Inactive lines in the footer get the same chart button
+  as the active line. The chart has a weekly and a session tab: observed
+  stretches are solid, and gaps, a late first sample, a stale last reading and an
+  unobserved window are dashed, with a readout that says the share is estimated.
+  When the plan reports no weekly or no session limit, the panel explains that
+  there is none. A per-model weekly limit of a Claude plan has no tab of its own.
+  `GET /api/limits/history` accepts `engine` (`claude` or `codex`) and
+  `account`; an inactive account is served from stored history with no live
+  provider read, and an inactive Codex account can also backfill from local
+  transcripts.
+  Copilot and Antigravity have no burndown chart. On the phone, the Accounts
+  panel opens the chart from the row of a Claude or Codex account, including a
+  non-active one, through its window lines, or through its "no data yet" or
+  "checked" line when the account is signed in and has no reading. A signed-out
+  account has no quota to chart and its row offers no chart press ([#4469]).
 - **Disk pressure starts a cleanup pass.** On a disk warning or critical
   reading, or below `LLV_CLEANER_FREE_GB` (150 GB by default), the serving
   Viewer starts a guarded cleanup pass. A lease serializes passes across
@@ -282,9 +308,13 @@ compatibility raises the major version.
   reopens a conversation the operator closed ([#4497]).
 - **The board header's Timeline button joins its neighbours** as the last segment
   of the panel group instead of a separate box ([#4374]).
-- **Seat messages and the seat tick.** A machine label that matches both this
-  machine and a linked one is refused with `machine_ambiguous` and the candidate
-  install IDs, and local delivery needs `here` or the local install ID ([#4178]).
+- **Seat messages and the seat tick.** The selector `here` always selects
+  this installation, even when a linked machine is also labelled Here, and a
+  linked machine is addressed by its install ID. Any other label that matches
+  both this machine and a linked one, or several linked ones, is refused with
+  `machine_ambiguous` and the candidate install IDs. Local delivery also takes
+  "this machine", this machine's own label or its install ID when no linked
+  machine answers to the same name ([#4178]).
   Seat task pages keep to the configured wake interval ([#4222]). A tick keeps
   its result when the journal is busy ([#4356]). A wake whose reply was pushed
   beyond the event-log tail by later events is recognized as answered ([#4395]).
@@ -321,8 +351,9 @@ compatibility raises the major version.
   quota probes, which share one CLI launch admission ([#4463]).
 
 ### Security
-- **Next.js moves to 16.4.6.** The first patched 16.4 release for
-  GHSA-f3mh-rxg3-f5g2; `eslint-config-next` moves with it ([#4345]).
+- **Next.js moves from 16.4.2 to 16.4.6.** 16.4.5 is the first 16.4 release patched for
+  GHSA-f3mh-rxg3-f5g2, and 16.4.6 includes it; `eslint-config-next` moves with
+  it ([#4345]).
 - **Relay attachments stay inside the run's outbox.** Files are staged against
   the run's canonical path, links inside that boundary are refused, and a symlink
   to a sibling run is refused. Completion refusals are recorded, sanitized
@@ -353,8 +384,12 @@ compatibility raises the major version.
   composer decoupling and disk cleanliness; they change no behaviour.
 - **macOS newcomer check.** It records first-start retention and accepts the
   receipt contract of an already published package ([#4264], [#4399], [#4450]).
-- **Test stability.** [#4316], [#4388], [#4428] and [#4462] repair fixtures and
+- **Test stability.** [#4316], [#4428] and [#4462] repair fixtures and
   assertions without changing product behaviour.
+- **Linked-install recovery.** While a linked peer recovers, the check for
+  sharing that changed during the sync compares against the sharing list stored
+  locally instead of the empty digest the recovery sends, and the linked-install
+  HTTP tests were restored ([#4388]).
 
 ## [2.3.0] — 2026-11-22
 
@@ -5998,7 +6033,7 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 
 [Unreleased]: https://github.com/Latand/delegatus/compare/d77a75c2a94267f88d3438472559cf495e8ebd72...HEAD
 [2.5.0]: https://github.com/Latand/delegatus/compare/9ca90b0e18a402d35cee267ae61e3b00b4b71fab...d77a75c2a94267f88d3438472559cf495e8ebd72
-[2.4.0]: https://github.com/Latand/delegatus/compare/v2.3.0...v2.4.0
+[2.4.0]: https://github.com/Latand/delegatus/compare/49a4246d2d591c06796880bac4f8bec65453bac0...9ca90b0e18a402d35cee267ae61e3b00b4b71fab
 [2.3.0]: https://github.com/Latand/delegatus/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/Latand/delegatus/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Latand/delegatus/compare/v2.0.0...v2.1.0
