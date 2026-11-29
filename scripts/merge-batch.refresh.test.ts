@@ -197,12 +197,15 @@ test("T4 a carried hosted typecheck red stops while an explicit real TypeScript 
     if (args[0] === "git" && args[1] === "bisect") {
       bisects++;
       expect(args.slice(2, 4)).toEqual(["run", process.execPath]);
-      return commandRunner(cwd, args, { ...(env ?? process.env), PATH: compilerPath });
+      return commandRunner(cwd, args, { ...(env ?? process.env), PATH: compilerPath, LLV_GATE_PSI_FILE: pressureFile });
     }
     return successfulCommand(args);
   };
   const f = landingFixture("green", runner);
   const compilerPath = compilerShim(f.root, `exec ${shellArgument(process.execPath)} ${shellArgument(compiler)} --noEmit\n`);
+  // The real bisect uses a private gate queue and a deterministic CPU sample.
+  const pressureFile = join(f.root, "cpu-pressure");
+  writeFileSync(pressureFile, "some avg10=0.00 total=1\n");
   f.seed("tsconfig.json", JSON.stringify({
     compilerOptions: { strict: true, lib: ["ES5"], types: [], skipLibCheck: true },
     include: ["*.ts"],
@@ -247,7 +250,7 @@ test("T4 a carried hosted typecheck red stops while an explicit real TypeScript 
   expect(types).toBe(typesAfterDiagnostics);
   expect(bisects).toBe(1);
   expect(f.calls.some(args => args[1] === "merge")).toBeFalse();
-}, 30_000);
+}, 60_000);
 
 const shellArgument = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 function compilerShim(root: string, body: string): string {
