@@ -10,7 +10,7 @@ import { createPortal } from "react-dom";
 
 import { ArrowRight, ArrowUpToLine, Check, ChevronRight, Layers, Loader2, Play, RotateCw, Trash2, X } from "@/components/icons";
 import { ContextToggle } from "./ContextToggle";
-import { isSettledLaunchPlaceholder } from "./launchHistoryModel";
+import { isLaunchPlaceholderPath, isSettledLaunchPlaceholder } from "./launchHistoryModel";
 import { turnReading, useContextMode } from "./composerContextMode";
 import { CircleAlert, RotateCcw } from "lucide-react";
 
@@ -5991,7 +5991,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           ? t("composer.placeholderResolving")
           : relayMode
             ? t("composer.placeholderRelay")
-            : spawnMode && !isSettledLaunchPlaceholder(file)
+            : isLaunchPlaceholderPath(file.path) && !isSettledLaunchPlaceholder(file)
               ? t("composer.placeholderSpawn")
               : t("composer.placeholderSend"))}
       sendSlot={isMobile ? { kind: slotKind, busy: slotBusy, ...SLOT[slotKind] } : null}
