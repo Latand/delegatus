@@ -157,6 +157,10 @@ export class RuntimeHost {
         conversationId: request.params?.conversationId as string | undefined,
         artifactPath: request.params?.artifactPath as string | undefined,
       });
+      else if (request.method === "launch-dispatch-evidence") result = this.journal.launchDispatchEvidence(
+        String(request.params?.conversationId ?? ""), String(request.params?.launchOperationId ?? ""),
+        String(request.params?.messageOperationId ?? ""),
+      );
       else if (request.method === "startup-session-evidence") {
         if (!this.structuredHosts) throw new Error("structured hosts are disabled");
         const ids = request.params?.conversationIds;
