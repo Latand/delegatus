@@ -70,7 +70,7 @@ export const WORKSPACE_ROUTES = {
   "/api/forge/app-connect": "owner",
   "/api/image": "project",
   "/api/inbox": "owner",
-  "/api/recorded-check": "owner",
+  "/api/recorded-check": "capability",
   "/api/keys": "owner",
   "/api/keys/[id]": "owner",
   "/api/keys/[id]/reveal": "owner",
