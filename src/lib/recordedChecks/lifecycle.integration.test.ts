@@ -1126,7 +1126,7 @@ test("workspace callers read a durable check through the MCP fence and HTTP rout
   const { createMcpToolService, createViewerMcpServer, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
   const { withWorkspaceMcpFence } = await import("@/lib/mcp/workspaceFence");
   const { resetTeamStoreForTests, teamStore } = await import("@/lib/team/store");
-  const { installSpawnCapabilityResolver } = await import("@/lib/agent/callerClaims");
+  const { installSpawnCapabilityResolver, internalServiceHeaders } = await import("@/lib/agent/callerClaims");
   const { createWorkspace } = await import("@/lib/team/workspaces");
   const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "recorded-workspace-"));
@@ -1145,7 +1145,8 @@ test("workspace callers read a durable check through the MCP fence and HTTP rout
   team.putWorkspaceMember(workspace.id, member.id, "member", owner.id, at);
   const registry = new AgentRegistry();
   setAgentRegistryForTests(registry);
-  installSpawnCapabilityResolver(value => registry.conversationIdForSpawnCapabilityDigest(value));
+  let capabilitiesLive = true;
+  installSpawnCapabilityResolver(value => capabilitiesLive ? registry.conversationIdForSpawnCapabilityDigest(value) : null);
   projections.push(() => installSpawnCapabilityResolver(null));
   const register = (name: string) => {
     const id = `conversation_receipt_${name}` as const;
@@ -1174,28 +1175,33 @@ test("workspace callers read a durable check through the MCP fence and HTTP rout
     () => ({ engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: "Fixture build contract." })).role;
   if (!role) throw new Error("fixture build role was not resolved");
   const pipeline = buildPipeline({ id: "receipt-lane", task: "Recorded receipt access", project, repoDir: root,
-    stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Fixture", next: null, effectiveRole: role }],
+    stages: [
+      { id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Fixture", next: "review", effectiveRole: role },
+      { id: "review", kind: "run", role: { roleId: "builder" }, prompt: "Review fixture", next: null,
+        onFail: { to: "build", maxRounds: 2, onExhausted: "park" }, effectiveRole: role },
+    ],
     srcPath: null, srcConversationId: null, now: at });
   pipeline.state = "running";
   pipeline.cursor = { stageId: "build", state: "running", input: null, activatedBy: null };
-  const attempt = (actor: typeof origin, n: number, state: PipelineStageAttempt["state"]): PipelineStageAttempt => {
-    registry.rememberMembership(actor.id, { kind: "pipeline", containerId: pipeline.id, role: "builder", slot: `build:${n}`,
-      stageId: "build", stageOrder: 0, round: n, parentConversationId: null });
+  const attempt = (actor: typeof origin, n: number, state: PipelineStageAttempt["state"], stage = "build", stageOrder = 0): PipelineStageAttempt => {
+    registry.rememberMembership(actor.id, { kind: "pipeline", containerId: pipeline.id, role: "builder", slot: `${stage}:${n}`,
+      stageId: stage, stageOrder, round: n, parentConversationId: null });
     return { n, state, launchId: actor.launch, effectiveRole: role, conversationId: actor.id, sessionId: actor.key.sessionId,
       agentPath: actor.artifactPath, paneId: null, flowId: null, startedAt: at, completedAt: null, input: null, activatedBy: null,
       output: null, verdict: null, error: null };
   };
-  const first = attempt(origin, 1, "failed"), retry = attempt(successor, 2, "running");
-  pipeline.runs = [{ stageId: "build", attempts: [first, retry] }];
+  const first = attempt(origin, 1, "failed"), retry = attempt(successor, 2, "running"), reviewAttempt = attempt(foreign, 1, "failed", "review", 1);
+  pipeline.runs = [{ stageId: "build", attempts: [first, retry] }, { stageId: "review", attempts: [reviewAttempt] }];
   savePipelines([pipeline]);
   expect(findPipelineRecord(pipeline.id)).toMatchObject({ state: "running", cursor: { stageId: "build" }, runs: pipeline.runs });
   expect(registry.conversation(successor.id)?.generations.at(-1)?.id).toBe(successor.key.sessionId);
   expect(registry.spawnReceipt(successor.launch)).toMatchObject({ conversationId: successor.id, key: successor.key });
-  const manifest = await buildManifest({ cwd: origin.scratch, deadline: 1_900_000_000_000, executionMs: 1000,
+  const manifest = await buildManifest({ cwd: origin.scratch, deadline: Date.now() + 60_000, executionMs: 1000,
     executionEnvironment: {}, selection: ["receipt-fixture"], configurationDigest: digest("receipt-configuration"),
     roots: [{ directory: origin.scratch, purpose: "evidence" }],
     inputs: [{ root: origin.scratch, file: path.basename(origin.artifactPath) }], outputs: [{ root: origin.scratch, file: "output" }],
     completion: { root: origin.scratch, file: "complete.json" } });
+  manifest.deadlineUptimeMs = 60_000;
   const host = { pid: 1, startIdentity: "fixture-start", bootEpoch: "fixture-boot" };
   const descriptor = { version: 1 as const, runId: digest("receipt-run"), manifest, argv: ["fixture"], recorder: host,
     directoryIdentity: wire.physical(origin.scratch), startedAt: Date.parse(at), startedUptimeMs: 1, deadlineUptimeMs: manifest.deadlineUptimeMs };
@@ -1227,8 +1233,9 @@ test("workspace callers read a durable check through the MCP fence and HTTP rout
     process.env.TMPDIR = actor.scratch;
     return (await client.callTool({ name: "recorded_check", arguments: args })).structuredContent;
   };
-  const direct = (actor: typeof origin, args: Record<string, unknown> = read) => fetch(new URL("/api/recorded-check", http.url), {
-    method: "POST", headers: { "content-type": "application/json", "x-llv-spawn-capability": actor.capability }, body: JSON.stringify(args),
+  const direct = (actor: typeof origin, args: Record<string, unknown> = read, project?: string) => fetch(new URL(`/api/recorded-check${project ? `?project=${encodeURIComponent(project)}` : ""}`, http.url), {
+    method: "POST", headers: { "content-type": "application/json", "x-llv-spawn-capability": actor.capability,
+      ...internalServiceHeaders("mcp") }, body: JSON.stringify(args),
   });
   const binding = { receiptId: row.id, sourceDigest: row.descriptor.descriptorDigest,
     evidenceDirectory: statePath("evidence", "recorded-checks", pipeline.id, row.id) };
@@ -1245,14 +1252,46 @@ test("workspace callers read a durable check through the MCP fence and HTTP rout
     const foreignBody = await foreignHttp.json();
     expect(foreignBody).not.toHaveProperty("receiptId");
     expect(await (await direct(foreign, { ...read, receiptId: digest("missing-run") })).json()).toEqual(foreignBody);
+    const malformed = { action: "read", receiptId: row.id };
+    const malformedExisting = await direct(foreign, malformed);
+    const malformedMissing = await direct(foreign, { ...malformed, receiptId: digest("missing-run") });
+    expect(malformedExisting.status).toBe(403);
+    expect(await malformedExisting.json()).toEqual(await malformedMissing.json());
     attempt(foreign, 2, "running");
     expect(await call(foreign)).toMatchObject({ ok: false, code: "workspace_forbidden" });
     for (const action of ["handoff", "acknowledge"]) {
       expect(await call(origin, { ...read, action })).toMatchObject({ ok: false, code: "workspace_forbidden", details: { check: "tool" } });
-      const refused = await direct(origin, { ...read, action });
+      const mutation = action === "handoff" ? { ...read, action, ticket: "workspace-mutation-ticket" }
+        : { ...read, action, resultRevision: row.result!.revision, resultDigest: row.result!.digest,
+          evidenceDigest: row.result!.evidenceDigest, disposition: "adopt-retained" };
+      const refused = await direct(origin, mutation);
       expect(refused.status).toBe(403);
       expect(await refused.json()).toMatchObject({ code: "workspace_forbidden", check: "route-target" });
+      const permittedUrlProject = await direct(origin, mutation, project);
+      expect(permittedUrlProject.status).toBe(403);
+      expect(await permittedUrlProject.json()).toMatchObject({ code: "workspace_forbidden" });
     }
+    expect(ledger.readRecorded(store => store.get(row.id)?.acknowledgement, null)).toBeNull();
+    expect(recordedRootHeld(origin.scratch)).toBeTrue();
+
+    retry.state = "needs_decision";
+    pipeline.state = "running";
+    pipeline.cursor!.state = "pending";
+    savePipelines([pipeline]);
+    expect(await call(successor)).toMatchObject({ ok: false, code: "workspace_forbidden" });
+    retry.state = "running";
+    pipeline.cursor!.state = "running";
+    retry.input = "input from a later graph activation";
+    retry.activatedBy = { stageId: "review", attempt: 1, edge: "fail" };
+    pipeline.cursor!.input = retry.input;
+    pipeline.cursor!.activatedBy = retry.activatedBy;
+    savePipelines([pipeline]);
+    expect(await call(successor)).toMatchObject({ ok: false, code: "workspace_forbidden" });
+    retry.input = null;
+    retry.activatedBy = null;
+    pipeline.cursor!.input = null;
+    pipeline.cursor!.activatedBy = null;
+    savePipelines([pipeline]);
 
     const evidencePage = RecordedCheckStore.prototype.evidencePage;
     const revokeDuringPage = spyOn(RecordedCheckStore.prototype, "evidencePage").mockImplementation(function (
@@ -1281,6 +1320,24 @@ test("workspace callers read a durable check through the MCP fence and HTTP rout
     expect((await direct(origin)).status).toBe(403);
     team.putWorkspaceMember(workspace.id, member.id, "member", owner.id, at);
     expect(await call(origin)).toMatchObject({ ok: true, ...binding });
+
+    const getRow = RecordedCheckStore.prototype.get;
+    const rotateAfterAdmission = spyOn(RecordedCheckStore.prototype, "get").mockImplementation(function (
+      this: RecordedCheckStore, ...args: Parameters<typeof getRow>
+    ) {
+      const result = getRow.apply(this, args);
+      if (args[0] === row.id) capabilitiesLive = false;
+      return result;
+    });
+    try {
+      const rotated = await direct(origin);
+      expect(rotated.status).toBe(403);
+      expect(await rotated.json()).not.toHaveProperty("result");
+      expect(rotateAfterAdmission).toHaveBeenCalled();
+    } finally {
+      rotateAfterAdmission.mockRestore();
+      capabilitiesLive = true;
+    }
 
     afterRoute = () => { retry.state = "failed"; savePipelines([pipeline]); };
     const settledAfterRead = await call(successor, { ...read, cursor: 16 });

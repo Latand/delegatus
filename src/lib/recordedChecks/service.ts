@@ -440,11 +440,14 @@ export function receiptReaderPermitted(row: CheckRow, caller: string): boolean {
   const pipeline = pipelineRecordReader(source.pipeline).read();
   if (!pipeline || pipeline.project !== canonicalProject(source.project)
     || pipeline.cursor?.stageId !== source.stage || !["running", "needs_decision"].includes(pipeline.state)
-    || pipeline.closedAt || pipeline.activationCloseRequested) return false;
+    || pipeline.cursor.state === "pending" || pipeline.closedAt || pipeline.activationCloseRequested) return false;
   const original = pipeline.runs.find(run => run.stageId === source.stage)?.attempts.find(attempt => attempt.n === source.attempt);
   if (!original || original.historical || original.conversationId !== source.conversation || original.launchId !== source.launch) return false;
   const attempt = latestOperationalStageAttempt(pipeline, source.stage);
   if (!attempt || !["running", "needs_decision"].includes(attempt.state)
+    || attempt.input !== original.input || JSON.stringify(attempt.activatedBy ?? null) !== JSON.stringify(original.activatedBy ?? null)
+    || pipeline.cursor.input !== attempt.input
+    || JSON.stringify(pipeline.cursor.activatedBy ?? null) !== JSON.stringify(attempt.activatedBy ?? null)
     || !memberships.some(member => member.round === attempt.n && member.slot === `${source.stage}:${attempt.n}`)
     || attempt.conversationId !== caller || attempt.sessionId !== generation.id || !attempt.launchId) return false;
   const launch = registry.spawnReceipt(attempt.launchId);
