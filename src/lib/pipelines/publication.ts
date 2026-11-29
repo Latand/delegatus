@@ -74,6 +74,7 @@ export function publicationDeadlineKind(output: string): "execution" | "admissio
       // retries after 1, 5 and 15 minutes run here (scripts/gate-runner).
       || /^gate-runner: no verdict:/.test(line)
       || /^touched-tests: no verdict: /.test(line)
+      || /^touched-tests: (?:head|baseline|head rerun|base rerun): [^:]+: runner deadline expired;/.test(line)
       // Accepted heads can still carry the comparator's older diagnostic.
       || /^touched-tests: (?:head|baseline|head rerun|base rerun): test run exceeded its (?:15 minute|flaky rerun) budget; gate error \(blocking\)$/.test(line)
       || /^touched-tests: baseline: flaky rerun budget exhausted during setup; gate error \(blocking\)$/.test(line)

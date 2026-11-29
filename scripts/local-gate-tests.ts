@@ -2,7 +2,7 @@ import { hasActiveGateSandbox, recordGateSandbox, releaseGateSandbox } from "./g
 import { gateTaskDiagnostics } from "./gate-tasks";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, statSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import { decodeXML } from "entities";
 import { SaxesParser } from "saxes";
@@ -105,19 +105,24 @@ function assertWorkersSucceeded<T>(workers: readonly PromiseSettledResult<T>[], 
 const RUNNER_ERROR = "<runner error> ";
 const normalizePaths = (text: string, root: string) => {
   const checkout = "\u0000delegatus-checkout\u0000", sandbox = "\u0000delegatus-sandbox\u0000";
-  return text.split(root).join(checkout).replace(privateTestRoot, sandbox)
+  return text.replace(privateTestRoot, sandbox).split(root).join(checkout)
     .replaceAll("<", "\\x3c").replaceAll(">", "\\x3e")
     .replaceAll(checkout, "<checkout>").replaceAll(sandbox, "<sandbox>");
 };
 const taskMetrics = /^gate-slot: delegatus-gate-[0-9a-f-]+\.service: pids\.peak=(?:\d+|unavailable)(?: \(sampled lower bound\))? pids\.max=(?:\d+|max|unavailable) pids\.events:max=0$/;
 const queueTiming = /^(gate-slot: CPU admission queue lock acquired after) \d+ ms$/;
 const testStatus = /^(\s*(?:\(pass\)|\(fail\)|\(skip\)|✓|✔|✗|×) .+) \[\d+(?:\.\d+)?ms\]$/;
-export const runnerAbortIdentity = (evidence: string, status: string | number) => {
+export const runnerAbortIdentity = (evidence: string, status: string | number, authenticatedTaskPeak?: string | null) => {
   const lines = evidence.split("\n");
   const bunStart = lines.findIndex(line => /^bun test v[\d.]+ \([a-f0-9]+\)$/.test(line));
   let normalizedQueueTiming = false;
-  return JSON.stringify([status, lines.map((line, index) => ({ line, index })).filter(({ line }) => !taskMetrics.test(line))
+  return JSON.stringify([status, lines.map((line, index) => ({ line, index }))
     .map(({ line, index }) => {
+      // Only normalize the gate-slot producer's structured service record.
+      // Child diagnostics such as `pids.max=32` remain ordinary semantic text.
+      if (authenticatedTaskPeak && line === `gate-slot: ${authenticatedTaskPeak}` && taskMetrics.test(line)) {
+        return line.replace(/gate-slot: delegatus-gate-[0-9a-f-]+\.service: pids\.peak=(?:\d+|unavailable)(?: \(sampled lower bound\))?/, "gate-slot: <owned-task>: pids.peak=<volatile>");
+      }
       if (!normalizedQueueTiming && bunStart > 0 && index < bunStart && queueTiming.test(line)) {
         normalizedQueueTiming = true;
         return line.replace(queueTiming, "$1");
@@ -134,32 +139,39 @@ function hasAbortCause(output: string, file: string): boolean {
     const value = line.trim();
     return value && value !== file + ":" && !/^bun test v[\d.]+ \([a-f0-9]+\)$/.test(value)
       && !/^\d+ (?:pass|fail|skip|todo|expect\(\) calls?)$/.test(value)
-      && !taskMetrics.test(value) && !queueTiming.test(value)
+      && !queueTiming.test(value)
       && value !== "owned runner: no reachable user systemd manager; using the documented portable cleanup fallback"
       && value !== "owned test runner: portable cleanup on linux is best effort; a detached descendant can escape between guardian polls"
       && !/^gate-slot: (?:waiting for CPU admission queue SQLite lock \(deadline \d+ ms\)|task limit unavailable: no systemd user gate unit on this host; continuing with existing containment)$/.test(value)
       && !/^Ran \d+ tests? across \d+ files?\. \[\d+(?:\.\d+)?m?s\]$/.test(value)
       // Progress text and exit status do not identify why the runner stopped.
-      && /^(?:[A-Za-z_$][\w.$]*(?:Error|Exception):|Error:|Exception:|(?:teardown|runner|gate-slot|test runner)\b.{0,160}\b(?:aborted|stopped|failed|refused|timed out|exited|cannot|unable)\b|(?:assertion|unhandled error|fatal|uncaught)\b|cannot\b|missing\b|invalid\b|unreachable\b)/i.test(value);
+      && /^(?:[A-Za-z_$][\w.$]*(?:Error|Exception):|Error:|Exception:|(?:teardown|runner|gate-slot|test runner)\b.{0,160}\b(?:aborted|stopped|failed|refused|timed out|exited|cannot|unable)\b|(?:assertion|unhandled error|fatal|uncaught)\b)/i.test(value);
   });
 }
 function observedOutputFailures(output: string, file: string, selection: string): TestSite[] {
   const failures: TestSite[] = [];
   const lines = output.split("\n");
+  const occurrences = new Map<string, number>();
   for (let index = 0; index < lines.length; index++) {
-    const match = lines[index]!.match(/^\s*(?:\(fail\)|[✗×])\s+(.+?)(?:\s+\[[\d.]+ms\])?\s*$/);
+    const match = lines[index]!.match(/^\s*\((pass|fail|skip)\)\s+(.+?)(?:\s+\[[\d.]+ms\])?\s*$/)
+      ?? lines[index]!.match(/^\s*([✗×])\s+(.+?)(?:\s+\[[\d.]+ms\])?\s*$/);
     if (!match) continue;
-    const name = match[1]!.trim();
+    const status = match[1] === "fail" || match[1] === "✗" || match[1] === "×";
+    const name = match[2]!.trim();
     if (!name) continue;
-    const occurrence = failures.filter(site => site.name === name).length;
+    const occurrence = occurrences.get(name) ?? 0;
+    occurrences.set(name, occurrence + 1);
+    if (!status) continue;
     failures.push({ file, suite: "", name, kind: "test", occurrence, selection,
       provenance: lines.slice(index + 1).find(line => /^\s*(?:error|Error|AssertionError|TypeError|RangeError):/.test(line.trim()))?.trim() });
   }
+  for (const failure of failures) if ((occurrences.get(failure.name) ?? 0) > 1) failure.identity = "ambiguous-output";
   return failures;
 }
 export function observedJUnitFailures(xml: string, file: string, root: string, selection: string): TestSite[] {
   const attrs = (tag: string) => Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map(match => [match[1]!, decodeXML(match[2]!)]));
   const output: TestSite[] = [], counts = new Map<string, number>();
+  const failingIdentities = new Set<string>();
   for (const match of xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
     const testcase = attrs(match[1]!);
     if (!testcase.name || testcase.file !== file || !match[2]) continue;
@@ -167,6 +179,7 @@ export function observedJUnitFailures(xml: string, file: string, root: string, s
     const occurrence = counts.get(identity) ?? 0; counts.set(identity, occurrence + 1);
     const diagnostic = match[2].match(/<(failure|error)\b([^>]*)>([\s\S]*?)<\/\1>/);
     if (!diagnostic) continue;
+    failingIdentities.add(identity);
     const details = attrs(`<${diagnostic[1]}${diagnostic[2]}>`);
     const body = decodeXML(diagnostic[3]!.replace(/<[^>]*>/g, " ")).trim();
     const frames = body.split("\n").map(line => line.trim()).filter(line => /^(?:[-*] )?at\s/.test(line));
@@ -174,6 +187,9 @@ export function observedJUnitFailures(xml: string, file: string, root: string, s
       .map(value => normalizePaths(value, root)).join("\n");
     output.push({ file, suite: testcase.classname ?? "", name: testcase.name, kind: "test", occurrence,
       selection, provenance: signature });
+  }
+  if ([...failingIdentities].some(identity => (counts.get(identity) ?? 0) > 1)) {
+    throw new Error("ambiguous duplicate JUnit testcase identity");
   }
   return output;
 }
@@ -221,6 +237,7 @@ export async function confirmFailures(base: TestRun, head: TestRun,
 
   record(base, head);
   const originalHead = new Set(head.failures.map(comparisonKey));
+  const flakyHead = new Set<string>();
   const confirmedDiagnostics = new Set<string>();
   for (let round = 0; rerun && round < FLAKY_RERUNS; round++) {
     const first = classify();
@@ -235,6 +252,12 @@ export async function confirmFailures(base: TestRun, head: TestRun,
       : side.reason instanceof BudgetExhausted ? side.reason.partial ?? emptyRun() : emptyRun();
     const baseRetry = sample(sides[0]!), headRetry = sample(sides[1]!);
     record(baseRetry, headRetry);
+    for (const original of head.failures) {
+      const identity = comparisonKey(original);
+      if (baseRetry.completed.includes(original.file) && headRetry.completed.includes(original.file)
+        && !headRetry.failures.some(site => comparisonKey(site) === identity)) flakyHead.add(identity);
+      else if (headRetry.failures.some(site => comparisonKey(site) === identity)) flakyHead.delete(identity);
+    }
     const rejected = sides.filter((side): side is PromiseRejectedResult => side.status === "rejected");
     if (rejected.length) {
       const result = classify();
@@ -249,7 +272,9 @@ export async function confirmFailures(base: TestRun, head: TestRun,
     }
     for (const site of sites) confirmedDiagnostics.add(site.file);
   }
-  return classify();
+  const result = classify();
+  const flaky = result.introduced.filter(site => flakyHead.has(comparisonKey(site)));
+  return { ...result, flaky, introduced: result.introduced.filter(site => !flakyHead.has(comparisonKey(site))) };
 }
 
 /** Match occurrences, so a duplicate test name cannot hide an additional failure. */
@@ -325,9 +350,9 @@ export function parseReport(xml: string, output: string, file: string, root: str
     const identity = JSON.stringify([suitePath, attrs.name]);
     const occurrence = testcaseOccurrences.get(identity) ?? 0;
     testcaseOccurrences.set(identity, occurrence + 1);
-    if (occurrence > 0) throw new Error(`ambiguous duplicate JUnit testcase identity: ${[...suitePath, attrs.name].join(" > ")}`);
     const site: TestSite = { file, suite: attrs.classname ?? "", suitePath, name: attrs.name, kind: "test", occurrence, ...(filtered ? { selection } : {}) };
     if (diagnostic) {
+      if (occurrence > 0) throw new Error(`ambiguous duplicate JUnit testcase identity: ${[...suitePath, attrs.name].join(" > ")}`);
       const message = diagnostic.message ?? body;
       if (!message.trim()) throw new Error("unidentified JUnit failure");
       const type = diagnostic.type ?? outcome!;
@@ -341,6 +366,11 @@ export function parseReport(xml: string, output: string, file: string, root: str
     else passed.push(site);
   });
   parser.write(xml).close();
+  if (failures.some(site => site.kind === "test"
+    && (testcaseOccurrences.get(JSON.stringify([site.suitePath ?? [], site.name])) ?? 0) > 1)) {
+    throw new Error(`ambiguous duplicate JUnit testcase identity: ${failures.find(site => site.kind === "test"
+      && (testcaseOccurrences.get(JSON.stringify([site.suitePath ?? [], site.name])) ?? 0) > 1)!.name}`);
+  }
   if (!totals || !/^\d+$/.test(totals.tests ?? "") || !/^\d+$/.test(totals.failures ?? "")
     || tests !== Number(totals.tests) || namedFailures !== Number(totals.failures)
     || (totals.skipped !== undefined && skipped !== Number(totals.skipped))
@@ -517,21 +547,31 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
           receipt: existsSync(cleanupReceipt) ? readFileSync(cleanupReceipt, "utf8") : undefined, token: cleanupToken });
         failures.push(...parsed.failures); passed.push(...parsed.passed); completed.push(file);
       } else {
-        const observed = parsed?.failures ?? (xml === undefined ? observedOutputFailures(output, file, "full")
+        const observed = parsed?.failures ?? (xml === undefined ? observedOutputFailures(`${output}\n${stdout}`, file, "full")
           : observedJUnitFailures(xml, file, root, "full"));
         failures.push(...observed);
         const evidence = normalizePaths(output, workingRoot);
-        if (cutShort) {
+        if (cutShort || exitCode === 124) {
           results[index] = { failures, passed, completed, elapsedMs: 0 };
+          if (failures.some(site => site.kind === "test") || decisiveRefusal(output)) {
+            // Keep independently observed failures decisive while reporting
+            // the interrupted file as incomplete to the paired comparator.
+            const interruption = new BudgetExhausted(`${label}: ${file}: runner deadline expired with observed failures`);
+            interruption.partial = { failures, passed, completed: [], elapsedMs: 0 };
+            throw interruption;
+          }
           const refusal = lines.find(line => decisiveRefusal(line.trim()));
           if (refusal) throw new Error(`${label}: ${file}: runner did not finish (124); ${refusal.trim()}`);
-          throw new BudgetExhausted(`${label}: ${file}: runner did not finish (124); ${budgetLabel} budget exhausted`);
+          throw new BudgetExhausted(`${label}: ${file}: runner deadline expired; ${budgetLabel} budget exhausted`);
         }
         const reason = reportProblem || ([0, 1].includes(exitCode) ? "runner exit disagrees with its report" : "");
         const concrete = hasAbortCause(evidence, file);
+        const stableFailures = observed.every(site => site.kind !== "test"
+          || (site.identity !== "ambiguous-output" && site.occurrence === 0
+            && observed.filter(other => other.kind === "test" && other.name === site.name).length === 1));
         failures.push({ file, suite: "", kind: "error",
           name: `${RUNNER_ERROR}runner did not finish (${status}):${reason ? ` ${reason}` : ""}${concrete ? "" : " (cause unavailable)"}${evidence ? `\n${evidence}` : ""}${stdout ? `\nstdout:\n${stdout}` : ""}`,
-          identity: concrete ? JSON.stringify([runnerAbortIdentity(evidence, status), reason, stdout, !parsed && xml !== undefined ? digest(xml) : null]) : undefined });
+          identity: concrete && stableFailures ? JSON.stringify([runnerAbortIdentity(evidence, status, task.peak), reason, stdout, !parsed && xml !== undefined ? digest(xml) : null]) : undefined });
       }
     } catch (error) {
       if (error instanceof BudgetExhausted || cutShort) throw error;
@@ -913,7 +953,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
           ...(side === "base" ? { rootForFile: file => prepareBaseline(deadline, file), afterFile: verifyBaselineDependencies } : {}) });
     });
     if (reruns) log(`touched-tests: paired whole-file confirmation ${reruns} round${reruns === 1 ? "" : "s"} (maximum ${FLAKY_RERUNS}; shared budget ${FLAKY_BUDGET_MS}ms)`);
-    for (const [label, sites] of [["NEW", comparison.introduced], ["PRE-EXISTING", comparison.preexisting], ["FIXED", comparison.fixed], ["REMOVED/SKIPPED", comparison.absent]] as const) {
+    for (const [label, sites] of [["NEW", comparison.introduced], ["PRE-EXISTING", comparison.preexisting], ["FLAKY", comparison.flaky], ["FIXED", comparison.fixed], ["REMOVED/SKIPPED", comparison.absent]] as const) {
       for (const site of sites) {
         const evidence = label === "PRE-EXISTING" ? " (base: FAIL; head: FAIL; non-blocking note)" : "";
         const [firstLine, ...details] = describeSite(site).split("\n");
@@ -934,7 +974,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       throw new Error(comparison.baseProblems.map(site => `baseline: ${site.file}: incomplete runner has no matching incomplete head evidence: ${diagnosticName(site)}`).join("\n"));
     }
     if (headDeadline && !comparison.introduced.length) throw headDeadline;
-    log(`touched-tests: ${comparison.introduced.length} new failures, ${comparison.preexisting.length} pre-existing failures, ${comparison.fixed.length} fixed, ${comparison.absent.length} removed/skipped, 0 flaky`);
+    log(`touched-tests: ${comparison.introduced.length} new failures, ${comparison.preexisting.length} pre-existing failures, ${comparison.fixed.length} fixed, ${comparison.absent.length} removed/skipped, ${comparison.flaky.length} flaky`);
     return comparison;
   } finally {
     budget.close();

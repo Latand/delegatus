@@ -120,7 +120,7 @@ describe("endpoints", () => {
   writeFileSync(path.join(f.dir, "example.test.ts"), source("secondary"));
   const result = cliAt(f, f.base);
   expect(result.status, result.stdout + result.stderr).toBe(1);
-  expect(result.stdout).toContain("ambiguous duplicate JUnit testcase identity");
+  expect(result.stdout).toContain("NEW example.test.ts: endpoints > endpoint ready");
   expect(result.stdout).not.toContain("PRE-EXISTING");
 });
 
@@ -138,6 +138,46 @@ test("only pre-test queue timing is normalized across otherwise identical aborts
   expect(runnerAbortIdentity(runnerEvidence(101), 2)).toBe(runnerAbortIdentity(runnerEvidence(202), 2));
   const testEvidence = (duration: number) => `gate-slot: delegatus-gate-abcdef12-1234-1234-1234-abcdef123456.service: pids.peak=20 pids.max=768 pids.events:max=0\nbun test v1.4.0 (abc1234)\ngate-slot: CPU admission queue lock acquired after ${duration} ms\nError: teardown stopped`;
   expect(runnerAbortIdentity(testEvidence(101), 2)).not.toBe(runnerAbortIdentity(testEvidence(202), 2));
+});
+
+test("runner task-limit diagnostics remain semantic evidence", () => {
+  const evidence = (limit: number) => `bun test v1.4.0 (abc1234)\npids.max=${limit}\nError: teardown stopped`;
+  expect(runnerAbortIdentity(evidence(32), 2)).not.toBe(runnerAbortIdentity(evidence(64), 2));
+});
+
+test("literal escaped angle text stays distinct from the same literal message", () => {
+  const result = sample(`import { test } from "bun:test"; test("same", () => { throw new Error("Cannot reach <destination>"); });`,
+    String.raw`import { test } from "bun:test"; test("same", () => { throw new Error("Cannot reach \x3cdestination\x3e"); });`);
+  expect(result.status, result.output).toBe(1);
+  expect(result.output).toContain("NEW example.test.ts: same");
+});
+
+test("warning-only incomplete runs with unrelated terminal causes cannot match", () => {
+  const warningOnly = `console.error("Missing optional configuration; using defaults"); process.exit(1);`;
+  const result = sample(warningOnly, warningOnly);
+  expect(result.status, result.output).toBe(1);
+  expect(result.output).not.toContain("PRE-EXISTING");
+});
+
+test("duplicate failing identities cannot match across incomplete runs", () => {
+  const source = (failing: "primary" | "secondary") => `import { afterAll, expect, test } from "bun:test";
+const endpoint = (name: string) => expect(name === ${JSON.stringify(failing)}).toBe(true);
+test("endpoint ready", () => endpoint("primary"));
+test("endpoint ready", () => endpoint("secondary"));
+afterAll(() => { console.error("Error: teardown stopped"); process.exit(2); });`;
+  const f = fixture(source("primary"));
+  writeFileSync(path.join(f.dir, "example.test.ts"), source("secondary"));
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).not.toContain("PRE-EXISTING");
+});
+
+test("duplicate green JUnit testcase names remain a complete passing report", () => {
+  const f = fixture(`import { test, expect } from "bun:test";
+test.each([1, 2])(\"positive number\", value => expect(value).toBeGreaterThan(0));`);
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("green head; no baseline checkout or sample needed");
 });
 
 test("a literal checkout token cannot alias a normalized real checkout path", () => {

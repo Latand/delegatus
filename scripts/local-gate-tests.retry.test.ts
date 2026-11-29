@@ -6,7 +6,7 @@ const run = (failures: TestSite[], passed: TestSite[] = []): TestRun =>
 const green = run([], [assertion]);
 const red = run([assertion]);
 
-test("confirmation is bounded and a passing or skipped head retry preserves the unmatched signature", async () => {
+test("a head-only signature that passes in complete paired confirmation is classified flaky", async () => {
   for (const headRetry of [green, run([])]) {
     let retries = 0;
     const verdict = await confirmFailures(green, red, side => {
@@ -14,7 +14,7 @@ test("confirmation is bounded and a passing or skipped head retry preserves the 
       return side === "base" ? green : headRetry;
     });
     expect(retries).toBe(FLAKY_RERUNS);
-    expect(verdict.introduced).toEqual([assertion]);
+    expect(verdict.introduced).toEqual([]);
   }
 });
 
@@ -136,7 +136,8 @@ try {
     expect(outcome.stdout).toContain("touched-tests: head rerun file example.test.ts:");
     if (mode === "deadline" || mode === "completed") expect(outcome.stdout).toContain("NEW example.test.ts: B retry regression");
     else expect(outcome.stdout).not.toContain("NEW example.test.ts: B retry regression");
-    expect(outcome.stdout).toContain("NEW example.test.ts: <between-tests error>");
+    if (mode === "completed") expect(outcome.stdout).toContain("FLAKY example.test.ts: <between-tests error>");
+    else expect(outcome.stdout).toContain("NEW example.test.ts: <between-tests error>");
     if (mode !== "completed") {
       expect(outcome.stdout).toContain("flaky rerun budget");
       expect(readFileSync(marker + "-head", "utf8")).toBe("2");
@@ -190,10 +191,12 @@ test("a whole-file confirmation that exceeds its file budget retains the runner 
   const f = scheduledFixture([], [1, 2, 3, 4]);
   writeFileSync(path.join(f.dir, "example.test.ts"), `${scheduledSource(f.marker, [], [1, 2, 3, 4])}
 if (side === "head" && run > 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000);`);
-  const result = await touchedTests(f.dir, f.git("rev-parse", "HEAD"), ["./example.test.ts"], {
+  const error = await touchedTests(f.dir, f.git("rev-parse", "HEAD"), ["./example.test.ts"], {
     env: f.env, log: () => {}, budgets: { fileMs: 5000, runMs: 60000 },
-  });
-  expect(result.introduced.map(site => site.name)).toContainEqual(expect.stringContaining("runner did not finish (124)"));
+  }).catch(error => error);
+  const ending = comparatorEnding(error);
+  expect(ending.code).toBe(75);
+  expect(ending.line).toContain("no verdict");
 }, 30000);
 
 test("an owned full-file deadline retains an assertion printed before JUnit exists", async () => {
@@ -202,12 +205,11 @@ test("an owned full-file deadline retains an assertion printed before JUnit exis
 import { basename } from "node:path";
 const base = basename(process.cwd()) === "baseline";
 test("branch-only assertion", () => expect(base).toBe(true));
-test("wait for the owned deadline", () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000));`);
-  f.git("add", "example.test.ts"); f.git("commit", "-m", "slow incomplete comparison fixture");
+test("wait for the owned deadline", () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000));`);
   const base = f.git("rev-parse", "HEAD");
   const result = await touchedTests(f.dir, base, ["./example.test.ts"], {
-    env: f.env, log: () => {}, budgets: { fileMs: 2500, runMs: 30000 },
+    env: f.env, log: () => {}, budgets: { fileMs: 5000, runMs: 60000 },
   });
   expect(result.introduced.map(site => site.name)).toContain("branch-only assertion");
   expect(result.preexisting).toEqual([]);
-}, 30000);
+}, 60000);
