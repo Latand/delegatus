@@ -1,4 +1,5 @@
 import { cliAt, expect, fixture, path, readFileSync, runnerAbortIdentity, source, spawnSync, test, writeFileSync } from "./local-gate-tests.fixture";
+import { compareTests, type TestRun, type TestSite } from "./local-gate-tests";
 
 const sample = (base: string, head: string) => {
   const f = fixture(base);
@@ -6,6 +7,28 @@ const sample = (base: string, head: string) => {
   const result = cliAt(f, f.base);
   return { status: result.status, output: result.stdout + result.stderr };
 };
+
+test("duplicate assertion matching uses registrations for mixed outcomes and counts equivalent failures", () => {
+  const site = (registration: string, provenance = "diagnostic", occurrence = Number(registration)): TestSite => ({ file: "example.test.ts", suite: "suite", suitePath: ["suite"], name: "endpoint ready", kind: "test", occurrence, registration, provenance });
+  const run = (failures: TestSite[], passed: TestSite[]): TestRun => ({ failures, passed, completed: ["example.test.ts"], elapsedMs: 1 });
+  const baseFailure = site("10", "old path");
+  const basePass = site("20");
+  const headFailure = site("20", "new path");
+  const headPass = site("10");
+  const swapped = compareTests(run([baseFailure], [basePass]), run([headFailure], [headPass]));
+  expect(swapped.introduced).toEqual([headFailure]);
+  expect(swapped.preexisting).toEqual([]);
+
+  const ambiguousBase = [site("10", "first old", 0), site("10", "second old", 1)];
+  const ambiguousHead = [site("10", "first new", 0), site("10", "second new", 1)];
+  const ambiguous = compareTests(run(ambiguousBase, [site("10", "pass", 2)]), run(ambiguousHead, [site("10", "pass", 2)]));
+  expect(ambiguous.introduced).toHaveLength(2);
+  expect(ambiguous.preexisting).toHaveLength(0);
+
+  const equivalent = compareTests(run(ambiguousBase, []), run(ambiguousHead, []));
+  expect(equivalent.preexisting).toHaveLength(2);
+  expect(equivalent.introduced).toHaveLength(0);
+});
 
 test("the CLI compares the full file when setup is itself a test", () => {
   const setup = (ready: boolean) => `import { expect, test } from "bun:test";
@@ -109,7 +132,7 @@ describe("outer", () => describe("inner", () => test("case", () => expect(true).
   expect(result.output).not.toContain("PRE-EXISTING");
 });
 
-test("reordered duplicate named tests match by failure count in complete reports", () => {
+test("reordered duplicate named tests with mixed outcomes block when registration shows a new failure", () => {
   const source = (failing: "primary" | "secondary") => `import { describe, expect, test } from "bun:test";
 const endpoint = (name: string) => { if (name === ${JSON.stringify(failing)}) expect(false).toBe(true); else expect(true).toBe(true); };
 describe("endpoints", () => {
@@ -119,9 +142,9 @@ describe("endpoints", () => {
   const f = fixture(source("primary"));
   writeFileSync(path.join(f.dir, "example.test.ts"), source("secondary"));
   const result = cliAt(f, f.base);
-  expect(result.status, result.stdout + result.stderr).toBe(0);
-  expect(result.stdout).toContain("PRE-EXISTING example.test.ts: endpoints > endpoint ready");
-  expect(result.stdout).not.toMatch(/^NEW /m);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("NEW example.test.ts: endpoints > endpoint ready");
+  expect(result.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoints > endpoint ready");
 });
 
 test("abort timing is normalized only for runner emitted queue records", () => {
@@ -243,6 +266,15 @@ describe("load", () => { throw new TypeError("head diagnostic"); });`);
   expect(result.output).toContain("incomplete runner has no matching incomplete head evidence");
   expect(result.output).toContain("unrelated baseline abort");
   expect(result.output).not.toContain("FIXED example.test.ts");
+});
+
+test("a cleanup refusal inside a named JUnit failure stays blocking", () => {
+  const ordinary = `import { expect, test } from "bun:test"; test("observed", () => expect(1).toBe(2));`;
+  const cleanup = `import { test } from "bun:test"; test("observed", () => { throw new Error("owned test scope children survived teardown: 123 (4:5)"); });`;
+  const result = sample(ordinary, cleanup);
+  expect(result.status, result.output).toBe(1);
+  expect(result.output).toContain("owned cleanup refused");
+  expect(result.output).not.toContain("PRE-EXISTING example.test.ts: observed");
 });
 
 test.each([false, true])("an explicit child exit 124 gets a file retry without claiming an owned deadline (child deadline text: %s)", fakeDeadline => {

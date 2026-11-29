@@ -8,6 +8,13 @@ export const incompleteComparisonCount = (output: string): number => {
   return reports.reduce((total, report) => total + Number(report[1]), 0);
 };
 
+export const isSafeIncompleteTestPath = (file: string): boolean => file.length <= 512 && !file.startsWith("/")
+  && !file.split("/").some(part => !part || part === "." || part === "..") && !/[\\\r\n\0]/.test(file);
+
+export const incompleteComparisonFiles = (output: string): string[] => [...new Set([...output.matchAll(
+  /^touched-tests: warning: (.+) remained incomplete after the longer whole-file retry; any unjudged tests were omitted$/gm,
+)].map(match => match[1]!))].slice(0, 32);
+
 // Read the runner's own records and the explicit forms used when a worker
 // wraps a teardown exception. Ordinary test names are free-form.
 export function ownedTestCleanupRefusal(output: string): string | undefined {

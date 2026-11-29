@@ -16,7 +16,7 @@ test.each([["old port", 0, "PRE-EXISTING"], ["ready", 1, "NEW"]] as const)(
   },
 );
 
-test.each(["head", "base", "both", "persistent", "no summary", "head owned deadline", "base owned deadline", "phase cutoff"] as const)(
+test.each(["head", "base", "both", "persistent", "no summary", "partial pass", "partial pass persistent", "head owned deadline", "base owned deadline", "phase cutoff"] as const)(
   "the whole-file retry preserves the verdict after an incomplete %s observation", mode => {
     const f = fixture("");
     const marker = path.join(f.scratch, "samples");
@@ -27,10 +27,14 @@ const allowance = Number(process.env.LLV_OWNED_RUN_TIMEOUT_MS);
 appendFileSync(${JSON.stringify(marker)}, side + ":" + allowance + "\\n");
 const mode = ${JSON.stringify(mode)};
 if (mode === "no summary" && allowance === 4000 && side === "head") process.exit(0);
+if (mode.startsWith("partial pass")) {
+  test("passes before the missing summary", () => expect(1).toBe(1));
+  test("run ends without a report", () => { if (allowance === 4000 || mode.endsWith("persistent")) process.exit(0); });
+}
 if (mode === side + " owned deadline" && allowance === 4000) {
   test("over the first file allowance", () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000));
 }
-if (mode === "persistent" || (allowance === 4000 && (side === mode || mode === "both" || mode === "phase cutoff"))) {
+    if (mode === "persistent" || mode === "partial pass persistent" || (allowance === 4000 && (side === mode || mode === "both" || mode === "phase cutoff"))) {
   test("unjudged assertion", () => { throw new Error("printed before cutoff"); });
   test("interrupted", () => process.exit(124));
 }
@@ -61,7 +65,7 @@ try {
     }
     expect(samples).toEqual(["base:4000", "base:8000", "head:4000", "head:8000"]);
     expect(output).not.toMatch(/^NEW /m);
-    if (mode === "persistent") {
+    if (mode === "persistent" || mode === "partial pass persistent") {
       expect(output).toContain("warning: example.test.ts remained incomplete");
       expect(output).toContain("0 new failures, 0 pre-existing failures");
     } else {
@@ -71,24 +75,46 @@ try {
   },
 );
 
-test.each([["same count", 2, 0], ["fewer failures", 1, 0], ["extra failure", 3, 1]] as const)(
-  "recorded duplicate assertion verdict with %s", (scenario, failures, code) => {
+test.each([[2, 0, 2], [1, 0, 1], [3, 1, 2]] as const)(
+  "recorded duplicate assertion verdict with %s head failures", (failures, newFailures, preexistingFailures) => {
     const source = (values: string[]) => `import { describe, expect, test } from "bun:test";
 describe("contract", () => {
   for (const value of ${JSON.stringify(values)}) test("endpoint ready", () => expect(value).toBe("ready"));
 });`;
-    const f = fixture(source(["base primary", "base secondary", "ready"]));
-    const head = failures === 2 ? ["ready", "head secondary", "head tertiary"]
-      : failures === 1 ? ["ready", "ready", "head tertiary"] : ["head primary", "head secondary", "head tertiary"];
+    const f = fixture(source(["base primary", "base secondary"]));
+    const head = Array.from({ length: failures }, (_, index) => `head failure ${index + 1}`);
     writeFileSync(path.join(f.dir, "example.test.ts"), source(head));
     const result = cliAt(f, f.base);
-    expect(result.status, result.stdout + result.stderr).toBe(code);
-    const verdicts = result.stdout.split("\n");
-    expect(verdicts.filter(line => line.startsWith("PRE-EXISTING example.test.ts: contract > endpoint ready"))).toHaveLength(Math.min(2, failures));
-    expect(verdicts.filter(line => line.startsWith("NEW example.test.ts: contract > endpoint ready"))).toHaveLength(code);
-    if (scenario === "extra failure") expect(result.stdout).toContain("1 new failures, 2 pre-existing failures");
+    expect(result.status, result.stdout + result.stderr).toBe(newFailures ? 1 : 0);
+    expect(result.stdout).toContain(`${newFailures} new failures, ${preexistingFailures} pre-existing failures`);
   },
 );
+
+test("a duplicate name with distinct registrations uses the registration when outcomes swap", () => {
+  const base = `import { test, expect } from "bun:test";
+test("endpoint ready", () => expect("offline base port").toBe("ready"));
+test("endpoint ready", () => expect("ready").toBe("ready"));`;
+  const head = `import { test, expect } from "bun:test";
+test("endpoint ready", () => expect("ready").toBe("ready"));
+test("endpoint ready", () => expect("offline head port").toBe("ready"));`;
+  const f = fixture(base);
+  writeFileSync(path.join(f.dir, "example.test.ts"), head);
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("NEW example.test.ts: endpoint ready");
+  expect(result.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoint ready");
+});
+
+test("duplicate failures with different diagnostics preserve their failure multiplicity", () => {
+  const failing = (a: string, b: string) => `import { test, expect } from "bun:test";
+test("endpoint ready", () => expect(${JSON.stringify(a)}).toBe("ready"));
+test("endpoint ready", () => expect(${JSON.stringify(b)}).toBe("ready"));`;
+  const f = fixture(failing("base port one", "base port two"));
+  writeFileSync(path.join(f.dir, "example.test.ts"), failing("head port one", "head port two"));
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout.match(/^PRE-EXISTING example.test.ts: endpoint ready/gm)).toHaveLength(2);
+});
 
 test("newlines in a registered failure cannot create comparator verdict lines", () => {
   const f = fixture(assertion("ready"));

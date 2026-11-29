@@ -54,6 +54,16 @@ test.each([true, false])("Cloud forwards only a bounded retry warning from a mat
   expect(lines[0]).toContain(matching ? "1 test file still incomplete after whole-file retry" : "[invalid receipt]");
   expect(lines.join("\n")).not.toContain("private.test.ts");
 });
+test("Cloud rejects an unsafe warning path even when the command receipt reports a timeout", async () => {
+  const selectedJob = { ...job, testFiles: ["scripts/fixture.test.ts"] };
+  const output = [
+    "touched-tests: warning: ../private.test.ts remained incomplete after the longer whole-file retry; any unjudged tests were omitted",
+    "pre-push: no verdict within the push budget of 15 s: touched tests",
+    `DELEGATUS_GATE ${job.head} ${job.tree} ${job.base} ${cloudInputDigest(job.inputs, selectedJob.testFiles)} 75`,
+  ].join("\n");
+  const result = await new AppServerCloudTransport(config, async () => fakeRpc(output, 75, "completed").rpc).run(selectedJob);
+  expect(result).toMatchObject({ kind: "invalid", code: 1, diagnostic: { category: "invalid receipt" } });
+});
 test("a receipt for another merge base cannot authorize a hosted retry", async () => {
   let calls = 0, local = 0;
   expect(await runCloudChecks(job, { run: async () => { calls++; return { ...verdict(0), base: "d".repeat(40) }; } }, async () => { local++; return 0; })).toBe(1);

@@ -224,6 +224,7 @@ export async function confirmFailures(base: TestRun, head: TestRun,
       if (headRun.completed.includes(file)) observedHead.failures = mergeObservedSites(observedHead.failures, after, completedSiteKey);
     }
     observedBase.completed = [...new Set([...observedBase.completed, ...baseRun.completed])];
+    observedBase.passed = mergeObservedSites(observedBase.passed, baseRun.passed);
     observedHead.passed = mergeObservedSites(observedHead.passed, headRun.passed);
     observedHead.completed = [...new Set([...observedHead.completed, ...headRun.completed])];
   };
@@ -294,22 +295,47 @@ export function compareTests(base: TestRun, head: TestRun) {
   const completeBase = new Set(base.completed), completeHead = new Set(head.completed);
   const completePair = (site: TestSite) => completeBase.has(site.file) && completeHead.has(site.file);
   const identityOf = (site: TestSite) => completePair(site) ? completedSiteKey(site) : comparisonKey(site);
-  const canMatch = (site: TestSite) => (site.kind === "test" && completePair(site)) || comparableSite(site);
+  const duplicateGroup = (site: TestSite) => JSON.stringify(testIdentity(site));
+  const groupSites = (run: TestRun, site: TestSite) => [...run.failures, ...run.passed]
+    .filter(candidate => candidate.kind === "test" && duplicateGroup(candidate) === duplicateGroup(site));
+  const equivalentDuplicate = (site: TestSite) => {
+    const allFail = (run: TestRun, sites: TestSite[]) => sites.length > 0 && sites.every(candidate => run.failures.includes(candidate));
+    return allFail(base, groupSites(base, site)) && allFail(head, groupSites(head, site));
+  };
+  const canMatch = (site: TestSite) => (site.kind === "test" && completePair(site)
+    && (!site.ambiguous || equivalentDuplicate(site))) || comparableSite(site);
+  const identity = (site: TestSite) => {
+    if (site.kind !== "test" || !completePair(site)) return identityOf(site);
+    const group = duplicateGroup(site);
+    const baseGroup = groupSites(base, site);
+    const headGroup = groupSites(head, site);
+    const mixed = (run: TestRun, sites: TestSite[]) => sites.some(candidate => run.failures.includes(candidate))
+      && sites.some(candidate => run.passed.includes(candidate));
+    if (!mixed(base, baseGroup) && !mixed(head, headGroup)) return group;
+    const distinctRegistrations = (sites: TestSite[]) => {
+      if (!sites.every(candidate => !!candidate.registration)) return false;
+      const registrations = new Set(sites.map(candidate => candidate.registration));
+      const testcases = new Set(sites.map(candidate => JSON.stringify([candidate.registration, candidate.occurrence ?? 0])));
+      return registrations.size === testcases.size;
+    };
+    if (!distinctRegistrations(baseGroup) || !distinctRegistrations(headGroup)) return `ambiguous:${group}`;
+    return JSON.stringify([group, site.registration]);
+  };
   const remaining = new Map<string, number>();
-  for (const site of base.failures) if (canMatch(site)) remaining.set(identityOf(site), (remaining.get(identityOf(site)) ?? 0) + 1);
+  for (const site of base.failures) if (canMatch(site)) remaining.set(identity(site), (remaining.get(identity(site)) ?? 0) + 1);
   const introduced: TestSite[] = [], preexisting: TestSite[] = [];
   for (const site of head.failures) {
-    const identity = identityOf(site), count = canMatch(site) ? remaining.get(identity) ?? 0 : 0;
-    if (count) { preexisting.push(site); remaining.set(identity, count - 1); }
+    const key = identity(site), count = canMatch(site) && !key.startsWith("ambiguous:") ? remaining.get(key) ?? 0 : 0;
+    if (count) { preexisting.push(site); remaining.set(key, count - 1); }
     else introduced.push(site);
   }
   const passes = new Map<string, number>();
   for (const site of head.passed) if (!site.ambiguous) passes.set(occurrenceKey(site), (passes.get(occurrenceKey(site)) ?? 0) + 1);
   const fixed: TestSite[] = [], absent: TestSite[] = [];
   for (const site of base.failures) {
-    const identity = identityOf(site), count = canMatch(site) ? remaining.get(identity) ?? 0 : 0;
+    const key = identity(site), count = canMatch(site) ? remaining.get(key) ?? 0 : 0;
     if (!count) continue;
-    remaining.set(identity, count - 1);
+    remaining.set(key, count - 1);
     const passed = passes.get(occurrenceKey(site)) ?? 0;
     const sameSelection = site.kind !== "error" || (head.selections?.[site.file] ?? "full") === (site.selection ?? "full");
     if (site.kind === "error" && head.completed.includes(site.file) && !sameSelection) continue;
@@ -583,7 +609,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
         catch (error) { reportProblem = error instanceof Error ? error.message : String(error); }
       }
       cleanupFailure = ownedTestCleanupRefusal(parsed
-        ? parsed.failures.filter(site => site.kind === "error").map(site => site.name).join("\n") : output);
+        ? parsed.failures.map(site => `${site.name}\n${site.provenance ?? ""}`).join("\n") : output);
       if (cleanupFailure) throw new Error(cleanupFailure);
       const ambiguous = parsed?.failures.find(site => site.ambiguous);
       if (ambiguous) options.log(singleTestLine(`touched-tests: ${label}: ${file}: duplicate JUnit testcase identity: ${ambiguous.name}; comparing failure counts`));
@@ -622,8 +648,9 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
         // cause can be retried, even if the child exited with zero.
         const noTerminalDetail = output.split("\n").every(line =>
           !line.trim() || /^bun test v/.test(line) || line.trim() === `${file}:` || line.trim() === `./${file}:`);
+        const partialStatus = /^\s*(?:\(pass\)|\(fail\)|\(skip\)|✓|✔|✗|×) .+/m.test(output);
         const missingSummary = xml === undefined && !concrete && [0, 1].includes(exitCode)
-          && !result.signalCode && (noTerminalDetail || observed.length > 0);
+          && !result.signalCode && (noTerminalDetail || observed.length > 0 || partialStatus);
         if (options.allowIncomplete && (status === 124 || missingSummary)) {
           // Native systemd-run waits through the stop job. After a deadline
           // the admitted unit may have disappeared before it can write a
