@@ -91,21 +91,17 @@ function RowStatusChip({ event }: { event: ToolEvent }) {
    single wrapping line so it never stacks into its own multi-row card. Renders
    nothing when a call carries none of them (a plain non-shell tool).
 
-   The command's copy control ends this row at every pointer (#2148), so the
-   command under it keeps the height of its text and the control never hangs
-   past a one-line command onto the output's own control. On a finger the 44 px
-   target overhangs the row by 10 px each way, which keeps its icon level with
-   the row's words, and the row's bottom margin grows by as much, so the target
-   ends where the command starts and covers none of it. */
-function ToolMeta({ event, coarse }: { event: ToolEvent; coarse: boolean }) {
+   The command's own copy control is not drawn here: it follows the command's
+   last word (see {@link CommandBlock}), so the right-hand column holds only the
+   output's control. */
+function ToolMeta({ event }: { event: ToolEvent }) {
   const start = hhmm(event.ts);
   const end = event.endTs !== undefined ? hhmm(event.endTs) : "";
   const span = end && start ? tr("tools.ranAt", { start, end }) : "";
   const exit = exitLabel(event);
-  const commandCopy = event.command ?? "";
-  if (!event.cwd && !span && !exit && !commandCopy) return null;
+  if (!event.cwd && !span && !exit) return null;
   return (
-    <div className={`${commandCopy && coarse ? "mb-2.5" : "mb-1"} flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted`}>
+    <div className="mb-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted">
       {exit ? (
         <span className={`inline-flex items-center gap-1 font-semibold ${statusClass(event.status)}`}>
           <StatusIcon status={event.status} className="h-3 w-3" />
@@ -121,11 +117,6 @@ function ToolMeta({ event, coarse }: { event: ToolEvent; coarse: boolean }) {
           <CopyButton text={event.cwd} label={tr("tools.copyCwd")} className="shrink-0 p-0.5" />
         </span>
       ) : null}
-      {commandCopy ? (
-        <span className={`${coarse ? "-my-2.5 " : ""}ml-auto mr-[6px] inline-flex shrink-0`} data-command-copy="meta">
-          <CopyButton text={commandCopy} label={tr("tools.copyCommand")} className={MESSAGE_ACTION} />
-        </span>
-      ) : null}
     </div>
   );
 }
@@ -135,15 +126,23 @@ function ToolMeta({ event, coarse }: { event: ToolEvent; coarse: boolean }) {
    user did not open), wrapped instead of scrolled so a long line stays fully
    visible and never forces document-level horizontal overflow on 390px.
 
-   The command's copy control is not drawn here: it ends the meta row above
-   (#2148), so the block is the height of its text and no pointer sees two
-   copy controls stacked over each other (#1978). */
-function CommandBlock({ command }: { command: string }) {
+   The command's copy control follows its last word on the same line (#4430
+   moved it onto the meta row, where it still stacked over the output's control
+   in one right-hand column). Inline at the text's end it names what it copies,
+   and the output's control stays alone at the block's right edge. On a finger
+   the 44 px target overhangs the line by its negative vertical margin, so the
+   command keeps the height of its text. */
+function CommandBlock({ command, coarse }: { command: string; coarse: boolean }) {
   return (
-    <div>
+    <div className={coarse ? "mb-1" : undefined}>
       <pre className="max-w-full whitespace-pre-wrap [overflow-wrap:anywhere] py-0.5 font-mono text-ui text-primary">
         <span className="select-none text-muted">$ </span>
         {command}
+        <CopyButton
+          text={command}
+          label={tr("tools.copyCommand")}
+          className={`${coarse ? "-my-3.5" : "-my-1"} ml-1 align-middle ${MESSAGE_ACTION}`}
+        />
       </pre>
     </div>
   );
@@ -174,8 +173,8 @@ export function ToolBody({ event }: { event: ToolEvent }) {
   return (
     <div className="mb-1 mt-1 rounded-surface bg-sunken px-2.5 py-2">
       <ToolChips chips={event.chips} />
-      <ToolMeta event={event} coarse={coarse} />
-      {event.command ? <CommandBlock command={event.command} /> : null}
+      <ToolMeta event={event} />
+      {event.command ? <CommandBlock command={event.command} coarse={coarse} /> : null}
       {event.orchestration ? <OrchestrationCard orchestration={event.orchestration} source={event.command} /> : null}
       {hasDiff && event.body?.type === "diff" ? <DiffCard body={event.body} /> : null}
       {showOutput ? (
