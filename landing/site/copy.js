@@ -46,7 +46,10 @@
     "6. Give me the link to open. The setup guide there connects my agents,",
     "   picks a project and creates its orchestrator.",
     "",
-    "On native Windows, stop after step 1 and tell me to run this inside WSL 2.",
+    "On native Windows, check whether WSL 2 is installed (`wsl --status`). If it is",
+    "missing, install and enable it yourself with `wsl --install`, tell me a reboot",
+    "may be needed, and continue after it. Then run every step above inside WSL 2,",
+    "in a Linux shell in the WSL distribution, without asking me to do it by hand.",
   ];
 
   const mcpStep = {

@@ -27,6 +27,21 @@ for (const agent of ["claude", "codex"]) {
     expect(ukrainian.slice(0, ukrainian.indexOf("Наприкінці встановлення"))).toBe(prompt.slice(0, prompt.indexOf("At the end of the install")));
   });
 }
+for (const agent of ["claude", "codex"]) {
+  test(`${agent} prompt sets up WSL 2 itself on native Windows instead of stopping`, () => {
+    for (const lang of ["en", "uk"]) {
+      const prompt = installPrompt(agent, lang);
+      expect(prompt).toContain("On native Windows, check whether WSL 2 is installed (`wsl --status`).");
+      expect(prompt).toContain("install and enable it yourself with `wsl --install`");
+      expect(prompt).toContain("a reboot");
+      expect(prompt).toContain("continue after it");
+      expect(prompt).toContain("run every step above inside WSL 2");
+      expect(prompt).toContain("without asking me to do it by hand");
+      expect(prompt).not.toContain("stop after step 1");
+      expect(prompt).not.toContain("tell me to run this inside WSL 2");
+    }
+  });
+}
 test("desktop-specific advice names only the verified Codex bundle and Claude separate installer", () => {
   expect(installPrompt("claude")).toContain("Claude Desktop requires a separate Claude Code CLI");
   expect(installPrompt("codex")).toContain("/Applications/Codex.app/Contents/Resources/codex");

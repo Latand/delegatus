@@ -150,8 +150,9 @@ agent and it does the following, in order:
 
 The command stays installed, and it updates like the installed command.
 
-On native Windows it stops after the first step and asks you to run it inside
-WSL 2. On macOS the Claude desktop app needs the separate Claude Code CLI,
+On native Windows it checks for WSL 2 and installs it with `wsl --install` when
+it is missing, tells you if a reboot is needed, continues after it, and runs the
+steps inside WSL 2 itself. On macOS the Claude desktop app needs the separate Claude Code CLI,
 and the Codex app may carry a CLI of its own;
 [docs/macos-newcomer.md](../macos-newcomer.md) explains what the prompt
 checks there.
