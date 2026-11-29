@@ -33,7 +33,7 @@ import { CONTROL_SELECTOR, LANE_HEIGHTS, NARROW_LANE_WIDTHS } from "@/lib/voiceC
 import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "@/lib/voiceCompanion/scenarios";
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
-import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype } from "./issue1695BrowserHarness";
+import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype } from "./issue1695BrowserHarness";
 import { kanbanLayoutMode } from "./KanbanBoard";
 import { ORCHESTRATOR_BURST_LIMIT, ORCHESTRATOR_WIRE_FADE_MS, ORCHESTRATOR_WIRE_HOLD_MS } from "./orchestratorArrows";
 import { WIRE_RIDE_ID } from "./orchestratorWires";
@@ -38448,6 +38448,15 @@ describe("short questionnaire rendered evidence", () => {
             expect(reading.optionHeight).toBeGreaterThanOrEqual(44);
             expect(reading.heightExcess).toBeLessThanOrEqual(1);
             expect(reading.markLetters).toBe(0);
+            /* A one-line option is centred in its row; a wrapped one starts at the top (10 px to the first line), and the mark and the pill stay level with the first line. */
+            for (const row of reading.alignment) {
+              if (row.lines === 1) expect(Math.abs(row.textOffset), `${row.option} centred`).toBeLessThanOrEqual(1.5);
+              else expect(row.above, `${row.option} wrapped starts at the top`).toBeLessThanOrEqual(10.5);
+              expect(Math.abs(row.markOffset), `${row.option} mark`).toBeLessThanOrEqual(1.5);
+              if (row.pillOffset !== null) expect(Math.abs(row.pillOffset), `${row.option} pill`).toBeLessThanOrEqual(1.5);
+            }
+            if (taskId === "t-disk") expect(reading.alignment.some(row => row.lines > 1)).toBe(true);
+            if (taskId === "t-search") expect(reading.alignment.some(row => row.lines === 1)).toBe(true);
             if (reading.stageWidth === null) expect(reading.title).toContain(lang === "uk" ? "Питання" : "Questions");
             for (const mark of reading.marks) expect(mark.multiple ? mark.radius < mark.width / 2 : mark.radius >= mark.width / 2).toBe(true);
             expect(reading.marks.some(m => !m.multiple) || taskId === "t-links").toBe(true);
@@ -38608,6 +38617,20 @@ describe("operator decision forms: the «Рішення» column beside the seat
     } finally { await browser.close(); server.stop(); }
   }, 300_000);
 
+  /* Each row of the open card (option, «Інше», skip) keeps its first line, its mark and its pill on the row's middle; a wrapped row starts at the top. */
+  const expectCardAligned = async (page: Page, scope: string, label: string) => {
+    const rows = await capturePrototypeAlignment(page, `${scope} [data-decision-card="open"]`);
+    expect(rows.length, `${label} rows`).toBeGreaterThan(0);
+    for (const row of rows) {
+      if (row.lines === 1) expect(Math.abs(row.textOffset), `${label} ${row.option} centred`).toBeLessThanOrEqual(1.5);
+      else expect(row.above, `${label} ${row.option} wrapped starts at the top`).toBeLessThanOrEqual(row.padding + 4.5);
+      expect(Math.abs(row.markOffset), `${label} ${row.option} mark`).toBeLessThanOrEqual(1.5);
+      if (row.pillOffset !== null) expect(Math.abs(row.pillOffset), `${label} ${row.option} pill`).toBeLessThanOrEqual(1.5);
+    }
+    expect(rows.some(row => row.lines === 1), `${label} has a one-line row`).toBe(true);
+    return rows;
+  };
+
   /* What one frame reads of the open form and the page around it. */
   const readForm = (page: Page, scope: string) => page.evaluate((root) => {
     const within = document.querySelector<HTMLElement>(root);
@@ -38658,6 +38681,7 @@ describe("operator decision forms: the «Рішення» column beside the seat
             await page.waitForTimeout(600);
             const lane = await readForm(page, "[data-decision-column]");
             readings[`${label}-proto`] = lane;
+            readings[`${label}-proto-alignment`] = await expectCardAligned(page, "[data-decision-column]", label);
             await page.screenshot({ path: path.join(OUT, `${label}-proto.png`) });
             if (lane.review !== LANE_ROUND || lane.thumbs.length !== 2 || lane.thumbsOverlap || lane.thumbs.some((thumb) => thumb.w !== 150 || thumb.h !== 90)) fail(`the lane's round reads ${JSON.stringify(lane)}`);
             if (lane.tabCount !== "3" || lane.rows !== 2 || !lane.sendReachable || lane.minOptionHeight < 36 || lane.titleCut || lane.horizontalOverflow) fail(`the column reads ${JSON.stringify(lane)}`);
@@ -38668,6 +38692,7 @@ describe("operator decision forms: the «Рішення» column beside the seat
             await page.waitForSelector(`[data-decision-card="open"][data-decision-review="${SEAT_ASK}"]`);
             const seat = await readForm(page, "[data-decision-column]");
             readings[`${label}-open`] = seat;
+            readings[`${label}-open-alignment`] = await expectCardAligned(page, "[data-decision-column]", label);
             await page.screenshot({ path: path.join(OUT, `${label}-open.png`) });
             if (!seat.sendReachable || seat.minOptionHeight < 36 || seat.titleCut || seat.horizontalOverflow) fail(`the seat's question reads ${JSON.stringify(seat)}`);
             const recommended = await page.locator(`[data-decision-review="${SEAT_ASK}"] [aria-checked="true"]`).count();
@@ -38751,6 +38776,7 @@ describe("operator decision forms: the «Рішення» column beside the seat
             const sheet = await readForm(page, '[data-mobile2-sheet="decisions"]');
             const tabs = await page.locator('[data-mobile2-sheet="decisions"] [data-decision-tab]').count();
             readings[`${label}-sheet`] = { ...sheet, tabs };
+            readings[`${label}-sheet-alignment`] = await expectCardAligned(page, '[data-mobile2-sheet="decisions"]', label);
             await page.screenshot({ path: path.join(OUT, `${label}-sheet.png`) });
             if (tabs !== 2 || sheet.review !== LANE_ROUND || sheet.thumbs.length !== 2 || !sheet.sendReachable || sheet.minOptionHeight < 44 || sheet.titleCut || sheet.horizontalOverflow || sheet.thumbsOverlap) fail(`the sheet reads ${JSON.stringify({ ...sheet, tabs })}`);
             await page.locator('[data-mobile2-sheet="decisions"] [data-decision-tab="reports"]').click();
