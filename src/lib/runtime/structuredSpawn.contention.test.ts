@@ -32,7 +32,7 @@ import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "./client";
 import { startRetainedCustodyProcess } from "./structuredSpawn.custody.fixture";
 import { spawnManagedEngine } from "./agentSignalSandbox";
-import { spawnStructuredConversation, type SpawnedStructuredHost } from "./structuredSpawn";
+import { captureStructuredSetupCleanupTree, spawnStructuredConversation, type SpawnedStructuredHost } from "./structuredSpawn";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
@@ -232,8 +232,10 @@ async function fixture(held: "released" | "late-release" | "expired" | "revoked"
                 || retaining && clock >= Date.parse("2026-11-13T12:00:02Z")) await holder.release();
             if (held === "retained-concurrent") custodyResolved.resolve();
             if (held === "retained-owner-released") {
+              // The releasing owner snapshots the live roots before its own stop.
+              const proof = captureStructuredSetupCleanupTree(registry.spawnReceipt(input.receipt.launchId)!.hostSetup!.processes);
               await stopFirstNative!();
-              registry.confirmStructuredHostSetupCleanup(input.receipt.launchId, input.receipt.admissionOwner!);
+              registry.confirmStructuredHostSetupCleanup(input.receipt.launchId, input.receipt.admissionOwner!, proof);
               expect(registry.releaseStartingStructuredSpawn(input.receipt.launchId, input.receipt.admissionOwner!).released).toBe(true);
             }
             if (held === "owner-released") registry.releaseStartingStructuredSpawn(input.receipt.launchId, input.receipt.admissionOwner!);

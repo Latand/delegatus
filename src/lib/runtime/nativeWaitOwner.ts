@@ -6,7 +6,7 @@ import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } f
 import { statePath } from "@/lib/configDir";
 import { captureProcessTree, signalProcessGroup } from "@/lib/processGroup";
 import { bindHostExitWriter, discardHostExitWriter, readHostExit, readHostExitSpool, reclaimHostExit, recordHostExit, recordHostStop } from "./hostExit";
-import { beforeStructuredSetupExecOffLoop, recordStructuredSetupStartWithheld, retainStructuredSetupWaiterOffLoop, structuredSetupCustodyActive } from "./structuredSetupCustody";
+import { beforeStructuredSetupExecOffLoop, recordStructuredSetupCleanupCovered, recordStructuredSetupStartWithheld, retainStructuredSetupWaiterOffLoop, structuredSetupCustodyActive } from "./structuredSetupCustody";
 
 /** Uses the serving interpreter and builtins only, including on installations
  * where the optional namespace launcher/Python is unavailable. */
@@ -149,7 +149,10 @@ export function spawnNativeWaitOwner(command: string, args: string[], options: S
       && processIdentityStatus(waiterIdentity) === "alive") waiter.kill("SIGKILL");
     // Capture descendants before the native parent exits and loses them.
     // The independent waiter is outside this tree and must finish its write.
-    const tree = native && processIdentityStatus(native) === "alive" ? captureProcessTree(native.pid) : { identities: [], unresolved: [] };
+    const nativeAlive = !!native && processIdentityStatus(native) === "alive";
+    const tree = nativeAlive ? captureProcessTree(native!.pid) : { identities: [], unresolved: [] };
+    // The snapshot proves the tree only if the engine outlived the walk.
+    const snapshotCovers = nativeAlive && processIdentityStatus(native!) === "alive" && !tree.unresolved.length;
     const withdraw = native && processIdentityStatus(native) === "alive"
       ? recordHostStop(native, "SIGKILL", "managed-engine-startup-cleanup") : undefined;
     for (const descendant of tree.identities.reverse()) {
@@ -175,6 +178,8 @@ export function spawnNativeWaitOwner(command: string, args: string[], options: S
         await new Promise(resolve => setTimeout(resolve, 10));
       }
       if (tree.unresolved.length) throw new Error("native startup cleanup could not verify every descendant");
+      // This waiter's only child is the engine; both trees are now verified gone.
+      if (snapshotCovers) recordStructuredSetupCleanupCovered([native!, waiterIdentity]);
     } finally { if (timer) clearTimeout(timer); }
     if (native) reclaimHostExit(native);
     fs.rmSync(directory, { recursive: true, force: true });

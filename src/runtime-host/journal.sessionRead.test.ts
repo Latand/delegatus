@@ -121,6 +121,25 @@ test("completed turn evidence remains positive when compaction crosses the turn 
   } finally { journal.close(); }
 });
 
+test("a running session status stays positive turn evidence after a failure projection", () => {
+  const journal = new RuntimeJournal(path.join(root, "launch-dispatch-status-running.sqlite"), { structuredHosts: true });
+  const conversationId = "conversation_status_running";
+  const launchId = "status-running-operation";
+  try {
+    journal.executeOperation({ kind: "spawn", operationId: launchId, idempotencyKey: launchId,
+      conversationId, engine: "codex", cwd: "/workspace", prompt: "Review" });
+    journal.append({ scope: runtimeScope("session", conversationId), kind: "session-status",
+      payload: { conversationId, host: "hosted", turn: "running", activeTurnId: "status-turn" } });
+    journal.append({ scope: runtimeScope("session", conversationId), kind: "session-status",
+      payload: { conversationId, host: "dead", turn: "idle", activeTurnId: null, nativeTurnSeen: false } });
+    journal.transitionOperation(launchId, "failed", { reason: "setup refused before dispatch" });
+    expect(journal.launchDispatchEvidence(conversationId, launchId, `spawn_message_${launchId}`))
+      .toMatchObject({ complete: true, nativeTurnSeen: true, sessionHost: "dead" });
+    expect(journal.snapshot().sessions.find(session => session.conversationId === conversationId))
+      .not.toHaveProperty("nativeTurnSeen");
+  } finally { journal.close(); }
+});
+
 test("runtime host binds bounded startup evidence to the session checkpoint and journal generation", async () => {
   const filename = path.join(root, "startup-evidence.sqlite");
   const journal = new RuntimeJournal(filename, { structuredHosts: true });

@@ -4,11 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
 
-import { AgentRegistry, conversationLookupFromSnapshot, CORRUPT_HELD_DELIVERY_IMAGES_ERROR, DeliveryReservationConflictError, SPAWN_STARTING_ADMISSION_LEASE_MS, SupersedenceConflictError } from "@/lib/agent/registry";
+import { AgentRegistry, conversationLookupFromSnapshot, failedUnstagedLaunchSetup, CORRUPT_HELD_DELIVERY_IMAGES_ERROR, DeliveryReservationConflictError, SPAWN_STARTING_ADMISSION_LEASE_MS, SupersedenceConflictError } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture, withLegacySpawnFixtureTitles } from "@/lib/agent/registryTestFixtures";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliverability";
 import { captureProcessIdentity } from "@/lib/processIdentity";
+import { captureStructuredSetupCleanupTree } from "@/lib/runtime/structuredSpawn";
 import { structuredContent } from "@/lib/runtime/structuredContent";
 import { statePath } from "@/lib/configDir";
 
@@ -4087,7 +4088,7 @@ test("the failure mutation persists cleanup custody and releases its exact owner
   }
 });
 
-test("confirmed failed setup cleanup releases a still-live Viewer admission owner", async () => {
+for (const proof of [true, false]) test(`failed setup cleanup ${proof ? "with a pre-termination snapshot releases" : "of roots found dead retains"} a still-live Viewer admission owner`, async () => {
   const store = jsonRegistry();
   const waiter = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
   const engine = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
@@ -4099,14 +4100,31 @@ test("confirmed failed setup cleanup releases a still-live Viewer admission owne
     const engineIdentity = captureProcessIdentity(engine.pid);
     store.recordStructuredHostSetupWaiter(launchId, owner!, waiterIdentity);
     store.recordStructuredHostSetup(launchId, owner!, engineIdentity);
+    // The owner's snapshot of both live roots, before its own stop, is the
+    // only thing that can turn their later death into proof.
+    if (proof) expect(store.confirmStructuredHostSetupCleanup(launchId, owner!,
+      captureStructuredSetupCleanupTree([waiterIdentity, engineIdentity]))).toBe(false);
     waiter.kill("SIGKILL"); engine.kill("SIGKILL");
     await Promise.all([waiter.exited, engine.exited]);
     expect(store.failStructuredSpawn(launchId, "setup custody failed before dispatch").claimed).toBe(true);
     expect(store.spawnReceipt(launchId)?.admissionOwner).toEqual(owner);
 
     await store.reconcileFailedLaunchSetup(Date.now() + 5_000);
-    expect(store.spawnReceipt(launchId)).toMatchObject({ state: "failed", admissionOwner: null,
-      hostSetup: { cleanupConfirmed: true } });
+    const settled = store.spawnReceipt(launchId)!;
+    if (proof) {
+      expect(settled).toMatchObject({ state: "failed", admissionOwner: null, hostSetup: { cleanupConfirmed: true } });
+      expect(failedUnstagedLaunchSetup(settled)).toBe(true);
+    } else {
+      expect(settled.admissionOwner).toEqual(owner);
+      expect(settled.hostSetup?.cleanupConfirmed).toBeUndefined();
+      expect(failedUnstagedLaunchSetup(settled)).toBe(false);
+      // A later owner report of the same dead roots fences them permanently.
+      expect(store.confirmStructuredHostSetupCleanup(launchId, owner!, {})).toBe(false);
+      expect(store.spawnReceipt(launchId)?.hostSetup).toMatchObject({ cleanupIncomplete: true, cleanupTreeUnverified: true,
+        cleanupUnresolvedPids: [waiterIdentity.pid, engineIdentity.pid].sort((left, right) => left - right) });
+      await store.reconcileFailedLaunchSetup(Date.now() + 5_000);
+      expect(store.spawnReceipt(launchId)?.admissionOwner).toEqual(owner);
+    }
   } finally {
     if (waiter.exitCode === null && waiter.signalCode === null) waiter.kill("SIGKILL");
     if (engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");

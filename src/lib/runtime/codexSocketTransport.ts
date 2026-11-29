@@ -45,7 +45,7 @@ export function captureCodexSocketSetupCleanupEvidence(rootPid: number): Structu
       (evidence.cleanupUnresolvedPids ??= []).push(rootPid);
       evidence.cleanupIncomplete = true;
       evidence.cleanupTreeUnverified = true;
-    }
+    } else evidence.cleanupCovered = [root];
   } catch {
     evidence.cleanupIncomplete = true;
     evidence.cleanupTreeUnverified = true;
@@ -280,6 +280,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
       }
       {
         const waiter = captureProcessIdentity(child.pid!);
+        launchWaiter = waiter;
         const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
         let permitted = !awaitAdmission;
         supervisionReady = (async () => {
@@ -337,6 +338,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
     let child: ChildProcessWithoutNullStreams;
     let launchFailure: { error: unknown } | undefined;
     let engineExecPermitted = false;
+    let launchWaiter: ProcessIdentity | undefined;
     try { child = launch ? await launch(command, [...args, "--listen", `unix://${file}`],
       { ...options, env: { ...(options.env ?? process.env), LLV_SIGNAL_IGNORE_NATIVE_STDIO: "1", LLV_SIGNAL_KEEP_NATIVE_STDERR: "1" } }, base)
       : (wrap ? wrap(base) : base)(command, [...args, "--listen", `unix://${file}`], options); }
@@ -443,20 +445,30 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
       if (child.pid && child.exitCode === null && child.signalCode === null && (!monitorIdentity || procBackend.processIdentity(child.pid) === null || procBackend.processIdentity(child.pid) === monitorIdentity)) {
         const stopped = new Promise<void>(resolve => { if (child.exitCode !== null || child.signalCode !== null) resolve(); else child.once("close", () => resolve()); });
         const record = () => pid && identity ? recordHostStop(captureProcessIdentity(pid, undefined, identity), "SIGKILL", "codex-socket-startup-cleanup") : undefined;
+        const domainRoot = launchFailure && engineExecPermitted && signalDomain(child) && pid && identity
+          && procBackend.processIdentity(pid) === identity ? captureProcessIdentity(pid, undefined, identity) : undefined;
         const signalled = signalAgentDomain(child, "SIGKILL", record);
         if (signalled === undefined) {
           const withdraw = record();
           stoppedDuringCleanup = signalProcessGroup(child.pid, "SIGKILL", process.kill);
           if (!stoppedDuringCleanup) withdraw?.();
         } else if (!signalled) throw failureError(`Codex callback setup cleanup identity could not be verified; ${message}`, error);
-        else stoppedDuringCleanup = true;
+        else {
+          stoppedDuringCleanup = true;
+          // Ending the PID namespace ends every descendant in it.
+          if (domainRoot) (setupCleanupEvidence ??= {}).cleanupCovered = [domainRoot];
+        }
+        // A snapshot proves the tree only when our own stop followed it.
+        if (!stoppedDuringCleanup && setupCleanupEvidence) delete setupCleanupEvidence.cleanupCovered;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([stopped, new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => reject(new Error(`Codex callback setup cleanup did not settle; ${message}`, { cause: error })), 3_000);
           })]);
         } finally { if (timer) clearTimeout(timer); }
-      }
+        // The waiter's only child was the covered engine, and it has closed.
+        if (setupCleanupEvidence?.cleanupCovered?.length && launchWaiter) setupCleanupEvidence.cleanupCovered.push(launchWaiter);
+      } else if (setupCleanupEvidence) delete setupCleanupEvidence.cleanupCovered;
       // When the wrapper already refused admission, our own cleanup signal
       // does not describe how that earlier refusal happened.
       const complete = failureMessage(reason, detail, child, !!launchFailure && stoppedDuringCleanup);

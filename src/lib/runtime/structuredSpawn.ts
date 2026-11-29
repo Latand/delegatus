@@ -2939,25 +2939,29 @@ async function cleanupHost(host: SpawnedStructuredHost | null, binding: HostBind
   if (unregisterError) throw unregisterError;
 }
 
-export function captureStructuredSetupCleanupTree(roots: readonly ProcessIdentity[]): Pick<StructuredSetupCleanupEvidence,
-  "cleanupSurvivors" | "cleanupUnresolvedPids" | "cleanupIncomplete" | "cleanupTreeUnverified"> {
-  const evidence: Pick<StructuredSetupCleanupEvidence,
-    "cleanupSurvivors" | "cleanupUnresolvedPids" | "cleanupIncomplete" | "cleanupTreeUnverified"> = {};
+type SetupTreeCapture = Pick<StructuredSetupCleanupEvidence,
+  "cleanupSurvivors" | "cleanupUnresolvedPids" | "cleanupIncomplete" | "cleanupTreeUnverified" | "cleanupCovered">;
+
+/** A pre-termination snapshot is proof only for a root that was alive for the
+ * whole walk. A root already dead, or one that exits during the walk, may have
+ * reparented detached descendants beyond any later census, so it is recorded
+ * as unresolved and unverified. */
+export function captureStructuredSetupCleanupTree(roots: readonly ProcessIdentity[]): SetupTreeCapture {
+  const evidence: SetupTreeCapture = {};
+  const unresolvedRoot = (root: ProcessIdentity) => {
+    evidence.cleanupUnresolvedPids ??= [];
+    evidence.cleanupUnresolvedPids.push(root.pid);
+    evidence.cleanupIncomplete = true;
+    evidence.cleanupTreeUnverified = true;
+  };
   try {
     for (const root of roots) {
-      if (processIdentityStatus(root) === "dead") continue;
+      if (processIdentityStatus(root) !== "alive") { unresolvedRoot(root); continue; }
       const tree = captureProcessTree(root.pid);
       evidence.cleanupSurvivors ??= [];
       evidence.cleanupSurvivors.push(...tree.identities);
-      // The root disappearing while its descendants are being enumerated can
-      // reparent detached children out of both walks. Treat that interval as
-      // unresolved even when the capture itself returned an empty tree.
-      if (processIdentityStatus(root) !== "alive") {
-        evidence.cleanupUnresolvedPids ??= [];
-        evidence.cleanupUnresolvedPids.push(root.pid);
-        evidence.cleanupIncomplete = true;
-        evidence.cleanupTreeUnverified = true;
-      }
+      if (processIdentityStatus(root) !== "alive") unresolvedRoot(root);
+      else (evidence.cleanupCovered ??= []).push(root);
       if (tree.unresolved.length) {
         evidence.cleanupUnresolvedPids ??= [];
         evidence.cleanupUnresolvedPids.push(...tree.unresolved);
@@ -2972,6 +2976,49 @@ export function captureStructuredSetupCleanupTree(roots: readonly ProcessIdentit
     evidence.cleanupTreeUnverified = true;
   }
   return evidence;
+}
+
+function processKey(identity: ProcessIdentity): string {
+  return `${identity.pid}:${identity.startIdentity}`;
+}
+
+/** Merge one cleanup observation into another without discarding identities. */
+export function mergeStructuredSetupCleanupEvidence(into: StructuredSetupCleanupEvidence,
+  from: Partial<StructuredSetupCleanupEvidence>): void {
+  for (const field of ["cleanupSurvivors", "cleanupCovered", "startWithheld"] as const) {
+    const incoming = from[field];
+    if (!incoming?.length) continue;
+    const known = new Set((into[field] ?? []).map(processKey));
+    for (const identity of incoming) {
+      if (!known.has(processKey(identity))) (into[field] ??= []).push(identity);
+      known.add(processKey(identity));
+    }
+  }
+  if (from.refused?.length) (into.refused ??= []).push(...from.refused);
+  if (from.cleanupUnresolvedPids?.length) {
+    into.cleanupUnresolvedPids = [...new Set([...(into.cleanupUnresolvedPids ?? []), ...from.cleanupUnresolvedPids])]
+      .sort((left, right) => left - right);
+  }
+  if (from.cleanupIncomplete) into.cleanupIncomplete = true;
+  if (from.cleanupTreeUnverified) into.cleanupTreeUnverified = true;
+}
+
+/** Snapshot every recorded or refused launch root that no transport already
+ * proved gone. This is the only place the launch owner turns roots into
+ * cleanup evidence; the registry decides whether that evidence is proof. */
+function captureUnprovenSetupRoots(registry: AgentRegistry, launchId: string, evidence: StructuredSetupCleanupEvidence): void {
+  const setup = registry.spawnReceipt(launchId)?.hostSetup;
+  const known = new Set<string>();
+  const roots: ProcessIdentity[] = [];
+  for (const root of [...(setup?.processes ?? []), ...(evidence.refused ?? []).map(item => item.identity)]) {
+    if (known.has(processKey(root))) continue;
+    known.add(processKey(root));
+    roots.push(root);
+  }
+  const proven = new Set([...(setup?.startWithheld ?? []), ...(setup?.cleanupCovered ?? []),
+    ...(evidence.startWithheld ?? []), ...(evidence.cleanupCovered ?? [])].map(processKey));
+  mergeStructuredSetupCleanupEvidence(evidence,
+    captureStructuredSetupCleanupTree(roots.filter(root => !proven.has(processKey(root)))));
 }
 
 /** A refused terminal write leaves the original receipt starting. Replay that
@@ -3528,7 +3575,7 @@ export async function spawnStructuredConversation(
   let setupCleanupConfirmed = false;
   let settlingUnstagedFailure = false;
   let setupCustodyActive = true;
-  const setupCleanupEvidence: StructuredSetupCleanupEvidence = { refused: [], startWithheld: [] };
+  const setupCleanupEvidence: StructuredSetupCleanupEvidence = {};
   const confirmSetupCleanup = async () => {
     if (foregroundAdmissionOwner && !await input.registry.deliveryWriteOrBusy({ label: "spawn.setup-cleanup", operationId }, () =>
       input.registry.confirmStructuredHostSetupCleanup(operationId, foregroundAdmissionOwner, setupCleanupEvidence)))
@@ -3787,7 +3834,7 @@ export async function spawnStructuredConversation(
           }
         }
       } catch (error) {
-        if (native) setupCleanupEvidence.refused.push({ identity: native, engine: !waiter });
+        if (native) (setupCleanupEvidence.refused ??= []).push({ identity: native, engine: !waiter });
         throw error;
       }
     };
@@ -3798,7 +3845,10 @@ export async function spawnStructuredConversation(
         record: (native: ProcessIdentity) => input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner, native),
         recordOffLoop: (native: ProcessIdentity) => writeSetupCustodyOffLoop(native),
         recordWaiterOffLoop: (native: ProcessIdentity) => writeSetupCustodyOffLoop(native, true),
-        startWithheld: (waiter: ProcessIdentity) => { setupCleanupEvidence.startWithheld.push(waiter); } }
+        startWithheld: (waiter: ProcessIdentity) => { (setupCleanupEvidence.startWithheld ??= []).push(waiter); },
+        cleanupCovered: (roots: readonly ProcessIdentity[]) => {
+          mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: [...roots] });
+        } }
       : null;
     // Register cleanup evidence even if member authority was withdrawn while
     // the engine awaited its protocol identity. Evidence grants no publication.
@@ -3815,6 +3865,7 @@ export async function spawnStructuredConversation(
       if (!durableSetupTimedOut) { nativeSetupPending = false; return; }
       try {
         await retainHost(lateHost);
+        if (foregroundAdmissionOwner) captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence);
         await withHostStopOrigin({ path: "structured-spawn-late-cleanup", operationId: input.receipt.launchId }, () => lateHost.release());
         await confirmSetupCleanup();
         nativeSetupPending = false;
@@ -3831,6 +3882,7 @@ export async function spawnStructuredConversation(
       nativeSetupPending = false;
       if (durableSetupTimedOut && foregroundAdmissionOwner) {
         try {
+          captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence);
           await confirmSetupCleanup();
           await input.registry.deliveryWriteOrBusy({ label: "spawn.late-admission.release", operationId }, () =>
             input.registry.releaseStructuredSpawnAdmissionOwner(operationId, foregroundAdmissionOwner));
@@ -4163,36 +4215,15 @@ export async function spawnStructuredConversation(
           }
         }
         let cleanupError: unknown = null;
-        if (foregroundAdmissionOwner) {
-          const setup = input.registry.spawnReceipt(operationId)?.hostSetup;
-          const withheld = setup?.startWithheld ?? [];
-          const roots = (setup?.processes ?? []).filter(root => !withheld.some(identity => sameRecordedProcessIdentity(identity, root)));
-          Object.assign(setupCleanupEvidence, captureStructuredSetupCleanupTree(roots));
-        }
         // Some transports must terminate their own process before this outer
-        // cleanup runs. Merge their pre-termination snapshot after the general
-        // roots so neither view can discard identities found by the other.
+        // cleanup runs. Their pre-termination snapshot is merged first, so the
+        // general capture below only has to observe roots nobody proved gone.
         for (let cause: unknown = error; cause instanceof Error; cause = cause.cause) {
           const evidence = (cause as Error & { structuredSetupCleanupEvidence?: StructuredSetupCleanupEvidence })
             .structuredSetupCleanupEvidence;
-          if (!evidence) continue;
-          if (evidence.cleanupSurvivors?.length) {
-            const known = new Set((setupCleanupEvidence.cleanupSurvivors ?? []).map(identity =>
-              `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`));
-            for (const identity of evidence.cleanupSurvivors) {
-              const key = `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`;
-              if (!known.has(key)) (setupCleanupEvidence.cleanupSurvivors ??= []).push(identity);
-              known.add(key);
-            }
-          }
-          if (evidence.cleanupUnresolvedPids?.length) {
-            setupCleanupEvidence.cleanupUnresolvedPids = [...new Set([
-              ...(setupCleanupEvidence.cleanupUnresolvedPids ?? []), ...evidence.cleanupUnresolvedPids,
-            ])].sort((left, right) => left - right);
-          }
-          if (evidence.cleanupIncomplete) setupCleanupEvidence.cleanupIncomplete = true;
-          if (evidence.cleanupTreeUnverified) setupCleanupEvidence.cleanupTreeUnverified = true;
+          if (evidence) mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, evidence);
         }
+        if (foregroundAdmissionOwner) captureUnprovenSetupRoots(input.registry, operationId, setupCleanupEvidence);
         try {
           await cleanupHost(host, binding, input.receipt.launchId);
         } catch (failure) {

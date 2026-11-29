@@ -466,6 +466,13 @@ const operationRetryIndexes = declaredIndexes([
         WHERE state IN ('pending', 'retained')`,
 ]);
 
+/** Positive native-turn evidence for a session entity: a recorded sighting, an
+    open turn, or an unsettled native admission claim. */
+function sessionHasPositiveTurnEvidence(session: Partial<RuntimeSession> | null | undefined): boolean {
+  return session?.nativeTurnSeen === true || session?.turn === "running" || session?.turn === "interrupt_requested"
+    || (Array.isArray(session?.nativeTurnClaims) && session.nativeTurnClaims.length > 0);
+}
+
 export class RuntimeJournal {
   private readonly db: Database;
   private readonly nativeQueue: NativeQueueJournal;
@@ -1734,9 +1741,7 @@ export class RuntimeJournal {
         "SELECT state_json FROM entities WHERE kind = 'session' AND id = ?",
       ).get(conversationId);
       const sessionState = sessionRow ? JSON.parse(sessionRow.state_json) as RuntimeSession : null;
-      const sessionTurnEvidence = sessionState?.nativeTurnSeen === true
-        || sessionState?.turn === "running" || sessionState?.turn === "interrupt_requested"
-        || (Array.isArray(sessionState?.nativeTurnClaims) && sessionState.nativeTurnClaims.length > 0);
+      const sessionTurnEvidence = sessionHasPositiveTurnEvidence(sessionState);
       const result = {
         snapshotSeq, retentionFloorSeq: floorSeq,
         admissionSeq: launch?.seq ?? null,
@@ -3949,12 +3954,13 @@ export class RuntimeJournal {
   private upsertEntity(kind: string, id: string, revision: number, value: unknown, seq: number): void {
     if (kind === "session") {
       const incoming = value as RuntimeSession;
-      const previous = this.entity<RuntimeSession>("session", id, false);
-      // Native-turn evidence is positive and irreversible for a conversation.
-      // Failure projections may update the current turn state, but cannot erase
-      // the fact that a turn already began (including after event compaction).
-      value = this.storedSession(id, previous?.nativeTurnSeen === true
-        ? { ...incoming, nativeTurnSeen: true } : incoming);
+      // Every session writer reaches this row through here. Positive turn
+      // evidence, from the stored row or from this write, is persisted as
+      // nativeTurnSeen so that no later projection (failure, host dead, turn
+      // idle) and no compaction can turn it back into absence.
+      const sticky = sessionHasPositiveTurnEvidence(incoming)
+        || sessionHasPositiveTurnEvidence(this.entity<RuntimeSession>("session", id, false));
+      value = this.storedSession(id, sticky ? { ...incoming, nativeTurnSeen: true } : incoming);
     }
     this.db.query(`
       INSERT INTO entities(kind, id, revision, state_json, checkpoint_seq, updated_at)
@@ -4161,7 +4167,11 @@ export class RuntimeJournal {
   private metaSet(key: string, value: string): void { this.db.query("INSERT INTO journal_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, value); }
 }
 
-function presentSession(session: RuntimeSession): RuntimeSession {
+function presentSession(stored: RuntimeSession): RuntimeSession {
+  // Dispatch custody evidence stays in the journal row; launchDispatchEvidence
+  // reads it there. Presented sessions keep their published shape.
+  const { nativeTurnSeen: _custody, ...session } = stored;
+  void _custody;
   return {
     ...session,
     liveTurn: session.turn === "running" ? normalizeRuntimeLiveTurn(session.liveTurn) : null,
