@@ -428,6 +428,8 @@ export interface SpawnReceipt {
     phase: "preparing" | "executing";
     processes: ProcessIdentity[];
     cleanupConfirmed?: true;
+    /** Cleanup failed; reconciliation must retain the captured process identities. */
+    cleanupIncomplete?: true;
     execPermitGranted?: true;
     execProcessRecorded?: true;
     /** Reaped waiters whose owner never published permission to start. */
@@ -2417,6 +2419,7 @@ export function setupProcessMayOwn(identity: ProcessIdentity): boolean {
 }
 
 function recordSetupCleanupEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>, evidence: StructuredSetupCleanupEvidence): void {
+  if (evidence.cleanupIncomplete) setup.cleanupIncomplete = true;
   for (const { identity, engine } of evidence.refused) {
     normalizeStructuredTerminationSurvivors([identity]);
     retainSetupProcess(setup, identity, engine);
@@ -2435,6 +2438,7 @@ function confirmSetupCleanupFromEvidence(setup: NonNullable<SpawnReceipt["hostSe
     delete setup.cleanupConfirmed;
     return false;
   }
+  delete setup.cleanupIncomplete;
   setup.cleanupConfirmed = true;
   return true;
 }
@@ -5081,6 +5085,7 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
   if (value.hostSetup && (!["preparing", "executing"].includes(value.hostSetup.phase)
     || !Array.isArray(value.hostSetup.processes)
     || value.hostSetup.startWithheld !== undefined && !Array.isArray(value.hostSetup.startWithheld)
+    || value.hostSetup.cleanupIncomplete !== undefined && value.hostSetup.cleanupIncomplete !== true
     || value.hostSetup.execPermitGranted !== undefined && value.hostSetup.execPermitGranted !== true
     || value.hostSetup.execProcessRecorded !== undefined && value.hostSetup.execProcessRecorded !== true
     || value.hostSetup.adoptionClaimEpoch !== undefined && (!Number.isSafeInteger(value.hostSetup.adoptionClaimEpoch)
@@ -5106,7 +5111,8 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
       ...(value.hostSetup.startWithheld === undefined ? {} : {
         startWithheld: normalizeStructuredTerminationSurvivors(value.hostSetup.startWithheld),
       }),
-      ...(value.hostSetup.cleanupConfirmed === true ? { cleanupConfirmed: true } : {}) } : undefined,
+      ...(value.hostSetup.cleanupConfirmed === true ? { cleanupConfirmed: true } : {}),
+      ...(value.hostSetup.cleanupIncomplete === true ? { cleanupIncomplete: true } : {}) } : undefined,
     memoryCap: memoryCap ?? undefined,
     clientAttemptId: typeof value.clientAttemptId === "string" ? value.clientAttemptId : null,
     requestDigest: typeof value.requestDigest === "string" ? value.requestDigest : null,
@@ -7929,11 +7935,14 @@ export class AgentRegistry {
       const keys = (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
         ? this.sqliteStore!.launchSetupKeys({ after, limit: LAUNCH_SETUP_CLEANUP_BATCH })
         : Object.keys(file.receipts).filter(key => key > after && file.receipts[key]!.state === "failed"
-          && unconfirmedLaunchSetup(file.receipts[key]!)).sort().slice(0, LAUNCH_SETUP_CLEANUP_BATCH);
+          && (unconfirmedLaunchSetup(file.receipts[key]!) || file.receipts[key]!.hostSetup?.cleanupConfirmed
+            && file.receipts[key]!.admissionOwner)).sort().slice(0, LAUNCH_SETUP_CLEANUP_BATCH);
       this.launchSetupCleanupAfter = keys.length === LAUNCH_SETUP_CLEANUP_BATCH ? keys.at(-1)! : "";
       return keys.flatMap(key => {
         const receipt = file.receipts[key];
-        return receipt && failedLaunchSetupCanBeConfirmed(receipt) ? [{
+        return receipt && (failedLaunchSetupCanBeConfirmed(receipt)
+          || receipt.state === "failed" && receipt.hostSetup?.cleanupConfirmed
+            && !receipt.hostSetup.cleanupIncomplete && receipt.admissionOwner) ? [{
           launchId: receipt.launchId, conversationId: receipt.conversationId,
           owner: detachedRow(receipt.admissionOwner), setup: detachedRow(receipt.hostSetup),
         }] : [];
@@ -7948,8 +7957,13 @@ export class AgentRegistry {
         if (!current || current.conversationId !== observed.conversationId
           || !isDeepStrictEqual(detachedRow(current.admissionOwner), observed.owner)
           || !isDeepStrictEqual(detachedRow(current.hostSetup), observed.setup)
-          || !failedLaunchSetupCanBeConfirmed(current)) continue;
-        current.hostSetup!.cleanupConfirmed = true;
+          || !(failedLaunchSetupCanBeConfirmed(current)
+            || current.state === "failed" && current.hostSetup?.cleanupConfirmed
+              && !current.hostSetup.cleanupIncomplete && current.admissionOwner)) continue;
+        if (current.hostSetup) {
+          current.hostSetup.cleanupConfirmed = true;
+          delete current.hostSetup.cleanupIncomplete;
+        }
         if (failedUnstagedLaunchSetup(current)
           && current.admissionOwner
           && isDeepStrictEqual(detachedRow(current.admissionOwner), observed.owner)) {
@@ -9083,9 +9097,11 @@ export class AgentRegistry {
       const possiblyAlive = setup.processes.some(setupProcessMayOwn);
       if (!evidence && possiblyAlive) throw new Error("structured setup process cleanup is not confirmed");
       if (evidence?.cleanupIncomplete || missing || possiblyAlive) {
+        if (evidence?.cleanupIncomplete) setup.cleanupIncomplete = true;
         delete setup.cleanupConfirmed;
         return false;
       }
+      delete setup.cleanupIncomplete;
       setup.cleanupConfirmed = true;
       return true;
     });

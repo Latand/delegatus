@@ -2432,7 +2432,7 @@ export function defaultPipelinePorts(
       const receiptFence = JSON.stringify(before);
       const current = () => !signal.aborted && JSON.stringify(registry.spawnReceipt(launchId)) === receiptFence;
       const failure = before.error ?? "";
-      if (interruptedStageLaunch(failure)) {
+      if (interruptedStageLaunch(failure) && !isLaunchWriterRefusal(failure)) {
         if (unstartedStageLaunchRefusal(registry.readOnlySnapshot(), before, failure)) return false;
         return await prepublicationStageJournalProof(client, before, failure, signal) && current()
           && unstartedStageLaunchRefusal(registry.readOnlySnapshot(), before, failure) === null;
@@ -2459,50 +2459,27 @@ export function defaultPipelinePorts(
       ]);
       if (launch && (launch.operationId !== launchId || launch.receipt.operationId !== launchId || launch.receipt.kind !== "spawn"
         || launch.receipt.conversationId !== before.conversationId
-        || !["failed", "rejected"].includes(launch.receipt.status))
+        || !["failed", "rejected"].includes(launch.receipt.status) || launch.receipt.reason !== failure)
         || !launch && !durableProof || message !== null) return false;
-      // Null lookup can also mean compaction. Require the original admission
-      // in a contiguous retained journal tail through a fixed current cursor,
-      // with neither a first-message receipt nor a native turn after it.
-      const snapshot = await readRuntimeSnapshot(client, "metadata");
-      // Scan the complete retained tail. A turn may be older than the recent
-      // window while still retained, and any such turn contradicts a safe
-      // replacement. The journal retention bound keeps this lookup finite.
-      let after = snapshot.retentionFloorSeq;
-      let admitted = false;
-      let covered = after === snapshot.snapshotSeq;
-      for (let page = 0; page < 256 && !covered; page += 1) {
-        const replay = await client.events(after, signal);
-        if (replay.reset || replay.events.length === 0) return false;
-        for (const event of replay.events) {
-          if (event.seq > snapshot.snapshotSeq) break;
-          if (event.scope.type === "operation" && event.scope.id === launchId
-            && event.producer.kind === "viewer-command"
-            && launch && event.producer.eventKey === `operation:${before.conversationId}:${launch.receipt.idempotencyKey}`) admitted = true;
-          if ((event.scope.type === "operation" && event.scope.id === messageId)
-            || ((event.kind === "turn-started" || event.kind === "turn-ended")
-              && (event.payload.conversationId === before.conversationId
-                || event.scope.type === "session" && event.scope.id === before.conversationId))) return false;
-        }
-        const last = replay.events.at(-1)!.seq;
-        if (last <= after) return false;
-        after = last;
-        covered = after >= snapshot.snapshotSeq;
-      }
-      if ((!admitted && !durableProof) || !covered) return false;
-      if (durableProof) {
-        const [currentLaunch, currentMessage] = await Promise.all([
-          client.operationStatus(launchId), client.operationStatus(messageId),
-        ]);
-        if (currentMessage !== null || JSON.stringify(currentLaunch?.receipt) !== JSON.stringify(launch?.receipt)) return false;
-      }
-      const evidence = registry.deliverySnapshotForOperation(messageId, { recipientEvidence: true });
+      if (!client.launchDispatchEvidence) return false;
+      const evidence = await client.launchDispatchEvidence(before.conversationId, launchId, messageId, { signal });
+      if (!evidence.complete || evidence.messageSeen || evidence.nativeTurnSeen || evidence.sessionHost === "hosted"
+        || !durableProof && evidence.admissionProducerKind !== "viewer-command"
+        || launch && evidence.admissionProducerKey !== `operation:${before.conversationId}:${launch.receipt.idempotencyKey}`
+        || !launch && !durableProof) return false;
+      const [again, currentLaunch, currentMessage] = await Promise.all([
+        client.launchDispatchEvidence(before.conversationId, launchId, messageId, { signal }),
+        client.operationStatus(launchId), client.operationStatus(messageId),
+      ]);
+      if (!again.complete || again.messageSeen || again.nativeTurnSeen || again.sessionHost === "hosted" || again.admissionSeq !== evidence.admissionSeq
+        || currentMessage !== null || JSON.stringify(currentLaunch?.receipt) !== JSON.stringify(launch?.receipt)) return false;
+      const deliveryEvidence = registry.deliverySnapshotForOperation(messageId, { recipientEvidence: true });
       if (!current()) return false;
-      if (durableProof && (Object.keys(evidence.heldDeliveries).length
-        || Object.keys(evidence.deliveryOperationOwners).length || registry.conversation(before.conversationId))) return false;
-      return !Object.values(evidence.heldDeliveries).some((delivery) =>
+      if (durableProof && (Object.keys(deliveryEvidence.heldDeliveries).length
+        || Object.keys(deliveryEvidence.deliveryOperationOwners).length || registry.conversation(before.conversationId))) return false;
+      return !Object.values(deliveryEvidence.heldDeliveries).some((delivery) =>
         delivery.command.operationId === messageId
-          && (delivery.attempts !== 0 || delivery.state !== "failed" || deliveryMayHaveArrived(evidence, delivery)));
+          && (delivery.attempts !== 0 || delivery.state !== "failed" || deliveryMayHaveArrived(deliveryEvidence, delivery)));
     },
     fencedFirstMessageRetrySafe: (launchId, conversationId, eligible) => withViewerOperation("pipelines.evidence", async () => {
       const before = registry.spawnReceipt(launchId);

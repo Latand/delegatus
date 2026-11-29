@@ -1702,6 +1702,59 @@ export class RuntimeJournal {
     return { ...this.presentSession(matched), retirementBlocked: this.retirementBlocked(matched.conversationId) };
   }
 
+  /** Indexed, snapshot-fenced proof for a launch's dispatch boundary. The
+      retention floor and matching rows are read in one SQLite snapshot. */
+  launchDispatchEvidence(conversationId: string, launchOperationId: string, messageOperationId: string) {
+    if (![conversationId, launchOperationId, messageOperationId].every(value => typeof value === "string" && value.length > 0)) {
+      throw new Error("runtime launch evidence identity is invalid");
+    }
+    this.db.exec("BEGIN");
+    try {
+      const floorSeq = Number(this.meta("anchor_seq"));
+      const snapshotSeq = Number(this.meta("published_seq"));
+      const launchEvent = this.db.query<{ seq: number; producer_kind: string; producer_key: string | null }, [string]>(
+        "SELECT seq, producer_kind, producer_key FROM events WHERE scope = ? AND kind = 'receipt' ORDER BY seq LIMIT 1",
+      ).get(`operation:${launchOperationId}`);
+      const launchOperation = this.db.query<{ event_seq: number; conversation_id: string; idempotency_key: string }, [string]>(
+        "SELECT event_seq, conversation_id, idempotency_key FROM operations WHERE operation_id = ?",
+      ).get(launchOperationId);
+      const launch = launchEvent ?? (launchOperation && launchOperation.conversation_id === conversationId ? {
+        seq: launchOperation.event_seq, producer_kind: "viewer-command",
+        producer_key: `operation:${conversationId}:${launchOperation.idempotency_key}`,
+      } : null);
+      const message = this.db.query<{ present: number }, [string]>(
+        "SELECT 1 AS present FROM events WHERE scope = ? LIMIT 1",
+      ).get(`operation:${messageOperationId}`);
+      const turn = launch ? this.db.query<{ present: number }, [string, number]>(
+        "SELECT 1 AS present FROM events WHERE scope = ? AND seq > ? AND kind IN ('turn-started','turn-ended') LIMIT 1",
+      ).get(`session:${conversationId}`, launch.seq) : null;
+      const sessionRow = this.db.query<{ state_json: string }, [string]>(
+        "SELECT state_json FROM entities WHERE kind = 'session' AND id = ?",
+      ).get(conversationId);
+      const sessionState = sessionRow ? JSON.parse(sessionRow.state_json) as RuntimeSession : null;
+      const sessionTurnEvidence = sessionState?.turn === "running" || sessionState?.turn === "interrupt_requested"
+        || (Array.isArray(sessionState?.nativeTurnClaims) && sessionState.nativeTurnClaims.length > 0);
+      const result = {
+        snapshotSeq, retentionFloorSeq: floorSeq,
+        admissionSeq: launch?.seq ?? null,
+        admissionProducerKind: launch?.producer_kind ?? null,
+        admissionProducerKey: launch?.producer_key ?? null,
+        messageSeen: !!message, nativeTurnSeen: !!turn || sessionTurnEvidence, sessionPresent: !!sessionState,
+        sessionHost: sessionState?.host ?? null,
+        // A compacted admission remains decidable when the durable session
+        // projection has no active native turn and the first-message operation
+        // is absent. Matching retained turn events remain decisive above.
+        complete: snapshotSeq >= (launch?.seq ?? 0)
+          && (launch ? floorSeq <= launch.seq || !sessionTurnEvidence : floorSeq > 0 && !sessionTurnEvidence),
+      };
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* transaction already ended */ }
+      throw error;
+    }
+  }
+
   /** Older receipts recover kill authorship from their durable command. Audit
       events and their hashes remain intact; reasons never classify an origin. */
   private presentReceipt(receipt: RuntimeOperationReceipt): RuntimeOperationReceipt {
