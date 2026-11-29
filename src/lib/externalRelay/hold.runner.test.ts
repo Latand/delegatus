@@ -213,9 +213,9 @@ for (const outcome of ["no_capacity", "member_limit"] as const) test(`${outcome}
     if (outcome === "member_limit") expect(await runClaimedRequest(relay, claim(`${outcome}-used`), undefined, { command })).toMatchObject({ outcome: "answered" });
     else accountManager.resolveHeadlessSpawn = (() => ({ kind: "exhausted", resetsAt: Math.floor(Date.now() / 1000) + 60 })) as typeof previous;
     writeDrain(drainFile(), { id: "early-outcome", target: "a".repeat(40), since: new Date().toISOString(), until: 0, persistent: true });
-    const started = performance.now();
-    expect(await runClaimedRequest(relay, claim(`${outcome}-early`), undefined, { command })).toMatchObject({ outcome: "declined", reason: outcome });
-    expect(performance.now() - started).toBeLessThan(500);
+    await expectDeclineWithoutHold(
+      relay, claim(`${outcome}-early`), outcome,
+    );
     releaseDrain(drainFile(), "early-outcome"); accountManager.resolveHeadlessSpawn = previous;
     reserveRun(blocker(relay, "recheck-blocker"));
     const held = claim(`${outcome}-recheck`, 20000);
@@ -363,3 +363,14 @@ test("demotion sends one explicit busy attempt and respects its own bounded exit
     expect(await pending).toMatchObject([{ outcome: "declined", reason: "busy" }, { outcome: "declined", reason: "busy" }]);
   } finally { releaseDrain(drainFile(), "demotion"); await pending; await server.close(); }
 }, 10000);
+
+async function expectDeclineWithoutHold(relay: PairedRelay, request: ReturnType<typeof claim>, reason: "no_capacity" | "member_limit") {
+  const enterHold = spyOn(await import("./hold"), "enterRelayHold");
+  try {
+    const result = await runClaimedRequest(relay, request, undefined, { command });
+    expect(result).toMatchObject({ outcome: "declined", reason });
+    expect(enterHold).not.toHaveBeenCalled();
+  } finally {
+    enterHold.mockRestore();
+  }
+}
