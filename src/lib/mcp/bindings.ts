@@ -9488,10 +9488,30 @@ export function viewerMcpBindings(
       } },
     ),
     stage_report: (args) => unadmittedBeforeMutation(() => stageReport(args, domainDependencies)),
-    recorded_check: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => {
+    recorded_check: Object.assign(async (args: McpToolArgs, context?: McpToolCallContext) => {
       const capability = callerCapability();
       if (!capability) throw new McpToolRefusal("recorded checks require an identified launch", { status: 403 });
-      return viewerControlForCall(controlDependencies, context).post("/api/recorded-check", args, { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
+      const post = () => viewerControlForCall(controlDependencies, context).post("/api/recorded-check", args, { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
+      if (args.action !== "read") return post();
+      const capabilityDigest = crypto.createHash("sha256").update(capability).digest("hex");
+      const resolveCaller = () => agentRegistry().conversationIdForSpawnCapabilityDigest(capabilityDigest);
+      const caller = resolveCaller();
+      const [{ readRecorded }, { receiptReaderPermitted }] = await Promise.all([
+        import("@/lib/recordedChecks/store"), import("@/lib/recordedChecks/service"),
+      ]);
+      const receiptId = typeof args.receiptId === "string" ? args.receiptId : "";
+      const answer = await post();
+      const assertReader = () => {
+        if (!caller || callerCapability() !== capability || resolveCaller() !== caller
+          || !readRecorded(store => {
+            const row = store.get(receiptId);
+            return !!row && receiptReaderPermitted(row, caller);
+          }, false)) throw new McpToolRefusal("recorded check receipt is unavailable to this consumer",
+          { status: 403, code: "workspace_forbidden", retryable: false });
+      };
+      assertReader();
+      retainResponseAuthority(context ?? {}, assertReader);
+      return answer;
     }, { receiptScope: async () => {
       const capability = callerCapability();
       if (!capability) throw new McpToolRefusal("recorded checks require an identified launch", { status: 403 });

@@ -362,7 +362,7 @@ test("fresh authority rejects a suspended or removed entry at every durable boun
     const lease = leaseFixture(run);
     await openRequesterLease(lease);
     requesterLeaseWriter(lease).acknowledge(Date.now());
-    expect(conversationAuthority(request("conversation").input.requester, snapshot)).toBe("trusted:grant-one");
+    expect(conversationAuthority(request("conversation"), snapshot)).toBe("trusted:grant-one");
     expect(ownerRelayTargetMatches(conversation, project, null)).toBe(true);
     expect(ownerRelayTargetMatches(conversation, otherProject, null)).toBe(false);
     expect(ownerRelayHandoff("context", conversation).payload?.text).toContain("Trusted person");

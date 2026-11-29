@@ -6,6 +6,10 @@ const RUNNER_DEADLINE = /^NEW .*<runner error> runner did not finish \(124\)$/;
 export const PUBLICATION_MEMORY_DEFERRAL = "publication memory admission deferred before checks started";
 
 export function decisiveRefusal(line: string, allowFrozenInstall = false): boolean {
+  // A comparator that has already matched a failure against the base prints
+  // both diagnostics. A later deadline must not turn that evidence into a refusal.
+  if ((line.startsWith("PRE-EXISTING ") && line.endsWith("(base: FAIL; head: FAIL; non-blocking note)"))
+    || line.startsWith("Base diagnostic ")) return false;
   const member = /^pre-push: ([^;:]{1,60}): failed \(([^)]*)\)/.exec(line);
   const otherCheckFailed = member && !["touched tests", "Linux tests"].includes(member[1]!) && member[2] !== "124"
     && !(allowFrozenInstall && member[1] === "frozen install");
@@ -70,6 +74,7 @@ export function publicationDeadlineKind(output: string): "execution" | "admissio
       // retries after 1, 5 and 15 minutes run here (scripts/gate-runner).
       || /^gate-runner: no verdict:/.test(line)
       || /^touched-tests: no verdict: /.test(line)
+      || /^touched-tests: (?:head|baseline|head rerun|base rerun): [^:]+: runner deadline expired;/.test(line)
       // Accepted heads can still carry the comparator's older diagnostic.
       || /^touched-tests: (?:head|baseline|head rerun|base rerun): test run exceeded its (?:15 minute|flaky rerun) budget; gate error \(blocking\)$/.test(line)
       || /^touched-tests: baseline: flaky rerun budget exhausted during setup; gate error \(blocking\)$/.test(line)
