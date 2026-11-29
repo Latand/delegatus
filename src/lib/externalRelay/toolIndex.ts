@@ -13,13 +13,23 @@ export function compactToolIndex(request: ExternalRelayRequest) {
 }
 
 export type ToolGuidance = { tools: string[]; text: string };
+
+function projectGuidance(blocks: Iterable<ToolGuidance>, direct: ReadonlySet<string>): ToolGuidance[] {
+  const projected: ToolGuidance[] = [];
+  for (const block of blocks) {
+    const tools = block.tools.filter(name => direct.has(name));
+    if (tools.length) projected.push({ tools, text: block.text });
+  }
+  return projected;
+}
+
 export function describeToolIndex(request: ExternalRelayRequest, names: string[], blocks: ToolGuidance[] = []) {
   const visible = visibleRelayTools(request);
   const tools = visible.filter(tool => names.includes(tool.name));
   const missing = names.filter(name => !visible.some(tool => tool.name === name));
   const reply = () => {
     const direct = tools.filter(tool => tool.mode === "direct").map(tool => tool.name);
-    const guidance = blocks.length ? blocks.filter(block => block.tools.some(name => direct.includes(name)))
+    const guidance = blocks.length ? projectGuidance(blocks, new Set(direct))
       : request.input.tool_guidance && direct.length ? [{ tools: direct, text: request.input.tool_guidance }] : [];
     return { tools: [...tools], guidance, missing, truncated };
   };
@@ -43,8 +53,10 @@ export async function hydrateToolIndex(relay: PairedRelay, request: ExternalRela
     const until = now() + budget;
     const tools = new Map<string, ExternalRelayTool>();
     const guidance = new Map<string, ToolGuidance>();
+    const refused = new Set<string>();
     const mayQuote = relayToolAudience(request);
     const pending = new Set(visible.filter(tool => tool.mode === "direct").map(tool => tool.name).sort());
+    const claims = new Map(visible.map(tool => [tool.name, tool]));
     try {
       for (let page = 0; pending.size && page < 4; page++) {
         const describe = [...pending];
@@ -65,9 +77,22 @@ export async function hydrateToolIndex(relay: PairedRelay, request: ExternalRela
           }
           if (result.status !== "ok" || !result.tools) throw new Error("lookup refused");
           let progress = 0;
-          for (const tool of result.tools) if (pending.has(tool.name) && mayQuote(tool.audience)) {
-            const filled = { ...tool }; delete filled.spec;
-            if (filled.mode === "handoff" || filled.parameters) { tools.set(tool.name, filled); pending.delete(tool.name); progress++; }
+          for (const tool of result.tools) {
+            if (!pending.has(tool.name)) continue;
+            const claim = claims.get(tool.name)!;
+            // The descriptor can carry only one audience. Conflicting
+            // restrictions cannot be represented without dropping a role.
+            const conflict = claim.audience && tool.audience && claim.audience !== tool.audience;
+            if (conflict || !mayQuote(tool.audience)) {
+              refused.add(tool.name);
+            } else if (tool.mode === "handoff" || tool.parameters) {
+              const filled = { ...tool };
+              delete filled.spec;
+              if (claim.audience) filled.audience = claim.audience;
+              tools.set(tool.name, filled);
+            } else continue;
+            pending.delete(tool.name);
+            progress++;
           }
           for (const block of result.guidance ?? []) {
             const previous = guidance.get(block.text);
@@ -78,13 +103,17 @@ export async function hydrateToolIndex(relay: PairedRelay, request: ExternalRela
           break;
         }
       }
-      const admittedGuidance = [...guidance.values()].filter(block => block.tools.some(name => tools.has(name)));
+      const finalTools = visible.flatMap(tool => tool.mode === "direct" ? tools.get(tool.name) ?? [] : tool);
+      const direct = new Set(finalTools.filter(tool => tool.mode === "direct").map(tool => tool.name));
+      const admittedGuidance = projectGuidance(guidance.values(), direct);
       return { request: { ...request, input: { ...request.input,
-        tools: visible.flatMap(tool => tool.mode === "direct" ? tools.has(tool.name) ? [tools.get(tool.name)!] : [] : [tool]),
+        tools: finalTools,
         tool_guidance: admittedGuidance.map(block => block.text).join("\n\n") || null } }, guidance: admittedGuidance };
     } catch (error) {
       if (error instanceof ExternalRelayError && (error.status === 404 || error.code === "lease_lost")) lease.lose();
       if (lease.signal.aborted) throw error;
+      if (refused.size) return { request: { ...request, input: { ...request.input,
+        tools: visible.filter(tool => !refused.has(tool.name)), tool_guidance: null } }, guidance: [] };
       return { request, guidance: [] };
     }
   });
