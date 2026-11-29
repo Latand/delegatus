@@ -4159,7 +4159,8 @@ export async function spawnStructuredConversation(
           } else {
             if (foregroundAdmissionOwner && (settlingUnstagedFailure || input.receipt.queuedPinnedSpawn?.admissionDeadlineAt)) {
               await input.registry.failStructuredSpawnOffLoop(input.receipt.launchId, failureReason, {
-                ...(setupCleanupConfirmed ? { releaseSetupOwner: foregroundAdmissionOwner } : {}),
+                releaseSetupOwner: foregroundAdmissionOwner,
+                ...(!setupCleanupConfirmed && !nativeSetupPending ? { setupCleanupEvidence } : {}),
                 recoveryFence: (_file, current) => current.state === "starting" && !current.key && !current.pane
                   && Boolean(current.admissionOwner && sameRecordedProcessIdentity(foregroundAdmissionOwner, current.admissionOwner)),
               });

@@ -4060,3 +4060,57 @@ for (const evidence of ["withheld", "permitted", "reused-pid", "unknown"] as con
     }
   });
 }
+
+test("the failure mutation persists cleanup custody and releases its exact owner", async () => {
+  const store = jsonRegistry();
+  const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+  try {
+    const begun = beginLegacySpawnFixture(store, { engine: "codex", cwd: process.cwd(), transport: "structured" });
+    const { launchId, admissionOwner: owner } = begun.receipt;
+    const withheld = captureProcessIdentity(child.pid);
+    store.beginStructuredHostSetup(launchId, owner!, Date.now());
+    store.recordStructuredHostSetup(launchId, owner!);
+    child.kill("SIGKILL");
+    await child.exited;
+
+    const failed = await store.failStructuredSpawnOffLoop(launchId, "setup custody failed before dispatch", {
+      releaseSetupOwner: owner!,
+      setupCleanupEvidence: { refused: [{ identity: withheld, engine: false }], startWithheld: [withheld] },
+    });
+    expect(failed.claimed).toBe(true);
+    expect(failed.receipt).toMatchObject({ state: "failed", admissionOwner: null,
+      hostSetup: { cleanupConfirmed: true, processes: [withheld], startWithheld: [withheld] } });
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await child.exited;
+    store.close();
+  }
+});
+
+test("confirmed failed setup cleanup releases a still-live Viewer admission owner", async () => {
+  const store = jsonRegistry();
+  const waiter = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+  const engine = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+  try {
+    const begun = beginLegacySpawnFixture(store, { engine: "codex", cwd: process.cwd(), transport: "structured" });
+    const { launchId, admissionOwner: owner } = begun.receipt;
+    store.beginStructuredHostSetup(launchId, owner!, Date.now());
+    const waiterIdentity = captureProcessIdentity(waiter.pid);
+    const engineIdentity = captureProcessIdentity(engine.pid);
+    store.recordStructuredHostSetupWaiter(launchId, owner!, waiterIdentity);
+    store.recordStructuredHostSetup(launchId, owner!, engineIdentity);
+    waiter.kill("SIGKILL"); engine.kill("SIGKILL");
+    await Promise.all([waiter.exited, engine.exited]);
+    expect(store.failStructuredSpawn(launchId, "setup custody failed before dispatch").claimed).toBe(true);
+    expect(store.spawnReceipt(launchId)?.admissionOwner).toEqual(owner);
+
+    await store.reconcileFailedLaunchSetup(Date.now() + 5_000);
+    expect(store.spawnReceipt(launchId)).toMatchObject({ state: "failed", admissionOwner: null,
+      hostSetup: { cleanupConfirmed: true } });
+  } finally {
+    if (waiter.exitCode === null && waiter.signalCode === null) waiter.kill("SIGKILL");
+    if (engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
+    await Promise.all([waiter.exited, engine.exited]);
+    store.close();
+  }
+});

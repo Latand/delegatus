@@ -35,7 +35,7 @@ function retainFirstMessage(journal: RuntimeJournal, launchId: string, conversat
   journal.transitionOperation(operationId, "uncertain");
 }
 
-async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "following-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn") {
+async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "following-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn" | "older-native-turn" | "cleanup-write-refused") {
   let sequence = 0;
   const ids = spyOn(crypto, "randomUUID").mockImplementation(() =>
     `00007000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`);
@@ -133,26 +133,55 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
       journal.executeOperation({ kind: "spawn", operationId: receipt.launchId, idempotencyKey: receipt.launchId,
         conversationId: receipt.conversationId, engine: receipt.engine, cwd: input.cwd, prompt: input.prompt });
       registry.beginStructuredHostSetup(receipt.launchId, receipt.admissionOwner!, Date.parse(h.ports.now()));
+      let withheldIdentity: ReturnType<typeof captureProcessIdentity> | null = null;
+      let waiter: Bun.Subprocess | null = null;
+      if (outcome === "cleanup-write-refused") {
+        waiter = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+        withheldIdentity = captureProcessIdentity(waiter.pid);
+        registry.recordStructuredHostSetupWaiter(receipt.launchId, receipt.admissionOwner!, withheldIdentity);
+      }
       await holder.hold();
       let failure: unknown;
       try { registry.recordStructuredHostSetup(receipt.launchId, receipt.admissionOwner!); }
       catch (error) { failure = error; }
-      finally { await holder.release(); }
+      finally {
+        if (waiter) { waiter.kill("SIGKILL"); await waiter.exited; }
+        await holder.release();
+      }
       expect(failure).toBeInstanceOf(Error);
       expect((failure as Error).message).toBe(FAILURE);
-      registry.confirmStructuredHostSetupCleanup(receipt.launchId, receipt.admissionOwner!);
+      const cleanupEvidence = { refused: withheldIdentity ? [{ identity: withheldIdentity, engine: false }] : [],
+        startWithheld: withheldIdentity ? [withheldIdentity] : [] };
+      if (outcome === "cleanup-write-refused") {
+        await holder.hold();
+        await expect(registry.deliveryWriteOrBusy({ label: "spawn.setup-cleanup", operationId: receipt.launchId,
+          waitDeadlineAt: Date.now() + 10 }, () => registry.confirmStructuredHostSetupCleanup(
+          receipt.launchId, receipt.admissionOwner!, cleanupEvidence))).rejects.toThrow("spawn.setup-cleanup");
+        await holder.release();
+      } else {
+        registry.confirmStructuredHostSetupCleanup(receipt.launchId, receipt.admissionOwner!);
+      }
       const reason = trigger === "retry-stage" ? `${FAILURE}; holder=migration.stop.sweep`
         : outcome === "native-turn" ? `${FAILURE}; stderr: setup diagnostic` : FAILURE;
       journal.transitionOperation(receipt.launchId, "failed", { reason });
       if (outcome === "first-message") retainFirstMessage(journal, receipt.launchId, receipt.conversationId, input.prompt);
-      if (outcome === "native-turn") {
-        journal.append({ scope: { type: "session", id: receipt.conversationId }, kind: "turn-started",
+      if (outcome === "native-turn" || outcome === "older-native-turn") {
+        const turn = journal.append({ scope: { type: "session", id: receipt.conversationId }, kind: "turn-started",
           payload: { conversationId: receipt.conversationId, turnId: "retained-auto-turn" } });
         journal.append({ scope: { type: "session", id: receipt.conversationId }, kind: "turn-ended",
           payload: { conversationId: receipt.conversationId, turnId: "retained-auto-turn" } });
+        if (outcome === "older-native-turn") {
+          for (let n = 0; n < 4_097; n++) journal.append({ scope: { type: "operation", id: "unrelated-retained-event" },
+            kind: "fixture-marker", payload: { n } });
+          const snapshot = journal.snapshot();
+          expect(turn.seq).toBeLessThan(snapshot.snapshotSeq - 4_096);
+          expect(turn.seq).toBeGreaterThan(snapshot.retentionFloorSeq);
+        }
       }
-      await registry.failStructuredSpawnOffLoop(receipt.launchId, reason);
-      registry.releaseStructuredSpawnAdmissionOwner(receipt.launchId, receipt.admissionOwner!);
+      await registry.failStructuredSpawnOffLoop(receipt.launchId, reason, outcome === "cleanup-write-refused" ? {
+        releaseSetupOwner: receipt.admissionOwner!, setupCleanupEvidence: cleanupEvidence,
+      } : {});
+      if (outcome !== "cleanup-write-refused") registry.releaseStructuredSpawnAdmissionOwner(receipt.launchId, receipt.admissionOwner!);
       // The production adapter invalidates its pass projection when launch
       // returns. This fixture writes the receipt without running that adapter.
       h.ports.spawnReceipt = defaultPipelinePorts({ spawnRecoveryClient: () => client }).spawnReceipt;
@@ -204,6 +233,26 @@ test.each(["resume", "takeover", "retry-stage"] as const)("setup write lock afte
   } finally { await f.close(); }
 });
 
+test("the failure write recovers custody when the setup cleanup write times out", async () => {
+  const f = await fixture("resume", "cleanup-write-refused");
+  try {
+    await f.launchOnce();
+    const original = f.registry.spawnReceipt(f.launch())!;
+    expect(original).toMatchObject({ state: "failed", admissionOwner: null,
+      hostSetup: { cleanupConfirmed: true, startWithheld: [expect.any(Object)] } });
+    expect(f.row().state).toBe("running");
+    const attempt = f.row().runs[0]!.attempts.at(-1)!;
+    expect(attempt.state).toBe("pending");
+    expect(attempt.retiredLaunches).toMatchObject([{ launchId: f.launch(), error: expect.stringContaining(FAILURE) }]);
+    const delay = Date.parse(attempt.controllerWait!.retryAfter) - Date.parse(f.h.ports.now());
+    f.advance(delay);
+    await tickPipelines([], f.h.ports);
+    await tickPipelines([], f.h.ports);
+    expect(f.tries()).toBe(2);
+    expect(f.row().runs[0]!.attempts.at(-1)).toMatchObject({ state: "running", launchId: expect.any(String) });
+  } finally { await f.close(); }
+});
+
 test("a setup writer refusal with a journaled first message retains the original launch", async () => {
   const f = await fixture("resume", "first-message");
   try {
@@ -222,6 +271,21 @@ test("a setup writer refusal with a journaled first message retains the original
 
 test("automatic setup retry retains a launch with native turn evidence", async () => {
   const f = await fixture("resume", "native-turn");
+  try {
+    await f.launchOnce();
+    const launchId = f.launch();
+    expect(f.row().state).toBe("needs_decision");
+    expect(f.row().stateDetail).toContain("retry-stage with the original launch ID");
+    expect(f.registry.spawnReceipt(launchId)?.retryClaim).toBeUndefined();
+    f.advance(60_000);
+    await tickPipelines([], f.h.ports);
+    expect(f.tries()).toBe(1);
+    expect(f.row().runs[0]!.attempts.at(-1)?.launchId).toBe(launchId);
+  } finally { await f.close(); }
+});
+
+test("a retained native turn older than the recent journal window blocks setup retry", async () => {
+  const f = await fixture("resume", "older-native-turn");
   try {
     await f.launchOnce();
     const launchId = f.launch();

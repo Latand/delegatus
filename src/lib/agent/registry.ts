@@ -503,6 +503,8 @@ interface StructuredSpawnFailureOptions {
   retainRegisteredHost?: boolean;
   /** Release this exact owner atomically after its confirmed setup cleanup. */
   releaseSetupOwner?: ProcessIdentity;
+  /** Custody observed by the launch owner when the earlier cleanup write was refused. */
+  setupCleanupEvidence?: StructuredSetupCleanupEvidence;
   startingRecovery?: { now: number; timeoutMs: number };
   /** A recovery observation must still hold inside the failure transaction. */
   recoveryFence?: (file: RegistryFile, receipt: SpawnReceipt) => boolean;
@@ -2412,6 +2414,29 @@ export function setupProcessMayOwn(identity: ProcessIdentity): boolean {
   if (!identity.bootEpoch || !current) return true;
   if (identity.bootEpoch === current) return processIdentityMayOwn(identity);
   return !bootEpochProvesExit(identity.bootEpoch, current);
+}
+
+function recordSetupCleanupEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>, evidence: StructuredSetupCleanupEvidence): void {
+  for (const { identity, engine } of evidence.refused) {
+    normalizeStructuredTerminationSurvivors([identity]);
+    retainSetupProcess(setup, identity, engine);
+  }
+  for (const waiter of normalizeStructuredTerminationSurvivors(evidence.startWithheld)!) {
+    if (setup.processes.some(process => sameSetupProcess(process, waiter))
+      && !setup.startWithheld?.some(process => sameSetupProcess(process, waiter))) {
+      (setup.startWithheld ??= []).push(waiter);
+    }
+  }
+}
+
+function confirmSetupCleanupFromEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>, evidence: StructuredSetupCleanupEvidence): boolean {
+  recordSetupCleanupEvidence(setup, evidence);
+  if (evidence.cleanupIncomplete || missingSetupProcess(setup) || setup.processes.some(setupProcessMayOwn)) {
+    delete setup.cleanupConfirmed;
+    return false;
+  }
+  setup.cleanupConfirmed = true;
+  return true;
 }
 
 function launchSetupAdmissionOwner(receipt: LaunchSetupReceipt): ProcessIdentity | null {
@@ -7925,6 +7950,11 @@ export class AgentRegistry {
           || !isDeepStrictEqual(detachedRow(current.hostSetup), observed.setup)
           || !failedLaunchSetupCanBeConfirmed(current)) continue;
         current.hostSetup!.cleanupConfirmed = true;
+        if (failedUnstagedLaunchSetup(current)
+          && current.admissionOwner
+          && isDeepStrictEqual(detachedRow(current.admissionOwner), observed.owner)) {
+          current.admissionOwner = null;
+        }
       }
     }, { deliveryOnly: true, skipColdKeyInitialization: true });
     if (this.sqliteMode === "read" || this.sqliteMode === "sqlite") await this.whenWriterHeld(correlation, confirm);
@@ -9046,16 +9076,7 @@ export class AgentRegistry {
       const setup = receipt.hostSetup;
       if (!setup) return true;
       if (evidence) {
-        for (const { identity, engine } of evidence.refused) {
-          normalizeStructuredTerminationSurvivors([identity]);
-          retainSetupProcess(setup, identity, engine);
-        }
-        for (const waiter of normalizeStructuredTerminationSurvivors(evidence.startWithheld)!) {
-          if (setup.processes.some(process => sameSetupProcess(process, waiter))
-            && !setup.startWithheld?.some(process => sameSetupProcess(process, waiter))) {
-            (setup.startWithheld ??= []).push(waiter);
-          }
-        }
+        recordSetupCleanupEvidence(setup, evidence);
       }
       const missing = missingSetupProcess(setup);
       if (!evidence && missing) return false;
@@ -9999,6 +10020,12 @@ export class AgentRegistry {
     }
     receipt.state = "failed";
     receipt.error = error;
+    if (options.setupCleanupEvidence && receipt.admissionOwner
+      && options.releaseSetupOwner
+      && sameRecordedProcessIdentity(receipt.admissionOwner, options.releaseSetupOwner)
+      && receipt.hostSetup) {
+      confirmSetupCleanupFromEvidence(receipt.hostSetup, options.setupCleanupEvidence);
+    }
     if (options.releaseSetupOwner && receipt.admissionOwner
       && sameRecordedProcessIdentity(receipt.admissionOwner, options.releaseSetupOwner)
       && receipt.hostSetup?.cleanupConfirmed && failedUnstagedLaunchSetup(receipt)) {
