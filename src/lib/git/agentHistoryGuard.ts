@@ -16,6 +16,148 @@ const roots = new Map<string, string>();
 export type AgentEnvironment = Readonly<Record<string, string | undefined>>;
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
+// Commit hooks must also work when Git runs on the host outside the launch
+// namespace. Use only the shell tools already needed by the guard.
+const normalizeAttribution = String.raw`render_attribution() {
+  comment_char=$(git config --get core.commentChar 2>/dev/null || printf '#')
+  case "$comment_char" in auto|"") comment_char='#' ;; esac
+  enabled=0
+  if attribution_enabled; then enabled=1; fi
+  LC_ALL=C awk -v comment_char="$comment_char" -v managed="$managed_attribution" -v enabled="$enabled" '
+  function blank(text) { return text ~ /^[ \t\r]*$/ }
+  function machine_trailer(text,    colon, kind, value, name, address, mailbox) {
+    if (text ~ /^[ \t]/) return ""
+    colon=index(text, ":")
+    if (!colon) return ""
+    kind=tolower(substr(text, 1, colon-1))
+    sub(/[ \t]+$/, "", kind)
+    if (kind == "co-authored-by") kind="Co-Authored-By"
+    else if (kind == "signed-off-by") kind="Signed-Off-By"
+    else return ""
+    value=substr(text, colon+1)
+    sub(/^[ \t]+/, "", value)
+    sub(/[ \t\r]+$/, "", value)
+    if (!match(value, /<*[^<> \t]+>*$/)) return ""
+    name=substr(value, 1, RSTART-1)
+    sub(/[ \t]+$/, "", name)
+    if (!name || name ~ /[<>[:cntrl:]]/) return ""
+    address=substr(value, RSTART)
+    gsub(/^[ \t<]+|>+$/, "", address)
+    mailbox=tolower(address)
+    if (mailbox ~ /@users\.noreply\.github\.com$/) return ""
+    if (mailbox != ("support" "@" "github.com") &&
+        mailbox !~ /^(noreply|no-reply)@([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z]+$/) return ""
+    return kind ": " name " <" address ">"
+  }
+  function trailer_line(text, generic) {
+    return (generic && text ~ /^[A-Za-z0-9][A-Za-z0-9-]*[ \t]*:[ \t]*[^[:space:]]/) ||
+      text ~ /^(Refs|Fixes|Closes|Resolves|Reviewed-by|Acked-by|Tested-by|Reported-by|Link)[ \t]*:[ \t]*[^ \t\r]/ ||
+      tolower(text) ~ /^(co-authored-by|signed-off-by)[ \t]*:[ \t]*[^<>]+$/ ||
+      text ~ /^\(cherry picked from commit [0-9a-f]+\)[ \t]*$/ || machine_trailer(text)
+  }
+  function trailer_paragraph(start, finish, generic,    i) {
+    for (i=start; i<=finish; i++) {
+      if (trailer_line(line[i], generic)) continue
+      if (line[i] ~ /^[ \t]/ && i>start && (trailer_line(line[i-1]) || line[i-1] ~ /^[ \t]/)) continue
+      return 0
+    }
+    return 1
+  }
+  {
+    line[NR]=$0
+    if (!scissors && index($0, comment_char) == 1 && $0 ~ /------------------------ >8 ------------------------/) scissors=NR
+  }
+  END {
+    end=scissors ? scissors-1 : NR
+    while (end>0 && (blank(line[end]) || index(line[end], comment_char) == 1)) end--
+    first=end
+    while (first>1 && !blank(line[first-1])) first--
+
+    # The publication gate accepts any trailer token in the last paragraph.
+    # Only fold known trailer paragraphs from separate -m options so a body
+    # example with a label and a quoted credit stays in the body.
+    footer=first>1 && trailer_paragraph(first,end,1)
+    if (footer) {
+      while (first>1) {
+        previous=first-1
+        while (previous>0 && (blank(line[previous]) || index(line[previous], comment_char) == 1)) previous--
+        start=previous
+        while (start>1 && !blank(line[start-1])) start--
+        if (start<=1) break
+        if (!trailer_paragraph(start,previous)) break
+        first=start
+      }
+    }
+
+    managed_key=tolower(managed)
+    for (i=1; i<=NR+1; i++) {
+      if (i == end+1 && end && enabled && managed && !seen[managed_key]) {
+        if (!footer) print ""
+        print managed
+      }
+      if (i>NR) break
+      if (footer && i>=first && i<=end) {
+        if (blank(line[i])) continue
+        candidate=line[i]
+        continuation=i+1
+        while (continuation<=end && line[continuation] ~ /^[ \t]/) {
+          continuation_text=line[continuation]
+          sub(/^[ \t]+/, "", continuation_text)
+          candidate=candidate " " continuation_text
+          continuation++
+        }
+        canonical=machine_trailer(candidate)
+        if (canonical) {
+          key=tolower(canonical)
+          if ((!enabled && key == managed_key) || seen[key]++) { i=continuation-1; continue }
+          print key == managed_key ? managed : canonical
+          i=continuation-1
+          continue
+        }
+        if (candidate ~ /^(Refs|Fixes|Closes|Resolves|Reviewed-by|Acked-by|Tested-by|Reported-by|Link)[ \t]*:/) {
+          key=candidate
+          sub(/[ \t]*:.*/, "", key)
+          value=candidate
+          sub(/^[^:]*:[ \t]*/, "", value)
+          print key ": " value
+          i=continuation-1
+          continue
+        }
+      }
+      print line[i]
+    }
+  }' "$@"
+}
+normalize_attribution() {
+  temporary=$(mktemp "$1.delegatus-XXXXXX") || exit 1
+  trap 'rm -f "$temporary"' EXIT
+  render_attribution "$1" > "$temporary" || exit 1
+  if ! cmp -s "$temporary" "$1"; then cat "$temporary" > "$1" || exit 1; fi
+  rm -f "$temporary"
+  trap - EXIT
+}
+attribution_semantics() {
+  printf '%s\n' "$1" | LC_ALL=C awk '{
+    key=tolower($0); sub(/:.*/, "", key)
+    if (key == "co-authored-by") sub(/^[^:]*:/, "co-authored-by:")
+    else if (key == "signed-off-by") sub(/^[^:]*:/, "signed-off-by:")
+    print
+  }'
+}
+check_attribution() {
+  message=$(git show -s --no-show-signature --no-color --no-notes --format=%B "$1") || refuse
+  normalized=$(printf '%s\n' "$message" | render_attribution) || refuse
+  [ "$(attribution_semantics "$message")" = "$(attribution_semantics "$normalized")" ] || {
+    if [ -f "$applying" ]; then
+      echo "Delegatus: refusing a patch with noncanonical commit attribution; run git am without --no-verify." >&2
+    else
+      echo "Delegatus: refusing a commit with noncanonical commit attribution." >&2
+    fi
+    exit 1
+  }
+}
+`;
+
 /** Read at most one generated body. Foreign files can be arbitrarily large;
  * links and nonregular files never qualify as a cached executable. */
 function verifiedHook(target: string, body: Buffer, digest: string): boolean {
@@ -65,35 +207,6 @@ export function agentHistoryGuardEnv(source: AgentEnvironment, name: string, ema
   const refusal = policy.refusal ? `echo ${quote("Delegatus: " + policy.refusal)} >&2; exit 1` : "";
   const committerCheck = policy.verifyCommitter ? `identity=$(git var GIT_COMMITTER_IDENT) || refuse
   [ "\${identity%>*}>" = ${ident} ] || refuse` : "";
-  const stripCoauthor = policy.omitCoauthor ? `temporary=$(mktemp "$1.delegatus-XXXXXX") || exit 1
-  trap 'rm -f "$temporary"' EXIT
-  comment_char=$(git config --get core.commentChar 2>/dev/null || printf '#')
-  case "$comment_char" in auto|"") comment_char='#' ;; esac
-  awk -v comment_char="$comment_char" ' {
-    line[NR]=$0
-    if (!scissors && substr($0, 1, 1) == comment_char && $0 ~ /------------------------ >8 ------------------------/) scissors=NR
-  } END {
-    effective_end=scissors ? scissors-1 : NR
-    while (effective_end>0 && (substr(line[effective_end], 1, 1) == comment_char || line[effective_end] == "")) effective_end--
-    for (i=1; i<=effective_end; i++) if (line[i] == "") last_blank=i
-    first=last_blank+1; trailer_block=0
-    for (i=first; i<=effective_end; i++) {
-      if (substr(line[i], 1, 1) != comment_char && tolower(line[i]) ~ /^[[:space:]]*co-authored-by[[:space:]]*:/) trailer_block=1
-    }
-    for (i=1; i<=NR; i++) {
-      value=tolower(line[i]); gsub(/[[:space:]]+/, " ", value)
-      if (!(trailer_block && i>=first && i<=effective_end && substr(line[i], 1, 1) != comment_char && value ~ /^[[:space:]]*co-authored-by:[[:space:]]*delegatus[[:space:]]*<noreply@delegatus[.]invalid>[[:space:]]*$/)) print line[i]
-    }
-  }' "$1" > "$temporary" || exit 1
-  cat "$temporary" > "$1" || exit 1
-  rm -f "$temporary"
-  trap - EXIT` : "";
-  const commitMsgAction = policy.omitCoauthor
-    ? `if [ "$hook" = commit-msg ] && ! attribution_enabled; then ${stripCoauthor}; fi`
-    : "";
-  const trailerAction = policy.settingFile
-    ? `if attribution_enabled; then git interpret-trailers --in-place --if-exists addIfDifferent --trailer ${quote(coauthor ?? policy.omitCoauthor ?? "Co-Authored-By: Delegatus <noreply@delegatus.invalid>")} "$1" || exit 1; else ${stripCoauthor}; fi`
-    : coauthor ? `git interpret-trailers --in-place --if-exists addIfDifferent --trailer ${quote(coauthor)} "$1" || exit 1` : stripCoauthor;
   const script = `#!/bin/sh
 set -eu
 refuse() {
@@ -104,10 +217,6 @@ check_author() {
   author=$(git show -s --no-show-signature --no-color --no-notes --format='%an%n%ae' "$1") || refuse
   [ "$author" = ${quote(name + "\n" + email)} ] || refuse
 }
-${coauthor ? `check_coauthor() {
-  count=$(git show -s --no-show-signature --no-color --no-notes --format=%B "$1" | git interpret-trailers --parse | grep -Eic '^[[:space:]]*Co-Authored-By:[[:space:]]*Delegatus[[:space:]]*<noreply@delegatus[.]invalid>[[:space:]]*$' || true)
-  if attribution_enabled; then [ "$count" = 1 ] || refuse; else [ "$count" = 0 ] || refuse; fi
-}` : ""}
 hook=\${0##*/}
 if [ "$hook" = post-rewrite ] || [ "$hook" = reference-transaction ]; then input=$(cat); fi
 ${stageAttemptGuardScript()}
@@ -115,6 +224,8 @@ attribution_enabled() {
   if [ -f ${quote(policy.settingFile ?? "")} ] && awk '/"commitAttribution"[[:space:]]*:/ { in_setting=1 } in_setting && /"value"[[:space:]]*:[[:space:]]*false/ { disabled=1 } in_setting && /}/ { in_setting=0 } END { exit !disabled }' ${quote(policy.settingFile ?? "")}; then return 1; fi
   return 0
 }
+managed_attribution=${quote(coauthor ?? policy.omitCoauthor ?? "")}
+${normalizeAttribution}
 stage_final_check() {
   stage_owner_check "$@"
   stage_release_binding_check "$@"
@@ -127,18 +238,22 @@ if [ "$hook" = prepare-commit-msg ]; then
   [ "\${identity%>*}>" = ${ident} ] || refuse
   ${committerCheck}
   if picked=$(git rev-parse --verify -q CHERRY_PICK_HEAD); then check_author "$picked"; fi
-  ${trailerAction}
+  normalize_attribution "$1"
+  pending=$(git rev-parse --git-path delegatus-attribution-pending) || refuse
+  printf '%s %s\n' "$PPID" "$(git rev-parse --verify HEAD 2>/dev/null || printf unborn)" > "$pending" || refuse
 fi
-${commitMsgAction}
+if [ "$hook" = commit-msg ]; then
+  normalize_attribution "$1"
+  pending=$(git rev-parse --git-path delegatus-attribution-pending) || refuse
+  printf '%s %s\n' "$PPID" "$(git rev-parse --verify HEAD 2>/dev/null || printf unborn)" > "$pending" || refuse
+fi
 if [ "$hook" = applypatch-msg ]; then
   # git am owns this message hook; amend the mailbox message before commit
   # creation. --no-verify skips this hook, so reference-transaction below
-  # independently refuses an unattributed commit.
+  # independently checks the resulting message.
   :
   ${refusal}
-  ${policy.settingFile ? trailerAction : coauthor ? `count=$(git interpret-trailers --parse "$1" | grep -Fxc -- ${quote(coauthor)} || true)
-  [ "$count" -le 1 ] || refuse
-  if [ "$count" = 0 ]; then git interpret-trailers --in-place --trailer ${quote(coauthor)} "$1" || exit 1; fi` : stripCoauthor}
+  normalize_attribution "$1"
 fi
 if [ "$hook" = pre-applypatch ]; then
   # am keeps its author in the sequencer's quoted data, rather than exporting
@@ -151,6 +266,7 @@ if [ "$hook" = pre-applypatch ]; then
 fi
 if [ "$hook" = reference-transaction ]; then
   if [ "\${1:-}" = prepared ]; then
+    hook_parent=$PPID
     printf '%s\\n' "$input" | while read -r old new ref; do
       case "$ref" in
         refs/heads/*) ;;
@@ -164,20 +280,31 @@ if [ "$hook" = reference-transaction ]; then
       # Git so linked worktrees use their own sequencer. An abort restores an
       # older tip rather than appending a patch, and must remain available.
       applying=$(git rev-parse --git-path rebase-apply/applying) || refuse
+      validate_new=0
+      pending=$(git rev-parse --git-path delegatus-attribution-pending) || refuse
+      if [ -f "$pending" ]; then
+        read -r pending_pid pending_head < "$pending" || refuse
+        if [ "$pending_pid" = "$hook_parent" ] && { [ "$pending_head" = "$old" ] || { [ "$pending_head" = unborn ] && [ "\${old#0}" != "$old" ]; }; }; then
+          validate_new=1
+        fi
+      fi
       if [ -f "$applying" ]; then
         check_applied_identity() {
           ${refusal || ":"}
           check_author "$1"
           ${policy.verifyCommitter ? `committer=$(git show -s --no-show-signature --no-color --no-notes --format='%cn%n%ce' "$1") || refuse
           [ "$committer" = ${quote(name + "\n" + email)} ] || refuse` : ""}
-          ${coauthor ? 'check_coauthor "$1"' : ""}
+          check_attribution "$1"
         }
         parents=$(git show -s --no-show-signature --no-color --no-notes --format=%P "$new") || refuse
         case "$old" in
           *[!0]*) [ "$parents" != "$old" ] || check_applied_identity "$new" ;;
           *) check_applied_identity "$new" ;;
         esac
+      else
+        if [ "$validate_new" = 1 ]; then check_attribution "$new"; fi
       fi
+      if [ "$validate_new" = 1 ]; then rm -f "$pending" || refuse; fi
       case "$old" in *[!0]*) ;; *) continue ;; esac
       git cat-file -e "$old^{commit}" || refuse
       removed=$(git rev-list "$new..$old") || refuse
@@ -229,6 +356,10 @@ if [ "$hook" = reference-transaction ] || [ "$hook" = pre-push ] || [ "$hook" = 
   printf '%s\\n' "$input" | "$target" "$@"
   # A slow repository hook may outlive custody or the release's publication
   # evidence. Recheck both before the Git process sends the admitted refs.
+  stage_final_check "$@"
+elif [ "$hook" = prepare-commit-msg ] || [ "$hook" = commit-msg ] || [ "$hook" = applypatch-msg ]; then
+  "$target" "$@"
+  normalize_attribution "$1"
   stage_final_check "$@"
 else
   exec "$target" "$@"
