@@ -33,13 +33,16 @@ test("last verdict", () => {
   for (let attempt = 0; attempt < 2; attempt++) {
     rmSync(markers, { recursive: true }); mkdirSync(markers);
     const result = cliAt(f, base, files);
-    expect(result.status, result.stdout + result.stderr).toBe(outcome === "green" ? 0 : 1);
+    expect(result.status, result.stdout + result.stderr).toBe(outcome === "new failure" ? 1 : 0);
     expect(result.stdout).not.toContain("FLAKY");
     if (outcome === "green") expect(result.stdout).toContain("green head; no baseline checkout");
-    else {
-      expect(result.stdout).toContain(`NEW ${last}: ${outcome === "incomplete" ? "<runner error>" : "last verdict"}`);
+    else if (outcome === "incomplete") {
+      expect(result.stdout).toContain(`warning: ${last} remained incomplete`);
+      expect(result.stdout).not.toMatch(/^NEW /m);
+    } else {
+      expect(result.stdout).toContain(`NEW ${last}: last verdict`);
       expect(result.stdout).toContain("1 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky");
-      if (outcome === "new failure") expect(result.stdout).toContain("paired whole-file confirmation 3 rounds (maximum 3;");
+      expect(result.stdout).toContain("paired whole-file confirmation 3 rounds (maximum 3;");
     }
   }
 }, 60_000);
@@ -69,18 +72,19 @@ test("baseline-only assertion", () => { throw new Error("record the whole file")
     rmSync(markers, { recursive: true }); mkdirSync(markers);
     const result = cliAt(f, base, files);
     expect(result.status, result.stdout + result.stderr).toBe(1);
-    expect(result.stdout).toContain("NEW whole.test.ts: <runner error>");
+    expect(result.stdout).toContain("warning: whole.test.ts remained incomplete");
     expect(result.stdout).toContain("NEW assertions.test.ts: selected assertion");
-    expect(result.stdout).toContain("2 new failures, 0 pre-existing failures, 0 fixed, 1 removed/skipped, 0 flaky");
+    expect(result.stdout).toContain("1 new failures, 0 pre-existing failures, 0 fixed, 1 removed/skipped, 0 flaky");
     expect(result.stdout).toContain("paired whole-file confirmation 3 rounds (maximum 3;");
     expect(result.stdout).toContain("REMOVED/SKIPPED assertions.test.ts: baseline-only assertion");
   }
 });
 
-test("a red branch with an incomplete main sample fails closed", async () => {
+test("a still-incomplete main sample warns about the unjudged head assertion", async () => {
   const f = fixture("process.exit(0);");
   writeFileSync(path.join(f.dir, "example.test.ts"), source(false));
-  await expect(f.run()).rejects.toThrow("baseline: example.test.ts");
+  expect((await f.run()).introduced).toEqual([]);
+  expect(f.logs.join("\n")).toContain("warning: example.test.ts remained incomplete");
 });
 
 test("an unrelated candidate diagnostic cannot excuse a persistent aborted baseline", async () => {

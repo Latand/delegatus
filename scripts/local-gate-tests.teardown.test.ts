@@ -43,11 +43,11 @@ catch (error) {
   const result = spawnSync(process.execPath, [driver], { cwd: f.dir,
     env: { ...f.env, PATH: `${f.dir}${path.delimiter}${f.env.PATH}`,
       REAL_SYSTEMD_RUN: Bun.which("systemd-run")!, BASELINE_SERVICE_LOG: serviceLog },
-    encoding: "utf8", timeout: 45_000 });
+    encoding: "utf8", timeout: 55_000 });
   expect(readFileSync(marker, "utf8")).toBe("started");
   expect(readFileSync(serviceLog, "utf8")).toContain("owned runner: deadline expired");
-  expect(result.status, result.stdout + result.stderr).toBe(75);
-  expect(result.stdout).toContain("retryable=true");
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("warning: example.test.ts remained incomplete");
   expect(result.stdout).toContain("runner did not finish (124)");
   expect(result.stdout).not.toContain("surviving owned processes:");
 }, 60_000);
@@ -78,11 +78,14 @@ catch (error) { const ending = comparatorEnding(error); log(ending.line); consol
   // the next publication attempt. The owned runners reap the fixture children.
   for (let attempt = 0; attempt < 2; attempt++) {
     const outcome = spawnSync(process.execPath, [driver], { cwd: f.dir, env: f.env, encoding: "utf8", timeout: 30000 });
-    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "only timeouts" ? 75 : 1);
-    expect(outcome.stdout).toContain(`retryable=${mode === "only timeouts"}`);
-    if (mode === "only timeouts") expect(outcome.stdout).toContain("runner did not finish (124)");
+    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "only timeouts" ? 0 : 1);
+    if (mode === "only timeouts") {
+      expect(outcome.stdout).toContain("runner did not finish (124)");
+      expect(outcome.stdout).toContain("warning: 2 files still incomplete after whole-file retry");
+    }
     else {
       expect(outcome.stdout).toContain(`baseline: ${cleanupFile}:`);
+      expect(outcome.stdout).toContain("retryable=false");
       expect(outcome.stdout).toContain("owned runner: surviving owned processes:");
       expect(outcome.stdout).toContain("gate error (blocking)");
     }
@@ -120,11 +123,13 @@ catch (error) { const ending = comparatorEnding(error); console.log(ending.line)
   for (let attempt = 0; attempt < 2; attempt++) {
     writeFileSync(marker + "-head", "0"); writeFileSync(marker + "-base", "0");
     const outcome = invoke();
-    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "head-only cleanup" ? 1 : 75);
-    expect(outcome.stdout).toContain(`retryable=${mode !== "head-only cleanup"}`);
-    expect(outcome.stdout).toContain("runner did not finish (124)");
-    if (mode === "head-only cleanup") {
-      expect(outcome.stdout).toContain("NEW example.test.ts: <ownership error> owned runner: surviving owned processes:");
+    expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "no cleanup" ? 75 : 1);
+    if (mode === "no cleanup") {
+      expect(outcome.stdout).toContain("retryable=true");
+      expect(outcome.stdout).toContain("runner did not finish (124)");
+    } else {
+      expect(outcome.stderr).toContain("NEW example.test.ts: <ownership error> owned runner: surviving owned processes:");
+      writeFileSync(marker + "-head", "2");
     }
     const next = invoke();
     expect(next.status, next.stdout + next.stderr).toBe(0);

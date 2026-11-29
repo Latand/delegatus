@@ -41,6 +41,19 @@ test("a bound Cloud exit 75 is a deadline only with explicit no-verdict evidence
 test("a receipt for another tree cannot authorize publication", async () => {
   expect(await runCloudChecks(job, { run: async () => ({ ...verdict(0), tree: "d".repeat(40) }) }, async () => 0)).toBe(1);
 });
+test.each([true, false])("Cloud forwards only a bounded retry warning from a matching receipt: %s", async matching => {
+  const output = [
+    "touched-tests: warning: fixture/private.test.ts remained incomplete after the longer whole-file retry",
+    "touched-tests: warning: 1 file still incomplete after whole-file retry",
+    `DELEGATUS_GATE ${job.head} ${matching ? job.tree : "d".repeat(40)} ${job.base} ${cloudInputDigest(job.inputs)} 0`,
+  ].join("\n");
+  const transport = new AppServerCloudTransport(config, async () => fakeRpc(output).rpc, () => {});
+  const lines: string[] = [];
+  const status = await runCloudChecks(job, transport, () => { throw new Error("unexpected local fallback"); }, undefined, line => lines.push(line));
+  expect(status).toBe(matching ? 0 : 1);
+  expect(lines[0]).toContain(matching ? "1 test file still incomplete after whole-file retry" : "[invalid receipt]");
+  expect(lines.join("\n")).not.toContain("private.test.ts");
+});
 test("a receipt for another merge base cannot authorize a hosted retry", async () => {
   let calls = 0, local = 0;
   expect(await runCloudChecks(job, { run: async () => { calls++; return { ...verdict(0), base: "d".repeat(40) }; } }, async () => { local++; return 0; })).toBe(1);

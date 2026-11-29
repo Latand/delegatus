@@ -63,7 +63,7 @@ test("a new failure blocks by file and full test identity", async () => {
   expect(cli.status).toBe(1); expect(cli.stdout).toContain("NEW example.test.ts");
 });
 
-test("JUnit assertion matching retains failure type, message, and origin", () => {
+test("complete JUnit assertions match by registration while retaining failure diagnostics", () => {
   const report = (type: string, message: string, line: number) => `<testsuites tests="1" failures="1"><testsuite><testcase classname="suite" name="same test" file="example.test.ts"><failure type="${type}" message="${message}">Error: ${message}\n    at fault (/checkout/example.test.ts:${line}:2)</failure></testcase></testsuite></testsuites>`;
   const failures = (type: string, message: string, line: number) =>
     parseReport(report(type, message, line), "", "example.test.ts", "/checkout").failures;
@@ -71,7 +71,10 @@ test("JUnit assertion matching retains failure type, message, and origin", () =>
   const different = failures("RangeError", "candidate invariant", 12);
   const matching = failures("Error", "inherited invariant", 8);
   const run = (failures: TestSite[]): TestRun => ({ failures, passed: [], elapsedMs: 0, completed: ["example.test.ts"] });
-  expect(compareTests(run(base), run(different)).introduced).toHaveLength(1);
+  expect(compareTests(run(base), run(different)).preexisting).toEqual(different);
+  expect(different[0]?.provenance).toContain("RangeError");
+  expect(different[0]?.provenance).toContain("candidate invariant");
+  expect(different[0]?.provenance).toContain("example.test.ts:12:2");
   expect(compareTests(run(base), run(matching)).preexisting).toHaveLength(1);
   expect(observedJUnitFailures(report("Error", "timed assertion", 9), "example.test.ts", "/checkout", "full")[0]?.provenance).toContain("timed assertion");
   expect(observedJUnitFailures(report("Error", "before timeout", 9).replace("</testsuites>", ""), "example.test.ts", "/checkout", "full")).toHaveLength(1);

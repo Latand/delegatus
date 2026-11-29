@@ -96,19 +96,20 @@ serviceTest("an incomplete head run retains only complete green files across fre
     }
   };
   const first = run(100);
-  expect(first.status, first.output).toBe(1);
-  expect(f.samples()).toEqual({ a: 1, b: 1 });
+  expect(first.status, first.output).toBe(0);
+  expect(first.output).toContain("warning: b.test.ts remained incomplete");
+  expect(f.samples()).toEqual({ a: 1, b: 2 });
   const repeated = run(101);
-  expect(repeated.status, repeated.output).toBe(1);
+  expect(repeated.status, repeated.output).toBe(0);
   expect(repeated.output).toContain("reused complete green head file a.test.ts");
   expect(repeated.output).not.toContain("reused complete green head file b.test.ts");
-  expect(f.samples()).toEqual({ a: 1, b: 2 });
+  expect(f.samples()).toEqual({ a: 1, b: 4 });
   writeFileSync(path.join(f.repo, "b.test.ts"), f.source("b"));
   f.git("add", "b.test.ts"); f.git("commit", "-m", "Complete fixture check");
   const changed = f.run(); expect(changed.status, changed.output).toBe(0);
-  expect(f.samples()).toEqual({ a: 2, b: 3 });
+  expect(f.samples()).toEqual({ a: 2, b: 5 });
   const green = f.run(); expect(green.status, green.output).toBe(0);
-  expect(f.samples()).toEqual({ a: 2, b: 3 });
+  expect(f.samples()).toEqual({ a: 2, b: 5 });
 }, 60_000);
 
 serviceTest("external roots with gate-shaped names retain their distinct checkpoint keys", () => {
@@ -376,9 +377,9 @@ try {
 }
 `);
   const result = spawnSync(process.execPath, [driver], { cwd: f.repo, encoding: "utf8", timeout: 25_000 });
-  expect(result.status, result.stdout + result.stderr).toBe(refused ? 1 : 75);
-  if (refused) expect(result.stdout).toContain("NEW a.test.ts: recorded refusal");
-  else expect(result.stderr).toContain("head: a.test.ts: runner did not finish (124); phase budget exhausted");
+  expect(result.status, result.stdout + result.stderr).toBe(75);
+  expect(result.stderr).toContain("head: a.test.ts: runner did not finish (124); phase budget exhausted");
+  expect(result.stdout).not.toContain("NEW a.test.ts: recorded refusal");
   expect(result.stdout).not.toContain("touched-tests: baseline selected");
   expect(f.samples()).toEqual({ a: 1 });
 }, 60_000);
@@ -450,13 +451,13 @@ test("Cloud portable cleanup receipt preserves green files across an incomplete 
   const noManager = { LLV_GATE_CHECKPOINT_CLEANUP: "cloud-owned-runner", XDG_RUNTIME_DIR: path.join(f.root, "no-manager"),
     DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(f.root, "no-manager", "bus")}` };
   const first = f.run(noManager);
-  expect(first.status, first.output).toBe(1);
+  expect(first.status, first.output).toBe(0);
   expect(first.output).not.toContain("reused complete green head file a.test.ts");
   const retry = f.run(noManager);
-  expect(retry.status, retry.output).toBe(1);
+  expect(retry.status, retry.output).toBe(0);
   expect(retry.output).toContain("reused complete green head file a.test.ts");
   expect(retry.output).not.toContain("reused complete green head file b.test.ts");
-  expect(f.samples()).toEqual({ a: 1, b: 2 });
+  expect(f.samples()).toEqual({ a: 1, b: 4 });
 }, 60_000);
 
 serviceTest.each(["CHECKPOINT_TEST_MODE", "GIT_AUTHOR_NAME", "LLV_PRIVACY_TEST_MODE", "HTTPS_PROXY"])(

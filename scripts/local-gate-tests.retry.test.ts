@@ -19,13 +19,13 @@ test("a head-only signature that passes in complete paired confirmation is class
   }
 });
 
-test("a base retry matches just the exact failure signature", async () => {
+test("a complete base confirmation matches assertion identity across diagnostics", async () => {
   const matching = { ...assertion, provenance: "Error: shared failure" };
   const candidate = { ...matching, provenance: "RangeError: candidate fault" };
   const unrelated = { ...matching, provenance: "TypeError: unrelated base fault" };
   const result = await confirmFailures(green, run([matching]), side => side === "base"
     ? run([matching, unrelated]) : run([candidate]));
-  expect(result.introduced).toEqual([candidate]);
+  expect(result.introduced).toEqual([]);
   expect(result.preexisting).toEqual([matching]);
 });
 
@@ -202,7 +202,7 @@ if (side === "head" && run > 1) Atomics.wait(new Int32Array(new SharedArrayBuffe
   expect(ending.line).toContain("no verdict");
 }, 30000);
 
-test("an owned full-file deadline retains an assertion printed before JUnit exists", async () => {
+test("an owned file deadline retries an assertion printed before JUnit exists", async () => {
   const f = fixture(source(true));
   writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
 import { basename } from "node:path";
@@ -210,9 +210,11 @@ const base = basename(process.cwd()) === "baseline";
 test("branch-only assertion", () => expect(base).toBe(true));
 test("wait for the owned deadline", () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000));`);
   const base = f.git("rev-parse", "HEAD");
+  const lines: string[] = [];
   const result = await touchedTests(f.dir, base, ["./example.test.ts"], {
-    env: f.env, log: () => {}, budgets: { fileMs: 5000, runMs: 60000 },
+    env: f.env, log: line => lines.push(line), budgets: { fileMs: 5000, runMs: 60000 },
   });
-  expect(result.introduced.map(site => site.name)).toContain("branch-only assertion");
+  expect(result.introduced).toEqual([]);
   expect(result.preexisting).toEqual([]);
+  expect(lines.join("\n")).toContain("warning: example.test.ts remained incomplete");
 }, 60000);

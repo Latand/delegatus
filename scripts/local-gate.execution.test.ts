@@ -149,7 +149,7 @@ test("a caller's deadline is authoritative and must be a Unix time in millisecon
   for (const bad of ["soon", "-1", "1.5"]) expect(() => pushDeadline({ LLV_GATE_PUSH_DEADLINE: bad }, 1_000)).toThrow("LLV_GATE_PUSH_DEADLINE");
 });
 
-test.each(["recovers", "repeats", "assertion", "runner", "cleanup", "incomplete", "cancel-retry"] as const)("a comparator-authorized phase retry is bounded across real hook processes: %s", mode => {
+test.each(["recovers", "repeats", "assertion", "runner", "cleanup", "wrapped cleanup", "incomplete", "warn-retry", "cancel-retry", "deadline-after-summary"] as const)("a comparator-authorized phase retry is bounded across real hook processes: %s", mode => {
   const dir = mkdtempSync(path.join(tmpdir(), "gate-flaky-phase-")); roots.push(dir);
   const counter = path.join(dir, "attempts"), subject = path.join(dir, "check.ts"), harness = path.join(dir, "hook.ts");
   writeFileSync(subject, `import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -157,18 +157,24 @@ test.each(["recovers", "repeats", "assertion", "runner", "cleanup", "incomplete"
     const n = existsSync(counter) ? Number(readFileSync(counter, "utf8")) + 1 : 1;
     writeFileSync(counter, String(n));
     if (${JSON.stringify(mode)} === "recovers" && n > 1) process.exit(0);
+    if (${JSON.stringify(mode)} === "warn-retry" && n > 1) {
+      console.log("touched-tests: warning: 1 file still incomplete after whole-file retry");
+      process.exit(0);
+    }
     if (${JSON.stringify(mode)} === "cancel-retry" && n > 1) { setInterval(() => {}, 1000); await new Promise(() => {}); }
     console.log("FLAKY example.test.ts: <between-tests error> first diagnostic");
     console.log(${JSON.stringify(mode)} === "assertion" ? "NEW example.test.ts: reproducible assertion" : ${JSON.stringify(mode)} === "runner" ? "NEW example.test.ts: <runner error> incomplete report" : "NEW example.test.ts: <between-tests error> second diagnostic");
     if (${JSON.stringify(mode)} === "cleanup") console.log("owned runner: budget cleanup failed: fixture refusal");
+    if (${JSON.stringify(mode)} === "wrapped cleanup") console.log("touched-tests: runner did not finish (124): owned runner: portable cleanup failed: fixture refusal");
     if (${JSON.stringify(mode)} !== "incomplete") console.log("touched-tests: 1 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 1 flaky");
+    if (${JSON.stringify(mode)} === "deadline-after-summary") { setInterval(() => {}, 1000); await new Promise(() => {}); }
     process.exitCode = 1;`);
   for (const grouped of [false, true]) {
     writeFileSync(harness, `import { existsSync, readFileSync } from "node:fs";
       import { runSteps } from ${JSON.stringify(path.join(root, "scripts/local-gate.ts"))};
       const cancel = new AbortController(); let done = false;
       const result = runSteps("pre-push", [{ name: "touched tests", command: [], ${grouped ? 'group: "tests", lane: "tests"' : ""} }], {
-        root: ${JSON.stringify(dir)}, deadline: null, logDir: ${JSON.stringify(dir)}, cancel: cancel.signal,
+        root: ${JSON.stringify(dir)}, deadline: ${mode === "deadline-after-summary" ? "{ at: Date.now() + 1500, startedAt: Date.now() }" : "null"}, logDir: ${JSON.stringify(dir)}, cancel: cancel.signal,
         prepare: () => ({ command: [process.execPath, ${JSON.stringify(subject)}], env: process.env }),
       }).then(() => true, () => false).finally(() => { done = true; });
       if (${JSON.stringify(mode)} === "cancel-retry") {
@@ -181,8 +187,8 @@ test.each(["recovers", "repeats", "assertion", "runner", "cleanup", "incomplete"
       const result = spawnSync(process.execPath, [harness], { cwd: dir, env: process.env, encoding: "utf8", timeout: 25_000, killSignal: "SIGKILL" });
       expect(result.error).toBeUndefined();
       expect(result.status, result.stdout + result.stderr).toBe(mode === "recovers" ? 0 : 1);
-      expect(readFileSync(counter, "utf8")).toBe(["recovers", "repeats", "cancel-retry"].includes(mode) ? "2" : "1");
-      if (mode === "cancel-retry") expect(result.stderr).toContain("retaining the comparator refusal");
+      expect(readFileSync(counter, "utf8")).toBe(["recovers", "repeats", "cancel-retry", "warn-retry"].includes(mode) ? "2" : "1");
+      if (mode === "cancel-retry" || mode === "warn-retry") expect(result.stderr).toContain("retaining the comparator refusal");
     }
   }
 }, 60_000);

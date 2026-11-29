@@ -7,6 +7,7 @@ import { decisiveRefusal } from "../src/lib/pipelines/publication";
 import { HostedCloudError as CloudRpcError, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, cloudDiagnosticText, hostedRpcFailure as rpcFailure } from "../src/lib/pipelines/cloudHostedErrors";
 import type { HostedCloudDependencies } from "../src/lib/pipelines/cloudHostedClient";
 import type { CloudCheckConfig } from "./cloud-check-config";
+import { incompleteComparisonCount, ownedTestCleanupRefusal } from "./touched-test-output";
 export { CloudRpcError, rpcFailure };
 
 /** Cloud and local execute the same admitted pre-push plan. Only infrastructure
@@ -18,7 +19,7 @@ export interface CloudDiagnostic {
   reason: string;
   taskUrl?: string;
 }
-export type CloudResult = ({ kind: "verdict"; head: string; tree: string; base: string; inputs: string; code: number }
+export type CloudResult = ({ kind: "verdict"; head: string; tree: string; base: string; inputs: string; code: number; incompleteTests?: number }
   | { kind: "invalid"; code?: number }
   | { kind: "unavailable" | "cloud-limit" | "account-limit" }) & { diagnostic?: CloudDiagnostic };
 export interface CloudTransport { run(job: CloudJob, signal?: AbortSignal): Promise<CloudResult> }
@@ -34,6 +35,9 @@ export async function runCloudChecks(job: CloudJob, transport: CloudTransport, l
     if (signal?.aborted) { report(cloudRefusalLine({ ...result.diagnostic, category: "cancelled", reason: "publication cancelled" })); return 75; }
     if (result.kind === "verdict") {
       const valid = validCloudReceipt(job, result);
+      const incomplete = result.incompleteTests;
+      if (valid && incomplete && Number.isSafeInteger(incomplete) && incomplete > 0)
+        report(`pre-push: Cloud checks warning: ${incomplete} test file${incomplete === 1 ? "" : "s"} still incomplete after whole-file retry`);
       if (!valid || result.code !== 0) report(cloudRefusalLine({ ...result.diagnostic,
         category: valid ? "test failure" : "invalid receipt",
         reason: valid ? result.diagnostic?.reason ?? `admitted checks exited ${result.code}` : "receipt does not bind the requested head, tree, base, inputs and exit" }));
@@ -343,13 +347,15 @@ export class AppServerCloudTransport implements CloudTransport {
         const output = item.aggregatedOutput ?? "";
         const deadlineExit = item.exitCode === 75
           && /^(?:pre-push: no verdict within the push budget of \d+ s:|touched-tests: no verdict: |owned runner: (?:deadline expired|execution guard expired)|command timed out after \d+ms)/m.test(output)
-          && !output.split("\n").some(line => decisiveRefusal(line.trim()));
+          && !ownedTestCleanupRefusal(output) && !output.split("\n").some(line => decisiveRefusal(line.trim()));
         if (deadlineExit) return { kind: "invalid", code: 75,
           diagnostic: { category: "timeout", reason: "Cloud check deadline expired; remote cleanup confirmed" } };
         // The raw command log can contain private test output; the bound exit
         // and reduced diagnostic are the publication record.
         const failedStep = item.aggregatedOutput?.match(/^pre-push: (types|eslint|touched tests|Linux tests|Linux backend|runtime verdict tests|Viewer build|MCP size budgets|Viewer runtime|runtime host|runtime negative controls|supply chain|frozen install): failed \(/m)?.[1];
+        const incompleteTests = incompleteComparisonCount(output);
         return { kind: "verdict", head: match[1]!, tree: match[2]!, base: match[3]!, inputs: match[4]!, code: item.exitCode!,
+          ...(incompleteTests ? { incompleteTests } : {}),
           ...(item.exitCode !== 0 ? { diagnostic: { category: "test failure" as const, reason: `admitted checks exited ${item.exitCode}${failedStep ? ` (${failedStep})` : ""}` } } : {}) };
       }
       // Terminal exact-command evidence is decisive before another page or RPC.

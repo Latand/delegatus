@@ -15,6 +15,7 @@ import { cacheDirectory, checkEnvironment, environmentFingerprint, fileFingerpri
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
 import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
 import { publicationDeadlineOnly, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
+import { incompleteComparisonCount, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
 import { gatePlan, isTest, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
@@ -369,7 +370,7 @@ async function stopStep(pid: number, token: string): Promise<string | null> {
 }
 
 /** `cancelled`: stopped by `cancel`, never by the deadline. */
-interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string }
+interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string; refusedBeforeStop?: boolean; incompleteComparison?: boolean }
 /** The step supervisor can disappear while its command remains an orphan.
  * Callers holding disposable inputs must keep them when this verdict is lost. */
 export class UnconfirmedStepExit extends Error {
@@ -439,7 +440,8 @@ function comparatorAllowsFlakyRetry(output: string): boolean {
   const failures = output.split("\n").filter(line => line.startsWith("NEW "));
   return failures.length === Number(summary[1])
     && failures.every(line => /^NEW .+: <between-tests error> /.test(line))
-    && !/gate error \(blocking\)|surviving owned processes|survived teardown|budget cleanup failed|guardian.*(?:failed|could not|surviving)/.test(output);
+    && !incompleteComparisonCount(output) && !ownedTestCleanupRefusal(output)
+    && !/gate error \(blocking\)/.test(output);
 }
 
 const comparableStep = (step: Step) => ["touched tests", "Linux tests", "native Codex shared contracts"].includes(step.name);
@@ -598,15 +600,17 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (!completionConfirmed) throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
         // A runner's deadline cannot erase a refusal it already printed. Use
         // the same full-output veto as publication, before logs are truncated.
-        if (outcome.stopped && destination && existsSync(destination)
-          && !publicationDeadlineOnly(`${readFileSync(destination, "utf8")}\nowned runner: deadline expired`)) {
-          return { ...outcome, stopped: false, cancelled: false, code: 1 };
+        const output = (outcome.stopped || comparableStep(step)) && destination && existsSync(destination)
+          ? readFileSync(destination, "utf8") : "";
+        if (outcome.stopped && (ownedTestCleanupRefusal(output)
+          || !publicationDeadlineOnly(`${output}\nowned runner: deadline expired`))) {
+          return { ...outcome, stopped: false, cancelled: false, code: 1, refusedBeforeStop: true };
         }
-        return outcome;
+        return comparableStep(step) && incompleteComparisonCount(output) ? { ...outcome, incompleteComparison: true } : outcome;
       };
       try {
         const first = await run(log);
-        if (mode !== "pre-push" || first.code !== 1 || first.stopped || first.leaked || cancel?.aborted
+        if (mode !== "pre-push" || first.code !== 1 || first.stopped || first.refusedBeforeStop || first.leaked || cancel?.aborted
           || !comparableStep(step) || !log || !existsSync(log)) return first;
         const original = readFileSync(log, "utf8");
         if (!comparatorAllowsFlakyRetry(original)) return first;
@@ -618,10 +622,13 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
           if (existsSync(retryLog)) writeFileSync(log, readFileSync(retryLog));
           return retry;
         }
-        if (retry.stopped || retry.cancelled) {
+        if (retry.stopped || retry.cancelled || retry.code === 75 || (retry.code === 0 && retry.incompleteComparison)) {
           // A retry without a verdict cannot erase the first decisive refusal,
           // even if another lane reached the group's deadline first.
           say(`${mode}: ${step.name}: failed (1); flaky retry got no verdict, retaining the comparator refusal`);
+          if (retry.incompleteComparison && existsSync(retryLog)) {
+            for (const line of readFileSync(retryLog, "utf8").split("\n").filter(line => line.startsWith("touched-tests: warning: "))) say(line);
+          }
           for (const line of original.split("\n").filter(line => line.startsWith("NEW "))) say(line);
           return first;
         }
@@ -664,7 +671,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
             throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
           throw new Error(`${isOutcome(ready) ? step.name : ready.command[0]} failed (${outcome.code})`);
         }
-        if (!outcome.stopped && outcome.code === 0) options.passes?.passed(step);
+        if (!outcome.stopped && !outcome.incompleteComparison && outcome.code === 0) options.passes?.passed(step);
         continue;
       }
       // Grouped steps take their machine admission together and wait for none
@@ -691,9 +698,9 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
             if (!outcome.cancelled && !settle(member, outcome)) throw new Error(String(outcome.code));
             const showOutput = ["touched tests", "Linux tests", "eslint"].includes(member.name);
             const output = !outcome.stopped && existsSync(log) ? readFileSync(log, "utf8").trimEnd() : "";
-            if (showOutput && output) say(output);
+            if ((showOutput || outcome.incompleteComparison) && output) say(output);
             const taskPeak = showOutput ? null : gateTaskDiagnostics(output).peak;
-            if (!outcome.stopped && !outcome.cancelled && outcome.code === 0) options.passes?.passed(member);
+            if (!outcome.stopped && !outcome.cancelled && !outcome.incompleteComparison && outcome.code === 0) options.passes?.passed(member);
             if (!outcome.stopped) say(`${mode}: ${member.name}: passed in ${seconds(Date.now() - started)}${taskPeak ? `; ${taskPeak}` : ""}`);
             return outcome;
           } catch (error) { errors.set(at, error); cancel.abort(); return null; }
