@@ -38448,6 +38448,15 @@ describe("short questionnaire rendered evidence", () => {
             expect(reading.optionHeight).toBeGreaterThanOrEqual(44);
             expect(reading.heightExcess).toBeLessThanOrEqual(1);
             expect(reading.markLetters).toBe(0);
+            /* A one-line option is centred in its row; a wrapped one starts at the top (10 px to the first line), and the mark and the pill stay level with the first line. */
+            for (const row of reading.alignment) {
+              if (row.lines === 1) expect(Math.abs(row.textOffset), `${row.option} centred`).toBeLessThanOrEqual(1.5);
+              else expect(row.above, `${row.option} wrapped starts at the top`).toBeLessThanOrEqual(10.5);
+              expect(Math.abs(row.markOffset), `${row.option} mark`).toBeLessThanOrEqual(1.5);
+              if (row.pillOffset !== null) expect(Math.abs(row.pillOffset), `${row.option} pill`).toBeLessThanOrEqual(1.5);
+            }
+            if (taskId === "t-disk") expect(reading.alignment.some(row => row.lines > 1)).toBe(true);
+            if (taskId === "t-search") expect(reading.alignment.some(row => row.lines === 1)).toBe(true);
             if (reading.stageWidth === null) expect(reading.title).toContain(lang === "uk" ? "Питання" : "Questions");
             for (const mark of reading.marks) expect(mark.multiple ? mark.radius < mark.width / 2 : mark.radius >= mark.width / 2).toBe(true);
             expect(reading.marks.some(m => !m.multiple) || taskId === "t-links").toBe(true);

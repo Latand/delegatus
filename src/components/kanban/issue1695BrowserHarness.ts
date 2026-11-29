@@ -2013,13 +2013,26 @@ export async function capturePrototypeQuestions(page: Page, phone: boolean) {
     });
     /* A button is as tall as its words need (44 at least): the recommended pill adds nothing. */
     const heightExcess = Math.max(...options.map(button => {
-      const style = getComputedStyle(button); const words = button.querySelector<HTMLElement>("span:not([data-prototype-mark])")!.getBoundingClientRect().height;
+      const style = getComputedStyle(button); const words = button.querySelector<HTMLElement>("[data-prototype-label]")!.getBoundingClientRect().height;
       const need = words + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
       return button.getBoundingClientRect().height - Math.max(44, need);
     }));
+    /* Where each option's first line of words sits in its row, measured from the text range: a one-line option is centred, a wrapped one starts at the top. The mark and the pill are read against the first line. */
+    const alignment = options.map(button => {
+      const label = button.querySelector<HTMLElement>("[data-prototype-label]")!;
+      const range = document.createRange(); range.selectNodeContents(label.firstChild!);
+      const lines = [...new Set([...range.getClientRects()].map(rect => Math.round(rect.top)))];
+      const first = range.getClientRects()[0]!; const row = button.getBoundingClientRect(); const style = getComputedStyle(button);
+      const mark = button.querySelector<HTMLElement>("[data-prototype-mark]")!.getBoundingClientRect();
+      const pill = button.querySelector<HTMLElement>("[data-prototype-recommended]")?.getBoundingClientRect();
+      const centre = (box: { top: number; height: number }) => box.top + box.height / 2;
+      const inner = { top: row.top + parseFloat(style.borderTopWidth), bottom: row.bottom - parseFloat(style.borderBottomWidth) };
+      return { option: button.getAttribute("data-prototype-option") ?? button.getAttribute("data-prototype-other"), lines: lines.length, above: first.top - inner.top, below: inner.bottom - first.bottom,
+        textOffset: centre(first) - (inner.top + inner.bottom) / 2, markOffset: centre(mark) - centre(first), pillOffset: pill ? centre(pill) - centre(first) : null };
+    });
     const unpicked = options.filter(o => o.getAttribute("aria-checked") === "false");
     const decision = frame.querySelector<HTMLElement>("[data-prototype-decision]");
-    return { heightExcess, markLetters: [...frame.querySelectorAll("[data-prototype-mark]")].filter(m => (m.textContent ?? "").trim() !== "").length,
+    return { alignment, heightExcess, markLetters: [...frame.querySelectorAll("[data-prototype-mark]")].filter(m => (m.textContent ?? "").trim() !== "").length,
       hints: frame.querySelectorAll("[data-prototype-hint]").length,
       unpickedFaded: unpicked.length > 0 && unpicked.every(o => parseFloat(getComputedStyle(o).opacity) < 1),
       statusLine: decision ? decision.querySelector("span")?.textContent ?? null : null, decisionText: decision?.textContent ?? null,
