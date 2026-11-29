@@ -139,7 +139,8 @@ export function withWorkspaceMcpFence(
       }
       if (!store) denied("team-store");
       const seatTelegram = SEAT_TELEGRAM_TOOLS.has(tool);
-      if (!PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
+      const recordedRead = tool === "recorded_check" && input.action === "read";
+      if (!recordedRead && !PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
       if (tool === "leave_lesson" && (input.rewrite || (input.lesson as { scope?: string } | undefined)?.scope === "machine")) denied("lesson-scope");
       let allowed = workspacePrincipalAccess(principal);
       // Arguments of these tools name chats and files, never project identities,
