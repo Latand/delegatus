@@ -10,7 +10,7 @@ import { requestSchema, checkedAnswer, guestAnswerSchema, INVALID_REQUESTER_DETA
 import { relayClaimBody } from "./poller";
 import { relayCall } from "./client";
 import { effectiveRequester, ownerTierFor, ownerHandoffFor, elevatedRequesterFor } from "./profile";
-import { ownerAnswer } from "./ownerRun";
+import { ownerAnswer, runOwnerAgent } from "./ownerRun";
 import { answerCapabilities } from "./answerV2";
 import { runClaimedRequest } from "./runner";
 import { callableTools, createToolLoop } from "./toolLoop";
@@ -28,6 +28,28 @@ import { ownerRunRoot } from "./runDirectory";
 const dir = path.join(import.meta.dir, "fixtures/relay_v1");
 const source = fs.readFileSync(path.join(dir, "claimed_guest_owner.json"));
 const guest = (): ExternalRelayRequest => requestSchema.parse(JSON.parse(source.toString()).request);
+
+test("guest owner delivery keeps polling after a textless terminal observation", async () => {
+  const request = guest();
+  const owner = { messageId: request.input.respond_to!, text: "Hello", requestText: null };
+  let observations = 0;
+  const result = await runOwnerAgent({ request, owner, accountId: "fixture",
+    target: { id: "target", name: "Guest", answered_by: "install", fallback: "service", enabled: true,
+      engine: "claude", model: "auto", effort: "low", project: null, concurrency: 1, hardCapMinutes: 3 },
+    hardCapMs: 2000, onConversation: () => {}, ports: {
+      launch: async () => ({ status: 202, body: { conversationId: "conversation_guest_silent" } }),
+      observe: async (_turn, _progressSteps, allowSilentTerminal) => {
+        expect(allowSilentTerminal).toBe(false);
+        observations++;
+        return observations === 1 ? { state: "ended", finalText: null } : { state: "ended", finalText: relayReply("Guest answer") };
+      },
+      stop: async () => { throw new Error("a settled reply needs no cancellation"); }, pollMs: 1,
+    },
+  }).done;
+  expect(observations).toBe(2);
+  expect(result).toMatchObject({ status: "done", answer: { action: "reply", text: "Guest answer", reply_to: null } });
+});
+
 function setGuestRequester(request: ExternalRelayRequest, isOwner: boolean) {
   const trigger = request.input.conversation.find(message => message.id === request.input.respond_to)!;
   const key = isOwner ? trigger.author.key : "guest_requester";
