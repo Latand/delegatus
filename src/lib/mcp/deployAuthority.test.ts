@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 
 import viewerPackageManifest from "../../../package.json";
 
-import type { SeatDeploymentRecord } from "@/lib/orchestrator/seatDeployments";
+import { seatDeploymentsFile, type SeatDeploymentRecord } from "@/lib/orchestrator/seatDeployments";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { resetProjectAliasesForTests } from "@/lib/projects/aliases";
 import { projectIdentityFromRemote, projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
@@ -309,10 +309,10 @@ test("a replayed deployment receipt is reported as a replay, not as a second dep
   expect(posted).toHaveLength(1);
 });
 
-test("an abbreviated SHA is refused before the endpoint is called at all", async () => {
+test("a SHA prefix shorter than seven characters is refused before the endpoint is called at all", async () => {
   const tools = bindings({ kind: "manager", callerProject: VIEWER_PROJECT });
-  await expect(tools.deploy_exact_sha({ clientRequestId: "d1", revision: SHA.slice(0, 12) }))
-    .rejects.toThrow(/40-character/);
+  await expect(tools.deploy_exact_sha({ clientRequestId: "d1", revision: SHA.slice(0, 6) }))
+    .rejects.toThrow(/at least 7 characters/);
   expect(posted).toEqual([]);
 
   await tools.deploy_exact_sha({ clientRequestId: "d2", revision: SHA });
@@ -331,3 +331,65 @@ test("no argument beyond identity influences authority: prose-shaped args are ig
   })).rejects.toThrow(/designated orchestrator/i);
   expect(posted).toEqual([]);
 });
+
+test.each(["missing", "mismatched", "cross-project", "foreign-project", "proactive", "retired"] as const)(
+  "a deployer cannot dispatch when its authority is %s", async scenario => {
+    const { createHash } = await import("node:crypto");
+    const { agentRegistry } = await import("@/lib/agent/registry");
+    const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
+    const { runAsMcpHttpCaller } = await import("./callerContext");
+    const { admitProactiveTask, decideProactiveTask, proactiveDecisionToken } = await import("@/lib/tasks/proactive");
+    const { candidate, context, authority } = await import("@/lib/tasks/proactive.fixture");
+    const project = VIEWER_PROJECT;
+    const capability = createHash("sha256").update(`grant-matrix-${scenario}`).digest("base64url");
+    let taskId: string | undefined;
+    let decisionToken: ReturnType<typeof proactiveDecisionToken> | undefined;
+    if (scenario === "proactive") {
+      const { task } = await admitProactiveTask({ ...candidate("deploy-grant-task"), project }, { ...context(), project }, undefined, authority());
+      await decideProactiveTask(task.id, "adopt", "operator", proactiveDecisionToken(task));
+      taskId = task.id;
+      decisionToken = proactiveDecisionToken(task);
+    }
+    const begun = beginLegacySpawnFixture(agentRegistry(), {
+      engine: "codex", cwd: os.tmpdir(), role: "deployer", origin: { kind: "operator" },
+      spawnCapabilityDigest: createHash("sha256").update(capability).digest("hex"),
+      deployGrant: { project, revision: SHA, grantedBy: { kind: "seat", conversationId: "conversation_seat" } },
+      taskIds: taskId ? [taskId] : [],
+    });
+    if (begun.kind !== "created") throw new Error("expected deployer launch");
+    const { conversationId, launchId } = begun.receipt;
+    if (taskId && decisionToken) await decideProactiveTask(taskId, "reject", "operator", decisionToken);
+    let posts = 0;
+    const tools = viewerMcpBindings(undefined, {
+      async get() {
+        if (scenario === "retired") {
+          expect(JSON.parse(fs.readFileSync(seatDeploymentsFile(), "utf8")).pending).toMatchObject([{ launchId }]);
+          agentRegistry()["mutate"](file => {
+            file.receipts[launchId]!.hostExit = {
+              process: { pid: 42, startIdentity: "fixture-start" }, stop: null, exit: { at: begun.receipt.createdAt, code: 0, signal: null },
+            };
+          });
+        }
+        return { capability: "viewer-deployments", version: 1, admissionFence: true };
+      },
+      async post() { posts++; return { state: "accepted" }; },
+    }, {
+      callerAttribution: () => ({ kind: "agent", role: "deployer",
+        conversationId: scenario === "mismatched" ? "conversation_other" : conversationId }),
+      callerProject: () => scenario === "cross-project" ? "foreign-project" : project,
+      viewerProjects: () => scenario === "foreign-project" ? [] : [project],
+    } as never);
+    const execute = () => tools.deploy_exact_sha({ revision: SHA, clientRequestId: `grant-matrix-${scenario}` });
+    const call = runAsMcpHttpCaller({ capability: scenario === "missing" ? undefined : capability }, execute);
+    if (scenario === "proactive") {
+      await expect(call).rejects.toThrow("invented work was rejected by the operator");
+    } else {
+      const error = await refusal(call);
+      expect(error.details).toMatchObject(scenario === "cross-project" ? { code: "deploy_cross_project" }
+        : scenario === "foreign-project" ? { code: "deploy_foreign_project" }
+          : { code: "deploy_grant_refused", reason: scenario === "retired" ? "retired" : "absent" });
+    }
+    expect(posts).toBe(0);
+    if (scenario === "retired") expect(JSON.parse(fs.readFileSync(seatDeploymentsFile(), "utf8")).pending).toEqual([]);
+  },
+);

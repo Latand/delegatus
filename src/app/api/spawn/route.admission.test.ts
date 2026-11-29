@@ -75,13 +75,13 @@ function dependencies(cwd: string): SpawnRouteTestDependencies {
   };
 }
 
-function settleCaller(store: ReturnType<typeof agentRegistry>, launchId: string): { conversationId: ViewerConversationId; path: string } {
+function settleCaller(store: ReturnType<typeof agentRegistry>, launchId: string, cwd = "/repo"): { conversationId: ViewerConversationId; path: string } {
   const sessionId = crypto.randomUUID();
   const artifactPath = `/sessions/caller-${sessionId}.jsonl`;
   const settled = store.settleSpawn(launchId, {
     key: { engine: "codex", sessionId },
     artifactPath,
-    cwd: "/repo",
+    cwd,
     accountId: "terra",
     status: "live",
     host: null,
@@ -361,4 +361,78 @@ test("owner relay cutoff fences accepted deferred admission before host start", 
   authorized = false; await work[0]!();
   expect(launches).toBe(0);
   expect(agentRegistry().spawnReceiptForClientAttempt(attempt)?.state).toBe("failed");
+});
+
+test("spawn admission grants only fresh deployers with a verified launcher, project and exact SHA", async () => {
+  const { internalServiceHeaders } = await import("@/lib/agent/callerClaims");
+  const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+  const { projectForCwd } = await import("@/lib/scanner/describe");
+  const remote = "https://fixture.invalid/fixture/viewer.git";
+  const cwd = fs.mkdtempSync(path.join(sandbox, "deployer-grant-"));
+  for (const args of [["init", "-q"], ["remote", "add", "origin", remote]]) {
+    const git = Bun.spawnSync(["git", "-C", cwd, ...args]);
+    expect(git.exitCode, git.stderr.toString()).toBe(0);
+  }
+  const project = projectForCwd(cwd)!;
+  const store = agentRegistry();
+  const seat = beginLegacySpawnFixture(store, { engine: "codex", cwd, role: "orchestrator", origin: { kind: "operator" } });
+  if (seat.kind !== "created") throw new Error("expected seat launch");
+  const seatId = settleCaller(store, seat.receipt.launchId, cwd).conversationId;
+  const operator = seedCaller(null);
+  const deputy = seedCaller("builder", { kind: "agent", conversationId: seatId });
+  const worker = seedCaller("builder");
+  const key = "fixture-deploy-designation";
+  const now = "2026-01-01T00:00:00.000Z";
+  beginOrchestratorSeatIntent({ project, conversationId: seatId, mandate: "Own this board", clientRequestId: key, mode: "existing", now });
+  expect(completeOrchestratorSeatIntent({ project, conversationId: seatId, clientRequestId: key, path: null,
+    preparedAuthCredentialBaseline: null, now }).kind).toBe("activated");
+  const controlCapability = rotateOperatorSpawnCapability();
+  const seatLauncher = { kind: "seat", conversationId: seatId };
+  const operatorLauncher = { kind: "operator-session", conversationId: operator.conversationId };
+  const sha = "A".repeat(40);
+  const previous = process.env.LLV_VIEWER_CANONICAL_REMOTE;
+  process.env.LLV_VIEWER_CANONICAL_REMOTE = remote;
+  const foreignCwd = fs.mkdtempSync(path.join(sandbox, "foreign-deployer-"));
+  try {
+    for (const scenario of [
+      { name: "seat", launcher: seatLauncher, granted: true },
+      { name: "root", launcher: operatorLauncher, granted: true },
+      { name: "direct", capability: worker.capability },
+      { name: "forged", launcher: seatLauncher, capability: worker.capability },
+      { name: "deputy", launcher: { kind: "seat", conversationId: deputy.conversationId } },
+      { name: "wrong-seat", launcher: { kind: "seat", conversationId: worker.conversationId } },
+      { name: "wrong-root", launcher: { kind: "operator-session", conversationId: worker.conversationId } },
+      { name: "release", launcher: seatLauncher, params: { mode: "release", sha } },
+      { name: "prefix", launcher: seatLauncher, params: { sha: sha.slice(0, 12) } },
+      { name: "foreign", launcher: operatorLauncher, foreign: true },
+    ]) {
+      const targetCwd = scenario.foreign ? foreignCwd : cwd;
+      const request = agentRequest(scenario.capability ?? controlCapability, {
+        cwd: targetCwd, engine: "codex", ["prompt"]: "Deploy the approved revision", clientAttemptId: `grant-${scenario.name}`,
+        role: "deployer", roleParams: scenario.params ?? { sha }, confirm: "deploy",
+        deployerLauncher: scenario.launcher,
+      });
+      if (!scenario.capability) {
+        request.headers.set("sec-fetch-site", "same-origin");
+        request.headers.set("origin", "http://127.0.0.1:8898");
+        for (const [header, value] of Object.entries(internalServiceHeaders("mcp"))) request.headers.set(header, value);
+      }
+      const response = await POST.withDependencies(request, dependencies(cwd));
+      const body = await response.json() as { launchId: string };
+      expect({ status: response.status, body }, scenario.name).toMatchObject({ status: 202 });
+      const { launchId } = body;
+      const receipt = store.spawnReceipt(launchId)!;
+      if (scenario.granted) {
+        expect(receipt, scenario.name).toHaveProperty("deployGrant", {
+          project, revision: sha.toLowerCase(), grantedBy: scenario.launcher,
+          issuedAt: receipt.createdAt, expiresAt: new Date(Date.parse(receipt.createdAt) + 6 * 60 * 60 * 1000).toISOString(),
+        });
+      } else {
+        expect(receipt, scenario.name).toHaveProperty("deployGrant", null);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_VIEWER_CANONICAL_REMOTE;
+    else process.env.LLV_VIEWER_CANONICAL_REMOTE = previous;
+  }
 });

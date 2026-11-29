@@ -4230,12 +4230,14 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
     roleParams: { sha: "a".repeat(40), pr: "26" },
   };
   const downstreamKey = `mcp_spawn_${crypto.createHash("sha256").update(args.clientRequestId).digest("hex")}`;
-  const body = spawnDispatchBody(args, downstreamKey);
+  const conversationId = "conversation_caller";
+  const body = spawnDispatchBody(args, downstreamKey, null, { kind: "operator-session", conversationId });
+  const callerAttribution = () => ({ kind: "gateway", conversationId, role: null });
   const binding = {
     version: 1,
     toolName: "spawn_agent",
     clientRequestId: args.clientRequestId,
-    caller: { kind: "worker", conversationId: "conversation_caller", project: null },
+    caller: { kind: "root", conversationId, project: null },
     target: { project: null, identity: sandbox },
     downstreamKey,
     owner: { pid: process.pid, startIdentity: null },
@@ -4244,6 +4246,7 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
   let fence: SpawnAdmissionFence | null = null;
   let probes = 0;
   const recoverable = viewerMcpRecoverableTools({
+    callerAttribution,
     registrySnapshot: () => registry.readOnlySnapshot(),
     readSpawnAdmissionFence: () => fence,
     validateSpawnAdmission: async (actual: Record<string, unknown>) => {
@@ -4275,7 +4278,24 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
   expect(replay).toMatchObject({ outcome: "not-executed", evidence: "spawn-admission-fence" });
   expect(probes).toBe(1);
 
+  const oldFence: SpawnAdmissionFence = {
+    version: 1, clientAttemptId: downstreamKey, requestDigest: spawnAdmissionBodyDigest(spawnDispatchBody(args, downstreamKey)),
+    status: 400, error: "deployer requires confirm: deploy", rejectedAt: "2026-09-08T12:00:00.000Z",
+  };
+  const readOldFence = (identified: boolean, storedFence: SpawnAdmissionFence | null) => viewerMcpRecoverableTools({
+    ...(identified ? { callerAttribution } : {}),
+    registrySnapshot: () => registry.readOnlySnapshot(),
+    readSpawnAdmissionFence: () => storedFence,
+    validateSpawnAdmission: async () => { probes++; throw new Error("unexpected spawn admission probe"); },
+  } as never).spawn_agent!.recover(binding, { legacy: false, args });
+  for (const identified of [true, false]) {
+    expect(await readOldFence(identified, oldFence)).toMatchObject({ outcome: "not-executed", evidence: "spawn-admission-fence" });
+  }
+  expect(await readOldFence(false, null)).toMatchObject({ outcome: "unknown", evidence: "none" });
+  expect(probes).toBe(1);
+
   const bareRefusal = viewerMcpRecoverableTools({
+    callerAttribution,
     registrySnapshot: () => registry.readOnlySnapshot(),
     readSpawnAdmissionFence: () => null,
     validateSpawnAdmission: async () => ({ admissible: false, fenced: false }),

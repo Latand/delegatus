@@ -6,6 +6,9 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { runtimeHostClient } from "@/lib/runtime/client";
 import { runtimeEventsRolledBack, RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
+import { authenticatedAgentSpawnCaller } from "@/app/api/spawn/admission";
+import { agentRegistry } from "@/lib/agent/registry";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -45,6 +48,12 @@ export async function GET(_request: Request, context: DeploymentRouteContext): P
 export async function DELETE(request: NextRequest, context: DeploymentRouteContext): Promise<NextResponse> {
   const rejection = rejectCrossOrigin(request);
   if (rejection) return rejection;
+  if (request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) {
+    const caller = authenticatedAgentSpawnCaller(request, undefined, agentRegistry());
+    if ("error" in caller || caller.kind === "agent") {
+      return NextResponse.json({ error: "an agent cannot cancel a deployment", code: "deploy_caller_not_designated" }, { status: 403 });
+    }
+  }
   if (runtimeEventsRolledBack()) return NextResponse.json({ error: "runtime events are disabled", code: RUNTIME_PLANE_ABSENT }, { status: 503 });
   const client = runtimeHostClient();
   if (!client) return NextResponse.json({ error: "runtime host socket is unavailable", code: RUNTIME_PLANE_ABSENT }, { status: 503 });
