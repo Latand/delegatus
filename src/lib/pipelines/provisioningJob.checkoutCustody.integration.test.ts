@@ -5,7 +5,7 @@ import { settleProvisioningJobsForTests } from "./provisioningJob";
 import { settlePipelineStopReadLanes } from "./controllerStopRead";
 import { BUILD_ONLY, createPipelineFromRequest, expect, fs, path, realWorktreeLane, test } from "./engine.fixture";
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
-import { driveProvisioning } from "./fixtures/provisioningJob.fixture";
+import { driveProvisioning, incompleteInstallerCensusRetryAt } from "./fixtures/provisioningJob.fixture";
 import { commitPipelineStage } from "./git";
 import { findControllerPipeline } from "./store";
 
@@ -49,6 +49,7 @@ linuxInstall.each([
     const installsStarted = () => fs.existsSync(events)
       ? fs.readFileSync(events, "utf8").trim().split("\n").filter(line => JSON.parse(line).type === "bound-install-start").length
       : 0;
+    let readyWorkers = 0, startsBeforeWorker = 0, lastWaitWorker = 0, startsFromDeferredWorkers = 0;
     try {
       fs.mkdirSync(supervisor, { mode: 0o700 });
       process.env.LLV_PROVISION_FIXTURE_SUPERVISOR = supervisor;
@@ -89,13 +90,18 @@ linuxInstall.each([
         publication: "internal", stages: BUILD_ONLY as never }, h.ports)).pipeline!;
       const read = () => findControllerPipeline(lane.id);
       const driveInstall = (done: () => Promise<boolean>) => driveProvisioning(h.ports, async () => {
-        const slot = (await read())?.provisioningJob;
+        const retryAt = incompleteInstallerCensusRetryAt((await read())?.provisioningJob);
         // A shared-host process can exit during the real census. Deliver the
         // ordinary re-probe for an incomplete read within the fixture deadline.
-        if (slot?.step === "waitingForLegacyInstaller" && slot.status === "waiting"
-          && !slot.legacyWriter && slot.retryAt !== undefined) {
-          if (interrupted && slot.retryAt > wall) advance(slot.retryAt - wall);
-          if (!interrupted) wallOffset = Math.max(wallOffset, slot.retryAt - Date.now());
+        if (retryAt !== undefined) {
+          if (lastWaitWorker !== readyWorkers) {
+            const starts = installsStarted() - startsBeforeWorker;
+            expect(starts).toBeLessThanOrEqual(1);
+            startsFromDeferredWorkers += starts;
+            lastWaitWorker = readyWorkers;
+          }
+          if (interrupted && retryAt > wall) advance(retryAt - wall);
+          if (!interrupted) wallOffset = Math.max(wallOffset, retryAt - Date.now());
         }
         return done();
       });
@@ -124,6 +130,10 @@ linuxInstall.each([
         foreignInode = fs.statSync(target, { bigint: true }).ino;
       };
       h.ports.provisionToolchainReply = async (id, type, effect) => {
+        if (id === lane.id && type === "ready") {
+          readyWorkers++;
+          startsBeforeWorker = installsStarted();
+        }
         if (id === lane.id && type === "privateReceipt" && afterReceipt && !receiptHeld) {
           receiptHeld = true;
           firstPermit.resolve();
@@ -174,12 +184,12 @@ linuxInstall.each([
       holdPackage = during;
       let retainedInode: bigint | undefined;
       if (interrupted) {
-        await driveInstall(async () => afterReceipt ? receiptHeld : installs === 1);
+        await driveInstall(async () => afterReceipt ? receiptHeld : installPermits === 1);
         await until(firstPermit.promise);
         const slot = (await findControllerPipeline(lane.id))!.provisioningJob!;
         expect(slot.privateIntent?.inode).toBe(String(fs.statSync(rootModules, { bigint: true }).ino));
         expect(fs.existsSync(path.join(rootModules, ".delegatus-install-receipt.json"))).toBe(afterReceipt);
-        expect(installsStarted()).toBe(afterReceipt ? 1 : 0);
+        expect(installsStarted() - startsFromDeferredWorkers).toBe(afterReceipt ? 1 : 0);
         if (afterReceipt) expect(slot.privateReceipt?.workspaceDigest).toMatch(/^[a-f0-9]{64}$/);
         retainedInode = fs.statSync(target, { bigint: true }).ino;
         advance(slot.deadlineAt - wall);
@@ -215,10 +225,10 @@ linuxInstall.each([
       });
       const row = (await findControllerPipeline(lane.id))!;
       const marker = path.join(rootModules, ".delegatus-install-receipt.json");
-      // A permit can replay after the second legacy-writer census. Count the
-      // bound installer at process entry to catch any repeat of the effect.
+      // A census can defer a worker before launch or before receipt. Check
+      // the final install effect and count each recorded deferral once.
       expect(installPermits).toBeGreaterThanOrEqual(interrupted && !afterReceipt ? 2 : 1);
-      expect(installsStarted()).toBe(replaced && !during && !beforeApply ? 0 : 1);
+      expect(installsStarted() - startsFromDeferredWorkers).toBe(replaced && !during && !beforeApply ? 0 : 1);
       if (!replaced && !removeWorkspaceOutput) {
         expect(row.state, row.stateDetail ?? "").toBe("running");
         expect(launches).toBe(1);

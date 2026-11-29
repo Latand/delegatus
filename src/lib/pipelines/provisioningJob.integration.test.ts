@@ -8,7 +8,7 @@ import { BUILD_ONLY, createPipelineFromRequest, expect, fs, path, realWorktreeLa
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
 import { findControllerPipeline, savePipelines, withPipelineMutation } from "./store";
 import { settleProvisioningJobsForTests } from "./provisioningJob";
-import { driveProvisioning } from "./fixtures/provisioningJob.fixture";
+import { driveProvisioning, incompleteInstallerCensusRetryAt } from "./fixtures/provisioningJob.fixture";
 import { removeProvisioningFixture, seedProvisioningPackage } from "../../../scripts/verify-provisioning-release.mjs";
 
 test.each(["before dispatch", "after dispatch"] as const)("superseding a provisioning lane around fetch preserves only the admitted-first ordering (%s)", async order => withControllerAuditState(async () => {
@@ -616,16 +616,17 @@ test("the leased worker borrows matching source tools without an install lockfil
     await git(repo, "commit", "-m", "fixture matching source dependency inputs");
     await git(repo, "push", "origin", "main");
     delete h.ports.provisionExec;
-    h.ports.now = () => new Date().toISOString();
+    let wallOffset = 0;
+    h.ports.now = () => new Date(Date.now() + wallOffset).toISOString();
     const { pipeline: lane } = await createPipelineFromRequest({ task: "Borrow matching source tools", publication: "internal",
       repoDir: repo, stages: BUILD_ONLY as never }, h.ports);
-    const stop = performance.now() + 8_000;
-    let current = await findControllerPipeline(lane!.id);
-    while (current?.state === "provisioning" && performance.now() < stop) {
-      await tickPipelinesController([], h.ports);
-      await Bun.sleep(20);
-      current = await findControllerPipeline(lane!.id);
-    }
+    await driveProvisioning(h.ports, async () => {
+      const current = await findControllerPipeline(lane!.id);
+      const retryAt = incompleteInstallerCensusRetryAt(current?.provisioningJob);
+      if (retryAt !== undefined) wallOffset = Math.max(wallOffset, retryAt - Date.now());
+      return current?.state !== "provisioning";
+    });
+    const current = await findControllerPipeline(lane!.id);
     expect(current?.stateDetail, current?.provisioningJob?.step).toBeNull();
     expect(current?.state).toBe("running");
     const local = path.join(lane!.worktreeDir, "node_modules");
