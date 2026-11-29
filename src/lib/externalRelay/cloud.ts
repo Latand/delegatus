@@ -99,8 +99,9 @@ export function createCloudTransport(connect: (endpoint: string, headers: Record
             const open = providerOpen(message.params.item, message.method === "item/started" ? "start" : "done");
             if (open) request.onProviderOpen?.(open);
           }
-          if (message.method === "item/agentMessage/delta") output += message.params.delta ?? "";
-          if (message.method === "item/completed" && message.params.item?.type === "agentMessage") output = message.params.item.text ?? output;
+          if (message.method === "item/agentMessage/delta" && message.params.phase !== "commentary") output += message.params.delta ?? "";
+          if (message.method === "item/completed" && message.params.item?.type === "agentMessage"
+            && message.params.item.phase !== "commentary") output = message.params.item.text ?? output;
           if (message.method === "turn/started") { turnId = message.params.turn?.id; request.onProgress?.({}); }
           if (message.method === "turn/completed") {
             const status = message.params.turn?.status;
@@ -173,7 +174,7 @@ export function runCloudRelay(input: Omit<CloudRequest, "signal"> & {
       input.authorize?.();
       const text = await (input.transport ?? cloudTransport)({ ...input, signal: abort.signal, onProviderOpen: open => { if (!input.fullAccess) collectProviderOpen(providerOpens, open); input.onProviderOpen?.(open); } });
       let answer: unknown;
-      try { answer = input.decode ? input.decode(text) : JSON.parse(text); }
+      try { answer = text.trim() ? (input.decode ? input.decode(text) : JSON.parse(text)) : null; }
       catch { throw new CloudAnswerError(); }
       return { status: "done", answer, providerOpens, durationMs: Date.now() - started, code: null, signal: null };
     } catch (error) {

@@ -31,6 +31,39 @@ test("Cloud answer uses the composed input and never starts a local agent", asyn
   expect(local).toBe(0);
 });
 
+test("Cloud transport ignores commentary items that contain reply-shaped JSON", async () => {
+  const oldUrl = process.env.LLV_CODEX_CLOUD_URL;
+  process.env.LLV_CODEX_CLOUD_URL = "wss://example.invalid/app-server";
+  const events = new EventEmitter();
+  const emit = (value: unknown) => events.emit("message", JSON.stringify(value));
+  const transport = createCloudTransport(() => {
+    queueMicrotask(() => events.emit("open"));
+    return { on: events.on.bind(events), close() {}, send(data) {
+      const call = JSON.parse(String(data));
+      if (!call.id) return;
+      queueMicrotask(() => {
+        emit({ id: call.id, result: call.method === "thread/start" ? { thread: { id: "thread", environments: [{ environmentConfigId: "answer-env", environmentId: "ccarenv_fixture", cwd: "/workspace/fixture" }] } } : {} });
+        if (call.method === "turn/start") {
+          emit({ method: "item/completed", params: { threadId: "thread", item: { type: "agentMessage", phase: "commentary", text: '{"action":"reply","text":"commentary leak"}' } } });
+          emit({ method: "turn/completed", params: { threadId: "thread", turn: { status: "completed" } } });
+        }
+      });
+    } };
+  }, async () => "/workspace/fixture");
+  try {
+    expect(await transport({ prompt: "task", environmentId: "answer-env", fullAccess: true, timeoutMs: 1000,
+      signal: new AbortController().signal })).toBe("");
+  } finally { if (oldUrl === undefined) delete process.env.LLV_CODEX_CLOUD_URL; else process.env.LLV_CODEX_CLOUD_URL = oldUrl; }
+});
+
+test("empty and whitespace Cloud completions retain the no-answer result", async () => {
+  for (const text of ["", " \n\t "]) {
+    const run = runCloudRelay({ prompt: "task", environmentId: "answer-env", fullAccess: true, timeoutMs: 1000,
+      transport: async () => text, local: async () => localRun() });
+    expect(await run.done).toMatchObject({ status: "done", answer: null });
+  }
+});
+
 test("confirmed Cloud limit failure falls back to local exactly once", async () => {
   let cloud = 0, local = 0;
   const run = runCloudRelay({ prompt: "question", environmentId: "answer-env", fullAccess: false, timeoutMs: 1000,

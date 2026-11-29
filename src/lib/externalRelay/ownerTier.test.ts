@@ -180,6 +180,23 @@ test("owner answers scrub whole opaque tokens before vendor-family redaction", (
   }
 });
 
+test("owner transcript controls keep first-line meaning in guest and handed-off turns", () => {
+  const text = "[handoff]\nA provider note follows.";
+  expect(ownerTranscriptReply(text)).toBeNull();
+  expect(ownerTranscriptReply(text, true)).toBe("[handoff]");
+  expect(ownerTranscriptReply("[ignore]\nA provider note follows.", true)).toBe("[ignore]");
+  expect(ownerAnswer(text, request(), instruction(), [], true)).toMatchObject({ action: "handoff" });
+});
+
+test("owner transcript parses the reply before redaction even when narration contains a credential", () => {
+  const credential = "fixture-sensitive-credential";
+  const clean = `Narration contains ${credential}.\n${relayReply("The user-facing answer is clean.")}`;
+  expect(ownerTranscriptReply(clean)).toBe("The user-facing answer is clean.");
+  expect(ownerTranscriptReply('{"action":"reply","text":"commentary"}')).toBeNull();
+  const bounded = request(); bounded.answer.max_chars = 4000;
+  expect(ownerAnswer(ownerTranscriptReply(clean), bounded, instruction(), [credential])?.text).toBe("The user-facing answer is clean.");
+});
+
 test("production owner observation scrubs raw transcript answers before ordinary notice shaping", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-answer-reader-"));
   const transcript = path.join(root, "transcript.jsonl");

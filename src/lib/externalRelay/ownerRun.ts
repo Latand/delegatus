@@ -280,10 +280,10 @@ function ownerReplyInstructions(request: ExternalRelayRequest, structuredAnswer 
 }
 
 /** Only an explicit block or a standalone relay control can supply transcript text. */
-export function ownerTranscriptReply(text: string | null | undefined): string | null {
+export function ownerTranscriptReply(text: string | null | undefined, firstLineControl = false): string | null {
   if (!text) return null;
-  const control = text.trim();
-  if (control === "[ignore]" || control === "[handoff]") return control;
+  const control = firstLineControl ? text.split(/\r?\n/u).map(line => line.trim()).find(Boolean) ?? "" : text.trim();
+  if ((control === "[ignore]" || control === "[handoff]") && (firstLineControl || text.trim() === control)) return control;
   const [opening, closing, extra] = text.matchAll(/(?:^|\r?\n)(<\/?relay_reply>)(?=\r?(?:\n|$))/gu);
   if (extra || opening?.[1] !== "<relay_reply>" || closing?.[1] !== "</relay_reply>") return null;
   return text.slice(opening.index + opening[0].length, closing.index).replace(/^\r?\n/u, "");
@@ -699,6 +699,11 @@ export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickS
   allowSilentTerminal = true): Promise<OwnerTurnObservation> {
   let finalTextChanged = false;
   const finalMessage = (child: string) => spawnNoticeFinalMessage(child, text => {
+    const selected = ownerTranscriptReply(text);
+    if (selected !== null) {
+      const clean = scrubOwnerOutput(selected); finalTextChanged ||= clean !== selected;
+      return `<relay_reply>\n${clean}\n</relay_reply>`;
+    }
     const clean = scrubOwnerOutput(text); finalTextChanged ||= clean !== text; return clean;
   }, { preserveWhitespace: true });
   let observed: OwnerTurnObservation = { ...await observeSpawnedTurn(run, sources, finalMessage), firstMessagePending: false };
@@ -866,8 +871,14 @@ export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: P
       return { state: "running", firstMessagePending: false };
     return { state: "ended", conversationId: id, finalText: null, firstMessagePending: false };
   }
-  const finalText = scrubOwnerOutput(transcript.reply.text);
-  return { state: "ended", conversationId: id, finalText, ...(finalText !== transcript.reply.text ? { finalTextChanged: true } : {}), firstMessagePending: false };
+  // Select a framed reply before scrubbing so credentials in narration cannot
+  // erase a clean answer. Unframed text remains subject to the existing checks.
+  const selected = ownerTranscriptReply(transcript.reply.text);
+  const finalText = selected === null
+    ? scrubOwnerOutput(transcript.reply.text)
+    : `<relay_reply>\n${scrubOwnerOutput(selected)}\n</relay_reply>`;
+  return { state: "ended", conversationId: id, finalText,
+    ...(finalText !== transcript.reply.text ? { finalTextChanged: true } : {}), firstMessagePending: false };
 }
 
 const OWNER_TURN_SCAN_LIMIT = 64 * 1024 * 1024;
@@ -913,7 +924,13 @@ async function readDeliveredTurn(file: string, size: number, root: "claude-proje
         let row: Record<string, unknown>;
         try { row = JSON.parse(line); } catch { continue; }
         reverseRecords.push(row);
-        if (!assistant) {
+        const rowTimestamp = Date.parse(String(row.timestamp ?? ""));
+        if (!assistant && rowTimestamp >= sentAt && root === "claude-projects" && row.type === "assistant"
+          && (row.message as Record<string, unknown> | undefined)?.stop_reason === "end_turn") {
+          const candidate = lastAssistantMessageFromRecords([row], root, 0, { preserveWhitespace: true });
+          if (candidate?.text.trim()) assistant = candidate;
+        }
+        if (!assistant && rowTimestamp >= sentAt && root === "codex-sessions" && (row.payload as Record<string, unknown> | undefined)?.type === "task_complete") {
           const candidate = lastAssistantMessageFromRecords([row], root, 0, { preserveWhitespace: true });
           if (candidate?.text.trim()) assistant = candidate;
         }
@@ -940,6 +957,7 @@ async function readDeliveredTurn(file: string, size: number, root: "claude-proje
         if (!user) continue;
         const userAt = Date.parse(String(row.timestamp ?? ""));
         if (!Number.isFinite(userAt) || userAt < sentAt) return { reply: null, error: null, terminal: false };
+        if (assistant && assistant.ts < userAt) assistant = null;
         if (!assistant) {
           silentUserAt = userAt;
           if (engine === "claude") {
@@ -1559,9 +1577,9 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
         input.onProgress?.(firstMessagePending ? { queued: true } : { currentTool: observed.currentTool, writingAnswer: observed.writingAnswer || observed.state === "ended" });
         if (observed.state === "ended") {
           const parts = sealOwnerAnswer(input.request.request_id);
-          const text = parts?.text ?? ownerTranscriptReply(observed.finalText);
-          if (text !== null && parts?.text === undefined && observed.finalTextChanged && parts?.mentions?.length) throw new ExternalRelayError("malformed", 400);
           const handoff = input.handoffOutcome?.();
+          const text = parts?.text ?? ownerTranscriptReply(observed.finalText, input.request.delivery === "guest" || handoff !== undefined);
+          if (text !== null && parts?.text === undefined && observed.finalTextChanged && parts?.mentions?.length) throw new ExternalRelayError("malformed", 400);
           const answer = ownerAnswer(text, input.request, input.owner, input.credentials, handoff !== undefined, parts ?? null);
           const handoffAccepted = !answer && !text?.trim() && input.request.delivery !== "guest"
             && input.owner.entry?.tier === "owner" && !!custody && handoff === "accepted";
