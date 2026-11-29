@@ -2949,6 +2949,15 @@ export function captureStructuredSetupCleanupTree(roots: readonly ProcessIdentit
       const tree = captureProcessTree(root.pid);
       evidence.cleanupSurvivors ??= [];
       evidence.cleanupSurvivors.push(...tree.identities);
+      // The root disappearing while its descendants are being enumerated can
+      // reparent detached children out of both walks. Treat that interval as
+      // unresolved even when the capture itself returned an empty tree.
+      if (processIdentityStatus(root) !== "alive") {
+        evidence.cleanupUnresolvedPids ??= [];
+        evidence.cleanupUnresolvedPids.push(root.pid);
+        evidence.cleanupIncomplete = true;
+        evidence.cleanupTreeUnverified = true;
+      }
       if (tree.unresolved.length) {
         evidence.cleanupUnresolvedPids ??= [];
         evidence.cleanupUnresolvedPids.push(...tree.unresolved);

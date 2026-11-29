@@ -1,3 +1,4 @@
+import { procBackend } from "@/lib/proc";
 import { afterEach, beforeEach, setSystemTime } from "bun:test";
 import { Database } from "bun:sqlite";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
@@ -35,7 +36,7 @@ function retainFirstMessage(journal: RuntimeJournal, launchId: string, conversat
   journal.transitionOperation(operationId, "uncertain");
 }
 
-async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "following-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn" | "older-native-turn" | "unrelated-volume" | "cleanup-write-refused" | "cleanup-incomplete" | "failure-write-refused" | "both-writes-refused" | "tree-unverified") {
+async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "following-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn" | "older-native-turn" | "completed-turn-then-failure" | "unrelated-volume" | "cleanup-write-refused" | "cleanup-incomplete" | "failure-write-refused" | "both-writes-refused" | "tree-unverified") {
   let sequence = 0;
   const ids = spyOn(crypto, "randomUUID").mockImplementation(() =>
     `00007000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`);
@@ -190,9 +191,7 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
       }
       const reason = trigger === "retry-stage" ? `${FAILURE}; holder=migration.stop.sweep`
         : outcome === "native-turn" ? `${FAILURE}; stderr: setup diagnostic` : FAILURE;
-      journal.transitionOperation(receipt.launchId, "failed", { reason });
-      if (outcome === "first-message") retainFirstMessage(journal, receipt.launchId, receipt.conversationId, input.prompt);
-      if (outcome === "native-turn" || outcome === "older-native-turn") {
+      const appendNativeTurn = () => {
         const turn = journal.append({ scope: { type: "session", id: receipt.conversationId }, kind: "turn-started",
           payload: { conversationId: receipt.conversationId, turnId: "retained-auto-turn" } });
         journal.append({ scope: { type: "session", id: receipt.conversationId }, kind: "turn-ended",
@@ -204,7 +203,18 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
           expect(turn.seq).toBeLessThan(snapshot.snapshotSeq - 4_096);
           expect(turn.seq).toBeGreaterThan(snapshot.retentionFloorSeq);
         }
+      };
+      if (outcome === "completed-turn-then-failure") {
+        appendNativeTurn();
+        journal.append({ scope: { type: "session", id: receipt.conversationId }, kind: "session-status",
+          payload: { conversationId: receipt.conversationId, host: "dead", turn: "idle", nativeTurnSeen: false } });
+        for (let n = 0; n < 4_097; n++) journal.append({ scope: { type: "operation", id: "failure-projection-compaction" },
+          kind: "fixture-marker", payload: { n } });
+        journal.compact(1, 0);
       }
+      journal.transitionOperation(receipt.launchId, "failed", { reason });
+      if (outcome === "first-message") retainFirstMessage(journal, receipt.launchId, receipt.conversationId, input.prompt);
+      if (outcome === "native-turn" || outcome === "older-native-turn") appendNativeTurn();
       if (outcome === "unrelated-volume") {
         for (let n = 0; n < 8_601; n++) journal.append({ scope: { type: "operation", id: "unrelated-retained-event" },
           kind: "fixture-marker", payload: { n } });
@@ -419,6 +429,48 @@ test("a retained native turn older than the recent journal window blocks setup r
     expect(f.row().runs[0]!.attempts.at(-1)?.launchId).toBe(launchId);
   } finally { await f.close(); }
 });
+
+test("regression: completed turn followed by failure projection keeps the original launch", async () => {
+  const f = await fixture("resume", "completed-turn-then-failure");
+  try {
+    await f.launchOnce();
+    const launchId = f.launch();
+    expect(await f.client.launchDispatchEvidence!(f.registry.spawnReceipt(launchId)!.conversationId,
+      launchId, `spawn_message_${launchId}`)).toMatchObject({ complete: true, nativeTurnSeen: true });
+    expect(f.row().state).toBe("needs_decision");
+    expect(f.registry.spawnReceipt(launchId)?.retryClaim).toBeUndefined();
+    expect(f.tries()).toBe(1);
+  } finally { await f.close(); }
+});
+
+test("regression: root exit during process-tree capture leaves setup fenced", async () => {
+  const f = await followingStage({ seat: "engine", socket: true, probeDetached: true, exitDuringCapture: true });
+  try {
+    expect(f.exitTriggered()).toBe(true);
+    const launchId = f.launch();
+    const survivor = f.detached();
+    expect(survivor?.startIdentity).toBeTruthy();
+    expect(processIdentityStatus(survivor!)).toBe("alive");
+    await f.registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+    if (f.build().state === "pending") { f.advanceRetry(); await f.tick(); }
+    const receipt = f.registry.spawnReceipt(launchId)!;
+    expect(processIdentityStatus(survivor!)).toBe("alive");
+    expect(f.launches).toHaveLength(1);
+    expect(f.counts().sends).toBe(0);
+    expect(receipt.hostSetup?.cleanupConfirmed).toBeUndefined();
+    expect(receipt.hostSetup?.cleanupTreeUnverified).toBe(true);
+    expect(receipt.admissionOwner).not.toBeNull();
+    expect(f.build().launchId).toBe(launchId);
+    const sdk = await connect(f, "build");
+    try {
+      for (const explicit of [false, true]) {
+        expect((await sdk.retry(explicit, `capture-race-${explicit}`)).isError).toBe(true);
+      }
+    } finally { await sdk.close(); }
+    expect(f.launches).toHaveLength(1);
+    expect(f.registry.spawnReceipt(launchId)?.admissionOwner).toEqual(receipt.admissionOwner);
+  } finally { await f.close(); }
+}, 30_000);
 
 test("unrelated compacted journal history does not park a clean setup refusal", async () => {
   const f = await fixture("resume", "unrelated-volume");
@@ -800,9 +852,10 @@ test.each([
 type CustodySeat = "waiter" | "gate" | "engine" | "health";
 
 async function followingStage({
-  seat = "health", socket = false, refusals = 1, evidence,
+  seat = "health", socket = false, refusals = 1, evidence, probeDetached = false, exitDuringCapture = false,
 }: {
-  seat?: CustodySeat; socket?: boolean; refusals?: number; evidence?: "first-message" | "turn" | "live";
+  seat?: CustodySeat; socket?: boolean; refusals?: number; evidence?: "first-message" | "turn" | "live"; probeDetached?: boolean;
+  exitDuringCapture?: boolean;
 } = {}) {
   const f = await fixture("following-stage");
   const { registry, storage, h, journal, holder } = f;
@@ -811,6 +864,34 @@ async function followingStage({
   const closeHosts: Array<() => Promise<void>> = [];
   const launches: string[] = [];
   const delays: number[] = [];
+  const detachedMarker = path.join(root, "detached-probe-pid");
+  let detachedIdentity: ReturnType<typeof captureProcessIdentity> | undefined;
+  // Make the engine root exit inside the Codex transport's own tree census, so
+  // its detached descendant is reparented before the walk can name it.
+  const exitMarker = path.join(root, "exit-during-capture");
+  let engineAtRefusal: ReturnType<typeof captureProcessIdentity> | undefined;
+  let exitTriggered = false;
+  const census = procBackend.ppidMap.bind(procBackend);
+  const censusSpy = exitDuringCapture ? spyOn(procBackend, "ppidMap").mockImplementation(() => {
+    if (!exitTriggered && detachedIdentity && engineAtRefusal
+      && new Error().stack?.includes("captureCodexSocketSetupCleanupEvidence")) {
+      expect(processIdentityStatus(engineAtRefusal)).toBe("alive");
+      expect(processIdentityStatus(detachedIdentity)).toBe("alive");
+      fs.writeFileSync(exitMarker, "");
+      const latch = new Int32Array(new SharedArrayBuffer(4));
+      const deadline = performance.now() + 2_000;
+      while (processIdentityStatus(engineAtRefusal) === "alive" && performance.now() < deadline) Atomics.wait(latch, 0, 0, 5);
+      expect(processIdentityStatus(engineAtRefusal)).toBe("dead");
+      expect(processIdentityStatus(detachedIdentity)).toBe("alive");
+      exitTriggered = true;
+    }
+    return census();
+  }) : undefined;
+  async function observeDetached() {
+    const deadline = performance.now() + 2_000;
+    while (!fs.existsSync(detachedMarker) && performance.now() < deadline) await Bun.sleep(5);
+    if (fs.existsSync(detachedMarker)) detachedIdentity ??= captureProcessIdentity(Number(fs.readFileSync(detachedMarker, "utf8")));
+  }
   let starts = 0, sends = 0, waiterSeen = false;
   let writer: Database | undefined;
   function takeWriter() {
@@ -837,6 +918,7 @@ async function followingStage({
     if (!hit && contended() && waiterSeen && (seat === "gate" && !native || seat === "engine" && native)) {
       hit = true;
       if (native) {
+        engineAtRefusal = native;
         const waiter = processes[0]!;
         // The base may lose the native handle at this refusal. Clean up the
         // fixture's exact identities after observing the receipt and retry.
@@ -853,10 +935,21 @@ async function followingStage({
     return record(id, owner, native);
   });
   const close = async () => {
+    censusSpy?.mockRestore();
     permits.mockRestore();
     waiters.mockRestore();
     releaseWriter();
-    try { for (const stop of closeHosts.reverse()) await stop(); }
+    try {
+      if (probeDetached) {
+        if (!detachedIdentity && fs.existsSync(detachedMarker)) await observeDetached();
+        if (detachedIdentity && processIdentityStatus(detachedIdentity) === "alive") {
+          process.kill(detachedIdentity.pid, "SIGKILL");
+          const deadline = performance.now() + 2_000;
+          while (processIdentityStatus(detachedIdentity) === "alive" && performance.now() < deadline) await Bun.sleep(5);
+        }
+      }
+      for (const stop of closeHosts.reverse()) await stop();
+    }
     finally { await f.close(); }
   };
   h.ports.spawnAgent = async (input, reserved) => {
@@ -883,10 +976,12 @@ async function followingStage({
         spec: { engine: "claude", command: "fixture", cwd: input.cwd, windowName: "Inspect fixture" },
       }, {
         now: () => clock,
-        sleep: async delay => { delays.push(delay); clock += delay; },
+        sleep: async delay => { if (probeDetached && contended()) await observeDetached(); delays.push(delay); clock += delay; },
         startHost: async () => {
           let retained: Awaited<ReturnType<typeof startRetainedCustodyProcess>>;
-          try { retained = await startRetainedCustodyProcess({ socket, managedSocket: true, root, env: { ...process.env },
+          try { retained = await startRetainedCustodyProcess({ socket, managedSocket: true, root, env: { ...process.env,
+            ...(probeDetached && contended() ? { CUSTODY_DETACHED_MARKER: detachedMarker } : {}),
+            ...(exitDuringCapture && contended() ? { CUSTODY_EXIT_MARKER: exitMarker } : {}) },
             launchId: receipt.launchId, nativeProcesses: processes }); }
           catch (error) { releaseWriter(); throw error; }
           const identity = captureProcessIdentity(retained.child.pid!);
@@ -945,7 +1040,7 @@ async function followingStage({
     for (let n = 0; n < 4 && launches.length === 0; n++) await tick();
     expect(f.row().runs[0]!.attempts[0]!.state, JSON.stringify({ detail: f.row().stateDetail, cursor: f.row().cursor })).toBe("passed");
     expect(launches).toHaveLength(1);
-    return { ...f, close, tick, build, delays, launches, launch: () => launches.at(-1)!,
+    return { ...f, close, tick, build, delays, launches, launch: () => launches.at(-1)!, detached: () => detachedIdentity, exitTriggered: () => exitTriggered,
       counts: () => ({ starts, sends }), advanceRetry: () => {
         const retryAfter = build().controllerWait?.retryAfter;
         expect(retryAfter, f.row().stateDetail ?? "").toBeDefined();

@@ -3947,7 +3947,15 @@ export class RuntimeJournal {
   }
 
   private upsertEntity(kind: string, id: string, revision: number, value: unknown, seq: number): void {
-    if (kind === "session") value = this.storedSession(id, value as RuntimeSession);
+    if (kind === "session") {
+      const incoming = value as RuntimeSession;
+      const previous = this.entity<RuntimeSession>("session", id, false);
+      // Native-turn evidence is positive and irreversible for a conversation.
+      // Failure projections may update the current turn state, but cannot erase
+      // the fact that a turn already began (including after event compaction).
+      value = this.storedSession(id, previous?.nativeTurnSeen === true
+        ? { ...incoming, nativeTurnSeen: true } : incoming);
+    }
     this.db.query(`
       INSERT INTO entities(kind, id, revision, state_json, checkpoint_seq, updated_at)
       VALUES (?, ?, ?, ?, ?, (SELECT created_at FROM events WHERE seq = ?))

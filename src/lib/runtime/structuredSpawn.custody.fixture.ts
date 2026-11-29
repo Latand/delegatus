@@ -33,6 +33,14 @@ export async function startRetainedCustodyProcess({
   const transport = await CodexSocketTransport.launch(process.execPath, ["--no-env-file", "-e", `
     const fs = require("node:fs");
     const file = process.argv.at(-1).slice("unix://".length);
+    if (process.env.CUSTODY_DETACHED_MARKER) {
+      const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { detached: true });
+      fs.writeFileSync(process.env.CUSTODY_DETACHED_MARKER, String(child.pid));
+    }
+    if (process.env.CUSTODY_EXIT_MARKER) {
+      const marker = process.env.CUSTODY_EXIT_MARKER;
+      setInterval(() => { if (fs.existsSync(marker)) process.exit(0); }, 2);
+    }
     Bun.serve({ unix: file, fetch(req, server) { if (server.upgrade(req)) return; return new Response(); },
       websocket: { message() {} } });
     fs.chmodSync(file, 0o600);

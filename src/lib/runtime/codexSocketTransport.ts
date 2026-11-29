@@ -25,10 +25,24 @@ const prefix = "codex-unix:";
 export function captureCodexSocketSetupCleanupEvidence(rootPid: number): StructuredSetupCleanupEvidence {
   const evidence: StructuredSetupCleanupEvidence = {};
   try {
+    const root = captureProcessIdentity(rootPid);
+    if (processIdentityStatus(root) !== "alive") {
+      evidence.cleanupUnresolvedPids = [rootPid];
+      evidence.cleanupIncomplete = true;
+      evidence.cleanupTreeUnverified = true;
+      return evidence;
+    }
     const tree = captureProcessTree(rootPid);
     if (tree.identities.length) evidence.cleanupSurvivors = tree.identities;
     if (tree.unresolved.length) {
       evidence.cleanupUnresolvedPids = tree.unresolved;
+      evidence.cleanupIncomplete = true;
+      evidence.cleanupTreeUnverified = true;
+    }
+    // A Codex root that exits during either tree walk can reparent a detached
+    // descendant before it appears in the captured tree. Keep the setup fenced.
+    if (processIdentityStatus(root) !== "alive") {
+      (evidence.cleanupUnresolvedPids ??= []).push(rootPid);
       evidence.cleanupIncomplete = true;
       evidence.cleanupTreeUnverified = true;
     }
