@@ -215,11 +215,11 @@ export function createEventLane(options: EventLaneOptions): EventLane {
   let resumeTimer: unknown = null;
   /** A voice is audible now. */
   let speaking = false;
-  /** The clock before which a voice that just fell silent still holds the lane. */
-  let heldUntil = -Infinity;
+  /** A voice just fell silent and its tail is still running. The tail's own timer ends it, so no second clock is compared. */
+  let tailing = false;
   let holdTimer: unknown = null;
 
-  const held = (): boolean => speaking || timers.now() < heldUntil;
+  const held = (): boolean => speaking || tailing;
 
   function begin(item: Queued): void {
     const voice = options.start(item.sound, item.n, item.captions);
@@ -294,11 +294,13 @@ export function createEventLane(options: EventLaneOptions): EventLane {
       pending.delete(holdTimer);
       holdTimer = null;
     }
+    tailing = false;
     if (next) return;
-    heldUntil = timers.now() + VOICE_HOLD_TAIL_MS;
+    tailing = true;
     const handle = timers.schedule(() => {
       pending.delete(handle);
       holdTimer = null;
+      tailing = false;
       resume();
     }, VOICE_HOLD_TAIL_MS);
     holdTimer = handle;
@@ -369,7 +371,7 @@ export function createEventLane(options: EventLaneOptions): EventLane {
       resumeTimer = null;
       holdTimer = null;
       speaking = false;
-      heldUntil = -Infinity;
+      tailing = false;
     },
   };
 }

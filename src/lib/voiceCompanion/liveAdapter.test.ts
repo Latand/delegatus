@@ -322,6 +322,59 @@ test("the operator speaking reaches the shared audio from the transcript poll, w
   await f.adapter.dispose();
 });
 
+test("on the live-model backend the operator's line ends the hold: the next fragment, or a short quiet, and a held earcon plays 300 ms later", async () => {
+  const { createEventLane } = await import("@/lib/audio/eventLane");
+  const clock = { now: () => 0 };
+  const log: string[] = [];
+  const plays: Array<[string, number]> = [];
+  const lane = createEventLane({
+    timers: { now: () => clock.now(), schedule: (run, ms) => setTimeout(run, ms), cancel: handle => clearTimeout(handle as ReturnType<typeof setTimeout>) },
+    lengthMs: () => 400,
+    start: sound => { plays.push([sound, clock.now()]); return { cut: () => {} }; },
+  });
+  const audio = { connected: () => {}, speaking: (speaker: "operator" | "agent" | null) => { log.push(`speaking:${speaker}`); lane.setSpeaking(speaker !== null); } };
+  const f = await served(audio);
+  clock.now = f.now;
+  /* The operator talks, and the voice answers: their line is finalized by the next fragment, as a snapshot, never a `transcript.final`. */
+  await f.hears("please deploy it");
+  expect(log).toEqual(["speaking:operator"]);
+  lane.request({ sound: "released" });
+  f.advance(100);
+  expect(plays).toEqual([]);
+  await f.says("on it");
+  /* The operator's line is closed; the voice starts inside the 300 ms tail, which keeps the sound waiting. */
+  expect(log).toEqual(["speaking:operator", "speaking:null"]);
+  f.advance(100);
+  f.callbacks.playback({ rms: 0.5, playedMs: 40, speaking: true });
+  f.advance(1_000);
+  expect(plays).toEqual([]);
+  f.callbacks.playback({ rms: 0, playedMs: 400, speaking: false });
+  expect(log).toEqual(["speaking:operator", "speaking:null", "speaking:agent", "speaking:null"]);
+  const silent = f.now();
+  f.advance(299);
+  expect(plays).toEqual([]);
+  f.advance(1);
+  expect(plays).toEqual([["released", silent + 300]]);
+  f.advance(1_000);
+
+  /* An operator line left open by a silent backing turn stops holding after the quiet bound; polls that bring nothing new do not extend it. */
+  log.length = 0;
+  await f.hears("and then");
+  expect(log).toEqual(["speaking:operator"]);
+  lane.request({ sound: "reply" });
+  f.advance(1_000);
+  await f.adapter.refresh();
+  expect(log).toEqual(["speaking:operator"]);
+  f.advance(500);
+  expect(log).toEqual(["speaking:operator", "speaking:null"]);
+  const quiet = f.now();
+  f.advance(300);
+  expect(plays.map(play => play[0])).toEqual(["released", "reply"]);
+  expect(plays[1]![1]).toBe(quiet + 300);
+  await f.adapter.close();
+  await f.adapter.dispose();
+});
+
 test("a start that fails after the voice was heard leaves no speaker behind, and a later call starts clean", async () => {
   const { log, audio } = recordedAudio();
   const f = fixture({ audio });
@@ -341,7 +394,7 @@ test("a start that fails after the voice was heard leaves no speaker behind, and
 });
 
 /** The production adapter against the production session service, with fake media and a fake provider. */
-async function served() {
+async function served(audio?: import("./liveAdapter").CallAudio) {
   const { CompanionStorage } = await import("./storage");
   const { CompanionAdmission } = await import("./admission");
   const { CompanionLiveSessions } = await import("./liveSession");
@@ -354,7 +407,7 @@ async function served() {
   let callbacks!: MediaCallbacks;
   let clock = 1_000;
   const media: CompanionMedia = { open: async () => "v=0", answer: async () => { callbacks.connection("connected"); }, mute: () => {}, interrupt: () => {}, close: async () => {} };
-  const adapter = new OfficialVoiceCompanionAdapter({ pollMs: 100_000, now: () => clock, media: cb => { callbacks = cb; return media; },
+  const adapter = new OfficialVoiceCompanionAdapter({ pollMs: 100_000, now: () => clock, ...(audio ? { audio } : {}), media: cb => { callbacks = cb; return media; },
     fetch: (async (url: string, init?: RequestInit) => {
       if (!init?.body) {
         const query = new URL(url, "http://127.0.0.1").searchParams;
@@ -375,6 +428,14 @@ async function served() {
   return {
     adapter, get state() { return state; }, get callbacks() { return callbacks; },
     advance(ms: number) { clock += ms; jest.advanceTimersByTime(ms); },
+    now: () => clock,
+    /** One operator fragment from the provider, then the next poll. */
+    async hears(text: string) {
+      at += 3_000;
+      provider.replay(providerId, { type: "session.input_transcript.delta", event_id: `in-${at}`, delta: text, start_ms: at, end_ms: at + 400 });
+      await service.drain(sessionId);
+      await adapter.refresh();
+    },
     /** One companion line from the provider, then the next poll; each starts after a display pause. */
     async says(text: string) {
       at += 3_000;

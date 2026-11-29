@@ -42,6 +42,8 @@ function abortable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 type StopReason = Extract<Payload, { type: "playback.stopped" }>["reason"];
+/** How long after the last growth of the operator's line, seen on the poll, they still count as speaking. */
+const OPERATOR_QUIET_MS = 1_500;
 /** A pause in played audio shorter than the transcript's display pause continues the same line. */
 export const CONTINUE_MS = 1_500;
 
@@ -78,6 +80,9 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   private resumeCut: { sessionId: string; cursor: ResumeCursor } | null = null;
   private durations = new Map<string, { ms: number; final: boolean }>();
   private operatorOpen: string | undefined;
+  /** The poll shows the operator mid-sentence: the last growth of their line is recent. Never outlives the quiet bound. */
+  private operatorHeard: string | null = null;
+  private operatorQuiet: ReturnType<typeof setTimeout> | null = null;
   private peerConnected = false;
   private hearReady = true;
   private peerReady: (() => void) | null = null;
@@ -162,7 +167,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     const epoch = ++this.epoch;
     this.localSession = crypto.randomUUID(); this.requestId = crypto.randomUUID();
     this.cursor = 0; this.seq = 0; this.born = performance.now();
-    this.durations.clear(); this.operatorOpen = undefined; this.outputAudible = false; this.inputSpeaking = false;
+    this.durations.clear(); this.operatorOpen = undefined; this.hearOperator(null); this.outputAudible = false; this.inputSpeaking = false;
     this.outputs = []; this.claimed = new Set(); this.playing = null; this.lastPlayed = null; this.unbound = [];
     const callbacks: MediaCallbacks = { playback: sample => { if (epoch === this.epoch) this.playback(sample); },
       input: speaking => { if (epoch === this.epoch) { this.inputSpeaking = speaking; this.reportAudible(); } }, lost: (code, cause) => { if (epoch === this.epoch) this.lost(code, cause); },
@@ -290,9 +295,14 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
             if (typeof value.audioMs === "number") this.durations.set(value.itemId, { ms: value.audioMs, final: value.final });
             else if (typeof value.startMs === "number" && typeof value.endMs === "number") this.durations.set(value.itemId, { ms: Math.max(0, value.endMs - value.startMs), final: value.final });
             this.arrived(value.itemId);
-          } else if (!value.final) { this.operatorOpen = value.itemId; this.reportAudible(); }
+          } else if (!value.final) { this.operatorOpen = value.itemId; this.hearOperator(value.itemId); }
+          /* The live-model backend ends the operator's line as a final snapshot and sends no `transcript.final`. */
+          else this.hearOperator(null, value.itemId);
         }
-        if (value.type === "transcript.final" && value.speaker === "operator" && this.operatorOpen === value.itemId) { this.operatorOpen = undefined; this.reportAudible(); }
+        if (value.type === "transcript.final" && value.speaker === "operator") {
+          if (this.operatorOpen === value.itemId) this.operatorOpen = undefined;
+          this.hearOperator(null, value.itemId);
+        }
         if (value.type === "session.closed") {
           if (["transport", "error"].includes(value.reason)) this.takeCut();
           this.disconnected();
@@ -343,8 +353,26 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
    * reports one, and from the transcript poll (an open operator line) either
    * way. Nothing is reported before the call has connected.
    */
+  /**
+   * The poll's view of the operator speaking. Each growth of their open line
+   * restarts a short quiet bound; the line itself is only finalized when the
+   * next fragment starts, so without the bound a silent turn would hold the
+   * shared audio.
+   */
+  private hearOperator(item: string | null, ended?: string): void {
+    /* A final for an earlier line leaves a later open line alone. */
+    if (item === null && ended !== undefined && this.operatorHeard !== null && this.operatorHeard !== ended) return;
+    if (this.operatorQuiet) clearTimeout(this.operatorQuiet);
+    this.operatorQuiet = null;
+    this.operatorHeard = item;
+    if (item !== null) {
+      const epoch = this.epoch;
+      this.operatorQuiet = setTimeout(() => { this.operatorQuiet = null; if (epoch === this.epoch) { this.operatorHeard = null; this.reportAudible(); } }, OPERATOR_QUIET_MS);
+    }
+    this.reportAudible();
+  }
   private reportAudible(): void {
-    const speaker = !this.connected ? null : this.outputAudible ? "agent" : this.inputSpeaking || this.operatorOpen !== undefined ? "operator" : null;
+    const speaker = !this.connected ? null : this.outputAudible ? "agent" : this.inputSpeaking || this.operatorHeard !== null ? "operator" : null;
     if (speaker === this.reported) return;
     this.reported = speaker; this.callAudio.speaking(speaker);
   }
@@ -450,6 +478,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     this.callAudio.connected(false);
     /* Letting go of the lease drops whatever it had reported. */
     this.reported = null;
+    this.hearOperator(null);
     this.cues.disconnect();
   }
   /** Take browser-only evidence before cleanup erases playback. A completed line is never marked cut. */
@@ -532,6 +561,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     if (retain && this.resumeCut?.sessionId !== this.sessionId) this.takeCut();
     if (this.timer) clearTimeout(this.timer); this.timer = null;
     this.disconnected();
+    this.hearOperator(null);
     /* A call that never connected has no lease to release, but may still have been reported audible. */
     this.outputAudible = false; this.reportAudible();
     this.stopPlayback("closed");

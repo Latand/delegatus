@@ -345,6 +345,20 @@ describe("the voice hold (docs/design/voice-hands-free-mode.md §3.2)", () => {
     expect(plays.map((play) => [play.sound, play.at])).toEqual([["released", 7.3]]);
   });
 
+  test("a held sound still plays after the tail when the lane's clock lags the timer queue", () => {
+    const timers = createFakeTimers(0);
+    /* The lane's clock runs slow against the one that fires its timers: the tail ends by its own timer, not by a comparison. */
+    const lagging = { ...timers, now: () => Math.floor(timers.now() * 0.99) };
+    const plays: string[] = [];
+    const lane = createEventLane({ timers: lagging, lengthMs: () => 1000, start: (sound) => { plays.push(sound); return { cut: () => {} }; } });
+    lane.setSpeaking(true);
+    lane.request({ sound: "released" });
+    timers.advance(7_000);
+    lane.setSpeaking(false);
+    timers.advance(300);
+    expect(plays).toEqual(["released"]);
+  });
+
   test("a sound requested inside the 300 ms tail waits for the tail's end", () => {
     const { lane, timers, plays } = harness();
     lane.setSpeaking(true);
