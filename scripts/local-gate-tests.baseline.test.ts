@@ -3,7 +3,7 @@ import { cliAt, cpSync, expect, fixture, gateTemporaryRoot, mkdirSync, mkdtempSy
 
 test.each(["green", "new failure", "incomplete"] as const)("eight head files rendezvous before the ninth starts and retain its verdict: %s", outcome => {
   const f = fixture(source(true));
-  const markers = path.join(f.dir, "rendezvous"); mkdirSync(markers);
+  const markers = path.join(f.scratch, "rendezvous"); mkdirSync(markers);
   const files = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"].map((word, index) => `${index}-${word}.test.ts`);
   for (const [index, file] of files.slice(0, 8).entries()) writeFileSync(path.join(f.dir, file), `
 import { test, expect } from "bun:test";
@@ -39,15 +39,15 @@ test("last verdict", () => {
     else {
       expect(result.stdout).toContain(`NEW ${last}: ${outcome === "incomplete" ? "<runner error>" : "last verdict"}`);
       expect(result.stdout).toContain("1 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky");
-      if (outcome === "new failure") expect(result.stdout).toContain("flaky confirmation 3 rounds per side (maximum 3)");
+      if (outcome === "new failure") expect(result.stdout).toContain("paired whole-file confirmation 3 rounds (maximum 3;");
     }
   }
 }, 60_000);
 
-test("full-file and filtered baseline samples rendezvous in one bounded pool", () => {
+test("whole-file baseline samples rendezvous in one bounded pool", () => {
   const f = fixture(source(true));
-  const markers = path.join(f.dir, "baseline-rendezvous"); mkdirSync(markers);
-  const files = ["whole.test.ts", "filtered.test.ts"];
+  const markers = path.join(f.scratch, "baseline-rendezvous"); mkdirSync(markers);
+  const files = ["whole.test.ts", "assertions.test.ts"];
   const rendezvous = (own: string, peer: string) => `
   writeFileSync(${JSON.stringify(path.join(markers, own + ".next"))}, process.env.HOME!);
   renameSync(${JSON.stringify(path.join(markers, own + ".next"))}, ${JSON.stringify(path.join(markers, own))});
@@ -57,11 +57,11 @@ test("full-file and filtered baseline samples rendezvous in one bounded pool", (
   expect(readFileSync(${JSON.stringify(path.join(markers, peer))}, "utf8")).not.toBe(process.env.HOME);`;
   const imports = 'import { test, expect } from "bun:test"; import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";';
   writeFileSync(path.join(f.dir, files[0]!), `${imports}
-test("whole baseline", async () => { ${rendezvous("whole", "filtered")} }, 10000);`);
+test("whole baseline", async () => { ${rendezvous("whole", "assertions")} }, 10000);`);
   writeFileSync(path.join(f.dir, files[1]!), `${imports}
-test("selected assertion", async () => { ${rendezvous("filtered", "whole")} }, 10000);
-test("unselected baseline assertion", () => { throw new Error("must stay filtered"); });`);
-  f.git("add", ...files); f.git("commit", "-m", "mixed baseline samples");
+test("selected assertion", async () => { ${rendezvous("assertions", "whole")} }, 10000);
+test("baseline-only assertion", () => { throw new Error("record the whole file"); });`);
+  f.git("add", ...files); f.git("commit", "-m", "whole-file baseline samples");
   const base = f.git("rev-parse", "HEAD");
   writeFileSync(path.join(f.dir, files[0]!), "process.exit(0);");
   writeFileSync(path.join(f.dir, files[1]!), 'import { test, expect } from "bun:test"; test("selected assertion", () => expect(false).toBe(true));');
@@ -70,10 +70,10 @@ test("unselected baseline assertion", () => { throw new Error("must stay filtere
     const result = cliAt(f, base, files);
     expect(result.status, result.stdout + result.stderr).toBe(1);
     expect(result.stdout).toContain("NEW whole.test.ts: <runner error>");
-    expect(result.stdout).toContain("NEW filtered.test.ts: selected assertion");
-    expect(result.stdout).toContain("2 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 0 flaky");
-    expect(result.stdout).toContain("flaky confirmation 3 rounds per side (maximum 3)");
-    expect(result.stdout).not.toContain("unselected baseline assertion");
+    expect(result.stdout).toContain("NEW assertions.test.ts: selected assertion");
+    expect(result.stdout).toContain("2 new failures, 0 pre-existing failures, 0 fixed, 1 removed/skipped, 0 flaky");
+    expect(result.stdout).toContain("paired whole-file confirmation 3 rounds (maximum 3;");
+    expect(result.stdout).toContain("REMOVED/SKIPPED assertions.test.ts: baseline-only assertion");
   }
 });
 
@@ -83,7 +83,41 @@ test("a red branch with an incomplete main sample fails closed", async () => {
   await expect(f.run()).rejects.toThrow("baseline: example.test.ts");
 });
 
-test("a red branch samples only failing files and names only failing assertions", async () => {
+test("an unrelated candidate diagnostic cannot excuse a persistent aborted baseline", async () => {
+  const f = fixture("console.error('base-only abort'); process.exit(2);");
+  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
+import { existsSync, writeFileSync } from "node:fs";
+const marker = ${JSON.stringify(path.join(f.scratch, "head-sample"))};
+const first = !existsSync(marker); writeFileSync(marker, "seen");
+test("initialization diagnostic", () => expect(first).toBe(false));`);
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  const output = result.stdout + result.stderr;
+  expect(output).toMatch(/baseline: example\.test\.ts: incomplete runner has no matching incomplete head evidence|baseline: example\.test\.ts: runner did not finish/);
+  expect(output).not.toContain("FLAKY example.test.ts");
+  expect(output).not.toContain("FIXED example.test.ts");
+});
+
+test("each baseline confirmation starts from the pinned tree after a test mutates tracked config", () => {
+  const f = fixture(`import { expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+const config = "./tracked-config.json";
+test("read then poison config", () => {
+  const value = JSON.parse(readFileSync(config, "utf8")).value;
+  writeFileSync(config, JSON.stringify({ value: "invalid" }));
+  expect(value).toBe("valid");
+});`);
+  writeFileSync(path.join(f.dir, "tracked-config.json"), '{"value":"valid"}');
+  f.git("add", "tracked-config.json"); f.git("commit", "-m", "tracked config");
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(path.join(f.dir, "tracked-config.json"), '{"value":"invalid"}');
+  const result = cliAt(f, base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("NEW example.test.ts: read then poison config");
+  expect(result.stdout).not.toContain("PRE-EXISTING");
+});
+
+test("a red branch samples just the failing files on the base", async () => {
   const f = fixture('import { test, expect } from "bun:test"; test("red", () => expect(false).toBe(true)); test("unrelated", () => {});');
   writeFileSync(path.join(f.dir, "good.test.ts"), "process.exit(0);");
   f.git("add", "good.test.ts"); f.git("commit", "-m", "broken unrelated baseline");
@@ -114,13 +148,13 @@ test("a base failure needs two matching fresh observations before a later proces
 });
 
 
-test("baseline cache misses on changed filters, dependency inputs and origin", () => {
+test("baseline cache keeps the whole-file key across head changes and misses on dependencies and origin", () => {
   const f = fixture(`import { test, expect } from "bun:test";
     test("first old", () => expect(false).toBe(true)); test("second old", () => expect(false).toBe(true));`);
   const run = () => { const cli = cliAt(f, f.base); expect(cli.status, cli.stderr).toBe(0); return cli.stdout; };
   run(); run(); expect(run()).toContain("reused baseline");
   writeFileSync(path.join(f.dir, "example.test.ts"), 'import { test, expect } from "bun:test"; test("first old", () => expect(false).toBe(true));');
-  expect(run()).not.toContain("reused baseline"); run(); expect(run()).toContain("reused baseline");
+  expect(run()).toContain("reused baseline");
   writeFileSync(path.join(f.dir, "package.json"), '{"name":"changed-input"}');
   expect(run()).not.toContain("reused baseline"); run(); expect(run()).toContain("reused baseline");
   f.git("remote", "set-url", "origin", "https://example.invalid/another.git");
@@ -137,7 +171,7 @@ test("two disagreeing base observations never certify a failure", () => {
     if (isBase) writeFileSync(${JSON.stringify(marker)}, String(count + 1));
     test("changing old failure", () => expect(isBase && count % 2 === 1).toBe(true));`);
   for (let index = 0; index < 3; index++) {
-    const cli = cliAt(f, f.base); expect(cli.status, cli.stderr).toBe(0);
+    const cli = cliAt(f, f.base); expect(cli.status, cli.stdout + cli.stderr).toBe(0);
     expect(cli.stdout).not.toContain("reused baseline");
   }
 });

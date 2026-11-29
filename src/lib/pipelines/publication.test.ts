@@ -40,6 +40,12 @@ test("a Cloud execution deadline stays retryable unless its output includes a de
   expect(publicationDeadlineOnly(`${timeout}\nowned runner: budget cleanup failed: child still running`)).toBe(false);
 });
 
+test("a clean owned test-file deadline is retryable execution evidence", () => {
+  const output = "touched-tests: head: example.test.ts: runner deadline expired; comparison budget exhausted";
+  expect(publicationDeadlineKind(output)).toBe("execution");
+  expect(publicationDeadlineOnly(output)).toBe(true);
+});
+
 test.each(["types", "eslint", "touched tests", "frozen install", "touched tests: failed (1)", "Linux tests: failed (1)"])("a started %s phase prevents an admission retry", async phase => {
   const output = await admissionFailureOutput();
   expect(publicationDeadlineOnly(`pre-push: ${phase}\n${output}`)).toBe(false);
@@ -174,6 +180,14 @@ test.each([
 
 test("an ordinary touched-test exit has no capacity evidence", () => {
   expect(publicationDeadlineOnly("pre-push: touched tests: failed (1)")).toBe(false);
+});
+
+test("paired ownership diagnostics preserve a later publication deadline", () => {
+  const existing = "PRE-EXISTING src/work.test.ts: <ownership error> owned runner: surviving owned processes: head fixture (the base run of this file is broken the same way) (base: FAIL; head: FAIL; non-blocking note)";
+  const base = "  Base diagnostic src/work.test.ts: <ownership error> owned runner: surviving owned processes: base fixture";
+  const deadline = "owned runner: deadline expired";
+  expect(publicationDeadlineKind([existing, base, deadline].join("\n"))).toBe("execution");
+  expect(publicationDeadlineKind([existing, base, deadline, "NEW src/other.test.ts: <ownership error> owned runner: surviving owned processes: new fixture"].join("\n"))).toBeNull();
 });
 
 test.each([
