@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { writeFileSync, readdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
+import { readWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenance";
 import { git, patchId, MergeBatch } from "./merge-batch";
 import { fixture, successfulCommand, installMergeBatchFixtures } from "./merge-batch.fixture";
 
