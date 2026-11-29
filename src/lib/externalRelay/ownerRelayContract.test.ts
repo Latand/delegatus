@@ -1,9 +1,14 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { accountManager } from "@/lib/accounts/manager";
+import { recordOwnerRelayHandoffOutcome } from "./ownerAuthority";
 import { ownerTierFor } from "./profile";
 import { requestSchema } from "./protocol";
 import { contextRequest } from "./request.fixture";
 import { ownerAnswer, runOwnerAgent } from "./ownerRun";
 import { richRequest } from "./rich.fixture";
+import { runClaimedRequest } from "./runner";
+import { updateRelayStore, type PairedRelay } from "./store";
+import { startTestRelay } from "./testRelay";
 
 for (const text of ["**Вітаю**", "*Вітаю*", "[Опис](https://example.com/)", "- **Перший**\n- *Другий*", "Звичайна відповідь", "x".repeat(4001)])
 test(`owner chat replies preserve negotiated Markdown without selecting answer parts (${text.length} chars)`, async () => {
@@ -27,11 +32,65 @@ test("the default rich reply retains the existing bounded fallback for unsupport
   expect(ownerAnswer(text, request, owner)).toMatchObject({ format: "plain", text: text.slice(0, 3999) + "…" });
 });
 
-test("a verbose rich reply after a project handoff keeps only its short outcome", () => {
-  const request = richRequest();
-  const owner = { messageId: request.input.respond_to!, text: "Please forward this.", requestText: null };
-  const answer = ownerAnswer("Queued for the Celestia orchestrator.\n\nHere is a long analysis.\nAnother paragraph.", request, owner, [], true);
-  expect(answer).toMatchObject({ action: "reply", format: "rich_markdown", text: "Queued for the Celestia orchestrator.", reply_to: owner.messageId });
+async function completeGroupHandoff(requestId: string, finalText: string | null) {
+  const completions: unknown[] = [];
+  const service = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/complete")) completions.push(body);
+    return { body: { status: "accepted", duplicate: false } };
+  });
+  const relay: PairedRelay = {
+    id: "relay_group", origin: service.origin, api_base: `${service.origin}/v1`,
+    name: "Fixture", description: "", credential: "fixture",
+    owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null },
+    pairedAt: contextRequest.claimed_at, paused: false,
+    limits: { max_response_bytes: 1048576, max_wait_s: 25, max_answer_chars: 4000 },
+    targets: [{ id: contextRequest.target_id, name: "Group", answered_by: "install", fallback: "service",
+      enabled: true, ownerTier: true, engine: "codex", model: "auto", effort: "low", project: null, concurrency: 1, hardCapMinutes: 3 }],
+  };
+  const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "codex", accountId: "fixture", kind: "managed", home: process.env.HOME!, transcriptRoot: process.env.HOME!, env: { ...process.env },
+  } });
+  const conversationId = `conversation_${requestId}`;
+  try {
+    updateRelayStore(store => ({ ...store, relays: [relay] }));
+    await runClaimedRequest(relay, {
+      ...contextRequest, request_id: requestId, chat: { key: "fixture-group" },
+      answer: { max_chars: 4000, progress: "none" },
+      input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } },
+    }, undefined, { leaseWorker: false, ownerPorts: {
+      launch: async () => ({ status: 202, body: { conversationId } }),
+      observe: async () => {
+        expect(await recordOwnerRelayHandoffOutcome(conversationId, {
+          status: "accepted", project: "fixture-project", code: null,
+        })).toBe(true);
+        return { state: "ended", finalText };
+      },
+      stop: async () => { throw new Error("a settled reply needs no cancellation"); },
+    } });
+    expect(completions).toHaveLength(1);
+    return completions[0];
+  } finally {
+    selection.mockRestore();
+    await service.close();
+  }
+}
+
+test("the group completion after an owner handoff preserves the full multiline reply", async () => {
+  const marker = "End of verified handoff reply.";
+  const firstLine = "The project seat received the request. ".repeat(9).trimEnd();
+  const detail = "The seat has the details.";
+  const text = `${firstLine}\n${detail}\n${marker}`;
+  expect(text).toHaveLength(407);
+  expect(text.indexOf(marker)).toBeGreaterThan(300);
+  expect(await completeGroupHandoff("group_handoff_reply", text)).toMatchObject({
+    outcome: "answered", answer: { action: "reply", text, reply_to: contextRequest.input.respond_to },
+  });
+});
+
+test("a group handoff without an agent reply sends a short acknowledgement", async () => {
+  expect(await completeGroupHandoff("group_handoff_missing_reply", null)).toMatchObject({
+    outcome: "answered", answer: { action: "reply", text: "Handed off to the project seat.", reply_to: contextRequest.input.respond_to },
+  });
 });
 
 const request = requestSchema.parse({ ...contextRequest, answer: { ...contextRequest.answer, max_chars: 4000 },
