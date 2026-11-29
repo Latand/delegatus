@@ -130,12 +130,13 @@ function ToolMeta({ event }: { event: ToolEvent }) {
    moved it onto the meta row, where it still stacked over the output's control
    in one right-hand column). Inline at the text's end it names what it copies,
    and the output's control stays alone at the block's right edge. On a finger
-   the 44 px target overhangs the line by its negative vertical margin, so the
-   command keeps the height of its text. */
+   the 44 px target overhangs a one-line command by about 12 px above and below,
+   so the block carries that much padding of its own: the target ends inside the
+   block and covers no text of the meta row or the output. */
 function CommandBlock({ command, coarse }: { command: string; coarse: boolean }) {
   return (
-    <div className={coarse ? "mb-1" : undefined}>
-      <pre className="max-w-full whitespace-pre-wrap [overflow-wrap:anywhere] py-0.5 font-mono text-ui text-primary">
+    <div>
+      <pre className={`${coarse ? "py-3" : "py-0.5"} max-w-full whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-ui text-primary`}>
         <span className="select-none text-muted">$ </span>
         {command}
         <CopyButton

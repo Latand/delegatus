@@ -3096,13 +3096,14 @@ browserTest("#1978: copy controls stay apart and followed content and released p
 }, 300_000);
 
 /*
- * Two copy icons stacked in one expanded command share a right edge (the
- * command's control ends its meta row, the output's control hangs at the
- * body's own inset), at 390 and at 1280, en and uk, light and dark. Readings
+ * The command's copy follows its last word and the output's control keeps the
+ * body's right inset, so no two copy icons stand in one column; the command's
+ * target rectangle crosses no text outside its own block, at 390 (44 px target,
+ * finger) and at 1280, en and uk, light and dark. Readings
  * go to `evidence/shared-states-and-hints/copy-edge.json`; frames to
  * `.artifacts/shared-states-and-hints-copy/`.
  */
-browserTest("one right edge for the command's copy and the output's copy at 390 and 1280, en and uk", async () => {
+browserTest("the command's copy follows its command and covers no other text at 390 and 1280, en and uk", async () => {
   const out = path.resolve(".artifacts/shared-states-and-hints-copy");
   const evidence = path.resolve("evidence/shared-states-and-hints");
   fs.mkdirSync(out, { recursive: true });
@@ -3142,12 +3143,28 @@ browserTest("one right edge for the command's copy and the output's copy at 390 
           const body = copy?.closest(".bg-sunken") ?? null;
           const result = body?.querySelector(`[aria-label="${outputLabel}"]`) ?? null;
           const right = (element: Element | null) => element ? Math.round(element.getBoundingClientRect().right * 10) / 10 : null;
-          return { command: right(copy ?? null), output: right(result), commandCopies: document.querySelectorAll(`[aria-label="${commandLabel}"]`).length };
+          /* The control's target rectangle crosses no line of text outside the command's own block (its pre). */
+          const own = copy?.closest("pre") ?? null;
+          const target = copy?.getBoundingClientRect();
+          const covered: string[] = [];
+          if (body && own && target) {
+            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              if (own.contains(node) || !(node.textContent ?? "").trim()) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              for (const line of range.getClientRects()) {
+                if (line.width > 0 && line.height > 0 && line.left < target.right && target.left < line.right && line.top < target.bottom && target.top < line.bottom) { covered.push((node.textContent ?? "").trim().slice(0, 24)); break; }
+              }
+            }
+          }
+          return { command: right(copy ?? null), output: right(result), commandCopies: document.querySelectorAll(`[aria-label="${commandLabel}"]`).length, covered, target: target ? [Math.round(target.width), Math.round(target.height)] : null };
         }, { command, output });
         readings[key] = reading;
         if (reading.commandCopies !== 1) failures.push(`${key}: ${reading.commandCopies} command copy controls, not one`);
+        if (reading.covered.length) failures.push(`${key}: the command's copy target covers text outside its command: ${reading.covered.join(" | ")}`);
         if (reading.command === null || reading.output === null) failures.push(`${key}: a copy control is missing ${JSON.stringify(reading)}`);
-        else if (Math.abs(reading.command - reading.output) > 1) failures.push(`${key}: the command's copy ends at ${reading.command}, the output's at ${reading.output}`);
+        else if (Math.abs(reading.command - reading.output) <= 1) failures.push(`${key}: the command's copy and the output's share a right edge (${reading.command}), one column of two copy icons`);
         await page.locator(`[aria-label="${command}"]`).locator("xpath=ancestor::*[contains(@class,'bg-sunken')][1]").screenshot({ path: path.join(out, `${key}.png`) });
         if (pageErrors.length) failures.push(`${key}: page errors ${pageErrors.join(" | ")}`);
         await page.close();

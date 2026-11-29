@@ -50329,8 +50329,24 @@ describe("one set of hints and one row of controls: priority hints belong to the
               const pre = [...body.querySelectorAll<HTMLElement>("pre")].find((element) => (element.textContent ?? "").includes("rg --files"))!;
               const cmdBox = command[0]?.getBoundingClientRect();
               const outBox = output[0]?.getBoundingClientRect();
+              const foreignText = (target: DOMRect | undefined, scope: Element, own: Element) => {
+                const hits: string[] = [];
+                if (!target) return hits;
+                const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+                for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                  if (own.contains(node) || !(node.textContent ?? "").trim()) continue;
+                  const range = document.createRange();
+                  range.selectNodeContents(node);
+                  for (const line of range.getClientRects()) {
+                    if (line.width > 0 && line.height > 0 && line.left < target.right && target.left < line.right && line.top < target.bottom && target.top < line.bottom) { hits.push((node.textContent ?? "").trim().slice(0, 24)); break; }
+                  }
+                }
+                return hits;
+              };
+              /* The target's rectangle, painted or not, crosses no line of text outside the command's own block. */
+              const covered = foreignText(cmdBox, body, pre);
               return {
-                commandCopies: command.length, outputCopies: output.length, inPre: pre.contains(command[0] ?? null),
+                commandCopies: command.length, outputCopies: output.length, inPre: pre.contains(command[0] ?? null), covered,
                 cmdSize: cmdBox ? [Math.round(cmdBox.width), Math.round(cmdBox.height)] : null,
                 /* Two icons stacked in one block share a right edge. */
                 edgeDelta: cmdBox && outBox ? Math.round(Math.abs(cmdBox.right - outBox.right) * 10) / 10 : null,
@@ -50350,6 +50366,7 @@ describe("one set of hints and one row of controls: priority hints belong to the
             }, { command: t("tools.copyCommand"), output: t("tools.copyOutput"), stderr: t("tools.copyStderr") });
             readings[`${label}-copy`] = copy;
             if (copy.commandCopies !== 1 || !copy.inPre) failures.push(`${label}: the command's copy is not one control on the command's own line ${JSON.stringify(copy)}`);
+            if (copy.covered.length) failures.push(`${label}: the command's copy target covers text outside its command: ${copy.covered.join(" | ")}`);
             if (copy.outputCopies >= 1 && (copy.edgeDelta === null || copy.edgeDelta <= 1)) failures.push(`${label}: the command's copy and the output's share a right edge (${copy.edgeDelta}px apart), one column of two copy icons`);
             if (copy.dot && Math.abs(copy.dot.before - copy.dot.after) > 1) failures.push(`${label}: the dot sits ${copy.dot.before}px after the duration and ${copy.dot.after}px before the counter`);
             const body = page.locator(`.gsheet .pane[data-stage] button[aria-label="${t("tools.copyCommand")}"]`).first().locator("xpath=ancestor::div[contains(@class,'rounded-surface')][1]");
