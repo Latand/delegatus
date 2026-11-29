@@ -128,13 +128,10 @@ if (args[0] === "--namespace-guardian") {
   fs.chmodSync(directory, 0o700);
   const ledger = path.join(directory, "children.jsonl");
   fs.writeFileSync(ledger, "", { mode: 0o600 });
-  const budget = cpuWaitBudget(process.env);
-  const deadlineStartedAt = Date.now();
   const guardianOwner = captureProcessIdentity(process.pid);
-  const guardian = Bun.spawn([process.execPath, path.join(import.meta.dir, "test-child-guardian.ts"), ledger, JSON.stringify(guardianOwner),
-    JSON.stringify({ timeoutMs, cleanupGraceMs: 30_000, startedAt: deadlineStartedAt, waitDirectory: budget.directory })],
-  { stdin: "ignore", stdout: "ignore", stderr: "inherit" });
+  const guardian = Bun.spawn([process.execPath, path.join(import.meta.dir, "test-child-guardian.ts"), ledger, JSON.stringify(guardianOwner)], { stdin: "ignore", stdout: "ignore", stderr: "inherit" });
   guardian.unref();
+  const budget = cpuWaitBudget(process.env);
   delete budget.env.LLV_OWNED_RUN_COMPLETION_RECEIPT;
   delete budget.env.LLV_OWNED_RUN_COMPLETION_TOKEN;
   const slot = inheritedCpuSlot() ?? cpuSlotForOwner(captureProcessIdentity(process.pid));
@@ -187,7 +184,7 @@ if (args[0] === "--namespace-guardian") {
     if (refusal || !parentAlive()) cancel(refusal === "deadline" ? 124 : 137);
   }, 100);
   process.on("SIGTERM", () => cancel(143)); process.on("SIGINT", () => cancel(130, "SIGINT"));
-  const stopTimer = cpuBudgetTimer(timeoutMs, budget.elapsed, () => cancel(124), deadlineStartedAt);
+  const stopTimer = cpuBudgetTimer(timeoutMs, budget.elapsed, () => cancel(124));
   const code = await close;
   await cleanup;
   clearInterval(parentTimer); stopTimer(); budget.close();

@@ -1,22 +1,10 @@
 import fs from "node:fs";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { procBackend } from "../src/lib/proc";
-import { cpuBudgetTimer, cpuWaitElapsed } from "../src/lib/runtime/cpuAdmissionBudget";
 import { recordedSupervisorObligation, recordedSupervisorRefusal, supervisorCancellation, writeEnvelope } from "../src/lib/recordedChecks/wire";
 
-const [ledger, ownerJson, deadlineJson] = process.argv.slice(2);
+const [ledger, ownerJson] = process.argv.slice(2);
 const owner = JSON.parse(ownerJson!) as ProcessIdentity;
-const deadline = deadlineJson ? JSON.parse(deadlineJson) as {
-  timeoutMs: number; cleanupGraceMs: number; startedAt: number; waitDirectory: string;
-} : { timeoutMs: 15 * 60_000, cleanupGraceMs: 0, startedAt: Date.now(), waitDirectory: "" };
-if (!Number.isSafeInteger(deadline.timeoutMs) || deadline.timeoutMs < 1
-  || !Number.isSafeInteger(deadline.cleanupGraceMs) || deadline.cleanupGraceMs < 0
-  || !Number.isFinite(deadline.startedAt) || deadline.startedAt < 0
-  || typeof deadline.waitDirectory !== "string") {
-  throw new Error("owned test child guardian received an invalid execution deadline");
-}
-const guardianTimeoutMs = Math.min(Number.MAX_SAFE_INTEGER, deadline.timeoutMs + deadline.cleanupGraceMs);
-const waited = () => deadline.waitDirectory ? cpuWaitElapsed(deadline.waitDirectory) : 0;
 const recorded = recordedSupervisorObligation();
 const input = fs.openSync(ledger!, "r");
 const owned = new Map<string, ProcessIdentity>();
@@ -65,7 +53,7 @@ let interrupted = false;
 process.on("SIGTERM", () => { interrupted = true; });
 process.on("SIGINT", () => { interrupted = true; });
 let expired = false;
-const stopDeadline = cpuBudgetTimer(guardianTimeoutMs, waited, () => { expired = true; }, deadline.startedAt);
+const bound = setTimeout(() => { expired = true; }, 15 * 60 * 1000);
 try {
   while (!interrupted && !expired && !recordedSupervisorRefusal(recorded) && processIdentityStatus(owner) === "alive" && !procBackend.processExited(owner.pid) && !fs.existsSync(`${ledger}.done`)) {
     read(); await Bun.sleep(100);
@@ -90,4 +78,4 @@ try {
     writeEnvelope(`${ledger}.cleanup.json`, { owner, complete: true, cancellation });
   }
   process.exitCode = survivors.length || expired ? 1 : 0;
-} finally { stopDeadline(); fs.closeSync(input); }
+} finally { clearTimeout(bound); fs.closeSync(input); }
