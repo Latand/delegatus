@@ -173,8 +173,7 @@ export function reportCpuWait(env = process.env) {
 }
 
 /** Execution time excludes queue waits, without disabling finite deadlines. */
-export function cpuBudgetTimer(timeoutMs: number, waited: () => number, expire: () => void): () => void {
-  const start = Date.now();
+export function cpuBudgetTimer(timeoutMs: number, waited: () => number, expire: () => void, start = Date.now()): () => void {
   let timer: ReturnType<typeof setTimeout>;
   const check = () => {
     let waitedMs = 0;

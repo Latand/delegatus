@@ -150,3 +150,59 @@ fs.readFileSync = function(file, ...args) {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test.skipIf(process.platform !== "linux")("guardian follows the owner deadline across admission waits, then expires and cleans its worker", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-deadline-wait-"));
+  const ledger = path.join(root, "children.jsonl"), waitDirectory = path.join(root, "waits");
+  fs.mkdirSync(waitDirectory);
+  const worker = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
+  const identity = captureProcessIdentity(worker.pid!);
+  const waitRecord = path.join(waitDirectory, "admission.json");
+  const start = Date.now();
+  fs.writeFileSync(ledger, JSON.stringify(identity) + "\n");
+  fs.writeFileSync(waitRecord, JSON.stringify({ start, end: start }));
+  const monitor = spawn(process.execPath, [guardian, ledger, JSON.stringify(captureProcessIdentity(process.pid)),
+    JSON.stringify({ timeoutMs: 500, cleanupGraceMs: 100, startedAt: start, waitDirectory })], { stdio: ["ignore", "ignore", "pipe"] });
+  let diagnostic = ""; monitor.stderr!.on("data", value => { diagnostic += String(value); });
+  const closed = new Promise<number | null>(resolve => monitor.once("close", resolve));
+  const heartbeat = setInterval(() => fs.writeFileSync(waitRecord, JSON.stringify({ start, end: Date.now() })), 20);
+  try {
+    await Bun.sleep(800);
+    expect(monitor.exitCode, diagnostic).toBeNull();
+    expect(processIdentityStatus(identity)).toBe("alive");
+    clearInterval(heartbeat);
+    fs.writeFileSync(waitRecord, JSON.stringify({ start, end: Date.now() }));
+    expect(await closed, diagnostic).toBe(1);
+    expect(processIdentityStatus(identity)).toBe("dead");
+  } finally {
+    clearInterval(heartbeat);
+    await stopFixtureProcess(monitor); await stopFixtureProcess(worker);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 8_000);
+
+test.skipIf(process.platform !== "linux")("guardian keeps a long owner deadline within Bun timer limits and cleans on owner exit", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-owner-exit-"));
+  const ledger = path.join(root, "children.jsonl");
+  const owner = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
+  const ownerIdentity = captureProcessIdentity(owner.pid!);
+  const worker = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
+  const identity = captureProcessIdentity(worker.pid!);
+  fs.writeFileSync(ledger, JSON.stringify(identity) + "\n");
+  const monitor = spawn(process.execPath, [guardian, ledger, JSON.stringify(ownerIdentity),
+    JSON.stringify({ timeoutMs: 2_147_483_648, cleanupGraceMs: 30_000, startedAt: Date.now(), waitDirectory: "" })],
+  { stdio: ["ignore", "ignore", "pipe"] });
+  let diagnostic = ""; monitor.stderr!.on("data", value => { diagnostic += String(value); });
+  const closed = new Promise<number | null>(resolve => monitor.once("close", resolve));
+  try {
+    await Bun.sleep(200);
+    expect(monitor.exitCode, diagnostic).toBeNull();
+    expect(processIdentityStatus(identity)).toBe("alive");
+    await stopFixtureProcess(owner);
+    expect(await closed, diagnostic).toBe(1);
+    expect(processIdentityStatus(identity)).toBe("dead");
+  } finally {
+    await stopFixtureProcess(monitor); await stopFixtureProcess(owner); await stopFixtureProcess(worker);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 8_000);
