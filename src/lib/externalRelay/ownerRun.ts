@@ -719,8 +719,13 @@ export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickS
     && (promptPending || !!receipt && !["completed", "failed", "conflicted"].includes(receipt.state));
   // A fresh idle projection can precede the final transcript record. Never
   // turn that partial observation into the owner's fallback answer.
-  if (observed.state === "ended" && observed.finalText === null && !observed.turnError)
-    return { ...observed, state: "running", firstMessagePending: firstMessageAdmissionPending(), failure: undefined };
+  if (observed.state === "ended" && observed.finalText === null && !observed.turnError) {
+    const terminalEvidence = observed.completedAt && receipt?.state === "completed"
+      && observed.conversationId === receipt.conversationId
+      ? await readOwnerTurnTranscriptTerminal(observed.conversationId, receipt.conversationId, run.launchedAt ?? run.claimedAt, sources)
+      : false;
+    if (!terminalEvidence) return { ...observed, state: "running", firstMessagePending: firstMessageAdmissionPending(), failure: undefined };
+  }
   if (arrived && observed.state !== "ended" && observed.failure?.kind !== "host-died") {
     const live = (await sources.liveness({ conversationId: receipt!.conversationId, stallAfterMs: 30 * 60_000, limit: 1 }))[0];
     arrived = proofCurrent();
@@ -828,16 +833,22 @@ export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: P
   const root = conversation.engine === "claude" ? "claude-projects" : "codex-sessions";
   const transcript = await readDeliveredTurn(generation.path, stat.size, root, conversation.engine, Date.parse(sent.acceptedAt ?? run.claimedAt));
   if (transcript.error) return { state: "failed", conversationId: id, turnError: scrubOwnerOutput(transcript.error) };
-  if (!transcript.assistant)
-    return { state: "running", firstMessagePending: false };
-  const finalText = scrubOwnerOutput(transcript.assistant.text);
-  return { state: "ended", conversationId: id, finalText, ...(finalText !== transcript.assistant.text ? { finalTextChanged: true } : {}), firstMessagePending: false };
+  if (!transcript.reply)
+    return transcript.terminal ? { state: "ended", conversationId: id, finalText: null, firstMessagePending: false }
+      : { state: "running", firstMessagePending: false };
+  const finalText = scrubOwnerOutput(transcript.reply.text);
+  return { state: "ended", conversationId: id, finalText, ...(finalText !== transcript.reply.text ? { finalTextChanged: true } : {}), firstMessagePending: false };
 }
 
 const OWNER_TURN_SCAN_LIMIT = 64 * 1024 * 1024;
 const OWNER_TURN_SCAN_CHUNK = 64 * 1024;
 const OWNER_TRANSCRIPT_RECORD_LIMIT = 1024 * 1024;
-async function readDeliveredTurn(file: string, size: number, root: "claude-projects" | "codex-sessions", engine: string, sentAt: number) {
+type DeliveredTurnRead = {
+  reply: { text: string; ts: number } | null;
+  error: string | null;
+  terminal: boolean;
+};
+async function readDeliveredTurn(file: string, size: number, root: "claude-projects" | "codex-sessions", engine: string, sentAt: number): Promise<DeliveredTurnRead> {
   const fd = await fs.promises.open(file, "r");
   let position = size;
   let partial = Buffer.alloc(0);
@@ -881,14 +892,37 @@ async function readDeliveredTurn(file: string, size: number, root: "claude-proje
           : payload?.type === "user_message" || payload?.type === "message" && payload.role === "user";
         if (!user) continue;
         const userAt = Date.parse(String(row.timestamp ?? ""));
-        if (!Number.isFinite(userAt) || userAt < sentAt) return { assistant: null, error: null };
-        if (!assistant) return { assistant: null, error: null };
+        if (!Number.isFinite(userAt) || userAt < sentAt) return { reply: null, error: null, terminal: false };
+        if (!assistant) {
+          const terminal = engine === "codex" && reverseRecords.some(record => {
+            const timestamp = Date.parse(String(record.timestamp ?? ""));
+            return record.payload && typeof record.payload === "object"
+              && (record.payload as Record<string, unknown>).type === "task_complete"
+              && Number.isFinite(timestamp) && timestamp >= userAt;
+          });
+          return { reply: null, error: null, terminal };
+        }
         const chronological = reverseRecords.reverse();
-        return { assistant, error: transcriptErrorFromRecords(chronological, engine) };
+        return { reply: assistant, error: transcriptErrorFromRecords(chronological, engine), terminal: false };
       }
     }
-    return { assistant: null, error: null };
+    return { reply: null, error: null, terminal: false };
   } finally { await fd.close(); }
+}
+
+async function readOwnerTurnTranscriptTerminal(conversationId: string | undefined, expectedConversationId: string,
+  startedAt: string, sources: Pick<SeatTickSources, "registry">): Promise<boolean> {
+  if (conversationId !== expectedConversationId) return false;
+  const conversation = sources.registry().conversation(expectedConversationId as `conversation_${string}`);
+  const generation = conversation?.generations.at(-1);
+  if (!conversation || !generation || conversation.engine !== "codex") return false;
+  try {
+    const stat = await fs.promises.stat(generation.path);
+    const turn = await readDeliveredTurn(generation.path, stat.size, "codex-sessions", conversation.engine, Date.parse(startedAt));
+    return !turn.reply && !turn.error && turn.terminal === true;
+  } catch {
+    return false;
+  }
 }
 
 const globalOwner = globalThis as typeof globalThis & {

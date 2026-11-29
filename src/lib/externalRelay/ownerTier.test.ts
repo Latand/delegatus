@@ -621,6 +621,13 @@ test("continuation observation waits for an assistant after the delivered user",
       { timestamp: at, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "new request" }] } } ];
     fs.writeFileSync(transcript, records.map(r => JSON.stringify(r)).join("\n") + "\n");
     expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "running" });
+    fs.writeFileSync(transcript, [
+      { timestamp: at, payload: { type: "user_message", message: "new request" } },
+      { timestamp: "2026-10-17T12:00:01Z", payload: { type: "task_complete" } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({
+      state: "ended", conversationId: id, finalText: null, firstMessagePending: false,
+    });
     fs.appendFileSync(transcript, Array.from({ length: 144 }, (_, index) => JSON.stringify({ timestamp: `2026-10-17T12:00:00.${String(index).padStart(3, "0")}Z`,
       payload: { type: "tool_output", message: "x".repeat(64 * 1024) } })).join("\n") + "\n");
     fs.appendFileSync(transcript, JSON.stringify({ timestamp: "2026-10-17T12:00:01Z", payload: { type: "agent_message", message: "  😀 New answer  " } }) + "\n");
