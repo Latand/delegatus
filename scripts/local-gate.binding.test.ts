@@ -64,7 +64,7 @@ test("receipt component hashes round trip and malformed component records refuse
   }
   const refused = path.join(f.dir, ".git", "invalid-receipt.json");
   expect(() => writePublicationCheckReceipt(refused, binding, "a".repeat(64), { head: "unhashed value" })).toThrow("components are invalid");
-  const large = Object.fromEntries(Array.from({ length: 80 }, (_, index) => [`component ${String.fromCharCode(97 + Math.floor(index / 26), 97 + index % 26)}`, "b".repeat(64)]));
+  const large = Object.fromEntries(Array.from({ length: 240 }, (_, index) => [`component ${String.fromCharCode(97 + Math.floor(index / 26), 97 + index % 26)}`, "b".repeat(64)]));
   expect(() => writePublicationCheckReceipt(refused, binding, "a".repeat(64), large)).toThrow("size limit");
   expect(fs.existsSync(refused)).toBeFalse();
 });

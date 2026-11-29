@@ -19,14 +19,12 @@ test("a head-only signature that passes in complete paired confirmation is class
   }
 });
 
-test("a complete base confirmation matches assertion identity across diagnostics", async () => {
+test("a mixed base confirmation with changed diagnostics stays blocking without registration evidence", async () => {
   const matching = { ...assertion, provenance: "Error: shared failure" };
   const candidate = { ...matching, provenance: "RangeError: candidate fault" };
-  const unrelated = { ...matching, provenance: "TypeError: unrelated base fault" };
-  const result = await confirmFailures(green, run([matching]), side => side === "base"
-    ? run([matching, unrelated]) : run([candidate]));
-  expect(result.introduced).toEqual([]);
-  expect(result.preexisting).toEqual([matching]);
+  const result = await confirmFailures(run([matching], [assertion]), run([candidate]));
+  expect(result.introduced).toEqual([candidate]);
+  expect(result.preexisting).toEqual([]);
 });
 
 test.each(["base", "head", "both", "neither"] as const)("paired workers overlap and retain refusals when %s sides exhaust their budget", async budgetSide => {
