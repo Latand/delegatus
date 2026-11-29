@@ -2,7 +2,6 @@ import fs from "node:fs";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { procBackend } from "../src/lib/proc";
 import { recordedSupervisorObligation, recordedSupervisorRefusal, supervisorCancellation, writeEnvelope } from "../src/lib/recordedChecks/wire";
-import { portableTestGuardianTimeoutMs } from "../src/lib/testing/portableTestAdmission";
 
 const [ledger, ownerJson] = process.argv.slice(2);
 const owner = JSON.parse(ownerJson!) as ProcessIdentity;
@@ -54,7 +53,7 @@ let interrupted = false;
 process.on("SIGTERM", () => { interrupted = true; });
 process.on("SIGINT", () => { interrupted = true; });
 let expired = false;
-const bound = setTimeout(() => { expired = true; }, portableTestGuardianTimeoutMs(process.env.LLV_OWNED_RUN_TIMEOUT_MS));
+const bound = setTimeout(() => { expired = true; }, 15 * 60 * 1000);
 try {
   while (!interrupted && !expired && !recordedSupervisorRefusal(recorded) && processIdentityStatus(owner) === "alive" && !procBackend.processExited(owner.pid) && !fs.existsSync(`${ledger}.done`)) {
     read(); await Bun.sleep(100);

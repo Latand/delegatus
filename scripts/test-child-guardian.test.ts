@@ -5,16 +5,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
 import { signalFixtureIdentity, stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
-import { portableTestGuardianTimeoutMs } from "../src/lib/testing/portableTestAdmission";
 
 const guardian = path.join(import.meta.dir, "test-child-guardian.ts");
-
-test("portable guardian timeout follows the owning command bound", () => {
-  expect(portableTestGuardianTimeoutMs(undefined)).toBe(15 * 60_000 + 30_000);
-  expect(portableTestGuardianTimeoutMs("1800000")).toBe(30 * 60_000 + 30_000);
-  expect(portableTestGuardianTimeoutMs("invalid")).toBe(15 * 60_000 + 30_000);
-});
-
 async function until(check: () => boolean) {
   const deadline = performance.now() + 5_000;
   while (!check()) {

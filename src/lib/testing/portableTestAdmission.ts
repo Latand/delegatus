@@ -10,15 +10,3 @@ export function admitPortableTestRunner(
   warn(`owned test runner: portable cleanup on ${platform} is best effort; a detached descendant can escape between guardian polls`);
   env.LLV_PORTABLE_TEST_WARNING_SHOWN = "1";
 }
-
-/** Keep the portable child guardian alive through its owner's configured
- * command bound, then leave time for the owner to write its final ledger. */
-export function portableTestGuardianTimeoutMs(
-  configuredTimeout: string | undefined,
-  defaultTimeoutMs = 15 * 60_000,
-  cleanupMarginMs = 30_000,
-): number {
-  const parsed = configuredTimeout === undefined ? defaultTimeoutMs : Number(configuredTimeout);
-  const ownerTimeoutMs = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : defaultTimeoutMs;
-  return ownerTimeoutMs + cleanupMarginMs;
-}
