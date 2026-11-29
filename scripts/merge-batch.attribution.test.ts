@@ -33,10 +33,15 @@ test("PR removal keeps the reviewed regression test when its author is healthy",
   const state = await batch.gate();
   expect(state.rows.map((row) => row.status)).toEqual(["clean", "clean"]);
   expect(state.gated).toBeNull();
+  expect(state.attributionLog).toEqual([expect.objectContaining({
+    test: expect.objectContaining({ file: "adder.test.ts", name: "adds" }),
+    prs: [12],
+    removals: expect.arrayContaining([expect.objectContaining({ removed: [12], outcome: "pass" })]),
+  })]);
   expect(existsSync(join(state.work, "adder.test.ts"))).toBe(true);
   expect(git(state.work, ["show", `${state.tip}:adder.js`])).toContain("a - b");
   expect(built.gated).toBeNull();
-});
+}, 30_000);
 
 for (const mode of ["new file", "added case"] as const) {
   test(`a member's failing ${mode} is omitted and the remainder passes the real attribution gate`, async () => {
