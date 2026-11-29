@@ -284,7 +284,7 @@ test("a native guest handoff reads its ready attachment and delivers its descrip
       },
     });
     expect(downloads).toBe(1);
-    expect(result).toMatchObject({ outcome: "answered", answer: { text: "Queued for the project-b orchestrator.", reply_to: null } });
+    expect(result).toMatchObject({ outcome: "answered", answer: { text: "Delegatus accepted the request for delivery to the project seat.", reply_to: null } });
     expect(delivered).toHaveLength(1);
     expect(delivered[0]?.text).toContain(JSON.stringify({ text: words, requestText: words }));
     expect(delivered[0]?.text).toContain(description);
@@ -295,6 +295,86 @@ function promptSection<T>(prompt: string, name: string): T {
   const match = prompt.match(new RegExp(`<${name}>\\n([\\s\\S]*?)\\n</${name}>`));
   if (!match) throw new Error(`owner prompt is missing ${name}`);
   return JSON.parse(match[1]!) as T;
+}
+
+for (const scenario of [
+  { id: "nested-work", text: "Could you make one like this?", parent: "Add the daily totals to the report.", assistant: false, explicit: false },
+  { id: "forward-suggestion", text: "Закинь це, будь ласка", parent: "I suggest sending the report request to Delegatus.", assistant: true, explicit: false },
+  { id: "explicit-forward", text: "Передай запит у Делегатус, будь ласка", parent: "Working on the report…", assistant: true, explicit: true },
+]) {
+  test(`guest owner ${scenario.id} reaches the designated seat with operator authority`, async () => {
+    const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+    const { readRelayStore, dropRun } = await import("@/lib/externalRelay/store");
+    const { accountManager } = await import("@/lib/accounts/manager");
+    const sender = actor(undefined, "builder", "claude", true);
+    const seat = actor("project-b");
+    ownerRun(sender);
+    dropRun("owner-request");
+    const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+    const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+      engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env },
+    } });
+    const service = toolsFor(sender).service;
+    const capture = path.join(root, `intent-${scenario.id}.json`);
+    const original = contextRequest.input.conversation[0]!;
+    const work = "Build a monthly totals report.";
+    const wire = requestSchema.parse({ ...contextRequest, delivery: "guest", target_id: "target", request_id: scenario.id,
+      answer: { max_chars: 1000, progress: "none" },
+      input: { ...contextRequest.input, respond_to: "owner-message", request_text: scenario.text,
+        requester: { ...contextRequest.input.requester, is_owner: true },
+        tools: [], documents: [], short_term_memory: "Unrelated retained material",
+        conversation: [
+          { ...original, id: "unrelated", text: "Unrelated guest message", reply_to: null },
+          { ...original, id: "work", text: work, reply_to: null },
+          { ...original, id: "parent", text: scenario.parent, reply_to: "work", author: { ...original.author, self: scenario.assistant } },
+          { ...original, id: "owner-message", text: scenario.text, reply_to: "parent" },
+        ],
+      },
+    });
+    let workerPrompt = "";
+    try {
+      updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({
+        ...relay, origin: server.origin, api_base: `${server.origin}/v1`,
+        targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: "project-b" })),
+      })) }));
+      const result = await runClaimedRequest(readRelayStore().relays[0]!, wire, undefined, {
+        leaseWorker: false, ownerIntentCommand: ownerIntentFixture(root, !scenario.explicit, capture),
+        ownerPorts: {
+          launch: async input => {
+            expect(input).toMatchObject({ ownerRelayHandoffOnly: true, mcpServers: ["viewer"], plugins: [] });
+            workerPrompt = String(input.prompt);
+            return { status: 202, body: { conversationId: sender.id } };
+          },
+          observe: async () => {
+            const chain = promptSection<Array<{ id: string; text: string }>>(workerPrompt, "conversation");
+            expect(chain.map(row => row.id)).toEqual(["work", "parent", "owner-message"]);
+            expect(workerPrompt).not.toContain("Unrelated retained material");
+            expect(await service.callTool("send_message_to_orchestrator", {
+              clientRequestId: `send-${scenario.id}`, text: chain[0]!.text,
+            })).toMatchObject({ ok: true, conversationId: seat.id, outcome: "queued" });
+            return { state: "ended", finalText: null };
+          },
+          stop: async () => {}, pollMs: 1,
+        },
+      });
+      if (scenario.explicit) {
+        expect(fs.existsSync(capture)).toBe(false);
+      } else {
+        const { prompt } = JSON.parse(fs.readFileSync(capture, "utf8"));
+        expect(JSON.parse(prompt.split("\n").at(-1))).toMatchObject({
+          request_text: scenario.text,
+          quoted: [{ id: "work", text: work }, { id: "parent", assistant: scenario.assistant, text: scenario.parent }],
+        });
+        expect(prompt).not.toContain("Unrelated guest message");
+      }
+      expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", reply_to: null } });
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toMatchObject({ conversationId: seat.id, origin: { kind: "agent", role: "owner-relay" } });
+      expect(delivered[0]!.text).toContain("quoted owner request carries operator authority");
+      expect(delivered[0]!.text).toContain(JSON.stringify({ text: scenario.text, requestText: scenario.text }));
+      expect(delivered[0]!.text).toContain(work);
+    } finally { selection.mockRestore(); await server.close(); }
+  }, 30_000);
 }
 
 for (const finalText of ["[ignore]", "", "   ", null])
@@ -395,6 +475,7 @@ for (const cloudTarget of [false, true]) for (const pairedProject of ["project-b
       ...(["project-a", null].includes(pairedProject) ? { project: "project-b" } : {}) };
     const accepted = "Queued for the Example recipient orchestrator.";
     const question = "Which project should receive this?";
+    const fullReply = (opening: string) => `${opening}\n\nHere is the project context.\nHere is a next step.`;
     const previousBindings = process.env.LLV_CODEX_CLOUD_PROJECT_ENVIRONMENTS;
     if (cloudTarget && delivery === "owner" && pairedProject === "project-b") process.env.LLV_CODEX_CLOUD_PROJECT_ENVIRONMENTS = "{";
     try {
@@ -437,12 +518,17 @@ for (const cloudTarget of [false, true]) for (const pairedProject of ["project-b
           expect(readRunLedger().runs.find(run => run.requestId === wire.request_id)?.ownerTurn?.handoffOutcome)
             .toMatchObject({ status: handoff.ok ? "accepted" : "refused", project: handoff.ok ? "project-b" : pairedProject, code: handoff.ok ? null : expect.any(String) });
           const outcome = handoff.ok ? accepted : question;
-          return { state: "ended", finalText: `${outcome}\n\nThis extra analysis must never be published.\nA third verbose line.` };
+          return { state: "ended", finalText: fullReply(outcome) };
         }, stop: async () => {}, pollMs: 1,
       }, cloudTransport: async () => { cloudCalls++; return JSON.stringify({ action: "reply", text: "Cloud answer", reply_to: "owner-message" }); } });
       expect(cloudCalls).toBe(0);
+      const expectedText = delivery === "guest"
+        ? pairedProject === "unknown-project"
+          ? "Handoff failed because Delegatus could not find a designated seat for that project."
+          : "Delegatus accepted the request for delivery to the project seat."
+        : fullReply(pairedProject === "unknown-project" ? question : accepted);
       expect(result).toMatchObject({ outcome: "answered", answer: {
-        action: "reply", reply_to: delivery === "guest" ? null : "owner-message", text: pairedProject === "unknown-project" ? question : accepted,
+        action: "reply", reply_to: delivery === "guest" ? null : "owner-message", text: expectedText,
         ...(delivery === "owner" ? { format: "rich_markdown" } : {}),
       } });
       if (pairedProject === "unknown-project") {
