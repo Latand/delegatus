@@ -444,7 +444,7 @@ export function ownerFailureCustody(request: ExternalRelayRequest, owner: OwnerI
 export interface OwnerRunPorts {
   launch(body: Record<string, unknown>, authorize?: () => void): Promise<ReportSpawnResult>;
   continue?(run: OwnerSpawnedTurn, prompt: string, target: RelayTargetSettings, authorize: () => void, repositoryBound?: boolean): Promise<StructuredMessageResult | null>;
-  observe(run: OwnerSpawnedTurn, progressSteps?: boolean): Promise<OwnerTurnObservation>;
+  observe(run: OwnerSpawnedTurn, progressSteps?: boolean, allowSilentTerminal?: boolean): Promise<OwnerTurnObservation>;
   stop(conversationId: string, action: "interrupt" | "kill", clientAttemptId?: string, cutoff?: RunRecord): Promise<void>;
   /** Proof from durable registry evidence that this launch or continuation never executed. */
   noExecution?(run: RunRecord): Promise<boolean>;
@@ -531,11 +531,11 @@ export async function sendOwnerContinuation(run: OwnerSpawnedTurn, prompt: strin
 const productionPorts: OwnerRunPorts = {
   launch: (body, authorize) => launchAutonomousConversation(body, authorize, { structured: true }),
   continue: sendOwnerContinuation,
-  async observe(run, progressSteps) {
+  async observe(run, progressSteps, allowSilentTerminal) {
     const { defaultSeatTickSources } = await import("@/lib/monitor/seatTickSources");
     const sources = defaultSeatTickSources();
-    if (!run.continuation) return observeOwnerTurn(run, sources, progressSteps);
-    const observed = await observeOwnerContinuation(run, sources);
+    if (!run.continuation) return observeOwnerTurn(run, sources, progressSteps, allowSilentTerminal);
+    const observed = await observeOwnerContinuation(run, sources, undefined, allowSilentTerminal);
     if (progressSteps && run.conversationId) Object.assign(observed, readOwnerStepObservation(sources.registry(), run.conversationId));
     return observed;
   },
@@ -674,7 +674,8 @@ export function ownerStopRetryDelayMs(baseMs: number, failures: number): number 
   return Math.min(baseMs * 2 ** Math.min(failures, 6), baseMs * OWNER_STOP_RETRY_BACKOFF_CAP);
 }
 const OWNER_STOP_LEDGER_WAIT_MS = 0;
-export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickSources, "registry" | "liveness" | "now">, progressSteps = false): Promise<OwnerTurnObservation> {
+export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickSources, "registry" | "liveness" | "now">, progressSteps = false,
+  allowSilentTerminal = true): Promise<OwnerTurnObservation> {
   let finalTextChanged = false;
   const finalMessage = (child: string) => spawnNoticeFinalMessage(child, text => {
     const clean = scrubOwnerOutput(text); finalTextChanged ||= clean !== text; return clean;
@@ -722,7 +723,7 @@ export async function observeOwnerTurn(run: SpawnedTurn, sources: Pick<SeatTickS
   if (observed.state === "ended" && observed.finalText === null && !observed.turnError) {
     const terminalEvidence = observed.completedAt && receipt?.state === "completed"
       && observed.conversationId === receipt.conversationId
-      ? await readOwnerTurnTranscriptTerminal(observed.conversationId, receipt.conversationId, run.launchedAt ?? run.claimedAt, sources)
+      ? allowSilentTerminal && await readOwnerTurnTranscriptTerminal(observed.conversationId, receipt.conversationId, run.launchedAt ?? run.claimedAt, sources)
       : false;
     if (!terminalEvidence) return { ...observed, state: "running", firstMessagePending: firstMessageAdmissionPending(), failure: undefined };
   }
@@ -814,7 +815,7 @@ export async function settleOwnerContinuation(operationId: string, conversationI
 export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: Pick<SeatTickSources, "registry" | "liveness" | "now">,
   receipt: (operationId: string) => Promise<Pick<SendReceipt, "state" | "acceptedAt" | "settledAt" | "conversationId"> & Partial<Pick<SendReceipt, "reason" | "primaryFailure">> | null> = async operationId => {
     const { resolveSendReceipt } = await import("@/lib/runtime/sendSettlement"); return resolveSendReceipt(operationId);
-  }): Promise<OwnerTurnObservation> {
+  }, allowSilentTerminal = true): Promise<OwnerTurnObservation> {
   const id = run.conversationId!;
   const sent = await receipt(run.continuation!.operationId);
   if (sent?.state === "failed" && sent.conversationId === id) return { state: "failed", conversationId: id, deliveryFailure: true,
@@ -833,9 +834,17 @@ export async function observeOwnerContinuation(run: OwnerSpawnedTurn, sources: P
   const root = conversation.engine === "claude" ? "claude-projects" : "codex-sessions";
   const transcript = await readDeliveredTurn(generation.path, stat.size, root, conversation.engine, Date.parse(sent.acceptedAt ?? run.claimedAt));
   if (transcript.error) return { state: "failed", conversationId: id, turnError: scrubOwnerOutput(transcript.error) };
-  if (!transcript.reply)
-    return transcript.terminal ? { state: "ended", conversationId: id, finalText: null, firstMessagePending: false }
-      : { state: "running", firstMessagePending: false };
+  if (!transcript.reply) {
+    if (!transcript.terminal || !allowSilentTerminal) return { state: "running", firstMessagePending: false };
+    const currentReceipt = await receipt(run.continuation!.operationId);
+    const currentConversation = sources.registry().conversation(id as `conversation_${string}`);
+    const currentGeneration = currentConversation?.generations.at(-1);
+    if (currentReceipt?.state !== "delivered" || currentReceipt.conversationId !== id
+      || currentReceipt.acceptedAt !== sent.acceptedAt || currentConversation?.engine !== conversation.engine
+      || currentGeneration?.id !== generation.id || currentGeneration.path !== generation.path)
+      return { state: "running", firstMessagePending: false };
+    return { state: "ended", conversationId: id, finalText: null, firstMessagePending: false };
+  }
   const finalText = scrubOwnerOutput(transcript.reply.text);
   return { state: "ended", conversationId: id, finalText, ...(finalText !== transcript.reply.text ? { finalTextChanged: true } : {}), firstMessagePending: false };
 }
@@ -856,6 +865,7 @@ async function readDeliveredTurn(file: string, size: number, root: "claude-proje
   let scanned = 0;
   let assistant: { text: string; ts: number } | null = null;
   const reverseRecords: Record<string, unknown>[] = [];
+  let silentUserAt: number | null = null;
   try {
     while (position > 0 && scanned < OWNER_TURN_SCAN_LIMIT) {
       const length = Math.min(OWNER_TURN_SCAN_CHUNK, position, OWNER_TURN_SCAN_LIMIT - scanned);
@@ -887,6 +897,22 @@ async function readDeliveredTurn(file: string, size: number, root: "claude-proje
           if (candidate?.text.trim()) assistant = candidate;
         }
         const payload = row.payload as Record<string, unknown> | undefined;
+        if (silentUserAt !== null && engine === "codex" && payload?.type === "task_started") {
+          const startAt = Date.parse(String(row.timestamp ?? ""));
+          if (!Number.isFinite(startAt) || startAt < sentAt || startAt > silentUserAt) return { reply: null, error: null, terminal: false };
+          const turnId = typeof payload.turn_id === "string" ? payload.turn_id : null;
+          const afterPrompt = reverseRecords.filter(record => record !== row);
+          const terminal = !!turnId && !afterPrompt.some(record => {
+            const after = record.payload as Record<string, unknown> | undefined;
+            return after?.type === "task_started";
+          }) && afterPrompt.some(record => {
+            const after = record.payload as Record<string, unknown> | undefined;
+            const timestamp = Date.parse(String(record.timestamp ?? ""));
+            return after?.type === "task_complete" && Number.isFinite(timestamp) && timestamp >= silentUserAt!
+              && (after.turn_id === undefined || after.turn_id === turnId);
+          });
+          return { reply: null, error: null, terminal };
+        }
         const user = engine === "claude"
           ? row.type === "user" && !(row.message as { content?: { type?: string }[] } | undefined)?.content?.some?.(part => part.type === "tool_result")
           : payload?.type === "user_message" || payload?.type === "message" && payload.role === "user";
@@ -894,13 +920,17 @@ async function readDeliveredTurn(file: string, size: number, root: "claude-proje
         const userAt = Date.parse(String(row.timestamp ?? ""));
         if (!Number.isFinite(userAt) || userAt < sentAt) return { reply: null, error: null, terminal: false };
         if (!assistant) {
-          const terminal = engine === "codex" && reverseRecords.some(record => {
-            const timestamp = Date.parse(String(record.timestamp ?? ""));
-            return record.payload && typeof record.payload === "object"
-              && (record.payload as Record<string, unknown>).type === "task_complete"
-              && Number.isFinite(timestamp) && timestamp >= userAt;
-          });
-          return { reply: null, error: null, terminal };
+          silentUserAt = userAt;
+          if (engine === "claude") {
+            const terminal = reverseRecords.some(record => {
+              const timestamp = Date.parse(String(record.timestamp ?? ""));
+              const message = record.message as Record<string, unknown> | undefined;
+              return record.type === "assistant" && message?.stop_reason === "end_turn"
+                && Number.isFinite(timestamp) && timestamp >= userAt;
+            });
+            return { reply: null, error: null, terminal };
+          }
+          continue;
         }
         const chronological = reverseRecords.reverse();
         return { reply: assistant, error: transcriptErrorFromRecords(chronological, engine), terminal: false };
@@ -915,11 +945,15 @@ async function readOwnerTurnTranscriptTerminal(conversationId: string | undefine
   if (conversationId !== expectedConversationId) return false;
   const conversation = sources.registry().conversation(expectedConversationId as `conversation_${string}`);
   const generation = conversation?.generations.at(-1);
-  if (!conversation || !generation || conversation.engine !== "codex") return false;
+  if (!conversation || !generation || conversation.engine !== "codex" && conversation.engine !== "claude") return false;
   try {
     const stat = await fs.promises.stat(generation.path);
-    const turn = await readDeliveredTurn(generation.path, stat.size, "codex-sessions", conversation.engine, Date.parse(startedAt));
-    return !turn.reply && !turn.error && turn.terminal === true;
+    const root = conversation.engine === "claude" ? "claude-projects" : "codex-sessions";
+    const turn = await readDeliveredTurn(generation.path, stat.size, root, conversation.engine, Date.parse(startedAt));
+    const current = sources.registry().conversation(expectedConversationId as `conversation_${string}`);
+    const currentGeneration = current?.generations.at(-1);
+    return !turn.reply && !turn.error && turn.terminal === true && current?.engine === conversation.engine
+      && currentGeneration?.id === generation.id && currentGeneration.path === generation.path;
   } catch {
     return false;
   }
@@ -1481,7 +1515,12 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
         stopped = input.continuation ? "interrupt" : "kill"; cancelStatus = "failed"; persistStop(); await applyStop(); return;
       }
       while (!settled && !stopped) {
-        const observed = await withViewerOperation("relay.owner-turn.observe", () => ports.observe(turn, !!input.onProgress));
+        const rawObserved = await withViewerOperation("relay.owner-turn.observe", () => ports.observe(turn, !!input.onProgress,
+            input.request.delivery !== "guest"));
+        const observed = input.request.delivery === "guest" && rawObserved.state === "ended"
+          && rawObserved.finalText === null && !rawObserved.turnError
+          ? { ...rawObserved, state: "running" as const }
+          : rawObserved;
         if (settled || stopped) break;
         authorize();
         if (observed.state === "failed" || observed.turnError) {
@@ -1505,7 +1544,8 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
           const text = parts?.text ?? observed.finalText ?? null;
           const handoffControl = input.conciseAfterHandoff?.() ?? false;
           const answer = ownerAnswer(text, input.request, input.owner, input.credentials, handoffControl);
-          const handoffAccepted = !answer && !text?.trim() && handoffControl && input.request.delivery !== "guest" && !!custody
+          const handoffAccepted = !answer && !text?.trim() && handoffControl && input.request.delivery !== "guest"
+            && input.owner.entry?.tier === "owner" && !!custody
             && ownerRelayHandoffOutcome(custody.relayId, custody.targetId, input.request.request_id)?.status === "accepted";
           finish("done", !answer || answer.action === "ignore" ? ownerMissingOutcomeAnswer(input.request, input.owner, handoffAccepted) : answer);
           break;

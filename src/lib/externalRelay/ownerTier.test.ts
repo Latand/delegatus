@@ -238,9 +238,40 @@ test("fresh owner observation waits for a prompt-bound terminal record before se
     liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
   const turn = { clientAttemptId: "relay-owner-silent-terminal-fixture", claimedAt: startedAt, launchedAt: startedAt };
   try {
-    fs.writeFileSync(transcript, JSON.stringify({ timestamp: startedAt, type: "event_msg", payload: { type: "user_message", message: "owner prompt" } }) + "\n");
+    fs.writeFileSync(transcript, [
+      { timestamp: startedAt, type: "event_msg", payload: { type: "task_started", turn_id: "turn-owner-A" } },
+      { timestamp: startedAt, type: "event_msg", payload: { type: "user_message", message: "owner prompt" } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
     expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "running", firstMessagePending: false });
-    fs.appendFileSync(transcript, JSON.stringify({ timestamp: completedAt, type: "event_msg", payload: { type: "task_complete" } }) + "\n");
+    fs.appendFileSync(transcript, JSON.stringify({ timestamp: completedAt, type: "event_msg", payload: { type: "task_complete", turn_id: "turn-owner-B" } }) + "\n");
+    expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "running", firstMessagePending: false });
+    fs.appendFileSync(transcript, JSON.stringify({ timestamp: completedAt, type: "event_msg", payload: { type: "task_complete", turn_id: "turn-owner-A" } }) + "\n");
+    expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "ended", finalText: null, firstMessagePending: false });
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); reader.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fresh Claude owner observation accepts a textless end_turn after its delivered prompt", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-claude-silent-terminal-"));
+  const transcript = path.join(root, "transcript.jsonl");
+  const id = "conversation_claude_silent_terminal";
+  const startedAt = "2026-10-17T12:00:00Z";
+  const completedAt = "2026-10-17T12:00:02Z";
+  const registry = agentRegistry();
+  const reader = spyOn(registry, "conversation").mockReturnValue({ id, engine: "claude", generations: [{ id: "generation_fixture", path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_claude_silent_terminal_fixture", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-claude-silent-terminal-fixture", claimedAt: startedAt, launchedAt: startedAt };
+  try {
+    fs.writeFileSync(transcript, JSON.stringify({ type: "user", timestamp: startedAt, message: { content: [{ type: "text", text: "owner prompt" }] } }) + "\n");
+    expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "running" });
+    fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: completedAt,
+      message: { content: [], stop_reason: "end_turn" } }) + "\n");
     expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "ended", finalText: null, firstMessagePending: false });
   } finally {
     delivery.mockRestore(); receipt.mockRestore(); reader.mockRestore();
@@ -647,9 +678,12 @@ test("continuation observation waits for an assistant after the delivered user",
     fs.writeFileSync(transcript, records.map(r => JSON.stringify(r)).join("\n") + "\n");
     expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "running" });
     fs.writeFileSync(transcript, [
+      { timestamp: at, payload: { type: "task_started", turn_id: "turn-continuation-A" } },
       { timestamp: at, payload: { type: "user_message", message: "new request" } },
-      { timestamp: "2026-10-17T12:00:01Z", payload: { type: "task_complete" } },
+      { timestamp: "2026-10-17T12:00:01Z", payload: { type: "task_complete", turn_id: "turn-continuation-B" } },
     ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "running" });
+    fs.appendFileSync(transcript, JSON.stringify({ timestamp: "2026-10-17T12:00:02Z", payload: { type: "task_complete", turn_id: "turn-continuation-A" } }) + "\n");
     expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({
       state: "ended", conversationId: id, finalText: null, firstMessagePending: false,
     });
@@ -682,6 +716,9 @@ test("Claude continuation observation retains a delivered turn across large tool
     fs.appendFileSync(transcript, Array.from({ length: 144 }, (_, index) => JSON.stringify({ type: "user", timestamp: `2026-10-17T12:00:00.${String(index).padStart(3, "0")}Z`,
       message: { content: [{ type: "tool_result", content: "x".repeat(64 * 1024) }] } })).join("\n") + "\n");
     expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "running" });
+    fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: "2026-10-17T12:00:01Z",
+      message: { content: [], stop_reason: "end_turn" } }) + "\n");
+    expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "ended", finalText: null });
     fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: "2026-10-17T12:00:01Z",
       message: { content: [{ type: "text", text: "  😀 New Claude answer  " }] } }) + "\n");
     expect(fs.statSync(transcript).size).toBeGreaterThan(8 * 1024 * 1024);
