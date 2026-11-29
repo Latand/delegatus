@@ -13,6 +13,9 @@ import { attemptTempJournalPath } from "@/lib/tempSweep";
 import { FileTransactionBusyError, withFileTransactionAsync } from "@/lib/state/fileTransaction";
 import { statePath } from "@/lib/configDir";
 import { currentSeat } from "@/lib/orchestrator/seatChannel";
+import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
+import { conversationWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
+import { canonicalProject } from "@/lib/projects/aliases";
 import { descriptorSchema, descriptorDigest, readEnvelope, writeEnvelope, physical, createOwnedDirectory, verifyManifest, ownedFile, missingOwnedFile, fileDigest, retainFile, removeOwnedFile, evidenceStamp, isConfigurationPath, requiredConfigurationRoot, digest, custodyClock, terminalSchema, reportSchema, completionSchema, type Descriptor, type Manifest, type ProducerReport } from "./wire";
 import { openRecordedChecks, RecordedCheckCapacityError, custodyCapacityReleased, type Binding, type CheckRow, type CheckResult } from "./store";
 import { withRecordedHostFence } from "./hostFence";
@@ -417,6 +420,35 @@ export async function retainResult(row: CheckRow): Promise<{ result: CheckResult
 
 export function consumerPermitted(row: CheckRow, conversation: string): boolean {
   return conversation === "operator" || conversation === row.binding.conversation || currentSeat(row.binding.project)?.conversationId === conversation;
+}
+
+export function receiptReaderPermitted(row: CheckRow, caller: string): boolean {
+  if (caller === "operator") return true;
+  const source = row.binding;
+  const registry = agentRegistry();
+  const principal = conversationWorkspacePrincipal(id => registry.conversation(id as ViewerConversationId), caller);
+  if (principal && !workspacePrincipalAllows(principal, source.project)) return false;
+  if (caller === source.conversation || (!principal && consumerPermitted(row, caller))) return true;
+
+  const conversation = registry.conversation(caller as ViewerConversationId);
+  const generation = conversation?.generations.at(-1);
+  if (!conversation || conversation.id !== caller || conversation.supersededBy || !generation) return false;
+  const memberships = registry.conversationMemberships(conversation.id).filter(member =>
+    member.kind === "pipeline" && member.containerId === source.pipeline && member.stageId === source.stage
+    && member.round !== null && member.round > source.attempt);
+  if (!memberships.length) return false;
+  const pipeline = pipelineRecordReader(source.pipeline).read();
+  if (!pipeline || pipeline.project !== canonicalProject(source.project)
+    || pipeline.cursor?.stageId !== source.stage || !["running", "needs_decision"].includes(pipeline.state)
+    || pipeline.closedAt || pipeline.activationCloseRequested) return false;
+  const original = pipeline.runs.find(run => run.stageId === source.stage)?.attempts.find(attempt => attempt.n === source.attempt);
+  if (!original || original.historical || original.conversationId !== source.conversation || original.launchId !== source.launch) return false;
+  const attempt = latestOperationalStageAttempt(pipeline, source.stage);
+  if (!attempt || !["running", "needs_decision"].includes(attempt.state)
+    || !memberships.some(member => member.round === attempt.n && member.slot === `${source.stage}:${attempt.n}`)
+    || attempt.conversationId !== caller || attempt.sessionId !== generation.id || !attempt.launchId) return false;
+  const launch = registry.spawnReceipt(attempt.launchId);
+  return launch?.conversationId === caller && launch.key?.engine === conversation.engine && launch.key.sessionId === generation.id;
 }
 export async function acknowledgeRecordedCheck(row: CheckRow, actor: string, input: { resultRevision: number; resultDigest: string; evidenceDigest: string; disposition: "adopt-retained" }) {
   if (!consumerPermitted(row, actor)) throw new Error("recorded check consumer is foreign");

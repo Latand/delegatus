@@ -226,6 +226,12 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (body && typeof body === "object" && !Array.isArray(body)) input = body as Record<string, unknown>;
     await check("body", body);
   }
+  if (route === "/api/recorded-check" && input.action === "read") {
+    const receiptId = input.receiptId;
+    if (typeof receiptId !== "string" || !/^[a-f0-9]{64}$/.test(receiptId) || !callerConversationId(request)) return [null];
+    const { readRecorded } = await import("@/lib/recordedChecks/store");
+    projects.push(readRecorded(store => store.get(receiptId)?.binding.project ?? null, null));
+  }
   if (route === "/api/logs/stream") {
     const { parseLogStreamSubs } = await import("@/lib/logTailStream");
     for (const sub of parseLogStreamSubs(url.searchParams.get("subs"))) projects.push(await workspaceConversationProject(sub.path));
