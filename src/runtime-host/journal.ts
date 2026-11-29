@@ -1734,7 +1734,8 @@ export class RuntimeJournal {
         "SELECT state_json FROM entities WHERE kind = 'session' AND id = ?",
       ).get(conversationId);
       const sessionState = sessionRow ? JSON.parse(sessionRow.state_json) as RuntimeSession : null;
-      const sessionTurnEvidence = sessionState?.turn === "running" || sessionState?.turn === "interrupt_requested"
+      const sessionTurnEvidence = sessionState?.nativeTurnSeen === true
+        || sessionState?.turn === "running" || sessionState?.turn === "interrupt_requested"
         || (Array.isArray(sessionState?.nativeTurnClaims) && sessionState.nativeTurnClaims.length > 0);
       const result = {
         snapshotSeq, retentionFloorSeq: floorSeq,
@@ -1743,11 +1744,12 @@ export class RuntimeJournal {
         admissionProducerKey: launch?.producer_key ?? null,
         messageSeen: !!message, nativeTurnSeen: !!turn || sessionTurnEvidence, sessionPresent: !!sessionState,
         sessionHost: sessionState?.host ?? null,
-        // A compacted admission remains decidable when the durable session
-        // projection has no active native turn and the first-message operation
-        // is absent. Matching retained turn events remain decisive above.
+        // Once compaction crosses the admission, absence of a turn in the
+        // retained interval cannot prove that dispatch never began. Positive
+        // turn evidence remains decisive even when its admission was pruned.
         complete: snapshotSeq >= (launch?.seq ?? 0)
-          && (launch ? floorSeq <= launch.seq || !sessionTurnEvidence : floorSeq > 0 && !sessionTurnEvidence),
+          && (launch ? floorSeq <= launch.seq || !!turn || sessionTurnEvidence
+            : floorSeq > 0 && sessionTurnEvidence),
       };
       this.db.exec("COMMIT");
       return result;
@@ -3458,6 +3460,7 @@ export class RuntimeJournal {
       const turnId = typeof payload.turnId === "string" ? payload.turnId : null;
       const next: RuntimeSession = {
         ...previous,
+        nativeTurnSeen: true,
         revision: event.revision,
         turn: event.kind === "turn-started" ? "running" : "idle",
         activeTurnId: event.kind === "turn-started" && turnId ? turnId : null,

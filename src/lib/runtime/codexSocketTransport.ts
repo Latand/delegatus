@@ -11,14 +11,33 @@ import { procBackend } from "@/lib/proc";
 import { redactBounded } from "@/lib/monitor/redact";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { beforeStructuredSetupExecOffLoop, recordStructuredSetupStartWithheld, retainStructuredSetupWaiterOffLoop, structuredSetupCustodyActive } from "./structuredSetupCustody";
-import { signalProcessGroup } from "@/lib/processGroup";
-import type { ProcessIdentity } from "@/lib/agent/registry";
+import { captureProcessTree, signalProcessGroup } from "@/lib/processGroup";
+import type { ProcessIdentity, StructuredSetupCleanupEvidence } from "@/lib/agent/registry";
 import { startupStderrText } from "./startupStderr";
 import { bindSignalDomain, nativeProcessId, normalizeSignalBoundaryOff, recordSignalBoundaryOff, signalAgentDomain, signalBoundaryOff, signalDomain, type AgentSignalDomain, type SignalBoundaryOff } from "./agentSignalSandbox";
 
 export interface CodexSocketOwner { endpoint: string; process: ProcessIdentity; signalDomain?: AgentSignalDomain; signalBoundary?: SignalBoundaryOff }
 export type CodexTransport = Pick<ChildProcessWithoutNullStreams, "pid" | "stdin" | "stdout" | "stderr" | "kill"> & EventEmitter;
 const prefix = "codex-unix:";
+
+/** A process-group kill can orphan descendants before outer setup cleanup.
+ * Capture what is visible now and retain uncertainty across the later write. */
+export function captureCodexSocketSetupCleanupEvidence(rootPid: number): StructuredSetupCleanupEvidence {
+  const evidence: StructuredSetupCleanupEvidence = {};
+  try {
+    const tree = captureProcessTree(rootPid);
+    if (tree.identities.length) evidence.cleanupSurvivors = tree.identities;
+    if (tree.unresolved.length) {
+      evidence.cleanupUnresolvedPids = tree.unresolved;
+      evidence.cleanupIncomplete = true;
+      evidence.cleanupTreeUnverified = true;
+    }
+  } catch {
+    evidence.cleanupIncomplete = true;
+    evidence.cleanupTreeUnverified = true;
+  }
+  return evidence;
+}
 
 import { nativeWaitOwnerRuntimeFlags, nativeWaitOwnerSource as socketWaitOwnerSource } from "./nativeWaitOwner";
 export { nativeWaitOwnerSource as socketWaitOwnerSource } from "./nativeWaitOwner";
@@ -237,6 +256,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
       if (writer !== null && env.env?.LLV_SIGNAL_DIAGNOSTIC) fs.symlinkSync(diagnosticFile, env.env.LLV_SIGNAL_DIAGNOSTIC);
       let child: ReturnType<typeof spawn>;
       const awaitAdmission = structuredSetupCustodyActive();
+      engineExecPermitted = !awaitAdmission;
       try {
         child = spawn(process.execPath, [...nativeWaitOwnerRuntimeFlags(), "-e", socketWaitOwnerSource, "--", JSON.stringify({ command: [directory, binary, ...argv], awaitAdmission })], { ...env, stdio: ["ignore", "ignore", writer ?? "ignore"] });
       }
@@ -253,6 +273,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
           if (awaitAdmission) {
             await beforeStructuredSetupExecOffLoop();
             permitted = true;
+            engineExecPermitted = true;
             fs.writeFileSync(path.join(directory, "start.json"), "true", { mode: 0o600 });
           }
           const ready = path.join(directory, "native.json");
@@ -301,6 +322,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
     };
     let child: ChildProcessWithoutNullStreams;
     let launchFailure: { error: unknown } | undefined;
+    let engineExecPermitted = false;
     try { child = launch ? await launch(command, [...args, "--listen", `unix://${file}`],
       { ...options, env: { ...(options.env ?? process.env), LLV_SIGNAL_IGNORE_NATIVE_STDIO: "1", LLV_SIGNAL_KEEP_NATIVE_STDERR: "1" } }, base)
       : (wrap ? wrap(base) : base)(command, [...args, "--listen", `unix://${file}`], options); }
@@ -384,10 +406,25 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
       const detail = await diagnostic(nativeExitObserved || child.exitCode !== null || child.signalCode !== null);
       const reason = error instanceof Error ? error.message : String(error);
       const message = redactBounded(`${reason}${detail ? `; stderr: ${detail}` : ""}`, 2400);
+      let setupCleanupEvidence: StructuredSetupCleanupEvidence | undefined;
+      // The un-sandboxed cleanup below sends a process-group signal, which can
+      // orphan children before structuredSpawn gets to inspect the root. Take
+      // the available snapshot first so detached descendants remain addressable
+      // after the process-group signal kills or reparents their root.
+      if (launchFailure && engineExecPermitted && !signalDomain(child)) {
+        setupCleanupEvidence = pid && identity && procBackend.processIdentity(pid) === identity
+          ? captureCodexSocketSetupCleanupEvidence(pid)
+          : { cleanupIncomplete: true, cleanupTreeUnverified: true };
+      }
+      const failureError = (text: string, cause: unknown) => {
+        const wrapped = new Error(text, { cause }) as Error & { structuredSetupCleanupEvidence?: StructuredSetupCleanupEvidence };
+        if (setupCleanupEvidence) wrapped.structuredSetupCleanupEvidence = setupCleanupEvidence;
+        return wrapped;
+      };
       let stoppedDuringCleanup = false;
       if (child.pid && child.exitCode === null && child.signalCode === null
         && monitorIdentity && procBackend.processIdentity(child.pid) !== null && procBackend.processIdentity(child.pid) !== monitorIdentity) {
-        throw new Error(`Codex callback setup cleanup identity changed; ${message}`, { cause: error });
+        throw failureError(`Codex callback setup cleanup identity changed; ${message}`, error);
       }
       if (child.pid && child.exitCode === null && child.signalCode === null && (!monitorIdentity || procBackend.processIdentity(child.pid) === null || procBackend.processIdentity(child.pid) === monitorIdentity)) {
         const stopped = new Promise<void>(resolve => { if (child.exitCode !== null || child.signalCode !== null) resolve(); else child.once("close", () => resolve()); });
@@ -397,7 +434,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
           const withdraw = record();
           stoppedDuringCleanup = signalProcessGroup(child.pid, "SIGKILL", process.kill);
           if (!stoppedDuringCleanup) withdraw?.();
-        } else if (!signalled) throw new Error(`Codex callback setup cleanup identity could not be verified; ${message}`, { cause: error });
+        } else if (!signalled) throw failureError(`Codex callback setup cleanup identity could not be verified; ${message}`, error);
         else stoppedDuringCleanup = true;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
@@ -410,7 +447,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
       // does not describe how that earlier refusal happened.
       const complete = failureMessage(reason, detail, child, !!launchFailure && stoppedDuringCleanup);
       fs.rmSync(directory, { recursive: true, force: true });
-      throw new Error(complete, { cause: error });
+      throw failureError(complete, error);
     } finally {
       closeDiagnostic();
     }

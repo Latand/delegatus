@@ -4,11 +4,40 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { hostExitText } from "./hostExit";
 import { test, expect } from "bun:test";
-import { CodexSocketTransport, verifiedCodexSocketOwner } from "./codexSocketTransport";
+import { captureCodexSocketSetupCleanupEvidence, CodexSocketTransport, verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 
 const binary = process.env.LLV_CODEX_BINARY ?? "codex";
 const version = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 5_000 }).stdout?.trim();
+
+test.skipIf(process.platform !== "linux")("un-sandboxed setup cleanup snapshots detached descendants before the root exits", async () => {
+  const root = Bun.spawn([process.execPath, "-e", "const child=Bun.spawn([process.execPath,'-e','setInterval(() => {},1000)'],{detached:true}); console.log(child.pid); setInterval(() => {},1000)"],
+    { stdout: "pipe", stderr: "ignore" });
+  const rootIdentity = captureProcessIdentity(root.pid);
+  let descendant: ReturnType<typeof captureProcessIdentity> | null = null;
+  try {
+    const stdout = root.stdout;
+    if (!stdout || typeof stdout === "number") throw new Error("cleanup fixture root has no readable stdout");
+    const reader = stdout.getReader();
+    const line = await reader.read();
+    descendant = captureProcessIdentity(Number(new TextDecoder().decode(line.value).trim()));
+    await reader.cancel();
+    const evidence = captureCodexSocketSetupCleanupEvidence(root.pid);
+    expect(evidence.cleanupIncomplete).toBeUndefined();
+    expect(evidence.cleanupSurvivors).toContainEqual(descendant);
+    expect(processIdentityStatus(rootIdentity)).toBe("alive");
+    expect(processIdentityStatus(descendant)).toBe("alive");
+  } finally {
+    if (root.exitCode === null && root.signalCode === null) root.kill("SIGKILL");
+    await root.exited;
+    if (descendant && processIdentityStatus(descendant) === "alive") process.kill(descendant.pid, "SIGKILL");
+    if (descendant) {
+      const deadline = Date.now() + 2_000;
+      while (processIdentityStatus(descendant) !== "dead" && Date.now() < deadline) await Bun.sleep(10);
+      expect(processIdentityStatus(descendant)).toBe("dead");
+    }
+  }
+});
 
 test.skipIf(process.platform !== "linux")("a replacement Viewer receives native SIGKILL evidence after the launching Viewer exited", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "callback-replace-"));

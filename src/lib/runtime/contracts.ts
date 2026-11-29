@@ -694,6 +694,8 @@ export interface RuntimeWriterStatus {
 }
 
 export interface RuntimeSession {
+  /** Sticky dispatch evidence survives compaction of the turn event pair. */
+  nativeTurnSeen?: true;
   /** Unsettled native admissions, retained independently of events and display
       receipts. Only a matching terminal from the recorded writer clears one.
       Absence or null means the journal predates this custody checkpoint. */

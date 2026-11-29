@@ -4155,8 +4155,34 @@ export async function spawnStructuredConversation(
         }
         let cleanupError: unknown = null;
         if (foregroundAdmissionOwner) {
-          Object.assign(setupCleanupEvidence,
-            captureStructuredSetupCleanupTree(input.registry.spawnReceipt(operationId)?.hostSetup?.processes ?? []));
+          const setup = input.registry.spawnReceipt(operationId)?.hostSetup;
+          const withheld = setup?.startWithheld ?? [];
+          const roots = (setup?.processes ?? []).filter(root => !withheld.some(identity => sameRecordedProcessIdentity(identity, root)));
+          Object.assign(setupCleanupEvidence, captureStructuredSetupCleanupTree(roots));
+        }
+        // Some transports must terminate their own process before this outer
+        // cleanup runs. Merge their pre-termination snapshot after the general
+        // roots so neither view can discard identities found by the other.
+        for (let cause: unknown = error; cause instanceof Error; cause = cause.cause) {
+          const evidence = (cause as Error & { structuredSetupCleanupEvidence?: StructuredSetupCleanupEvidence })
+            .structuredSetupCleanupEvidence;
+          if (!evidence) continue;
+          if (evidence.cleanupSurvivors?.length) {
+            const known = new Set((setupCleanupEvidence.cleanupSurvivors ?? []).map(identity =>
+              `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`));
+            for (const identity of evidence.cleanupSurvivors) {
+              const key = `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`;
+              if (!known.has(key)) (setupCleanupEvidence.cleanupSurvivors ??= []).push(identity);
+              known.add(key);
+            }
+          }
+          if (evidence.cleanupUnresolvedPids?.length) {
+            setupCleanupEvidence.cleanupUnresolvedPids = [...new Set([
+              ...(setupCleanupEvidence.cleanupUnresolvedPids ?? []), ...evidence.cleanupUnresolvedPids,
+            ])].sort((left, right) => left - right);
+          }
+          if (evidence.cleanupIncomplete) setupCleanupEvidence.cleanupIncomplete = true;
+          if (evidence.cleanupTreeUnverified) setupCleanupEvidence.cleanupTreeUnverified = true;
         }
         try {
           await cleanupHost(host, binding, input.receipt.launchId);

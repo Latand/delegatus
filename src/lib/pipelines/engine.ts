@@ -2463,7 +2463,7 @@ export function defaultPipelinePorts(
         || !launch && !durableProof || message !== null) return false;
       if (!client.launchDispatchEvidence) return false;
       const evidence = await client.launchDispatchEvidence(before.conversationId, launchId, messageId, { signal });
-      if (!evidence.complete || evidence.messageSeen || evidence.nativeTurnSeen || evidence.sessionHost === "hosted"
+      if ((!evidence.complete && !durableProof) || evidence.messageSeen || evidence.nativeTurnSeen || evidence.sessionHost === "hosted"
         || !durableProof && evidence.admissionProducerKind !== "viewer-command"
         || launch && evidence.admissionProducerKey !== `operation:${before.conversationId}:${launch.receipt.idempotencyKey}`
         || !launch && !durableProof) return false;
@@ -2471,7 +2471,7 @@ export function defaultPipelinePorts(
         client.launchDispatchEvidence(before.conversationId, launchId, messageId, { signal }),
         client.operationStatus(launchId), client.operationStatus(messageId),
       ]);
-      if (!again.complete || again.messageSeen || again.nativeTurnSeen || again.sessionHost === "hosted" || again.admissionSeq !== evidence.admissionSeq
+      if ((!again.complete && !durableProof) || again.messageSeen || again.nativeTurnSeen || again.sessionHost === "hosted" || again.admissionSeq !== evidence.admissionSeq
         || currentMessage !== null || JSON.stringify(currentLaunch?.receipt) !== JSON.stringify(launch?.receipt)) return false;
       const deliveryEvidence = registry.deliverySnapshotForOperation(messageId, { recipientEvidence: true });
       if (!current()) return false;

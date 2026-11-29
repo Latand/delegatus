@@ -99,6 +99,28 @@ test("retained native turns remain decisive after compaction removes the launch 
   } finally { journal.close(); }
 });
 
+test("completed turn evidence remains positive when compaction crosses the turn interval", () => {
+  const journal = new RuntimeJournal(path.join(root, "launch-dispatch-compacted-turns.sqlite"), { structuredHosts: true });
+  const conversationId = "conversation_compacted_turns";
+  const launchId = "compacted-turns-operation";
+  try {
+    journal.executeOperation({ kind: "spawn", operationId: launchId, idempotencyKey: launchId,
+      conversationId, engine: "codex", cwd: "/workspace", prompt: "Review" });
+    journal.transitionOperation(launchId, "failed", { reason: "setup refused before dispatch" });
+    const turnStart = journal.append({ scope: runtimeScope("session", conversationId), kind: "turn-started",
+      payload: { conversationId, turnId: "compacted-native-turn" } });
+    const turnEnd = journal.append({ scope: runtimeScope("session", conversationId), kind: "turn-ended",
+      payload: { conversationId, turnId: "compacted-native-turn" } });
+    for (let n = 0; n < 8_601; n++) journal.append({ scope: runtimeScope("operation", `compact-turn-fill-${n}`),
+      kind: "fixture-marker", payload: { n } });
+    journal.compact(1, 0);
+    const evidence = journal.launchDispatchEvidence(conversationId, launchId, `spawn_message_${launchId}`);
+    expect(evidence.retentionFloorSeq).toBeGreaterThan(turnEnd.seq);
+    expect(turnStart.seq).toBeLessThan(turnEnd.seq);
+    expect(evidence).toMatchObject({ complete: true, nativeTurnSeen: true, messageSeen: false });
+  } finally { journal.close(); }
+});
+
 test("runtime host binds bounded startup evidence to the session checkpoint and journal generation", async () => {
   const filename = path.join(root, "startup-evidence.sqlite");
   const journal = new RuntimeJournal(filename, { structuredHosts: true });
