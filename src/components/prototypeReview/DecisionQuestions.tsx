@@ -79,9 +79,9 @@ export function DecisionQuestions({ questions, answers, open, onSelect, boxed = 
         className={`flex ${row} w-full items-center rounded-control border px-2.5 text-left text-ui focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-default ${checked ? "border-accent/50 bg-accent-soft text-accent" : closed ? "border-transparent bg-transparent text-muted opacity-60" : "border-border bg-canvas text-primary enabled:hover:border-accent/45"}`}
         {...(question.multiple ? {} : { tabIndex: checked || (!answer?.other && !answer?.options.length && index === 0) ? 0 : -1, onKeyDown: (event: ReactKeyboardEvent<HTMLButtonElement>) => open && stepAnswer(event, question, index === "other" ? question.options.length : index) })}
         onClick={() => onSelect(question.id, index)}>
-        {/* The row centres this block while it is shorter than the row, so a one-line option sits in the middle; a wrapped one fills the row and starts at the top. */}
+        {/* The row centres this block while it is shorter than the row, so a one-line option sits in the middle; a wrapped one fills the row and starts at the top. The mark sits in a box one line tall, so the block is as tall as the words and the mark stays level with the first line. */}
         <span className="flex min-w-0 flex-1 items-start gap-2">
-        <span aria-hidden data-prototype-mark="" className={`flex h-5 w-5 shrink-0 items-center justify-center ${question.multiple ? "rounded-sm" : "rounded-full"} border ${checked ? "border-accent bg-accent text-white" : "border-border bg-sunken"}`}>{checked ? <Check className="h-3.5 w-3.5" /> : null}</span>
+        <span className="flex h-[1lh] shrink-0 items-center"><span aria-hidden data-prototype-mark="" className={`flex h-5 w-5 shrink-0 items-center justify-center ${question.multiple ? "rounded-sm" : "rounded-full"} border ${checked ? "border-accent bg-accent text-white" : "border-border bg-sunken"}`}>{checked ? <Check className="h-3.5 w-3.5" /> : null}</span></span>
         <span data-prototype-label="" className="min-w-0 flex-1 [overflow-wrap:anywhere]">
           {label}
           {/* The card is narrow: the mark follows the text, so the text keeps the row's whole width. */}
@@ -105,7 +105,7 @@ export function DecisionQuestions({ questions, answers, open, onSelect, boxed = 
         className={`mt-1.5 flex ${row} w-full items-center rounded-control border px-2.5 text-left text-ui focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-default ${skipped ? "border-strong bg-sunken font-semibold text-primary" : "border-dashed border-border bg-transparent text-secondary enabled:hover:border-accent/45"}`}
         onClick={() => onSelect(question.id, "skip")}>
         <span className="flex min-w-0 flex-1 items-start gap-2">
-        <span aria-hidden data-prototype-skip-mark="" className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-sm border ${skipped ? "border-strong bg-strong text-white" : "border-border bg-sunken"}`}>{skipped ? <SkipForward className="h-3.5 w-3.5" /> : null}</span>
+        <span className="flex h-[1lh] shrink-0 items-center"><span aria-hidden data-prototype-skip-mark="" className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-sm border ${skipped ? "border-strong bg-strong text-white" : "border-border bg-sunken"}`}>{skipped ? <SkipForward className="h-3.5 w-3.5" /> : null}</span></span>
         <span data-prototype-label="" className="min-w-0 flex-1 [overflow-wrap:anywhere]">{t(closed ? "proto.q.skippedOne" : skipped ? "proto.q.skippedPending" : "proto.q.skipOne")}</span>
         </span>
       </button> : null}
