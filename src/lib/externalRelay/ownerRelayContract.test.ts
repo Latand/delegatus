@@ -90,16 +90,18 @@ test("the group completion after an owner handoff preserves the full multiline r
   const text = `${firstLine}\n${detail}\n${marker}`;
   expect(text).toHaveLength(407);
   expect(text.indexOf(marker)).toBeGreaterThan(300);
-  expect(await completeGroupHandoff("group_handoff_reply", relayReply(text))).toMatchObject({
+  expect(await completeGroupHandoff("group_handoff_reply", "I will compose the handoff update.\n" + relayReply(text))).toMatchObject({
     outcome: "answered", answer: { action: "reply", text, reply_to: contextRequest.input.respond_to },
   });
 });
 
-test("a group handoff without an agent reply sends a short acknowledgement", async () => {
-  expect(await completeGroupHandoff("group_handoff_missing_reply", null)).toMatchObject({
-    outcome: "answered", answer: { action: "reply", text: "Handed off to the project seat.", reply_to: contextRequest.input.respond_to },
+for (const [kind, finalText] of [["silent", null], ["narration", "I will decide how to report the handoff."]] as const) {
+  test(`a group handoff with ${kind} output sends a short acknowledgement`, async () => {
+    expect(await completeGroupHandoff(`group_handoff_${kind}`, finalText)).toMatchObject({
+      outcome: "answered", answer: { action: "reply", text: "Handed off to the project seat.", reply_to: contextRequest.input.respond_to },
+    });
   });
-});
+}
 
 const request = requestSchema.parse({ ...contextRequest, answer: { ...contextRequest.answer, max_chars: 4000 },
   input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } },
