@@ -181,7 +181,7 @@ test("a broken baseline cannot block a green head", async () => {
   expect(f.logs.join("\n")).not.toContain("baseline run");
 });
 test("a head crash is named and blocks without hiding results from other files", async () => {
-  const f = fixture(source(true)); writeFileSync(path.join(f.dir, "example.test.ts"), "process.exit(0);");
+  const f = fixture(source(true)); writeFileSync(path.join(f.dir, "example.test.ts"), "process.exit(2);");
   writeFileSync(path.join(f.dir, "z.test.ts"), source(false));
   const result = await f.run(["./example.test.ts", "./z.test.ts"]);
   expect(result.introduced).toHaveLength(2);
@@ -476,11 +476,7 @@ test("detached worker", async () => {
   const child = Bun.spawn([process.execPath, "-e", 'require("node:child_process").spawn("sleep", ["300"], { detached: true, stdio: "ignore" }).unref(); process.exit(0);'], { stdout: "ignore", stderr: "ignore" });
   await child.exited;
 });`);
-  const result = await f.run();
-  expect(result.introduced).toHaveLength(1);
-  expect(result.introduced[0]!.kind).toBe("error");
-  expect(result.introduced[0]!.name).toContain("owned runner: surviving owned processes:");
-  expect(result.introduced[0]!.name).toMatch(/\d+ \(\d+:\d+\)/);
+  await expect(f.run()).rejects.toThrow(/owned runner: surviving owned processes: \d+ \(\d+:\d+\)/);
 });
 test.skipIf(process.platform !== "linux")("a green head skips an old surviving-helper baseline", async () => {
   const f = fixture(source(true) + `\nimport { spawn } from "node:child_process";
@@ -512,8 +508,8 @@ test("helper", async () => {
   }
   throw new Error("owned helper did not start");
 });`);
-  expect((await f.run()).preexisting.length, f.logs.join("\n")).toBeGreaterThan(0);
-  if (process.platform === "linux") expect(f.logs.join("\n")).toMatch(/PRE-EXISTING .+surviving owned processes: \d+ \(\d+:\d+\)/);
+  await expect(f.run()).rejects.toThrow("owned cleanup refused");
+  if (process.platform === "linux") expect(f.logs.join("\n")).toMatch(/surviving owned processes: \d+ \(\d+:\d+\)/);
   for (const pid of readFileSync(marker, "utf8").trim().split("\n").map(Number)) {
     const probe = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
     expect(probe.status !== 0 || probe.stdout.trim().startsWith("Z")).toBeTrue();
