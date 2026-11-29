@@ -165,7 +165,7 @@ test.each(["recovers", "repeats", "assertion", "runner", "cleanup", "wrapped cle
     console.log("FLAKY example.test.ts: <between-tests error> first diagnostic");
     console.log(${JSON.stringify(mode)} === "assertion" ? "NEW example.test.ts: reproducible assertion" : ${JSON.stringify(mode)} === "runner" ? "NEW example.test.ts: <runner error> incomplete report" : "NEW example.test.ts: <between-tests error> second diagnostic");
     if (${JSON.stringify(mode)} === "cleanup") console.log("owned runner: budget cleanup failed: fixture refusal");
-    if (${JSON.stringify(mode)} === "wrapped cleanup") console.log("touched-tests: runner did not finish (124): owned runner: portable cleanup failed: fixture refusal");
+    if (${JSON.stringify(mode)} === "wrapped cleanup") console.log("touched-tests: runner did not finish (124); owned runner: portable cleanup failed: fixture refusal");
     if (${JSON.stringify(mode)} !== "incomplete") console.log("touched-tests: 1 new failures, 0 pre-existing failures, 0 fixed, 0 removed/skipped, 1 flaky");
     if (${JSON.stringify(mode)} === "deadline-after-summary") { setInterval(() => {}, 1000); await new Promise(() => {}); }
     process.exitCode = 1;`);

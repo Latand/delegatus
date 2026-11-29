@@ -180,6 +180,95 @@ test("two disagreeing base observations never certify a failure", () => {
   }
 });
 
+test("reproduced failures in an unchanged file skip confirmation despite different diagnostics", () => {
+  const f = fixture(`import { test } from "bun:test";
+import { basename } from "node:path";
+for (const name of ["admission", "deployment authority", "rollback retry"]) {
+  test(name, () => { throw new Error(basename(process.cwd()) + " observation"); });
+}`);
+  expect(f.git("diff", f.base, "--", "example.test.ts")).toBe("");
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout.match(/^PRE-EXISTING example\.test\.ts:/gm)).toHaveLength(3);
+  expect(result.stdout).not.toContain("paired whole-file confirmation");
+});
+
+test("a verified baseline file survives the comparison ceiling and a different phase allowance", () => {
+  const markerRoot = mkdtempSync(path.join(gateTemporaryRoot(), "gate-baseline-ceiling-")); roots.push(markerRoot);
+  const marker = path.join(markerRoot, "baseline-samples");
+  const hold = path.join(markerRoot, "hold"), release = path.join(markerRoot, "release");
+  const f = fixture(`import { test } from "bun:test";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { basename } from "node:path";
+test("sampled failure", () => {
+  const side = basename(process.cwd());
+  const marker = ${JSON.stringify(marker)};
+  if (side === "baseline") appendFileSync(marker, "base\\n");
+  throw new Error(side + " observation " + (existsSync(marker) ? readFileSync(marker, "utf8").length : 0));
+});`);
+  const files = ["example.test.ts", "later-a.test.ts", "later-b.test.ts", "later-c.test.ts"];
+  for (const file of files.slice(1)) writeFileSync(path.join(f.dir, file), `import { test } from "bun:test";
+import { existsSync } from "node:fs";
+import { basename } from "node:path";
+test("other failure", async () => {
+  if (basename(process.cwd()) === "baseline" && existsSync(${JSON.stringify(hold)})) {
+    while (!existsSync(${JSON.stringify(release)})) await Bun.sleep(10);
+  }
+  throw new Error("other baseline failure");
+});`);
+  f.git("add", ...files); f.git("commit", "-m", "Baseline phase fixture");
+  const base = f.git("rev-parse", "HEAD");
+  const driver = path.join(markerRoot, "compare.ts");
+  writeFileSync(driver, `import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { touchedTests, comparatorEnding } from ${JSON.stringify(path.join(root, "scripts/local-gate-tests.ts"))};
+const mode = process.argv[2], cutoff = mode === "cutoff";
+const cache = ".git/delegatus-gate/baselines";
+let clock = 0;
+if (cutoff) {
+  writeFileSync(${JSON.stringify(hold)}, "");
+  Object.defineProperty(performance, "now", { value: () => clock });
+}
+try {
+  const verdict = await touchedTests(process.cwd(), ${JSON.stringify(base)}, cutoff ? ${JSON.stringify(files)} : ["example.test.ts"], {
+    budgets: { fileMs: 300000, runMs: cutoff ? 3000000 : mode === "warm" ? 600000 : 900000 },
+    log(line) {
+      console.log(line);
+      if (!cutoff || !line.startsWith("touched-tests: baseline file example.test.ts:")) return;
+      try {
+        const confirmed = existsSync(cache) && readdirSync(cache).some(name => {
+          const entry = JSON.parse(readFileSync(cache + "/" + name, "utf8")).value;
+          return entry.confirmed && entry.run.completed[0] === "example.test.ts";
+        });
+        console.log("checkpoint sealed before phase finished: " + confirmed);
+      } finally {
+        clock = 41 * 60_000;
+        writeFileSync(${JSON.stringify(release)}, "");
+      }
+    },
+  });
+  process.exitCode = verdict.introduced.length ? 1 : 0;
+} catch (error) {
+  const ending = comparatorEnding(error);
+  console.error(ending.line);
+  process.exitCode = ending.code;
+}`);
+  const run = (mode: "seed" | "cutoff" | "warm") => spawnSync(process.execPath, [driver, mode], {
+    cwd: f.dir, env: f.env, encoding: "utf8", timeout: 35000,
+  });
+  const seed = run("seed");
+  expect(seed.status, seed.stdout + seed.stderr).toBe(0);
+  const cutoff = run("cutoff");
+  expect(cutoff.status, cutoff.stdout + cutoff.stderr).toBe(75);
+  expect(cutoff.stdout).toContain("checkpoint sealed before phase finished: true");
+  expect(cutoff.stdout.match(/^touched-tests: unjudged baseline file .+$/gm)).toEqual([
+    "touched-tests: unjudged baseline file later-c.test.ts; budget exhausted before a complete sample",
+  ]);
+  const warm = run("warm");
+  expect(warm.status, warm.stdout + warm.stderr).toBe(0);
+  expect(warm.stdout).toContain("reused baseline for example.test.ts");
+  expect(readFileSync(marker, "utf8")).toBe("base\nbase\n");
+});
+
 test("a comparator source change invalidates confirmed baseline evidence across processes", () => {
   const f = fixture(source(false));
   const tool = path.join(f.dir, "tool"), scripts = path.join(tool, "scripts");

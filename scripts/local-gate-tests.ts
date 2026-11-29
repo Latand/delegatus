@@ -477,7 +477,7 @@ interface FileRunOptions {
   allowIncomplete?: boolean;
   workers?: number;
   reserveFileBudget?: boolean;
-  onFile?: (run: TestRun, cleanupConfirmed: boolean) => void;
+  onFile?: (run: TestRun, cleanup: { headCheckpoint: boolean; receipt: boolean }) => void;
   rootForFile?: (file: string) => string | Promise<string>;
   afterFile?: (file: string, root: string) => void;
 }
@@ -531,6 +531,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
     let result: Bun.Subprocess;
     let exitCode: number;
     let cleanupConfirmed = false;
+    let cleanupReceiptConfirmed = false;
     let taskPeak: string | null = null;
     let survivors: string | undefined;
     let incomplete: string | undefined;
@@ -574,6 +575,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
       const xml = existsSync(report) ? readFileSync(report, "utf8") : undefined;
       const status = result.signalCode ?? exitCode;
       const receipt = existsSync(cleanupReceipt) ? readFileSync(cleanupReceipt, "utf8") : undefined;
+      cleanupReceiptConfirmed = receipt === cleanupToken;
       let parsed: ReturnType<typeof parseReport> | undefined;
       let reportProblem = xml === undefined ? "missing JUnit report" : "";
       if (xml !== undefined) {
@@ -657,7 +659,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
     const hint = label === "head" && elapsedMs > budgets.fileMs / 2
       ? `; over half the ${budgets.fileMs / 1000} s file budget; split it` : "";
     results[index] = { failures, passed, completed, elapsedMs: 0, ...(incomplete ? { incomplete: { [file]: incomplete } } : {}) };
-    options.onFile?.(results[index]!, cleanupConfirmed);
+    options.onFile?.(results[index]!, { headCheckpoint: cleanupConfirmed, receipt: cleanupReceiptConfirmed });
     options.log(singleTestLine(`touched-tests: ${label} file ${file}: ${elapsedMs.toFixed(0)}ms wall; ${failures.length} failures; ${completed.length ? "complete" : "incomplete"}${incomplete ? `; ${incomplete}` : ""}${hint}${taskPeak ? `; ${taskPeak}` : ""}`));
   };
   const parallelism = comparisonFileWorkers(files, options.workers ?? 3, sharesPortableRunner());
@@ -683,6 +685,13 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
   const diagnostics = results.flatMap(run => run?.failures.filter(site => site.kind === "error"
     && site.name !== `${RUNNER_ERROR}runner did not finish (124)`) ?? []);
   const rejected = workers.filter((worker): worker is PromiseRejectedResult => worker.status === "rejected");
+  if (rejected.some(worker => worker.reason instanceof BudgetExhausted)) {
+    for (const [index, file] of files.entries()) {
+      const run = results[index];
+      if (run?.completed.length || run?.failures.some(site => site.kind === "error" && !run.incomplete?.[file])) continue;
+      options.log(`touched-tests: unjudged ${label} file ${singleTestLine(file)}; budget exhausted before a complete sample`);
+    }
+  }
   if (rejected.length && rejected.every(worker => worker.reason instanceof BudgetExhausted)) {
     const partial: TestRun = { failures: results.flatMap(run => run?.failures ?? []),
       passed: results.flatMap(run => run?.passed ?? []), completed: results.flatMap(run => run?.completed ?? []),
@@ -912,8 +921,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     let headDeadline: BudgetExhausted | undefined;
     try {
       freshHead = await runFiles(root, pending, sandbox, inherited, "head", { ...runOptions, workers, reserveFileBudget, allowIncomplete: true,
-        onFile: headCache ? (run, cleanupConfirmed) => {
-          if (!cleanupConfirmed || !isGreenHeadFile(run)) return;
+        onFile: headCache ? (run, cleanup) => {
+          if (!cleanup.headCheckpoint || !isGreenHeadFile(run)) return;
           if (sameHeadInputs()) headCache.write(headKey(run.completed[0]!), run);
           else inputsChanged = true;
         } : undefined });
@@ -993,7 +1002,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       }
     };
     const environment = environmentFingerprint(inherited);
-    const context = [5, base, remote, Bun.version, process.platform, process.arch, fileFingerprint(process.execPath), graph.fingerprint, installed, tools, environment, budgets];
+    const context = [6, base, remote, Bun.version, process.platform, process.arch, fileFingerprint(process.execPath), graph.fingerprint, installed, tools, environment, budgets.fileMs];
     const cacheKey = (file: string) => fingerprint([context, file]);
     const cached = new Map<string, TestRun>();
     // Local links can observe a changing directory outside the immutable base.
@@ -1006,29 +1015,31 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       }
     }
     const freshFiles = oldFiles.filter(file => !cached.has(file));
+    const recordBaseline = (run: TestRun, cleanup: { receipt: boolean }) => {
+      if (!cleanup.receipt || !graph.shareable || !installed || run.completed.length !== 1
+        || [...run.failures, ...run.passed].some(site => site.kind !== "test")) return;
+      try {
+        // Shared dependencies were checked immediately before this callback.
+        if ((!baselineDependenciesShared && installedFingerprint(root) !== installed)
+          || environmentFingerprint(inherited) !== environment
+          || fingerprint(gateToolFiles(toolRoot).map(file => [file, fileFingerprint(path.join(toolRoot, file))])) !== fingerprint(tools)) return;
+      } catch { return; }
+      const key = cacheKey(run.completed[0]!);
+      const signature = fingerprint([run.failures.map(completedSiteKey).sort(), run.passed.map(completedSiteKey).sort(), run.completed]);
+      const previous = cache.read(key);
+      cache.write(key, { run, signature, confirmed: previous?.signature === signature });
+    };
     let fresh = emptyRun();
     let baselineDeadline: BudgetExhausted | undefined;
     try {
       if (freshFiles.length) fresh = await runFiles(root, freshFiles, sandbox, inherited, "baseline", {
-        ...runOptions, allowIncomplete: true, rootForFile: file => prepareBaseline(Infinity, file), afterFile: verifyBaselineDependencies,
+        ...runOptions, allowIncomplete: true, rootForFile: file => prepareBaseline(Infinity, file),
+        afterFile: verifyBaselineDependencies, onFile: recordBaseline,
       });
     } catch (error) {
       if (!(error instanceof BudgetExhausted)) throw error;
       baselineDeadline = error;
       fresh = error.partial ?? emptyRun();
-    }
-    let unchangedTools = false;
-    try {
-      unchangedTools = !!installed && installedFingerprint(root) === installed && environmentFingerprint(inherited) === environment
-        && fingerprint(gateToolFiles(toolRoot).map(file => [file, fileFingerprint(path.join(toolRoot, file))])) === fingerprint(tools);
-    } catch { /* A changed or unreadable input cannot certify a new record. */ }
-    if (graph.shareable && unchangedTools) for (const file of freshFiles) {
-      const run: TestRun = { failures: fresh.failures.filter(site => site.file === file), passed: fresh.passed.filter(site => site.file === file),
-        completed: fresh.completed.filter(done => done === file), elapsedMs: 0 };
-      if (run.completed.length !== 1 || [...run.failures, ...run.passed].some(site => site.kind !== "test") || run.failures.some(site => site.ambiguous)) continue;
-      const signature = fingerprint([run.failures.map(comparisonKey).sort(), run.passed.map(comparisonKey).sort(), run.completed]);
-      const previous = cache.read(cacheKey(file));
-      cache.write(cacheKey(file), { run, signature, confirmed: previous?.signature === signature });
     }
     const samples = [fresh, ...cached.values()];
     let baseline: TestRun = { ...fresh, failures: samples.flatMap(run => run.failures), passed: samples.flatMap(run => run.passed),
