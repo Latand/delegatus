@@ -808,7 +808,7 @@ describe("short questionnaire", () => {
   test("marks carry no letters and the recommended pill sits beside the words", async () => {
     await mountQuestions();
     for (const mark of document.querySelectorAll("[data-prototype-mark]")) expect(mark.textContent).toBe("");
-    for (const pill of document.querySelectorAll("[data-prototype-recommended]")) expect(pill.parentElement?.tagName).toBe("BUTTON");
+    for (const pill of document.querySelectorAll("[data-prototype-recommended]")) expect(pill.closest("[data-prototype-option]")?.tagName).toBe("BUTTON");
   });
   test("a questions-only review is titled Questions, not Prototype review", async () => {
     await mountQuestions();
