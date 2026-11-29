@@ -330,3 +330,147 @@ describe("captions through the event lane", () => {
     expect(timing(true)).toEqual(timing(false));
   });
 });
+
+describe("the voice hold (docs/design/voice-hands-free-mode.md §3.2)", () => {
+  test("a sound requested while a voice is audible waits and plays 300 ms after it falls silent", () => {
+    const { lane, timers, plays } = harness();
+    lane.setSpeaking(true);
+    lane.request({ sound: "released" });
+    timers.advance(7_000);
+    expect(plays).toEqual([]);
+    lane.setSpeaking(false);
+    timers.advance(299);
+    expect(plays).toEqual([]);
+    timers.advance(1);
+    expect(plays.map((play) => [play.sound, play.at])).toEqual([["released", 7.3]]);
+  });
+
+  test("a sound requested inside the 300 ms tail waits for the tail's end", () => {
+    const { lane, timers, plays } = harness();
+    lane.setSpeaking(true);
+    timers.advance(1_000);
+    lane.setSpeaking(false);
+    timers.advance(100);
+    lane.request({ sound: "released" });
+    timers.advance(1_500);
+    expect(plays.map((play) => [play.sound, +play.at.toFixed(2)])).toEqual([["released", 1.3]]);
+  });
+
+  test("speech that resumes inside the tail keeps holding, and the sound plays 300 ms after the second silence", () => {
+    const { lane, timers, plays } = harness();
+    lane.setSpeaking(true);
+    lane.request({ sound: "released" });
+    lane.setSpeaking(false);
+    timers.advance(200);
+    lane.setSpeaking(true);
+    timers.advance(2_000);
+    expect(plays).toEqual([]);
+    lane.setSpeaking(false);
+    timers.advance(300);
+    expect(plays.map((play) => [play.sound, +play.at.toFixed(2)])).toEqual([["released", 2.5]]);
+  });
+
+  test("a held request keeps its place in the queue only within the queue's own 15 s bound", () => {
+    const { lane, timers, plays } = harness();
+    lane.setSpeaking(true);
+    lane.request({ sound: "released" });
+    timers.advance(10_000);
+    lane.request({ sound: "landed" });
+    timers.advance(6_000);
+    lane.setSpeaking(false);
+    timers.advance(60_000);
+    /* The release is 16 s old and gone; the landing (queued when its 5 s window closed, at 15 s) plays. */
+    expect(plays.map((play) => [play.sound, +play.at.toFixed(2)])).toEqual([["landed", 16.3]]);
+  });
+
+  test("S6 and S7 never cut speech: they wait like the rest", () => {
+    const { lane, timers, plays } = harness();
+    lane.setSpeaking(true);
+    lane.request({ sound: "your-move" });
+    lane.request({ sound: "fault" });
+    timers.advance(4_000);
+    expect(plays).toEqual([]);
+    lane.setSpeaking(false);
+    timers.advance(300);
+    expect(plays.map((play) => [play.sound, +play.at.toFixed(2)])).toEqual([["your-move", 4.3]]);
+    timers.advance(10_000);
+    expect(plays.map((play) => play.sound)).toEqual(["your-move", "fault"]);
+  });
+
+  test("a sound already playing is not cut by a voice, and the queue resumes after the tail", () => {
+    const { lane, timers, plays } = harness();
+    lane.request({ sound: "released" });
+    timers.advance(100);
+    lane.setSpeaking(true);
+    lane.request({ sound: "reply" });
+    timers.advance(2_300);
+    lane.setSpeaking(false);
+    timers.advance(299);
+    expect(plays.map((play) => play.sound)).toEqual(["released"]);
+    timers.advance(1);
+    expect(plays.map((play) => [play.sound, play.cutAt])).toEqual([["released", null], ["reply", null]]);
+  });
+
+  test("with nobody speaking, nothing changes", () => {
+    const { lane, timers, plays } = harness();
+    lane.setSpeaking(false);
+    lane.request({ sound: "released" });
+    timers.advance(10);
+    expect(plays.map((play) => play.at)).toEqual([0]);
+  });
+
+  test("a reset forgets a voice that was audible", () => {
+    const { lane, timers, plays } = harness();
+    lane.setSpeaking(true);
+    lane.reset();
+    lane.request({ sound: "released" });
+    timers.advance(10);
+    expect(plays).toHaveLength(1);
+  });
+});
+
+describe("earcons started while a voice was audible, over one call hour (fake clock)", () => {
+  /**
+   * One hour of a call: a voice that speaks for 12 s out of every 30, and an
+   * event request every 7 s, cycling through the sounds that play in a call.
+   * `held` feeds the lane the voice's state, as the call lease does; without it
+   * the lane behaves as it did before the hold existed.
+   */
+  function callHour(held: boolean) {
+    const timers = createFakeTimers(0);
+    let audible = false;
+    const starts: { sound: EventSoundId; audible: boolean; withinTail: boolean }[] = [];
+    let lastSilentAt = -Infinity;
+    const lane = createEventLane({
+      timers,
+      lengthMs: () => 800,
+      start(sound) {
+        starts.push({ sound, audible, withinTail: !audible && timers.now() - lastSilentAt < 300 });
+        return { cut: () => undefined };
+      },
+    });
+    const sounds: EventSoundId[] = ["released", "reply", "your-move", "fault", "landed"];
+    let request = 0;
+    for (let second = 0; second < 3600; second += 1) {
+      const speaking = second % 30 < 12;
+      if (speaking !== audible) {
+        audible = speaking;
+        if (!speaking) lastSilentAt = timers.now();
+        if (held) lane.setSpeaking(speaking);
+      }
+      if (second % 7 === 0) lane.request({ sound: sounds[request++ % sounds.length]!, obligation: `o-${request}` });
+      timers.advance(1000);
+    }
+    timers.advance(60_000);
+    return { starts, over: starts.filter((start) => start.audible || start.withinTail).length };
+  }
+
+  test("before the hold the lane starts earcons over the voice; with it, none, and none in the 300 ms tail", () => {
+    const before = callHour(false);
+    const after = callHour(true);
+    expect(before.over).toBeGreaterThan(0);
+    expect(after.over).toBe(0);
+    /* The hold delays sounds; it does not swallow them. */
+    expect(after.starts.length).toBeGreaterThan(before.starts.length / 2);
+  });
+});

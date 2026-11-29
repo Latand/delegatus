@@ -15,6 +15,9 @@ const {
   ambientLoop,
   ambientLoopAvailable,
   configureAmbientTransportForTests,
+  configureCueTransportForTests,
+  playCallTones,
+  setVoiceSpeaking,
   ensureAmbientLoop,
   playCue,
   resetAppAudioForTests,
@@ -214,5 +217,73 @@ describe("ownership across conversation cards", () => {
 describe("asset availability", () => {
   test("this release ships a loop asset, so the controls are available", () => {
     expect(ambientLoopAvailable()).toBe(true);
+  });
+});
+
+describe("a connected call shares the audio channel with the event sounds", () => {
+  /** A cue transport that records every event sound and call sound it was asked to play. */
+  function recordingTransport() {
+    const stored = new Map<string, string>();
+    configureAudioPrefsStorage({ getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => void stored.set(key, value) });
+    setAudioPrefs({ cueVolume: 1 });
+    const events: Array<{ sound: string; volume: number }> = [];
+    const tones: Array<readonly number[]> = [];
+    configureCueTransportForTests({
+      startTyping: () => null,
+      startEvent: (request) => (events.push({ sound: request.sound, volume: request.volume }), { cut: () => undefined }),
+      startTones: (request) => (tones.push(request.frequencies), true),
+    });
+    return { events, tones };
+  }
+
+  test("an event sound requested while the voice is audible waits, and plays 300 ms after the voice falls silent", async () => {
+    const { events } = recordingTransport();
+    const call = {};
+    setVoiceConnected(call, true);
+    setVoiceSpeaking(call, "agent");
+    playCue({ cue: "released", eventId: "deploy-1" });
+    await Bun.sleep(100);
+    expect(events).toEqual([]);
+    setVoiceSpeaking(call, null);
+    await Bun.sleep(150);
+    expect(events).toEqual([]);
+    await Bun.sleep(250);
+    /* Held, then played 6 dB down because the call holds the lease. */
+    expect(events).toEqual([{ sound: "released", volume: 0.5 }]);
+    setVoiceConnected(call, false);
+  });
+
+  test("hanging up while the voice is audible releases the hold", async () => {
+    const { events } = recordingTransport();
+    const call = {};
+    setVoiceConnected(call, true);
+    setVoiceSpeaking(call, "operator");
+    setVoiceConnected(call, false);
+    playCue({ cue: "released", eventId: "deploy-2" });
+    await Bun.sleep(400);
+    expect(events).toEqual([{ sound: "released", volume: 1 }]);
+  });
+
+  test("during the call the desk's step and launched requests are silent", async () => {
+    const { events } = recordingTransport();
+    const call = {};
+    setVoiceConnected(call, true);
+    expect(playCue({ cue: "step", eventId: "desk-step" })).toBe("disabled");
+    expect(playCue({ cue: "launched", eventId: "desk-launch" })).toBe("disabled");
+    await Bun.sleep(50);
+    expect(events).toEqual([]);
+    setVoiceConnected(call, false);
+  });
+
+  test("the call's own tones play at once over a speaking voice, and the master switch mutes them", () => {
+    const { tones } = recordingTransport();
+    const call = {};
+    setVoiceConnected(call, true);
+    setVoiceSpeaking(call, "agent");
+    expect(playCallTones({ frequencies: [660, 990], peak: 0.05, toneSeconds: 0.07, gapSeconds: 0.02, attackSeconds: 0.008 })).toBe("played");
+    expect(tones).toEqual([[660, 990]]);
+    setAudioPrefs({ cuesEnabled: false });
+    expect(playCallTones({ frequencies: [660], peak: 0.05, toneSeconds: 0.07, gapSeconds: 0.02, attackSeconds: 0.008 })).toBe("disabled");
+    setVoiceConnected(call, false);
   });
 });

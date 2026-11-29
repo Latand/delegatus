@@ -247,6 +247,60 @@ test("a start that never connects plays no cue, and two sessions in a row play t
   expect(heard(over.played)).toEqual(["connect", "disconnect", "connect", "disconnect"]);
 });
 
+/** What the call told the tab's shared audio, in order. */
+function recordedAudio() {
+  const log: string[] = [];
+  return { log, audio: { connected: (on: boolean) => { log.push(on ? "lease" : "release"); }, speaking: (speaker: "operator" | "agent" | null) => { log.push(`speaking:${speaker}`); } } };
+}
+
+test("the call takes the voice lease when it connects and releases it once, whichever way it ends", async () => {
+  const endings: Array<[string, (f: ReturnType<typeof fixture>) => Promise<void>]> = [
+    ["the operator hangs up", f => f.adapter.close()],
+    ["the media is lost", async f => { f.callbacks.lost("PROVIDER_ERROR"); await f.adapter.close(); }],
+    ["the server closes it", async f => { f.push(f.event({ type: "session.closed", reason: "tool", incomplete: false })); await f.adapter.refresh(); await f.adapter.close(); }],
+    ["the page leaves", f => f.adapter.dispose()],
+  ];
+  for (const [label, end] of endings) {
+    const { log, audio } = recordedAudio();
+    const f = fixture({ audio });
+    expect(log, `${label}: nothing before the call`).toEqual([]);
+    await f.adapter.start({ project: "fixture", locale: "en" });
+    expect(log, `${label}: connected`).toEqual(["lease"]);
+    await end(f);
+    await f.adapter.close();
+    expect(log, label).toEqual(["lease", "release"]);
+  }
+  /* A start that never connects holds nothing. */
+  const refused = recordedAudio();
+  const g = fixture({ audio: refused.audio });
+  g.media.open = async () => { throw new Error("MICROPHONE_REFUSED"); };
+  await expect(g.adapter.start({ project: "fixture", locale: "en" })).rejects.toThrow("MICROPHONE_REFUSED");
+  await g.adapter.close();
+  expect(refused.log).toEqual([]);
+});
+
+test("the call tells the shared audio when its voice is audible and when the operator speaks, and nothing once it ends", async () => {
+  const { log, audio } = recordedAudio();
+  const f = fixture({ audio });
+  await f.adapter.start({ project: "fixture", locale: "en" });
+  log.length = 0;
+  f.callbacks.playback({ rms: 0.5, playedMs: 40, speaking: true });
+  f.callbacks.playback({ rms: 0.5, playedMs: 80, speaking: true });
+  expect(log).toEqual(["speaking:agent"]);
+  /* The voice goes quiet while the operator talks: the operator is the one heard. */
+  f.callbacks.input(true);
+  f.callbacks.playback({ rms: 0, playedMs: 120, speaking: false });
+  f.callbacks.input(false);
+  expect(log).toEqual(["speaking:agent", "speaking:agent", "speaking:operator", "speaking:null"]);
+  f.callbacks.playback({ rms: 0.4, playedMs: 200, speaking: true });
+  log.length = 0;
+  await f.adapter.close();
+  expect(log).toEqual(["release"]);
+  f.callbacks.playback({ rms: 0.4, playedMs: 240, speaking: true });
+  expect(log).toEqual(["release"]);
+  await f.adapter.dispose();
+});
+
 /** The production adapter against the production session service, with fake media and a fake provider. */
 async function served() {
   const { CompanionStorage } = await import("./storage");

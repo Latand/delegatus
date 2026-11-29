@@ -65,6 +65,11 @@ const DROPPED_WHEN_BUSY = new Set<EventSoundId>(["step", "launched"]);
 export const QUEUE_BOUND_MS = 15_000;
 /** Breath between one sound's end and the next queued one. */
 export const QUEUE_PAUSE_MS = 150;
+/**
+ * An event sound waits while a voice is audible, and this long after it falls
+ * silent (docs/design/voice-hands-free-mode.md §3.2 step 2).
+ */
+export const VOICE_HOLD_TAIL_MS = 300;
 /** Remembered obligations, bounded for a tab left open for a week. */
 const OBLIGATION_CAPACITY = 512;
 
@@ -82,6 +87,12 @@ export interface EventLane {
   request(request: LaneRequest): LaneOutcome;
   /** Mute, the master switch or a call connecting: forget every queued play. */
   clear(): void;
+  /**
+   * A voice (the companion's or the operator's) became audible or fell silent.
+   * While audible, and for {@link VOICE_HOLD_TAIL_MS} after, nothing starts: a
+   * request keeps its place in the queue, within the queue's own bound.
+   */
+  setSpeaking(speaking: boolean): void;
   /** The sound holding the lane, if any (tests, diagnostics). */
   playing(): EventSoundId | null;
   /** Stop every timer (page teardown). */
@@ -202,6 +213,13 @@ export function createEventLane(options: EventLaneOptions): EventLane {
   let playing: { sound: EventSoundId; n: number; replay: boolean; voice: LaneVoice; end: unknown } | null = null;
   const queue = new Map<EventSoundId, Queued>();
   let resumeTimer: unknown = null;
+  /** A voice is audible now. */
+  let speaking = false;
+  /** The clock before which a voice that just fell silent still holds the lane. */
+  let heldUntil = -Infinity;
+  let holdTimer: unknown = null;
+
+  const held = (): boolean => speaking || timers.now() < heldUntil;
 
   function begin(item: Queued): void {
     const voice = options.start(item.sound, item.n, item.captions);
@@ -225,6 +243,8 @@ export function createEventLane(options: EventLaneOptions): EventLane {
   }
 
   function arrive(item: Queued): void {
+    /* An earcon never cuts speech: while a voice is audible every request waits its turn. */
+    if (held()) return enqueue(item);
     if (!playing && !queue.size) return begin(item);
     if (playing && CUTS.has(item.sound) && eventRank(item.sound) > eventRank(playing.sound)) {
       const cut = playing;
@@ -255,7 +275,7 @@ export function createEventLane(options: EventLaneOptions): EventLane {
   }
 
   function resume(): void {
-    if (playing) return;
+    if (playing || held()) return;
     const now = timers.now();
     for (const [sound, item] of queue) if (now - item.since > QUEUE_BOUND_MS) queue.delete(sound);
     let next: Queued | null = null;
@@ -264,6 +284,25 @@ export function createEventLane(options: EventLaneOptions): EventLane {
     queue.delete(next.sound);
     begin(next);
     if (!playing) scheduleResume();
+  }
+
+  function setSpeaking(next: boolean): void {
+    if (next === speaking) return;
+    speaking = next;
+    if (holdTimer !== null) {
+      timers.cancel(holdTimer);
+      pending.delete(holdTimer);
+      holdTimer = null;
+    }
+    if (next) return;
+    heldUntil = timers.now() + VOICE_HOLD_TAIL_MS;
+    const handle = timers.schedule(() => {
+      pending.delete(handle);
+      holdTimer = null;
+      resume();
+    }, VOICE_HOLD_TAIL_MS);
+    holdTimer = handle;
+    pending.add(handle);
   }
 
   return {
@@ -315,6 +354,8 @@ export function createEventLane(options: EventLaneOptions): EventLane {
       }
     },
 
+    setSpeaking,
+
     playing: () => playing?.sound ?? null,
 
     reset() {
@@ -326,6 +367,9 @@ export function createEventLane(options: EventLaneOptions): EventLane {
       queue.clear();
       playing = null;
       resumeTimer = null;
+      holdTimer = null;
+      speaking = false;
+      heldUntil = -Infinity;
     },
   };
 }

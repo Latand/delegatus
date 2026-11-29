@@ -1,5 +1,6 @@
 "use client";
 
+import { setVoiceConnected, setVoiceSpeaking } from "@/lib/audio/app";
 import { BROWSER_DROP_CAUSES, type CompanionCommand, type CompanionEvent, type CompanionUsage, type ConnectionEpisode, type DropCause, type Payload, type ResumableCall, type ResumeCursor, type VoiceCompanionAdapter } from "./contract";
 import { createBrowserCues, type CompanionCues } from "./cues";
 import { clientTimeZone } from "@/lib/i18n";
@@ -15,6 +16,20 @@ interface AdapterOptions {
   now?(): number;
   /** The sounds that mark a connect and a disconnect; the browser's own unless a test replaces them. */
   cues?: CompanionCues;
+  /** The call's claim on the tab's audio (the voice lease and who is audible); the app's own unless a test replaces it. */
+  audio?: CallAudio;
+}
+/**
+ * What a connected call tells the tab's shared audio: that it holds the voice
+ * (event sounds play 6 dB down and the quiet ones stop), and who is audible
+ * right now (event sounds wait for them and 300 ms after).
+ */
+export interface CallAudio {
+  connected(on: boolean): void;
+  speaking(speaker: "operator" | "agent" | null): void;
+}
+function appCallAudio(owner: object): CallAudio {
+  return { connected: on => setVoiceConnected(owner, on), speaking: speaker => setVoiceSpeaking(owner, speaker) };
 }
 type StartOptions = Parameters<VoiceCompanionAdapter["start"]>[0];
 function abortable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -87,6 +102,9 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   private poll: Promise<void> | null = null;
   private pollOwner: string | null = null;
   private readonly cues: CompanionCues;
+  private readonly callAudio: CallAudio;
+  /** The output analyser hears the voice right now. */
+  private outputAudible = false;
   /** Set by the connect cue, so a session that never connected has no disconnect to mark, and each end sounds once. */
   private connected = false;
   private episode: (ConnectionEpisode & { at: number }) | null = null;
@@ -95,7 +113,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   private attemptError: Error | null = null;
   private attemptCause?: DropCause;
   private resuming = false;
-  constructor(private readonly options: AdapterOptions = {}) { this.cues = options.cues ?? createBrowserCues(); }
+  constructor(private readonly options: AdapterOptions = {}) { this.cues = options.cues ?? createBrowserCues(); this.callAudio = options.audio ?? appCallAudio(this); }
   subscribe(emit: (event: CompanionEvent) => void): () => void { this.listeners.add(emit); return () => { this.listeners.delete(emit); }; }
   private emit(payload: Payload, original?: CompanionEvent): void {
     const event = { ...payload, version: 1 as const, sessionId: original?.sessionId ?? this.sessionId ?? this.observedId ?? this.localSession, generation: 1,
@@ -145,7 +163,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     this.durations.clear(); this.operatorOpen = undefined;
     this.outputs = []; this.claimed = new Set(); this.playing = null; this.lastPlayed = null; this.unbound = [];
     const callbacks: MediaCallbacks = { playback: sample => { if (epoch === this.epoch) this.playback(sample); },
-      input: speaking => { if (epoch === this.epoch) this.inputSpeaking = speaking; }, lost: (code, cause) => { if (epoch === this.epoch) this.lost(code, cause); },
+      input: speaking => { if (epoch === this.epoch) { this.inputSpeaking = speaking; this.reportAudible(); } }, lost: (code, cause) => { if (epoch === this.epoch) this.lost(code, cause); },
       connection: (state, inputSpeaking) => {
         if (epoch !== this.epoch) return;
         if (state === "connected") { this.peerConnected = true; this.peerReady?.(); }
@@ -207,7 +225,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
       const buffered = this.buffering; this.buffering = null;
       if (buffered) for (const event of buffered) for (const listener of this.listeners) listener(event);
       this.schedule(epoch);
-      if (epoch === this.epoch && this.sessionId && !this.connected) { this.connected = true; this.cues.connect(); }
+      if (epoch === this.epoch && this.sessionId && !this.connected) { this.connected = true; this.callAudio.connected(true); this.cues.connect(); }
     } catch (error) {
       this.buffering = null;
       if (epoch !== this.epoch) throw error;
@@ -317,8 +335,13 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
       this.emit({ type: "playback.started", responseId: this.playing.responseId, itemId, playedMs: this.playing.playedMs });
     }
   }
+  /** Tell the shared audio who is audible: the voice first, else the operator, else nobody. */
+  private reportAudible(): void {
+    this.callAudio.speaking(this.outputAudible ? "agent" : this.inputSpeaking ? "operator" : null);
+  }
   private playback(sample: { rms: number; playedMs: number; speaking: boolean }): void {
     if (!this.sessionId) return;
+    if (sample.speaking !== this.outputAudible) { this.outputAudible = sample.speaking; this.reportAudible(); }
     if (sample.speaking && this.paused && this.playing) {
       if (this.pauseTimer) clearTimeout(this.pauseTimer);
       this.pauseTimer = null;
@@ -414,6 +437,8 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   private disconnected(): void {
     if (!this.connected) return;
     this.connected = false;
+    this.outputAudible = false;
+    this.callAudio.connected(false);
     this.cues.disconnect();
   }
   /** Take browser-only evidence before cleanup erases playback. A completed line is never marked cut. */

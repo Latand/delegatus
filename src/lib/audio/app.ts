@@ -5,7 +5,7 @@ import { documentHidden, phoneClassDevice } from "@/lib/client/hiddenTraffic";
 
 import { clearSoundCaptions, pushSoundCaption } from "./captions";
 import { createAmbientLoop, type AmbientLoop, type LoopTransport, type Speaker } from "./ambientLoop";
-import { createCuePlayer, type CueContext, type CueOutcome, type CuePlayer } from "./cuePlayer";
+import { createCuePlayer, type CallTonesRequest, type CueContext, type CueOutcome, type CuePlayer, type CueTransport } from "./cuePlayer";
 import { typingAssetAll, type CueRequest } from "./cues";
 import { createFocusOwner, watchFocusOwner, type FocusOwner } from "./focusOwner";
 import { AMBIENT_LOOP_ASSET, ambientLoopConfigured } from "./loopAsset";
@@ -41,6 +41,7 @@ let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retries = 0;
 let prefsWatched = false;
 let loopTransport: LoopTransport | null = null;
+let cueTransport: CueTransport | null = null;
 let voiceSettlePending = false;
 const voiceOwners = new Set<unknown>();
 /** Who each mounted surface last reported talking, in the order they took the
@@ -134,7 +135,7 @@ function cueContext(): CueContext {
 
 export function cuePlayer(): CuePlayer {
   player ??= createCuePlayer({
-    transport: transports.cues,
+    transport: cueTransport ?? transports.cues,
     prefs: audioPrefs,
     context: cueContext,
     /* S6 and S7 duck the opt-in music bed. */
@@ -142,8 +143,36 @@ export function cuePlayer(): CuePlayer {
     /* The caption of each event sound that really started (docs/design/sound-captions.md). */
     onPlayed: (sound, batch, captions) => pushSoundCaption({ sound, batch, captions }),
   });
+  /* A voice that was already audible when the player was first built holds it too. */
+  if (voiceAudible()) player.setSpeaking(true);
   watchPrefs();
   return player;
+}
+
+/**
+ * Play one of the voice companion's call sounds (connect, disconnect, timer,
+ * tick, give-up) on the tab's shared audio graph, at once. The master sound
+ * switch governs it; the event lane's rules do not.
+ */
+export function playCallTones(request: CallTonesRequest): CueOutcome {
+  return cuePlayer().playTones(request);
+}
+
+/** Wake the shared audio graph on the Talk tap, the user activation the browser needs. */
+export function prepareCallAudio(): void {
+  try {
+    const audio = sharedAudioContext();
+    if (audio && audio.state !== "running") void audio.resume().catch(() => undefined);
+  } catch { /* a locked graph is the normal case before a gesture */ }
+}
+
+/** Someone is talking in a connected call: event sounds wait. */
+function voiceAudible(): boolean {
+  return voiceOwners.size > 0 && speakingOwners.size > 0;
+}
+
+function syncLaneHold(): void {
+  player?.setSpeaking(voiceAudible());
 }
 
 /** Play one cue for one logical event. Safe to call from anywhere, any number
@@ -206,6 +235,7 @@ export function setVoiceConnected(owner: unknown, connected: boolean): void {
     speakingOwners.delete(owner);
   }
   retries = 0;
+  syncLaneHold();
   if (voiceOwners.size > 0) {
     settleVoiceConnection();
     return;
@@ -244,6 +274,8 @@ export function setVoiceSpeaking(owner: unknown, speaker: Speaker | null): void 
   speakingOwners.delete(owner);
   if (speaker) speakingOwners.set(owner, speaker);
   ambientLoop().setSpeaking(voiceOwners.size > 0 ? currentSpeaker() : null);
+  /* The event lane takes the same signal: no earcon over a voice, and 300 ms after it. */
+  syncLaneHold();
 }
 
 /**
@@ -281,6 +313,13 @@ export function ambientLoopAvailable(): boolean {
   return ambientLoopConfigured();
 }
 
+/** Test seam: play cues and call sounds on a fake transport. `null` restores the real Web Audio backend. */
+export function configureCueTransportForTests(transport: CueTransport | null): void {
+  cueTransport = transport;
+  player?.reset();
+  player = null;
+}
+
 /** Test/teardown seam. */
 export function resetAppAudioForTests(): void {
   player?.reset();
@@ -288,6 +327,7 @@ export function resetAppAudioForTests(): void {
   eventTab = null;
   loop = null;
   loopTransport = null;
+  cueTransport = null;
   prefsWatched = false;
   voiceSettlePending = false;
   voiceOwners.clear();
