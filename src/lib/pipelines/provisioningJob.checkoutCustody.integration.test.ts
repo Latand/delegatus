@@ -39,11 +39,19 @@ linuxInstall.each([
         timer.run();
       }
     };
-    let installs = 0, launches = 0, holdPackage = false;
+    let installPermits = 0, launches = 0, holdPackage = false;
     let supply: (() => Promise<void>) | undefined;
     let unrelated: ReturnType<typeof Bun.spawn<"pipe", "pipe", "ignore">> | undefined;
     let permitWriter: typeof unrelated;
+    const previousSupervisor = process.env.LLV_PROVISION_FIXTURE_SUPERVISOR;
+    const supervisor = path.join(root, "supervisor");
+    const events = path.join(supervisor, "events.ndjson");
+    const installsStarted = () => fs.existsSync(events)
+      ? fs.readFileSync(events, "utf8").trim().split("\n").filter(line => JSON.parse(line).type === "bound-install-start").length
+      : 0;
     try {
+      fs.mkdirSync(supervisor, { mode: 0o700 });
+      process.env.LLV_PROVISION_FIXTURE_SUPERVISOR = supervisor;
       const packageEnv = { ...process.env, BUN_INSTALL_CACHE_DIR: path.join(root, "lockfile-cache") };
       if (during) {
         supply = await seedProvisioningPackage(repo, root, packageEnv, process.execPath, async () => {
@@ -107,7 +115,7 @@ linuxInstall.each([
       let checkoutVerifiedBeforeApply: true | undefined;
       let receiptHeld = false;
       let retainedWorkspaceModulesInode: bigint | undefined;
-      let installsAtWorkspaceRemoval = 0;
+      let permitsAtWorkspaceRemoval = 0;
       const workspaceProbe = path.join(lane.worktreeDir, "packages", "fixture", "node_modules", ".receipt-probe");
       const replace = () => {
         fs.renameSync(target, target + ".previous");
@@ -127,7 +135,7 @@ linuxInstall.each([
         }
         if (id === lane.id && type === "privateReceipt" && removeWorkspaceOutput && fs.existsSync(workspaceProbe)) {
           retainedWorkspaceModulesInode = fs.statSync(target, { bigint: true }).ino;
-          installsAtWorkspaceRemoval = installs;
+          permitsAtWorkspaceRemoval = installPermits;
           fs.unlinkSync(workspaceProbe);
         }
         if (id === lane.id && type === "ready" && inputKind === "file" && mode === "unchanged" && !unrelated) {
@@ -141,10 +149,10 @@ linuxInstall.each([
           } finally { reader.releaseLock(); }
         }
         if (id !== lane.id || type !== "dispatch" || effect !== "install-in-place") return;
-        installs++;
+        installPermits++;
         // The census after the permit can defer the install before Bun runs.
         // A replay must keep the original probe and never recreate it after removal.
-        if (removeWorkspaceOutput && installs === 1) {
+        if (removeWorkspaceOutput && installPermits === 1) {
           fs.symlinkSync(root, workspaceProbe);
           permitWriter = Bun.spawn([process.execPath, "--no-env-file", "-e",
             'console.log("ready"); for await (const chunk of Bun.stdin.stream()) if (chunk.length) break;', "install"],
@@ -156,12 +164,12 @@ linuxInstall.each([
             }));
           } finally { reader.releaseLock(); }
         }
-        if (interrupted && !afterReceipt && installs === 1) {
+        if (interrupted && !afterReceipt && installPermits === 1) {
           firstPermit.resolve();
           await release.promise;
           return;
         }
-        if (replaced && !during && !beforeApply) replace();
+        if (replaced && !during && !beforeApply && foreignInode === undefined) replace();
       };
       holdPackage = during;
       let retainedInode: bigint | undefined;
@@ -171,6 +179,7 @@ linuxInstall.each([
         const slot = (await findControllerPipeline(lane.id))!.provisioningJob!;
         expect(slot.privateIntent?.inode).toBe(String(fs.statSync(rootModules, { bigint: true }).ino));
         expect(fs.existsSync(path.join(rootModules, ".delegatus-install-receipt.json"))).toBe(afterReceipt);
+        expect(installsStarted()).toBe(afterReceipt ? 1 : 0);
         if (afterReceipt) expect(slot.privateReceipt?.workspaceDigest).toMatch(/^[a-f0-9]{64}$/);
         retainedInode = fs.statSync(target, { bigint: true }).ino;
         advance(slot.deadlineAt - wall);
@@ -194,7 +203,8 @@ linuxInstall.each([
         });
         const waiting = (await read())!.provisioningJob!;
         expect(waiting).toMatchObject({ status: "waiting", waitReason: "private-install-writer-live (possible-writer)" });
-        expect(installs).toBe(1);
+        expect(installPermits).toBe(1);
+        expect(installsStarted()).toBe(0);
         permitWriter!.stdin.end();
         expect(await permitWriter!.exited).toBe(0);
         wallOffset = Math.max(wallOffset, waiting.retryAt! - Date.now());
@@ -205,9 +215,12 @@ linuxInstall.each([
       });
       const row = (await findControllerPipeline(lane.id))!;
       const marker = path.join(rootModules, ".delegatus-install-receipt.json");
+      // A permit can replay after the second legacy-writer census. Count the
+      // bound installer at process entry to catch any repeat of the effect.
+      expect(installPermits).toBeGreaterThanOrEqual(interrupted && !afterReceipt ? 2 : 1);
+      expect(installsStarted()).toBe(replaced && !during && !beforeApply ? 0 : 1);
       if (!replaced && !removeWorkspaceOutput) {
         expect(row.state, row.stateDetail ?? "").toBe("running");
-        expect(installs).toBe(interrupted && !afterReceipt ? 2 : 1);
         expect(launches).toBe(1);
         if (retainedInode !== undefined) expect(fs.statSync(target, { bigint: true }).ino).toBe(retainedInode);
         expect(fs.existsSync(marker)).toBe(true);
@@ -229,8 +242,8 @@ linuxInstall.each([
         }
       } else if (removeWorkspaceOutput) {
         expect(row).toMatchObject({ state: "needs_decision", stateDetail: "private-install-unverified" });
-        expect(installsAtWorkspaceRemoval).toBeGreaterThanOrEqual(2);
-        expect(installs).toBe(installsAtWorkspaceRemoval);
+        expect(permitsAtWorkspaceRemoval).toBeGreaterThanOrEqual(2);
+        expect(installPermits).toBe(permitsAtWorkspaceRemoval);
         expect(launches).toBe(0);
         expect(fs.existsSync(marker)).toBe(true);
         expect(fs.statSync(target, { bigint: true }).ino).toBe(retainedWorkspaceModulesInode!);
@@ -238,7 +251,6 @@ linuxInstall.each([
       } else {
         expect(row).toMatchObject({ state: "needs_decision", stateDetail: "private-install-unverified" });
         if (beforeApply) expect(checkoutVerifiedBeforeApply).toBe(true);
-        expect(installs).toBe(interrupted ? 2 : 1);
         expect(launches).toBe(0);
         expect(fs.existsSync(marker)).toBe(beforeApply);
         expect(fs.statSync(target, { bigint: true }).ino).toBe(foreignInode!);
@@ -246,20 +258,25 @@ linuxInstall.each([
         expect(fs.readFileSync(path.join(target, "fixture-local", "package.json"), "utf8")).toBe("foreign bytes");
       }
     } finally {
-      release.resolve();
-      sendPackage.resolve();
-      if (permitWriter && permitWriter.exitCode === null && permitWriter.signalCode === null) {
-        permitWriter.stdin.end();
-        await permitWriter.exited;
+      try {
+        release.resolve();
+        sendPackage.resolve();
+        if (permitWriter && permitWriter.exitCode === null && permitWriter.signalCode === null) {
+          permitWriter.stdin.end();
+          await permitWriter.exited;
+        }
+        if (unrelated && unrelated.exitCode === null && unrelated.signalCode === null) {
+          unrelated.stdin.end();
+          await unrelated.exited;
+        }
+        await settleProvisioningJobsForTests();
+        await supply?.();
+        await settlePipelineControllerJobs();
+        await settlePipelineStopReadLanes();
+      } finally {
+        if (previousSupervisor === undefined) delete process.env.LLV_PROVISION_FIXTURE_SUPERVISOR;
+        else process.env.LLV_PROVISION_FIXTURE_SUPERVISOR = previousSupervisor;
+        await removeProvisioningFixture(root);
       }
-      if (unrelated && unrelated.exitCode === null && unrelated.signalCode === null) {
-        unrelated.stdin.end();
-        await unrelated.exited;
-      }
-      await settleProvisioningJobsForTests();
-      await supply?.();
-      await settlePipelineControllerJobs();
-      await settlePipelineStopReadLanes();
-      await removeProvisioningFixture(root);
     }
   }), 26_000);
