@@ -6,7 +6,7 @@ import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } f
 import { statePath } from "@/lib/configDir";
 import { captureProcessTree, signalProcessGroup } from "@/lib/processGroup";
 import { bindHostExitWriter, discardHostExitWriter, readHostExit, readHostExitSpool, reclaimHostExit, recordHostExit, recordHostStop } from "./hostExit";
-import { beforeStructuredSetupExecOffLoop, retainStructuredSetupWaiterOffLoop, structuredSetupCustodyActive } from "./structuredSetupCustody";
+import { beforeStructuredSetupExecOffLoop, recordStructuredSetupStartWithheld, retainStructuredSetupWaiterOffLoop, structuredSetupCustodyActive } from "./structuredSetupCustody";
 
 /** Uses the serving interpreter and builtins only, including on installations
  * where the optional namespace launcher/Python is unavailable. */
@@ -93,6 +93,7 @@ export function spawnNativeWaitOwner(command: string, args: string[], options: S
   // Launch failures may happen before the host has installed its listeners.
   events.on("error", () => {});
   let native: ProcessIdentity | null = null;
+  let permitted = !awaitAdmission;
   let retained = false, closed = false;
   let terminal: ReturnType<typeof readHostExitSpool> = null;
   const evidence = () => readHostExit(native)?.exit ?? terminal?.exit ?? readHostExitSpool(directory)?.exit;
@@ -115,6 +116,9 @@ export function spawnNativeWaitOwner(command: string, args: string[], options: S
     await retainStructuredSetupWaiterOffLoop(waiter.pid);
     if (awaitAdmission) {
       await beforeStructuredSetupExecOffLoop();
+      // A failed write can still leave a visible permit. Count the publication
+      // attempt before writing so that case retains uncertain custody.
+      permitted = true;
       fs.writeFileSync(path.join(directory, "start.json"), "true", { mode: 0o600 });
     }
     const deadline = performance.now() + 10_000;
@@ -165,6 +169,7 @@ export function spawnNativeWaitOwner(command: string, args: string[], options: S
       await Promise.race([reaped, new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => reject(new Error("native wait owner startup cleanup did not settle")), 3_000);
       })]);
+      if (!permitted) recordStructuredSetupStartWithheld(waiterIdentity);
       while ([...(native ? [native] : []), ...tree.identities].some(identity => processIdentityStatus(identity) !== "dead")) {
         if (performance.now() >= deadline) throw new Error("native startup cleanup left a surviving process");
         await new Promise(resolve => setTimeout(resolve, 10));

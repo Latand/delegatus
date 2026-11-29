@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
 
 import { AgentRegistry, conversationLookupFromSnapshot, CORRUPT_HELD_DELIVERY_IMAGES_ERROR, DeliveryReservationConflictError, SPAWN_STARTING_ADMISSION_LEASE_MS, SupersedenceConflictError } from "@/lib/agent/registry";
-import { withLegacySpawnFixtureTitles } from "@/lib/agent/registryTestFixtures";
+import { beginLegacySpawnFixture, withLegacySpawnFixtureTitles } from "@/lib/agent/registryTestFixtures";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliverability";
 import { captureProcessIdentity } from "@/lib/processIdentity";
@@ -4021,3 +4021,42 @@ test("malformed MCP observations remain unavailable through registry normalizati
     expect(value.entries[`codex:${row.key.sessionId}`]?.structuredHost?.viewerMcp).toMatchObject({ denied: [], unverified: true });
   }
 });
+
+for (const evidence of ["withheld", "permitted", "reused-pid", "unknown"] as const) {
+  test(`reopened structured launch setup preserves exact ${evidence} evidence`, async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-withheld-"));
+    const filename = path.join(directory, "registry.json");
+    const open = () => withLegacySpawnFixtureTitles(new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" }));
+    let store = open();
+    const waiterProcess = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+    try {
+      const waiter = captureProcessIdentity(waiterProcess.pid);
+      waiterProcess.kill("SIGKILL");
+      await waiterProcess.exited;
+      const observed = evidence === "unknown" ? { ...waiter, bootEpoch: null } : waiter;
+      const begun = beginLegacySpawnFixture(store, { engine: "codex", cwd: directory, transport: "structured", accountId: "fixture" });
+      const { launchId, admissionOwner: owner } = begun.receipt;
+      store.beginStructuredHostSetup(launchId, owner!, Date.now());
+      store.recordStructuredHostSetup(launchId, owner!);
+      if (evidence === "reused-pid")
+        store.recordStructuredHostSetupWaiter(launchId, owner!, { ...waiter, startIdentity: "replacement-token" });
+      const withheld = evidence === "permitted" ? [] : [observed];
+      const settle = () => store.confirmStructuredHostSetupCleanup(launchId, owner!, {
+        refused: [{ identity: observed, engine: false }], startWithheld: withheld,
+      });
+      if (evidence === "unknown") expect(settle()).toBe(false);
+      else expect(settle()).toBe(evidence === "withheld");
+      store.close();
+      store = open();
+      const setup = store.spawnReceipt(launchId)!.hostSetup!;
+      expect(setup.processes).toContainEqual(observed);
+      if (withheld.length) expect(setup).toMatchObject({ startWithheld: withheld });
+      expect(setup.cleanupConfirmed).toBe(evidence === "withheld" ? true : undefined);
+    } finally {
+      if (waiterProcess.exitCode === null && waiterProcess.signalCode === null) waiterProcess.kill("SIGKILL");
+      await waiterProcess.exited;
+      store.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}

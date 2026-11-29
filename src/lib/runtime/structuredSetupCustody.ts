@@ -13,6 +13,7 @@ interface SetupCustody {
   record(process: ProcessIdentity): void;
   /** A native proxy that has not received permission to start the engine. */
   recordWaiterOffLoop?(process: ProcessIdentity): Promise<void>;
+  startWithheld?(waiter: ProcessIdentity): void;
   /** An adapter that already awaits readiness retains the same process while
    * a writer is busy; synchronous exec fences still use record(). */
   recordOffLoop?(process: ProcessIdentity): Promise<void>;
@@ -36,6 +37,10 @@ export async function beforeStructuredSetupExecOffLoop(): Promise<void> {
 }
 
 export function structuredSetupCustodyActive(): boolean { return activeCustody() !== undefined; }
+
+export function recordStructuredSetupStartWithheld(waiter: ProcessIdentity): void {
+  activeCustody()?.startWithheld?.(waiter);
+}
 
 export function retainStructuredSetupProcess(pid: number | undefined): void {
   if (pid && pid > 1) activeCustody()?.record(captureProcessIdentity(pid));

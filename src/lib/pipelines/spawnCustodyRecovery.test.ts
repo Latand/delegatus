@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, setSystemTime } from "bun:test";
+import { Database } from "bun:sqlite";
+import { claudeTranscriptPath } from "@/lib/agent/transcript";
+import { spawnStructuredConversation, type SpawnedStructuredHost } from "@/lib/runtime/structuredSpawn";
+import { startRetainedCustodyProcess } from "@/lib/runtime/structuredSpawn.custody.fixture";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { NextRequest } from "next/server";
@@ -9,7 +13,7 @@ import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIden
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { expect, test, spyOn, crypto, path, harness, create, frozenWallClock, REMOTE_BRANCH,
-  engineModule, patchPipeline, tickPipelines, loadPipelines, savePipelines,
+  engineModule, patchPipeline, tickPipelines, loadPipelines, savePipelines, finishReported, fs,
   setAgentRegistryForTests, defaultPipelinePorts } from "./engine.fixture";
 
 const FAILURE = `${REGISTRY_WRITER_BUSY} (spawn.setup-custody)`;
@@ -31,7 +35,7 @@ function retainFirstMessage(journal: RuntimeJournal, launchId: string, conversat
   journal.transitionOperation(operationId, "uncertain");
 }
 
-async function fixture(trigger: "resume" | "takeover" | "retry-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn") {
+async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "following-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn") {
   let sequence = 0;
   const ids = spyOn(crypto, "randomUUID").mockImplementation(() =>
     `00007000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`);
@@ -62,8 +66,10 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" = "resume"
   };
   try {
     const lane = await create(h.ports, [{ id: "plan", kind: "run", role: { roleId: "architect" },
-      engine: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-only", prompt: "Review", next: null,
-    }] as never, REMOTE_BRANCH);
+      engine: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-only", prompt: "Review", next: trigger === "following-stage" ? "build" : null,
+    }, ...trigger === "following-stage" ? [{ id: "build", kind: "run", role: { roleId: "builder" },
+      engine: "claude", model: "opus", access: "read-only", prompt: "Inspect fixture", next: null,
+    }] : []] as never, REMOTE_BRANCH);
     // Provisioning can make a stage runnable in the same pass. Hold its
     // first admission until the failure seam and control action are in place.
     if (trigger !== "retry-stage") h.ports.drainHold = () => ({ id: "fixture-drain", target: "a".repeat(40),
@@ -162,7 +168,7 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" = "resume"
       expect(loadPipelines()[0]!.delivery!.epoch).toBe(target.epoch + 1);
     }
     const row = () => loadPipelines()[0]!;
-    return { h, registry, journal, client, production, advance, row, holder, storage, tries: () => tries,
+    return { h, registry, journal, client, production, advance, row, holder, storage, spawn, tries: () => tries,
       launch: () => failedLaunch,
       async launchOnce() {
         await tickPipelines([], h.ports);
@@ -250,7 +256,7 @@ test("a second setup writer refusal keeps the replacement and spends no further 
   } finally { await f.close(); }
 });
 
-async function connect(f: Awaited<ReturnType<typeof fixture>>) {
+async function connect(f: Pick<Awaited<ReturnType<typeof fixture>>, "h" | "row" | "launch">, stageId = "plan") {
   const { productionDomainDependencies, viewerMcpBindings, viewerMcpToolPolicy } = await import("@/lib/mcp/bindings");
   const { createMcpToolService, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
   const { setMcpHttpDependenciesForTests } = await import("@/lib/mcp/http");
@@ -282,7 +288,7 @@ async function connect(f: Awaited<ReturnType<typeof fixture>>) {
   return { calls: () => calls,
     retry: (explicit: boolean, requestId = "custody-retry") => client.callTool({ name: "pipeline_action", arguments: {
       pipelineId: f.row().id, action: "retry-stage", clientRequestId: requestId,
-      ...(explicit ? { stageId: "plan", launchId: f.launch() } : {}),
+      ...(explicit ? { stageId, launchId: f.launch() } : {}),
     } }),
     close,
   };
@@ -338,7 +344,8 @@ async function interruptSetupOwner(f: Awaited<ReturnType<typeof fixture>>, recei
 
 test.each([
   ...[false, true].flatMap(explicit => ["absent", "uncertain", "journal-down", "owner-change",
-    "pre-host-writer", "waiter-refused", "waiter-permitted", "waiter-unconfirmed", "native-turn", "compacted-prehost"].map(delivery => ({ explicit, delivery, cut: "setup" }))),
+    "pre-host-writer", "waiter-refused", "waiter-permitted", "waiter-unconfirmed", "native-turn", "compacted-prehost",
+    "compacted-executing-setup"].map(delivery => ({ explicit, delivery, cut: "setup" }))),
   { explicit: true, delivery: "absent", cut: "before-admission" },
   { explicit: true, delivery: "absent", cut: "killed-setup" },
   { explicit: true, delivery: "uncertain", cut: "before-admission" },
@@ -411,6 +418,20 @@ test.each([
         finally { helper.kill("SIGKILL"); await helper.exited; }
         expect(helper.signalCode).toBe("SIGKILL");
       }
+      if (delivery === "compacted-executing-setup") {
+        const waiter = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+        const engine = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+        try {
+          f.registry.recordStructuredHostSetupWaiter(active.launchId, ownerIdentity, captureProcessIdentity(waiter.pid));
+          f.registry.recordStructuredHostSetup(active.launchId, ownerIdentity, captureProcessIdentity(engine.pid));
+          // Older releases persisted both identities before recording the exec bit.
+          f.registry.agentStateWrite(file => { delete file.receipts[active.launchId]!.hostSetup!.execProcessRecorded; });
+        } finally {
+          waiter.kill("SIGKILL");
+          engine.kill("SIGKILL");
+          await Promise.all([waiter.exited, engine.exited]);
+        }
+      }
       f.journal.transitionOperation(active.launchId, "failed", {
         reason: delivery === "different-journal-failure" ? "native session setup failed" : failure,
       });
@@ -433,11 +454,12 @@ test.each([
       expect(f.journal.readSession({ conversationId: active.conversationId })).toBeNull();
     }
     expect(receipt.state).toBe("failed");
-    if (delivery === "compacted") {
+    if (delivery === "compacted" || delivery === "compacted-executing-setup") {
       for (let n = 0; n < 4; n++) f.journal.append({ scope: { type: "operation", id: "compaction-fixture" },
         kind: "fixture-marker", payload: { n } });
-      f.journal.compact(1);
+      f.journal.compact(1, 0);
       expect(f.journal.snapshot().retentionFloorSeq).toBeGreaterThan(0);
+      expect(f.journal.operationResult(active.launchId)).toBeNull();
     }
     if (delivery === "uncertain") {
       retainFirstMessage(f.journal, active.launchId, active.conversationId, "Review");
@@ -511,7 +533,7 @@ test.each([
     const answer = await sdk.retry(explicit, requestId);
     expect(sdk.calls()).toBe(retryCalls);
     if (interruptedRetirement || ["absent", "pending-reservation", "unbound-reservation", "killed-owner", "killed-owner-starting",
-      "pre-host-writer", "compacted-prehost", "waiter-refused"].includes(delivery)) {
+      "pre-host-writer", "compacted-prehost", "compacted-executing-setup", "waiter-refused"].includes(delivery)) {
       expect(answer.isError, JSON.stringify(answer)).not.toBe(true);
       expect(f.row().cursor!.state).toBe("pending");
       expect(f.row().runs[0]!.attempts[1]).toMatchObject({ n: 2, state: "failed", launchId: active.launchId });
@@ -580,3 +602,243 @@ test.each([
     await sdk?.close(); await f.close();
   }
 });
+
+type CustodySeat = "waiter" | "gate" | "engine" | "health";
+
+async function followingStage({
+  seat = "health", socket = false, refusals = 1, evidence,
+}: {
+  seat?: CustodySeat; socket?: boolean; refusals?: number; evidence?: "first-message" | "turn" | "live";
+} = {}) {
+  const f = await fixture("following-stage");
+  const { registry, storage, h, journal, holder } = f;
+  const { root, sqliteFilename } = storage;
+  let processes: ReturnType<typeof captureProcessIdentity>[] = [];
+  const closeHosts: Array<() => Promise<void>> = [];
+  const launches: string[] = [];
+  const delays: number[] = [];
+  let starts = 0, sends = 0, waiterSeen = false;
+  let writer: Database | undefined;
+  function takeWriter() {
+    writer = new Database(sqliteFilename);
+    writer.exec("BEGIN IMMEDIATE");
+  }
+  function releaseWriter() {
+    if (!writer) return;
+    try { writer.exec("ROLLBACK"); } finally { writer.close(); writer = undefined; }
+  }
+  const contended = () => launches.length > 0 && launches.length <= refusals;
+  const recordWaiter = registry.recordStructuredHostSetupWaiter.bind(registry);
+  const waiters = spyOn(registry, "recordStructuredHostSetupWaiter").mockImplementation((id, owner, waiter) => {
+    if (!waiterSeen) {
+      waiterSeen = true;
+      processes.push(waiter);
+      if (contended() && seat === "waiter") takeWriter();
+    }
+    return recordWaiter(id, owner, waiter);
+  });
+  const record = registry.recordStructuredHostSetup.bind(registry);
+  let hit = false;
+  const permits = spyOn(registry, "recordStructuredHostSetup").mockImplementation((id, owner, native) => {
+    if (!hit && contended() && waiterSeen && (seat === "gate" && !native || seat === "engine" && native)) {
+      hit = true;
+      if (native) {
+        const waiter = processes[0]!;
+        // The base may lose the native handle at this refusal. Clean up the
+        // fixture's exact identities after observing the receipt and retry.
+        closeHosts.push(async () => {
+          if (processIdentityStatus(native) === "alive") process.kill(native.pid, "SIGKILL");
+          const deadline = performance.now() + 2_000;
+          while ([waiter, native].some(identity => processIdentityStatus(identity) === "alive") && performance.now() < deadline) {
+            await Bun.sleep(10);
+          }
+        });
+      }
+      takeWriter();
+    }
+    return record(id, owner, native);
+  });
+  const close = async () => {
+    permits.mockRestore();
+    waiters.mockRestore();
+    releaseWriter();
+    try { for (const stop of closeHosts.reverse()) await stop(); }
+    finally { await f.close(); }
+  };
+  h.ports.spawnAgent = async (input, reserved) => {
+    if (input.membership.stageId === "plan") return f.spawn(input, reserved);
+    const { receipt } = beginLegacySpawnFixture(registry, {
+      engine: "claude", cwd: input.cwd, transport: "structured", clientAttemptId: input.clientAttemptId,
+      accountId: "fixture", memberships: [input.membership],
+    });
+    await reserved({ launchId: receipt.launchId, conversationId: receipt.conversationId, accountId: "fixture" });
+    launches.push(receipt.launchId);
+    waiterSeen = hit = false;
+    processes = [];
+    let clock = Date.parse(h.ports.now());
+    const client = {
+      ...f.client, command: async (command: Parameters<RuntimeHostClient["command"]>[0]) => journal.executeOperation(command),
+      transitionOperation: async (...args: Parameters<RuntimeHostClient["transitionOperation"]>) => journal.transitionOperation(...args),
+      filesRevision: async () => journal.snapshot().filesRevision,
+      append: async (event: Parameters<RuntimeHostClient["append"]>[0]) => journal.append(event),
+    } as RuntimeHostClient;
+    try {
+      const result = await spawnStructuredConversation({
+        engine: "claude", registry, receipt, client, prompt: input.prompt, setupCustodyRetryMs: 40,
+        account: { engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env } },
+        spec: { engine: "claude", command: "fixture", cwd: input.cwd, windowName: "Inspect fixture" },
+      }, {
+        now: () => clock,
+        sleep: async delay => { delays.push(delay); clock += delay; },
+        startHost: async () => {
+          let retained: Awaited<ReturnType<typeof startRetainedCustodyProcess>>;
+          try { retained = await startRetainedCustodyProcess({ socket, managedSocket: true, root, env: { ...process.env },
+            launchId: receipt.launchId, nativeProcesses: processes }); }
+          catch (error) { releaseWriter(); throw error; }
+          const identity = captureProcessIdentity(retained.child.pid!);
+          processes.push(identity);
+          closeHosts.push(retained.close);
+          starts++;
+          if (contended() && seat === "health") await holder.hold();
+          const artifact = claudeTranscriptPath(input.cwd, receipt.launchId, root);
+          fs.mkdirSync(path.dirname(artifact), { recursive: true });
+          fs.writeFileSync(artifact, JSON.stringify({ type: "user", message: { role: "user", content: "Fixture" } }) + "\n");
+          return { engine: "claude", identity: { sessionId: receipt.launchId },
+            health: async () => ({ status: "idle", pid: identity.pid, endpoint: "fixture:stdio", eventCursor: 0,
+              processStartIdentity: identity.startIdentity, protocolVersion: "fixture", activeTurnRef: null,
+              pendingAttention: [], activeFlags: [] }),
+            release: async () => {
+              await holder.release();
+              if (evidence !== "live") await retained.close();
+            }, onStateChange: () => () => {},
+          } as unknown as SpawnedStructuredHost;
+        },
+        bindHost: async (store, key, host, claimOwner, claimEpoch) => {
+          const state = await host.health();
+          store.setStructuredHostClaimed(key, { kind: "claude-broker", endpoint: state.endpoint,
+            process: captureProcessIdentity(state.pid!), eventCursor: 0, protocolVersion: "fixture",
+            writerClaimEpoch: claimEpoch, activeTurnRef: null, pendingAttention: [], activeFlags: [] }, "idle", claimOwner, claimEpoch);
+          return () => {};
+        },
+        publishHost: async () => async () => {},
+        deliverFirst: async () => { sends++; },
+      });
+      const completed = registry.spawnReceipt(receipt.launchId)!;
+      return { launchId: receipt.launchId, conversationId: receipt.conversationId, sessionId: completed.key?.sessionId ?? null,
+        "transcript": result.path, paneId: null, accountId: "fixture" };
+    } catch (error) {
+      if (evidence === "first-message") retainFirstMessage(journal, receipt.launchId, receipt.conversationId, input.prompt);
+      if (evidence === "turn") journal.append({ scope: { type: "session", id: receipt.conversationId }, kind: "turn-started",
+        payload: { conversationId: receipt.conversationId, turnId: "fixture-turn" } });
+      throw error;
+    } finally {
+      // Match the production adapter's projection invalidation on success and failure.
+      h.ports.spawnReceipt = defaultPipelinePorts({ spawnRecoveryClient: () => f.client }).spawnReceipt;
+    }
+  };
+  const tick = async () => { await tickPipelines([], h.ports); await engineModule.drainStageActivations(h.ports); };
+  const build = () => f.row().runs.find(run => run.stageId === "build")!.attempts.at(-1)!;
+  try {
+    await tick();
+    const plan = f.row().runs.find(run => run.stageId === "plan")!.attempts.at(-1)!;
+    expect(plan.state).toBe("running");
+    h.setPaneAlive(false);
+    h.setConversationActive(false);
+    expect(await engineModule.reportStageCompletion({ verdict: "pass" },
+      { kind: "agent", conversationId: plan.conversationId!, role: "architect" }, h.ports))
+      .toMatchObject({ report: { verdict: { status: "pass" } } });
+    await tickPipelines([finishReported(h, plan.agentPath!, "pass", "Plan ready")], h.ports);
+    for (let n = 0; n < 4 && launches.length === 0; n++) await tick();
+    expect(f.row().runs[0]!.attempts[0]!.state, JSON.stringify({ detail: f.row().stateDetail, cursor: f.row().cursor })).toBe("passed");
+    expect(launches).toHaveLength(1);
+    return { ...f, close, tick, build, delays, launches, launch: () => launches.at(-1)!,
+      counts: () => ({ starts, sends }), advanceRetry: () => {
+        const retryAfter = build().controllerWait?.retryAfter;
+        expect(retryAfter, f.row().stateDetail ?? "").toBeDefined();
+        f.advance(Date.parse(retryAfter!) - Date.parse(h.ports.now()));
+      },
+    };
+  } catch (error) { await close(); throw error; }
+}
+
+for (const socket of [false, true]) {
+  for (const seat of ["waiter", "gate", "engine", "health"] as const) {
+    test.skipIf(socket && process.platform !== "linux")(`stage custody failure after settlement retries at ${seat} (socket=${socket})`, async () => {
+      const f = await followingStage({ seat, socket });
+      try {
+        const original = f.registry.spawnReceipt(f.launch())!;
+        expect(original).toMatchObject({ state: "failed", error: expect.stringContaining(FAILURE), key: null,
+          admissionOwner: null, hostSetup: { cleanupConfirmed: true } });
+        const setup = original.hostSetup!;
+        expect(setup.processes.map(process => processIdentityStatus(process)))
+          .toEqual(seat === "waiter" || seat === "gate" ? ["dead"] : ["dead", "dead"]);
+        if (seat === "waiter" || seat === "gate") expect(setup).toMatchObject({ startWithheld: setup.processes });
+        else expect(setup.execProcessRecorded).toBe(true);
+        expect(f.registry.conversation(original.conversationId)).toBeNull();
+        expect(f.journal.operationResult(`spawn_message_${original.launchId}`)).toBeNull();
+        expect(f.delays).toEqual([25, 15]);
+        expect(f.build()).toMatchObject({ state: "pending", spawnWriterRetried: true,
+          retiredLaunches: [{ launchId: original.launchId }] });
+        f.advanceRetry();
+        await f.tick();
+        expect(f.launches).toHaveLength(2);
+        expect(f.build()).toMatchObject({ n: 1, state: "running" });
+        expect(f.registry.spawnReceipt(f.launch())?.state).toBe("completed");
+        expect(f.counts()).toEqual({ starts: seat === "health" ? 2 : 1, sends: 1 });
+      } finally { await f.close(); }
+    }, 30_000);
+  }
+}
+
+for (const [explicit, compacted] of [[false, false], [true, false], [true, true]] as const) {
+  test(`retry-stage starts a fresh custody attempt (explicit=${explicit}, compacted=${compacted})`, async () => {
+    const f = await followingStage({ refusals: 2 });
+    try {
+      f.advanceRetry();
+      await f.tick();
+      expect(f.launches).toHaveLength(2);
+      expect(f.row()).toMatchObject({ state: "needs_decision", stateDetail: expect.stringContaining("one automatic writer retry") });
+      const original = f.launch();
+      if (compacted) {
+        for (let n = 0; n < 4_097; n++) f.journal.append({ scope: { type: "operation", id: "fixture-compaction" },
+          kind: "fixture-marker", payload: { n } });
+        f.journal.compact(1, 0);
+        expect(f.journal.operationResult(original)).toBeNull();
+      }
+      const sdk = await connect(f, "build");
+      try {
+        const answer = await sdk.retry(explicit);
+        expect(answer.isError, JSON.stringify(answer)).not.toBe(true);
+        expect(f.build()).toMatchObject({ n: 2, state: "pending", launchId: null });
+        await f.tick();
+        expect(f.launches).toHaveLength(3);
+        expect(f.build()).toMatchObject({ n: 2, state: "running" });
+        expect(f.counts()).toEqual({ starts: 3, sends: 1 });
+      } finally { await sdk.close(); }
+    } finally { await f.close(); }
+  }, 30_000);
+}
+
+for (const evidence of ["first-message", "turn", "live"] as const) {
+  test(`retry-stage retains a custody failure with ${evidence} evidence`, async () => {
+    const f = await followingStage({ evidence });
+    try {
+      const original = f.launch();
+      expect(f.row().state).toBe("needs_decision");
+      if (evidence === "live") {
+        const receipt = f.registry.spawnReceipt(original)!;
+        expect(receipt.state).toBe("failed");
+        expect(receipt.admissionOwner).not.toBeNull();
+        expect(receipt.hostSetup?.cleanupConfirmed).toBeUndefined();
+        expect(receipt.hostSetup?.processes.some(process => processIdentityStatus(process) === "alive")).toBe(true);
+      }
+      const sdk = await connect(f, "build");
+      try {
+        for (const explicit of [false, true]) expect((await sdk.retry(explicit, `custody-guard-${explicit}`)).isError).toBe(true);
+      } finally { await sdk.close(); }
+      expect(f.build().launchId).toBe(original);
+      expect(f.launches).toHaveLength(1);
+      expect(f.counts()).toEqual({ starts: 1, sends: 0 });
+    } finally { await f.close(); }
+  }, 30_000);
+}

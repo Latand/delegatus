@@ -30,7 +30,7 @@ import { setMcpHttpDependenciesForTests } from "@/lib/mcp/http";
 import { POST as mcpPost } from "@/app/api/mcp/route";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "./client";
-import { CodexSocketTransport } from "./codexSocketTransport";
+import { startRetainedCustodyProcess } from "./structuredSpawn.custody.fixture";
 import { spawnManagedEngine } from "./agentSignalSandbox";
 import { spawnStructuredConversation, type SpawnedStructuredHost } from "./structuredSpawn";
 
@@ -251,43 +251,9 @@ async function fixture(held: "released" | "late-release" | "expired" | "revoked"
                 clock += 5_000;
               }
               if (retainingNative) {
-                if (retainingSocket) {
-                  const directory = fs.openSync(root, "r");
-                  cleanups.push(() => fs.closeSync(directory));
-                  // The real socket adapter needs a short Unix socket name.
-                  process.env.HOME = `/proc/${process.pid}/fd/${directory}`;
-                  const transport = await CodexSocketTransport.launch(process.execPath, ["--no-env-file", "-e", `
-                    const fs = require("node:fs");
-                    const file = process.argv.at(-1).slice("unix://".length);
-                    Bun.serve({ unix: file, fetch(req, server) { if (server.upgrade(req)) return; return new Response(); },
-                      websocket: { message() {} } });
-                    fs.chmodSync(file, 0o600);
-                    fs.appendFileSync(process.env.CUSTODY_MARKER, process.env.CUSTODY_LAUNCH + "\\n");
-                  `], { env: { ...account.env, CUSTODY_MARKER: path.join(root, "native-starts"), CUSTODY_LAUNCH: current.receipt.launchId } });
-                  child = transport as unknown as ChildProcessWithoutNullStreams;
-                  const identity = captureProcessIdentity(transport.pid);
-                  close = async () => {
-                    if (processIdentityStatus(identity) === "alive") {
-                      const ended = new Promise<void>(resolve => transport.once("exit", () => resolve()));
-                      transport.kill("SIGKILL"); await ended;
-                    }
-                    transport.disconnect();
-                    // The native exit event can precede its independent wait
-                    // owner and stderr drain. Reap both before fixture teardown.
-                    await transport.stderrDrained;
-                    const deadline = performance.now() + 3_000;
-                    while (nativeProcesses.some(process => processIdentityStatus(process) === "alive")
-                      && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
-                    expect(nativeProcesses.every(process => processIdentityStatus(process) === "dead")).toBe(true);
-                  };
-                } else {
-                  child = await spawnManagedEngine(process.execPath, ["--no-env-file", "-e",
-                    "require('node:fs').appendFileSync(process.argv.at(-2), process.argv.at(-1)+'\\n'); setInterval(() => {}, 1000)",
-                    "--", path.join(root, "native-starts"), current.receipt.launchId], { env: account.env }, null);
-                  const owned = child;
-                  const closed = new Promise<void>(resolve => owned.once("close", () => resolve()));
-                  close = async () => { if (owned.exitCode === null && owned.signalCode === null) owned.kill("SIGKILL"); await closed; };
-                }
+                ({ child, close } = await startRetainedCustodyProcess({
+                  socket: retainingSocket, root, env: account.env, launchId: current.receipt.launchId, nativeProcesses,
+                }));
                 starts++;
                 cleanups.push(close!);
                 nativeProcesses.push(captureProcessIdentity(child.pid!));
@@ -592,6 +558,8 @@ for (const expired of [false, true]) test.skipIf(adapter === "socket" && process
   else expect(fs.readFileSync(path.join(f.root, "native-starts"), "utf8")).toBe(`${original.launchId}\n`);
   if (expired) {
     expect(f.delays.reduce((sum, ms) => sum + ms, 0)).toBe(retryLimitMs);
+    expect(receipts[0]).toMatchObject({ admissionOwner: null,
+      hostSetup: { cleanupConfirmed: true, startWithheld: [f.nativeProcesses[0]], processes: [f.nativeProcesses[0]] } });
     expect(f.nativeProcesses.every(process => processIdentityStatus(process) === "dead")).toBe(true);
   } else expect(receipts[0]!.hostSetup!.processes).toHaveLength(2);
   const replay = await replayInNewProcess(f.submitted());
@@ -606,12 +574,12 @@ for (const expired of [false, true]) test.skipIf(adapter === "socket" && process
   expect(sdk.dispatches()).toBe(1);
 }, 30_000);
 
-test("a pipeline launch leaves contention to its existing durable recovery without another wait", async () => {
+test("a pipeline launch replays a briefly contended custody write without dispatching twice", async () => {
   const f = await fixture("pipeline");
   const sdk = await connect(f);
   await sdk.call(); await f.drain();
-  expect(f.counts()).toEqual({ attempts: 1, starts: 0, sends: 0, waits: 0 });
-  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "failed", error: FAILURE }]);
+  expect(f.counts()).toEqual({ attempts: 1, starts: 1, sends: 1, waits: 1 });
+  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "completed", error: null }]);
 });
 
 test("custody retry keeps a shorter caller budget", async () => {
@@ -749,7 +717,7 @@ for (const release of ["before", "after"] as const) test.skipIf(phase === "socke
   expect(final).toHaveLength(1);
   expect(final[0].launchId).toBe(launchId);
   const expected = release === "after"
-    ? { state: "failed", error: expect.stringContaining(FAILURE), hostSetup: { processes: phase === "post-health" ? [{}] : [] } }
+    ? { state: "failed", error: expect.stringContaining(FAILURE), hostSetup: { processes: phase === "caller" ? [] : [{}] } }
     : { state: "completed", hostSetup: { processes: phase === "native-PID" || phase === "socket-PID" ? [{}, {}] : [{}] } };
   expect(final[0]).toMatchObject(expected);
   expect(result).toMatchObject({ replay: { receipts: [{ state: expected.state }] } });
@@ -760,7 +728,7 @@ for (const release of ["before", "after"] as const) test.skipIf(phase === "socke
     expect(result).toMatchObject({ replay: { receipts: [{ error: expect.stringContaining(FAILURE) }] } });
     expect((result as unknown as { nativeProcesses: Parameters<typeof processIdentityStatus>[0][] })
       .nativeProcesses.every(identity => processIdentityStatus(identity) === "dead")).toBe(true);
-    expect(final[0].hostSetup.cleanupConfirmed).toBe(phase === "native-PID" ? undefined : true);
+    expect(final[0].hostSetup.cleanupConfirmed).toBe(true);
   }
   else expect(fs.readFileSync(path.join(root, "native-starts"), "utf8")).toBe(`${launchId}\n`);
   send(0);

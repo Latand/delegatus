@@ -424,7 +424,16 @@ export interface SpawnReceipt {
   preHostWriterRefusal?: true;
   /** Pre-session custody. `preparing` proves no engine exec was admitted;
       `executing` without process evidence remains an uncertain launch. */
-  hostSetup?: { phase: "preparing" | "executing"; processes: ProcessIdentity[]; cleanupConfirmed?: true; execPermitGranted?: true; execProcessRecorded?: true; adoptionClaimEpoch?: number };
+  hostSetup?: {
+    phase: "preparing" | "executing";
+    processes: ProcessIdentity[];
+    cleanupConfirmed?: true;
+    execPermitGranted?: true;
+    execProcessRecorded?: true;
+    /** Reaped waiters whose owner never published permission to start. */
+    startWithheld?: ProcessIdentity[];
+    adoptionClaimEpoch?: number;
+  };
   /** Revocation tombstone observed by the admission writer. Legacy means none. */
   memberRevocationId?: string | null;
   state: "starting" | "pane-bound" | "host-verified" | "prompt-delivered" | "path-pending" | "completed" | "failed" | "conflicted";
@@ -492,9 +501,17 @@ interface StructuredSpawnFailureOptions {
   /** A synchronous refusal before acceptance already reached its caller. */
   announce?: boolean;
   retainRegisteredHost?: boolean;
+  /** Release this exact owner atomically after its confirmed setup cleanup. */
+  releaseSetupOwner?: ProcessIdentity;
   startingRecovery?: { now: number; timeoutMs: number };
   /** A recovery observation must still hold inside the failure transaction. */
   recoveryFence?: (file: RegistryFile, receipt: SpawnReceipt) => boolean;
+}
+
+export interface StructuredSetupCleanupEvidence {
+  refused: { identity: ProcessIdentity; engine: boolean }[];
+  startWithheld: ProcessIdentity[];
+  cleanupIncomplete?: true;
 }
 
 interface StructuredSpawnFailureClaim {
@@ -2365,12 +2382,28 @@ export function missingSetupProcess(setup: NonNullable<SpawnReceipt["hostSetup"]
     its boundary; a waiter-only receipt remains ambiguous. */
 function setupHasExecProcessEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
   if (setup.execProcessRecorded === true) return true;
+  const withheld = setup.startWithheld;
+  if (withheld?.length) return setup.processes.every(process => withheld.some(waiter => sameSetupProcess(process, waiter)));
   const first = setup.processes[0];
   if (!first) return false;
   if (setup.processes.some(identity => identity.pid !== first.pid)) return true;
   // A repeated PID needs two observed start tokens to prove it was reused.
   const starts = new Set(setup.processes.map(identity => identity.startIdentity).filter(Boolean));
   return starts.size >= 2;
+}
+
+function sameSetupProcess(left: ProcessIdentity, right: ProcessIdentity): boolean {
+  return left.bootEpoch === right.bootEpoch && sameRecordedProcessIdentity(left, right);
+}
+
+function retainSetupProcess(setup: NonNullable<SpawnReceipt["hostSetup"]>, identity: ProcessIdentity, engine: boolean): void {
+  if (!setup.processes.some(process => sameRecordedProcessIdentity(process, identity))) setup.processes.push(clone(identity));
+  if (engine) {
+    setup.phase = "executing";
+    setup.execPermitGranted = true;
+    setup.execProcessRecorded = true;
+    delete setup.cleanupConfirmed;
+  }
 }
 
 /** A local PID lookup can clear setup custody only in the recorded domain. */
@@ -2395,14 +2428,24 @@ export function launchSetupIdentities(receipt: LaunchSetupReceipt): ProcessIdent
     !!identity && Number.isInteger(identity.pid) && identity.pid > 0);
 }
 
+function failedUnstagedStructuredSetup(receipt: SpawnReceipt): boolean {
+  return receipt.state === "failed" && receipt.transport === "structured"
+    && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath && !receipt.completionMode
+    && receipt.artifactLifecycle !== "materialized" && receipt.hostSetup?.adoptionClaimEpoch === undefined;
+}
+
+/** Failed before staging, with complete, confirmed setup custody if it began. */
+export function failedUnstagedLaunchSetup(receipt: SpawnReceipt): boolean {
+  const setup = receipt.hostSetup;
+  return receipt.purpose === "launch" && failedUnstagedStructuredSetup(receipt)
+    && (setup ? setup.cleanupConfirmed === true && !missingSetupProcess(setup) : !receipt.hostSetupStartedAt);
+}
+
 function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt) {
   const setup = unconfirmedLaunchSetup(receipt);
   // A preparing receipt can predate recording its waiter. Recovery needs
   // recorded process evidence before it writes a cleanup confirmation.
-  return receipt.state === "failed" && receipt.transport === "structured" && setup
-    && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath && !receipt.completionMode
-    && receipt.artifactLifecycle !== "materialized"
-    && setup.adoptionClaimEpoch === undefined && setup.processes.length > 0
+  return failedUnstagedStructuredSetup(receipt) && setup && setup.processes.length > 0
     && !missingSetupProcess(setup) && !setup.processes.some(setupProcessMayOwn);
 }
 
@@ -5012,6 +5055,7 @@ function normalizePendingOrchestratorSeatIdentity(value: unknown): IdentityWaveS
 function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnReceipt {
   if (value.hostSetup && (!["preparing", "executing"].includes(value.hostSetup.phase)
     || !Array.isArray(value.hostSetup.processes)
+    || value.hostSetup.startWithheld !== undefined && !Array.isArray(value.hostSetup.startWithheld)
     || value.hostSetup.execPermitGranted !== undefined && value.hostSetup.execPermitGranted !== true
     || value.hostSetup.execProcessRecorded !== undefined && value.hostSetup.execProcessRecorded !== true
     || value.hostSetup.adoptionClaimEpoch !== undefined && (!Number.isSafeInteger(value.hostSetup.adoptionClaimEpoch)
@@ -5034,6 +5078,9 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
       ...(value.hostSetup.adoptionClaimEpoch === undefined ? {} : { adoptionClaimEpoch: value.hostSetup.adoptionClaimEpoch }),
       ...(value.hostSetup.execPermitGranted === true ? { execPermitGranted: true } : {}),
       ...(value.hostSetup.execProcessRecorded === true ? { execProcessRecorded: true } : {}),
+      ...(value.hostSetup.startWithheld === undefined ? {} : {
+        startWithheld: normalizeStructuredTerminationSurvivors(value.hostSetup.startWithheld),
+      }),
       ...(value.hostSetup.cleanupConfirmed === true ? { cleanupConfirmed: true } : {}) } : undefined,
     memoryCap: memoryCap ?? undefined,
     clientAttemptId: typeof value.clientAttemptId === "string" ? value.clientAttemptId : null,
@@ -8965,13 +9012,7 @@ export class AgentRegistry {
         delete receipt.hostSetup.cleanupConfirmed;
         return;
       }
-      receipt.hostSetup.phase = "executing";
-      receipt.hostSetup.execPermitGranted = true;
-      delete receipt.hostSetup.cleanupConfirmed;
-      if (native && !receipt.hostSetup.processes.some(process => sameRecordedProcessIdentity(process, native))) {
-        receipt.hostSetup.processes.push(clone(native));
-      }
-      if (native) receipt.hostSetup.execProcessRecorded = true;
+      retainSetupProcess(receipt.hostSetup, native, true);
     }));
     if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody");
   }
@@ -8991,22 +9032,40 @@ export class AgentRegistry {
         if (entry?.claimOwner !== structuredClaimOwner(owner) || entry.claimEpoch !== receipt.hostSetup.adoptionClaimEpoch)
           throw new Error("structured adoption custody changed");
       } else if (receipt.state !== "starting") throw new Error("structured setup is no longer admitted");
-      if (!receipt.hostSetup.processes.some(process => sameRecordedProcessIdentity(process, waiter)))
-        receipt.hostSetup.processes.push(clone(waiter));
+      retainSetupProcess(receipt.hostSetup, waiter, false);
     }));
     if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody");
   }
 
-  /** Returns false when an executing setup has no recorded engine evidence. */
-  confirmStructuredHostSetupCleanup(launchId: string, owner: ProcessIdentity): boolean {
+  /** Save evidence from the launch owner even if a process may still run. */
+  confirmStructuredHostSetupCleanup(launchId: string, owner: ProcessIdentity, evidence?: StructuredSetupCleanupEvidence): boolean {
     return this.mutate(file => {
       const receipt = file.receipts[launchId];
       if (!receipt?.admissionOwner || !sameRecordedProcessIdentity(receipt.admissionOwner, owner))
         throw new Error("structured setup custody changed");
-      if (receipt.hostSetup && missingSetupProcess(receipt.hostSetup)) return false;
-      if (receipt.hostSetup?.processes.some(setupProcessMayOwn))
-        throw new Error("structured setup process cleanup is not confirmed");
-      if (receipt.hostSetup) receipt.hostSetup.cleanupConfirmed = true;
+      const setup = receipt.hostSetup;
+      if (!setup) return true;
+      if (evidence) {
+        for (const { identity, engine } of evidence.refused) {
+          normalizeStructuredTerminationSurvivors([identity]);
+          retainSetupProcess(setup, identity, engine);
+        }
+        for (const waiter of normalizeStructuredTerminationSurvivors(evidence.startWithheld)!) {
+          if (setup.processes.some(process => sameSetupProcess(process, waiter))
+            && !setup.startWithheld?.some(process => sameSetupProcess(process, waiter))) {
+            (setup.startWithheld ??= []).push(waiter);
+          }
+        }
+      }
+      const missing = missingSetupProcess(setup);
+      if (!evidence && missing) return false;
+      const possiblyAlive = setup.processes.some(setupProcessMayOwn);
+      if (!evidence && possiblyAlive) throw new Error("structured setup process cleanup is not confirmed");
+      if (evidence?.cleanupIncomplete || missing || possiblyAlive) {
+        delete setup.cleanupConfirmed;
+        return false;
+      }
+      setup.cleanupConfirmed = true;
       return true;
     });
   }
@@ -9940,6 +9999,11 @@ export class AgentRegistry {
     }
     receipt.state = "failed";
     receipt.error = error;
+    if (options.releaseSetupOwner && receipt.admissionOwner
+      && sameRecordedProcessIdentity(receipt.admissionOwner, options.releaseSetupOwner)
+      && receipt.hostSetup?.cleanupConfirmed && failedUnstagedLaunchSetup(receipt)) {
+      receipt.admissionOwner = null;
+    }
     const refusalCause = error.replace(/^structured spawn interrupted before identity staging: /, "");
     if (!receipt.hostSetup && !receipt.hostSetupStartedAt && !receipt.key && !receipt.pane
       && !receipt.verifiedHost && !receipt.artifactPath

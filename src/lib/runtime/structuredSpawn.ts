@@ -43,7 +43,7 @@ import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import type { SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import { effectiveClaudePermissionMode, resolveAntigravityBinary, resolveCopilotBinary, type AgentEngine, type ResumeSpec } from "@/lib/agent/cli";
-import { RegistryWriterBusyError, conversationIdsResolvingTo, identityMaterializationFence, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type SpawnReceipt, type StructuredHostColumns, type StructuredHostClaimDecision } from "@/lib/agent/registry";
+import { RegistryWriterBusyError, conversationIdsResolvingTo, identityMaterializationFence, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type SpawnReceipt, type StructuredSetupCleanupEvidence, type StructuredHostColumns, type StructuredHostClaimDecision } from "@/lib/agent/registry";
 import { sessionKey, sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { forEachStartupBatch } from "./startupWork";
 import { readRuntimeSnapshot } from "./snapshotReads";
@@ -3463,7 +3463,16 @@ export async function spawnStructuredConversation(
   let hostStartRequested = false;
   let nativeSetupPending = false;
   let setupCleanupConfirmed = false;
+  let settlingUnstagedFailure = false;
   let setupCustodyActive = true;
+  const setupCleanupEvidence: StructuredSetupCleanupEvidence = { refused: [], startWithheld: [] };
+  const confirmSetupCleanup = async () => {
+    if (foregroundAdmissionOwner && !await input.registry.deliveryWriteOrBusy({ label: "spawn.setup-cleanup", operationId }, () =>
+      input.registry.confirmStructuredHostSetupCleanup(operationId, foregroundAdmissionOwner, setupCleanupEvidence)))
+      throw new Error("structured setup exec custody evidence is unavailable");
+    setupCleanupConfirmed = true;
+    setupCustodyActive = false;
+  };
   const binding: HostBinding = { stopPersistence: () => {}, unregister: async () => {} };
   let key: SessionKey | null = null;
   let forgetUnpublishedHost = () => {};
@@ -3660,8 +3669,6 @@ export async function spawnStructuredConversation(
     });
     hostStartRequested = true;
     nativeSetupPending = true;
-    const pipelineMember = input.registry.conversationMemberships(input.receipt.conversationId)
-      .some(member => member.kind === "pipeline");
     let writerBudgetMs = 0;
     let writerDeadline: number | undefined;
     let writerRefusal: RegistryWriterBusyError | undefined;
@@ -3674,46 +3681,51 @@ export async function spawnStructuredConversation(
       admissionDeadline === null ? Infinity : admissionDeadline - now(),
     );
     const writeSetupCustodyOffLoop = async (native?: ProcessIdentity, waiter = false) => {
-      for (;;) {
-        // Native evidence grants no publication. Keep recording cleanup custody
-        // even when authority was withdrawn during host.health().
-        if (!native) {
-          assertAdmissionCurrent();
-          await input.authorize?.();
-          assertAdmissionCurrent();
-        }
-        if ((!native && (durableSetupTimedOut || now() >= durableSetupDeadline
-          || admissionDeadline !== null && now() >= admissionDeadline))
-          || (writerRefusal && writerRemaining() <= 0))
-          throw writerRefusal ?? new Error("structured spawn setup deadline expired before native exec");
-        try {
-          if (waiter && native) input.registry.recordStructuredHostSetupWaiter(operationId, foregroundAdmissionOwner!, native);
-          else input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner!, native);
-          writerRefusal = undefined;
-          return;
-        } catch (error) {
-          // Replay only this custody write: tryWriter refused before its
-          // mutation. Never recreate the host or resend its first message.
-          // Pipeline stages already own a durable retry budget in the engine.
-          if (pipelineMember || !(error instanceof RegistryWriterBusyError)
-            || error.label !== "spawn.setup-custody") throw error;
-          writerRefusal = error;
-          if (writerDeadline === undefined) {
-            // Before exec the same admission can wait through a full writer
-            // window. After native setup begins, keep cleanup custody prompt.
-            const setup = input.registry.spawnReceipt(operationId)?.hostSetup;
-            const preparing = input.receipt.purpose === "launch"
-              && setup?.phase === "preparing" && setup.execPermitGranted !== true;
-            const budgetMs = preparing ? PRE_EXEC_WRITER_RETRY_MS : SETUP_WRITER_RETRY_MS;
-            writerBudgetMs = Math.min(budgetMs, input.setupCustodyRetryMs ?? Infinity);
-            writerDeadline = now() + writerBudgetMs;
+      try {
+        for (;;) {
+          // Native evidence grants no publication. Keep recording cleanup custody
+          // even when authority was withdrawn during host.health().
+          if (!native) {
+            assertAdmissionCurrent();
+            await input.authorize?.();
+            assertAdmissionCurrent();
           }
-          const delay = Math.min(writerBackoff, writerRemaining());
-          if (delay <= 0) throw error;
-          writerBackedOff += delay;
-          writerBackoff = Math.min(250, writerBackoff * 2);
-          await (dependencies.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms))))(delay);
+          if ((!native && (durableSetupTimedOut || now() >= durableSetupDeadline
+            || admissionDeadline !== null && now() >= admissionDeadline))
+            || (writerRefusal && writerRemaining() <= 0))
+            throw writerRefusal ?? new Error("structured spawn setup deadline expired before native exec");
+          try {
+            if (waiter && native) input.registry.recordStructuredHostSetupWaiter(operationId, foregroundAdmissionOwner!, native);
+            else input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner!, native);
+            writerRefusal = undefined;
+            return;
+          } catch (error) {
+            // Replay only this custody write: tryWriter refused before its
+            // mutation. Never recreate the host or resend its first message.
+            // The pipeline controller can retry after this in-place budget ends.
+            if (!(error instanceof RegistryWriterBusyError)
+              || error.label !== "spawn.setup-custody") throw error;
+            writerRefusal = error;
+            if (writerDeadline === undefined) {
+              // Before exec the same admission can wait through a full writer
+              // window. After native setup begins, keep cleanup custody prompt.
+              const setup = input.registry.spawnReceipt(operationId)?.hostSetup;
+              const preparing = input.receipt.purpose === "launch"
+                && setup?.phase === "preparing" && setup.execPermitGranted !== true;
+              const budgetMs = preparing ? PRE_EXEC_WRITER_RETRY_MS : SETUP_WRITER_RETRY_MS;
+              writerBudgetMs = Math.min(budgetMs, input.setupCustodyRetryMs ?? Infinity);
+              writerDeadline = now() + writerBudgetMs;
+            }
+            const delay = Math.min(writerBackoff, writerRemaining());
+            if (delay <= 0) throw error;
+            writerBackedOff += delay;
+            writerBackoff = Math.min(250, writerBackoff * 2);
+            await (dependencies.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms))))(delay);
+          }
         }
+      } catch (error) {
+        if (native) setupCleanupEvidence.refused.push({ identity: native, engine: !waiter });
+        throw error;
       }
     };
     const setupCustody = foregroundAdmissionOwner
@@ -3722,7 +3734,8 @@ export async function spawnStructuredConversation(
         beforeExecOffLoop: () => writeSetupCustodyOffLoop(),
         record: (native: ProcessIdentity) => input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner, native),
         recordOffLoop: (native: ProcessIdentity) => writeSetupCustodyOffLoop(native),
-        recordWaiterOffLoop: (native: ProcessIdentity) => writeSetupCustodyOffLoop(native, true) }
+        recordWaiterOffLoop: (native: ProcessIdentity) => writeSetupCustodyOffLoop(native, true),
+        startWithheld: (waiter: ProcessIdentity) => { setupCleanupEvidence.startWithheld.push(waiter); } }
       : null;
     // Register cleanup evidence even if member authority was withdrawn while
     // the engine awaited its protocol identity. Evidence grants no publication.
@@ -3730,13 +3743,6 @@ export async function spawnStructuredConversation(
       if (!setupCustody) return;
       const state = await current.health();
       if (state.pid && state.pid > 1) await writeSetupCustodyOffLoop(captureProcessIdentity(state.pid, undefined, state.processStartIdentity));
-    };
-    const confirmSetupCleanup = async () => {
-      if (foregroundAdmissionOwner && !await input.registry.deliveryWriteOrBusy({ label: "spawn.setup-cleanup", operationId }, () =>
-        input.registry.confirmStructuredHostSetupCleanup(operationId, foregroundAdmissionOwner)))
-        throw new Error("structured setup exec custody evidence is unavailable");
-      setupCleanupConfirmed = true;
-      setupCustodyActive = false;
     };
     let memoryDelivery: MemoryDeliveryReceipt | undefined;
     const startingHost = withStructuredSetupCustody(setupCustody, () => dependencies.startHost
@@ -4096,20 +4102,20 @@ export async function spawnStructuredConversation(
         let cleanupError: unknown = null;
         try {
           await cleanupHost(host, binding, input.receipt.launchId);
-          if (foregroundAdmissionOwner && !nativeSetupPending) {
-            if (!await input.registry.deliveryWriteOrBusy({ label: "spawn.setup-cleanup", operationId }, () =>
-              input.registry.confirmStructuredHostSetupCleanup(operationId, foregroundAdmissionOwner)))
-              throw new Error("structured setup exec custody evidence is unavailable");
-            setupCleanupConfirmed = true;
-            setupCustodyActive = false;
-          }
         } catch (failure) {
           cleanupError = failure;
+          setupCleanupEvidence.cleanupIncomplete = true;
+        }
+        if (foregroundAdmissionOwner && !nativeSetupPending) {
+          try { await confirmSetupCleanup(); }
+          catch (failure) { cleanupError ??= failure; }
         }
         const transcriptFailureMustSettle = input.receipt.purpose === "launch"
           && (error instanceof StructuredTranscriptMaterializationError
             || error instanceof StructuredSessionMaterializationError);
-        if (cleanupError !== null && !transcriptFailureMustSettle) throw error;
+        settlingUnstagedFailure = input.receipt.purpose === "launch" && hostStartRequested
+          && !key && !adoptionClaim && !nativeSetupPending;
+        if (cleanupError !== null && !transcriptFailureMustSettle && !settlingUnstagedFailure) throw error;
         let failedEntry: AgentRegistryEntry | null = null;
         let failedIdentity = resumeIdentity;
         if (key) {
@@ -4151,8 +4157,9 @@ export async function spawnStructuredConversation(
               retainRegisteredHost: cleanupError !== null,
             });
           } else {
-            if (foregroundAdmissionOwner && input.receipt.queuedPinnedSpawn?.admissionDeadlineAt) {
+            if (foregroundAdmissionOwner && (settlingUnstagedFailure || input.receipt.queuedPinnedSpawn?.admissionDeadlineAt)) {
               await input.registry.failStructuredSpawnOffLoop(input.receipt.launchId, failureReason, {
+                ...(setupCleanupConfirmed ? { releaseSetupOwner: foregroundAdmissionOwner } : {}),
                 recoveryFence: (_file, current) => current.state === "starting" && !current.key && !current.pane
                   && Boolean(current.admissionOwner && sameRecordedProcessIdentity(foregroundAdmissionOwner, current.admissionOwner)),
               });
@@ -4182,7 +4189,7 @@ export async function spawnStructuredConversation(
       return { durableHost: bound?.structuredHostOperationId === operationId && bound.structuredHost?.process,
         neverExecuted: !host && !nativeSetupPending && input.registry.spawnReceipt(operationId)?.hostSetup?.phase === "preparing" };
     });
-    if (foregroundAdmissionOwner && !admissionDeferred
+    if (foregroundAdmissionOwner && !admissionDeferred && !settlingUnstagedFailure
       && (!hostStartRequested || neverExecuted || setupCleanupConfirmed || durableHost) && !(durableSetupTimedOut && nativeSetupPending)) {
       try {
         await withoutOperationLease(() => input.registry.deliveryWrite({ label: "spawn.admission.release", operationId },
