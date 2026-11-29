@@ -8,9 +8,9 @@ import { spawnNoticeFinalMessage } from "@/lib/spawnNotice/production";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { requestSchema, type ExternalRelayRequest } from "./protocol";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { ownerTierFor } from "./profile";
-import { observeOwnerTurn, ownerAnswer, ownerRunPrompt, ownerStopRetryDelayMs, runOwnerAgent, revokeOwnerRuns, settleOwnerFirstPrompt, confirmOwnerStop, type OwnerRunPorts } from "./ownerRun";
+import { observeOwnerTurn, ownerAnswer, ownerRunPrompt, ownerStopRetryDelayMs, ownerTranscriptReply, runOwnerAgent, revokeOwnerRuns, settleOwnerFirstPrompt, confirmOwnerStop, type OwnerRunPorts } from "./ownerRun";
 import { reserveRun, readRunLedger, externalRelayFile, dropRun, updateRelayStore, type PairedRelay } from "./store";
 import { sweepExternalRelayOrphans } from "./poller";
 import { appDirIn } from "../../../bin/appDir.mjs";
@@ -125,7 +125,7 @@ test("owner final answers refuse truncated JSON credentials", async () => {
   for (const text of [`{"password":"${secret}`, `{"api_key":{"value":"${secret}"`,
     JSON.stringify({ detail: `{"password":"${secret}` })]) {
     expect(() => ownerAnswer(text, request(), instruction())).toThrow();
-    const run = start({ launch, observe: async () => ({ state: "ended", finalText: text }),
+    const run = start({ launch, observe: async () => ({ state: "ended", finalText: relayReply(text) }),
       stop: async () => {}, pollMs: 1 });
     expect(await run.done).toMatchObject({ status: "failed", answer: null });
   }
@@ -203,13 +203,15 @@ test("production owner observation scrubs raw transcript answers before ordinary
       expect(spawnNoticeFinalMessage(id).text).toContain(value.slice(0, 27));
       const observed = await observeOwnerTurn({ clientAttemptId: "relay-owner-reader-fixture", claimedAt: new Date(0).toISOString() }, sources);
       expect(observed).toMatchObject({ state: "ended", finalText: "[redacted]", turnError: null });
-      const source = "  😀 Person  ";
+      const reply = "  😀 Person  ";
+      const source = "I will write the reply.\n" + relayReply(reply);
       fs.writeFileSync(transcript, JSON.stringify(engine === "codex"
         ? { payload: { type: "task_complete", last_agent_message: source } }
         : { type: "assistant", message: { content: [{ type: "text", text: source }] } }) + "\n");
       expect(spawnNoticeFinalMessage(id).text).toBe(source.trim());
-      expect(await observeOwnerTurn({ clientAttemptId: "relay-owner-reader-fixture", claimedAt: new Date(0).toISOString() }, sources))
-        .toMatchObject({ state: "ended", finalText: source });
+      const framed = await observeOwnerTurn({ clientAttemptId: "relay-owner-reader-fixture", claimedAt: new Date(0).toISOString() }, sources);
+      expect(framed).toMatchObject({ state: "ended", finalText: source });
+      expect(ownerTranscriptReply(framed.finalText)).toBe(reply);
       fs.writeFileSync(transcript, JSON.stringify(engine === "codex"
         ? { payload: { type: "turn_aborted", reason: value } }
         : { type: "system", level: "error", content: value }) + "\n");
@@ -311,7 +313,7 @@ test("an unconfirmed live stop backs off to its cap, so the pending warning slow
 test("normal spawn fields and final turn are used without a child or progress stream", async () => {
   const bodies: Record<string, unknown>[] = [], bound: string[] = [];
   const run = start({ launch: async body => { bodies.push(body); return launch(); },
-    observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => {}, pollMs: 1 }, 1000, id => bound.push(id));
+    observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, pollMs: 1 }, 1000, id => bound.push(id));
   expect(run.pid).toBeNull();
   expect(await run.done).toMatchObject({ status: "done", answer: { action: "reply", text: "Done", reply_to: "m1" } });
   expect(bodies).toHaveLength(1);
@@ -324,7 +326,7 @@ test("initial owner prompt exposes its durable delivery cursor after binding", a
   const run = runOwnerAgent({ request: request(), owner: instruction(), target, accountId: "answer", hardCapMs: 1000,
     onConversation: (_id, initialPrompt) => { binding = initialPrompt; }, ports: {
       launch: async () => ({ status: 202, body: { conversationId: "conversation_owner", launchId: "launch_owner", initialMessage: "delivered" } }),
-      observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => {}, pollMs: 1,
+      observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, pollMs: 1,
     } });
   await run.done;
   expect(binding).toEqual({ operationId: "spawn_message_launch_owner", initialMessage: "delivered" });
@@ -366,7 +368,7 @@ test("hard cap interrupts even while observation is unresponsive", async () => {
 test("queued first message is observed through the same receipt and can answer without cancellation", async () => {
   const stops: string[] = [], progress: unknown[] = []; let observations = 0;
   const ports: OwnerRunPorts = { launch: async () => ({ status: 202, body: { conversationId: "conversation_queued", initialMessage: "queued" } }),
-    observe: async () => ++observations < 3 ? { state: "running", firstMessagePending: true } : { state: "ended", firstMessagePending: false, finalText: "Done" },
+    observe: async () => ++observations < 3 ? { state: "running", firstMessagePending: true } : { state: "ended", firstMessagePending: false, finalText: relayReply("Done") },
     stop: async (_id, action) => { stops.push(action); }, pollMs: 10 };
   const run = runOwnerAgent({ request: request(), owner: instruction(), target, accountId: "answer", hardCapMs: 1000, ports,
     onConversation: () => {}, onProgress: value => progress.push(value), deadline: relayRequestDeadline({}, Date.now()) });
@@ -406,7 +408,7 @@ test("a delivered owner prompt survives slow conversation attribution", async ()
   const deadline = relayRequestDeadline({ deadline_at: new Date(Date.now() + 10_150).toISOString() });
   const run = start({
     launch: async () => ({ status: 202, body: { conversationId: "conversation_delivered", initialMessage: "delivered" } }),
-    observe: async () => ({ state: "ended", finalText: "Done" }),
+    observe: async () => ({ state: "ended", finalText: relayReply("Done") }),
     stop: async (_id, action) => { stops.push(action); },
     pollMs: 5,
   }, 1000, async () => { await Bun.sleep(300); }, deadline);

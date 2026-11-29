@@ -79,7 +79,7 @@ import { spyOn } from "bun:test";
 import { accountManager } from "@/lib/accounts/manager";
 import { runClaimedRequest } from "./runner";
 import { readRunLedger, updateRelayStore, type PairedRelay } from "./store";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { startTestRelay } from "./testRelay";
 import { cloneReceipt } from "./clone.fixture";
 import { readAnswerRecord } from "./answers";
@@ -128,7 +128,7 @@ for (const outcome of ["owner-answer", "owner-cap", "member-window", "tool-round
       }
       if (call.method !== "turn/start") return;
       round++; firstTurnAt ||= performance.now();
-      if (outcome === "owner-answer") timers.push(setTimeout(() => complete("Finished"), 1400));
+      if (outcome === "owner-answer") timers.push(setTimeout(() => complete(JSON.stringify({ action: "reply", text: "Finished", reply_to: "m1" })), 1400));
       if ((outcome === "tool-rounds" || outcome === "tool-cap") && round === 1) timers.push(setTimeout(() => complete(JSON.stringify({
         action: "call", text: "", reply_to: null, calls: [{ tool: "lookup_notes", arguments: "{}", cursor: null }],
       })), 2400));
@@ -286,7 +286,9 @@ test.each([false, true])(`Cloud WebSocket sends the selected model ${model ?? "d
   } finally { if (oldUrl === undefined) delete process.env.LLV_CODEX_CLOUD_URL; else process.env.LLV_CODEX_CLOUD_URL = oldUrl; }
 });
 
-for (const failCloud of [false, true]) test(`owner relay routes through repo Cloud environment${failCloud ? " and falls back locally once on confirmed failure" : ""}`, async () => {
+test.each(["structured reply", "confirmed failure", "narration only", "standalone handoff"] as const)(
+  "owner relay routes through the repository Cloud environment (%s)", async mode => {
+  const failCloud = mode === "confirmed failure";
   const server = await startTestRelay(() => ({ body: { status: "ok" } }));
   const relay: PairedRelay = { id: "owner_cloud", origin: server.origin, api_base: server.origin + "/v1", name: "Relay", description: "Relay", credential: "fixture",
     owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null }, pairedAt: new Date().toISOString(), paused: false,
@@ -302,7 +304,8 @@ for (const failCloud of [false, true]) test(`owner relay routes through repo Clo
     engine: "codex", accountId: "fixture", kind: "managed", home: process.env.HOME!, transcriptRoot: process.env.HOME!, env: { ...process.env },
   } });
   const words = "Summarize the project discussion.";
-  const raw = { ...contextRequest, request_id: `owner_cloud_${failCloud}`, chat: { key: "owner_cloud_chat_fixture" }, input: { ...contextRequest.input, tools: [],
+  const tools = mode === "standalone handoff" ? contextRequest.input.tools : [];
+  const raw = { ...contextRequest, request_id: `owner_cloud_${mode.replaceAll(" ", "_")}`, chat: { key: "owner_cloud_chat_fixture" }, input: { ...contextRequest.input, tools,
     conversation: contextRequest.input.conversation.map(message => message.id === contextRequest.input.respond_to ? { ...message, text: words } : message),
     request_text: words, requester: { ...contextRequest.input.requester, is_owner: true } } };
   try {
@@ -312,12 +315,18 @@ for (const failCloud of [false, true]) test(`owner relay routes through repo Clo
         expect(input).toMatchObject({ environmentId: "repo-env", fullAccess: true });
         expect(input.prompt).toContain(words);
         if (failCloud) throw new CloudFailure(true);
+        if (mode === "narration only") return "I will draft a response.";
+        if (mode === "standalone handoff") return "[handoff]";
         return JSON.stringify({ action: "reply", text: "Cloud owner answer", reply_to: "m1" });
       },
       ownerPorts: { launch: async input => { expect(input.cwd).toBe(repository.cwd); localCalls++; return { status: 202, body: { conversationId: "conversation_cloud_fallback", initialMessage: "delivered" } }; },
-        observe: async () => ({ state: "ended", finalText: "Local owner answer" }), stop: async () => {}, pollMs: 1 },
+        observe: async () => ({ state: "ended", finalText: relayReply("Local owner answer") }), stop: async () => {}, pollMs: 1 },
     });
-    expect(result).toMatchObject({ outcome: "answered", answer: { text: failCloud ? "Local owner answer" : "Cloud owner answer" } });
+    if (mode === "standalone handoff") expect(result).toMatchObject({ outcome: "declined", reason: "handoff" });
+    else {
+      const text = failCloud ? "Local owner answer" : mode === "narration only" ? "Please try again." : "Cloud owner answer";
+      expect(result).toMatchObject({ outcome: "answered", answer: { text } });
+    }
     expect(cloudCalls).toBe(1); expect(localCalls).toBe(failCloud ? 1 : 0);
     expect(select).toHaveBeenCalledTimes(failCloud ? 2 : 1);
   } finally { select.mockRestore(); repository.close(); await server.close(); }
@@ -570,7 +579,7 @@ for (const state of ["unresolved", "deleted", "reassigned", "switch-before-launc
           authorize!(); launches++;
           return { status: 202, body: { conversationId: "conversation_local", initialMessage: "delivered" } };
         },
-        observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => {}, noExecution: async () => true, pollMs: 1,
+        observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, noExecution: async () => true, pollMs: 1,
       } });
       expect(launches).toBe(state === "valid" ? 1 : 0);
       if (state !== "valid" && state !== "switch-before-launch") expect(selection).toHaveBeenCalledTimes(1);
@@ -644,7 +653,7 @@ for (const prior of ["none", "action", "unknown", "reassigned", "rich"] as const
           if (prior === "rich") parts = await relayAnswerOp("conversation_fallback_tools", {
             format: "rich_markdown", buttons: [[{ text: "Open docs", url: "https://example.test/docs" }]],
           });
-          return { state: "ended", finalText: "Done" };
+          return { state: "ended", finalText: relayReply("Done") };
         }, stop: async () => {}, pollMs: 1,
       } });
       if (prior === "unknown") {
@@ -808,7 +817,7 @@ test("a Cloud target continues its local Codex owner conversation with the local
           authorize(); sends++; expect(target.engine).toBe("codex"); expect(target.project).toBe(repository.project);
           return { ok: true, structured: true, target: "conversation_cloud_local", outcome: "held", operationId: turn.continuation!.operationId };
         },
-        observe: async () => ({ state: "ended", finalText: "Done", firstMessagePending: false }),
+        observe: async () => ({ state: "ended", finalText: relayReply("Done"), firstMessagePending: false }),
         stop: async () => { throw new Error("completed continuation must settle"); }, pollMs: 1,
       },
     });

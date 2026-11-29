@@ -1,3 +1,4 @@
+import { relayReply } from "./request.fixture";
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -330,7 +331,7 @@ test("service-verified owner on guest delivery gets a request-local seat handoff
         expect(input.mcpServers).toContain("viewer");
         return { status: 202, body: { conversationId: "conversation_verified_guest_owner" } };
       },
-      observe: async () => ({ state: "ended", finalText: "Sent to the project-b orchestrator." }),
+      observe: async () => ({ state: "ended", finalText: relayReply("Sent to the project-b orchestrator.") }),
       stop: async () => {}, pollMs: 1,
     } });
     expect(launches).toBe(1);
@@ -609,7 +610,7 @@ ${fails ? "process.exit(1);" : engine === "claude" ? `console.log(JSON.stringify
           receipt: { operationId: "owner_follow", idempotencyKey: "owner_follow", conversationId: run.conversationId!,
             kind: "send" as const, status: "delivered" as const, at: "2026-10-06T12:00:01Z", revision: 1 } };
       },
-      observe: async () => ({ state: "ended" as const, finalText: "Done." }), stop: async () => {}, pollMs: 1,
+      observe: async () => ({ state: "ended" as const, finalText: relayReply("Done.") }), stop: async () => {}, pollMs: 1,
     };
     const clean = (id: string, delivery?: "guest") => ({ ...guest(), request_id: id, delivery,
       input: { ...guest().input, tools: [], short_term_memory: null,
@@ -685,7 +686,7 @@ for (const failure of ["invalid-answer", "fallback-error"] as const)
             conversationId: "conversation_error_owner", kind: "send" as const, status: "delivered" as const,
             at: "2026-10-06T12:00:01Z", revision: 1 } };
       },
-      observe: async () => ({ state: "ended" as const, finalText: "Done." }), stop: async () => {}, pollMs: 1,
+      observe: async () => ({ state: "ended" as const, finalText: relayReply("Done.") }), stop: async () => {}, pollMs: 1,
     };
     const clean = (id: string, delivery?: "guest") => {
       const next = guest(), trigger = next.input.conversation.find(m => m.id === next.input.respond_to)!;
@@ -813,7 +814,7 @@ test(`Codex Cloud hands guest history photos back with ownerTier=${ownerTier}, i
     const result = await runClaimedRequest(relay, claimed.body!.request, undefined, { leaseWorker: false, ownerIntentCommand: ordinaryIntent(),
       cloudTransport: async () => { cloudCalls++; return JSON.stringify({ action: "reply", text: "Done.", reply_to: null }); },
       ownerPorts: { launch: async () => { localLaunches++; return { status: 202, body: { conversationId: "conversation_cloud_guest_handoff" } }; },
-        observe: async () => ({ state: "ended", finalText: "Sent to the fixture project seat.\nExtra analysis." }), stop: async () => {}, pollMs: 1 } });
+        observe: async () => ({ state: "ended", finalText: relayReply("Sent to the fixture project seat.\nExtra analysis.") }), stop: async () => {}, pollMs: 1 } });
     expect(result).toMatchObject({ outcome: "declined", reason: "handoff",
       detail: "This install cannot inspect guest history photos; the service's own assistant will answer." });
     expect(completions).toEqual([result]);

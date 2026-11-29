@@ -6,7 +6,7 @@ import path from "node:path";
 import { accountManager } from "@/lib/accounts/manager";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { requestSchema, type ExternalRelayProgress } from "./protocol";
-import { sampleRequest, contextRequest } from "./request.fixture";
+import { relayReply, sampleRequest, contextRequest } from "./request.fixture";
 import { runClaimedRequest } from "./runner";
 import { updateRelayStore, type PairedRelay } from "./store";
 import { startTestRelay } from "./testRelay";
@@ -93,7 +93,7 @@ test("record owner heartbeats through the real runner, with every step and a reg
       observe: async (_turn, enabled): Promise<OwnerTurnObservation> => {
         expect(enabled).toBe(true);
         const last = beats.findLast(b => b.progress)?.progress?.label;
-        if (last === "writing_answer" && !beats.at(-1)?.progress) return { state: "ended", finalText: "Done" };
+        if (last === "writing_answer" && !beats.at(-1)?.progress) return { state: "ended", finalText: relayReply("Done") };
         if (last === "thinking") return { state: "running", currentTool: "mcp__viewer__get_task" };
         if (last === "reading_board") return { state: "running", currentTool: "exec_command" };
         if (last === "working" || last === "writing_answer") return { state: "running", writingAnswer: true };
@@ -132,7 +132,7 @@ test("owner without progress_steps keeps null heartbeats and does not request to
       launch: async () => ({ status: 202, body: { conversationId: "conversation_progress_off" } }),
       observe: async (_turn, enabled) => {
         expect(enabled).toBe(false);
-        return beats.length >= 2 ? { state: "ended", finalText: "Done" } : { state: "running", currentTool: "mcp__viewer__get_task" };
+        return beats.length >= 2 ? { state: "ended", finalText: relayReply("Done") } : { state: "running", currentTool: "mcp__viewer__get_task" };
       }, stop: async () => {}, pollMs: 20,
     } });
     expect(outcome?.outcome).toBe("answered");

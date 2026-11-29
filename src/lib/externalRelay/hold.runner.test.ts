@@ -13,7 +13,7 @@ import { reserveChainConversation, releaseConversation } from "./conversations";
 import { capacityWaiters, declineHeldRelayRequests } from "./hold";
 import { setRelaySwitch } from "./switches";
 import { requestSchema } from "./protocol";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { readAnswerRecord } from "./answers";
 import { startTestRelay } from "./testRelay";
 
@@ -61,7 +61,7 @@ test("two owner chains in one chat run together; a reply waits for only its chai
   const ports: import("./ownerRun").OwnerRunPorts = {
     launch: async () => { launches++; return { status: 202, body: { conversationId: `conversation_parallel_${launches}` } }; },
     continue: async turn => { sends++; return { ok: true, structured: true, target: turn.conversationId!, outcome: "held", operationId: turn.clientAttemptId }; },
-    observe: async turn => { observed.add(turn.conversationId!); await gate; return { state: "ended", finalText: "Done" }; },
+    observe: async turn => { observed.add(turn.conversationId!); await gate; return { state: "ended", finalText: relayReply("Done") }; },
     stop: async () => {}, pollMs: 1,
   };
   const wait = async (predicate: () => boolean) => { const until = Date.now() + 5000; while (!predicate() && Date.now() < until) await Bun.sleep(10); expect(predicate()).toBe(true); };
