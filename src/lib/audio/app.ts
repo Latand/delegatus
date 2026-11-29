@@ -6,6 +6,7 @@ import { documentHidden, phoneClassDevice } from "@/lib/client/hiddenTraffic";
 import { clearSoundCaptions, pushSoundCaption } from "./captions";
 import { createAmbientLoop, type AmbientLoop, type LoopTransport, type Speaker } from "./ambientLoop";
 import { createCuePlayer, type CallTonesRequest, type CueContext, type CueOutcome, type CuePlayer, type CueTransport } from "./cuePlayer";
+import type { LaneTimers } from "./eventLane";
 import { typingAssetAll, type CueRequest } from "./cues";
 import { createFocusOwner, watchFocusOwner, type FocusOwner } from "./focusOwner";
 import { AMBIENT_LOOP_ASSET, ambientLoopConfigured } from "./loopAsset";
@@ -42,6 +43,7 @@ let retries = 0;
 let prefsWatched = false;
 let loopTransport: LoopTransport | null = null;
 let cueTransport: CueTransport | null = null;
+let cueTimers: LaneTimers | undefined;
 let voiceSettlePending = false;
 const voiceOwners = new Set<unknown>();
 /** Who each mounted surface last reported talking, in the order they took the
@@ -136,6 +138,7 @@ function cueContext(): CueContext {
 export function cuePlayer(): CuePlayer {
   player ??= createCuePlayer({
     transport: cueTransport ?? transports.cues,
+    timers: cueTimers,
     prefs: audioPrefs,
     context: cueContext,
     /* S6 and S7 duck the opt-in music bed. */
@@ -313,9 +316,10 @@ export function ambientLoopAvailable(): boolean {
   return ambientLoopConfigured();
 }
 
-/** Test seam: play cues and call sounds on a fake transport. `null` restores the real Web Audio backend. */
-export function configureCueTransportForTests(transport: CueTransport | null): void {
+/** Test seam: play cues and call sounds on a fake transport, optionally on a fake clock. `null` restores the real Web Audio backend and real timers. */
+export function configureCueTransportForTests(transport: CueTransport | null, timers?: LaneTimers): void {
   cueTransport = transport;
+  cueTimers = transport ? timers : undefined;
   player?.reset();
   player = null;
 }
@@ -328,6 +332,7 @@ export function resetAppAudioForTests(): void {
   loop = null;
   loopTransport = null;
   cueTransport = null;
+  cueTimers = undefined;
   prefsWatched = false;
   voiceSettlePending = false;
   voiceOwners.clear();

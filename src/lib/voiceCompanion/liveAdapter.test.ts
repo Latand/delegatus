@@ -291,13 +291,52 @@ test("the call tells the shared audio when its voice is audible and when the ope
   f.callbacks.input(true);
   f.callbacks.playback({ rms: 0, playedMs: 120, speaking: false });
   f.callbacks.input(false);
-  expect(log).toEqual(["speaking:agent", "speaking:agent", "speaking:operator", "speaking:null"]);
+  expect(log).toEqual(["speaking:agent", "speaking:operator", "speaking:null"]);
   f.callbacks.playback({ rms: 0.4, playedMs: 200, speaking: true });
   log.length = 0;
   await f.adapter.close();
   expect(log).toEqual(["release"]);
   f.callbacks.playback({ rms: 0.4, playedMs: 240, speaking: true });
   expect(log).toEqual(["release"]);
+  await f.adapter.dispose();
+});
+
+test("the operator speaking reaches the shared audio from the transcript poll, with the real media silent about its microphone", async () => {
+  const { log, audio } = recordedAudio();
+  const f = fixture({ audio });
+  await f.adapter.start({ project: "fixture", locale: "en" });
+  log.length = 0;
+  /* No `input` callback ever fires: the poll alone says the operator is mid-sentence. */
+  f.push(f.event({ type: "transcript.snapshot", speaker: "operator", itemId: "operator-1", text: "please", final: false }));
+  await f.adapter.refresh();
+  expect(log).toEqual(["speaking:operator"]);
+  f.push(f.event({ type: "transcript.final", speaker: "operator", itemId: "operator-1", text: "please deploy" }));
+  await f.adapter.refresh();
+  expect(log).toEqual(["speaking:operator", "speaking:null"]);
+  /* The voice talking over an open operator line is the one heard. */
+  f.push(f.event({ type: "transcript.snapshot", speaker: "operator", itemId: "operator-2", text: "and", final: false }));
+  await f.adapter.refresh();
+  f.callbacks.playback({ rms: 0.5, playedMs: 40, speaking: true });
+  expect(log.slice(2)).toEqual(["speaking:operator", "speaking:agent"]);
+  await f.adapter.close();
+  await f.adapter.dispose();
+});
+
+test("a start that fails after the voice was heard leaves no speaker behind, and a later call starts clean", async () => {
+  const { log, audio } = recordedAudio();
+  const f = fixture({ audio });
+  f.media.answer = async () => { f.callbacks.connection("connected"); f.callbacks.playback({ rms: 0.5, playedMs: 40, speaking: true }); f.callbacks.input(true); };
+  f.failPolls();
+  await expect(f.adapter.start({ project: "fixture", locale: "en" })).rejects.toThrow();
+  await f.adapter.close();
+  /* Never connected: no lease, and no speaker for a later call's lease to inherit. */
+  expect(log).toEqual([]);
+  f.healPolls();
+  f.media.answer = async () => { f.callbacks.connection("connected"); };
+  await f.adapter.start({ project: "fixture", locale: "en" });
+  expect(log).toEqual(["lease"]);
+  await f.adapter.close();
+  expect(log).toEqual(["lease", "release"]);
   await f.adapter.dispose();
 });
 

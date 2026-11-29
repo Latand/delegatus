@@ -105,6 +105,8 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   private readonly callAudio: CallAudio;
   /** The output analyser hears the voice right now. */
   private outputAudible = false;
+  /** What the shared audio was last told, so each change is told once. */
+  private reported: "operator" | "agent" | null = null;
   /** Set by the connect cue, so a session that never connected has no disconnect to mark, and each end sounds once. */
   private connected = false;
   private episode: (ConnectionEpisode & { at: number }) | null = null;
@@ -160,7 +162,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     const epoch = ++this.epoch;
     this.localSession = crypto.randomUUID(); this.requestId = crypto.randomUUID();
     this.cursor = 0; this.seq = 0; this.born = performance.now();
-    this.durations.clear(); this.operatorOpen = undefined;
+    this.durations.clear(); this.operatorOpen = undefined; this.outputAudible = false; this.inputSpeaking = false;
     this.outputs = []; this.claimed = new Set(); this.playing = null; this.lastPlayed = null; this.unbound = [];
     const callbacks: MediaCallbacks = { playback: sample => { if (epoch === this.epoch) this.playback(sample); },
       input: speaking => { if (epoch === this.epoch) { this.inputSpeaking = speaking; this.reportAudible(); } }, lost: (code, cause) => { if (epoch === this.epoch) this.lost(code, cause); },
@@ -225,7 +227,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
       const buffered = this.buffering; this.buffering = null;
       if (buffered) for (const event of buffered) for (const listener of this.listeners) listener(event);
       this.schedule(epoch);
-      if (epoch === this.epoch && this.sessionId && !this.connected) { this.connected = true; this.callAudio.connected(true); this.cues.connect(); }
+      if (epoch === this.epoch && this.sessionId && !this.connected) { this.connected = true; this.callAudio.connected(true); this.reportAudible(); this.cues.connect(); }
     } catch (error) {
       this.buffering = null;
       if (epoch !== this.epoch) throw error;
@@ -288,9 +290,9 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
             if (typeof value.audioMs === "number") this.durations.set(value.itemId, { ms: value.audioMs, final: value.final });
             else if (typeof value.startMs === "number" && typeof value.endMs === "number") this.durations.set(value.itemId, { ms: Math.max(0, value.endMs - value.startMs), final: value.final });
             this.arrived(value.itemId);
-          } else if (!value.final) this.operatorOpen = value.itemId;
+          } else if (!value.final) { this.operatorOpen = value.itemId; this.reportAudible(); }
         }
-        if (value.type === "transcript.final" && value.speaker === "operator" && this.operatorOpen === value.itemId) this.operatorOpen = undefined;
+        if (value.type === "transcript.final" && value.speaker === "operator" && this.operatorOpen === value.itemId) { this.operatorOpen = undefined; this.reportAudible(); }
         if (value.type === "session.closed") {
           if (["transport", "error"].includes(value.reason)) this.takeCut();
           this.disconnected();
@@ -335,9 +337,16 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
       this.emit({ type: "playback.started", responseId: this.playing.responseId, itemId, playedMs: this.playing.playedMs });
     }
   }
-  /** Tell the shared audio who is audible: the voice first, else the operator, else nobody. */
+  /**
+   * Tell the shared audio who is audible: the voice first, else the operator,
+   * else nobody. The operator is heard from the microphone level when the media
+   * reports one, and from the transcript poll (an open operator line) either
+   * way. Nothing is reported before the call has connected.
+   */
   private reportAudible(): void {
-    this.callAudio.speaking(this.outputAudible ? "agent" : this.inputSpeaking ? "operator" : null);
+    const speaker = !this.connected ? null : this.outputAudible ? "agent" : this.inputSpeaking || this.operatorOpen !== undefined ? "operator" : null;
+    if (speaker === this.reported) return;
+    this.reported = speaker; this.callAudio.speaking(speaker);
   }
   private playback(sample: { rms: number; playedMs: number; speaking: boolean }): void {
     if (!this.sessionId) return;
@@ -439,6 +448,8 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     this.connected = false;
     this.outputAudible = false;
     this.callAudio.connected(false);
+    /* Letting go of the lease drops whatever it had reported. */
+    this.reported = null;
     this.cues.disconnect();
   }
   /** Take browser-only evidence before cleanup erases playback. A completed line is never marked cut. */
@@ -521,6 +532,8 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     if (retain && this.resumeCut?.sessionId !== this.sessionId) this.takeCut();
     if (this.timer) clearTimeout(this.timer); this.timer = null;
     this.disconnected();
+    /* A call that never connected has no lease to release, but may still have been reported audible. */
+    this.outputAudible = false; this.reportAudible();
     this.stopPlayback("closed");
     const sessionId = this.sessionId; const requestId = this.requestId;
     const dropped = retain;
