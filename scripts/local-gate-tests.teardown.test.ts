@@ -128,7 +128,8 @@ catch (error) { const ending = comparatorEnding(error); console.log(ending.line)
       expect(outcome.stdout).toContain("retryable=true");
       expect(outcome.stdout).toContain("runner did not finish (124)");
     } else {
-      expect(outcome.stderr).toContain("NEW example.test.ts: <ownership error> owned runner: surviving owned processes:");
+      expect(outcome.stdout).toContain("NEW example.test.ts: <ownership error> owned runner: surviving owned processes:");
+      expect(outcome.stdout).toContain("retryable=false");
       writeFileSync(marker + "-head", "2");
     }
     const next = invoke();
