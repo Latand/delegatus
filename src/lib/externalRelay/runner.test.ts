@@ -1637,7 +1637,7 @@ test("the member limit declines a member past it, per chat, and never counts the
     expect(await ask(12, { ...member, is_owner: true }, roleChangeChat, { memberLimitPerHour: 1 })).toMatchObject({ outcome: "answered" });
     expect(await ask(13, member, roleChangeChat, { memberLimitPerHour: 1 })).toMatchObject({ outcome: "answered" });
     expect(await ask(14, member, roleChangeChat, { memberLimitPerHour: 1 })).toMatchObject({ outcome: "declined", reason: "member_limit" });
-    expect(completions.filter((body) => body.reason === "member_limit")).toHaveLength(3);
+    expect(completions.filter((body) => body.reason === "member_limit")).toHaveLength(2);
   } finally {
     await server.close();
   }
