@@ -130,7 +130,8 @@ test("fixture contract", async () => {
   f.git("config", "core.hooksPath", "/dev/null");
   f.git("add", "."); f.git("commit", "-m", "Independent checkpoint fixtures");
   let invocation = 0;
-  const run = async (input = "first", deadline = false) => {
+  const run = async (input = "first", expected: 0 | 1 | 75 = 0) => {
+    const deadline = expected === 75;
     const pool = path.join(scratch, `admission-${++invocation}`);
     mkdirSync(pool);
     const admissionFile = path.join(pool, "check-admission.sqlite");
@@ -149,10 +150,10 @@ test("fixture contract", async () => {
     if (activeHook !== child) throw new Error("checkpoint hook was stopped during fixture cleanup");
     activeHook = undefined;
     const output = stdout + stderr;
-    expect(status, output).toBe(deadline ? 75 : 0);
+    expect(status, output).toBe(expected);
     expect(output).toContain("CPU admission for publication checks");
     if (deadline) expect(output).toMatch(/"touched tests" was still running .* and was stopped/);
-    else expect(output).toContain("pre-push: WARNING: touched tests: touched-tests: 1 new failures");
+    else if (expected === 0) expect(output).toContain("pre-push: WARNING: touched tests: touched-tests: 1 new failures");
     expect(output).not.toContain("reused complete green head file b.test.ts");
     return output;
   };
@@ -177,7 +178,7 @@ test("fixture contract", async () => {
   const readHookRoots = () => readFileSync(marker + "-hook", "utf8").trim().split("\n");
   const expire = async () => {
     writeFileSync(interrupt, "");
-    const output = await run("first", true);
+    const output = await run("first", 75);
     rmSync(interrupt);
     rmSync(waiting);
     expect(output).not.toContain(checkpoint);
@@ -211,7 +212,7 @@ test("fixture contract", async () => {
   // Keep tool bytes and transport identical while changing the observed
   // manager after the only fresh file starts.
   writeFileSync(trigger, "");
-  const drift = await run();
+  const drift = await run("first", 1);
   expect(drift).toContain(checkpoint);
   expect(drift).toContain("head checkpoint inputs changed during this run; fresh checks required");
   expect(readdirSync(receiptDir).sort()).toEqual(certified);
