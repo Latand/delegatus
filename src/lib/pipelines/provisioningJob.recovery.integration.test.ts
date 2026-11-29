@@ -5,6 +5,7 @@ import { BUILD_ONLY, createPipelineFromRequest, expect, fs, path, realWorktreeLa
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
 import { findControllerPipeline, withPipelineMutation } from "./store";
 import { settleProvisioningJobsForTests } from "./provisioningJob";
+import type { ProvisionControllerFixture } from "./fixtures/provisionControllerProcess";
 import { driveProvisioning, fixtureLaunchCount, incompleteInstallerCensusRetryAt, replaceFixtureFile, startFixtureController, waitForFixture } from "./fixtures/provisioningJob.fixture";
 import { removeProvisioningFixture, seedProvisioningPackage } from "../../../scripts/verify-provisioning-release.mjs";
 
