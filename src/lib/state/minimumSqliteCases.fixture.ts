@@ -493,22 +493,23 @@ test("deployment index migration backs up committed WAL rows and lets an older r
   } finally { oldWriter.close(); oldReader.close(); }
 });
 
-test("a v1 deployment cursor keeps its SQLite 3.39 ordering after index migration", async () => {
+test("a v1 deployment cursor requires pagination restart after SQLite 3.39 index migration", async () => {
   const { RuntimeJournal } = await import("@/runtime-host/journal");
   const { filename } = sandbox();
   seed(filename, "journal-julianday", pipeline("fixture"));
+  const db = new sqlite.Database(filename);
+  try {
+    db.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('deployment','deployment-c',1,?,3,1)")
+      .run(JSON.stringify({ deploymentId: "deployment-c", createdAt: "2026-10-11T04:58:00.999Z", updatedAt: "2026-10-11T04:58:00.999Z" }));
+  } finally { db.close(); }
   const legacyKey = -8640000000000000;
   const oldCursor = Buffer.from(JSON.stringify([1, legacyKey, "deployment-z"])).toString("base64url");
-  expect(rows(filename, `SELECT id FROM entities INDEXED BY deployment_list_started WHERE kind='deployment'
-    ORDER BY COALESCE(CAST(round(unixepoch(json_extract(state_json, '$.createdAt'), 'subsec') * 1000) AS INTEGER),
-    CAST(round(unixepoch(json_extract(state_json, '$.updatedAt'), 'subsec') * 1000) AS INTEGER), ${legacyKey}) DESC, id DESC LIMIT 1`))
-    .toEqual([{ id: "deployment-z" }]);
   const journal = new RuntimeJournal(filename);
   try {
     expect(parseViewerDeploymentListCursor(oldCursor)).toEqual([legacyKey, "deployment-z", false, true]);
-    const continuation = journal.listViewerDeployments({ limit: 1, cursor: oldCursor });
-    expect(continuation.deployments.map(row => row.deploymentId)).toEqual(["deployment-a"]);
-    expect(continuation.hasMore).toBe(false);
+    expect(() => journal.listViewerDeployments({ limit: 1, cursor: oldCursor })).toThrow("restart pagination");
+    expect(journal.listViewerDeployments({ limit: 3 }).deployments.map(row => row.deploymentId))
+      .toEqual(["deployment-a", "deployment-z", "deployment-c"]);
   } finally { journal.close(); }
 });
 

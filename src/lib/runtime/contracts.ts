@@ -1099,7 +1099,7 @@ export function viewerDeploymentListCursor(startedAt: number, id: string, legacy
   return Buffer.from(JSON.stringify([2, startedAt, id, ...(legacySnapshot ? ["snapshot"] : [])])).toString("base64url");
 }
 
-/** The fourth field marks v1 cursors that must keep their original SQLite key ordering. */
+/** The fourth field marks v1 cursors that predate exact-time SQLite ordering. */
 export function parseViewerDeploymentListCursor(cursor?: string): [number, string, boolean, boolean] | null {
   if (cursor === undefined) return null;
   try {

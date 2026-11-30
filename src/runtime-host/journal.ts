@@ -167,7 +167,6 @@ function deploymentTimestampMs(field: "createdAt" | "updatedAt"): string {
 // hosts. The query uses the indexed expression for both order and cursors.
 export const DEPLOYMENT_LIST_STARTED_AT = `COALESCE(${deploymentTimestampMs("createdAt")}, ${deploymentTimestampMs("updatedAt")}, -8640000000000000)`;
 const deploymentListIndex = `CREATE INDEX deployment_list_started ON entities(${DEPLOYMENT_LIST_STARTED_AT} DESC, id DESC) WHERE kind = 'deployment'`;
-const legacyDeploymentListStartedAt = "COALESCE(CAST(round(unixepoch(json_extract(state_json, '$.createdAt'), 'subsec') * 1000) AS INTEGER), CAST(round(unixepoch(json_extract(state_json, '$.updatedAt'), 'subsec') * 1000) AS INTEGER), -8640000000000000)";
 
 function backupDeploymentListMigration(filename: string, hasOldIndex: boolean): void {
   const directory = dirname(filename);
@@ -2066,7 +2065,7 @@ export class RuntimeJournal {
   listViewerDeployments(options: ViewerDeploymentListOptions = {}): ViewerDeploymentList {
     const limit = viewerDeploymentListLimit(options.limit);
     const cursor = parseViewerDeploymentListCursor(options.cursor);
-    const startedAt = cursor?.[3] ? legacyDeploymentListStartedAt : DEPLOYMENT_LIST_STARTED_AT;
+    if (cursor?.[3]) throw new Error("deployment list cursor predates exact-time ordering; restart pagination");
     const projection = options.compact ? `json_object(
       'deploymentId', json_extract(state_json, '$.deploymentId'),
       'phase', json_extract(state_json, '$.phase'),
@@ -2077,10 +2076,10 @@ export class RuntimeJournal {
       'error', substr(json_extract(state_json, '$.error'), 1, 301)
     )` : "state_json";
     const rows = this.db.query<{ id: string; started_at: number; value: string }, [number, number, string, number] | [number]>(`
-      SELECT id, ${startedAt} AS started_at, ${projection} AS value
+      SELECT id, ${DEPLOYMENT_LIST_STARTED_AT} AS started_at, ${projection} AS value
       FROM entities INDEXED BY deployment_list_started WHERE kind = 'deployment'
-      ${cursor ? `AND ${startedAt} <= ? AND (${startedAt}, id) < (?, ?)` : ""}
-      ORDER BY ${startedAt} DESC, id DESC LIMIT ?
+      ${cursor ? `AND ${DEPLOYMENT_LIST_STARTED_AT} <= ? AND (${DEPLOYMENT_LIST_STARTED_AT}, id) < (?, ?)` : ""}
+      ORDER BY ${DEPLOYMENT_LIST_STARTED_AT} DESC, id DESC LIMIT ?
     `).all(...(cursor ? [cursor[0], cursor[0], cursor[1], limit + 1] as [number, number, string, number] : [limit + 1] as [number]));
     const hasMore = rows.length > limit;
     const page = rows.slice(0, limit);
