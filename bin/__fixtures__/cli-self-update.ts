@@ -4,6 +4,9 @@ import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rename
 import net from "node:net";
 import path from "node:path";
 import { afterAll, afterEach, expect } from "bun:test";
+import { captureProcessIdentity } from "../../src/lib/processIdentity";
+import { readStartIdentity } from "../../src/lib/selfUpdate/pid";
+import { ownFixtureTree, stopFixtureIdentity, stopFixtureProcess } from "../../src/lib/testing/fixtureProcess";
 
 /*
  * The install the self-update integration files drive through the real
@@ -16,32 +19,64 @@ import { afterAll, afterEach, expect } from "bun:test";
 export const roots: string[] = [];
 export const children = new Set<ReturnType<typeof spawn>>();
 export const fixtureProcesses = new Map<number, string>();
+const processLedgers = new Set<string>();
+const PROCESS_LEDGER = "fixture-processes.jsonl";
+
+export function trackFixtureProcesses(state: string): void {
+  const file = path.join(state, PROCESS_LEDGER);
+  writeFileSync(file, "");
+  processLedgers.add(file);
+}
+
+// These isolated stubs can deliberately outlive their launching process.
+// Record their start tokens before they report readiness or release custody.
+export const RECORD_LINUX_FIXTURE_PROCESS = `
+import { appendFileSync as appendFixtureProcess, readFileSync as readFixtureStat } from "node:fs";
+import { join as joinFixtureState } from "node:path";
+function recordFixtureProcess(pid) {
+  const stat = readFixtureStat("/proc/" + pid + "/stat", "utf8");
+  const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+  appendFixtureProcess(joinFixtureState(process.env.LLV_STATE_DIR, "${PROCESS_LEDGER}"), JSON.stringify([pid, start]) + "\\n");
+  return pid + ":" + start;
+}
+`;
+
+export function stopFixtureLauncher(child: ReturnType<typeof spawn>): Promise<void> {
+  return stopFixtureProcess(child, 8_000, 2_000);
+}
+
+async function stopRecordedFixtureProcess(pid: number, startIdentity: string): Promise<void> {
+  const identity = captureProcessIdentity(pid);
+  if (readStartIdentity(pid) === startIdentity) await stopFixtureIdentity(identity);
+}
 
 export function registerSelfUpdateCleanup(): void {
-  /* A child the test already stopped has fired its exit: waiting for it again
-     would only run out the hook's own time. */
   afterEach(async () => {
-    for (const child of children) {
-      if (child.exitCode !== null || child.signalCode !== null) continue;
-      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-      child.kill("SIGTERM");
-      await Promise.race([exited, Bun.sleep(4_000)]);
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-        await Promise.race([exited, Bun.sleep(1_000)]);
-      }
-    }
+    // Let launchers stop their services before signalling recorded children.
+    const launchers = await Promise.allSettled([...children].map(stopFixtureLauncher));
     children.clear();
-    const { isAlive, readStartIdentity } = await import("../../src/lib/selfUpdate/pid");
-    for (const [pid, identity] of fixtureProcesses) {
-      if (!isAlive(pid) || readStartIdentity(pid) !== identity) continue;
-      process.kill(pid, "SIGTERM");
-      const deadline = Date.now() + 2000;
-      while (isAlive(pid) && Date.now() < deadline) await Bun.sleep(25);
-      if (isAlive(pid) && readStartIdentity(pid) === identity) process.kill(pid, "SIGKILL");
-    }
+    const processes = await Promise.allSettled([...fixtureProcesses].map(([pid, identity]) => stopRecordedFixtureProcess(pid, identity)));
     fixtureProcesses.clear();
-  }, 10_000);
+    const detached = await Promise.allSettled([...processLedgers].map(async (file) => {
+      const observed = new Set<string>();
+      const readNew = () => readFileSync(file, "utf8").trim().split("\n").filter(line => line && !observed.has(line));
+      const errors: unknown[] = [];
+      // A helper can fork as its Viewer exits. Re-read after stopping the
+      // helper so that its last child is included as well.
+      for (let batch = readNew(); batch.length; batch = readNew()) {
+        const stopped = await Promise.allSettled(batch.map(async (line) => {
+          observed.add(line);
+          const [pid, start] = JSON.parse(line) as [number, string];
+          await stopRecordedFixtureProcess(pid, start);
+        }));
+        for (const result of stopped) if (result.status === "rejected") errors.push(result.reason);
+      }
+      if (errors.length) throw new AggregateError(errors, errors.map(String).join(", "));
+    }));
+    processLedgers.clear();
+    const errors = [...launchers, ...processes, ...detached].flatMap(result => result.status === "rejected" ? [result.reason] : []);
+    if (errors.length) throw new AggregateError(errors, `Self-update fixture cleanup failed: ${errors.map(String).join(", ")}`);
+  }, 25_000);
   afterAll(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
 }
 
@@ -147,7 +182,7 @@ process.on("SIGTERM", stop);
 
 export const BROKEN_HOST = "process.exit(3);\n";
 
-export function install(options: { oldSupervisor?: boolean; oldServerRuntime?: boolean; tokenProtected?: boolean } = {}) {
+export function install(options: { oldSupervisor?: boolean; oldServerRuntime?: boolean; tokenProtected?: boolean; recordRollbackGuards?: boolean } = {}) {
   const root = mkdtempSync(path.join(process.env.TMPDIR!, "llv-cli-self-update-"));
   roots.push(root);
   const checkout = path.join(root, "checkout");
@@ -159,6 +194,11 @@ export function install(options: { oldSupervisor?: boolean; oldServerRuntime?: b
   }
   for (const name of ["cli.mjs", "launcher-inherited-children.mjs", "telemetry-notice.mjs", "agent-binaries.mjs", "server-runtime.mjs", "tailscale.mjs", "self-update-supervisor.mjs", "appDir.mjs", "envAlias.mjs", "legacySystemd.mjs", "internalService.mjs", "skillLinks.mjs", "oomPolicy.mjs", "launcher-relaunch.mjs", "launcher-deadline.mjs", "launcher-rollback-guard.mjs", "launcher-adoption.mjs", "launcher-lock.mjs", "telegram-connector-retire.mjs", "viewer-helpers-retire.mjs", "launcher-service-proof.mjs", "windows-process-identity.mjs", "viewerGateKey.mjs", "darwin-process-identity.mjs", "launcher-credentials.mjs"]) {
     copyFileSync(path.resolve("bin", name), path.join(checkout, "bin", name));
+  }
+  if (options.recordRollbackGuards && process.platform === "linux") {
+    trackFixtureProcesses(state);
+    const guard = path.join(checkout, "bin", "launcher-rollback-guard.mjs");
+    writeFileSync(guard, RECORD_LINUX_FIXTURE_PROCESS + "recordFixtureProcess(process.pid);\n" + readFileSync(guard, "utf8"));
   }
   if (options.oldSupervisor) {
     const supervisor = path.join(checkout, "bin", "self-update-supervisor.mjs");
@@ -296,7 +336,7 @@ export async function start(fixture: ReturnType<typeof install>, args: string[] 
     env: fixture.env,
     stdio: ["ignore", "pipe", "pipe"],
   });
-  children.add(child);
+  children.add(ownFixtureTree(child));
   let output = "";
   child.stdout?.on("data", (chunk) => { output += String(chunk); });
   child.stderr?.on("data", (chunk) => { output += String(chunk); });
