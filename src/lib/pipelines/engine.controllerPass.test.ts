@@ -758,8 +758,13 @@ test -e "$test_root/push-release"
   await box.git(box.worktree, "config", "core.hooksPath", hooks);
   await box.git(box.worktree, "config", "fixture.root", box.root);
   fs.writeFileSync(hold, "");
-  const children: ReturnType<typeof start>[] = [];
-  const start = () => {
+  type RecoveryChild = {
+    child: ReturnType<typeof spawn>;
+    closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+    output: () => string;
+  };
+  const children: RecoveryChild[] = [];
+  const start = (): RecoveryChild => {
     const env: NodeJS.ProcessEnv = { ...process.env, LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1" };
     for (const key of Object.keys(env)) if (/^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(key)) delete env[key];
     const child = ownFixtureTree(spawn(process.execPath, [path.resolve("src/lib/pipelines/fixtures/controllerJobResume.ts")], {
@@ -782,7 +787,7 @@ test -e "$test_root/push-release"
       await Bun.sleep(20);
     }
   };
-  const expectExit = async (run: ReturnType<typeof start>, code: number | null, signal: NodeJS.Signals | null = null) => {
+  const expectExit = async (run: RecoveryChild, code: number | null, signal: NodeJS.Signals | null = null) => {
     await until(run.closed, 10_000);
     const result = await run.closed;
     if (result.code !== code || result.signal !== signal) {
