@@ -1781,6 +1781,8 @@ export const en = {
   "dirPicker.noMatch": "nothing matches that filter — type a path to use one anyway",
   "dirPicker.noneKnown": "no directories known yet — type a path",
   "dirPicker.count": "{shown} of {total} directories",
+  "dirPicker.windowsDrives": "Windows drives",
+  "dirPicker.windowsDriveHint": "Git and bun run slower on a Windows drive; a folder in the WSL home is faster.",
   "draft.reasoning": "model",
   "draft.role": "role",
   "draft.roleAria": "Agent role preset",
