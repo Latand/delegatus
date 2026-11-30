@@ -63,6 +63,17 @@ function stoppedKey(pipeline: SeatTickPipelineInput): string {
   return `${PREFIX}stopped:${createHash("sha256").update(JSON.stringify([pipeline.id, pipeline.stopped!.since])).digest("hex")}`;
 }
 
+function pauseKey(pipeline: SeatTickPipelineInput): string {
+  const since = pipeline.pausedAt ?? pipeline.updatedAt;
+  return `${PREFIX}pause:${createHash("sha256").update(`${pipeline.id}:${pipeline.pauseGeneration ?? since ?? "legacy"}`).digest("hex")}`;
+}
+
+/** The latest of the delivered stamps given, or undefined when there is none. */
+function latestStamp(...stamps: (number | undefined)[]): number | undefined {
+  const known = stamps.filter((stamp): stamp is number => stamp !== undefined);
+  return known.length ? Math.max(...known) : undefined;
+}
+
 /** The newest delivered stamp of each reminder key. */
 function reminderStamps(versions: readonly string[]): Map<string, number> {
   const shown = new Map<string, number>();
@@ -177,8 +188,14 @@ export function seatTickReminders(input: SeatTickCheckInput): SeatTickItem[] {
   for (const pipeline of input.pipelines) {
     if (!pauseReminderReady(pipeline, input.now)) continue;
     const since = pipeline.pausedAt ?? pipeline.updatedAt;
-    const key = `${PREFIX}pause:${createHash("sha256").update(`${pipeline.id}:${pipeline.pauseGeneration ?? since ?? "legacy"}`).digest("hex")}`;
-    const last = shown.get(key);
+    const key = pauseKey(pipeline);
+    /* A stopped row names this lane too, so its showing counts here. A met resume
+       condition is news of its own: only a showing from after the date passed
+       carried it, and an account's recovery has no date to compare with. */
+    const condition = pipeline.pause?.resumeCondition;
+    const carriedFrom = condition?.kind === "date" ? Date.parse(condition.at) : condition ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY;
+    const row = pipeline.stopped ? shown.get(stoppedKey(pipeline)) : undefined;
+    const last = latestStamp(shown.get(key), row !== undefined && row >= carriedFrom ? row : undefined);
     if (last !== undefined && input.now - last < SEAT_REMINDER_REPEAT_MS) continue;
     const parsed = Date.parse(since ?? "");
     const firstDue = Number.isFinite(parsed) ? parsed : input.now;
@@ -275,10 +292,13 @@ export function seatTickStoppedLanes(input: SeatTickCheckInput, reminders: reado
   const stuck = stuckLanes(input);
   if (!stuck.length) return { summary: null };
   const shown = reminderStamps(input.state.itemsShown ?? []);
-  const recent = (key: string) => { const last = shown.get(key); return last !== undefined && input.now - last < SEAT_REMINDER_REPEAT_MS; };
+  const recent = (last: number | undefined) => last !== undefined && input.now - last < SEAT_REMINDER_REPEAT_MS;
+  /* A pause reminder names the lane too, so its showing counts for the row. */
+  const lastNamed = (pipeline: SeatTickPipelineInput) => latestStamp(shown.get(stoppedKey(pipeline)),
+    pipeline.stopped!.state === "paused" ? shown.get(pauseKey(pipeline)) : undefined);
   const long = stuck.filter(entry => input.now - entry.since > SEAT_STOPPED_SUMMARY_AFTER_MS);
   const summaryKey = `${PREFIX}stopped-summary:${createHash("sha256").update(input.project).digest("hex")}`;
-  const summary: SeatTickItem | null = long.length && !recent(summaryKey) ? {
+  const summary: SeatTickItem | null = long.length && !recent(shown.get(summaryKey)) ? {
     kind: "signal", id: "stopped-lanes", reminderKind: "stopped", itemVersion: `${summaryKey}@${input.now}`,
     label: `${long.length} ${long.length === 1 ? "lane stands" : "lanes stand"} > 24 h, oldest first: ${long.slice(0, STOPPED_SUMMARY_NAMED)
       .map(({ pipeline, since }) => `${pipeline.id} (${pipeline.stopped!.state} ${age(input.now - since)})`).join("; ")}${long.length > STOPPED_SUMMARY_NAMED ? `; and ${long.length - STOPPED_SUMMARY_NAMED} more` : ""}`,
@@ -286,8 +306,8 @@ export function seatTickStoppedLanes(input: SeatTickCheckInput, reminders: reado
 
   const paused = new Set(reminders.flatMap(item => item.reminderKind === "pause" ? [item.id] : []));
   const owedAt = (entry: { pipeline: SeatTickPipelineInput; since: number }) =>
-    Math.max(entry.since + LANE_STUCK_AFTER_MS, (shown.get(stoppedKey(entry.pipeline)) ?? Number.NEGATIVE_INFINITY) + SEAT_REMINDER_REPEAT_MS);
-  const due = stuck.filter(entry => !paused.has(entry.pipeline.id) && !recent(stoppedKey(entry.pipeline)))
+    Math.max(entry.since + LANE_STUCK_AFTER_MS, (lastNamed(entry.pipeline) ?? Number.NEGATIVE_INFINITY) + SEAT_REMINDER_REPEAT_MS);
+  const due = stuck.filter(entry => !paused.has(entry.pipeline.id) && !recent(lastNamed(entry.pipeline)))
     .sort((a, b) => owedAt(a) - owedAt(b) || a.since - b.since || a.pipeline.id.localeCompare(b.pipeline.id));
   const rows: SeatTickLanePage["rows"] = [];
   let length = 0;

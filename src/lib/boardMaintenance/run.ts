@@ -51,7 +51,7 @@ export interface BoardMaintenancePorts {
   observe?: (run: MaintenanceRun) => Promise<MaintenanceObservation>;
   evidence?: (project: string, now: number, repoDir: string | null) => Promise<TaskWorkEvidence[]>;
   /** Replaces what the stuck-lane triage reads and does (`triage.ts`). */
-  triage?: Partial<Pick<StuckLaneTriagePorts, "git" | "exists" | "record" | "closeLane" | "budgetMs">>;
+  triage?: Partial<Pick<StuckLaneTriagePorts, "git" | "exists" | "record" | "closeLane" | "workStamp" | "budgetMs">>;
   archive?: (run: MaintenanceRun) => void;
   locale?: () => "uk" | "en";
   timeZone?: () => string | undefined;

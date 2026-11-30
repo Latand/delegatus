@@ -62,7 +62,9 @@ Regression coverage lives in `src/lib/monitor/seatTick.test.ts`,
 A stopped lane is also raised again by the stuck-lane rule once it has stood
 more than 6 hours, then once a day, operator pauses included, with one summary of
 the lanes standing over 24 hours; see
-[Stuck lanes](board-maintainer.md#stuck-lanes).
+[Stuck lanes](board-maintainer.md#stuck-lanes). For a paused lane that row and
+this pause reminder share the 24-hour spacing, apart from a newly met resume
+condition.
 
 Waiting work is now reviewed separately in the reserved Tasks section, including
 blocked tasks and holds without an expiry. This preserves hold suppression for

@@ -10,6 +10,7 @@ import {
   describe, expect, test, fs, os, path, runSeatTickCheck, harness, pipelineRecord, DEFAULT_SEAT_TICK_POLICY, defaultSeatTickSettings,
   emptySeatTickState, PROJECT, CONVERSATION, NOW, MINUTE, type PipelineFixture,
 } from "./seatTickController.fixture";
+import { seatTickReminders, seatTickStoppedLanes } from "./seatTickReminders";
 import { effectiveSeatTickSettings } from "./seatTickSettings";
 import type { SeatTickCheckInput, SeatTickPipelineInput } from "./types";
 
@@ -53,6 +54,9 @@ async function watch(lanes: Lane[], hours: number, step = HOUR) {
 const raised = (wakes: Awaited<ReturnType<typeof watch>>, id: string, state = "needs_decision") => wakes
   .filter(wake => wake.text.split("\n").some(line => line.startsWith(`- ${id} | ${state} `)))
   .map(wake => wake.hour);
+/** The hours whose wake named the lane in a pause reminder, with the line. */
+const reminded = (wakes: Awaited<ReturnType<typeof watch>>, id: string) => wakes.flatMap(wake => wake.text.split("\n")
+  .filter(line => line.startsWith(`- [pipeline] ${id} —`) && line.includes("paused;")).map(line => ({ hour: wake.hour, line })));
 /** The rows of one wake that re-raise a lane, in the order the wake lists them. */
 const rows = (text: string) => text.split("\n").filter(line => /^- \S+ \| (needs_decision|needs_review|paused) /.test(line));
 const summaries = (wakes: Awaited<ReturnType<typeof watch>>) => wakes.flatMap(wake => wake.text.split("\n")
@@ -90,13 +94,42 @@ describe("a stopped lane", () => {
     expect(line("pipeline_held")).toContain("operator");
     expect(line("pipeline_mine")).toContain("holding for a deploy");
     expect(raised(wakes, "pipeline_held", "paused")).toEqual([0, 24]);
-    /* Past a day this seat's own pause also earns its pause reminder, which
-       takes over from the row: between its two showings no row repeats it. */
-    const named = wakes.filter(wake => wake.text.split("\n").some(row => row.startsWith("- [pipeline] pipeline_mine —") && row.includes("paused;")));
-    expect(named.map(wake => wake.hour)).toEqual([17]);
-    expect(named[0]!.text.split("\n").find(row => row.startsWith("- [pipeline] pipeline_mine —"))).toContain("stopped 1d");
+    /* Past a day (hour 17 here) this seat's own pause also earns its pause
+       reminder. The row shown at hour 0 counts for it, so the lane is named by
+       either route once in the 24 h, and at hour 24 the reminder carries it. */
+    expect(reminded(wakes, "pipeline_mine").map(entry => entry.hour)).toEqual([24]);
+    expect(reminded(wakes, "pipeline_mine")[0]!.line).toContain("stopped 1d 7h");
     expect(raised(wakes, "pipeline_mine", "paused")).toEqual([0]);
+    /* The board's summary is its own item and still arrives once the lanes
+       pass a day, an hour after the seat's pause did. */
+    expect(summaries(wakes).map(entry => entry.hour)).toEqual([18]);
   }, 60_000);
+
+  test("a pause reminder's showing counts for the row, and a resume date that passes since a row is still told", async () => {
+    const stoppedAt = iso(NOW - 30 * HOUR);
+    const paused = (id: string, pause: Record<string, unknown>): Lane => ({ id, state: "paused", createdAt: iso(NOW - 40 * HOUR), movedAt: stoppedAt,
+      extra: { pausedState: "running", pausedAt: stoppedAt, pause: { actor: { kind: "agent", role: "orchestrator", conversationId: CONVERSATION }, ...pause } } });
+    const wakes = await watch([
+      paused("pipeline_due", { reason: "holding for a review" }),
+      paused("pipeline_dated", { reason: "holding for the window", resumeCondition: { kind: "date", at: iso(NOW + 3 * HOUR) } }),
+    ], 50);
+    expect(reminded(wakes, "pipeline_due").map(entry => entry.hour)).toEqual([0, 24, 48]);
+    expect(raised(wakes, "pipeline_due", "paused")).toEqual([]);
+    expect(raised(wakes, "pipeline_dated", "paused")).toEqual([0]);
+    expect(reminded(wakes, "pipeline_dated").map(entry => entry.hour)).toEqual([3, 27]);
+    expect(reminded(wakes, "pipeline_dated")[0]!.line).toContain("resume condition is met");
+  }, 60_000);
+
+  test("a pause reminder delivered before rows existed still counts for the row", () => {
+    const paused: SeatTickPipelineInput = { ...stoppedInput("pipeline_upgraded", NOW - 30 * HOUR), pausedBy: "seat", pausedAt: iso(NOW - 30 * HOUR),
+      stopped: { state: "paused", since: iso(NOW - 30 * HOUR), reason: "paused by you" } };
+    const reminder = seatTickReminders(input([paused])).find(item => item.reminderKind === "pause")!;
+    /* Only the pause stamp is on record, as an earlier release left it. */
+    const state = { ...emptySeatTickState(), itemsShown: [reminder.itemVersion!.replace(`@${NOW}`, `@${NOW - HOUR}`)] };
+    const later = { ...input([paused]), state };
+    expect(seatTickReminders(later).filter(item => item.reminderKind === "pause")).toEqual([]);
+    expect(seatTickStoppedLanes(later, seatTickReminders(later)).page).toBeUndefined();
+  });
 
   test("lanes standing more than a day are summed up oldest first and bounded, and every one is raised within the day", async () => {
     /* Lane 00 is the oldest; the summary is read in that order. */
@@ -105,7 +138,7 @@ describe("a stopped lane", () => {
     const wakes = await watch(lanes, 3);
     const first = summaries(wakes)[0]!;
     expect(first.line.startsWith("- [signal] stopped-lanes — 24 ")).toBe(true);
-    expect(first.line.match(/pipeline_\d+/g)).toEqual(Array.from({ length: 8 }, (_, index) => `pipeline_0${index}`));
+    expect([...first.line.match(/pipeline_\d+/g)!]).toEqual(Array.from({ length: 8 }, (_, index) => `pipeline_0${index}`));
     expect(first.line).toContain("and 16 more");
     expect(first.line).toContain("(needs_decision 2d 12h)");
     for (const wake of wakes) expect(rows(wake.text).length).toBeLessThanOrEqual(10);

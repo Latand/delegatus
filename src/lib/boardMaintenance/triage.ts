@@ -9,12 +9,18 @@
  * deletes either.
  *
  * Whatever cannot be read is not proof, so an unreadable repository, worktree or
- * liveness read leaves the lane for the seat.
+ * liveness read leaves the lane for the seat. Every automatic close is proven a
+ * second time right before it is made, and is refused if new work reaches one of
+ * the lane's conversations before the engine admits it.
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 
+import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
+import type { AgentLivenessRecord } from "@/lib/lifecycle/liveness";
 import { localLaneContentMissing, gitPostimages, type SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { redactMonitorText } from "@/lib/monitor/redact";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
@@ -39,8 +45,8 @@ export const STUCK_LANE_SEAT_LIMIT = 200;
 export const STUCK_LANE_TRIAGE_BUDGET_MS = 90_000;
 const GIT_TIMEOUT_MS = 10_000;
 const LIVENESS_STALL_AFTER_MS = 30 * 60_000;
-/** The newest conversations of a lane asked whether anything still works. */
-const LIVE_CONVERSATIONS = 6;
+/** Rows one targeted activity read may answer: one per retained transcript. */
+const LIVENESS_ROWS = 20;
 
 export interface StuckLaneTriagePorts {
   sources: Pick<SeatTickSources, "now" | "pipelines" | "tasks" | "liveness">;
@@ -49,8 +55,11 @@ export interface StuckLaneTriagePorts {
   exists?: (directory: string) => boolean;
   /** The lane as stored now, with the revision a close is fenced on. */
   record?: (pipelineId: string) => Promise<{ pipeline: Pipeline; revision: string } | null>;
-  /** Closes the lane only while it is still at `revision`. */
-  closeLane?: (pipelineId: string, revision: string) => Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Closes the lane only while it is still at `revision` and `admit` accepts. */
+  closeLane?: (pipelineId: string, revision: string, admit: () => void) => Promise<{ ok: true } | { ok: false; error: string }>;
+  /** The registry's record of work on these conversations. Two readings differ
+      once anything new has reached one of them. */
+  workStamp?: (conversationIds: readonly string[]) => string;
   /** Records the evidence on one of the lane's tasks. */
   noteTask?: (taskId: string, line: string) => void;
   /** Lane ids an earlier run left for the seat; examined after the others. */
@@ -71,16 +80,30 @@ const productionRecord: NonNullable<StuckLaneTriagePorts["record"]> = async pipe
   return pipeline ? { pipeline, revision: pipelineRevision(pipeline) } : null;
 };
 
-const productionClose: NonNullable<StuckLaneTriagePorts["closeLane"]> = async (pipelineId, revision) => {
+/** What new work on a conversation changes in the registry: its turn, its
+    hosts, a delivery or a launch. */
+export function laneWorkStamp(conversationIds: readonly string[], registry?: Pick<AgentRegistry, "livenessConversationSnapshot">): string {
+  return JSON.stringify(conversationIds.map(conversationId => {
+    const rows = (registry ?? agentRegistry()).livenessConversationSnapshot(conversationId);
+    return [conversationId,
+      Object.values(rows.conversations).map(row => [row.id, row.generations.length, row.turn.state, row.turn.terminalAt]),
+      Object.values(rows.entries).map(row => [row.status, row.claimEpoch, row.pendingAction, row.structuredHost?.activeTurnRef ?? null]),
+      Object.values(rows.heldDeliveries).map(row => [row.id, row.state]),
+      Object.values(rows.receipts).map(row => [row.launchId, row.state])];
+  }));
+}
+
+const productionClose: NonNullable<StuckLaneTriagePorts["closeLane"]> = async (pipelineId, revision, admit) => {
   const { patchPipeline } = await import("@/lib/pipelines/engine");
   const { findPipelineRecord, pipelineRevision } = await import("@/lib/pipelines/store");
   /* The engine asks this before it enters the pipeline mutation, inside it and
-     before it persists, so a lane that moved after it was examined is refused. */
+     before it persists, so a lane that moved or took new work after it was
+     examined is refused. */
   const unchanged = () => {
     const current = findPipelineRecord(pipelineId);
-    if (!current || current.state !== "closed" && pipelineRevision(current) !== revision) {
-      throw new Error("the lane changed after it was examined");
-    }
+    if (current?.state === "closed") return;
+    if (!current || pipelineRevision(current) !== revision) throw new Error("the lane changed after it was examined");
+    admit();
   };
   try {
     const result = await patchPipeline(pipelineId, { action: "close" }, undefined, { kind: "agent", role: "board-maintenance", conversationId: null }, unchanged);
@@ -125,15 +148,39 @@ function held(lane: Pipeline, tasks: readonly BoardTask[], formWaits: ReadonlySe
   return inFlight(lane, now);
 }
 
-async function liveWork(lane: Pipeline, sources: StuckLaneTriagePorts["sources"]): Promise<string | null> {
-  const attempts = lane.runs.flatMap(entry => entry.attempts).filter(attempt => attempt.conversationId)
+/** Every conversation that has run work for the lane, newest attempt first. A
+    launch retired before any host ran it is the one kind left out. */
+function laneConversations(lane: Pipeline): string[] {
+  const attempts = lane.runs.flatMap(entry => entry.attempts)
     .sort((a, b) => Date.parse(b.startedAt ?? "") - Date.parse(a.startedAt ?? "") || 0);
-  for (const conversationId of [...new Set(attempts.map(attempt => attempt.conversationId!))].slice(0, LIVE_CONVERSATIONS)) {
-    let rows: Awaited<ReturnType<SeatTickSources["liveness"]>>;
-    try { rows = await sources.liveness({ conversationId, stallAfterMs: LIVENESS_STALL_AFTER_MS }); }
+  return [...new Set([
+    ...attempts.flatMap(attempt => [
+      attempt.conversationId,
+      ...(attempt.runtimeSwitches ?? []).flatMap(change => [change.from.conversationId, change.launch?.conversationId]),
+      attempt.priorWriterStop?.conversationId,
+      ...(attempt.priorWriterStops ?? []).map(stop => stop.conversationId),
+    ]),
+    ...(lane.unconfirmedHosts ?? []).map(host => host.conversationId),
+  ].filter((id): id is string => !!id))];
+}
+
+/** A host that exited over a settled turn, or one that is alive and idle. */
+const quiet = (row: AgentLivenessRecord) => row.lifecycle === "gone"
+  || row.lifecycle === "waiting" && (row.reason === "host_alive_turn_idle" || row.reason === "pipeline_stage_settled");
+
+/** Why the lane's agents are not proven idle, or null when every one is. */
+async function liveWork(lane: Pipeline, sources: StuckLaneTriagePorts["sources"], deadline: number): Promise<string | null> {
+  if (lane.runs.some(entry => entry.attempts.some(attempt => !attempt.conversationId && !attempt.completedAt
+    && (attempt.launchId || attempt.agentPath || attempt.paneId)))) return "a stage launch of this lane cannot be checked for a working agent";
+  for (const conversationId of laneConversations(lane)) {
+    if (Date.now() >= deadline) return "not every agent of this lane could be checked within this run's time budget";
+    let rows: AgentLivenessRecord[];
+    try { rows = await sources.liveness({ conversationId, stallAfterMs: LIVENESS_STALL_AFTER_MS, limit: LIVENESS_ROWS }); }
     catch { return "agent activity could not be read"; }
-    if (rows.some(row => row.lifecycle === "starting" || row.lifecycle === "running" || row.lifecycle === "stalled"
-      || row.lifecycle === "waiting" && row.turnState === "busy")) return "an agent of this lane is still working";
+    /* An empty answer is what a spent read budget or an unknown transcript
+       gives, so it says nothing about the agent. */
+    if (!rows.length) return "agent activity could not be confirmed for every conversation of this lane";
+    if (!rows.every(quiet)) return "an agent of this lane is still working";
   }
   return null;
 }
@@ -143,7 +190,7 @@ interface Evidence {
   onMain: string | null;
   /** The newest commit any of the lane's heads holds. */
   commitAt: number | null;
-  /** Commits of its own the lane's branch still holds that are not proven on main. */
+  /** The lane holds commits of its own whose work is not proven on the base. */
   unproven: boolean;
 }
 
@@ -195,38 +242,85 @@ async function gitEvidence(lane: Pipeline, ports: Required<Pick<StuckLaneTriageP
   if (!own.length) return { onMain: null, commitAt, unproven: false };
   const baseBranch = lane.baseBranch || "main";
   if (!/^[A-Za-z0-9._/-]+$/.test(baseBranch) || baseBranch.includes("..")) return { onMain: null, commitAt, unproven: true };
-  for (const ref of [`refs/remotes/origin/${baseBranch}`, `refs/heads/${baseBranch}`]) {
-    if (!await resolve(ref)) continue;
-    const proofs: string[] = [];
-    for (const head of own) {
-      const proof = await onRef(read, head, ref);
-      if (!proof) break;
-      proofs.push(proof);
-    }
-    if (proofs.length === own.length) {
-      return { onMain: `${proofs.join("; ")} (${ref.replace(/^refs\/(?:heads|remotes)\//, "")})`, commitAt, unproven: false };
-    }
+  const tracking = `refs/remotes/origin/${baseBranch}`;
+  const local = `refs/heads/${baseBranch}`;
+  let ref = await resolve(tracking) ? tracking : null;
+  /* A local branch can hold work nobody published. It proves delivery only where
+     there is nowhere else to deliver to: no remote on the lane or the repository. */
+  if (!ref && !lane.delivery?.target.remote && !(await read(["remote"])).trim() && await resolve(local)) ref = local;
+  if (!ref) return { onMain: null, commitAt, unproven: true };
+  const proofs: string[] = [];
+  for (const head of own) {
+    const proof = await onRef(read, head, ref, base);
+    if (!proof) return { onMain: null, commitAt, unproven: true };
+    proofs.push(proof);
   }
-  return { onMain: null, commitAt, unproven: true };
+  return { onMain: `${proofs.join("; ")} (${ref.replace(/^refs\/(?:heads|remotes)\//, "")})`, commitAt, unproven: false };
 }
 
 /**
- * Whether `head`'s own work is on `ref`: its commits are there, or every path it
- * changed since the two parted carried the same blob somewhere in the branch's
- * history since (a squash or batch merge changes commit identity, so blobs are
- * what is compared) and the branch has not since put that path back as it was.
+ * Whether `head`'s own work is on `ref`. Its work is what it changed since it
+ * parted from `ref`, or, for a head `ref` already contains, since the lane began:
+ * containment alone proves nothing, because a merge can be reverted. Every such
+ * path must have carried the head's blob somewhere in `ref`'s history since (a
+ * squash or batch merge changes commit identity, so blobs are what is compared),
+ * none may stand as it was before the work, and applying the work to `ref` again
+ * must add nothing.
  */
-async function onRef(read: (args: string[]) => Promise<string>, head: string, ref: string): Promise<string | null> {
+async function onRef(read: (args: string[]) => Promise<string>, head: string, ref: string, laneBase: string): Promise<string | null> {
   const fork = (await read(["merge-base", head, `${ref}^{commit}`])).trim();
-  if (fork === head) return `head ${head.slice(0, 8)} is contained in it`;
-  if (Number((await read(["rev-list", "--count", "--no-merges", `${ref}..${head}`])).trim()) === 0) return null;
-  const changed = gitPostimages(await read(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", fork, head, "--"]));
+  const contained = fork === head;
+  if (!contained && Number((await read(["rev-list", "--count", "--no-merges", `${ref}..${head}`])).trim()) === 0) return null;
+  const start = contained ? (await read(["merge-base", head, laneBase])).trim() : fork;
+  const changed = gitPostimages(await read(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", start, head, "--"]));
   if (!changed.length) return `head ${head.slice(0, 8)} holds nothing it lacks`;
-  if (await localLaneContentMissing(fork, head, ref, read)) return null;
+  if (await localLaneContentMissing(start, head, ref, read)) return null;
   const paths = changed.map(([file]) => file);
-  const standing = new Set(gitPostimages(await read(["--literal-pathspecs", "diff", "--raw", "-z", "--no-abbrev", "--no-renames", fork, ref, "--", ...paths])).map(([file]) => file));
+  const standing = new Set(gitPostimages(await read(["--literal-pathspecs", "diff", "--raw", "-z", "--no-abbrev", "--no-renames", start, ref, "--", ...paths])).map(([file]) => file));
   if (paths.some(file => !standing.has(file))) return null;
-  return `head ${head.slice(0, 8)}: all ${paths.length} changed path(s) landed with the same blobs`;
+  if (await reapplyAdds(read, start, head, ref)) return null;
+  return `head ${head.slice(0, 8)}: all ${paths.length} changed path(s) landed with the same blobs and still stand`;
+}
+
+/**
+ * Whether a three-way merge of `head` into `ref` over `start` would still change
+ * a path, which is what a revert leaves behind even after the same file moved on.
+ * A path that conflicts says nothing either way. The merge runs in a throwaway
+ * repository that reads the lane's objects, writes only its own and merges text
+ * whatever the lane's repository configures (Git 2.38 or newer).
+ */
+async function reapplyAdds(read: (args: string[]) => Promise<string>, start: string, head: string, ref: string): Promise<boolean> {
+  const objects = (await read(["rev-parse", "--path-format=absolute", "--git-path", "objects"])).trim();
+  const proof = await fs.promises.mkdtemp(path.join(os.tmpdir(), "llv-triage-proof-"));
+  try {
+    for (const directory of ["objects/info", "refs", "info"]) await fs.promises.mkdir(path.join(proof, directory), { recursive: true });
+    await Promise.all(Object.entries({
+      HEAD: "ref: refs/heads/proof\n",
+      config: "[core]\n\tbare = true\n[merge]\n\trenames = false\n[user]\n\tname = Delegatus\n\temail = maintenance@invalid\n",
+      "info/attributes": "* merge=text\n",
+      "objects/info/alternates": `${JSON.stringify(objects)}\n`,
+    }).map(([file, body]) => fs.promises.writeFile(path.join(proof, file), body)));
+    const own = (args: string[]) => read([`--git-dir=${proof}`, ...args]);
+    const commit = async (tree: string, parent?: string) => (await own(["commit-tree", `${tree}^{tree}`, ...parent ? ["-p", parent] : [], "-m", "delivery proof", "--no-gpg-sign"])).trim();
+    /* The throwaway repository holds no refs, so the base tip goes in by id. */
+    const tip = (await read(["rev-parse", "--verify", `${ref}^{commit}`])).trim();
+    const base = await commit(start);
+    const ours = await commit(tip, base);
+    const theirs = await commit(head, base);
+    let merged: string;
+    try { merged = await own(["merge-tree", "--write-tree", "--name-only", "-z", "--no-messages", ours, theirs]); }
+    catch (error) {
+      /* Exit 1 is a merge with conflicts, answered like a clean one. */
+      const refused = error as { code?: unknown; stdout?: unknown };
+      if (refused.code !== 1 || typeof refused.stdout !== "string") throw error;
+      merged = refused.stdout;
+    }
+    const [tree, ...conflicts] = merged.split("\0").filter(Boolean);
+    const added = (await own(["diff-tree", "-r", "--name-only", "-z", "--no-renames", ours, tree!])).split("\0").filter(Boolean);
+    return added.some(file => !conflicts.includes(file));
+  } finally {
+    await fs.promises.rm(proof, { recursive: true, force: true });
+  }
 }
 
 type Verdict = { close: { rule: StuckLaneRule; evidence: string } } | { seat: string };
@@ -240,7 +334,7 @@ async function judge(lane: Pipeline, context: {
   const linked = context.tasks.filter(task => lane.taskIds.includes(task.id));
   const holding = held(lane, linked, context.formWaits, context.systemOwned, now);
   if (holding) return { seat: holding };
-  const working = await liveWork(lane, ports.sources);
+  const working = await liveWork(lane, ports.sources, deadline);
   if (working) return { seat: working };
   let evidence: Evidence | { unreadable: string };
   try { evidence = await gitEvidence(lane, ports, deadline); }
@@ -251,10 +345,10 @@ async function judge(lane: Pipeline, context: {
   const lastMovement = Math.max(since, Number.isFinite(moved) ? moved : since, evidence.commitAt ?? since);
   if (now - lastMovement > STUCK_LANE_STALE_AFTER_MS) {
     const days = Math.floor((now - since) / (24 * 60 * 60_000));
-    return { close: { rule: "stale", evidence: `stopped since ${day(since)} (${days} d), nothing moved since ${day(lastMovement)}, no agent working, nothing uncommitted${evidence.unproven ? "; its branch keeps commits that are not on the base branch" : ""}` } };
+    return { close: { rule: "stale", evidence: `stopped since ${day(since)} (${days} d), nothing moved since ${day(lastMovement)}, no agent working, nothing uncommitted${evidence.unproven ? "; its branch keeps work that is not proven on the base branch" : ""}` } };
   }
   const stop = lane.state === "paused" ? lane.pause?.reason ?? lane.stateDetail : lane.stateDetail;
-  return { seat: `${evidence.unproven ? "its commits are not on the base branch" : "it has no commits to deliver"}${stop ? `; ${stop}` : ""}` };
+  return { seat: `${evidence.unproven ? "its work is not proven on the base branch" : "it has no commits to deliver"}${stop ? `; ${stop}` : ""}` };
 }
 
 /**
@@ -266,18 +360,26 @@ export async function triageStuckLanes(project: string, input: StuckLaneTriagePo
   const ports = { ...input, git: input.git ?? productionGit, exists: input.exists ?? fs.existsSync };
   const record = input.record ?? productionRecord;
   const closeLane = input.closeLane ?? productionClose;
+  const workStamp = input.workStamp ?? (conversations => laneWorkStamp(conversations));
+  const budget = input.budgetMs ?? STUCK_LANE_TRIAGE_BUDGET_MS;
   const now = ports.sources.now();
-  const deadline = Date.now() + (input.budgetMs ?? STUCK_LANE_TRIAGE_BUDGET_MS);
-  const tasks = ports.sources.tasks().filter(task => canonicalOrchestratorProject(task.project) === project);
+  const deadline = Date.now() + budget;
   const lanes = ports.sources.pipelines().filter(lane => canonicalOrchestratorProject(lane.project) === project);
-  /* The routes are stamped on copies: the stored records keep none. */
-  const routed = lanes.filter(isStoppedLane).map(lane => ({ ...lane }));
-  if (routed.length) {
-    const decisions = seatDecisionNotices(project);
-    overlayAttentionRoutes([], routed, waitingRoundIds(withPrototypeReviewSummaries(ports.sources.tasks(), undefined, now), decisions), now / 1000);
-  }
-  const formWaits = new Set(routed.filter(lane => laneRouteNow(lane)?.owner === "form").map(lane => lane.id));
-  const systemOwned = new Set(routed.filter(lane => laneRouteNow(lane)?.owner === "system").map(lane => lane.id));
+  /* What the board holds against these lanes, as it reads at this moment. */
+  const board = (rows: readonly Pipeline[], at: number) => {
+    const tasks = ports.sources.tasks().filter(task => canonicalOrchestratorProject(task.project) === project);
+    /* The routes are stamped on copies: the stored records keep none. */
+    const routed = rows.filter(isStoppedLane).map(lane => ({ ...lane }));
+    if (routed.length) {
+      const decisions = seatDecisionNotices(project);
+      overlayAttentionRoutes([], routed, waitingRoundIds(withPrototypeReviewSummaries(ports.sources.tasks(), undefined, at), decisions), at / 1000);
+    }
+    return {
+      tasks,
+      formWaits: new Set(routed.filter(lane => laneRouteNow(lane)?.owner === "form").map(lane => lane.id)),
+      systemOwned: new Set(routed.filter(lane => laneRouteNow(lane)?.owner === "system").map(lane => lane.id)),
+    };
+  };
   const stuck = lanes.flatMap(lane => {
     const since = laneStoppedSinceMs(lane);
     return since !== null && now - since > LANE_STUCK_AFTER_MS ? [{ lane, since }] : [];
@@ -306,7 +408,7 @@ export async function triageStuckLanes(project: string, input: StuckLaneTriagePo
     pipelineId: lane.id, taskIds: [...lane.taskIds], state: lane.state as StuckLaneForSeat["state"], since: new Date(since).toISOString(), reason: bounded(reason, 200),
   });
   const examined = [...stuck].sort((a, b) => Number(input.seen?.has(a.lane.id) ?? false) - Number(input.seen?.has(b.lane.id) ?? false));
-  const context = { ports, tasks, formWaits, systemOwned, now, deadline };
+  const context = { ports, ...board(lanes, now), now, deadline };
   const planned: Array<{ lane: Pipeline; since: number; revision: string; close: StuckLaneClose }> = [];
   for (const { lane, since } of examined) {
     if (Date.now() >= deadline) { handOver(lane, since, "not examined within this run's time budget"); continue; }
@@ -327,11 +429,35 @@ export async function triageStuckLanes(project: string, input: StuckLaneTriagePo
   };
   triage.closing = planned.map(entry => entry.close);
   save(false);
+  /* Work can reach a lane while the others are examined, so each is proven again
+     right before its close, within a budget of its own. */
+  const closeDeadline = Date.now() + budget;
+  const closeProven = async (entry: (typeof planned)[number]): Promise<string | null> => {
+    if (Date.now() >= closeDeadline) return "not closed within this run's time budget";
+    const stored = await record(entry.lane.id);
+    if (!stored || stored.revision !== entry.revision) return "closing it was refused: the lane changed after it was examined";
+    const conversations = laneConversations(stored.pipeline);
+    /* Read before the evidence, so whatever arrives from here on shows at admission. */
+    let stamp: string;
+    try { stamp = workStamp(conversations); }
+    catch { return "closing it was refused: its agents' records could not be read"; }
+    const at = ports.sources.now();
+    const verdict = await judge(stored.pipeline, { ports, ...board([stored.pipeline], at), now: at, deadline: closeDeadline });
+    if ("seat" in verdict) return `closing it was refused: ${verdict.seat}`;
+    const close = { ...entry.close, ...verdict.close, evidence: bounded(verdict.close.evidence, 400) };
+    triage.closing = triage.closing.map(row => row.pipelineId === close.pipelineId ? close : row);
+    save(false);
+    const result = await closeLane(entry.lane.id, entry.revision, () => {
+      if (workStamp(conversations) !== stamp) throw new Error("an agent of this lane received new work during the close");
+    });
+    if (!result.ok) return `closing it was refused: ${result.error}`;
+    recordClose(close);
+    return null;
+  };
   for (const entry of planned) {
-    const result = await closeLane(entry.lane.id, entry.revision);
+    const refused = await closeProven(entry);
     triage.closing = triage.closing.filter(row => row.pipelineId !== entry.lane.id);
-    if (result.ok) recordClose(entry.close);
-    else handOver(entry.lane, entry.since, `closing it was refused: ${result.error}`);
+    if (refused) handOver(entry.lane, entry.since, refused);
     save(false);
   }
   save(true);

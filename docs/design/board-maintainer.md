@@ -1665,6 +1665,12 @@ lane rows themselves page like the task rows, at most ten per wake. A lane the
 operator paused is raised too, and says that only the operator resumes it.
 Dismissed lanes stay excluded from the tick.
 
+A paused lane's row and its [pause reminder](seat-tick-reminders.md) count as
+one showing: after either, neither names the lane again for 24 hours. The one
+exception is a resume condition that is met: the reminder says so at once when
+the row came before the condition's date, or when the condition is an account's
+recovery, which has no date. The daily summary is separate.
+
 **Each maintenance run triages them** (`src/lib/boardMaintenance/triage.ts`),
 once, after the run's card exists and before its agent launches. A failed triage
 is recorded on the run and never holds the agent back.
@@ -1676,7 +1682,9 @@ with the reason, when any of these is true:
 - it waits on an operator decision form, an automatic retry or the system route;
 - one of its tasks has an operator hold or a hold with a future `until`;
 - a close, publication, merge, launch, background wait or retry is in flight;
-- one of its newest conversations is still working, or liveness cannot be read;
+- any conversation that ran work for it is not proven idle: one is still
+  working, a read fails or answers nothing, a launch has no conversation to ask,
+  or the run's time budget ends before all were asked;
 - its worktree holds uncommitted changes, or its Git evidence cannot be read.
 
 Two rules close the rest, by Delegatus itself, with the evidence recorded on the
@@ -1684,17 +1692,28 @@ run and appended to the lane's tasks:
 
 | Rule | Closes when |
 | --- | --- |
-| `on-main` | every commit the lane holds is on its base branch (`origin/<base>`, else the local base): contained in it, or every path the head changed landed with the same blobs (squash and batch merges keep the blobs and change the commit identity) and none has been put back since |
+| `on-main` | the work of every head the lane holds is on its base branch: every path it changed carried the same blob in the base branch's history (squash and batch merges keep the blobs and change the commit identity), none stands as it was before the work, and a three-way merge of the head into the base tip adds nothing outside conflicting paths. Containment of the commits is not enough, because a merge can be reverted |
 | `stale` | it has stood past 14 days (`STUCK_LANE_STALE_AFTER_MS`) with no movement of its own, no newer commit, no agent working and nothing uncommitted |
 
+The base branch is the remote-tracking `origin/<base>`. The local base branch
+stands in for it only where there is nowhere to publish to: the repository has
+no remote and the lane's delivery names none. Otherwise a missing
+`origin/<base>` leaves delivery unproven. The re-merge runs in a throwaway
+repository beside the temp files, so the lane's repository gains no object, and
+it needs Git 2.38 or newer; on an older Git every such lane goes to the seat.
+
 Closing keeps the branch and the worktree, and says so, including when the
-branch keeps commits that are not on the base branch. The close is fenced on the
-revision that was examined, so a lane that moved meanwhile is refused and goes
-to the seat. The triage reads only what is on the machine and runs no
-`git fetch`. It has a 90-second budget; lanes it did not reach go to the seat
-and are examined first by the next run. The record is saved before the first
-close and after each one, so a restarted run finishes what it started and closes
-nothing twice.
+branch keeps work that is not proven on the base branch. Right before each close
+the lane is proven again (record, holds, every conversation, worktree and
+commits). The engine then admits the close only while the record is at the
+revision that was examined and the registry shows no new turn, delivery or
+launch on any of the lane's conversations since that second proof began. A lane
+that moved, got dirty or took new work is refused and goes to the seat. The
+triage reads only what is on the machine and runs no `git fetch`. Examining has
+a 90-second budget and closing another; lanes a budget did not reach go to the
+seat and are examined first by the next run. The record is saved before the
+first close and around each one, so a restarted run finishes what it started and
+closes nothing twice.
 
 **The seat receives one list**: the run's wake page carries the lanes closed
 (with how many were already on the base branch) and the lanes that stand for it,
