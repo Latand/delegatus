@@ -71,9 +71,11 @@ test("synthetic workflow ticket", () => {
 test("a touched test still expires when execution spends its budget without a CPU wait", async () => {
   const f = fixture();
   writeFileSync(path.join(f.dir, "example.test.ts"), 'import { test } from "bun:test"; test("execution over budget", async () => { await Bun.sleep(5000); }, 10000);');
-  const error = await touchedTests(f.dir, f.base, ["example.test.ts"], { env: f.env, log: () => {},
+  const logs: string[] = [];
+  const error = await touchedTests(f.dir, f.base, ["example.test.ts"], { env: f.env, log: line => logs.push(line),
     budgets: { fileMs: 2500, runMs: 6000 } }).catch(error => error);
-  expect(comparatorEnding(error)).toMatchObject({ code: 75, line: expect.stringContaining("runner deadline expired") });
+  expect(logs.join("\n")).toContain("incomplete; runner did not finish (124)");
+  expect(comparatorEnding(error)).toMatchObject({ code: 75, line: expect.stringContaining("budget cannot fit the longer retry") });
 }, 15000);
 
 test("the outer execution guard closes a stalled supervisor", async () => {
