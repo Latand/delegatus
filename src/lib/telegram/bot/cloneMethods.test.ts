@@ -27,7 +27,7 @@ import { outboundState } from "./outbound";
 import { DOCUMENT_MAX_BYTES } from "./contracts";
 import { telegramBotTokenPath } from "./transport";
 import { TelegramBotError } from "./errors";
-import type { ClonePostingPort } from "./clone";
+import { cloneTransport, type ClonePostingPort } from "./clone";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "clone-methods-")), prior = process.env.LLV_STATE_DIR;
 const group = { id: -1000000000101, type: "supergroup", title: "Fixture reports", is_forum: true };
@@ -500,6 +500,23 @@ test("album receipts keep Telegram order and rich-message media are JSON", async
   await service.sendRichMessage({ clientRequestId: "rich", chat: "reports", message: { markdown: "Fixture image", images: [{ id: "frame", blob: new Blob([fs.readFileSync(photo)], { type: "image/png" }) }] } });
   expect(sends[2]!.input.rich_message).toEqual({ markdown: "Fixture image", media: [{ id: "frame", media: { type: "photo", media: "attach://frame" } }] });
   expect(bot.callsOf("sendMediaGroup")).toHaveLength(0); expect(bot.callsOf("sendRichMessage")).toHaveLength(0);
+});
+test("an album item without an individual Relay method is refused before dispatch", async () => {
+  limits.files.video = { mime_types: ["video/mp4"], max_bytes: 1024 };
+  const route = await port.route(String(group.id), { discoverFileCapabilities: true });
+  if (!route) throw new Error("Expected a fixture clone route");
+  const persistedParts: number[] = [];
+  const transport = cloneTransport(port, route, "fixture-writer", "unsupported-album-item", async () => {},
+    async (_input, part) => { persistedParts.push(part); });
+  const result = await transport.call("sendMediaGroup", {
+    chat_id: group.id,
+    media: [{ type: "video", media: "attach://clip" }, { type: "photo", media: "attach://frame" }],
+    clip: new Blob(["fixture clip"], { type: "video/mp4" }),
+    frame: new Blob([fs.readFileSync(photo)], { type: "image/png" }),
+  });
+  expect(result).toMatchObject({ ok: false, classified: { code: "clone_files_unsupported", fallback: false } });
+  expect(persistedParts).toEqual([]);
+  expect(sends).toEqual([]);
 });
 test.each(["absent", "denied", "expired"] as const)("%s file rights refuse clone media without bot fallback", async mode => {
   if (mode === "absent") rights = null;

@@ -104,7 +104,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
           ...(params.message_thread_id === undefined ? {} : { message_thread_id: params.message_thread_id }),
           ...(params.disable_notification === undefined ? {} : { disable_notification: params.disable_notification }) };
         const itemPayload = cloneMethodPayload(sendMethod, itemParams, itemCommon, route.send.limits, route.send.rights, route.privateChat);
-        if ("reason" in itemPayload) return { ok: false as const, kind: "http" as const, status: null,
+        if (!itemPayload) return { ok: false as const, kind: "http" as const, status: null,
           description: "The clone no longer supports this media item.", migrateToChatId: null, retryAfterSeconds: null,
           classified: { code: "clone_files_unsupported" as const, fallback: false } };
         await persistKey?.(itemCommon, part);
