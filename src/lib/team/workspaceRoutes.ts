@@ -25,6 +25,8 @@ export const WORKSPACE_ROUTES = {
   "/api/accounts/codex/terminal": "owner",
   "/api/accounts/copilot": "owner",
   "/api/accounts/copilot/models": "owner",
+  "/api/accounts/install": "owner",
+  "/api/accounts/install/[operationId]": "owner",
   "/api/activity": "collection",
   "/api/activity/tokens": "collection",
   "/api/agent": "owner",
