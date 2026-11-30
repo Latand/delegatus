@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { accountManager } from "@/lib/accounts/manager";
 import { assertStructuredTextEnvelope, MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { requestSchema, type ExternalRelayCompletion } from "./protocol";
 import { ownerTierFor } from "./profile";
 import { ownerContinuationPrompt, ownerFailureAnswer, ownerRunPrompt, runOwnerAgent } from "./ownerRun";
@@ -203,7 +203,7 @@ test("oversized continuation delivers the complete incident window and memory th
           receipt: { operationId: turn.clientAttemptId, idempotencyKey: turn.clientAttemptId, conversationId: turn.conversationId!,
             kind: "send", status: "delivered", at, revision: 1 } };
       },
-      observe: async () => ({ state: "ended", finalText: "The review window is Friday." }), stop: async () => {}, pollMs: 1,
+      observe: async () => ({ state: "ended", finalText: relayReply("The review window is Friday.") }), stop: async () => {}, pollMs: 1,
     } }).done;
   expect(result.status).toBe("done");
   expect(delivered).toBe(true);
@@ -364,7 +364,7 @@ for (const mode of ["fresh", "resumed"] as const) {
           return { ok: true, structured: true, target: turn.conversationId!, outcome: "delivered", operationId: turn.clientAttemptId,
             receipt: { operationId: turn.clientAttemptId, idempotencyKey: turn.clientAttemptId, conversationId: turn.conversationId!,
               kind: "send", status: "delivered", at, revision: 1 } }; },
-        observe: async () => ({ state: "ended", finalText: "The requested fact is amber." }), stop: async () => {}, pollMs: 1,
+        observe: async () => ({ state: "ended", finalText: relayReply("The requested fact is amber.") }), stop: async () => {}, pollMs: 1,
       } }).done;
     expect(result.status).toBe("done");
     expect(launches).toBe(mode === "fresh" ? 1 : 0); expect(continues).toBe(mode === "resumed" ? 1 : 0);
@@ -473,7 +473,7 @@ test(`${mode} ${shape} delivers full Cyrillic context and answers within the env
       continue: async (turn, prompt, _target, authorize) => { authorize(); continues++; receive(prompt);
         return { ok: true, structured: true, outcome: "delivered", target: turn.conversationId!, operationId: turn.clientAttemptId,
           receipt: { operationId: turn.clientAttemptId, idempotencyKey: turn.clientAttemptId, conversationId: turn.conversationId!, kind: "send", status: "delivered", at, revision: 1 } }; },
-      observe: async () => ({ state: "ended", finalText: "Пояснення готове." }), stop: async () => {}, pollMs: 1,
+      observe: async () => ({ state: "ended", finalText: relayReply("Пояснення готове.") }), stop: async () => {}, pollMs: 1,
     } }).done;
   expect(result).toMatchObject({ status: "done", answer: { text: "Пояснення готове.", reply_to: "m1" } });
   expect(launches).toBe(mode === "fresh" ? 1 : 0); expect(continues).toBe(mode === "resumed" ? 1 : 0);
@@ -531,7 +531,7 @@ test(`${mode} context fallback budgets the actual escaped run-directory path`, a
         return { ok: true, structured: true, target: turn.conversationId!, outcome: "delivered", operationId: turn.clientAttemptId,
           receipt: { operationId: turn.clientAttemptId, idempotencyKey: turn.clientAttemptId, conversationId: turn.conversationId!,
             kind: "send", status: "delivered", at, revision: 1 } }; },
-      observe: async () => ({ state: "ended", finalText: "done" }), stop: async () => {}, pollMs: 1,
+      observe: async () => ({ state: "ended", finalText: relayReply("done") }), stop: async () => {}, pollMs: 1,
     } }).done;
   expect(done.status).toBe("done");
   expect(dispatchedPrompt).toContain("Read the context file for the full framing");
@@ -641,7 +641,7 @@ test(`Cloud settles the ${status} action result before repeating any work`, asyn
         const context = fs.readFileSync(contextFile, "utf8");
         expect(context).toContain("<tool_results>"); expect(context).toContain(status);
         return { status: 202, body: { conversationId: "conversation_cloud_context", initialMessage: "delivered" } };
-      }, observe: async () => ({ state: "ended", finalText: `Prior action: ${status}.` }), stop: async () => {}, pollMs: 1 },
+      }, observe: async () => ({ state: "ended", finalText: relayReply(`Prior action: ${status}.`) }), stop: async () => {}, pollMs: 1 },
     });
     expect(cloud).toBe(1);
     expect([...new Set(actionIds)]).toEqual([expect.any(String)]);

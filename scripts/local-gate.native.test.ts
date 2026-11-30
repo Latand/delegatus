@@ -91,7 +91,7 @@ test("a Cloud verdict does not require unused local native installations", () =>
     const cloud = await import(${JSON.stringify(path.join(root, "scripts/cloud-checks.ts"))});
     mock.module(${JSON.stringify(path.join(root, "scripts/cloud-check-config.ts"))}, () => ({ cloudCheckConfig: async () => ({}) }));
     mock.module(${JSON.stringify(path.join(root, "scripts/cloud-checks.ts"))}, () => ({ ...cloud, AppServerCloudTransport: class {
-      async run(job) { return { kind: "verdict", head: job.head, tree: job.tree, base: job.base, inputs: cloud.cloudInputDigest(job.inputs), code: 0 }; }
+      async run(job) { return { kind: "verdict", head: job.head, tree: job.tree, base: job.base, inputs: cloud.cloudInputDigest(job.inputs, job.testFiles), code: 0 }; }
     } }));`);
   const result = spawnSync(process.execPath, ["--preload", preload, "scripts/local-gate.ts", "pre-push", "--publication-prepare"], {
     cwd: f.dir, env: f.env, encoding: "utf8", timeout: 45_000,
@@ -136,7 +136,7 @@ test.skipIf(process.platform !== "linux").each(["verdict", "fallback"])("image a
         const command = cloud.cloudCommand(job);
         appendFileSync(${JSON.stringify(dispatches)}, JSON.stringify({ head: job.head, inputs: job.inputs,
           runsChecks: command.includes("bun scripts/local-gate.ts pre-push --admitted") }) + "\\n");
-        return ${mode === "fallback" ? '{ kind: "unavailable" }' : '{ kind: "verdict", head: job.head, tree: job.tree, base: job.base, inputs: cloud.cloudInputDigest(job.inputs), code: 0 }'};
+        return ${mode === "fallback" ? '{ kind: "unavailable" }' : '{ kind: "verdict", head: job.head, tree: job.tree, base: job.base, inputs: cloud.cloudInputDigest(job.inputs, job.testFiles), code: 0 }'};
       }
     } }));`);
   const result = spawnSync(process.execPath, ["--preload", preload, "scripts/local-gate.ts", "pre-push", "--publication-prepare"], {

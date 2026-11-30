@@ -7,7 +7,7 @@ import { accountManager } from "@/lib/accounts/manager";
 import { productionDomainDependencies, viewerMcpBindings } from "@/lib/mcp/bindings";
 import { requestSchema } from "./protocol";
 import { runClaimedRequest } from "./runner";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { ownerRequest, x1Results, x1Dir } from "./toolLoop.fixture";
 import { callBody } from "./toolLoop";
 import { destinationRelay, destinationTarget } from "./ownerDestination.fixture";
@@ -75,7 +75,7 @@ test.each(["inline", "on_demand"])("owner describes and calls reactions and poll
             expect(called.results[0]).toMatchObject({ status: "ok", output: x1Results.action_ok!.output });
             replies.push(`${tool}: ${called.results[0]!.status}`);
           }
-          return { state: "ended", finalText: replies.join("; ") };
+          return { state: "ended", finalText: relayReply(replies.join("; ")) };
           } catch (error) { observedError = error; return { state: "ended", finalText: "Tool failed" }; }
         }, stop: async () => {}, pollMs: 1 },
     });

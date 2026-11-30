@@ -1297,7 +1297,7 @@ export async function runClaimedRequest(
         const inboundRefs = new Set(inbound?.files.map(file => file.ref));
         const mediaMessageIds = request.input.conversation.filter(message => message.media?.some(media => inboundRefs.has(media.ref))).map(message => message.id);
         // The Cloud JSON tool loop cannot look up a catalogue through local MCP.
-        const ownerAdditions = { mediaMessageIds, handoffOnly, requireToolTable: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
+        const ownerAdditions = { mediaMessageIds, handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
           ...(usingCloud ? [rounds > 1 ? `<tool_results>\n${json(loop?.results ?? [])}\n</tool_results>` : "", frame] : []),
         ].filter(Boolean).join("\n") };
         // Prepare only the mode that will be sent. Cloud has no native cursor.
@@ -1363,8 +1363,7 @@ export async function runClaimedRequest(
             ...(conversation?.conversationId ? { continuation: { conversationId: conversation.conversationId, prompt: preparedOwner!.prompt } } : {}),
             authorize: () => { if ((cloud || requesterTier) && Date.now() >= executionDeadline || leaseUnavailable && !ownerExecution || callAbort.signal.aborted || !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new Error("owner relay authorization revoked or execution deadline expired"); },
             credentials: ownerCredentials,
-            conciseAfterHandoff: () => owner?.entry?.tier === "owner" && (request.delivery === "guest"
-              || ownerRelayHandoffOutcome(relay.id, target.id, requestId) !== null),
+            handoffOutcome: () => owner?.entry?.tier === "owner" ? ownerRelayHandoffOutcome(relay.id, target.id, requestId)?.status : undefined,
             onDiagnostic: recordDiagnostic,
             rawDeadlineAt: rawRequest.deadline_at,
             preparedPrompt: preparedOwner!,
@@ -1450,9 +1449,9 @@ export async function runClaimedRequest(
           authorize: () => { if ((leaseUnavailable && !owner) || callAbort.signal.aborted || (owner && (Date.now() >= executionDeadline || !ownerRelayAuthorized(relay.id, target.id, requestId)))) throw new Error("relay authorization revoked or execution deadline expired"); },
           onProgress: steps?.observe,
           ...(owner ? { decode: (text: string) => {
-            let value: unknown;
-            try { value = JSON.parse(text); } catch { return ownerAnswer(text, request, owner!, ownerCredentials); }
-            return scrubOwnerReply(value, ownerCredentials, !caps?.rich);
+            const control = text.trim();
+            if (control === "[ignore]" || control === "[handoff]") return ownerAnswer(control, request, owner!, ownerCredentials);
+            return scrubOwnerReply(JSON.parse(text), ownerCredentials, !caps?.rich);
           } } : {}),
           onFallback: () => { cloudFailed = true; console.info("External relay Cloud failure confirmed; trying local execution once"); },
           local: async () => {

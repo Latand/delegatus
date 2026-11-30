@@ -50688,3 +50688,285 @@ describe("a conversation opened from a task tile stays in the address", () => {
     } finally { await browser.close(); server.stop(); }
   }, 240_000);
 });
+
+describe("narrow board columns stay readable (#2194, #2209, #2184, #2077, #2093)", () => {
+  /*
+   * Rendered evidence over `issue1695Evidence.fixture.tsx` for the board's
+   * columns at 220, 250 and 280 px, at 1440 and 1600 px windows with the
+   * project sidebar open, en and uk, in the `stages`, `task-finish` and
+   * `pipeline-block` scenarios. Left alone, a 1440 window draws 280 px shelves
+   * (the scrolling layout) and a 1600 window 220 px ones (the narrow layout);
+   * the other widths are forced on the shelf tracks.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=… bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "narrow board columns"
+   *
+   * Every reading comes from rendered text ranges clipped by the ancestors
+   * that clip them, never from element boxes: a title's visible words, the
+   * pills' names, and ink-on-ink overlaps between a card's own pieces of text.
+   * What each issue asked for, as a failure list:
+   *   #2194 a shelf title shows at least its first three words, none broken;
+   *   #2209 a pill never draws under another chip, and its name is never cut;
+   *   #2184 no state word, age or counter paints over its neighbour;
+   *   #2077 a pipeline title beside its state keeps a readable width;
+   *   #2093 a long current stage name wraps in its pill, so the name is whole.
+   * Frames of the cards that fail, and of each board, go to
+   * `$LLV_EVIDENCE_DIR/narrow-columns`, never committed.
+   */
+  const OUT = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "narrow-columns");
+  const SCENARIOS = ["stages", "task-finish", "pipeline-block"] as const;
+  const WIDTHS = [220, 250, 280] as const;
+  const VIEWPORTS = [1440, 1600] as const;
+  /** The scrolling layout (a 1440 window) floors its shelves at 280 px and only the narrow layout (a 1600 window) draws 220 px ones, so a 1440 window at 220 or 250 px is a width the product never draws: it is read and kept in readings.json, and not asserted. */
+  const DRAWN = (viewport: number, width: number) => viewport === 1600 || width === 280;
+  /** The cards whose frames the review reads: a lane with its own title, a decision with a counter, a long stage name, a count that ran off the card. */
+  const FRAMED = new Set(["task:t-finish-done", "task:t-limits", "task:t-attach", "task:t-auth"]);
+  /** A pipeline title beside its state word keeps at least this much, or all of it. */
+  const MIN_HEAD_TITLE = 96;
+
+  interface ShelfReading {
+    id: string; status: string; width: number;
+    title: string; visibleWords: number; totalWords: number; brokenWords: string[];
+    pills: Array<{ name: string; cut: boolean; lines: number }>;
+    headTitles: Array<{ text: string; width: number; cut: boolean }>;
+    legacyHeadNotes: number;
+    /** Text ranges that paint, and the lane heads whose chevron sits on a line without any of the state's ink. */
+    inkCount: number; chevronAlone: string[]; wrappedOpeners: string[];
+    overlaps: string[]; escapes: string[];
+  }
+
+  /** One card, read from rendered text ranges. Runs in the page. */
+  const READ_CARD = (selector: string): ShelfReading | null => {
+    const card = document.querySelector<HTMLElement>(selector);
+    if (!card) return null;
+    type Box = { top: number; left: number; right: number; bottom: number };
+    const box = (el: Element): Box => { const r = el.getBoundingClientRect(); return { top: r.top, left: r.left, right: r.right, bottom: r.bottom }; };
+    const intersect = (a: Box, b: Box): Box => ({ top: Math.max(a.top, b.top), left: Math.max(a.left, b.left), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
+    const area = (r: Box) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
+    const union = (a: Box, b: Box): Box => ({ top: Math.min(a.top, b.top), left: Math.min(a.left, b.left), right: Math.max(a.right, b.right), bottom: Math.max(a.bottom, b.bottom) });
+    const frame = box(card);
+    const kindOf = (el: Element) => el.closest(".pret") ? "return" : el.closest(".pb-links, [data-pipeline-finish]") ? "chip" : el.closest(".pb-pill") ? "pill"
+      : el.closest(".pb-meta, .pb-age, .pstate-word, .pb-reason") ? "state" : el.closest(".pb-title") ? "head-title" : el.closest(".head .title") ? "title" : "other";
+    const ink: Array<{ el: Element; rect: Box; text: string; kind: string }> = [];
+    const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement;
+      if (!node.nodeValue?.trim() || !parent) continue;
+      /* A closed <details>, a hidden node: drawn nowhere, so no ink. */
+      if (!parent.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true })) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const rects = [...range.getClientRects()].filter((r) => r.width * r.height > 0.5).map((r) => ({ top: r.top, left: r.left, right: r.right, bottom: r.bottom }));
+      if (!rects.length) continue;
+      let rect = rects.reduce(union);
+      for (let up: Element | null = parent; up && up !== card.parentElement; up = up.parentElement) {
+        const style = getComputedStyle(up);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        rect = intersect(rect, box(up));
+      }
+      if (area(rect) > 0.5) ink.push({ el: parent, rect, text: node.nodeValue.trim().slice(0, 40), kind: kindOf(parent) });
+    }
+    const overlaps: string[] = [];
+    const escapes: string[] = [];
+    for (let i = 0; i < ink.length; i++) {
+      const a = ink[i]!;
+      if (a.rect.right > frame.right + 1 || a.rect.left < frame.left - 1) escapes.push(`${a.kind}: ${a.text}`);
+      for (let j = i + 1; j < ink.length; j++) {
+        const b = ink[j]!;
+        if (a.el.contains(b.el) || b.el.contains(a.el) || a.el === b.el) continue;
+        if (area(intersect(a.rect, b.rect)) > 0.5) overlaps.push(`${a.kind}/${b.kind}: ${a.text} | ${b.text}`);
+      }
+    }
+    /* A lane head's chevron shares a line with the ink of its state word or age. */
+    const chevronAlone: string[] = [];
+    for (const opener of card.querySelectorAll<HTMLElement>(".pb-head .pb-open")) {
+      const chevron = opener.querySelector<SVGElement>(":scope > svg");
+      const meta = opener.querySelector<HTMLElement>(".pb-meta");
+      if (!chevron || !meta || !meta.textContent?.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(meta);
+      const lines = [...range.getClientRects()].filter((r) => r.width > 0.5);
+      const mark = chevron.getBoundingClientRect();
+      if (!lines.some((r) => r.top < mark.bottom - 0.5 && r.bottom > mark.top + 0.5)) chevronAlone.push((meta.textContent ?? "").trim());
+    }
+    /* The task title: one range per word; the clamp shows its first two lines. */
+    const titleEl = card.querySelector<HTMLElement>(".head .title");
+    const clamp = titleEl?.querySelector<HTMLElement>(".clamp") ?? titleEl;
+    const words: Array<{ text: string; tops: number[] }> = [];
+    if (clamp) {
+      const tw = document.createTreeWalker(clamp, NodeFilter.SHOW_TEXT);
+      for (let node = tw.nextNode(); node; node = tw.nextNode()) {
+        for (const match of (node.nodeValue ?? "").matchAll(/\S+/g)) {
+          const range = document.createRange();
+          range.setStart(node, match.index!); range.setEnd(node, match.index! + match[0].length);
+          const rects = [...range.getClientRects()].filter((r) => r.width > 0.5);
+          if (rects.length) words.push({ text: match[0], tops: [...new Set(rects.map((r) => Math.round(r.top)))] });
+        }
+      }
+    }
+    const tops = [...new Set(words.flatMap((w) => w.tops))].sort((x, y) => x - y);
+    const shown = new Set(tops.slice(0, 2));
+    const inShown = (w: { tops: number[] }) => w.tops.every((top) => shown.has(top));
+    return {
+      id: card.dataset.id ?? "", status: card.closest<HTMLElement>(".column[data-status]")?.dataset.status ?? "", width: Math.round(frame.right - frame.left),
+      title: (clamp?.textContent ?? "").trim(),
+      visibleWords: words.filter((w) => w.tops.some((top) => shown.has(top))).length, totalWords: words.length,
+      brokenWords: words.filter((w) => w.tops.length > 1 && inShown(w)).map((w) => w.text),
+      pills: [...card.querySelectorAll<HTMLElement>(".pb-pill")].filter((pill) => !pill.classList.contains("fold") && !pill.classList.contains("more")).map((pill) => {
+        const name = pill.querySelector<HTMLElement>(".pb-name")!;
+        const range = document.createRange(); range.selectNodeContents(name);
+        return { name: (name.textContent ?? "").trim(), cut: name.scrollWidth > name.clientWidth + 1, lines: new Set([...range.getClientRects()].filter((r) => r.width > 0.5).map((r) => Math.round(r.top))).size };
+      }),
+      headTitles: [...card.querySelectorAll<HTMLElement>(".pb-title")].map((el) => ({ text: (el.textContent ?? "").trim(), width: Math.round(el.getBoundingClientRect().width), cut: el.scrollWidth > el.clientWidth + 1 })),
+      legacyHeadNotes: card.querySelectorAll(".sec-head .progress, [data-pipeline-head-note]").length,
+      inkCount: ink.length, chevronAlone,
+      wrappedOpeners: [...card.querySelectorAll<HTMLElement>(".pb-head .pb-open")].filter((opener) => {
+        const title = opener.querySelector<HTMLElement>(".pb-title");
+        const meta = opener.querySelector<HTMLElement>(".pb-meta");
+        if (!title || !meta?.textContent?.trim()) return false;
+        const a = title.getBoundingClientRect(); const b = meta.getBoundingClientRect();
+        return !(a.top < b.bottom && a.bottom > b.top);
+      }).map((opener) => (opener.querySelector(".pb-title")?.textContent ?? "").trim()),
+      overlaps, escapes,
+    };
+  };
+
+  /** Waits on what the readings need: web fonts loaded, then two frames, and (for a card) its text drawn, since `content-visibility` skips a card that is off screen. */
+  const painted = async (page: Page, selector?: string) => {
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    if (selector) await page.waitForFunction((sel) => {
+      const card = document.querySelector<HTMLElement>(sel);
+      const text = card?.querySelector<HTMLElement>(".head .title, .pb-title, .pb-name");
+      return !!text && text.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true }) && text.getClientRects().length > 0;
+    }, selector, { timeout: 30_000 });
+    await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  };
+
+  /** Every card of the three non-Assigned columns, one pass: each is scrolled into view first, since a card off screen keeps its content skipped. */
+  const readShelves = async (page: Page): Promise<ShelfReading[]> => {
+    const ids = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.column[data-status]:not([data-status="assigned"]) .card[data-id]')].map((el) => el.dataset.id!));
+    const readings: ShelfReading[] = [];
+    for (const id of ids) {
+      const selector = `[data-kanban-board] .card[data-id="${id}"]`;
+      await page.locator(selector).scrollIntoViewIfNeeded();
+      await painted(page, selector);
+      const reading = await page.evaluate(READ_CARD, selector);
+      if (reading) readings.push(reading);
+    }
+    return readings;
+  };
+
+  const forceShelfWidth = (page: Page, width: number) => page.addStyleTag({ content: `
+    .kb .board { --c-inbox: ${width}px !important; --c-blocked: ${width}px !important; --c-done: ${width}px !important; }
+    .kb .board.scroll .column[data-status="inbox"], .kb .board.scroll .column[data-status="blocked"], .kb .board.scroll .column[data-status="done"] { --kb-column-width: ${width}px !important; }` });
+
+  /** The failures a reading carries, each named by the issue that asked for the check. */
+  const failuresOf = (r: ShelfReading): string[] => {
+    const failures: string[] = [];
+    if (r.visibleWords < Math.min(3, r.totalWords)) failures.push(`#2194 title shows ${r.visibleWords} of ${r.totalWords} words: ${r.title}`);
+    for (const word of r.brokenWords) failures.push(`#2194 title word broken across lines: ${word}`);
+    for (const pill of r.pills) if (pill.cut) failures.push(`#2209/#2093 stage name cut: ${pill.name}`);
+    for (const line of r.overlaps) failures.push(`${/pill|chip/.test(line.split(":")[0]!) ? "#2209" : "#2184"} ink overlap ${line}`);
+    for (const head of r.headTitles) if (head.cut && head.width < MIN_HEAD_TITLE) failures.push(`#2077 pipeline title collapses to ${head.width}px: ${head.text}`);
+    if (r.legacyHeadNotes) failures.push(`#2077 ${r.legacyHeadNotes} header stage note(s) drawn`);
+    for (const line of r.escapes) failures.push(`#2184 ink leaves the card: ${line}`);
+    for (const meta of r.chevronAlone) failures.push(`#2184 lane head chevron wraps alone, away from: ${meta}`);
+    if (!r.inkCount) failures.push("card has no readable ink: its content is still skipped or hidden");
+    return failures;
+  };
+
+  browserTest("shelf titles, stage pills, chips, state words and counters read at 220, 250 and 280 px, 1440 and 1600 px windows, en and uk", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "narrow-columns-bundle"));
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, ShelfReading[]> = {};
+    const failures: string[] = [];
+    try {
+      for (const scenario of SCENARIOS) for (const viewport of VIEWPORTS) for (const lang of ["en", "uk"] as const) for (const width of WIDTHS) {
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=${scenario}`, { width: viewport, height: 900 }, "light", lang, "no-preference", false, 2);
+        try {
+          await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
+          await painted(page);
+          for (let n = 0; n < 3 && await page.locator("[data-attention-toast-dismiss]").count(); n++) await page.locator("[data-attention-toast-dismiss]").first().click();
+          const seat = page.locator("[data-kanban-seat]");
+          if (await seat.count() && await seat.getAttribute("data-collapsed") !== "1") await seat.locator("[data-seat-collapse]").click();
+          await forceShelfWidth(page, width);
+          await painted(page);
+          const key = `${scenario}-${viewport}-${lang}-${width}`;
+          readings[key] = await readShelves(page);
+          const natural = (viewport === 1440 && width === 280) || (viewport === 1600 && width === 220);
+          if (natural) await page.locator("[data-kanban-board]").screenshot({ path: path.join(OUT, `board-${key}.png`) });
+          for (const reading of readings[key]!) {
+            const found = DRAWN(viewport, width) ? failuresOf(reading) : [];
+            for (const line of found) failures.push(`${key} ${reading.id}: ${line}`);
+            if (found.length || (FRAMED.has(reading.id) && DRAWN(viewport, width))) {
+              const selector = `[data-kanban-board] .card[data-id="${reading.id}"]`;
+              await page.locator(selector).scrollIntoViewIfNeeded();
+              await page.locator(selector).screenshot({ path: path.join(OUT, `card-${key}-${reading.id.replace(/\W+/g, "-")}.png`) });
+            }
+          }
+          if (pageErrors.length) failures.push(`${key} page errors ${pageErrors.join(" | ")}`);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(OUT, "readings.json"), JSON.stringify(readings, null, 2));
+    fs.writeFileSync(path.join(OUT, "failures.json"), JSON.stringify(failures, null, 2));
+    expect(failures).toEqual([]);
+  }, 900_000);
+
+  browserTest("a widened Done column in the narrow layout (1600 px window) keeps the lane head lines it had, en and uk", async () => {
+    const server = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "narrow-columns-widened-bundle"));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) {
+        const { context, page } = await openFixture(browser, `${server.base}?scenario=task-finish`, { width: 1600, height: 900 }, "light", lang, "no-preference", false, 2);
+        try {
+          await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
+          await painted(page);
+          for (let n = 0; n < 3 && await page.locator("[data-attention-toast-dismiss]").count(); n++) await page.locator("[data-attention-toast-dismiss]").first().click();
+          const seat = page.locator("[data-kanban-seat]");
+          if (await seat.count() && await seat.getAttribute("data-collapsed") !== "1") await seat.locator("[data-seat-collapse]").click();
+          expect(await page.locator("[data-kanban-board] .board").evaluate((el) => el.classList.contains("narrow"))).toBe(true);
+          await page.evaluate(() => document.querySelector<HTMLButtonElement>('[data-col-width="done"]')!.click());
+          await page.waitForFunction(() => document.querySelector<HTMLElement>('.column[data-status="done"]')?.classList.contains("wide"));
+          await page.waitForFunction(() => !document.querySelector("[data-column-layout]"));
+          await painted(page);
+          const done = await page.locator('.column[data-status="done"]').evaluate((el) => Math.round(el.getBoundingClientRect().width));
+          expect(done).toBeGreaterThan(440);
+          /* The widened column keeps the head's own rules: the title stays on the line of its state word and the chevron beside it, as on main. */
+          const readings = (await readShelves(page)).filter((r) => r.status === "done");
+          expect(readings.some((r) => r.id === "task:t-finish-done")).toBe(true);
+          for (const r of readings) {
+            for (const wrapped of r.wrappedOpeners) failures.push(`${lang} ${r.id}: widened lane head wraps its title off the state: ${wrapped}`);
+            for (const meta of r.chevronAlone) failures.push(`${lang} ${r.id}: chevron wraps alone, away from ${meta}`);
+          }
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+
+  browserTest("wide-layout lane heads keep their title, state and chevron on the lines they had at 1920 and 2560 px, en and uk", async () => {
+    const server = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "narrow-columns-wide-bundle"));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const viewport of [1920, 2560] as const) for (const lang of ["en", "uk"] as const) {
+        const { context, page } = await openFixture(browser, `${server.base}?scenario=task-finish`, { width: viewport, height: 900 }, "light", lang, "no-preference", false, 2);
+        try {
+          await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
+          await painted(page);
+          const seat = page.locator("[data-kanban-seat]");
+          if (await seat.count() && await seat.getAttribute("data-collapsed") !== "1") await seat.locator("[data-seat-collapse]").click();
+          for (const reading of await readShelves(page)) {
+            /* The wide layout keeps the head's own rules: no opener wraps, and a title stays on the line of its state word. */
+            for (const meta of reading.chevronAlone) failures.push(`${viewport}-${lang} ${reading.id}: chevron wraps alone, away from ${meta}`);
+            for (const wrapped of reading.wrappedOpeners) failures.push(`${viewport}-${lang} ${reading.id}: lane head wraps: ${wrapped}`);
+            if (!reading.inkCount) failures.push(`${viewport}-${lang} ${reading.id}: card has no readable ink`);
+          }
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+});

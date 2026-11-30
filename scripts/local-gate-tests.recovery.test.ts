@@ -48,14 +48,21 @@ if (run === 2 && (mode === "shared" || (mode === "head-only" && side === "head")
   f.git("add", "example.test.ts"); f.git("commit", "-m", "Paired confirmation schedule");
   const outcome = cliAt(f, f.git("rev-parse", "HEAD"));
   expect(outcome.status, outcome.stdout + outcome.stderr).toBe(mode === "no diagnostic" ? 0 : 1);
+  if (kind === "hook") {
+    expect(readFileSync(counter + "-base", "utf8")).toBe("2");
+    expect(readFileSync(counter + "-head", "utf8")).toBe("2");
+    expect(outcome.stderr).toContain("owned test scope children survived teardown:");
+    expect(outcome.stderr).toContain("gate error (blocking)");
+    return;
+  }
   expect(readFileSync(counter + "-base", "utf8")).toBe("4");
   expect(readFileSync(counter + "-head", "utf8")).toBe("4");
   expect(outcome.stdout).toContain(`${mode === "no diagnostic" ? "FLAKY" : "NEW"} example.test.ts: contract`);
   if (mode === "no diagnostic") return;
-  const expected = kind === "hook" ? "<hook error> Error: owned test scope children survived teardown: 31 (31:1)" : "<between-tests error> TypeError: confirmation tail";
+  const expected = "<between-tests error> TypeError: confirmation tail";
   expect(outcome.stdout).toContain(`${mode === "shared" ? "PRE-EXISTING" : "NEW"} example.test.ts: ${expected}`);
   if (mode === "shared") expect(outcome.stdout).not.toContain("FIXED example.test.ts: " + expected);
-  if (mode === "shared") expect(outcome.stdout).toContain(`Base diagnostic example.test.ts: ${expected.replace("31 (31:1)", "21 (21:1)")}`);
+  if (mode === "shared") expect(outcome.stdout).toContain(`Base diagnostic example.test.ts: ${expected}`);
 });
 
 test("paired full-file confirmation can reproduce an initially head-only diagnostic on base", () => {
@@ -261,9 +268,9 @@ test("a between-tests error only on the head, or a different one, is NEW from th
   expect(different.stdout).toContain("1 new failures, 1 pre-existing failures, 1 fixed");
 });
 
-test("a head that cannot finish a file the base finished is NEW from the CLI and blocks", async () => {
+test("a non-retryable head abort in a file the base finished blocks", () => {
   const f = fixture(source(true));
-  writeFileSync(path.join(f.dir, "example.test.ts"), "process.exit(0);");
+  writeFileSync(path.join(f.dir, "example.test.ts"), "process.exit(2);");
   const refused = cliAt(f, f.base);
   expect(refused.status).toBe(1);
   expect(refused.stdout).toMatch(/NEW example\.test\.ts: <runner error> /);

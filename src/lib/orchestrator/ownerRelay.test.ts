@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 import { formatGuide } from "@/lib/externalRelay/rich.fixture";
+import { relayReply } from "@/lib/externalRelay/request.fixture";
 import { ownerIntentFixture, startTestRelay } from "@/lib/externalRelay/testRelay";
 
 // Isolate before importing the route's state-resolving module graph.
@@ -518,7 +519,7 @@ for (const cloudTarget of [false, true]) for (const pairedProject of ["project-b
           expect(readRunLedger().runs.find(run => run.requestId === wire.request_id)?.ownerTurn?.handoffOutcome)
             .toMatchObject({ status: handoff.ok ? "accepted" : "refused", project: handoff.ok ? "project-b" : pairedProject, code: handoff.ok ? null : expect.any(String) });
           const outcome = handoff.ok ? accepted : question;
-          return { state: "ended", finalText: fullReply(outcome) };
+          return { state: "ended", finalText: relayReply(fullReply(outcome)) };
         }, stop: async () => {}, pollMs: 1,
       }, cloudTransport: async () => { cloudCalls++; return JSON.stringify({ action: "reply", text: "Cloud answer", reply_to: "owner-message" }); } });
       expect(cloudCalls).toBe(0);
@@ -719,7 +720,7 @@ for (const approval of [false, true])
           const project = approval ? "project-b" : "project-a";
           handoff = await tools.service.callTool("send_message_to_orchestrator", { ...relayArgs("runner-owner-send"), project });
           if (approval) wrongSeat = await tools.service.callTool("send_message_to_orchestrator", { ...relayArgs("runner-wrong-seat"), project: "project-a" });
-          return { state: "ended", finalText: `Handed the request to ${project}.` };
+          return { state: "ended", finalText: relayReply(`Handed the request to ${project}.`) };
         }, stop: async () => {}, pollMs: 1,
       } });
       expect(handoff).toMatchObject({ ok: true, conversationId: approval ? source.id : recipient.id });
