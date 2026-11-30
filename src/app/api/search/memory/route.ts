@@ -5,6 +5,8 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { MEMORY_KINDS, type MemoryKind } from "@/lib/memory/parsers";
 import { memoryIndex } from "@/lib/memory/service";
 import { MemoryIdAmbiguousError } from "@/lib/memory/index";
+import { rejectCrossOrigin } from "@/lib/sameOrigin";
+import type { NextRequest } from "next/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -34,6 +36,8 @@ export async function GET(request: Request): Promise<Response> {
 
 /** Opening a hit only appends a local outcome. Engine stores are never opened for writing. */
 export async function POST(request: Request): Promise<Response> {
+  const rejection = rejectCrossOrigin(request as NextRequest);
+  if (rejection) return rejection;
   let body;
   try { body = await request.json(); } catch { return Response.json({ error: "invalid JSON" }, { status: 400 }); }
   if (!body || typeof body !== "object" || typeof body.id !== "string" || !/^(?:m_[a-f0-9]{7,24}|r_[a-f0-9]{16})$/i.test(body.id)
