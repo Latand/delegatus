@@ -6018,7 +6018,7 @@ async function resourcesMain(): Promise<void> {
       await page.waitForTimeout(400);
       const closed = await page.evaluate(readResources);
       must(closed.footer !== null, `${tag}: the resources footer did not render`);
-      /* The desktop rail opens in its line density, which keeps the Delegatus line behind "All windows";
+      /* The desktop rail opens in its line density, which keeps the Delegatus line behind "Windows + priority";
          the phone's sheet draws the full block with it. The open panel's Delegatus section is checked below. */
       if (shot.phone) must(Boolean(closed.viewerLine?.includes("Delegatus") && /GiB|MiB/.test(closed.viewerLine)), `${tag}: the footer's Delegatus line reads «${closed.viewerLine}»`);
       must(closed.staleDot === shot.stale, `${tag}: stale mark ${closed.staleDot} on a ${shot.stale ? "stale" : "current"} table`);

@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 /**
  * How much room a rail footer block takes (docs/design/sidebar-redesign.md).
  * `line` is the desktop sidebar's system block: one row per reading in a
- * shared three-column grid. `detail` is the same block after "All windows":
+ * shared three-column grid. `detail` is the same block after "Windows + priority":
  * the same rows, and under each account every limit window with its reset.
  * `full` is the phone's drawing of the memory and Telegram blocks, which the
  * sidebar does not use.
@@ -42,7 +42,7 @@ export function MeterLine({ label, value, percent, color, bar = true }: { label:
 }
 
 /**
- * One limit window behind "All windows": its name, what is left and the bar of
+ * One limit window behind "Windows + priority": its name, what is left and the bar of
  * that share on the grid of the lines above it, then when it resets.
  */
 export function WindowLine({ label, left, value, color, note }: { label: string; left: number; value: ReactNode; color: string; note?: ReactNode }) {

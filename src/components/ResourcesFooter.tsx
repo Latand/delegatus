@@ -59,6 +59,21 @@ function MemoryRow({ label, usedPercent, color, note }: { label: string; usedPer
   );
 }
 
+export function ServicePriorityLines({ priority }: { priority: NonNullable<ResourcesPayload["servicePriority"]> }) {
+  const { t } = useLocale();
+  const weights = (values: typeof priority.viewer) => t("resources.priorityWeights", {
+    cpu: values.cpu ?? t("resources.priorityMissing"),
+    io: values.io ?? t("resources.priorityMissing"),
+  });
+  return (
+    <div className="space-y-0.5 text-[11px] leading-[14px] tabular-nums" data-service-priority>
+      <div>{t("resources.priorityViewer")} · {weights(priority.viewer)}</div>
+      <div>{t("resources.priorityAgents")} · {weights(priority.agents)}</div>
+      {priority.warning ? <div role="status" className="text-warning">{t("resources.priorityWarning")}</div> : null}
+    </div>
+  );
+}
+
 /** A poll that failed or lost its system probe keeps the previous numbers on
     screen (same sticky pattern as LimitsFooter), marked stale from the first
     poll that had to lean on them. */
@@ -253,7 +268,7 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
               <MeterLine label={<>{t("resources.ram")}{staleDot}</>} value={usedOf(ramUsed, system.ramTotal)} percent={ramUsedPct} color={ramColor(ramAvailPct)} />
               {loadValues ? <MeterLine label={t("resources.cpu")} value={t("resources.cpuLoad", loadValues)} percent={loadPct} color={cpuColor(loadPct)} /> : null}
               {system.swapTotal > 0 ? <MeterLine label={t("resources.swap")} value={usedOf(system.swapUsed, system.swapTotal)} percent={swapUsedPct} color={swapColor(swapUsedPct)} /> : null}
-              {/* Behind "All windows": what Delegatus itself holds, and how old the reading is. */}
+              {/* Behind "Windows + priority": what Delegatus itself holds, and how old the reading is. */}
               {density === "detail" && viewer ? <span className="block" data-testid="resources-viewer-line" title={t("resources.viewerHint")}><MeterLine label={t("resources.viewer")} value={viewerAmount(viewer, t)} percent={null} color="var(--color-muted)" bar={false} /></span> : null}
               {density === "detail" ? <span data-meter-note="" className="block break-words pb-0.5 text-[10px] leading-[13px] text-muted">{t("resources.captured", { age: fmtAge(Date.parse(system.capturedAt) / 1000) })}</span> : null}
             </>
@@ -261,6 +276,7 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
             <MeterLine label={<>{t("resources.title")}{staleDot}</>} value={sessions.length} percent={null} color="var(--color-muted)" />
           )}
         </button>
+        {(density === "detail" || density === "line") && snap.data.servicePriority ? <div className={`${LINE_EDGE} pb-1`}><ServicePriorityLines priority={snap.data.servicePriority} /></div> : null}
         {snap.data.memoryPressure ? <MemoryPressureLines pressure={snap.data.memoryPressure} density={density} /> : null}
         {snap.data.diskPressure ? <DiskPressureNotice pressure={snap.data.diskPressure} density={density} /> : null}
         {cleanup}
@@ -331,6 +347,7 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
           <span className="text-[11px] font-semibold text-primary">{t("resources.title")}</span>
         )}
       </button>
+      {snap.data.servicePriority ? <div className="px-3.5 pb-2"><ServicePriorityLines priority={snap.data.servicePriority} /></div> : null}
       {snap.data.memoryPressure ? <MemoryPressureLines pressure={snap.data.memoryPressure} /> : null}
       {snap.data.diskPressure ? <DiskPressureNotice pressure={snap.data.diskPressure} /> : null}
       {open ? (
@@ -447,7 +464,7 @@ export function MemoryPressureLines({ pressure, density = "full" }: { pressure: 
 /** Low free space on a volume Delegatus writes to, while its episode lasts
     and a volume is still below the warning threshold. The sidebar draws it on
     the system block's grid: one line per low volume, then what takes the space.
-    Behind "All windows" the block has room for the line alone, so the rest is
+    Behind "Windows + priority" the block has room for the line alone, so the rest is
     in its tooltip. */
 export function DiskPressureNotice({ pressure, density = "full" }: { pressure: DiskPressure; density?: RailFooterDensity }) {
   const { t } = useLocale();

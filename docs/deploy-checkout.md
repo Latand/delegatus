@@ -252,6 +252,11 @@ to verify its retained batch and each external operation before acting.
 Missing gate receipts grant no pass. Live, uncertain and terminal operations
 stay with their existing custody and evidence.
 
+After read-only preflight succeeds and while holding the install lock, the
+approved worker applies the persistent Delegatus priority drop-ins. It reloads
+the user manager when needed and verifies the loaded settings before changing the
+release pointer. The placement logic below still owns any stop and start.
+
 Every serving sample also checks placement: the unit must configure
 `Slice=delegatus.slice`, its `ControlGroup` must be that slice's own
 `ControlGroup` followed by the unit name, and the launcher, Viewer and runtime
@@ -262,9 +267,13 @@ the members that neither the serving generation nor an agent accounts for; the
 the kernel's `cpu.weight` in the actual cgroup must read `1000`: systemd
 accepts the setting even where the parent slice never enabled the cpu
 controller. Missing, invalid or unreadable weights fail the check. The sample
-records both as `weight` and `effectiveWeight`. The baseline is exempt in
-preflight, because reaching the required slice is what
-the switch does.
+records both as `weight` and `effectiveWeight`. For `delegatus.service` it also
+records the configured and kernel CPU and I/O weights of the Viewer and agent
+slice in `placement.priority`. An inactive agent slice has configured weights
+and no kernel readings. An undelegated I/O controller appears as a warning in
+the verdict and the System panel. A delegated controller with a missing or
+wrong effective weight fails the placement check. The baseline is exempt
+in preflight so a switch can repair placement.
 
 ## In-place relaunch
 
