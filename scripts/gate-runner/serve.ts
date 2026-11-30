@@ -128,10 +128,22 @@ function readEnvFile(file: string): Record<string, string> {
   return env;
 }
 
+function packageCaches(source: NodeJS.ProcessEnv, runnerHome: string) {
+  const goPath = source.GOPATH?.split(path.delimiter).map(entry => entry.trim()).find(Boolean) || path.join(runnerHome, "go");
+  return {
+    BUN_INSTALL_CACHE_DIR: source.BUN_INSTALL_CACHE_DIR?.trim() || path.join(runnerHome, ".bun", "install", "cache"),
+    UV_CACHE_DIR: source.UV_CACHE_DIR?.trim() || path.join(source.XDG_CACHE_HOME?.trim() || path.join(runnerHome, ".cache"), "uv"),
+    GOMODCACHE: source.GOMODCACHE?.trim() || path.join(goPath, "pkg", "mod"),
+  };
+}
+
 /** The command's environment: nothing inherited but what systemctl needs. */
 export function commandEnvironment(dir: string, manifest: Manifest, source: NodeJS.ProcessEnv, budget: { remainingMs?: number; receivedAt: number } = { receivedAt: Date.now() }): Record<string, string> {
-  const env: Record<string, string> = { ...manifest.env };
-  Object.assign(env, readEnvFile(path.join(home(), ".gate-runner.env")));
+  const runnerHome = home();
+  const settings = readEnvFile(path.join(runnerHome, ".gate-runner.env"));
+  // File workers isolate HOME and XDG again. Pin the runner's package
+  // cache paths while the machine environment is still available.
+  const env: Record<string, string> = { ...manifest.env, ...settings, ...packageCaches({ ...source, ...settings }, runnerHome) };
   env.PATH = `${path.join(home(), ".bun", "bin")}:${source.PATH || "/usr/local/bin:/usr/bin:/bin"}`;
   for (const key of ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG"]) if (source[key]) env[key] = source[key]!;
   if (!env.XDG_RUNTIME_DIR && typeof process.getuid === "function") env.XDG_RUNTIME_DIR = `/run/user/${process.getuid()}`;
@@ -235,7 +247,7 @@ function materialize(dir: string, manifest: Manifest, log: number): { cwd: strin
   return { cwd: tree, env };
 }
 
-function install(tree: string, log: number): void {
+function install(tree: string, log: number, bunCache: string): void {
   const linked = process.env.LLV_GATE_RUNNER_NODE_MODULES;
   if (linked) {
     // Test seam: the stub runner links the checkout's own dependencies.
@@ -243,7 +255,8 @@ function install(tree: string, log: number): void {
     return;
   }
   if (!fs.existsSync(path.join(tree, "package.json")) || !fs.existsSync(path.join(tree, "bun.lock"))) return;
-  sh(log, "install", [bunBin("bun"), "install", "--frozen-lockfile"], { cwd: tree, env: { ...process.env, PATH: `${path.join(home(), ".bun", "bin")}:${process.env.PATH ?? ""}` } });
+  sh(log, "install", [bunBin("bun"), "install", "--frozen-lockfile"], { cwd: tree, env: { ...process.env,
+    BUN_INSTALL_CACHE_DIR: bunCache, PATH: `${path.join(home(), ".bun", "bin")}:${process.env.PATH ?? ""}` } });
 }
 
 /** Hashes the files as they are; write-tree alone would only serialize the
@@ -386,10 +399,10 @@ function setup(dir: string): number {
     const free = fs.statfsSync(home());
     if (free.bavail * free.bsize < 2 * 1024 ** 3) throw new SetupFailed("disk", "under 2 GB free on the runner");
     const tree = materialize(dir, manifest, log);
-    install(tree.cwd, log);
+    const env = commandEnvironment(dir, manifest, process.env, { remainingMs: handed.remainingMs, receivedAt: handed.receivedAt });
+    install(tree.cwd, log, env.BUN_INSTALL_CACHE_DIR!);
     if (process.env.LLV_GATE_RUNNER_TEST_AFTER_INSTALL) spawnSync("/bin/bash", ["-c", process.env.LLV_GATE_RUNNER_TEST_AFTER_INSTALL], { cwd: tree.cwd, stdio: "ignore" });
     verify(tree.cwd, tree.env, manifest.tree, log);
-    const env = commandEnvironment(dir, manifest, process.env, { remainingMs: handed.remainingMs, receivedAt: handed.receivedAt });
     const cwd = path.resolve(tree.cwd, manifest.cwd);
     if (path.relative(tree.cwd, cwd).startsWith("..")) throw new SetupFailed("manifest", "the working directory leaves the tree");
     containment(tree.cwd, env, log);

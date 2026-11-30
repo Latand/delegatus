@@ -60,12 +60,14 @@ Object.assign(globalThis, {
    what the root picker lists (issue #1223). */
 const realFetch = globalThis.fetch;
 let suggestedDirs: string[] = [];
+/* What a Viewer inside WSL 2 adds to the directories answer; undefined elsewhere. */
+let suggestedWsl: unknown;
 let suggestionQueries: string[] = [];
 globalThis.fetch = (async (input: unknown) => {
   const url = String(input);
   if (url.startsWith("/api/projects/directories")) {
     suggestionQueries.push(new URL(url, "http://localhost").searchParams.get("q") ?? "");
-    return { ok: true, status: 200, json: async () => ({ dirs: suggestedDirs }) };
+    return { ok: true, status: 200, json: async () => (suggestedWsl === undefined ? { dirs: suggestedDirs } : { dirs: suggestedDirs, wsl: suggestedWsl }) };
   }
   return { ok: false, status: 503, json: async () => ({}) };
 }) as unknown as typeof fetch;
@@ -110,6 +112,7 @@ afterEach(() => {
   setLocale("en");
   viewportWidth = 1280;
   suggestedDirs = [];
+  suggestedWsl = undefined;
   suggestionQueries = [];
 });
 
@@ -879,4 +882,35 @@ test("create-project: the hook sends {name} for a name alone, and forwards the w
 /* Restore the real fetch for any later test file sharing this process. */
 afterAll(() => {
   globalThis.fetch = realFetch;
+});
+
+
+test("create-project under WSL 2: the server's drives are offered, a pasted Windows path is created as its mount, and the drive gets its line", async () => {
+  suggestedDirs = ["/home/user/Projects/fresh-idea"];
+  suggestedWsl = { mountRoot: "/mnt/", distro: "Ubuntu", drives: ["/mnt/c", "/mnt/d"] };
+  const creations: Array<[string, string | null]> = [];
+  const ui = await openCreateForm(async (name, root) => {
+    creations.push([name, root]);
+    return { ok: true, project: "dir-0123456789abcdef0123456789abcdef" };
+  });
+  ui.openPicker();
+  expect(ui.optionValues()).toEqual(["/home/user/Projects/fresh-idea", "/mnt/c", "/mnt/d"]);
+  ui.typePath("D:\\projects\\foo");
+  expect(ui.chosenRoot()).toBe("/mnt/d/projects/foo");
+  expect(ui.nameInput().value).toBe("foo");
+  expect(ui.form().querySelector("[data-directory-wsl-hint]")?.textContent).toContain("WSL home");
+  ui.submit();
+  await settle();
+  expect(creations).toEqual([["foo", "/mnt/d/projects/foo"]]);
+});
+
+test("create-project off WSL: the same answer without its WSL part offers no drives and no line", async () => {
+  suggestedDirs = ["/home/user/Projects/fresh-idea"];
+  const ui = await openCreateForm(async () => ({ ok: true, project: "dir-0123456789abcdef0123456789abcdef" }));
+  ui.openPicker();
+  expect(ui.optionValues()).toEqual(["/home/user/Projects/fresh-idea"]);
+  expect(ui.form().querySelector("[data-directory-drives]")).toBeNull();
+  ui.typePath("/mnt/d/projects/foo");
+  expect(ui.chosenRoot()).toBe("/mnt/d/projects/foo");
+  expect(ui.form().querySelector("[data-directory-wsl-hint]")).toBeNull();
 });

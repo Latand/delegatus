@@ -90,7 +90,7 @@
  * each beside Delegatus's own processes. The rail footer and its open panel at
  * 1280 × 800 in en and uk, light and dark, and the phone's projects sheet with
  * the footer at its foot and the panel open at 390 × 844. It requires the
- * Delegatus line in the footer, the stale mark and banner only on the stale
+ * Delegatus line in the phone's footer, a CPU load row after RAM whose text is whole, the stale mark and banner only on the stale
  * table, the stale text still in the frame with the list scrolled to its end
  * and a stale tag on every row, a Delegatus section with every process and no
  * control in it, the panel inside the viewport with nothing overflowing
@@ -229,6 +229,11 @@
  * §3.4) in every state at 1440 and 800 px, en and uk, light and dark, over the
  * real `GET /api/memory/source` on seeded private state, and measures its state
  * line from text ranges. MEMORY_SOURCE_RENDER_DIR names the frame directory.
+ *
+ * With BOARD_CAPTURE_CASE=wsl-picker it frames the create-project folder
+ * picker with and without the WSL 2 part of the directories answer: the
+ * «Windows drives» group, a pasted Windows path and the drive line, and the
+ * same picker unchanged off WSL (see `wslPickerMain`).
  *
  * With BOARD_CAPTURE_CASE=registry-history it opens the board over the
  * candidate performance gate's synthetic registry, 53,299 rows of
@@ -5859,7 +5864,8 @@ function writeResourcesFixture(stale: boolean): number {
     { pid: 894_409, role: "worker", name: "telegram-mcp-server", rssBytes: 52 * MIB, swapBytes: 0, procCount: 1 },
   ];
   const fixture = {
-    system: { ramTotal: 32 * GIB, ramAvailable: 2.8 * GIB, swapTotal: 40 * GIB, swapUsed: 17 * GIB, capturedAt: iso(0) },
+    /* A load past the core count: the CPU row's red state, beside RAM. */
+    system: { ramTotal: 32 * GIB, ramAvailable: 2.8 * GIB, swapTotal: 40 * GIB, swapUsed: 17 * GIB, loadAverage: 26.4, cpuCores: 24, capturedAt: iso(0) },
     sessions: [
       host(1, "orchestrator · You are the viewer's built-in Manager for the harbor backlog", "orchestrator", null, "gpt-6-astra", 375 * MIB, 1_000 * MIB, { seat: true }),
       host(2, "Antispam tier 1: check a cheaper model against the labelled set", "builder", "jev-eval", "gpt-6-astra", 1.1 * GIB, 0, { turnBusy: true, activity: "live" }),
@@ -5897,10 +5903,31 @@ function readResources() {
       return element.scrollWidth > element.clientWidth + 1 && element.clientWidth > 0;
     })
     .map((element) => `${element.tagName.toLowerCase()}.${String(element.className).slice(0, 60)}`);
+  /* The CPU row beside RAM, measured from its text ranges: each glyph box must
+     sit inside the footer, the viewport and every clipping ancestor. */
+  const cpuLabel = [...(footer?.querySelectorAll("span") ?? [])].find((element) => element.children.length === 0 && element.textContent === "CPU") ?? null;
+  const cpuRow = cpuLabel?.parentElement ?? null;
+  const cpuClipped = (() => {
+    if (!cpuRow) return null;
+    const range = document.createRange();
+    range.selectNodeContents(cpuRow);
+    const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0);
+    const bounds = [{ left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight }];
+    for (let element: Element | null = cpuRow; element; element = element.parentElement) {
+      const style = getComputedStyle(element);
+      if (style.overflowX !== "visible" || style.overflowY !== "visible") bounds.push(element.getBoundingClientRect());
+    }
+    const truncated = [...cpuRow.querySelectorAll("span")].some((element) => element.scrollWidth > element.clientWidth + 1 && element.clientWidth > 0 && element.children.length === 0);
+    return truncated || rects.length === 0 || rects.some((rect) => bounds.some((bound) => rect.left < bound.left - 0.5 || rect.right > bound.right + 0.5 || rect.top < bound.top - 0.5 || rect.bottom > bound.bottom + 0.5));
+  })();
+  const rowOrder = footer?.textContent ?? "";
   return {
     viewport: { w: window.innerWidth, h: window.innerHeight },
     pageOverflowX: document.documentElement.scrollWidth - window.innerWidth,
     footer: box(footer),
+    cpuText: cpuRow?.textContent ?? null,
+    cpuClipped,
+    cpuAfterRam: rowOrder.indexOf("RAM") >= 0 && rowOrder.indexOf("RAM") < rowOrder.indexOf("CPU"),
     footerButton: box(footer?.querySelector("button[aria-expanded]") ?? null),
     viewerLine: footer?.querySelector('[data-testid="resources-viewer-line"]')?.textContent ?? null,
     staleDot: Boolean(footer?.querySelector('[data-testid="resources-stale-dot"]')),
@@ -5956,6 +5983,9 @@ async function resourcesMain(): Promise<void> {
       method: "PUT", headers: { "content-type": "application/json", origin: baseUrl }, body: JSON.stringify({ dismissed: true }),
     });
     must(dismissed.ok, `dismissing the setup guide answered ${dismissed.status}`);
+    /* The first-run telemetry notice sits over the footer and takes the click that opens the panel. */
+    const telemetry = await fetch(`${baseUrl}/api/telemetry`, { method: "PUT", headers: { "content-type": "application/json", origin: baseUrl }, body: JSON.stringify({ enabled: false, noticeDismissed: true }) });
+    must(telemetry.ok, `dismissing the telemetry notice answered ${telemetry.status}`);
     browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage"], ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
     const shots = [
       ...(["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((colorScheme) => ({ phone: false, lang, colorScheme, stale: true }))),
@@ -5963,10 +5993,14 @@ async function resourcesMain(): Promise<void> {
       { phone: true, lang: "en" as const, colorScheme: "light" as const, stale: true },
       { phone: true, lang: "en" as const, colorScheme: "dark" as const, stale: true },
       { phone: true, lang: "uk" as const, colorScheme: "light" as const, stale: true },
+      { phone: true, lang: "uk" as const, colorScheme: "dark" as const, stale: true },
       { phone: true, lang: "en" as const, colorScheme: "light" as const, stale: false },
     ];
     for (const shot of shots) {
       processCount = writeResourcesFixture(shot.stale);
+      /* The language is the operator's setting on the server, which the page adopts on load. */
+      const localeWrite = await fetch(`${baseUrl}/api/operator/settings`, { method: "PUT", headers: { "content-type": "application/json", origin: baseUrl }, body: JSON.stringify({ locale: shot.lang, source: "chosen" }) });
+      must(localeWrite.ok, `writing the ${shot.lang} locale answered ${localeWrite.status}`);
       const tag = `${shot.phone ? "phone" : "desktop"}-${shot.lang}-${shot.colorScheme}-${shot.stale ? "stale" : "current"}`;
       const context = await browser.newContext(shot.phone
         ? { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme: shot.colorScheme, reducedMotion: "reduce" }
@@ -5984,8 +6018,14 @@ async function resourcesMain(): Promise<void> {
       await page.waitForTimeout(400);
       const closed = await page.evaluate(readResources);
       must(closed.footer !== null, `${tag}: the resources footer did not render`);
-      must(Boolean(closed.viewerLine?.includes("Delegatus") && /GiB|MiB/.test(closed.viewerLine)), `${tag}: the footer's Delegatus line reads «${closed.viewerLine}»`);
+      /* The desktop rail opens in its line density, which keeps the Delegatus line behind "All windows";
+         the phone's sheet draws the full block with it. The open panel's Delegatus section is checked below. */
+      if (shot.phone) must(Boolean(closed.viewerLine?.includes("Delegatus") && /GiB|MiB/.test(closed.viewerLine)), `${tag}: the footer's Delegatus line reads «${closed.viewerLine}»`);
       must(closed.staleDot === shot.stale, `${tag}: stale mark ${closed.staleDot} on a ${shot.stale ? "stale" : "current"} table`);
+      const cpuValue = shot.lang === "uk" ? "навантаження 26.4 / 24" : "load 26.4 / 24";
+      must(Boolean(closed.cpuText?.includes(cpuValue)), `${tag}: the footer's CPU row reads «${closed.cpuText}»`);
+      must(closed.cpuAfterRam, `${tag}: the CPU row is not drawn after RAM`);
+      must(closed.cpuClipped === false, `${tag}: the CPU row's text is cut (${closed.cpuClipped})`);
       if (shot.phone) must((closed.footerButton?.h ?? 0) >= 44, `${tag}: the footer target is ${closed.footerButton?.h}px tall`);
       if (closed.footer) {
         const pad = 8;
@@ -9402,7 +9442,231 @@ async function activityTokensMain(): Promise<void> {
   if (failures.length) process.exitCode = 1;
 }
 
+/* ------------------------------------------------------------------------- */
+/* BOARD_CAPTURE_CASE=wsl-picker: the create-project folder picker under WSL 2 */
+/* ------------------------------------------------------------------------- */
+
+/** The create-project folder picker (the rail's form on the desktop, the projects sheet on the phone)
+ * on the production build, twice: with every `/api/projects/directories` answer carrying the `wsl` part a
+ * Viewer inside WSL 2 adds (mount root `/mnt/`, two drives), the server's own `dirs` passed through; and
+ * with the server's answer untouched, which on this Linux machine is the off-WSL picker. Three states
+ * each — the list as it opens, `D:\projects\atlas` typed into the filter, and that root committed — at
+ * 1440, 900 and 390 px, en and uk, light and dark. Under WSL the open list must show the «Windows drives»
+ * group with both drives, the typed Windows path must be offered as `/mnt/d/projects/atlas`, and the drive
+ * line must be drawn whole inside the window, in the popup while typing and under the closed control once
+ * committed; off WSL there is no group, no line and no row for the Windows text. Every line is measured
+ * from its text ranges. WSL_PICKER_RENDER_DIR names the frame directory; WSL_PICKER_WIDTHS a subset of widths. */
+async function wslPickerMain(): Promise<void> {
+  seedHome();
+  const evidenceDir = process.env.WSL_PICKER_RENDER_DIR?.trim() || path.join(OUT_DIR, "wsl-picker");
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  const WSL = { mountRoot: "/mnt/", distro: "Ubuntu", drives: ["/mnt/c", "/mnt/d"] };
+  const TYPED = "D:\\projects\\atlas";
+  const port = await freePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const report: { commit: string; frames: Record<string, unknown>[]; failures: string[] } = { commit: captureCommit(), frames: [], failures: [] };
+  let server: ChildProcess | null = null;
+  let browser: Browser | null = null;
+  try {
+    server = startServer(port);
+    await waitForServer(baseUrl, server);
+    const guide = await fetch(`${baseUrl}/api/onboarding`, { method: "PUT", headers: { "content-type": "application/json", origin: baseUrl }, body: JSON.stringify({ completed: true, walk: "skipped" }) });
+    if (!guide.ok) throw new Error(`the setup guide could not be marked done: ${guide.status}`);
+    await waitForBoard(baseUrl, false);
+    browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || undefined, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+    /* WSL_PICKER_WIDTHS runs a part of the matrix, e.g. `390`; the record names what it ran. */
+    const widths = (process.env.WSL_PICKER_WIDTHS?.split(",").map(Number).filter((value) => [1440, 900, 390].includes(value))) || [];
+    for (const mode of ["wsl", "native"] as const) for (const width of widths.length ? widths : [1440, 900, 390]) for (const lang of ["en", "uk"] as const) for (const colorScheme of ["light", "dark"] as const) {
+      const phone = width === 390;
+      const height = phone ? 844 : 900;
+      const context = await browser.newContext(phone
+        ? { viewport: { width, height }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme, reducedMotion: "reduce" }
+        : { viewport: { width, height }, colorScheme, reducedMotion: "reduce" });
+      await context.addInitScript(seedInit);
+      await context.addInitScript((value: string) => localStorage.setItem("llv_lang", value), lang);
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (error) => pageErrors.push(error.message));
+      await page.route("**/api/operator/settings*", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, locale: { value: lang, source: "chosen" }, timeZone: null }) }));
+      await page.route("**/api/projects/directories*", async (route) => {
+        const answer = await route.fetch();
+        const body = await answer.json() as Record<string, unknown>;
+        if (mode === "native") return route.fulfill({ response: answer, json: body });
+        return route.fulfill({ response: answer, json: { ...body, wsl: WSL } });
+      });
+      const t = (name: Parameters<typeof translate>[1]) => translate(lang, name);
+      const base = `wsl-picker-${mode}-${width}-${lang}-${colorScheme}`;
+      try {
+        await page.goto(`${baseUrl}/?frame=${encodeURIComponent(base)}`, { waitUntil: "domcontentloaded", timeout: 120_000 });
+        await page.addStyleTag({ content: "[data-telemetry-notice] { display: none !important; }" });
+        if (phone) {
+          await page.locator('[data-mobile2-open="projects"]').click({ timeout: 60_000 });
+          await page.locator('[data-mobile2-sheet="projects"]').waitFor();
+          await page.locator("[data-mobile2-project-create]").click();
+          await page.locator("[data-mobile2-project-form]").getByRole("button", { name: t("rail.useExistingFolder"), exact: true }).click();
+        } else {
+          await page.locator(`button[aria-label="${t("rail.createProject")}"]`).first().click({ timeout: 60_000 });
+          await page.locator("[data-create-existing-toggle]").click();
+        }
+        const trigger = page.locator("[data-directory-trigger]");
+        await trigger.waitFor();
+        for (const state of ["open", "typed", "chosen"] as const) {
+          const tag = `${base}-${state}`;
+          if (state === "open") {
+            await trigger.click();
+            await page.locator('[data-directory-picker="open"]').waitFor();
+            if (mode === "wsl") await page.locator("[data-directory-drives]").waitFor({ timeout: 15_000 });
+            else await page.waitForTimeout(600);
+          } else if (state === "typed") {
+            await page.locator('[data-directory-picker="open"] input[role="combobox"]').fill(TYPED);
+            await page.waitForTimeout(500);
+          } else {
+            await page.locator('[data-directory-picker="open"] input[role="combobox"]').press("Enter");
+            await page.waitForTimeout(300);
+            /* Off WSL the Windows text is a filter word: Enter leaves the root empty, so the same path is
+               committed as Linux to show that a /mnt folder there gets no line. */
+            if (mode === "native") {
+              await trigger.click();
+              await page.locator('[data-directory-picker="open"] input[role="combobox"]').fill("/mnt/d/projects/atlas");
+              await page.locator('[data-directory-picker="open"] input[role="combobox"]').press("Enter");
+              await page.waitForTimeout(300);
+            }
+          }
+          /* The phone's sheet changes detent as the form grows; it is measured once it holds still. */
+          for (let wait = 0, last = ""; wait < 20; wait++) {
+            const now = await page.evaluate(() => JSON.stringify(document.querySelector("[data-mobile2-sheet]")?.getBoundingClientRect() ?? null));
+            if (now === last) break;
+            last = now;
+            await page.waitForTimeout(200);
+          }
+          /* The state's defining element is scrolled until it is whole: on the phone the form sits low in
+             the projects sheet, and the open popup reaches under the sheet's pinned System block. */
+          /* Only the form's own scroll container and the listbox move: `scrollIntoView` on a row nested in
+             the fixed sheet also scrolled the sheet itself and pushed the popup off the window. */
+          await page.evaluate(() => {
+            const picker = document.querySelector("[data-directory-picker]");
+            if (!picker) return;
+            const fit = (box: Element, target: Element) => {
+              const outer = box.getBoundingClientRect(), inner = target.getBoundingClientRect();
+              if (inner.bottom > outer.bottom) box.scrollTop += inner.bottom - outer.bottom + 4;
+              const moved = target.getBoundingClientRect();
+              if (moved.top < outer.top) box.scrollTop -= outer.top - moved.top + 4;
+            };
+            const list = picker.querySelector("[role='listbox']");
+            const group = picker.querySelector("[data-directory-drives]");
+            if (list && group) fit(list, group);
+            let scroller: HTMLElement | null = null;
+            /* The nearest scroller, overflowing or not: on the phone that is the sheet's body, and walking
+               past it to one that overflows scrolled the sheet's outer frame instead. */
+            for (let node = picker.parentElement; node && !scroller; node = node.parentElement) {
+              if (/(auto|scroll)/.test(getComputedStyle(node).overflowY)) scroller = node;
+            }
+            const subject = picker.querySelector(":scope > div.absolute") ?? picker.querySelector("[data-directory-wsl-hint]") ?? picker;
+            if (scroller) fit(scroller, subject);
+          });
+          await page.waitForTimeout(150);
+          const reading = await page.evaluate(() => {
+            const rects = (element: Element | null) => {
+              const out: DOMRect[] = [];
+              if (!element) return out;
+              const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (!node.textContent?.trim()) continue;
+                const range = document.createRange(); range.selectNodeContents(node);
+                out.push(...[...range.getClientRects()].filter((rect) => rect.width && rect.height));
+              }
+              return out;
+            };
+            /* A line is whole when every text rect sits inside the window and inside each clipping ancestor. */
+            const whole = (element: Element | null) => {
+              if (!element) return false;
+              const lines = rects(element);
+              if (!lines.length) return false;
+              const clips: DOMRect[] = [new DOMRect(0, 0, innerWidth, innerHeight)];
+              for (let node = element.parentElement; node; node = node.parentElement) {
+                const style = getComputedStyle(node);
+                if (/(hidden|auto|scroll|clip)/.test(style.overflowX + style.overflowY)) clips.push(node.getBoundingClientRect());
+              }
+              return lines.every((line) => clips.every((clip) => line.left >= clip.left - 0.5 && line.right <= clip.right + 0.5 && line.top >= clip.top - 0.5 && line.bottom <= clip.bottom + 0.5));
+            };
+            const picker = document.querySelector("[data-directory-picker]");
+            const popup = picker?.querySelector(":scope > div.absolute") ?? null;
+            const box = popup?.getBoundingClientRect() ?? null;
+            const hint = document.querySelector("[data-directory-wsl-hint]");
+            const group = document.querySelector("[data-directory-drives]");
+            const label = group ? document.getElementById(group.getAttribute("aria-labelledby") ?? "") : null;
+            /* Foreign text under the open popup would be drawn over. */
+            const covered = box ? [...document.querySelectorAll("form *")].filter((node) => !picker!.contains(node) && node.children.length === 0)
+              .flatMap((node) => rects(node)).filter((rect) => rect.left < box.right && rect.right > box.left && rect.top < box.bottom && rect.bottom > box.top).length : 0;
+            const hintRect = hint?.getBoundingClientRect() ?? null;
+            const hintOverlaps = hint ? [...document.querySelectorAll("form *, [data-directory-picker] *")]
+              .filter((node) => node !== hint && !hint.contains(node) && !node.contains(hint) && node.children.length === 0)
+              .flatMap((node) => rects(node)).filter((rect) => hintRect && rect.left < hintRect.right - 0.5 && rect.right > hintRect.left + 0.5 && rect.top < hintRect.bottom - 0.5 && rect.bottom > hintRect.top + 0.5).length : 0;
+            return {
+              open: picker?.getAttribute("data-directory-picker"),
+              value: document.querySelector("[data-directory-trigger]")?.getAttribute("data-directory-value") ?? "",
+              options: [...document.querySelectorAll("[data-directory-option]")].map((node) => node.getAttribute("data-directory-option")),
+              driveOptions: group ? [...group.querySelectorAll("[data-directory-option]")].map((node) => node.getAttribute("data-directory-option")) : [],
+              groupLabel: label?.textContent ?? null,
+              groupLabelWhole: whole(label),
+              hint: hint?.textContent ?? null,
+              hintWhole: whole(hint),
+              hintInPopup: Boolean(hint && popup?.contains(hint)),
+              hintOverlaps,
+              popupInView: box ? box.left >= 0 && box.top >= 0 && box.right <= innerWidth + 0.5 && box.bottom <= innerHeight + 0.5 : null,
+              covered,
+              overflowX: document.documentElement.scrollWidth - innerWidth,
+            };
+          });
+          const fail = (message: string) => report.failures.push(`${tag}: ${message}`);
+          const atlas = "/mnt/d/projects/atlas";
+          if (mode === "wsl") {
+            if (state === "open") {
+              if (reading.groupLabel !== t("dirPicker.windowsDrives")) fail(`group label «${reading.groupLabel}»`);
+              if (!reading.groupLabelWhole) fail("the group label is not whole on screen");
+              if (JSON.stringify(reading.driveOptions) !== JSON.stringify(WSL.drives)) fail(`drive rows ${JSON.stringify(reading.driveOptions)}`);
+              if (reading.hint) fail("a drive line with no drive chosen");
+            }
+            if (state === "typed") {
+              if (reading.options[0] !== atlas) fail(`the typed row is «${reading.options[0]}»`);
+              if (!reading.hintInPopup) fail("no drive line in the open popup");
+            }
+            if (state === "chosen") {
+              if (reading.value !== atlas) fail(`root committed as «${reading.value}»`);
+              if (reading.open !== "closed") fail("the picker stayed open");
+            }
+            if (state !== "open") {
+              if (reading.hint !== t("dirPicker.windowsDriveHint")) fail(`drive line «${reading.hint}»`);
+              if (!reading.hintWhole) fail("the drive line is cut by an edge");
+              if (reading.hintOverlaps) fail(`${reading.hintOverlaps} text lines under the drive line`);
+            }
+          } else {
+            if (reading.groupLabel !== null || reading.driveOptions.length) fail("a drive group off WSL");
+            if (reading.hint !== null) fail("a drive line off WSL");
+            if (state === "typed" && reading.options.length) fail(`rows for the Windows text: ${JSON.stringify(reading.options)}`);
+            if (state === "chosen" && reading.value !== atlas) fail(`root committed as «${reading.value}»`);
+          }
+          if (reading.popupInView === false) fail("the popup leaves the window");
+          if (reading.overflowX > 1) fail(`the page scrolls sideways by ${reading.overflowX}`);
+          if (pageErrors.length) fail(pageErrors.join("; "));
+          await page.screenshot({ path: path.join(evidenceDir, `${tag}.png`) });
+          report.frames.push({ tag, mode, width, lang, colorScheme, state, ...reading });
+          console.log(`wsl picker: ${tag}`);
+        }
+      } catch (error) {
+        report.failures.push(`${base}: ${String(error).split("\n")[0]}`);
+        await page.screenshot({ path: path.join(evidenceDir, `failed-${base}.png`) }).catch(() => {});
+      } finally { await context.close(); }
+    }
+  } finally { await browser?.close(); await stop(server); }
+  const scrub = (value: unknown) => JSON.parse(JSON.stringify(value).split(HOME).join("$HOME"));
+  fs.writeFileSync(path.join(evidenceDir, "readings.json"), JSON.stringify(scrub(report), null, 2) + "\n");
+  if (report.failures.length) throw new Error(report.failures.join("; "));
+  console.log(`wsl picker: ${report.frames.length} frames in ${evidenceDir}`);
+}
+
 if (process.env.BOARD_CAPTURE_CASE === "registry-history") await registryHistoryMain();
+else if (process.env.BOARD_CAPTURE_CASE === "wsl-picker") await wslPickerMain();
 else if (process.env.BOARD_CAPTURE_CASE === "hydration") await hydrationMain();
 else if (process.env.BOARD_CAPTURE_CASE === "twice-switched-link") await twiceSwitchedLinkMain();
 else if (process.env.BOARD_CAPTURE_CASE === "install-ping") await installPingMain();

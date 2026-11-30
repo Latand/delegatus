@@ -27,8 +27,11 @@ export interface ColumnDwellOptions {
 
 const COLUMN = ".column[data-status]";
 /* A menu, popover or modal open anywhere in the document, the ones a reader's
-   composer portals to the body (model, mic, account, speak) included. */
-const OPEN_OVERLAY = 'dialog[open], [aria-modal="true"], [role="menu"], [role="listbox"], [data-runtime-popover]';
+   composer portals to the body (model, mic, account, speak) included, and a
+   card's spend popover: widening its column reflowed the card under the resting
+   pointer, which then stood off the marks and closed the popover a second after
+   it opened. */
+const OPEN_OVERLAY = 'dialog[open], [aria-modal="true"], [role="menu"], [role="listbox"], [data-runtime-popover], [data-spend-pop]';
 
 /* A non-modal `role="dialog"` holds the pointer only while it floats over the
    page. An inline disclosure that also carries the role (the Copilot accounts
