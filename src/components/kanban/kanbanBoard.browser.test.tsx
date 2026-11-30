@@ -36276,6 +36276,66 @@ describe("disk warning destinations", () => {
   }, 180_000);
 });
 
+describe("service priority on the System panel", () => {
+  browserTest("both weights and the warning fit in English and Ukrainian", async () => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "service-priority-"));
+    const server = await serveEvidenceFixture(scratch);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const out = process.env.LLV_EVIDENCE_DIR && path.join(process.env.LLV_EVIDENCE_DIR, "service-priority");
+    if (out) fs.mkdirSync(out, { recursive: true });
+    try {
+      for (const [density, width] of [["detail", 1280], ["full", 320], ["full", 390]] as const)
+        for (const lang of ["en", "uk"] as const)
+          for (const scheme of ["light", "dark"] as const)
+            for (const warning of [false, true]) {
+              const mode = warning ? "warning" : "ready";
+              const { context, page, pageErrors } = await openFixture(browser,
+                `${server.base}?disk-density=${density}&service-priority=${mode}`,
+                { width, height: 700 }, scheme, lang, "reduce", density === "full");
+              try {
+                const weights = page.locator("[data-service-priority]");
+                await weights.waitFor();
+                const values = await weights.innerText();
+                for (const [name, cpu, io] of [
+                  ["Viewer", 1000, warning ? translate(lang, "resources.priorityMissing") : 1000],
+                  ["Agents", warning ? 100 : 20, warning ? translate(lang, "resources.priorityMissing") : 20],
+                ] as const) {
+                  const label = translate(lang, name === "Viewer" ? "resources.priorityViewer" : "resources.priorityAgents");
+                  expect(values).toContain(`${label} · ${translate(lang, "resources.priorityWeights", { cpu, io })}`);
+                }
+                expect(await weights.getByRole("status").count()).toBe(warning ? 1 : 0);
+                const cut = await weights.evaluate(element => {
+                  const clipped: string[] = [];
+                  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+                  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                    const range = document.createRange();
+                    range.selectNodeContents(node);
+                    for (const rect of range.getClientRects()) {
+                      if (rect.left < 0 || rect.right > innerWidth || rect.top < 0 || rect.bottom > innerHeight) clipped.push(node.textContent ?? "");
+                      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+                        if (!/(auto|scroll|hidden|clip)/.test(getComputedStyle(parent).overflow)) continue;
+                        const box = parent.getBoundingClientRect();
+                        if (rect.left < box.left - 1 || rect.right > box.right + 1 || rect.top < box.top - 1 || rect.bottom > box.bottom + 1) clipped.push(node.textContent ?? "");
+                      }
+                    }
+                  }
+                  return clipped;
+                });
+                expect(cut).toEqual([]);
+                expect(pageErrors).toEqual([]);
+                if (out) await weights.screenshot({ path: path.join(out, `${density}-${width}-${mode}-${lang}-${scheme}.png`) });
+              } finally { await context.close(); }
+            }
+    } finally {
+      await browser.close();
+      server.stop();
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 180_000);
+});
+
 /* RAM and swap stand once each, on their meters, as used of the total; /tmp
    adds one line and a memory pressure episode its warning. CPU load stands
    once beside RAM: quiet in the calm frames, amber in the swap frames (18 of

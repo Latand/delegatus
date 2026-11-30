@@ -8,7 +8,7 @@ import type { ResourceSession, ResourcesViewer } from "@/lib/types";
 import { setLocale } from "@/lib/i18n";
 import type { MemoryPressure } from "@/lib/state/memoryPressure";
 
-import { CleanupPanel, DiskPressureNotice, MemoryPressureLines, ResourcesFooter, stickySnap } from "./ResourcesFooter";
+import { CleanupPanel, DiskPressureNotice, MemoryPressureLines, ResourcesFooter, ServicePriorityLines, stickySnap } from "./ResourcesFooter";
 
 const dom = new Window();
 Object.assign(globalThis, {
@@ -67,6 +67,25 @@ function stubFetch(): KillCall[] {
 }
 
 const mounted: Array<() => void> = [];
+
+test("System shows both effective weights and warns about missing or wrong priority in both locales", () => {
+  const element = document.createElement("div");
+  const root = createRoot(element);
+  mounted.push(() => flushSync(() => root.unmount()));
+  for (const locale of ["en", "uk"] as const) {
+    setLocale(locale);
+    const viewer = { cpu: 1000, io: null };
+    const agents = { cpu: 20, io: 100 };
+    flushSync(() => root.render(<ServicePriorityLines priority={{ viewer, agents, warning: true }} />));
+    expect(element.textContent).toContain(locale === "en" ? "CPU 1000 · I/O unavailable" : "ЦП 1000 · диск немає даних");
+    expect(element.textContent).toContain(locale === "en" ? "CPU 20 · I/O 100" : "ЦП 20 · диск 100");
+    expect(element.querySelector("[role=status]")).not.toBeNull();
+    flushSync(() => root.render(<ServicePriorityLines priority={{ viewer: { ...viewer, io: 1000 }, agents: { ...agents, io: 20 }, warning: false }} />));
+    expect(element.querySelector("[role=status]")).toBeNull();
+    expect(element.textContent).toContain(locale === "en" ? "CPU 20 · I/O 20" : "ЦП 20 · диск 20");
+  }
+  setLocale("en");
+});
 
 function mount(
   sessions: ResourceSession[],

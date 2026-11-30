@@ -4,9 +4,10 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import path from "node:path";
 import { assertLauncherAvailable, portFree } from "./launcher-adoption.mjs";
 import { cliRuntimeHostConfig } from "./server-runtime.mjs";
+import { installCpuPlacement } from "./install-cpu-placement.mjs";
 
 export const SERVICE_MARKER = 'Written by "delegatus service install". "delegatus service remove" deletes it.';
-import { SERVICE_NAME, AGENT_NAME, launchdDisabled, serviceCommand } from "./service-manager.mjs";
+import { SERVICE_NAME, AGENT_NAME, launchdDisabled, managerConfigHome, serviceCommand } from "./service-manager.mjs";
 const SETTINGS = ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LLV_STATE_DIR", "LANG", "LC_ALL", "LLV_LANG", "DELEGATUS_TELEMETRY", "LLV_TELEMETRY", "DO_NOT_TRACK"];
 
 export function serviceContainer(env = process.env) {
@@ -132,21 +133,6 @@ function properties(text) {
   return Object.fromEntries(text.trim().split("\n").filter(line => line.includes("=")).map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
 }
 
-function managerConfigHome(text, fallback) {
-  const raw = properties(text).XDG_CONFIG_HOME;
-  if (raw === undefined) return fallback;
-  // show-environment uses shell quoting. Decode a value without evaluating it.
-  let value = "", quote = "";
-  for (let i = 0; i < raw.length; i++) {
-    const char = raw[i];
-    if (char === "'" && quote !== '"' || char === '"' && quote !== "'") { quote = quote ? "" : char; continue; }
-    if (char === "\\" && quote !== "'") { if (++i >= raw.length) throw new Error("unsafe-value"); value += raw[i]; }
-    else value += char;
-  }
-  if (quote) throw new Error("unsafe-value");
-  return safe(value);
-}
-
 function stableBun(host) {
   for (const dir of (host.env.PATH || "").split(path.delimiter)) {
     if (!path.isAbsolute(dir)) continue;
@@ -193,9 +179,9 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
       const manager = await call(["show", "--property=Version"]);
       if (manager.code !== 0) throw new Error(copy.manager);
       const managerEnv = await requireCall(["show-environment"]);
-      config = managerConfigHome(managerEnv.stdout, config);
+      config = safe(managerConfigHome(managerEnv.stdout, config));
       if (!path.isAbsolute(config)) throw new Error(copy.manager);
-      const shown = await call(["show", SERVICE_NAME, "--property=LoadState,FragmentPath,UnitFileState,ActiveState"]);
+      const shown = await call(["show", SERVICE_NAME, "--property=LoadState,FragmentPath,UnitFileState,ActiveState,NeedDaemonReload"]);
       unit = properties(shown.stdout);
       if (!unit.LoadState || shown.code !== 0 && unit.LoadState !== "not-found") throw new Error(copy.manager);
     } else {
@@ -244,7 +230,10 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     if (changed) { replaceFile(file, previous, bytes, copy); log(`${copy.written} ${file}`); }
     const guarded = async args => { assertFile(file, bytes, copy); const result = await requireCall(args); assertFile(file, bytes, copy); return result; };
     if (linux) {
-      if (changed) await guarded(["daemon-reload"]);
+      const placement = installCpuPlacement({ dir: path.dirname(file), unit: SERVICE_NAME });
+      if (changed || unit.NeedDaemonReload === "yes" || placement.some(({ outcome }) => outcome === "written" || outcome === "replaced")) {
+        await guarded(["daemon-reload"]);
+      }
       if (unit.UnitFileState !== "enabled") await guarded(["enable", SERVICE_NAME]);
       if (unit.ActiveState === "failed") await guarded(["reset-failed", SERVICE_NAME]);
     } else {

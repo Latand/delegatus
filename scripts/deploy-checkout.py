@@ -24,7 +24,10 @@ import uuid
 
 
 CPU_SLICE = "delegatus.slice"
+VIEWER_UNIT = "delegatus.service"
 CPU_WEIGHT = "1000"
+AGENT_SLICE = "delegatus-agents.slice"
+AGENT_WEIGHT = "20"
 CHECKOUT_MERGER_CAPTURE = "checkout-mergers.json"
 CHECKOUT_MERGER_LIMIT = 200
 CHECKOUT_MERGER_MAX_BYTES = 512 * 1024
@@ -211,8 +214,10 @@ def ready(serving, target, placement=True):
                    serving.get("checks", {}).get(name) is True for name in checks)
 
 
-def run_switch(adapter, target, samples=21, interval=15, timeout=SAMPLE_TIMEOUT):
+def run_switch(adapter, target, samples=21, interval=15, timeout=SAMPLE_TIMEOUT, prepare=None):
     old, hosts = adapter.preflight()
+    if prepare is not None:
+        prepare()
     if getattr(adapter, "switch_mode", None) == "relaunch":
         result = observe_switch(adapter, target, samples, interval, timeout, old, hosts)
         adapter.emit(result)
@@ -1863,10 +1868,55 @@ class Checkout:
         if not configured or not actual:
             raise RuntimeError("service placement unreadable")
         parent = systemd_properties(self.command(["systemctl", "--user", "show", CPU_SLICE, "-p", "ControlGroup"])).get("ControlGroup")
+        if parent == "" and self.unit == VIEWER_UNIT:
+            # A fresh installation may have no running agents to activate the
+            # destination slice. Its path follows from the serving user manager.
+            manager = re.match(r"^(/user\.slice/user-(\d+)\.slice/user@\2\.service)/", actual)
+            if manager:
+                parent = manager[1] + "/" + CPU_SLICE
         if not parent or not parent.endswith("/" + CPU_SLICE):
             raise RuntimeError("slice placement unreadable")
         return {"slice": configured, "expected": parent.rstrip("/") + "/" + self.unit, "actual": actual,
                 "weight": unit.get("CPUWeight")}
+
+    def apply_priority(self):
+        # A custom installation may use a different hierarchy. Its existing
+        # placement contract remains the one that installation configured.
+        if self.unit != VIEWER_UNIT:
+            return
+        writer = pathlib.Path(__file__).resolve().parent.parent / "bin/install-cpu-placement.mjs"
+        try:
+            self.command([self.plan["bun"], str(writer), "--unit", self.unit, "--apply"], timeout=25)
+        except Exception as error:
+            raise SwitchRefused("could not apply persistent CPU and I/O priority") from error
+
+    def priority(self, group):
+        parent = group.rsplit("/", 1)[0]
+        units = self.show_units({self.unit, AGENT_SLICE}, "ControlGroup", "CPUWeight", "IOWeight")
+        result = {}
+        for name, expected, location in [(self.unit, CPU_WEIGHT, group), (AGENT_SLICE, AGENT_WEIGHT, parent + "/" + AGENT_SLICE)]:
+            unit = units[name]
+            actual = unit["ControlGroup"]
+            if actual != location and (actual or name == self.unit):
+                raise RuntimeError("priority units must be siblings")
+            cgroup = self.cgroup_root / location.lstrip("/")
+            cpu, io = None, None
+            if actual:
+                with contextlib.suppress(FileNotFoundError):
+                    cpu = (cgroup / "cpu.weight").read_text().strip()
+                with contextlib.suppress(FileNotFoundError):
+                    io = next((line.split()[1] for line in (cgroup / "io.weight").read_text().splitlines()
+                               if line.startswith("default ")), None)
+            result[name] = {"CPUWeight": unit["CPUWeight"], "IOWeight": unit["IOWeight"],
+                            "cpu.weight": cpu, "io.weight": io}
+            if unit["CPUWeight"] != expected or unit["IOWeight"] != expected or (actual and cpu != expected):
+                raise RuntimeError("required CPU and I/O priority settings are missing or wrong")
+            if actual and io != expected:
+                controllers = (cgroup.parent / "cgroup.controllers").read_text().split()
+                if io is not None or "io" in controllers:
+                    raise RuntimeError("required I/O weight not in effect")
+                result[name]["warning"] = "I/O controller unavailable in the user slice"
+        return result
 
     def members(self, group):
         """Every PID in the cgroup subtree. A subtree that cannot be read whole
@@ -3291,6 +3341,8 @@ class Checkout:
                 observed["effectiveWeight"] = None
             if observed["weight"] != CPU_WEIGHT or observed["effectiveWeight"] != CPU_WEIGHT:
                 raise RuntimeError("required CPU weight not in effect")
+            if self.unit == VIEWER_UNIT:
+                observed["priority"] = self.priority(observed["actual"])
         check("placement", placement)
         return result
 
@@ -3344,7 +3396,7 @@ def run_worker(adapter):
             raise
         try:
             write_json(status_file, {"phase": "running", "at": utc(), "pid": os.getpid()})
-            result = run_switch(adapter, adapter.target)
+            result = run_switch(adapter, adapter.target, prepare=adapter.apply_priority)
             write_json(status_file, {"phase": "finished", "at": utc(), "verdict": result["verdict"]})
             return {"pass": 0, "fail": 1, "needs_decision": 2}[result["verdict"]]
         except Exception as error:

@@ -415,6 +415,61 @@ class LoggedFailures(unittest.TestCase):
 
 
 class AdapterContracts(unittest.TestCase):
+    def test_read_only_preflight_can_plan_a_move_to_an_inactive_slice(self):
+        adapter = object.__new__(deploy.Checkout)
+        adapter.unit = "delegatus.service"
+        manager = "/user.slice/user-1000.slice/user@1000.service"
+        viewer_group = manager + "/app.slice/" + adapter.unit
+        def command(args):
+            if args[3] == adapter.unit:
+                return "Slice=app.slice\nControlGroup=" + viewer_group + "\nCPUWeight=[not set]"
+            self.assertEqual(args[3], "delegatus.slice")
+            return "ControlGroup="
+        adapter.command = command
+        self.assertEqual(adapter.placement()["expected"], manager + "/delegatus.slice/" + adapter.unit)
+
+    def test_stable_unit_applies_priority_with_the_shipped_writer(self):
+        adapter = object.__new__(deploy.Checkout)
+        adapter.unit = "delegatus.service"
+        adapter.plan = {"bun": "/synthetic/bun"}
+        calls = []
+        adapter.command = lambda args, timeout: calls.append((args, timeout))
+        adapter.apply_priority()
+        self.assertEqual(len(calls), 1)
+        args, timeout = calls[0]
+        self.assertEqual(pathlib.Path(args[1]).name, "install-cpu-placement.mjs")
+        self.assertEqual(args[2:], ["--unit", "delegatus.service", "--apply"])
+        self.assertEqual(timeout, 25)
+        adapter.unit = "fixture.service"
+        adapter.apply_priority()
+        self.assertEqual(len(calls), 1)
+
+    def test_priority_checks_both_units_and_distinguishes_io_delegation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            adapter = object.__new__(deploy.Checkout)
+            adapter.unit = "delegatus.service"
+            adapter.cgroup_root = pathlib.Path(temp)
+            group = "/delegatus.slice"
+            parent = adapter.cgroup_root / group.lstrip("/")
+            units = {}
+            for name, weight in [(adapter.unit, "1000"), ("delegatus-agents.slice", "20")]:
+                units[name] = {"ControlGroup": group + "/" + name, "CPUWeight": weight, "IOWeight": weight}
+                (parent / name).mkdir(parents=True)
+                (parent / name / "cpu.weight").write_text(weight + "\n")
+            adapter.show_units = lambda names, *props: {name: units[name] for name in names}
+            viewer_group = units[adapter.unit]["ControlGroup"]
+            (parent / "cgroup.controllers").write_text("cpu memory pids")
+            self.assertIn("warning", adapter.priority(viewer_group)[adapter.unit])
+            (parent / "cgroup.controllers").write_text("cpu io memory pids")
+            with self.assertRaisesRegex(RuntimeError, "required I/O weight"):
+                adapter.priority(viewer_group)
+            for name, unit in units.items():
+                (parent / name / "io.weight").write_text("default " + unit["IOWeight"] + "\n")
+            self.assertEqual(adapter.priority(viewer_group)["delegatus-agents.slice"]["io.weight"], "20")
+            units["delegatus-agents.slice"]["CPUWeight"] = "100"
+            with self.assertRaisesRegex(RuntimeError, "required CPU and I/O"):
+                adapter.priority(viewer_group)
+
     def test_census_does_not_launch_after_its_remaining_bound_is_spent(self):
         with patch.object(deploy.subprocess, "Popen", side_effect=AssertionError("late launch")) as launch:
             for timeout in [0, -1, 31, float("nan")]:
@@ -3276,6 +3331,8 @@ class Candidate(fx["Switch"]):
     install = "c" * 16
     run_dir = pathlib.Path(sys.argv[2])
     emit = deploy.Checkout.emit
+    def apply_priority(self):
+        pass
     def publish(self):
         (self.run_dir / "published").touch()
     def close(self):

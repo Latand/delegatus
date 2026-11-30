@@ -3,6 +3,24 @@ import { spawn } from "node:child_process";
 export const SERVICE_NAME = "delegatus.service";
 export const AGENT_NAME = "org.delegatus.server";
 
+/** systemctl show-environment uses shell quoting. Decode the config path
+ * without evaluating the user's environment as code.
+ * @param {string} text @param {string} fallback
+ */
+export function managerConfigHome(text, fallback) {
+  const raw = /^XDG_CONFIG_HOME=(.*)$/m.exec(text)?.[1];
+  if (raw === undefined) return fallback;
+  let value = "", quote = "";
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i];
+    if (char === "'" && quote !== '"' || char === '"' && quote !== "'") { quote = quote ? "" : char; continue; }
+    if (char === "\\" && quote !== "'") { if (++i >= raw.length) throw new Error("unsafe-value"); value += raw[i]; }
+    else value += char;
+  }
+  if (quote || /[\x00-\x1f\x7f]/.test(value)) throw new Error("unsafe-value");
+  return value;
+}
+
 /** A missing override means enabled; an unreadable list proves neither state.
  * @param {string} text
  * @returns {boolean | null}

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { workAggregateCpuQuota as productQuota } from "../src/lib/runtime/cpuPlacement";
-import { activationSteps, cpuPlacementFiles, installCpuPlacement, validMemoryHigh, workAggregateCpuQuota } from "./install-cpu-placement.mjs";
+import { activationSteps, applyCpuPlacement, cpuPlacementFiles, installCpuPlacement, validMemoryHigh, workAggregateCpuQuota } from "./install-cpu-placement.mjs";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -13,23 +13,103 @@ const sandbox = () => { const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-
 
 test("the files put production and the agents branch under one parent and cap the work slice", () => {
   for (const cpus of [1, 6, 24, 64]) expect(workAggregateCpuQuota(cpus)).toBe(productQuota(cpus));
-  expect(cpuPlacementFiles({ cpus: 24 })).toEqual([
-    { path: "delegatus.service.d/cpu.conf", text: "[Service]\nSlice=delegatus.slice\nCPUAccounting=yes\nCPUWeight=1000\n" },
-    { path: "delegatus-agents.slice.d/cpu.conf", text: "[Slice]\nCPUAccounting=yes\nCPUWeight=100\n" },
+  expect(cpuPlacementFiles({ cpus: 24 }).map(({ path, text }) => ({ path, text }))).toEqual([
+    { path: "delegatus.service.d/cpu.conf", text: "[Service]\nSlice=delegatus.slice\nCPUAccounting=yes\nCPUWeight=1000\nIOAccounting=yes\nIOWeight=1000\n" },
+    { path: "delegatus-agents.slice.d/cpu.conf", text: "[Slice]\nCPUAccounting=yes\nCPUWeight=20\nIOAccounting=yes\nIOWeight=20\n" },
     { path: "delegatus-agents-work.slice", text: "[Unit]\nDescription=Delegatus test and pipeline workloads\n\n[Slice]\nCPUAccounting=yes\nCPUWeight=100\nCPUQuota=1800%\nCPUQuotaPeriodSec=20ms\n" },
+    { path: "delegatus-agents.slice", text: "[Unit]\nDescription=Delegatus agents\n\n[Slice]\n" },
   ]);
 });
 
 test("installing writes into the given directory, keeps a different file unless forced, and is idempotent", () => {
   const dir = sandbox();
-  expect(installCpuPlacement({ dir, unit: "viewer.service", cpus: 8 }).map((result) => result.outcome)).toEqual(["written", "written", "written"]);
+  expect(installCpuPlacement({ dir, unit: "viewer.service", cpus: 8 }).map((result) => result.outcome)).toEqual(["written", "written", "written", "written"]);
   expect(fs.readFileSync(path.join(dir, "viewer.service.d/cpu.conf"), "utf8")).toContain("Slice=delegatus.slice");
-  expect(installCpuPlacement({ dir, unit: "viewer.service", cpus: 8 }).map((result) => result.outcome)).toEqual(["unchanged", "unchanged", "unchanged"]);
+  expect(installCpuPlacement({ dir, unit: "viewer.service", cpus: 8 }).map((result) => result.outcome)).toEqual(["unchanged", "unchanged", "unchanged", "unchanged"]);
   fs.writeFileSync(path.join(dir, "delegatus-agents-work.slice"), "[Slice]\nCPUQuota=400%\n");
   expect(installCpuPlacement({ dir, unit: "viewer.service", cpus: 8 })[2]!.outcome).toBe("kept");
   expect(fs.readFileSync(path.join(dir, "delegatus-agents-work.slice"), "utf8")).toBe("[Slice]\nCPUQuota=400%\n");
   expect(installCpuPlacement({ dir, unit: "viewer.service", cpus: 8, force: true })[2]!.outcome).toBe("replaced");
   expect(fs.readFileSync(path.join(dir, "delegatus-agents-work.slice"), "utf8")).toContain("CPUQuota=600%");
+});
+
+test("apply upgrades stock files, verifies the loaded weights, and repairs a missing file on the next release", async () => {
+  const dir = sandbox();
+  const unit = "delegatus.service";
+  const tracked = cpuPlacementFiles({ unit }).filter((file) => file.legacy !== undefined);
+  for (const file of tracked) {
+    fs.mkdirSync(path.join(dir, path.dirname(file.path)));
+    fs.writeFileSync(path.join(dir, file.path), file.legacy!);
+  }
+  const custom = path.join(dir, `${unit}.d/memory.conf`);
+  fs.writeFileSync(custom, "[Service]\nMemoryHigh=infinity\n");
+  let reloads = 0;
+  let refuseReload = true;
+  const loaded = new Map<string, string>();
+  const run = async ([action, name]: string[]) => {
+    if (action === "daemon-reload") {
+      reloads++;
+      if (refuseReload) throw new Error("reload refused");
+      for (const file of tracked) {
+        const full = path.join(dir, file.path);
+        loaded.set(file.path.split(".d/")[0]!, `DropInPaths=${full}\n${fs.readFileSync(full, "utf8")}`);
+      }
+      return "";
+    }
+    expect(action).toBe("show");
+    return loaded.get(name!) ?? "";
+  };
+  await expect(applyCpuPlacement({ dir, unit, run })).rejects.toThrow("reload refused");
+  refuseReload = false;
+  await applyCpuPlacement({ dir, unit, run });
+  expect(reloads).toBe(2);
+  await applyCpuPlacement({ dir, unit, run });
+  expect(reloads).toBe(2);
+  const lost = path.join(dir, tracked[1]!.path);
+  fs.unlinkSync(lost);
+  await applyCpuPlacement({ dir, unit, run });
+  expect(reloads).toBe(3);
+  expect(fs.readFileSync(lost, "utf8")).toContain("IOWeight=20\n");
+  expect(fs.readFileSync(custom, "utf8")).toContain("MemoryHigh=infinity");
+  loaded.set(unit, loaded.get(unit)!.replace("IOWeight=1000", "IOWeight=100"));
+  await expect(applyCpuPlacement({ dir, unit, run })).rejects.toThrow("required weights");
+  fs.writeFileSync(lost, "[Slice]\nCPUWeight=300\n");
+  await expect(applyCpuPlacement({ dir, unit, run })).rejects.toThrow("custom CPU drop-ins");
+  expect(fs.readFileSync(lost, "utf8")).toContain("CPUWeight=300");
+});
+
+test.skipIf(process.platform !== "linux")("separate release processes re-apply persistent priority against a private user manager", () => {
+  const root = sandbox();
+  const dir = path.join(root, "config base", "systemd", "user");
+  const commands = path.join(root, "commands");
+  fs.mkdirSync(commands);
+  fs.writeFileSync(path.join(commands, "systemctl"), `#!/bin/sh
+set -eu
+[ "$1" = --user ]
+printf '%s\\n' "$2" >> "$PRIORITY_FIXTURE/calls"
+case "$2" in
+  show-environment) printf "XDG_CONFIG_HOME='%s'\\n" "$PRIORITY_FIXTURE/config base" ;;
+  daemon-reload) cp "$PRIORITY_UNIT_DIR/delegatus.service.d/cpu.conf" "$PRIORITY_FIXTURE/delegatus.service"
+    cp "$PRIORITY_UNIT_DIR/delegatus-agents.slice.d/cpu.conf" "$PRIORITY_FIXTURE/delegatus-agents.slice" ;;
+  show) if [ -f "$PRIORITY_FIXTURE/$3" ]; then
+      printf 'DropInPaths=%s/%s.d/cpu.conf\\n' "$PRIORITY_UNIT_DIR" "$3"
+      cat "$PRIORITY_FIXTURE/$3"
+    fi ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const entry = path.join(import.meta.dir, "install-cpu-placement.mjs");
+  const run = () => spawnSync(process.execPath, [entry, "--apply"], { encoding: "utf8",
+    env: { HOME: root, NODE_ENV: "test", PATH: `${commands}:${process.env.PATH}`, PRIORITY_FIXTURE: root, PRIORITY_UNIT_DIR: dir } });
+  expect(run()).toMatchObject({ status: 0, stderr: "" });
+  const dropIn = path.join(dir, "delegatus-agents.slice.d", "cpu.conf");
+  const stat = fs.statSync(dropIn);
+  expect(run().status).toBe(0);
+  expect(fs.statSync(dropIn).ino).toBe(stat.ino);
+  fs.unlinkSync(dropIn);
+  expect(run().status).toBe(0);
+  expect(fs.readFileSync(dropIn, "utf8")).toContain("IOWeight=20");
+  expect(fs.readFileSync(path.join(root, "calls"), "utf8").match(/^daemon-reload$/gm)).toHaveLength(2);
 });
 
 test.skipIf(process.platform !== "linux")("the command writes under XDG_CONFIG_HOME and only prints the activation steps", () => {

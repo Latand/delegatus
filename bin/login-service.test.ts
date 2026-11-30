@@ -125,6 +125,8 @@ test("Linux install captures only settings, preserves state identity and is idem
   expect(bytes).not.toContain("STATE_OWNER");
   expect(bytes).toContain("StartLimitIntervalSec=600\nStartLimitBurst=5");
   expect(bytes).toContain("KillMode=process\nTimeoutStopSec=120\nOOMPolicy=continue");
+  expect(readFileSync(path.join(`${f.file}.d`, "cpu.conf"), "utf8")).toContain("IOWeight=1000");
+  expect(readFileSync(path.join(path.dirname(f.file), "delegatus-agents.slice.d", "cpu.conf"), "utf8")).toContain("IOWeight=20");
   expect(f.mutations().map(args => args[1])).toEqual(["daemon-reload", "enable", "start"]);
   const serviceEnv = unitEnvironment(bytes);
   const service = cliRuntimeHostConfig(f.root, { env: serviceEnv, home: f.home });
@@ -249,7 +251,7 @@ test("macOS writes a parseable user agent, bootstraps once and removes twice", a
 });
 
 test("Linux removal leaves drop-ins, and second removal changes nothing", async () => {
-  const f = fixture(); await f.run(); mkdirSync(`${f.file}.d`); writeFileSync(path.join(`${f.file}.d`, "limits.conf"), "custom");
+  const f = fixture(); await f.run(); writeFileSync(path.join(`${f.file}.d`, "limits.conf"), "custom");
   f.calls.length = 0;
   expect(await f.run(["remove"])).toBe(0); expect(existsSync(f.file)).toBe(false);
   expect(f.mutations().map(args => args[1])).toEqual(["disable", "daemon-reload", "reset-failed"]);

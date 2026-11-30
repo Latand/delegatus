@@ -1172,6 +1172,17 @@ async function main() {
   // shared trial. Claim startup custody before creating its controller.
   const startupLock = lockLauncherStartup(selfUpdate.record);
   assertLauncherAvailable(selfUpdate);
+  const refreshPriority = async () => {
+    if (process.platform !== "linux" || !process.env.INVOCATION_ID) return;
+    try {
+      const { refreshLauncherCpuPlacement } = await import("./install-cpu-placement.mjs");
+      await refreshLauncherCpuPlacement();
+    } catch {
+      console.warn("[delegatus] Could not verify CPU and disk priority. Check the System panel.");
+    }
+  };
+  // Before starting either serving process, including after a launcher handoff.
+  await refreshPriority();
   let record = null;
   let runtimeHostSupervisor = null;
   const tailscaleProcessRef = { current: null };
@@ -1470,6 +1481,7 @@ async function main() {
       if (!recoverWeb) return "shutdown";
       /* A Viewer that crashed is replaced only once its generation is retired. */
       await boundedWait(serverRef.current?.state.retired, STOP_TIMEOUT_MS, "Viewer retirement timed out");
+      await refreshPriority();
       if (!recoverWeb) return "shutdown";
       const handle = launchWeb(release, true);
       const { readiness } = handle;
@@ -1556,6 +1568,8 @@ async function main() {
     };
     const restartHost = async () => {
       try {
+        await refreshPriority();
+        if (relaunch.isStopping()) return;
         const fellBack = await runtimeHostSupervisor.restart();
         if (fellBack) {
           record.set("runtimeHost", { state: "healthy", error: { kind: "fell-back", revision: fellBack.sha ? fellBack.sha.slice(0, 7) : null, detail: fellBack.detail } });
