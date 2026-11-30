@@ -2090,7 +2090,7 @@ describe("CodexAppServerHost", () => {
       XDG_CONFIG_HOME: sandboxConfig,
       LLV_STATE_DIR: path.join(sandboxConfig, "agent-log-viewer", "state"),
       GH_CONFIG_DIR: path.join(os.homedir(), ".config", "gh"),
-      ...packageCacheDefaults({}),
+      ...packageCacheDefaults({ NODE_ENV: "test" }),
       [GATE_CHECK_ROOT_ENV]: fs.realpathSync(os.tmpdir()),
       [GATE_CHECK_LAUNCH_ROOT_ENV]: os.tmpdir(),
       [GATE_CHECK_ROOT_IDENTITY_ENV]: `${temporaryRootStat.dev}:${temporaryRootStat.ino}`,
