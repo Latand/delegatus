@@ -20,6 +20,7 @@ import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import { DEPLOY_ADMISSION_BUDGET_MS, structuredSetupStartedAt } from "./admissionBudget";
 import { assertSpawnMemoryAvailable } from "@/lib/agent/spawnMemory";
+import { claudeProviderLaunchModel } from "@/lib/agent/claudeModels";
 import { spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { AgentMemoryCell, planAgentMemory } from "./agentMemory";
 import { agentMemoryScopes, agentMemoryCapForPlan, PIPELINE_MEMORY_DEFAULT_ROLE } from "./agentMemorySettings";
@@ -2697,9 +2698,7 @@ export async function claudeStructuredHostOptions(
     readOnly: launchProfileEngineReadOnly(profile),
     restricted: profile.sandbox === "restricted",
     model: input.account.claudeProvider
-      ? profile.model === "haiku" && input.account.claudeProvider.smallFastModel
-        ? input.account.claudeProvider.smallFastModel
-        : input.account.claudeProvider.model
+      ? claudeProviderLaunchModel(input.account.home, input.account.claudeProvider, profile.model)
       : profile.model ?? undefined,
     effort: profile.effort ?? undefined,
     permissionMode: effectiveClaudePermissionMode({ ...profile, permissionMode: profile.permissionMode

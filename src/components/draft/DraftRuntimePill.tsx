@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ultraRowOf, useCodexTierOffer } from "@/components/codexTierOffer";
 import { RuntimePillFace, RuntimePopover, RuntimeSheet, tierWord, type AccountChoice, type RuntimePanel, type SpeedTier } from "@/components/RuntimePill";
 import { useAccountName } from "@/hooks/useEngineAccounts";
-import { useClaudeModelCatalog } from "@/hooks/useClaudeModelCatalog";
+import { useClaudeModelCatalog, useProviderModelChoice } from "@/hooks/useClaudeModelCatalog";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { effortScale } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, listedModels } from "@/lib/agent/models";
@@ -60,6 +60,7 @@ export function DraftRuntimePill({ launch, disabled = false, projectAccounts }: 
     || (entry === "copilot" || entry === "antigravity" ? entry === engine : projectAccounts ? engineOffered(projectAccounts.engines[entry]) : entry === engine), [member, projectAccounts, engine]);
   /* Claude's rows are the ones the launch account's Claude Code lists. */
   const claudeRows = useClaudeModelCatalog(engine === "claude" ? launch.launchAccountId : "", offered("claude"));
+  useProviderModelChoice(engine, launch.model, launch.setModel, claudeRows);
   const modelOptions = useMemo(() => AGENT_LAUNCH_ENGINES.filter(offered).flatMap((entry) => listedModels(entry, entry === engine ? launch.model : null, entry === "claude" ? claudeRows : undefined).map((model) => ({
     ...model, id: entry === engine ? model.id : foreignModel(entry, model.id), label: `${launchEngineLabel(entry)} · ${model.label}`,
   }))), [engine, launch.model, offered, claudeRows]);

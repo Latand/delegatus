@@ -57,7 +57,14 @@ async function main() {
     else delete env.ANTHROPIC_SMALL_FAST_MODEL;
     const modelFlag = cli.indexOf("--model");
     if (modelFlag >= 0 && cli[modelFlag + 1]) {
-      if (![runtime.config.model, runtime.config.smallFastModel].includes(cli[modelFlag + 1])) throw new Error("Provider model changed");
+      /* Besides its configured models, an account launches any model its
+         endpoint listed, as the Viewer last read them. */
+      let listed = [];
+      try {
+        const parsed = JSON.parse(privateText(path.join(home, ".provider-models"), 100_000));
+        if (Array.isArray(parsed)) listed = parsed.filter((id) => typeof id === "string");
+      } catch { /* no list yet: the configured models alone */ }
+      if (![runtime.config.model, runtime.config.smallFastModel, ...listed].includes(cli[modelFlag + 1])) throw new Error("Provider model changed");
       env.ANTHROPIC_MODEL = cli[modelFlag + 1];
     }
     const child = spawn(cli[0], [...cli.slice(1), "--setting-sources", ""], { env, stdio: "inherit" });

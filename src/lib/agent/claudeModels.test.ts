@@ -6,6 +6,10 @@ import path from "node:path";
 import {
   CLAUDE_MODEL_CATALOG_STALE_MS,
   claudeModelCatalogFor,
+  claudeProviderCatalogFor,
+  claudeProviderLaunchModel,
+  PROVIDER_MODELS_FILE,
+  recordClaudeProviderModels,
   claudeModelsFromInitialize,
   probeClaudeModels,
   recordClaudeModelCatalog,
@@ -121,6 +125,57 @@ for await (const line of console) {
   const models = await probeClaudeModels({ binary: bin, env: { ...process.env }, timeoutMs: 10_000 });
   expect(claudeModelsFromInitialize(models).map((model) => model.id)).toEqual(["opus", "claude-fable-5-2[1m]", "sonnet", "haiku"]);
   expect(fs.readFileSync(seen, "utf8")).toContain("--no-session-persistence");
+});
+
+const PROVIDER = { model: "model-large", smallFastModel: "model-small" };
+
+function providerHome(): string {
+  const home = path.join(sandbox, `provider-home-${run}`);
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  return home;
+}
+
+test("a provider account's endpoint models are offered with its configured models first and handed to its launcher", () => {
+  const home = providerHome();
+  const catalog = recordClaudeProviderModels(home, PROVIDER, ["model-other", "model-large", "bad\nid"]);
+  expect(catalog.models.map((model) => model.id)).toEqual(["model-large", "model-small", "model-other"]);
+  expect(catalog.provider).toBe(true);
+  const file = path.join(home, PROVIDER_MODELS_FILE);
+  expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(["model-large", "model-small", "model-other"]);
+  expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  expect(validateLaunchModel("claude", "model-other")).toEqual({ model: "model-other" });
+});
+
+test("a provider launch runs a listed model as itself and anything else as its configured model", () => {
+  const home = providerHome();
+  expect(claudeProviderLaunchModel(home, PROVIDER, "model-other")).toBe("model-large");
+  recordClaudeProviderModels(home, PROVIDER, ["model-other"]);
+  expect(claudeProviderLaunchModel(home, PROVIDER, "model-other")).toBe("model-other");
+  expect(claudeProviderLaunchModel(home, PROVIDER, "model-small")).toBe("model-small");
+  expect(claudeProviderLaunchModel(home, PROVIDER, "haiku")).toBe("model-small");
+  expect(claudeProviderLaunchModel(home, PROVIDER, "opus")).toBe("model-large");
+  expect(claudeProviderLaunchModel(home, PROVIDER, null)).toBe("model-large");
+  expect(claudeProviderLaunchModel(home, { model: "model-large", smallFastModel: null }, "haiku")).toBe("model-large");
+});
+
+test("a provider catalogue is read again when stale or when the configured model changed, and survives a failed read", async () => {
+  const home = providerHome();
+  let reads = 0;
+  const list = async () => { reads += 1; return ["model-other"]; };
+  await claudeProviderCatalogFor(home, PROVIDER, list);
+  await claudeProviderCatalogFor(home, PROVIDER, list);
+  expect(reads).toBe(1);
+  await claudeProviderCatalogFor(home, PROVIDER, list, Date.now() + CLAUDE_MODEL_CATALOG_STALE_MS + 1);
+  expect(reads).toBe(2);
+  const changed = await claudeProviderCatalogFor(home, { model: "model-other", smallFastModel: null }, list);
+  expect(reads).toBe(3);
+  expect(changed.models.map((model) => model.id)).toEqual(["model-other"]);
+  const kept = await claudeProviderCatalogFor(home, PROVIDER, async () => { throw new Error("offline"); });
+  expect(kept.models.map((model) => model.id)).toEqual(["model-other"]);
+  /* With nothing stored, a failed read still offers the configured models. */
+  const other = fs.mkdtempSync(path.join(sandbox, "provider-other-"));
+  const first = await claudeProviderCatalogFor(other, PROVIDER, async () => { throw new Error("offline"); });
+  expect(first.models.map((model) => model.id)).toEqual(["model-large", "model-small"]);
 });
 
 test("a probe that never answers times out", async () => {

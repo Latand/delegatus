@@ -80,6 +80,8 @@ export interface ClaudeDiscoveredModel {
    own copy of this module, and every copy must read the one list. */
 type ClaudeCatalogRegistry = {
   models: readonly ClaudeDiscoveredModel[];
+  /** The list names a provider account's endpoint models, which are its only launchable choices. */
+  provider: boolean;
   rows: readonly AgentModelOption[];
   version: number;
   listeners: Set<() => void>;
@@ -88,7 +90,7 @@ const CLAUDE_REGISTRY_KEY = "__delegatusClaudeModelCatalog";
 
 function claudeRegistry(): ClaudeCatalogRegistry {
   const holder = globalThis as typeof globalThis & { [CLAUDE_REGISTRY_KEY]?: ClaudeCatalogRegistry };
-  holder[CLAUDE_REGISTRY_KEY] ??= { models: [], rows: CLAUDE_REVIEWED_MODELS, version: 0, listeners: new Set() };
+  holder[CLAUDE_REGISTRY_KEY] ??= { models: [], provider: false, rows: CLAUDE_REVIEWED_MODELS, version: 0, listeners: new Set() };
   return holder[CLAUDE_REGISTRY_KEY]!;
 }
 
@@ -119,11 +121,13 @@ export function claudeCatalogRows(
 
 /** Install the catalogue the installed Claude Code reported. An empty list
     returns the pickers to the reviewed rows. Listeners hear only a change. */
-export function registerClaudeModelCatalog(models: readonly ClaudeDiscoveredModel[]): void {
+export function registerClaudeModelCatalog(models: readonly ClaudeDiscoveredModel[], options: { provider?: boolean } = {}): void {
   const registry = claudeRegistry();
   const unique = [...new Map(models.map((model) => [model.id, model])).values()];
-  if (JSON.stringify(unique) === JSON.stringify(registry.models)) return;
+  const provider = options.provider === true && unique.length > 0;
+  if (JSON.stringify(unique) === JSON.stringify(registry.models) && provider === registry.provider) return;
   registry.models = unique;
+  registry.provider = provider;
   registry.rows = claudeCatalogRows(unique);
   registry.version += 1;
   for (const listener of registry.listeners) listener();
@@ -132,6 +136,12 @@ export function registerClaudeModelCatalog(models: readonly ClaudeDiscoveredMode
 /** The discovered Claude catalogue now installed; empty while none is. */
 export function registeredClaudeModels(): readonly ClaudeDiscoveredModel[] {
   return claudeRegistry().models;
+}
+
+/** Whether the installed list is a provider account's: then a model outside
+    it does not run as itself, and a picker moves the choice onto the list. */
+export function registeredClaudeModelsAreProvider(): boolean {
+  return claudeRegistry().provider;
 }
 
 /** Subscribe to catalogue changes (`useSyncExternalStore` shape). */

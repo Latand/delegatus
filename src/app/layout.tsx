@@ -4,6 +4,7 @@ import { PRODUCT_NAME } from "@/lib/brand";
 
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
 import { TeamSessionGuard } from "@/components/team/TeamSessionGuard";
+import { ClaudeModelCatalogSync } from "@/components/ClaudeModelCatalogSync";
 import { ROLE_FRAME_BOOT_SCRIPT } from "@/lib/roleFrames";
 
 const ROLE_AVATAR_DARK_CSS = roleAvatarDarkCss();
@@ -45,6 +46,7 @@ export default function RootLayout({
       <body className="h-dvh overflow-hidden font-sans text-[15px]">
         {children}
         <TeamSessionGuard />
+        <ClaudeModelCatalogSync />
       </body>
     </html>
   );

@@ -24,6 +24,7 @@ import { TELEGRAM_CONNECTOR_TOKEN_ENV, telegramSessionPath } from "@/lib/telegra
 import { claudeTranscriptPath, headCwd } from "./transcript";
 import { normalizedClaudePermissionMode, readClaudePermissionModeSync } from "./claudePermissionMode";
 import { grantedMcpServers } from "./mcpAllowlist";
+import { claudeProviderLaunchModel } from "./claudeModels";
 import { grantedPlugins } from "./pluginAllowlist";
 import { claudePinnedModelId, normalizeClaudeLaunchModel } from "./models";
 import {
@@ -309,7 +310,7 @@ export function claudeEnvPrefix(home: string, mcpServers: readonly string[] = []
 
 function providerLaunchModel(home: string, requested: string | null | undefined): string | null {
   const provider = claudeProviderForHome(home);
-  return provider ? requested === "haiku" && provider.smallFastModel ? provider.smallFastModel : provider.model : requested ?? null;
+  return provider ? claudeProviderLaunchModel(home, provider, requested) : requested ?? null;
 }
 
 function codexEnvPrefix(home: string, mcpServers: readonly string[]): string {

@@ -6,7 +6,7 @@ import { accountWeeklyLeft, WeeklyMeter, weeklyLeftAria, weeklyLeftHint } from "
 import { ultraRowOf, useCodexTierOffer } from "@/components/codexTierOffer";
 import { ReasoningControls, type SpeedChoice } from "@/components/ReasoningControls";
 import { engineTintOf } from "@/components/utils";
-import { useClaudeModelCatalog } from "@/hooks/useClaudeModelCatalog";
+import { useClaudeModelCatalog, useProviderModelChoice } from "@/hooks/useClaudeModelCatalog";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { requestAccountPanel } from "@/lib/accounts/openPanel";
@@ -601,7 +601,8 @@ export function AgentLaunchControls({
     return () => { cancelled = true; };
   }, [draft.engine, catalogAccountId]);
   /* Claude's model rows are the ones the launch account's Claude Code lists. */
-  useClaudeModelCatalog(catalogAccountId, draft.engine === "claude");
+  const claudeRows = useClaudeModelCatalog(catalogAccountId, draft.engine === "claude");
+  useProviderModelChoice(draft.engine, draft.model, draft.setModel, claudeRows);
   useEffect(() => {
     if (draft.engine !== "copilot" || !copilotModels?.length) return;
     if (!copilotModels.some((model) => model.id === draft.model)) {

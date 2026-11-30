@@ -20,6 +20,8 @@ export interface ClaudeModelCatalog {
   home: string;
   capturedAt: string;
   models: ClaudeDiscoveredModel[];
+  /** The models a provider account's endpoint lists (`GET /v1/models`). */
+  provider?: true;
 }
 
 interface StoredCatalogs { version: 1; catalogs: Record<string, ClaudeModelCatalog> }
@@ -72,7 +74,7 @@ function readStore(): StoredCatalogs {
         return row && typeof row.id === "string" && MODEL_ID.test(row.id) && typeof row.label === "string" && typeof row.shortLabel === "string"
           ? [{ id: row.id, label: row.label, shortLabel: row.shortLabel }] : [];
       });
-      if (models.length) catalogs[home] = { home, capturedAt: item.capturedAt, models };
+      if (models.length) catalogs[home] = { home, capturedAt: item.capturedAt, models, ...(item.provider === true ? { provider: true as const } : {}) };
     }
     return { version: 1, catalogs };
   } catch { return { version: 1, catalogs: {} }; }
@@ -122,6 +124,64 @@ export function recordClaudeModelCatalogQuietly(home: string, models: unknown): 
 
 export function storedClaudeModelCatalog(home: string): ClaudeModelCatalog | null {
   return readStore().catalogs[home] ?? null;
+}
+
+/** Where a provider account's model list waits for its launcher
+    (`bin/claude-provider-launch.mjs`), which admits `--model` from it. */
+export const PROVIDER_MODELS_FILE = ".provider-models";
+
+type ProviderModelConfig = { model: string; smallFastModel: string | null };
+
+/** Keep the models a provider account's endpoint lists, its configured models
+    first. They are offered in the pickers for that account and launch as
+    themselves. */
+export function recordClaudeProviderModels(home: string, config: ProviderModelConfig, ids: readonly string[], now = new Date()): ClaudeModelCatalog {
+  const ordered = [...new Set([config.model, ...(config.smallFastModel ? [config.smallFastModel] : []), ...ids])]
+    .filter((id) => id.length <= 128 && !/[\u0000-\u001f\u007f\\]/.test(id) && id.trim() === id && id.length > 0);
+  const catalog: ClaudeModelCatalog = { home, capturedAt: now.toISOString(), provider: true, models: ordered.map((id) => ({ id, label: id, shortLabel: id })) };
+  const target = path.join(home, PROVIDER_MODELS_FILE);
+  const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(ordered), { mode: 0o600, flag: "wx" });
+    fs.renameSync(temporary, target);
+  } finally { fs.rmSync(temporary, { force: true }); }
+  const store = readStore();
+  const next = { version: 1 as const, catalogs: { ...store.catalogs, [home]: catalog } };
+  writeStore(next);
+  registerClaudeModelCatalog(unionOf(next));
+  return catalog;
+}
+
+/** The model a provider account launches for `requested`: a model its endpoint
+    listed runs as itself; `haiku` names its small model; anything else (a
+    Claude alias the endpoint does not serve) runs its configured model. */
+export function claudeProviderLaunchModel(home: string, config: ProviderModelConfig, requested: string | null | undefined): string {
+  const wanted = requested?.trim() ?? "";
+  if (wanted && (wanted === config.model || wanted === config.smallFastModel)) return wanted;
+  const stored = wanted ? storedClaudeModelCatalog(home) : null;
+  if (stored?.provider && stored.models.some((model) => model.id === wanted)) return wanted;
+  return wanted === "haiku" && config.smallFastModel ? config.smallFastModel : config.model;
+}
+
+/** A provider account's catalogue for a picker: the stored one, read again
+    from its endpoint once stale or when none is stored. A failed read keeps
+    the stored list, or offers the configured models alone. */
+export async function claudeProviderCatalogFor(
+  home: string,
+  config: ProviderModelConfig,
+  list: () => Promise<string[] | null>,
+  now = Date.now(),
+): Promise<ClaudeModelCatalog> {
+  const stored = storedClaudeModelCatalog(home);
+  if (stored?.provider && now - Date.parse(stored.capturedAt) <= CLAUDE_MODEL_CATALOG_STALE_MS
+    && stored.models[0]?.id === config.model) return stored;
+  try {
+    const ids = await list();
+    return recordClaudeProviderModels(home, config, ids ?? []);
+  } catch {
+    if (stored?.provider) return stored;
+    return recordClaudeProviderModels(home, config, []);
+  }
 }
 
 export interface ClaudeModelProbeOptions {
