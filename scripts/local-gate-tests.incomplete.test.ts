@@ -1,4 +1,5 @@
 import { cliAt, expect, fixture, path, readFileSync, root, spawnSync, test, writeFileSync } from "./local-gate-tests.fixture";
+import { confirmFailures, parseReport } from "./local-gate-tests";
 
 const assertion = (value: string) => `import { describe, expect, test } from "bun:test";
 describe("contract", () => test("endpoint ready", () => expect(${JSON.stringify(value)}).toBe("ready")));`;
@@ -90,6 +91,56 @@ describe("contract", () => {
   },
 );
 
+test.each([2, 3])("JUnit counts %i head failures at one registration alongside passing cases", async count => {
+  const file = "parameterized.test.ts";
+  const run = (failures: number, message: string) => {
+    const rows = Array.from({ length: 4 }, (_, index) => `<testcase name="same row name" file="${file}" line="7">${index < failures ? `<failure message="${message} ${index}" />` : ""}</testcase>`);
+    const xml = `<testsuites tests="4" failures="${failures}"><testsuite>${rows.join("")}</testsuite></testsuites>`;
+    return { ...parseReport(xml, "", file, root), completed: [file], elapsedMs: 0 };
+  };
+  const result = await confirmFailures(run(2, "base"), run(count, "head"), () => {
+    throw new Error("duplicate assertions must not request confirmation");
+  });
+  expect(result.preexisting).toHaveLength(2);
+  expect(result.introduced).toHaveLength(count - 2);
+  expect(result.flaky).toEqual([]);
+});
+
+test.each([{ retriedRows: [1] }, { retriedRows: [0, 1] }])(
+  "a confirmation for a different test cannot erase an observed duplicate excess ($retriedRows)", async ({ retriedRows }) => {
+    const file = "parameterized.test.ts";
+    const run = (failedRows: readonly number[], unrelatedFails: boolean) => {
+      const row = (name: string, line: number, fails: boolean) => `<testcase name="${name}" file="${file}" line="${line}">${fails ? '<failure message="offline" />' : ""}</testcase>`;
+      const rows = [0, 1, 2].map(index => row("same row", 7, failedRows.includes(index)));
+      rows.push(row("unrelated", 8, unrelatedFails));
+      const xml = `<testsuites tests="4" failures="${failedRows.length + Number(unrelatedFails)}"><testsuite>${rows.join("")}</testsuite></testsuites>`;
+      return { ...parseReport(xml, "", file, root), completed: [file], elapsedMs: 0 };
+    };
+    const head = run([0, 1], true);
+    const result = await confirmFailures(run([0], false), head, (side, sites) => {
+      expect(sites.map(site => site.name)).toEqual(["unrelated"]);
+      return side === "head" ? head : run(retriedRows, true);
+    });
+    expect(result.introduced.map(site => site.name)).toEqual(["same row"]);
+    expect(result.preexisting.map(site => site.name).sort()).toEqual(["same row", "unrelated"]);
+  },
+);
+
+test.each([2, 3])("Bun object rows with a repeated formatted name count %i head failures", count => {
+  const cases = (values: boolean[]) => `import { test, expect } from "bun:test";
+test.each(${JSON.stringify(values.map((ok, index) => ({ prompt: `design ${index}`, access: "read-write", sandbox: "full", ok })))})(
+  "launches with an in-lane file for $access/$sandbox (%s)", ({ ok }) => expect(ok).toBe(true));`;
+  const f = fixture(cases([false, true, false, true]));
+  writeFileSync(path.join(f.dir, "example.test.ts"), cases([true, false, count === 2, false]));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = cliAt(f, f.base);
+    expect(result.status, result.stdout + result.stderr).toBe(count - 2);
+    expect(result.stdout).toContain("duplicate JUnit testcase identity: launches with an in-lane file for read-write/full (%s)");
+    expect(result.stdout).toContain(`${count - 2} new failures, 2 pre-existing failures`);
+    expect(result.stdout).not.toContain("paired whole-file confirmation");
+  }
+}, 30_000);
+
 test("a duplicate name with distinct registrations uses the registration when outcomes swap", () => {
   const base = `import { test, expect } from "bun:test";
 test("endpoint ready", () => expect("offline base port").toBe("ready"));
@@ -103,6 +154,35 @@ test("endpoint ready", () => expect("offline head port").toBe("ready"));`;
   expect(result.status, result.stdout + result.stderr).toBe(1);
   expect(result.stdout).toContain("NEW example.test.ts: endpoint ready");
   expect(result.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoint ready");
+});
+
+test("a named assertion cannot match a failure moved by reordering its input data", () => {
+  const code = (values: string[], failing: string) => `import { test, expect } from "bun:test";
+const endpoints = ${JSON.stringify(values)};
+const failing = ${JSON.stringify(failing)};
+test("endpoint ready", () => expect(endpoints[0]).not.toBe(failing));
+test("endpoint ready", () => expect(endpoints[1]).not.toBe(failing));`;
+  const f = fixture(code(["primary", "secondary"], "primary"));
+  writeFileSync(path.join(f.dir, "example.test.ts"), code(["secondary", "primary"], "secondary"));
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("1 new failures, 0 pre-existing failures");
+  expect(result.stdout).not.toContain("paired whole-file confirmation");
+});
+
+test.each([
+  "owned runner guardian exceeded cleanup deadline",
+  "owned test child survived the final identity check",
+  "[owned runner: portable cleanup failed: teardown refused]",
+])("named JUnit assertion cannot hide cleanup refusal %s", diagnostic => {
+  const f = fixture(assertion("offline"));
+  writeFileSync(path.join(f.dir, "example.test.ts"), `import { describe, test } from "bun:test";
+describe("contract", () => test("endpoint ready", () => { throw new Error(${JSON.stringify(diagnostic)}); }));`);
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout + result.stderr).toContain("<ownership error>");
+  expect(result.stdout + result.stderr).toContain(diagnostic);
+  expect(result.stdout).not.toContain("PRE-EXISTING");
 });
 
 test("a skipped duplicate registration cannot hide the head-only failing case", () => {
