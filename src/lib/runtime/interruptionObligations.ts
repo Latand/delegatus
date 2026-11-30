@@ -203,8 +203,9 @@ function cutSource(directory: string): CutSource | null {
   const source = JSON.parse(fs.readFileSync(directory, "utf8")) as CutSource;
   if (source.format !== "interruption-sqlite-v2" || typeof source.epoch !== "string"
     || source.collection !== cutCollection(directory) || typeof source.backup !== "string"
-    || source.databaseIdentity !== databaseFileIdentity(cutDatabase(directory))) unavailableRecipientCuts();
-  return source;
+    || typeof source.databaseIdentity !== "string" || typeof source.pendingStamp !== "string"
+    || databaseInode(source.databaseIdentity) !== databaseInode(databaseFileIdentity(cutDatabase(directory)))) unavailableRecipientCuts();
+  return { ...source, pendingStamp: withoutDevice(source.pendingStamp) };
 }
 
 function cutRows(directory: string): SqliteStateCollection<InterruptionObligation> {
@@ -246,12 +247,26 @@ function sealedCutList(directory: string): InterruptionObligation[] {
   return structuredClone(cached.records);
 }
 
+/* A stamp the marker keeps across restarts names the file without its device
+   number: Linux numbers a block device in the order disks attach, so the same
+   unchanged file reads a new `st_dev` after a reboot (a WSL 2 distribution's
+   disk comes back as /dev/sdd where it was /dev/sde). Inode, size and both
+   times still tell a replaced or rewritten file apart. */
 function fileStamp(filename: string): string | null {
   try {
     const stat = fs.statSync(filename, { bigint: true });
-    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+    return [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 }
+
+/** A stamp an earlier release kept with its device number leading. */
+function withoutDevice(stamp: string): string {
+  const parts = stamp.split(":");
+  return parts.length === 5 ? parts.slice(1).join(":") : stamp;
+}
+
+/** `databaseFileIdentity` is `dev:ino`; across restarts only the inode is stable. */
+const databaseInode = (identity: string | null) => identity?.split(":").at(-1) ?? null;
 
 /** Never replace a fallback a legacy writer appended during cutover/import.
  * An exclusive empty file is also a durable witness for any later rename. */
@@ -262,7 +277,7 @@ function createEmptyPending(directory: string): string {
   fsyncPath(path.dirname(directory));
   const stat = fs.statSync(pending, { bigint: true });
   if (stat.size !== BigInt(0)) unavailableRecipientCuts();
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+  return [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
 const INCOMPLETE_RECIPIENT_EVIDENCE = "recipient interruption evidence is unavailable or incomplete";

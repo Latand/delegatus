@@ -1077,3 +1077,42 @@ test("cut deduplication retains legacy pid/start equality across boot metadata",
     }
   }
 });
+
+/* Linux numbers a block device in the order disks attach: after a reboot the
+   same unchanged state files can read a new `st_dev` (a WSL 2 disk came back as
+   /dev/sdd where it was /dev/sde). A marker written before must still read. */
+function markerFromAnotherBoot(obligations: string, staleDevice: string) {
+  const marker = JSON.parse(fs.readFileSync(obligations, "utf8"));
+  const inode = String(marker.databaseIdentity).split(":").at(-1);
+  const stamp = String(marker.pendingStamp).split(":");
+  const pending = stamp.length === 5 ? stamp.slice(1) : stamp;
+  fs.writeFileSync(obligations, JSON.stringify({ ...marker, databaseIdentity: `${staleDevice}:${inode}`, pendingStamp: [staleDevice, ...pending].join(":") }, null, 2));
+}
+
+test("recipient evidence survives a reboot that renumbered the state disk", async () => {
+  const obligations = path.join(directory, "renumbered-disk");
+  await initializeRecipientInterruptionIndex(obligations);
+  const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
+  const before = recipientInterruptionEvidence(obligations, [cut.conversationId]);
+  markerFromAnotherBoot(obligations, "424242");
+  const after = recipientInterruptionEvidence(obligations, [cut.conversationId]);
+  expect(after.records).toEqual(before.records);
+  /* Writers still work against the renumbered marker. */
+  interruptionObligationStore(obligations).update(cut.id, { state: "discharged", resolution: "resumed after reboot" });
+  expect(recipientInterruptionEvidence(obligations, [cut.conversationId]).records).toMatchObject([{ id: cut.id, state: "discharged" }]);
+});
+
+test("a replaced state database or a rewritten pending journal still refuses after a reboot", async () => {
+  const obligations = path.join(directory, "replaced-after-reboot");
+  await initializeRecipientInterruptionIndex(obligations);
+  const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
+  markerFromAnotherBoot(obligations, "424242");
+  fs.appendFileSync(`${obligations}.pending.jsonl`, "");
+  const marker = JSON.parse(fs.readFileSync(obligations, "utf8"));
+  fs.writeFileSync(obligations, JSON.stringify({ ...marker, databaseIdentity: "424242:1" }, null, 2));
+  expect(() => recipientInterruptionEvidence(obligations, [cut.conversationId])).toThrow(RecipientInterruptionEvidenceError);
+  fs.writeFileSync(obligations, JSON.stringify(marker, null, 2));
+  setSystemTime(new Date("2026-10-07T00:06:00.000Z"));
+  fs.appendFileSync(`${obligations}.pending.jsonl`, `${JSON.stringify({ stray: true })}\n`);
+  expect(() => recipientInterruptionEvidence(obligations, [cut.conversationId])).toThrow(RecipientInterruptionEvidenceError);
+});
