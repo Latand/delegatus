@@ -70,6 +70,11 @@ export function publicationDeadlineKind(output: string): "execution" | "admissio
     if (/^command timed out after \d+ms/.test(line)
       || /^pre-push: no verdict within the push budget of \d+ s:/.test(line)
       || /^owned runner: (?:deadline expired|execution guard expired)$/.test(line)
+      // The admitted publication runner can lose its terminal detail when
+      // gate-slot stops the nested check at the outer deadline. Its parent
+      // still reports this status after the CPU admission marker; absent a
+      // decisive refusal, the checks have no verdict and must be retried.
+      || (admission && line === "admitted checks exited 75")
       // The gate runner lost a started run: nothing was judged, and the
       // retries after 1, 5 and 15 minutes run here (scripts/gate-runner).
       || /^gate-runner: no verdict:/.test(line)

@@ -1,4 +1,5 @@
 import { cliAt, expect, fixture, path, readFileSync, runnerAbortIdentity, source, spawnSync, test, writeFileSync } from "./local-gate-tests.fixture";
+import { compareTests, type TestRun, type TestSite } from "./local-gate-tests";
 
 const sample = (base: string, head: string) => {
   const f = fixture(base);
@@ -6,6 +7,44 @@ const sample = (base: string, head: string) => {
   const result = cliAt(f, f.base);
   return { status: result.status, output: result.stdout + result.stderr };
 };
+
+test("duplicate assertion matching uses registrations for mixed outcomes and counts equivalent failures", () => {
+  const site = (registration: string, provenance = "diagnostic", occurrence = Number(registration)): TestSite => ({ file: "example.test.ts", suite: "suite", suitePath: ["suite"], name: "endpoint ready", kind: "test", occurrence, registration, provenance });
+  const run = (failures: TestSite[], passed: TestSite[]): TestRun => ({ failures, passed, completed: ["example.test.ts"], elapsedMs: 1 });
+  const baseFailure = site("10", "old path");
+  const basePass = site("20");
+  const headFailure = site("20", "new path");
+  const headPass = site("10");
+  const swapped = compareTests(run([baseFailure], [basePass]), run([headFailure], [headPass]));
+  expect(swapped.introduced).toEqual([headFailure]);
+  expect(swapped.preexisting).toEqual([]);
+
+  const ambiguousBase = [site("10", "first old", 0), site("10", "second old", 1)];
+  const ambiguousHead = [site("10", "first new", 0), site("10", "second new", 1)];
+  const ambiguous = compareTests(run(ambiguousBase, [site("10", "pass", 2)]), run(ambiguousHead, [site("10", "pass", 2)]));
+  expect(ambiguous.introduced).toHaveLength(2);
+  expect(ambiguous.preexisting).toHaveLength(0);
+
+  const equivalent = compareTests(run(ambiguousBase, []), run(ambiguousHead, []));
+  expect(equivalent.preexisting).toHaveLength(2);
+  expect(equivalent.introduced).toHaveLength(0);
+});
+
+test("a duplicate failure on the old source line cannot match a shifted registration", () => {
+  const site = (registration: string, occurrence: number): TestSite => ({
+    file: "example.test.ts", suite: "suite", suitePath: ["suite"], name: "same identity",
+    kind: "test", occurrence, registration,
+  });
+  const run = (failures: TestSite[], passed: TestSite[]): TestRun => ({
+    failures, passed, completed: ["example.test.ts"], elapsedMs: 1,
+  });
+  const result = compareTests(
+    run([site("10", 0)], [site("20", 1)]),
+    run([site("10", 1)], [site("20", 0)]),
+  );
+  expect(result.introduced).toEqual([site("10", 1)]);
+  expect(result.preexisting).toEqual([]);
+});
 
 test("the CLI compares the full file when setup is itself a test", () => {
   const setup = (ready: boolean) => `import { expect, test } from "bun:test";
@@ -23,7 +62,7 @@ test("requires setup", () => expect(initialized).toBe(true));`;
   expect(result.stdout).not.toContain("PRE-EXISTING example.test.ts: requires setup");
 });
 
-test("the CLI retains a new signature after the base reproduces the first failure", () => {
+test("the CLI matches a reproduced assertion despite a changed confirmation diagnostic", () => {
   const f = fixture(source(true));
   const marker = path.join(f.scratch, "runs");
   const scheduled = `import { test } from "bun:test";
@@ -43,8 +82,8 @@ test("same assertion", () => {
   f.git("commit", "-m", "Record the assertion schedule");
   const result = cliAt(f, f.git("rev-parse", "HEAD"));
   const output = result.stdout + result.stderr;
-  expect(result.status, output).toBe(1);
-  expect(output).toMatch(/NEW example\.test\.ts: same assertion[^]*RangeError[^]*head-only retry signature/);
+  expect(result.status, output).toBe(0);
+  expect(output).not.toMatch(/^NEW /m);
   expect(output).toMatch(/PRE-EXISTING example\.test\.ts: same assertion[^]*TypeError[^]*reproduced signature/);
   expect(Number(readFileSync(marker + "-head", "utf8"))).toBeGreaterThanOrEqual(2);
 });
@@ -72,11 +111,11 @@ process.exit(0);`;
   expect(result.output).toContain("invalid base report");
 });
 
-test.each(["silent", "stdout only"] as const)("the CLI requires a concrete cause when both reports are absent: %s", mode => {
+test.each(["silent", "stdout only"] as const)("the CLI warns after both reports stay absent: %s", mode => {
   const script = mode === "silent" ? "process.exit(0);" : 'console.log("startup complete"); process.exit(0);';
   const result = sample(script, script);
-  expect(result.status, result.output).toBe(1);
-  expect(result.output).toContain("cause unavailable");
+  expect(result.status, result.output).toBe(0);
+  expect(result.output).toContain("warning: example.test.ts remained incomplete");
   expect(result.output).not.toContain("PRE-EXISTING");
 });
 
@@ -109,7 +148,7 @@ describe("outer", () => describe("inner", () => test("case", () => expect(true).
   expect(result.output).not.toContain("PRE-EXISTING");
 });
 
-test("reordered duplicate named tests are ambiguous and block comparison", () => {
+test("reordered duplicate named tests with mixed outcomes block when registration shows a new failure", () => {
   const source = (failing: "primary" | "secondary") => `import { describe, expect, test } from "bun:test";
 const endpoint = (name: string) => { if (name === ${JSON.stringify(failing)}) expect(false).toBe(true); else expect(true).toBe(true); };
 describe("endpoints", () => {
@@ -121,7 +160,7 @@ describe("endpoints", () => {
   const result = cliAt(f, f.base);
   expect(result.status, result.stdout + result.stderr).toBe(1);
   expect(result.stdout).toContain("NEW example.test.ts: endpoints > endpoint ready");
-  expect(result.stdout).not.toContain("PRE-EXISTING");
+  expect(result.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoints > endpoint ready");
 });
 
 test("abort timing is normalized only for runner emitted queue records", () => {
@@ -145,7 +184,7 @@ test("runner task-limit diagnostics remain semantic evidence", () => {
   expect(runnerAbortIdentity(evidence(32), 2)).not.toBe(runnerAbortIdentity(evidence(64), 2));
 });
 
-test("literal escape sequences in JUnit stay distinct from angle text", () => {
+test("literal escape sequences in complete JUnit assertions stay visible without affecting the match", () => {
   const f = fixture(`import { readFileSync } from "node:fs"; import { test } from "bun:test";
 test("same assertion", () => { throw new Error(readFileSync("value.txt", "utf8")); });`);
   const value = path.join(f.dir, "value.txt");
@@ -153,8 +192,8 @@ test("same assertion", () => { throw new Error(readFileSync("value.txt", "utf8")
   f.git("add", "value.txt"); f.git("commit", "-m", "Record base message");
   writeFileSync(value, String.raw`Cannot reach \x3cdestination\x3e`);
   const result = cliAt(f, f.git("rev-parse", "HEAD"));
-  expect(result.status, result.stdout + result.stderr).toBe(1);
-  expect(result.stdout).toContain("NEW example.test.ts: same assertion");
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("PRE-EXISTING example.test.ts: same assertion");
 });
 
 test("the same error-shaped warning cannot identify unrelated terminal exits", () => {
@@ -215,13 +254,12 @@ test.each([1, 2])(\"positive number\", value => expect(value).toBeGreaterThan(0)
   expect(result.stdout).toContain("green head; no baseline checkout or sample needed");
 });
 
-test("a literal checkout token cannot alias a normalized real checkout path", () => {
+test("checkout paths in complete assertion diagnostics do not control matching", () => {
   const result = sample(`import { test } from "bun:test";
 test("same assertion", () => { throw new Error("Cannot reach " + process.cwd()); });`,
     'import { test } from "bun:test"; test("same assertion", () => { throw new Error("Cannot reach <checkout>"); });');
-  expect(result.status, result.output).toBe(1);
-  expect(result.output).toContain("NEW example.test.ts: same assertion");
-  expect(result.output).not.toContain("PRE-EXISTING");
+  expect(result.status, result.output).toBe(0);
+  expect(result.output).toContain("PRE-EXISTING example.test.ts: same assertion");
 });
 
 test.each(["shared", "head-only"] as const)("the CLI compares a %s registered failure alongside an identical unhandled diagnostic", mode => {
@@ -246,13 +284,23 @@ describe("load", () => { throw new TypeError("head diagnostic"); });`);
   expect(result.output).not.toContain("FIXED example.test.ts");
 });
 
-test.each([false, true])("an explicit child exit 124 blocks as a normal exit (child deadline text: %s)", fakeDeadline => {
+test("a cleanup refusal inside a named JUnit failure stays blocking", () => {
+  const ordinary = `import { expect, test } from "bun:test"; test("observed", () => expect(1).toBe(2));`;
+  const cleanup = `import { test } from "bun:test"; test("observed", () => { throw new Error("owned test scope children survived teardown: 123 (4:5)"); });`;
+  const result = sample(ordinary, cleanup);
+  expect(result.status, result.output).toBe(1);
+  expect(result.output).toContain("owned cleanup refused");
+  expect(result.output).not.toContain("PRE-EXISTING example.test.ts: observed");
+});
+
+test.each([false, true])("an explicit child exit 124 gets a file retry without claiming an owned deadline (child deadline text: %s)", fakeDeadline => {
   const f = fixture(source(true));
   const script = fakeDeadline ? 'console.error("owned runner: deadline expired"); process.exit(124);' : 'process.exit(124);';
   writeFileSync(path.join(f.dir, "new.test.ts"), script);
   const result = cliAt(f, f.base, ["new.test.ts"]);
-  expect(result.status, result.stdout + result.stderr).toBe(1);
-  expect(result.stdout).toContain("NEW new.test.ts: <runner error> runner did not finish (124)");
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("warning: new.test.ts remained incomplete");
+  expect(result.stdout).not.toMatch(/^NEW /m);
   expect(result.stderr).not.toContain("runner deadline expired");
 });
 
