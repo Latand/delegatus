@@ -1895,6 +1895,13 @@ export function pipelinePublicationHookEnv(source: NodeJS.ProcessEnv = process.e
     if (key === "NODE_ENV" || key === "NEXT_PHASE" || key === "NEXT_RUNTIME" || /^__NEXT_/.test(key)
       || (/^(?:LLV|DELEGATUS)_/.test(key) && !/^(?:LLV_(?:GATE|PRIVACY)_|(?:LLV|DELEGATUS)_PUBLICATION_|LLV_AGENT_GIT_GUARD_DIR$|LLV_DOCKER_NSENTER_SHIMS$|(?:LLV|DELEGATUS)_(?:AGENT_CPU$|CPU_PRESSURE|WORK_(?:SCOPE_)?CPU_QUOTA$))/.test(key))) env[key] = undefined;
   }
+  // local-gate replaces HOME and XDG_CACHE_HOME before starting checks. Pin
+  // package caches now, while the Viewer still has the machine environment.
+  const home = source.HOME?.trim() || os.homedir();
+  env.BUN_INSTALL_CACHE_DIR = source.BUN_INSTALL_CACHE_DIR?.trim() || path.join(home, ".bun", "install", "cache");
+  env.UV_CACHE_DIR = source.UV_CACHE_DIR?.trim() || path.join(source.XDG_CACHE_HOME?.trim() || path.join(home, ".cache"), "uv");
+  const goPath = source.GOPATH?.split(path.delimiter).map(value => value.trim()).find(Boolean) || path.join(home, "go");
+  env.GOMODCACHE = source.GOMODCACHE?.trim() || path.join(goPath, "pkg", "mod");
   if (source.LLV_DOCKER_NSENTER_SHIMS === "1") env.LLV_DOCKER_NSENTER_SHIMS = "1";
   return env;
 }

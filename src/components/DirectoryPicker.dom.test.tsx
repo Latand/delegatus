@@ -350,3 +350,75 @@ test("an open signal from the caller opens the list on the value already held", 
   renderWith(2, true);
   expect(search()).toBeNull();
 });
+
+/* WSL 2: the server's answer says so, and only then does the picker list the
+   drives, read a pasted Windows path and say a drive is slow. */
+const WSL = { mountRoot: "/mnt/", distro: "Ubuntu", drives: ["/mnt/c", "/mnt/d"] };
+function renderWsl(value: string, wsl: typeof WSL | null, onChange: (next: string) => void = () => {}) {
+  host = dom.document.createElement("div");
+  dom.document.body.appendChild(host);
+  root = createRoot(host as unknown as Element);
+  flushSync(() => root!.render(
+    <DirectoryPicker id="pick" value={value} dirs={DIRS} wsl={wsl} ariaLabel="Root directory" onChange={onChange} />,
+  ));
+}
+const hint = () => dom.document.querySelector("[data-directory-wsl-hint]");
+const driveGroup = () => dom.document.querySelector('[data-directory-drives][role="group"]');
+
+test("under WSL the drives are their own labelled group after the known directories", () => {
+  renderWsl(REPO, WSL);
+  click(trigger());
+  expect(driveGroup()?.textContent).toContain("Windows drives");
+  const label = dom.document.getElementById(driveGroup()!.getAttribute("aria-labelledby")!);
+  expect(label?.textContent).toBe("Windows drives");
+  expect(optionValues()).toEqual([...DIRS, "/mnt/c", "/mnt/d"]);
+  expect([...driveGroup()!.querySelectorAll('[role="option"]')].map((option) => option.getAttribute("data-directory-option"))).toEqual(["/mnt/c", "/mnt/d"]);
+  /* Keyboard travel reaches the drives like any other row. */
+  press(search(), "End");
+  expect(activeValue()).toBe("/mnt/d");
+  setLocale("uk");
+  flushSync(() => root!.render(
+    <DirectoryPicker id="pick" value={REPO} dirs={DIRS} wsl={WSL} ariaLabel="Root directory" onChange={() => {}} />,
+  ));
+  expect(driveGroup()?.textContent).toContain("Диски Windows");
+});
+
+test("a pasted Windows path is offered and committed as its mounted directory", () => {
+  const changes: string[] = [];
+  renderWsl("", WSL, (next) => changes.push(next));
+  click(trigger());
+  type("D:\\projects\\foo");
+  expect(options()[0].getAttribute("data-directory-option")).toBe("/mnt/d/projects/foo");
+  press(search(), "Enter");
+  expect(changes).toEqual(["/mnt/d/projects/foo"]);
+});
+
+test("a folder on a Windows drive gets the slowness line; one in the WSL home does not", () => {
+  renderWsl("/mnt/d/x", WSL);
+  expect(hint()?.textContent).toBe("Git and bun run slower on a Windows drive; a folder in the WSL home is faster.");
+  flushSync(() => root!.unmount());
+  dom.document.body.replaceChildren();
+  renderWsl("/home/user/x", WSL);
+  expect(hint()).toBeNull();
+  /* The typed root counts too, once converted. */
+  click(trigger());
+  type("D:\\x");
+  expect(hint()).not.toBeNull();
+  type("/home/user/y");
+  expect(hint()).toBeNull();
+  setLocale("uk");
+  type("/mnt/d/x");
+  expect(hint()?.textContent).toBe("На диску Windows git і bun працюють повільніше; тека в домашній теці WSL швидша.");
+});
+
+test("off WSL nothing changes: no drives, no line, and a Windows path is only a filter word", () => {
+  const changes: string[] = [];
+  renderWsl("/mnt/d/x", null, (next) => changes.push(next));
+  expect(hint()).toBeNull();
+  click(trigger());
+  expect(driveGroup()).toBeNull();
+  type("D:\\projects\\foo");
+  expect(optionValues()).toEqual([]);
+  press(search(), "Enter");
+  expect(changes).toEqual([]);
+});

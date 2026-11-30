@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { COMPACT_SUFFIX, NEAR_MARKS_PX, chooseSpendPlacement, clearOf, coversNothingForbidden, cutBy, distanceFrom, overlapArea, rankSpendPlacement, scrollOffsets, settleSpendPlacement, spendCandidates, type Box, type SpendCandidate } from "./spendPopoverPlacement";
+import { COMPACT_SUFFIX, NEAR_MARKS_PX, chooseSpendPlacement, clearOf, coversNothingForbidden, cutBy, distanceFrom, overlapArea, rankSpendPlacement, scrollOffsets, settleSpendPlacement, spendCandidates, spendRanker, type Box, type SpendCandidate } from "./spendPopoverPlacement";
 
 const viewport = { width: 1440, height: 900 };
 /* A bubble that wraps taller the narrower it is: 60 000 px² of text, at most 320 wide. */
@@ -465,6 +465,26 @@ test("a ranked place says whether it covers anything that must stay clear", () =
   /* The tab row's text and the seat count too. */
   expect(coversNothingForbidden(rankSpendPlacement([dirty], { own: [], anchor: marks, chrome: [box(940, 260, 980, 290)] })!.score)).toBe(false);
   expect(coversNothingForbidden(rankSpendPlacement([dirty], { own: [], anchor: marks, keepOut: [box(0, 250, 2000, 400)] })!.score)).toBe(false);
+});
+
+test("a ranking stopped by its clock and resumed chooses what one uninterrupted ranking does, ties across a stop included", () => {
+  const at = (kind: string, left: number, top: number): SpendCandidate => ({ kind, left, top, width: 100, height: 50, maxWidth: 100 });
+  /* A hundred places, each covering one neighbour's line; the first clean one stands at 70, and a second clean one ties with it at 90. */
+  const candidates = Array.from({ length: 100 }, (_, index) => at(`p${index}`, 120 * index, 100));
+  const neighbours = candidates.filter((_, index) => index !== 70 && index !== 90).map((c) => box(c.left + 5, c.top + 5, c.left + 10, c.top + 10));
+  const text = { own: [], neighbours };
+  const whole = rankSpendPlacement(candidates, text)!;
+  expect(whole.candidate.kind).toBe("p70");
+  const ranker = spendRanker(candidates, text);
+  let slices = 1;
+  /* A clock already past: each run scores one batch and stops. */
+  while (!ranker.run(-Infinity)) slices += 1;
+  expect(slices).toBeGreaterThan(2);
+  expect(ranker.best()).toEqual(whole);
+  /* With no clock it runs to the end at once. */
+  const once = spendRanker(candidates, text);
+  expect(once.run()).toBe(true);
+  expect(once.best()).toEqual(whole);
 });
 
 test("scroll offsets run from the smallest, the way that moves the card up first", () => {

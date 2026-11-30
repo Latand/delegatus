@@ -69,6 +69,19 @@ local dictation, the MCP server and `--tailscale` are missing there, so run
 under WSL 2 if you need them. Windows also has no open-file scan, so
 Delegatus judges whether an agent is alive from file modification times.
 
+Under WSL 2, **Create project → Use an existing folder…** lists the Windows
+drives that are mounted and readable (`/mnt/c`, `/mnt/d`, or under the
+`[automount] root` that `/etc/wsl.conf` sets) as a **Windows drives** group,
+and a drive opens like any other folder: type `/mnt/d/` in the filter field
+to see its folders. You can also paste a Windows path there, such as
+`D:\projects\app` or `D:/projects/app`; Delegatus uses the mounted Linux
+folder, `/mnt/d/projects/app`. A
+`\\wsl$\<distro>\…` or `\\wsl.localhost\<distro>\…` path works when
+`<distro>` is the distribution Delegatus runs in. Git and bun are much slower
+on a Windows drive than in the WSL filesystem, so the form says so when the
+folder is on one: for a faster project, keep it in your WSL home, for example
+`~/Projects`.
+
 ## Choose how to install
 
 On Ubuntu, Debian or a Mac, start with the app. The command-line options also work on the

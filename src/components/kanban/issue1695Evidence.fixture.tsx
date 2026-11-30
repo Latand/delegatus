@@ -4604,6 +4604,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (SCENARIO === "account-row" && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
   if (DECISIONS === "secrets" && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
   const method = (init?.method ?? "GET").toUpperCase();
+  // #4273's rendered driver owns the board window, the seat reads and the
+  // transcript feed, so its loading/opened/missing states come from its response map.
+  if (SCENARIO === "seat-head" && params.get("seat-driver") === "1"
+    && (["/api/files", "/api/logs"].includes(url.pathname) || url.pathname.startsWith("/api/orchestrator/seat"))) {
+    return serverFetch(url.pathname + url.search, init);
+  }
   if (FIRST_RUN) {
     const answered = firstRunAnswer(url, method, init);
     if (answered) return answered;
@@ -5686,6 +5692,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     /* `memory=calm|swap|tmp`: RAM, swap and a tmpfs /tmp, quiet or over one warning line. */
     const memory = new URLSearchParams(location.search).get("memory");
     const swapUsed = (memory === "swap" ? 6 : 1) * 1024 ** 3;
+    /* `load=calm|busy|over`: one-minute load average over 24 cores, 5.8 (quiet), 18 (amber) or 30 (red); absent without it. */
+    const loadAverage = ({ calm: 5.8, busy: 18, over: 30 } as Record<string, number>)[new URLSearchParams(location.search).get("load") ?? ""];
     const host = (target: string, title: string, over: Record<string, unknown>) => ({
       target, panePid: 4_100, kind: "structured", path: null, engine: "claude", title, project: LEDGER, activity: "idle", lastActiveAt: iso(6 * 60 * MIN), cwd: "/repo/ledger",
       rssBytes: 600 * 1024 ** 2, swapBytes: 0, procCount: 3, model: "opus", role: "builder", conversationId: null, stage: "implement", ownership: "owned", seat: false, turnBusy: false, ...over,
@@ -5705,7 +5713,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
           ? [{ kind: "state", bytes: 2.1 * 1024 ** 3, measuredAt: iso(0) }, { kind: "worktrees", bytes: 187 * 1024 ** 3, measuredAt: iso(0) }, { kind: "temp", bytes: 15 * 1024 ** 3, measuredAt: iso(0) }]
           : [{ kind: "worktrees", bytes: 90 * 1024 ** 3, measuredAt: iso(0) }],
       } } : {}),
-      system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3, swapUsed, capturedAt: iso(30) },
+      system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3, swapUsed, ...(loadAverage === undefined ? {} : { loadAverage, cpuCores: 24 }), capturedAt: iso(30) },
       ...(memory ? { memoryPressure: {
         at: iso(0), swapWarnPercent: 50, tmpWarnBytes: 4e9,
         episode: memory === "calm" ? null : iso(MIN), reasons: memory === "calm" ? [] : [memory],

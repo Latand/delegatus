@@ -1355,6 +1355,8 @@ export type Pipeline = {
   provisioningWait?: PipelineBoundedWait;
   /** Server-owned controller evidence. Never returned by a public projection. */
   provisioningJob?: import("./provisioningRecord").ProvisioningRecord;
+  /** The controller verified this lane's checkout before preparing dependencies. */
+  checkoutVerified?: true;
   lastProvisioningInterruption?: import("./provisioningRecord").ProvisionInterruption;
   provisioningStep?: import("./provisioningRecord").ProvisioningStepView;
   srcPath: string | null;
