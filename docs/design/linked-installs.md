@@ -2618,7 +2618,11 @@ share every project, as today. The refusal a stranger gets says only
 
 **The seat's tools.** `link_check_address`, `link_propose` and
 `link_share_project` admit the project's designated seat or the operator's own
-session. A proposal publishes one decision form (the existing seat form,
+session. Links belong to the whole install, so an agent a team member directs is
+refused by all three, on the route as well as by the MCP workspace fence. On a
+team install `link_share_project` is refused too: sharing is the owner's there,
+as `/api/links/shared` keeps it, and a seat's way to share is a proposal naming
+the project, which the owner answers on its form. A proposal publishes one decision form (the existing seat form,
 [operator-decision-forms](operator-decision-forms.md)) whose server-built link
 opens the confirmation on B; answering "Do not link" withdraws it. Neither the
 link nor a code is returned to the agent. The seat hears the outcome as a

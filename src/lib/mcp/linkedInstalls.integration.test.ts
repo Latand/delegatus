@@ -31,7 +31,10 @@ const { findSeatRound, loadSeatRounds } = await import("@/lib/prototypeReview/se
 const { recordProjectRemote } = await import("@/lib/projects/aliases");
 const { projectIdentityFromRemote } = await import("@/lib/projects/identity");
 const { saveAddress } = await import("@/lib/links/self");
-const { sharedProjects } = await import("@/lib/links/state");
+const { patchShared, sharedProjects } = await import("@/lib/links/state");
+const { claimInstall } = await import("@/lib/team/members");
+const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
+const { createWorkspace } = await import("@/lib/team/workspaces");
 const { peerRows } = await import("@/lib/links/protocol");
 const { pollLinkProposals, readProposals, stopLinkProposalPoller } = await import("@/lib/links/linkProposals");
 const { LINK_QUESTION } = await import("@/lib/links/linkProposalSeat");
@@ -46,7 +49,7 @@ afterAll(async () => {
   for (const client of clients) await client.close();
   for (const server of servers) server.stop(true);
   await shutdownTaskPageWorker();
-  setMcpHttpDependenciesForTests(null); closeAgentRegistryForTests();
+  setMcpHttpDependenciesForTests(null); closeAgentRegistryForTests(); resetTeamStoreForTests();
   await installs.cleanup();
   for (const key of Object.keys(process.env)) if (!(key in original)) delete process.env[key];
   Object.assign(process.env, original); fs.rmSync(root, { recursive: true, force: true });
@@ -63,9 +66,9 @@ test("a seat checks the address, proposes the link, the operator presses once, a
   expect(project).toBe(installs.key);
   const registry = agentRegistry();
   const seatId = "conversation_fixture_link_seat", workerId = "conversation_fixture_link_worker";
-  const capability = (conversationId: `conversation_${string}`) => {
+  const capability = (conversationId: `conversation_${string}`, workspace?: { memberId: string; workspaceId: string }) => {
     const started = registry.beginSpawnRequest({ engine: "codex", cwd: root, explicitProject: project, transport: "structured", conversationId, role: "builder", clientAttemptId: conversationId,
-      launchProfile: emptyLaunchProfile({ cwd: root, project, title: "Linking fixture", role: "worker" }) });
+      launchProfile: emptyLaunchProfile({ cwd: root, project, title: "Linking fixture", role: "worker", ...(workspace ? { workspace } : {}) }) });
     if (started.kind !== "created") throw new Error("fixture spawn not created");
     registry.settleSpawn(started.receipt.launchId, { key: { engine: "codex", sessionId: conversationId }, artifactPath: path.join(root, `${conversationId}.jsonl`), cwd: root, accountId: "default", status: "unhosted", host: null,
       claimEpoch: 0, claimOwner: null, pendingAction: null });
@@ -155,4 +158,28 @@ test("a seat checks the address, proposes the link, the operator presses once, a
   expect((await call(seat, "link_check_address", {}) as { linked: { machine: string; project: string }[] }).linked).toMatchObject([{ machine: "work", project: "linked" }]);
   const grants = await (await fetch(`${work}/api/links/grants`)).json() as { grants: { label: string }[] };
   expect(grants.grants).toMatchObject([{ label: "pc" }]);
+
+  // On a team install sharing with linked machines is the owner's, and an agent a member directs manages no link at all.
+  const store = teamStore();
+  const { member: owner } = claimInstall(store, "Owner", { surface: "desktop", browser: "chrome" });
+  const memberId = "m_fixture_member", workspaceId = `w_${"d".repeat(32)}`;
+  store.insertMember({ ...owner, id: memberId, name: "Member", role: "member", createdBy: owner.id });
+  createWorkspace(store, owner, { id: workspaceId, name: "Fixture", projects: [project] });
+  patchShared({ project, enabled: false });
+  expect(await call(seat, "link_share_project", { clientRequestId: "team-share" })).toMatchObject({ ok: false, code: "owner_shares" });
+  expect(sharedProjects()).toEqual([]);
+  expect(await call(seat, "link_check_address", {})).toMatchObject({ ok: true, check: "ok" });
+  const directedId = "conversation_fixture_member_agent" as const;
+  const directed = capability(directedId, { memberId, workspaceId });
+  // Even named as the operator's own session, it holds only that member's project reach.
+  process.env.LLV_ROOT_CONVERSATION_ID = directedId;
+  const direct = async (body: object) => {
+    const answer = await fetch(new URL("/api/links/agent", listener.url), { method: "POST", headers: { "x-llv-spawn-capability": directed, "content-type": "application/json" }, body: JSON.stringify(body) });
+    return [answer.status, (await answer.json() as { code?: string }).code];
+  };
+  for (const body of [{ action: "check" }, { action: "share", clientRequestId: "directed-share" }, { action: "propose", clientRequestId: "directed-propose", address: work }]) {
+    expect(await direct(body)).toEqual([403, "not_permitted"]);
+  }
+  expect(sharedProjects()).toEqual([]);
+  expect(readProposals().filter((row) => row.status === "waiting")).toEqual([]);
 }, 90_000);

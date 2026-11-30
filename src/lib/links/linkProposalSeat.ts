@@ -53,8 +53,9 @@ export async function publishLinkProposalForm(proposal: LinkProposal, authorize:
   const round = await publishPrototype(form, null, { conversationId: proposal.source.conversationId }, proposal.source.project, undefined, authorize,
     new Set([view.confirmUrl!]));
   setProposalForm(proposal.id, round.id);
-  // The link travels to the operator's phone as every decision form does.
-  await postPrototypeReviewToTelegram(round);
+  // The link travels to the operator's phone as every decision form does. The
+  // form is published by now, so a failed post leaves the proposal standing.
+  await postPrototypeReviewToTelegram(round).catch(() => { console.warn("[linked installs] link form was not posted to Telegram"); });
   return round.id;
 }
 

@@ -3,6 +3,10 @@
  * a project's seat, or the operator's own session, checks this install's public
  * address, proposes a link and shares its project. A proposal only asks: the
  * grant stays with the operator of the other install, who confirms on its page.
+ *
+ * Links belong to the whole install. An agent a team member directs holds that
+ * member's project reach and is refused here, and on a team install sharing
+ * stays the owner's, as on `/api/links/shared`.
  */
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
@@ -15,6 +19,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { isStagingMode } from "@/lib/staging";
 import { refuseAnonymous, teamActor } from "@/lib/team";
 import { teamMode } from "@/lib/team/sessions";
+import { requestWorkspaceScope } from "@/lib/team/workspaceRoute";
 
 import { LinkError, projectLinkStates, syncPeer } from "./client";
 import { cancelProposal, listProposals, proposalView, startLinkProposal, type ProposalView } from "./linkProposals";
@@ -47,6 +52,7 @@ const MESSAGES: Record<string, string> = {
   "this-install-unset": "This install has no identity yet: its own state could not be read.",
   machine_unknown: "No linked machine has that name or install id.",
   form_refused: "The decision form could not be published; call again.",
+  owner_shares: "On a team install an owner shares a project with linked machines: ask the owner to turn it on in Linked installs, or propose a new link with this project, which the owner answers on its form.",
 };
 class Refusal extends Error { constructor(readonly code: string, readonly status = 409) { super(MESSAGES[code] ?? code); } }
 
@@ -54,6 +60,12 @@ export interface AgentLinksWorld extends PrototypeWorld { root(id: string): bool
 const production: AgentLinksWorld = { ...prototypeWorld,
   root: (id) => agentRegistry().mcpCallerSnapshot(id, [], process.env.LLV_ROOT_CONVERSATION_ID?.trim() || null).rootConversationId === id,
 };
+/** Whether the caller holds only a team member's project reach. An unreadable
+    or conflicting workspace authority counts as restricted. */
+function memberReach(request: NextRequest): boolean {
+  try { const scope = requestWorkspaceScope(request); return !!scope && !scope.owner; }
+  catch { return true; }
+}
 
 const machines = (project: string) => projectLinkStates().map((link) => ({ machine: link.label, id: link.id,
   state: link.state, project: link.projects.find((row) => row.key === project)?.state ?? "not-shared" }));
@@ -90,7 +102,7 @@ export async function agentLinksPOST(request: NextRequest, source: AgentLinksWor
     const authorize = () => {
       const current = source.caller(request);
       if (current.conversationId !== id || !current.project || canonicalProject(current.project) !== own || source.stage(id)
-        || (!source.root(id) && source.orchestrator(own) !== id)) throw new Refusal("not_permitted", 403);
+        || memberReach(request) || (!source.root(id) && source.orchestrator(own) !== id)) throw new Refusal("not_permitted", 403);
     };
     authorize();
     const named = (value: string | undefined) => {
@@ -107,6 +119,7 @@ export async function agentLinksPOST(request: NextRequest, source: AgentLinksWor
     }
     if (isStagingMode()) throw new Refusal("staging");
     if (input.action === "share") {
+      if (teamMode() === "team") throw new Refusal("owner_shares", 403);
       const project = named(input.project);
       if (!shareable(project)) throw new Refusal("cannot-share");
       const wanted = input.machine?.trim().toLowerCase();

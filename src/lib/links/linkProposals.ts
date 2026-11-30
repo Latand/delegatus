@@ -213,27 +213,36 @@ let polling: Promise<boolean> | null = null;
 /** One pass over every proposal; answers whether another pass is owed. */
 export function pollLinkProposals(ports: ProposalPorts = proposalPorts): Promise<boolean> {
   return polling ??= withViewerOperation("links.proposals", async () => {
-    if (!ports.ownsTraffic()) return false;
+    const owed = () => readProposals(ports.now()).some((row) => proposalOpen(row) || owesNotice(row, ports.now()));
+    // A release without the traffic collects nothing. It looks again later,
+    // because a cutover can read as unowned for a moment.
+    if (!ports.ownsTraffic()) return owed();
     for (const row of readProposals(ports.now()).filter(proposalOpen)) await advance(row, ports);
     for (const row of readProposals(ports.now()).filter((entry) => owesNotice(entry, ports.now()))) {
       if (await (await ports.seat()).settled(row)) transition(row.id, [row.status], { notified: true }, ports.now());
     }
-    return readProposals(ports.now()).some((row) => proposalOpen(row) || owesNotice(row, ports.now()));
+    return owed();
   }).finally(() => { polling = null; });
 }
 
 // Next compiles instrumentation and routes apart; they share one timer.
 const TIMER = Symbol.for("delegatus.link-proposals");
-type Controller = { timer?: ReturnType<typeof setTimeout> };
+type Controller = { timer?: ReturnType<typeof setTimeout>; due?: number };
 const host = globalThis as typeof globalThis & { [TIMER]?: Controller };
 
 export function ensureLinkProposalPoller(delay = PROPOSAL_POLL_MS): void {
   const controller = host[TIMER] ??= {};
-  if (controller.timer) return;
+  const due = Date.now() + delay;
+  // A sooner pass replaces a later one: a new proposal never waits out a notice retry.
+  if (controller.timer) {
+    if ((controller.due ?? 0) <= due) return;
+    clearTimeout(controller.timer);
+  }
+  controller.due = due;
   controller.timer = setTimeout(() => {
     controller.timer = undefined;
     // A confirmation is followed closely; a seat that cannot yet hear the outcome is tried far less often.
-    void pollLinkProposals().then((again) => { if (again) ensureLinkProposalPoller(readProposals().some(proposalOpen) ? PROPOSAL_POLL_MS : NOTICE_RETRY_MS); }).catch((error) => {
+    void pollLinkProposals().then((again) => { if (again) ensureLinkProposalPoller(viewerReleaseOwnsTraffic() && readProposals().some(proposalOpen) ? PROPOSAL_POLL_MS : NOTICE_RETRY_MS); }).catch((error) => {
       console.error("[linked installs] proposal poll failed", error instanceof Error ? error.name : "unknown");
       ensureLinkProposalPoller(NOTICE_RETRY_MS);
     });

@@ -144,6 +144,19 @@ test("on a team install a seat's proposal collects nothing until an owner choose
   resetTeamStoreForTests();
 });
 
+test("a release without the traffic collects nothing and still owes a later pass", async () => {
+  const row = { id: "held", url: "http://127.0.0.1:1", request: "a".repeat(32), verifier: "b".repeat(43), projects: [], source: { kind: "operator" },
+    status: "waiting", created: Date.now(), expires: Date.now() + 60_000, updated: Date.now() };
+  atomicWrite(path.join(path.dirname(linkFile("peers")), "proposals.json"), { v: 1, proposals: [row] });
+  let claims = 0;
+  const ports = { ...proposalPorts, ownsTraffic: () => false,
+    call: async () => { claims++; return { status: 200, body: { state: "pending" }, bytesRead: 0, bytesWritten: 0 }; } };
+  expect(await pollLinkProposals(ports)).toBe(true);
+  expect(claims).toBe(0);
+  expect(await pollLinkProposals({ ...ports, ownsTraffic: () => true })).toBe(true);
+  expect(claims).toBe(1);
+});
+
 test("a proxy configuration names only a safe host", () => {
   expect(snippetHost("https://board.example.test:8443")).toBe("board.example.test:8443");
   expect(snippetHost("board.example.test")).toBe("board.example.test");
