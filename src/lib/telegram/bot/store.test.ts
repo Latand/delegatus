@@ -59,6 +59,26 @@ test("poll-loop send claim retries a held SQLite writer asynchronously without b
   }
 });
 
+test("poll-loop refusal settlement retries a held SQLite writer without blocking its heartbeat", async () => {
+  expect(store.claimSend("team-sign-in", "heartbeat-failure", String(PRIVATE.id), NOW)).toMatchObject({ claimed: true });
+  const writer = new Database(filename, { strict: true });
+  writer.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+  let beats = 0;
+  const heartbeat = setInterval(() => { beats++; }, 2);
+  const failed = store.failSendAsync("team-sign-in", "heartbeat-failure", "rate_limited", []);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 35));
+    expect(beats).toBeGreaterThan(2);
+    writer.exec("COMMIT");
+    await failed;
+    expect(store.sendRow("team-sign-in", "heartbeat-failure")).toMatchObject({ state: "failed", errorCode: "rate_limited" });
+  } finally {
+    clearInterval(heartbeat);
+    if (writer.inTransaction) writer.exec("ROLLBACK");
+    writer.close();
+  }
+});
+
 test("message intake: chats appear from what the bot sees, texts, captions and media kinds are kept", () => {
   const applied = store.applyUpdates([
     update({ message: message(TEAM, 10, T0) }),

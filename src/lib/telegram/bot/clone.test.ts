@@ -88,6 +88,27 @@ test("a kicked receiving bot does not prevent an allowed private chat from using
   expect(sends.map(value => value.chat_id)).toEqual([Number(id)]);
   expect(bot.callsOf("sendMessage")).toHaveLength(0);
 });
+test("a local posting guard after selection never falls back to the Bot API", async () => {
+  const send = port.send;
+  port.send = (route, input, options) => {
+    service.setChat(String(group.id), "reports", false);
+    return send(route, input, options);
+  };
+  await expect(service.send({ conversationId: null, clientRequestId: "local-guard", chat: "reports", text: "Fixture" }))
+    .rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(sends).toHaveLength(0);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
+test("a kicked private receiving bot is ineligible for fallback after a clone refusal", async () => {
+  const id = "700000104";
+  store.recordLookedUpChat({ id: Number(id), type: "private" }, "kicked", new Date(now));
+  service.setChat(id, "fixture-kicked-refusal", true);
+  answer = () => ({ status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } });
+  await expect(service.send({ conversationId: null, clientRequestId: "kicked-refusal", chat: "fixture-kicked-refusal", text: "Fixture" }))
+    .rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
 afterEach(async () => { store.close(); await service.remove(); await server.close(); });
 afterAll(() => { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior;
   fs.rmSync(root, { recursive: true, force: true }); });
@@ -154,13 +175,15 @@ test("pairing-only clone discovery, allowlisting and idempotent send work withou
   expect(calls).toEqual([]);
   expect(fs.existsSync(telegramBotTokenPath())).toBe(false);
 });
-test("unused-key refusal records the clone before bot fallback", async () => {
-  answer = () => ({ status: 409, body: { error: { code: "clone_not_in_chat" } } });
+test("Relay destination refusal reaches status before bot fallback", async () => {
+  answer = () => ({ status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } });
   bot.handlers.sendMessage = () => {
-    expect(store.sendRow("text:fixture-writer", "fixture-send")?.attempts[0]?.code).toBe("bot_not_in_chat");
+    expect(store.sendRow("text:fixture-writer", "fixture-send")?.attempts[0]?.code).toBe("chat_not_allowed");
+    expect(service.listChats().chats.find(chat => chat.alias === "reports")?.lastDelivery)
+      .toMatchObject({ state: "refused", refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed", reason: expect.stringContaining("reports") }] });
     return ok({ message_id: 201, date: Math.floor(now / 1000) });
   };
-  expect(await send()).toMatchObject({ messageIds: [201], refusals: [{ bot: { name: "Report clone" }, code: "bot_not_in_chat" }] });
+  expect(await send()).toMatchObject({ messageIds: [201], refusals: [{ bot: { name: "Report clone" }, code: "chat_not_allowed" }] });
   expect(sends).toHaveLength(1); expect(bot.callsOf("sendMessage")).toHaveLength(1);
 });
 test("cache persistence failure after clone_not_in_chat still falls back and settles the claim once", async () => {
@@ -406,6 +429,6 @@ test("allowlist and authority changes during lookup or HTTP preparation prevent 
   port.route = original; service.setChat(String(group.id), "reports", true);
   const originalSend = port.send;
   port.send = (r, input, options) => { relay.paused = true; return originalSend(r, input, options); };
-  expect(await send("paused-before-emission")).toMatchObject({ messageIds: [201] });
-  expect(sends).toHaveLength(0); expect(bot.callsOf("sendMessage")).toHaveLength(1);
+  await expect(send("paused-before-emission")).rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(sends).toHaveLength(0); expect(bot.callsOf("sendMessage")).toHaveLength(0);
 });

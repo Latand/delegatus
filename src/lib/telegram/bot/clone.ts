@@ -113,7 +113,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
         if (receipt.kind !== "sent") {
           if (messages.length) return { ok: false as const, kind: "network_failed" as const, status: null,
             description: null, migrateToChatId: null, retryAfterSeconds: receipt.kind === "refused" ? receipt.retryAfterSeconds ?? null : null,
-            classified: { code: "send_uncertain" as const, fallback: false } };
+            classified: { code: "send_uncertain" as const, fallback: false }, confirmedMessages: messages };
           if (receipt.kind === "refused" && receipt.invalidate) port.invalidate(route, receipt.invalidate);
           return { ok: false as const, kind: receipt.kind === "uncertain" ? "network_failed" as const : "http" as const,
             status: null, description: null, migrateToChatId: null, retryAfterSeconds: receipt.kind === "refused" ? receipt.retryAfterSeconds ?? null : null,

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
+import { Database } from "bun:sqlite";
 import { fileConfirmationReason } from "./fileConfirmationContract";
 import { officeParts, officeZip } from "./officeDocuments.fixture";
 
@@ -12,6 +13,7 @@ const OLD_STATE = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = path.join(SANDBOX, "state");
 
 const { TelegramBotError, TelegramBotService, productionTelegramBotDependencies, splitMessageText } = await import("./service");
+type TelegramBotDependencies = import("./service").TelegramBotDependencies;
 const { FakeBotTransport, fakeBotToken, ok, refused, unreachable } = await import("./fakeTransport");
 const { createBotApiTransport, telegramBotTokenPath } = await import("./transport");
 const { statePath } = await import("@/lib/configDir");
@@ -46,7 +48,7 @@ function me(overrides: Record<string, unknown> = {}) {
   return ok({ id: BOT_ID, is_bot: true, first_name: "Report Bot", username: "report_test_bot", can_join_groups: true, can_read_all_group_messages: false, ...overrides });
 }
 
-function newService() {
+function newService(overrides: Partial<TelegramBotDependencies> = {}) {
   return new TelegramBotService({
     ...productionTelegramBotDependencies(),
     clones: undefined,
@@ -59,6 +61,7 @@ function newService() {
     sleep: async (ms) => { sleeps.push(ms); },
     conversationTitle: (id) => (id === "conversation_writer" ? "Weekly report writer" : null),
     documentEnvironment: () => ({ home: HOME, stateDir: process.env.LLV_STATE_DIR! }),
+    ...overrides,
   });
 }
 
@@ -128,6 +131,40 @@ test("connect requires a bot, stores the token owner-only, and never returns it"
   const serialized = JSON.stringify(status) + JSON.stringify(service.listChats());
   expect(serialized).not.toContain(TOKEN_TAIL);
   expect(serialized).not.toContain(String(BOT_ID));
+});
+
+test("poll-loop sign-in refusal settles asynchronously while SQLite is busy", async () => {
+  service = newService({ signInHook: () => "Sign-in refused" });
+  transport.script("getMe", me());
+  await service.connect(TOKEN);
+  await service.stopPoller();
+  const privateChat = { id: 700000606, type: "private", first_name: "Person" };
+  transport.script("getUpdates", ok([{
+    update_id: 1,
+    message: { message_id: 1, date: T0 + 1, chat: privateChat, from: SENDER, text: "/start fixture-code" },
+  }]));
+
+  let writer: Database | null = null;
+  let releaseTimer: ReturnType<typeof setTimeout> | null = null;
+  transport.handlers.sendMessage = () => {
+    writer = new Database(statePath("telegram", "bot.sqlite"), { strict: true });
+    writer.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+    releaseTimer = setTimeout(() => writer?.exec("COMMIT"), 60);
+    return refused(429, "temporary refusal", { retryAfterSeconds: 1 });
+  };
+
+  let beats = 0;
+  const heartbeat = setInterval(() => { beats++; }, 2);
+  try {
+    expect(await service.pollOnce(new AbortController().signal)).toEqual({ next: "continue", delayMs: 0 });
+    expect(beats).toBeGreaterThan(2);
+    expect(transport.callsOf("sendMessage")).toHaveLength(1);
+  } finally {
+    clearInterval(heartbeat);
+    if (releaseTimer) clearTimeout(releaseTimer);
+    if (writer?.inTransaction) writer.exec("ROLLBACK");
+    writer?.close();
+  }
 });
 
 test("a webhook set elsewhere is never deleted: the bot connects, posts, and says reading is blocked", async () => {

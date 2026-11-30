@@ -104,7 +104,8 @@ test("a successful fallback keeps the clone refusal destination and reason visib
   } });
   const html = chatPage(connected({ chats: [fallback] }));
   expect(html).toContain('data-telegram-delivery="clone-refused-fallback"');
-  expect(html).toContain("Agents may not post in that chat");
+  expect(html).toContain("team-reports: destination is not on the approved list");
+  expect(html).not.toContain("Agents may not post in that chat");
   expect(html).toContain("fallback sender delivered the message");
 });
 

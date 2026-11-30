@@ -95,6 +95,7 @@ export function useChatPosting(chat: TelegramBotChatView, onSave: (chatId: strin
 
 /** Why a bot could not post: the chat row's words for a stored refusal. */
 export function telegramRefusalLabel(t: TFunction, chat: TelegramBotChatView, refusal: TelegramBotRefusal): string {
+  if (refusal.clone) return refusal.reason;
   const bot = chat.bots?.find(bot => bot.username === refusal.bot.username);
   return bot?.status === "kicked" ? t("telegram.bot.removedFromChat")
     : refusal.code === "bot_not_in_chat" ? t("telegram.bot.notInChat")

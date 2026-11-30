@@ -41,6 +41,7 @@ let pdf: string, photo: string, descriptors: number, rightsReads: number;
 let relayRequests: Array<string | undefined>;
 let confirmationSequence: number;
 let advertised: boolean, limitsPresent: boolean;
+let targetCatalog: ReturnType<typeof cloneTargets>;
 let beforeReply: (() => Promise<void>) | null;
 let onUploadDisconnect: (() => void) | null;
 beforeEach(async () => {
@@ -50,6 +51,7 @@ beforeEach(async () => {
   onUploadDisconnect = null;
   advertised = true;
   limitsPresent = true;
+  targetCatalog = cloneTargets();
   const home = path.join(root, String(++sequence), "home"), state = path.join(root, String(sequence), "state"); process.env.LLV_STATE_DIR = state;
   answer = () => ({ body: { ...cloneReceipt(100 + sends.length), message_ids: [100 + sends.length] } });
   server = await startTestRelay(async (req, body) => {
@@ -60,7 +62,7 @@ beforeEach(async () => {
       return { body: { ...descriptor, features: advertised ? ["clone_send_methods"] : [], limits: limitsPresent ? descriptor.limits : relay.limits } };
     }
     if (req.url!.includes("include=rights")) { rightsReads++; return { body: { chats: [{ chat_id: group.id, send_rights: rights }], next_cursor: null } }; }
-    if (req.url!.includes("include=chats")) return { body: cloneTargets() };
+    if (req.url!.includes("include=chats")) return { body: targetCatalog };
     if (!req.url!.endsWith("/send")) throw new Error("unexpected route");
     const decoded = Buffer.isBuffer(body) ? await decodeCloneMultipart(req.headers, body) : { input: body as Record<string, unknown>, files: new Map<string, File>() };
     if (Buffer.isBuffer(body)) expect(Number(req.headers["content-length"])).toBe(body.length);
@@ -83,6 +85,7 @@ beforeEach(async () => {
   directory = new CloneDirectory({ file: path.join(state, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     confirmationSender: chat => directory.confirmationSender(chat),
+    privateRefusal: () => directory.privateRefusal(),
     discoverChats: () => directory.discoverChats(),
     invalidate: (r, kind) => directory.invalidate(r, kind),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 500,
@@ -469,6 +472,88 @@ test("a cold directory with multiple possible clone senders requires coverage be
     .toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
   expect(sends).toHaveLength(1);
 });
+test("an approved file waits for a clone when a cold directory has multiple senders", async () => {
+  const id = "700000105";
+  store.recordLookedUpChat({ id: Number(id), type: "private" }, null, new Date(now));
+  service.setChat(id, "ambiguous-private", true);
+  relay.targets.push({ ...relay.targets[0]!, id: "second-clone" });
+  targetCatalog.targets.push({ ...targetCatalog.targets[0]!, target_id: "second-clone", name: "Second clone" });
+  directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR!, "cold-clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
+  const outside = path.join(path.dirname(path.dirname(pdf)), "ambiguous.pdf"); fs.copyFileSync(pdf, outside);
+  const input = { ...common("ambiguous-confirmation"), chat: "ambiguous-private", topicId: undefined, document: { path: outside } };
+  await expect(service.sendDocument(input)).rejects.toMatchObject({ code: "document_outside_roots", message: expect.stringContaining("Refresh the chat's sender") });
+  expect(confirmationSequence).toBe(0);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
+  expect(sends).toHaveLength(0);
+  await service.discoverCloneChats();
+  const confirmationId = "clone-methods-confirmation-1";
+  await expect(service.sendDocument(input)).rejects.toMatchObject({ extra: { confirmation: { id: confirmationId } } });
+  const confirmation = service.fileConfirmation(confirmationId);
+  expect(await service.decideFileConfirmation(confirmationId, confirmation.digest, true, () => {}))
+    .toMatchObject({ sentBy: { name: "Report clone" } });
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
+  expect(sends).toHaveLength(1);
+});
+
+test("a rate-limited review resumes only the original clone and exact part plan", async () => {
+  const id = "700000106";
+  store.recordLookedUpChat({ id: Number(id), type: "private" }, null, new Date(now));
+  service.setChat(id, "review-private", true);
+  relay.targets.push({ ...relay.targets[0]!, id: "second-clone" });
+  targetCatalog.targets.push({ ...targetCatalog.targets[0]!, target_id: "second-clone", name: "Second clone" });
+  await directory.refresh(relay);
+  const parts = ["Part one", "Part two"].map(markdown => ({ markdown, plainText: markdown, images: [] as Array<{ id: string; blob: Blob }> }));
+  const sendReview = (messages = parts) => (service as unknown as { sendRich(input: unknown): Promise<unknown> }).sendRich({
+    clientRequestId: "paused-review", chat: "review-private", message: messages[0], parts: messages,
+  });
+  answer = () => sends.length === 2 ? { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } }
+    : { body: cloneReceipt(100 + sends.length) };
+  await expect(sendReview()).rejects.toMatchObject({ code: "rate_limited", extra: { sentMessageIds: [101] } });
+  targetCatalog.targets.reverse();
+  await directory.refresh(relay);
+  await expect(sendReview([parts[0]!, { ...parts[1]!, markdown: "Changed part" }])).rejects.toMatchObject({ code: "send_uncertain" });
+  expect(sends).toHaveLength(2);
+  answer = () => ({ body: cloneReceipt(103) });
+  await expect(sendReview()).resolves.toMatchObject({ messageIds: [101, 103] });
+  expect(relayRequests.filter(url => url?.includes("/send")).every(url => url?.includes("fixture-clone"))).toBe(true);
+  expect(sends[2]!.input.chat_id).toBe(Number(id));
+});
+test("an uncertain later album item retains the confirmed photo for replies", async () => {
+  answer = () => sends.length === 1 ? { body: cloneReceipt(101) }
+    : { status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } };
+  await expect(media("partial-album", true)).rejects.toMatchObject({ code: "send_uncertain" });
+  const row = store.sendRow("media:fixture-writer", "partial-album");
+  expect(row).toMatchObject({ state: "pending", messageIds: [101] });
+  expect(store.sentMessages(String(group.id), [101])).toEqual([{ messageId: 101, date: Math.floor(Date.parse("2026-10-20T12:00:00Z") / 1000),
+    text: "Fixture photo", replyToMessageId: 17, topicId: 12 }]);
+  expect(sends).toHaveLength(2);
+  expect(bot.callsOf("sendPhoto")).toHaveLength(0);
+});
+test.each(["photo", "document"] as const)("an uncertain %s replay keeps its original client key", async kind => {
+  answer = () => ({ status: 503, body: { error: { code: "telegram_unavailable" } } });
+  const request = () => kind === "photo" ? media("uncertain-file") : document("uncertain-file");
+  await expect(request()).rejects.toMatchObject({ code: "send_uncertain" });
+  const attemptedKeys = sends.map(send => send.input.client_key);
+  const beforeReplay = sends.length;
+  let retained: { message?: string; code?: string } = {};
+  try { await request(); } catch (error) { retained = error as typeof retained; }
+  expect(retained.code).toBe("send_uncertain");
+  expect(retained.message).toContain("keep the same clientRequestId");
+  expect(retained.message).not.toContain("use a new clientRequestId");
+  expect(sends).toHaveLength(beforeReplay);
+  expect(new Set(attemptedKeys).size).toBe(1);
+});
+
+test("a destination migrated during a clone request cannot use stale numeric permission for fallback", async () => {
+  answer = () => ({ status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } });
+  beforeReply = async () => store.migrateChat(String(group.id), "-1000000000888");
+  await expect(service.send({ ...common("migrated-during-clone"), text: "Fixture" }))
+    .rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+  expect(store.chat(String(group.id))).toBeNull();
+  expect(store.chat("-1000000000888")).toMatchObject({ alias: "reports", postAllowed: true });
+});
 test("cold text routing refuses a clone's explicit send denial without a bot fallback", async () => {
   rights = cloneMethodRights({ can_send_messages: false });
   await expect(service.send({ ...common("denied-clone-text"), text: "Fixture text" })).rejects.toMatchObject({ code: "chat_not_allowed" });
@@ -649,10 +734,12 @@ test.each(["pairing", "descriptor", "limits"] as const)("feature absent in %s re
   expect(sends.at(-1)!.raw).toBeNull();
   expect(descriptors).toBe(1); expect(rightsReads).toBe(source === "pairing" ? 1 : 0);
 });
-test("allowlist, assignment, pairing and expired rights are rechecked before emission", async () => {
+test("local pairing invalidation before emission cannot trigger bot fallback", async () => {
   const send = port.send;
   port.send = async (r, input, options) => { relay.paused = true; return send(r, input, options); };
-  expect(await document("paused")).toMatchObject({ sentBy: { name: "Fixture bot" } });
+  await expect(document("paused")).rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(sends).toHaveLength(0);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
   relay.paused = false; port.send = send;
   const route = port.route;
   port.route = async chat => { const result = await route(chat); service.setChat(chat, "reports", false); return result; };

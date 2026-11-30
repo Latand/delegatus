@@ -111,12 +111,16 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
           break;
         } catch (error) {
           if (authorityRefused) {
-            outcome = unresolvedAttempt ? { kind: "uncertain" } : { kind: "refused", code: "chat_not_allowed", fallback: true };
+            // Local authority checks say nothing about whether Relay admitted
+            // the destination. They can stop dispatch, never authorize fallback.
+            outcome = unresolvedAttempt ? { kind: "uncertain" } : { kind: "refused", code: "chat_not_allowed", fallback: false };
             break;
           }
           // No exception text, body or arbitrary relay code leaves this boundary.
           const classified = classifyCloneFailure(error, !!options.payload);
-          const provenUnused = error instanceof ExternalRelayError && (error.payload as { error?: { key_state?: unknown } } | undefined)?.error?.key_state === "unused";
+          const provenUnused = error instanceof ExternalRelayError
+            && (error.payload as { error?: { key_state?: unknown } } | undefined)?.error?.key_state === "unused"
+            && !(error.status === 401 && error.code === "unauthorized");
           if (classified) { outcome = unresolvedAttempt && !provenUnused && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified; break; }
           unresolvedAttempt = true;
           if (error instanceof ExternalRelayError && error.status === 409 && error.code === "send_in_progress")
