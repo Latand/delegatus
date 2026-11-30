@@ -1698,6 +1698,8 @@
 .kb .card .history summary .hl { white-space: nowrap; font-weight: 700; color: var(--color-secondary); }
 .kb .card .history summary .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kb .card.shelf .history summary .lbl { display: none; }
+/* The head of a past-attempts or elsewhere list is a count the operator reads; in a narrow shelf «Conversations outside this board · 1» ran past the card and lost its number, so it wraps there. */
+.kb :is(.board.narrow, .board.scroll) .column:not(.reading, .wide, .agent) .card.shelf .history summary .hl { min-width: 0; white-space: normal; }
 .kb .card .history .hnote { margin: 2px 0 2px 16px; font-size: var(--text-label); color: var(--color-muted); }
 .kb .card .history ul { margin: 0; padding: 0 0 0 4px; list-style: none; display: flex; flex-direction: column; gap: 3px; border-left: 2px solid var(--border-default); margin-left: 4px; padding-left: 10px; }
 .kb .card .history li { font-size: var(--text-label); color: var(--color-secondary); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }

@@ -90,7 +90,7 @@
  * each beside Delegatus's own processes. The rail footer and its open panel at
  * 1280 × 800 in en and uk, light and dark, and the phone's projects sheet with
  * the footer at its foot and the panel open at 390 × 844. It requires the
- * Delegatus line in the footer, the stale mark and banner only on the stale
+ * Delegatus line in the phone's footer, a CPU load row after RAM whose text is whole, the stale mark and banner only on the stale
  * table, the stale text still in the frame with the list scrolled to its end
  * and a stale tag on every row, a Delegatus section with every process and no
  * control in it, the panel inside the viewport with nothing overflowing
@@ -5859,7 +5859,8 @@ function writeResourcesFixture(stale: boolean): number {
     { pid: 894_409, role: "worker", name: "telegram-mcp-server", rssBytes: 52 * MIB, swapBytes: 0, procCount: 1 },
   ];
   const fixture = {
-    system: { ramTotal: 32 * GIB, ramAvailable: 2.8 * GIB, swapTotal: 40 * GIB, swapUsed: 17 * GIB, capturedAt: iso(0) },
+    /* A load past the core count: the CPU row's red state, beside RAM. */
+    system: { ramTotal: 32 * GIB, ramAvailable: 2.8 * GIB, swapTotal: 40 * GIB, swapUsed: 17 * GIB, loadAverage: 26.4, cpuCores: 24, capturedAt: iso(0) },
     sessions: [
       host(1, "orchestrator · You are the viewer's built-in Manager for the harbor backlog", "orchestrator", null, "gpt-6-astra", 375 * MIB, 1_000 * MIB, { seat: true }),
       host(2, "Antispam tier 1: check a cheaper model against the labelled set", "builder", "jev-eval", "gpt-6-astra", 1.1 * GIB, 0, { turnBusy: true, activity: "live" }),
@@ -5897,10 +5898,31 @@ function readResources() {
       return element.scrollWidth > element.clientWidth + 1 && element.clientWidth > 0;
     })
     .map((element) => `${element.tagName.toLowerCase()}.${String(element.className).slice(0, 60)}`);
+  /* The CPU row beside RAM, measured from its text ranges: each glyph box must
+     sit inside the footer, the viewport and every clipping ancestor. */
+  const cpuLabel = [...(footer?.querySelectorAll("span") ?? [])].find((element) => element.children.length === 0 && element.textContent === "CPU") ?? null;
+  const cpuRow = cpuLabel?.parentElement ?? null;
+  const cpuClipped = (() => {
+    if (!cpuRow) return null;
+    const range = document.createRange();
+    range.selectNodeContents(cpuRow);
+    const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0);
+    const bounds = [{ left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight }];
+    for (let element: Element | null = cpuRow; element; element = element.parentElement) {
+      const style = getComputedStyle(element);
+      if (style.overflowX !== "visible" || style.overflowY !== "visible") bounds.push(element.getBoundingClientRect());
+    }
+    const truncated = [...cpuRow.querySelectorAll("span")].some((element) => element.scrollWidth > element.clientWidth + 1 && element.clientWidth > 0 && element.children.length === 0);
+    return truncated || rects.length === 0 || rects.some((rect) => bounds.some((bound) => rect.left < bound.left - 0.5 || rect.right > bound.right + 0.5 || rect.top < bound.top - 0.5 || rect.bottom > bound.bottom + 0.5));
+  })();
+  const rowOrder = footer?.textContent ?? "";
   return {
     viewport: { w: window.innerWidth, h: window.innerHeight },
     pageOverflowX: document.documentElement.scrollWidth - window.innerWidth,
     footer: box(footer),
+    cpuText: cpuRow?.textContent ?? null,
+    cpuClipped,
+    cpuAfterRam: rowOrder.indexOf("RAM") >= 0 && rowOrder.indexOf("RAM") < rowOrder.indexOf("CPU"),
     footerButton: box(footer?.querySelector("button[aria-expanded]") ?? null),
     viewerLine: footer?.querySelector('[data-testid="resources-viewer-line"]')?.textContent ?? null,
     staleDot: Boolean(footer?.querySelector('[data-testid="resources-stale-dot"]')),
@@ -5956,6 +5978,9 @@ async function resourcesMain(): Promise<void> {
       method: "PUT", headers: { "content-type": "application/json", origin: baseUrl }, body: JSON.stringify({ dismissed: true }),
     });
     must(dismissed.ok, `dismissing the setup guide answered ${dismissed.status}`);
+    /* The first-run telemetry notice sits over the footer and takes the click that opens the panel. */
+    const telemetry = await fetch(`${baseUrl}/api/telemetry`, { method: "PUT", headers: { "content-type": "application/json", origin: baseUrl }, body: JSON.stringify({ enabled: false, noticeDismissed: true }) });
+    must(telemetry.ok, `dismissing the telemetry notice answered ${telemetry.status}`);
     browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage"], ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
     const shots = [
       ...(["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((colorScheme) => ({ phone: false, lang, colorScheme, stale: true }))),
@@ -5963,10 +5988,14 @@ async function resourcesMain(): Promise<void> {
       { phone: true, lang: "en" as const, colorScheme: "light" as const, stale: true },
       { phone: true, lang: "en" as const, colorScheme: "dark" as const, stale: true },
       { phone: true, lang: "uk" as const, colorScheme: "light" as const, stale: true },
+      { phone: true, lang: "uk" as const, colorScheme: "dark" as const, stale: true },
       { phone: true, lang: "en" as const, colorScheme: "light" as const, stale: false },
     ];
     for (const shot of shots) {
       processCount = writeResourcesFixture(shot.stale);
+      /* The language is the operator's setting on the server, which the page adopts on load. */
+      const localeWrite = await fetch(`${baseUrl}/api/operator/settings`, { method: "PUT", headers: { "content-type": "application/json", origin: baseUrl }, body: JSON.stringify({ locale: shot.lang, source: "chosen" }) });
+      must(localeWrite.ok, `writing the ${shot.lang} locale answered ${localeWrite.status}`);
       const tag = `${shot.phone ? "phone" : "desktop"}-${shot.lang}-${shot.colorScheme}-${shot.stale ? "stale" : "current"}`;
       const context = await browser.newContext(shot.phone
         ? { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme: shot.colorScheme, reducedMotion: "reduce" }
@@ -5984,8 +6013,14 @@ async function resourcesMain(): Promise<void> {
       await page.waitForTimeout(400);
       const closed = await page.evaluate(readResources);
       must(closed.footer !== null, `${tag}: the resources footer did not render`);
-      must(Boolean(closed.viewerLine?.includes("Delegatus") && /GiB|MiB/.test(closed.viewerLine)), `${tag}: the footer's Delegatus line reads «${closed.viewerLine}»`);
+      /* The desktop rail opens in its line density, which keeps the Delegatus line behind "All windows";
+         the phone's sheet draws the full block with it. The open panel's Delegatus section is checked below. */
+      if (shot.phone) must(Boolean(closed.viewerLine?.includes("Delegatus") && /GiB|MiB/.test(closed.viewerLine)), `${tag}: the footer's Delegatus line reads «${closed.viewerLine}»`);
       must(closed.staleDot === shot.stale, `${tag}: stale mark ${closed.staleDot} on a ${shot.stale ? "stale" : "current"} table`);
+      const cpuValue = shot.lang === "uk" ? "навантаження 26.4 / 24" : "load 26.4 / 24";
+      must(Boolean(closed.cpuText?.includes(cpuValue)), `${tag}: the footer's CPU row reads «${closed.cpuText}»`);
+      must(closed.cpuAfterRam, `${tag}: the CPU row is not drawn after RAM`);
+      must(closed.cpuClipped === false, `${tag}: the CPU row's text is cut (${closed.cpuClipped})`);
       if (shot.phone) must((closed.footerButton?.h ?? 0) >= 44, `${tag}: the footer target is ${closed.footerButton?.h}px tall`);
       if (closed.footer) {
         const pad = 8;

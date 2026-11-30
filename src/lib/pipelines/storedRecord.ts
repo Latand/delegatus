@@ -1077,6 +1077,7 @@ function isPipelineShape(value: unknown): value is Pipeline {
     typeof pipeline.project === "string" &&
     typeof pipeline.repoDir === "string" &&
     typeof pipeline.worktreeDir === "string" &&
+    (pipeline.checkoutVerified === undefined || pipeline.checkoutVerified === true) &&
     typeof pipeline.branch === "string" &&
     typeof pipeline.baseBranch === "string" &&
     typeof pipeline.baseRef === "string" &&
