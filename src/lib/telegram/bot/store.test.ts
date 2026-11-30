@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Database } from "bun:sqlite";
 
 import { TelegramBotStore, type TgMessage, type TgUpdate } from "./store";
 
@@ -38,6 +39,24 @@ function update(fields: Omit<TgUpdate, "update_id">): TgUpdate {
 
 test("the store file is owner-only before SQLite writes to it", () => {
   expect(fs.statSync(filename).mode & 0o777).toBe(0o600);
+});
+
+test("poll-loop send claim retries a held SQLite writer asynchronously without blocking its heartbeat", async () => {
+  const writer = new Database(filename, { strict: true });
+  writer.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+  let beats = 0;
+  const heartbeat = setInterval(() => { beats++; }, 2);
+  const claim = store.claimSendAsync("team-sign-in", "heartbeat-claim", String(PRIVATE.id), NOW);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 35));
+    expect(beats).toBeGreaterThan(2);
+    writer.exec("COMMIT");
+    expect(await claim).toBe(true);
+  } finally {
+    clearInterval(heartbeat);
+    if (writer.inTransaction) writer.exec("ROLLBACK");
+    writer.close();
+  }
 });
 
 test("message intake: chats appear from what the bot sees, texts, captions and media kinds are kept", () => {

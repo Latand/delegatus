@@ -53,18 +53,19 @@ export async function resolveOwnerOutboundContext(request: ExternalRelayRequest,
   // An explicit parent fixes the sender. For an unthreaded turn use its most
   // recent mapped self message, keeping an older bot receipt independently usable.
   const anchorReference = (explicit ?? references.at(-1)!.reference);
-  const botId = anchorReference.senderId ?? ports.botId();
-  if (!botId) return null;
-  const mappedToSender = (reference: PublishedRelayReference) => reference.senderId === anchorReference.senderId;
+  const mappedToSender = (reference: PublishedRelayReference) => reference.senderId === undefined
+    ? anchorReference.senderId === undefined : reference.senderId === anchorReference.senderId;
   const before = Math.floor(Date.parse(trigger.sent_at) / 1000);
-  const rows = (await ports.messages(botId, scope.chatId, scope.topicId!, before, explicit?.messageId)).filter(m =>
-    samePublicationTarget(m.target, { relayId: relay.id, apiBase: relay.api_base, targetId: request.target_id, ownerId: relay.owner.id }));
-  // Prove this bot actually owns an anchor; two bots may reuse message ids.
-  if (!rows.some(m => references.some(({ reference: r }) => mappedToSender(r) && r.messageId === m.messageId))) {
-    const anchor = await ports.messages(botId, scope.chatId, scope.topicId!, before, anchorReference.messageId);
-    if (!anchor.some(m => m.messageId === anchorReference.messageId && m.botId === botId && m.chatId === scope.chatId && m.topicId === scope.topicId
-      && samePublicationTarget(m.target, { relayId: relay.id, apiBase: relay.api_base, targetId: request.target_id, ownerId: relay.owner.id }))) return null;
-  }
+  const identities = anchorReference.senderId ? [anchorReference.senderId] : [...new Set([cloneId, ports.botId()].filter((id): id is string => !!id))];
+  const targetMatches = (m: OutboundMessage) => m.chatId === scope.chatId && m.topicId === scope.topicId
+    && samePublicationTarget(m.target, { relayId: relay.id, apiBase: relay.api_base, targetId: request.target_id, ownerId: relay.owner.id });
+  const matches = await Promise.all(identities.map(async id => ({ id, rows: (await ports.messages(id, scope.chatId, scope.topicId!, before, explicit?.messageId)).filter(targetMatches) })));
+  const owners = matches.filter(candidate => candidate.rows.some(m => references.some(({ reference: r }) => mappedToSender(r) && r.messageId === m.messageId)));
+  // Legacy receipts omit senderId. Resolve them only when the exact target,
+  // chat, topic and message identify one stored sender unambiguously.
+  if (owners.length !== 1) return null;
+  const botId = owners[0]!.id;
+  const rows = owners[0]!.rows;
   const previousOwner = request.input.conversation.filter(m => m.id !== trigger.id && !m.author.self
     && m.author.key === trigger.author.key && Date.parse(m.sent_at) < Date.parse(trigger.sent_at))
     .reduce((latest, m) => Math.max(latest, Math.floor(Date.parse(m.sent_at) / 1000)), -Infinity);

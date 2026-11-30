@@ -66,7 +66,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
       if (upload && upload.byteLength > route.send!.limits.max_body_bytes) return {
         ok: false, kind: "http", status: null, description: "The multipart upload exceeds the clone relay's request size limit.",
         migrateToChatId: null, retryAfterSeconds: null,
-        classified: { code: "document_too_large", fallback: !route.privateChat } };
+        classified: { code: "document_too_large", fallback: false } };
       for (const file of payload.files) {
         const maxPixels = route.send!.limits.files[file.kind]?.max_pixels;
         if (maxPixels) {
@@ -75,11 +75,56 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
           try { const metadata = await sharp(Buffer.from(await file.blob.arrayBuffer())).metadata(); pixels = (metadata.width ?? Infinity) * (metadata.height ?? Infinity); } catch { /* Refuse unreadable dimensions. */ }
           if (pixels > maxPixels) return { ok: false, kind: "http", status: null,
             description: `The ${file.kind} attachment exceeds the clone relay's pixel limit or its dimensions could not be read.`, migrateToChatId: null, retryAfterSeconds: null,
-            classified: { code: "photo_invalid", fallback: !route.privateChat } };
+            classified: { code: "photo_invalid", fallback: false } };
         }
       }
     }
     const input = payload?.input ?? common;
+    if (method === "sendMediaGroup" && payload && route.send) {
+      // A grouped Telegram receipt has ids but only one opaque Relay key. Send
+      // each item with its own stable key so every returned id can be correlated.
+      if (!route.send.limits.methods.includes("sendPhoto")) return { ok: false as const, kind: "http" as const,
+        status: null, description: "The clone does not advertise individually referenceable photo sends.",
+        migrateToChatId: null, retryAfterSeconds: null, classified: { code: "clone_files_unsupported" as const, fallback: false } };
+      const media = input.media as Array<{ type: string; media: string; caption?: string; parse_mode?: "HTML" | null }>;
+      const messages: Array<{ message_id: number; date: number; chat: { id: number }; message_thread_id?: number }> = [];
+      for (const [index, item] of media.entries()) {
+        const name = item.media.slice("attach://".length);
+        const file = payload.files.find(candidate => candidate.name === name);
+        if (!file) return { ok: false as const, kind: "http" as const, status: null,
+          description: "The clone media attachment changed before dispatch.", migrateToChatId: null, retryAfterSeconds: null,
+          classified: { code: "bad_request" as const, fallback: false } };
+        const sendMethod = ({ photo: "sendPhoto", video: "sendVideo", document: "sendDocument", audio: "sendAudio" } as Record<string, string>)[item.type]!;
+        const part = (options?.partIndex ?? 0) * 10 + index;
+        const itemKey = cloneClientKey(route.relay.id, caller, key, part);
+        const itemCommon = { ...common, client_key: itemKey };
+        const itemParams = { chat_id: params.chat_id, [item.type]: file.blob,
+          ...(item.caption === undefined ? {} : { caption: item.caption }), ...(item.parse_mode === undefined ? {} : { parse_mode: item.parse_mode }),
+          ...(params.reply_parameters === undefined ? {} : { reply_parameters: params.reply_parameters }),
+          ...(params.message_thread_id === undefined ? {} : { message_thread_id: params.message_thread_id }),
+          ...(params.disable_notification === undefined ? {} : { disable_notification: params.disable_notification }) };
+        const itemPayload = cloneMethodPayload(sendMethod, itemParams, itemCommon, route.send.limits, route.send.rights, route.privateChat);
+        if ("reason" in itemPayload) return { ok: false as const, kind: "http" as const, status: null,
+          description: "The clone no longer supports this media item.", migrateToChatId: null, retryAfterSeconds: null,
+          classified: { code: "clone_files_unsupported" as const, fallback: false } };
+        await persistKey?.(itemCommon, part);
+        const receipt = await port.send(route, itemCommon, { signal: options?.signal, partIndex: part, payload: itemPayload,
+          beforeSend: async () => { await authorize(); if (!port.valid(route, String(params.chat_id))) throw new TelegramBotError("chat_not_allowed", "clone coverage changed"); } });
+        if (receipt.kind !== "sent") {
+          if (messages.length) return { ok: false as const, kind: "network_failed" as const, status: null,
+            description: null, migrateToChatId: null, retryAfterSeconds: receipt.kind === "refused" ? receipt.retryAfterSeconds ?? null : null,
+            classified: { code: "send_uncertain" as const, fallback: false } };
+          if (receipt.kind === "refused" && receipt.invalidate) port.invalidate(route, receipt.invalidate);
+          return { ok: false as const, kind: receipt.kind === "uncertain" ? "network_failed" as const : "http" as const,
+            status: null, description: null, migrateToChatId: null, retryAfterSeconds: receipt.kind === "refused" ? receipt.retryAfterSeconds ?? null : null,
+            classified: { code: receipt.kind === "uncertain" ? "send_uncertain" as const : receipt.code,
+              fallback: receipt.kind === "refused" && (route.privateChat ? receipt.destinationRefused === true : receipt.fallback) } };
+        }
+        messages.push({ message_id: receipt.messageId, date: receipt.sentAt, chat: { id: input.chat_id },
+          ...(input.message_thread_id ? { message_thread_id: input.message_thread_id } : {}) });
+      }
+      return { ok: true as const, result: messages as T };
+    }
     await persistKey?.(common, options?.partIndex ?? 0);
     let confirmationRefusal: TelegramBotError | undefined;
     const result = await port.send(route, common, { signal: options?.signal, partIndex: options?.partIndex ?? 0,

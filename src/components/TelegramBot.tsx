@@ -197,6 +197,11 @@ export function ChatRow({ chat, botSeesAll, busy, onSave, onAssign }: { onAssign
           {t("telegram.bot.deliveryRefused", { time: formatTime(chat.lastDelivery.at) ?? "" })} {chat.lastDelivery.refusals.map(r => `${r.bot.name}: ${refusalLabel(r)}`).join("; ")}
         </p>
       ) : null}
+      {chat.lastDelivery?.state === "sent" ? chat.lastDelivery.refusals.find(r => r.clone) ? (
+        <p data-telegram-delivery="clone-refused-fallback" className="pr-1.5 text-[10px] font-semibold leading-snug text-warning">
+          {t("telegram.bot.cloneRefusedFallback")} {chat.lastDelivery.refusals.filter(r => r.clone).map(r => `${r.bot.name}: ${refusalLabel(r)}`).join("; ")}
+        </p>
+      ) : null : null}
       {visibility ? <p className="pr-1.5 text-[10px] leading-snug text-muted">{visibility}</p> : null}
       {chat.reports?.some((entry) => !entry.refused) ? (
         <p data-telegram-chat-reports="chosen" className="pr-1.5 text-[10px] font-semibold leading-snug text-accent">

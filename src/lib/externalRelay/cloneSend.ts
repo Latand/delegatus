@@ -35,9 +35,10 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
   if (error instanceof ExternalRelayError) {
     const payload = error.payload as { error?: { key_state?: unknown } } | undefined;
     const state = payload?.error?.key_state;
+    if (error.status === 409 && error.code === "send_uncertain") return { kind: "uncertain", cause: "send_uncertain" };
+    if (error.status === 409 && error.code === "idempotency_conflict") return { kind: "uncertain", cause: "idempotency_conflict" };
     if (state === "uncertain" || state === "taken") return { kind: "uncertain", cause: state === "taken" ? "idempotency_conflict" : "send_uncertain" };
     if (state === "pending") return { kind: "uncertain" };
-    if (state !== undefined && state !== "unused" || methods && state !== "unused") return null;
     if (state === "unused") {
       const code: TelegramBotErrorCode = error.code === "not_enough_rights" ? "not_enough_rights"
         : error.code === "unsupported_media_type" ? "document_type" : error.code === "too_large" ? "document_too_large"
@@ -49,23 +50,22 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
         ...(code === "rate_limited" ? { retryAfterSeconds: Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)) } : {}),
         ...(["clone_inactive", "clone_not_in_chat", "not_enough_rights"].includes(error.code) ? { invalidate: "stale" as const } : {}) };
     }
+    if (state !== undefined) return null;
+    // These exact Relay errors are documented no-write outcomes. A bare HTTP
+    // status or an unknown key state does not establish non-delivery.
+    if (error.status === 429 && error.code === "rate_limited") return { kind: "refused", code: "rate_limited", fallback: false,
+      retryAfterSeconds: Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)) };
+    if (error.status === 409 && ["clone_inactive", "clone_not_in_chat"].includes(error.code))
+      return { kind: "refused", code: "bot_not_in_chat", fallback: true, invalidate: "stale" };
+    if (error.status === 409 && error.code === "not_enough_rights")
+      return { kind: "refused", code: "not_enough_rights", fallback: true, invalidate: "stale" };
   }
   if (methods) return null;
   if (!(error instanceof ExternalRelayError)) {
     return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ConnectionRefused"].includes(String((error as NodeJS.ErrnoException)?.code))
       ? { kind: "refused", code: "network_failed", fallback: true } : null;
   }
-  if (error.status === 429) return { kind: "refused", code: "rate_limited", fallback: false,
-    retryAfterSeconds: Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)) };
-  if (error.status === 409 && ["send_uncertain", "idempotency_conflict"].includes(error.code)) return { kind: "uncertain", cause: error.code as "send_uncertain" | "idempotency_conflict" };
-  const code = error.status === 409 && ["clone_inactive", "clone_not_in_chat"].includes(error.code) ? "bot_not_in_chat"
-    : unused[error.status];
-  if (!code) return error.code === "dns_error" ? { kind: "refused", code: "network_failed", fallback: true } : null;
-  return { kind: "refused", code: error.status === 400 && ["format_invalid", "text_too_long"].includes(error.code)
-    ? error.code as TelegramBotErrorCode : code, fallback: true,
-    ...(error.status === 403 && error.code === "chat_not_allowed" ? { destinationRefused: true as const } : {}),
-    ...([401, 403, 404].includes(error.status) || error.status === 409 ? { invalidate: "stale" as const } : {}),
-    ...(error.status === 426 ? { invalidate: "unsupported" as const } : {}) };
+  return error.code === "dns_error" ? { kind: "refused", code: "network_failed", fallback: true } : null;
 }
 export interface CloneSendOptions {
   deadline?: number; signal?: AbortSignal; beforeSend?: () => void | Promise<void>;

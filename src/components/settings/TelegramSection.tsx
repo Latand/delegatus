@@ -58,6 +58,9 @@ function chatDot(t: TFunction, chat: TelegramBotChatView, lastPost: string | nul
     const first = chat.lastDelivery.refusals[0];
     return { tone: "warn", word: t("settings.telegram.chat.notDelivered"), note: first ? `${first.bot.name}: ${telegramRefusalLabel(t, chat, first)}` : t("settings.telegram.chat.notDelivered") };
   }
+  const cloneRefusal = chat.lastDelivery?.state === "sent" ? chat.lastDelivery.refusals.find(refusal => refusal.clone) : undefined;
+  if (cloneRefusal) return { tone: "warn", word: t("settings.telegram.chat.cloneFallback"),
+    note: `${cloneRefusal.bot.name}: ${telegramRefusalLabel(t, chat, cloneRefusal)}` };
   if (chat.postAllowed && chat.alias) {
     return chat.member
       ? { tone: "ok", word: t("settings.telegram.chat.posting"), note: lastPost ? t("settings.telegram.note.lastPost", { time: lastPost }) : t("settings.telegram.note.noPost") }
@@ -350,6 +353,12 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
           {t("telegram.bot.deliveryRefused", { time: formatTime(refused.at) ?? "" })} {refused.refusals.map((refusal) => `${refusal.bot.name}: ${telegramRefusalLabel(t, chat, refusal)}`).join("; ")}
         </TextRow>
       ) : null}
+      {chat.lastDelivery?.state === "sent" ? chat.lastDelivery.refusals.find(refusal => refusal.clone) ? (
+        <TextRow tone="warning" attrs={{ "data-telegram-delivery": "clone-refused-fallback" }}>
+          {t("telegram.bot.cloneRefusedFallback")} {chat.lastDelivery.refusals.filter(refusal => refusal.clone)
+            .map(refusal => `${refusal.bot.name}: ${telegramRefusalLabel(t, chat, refusal)}`).join("; ")}
+        </TextRow>
+      ) : null : null}
       {/* What the page knows stands above the alias: under a field a line reads as the field's own hint. */}
       {visibility ? <TextRow tone="muted">{visibility}</TextRow> : null}
       {!choosesSender && who ? <TextRow tone="muted" attrs={{ "data-telegram-posts-who": "" }}>{who}</TextRow> : null}

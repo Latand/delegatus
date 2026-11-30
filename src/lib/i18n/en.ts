@@ -2055,6 +2055,8 @@ export const en = {
   "telegram.bot.automatic": "Automatic",
   "telegram.bot.notChecked": "Not checked yet",
   "telegram.bot.deliveryRefused": "Post refused {time}:",
+  "telegram.bot.cloneRefusedFallback": "The paired clone refused this destination; the fallback sender delivered the message:",
+  "settings.telegram.chat.cloneFallback": "Clone refused; fallback sent",
   "telegram.bot.via": "via {bot}",
   "telegram.bot.err.not_enough_rights": "The bot may not post this content here.",
   "telegram.bot.tokenLabel": "Bot token from @BotFather",

@@ -2032,6 +2032,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "telegram.bot.automatic": "Автоматично",
   "telegram.bot.notChecked": "Ще не перевірено",
   "telegram.bot.deliveryRefused": "Допис відхилено {time}:",
+  "telegram.bot.cloneRefusedFallback": "Парний клон відхилив це призначення; резервний відправник доставив повідомлення:",
+  "settings.telegram.chat.cloneFallback": "Клон відмовив; резервний відправник надіслав",
   "telegram.bot.via": "через {bot}",
   "telegram.bot.err.not_enough_rights": "Бот не має права публікувати цей вміст тут.",
   "telegram.bot.tokenLabel": "Токен бота від @BotFather",

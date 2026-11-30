@@ -21,7 +21,8 @@ export type PostingBot = TelegramPostingBot & { id: string; transport: BotTransp
 export type BotAttempt = TelegramBotRefusal & { botId: string };
 export type Membership = Omit<TelegramChatBot, "name" | "username" | "assigned"> & { expiresAt: string; source: "check" | "refusal" | "update" };
 export const publicBot = (b: Pick<PostingBot, "name" | "username">) => ({ name: b.name, username: b.username });
-export const publicRefusals = (attempts: BotAttempt[]) => attempts.map(({ bot, code, reason, source, at }) => ({ bot, code, reason, source, at }));
+export const publicRefusals = (attempts: BotAttempt[]) => attempts.map(({ botId, bot, code, reason, source, at }) => ({ bot, code, reason, source, at,
+  ...(botId.startsWith("clone:") ? { clone: true as const } : {}) }));
 const mayFallback = (r: BotCallResult, code: string) => !r.ok && (r.classified ? r.classified.fallback : r.kind === "http"
   && ["forbidden", "bot_not_in_chat", "not_enough_rights", "token_rejected"].includes(code));
 
@@ -261,6 +262,7 @@ export class BotSelector {
     let selected: PostingBot | null = null;
     let pinned = false;
     let publicationTarget: PublicationTarget | null = null;
+    let clonePreflightRefusal: { route: CloneRoute; reason: string } | null = null;
     const attempts: BotAttempt[] = [];
     const available = (bot: PostingBot) => bot.clone ? this.clones?.valid(bot.clone, chat.chatId) === true : this.bots().some(b => b.id === bot.id);
     const assignedBot = () => this.assignedBot(chat.chatId);
@@ -333,7 +335,12 @@ export class BotSelector {
         authorize();
         const usable = route && (!authority?.senderId || authority.senderId === cloneSenderIdentity(route)) && this.clones.valid(route, chat.chatId);
         const reason = usable ? cloneSupportRefusal(route, caller, key, method, params, options?.partIndex ?? 0) : null;
-        if (usable && !reason) {
+        if (usable && reason) {
+          clonePreflightRefusal = { route, reason };
+          // A local capability gap is not a Relay proof of non-delivery, so
+          // it cannot authorize a Bot API fallback.
+          candidates.length = 0;
+        } else if (usable) {
           const clone: PostingBot = { id: route.id, name: route.name, username: null, receiving: false, tokenState: "ok", clone: route,
             transport: cloneTransport(this.clones, route, caller, key, async () => authorize(clone), async (input, part) => {
               await outboundState(this.store.filename, true, db => {
@@ -346,14 +353,14 @@ export class BotSelector {
               });
             }) };
           candidates.unshift({ bot: clone, checked: true });
-        } else if (chat.type === "private") {
+        } else {
           const destination = chat.alias ?? chat.chatId;
-          const refusal = reason ?? this.clones.privateRefusal?.();
-          if (refusal) {
-            await record({ id: route?.id ?? "clone:private-unavailable", name: route?.name ?? "Celestia", username: null },
-              new TelegramBotError(reason ? "clone_files_unsupported" : "chat_not_allowed", `${destination}: ${refusal}.`), "check");
-            candidates.length = 0;
-          }
+          const refusal = reason ?? (chat.type === "private" ? this.clones.privateRefusal?.() : null);
+          await record({ id: route?.id ?? "clone:unavailable", name: route?.name ?? "Celestia", username: null },
+            new TelegramBotError(reason ? "clone_files_unsupported" : "chat_not_allowed", `${destination}: ${refusal ?? "no active paired clone route is verified for this destination"}.`), "check");
+          // A missing directory route has no Relay response proving non-delivery.
+          // Do not let it silently authorize a Bot API send.
+          candidates.length = 0;
         }
       }
       for (const candidate of candidates) {
@@ -423,6 +430,12 @@ export class BotSelector {
         }
         await record(bot, error, "send");
         if (!bot.clone) await refreshRefusal(bot, result, error);
+      }
+      if (clonePreflightRefusal && !attempts.some(attempt => attempt.botId === clonePreflightRefusal!.route.id)) {
+        const { route, reason } = clonePreflightRefusal;
+        await record({ id: route.id, name: route.name, username: null },
+          new TelegramBotError(method === "sendMessage" ? "chat_not_allowed" : "clone_files_unsupported",
+            `The paired clone "${route.name.slice(0, 128)}" ${reason}.`), "check");
       }
       let first: BotAttempt | undefined = attempts[0];
       // Surface the clone's file refusal after local file senders are exhausted.

@@ -175,9 +175,9 @@ export async function prototypeSlides(round: PrototypeReviewRound): Promise<Prot
   // most 50 valid frames, even when the full review contains 240 files.
   for (const group of groups) await fill(group, 1);
   for (const group of groups) await fill(group, 50);
-  const slides = groups.map(g => g.slides);
-  if (round.variants.reduce((n, v) => n + v.frames.length, 0) <= 50) return slides.flat();
-  return [...slides.flatMap(g => g.slice(0, 1)), ...slides.flatMap(g => g.slice(1))];
+  // Keep the exact renderer order across every batch boundary. Promoting all
+  // variant covers here changes the frame sequence for long reviews.
+  return groups.flatMap(g => g.slides);
 }
 async function frameBlob(root: string, reviewId: string, frame: PrototypeFrame): Promise<Blob | null> {
   try {
@@ -309,16 +309,20 @@ function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, com
 export async function postPrototypeReviewToTelegram(round: PrototypeReviewRound, key = round.id): Promise<PrototypeTelegramPost | undefined> {
   return withViewerOperation("prototype.telegram", () => postRound(round, key));
 }
-async function postRound(round: PrototypeReviewRound, key: string): Promise<PrototypeTelegramPost | undefined> {
+async function postRound(round: PrototypeReviewRound, requestedKey: string): Promise<PrototypeTelegramPost | undefined> {
   return withFileTransaction(path.join(prototypeRoot(), `${round.id}.telegram.lock`), "Telegram review post is busy", async () => {
     const current = await withPrototypeState(() => findPrototypeRound(round.taskId, round.id));
     if (!current) return undefined;
+    if (current.telegramPost?.state === "sent") return current.telegramPost;
+    const key = current.telegramPost?.state === "failed" && current.telegramPost.reason === "rate_limited"
+      ? current.telegramPost.key : requestedKey;
     if (key === round.id && current.telegramPost && current.telegramPost.key !== key) return current.telegramPost;
     if (round.telegramPost?.state === "pending" && round.telegramPost.key === key && current.telegramPost?.key !== key) return current.telegramPost;
     if (current.telegramPost?.state === "uncertain" || current.telegramPost?.state === "pending" && current.telegramPost.key !== key) return current.telegramPost;
     // A durable pending claim survives a stopped process. The bot's journal
     // reconciles it under this same key without issuing a duplicate send.
-    if (current.telegramPost?.key === key && current.telegramPost.state !== "pending") return current.telegramPost;
+    if (current.telegramPost?.key === key && current.telegramPost.state !== "pending"
+      && !(current.telegramPost.state === "failed" && current.telegramPost.reason === "rate_limited")) return current.telegramPost;
     const record = async (state: PrototypeTelegramPost["state"], reason?: string, destinationDetail?: PrototypeTelegramPost["destinationDetail"]) => {
       const post: PrototypeTelegramPost = { key, state, at: new Date().toISOString(), ...(reason ? { reason } : {}),
         ...(destinationDetail ? { destinationDetail } : {}) };

@@ -43,6 +43,26 @@ test("an explicit clone receipt restores its send group without a stored bot tok
   expect(await resolveOwnerOutboundContext(req, owner, relay, p)).toBeNull();
 });
 
+test("a legacy clone reference resolves from the exact clone receipt while old bot receipts still resolve", async () => {
+  const req = request("legacy-parent"), owner = ownerTierFor({ ownerTier: true }, req)!;
+  const senderId = `clone:${relay.id}:first`;
+  const cloneQuestion = { ...question, botId: senderId, origin: "review" as const };
+  const p = ports([cloneQuestion, { ...cloneQuestion, messageId: 19 }]);
+  p.reference = async key => key === "legacy-parent" ? { ...reference, messageId: 18 } : null;
+  expect(await resolveOwnerOutboundContext(req, owner, relay, p)).toMatchObject({
+    resolution: "explicit_parent", questionIds: ["legacy-parent", "local_outbound_19"],
+  });
+
+  const botReq = request("legacy-parent"), botOwner = ownerTierFor({ ownerTier: true }, botReq)!;
+  const botRows = ports([{ ...question, messageId: 18 }]);
+  botRows.reference = p.reference;
+  expect(await resolveOwnerOutboundContext(botReq, botOwner, relay, botRows)).toMatchObject({ resolution: "explicit_parent" });
+
+  const ambiguous = ports([cloneQuestion, { ...question, messageId: 18 }]);
+  ambiguous.reference = p.reference;
+  expect(await resolveOwnerOutboundContext(req, owner, relay, ambiguous)).toBeNull();
+});
+
 test("unthreaded answer follows full options in the real owner prompt and service rows are deduplicated", async () => {
   const req = request(); const owner = ownerTierFor({ ownerTier: true }, req)!;
   owner.localContext = await resolveOwnerOutboundContext(req, owner, relay, ports());

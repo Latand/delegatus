@@ -25,6 +25,9 @@ let service: InstanceType<typeof TelegramBotService>;
 let store: ReturnType<ReturnType<typeof productionTelegramBotDependencies>["openStore"]>;
 function makeService(extra = new Map<string, InstanceType<typeof FakeBotTransport>>()) {
   return new TelegramBotService({ ...productionTelegramBotDependencies(),
+    // These tests isolate Bot API sender selection; clone routing has its own
+    // fixtures and must not be implicitly enabled from production wiring.
+    clones: undefined,
     now: () => new Date(clock), conversationTitle: () => null,
     transportFor: token => {
       const index = ids.indexOf(token.split(":")[0]);
@@ -90,6 +93,10 @@ test("kicked assigned bot commits refusal before the next bot delivers once", as
   expect(answer).toMatchObject({ sentBy: { name: names[1] }, refusals: [{ bot: { name: names[0] }, code: "forbidden" }] });
   expect([count(0), count(1)]).toEqual([1, 1]);
   expect((await send("fallback")).sentBy?.name).toBe(names[1]);
+  expect(service.listChats({ includeInactive: true }).chats.find(chat => chat.chatId === String(group.id))?.lastDelivery)
+    .toEqual(expect.objectContaining({ state: "sent", refusals: expect.arrayContaining([
+      expect.objectContaining({ bot: expect.objectContaining({ name: names[0] }), code: "forbidden" }),
+    ]) }));
   expect([count(0), count(1)]).toEqual([1, 1]);
   await send("after-refusal");
   expect(count(0)).toBe(1);
