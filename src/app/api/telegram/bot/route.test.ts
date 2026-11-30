@@ -18,7 +18,10 @@ const { FakeBotTransport, fakeBotToken, ok, refused, unreachable } = await impor
 const { setCallerConversationResolverForTests } = await import("@/lib/agent/operatorAuthority");
 const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/capabilityHeader");
 const { clonePairing } = await import("@/lib/externalRelay/clone.fixture");
-const { cloneSenderIdentity } = await import("@/lib/externalRelay/cloneDirectory");
+const { cloneRouteId, cloneSenderIdentity } = await import("@/lib/externalRelay/cloneDirectory");
+const { cloneMethodLimits, cloneMethodRights } = await import("@/lib/externalRelay/cloneMethods.fixture");
+const { sendAsClone } = await import("@/lib/externalRelay/cloneSend");
+const { startTestRelay } = await import("@/lib/externalRelay/testRelay");
 
 const BOT_ID = 4242424;
 const TOKEN = fakeBotToken(String(BOT_ID));
@@ -35,14 +38,35 @@ const HOME = path.join(SANDBOX, "home");
 let transport: InstanceType<typeof FakeBotTransport>;
 let sendingTransports: Map<string, InstanceType<typeof FakeBotTransport>>;
 let service: InstanceType<typeof TelegramBotService>;
+let relayServer: Awaited<ReturnType<typeof startTestRelay>>;
+let cloneSends: number;
 
-beforeEach(() => {
+beforeEach(async () => {
   fs.rmSync(process.env.LLV_STATE_DIR!, { recursive: true, force: true });
   transport = new FakeBotTransport();
   sendingTransports = new Map();
+  cloneSends = 0;
+  // The Bot API fixture is reachable only after Relay proves it did not send.
+  relayServer = await startTestRelay(req => {
+    if (req.method !== "POST" || !req.url?.endsWith("/targets/fixture-clone/send")) return { status: 404 };
+    cloneSends++;
+    return { status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } };
+  });
+  const relay = clonePairing(relayServer.origin);
+  const targetId = "fixture-clone";
+  const send = { limits: cloneMethodLimits(), rights: cloneMethodRights() };
   let confirmationSequence = 0;
   service = new TelegramBotService({
     ...productionTelegramBotDependencies(),
+    clones: {
+      route: async chatId => ({ id: cloneRouteId(relay.id, targetId), relay, targetId, chatId,
+        name: "Report clone", methodsFeature: true, send }),
+      peek: () => null,
+      confirmationSender: () => null,
+      valid: (route, chatId) => route.chatId === chatId,
+      invalidate: () => {},
+      send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options),
+    },
     transportFor: (token) => sendingTransports.get(token) ?? transport,
     fileConfirmationId: () => `operator-route-fixture-${++confirmationSequence}`,
     now: () => new Date("2026-01-01T00:00:00Z"),
@@ -55,6 +79,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await service.remove();
+  await relayServer.close();
   setTelegramBotServiceForTests(null);
   setCallerConversationResolverForTests(null);
 });
@@ -136,6 +161,7 @@ test("agent media route uses the caller capability and topic link for an album",
   const response = await agentRoute.POST(request("/api/telegram/bot/agent", { method: "POST", headers: AGENT, body: { op: "send_media", clientRequestId: "media-route", chat: "team-reports", topicId: 5, images: [{ path: image, caption: "First" }, { path: image, caption: "Second" }], conversationId: "forged" } }));
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({ messageIds: [71, 72], attributedTo: { conversationId: "conversation_writer" } });
+  expect(cloneSends).toBe(1);
   expect(service.readMessages({ chat: "team-reports" }).messages.slice(0, 2)).toMatchObject([{ direction: "out", kind: "photo" }, { direction: "out", kind: "photo" }]);
   expect(transport.callsOf("sendMediaGroup")[0]!.params.message_thread_id).toBe(5);
 });
@@ -260,6 +286,7 @@ test("the agent route attributes a send to the caller's own conversation and ref
   /* A conversationId argument is ignored: attribution is the capability's. */
   const sent = await agentRoute.POST(request("/api/telegram/bot/agent", { method: "POST", headers: AGENT, body: { op: "send", clientRequestId: "r1", chat: "team-reports", text: "report", conversationId: "conversation_someone_else" } }));
   expect(await sent.json()).toMatchObject({ chat: "team-reports", messageIds: [6], attributedTo: { conversationId: "conversation_writer" } });
+  expect(cloneSends).toBe(1);
 
   const unknown = await agentRoute.GET(request("/api/telegram/bot/agent?op=messages&chat=nowhere"));
   expect(unknown.status).toBe(404);
