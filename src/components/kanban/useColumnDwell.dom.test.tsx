@@ -271,8 +271,9 @@ test("a menu, popover or listbox portalled to the document suppresses it, one op
   const card = inside(host, "done");
   /* The shapes a reader's composer opens on the body: the model, mic, account
      and speak menus, the runtime popover, a listbox, a non-modal popover
-     floating fixed over the page. */
-  const overlays: Array<[string, string, string?]> = [["role", "menu"], ["role", "listbox"], ["data-runtime-popover", ""], ["role", "dialog", "position: fixed"]];
+     floating fixed over the page, and a card's spend popover, which a widening
+     would close by moving the marks from under the pointer. */
+  const overlays: Array<[string, string, string?]> = [["role", "menu"], ["role", "listbox"], ["data-runtime-popover", ""], ["role", "dialog", "position: fixed"], ["data-spend-pop", "t-1"]];
   let x = 900;
   for (const [name, value, style] of overlays) {
     const overlay = document.createElement("div");
