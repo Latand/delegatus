@@ -16,8 +16,9 @@ import { ProgramHead, useOnHost, type ProgramInstalls, type ProgramStateWords } 
  * as the Accounts step heads its row, the name and under it the status dot
  * leading the state line. With an agent account found it asks about one more
  * and "Continue with these" passes the Accounts step; with none it leads into
- * that step, saying whether a sign-in or an install waits there. Until the
- * install job exists (§12.4) the words promise the command, never an install.
+ * that step, saying whether a sign-in or an install waits there. Where this
+ * host runs the install job (§4.3) the words say Delegatus can install one;
+ * elsewhere they promise the command, never an install.
  * It is no step: nothing here is stored.
  */
 
@@ -26,7 +27,7 @@ const BUTTON = `inline-flex h-8 shrink-0 items-center justify-center whitespace-
 
 const AGENT_PROGRAMS = ["claude", "codex", "antigravity"] as const;
 
-export function WelcomeStep({ claude, codex, antigravity, cli, installs = {}, cliAnswered = true, now, platform = "linux", onContinue, onAccounts }: {
+export function WelcomeStep({ claude, codex, antigravity, cli, installs = {}, cliAnswered = true, canInstall = false, now, platform = "linux", onContinue, onAccounts }: {
   claude: EngineAccountsState;
   codex: EngineAccountsState;
   antigravity: AntigravityAccount;
@@ -35,6 +36,8 @@ export function WelcomeStep({ claude, codex, antigravity, cli, installs = {}, cl
   installs?: ProgramInstalls;
   /** The read that says which programs are installed has ended; until then no row claims a state. */
   cliAnswered?: boolean;
+  /** This host runs the install job for the person reading: the next step holds Install buttons. */
+  canInstall?: boolean;
   now: number;
   platform?: HostPlatform;
   /** "Continue with these": the accounts found are carried on as they are. */
@@ -75,7 +78,7 @@ export function WelcomeStep({ claude, codex, antigravity, cli, installs = {}, cl
       </div>
       {settled ? (
         <div className="flex flex-col gap-2">
-          <p data-onboarding-welcome-question="" className="text-body text-primary">{t(found ? "onboarding.welcome.addQuestion" : installed ? "onboarding.welcome.signedOut" : "onboarding.welcome.nothing")}</p>
+          <p data-onboarding-welcome-question="" className="text-body text-primary">{t(found ? "onboarding.welcome.addQuestion" : installed ? "onboarding.welcome.signedOut" : canInstall ? "onboarding.welcome.nothingInstall" : "onboarding.welcome.nothing")}</p>
           <div className="flex flex-wrap gap-2 max-sm:flex-col">
             {found ? (
               <>

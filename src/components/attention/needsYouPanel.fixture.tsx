@@ -22,6 +22,8 @@
  *   &state=before         that scenario as it stood before Delegatus cleared
  *                         and routed it (after, by default)
  *   &scenario=forms       docs/design/legatus/build-plan.md, slice 1: «Needs you»
+ *   &stopped=long         the parked lanes have stood for days, so a row's
+ *                         stopped age reads in days
  *   &forms=N              holds N waiting decision forms (9 by default: four
  *                         task rounds and five of the seats' own), 631 finished
  *                         items wait in «Готово», two answered forms keep
@@ -83,14 +85,18 @@ const working = (ago: number) => ({ activity: "live", proc: "running", pid: 5_00
 const role = (roleId: string) => ({ durableLineage: { kind: "spawn", role: roleId, ...(roleId === "orchestrator" ? {} : { depth: 1 }), memberships: [] } });
 
 const pipelines: Pipeline[] = [];
+const STOPPED_LONG = params.get("stopped") === "long";
+/* How long each parked lane has stood under `stopped=long`, in seconds. */
+const STOPPED_FOR_SECONDS: Record<string, number> = { "lane-limit": 22 * 86_400 + 3_600, "lane-digest": 3 * 86_400 + 600 };
 const kanbanRole = (roleId: string) => ({ roleId, engine: "claude", access: roleId === "reviewer" ? "read-only" : "read-write", promptScaffold: null });
 interface Stage { id: string; state?: "passed" | "running" | "failed" | "needs_decision"; ago?: number; role?: string }
 function lane(project: string, id: string, title: string, taskIds: string[], state: Pipeline["state"], stages: Stage[], over: Record<string, unknown> = {}): Pipeline {
   const runs: unknown[] = [];
   let cursor: unknown = null;
+  const stood = STOPPED_LONG ? STOPPED_FOR_SECONDS[id] : undefined;
   for (const spec of stages) {
     if (!spec.state) continue;
-    const ago = spec.ago ?? 900;
+    const ago = stood ?? spec.ago ?? 900;
     const agentPath = conversation(project, `${title} · ${spec.id}`, spec.state === "running" ? working(ago) : { mtime: now - ago, lastAgentWorkAt: (now - ago) * 1_000 });
     const failing = spec.state === "failed" || spec.state === "needs_decision";
     runs.push({ stageId: spec.id, attempts: [{
@@ -103,7 +109,7 @@ function lane(project: string, id: string, title: string, taskIds: string[], sta
   const pipeline = {
     id, task: title, taskIds, project, repoDir: "/repo", worktreeDir: `/repo-${id}`, branch: `lane/${id}`, baseBranch: "main", baseRef: "main", lastPassedCommit: "",
     stages: stages.map((spec, index) => ({ id: spec.id, kind: "run", prompt: "", effectiveRole: kanbanRole(spec.role ?? "builder"), next: stages[index + 1]?.id ?? null })),
-    runs, cursor, state, pausedState: null, stateDetail: null, srcPath: null, srcConversationId: null, createdAt: iso(14_400), closedAt: state === "completed" ? iso(1_200) : null,
+    runs, cursor, state, pausedState: null, stateDetail: null, srcPath: null, srcConversationId: null, createdAt: iso(stood ? stood + 14_400 : 14_400), closedAt: state === "completed" ? iso(1_200) : null,
     ...over,
   } as unknown as Pipeline;
   pipelines.push(pipeline);
