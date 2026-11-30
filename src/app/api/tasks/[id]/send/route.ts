@@ -1,4 +1,4 @@
-import { limitedUploader, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
@@ -12,8 +12,7 @@ import { admitConversationMember } from "@/lib/team/authorship";
 import { taskForResponse } from "@/lib/prototypeReview/read";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { listFiles } from "@/lib/scanner";
-import { attachmentPath, attachmentUploadedBy } from "@/lib/tasks/attachments";
-import { ATTACHMENT_NOT_YOURS } from "@/lib/tasks/attachmentModel";
+import { attachmentPath } from "@/lib/tasks/attachments";
 import { runsElsewhere } from "@/lib/links/linked";
 import { applyAssignmentPatches } from "@/lib/tasks/commands";
 import { isoNow, taskDeliveryText } from "@/lib/tasks/helpers";
@@ -92,13 +91,6 @@ async function postTaskSend(
      that (docs/design/linked-installs.md M.4 seam 3). */
   const elsewhere = runsElsewhere(task);
   if (elsewhere) return NextResponse.json({ error: elsewhere.error, code: elsewhere.code }, { status: elsewhere.status });
-  /* The delivery names each stored image by path, so a teammate sends a task
-     only when they uploaded every image on it. Judged before anything is
-     recorded or delivered. */
-  const uploader = limitedUploader(req);
-  if (uploader !== null && (task.attachments ?? []).some((att) => !attachmentUploadedBy(att, uploader))) {
-    return NextResponse.json({ error: "this task has an image someone else uploaded; only that person or the owner can send it", code: ATTACHMENT_NOT_YOURS }, { status: 403 });
-  }
 
   const files = await dependencies.listFiles();
   const byPath = new Map(files.map((file) => [file.path, file]));

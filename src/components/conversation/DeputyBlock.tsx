@@ -8,7 +8,6 @@ import { useRuntimeSessionForConversation } from "@/hooks/useRuntime";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { McpCallLink } from "@/lib/mcp/presentation";
 import { parseSeatDeputyView, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
-import { ATTACHMENT_NOT_YOURS } from "@/lib/tasks/attachmentModel";
 
 import { ChevronDown, ChevronRight } from "../icons";
 import { EngineMark } from "../EngineMark";
@@ -155,8 +154,7 @@ export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnl
       const response = await fetch("/api/orchestrator/ghost", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ retryAskId: deputy.askId, clientRequestId: `deputy_retry_${deputy.askId}_${(deputy.attempt ?? 0) + 1}` }) });
       const body = await response.json();
-      if (!response.ok || body.ok !== true) throw new Error(body.code === ATTACHMENT_NOT_YOURS ? t("deputy.retryImagesNotYours")
-        : typeof body.error === "string" ? body.error : t("deputy.retryFailed"));
+      if (!response.ok || body.ok !== true) throw new Error(typeof body.error === "string" ? body.error : t("deputy.retryFailed"));
       const next = parseSeatDeputyView(body.deputy);
       if (!next) throw new Error(t("deputy.retryFailed"));
       setRetried(next);

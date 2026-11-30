@@ -8,6 +8,7 @@ import { MEMBER_REQUIRED_CODE } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
 import { workspaceScope } from "./workspaceAccess";
+import type { ImageReach } from "./workspaceExecution";
 import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
@@ -354,12 +355,17 @@ function unavailable(): NextResponse {
 
 export class WorkspaceRefusal extends Error {}
 
-/** The only upload owner whose stored images this caller may read or attach: a
- * teammate is held to their own uploads. null is no limit, which is what the
- * owner and an install without a team have. */
-export function limitedUploader(request: NextRequest): string | null {
+/** The stored images this caller may read or attach: those of the projects they
+ * reach, as the gate reads them for this method, and their own uploads. null is
+ * no limit, which is what the owner and an install without a team have. */
+export function limitedImageReach(request: NextRequest): ImageReach | null {
   const scope = requestWorkspaceScope(request);
-  return scope && !scope.owner ? composerUploadOwner(teamActor(request)) : null;
+  if (!scope || scope.owner) return null;
+  const read = ["GET", "HEAD"].includes(request.method);
+  return {
+    uploader: composerUploadOwner(teamActor(request)),
+    allows: project => read ? scope.access(project) !== "none" : scope.canAct(project),
+  };
 }
 
 /** Whether the caller may still act in the project an upload names. The gate

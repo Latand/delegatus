@@ -10,10 +10,12 @@ import type { Member } from "./contract";
 /*
  * A teammate attaches an image and sends it (operator report 2026-11-30): the
  * upload routes were owner-only while every send route was open to the project,
- * so the words arrived and the picture never left the browser. Every request
- * below goes through the identity gate and the route's own workspace gate, as
- * production runs them. The suite owns its state, config and inbox roots; the
- * people, projects and bytes are invented.
+ * so the words arrived and the picture never left the browser. The access
+ * boundary is the project: whatever was sent or put on a task there is every
+ * project member's, and what nobody has sent stays with its uploader. Every
+ * request below goes through the identity gate and the route's own workspace
+ * gate, as production runs them. The suite owns its state, config and inbox
+ * roots; the people, projects and bytes are invented.
  */
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "llv-member-uploads-"));
 const previous = Object.fromEntries(["HOME", "XDG_CONFIG_HOME", "LLV_STATE_DIR", "LLV_TOKEN", "LLV_STAGING", "LLV_STRUCTURED_HOSTS"]
@@ -58,9 +60,14 @@ let author: Member;
 let teammate: Member;
 let outsider: Member;
 let conversationId: string;
+/** The conversation of the other workspace's project. */
+let betaConversationId: string;
 let transcript: string;
 const cookies = new Map<string, string>();
 let sequence = 0;
+
+/** Where a stored runtime picture's projects are noted. */
+const imageNotes = () => path.join(process.env.LLV_STATE_DIR!, "attachments", "image-projects");
 
 function person(id: string, role: Member["role"] = "member"): Member {
   const now = Date.now();
@@ -187,8 +194,8 @@ const SEND_ROUTES: [string, Send, number][] = [
   ["/api/tmux", hostRoute("/api/tmux", tmuxPOST), 200],
 ];
 
-const createTask = (actor: Member | null, attachments: unknown[]) => gated(json("/api/tasks", actor, {
-  project: "repo-alpha", text: "Fix the layout in the screenshot", placement: "unplaced", attachments, clientRequestId: `task-fixture-${++sequence}`,
+const createTask = (actor: Member | null, attachments: unknown[], project = "repo-alpha") => gated(json("/api/tasks", actor, {
+  project, text: "Fix the layout in the screenshot", placement: "unplaced", attachments, clientRequestId: `task-fixture-${++sequence}`,
 }), tasksPOST);
 
 async function sendTask(actor: Member | null, taskId: string): Promise<{ status: number; code: string | undefined; delivered: string[] }> {
@@ -222,12 +229,19 @@ beforeEach(() => {
   process.env.XDG_CONFIG_HOME = path.join(root, "config");
   resetTeamStoreForTests();
   cookies.clear();
+  /* The task store's path is fixed when it loads, so each case empties it: a
+     picture an earlier case put on a task would count as the project's here. */
+  mutateTasks(() => ({ tasks: [], result: null }));
   const registry = new AgentRegistry(path.join(root, "registry.json"));
   setAgentRegistryForTests(registry);
+  const spawned = (project: string, session: string, artifactPath: string) => {
+    const receipt = registry.beginSpawn("codex", root, { project, title: "Workspace conversation" });
+    registry.completeSpawn(receipt.launchId, { key: { engine: "codex", sessionId: ["00000000", "0000", "4000", "8000", session].join("-") }, artifactPath, cwd: root, accountId: null, status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
+    return receipt.conversationId;
+  };
   transcript = path.join(root, "session.jsonl");
-  const receipt = registry.beginSpawn("codex", root, { project: "repo-alpha", title: "Workspace conversation" });
-  registry.completeSpawn(receipt.launchId, { key: { engine: "codex", sessionId: ["00000000", "0000", "4000", "8000", "000000000001"].join("-") }, artifactPath: transcript, cwd: root, accountId: null, status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
-  conversationId = receipt.conversationId;
+  conversationId = spawned("repo-alpha", "000000000001", transcript);
+  betaConversationId = spawned("repo-beta", "000000000002", path.join(root, "beta-session.jsonl"));
 });
 
 afterEach(() => {
@@ -254,7 +268,7 @@ test.each(SEND_ROUTES)("a teammate uploads an image and sends it with a message 
   expect(new Uint8Array(fs.readFileSync(lines.at(-1)!))).toEqual(PNG);
 });
 
-test.each(SEND_ROUTES)("another member's and the owner's uploads are refused on %s", async (url, send) => {
+test.each(SEND_ROUTES)("another person's unsent composer upload is refused on %s", async (url, send) => {
   foundTeam();
   for (const [holder, thief] of [[author, teammate], [owner, author]] as const) {
     const upload = await uploadedRef(holder);
@@ -288,24 +302,92 @@ test("a teammate uploads an image, sees it, creates a task with it and sends the
   expect(sent.delivered[0]).toContain(attachmentPath(image as never));
 });
 
-test("a member cannot read or attach an image another member or the owner uploaded", async () => {
+async function taskWith(actor: Member | null, images: unknown[], project?: string): Promise<string> {
+  const created = await createTask(actor, images, project);
+  const body = await created.json();
+  expect(created.status, JSON.stringify(body)).toBe(200);
+  return body.task.id as string;
+}
+
+test("a teammate reads, attaches and sends the images of their project's tasks, whoever uploaded them", async () => {
   foundTeam();
-  const before = loadTasksForList().length;
   let seed = 0;
-  for (const [holder, thief] of [[author, teammate], [owner, author]] as const) {
+  for (const [holder, other] of [[author, teammate], [owner, author]] as const) {
     const image = await uploadedImage(holder, undefined, ++seed);
-    const shown = await readImage(thief, image);
+    const taskId = await taskWith(holder, [image]);
+    expect((await readImage(other, image)).status).toBe(200);
+    const attached = await createTask(other, [image]);
+    expect(attached.status).toBe(200);
+    const sent = await sendTask(other, taskId);
+    expect(sent.status).toBe(200);
+    expect(sent.delivered).toHaveLength(1);
+    expect(sent.delivered[0]).toContain(attachmentPath(image as never));
+  }
+  /* One task holding several people's pictures is any project member's. */
+  const images = [await uploadedImage(author, undefined, 20), await uploadedImage(owner, "", 21)];
+  const sent = await sendTask(teammate, await taskWith(owner, images));
+  expect(sent.status).toBe(200);
+  for (const image of images) expect(sent.delivered[0]).toContain(attachmentPath(image as never));
+});
+
+test("an image still in another person's composer cannot be read or attached", async () => {
+  foundTeam();
+  const shared = await uploadedImage(author, undefined, 1);
+  await taskWith(author, [shared]);
+  const before = loadTasksForList().length;
+  let seed = 1;
+  for (const [holder, other] of [[author, teammate], [owner, author]] as const) {
+    const staged = await uploadedImage(holder, undefined, ++seed);
+    const shown = await readImage(other, staged);
     expect(shown.status).toBe(404);
     /* The same words a missing file gets: guessing an address learns nothing. */
     expect(await shown.json()).toEqual({ error: "attachment not found" });
-    const created = await createTask(thief, [image]);
-    expect(created.status).toBe(400);
-    expect(await created.json()).toEqual({ error: "attachment not found in store" });
-    /* One foreign picture beside an own one refuses the whole task. */
-    const mixed = await createTask(thief, [await uploadedImage(thief, undefined, 100 + seed), image]);
-    expect(mixed.status).toBe(400);
+    /* One unsent picture beside a project's own refuses the whole task. */
+    for (const images of [[staged], [shared, staged]]) {
+      const created = await createTask(other, images);
+      expect(created.status).toBe(400);
+      expect(await created.json()).toEqual({ error: "attachment not found in store" });
+    }
   }
   expect(loadTasksForList()).toHaveLength(before);
+});
+
+test("images of a project the member has no access to cannot be read, attached or sent", async () => {
+  foundTeam();
+  const alpha = await uploadedImage(author, undefined, 1);
+  const beta = await uploadedImage(outsider, "?project=repo-beta", 2);
+  const alphaTask = await taskWith(author, [alpha]);
+  const betaTask = await taskWith(outsider, [beta], "repo-beta");
+  const before = loadTasksForList().length;
+  for (const [actor, own, foreign, foreignProject, foreignTask] of [
+    [teammate, "repo-alpha", beta, "repo-beta", betaTask],
+    [outsider, "repo-beta", alpha, "repo-alpha", alphaTask],
+  ] as const) {
+    expect((await readImage(actor, foreign, own)).status).toBe(404);
+    expect((await readImage(actor, foreign, foreignProject)).status).toBe(403);
+    const attached = await createTask(actor, [foreign], own);
+    expect(attached.status).toBe(400);
+    expect(await attached.json()).toEqual({ error: "attachment not found in store" });
+    expect(await sendTask(actor, foreignTask)).toEqual({ status: 403, code: "workspace_forbidden", delivered: [] });
+  }
+  expect(loadTasksForList()).toHaveLength(before);
+});
+
+test("a member reaches a project's images for as long as they reach the project", async () => {
+  foundTeam();
+  const image = await uploadedImage(author);
+  await taskWith(author, [image]);
+  /* A member of both workspaces forwards it, which puts it in the second one. */
+  expect((await createTask(outsider, [image], "repo-beta")).status).toBe(400);
+  teamStore().putWorkspaceMember(W2, teammate.id, "member", owner.id, new Date().toISOString());
+  expect((await createTask(teammate, [image], "repo-beta")).status).toBe(200);
+  expect((await readImage(outsider, image, "repo-beta")).status).toBe(200);
+  /* Moved out of the first workspace, a member keeps nothing of it. */
+  const other = await uploadedImage(author, undefined, 2);
+  await taskWith(author, [other]);
+  teamStore().removeWorkspaceMember(W1, teammate.id);
+  expect((await readImage(teammate, other, "repo-beta")).status).toBe(404);
+  expect((await createTask(teammate, [other], "repo-beta")).status).toBe(400);
 });
 
 test("members who upload the same bytes may each use their own upload", async () => {
@@ -339,6 +421,7 @@ test("without a team the operator uploads, reads and attaches with no project na
   const sent = await sendTask(null, (await created.json()).task.id);
   expect(sent.status).toBe(200);
   expect(sent.delivered[0]).toContain(attachmentPath(image as never));
+  expect(fs.existsSync(imageNotes())).toBe(false);
 });
 
 test("upload routes ask for a project the member has access to", async () => {
@@ -370,85 +453,117 @@ test("a member removed from the workspace can no longer upload to it", async () 
   expect((await uploadImage(author)).status).toBe(403);
 });
 
-async function taskWith(actor: Member | null, images: unknown[]): Promise<string> {
-  const created = await createTask(actor, images);
-  const body = await created.json();
-  expect(created.status, JSON.stringify(body)).toBe(200);
-  return body.task.id as string;
-}
-
-const messagesSent = () => teamStore().events({ limit: 20, actions: ["message.sent"] }).length;
-
-test("a teammate sends a task only when they uploaded every image on it", async () => {
-  foundTeam();
-  let seed = 0;
-  for (const [holder, other] of [[author, teammate], [owner, author]] as const) {
-    const image = await uploadedImage(holder, undefined, ++seed);
-    const taskId = await taskWith(holder, [image]);
-    const before = messagesSent();
-    const refused = await sendTask(other, taskId);
-    expect(refused).toEqual({ status: 403, code: "attachment_not_yours", delivered: [] });
-    /* Refused before anything is recorded as sent. */
-    expect(messagesSent()).toBe(before);
-    for (const sender of [holder, owner]) {
-      const sent = await sendTask(sender, taskId);
-      expect(sent.status).toBe(200);
-      expect(sent.delivered[0]).toContain(attachmentPath(image as never));
-    }
-  }
-  /* The owner may build a task from several people's pictures; one picture that
-     is not the sender's own holds the whole delivery back. */
-  const mixed = await taskWith(owner, [await uploadedImage(author, undefined, 20), await uploadedImage(owner, "", 21)]);
-  expect(await sendTask(author, mixed)).toEqual({ status: 403, code: "attachment_not_yours", delivered: [] });
-  expect((await sendTask(owner, mixed)).delivered).toHaveLength(1);
-  /* A task without pictures is any project member's to send. */
-  const plain = await taskWith(owner, []);
-  expect((await sendTask(teammate, plain)).delivered).toHaveLength(1);
-});
-
 /* The runtime store reads the header, so these two carry an IHDR chunk name. */
 const picture = (seed: number) => ({ base64: Buffer.concat([Buffer.from(PNG.subarray(0, 8)), Buffer.from([0, 0, 0, 13]), Buffer.from("IHDR"), Buffer.alloc(8, seed)]).toString("base64"), mime: "image/png" });
 const INLINE = picture(1);
 const OTHER_INLINE = picture(2);
+const addressOf = (upload: ReturnType<typeof picture>) => runtimeImageRefsForUploads([upload])[0]!;
 /** The content address of `INLINE`, which anyone who saw the picture can name. */
-const STORED = runtimeImageRefsForUploads([INLINE])[0]!;
+const STORED = addressOf(INLINE);
+/** An address no message has brought anywhere. */
+const UNSENT = addressOf(picture(9));
 
-async function sendImages(kind: "send" | "steer", actor: Member | null, images: unknown[], key: string) {
+async function sendImages(kind: "send" | "steer", actor: Member | null, images: unknown[], key: string, target = conversationId) {
   const admitted: { images?: unknown; imageRefs?: unknown }[] = [];
   const route = workspaceRoute(`/api/runtime/${kind}`, (request: NextRequest) => handleRuntimeCommand(request, kind, {
     enabled: () => true, structuredEnabled: () => true, client: () => null, registry: agentRegistry,
     recordOperatorRequest: () => null, recordOperatorAdmission: () => false,
     enqueue: async input => {
       admitted.push(input);
-      return { ok: true, structured: true, target: conversationId, outcome: "queued", operationId: `op_${key}`, receipt: { operationId: `op_${key}`, status: "queued" } } as never;
+      return { ok: true, structured: true, target, outcome: "queued", operationId: `op_${key}`, receipt: { operationId: `op_${key}`, status: "queued" } } as never;
     },
   }));
-  const answer = await gated(json(`/api/runtime/${kind}`, actor, { conversationId, idempotencyKey: key, text: "look at this", images }), route);
+  const answer = await gated(json(`/api/runtime/${kind}`, actor, { conversationId: target, idempotencyKey: key, text: "look at this", images }), route);
   return { status: answer.status, body: await answer.json(), admitted };
 }
 
-test.each(["send", "steer"] as const)("a teammate sends a picture inline on /api/runtime/%s and never by another's stored address", async (kind) => {
+const REFUSED_ADDRESS = { code: "attachment_outside_project", delivery: "refused" };
+
+test.each(["send", "steer"] as const)("a teammate names any picture sent in their project on /api/runtime/%s", async (kind) => {
   foundTeam();
-  const inline = await sendImages(kind, author, [INLINE], `${kind}-inline`);
-  expect(inline.status, JSON.stringify(inline.body)).toBe(202);
-  expect(inline.admitted.map(input => input.images)).toEqual([[INLINE]]);
-  const refused = await sendImages(kind, teammate, [STORED], `${kind}-by-address`);
-  expect(refused.status).toBe(403);
-  expect(refused.body).toMatchObject({ code: "attachment_not_yours", delivery: "refused" });
-  expect(refused.admitted).toEqual([]);
+  for (const [sender, upload] of [[author, INLINE], [owner, OTHER_INLINE]] as const) {
+    const inline = await sendImages(kind, sender, [upload], `${kind}-inline-${sender.id}`);
+    expect(inline.status, JSON.stringify(inline.body)).toBe(202);
+    expect(inline.admitted.map(input => input.images)).toEqual([[upload]]);
+  }
+  const named = await sendImages(kind, teammate, [STORED, addressOf(OTHER_INLINE)], `${kind}-by-address`);
+  expect(named.status, JSON.stringify(named.body)).toBe(202);
+  expect(named.admitted.map(input => input.imageRefs)).toEqual([[STORED, addressOf(OTHER_INLINE)]]);
   /* One inline picture does not carry a stored address in beside it. */
   const mixed = await sendImages(kind, teammate, [OTHER_INLINE, STORED], `${kind}-mixed`);
   expect(mixed.status).toBe(400);
   expect(mixed.admitted).toEqual([]);
+});
+
+test.each(["send", "steer"] as const)("a picture of a project the member has no access to is refused by address on /api/runtime/%s", async (kind) => {
+  foundTeam();
+  expect((await sendImages(kind, outsider, [INLINE], `${kind}-beta-inline`, betaConversationId)).status).toBe(202);
+  expect((await sendImages(kind, author, [OTHER_INLINE], `${kind}-alpha-inline`)).status).toBe(202);
+  const refusals = [
+    [author, [STORED], conversationId],
+    [author, [UNSENT], conversationId],
+    /* One foreign picture refuses the whole message. */
+    [author, [addressOf(OTHER_INLINE), STORED], conversationId],
+    [outsider, [addressOf(OTHER_INLINE)], betaConversationId],
+  ] as const;
+  /* Asked twice: a refusal notes nothing that would admit the next try. */
+  for (const attempt of [1, 2]) for (const [index, [actor, images, target]] of refusals.entries()) {
+    const refused = await sendImages(kind, actor, [...images], `${kind}-refused-${attempt}-${index}`, target);
+    expect(refused.status, `${attempt}/${index}`).toBe(403);
+    expect(refused.body).toMatchObject(REFUSED_ADDRESS);
+    expect(refused.admitted).toEqual([]);
+  }
+  /* The owner is under no limit, and what the owner sends into a project is that
+     project's from then on. */
   const unchanged = await sendImages(kind, owner, [STORED], `${kind}-owner`);
   expect(unchanged.status, JSON.stringify(unchanged.body)).toBe(202);
   expect(unchanged.admitted.map(input => input.imageRefs)).toEqual([[STORED]]);
+  expect((await sendImages(kind, author, [STORED], `${kind}-after-owner`)).status).toBe(202);
+});
+
+test("a member forwards a picture between their projects, and loses it with the project", async () => {
+  foundTeam();
+  expect((await sendImages("send", author, [INLINE], "forward-source")).status).toBe(202);
+  expect((await sendImages("send", outsider, [STORED], "forward-early", betaConversationId)).status).toBe(403);
+  teamStore().putWorkspaceMember(W2, teammate.id, "member", owner.id, new Date().toISOString());
+  expect((await sendImages("send", teammate, [STORED], "forward", betaConversationId)).status).toBe(202);
+  expect((await sendImages("send", outsider, [STORED], "forward-received", betaConversationId)).status).toBe(202);
+  expect((await sendImages("send", author, [OTHER_INLINE], "kept-source")).status).toBe(202);
+  teamStore().removeWorkspaceMember(W1, teammate.id);
+  const refused = await sendImages("send", teammate, [addressOf(OTHER_INLINE)], "after-removal", betaConversationId);
+  expect(refused.status).toBe(403);
+  expect(refused.body).toMatchObject(REFUSED_ADDRESS);
+});
+
+test.each([
+  ["/api/conversation-host", conversationHostPOST],
+  ["/api/tmux", tmuxPOST],
+] as const)("a picture sent on %s is its project's", async (url, post) => {
+  foundTeam();
+  setConversationHostDependenciesForTests({
+    completedFileScan: (async () => ({ snapshot: { files: [] } })) as never,
+    recordOperatorRequest: () => null, priorSubmission: () => "not-executed",
+    enqueueStructuredMessage: (async () => ({ ok: true, structured: true, target: conversationId, outcome: "queued", operationId: "op_host_picture", receipt: { operationId: "op_host_picture", status: "queued" } })) as never,
+  });
+  const answer = await gated(json(url, author, { conversationId, path: transcript, clientMessageId: "host-picture", text: "look at this", images: [INLINE] }), post);
+  expect(answer.status, await answer.clone().text()).toBe(200);
+  expect((await sendImages("send", teammate, [STORED], "named-after-host")).status).toBe(202);
+  expect((await sendImages("send", outsider, [STORED], "foreign-after-host", betaConversationId)).status).toBe(403);
+});
+
+test("a picture asked about in parallel is its project's", async () => {
+  foundTeam();
+  /* No seat answers here; the question's picture was brought into the project all the same. */
+  await gated(json("/api/orchestrator/ghost", author, { project: "repo-alpha", seatConversationId: conversationId, text: "what is this", images: [INLINE], clientRequestId: "ask-brings-picture" }), ghostPOST);
+  expect((await sendImages("send", teammate, [STORED], "named-after-ask")).status).toBe(202);
+  expect((await sendImages("send", outsider, [STORED], "foreign-after-ask", betaConversationId)).status).toBe(403);
 });
 
 test("without a team a stored address is sent as before", async () => {
   const sent = await sendImages("send", null, [STORED], "solo-by-address");
   expect(sent.status, JSON.stringify(sent.body)).toBe(202);
   expect(sent.admitted.map(input => input.imageRefs)).toEqual([[STORED]]);
+  expect(fs.existsSync(imageNotes())).toBe(false);
 });
 
 /** The queue route over one real journal, so an edit meets the entry its add made. */
@@ -492,7 +607,7 @@ function queueFixture() {
   };
 }
 
-test("a teammate queues a picture inline and no one else's stored address, on add and on edit", async () => {
+test("a teammate queues and edits with any picture of the project, whoever queued it", async () => {
   foundTeam();
   const queue = queueFixture();
   const mine = await queue.add(author, [INLINE], "queue-author");
@@ -502,28 +617,48 @@ test("a teammate queues a picture inline and no one else's stored address, on ad
   expect(held).toEqual([STORED]);
 
   const added = await queue.add(teammate, [STORED], "queue-by-address");
-  expect(added.status).toBe(403);
-  expect(added.body.code).toBe("attachment_not_yours");
-  /* Editing another member's entry may not keep that member's picture. */
-  const foreign = await queue.update(teammate, mine.entryId, 1, held, "edit-foreign");
-  expect(foreign.status).toBe(403);
-  expect(queue.entries()).toHaveLength(1);
-  expect(queue.entries()[0]!.versions).toHaveLength(1);
+  expect(added.status, JSON.stringify(added.body)).toBe(202);
+  /* Another member edits the author's entry and keeps its picture. */
+  const kept = await queue.update(teammate, mine.entryId, 1, held, "edit-teammate");
+  expect(kept.status, JSON.stringify(kept.body)).toBe(202);
+  expect(queue.entries().find(entry => entry.entryId === mine.entryId)!.versions.at(-1)!.images).toEqual([STORED]);
+  const replay = await queue.update(teammate, mine.entryId, 1, held, "edit-teammate");
+  expect(replay.status, JSON.stringify(replay.body)).toBe(202);
+  expect(queue.entries().find(entry => entry.entryId === mine.entryId)!.versions).toHaveLength(2);
+  /* What was queued is the project's on a send too. */
+  expect((await sendImages("send", teammate, [STORED], "send-queued")).status).toBe(202);
+});
 
-  /* The member who queued it keeps it, and a replay of that edit is answered. */
-  const kept = await queue.update(author, mine.entryId, 1, held, "edit-own");
+test("a queued entry vouches for its pictures even when nothing noted them", async () => {
+  foundTeam();
+  const queue = queueFixture();
+  const mine = await queue.add(author, [INLINE], "queue-unnoted");
+  expect(mine.status, JSON.stringify(mine.body)).toBe(202);
+  queue.acknowledge(mine.operationId);
+  fs.rmSync(imageNotes(), { recursive: true, force: true });
+  const kept = await queue.update(teammate, mine.entryId, 1, [STORED], "edit-unnoted");
   expect(kept.status, JSON.stringify(kept.body)).toBe(202);
   expect(queue.entries()[0]!.versions.at(-1)!.images).toEqual([STORED]);
-  const replay = await queue.update(author, mine.entryId, 1, held, "edit-own");
-  expect(replay.status, JSON.stringify(replay.body)).toBe(202);
-  expect(queue.entries()[0]!.versions).toHaveLength(2);
+});
 
-  /* An own entry is no door to a picture it does not hold. */
-  const theirs = await queue.add(teammate, [OTHER_INLINE], "queue-teammate");
-  expect(theirs.status).toBe(202);
-  const borrowed = await queue.update(teammate, theirs.entryId, 1, [STORED], "edit-borrowed");
-  expect(borrowed.status).toBe(403);
-  expect(queue.entries().find(entry => entry.entryId === theirs.entryId)!.versions).toHaveLength(1);
+test("a picture of a project the member has no access to is neither queued nor edited in", async () => {
+  foundTeam();
+  expect((await sendImages("send", outsider, [OTHER_INLINE], "beta-picture", betaConversationId)).status).toBe(202);
+  const queue = queueFixture();
+  const mine = await queue.add(author, [INLINE], "queue-own");
+  expect(mine.status, JSON.stringify(mine.body)).toBe(202);
+  queue.acknowledge(mine.operationId);
+  for (const [index, foreign] of [addressOf(OTHER_INLINE), UNSENT].entries()) {
+    const added = await queue.add(teammate, [foreign], `queue-foreign-${index}`);
+    expect(added.status).toBe(403);
+    expect(added.body.code).toBe("attachment_outside_project");
+    /* One held picture does not carry a foreign address in beside it. */
+    const edited = await queue.update(teammate, mine.entryId, 1, [STORED, foreign], `edit-foreign-${index}`);
+    expect(edited.status).toBe(403);
+    expect(edited.body.code).toBe("attachment_outside_project");
+  }
+  expect(queue.entries()).toHaveLength(1);
+  expect(queue.entries()[0]!.versions).toHaveLength(1);
 });
 
 test("the owner and an install without a team edit a queued entry as before", async () => {
@@ -540,7 +675,7 @@ test("the owner and an install without a team edit a queued entry as before", as
   expect(added.status, JSON.stringify(added.body)).toBe(202);
 });
 
-test("a teammate retries a parallel question with pictures only when it is their own", async () => {
+test("a teammate retries a project's parallel question with pictures, and no one outside the project does", async () => {
   foundTeam();
   const begun = beginDeputy({
     project: "repo-alpha", seatConversationId: conversationId, seatEpoch: 1, seatPath: null, clientRequestId: "ask-with-picture",
@@ -551,11 +686,12 @@ test("a teammate retries a parallel question with pictures only when it is their
     const answer = await gated(json("/api/orchestrator/ghost", actor, { retryAskId: begun.deputy.askId, clientRequestId: `retry-by-${actor.id}` }), ghostPOST);
     return { status: answer.status, body: await answer.json() };
   };
-  const refused = await retry(teammate);
+  const refused = await retry(outsider);
   expect(refused.status).toBe(403);
-  expect(refused.body).toMatchObject({ code: "attachment_not_yours", admission: "refused" });
-  /* The asker and the owner reach the command, which answers about the seat. */
-  for (const actor of [author, owner]) {
+  expect(refused.body.code).toBe("workspace_forbidden");
+  /* Another member, the asker and the owner reach the command, which answers
+     about the seat. */
+  for (const actor of [teammate, author, owner]) {
     const answered = await retry(actor);
     expect(answered.status, JSON.stringify(answered.body)).toBe(409);
     expect(answered.body.code).toBe("launch_failed");
@@ -650,8 +786,11 @@ test("a team install never lets a browser store a task image, so the next sessio
     expect(shown.status).toBe(200);
     expect(shown.headers.get("cache-control")).toBe("private, no-store");
   }
-  /* The same address, asked by the next session in that browser. */
+  /* The same address, asked by the next session in that browser: the server
+     answers about that person. */
   expect((await readImage(teammate, image)).status).toBe(404);
+  await taskWith(author, [image]);
+  expect((await readImage(teammate, image)).headers.get("cache-control")).toBe("private, no-store");
 });
 
 test("an install without a team keeps caching task images", async () => {

@@ -3,9 +3,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { composerUploadOwner } from "@/lib/composerUploads";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { refuseAnonymous, teamActor, teamMode } from "@/lib/team";
-import { limitedUploader, uploadProjectAllowed, workspaceRoute } from "@/lib/team/workspaceRoute";
-import { attachmentUploadedBy, readAttachment, recordAttachmentUploader, storeAttachment } from "@/lib/tasks/attachments";
+import { limitedImageReach, uploadProjectAllowed, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { attachmentWithinReach, readAttachment, recordAttachmentUploader, storeAttachment } from "@/lib/tasks/attachments";
 import { isoNow } from "@/lib/tasks/helpers";
+import { loadTasksForList } from "@/lib/tasks/store";
 import type { TaskAttachment } from "@/lib/tasks/types";
 import type { ApiError } from "@/lib/types";
 
@@ -14,15 +15,16 @@ export const dynamic = "force-dynamic";
 
 /** Serves a stored attachment's bytes by its content address, so a draft's
     thumbnails render after reload from the durable ref (no in-memory preview).
-    A teammate is served their own uploads, and told nothing about any other. */
+    A teammate is served the images of the tasks in their projects and their own
+    uploads, and told nothing about any other. */
 async function workspaceGET(req: NextRequest): Promise<NextResponse<ApiError> | NextResponse> {
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
   const sha = req.nextUrl.searchParams.get("sha") ?? "";
   const ext = req.nextUrl.searchParams.get("ext") ?? "";
   const found = readAttachment(sha, ext);
-  const uploader = found ? limitedUploader(req) : null;
-  if (!found || uploader !== null && !attachmentUploadedBy({ sha256: sha, ext: ext as TaskAttachment["ext"] }, uploader)) {
+  const reach = found ? limitedImageReach(req) : null;
+  if (!found || reach && !attachmentWithinReach({ sha256: sha, ext: ext as TaskAttachment["ext"] }, reach, loadTasksForList())) {
     return NextResponse.json({ error: "attachment not found" }, { status: 404 });
   }
   /* A team's browser profile can be signed in as one person and then another,

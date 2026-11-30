@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 
 import { taskReferencePrelude } from "@/lib/selection/selectedContext";
 import { SeatDeputyChip, deputyAskLabel } from "../orchestrator/SeatDeputyChip";
-import { setLocale, translate } from "@/lib/i18n";
+import { setLocale } from "@/lib/i18n";
 import type { SeatDeputyView } from "@/lib/orchestrator/deputyView";
 import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
 import type { FileEntry } from "@/lib/types";
@@ -509,19 +509,6 @@ test("parallel C: a failed ask keeps its question, shows the reason and retries 
   } finally { globalThis.fetch = previousFetch; }
 });
 
-
-test.each(["en", "uk"] as const)("[%s] a retry refused for another person's pictures says so in the reader's language", async (locale) => {
-  const previousFetch = globalThis.fetch;
-  globalThis.fetch = (async () => Response.json({ error: "only the person who asked with these images can retry this question", code: "attachment_not_yours", admission: "refused" }, { status: 403 })) as unknown as typeof fetch;
-  setLocale(locale);
-  try {
-    const { host } = mount([deputy({ state: "ended", outcome: "failed", endedAt: at(40), error: "Launch failed", retryable: true, attempt: 0 } as Partial<SeatDeputyView>)]);
-    await settle();
-    flushSync(() => host.querySelector<HTMLButtonElement>("[data-deputy-retry]")!.click());
-    await settle();
-    expect(host.querySelector("[role=alert]")?.textContent).toContain(translate(locale, "deputy.retryImagesNotYours"));
-  } finally { globalThis.fetch = previousFetch; setLocale("en"); }
-});
 
 test("an archived transcript keeps deputy details and suppresses retry", async () => {
   const { host } = mount([deputy({ state: "ended", outcome: "failed", retryable: true, error: "Retained failure" })], true);

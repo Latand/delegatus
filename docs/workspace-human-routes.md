@@ -23,13 +23,19 @@ and the `kill-target` action on `/api/conversation-host` and `/api/tmux`
 require the owner, including beside an authorized conversation identity.
 
 A member names the project of an upload in `?project=`, and both upload routes
-check it again before they publish what arrived. A member's attachments are
-their own: a streamed upload and a task image are accepted from their recorded
-uploader alone (task create and send, and MCP `create_task` for a member-bound
-agent). A stored runtime image reference is accepted from the install owner, and
-in a queue edit that keeps the images of a version the same member queued. A
-parallel question with images is retried by the member who asked or the install
-owner. A team install tells the browser to store no task image.
+check it again before they publish what arrived. The boundary for attachments is
+the project: a member reads, attaches, forwards and sends the images of the
+projects they can reach, whoever uploaded them. A task image belongs to the
+projects of the tasks that hold it (task create and send, thumbnails, and MCP
+`create_task` for a member-bound agent). A stored runtime image belongs to the
+projects a message brought it into, noted at send, steer, queue, the
+conversation host and a parallel question; a queue write may also name any
+picture that conversation's queue holds. A runtime image with no note (stored
+before notes existed, or brought in only by a new agent's first prompt) is named
+by its address by the owner alone until a message brings it in again. What nobody
+has sent stays with its uploader: a streamed composer upload is accepted from
+that person alone, and so is a task image that is on no task. A team install
+tells the browser to store no task image.
 
 A person with no workspace opens the Team page and its own sign-in/session surface. Foreign project requests return
 403 `workspace_forbidden`; aggregate reads filter their source rows. Scoped

@@ -4,7 +4,6 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
 import { TaskComposer } from "@/components/tasks/TaskComposer";
-import { sendTask } from "@/components/tasks/taskApi";
 import { useTaskDraft, type UseTaskDraftReturn } from "@/hooks/useTaskDraft";
 import { setLocale, translate } from "@/lib/i18n";
 import { MAX_INBOX_IMAGE_BYTES } from "@/lib/imagePolicy";
@@ -354,11 +353,4 @@ test("a late upload of a picture the reopened draft removed never comes back", a
   mount();
   expect(current().composer.textRef.current).toBe("without the picture");
   expect(current().stagedAttachments()).toEqual([]);
-});
-
-test.each(["en", "uk"] as const)("[%s] a task send refused for another person's image says so in the reader's language", async (locale) => {
-  setLocale(locale);
-  G.window = dom;
-  G.fetch = async () => ({ ok: false, status: 403, json: async () => ({ error: "this task has an image someone else uploaded", code: "attachment_not_yours" }) } as unknown as Response);
-  expect(await sendTask("task-fixture", ["/fixture/session.jsonl"])).toEqual({ error: translate(locale, "tasks.sendImageNotYours") });
 });

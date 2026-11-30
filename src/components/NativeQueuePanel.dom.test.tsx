@@ -364,19 +364,19 @@ test("an attachment-only message is editable, and its Save is not swallowed", as
   expect(writes[0]).toMatchObject({ action: "update", entryId: "pic", text: "a caption at last", images: [image] });
 });
 
-test.each(["en", "uk"] as const)("[%s] an edit refused for another person's pictures says so in the reader's language", async (locale) => {
+test.each(["en", "uk"] as const)("[%s] an edit refused for pictures outside the reader's projects says so in the reader's language", async (locale) => {
   const image = { sha256: "e".repeat(64), mime: "image/png" as const, bytes: 64 };
   entries = [record("a", { versions: [{
     revision: 1, operationId: "op-a", text: "message a", images: [image], contentDigest: "d-a",
   }] })];
   items = [submission("a")];
-  writeAnswer = { status: 403, body: { error: "only the person who queued these images can keep them in an edit", code: "attachment_not_yours" } };
+  writeAnswer = { status: 403, body: { error: "a stored image is outside your projects", code: "attachment_outside_project" } };
   setLocale(locale);
   try {
     await mount();
     await click(rows()[0]!.querySelector('[data-testid="native-queue-edit"]'));
     await click(host.querySelector('[data-testid="native-queue-save"]'));
-    expect(host.querySelector('[data-testid="native-queue-failure"]')?.textContent).toContain(translate(locale, "queue.picturesNotYours"));
+    expect(host.querySelector('[data-testid="native-queue-failure"]')?.textContent).toContain(translate(locale, "queue.picturesOutsideProject"));
   } finally { setLocale("en"); }
 });
 

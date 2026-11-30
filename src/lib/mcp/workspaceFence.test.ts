@@ -23,6 +23,8 @@ import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { POST as taskSendPOST } from "@/app/api/tasks/[id]/send/route";
 import { recordAttachmentUploader, storeAttachment } from "@/lib/tasks/attachments";
+import { createTask } from "@/lib/tasks/commands";
+import { mutateTasks } from "@/lib/tasks/store";
 import { POST as ghostPOST } from "@/app/api/orchestrator/ghost/route";
 import * as deputyPorts from "@/lib/orchestrator/deputyCommandPorts";
 import { askOrchestratorInParallel, type DeputyCommandPorts } from "@/lib/orchestrator/deputyCommand";
@@ -876,7 +878,7 @@ test("an existing conversation designated for a member keeps its seat scope acro
 });
 
 
-test("a restricted caller attaches to a new task only images uploaded under its own name", async () => {
+test("a restricted caller attaches its own uploads and the images of its projects' tasks to a new task", async () => {
   const stored = (seed: number, uploader: string) => {
     const result = storeAttachment(Buffer.from([0x89, 0x50, 0x4e, 0x47, seed]), "image/png", AT);
     if (!result.ok) throw new Error(result.error);
@@ -886,19 +888,29 @@ test("a restricted caller attaches to a new task only images uploaded under its 
   /* The project's seat, which makes `own` a project `create_task` may name; its
      launch binds it to the member. */
   designateCaller();
+  const held = (project: string, image: ReturnType<typeof stored>) => mutateTasks(tasks => {
+    const made = createTask(tasks, { project, text: "Holds a picture", placement: "unplaced", attachments: [image] });
+    if (!made.ok) throw new Error(made.error);
+    return { tasks: made.tasks, result: null };
+  });
   const mine = stored(1, "agent:conversation_member");
-  const others = [stored(2, "member:m_other"), stored(3, `member:${owner.id}`), stored(4, `member:${member.id}`)];
+  const ours = stored(2, "member:m_other");
+  const foreign = stored(3, `member:${owner.id}`);
+  /* Uploaded by someone and on no task: still waiting in their composer. */
+  const staged = [stored(4, "member:m_other"), stored(5, `member:${member.id}`)];
+  held(own, ours);
+  held(other, foreign);
   const missing = { ...mine, sha256: "0".repeat(64) };
   const create = (attachments: unknown[], clientRequestId: string) => service.callTool("create_task",
     { clientRequestId, project: own, text: "Fix the layout", dueAt: "2099-01-01T00:00:00.000Z", attachments });
-  for (const [index, image] of [...others, missing].entries()) {
-    expect(await create([mine, image], `foreign-image-${index}`)).toMatchObject({ ok: false, error: "attachment not found in store" });
+  for (const [index, image] of [foreign, ...staged, missing].entries()) {
+    expect(await create([mine, image], `refused-image-${index}`)).toMatchObject({ ok: false, error: "attachment not found in store" });
   }
-  expect(await create([mine], "own-image")).toMatchObject({ ok: true });
+  expect(await create([mine, ours], "project-images")).toMatchObject({ ok: true });
   /* A caller under no member restriction attaches as before. */
   snapshot.conversations.conversation_member = conversation("conversation_member", own, false) as never;
   rebuild();
-  expect(await create(others, "unrestricted-images")).toMatchObject({ ok: true });
+  expect(await create([foreign, ...staged], "unrestricted-images")).toMatchObject({ ok: true });
 });
 
 for (const failure of [false, true, "revoke-after-first"] as const) test(`member task fan-out binds every target before delivery; authority failure=${failure}`, async () => {

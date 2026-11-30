@@ -11,17 +11,17 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, refuseAnonymous, settleMessageAuthor, teamActor } from "@/lib/team";
 import { admitConversationMember } from "@/lib/team/authorship";
 import type { TeamActor } from "@/lib/team/contract";
-import { existingTeamStore } from "@/lib/team/store";
-import { limitedUploader } from "@/lib/team/workspaceRoute";
-import { ATTACHMENT_NOT_YOURS } from "@/lib/tasks/attachmentModel";
+import { limitedImageReach } from "@/lib/team/workspaceRoute";
+import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
 import { structuredDeliveryHostForConversation } from "./structuredDeliveryController";
 import type { NativeQueueSnapshot } from "./nativeCodexQueue";
-import type { NativeQueueCommand, NativeQueueRecord } from "./nativeQueueContracts";
+import type { NativeQueueRecord } from "./nativeQueueContracts";
 import { parseRuntimeCommand } from "./commands";
 import type { RuntimeOperationResult } from "./contracts";
 import { nativeQueueDeliveryKey } from "./deliveryDedup";
 import { API_CLIENT_ORIGIN } from "./messageOrigin";
 import { agentMessageOrigin } from "./agentMessageAuthor";
+import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
 import { ownedDeliveryProgressStore, recordDeliveryIngress, type DeliveryProgressRecord } from "./deliveryProgress";
 import { admissionRecordStanding, recordDirectWait, stillAtStep, stillOwnsRecord, type DeliveryProgressPort } from "./recordWait";
@@ -153,16 +153,22 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
   }
   try { command = parseRuntimeCommand("native-queue", body); }
   catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "invalid native queue command" }, { status: 400 }); }
-  /* Stored refs are held to the same rule as on a send: a teammate supplies
-     pictures inline. An edit may also keep the pictures of the version it
-     replaces when they queued that version themselves. */
-  if (command.kind === "native-queue" && command.images?.length && !inlinePictures && limitedUploader(request) !== null) {
-    let kept: boolean;
-    try { kept = await keepsOwnPictures(await client.nativeQueueRead(command.conversationId), command, person); }
-    catch { return NextResponse.json({ error: "native queue history is unavailable", retryable: true }, { status: 503 }); }
-    if (!kept) {
-      return NextResponse.json({ error: "only the person who queued these images can keep them in an edit", code: ATTACHMENT_NOT_YOURS }, { status: 403 });
+  /* Stored refs are held to the project, as on a send. This conversation's own
+     queue also vouches for the pictures it holds, whoever queued them and
+     whether or not they were ever noted. */
+  if (command.kind === "native-queue" && command.images?.length) {
+    const reach = inlinePictures ? null : limitedImageReach(request);
+    const unnoted = reach ? command.images.filter((image) => !imageWithinProjects(image.sha256, reach.allows)) : [];
+    if (unnoted.length) {
+      let entries: NativeQueueRecord[];
+      try { entries = await client.nativeQueueRead(command.conversationId); }
+      catch { return NextResponse.json({ error: "native queue history is unavailable", retryable: true }, { status: 503 }); }
+      const held = new Set(entries.flatMap((entry) => entry.versions.flatMap((version) => version.images.map((image) => image.sha256))));
+      if (!unnoted.every((image) => held.has(image.sha256))) {
+        return NextResponse.json({ error: "a stored image is outside your projects", code: ATTACHMENT_OUTSIDE_PROJECT }, { status: 403 });
+      }
     }
+    await noteConversationImages(command.conversationId, command.images);
   }
   /* A8: the composer's Queue-for-Codex hand-off is an accepted message the
      moment the journal commits it. Its owner row and record exist before the
@@ -319,17 +325,6 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
     }
     return admit(staged);
   });
-}
-
-/** Whether every picture of an edit is on the version it replaces, and the
- * editor is the member recorded as that version's author. */
-function keepsOwnPictures(entries: readonly NativeQueueRecord[], command: NativeQueueCommand, person: TeamActor): boolean {
-  if (command.action !== "update" || person.kind !== "member" || !command.entryId || !command.expectedRevision) return false;
-  const held = entries.find((entry) => entry.entryId === command.entryId)
-    ?.versions.find((version) => version.revision === command.expectedRevision)?.images ?? [];
-  if (!command.images?.every((image) => held.some((kept) => kept.sha256 === image.sha256 && kept.mime === image.mime && kept.bytes === image.bytes))) return false;
-  const key = nativeQueueDeliveryKey(command.entryId, command.expectedRevision);
-  return existingTeamStore()?.messageAuthors([key]).get(key)?.memberId === person.memberId;
 }
 
 const HANDING_OFF = "handing the message to Codex's queue";

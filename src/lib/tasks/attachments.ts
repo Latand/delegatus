@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { statePath } from "@/lib/configDir";
 import { inboxImageExt, MAX_INBOX_IMAGE_BYTES } from "@/lib/imagePolicy";
+import type { ImageReach } from "@/lib/team/workspaceExecution";
 
 import { EXT_MIME, VALID_EXT } from "./attachmentModel";
 import type { BoardTask, TaskAttachment } from "./types";
@@ -58,6 +59,15 @@ export function recordAttachmentUploader(att: Pick<TaskAttachment, "sha256" | "e
 /** The ref must be a validated one: it becomes part of a path. */
 export function attachmentUploadedBy(att: Pick<TaskAttachment, "sha256" | "ext">, owner: string): boolean {
   return fs.existsSync(uploaderRecord(att, owner));
+}
+
+/** Whether a restricted caller may read or attach a stored image: a task of a
+    project they reach holds it, or they uploaded these bytes themselves. A
+    picture still waiting in a composer is on no task, so it stays with whoever
+    uploaded it. The ref must be a validated one. */
+export function attachmentWithinReach(att: Pick<TaskAttachment, "sha256" | "ext">, reach: ImageReach, tasks: readonly BoardTask[]): boolean {
+  return attachmentUploadedBy(att, reach.uploader) || tasks.some((task) =>
+    task.attachments?.some((held) => held.sha256 === att.sha256 && held.ext === att.ext) && reach.allows(task.project));
 }
 
 export type StoreAttachmentResult =

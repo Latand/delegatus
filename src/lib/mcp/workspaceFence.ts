@@ -281,10 +281,11 @@ export function withWorkspaceMcpFence(
         return value;
       };
       let boardRefusal: ReturnType<typeof projectRefusal> | undefined;
-      /* A restricted caller attaches only what it uploaded itself, under the
-         name its capability gets on the upload routes. */
-      const uploader = composerUploadOwner({ kind: "agent", conversationId: callerId! });
-      return await runWithWorkspaceExecution(project => { assert(); if (project !== undefined && !allowed(project)) denied("execution-project"); }, uploader, async () => {
+      /* A restricted caller attaches the stored images of the projects it
+         reaches, and its own uploads under the name its capability gets on the
+         upload routes. */
+      const images = { uploader: composerUploadOwner({ kind: "agent", conversationId: callerId! }), allows: (project: string) => allowed(project) };
+      return await runWithWorkspaceExecution(project => { assert(); if (project !== undefined && !allowed(project)) denied("execution-project"); }, images, async () => {
         const result = await service.callTool(tool, args, { ...context,
           ...(boardRead ? { resolvedBoardProject: typeof args.project === "string" ? args.project : undefined,
             assertCaller() { context?.assertCaller?.(); assert(); } } : {}),
