@@ -156,7 +156,11 @@ test("an admitted operator launch survives an agenda write failure and wakes Leg
       if (mode === "consume") await sources.acknowledgeAgenda(project, rows.map(agendaVersionFor));
       console.log(JSON.stringify({ rows, writeRefused }));
     `, mode], { stdout: "pipe", stderr: "pipe", env: process.env });
-    const [stdout, stderr, code] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
     if (code !== 0) throw new Error(stderr);
     return JSON.parse(stdout.trim().split("\n").at(-1)!);
   };

@@ -160,6 +160,7 @@ nativeTest("a verified native worker's direct send dispatches once", async () =>
   try {
     const sent = await worker.call();
     expect(sent).toMatchObject({ ok: true, conversationId: worker.recipient.id });
+    if (!sent.ok) throw new Error(sent.error);
     expect(await worker.call()).toMatchObject({ ok: true, operationId: sent.operationId });
     expect(worker.envelopes).toHaveLength(1);
     expect(delivered).toHaveLength(1);
@@ -173,6 +174,7 @@ nativeTest("a verified native Legatus direct send enters the busy project seat a
   try {
     const sent = await fixture.call();
     expect(sent).toMatchObject({ ok: true, conversationId: fixture.recipient.id });
+    if (!sent.ok) throw new Error(sent.error);
     expect(await fixture.call()).toMatchObject({ ok: true, operationId: sent.operationId });
     expect(fixture.envelopes).toHaveLength(1);
     expect(delivered).toEqual([]);
