@@ -737,7 +737,7 @@ function useStoredChoice(key: string, on: string, off: string): [boolean, () => 
  * itself.
  *
  * Open, it is one line per reading on the left edge the project names start
- * on. "All windows" adds every limit window with its reset under its account,
+ * on. "Windows + priority" adds every limit window with its reset under its account,
  * and the choice is remembered (docs/design/sidebar-redesign.md).
  */
 function RailFooter() {
@@ -762,7 +762,7 @@ function RailFooter() {
           <ChevronRight className={`h-3 w-3 shrink-0 transition-transform ${folded ? "" : "rotate-90"}`} aria-hidden />
         </button>
         {folded ? null : (
-          /* The only way to every window and its reset time, so it is named in words and framed as a control. */
+          /* Names both the limit windows and service priority shown by the expanded footer. */
           <button
             type="button"
             data-rail-footer-detail=""
