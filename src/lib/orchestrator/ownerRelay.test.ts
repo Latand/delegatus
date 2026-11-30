@@ -882,9 +882,9 @@ for (const approval of [false, true])
     } finally { select.mockRestore(); await server.close(); }
   }, 20000);
 
-type DecisionCase = "form" | "continued" | "context-file" | "direct" | "report" | "free-text" | "question"
+type DecisionCase = "form" | "continued" | "context-file" | "direct" | "copied" | "report" | "free-text" | "question"
   | "forged" | "member" | "guest-member" | "guest-owner" | "cloud-owner" | "recovery" | "answered";
-const decisionCases: DecisionCase[] = ["form", "continued", "context-file", "direct", "report", "free-text", "question", "forged",
+const decisionCases: DecisionCase[] = ["form", "continued", "context-file", "direct", "copied", "report", "free-text", "question", "forged",
   "member", "guest-member", "guest-owner", "cloud-owner", "recovery", "answered"];
 
 for (const scenario of decisionCases) test(`owner decision handoff through the runner (${scenario})`, async () => {
@@ -902,7 +902,7 @@ for (const scenario of decisionCases) test(`owner decision handoff through the r
   const guest = scenario === "guest-owner" || scenario === "guest-member";
   const isOwner = scenario !== "member" && scenario !== "guest-member";
   const reportCase = ["report", "guest-owner", "cloud-owner"].includes(scenario);
-  const hasPublication = scenario !== "free-text" && scenario !== "forged";
+  const hasPublication = scenario !== "free-text" && scenario !== "forged" && scenario !== "copied";
   const sender = actor(undefined, "builder", guest ? "claude" : "codex", guest && isOwner);
   const receiver = actor("project-b");
   const other = actor("project-a");
@@ -946,7 +946,8 @@ for (const scenario of decisionCases) test(`owner decision handoff through the r
   }
   const currentWords = scenario === "free-text" ? "Keep compact labels on project-b PR #27."
     : scenario === "question" || scenario === "forged" || !isOwner ? "How wide are the compact labels?"
-      : scenario === "direct" ? "варіант 2" : "Keep the compact labels.";
+      : scenario === "direct" ? "варіант 2"
+        : scenario === "copied" ? `#proto-${round.id.replace("_", "\\_")} · варіант 2` : "Keep the compact labels.";
   const confirmation = "Handed the decision to Orchard.";
   const information = "The compact labels are 80 pixels wide.";
   const replyParent = scenario === "direct" || scenario === "forged" ? publicationKey : "assistant-question";
@@ -966,7 +967,7 @@ for (const scenario of decisionCases) test(`owner decision handoff through the r
             reply_to: publicationKey },
         ]),
         { id: "owner-decision", author: { key: contextRequest.input.requester!.key, name: "Chat participant", self: false },
-          sent_at: ownerDecisionAt, text: currentWords, reply_to: scenario === "free-text" ? null : replyParent },
+          sent_at: ownerDecisionAt, text: currentWords, reply_to: scenario === "free-text" || scenario === "copied" ? null : replyParent },
       ],
     },
   });
@@ -1103,12 +1104,12 @@ for (const scenario of decisionCases) test(`owner decision handoff through the r
       first = false;
     }
     const answer = await runClaimedRequest(paired, wire, undefined, runtime);
-    if (scenario === "direct") {
+    if (scenario === "direct" || scenario === "copied") {
       expect(launches).toBe(0);
       expect(toolCalls).toBe(0);
       expect(answer).toMatchObject({ outcome: "answered", answer: { text: expect.stringContaining("Записав рішення") } });
       expect(loadTasks().find(row => row.id === task.id)?.prototypeReviews?.[0]?.decision).toMatchObject({
-        originalReply: currentWords, chosen: [2], revision: 1, delivery: { clientMessageId: `prototype-decision:${round.id}` },
+        originalReply: currentWords.replace("\\_", "_"), chosen: [2], revision: 1, delivery: { clientMessageId: `prototype-decision:${round.id}` },
       });
       expect(await runClaimedRequest(paired, wire, undefined, runtime)).toEqual(answer);
       expect(loadTasks().find(row => row.id === task.id)?.prototypeReviews?.[0]?.decision?.revision).toBe(1);

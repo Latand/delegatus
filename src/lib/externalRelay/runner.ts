@@ -25,7 +25,7 @@ import { relayRequestDeadline, remainingMs } from "./deadline";
 import { ownerRelayAuthorized, liveOwnerRelayRequest, ownerRelayAuthorizedAsync, ownerRelayFailureReplyAuthorized, ownerRelayStatusReplyAuthorized, ownerRelayHandoffOutcome, ownerRelayIntentEnabled, ownerRunSettingsAllow } from "./ownerAuthority";
 import { canonicalRelayProject, requesterEntries } from "./trustedRequesters";
 import { ownerRequestTimeoutText } from "./requestTimeout";
-import { matchPrototypeAnswer, prototypeReference } from "@/lib/prototypeReview/telegramAnswer";
+import { matchPrototypeAnswer, normalizeTelegramAnswer, prototypeReference } from "@/lib/prototypeReview/telegramAnswer";
 import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
 import { runPrototypeAnswer } from "./prototypeAnswer";
 import { resolveOwnerBridgeContext } from "./ownerBridgeContext";
@@ -785,7 +785,7 @@ export async function runClaimedRequest(
       const previousAnswer = readAnswerRecord(relay.id, target.id, requestId);
       const replayReviewId = previousAnswer?.profile?.owner && previousAnswer.requester?.key === requester?.key
         && previousAnswer.chatKey === (request.chat?.key ?? null) ? previousAnswer.profile.prototype : undefined;
-      const explicit = hasTelegramPrototypeReference(ownerMessage.text);
+      const explicit = hasTelegramPrototypeReference(normalizeTelegramAnswer(ownerMessage.text));
       const parent = explicit ? null : await confirmedOwnerReviewReply(request, ownerMessage, relay);
       if (!explicit && !parent) return null;
       const answer = matchPrototypeAnswer(ownerMessage.text, taskList(), replayReviewId, undefined, parent ? prototypeReference({ id: parent }) : undefined);
