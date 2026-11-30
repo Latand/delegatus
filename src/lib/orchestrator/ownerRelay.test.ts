@@ -1043,7 +1043,8 @@ for (const scenario of decisionCases) test(`owner decision handoff through the r
         continue: async (turn, nextPrompt) => {
           continuations++;
           prompt = nextPrompt;
-          const held = registry.holdDelivery(turn.conversationId!, nextPrompt, turn.clientAttemptId, "text", [], null, { operationId: turn.clientAttemptId });
+          expect(turn.conversationId).toBe(sender.id);
+          const held = registry.holdDelivery(sender.id, nextPrompt, turn.clientAttemptId, "text", [], null, { operationId: turn.clientAttemptId });
           registry.recordDeliveryOutcome(held.id, "delivered");
           return { ok: true, structured: true, outcome: "delivered", target: turn.conversationId!, operationId: turn.clientAttemptId,
             receipt: { operationId: turn.clientAttemptId, idempotencyKey: turn.clientAttemptId, conversationId: turn.conversationId!,

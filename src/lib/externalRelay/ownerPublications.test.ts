@@ -34,8 +34,9 @@ const assistant = (id: string, reply_to: string | null, text = "Orchard labels")
   id, reply_to, text, sent_at: publicationAt, author: { key: "assistant", name: "Assistant", self: true },
 });
 function request(parent: string | null, ...messages: Message[]): ExternalRelayRequest {
-  return { ...contextRequest, chat: { key: "fixture-chat", type: "private" }, input: {
-    ...contextRequest.input, respond_to: owner.messageId, conversation: [...messages,
+  return { ...contextRequest, chat: { key: "fixture_private_chat", type: "private" }, input: {
+    ...contextRequest.input, tools: [], documents: [], requester: { ...contextRequest.input.requester, key: "owner", is_owner: true },
+    respond_to: owner.messageId, conversation: [...messages,
       { id: owner.messageId, reply_to: parent, text: owner.text, sent_at: ownerDecisionAt, author: { key: "owner", name: "Owner", self: false } }],
   } };
 }
@@ -79,7 +80,7 @@ test("text, one-sided receipts, different routing and stale publications grant n
 test("the same clone partnership resolves a report in its group topic without exposing the report body", async () => {
   const chatId = "-123", topicId = 7, messageId = 21;
   const report = appendBridgeReports([{ key: "orchard-report", project: "project-b", class: "question", at: publicationAt,
-    body: "Should the orchard keep the compact labels?", origin: { kind: "manager", conversationId: "source" },
+    body: "Should the orchard keep the compact labels?", origin: { kind: "manager", conversationId: "source", role: "orchestrator" },
     telegram: { chat: chatId, topicId, html: "Orchard labels" } }]).appended[0]!;
   recordBridgeReportTelegram(report.id, { state: "sent", messageIds: [messageId], at: publicationAt });
   const bot = openPublicationBot();
@@ -105,7 +106,13 @@ test("a withdrawn form remains historical context", async () => {
   const { task, round } = seedPublicationTask();
   await rememberPublication(relay, "form", 21, `review:${round.id}`);
   await dismissAttention({ kind: "prototype", taskId: task.id, reviewId: round.id }, { kind: "operator" }, {
-    now: new Date(ownerDecisionAt), reason: "The seat received the choice.",
+    reason: "The seat received the choice.",
+    ports: {
+      now: () => new Date(ownerDecisionAt), task: id => id === task.id ? task : null,
+      resolveConversation: () => null, pipeline: () => null, pipelines: () => [],
+      setPipelineDismissal: async () => { throw new Error("withdrawal must not mutate a pipeline"); },
+      resolveReports: () => { throw new Error("withdrawal must not mutate a report"); },
+    },
   });
   expect(await resolveOwnerPublications(request(null, assistant("form", null)), owner, relay))
     .toMatchObject([{ relation: "thread", state: "withdrawn", review_id: round.id }]);
