@@ -50913,6 +50913,39 @@ describe("narrow board columns stay readable (#2194, #2209, #2184, #2077, #2093)
     expect(failures).toEqual([]);
   }, 900_000);
 
+  browserTest("a widened Done column in the narrow layout (1600 px window) keeps the lane head lines it had, en and uk", async () => {
+    const server = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "narrow-columns-widened-bundle"));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) {
+        const { context, page } = await openFixture(browser, `${server.base}?scenario=task-finish`, { width: 1600, height: 900 }, "light", lang, "no-preference", false, 2);
+        try {
+          await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
+          await painted(page);
+          for (let n = 0; n < 3 && await page.locator("[data-attention-toast-dismiss]").count(); n++) await page.locator("[data-attention-toast-dismiss]").first().click();
+          const seat = page.locator("[data-kanban-seat]");
+          if (await seat.count() && await seat.getAttribute("data-collapsed") !== "1") await seat.locator("[data-seat-collapse]").click();
+          expect(await page.locator("[data-kanban-board] .board").evaluate((el) => el.classList.contains("narrow"))).toBe(true);
+          await page.evaluate(() => document.querySelector<HTMLButtonElement>('[data-col-width="done"]')!.click());
+          await page.waitForFunction(() => document.querySelector<HTMLElement>('.column[data-status="done"]')?.classList.contains("wide"));
+          await page.waitForFunction(() => !document.querySelector("[data-column-layout]"));
+          await painted(page);
+          const done = await page.locator('.column[data-status="done"]').evaluate((el) => Math.round(el.getBoundingClientRect().width));
+          expect(done).toBeGreaterThan(440);
+          /* The widened column keeps the head's own rules: the title stays on the line of its state word and the chevron beside it, as on main. */
+          const readings = (await readShelves(page)).filter((r) => r.status === "done");
+          expect(readings.some((r) => r.id === "task:t-finish-done")).toBe(true);
+          for (const r of readings) {
+            for (const wrapped of r.wrappedOpeners) failures.push(`${lang} ${r.id}: widened lane head wraps its title off the state: ${wrapped}`);
+            for (const meta of r.chevronAlone) failures.push(`${lang} ${r.id}: chevron wraps alone, away from ${meta}`);
+          }
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+
   browserTest("wide-layout lane heads keep their title, state and chevron on the lines they had at 1920 and 2560 px, en and uk", async () => {
     const server = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "narrow-columns-wide-bundle"));
     const browser = await chromium.launch(LAUNCH);
