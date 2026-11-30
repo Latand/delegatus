@@ -149,8 +149,8 @@ const ownerHandoffIntentSchema = { type: "object", additionalProperties: false,
 
 function explicitDelegatusHandoff(owner: OwnerInstruction): boolean {
   const instruction = (owner.requestText?.trim() || owner.text.trim()).replace(/^(?:@[\w]+\s+)+/, "");
-  return /^(?:please\s+)?(?:forward|send|pass)(?:\s+(?:this|it|the request))?\s+to\s+delegatus(?:$|[\s,.!?])/i.test(instruction)
-    || /^(?:будь ласка[\s,]+)?(?:передай|закинь)(?:\s+(?:це|запит))?(?:\s+(?:у|в|до))?\s+(?:delegatus|делегатус[уа]?)(?:$|[\s,.!?])/iu.test(instruction);
+  return /^(?:please\s+)?(?:forward|send|pass)(?:\s+(?:this|it|the request))?\s+to\s+delegatus[.!?]?$/i.test(instruction)
+    || /^(?:будь ласка[\s,]+)?(?:передай|закинь)(?:\s+(?:це|запит))?(?:\s+(?:у|в|до))?\s+(?:delegatus|делегатус[уа]?)[.!?]?$/iu.test(instruction);
 }
 
 function ownerHandoffIntentPrompt(request: ExternalRelayRequest, owner: OwnerInstruction): string {

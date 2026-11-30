@@ -18,6 +18,48 @@ else {
 `, { mode: 0o700 });
   return command;
 }
+
+/** A decision-sensitive classifier fixture for owner reply-chain cases. */
+export function ownerIntentDecisionFixture(root: string, capture?: string): string {
+  const command = path.join(root, "route-seat-handoff-by-input");
+  fs.writeFileSync(command, `#!${process.execPath}
+const fs = require('fs');
+const args = process.argv.slice(2);
+const prompt = await Bun.stdin.text();
+${capture ? `fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ prompt }));` : ""}
+const input = JSON.parse(prompt.trimEnd().split('\\n').at(-1));
+const current = String(input.request_text || input.text || '').toLowerCase();
+const quoted = Array.isArray(input.quoted) ? input.quoted : [];
+const work = /\\b(build|make|add|investigate|change|fix|report|implement)\\b|звіт|зроби|додай|виправ|досліди/i;
+const forwarding = /\\b(forward|send|pass)\\b|передай|закинь/i.test(current);
+const namedDelegatus = /delegatus|делегатус/i.test(current);
+const shortFollowup = /could you make one|make one like this/i.test(current)
+  && quoted.some(row => work.test(String(row.text || '')));
+const acceptsSuggestion = forwarding && quoted.some(row => row.assistant === true
+  && /suggest|send|forward|delegatus|пропоную|передати|делегатус/i.test(String(row.text || '')));
+const explicitWork = namedDelegatus && forwarding && !/[?]\\s+\\w/i.test(current);
+const output = { seat_handoff: explicitWork || shortFollowup || acceptsSuggestion };
+const outputFile = args[args.indexOf('--output-last-message') + 1];
+if (args.includes('--output-last-message')) fs.writeFileSync(outputFile, JSON.stringify(output));
+else {
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', tools: ['StructuredOutput'], mcp_servers: [] }));
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', structured_output: output }));
+}
+`, { mode: 0o700 });
+  return command;
+}
+
+export function ownerAnswerFixture(root: string, answer: Record<string, unknown>): string {
+  const command = path.join(root, "route-ordinary-guest-answer");
+  fs.writeFileSync(command, `#!${process.execPath}
+const args = process.argv.slice(2);
+await Bun.stdin.text();
+const tools = args[args.indexOf('--tools') + 1] === 'WebSearch' ? ['StructuredOutput', 'WebSearch'] : ['StructuredOutput'];
+console.log(JSON.stringify({ type: 'system', subtype: 'init', tools, mcp_servers: [] }));
+console.log(JSON.stringify({ type: 'result', subtype: 'success', structured_output: ${JSON.stringify(answer)} }));
+`, { mode: 0o700 });
+  return command;
+}
 export async function startTestRelay(
   handler: (
     req: http.IncomingMessage,

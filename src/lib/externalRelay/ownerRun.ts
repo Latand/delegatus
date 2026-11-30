@@ -433,6 +433,9 @@ function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstr
       return reply("Запит не передано. Не вдалося знайти призначеного оркестратора для цього проєкту.", "Handoff failed because Delegatus could not find a designated seat for that project.");
     case "orchestrator_not_designated":
       return reply("Запит не передано. У проєкту немає призначеного оркестратора.", "Handoff failed because the project has no designated seat.");
+    case "relay_evidence_unavailable":
+      return reply("Запит не передано: Delegatus не зміг перевірити попередню доставку. Повторіть запит пізніше.",
+        "Handoff failed because Delegatus could not verify the prior delivery record. Retry the request later.");
     default:
       return reply("Delegatus відхилив передачу запиту оркестратору.", "Delegatus refused the handoff to the project seat.");
   }

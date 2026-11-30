@@ -115,7 +115,9 @@ export async function recordOwnerRelayHandoffOutcome(conversationId: string, out
       || procBackend.processIdentity(current.ownerPid) !== current.ownerIdentity
       || !ownerRelayAuthorized(current.relayId, current.targetId, current.requestId)) return current;
     recorded = true;
-    return { ...current, ownerTurn: { ...current.ownerTurn, handoffOutcome: outcome } };
+    const previous = current.ownerTurn.handoffOutcome;
+    const handoffOutcome = previous?.status === "accepted" && outcome.status !== "accepted" ? previous : outcome;
+    return { ...current, ownerTurn: { ...current.ownerTurn, handoffOutcome } };
   }, ownerRelayStoreDeadline());
   return recorded;
 }
