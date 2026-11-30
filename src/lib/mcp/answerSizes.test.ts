@@ -6,7 +6,7 @@ import path from "node:path";
 
 // Set roots before importing the service: even a refused call must be isolated.
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-sizes-"));
-const fixtureEnvironment: NodeJS.ProcessEnv = {
+const fixtureEnvironment: Record<string, string> = {
   LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
   LLV_RUNTIME_HOST_SOCKET: path.join(sandbox, "absent.sock"),
   LLV_RUNTIME_HOST_CONTROL_SOCKET: path.join(sandbox, "absent-control.sock"),
