@@ -24,6 +24,42 @@ export function laneMovedAt(pipeline: Pipeline): number {
   return latest;
 }
 
+/** How long a lane stands stopped before the seat is told about it again, and
+    before board maintenance triages it. */
+export const LANE_STUCK_AFTER_MS = 6 * 60 * 60_000;
+
+/** A lane that stands stopped: parked on a decision, left with an unreviewed
+    head, or paused, and not closed. */
+export function isStoppedLane(pipeline: Pick<Pipeline, "state" | "closedAt" | "hiddenAt">): boolean {
+  return !pipeline.closedAt && !pipeline.hiddenAt
+    && (pipeline.state === "needs_decision" || pipeline.state === "needs_review" || pipeline.state === "paused");
+}
+
+/**
+ * Since when a stopped lane has stood, or null when it stands on nothing. One
+ * definition for the seat tick, board maintenance, the Gantt and «Needs you».
+ *
+ * A park is dated by the lane's last recorded movement (`laneMovedAt`), else by
+ * its creation, which is what a lane that never ran a stage has. A pause begins
+ * at `pausedAt`, and a lane paused while already parked has stood since it
+ * parked. Nothing but the record's own stamps is read, so a lane parked without
+ * a new one counts from its last.
+ */
+export function laneStoppedSinceMs(pipeline: Pipeline): number | null {
+  if (!isStoppedLane(pipeline)) return null;
+  const parse = (stamp: string | null | undefined) => {
+    const at = Date.parse(stamp ?? "");
+    return Number.isFinite(at) ? at : null;
+  };
+  const moved = laneMovedAt(pipeline);
+  const lastMovement = Number.isFinite(moved) ? moved : parse(pipeline.createdAt);
+  if (pipeline.state !== "paused") return lastMovement;
+  const paused = parse(pipeline.pausedAt);
+  if (paused === null) return lastMovement;
+  const parked = pipeline.pausedState === "needs_decision" || pipeline.pausedState === "needs_review";
+  return parked && lastMovement !== null ? Math.min(lastMovement, paused) : paused;
+}
+
 /**
  * The movement a surface drew a lane at, as it travels with a dismissal:
  * `laneMovedAt`, or null for a lane that never ran a round.

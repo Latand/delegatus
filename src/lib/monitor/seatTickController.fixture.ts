@@ -242,6 +242,9 @@ function harness(options: {
 
   result.deps = {
     policy: DEFAULT_SEAT_TICK_POLICY,
+    /* Board maintenance is on by default and launches an agent; a case that
+       exercises it injects its own controller. */
+    maintenance: null,
     readState: (project) => {
       if (!options.stateFile && project !== PROJECT && !readSeatTickState(project, localStateFile).lastCheckAt) {
         writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: result.seat?.seatEpoch ?? null, ...options.state, accounting: undefined }, localStateFile);

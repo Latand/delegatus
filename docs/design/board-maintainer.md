@@ -93,6 +93,15 @@ How this design applies each item:
 The pinned spec's item 6 cap and its cap test are dropped by A1. Everything
 else in the pinned specification stands.
 
+## Amendment 2026-11-30: on by default, stuck lanes
+
+Board maintenance is on for every project, new or existing, until someone turns
+it off. A stored switch that says off stays off, and a stored maintenance record
+that cannot be read stays off until it is set again. Every run also triages the
+project's stopped lanes before its agent starts: see
+[Stuck lanes](#stuck-lanes). This replaces the "off until someone turns it on"
+default of the sections below.
+
 ## Decision in one paragraph
 
 Maintenance is a new phase of the existing seat tick check
@@ -494,7 +503,8 @@ export interface BoardMaintenanceSetting {
 }
 export interface SeatTickSettings {
   // ...existing fields...
-  /** Board maintenance (#2162). Absent or null: off, every 3 h. */
+  /** Board maintenance (#2162). Absent: on, every 3 h. Null: the stored
+      record could not be read, which stays off. */
   maintenance?: BoardMaintenanceSetting | null;
 }
 export interface SeatTickSettingsChange {
@@ -509,7 +519,8 @@ export interface EffectiveSeatTickSettings {
 
 Rules, all in `seatTickSettings.ts`:
 
-- `normalizeRow` parses `maintenance`; anything malformed reads as absent.
+- `normalizeRow` parses `maintenance`; a stored value it cannot read is kept
+  as null, which reads off. A row with no value reads on.
 - `effectiveSeatTickSettings` reads it on both branches (lapsed or not), like
   `monitorPrompt`. `until` never applies to it.
 - `seatTickSettingsAreDefault` ignores it (§2.7). `seatTickSettingsAfterLapse`
@@ -524,8 +535,10 @@ Rules, all in `seatTickSettings.ts`:
 - A write stamps `maintenance.updatedAt` and `maintenance.setBy`. The row's
   own `updatedAt`/`setBy` move too, as for any change.
 
-Rollback: a release older than this one drops `maintenance` from a row when it
-rewrites that row, which turns maintenance off. That is the safe direction.
+Rollback: a release from before #2162 drops `maintenance` from a row when it
+rewrites that row, so a current release then reads that project as on again. A
+release that knows the field but predates the default-on amendment reads an
+absent value as off, and keeps a stored switch as it is.
 
 ### 4.2 The answer both surfaces share
 
@@ -582,8 +595,8 @@ so the UI renders it without arithmetic of its own.
   with the description: "Board maintenance for this project (#2162): a
   built-in agent Delegatus starts on the seat tick at most once per interval
   to keep the board current. enabled turns it on or off; intervalHours is the
-  minimum gap between runs (1–168, default 3; null restores 3). Off until
-  someone turns it on. Needs no reason."
+  minimum gap between runs (1–168, default 3; null restores 3). On until
+  someone turns it off. Needs no reason."
 - `seatTickSettingsTool` maps `args.maintenance` into the change.
 - A write acknowledges as today; `changedFields` includes `"maintenance"`.
 - A read adds `maintenance: BoardMaintenanceAnswer` without `lastRunLog`;
@@ -1498,7 +1511,7 @@ New:
   task, another project, an ended run; a `create_task` with `board: "hidden"`
   allowed; a caller without the role and without a run passes everything;
   every tool in `MUTATING_MCP_TOOL_NAMES` is classified.
-- `src/lib/boardMaintenance/answer.test.ts`: off by default with 3 h;
+- `src/lib/boardMaintenance/answer.test.ts`: on by default with 3 h;
   `nextEligibleAt` and `waitingOn` for never-ran, live, interval, deployment,
   no-seat; an unreadable store answers `runsError` beside the setting.
 - `src/lib/mcp/maintainerGuard.integration.test.ts`: through
@@ -1510,7 +1523,7 @@ New:
 Modified:
 
 - `src/lib/monitor/seatTickSettings.test.ts` and `.sqlite.test.ts`: absent
-  maintenance reads off/3 h; a maintenance-only change needs no reason and
+  maintenance reads on/3 h; a maintenance-only change needs no reason and
   raises no card; clamping with notes; it survives a lapse and a restore of
   the default schedule.
 - `src/lib/monitor/seatTick.test.ts`: the reason and the item appear for a
@@ -1635,3 +1648,59 @@ the hidden card actually leaves the board (§2.3); maintenance independent of
 the wake switch (§2.8); at most one blocked maintenance card per project
 (§6.5); the maintainer's writes limited to create and update, with deletes,
 hides and details overwrites refused (§7).
+
+## Stuck lanes
+
+A stopped lane (parked on a decision, left with an unreviewed head, or paused,
+and neither closed nor discarded) must never stand unnoticed. It stands since
+the last instant its record stamps (`laneStoppedSinceMs`, a pause from
+`pausedAt`); a lane parked without a new stamp counts from its last one.
+
+**The seat is told again.** Past 6 hours (`LANE_STUCK_AFTER_MS`) the seat tick
+raises the lane with its age and reason, then once every 24 hours, using the
+delivered-item ledger that already spaces pause reminders, so a restart changes
+nothing and no wake is added inside the wake interval. One summary item,
+"N lanes stand > 24 h", lists the oldest first, bounded to eight names. The
+lane rows themselves page like the task rows, at most ten per wake. A lane the
+operator paused is raised too, and says that only the operator resumes it.
+Dismissed lanes stay excluded from the tick.
+
+**Each maintenance run triages them** (`src/lib/boardMaintenance/triage.ts`),
+once, after the run's card exists and before its agent launches. A failed triage
+is recorded on the run and never holds the agent back.
+
+A stuck lane is held back from every automatic close, and handed to the seat
+with the reason, when any of these is true:
+
+- the operator paused it, or an unmet resume condition holds its pause;
+- it waits on an operator decision form, an automatic retry or the system route;
+- one of its tasks has an operator hold or a hold with a future `until`;
+- a close, publication, merge, launch, background wait or retry is in flight;
+- one of its newest conversations is still working, or liveness cannot be read;
+- its worktree holds uncommitted changes, or its Git evidence cannot be read.
+
+Two rules close the rest, by Delegatus itself, with the evidence recorded on the
+run and appended to the lane's tasks:
+
+| Rule | Closes when |
+| --- | --- |
+| `on-main` | every commit the lane holds is on its base branch (`origin/<base>`, else the local base): contained in it, or every path the head changed landed with the same blobs (squash and batch merges keep the blobs and change the commit identity) and none has been put back since |
+| `stale` | it has stood past 14 days (`STUCK_LANE_STALE_AFTER_MS`) with no movement of its own, no newer commit, no agent working and nothing uncommitted |
+
+Closing keeps the branch and the worktree, and says so, including when the
+branch keeps commits that are not on the base branch. The close is fenced on the
+revision that was examined, so a lane that moved meanwhile is refused and goes
+to the seat. The triage reads only what is on the machine and runs no
+`git fetch`. It has a 90-second budget; lanes it did not reach go to the seat
+and are examined first by the next run. The record is saved before the first
+close and after each one, so a restarted run finishes what it started and closes
+nothing twice.
+
+**The seat receives one list**: the run's wake page carries the lanes closed
+(with how many were already on the base branch) and the lanes that stand for it,
+oldest first, bounded. `seat_tick_settings` with `verbose: true` holds every row
+in `maintenance.lastRunLog.triage`. The run card says how many were closed and
+how many were handed over.
+
+The Gantt's task row and the «Needs you» lane rows show how long a lane has been
+stopped (`src/components/pipelines/stoppedAge.ts`).

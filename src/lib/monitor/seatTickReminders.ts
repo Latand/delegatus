@@ -1,11 +1,19 @@
 import { redactMonitorText } from "./redact";
 import type { OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
 import { createHash } from "node:crypto";
+import { LANE_STUCK_AFTER_MS } from "@/lib/pipelines/laneMovement";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
-import type { SeatTickCheckInput, SeatTickItem, SeatTickTaskInput, SeatTickPipelineInput, SeatTickTaskPage } from "./types";
+import { TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_MOVE } from "@/lib/tasks/dueStep";
+import type { SeatTickCheckInput, SeatTickItem, SeatTickTaskInput, SeatTickPipelineInput, SeatTickTaskPage, SeatTickLanePage } from "./types";
 
 export const SEAT_REMINDER_AFTER_MS = 60 * 60_000;
 export const SEAT_REMINDER_REPEAT_MS = 24 * SEAT_REMINDER_AFTER_MS;
+/** A lane standing longer than this is summed up in the daily summary item. */
+export const SEAT_STOPPED_SUMMARY_AFTER_MS = SEAT_REMINDER_REPEAT_MS;
+/** The summary names this many lanes and counts the rest. */
+const STOPPED_SUMMARY_NAMED = 8;
+const STOPPED_PAGE_ROWS = 10;
+const STOPPED_PAGE_CHARS = 1_800;
 const PREFIX = "reminder:";
 
 /** The existing delivered-item ledger owns these stamps, including after restart. */
@@ -41,6 +49,37 @@ export function taskIsOverdue(task: SeatTickTaskInput, now: number): boolean {
 function age(ms: number): string {
   const hours = Math.max(0, Math.floor(ms / SEAT_REMINDER_AFTER_MS));
   return hours >= 24 ? `${Math.floor(hours / 24)}d${hours % 24 ? ` ${hours % 24}h` : ""}` : `${hours}h`;
+}
+
+/** What the next move of a task that has already slipped `moved` times has to
+    carry (`taskDuePatch`). */
+function dueMoveAdvice(moved: number): string {
+  if (moved + 1 >= TASK_DUE_LIMIT_MOVE) return ": the date cannot move again; finish the task or close it";
+  if (moved + 1 >= TASK_DUE_STEP_MOVE) return ": the next move needs a dueStep (launch, merge or close)";
+  return "";
+}
+
+function stoppedKey(pipeline: SeatTickPipelineInput): string {
+  return `${PREFIX}stopped:${createHash("sha256").update(JSON.stringify([pipeline.id, pipeline.stopped!.since])).digest("hex")}`;
+}
+
+/** The newest delivered stamp of each reminder key. */
+function reminderStamps(versions: readonly string[]): Map<string, number> {
+  const shown = new Map<string, number>();
+  for (const version of versions) {
+    if (!isReminderVersion(version)) continue;
+    const [key, stamp] = version.split("@");
+    if (Number.isFinite(Number(stamp))) shown.set(key!, Number(stamp));
+  }
+  return shown;
+}
+
+/** The lanes that have stood stopped past the stuck bound, oldest first. */
+function stuckLanes(input: SeatTickCheckInput): { pipeline: SeatTickPipelineInput; since: number }[] {
+  return input.pipelines.flatMap(pipeline => {
+    const since = Date.parse(pipeline.stopped?.since ?? "");
+    return pipeline.state !== "terminal" && Number.isFinite(since) && input.now - since > LANE_STUCK_AFTER_MS ? [{ pipeline, since }] : [];
+  }).sort((a, b) => a.since - b.since || a.pipeline.id.localeCompare(b.pipeline.id));
 }
 
 function overdueReminderKey(id: string, dueAt: string): string {
@@ -99,12 +138,7 @@ const compareWaiting = (a: WaitingCursor, b: WaitingCursor) => a[0] - b[0] || a[
 
 /** One lookup per check over the already bounded delivered agenda. */
 export function seatTickReminders(input: SeatTickCheckInput): SeatTickItem[] {
-  const shown = new Map<string, number>();
-  for (const version of input.state.itemsShown ?? []) {
-    if (!isReminderVersion(version)) continue;
-    const [key, stamp] = version.split("@");
-    if (Number.isFinite(Number(stamp))) shown.set(key!, Number(stamp));
-  }
+  const shown = reminderStamps(input.state.itemsShown ?? []);
   const items: { dueAt: number; item: SeatTickItem }[] = [];
   const overdueItems: SeatTickItem[] = [];
   const overdue = (input.overdueTasks ?? []).filter(task => taskIsOverdue(task, input.now));
@@ -117,7 +151,7 @@ export function seatTickReminders(input: SeatTickCheckInput): SeatTickItem[] {
     const history = task.dueHistory;
     const moved = history?.slips ?? 0;
     const first = new Date(history?.firstAt ?? task.dueAt!).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
-    const action = moved >= 3 ? ": move again only with a lane running on it or a hold with an until; otherwise split or close it" : "";
+    const action = dueMoveAdvice(moved);
     const opened = Date.parse(task.createdAt ?? task.waitingSince ?? task.updatedAt ?? "");
     overdueItems.push({
       kind: "task", reminderKind: "overdue", id: task.id, occurredAt: task.dueAt,
@@ -150,10 +184,14 @@ export function seatTickReminders(input: SeatTickCheckInput): SeatTickItem[] {
     const firstDue = Number.isFinite(parsed) ? parsed : input.now;
     const waiting = input.pauseWaitingTasks?.[pipeline.id] ?? [];
     const taskLine = waiting.length ? `Waiting task(s) ${waiting.map(id => `\`${id}\``).join(", ")}: re-send or clear their holds when you resolve the pause. ` : "";
+    const stoppedSince = Date.parse(pipeline.stopped?.since ?? "");
+    const stoppedFor = Number.isFinite(stoppedSince) ? `; stopped ${age(input.now - stoppedSince)}` : "";
     items.push({ dueAt: last === undefined ? firstDue : Math.max(firstDue, last + SEAT_REMINDER_REPEAT_MS), item: {
       kind: "pipeline", reminderKind: "pause", id: pipeline.id, occurredAt: since,
       itemVersion: `${key}@${input.now}`,
-      label: taskLine + `${pipeline.title} — paused; reason: ${pipeline.pause?.reason ?? "not recorded"}; ${pipeline.pause?.resumeCondition ? "resume condition is met" : "no resume condition recorded; review the pause"}; use pipeline_action resume when ready` } });
+      /* One showing of this lane also pays its stopped-age re-raise. */
+      ...(pipeline.stopped ? { creditVersions: [`${stoppedKey(pipeline)}@${input.now}`] } : {}),
+      label: taskLine + `${pipeline.title} — paused; reason: ${pipeline.pause?.reason ?? "not recorded"}; ${pipeline.pause?.resumeCondition ? "resume condition is met" : "no resume condition recorded; review the pause"}; use pipeline_action resume when ready${stoppedFor}` } });
   }
   return [...overdueItems, ...items.sort((a, b) => a.dueAt - b.dueAt || a.item.id.localeCompare(b.item.id) || a.item.kind.localeCompare(b.item.kind))
     .map(entry => entry.item)];
@@ -224,4 +262,44 @@ export function seatTickTaskPage(input: SeatTickCheckInput, legacy: readonly Sea
   const pending = knownOverdue.length + other.length - named;
   const header = `Tasks: overdue ${knownOverdue.length}${(input.overdueTasks?.length ?? 0) >= 51 ? "+" : ""}, unstarted ${counts("task")}, waiting ${counts("waiting")}. This page: ${rows.length}. Not yet named in the last 24 h: ${Math.max(0, pending - rows.length)} more, on later wakes. Named in the last 24 h: ${named}. get_task <id> reads a task in full.`;
   return { lines: [header, ...rows.map(row => row.line)], rows, due: due.length };
+}
+
+/**
+ * The stopped lanes a wake owes: each lane past the stuck bound once and then
+ * daily, with its age and reason, as a bounded page, and one summary item a day
+ * for those standing more than a day. The delivered-item ledger is the page
+ * cursor, so a restart neither repeats nor forgets a showing, and no selection
+ * earns credit. A lane a pause reminder is about to name is left to that line.
+ */
+export function seatTickStoppedLanes(input: SeatTickCheckInput, reminders: readonly SeatTickItem[]): { summary: SeatTickItem | null; page?: SeatTickLanePage } {
+  const stuck = stuckLanes(input);
+  if (!stuck.length) return { summary: null };
+  const shown = reminderStamps(input.state.itemsShown ?? []);
+  const recent = (key: string) => { const last = shown.get(key); return last !== undefined && input.now - last < SEAT_REMINDER_REPEAT_MS; };
+  const long = stuck.filter(entry => input.now - entry.since > SEAT_STOPPED_SUMMARY_AFTER_MS);
+  const summaryKey = `${PREFIX}stopped-summary:${createHash("sha256").update(input.project).digest("hex")}`;
+  const summary: SeatTickItem | null = long.length && !recent(summaryKey) ? {
+    kind: "signal", id: "stopped-lanes", reminderKind: "stopped", itemVersion: `${summaryKey}@${input.now}`,
+    label: `${long.length} ${long.length === 1 ? "lane stands" : "lanes stand"} > 24 h, oldest first: ${long.slice(0, STOPPED_SUMMARY_NAMED)
+      .map(({ pipeline, since }) => `${pipeline.id} (${pipeline.stopped!.state} ${age(input.now - since)})`).join("; ")}${long.length > STOPPED_SUMMARY_NAMED ? `; and ${long.length - STOPPED_SUMMARY_NAMED} more` : ""}`,
+  } : null;
+
+  const paused = new Set(reminders.flatMap(item => item.reminderKind === "pause" ? [item.id] : []));
+  const owedAt = (entry: { pipeline: SeatTickPipelineInput; since: number }) =>
+    Math.max(entry.since + LANE_STUCK_AFTER_MS, (shown.get(stoppedKey(entry.pipeline)) ?? Number.NEGATIVE_INFINITY) + SEAT_REMINDER_REPEAT_MS);
+  const due = stuck.filter(entry => !paused.has(entry.pipeline.id) && !recent(stoppedKey(entry.pipeline)))
+    .sort((a, b) => owedAt(a) - owedAt(b) || a.since - b.since || a.pipeline.id.localeCompare(b.pipeline.id));
+  const rows: SeatTickLanePage["rows"] = [];
+  let length = 0;
+  for (const { pipeline, since } of due) {
+    const label = `${pipeline.stopped!.state} ${age(input.now - since)} | ${singleLine(pipeline.stopped!.reason, 120)} | ${singleLine(pipeline.title, 70)}`;
+    const line = `- ${pipeline.id} | ${label}`;
+    if (rows.length === STOPPED_PAGE_ROWS || length + line.length + 1 > STOPPED_PAGE_CHARS) break;
+    rows.push({ line, item: { kind: "pipeline", reminderKind: "stopped", id: pipeline.id, occurredAt: pipeline.stopped!.since,
+      itemVersion: `${stoppedKey(pipeline)}@${input.now}`, label } });
+    length += line.length + 1;
+  }
+  if (!rows.length) return { summary };
+  const header = `Stopped lanes: ${stuck.length} stopped over 6 h. This page: ${rows.length}, ${due.length - rows.length} more on later wakes. Answer, retry, resume or close each one, or record why it waits; get_pipeline <id> reads it.`;
+  return { summary, page: { lines: [header, ...rows.map(row => row.line)], rows, due: due.length } };
 }
