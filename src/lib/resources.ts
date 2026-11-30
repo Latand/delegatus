@@ -2,6 +2,7 @@ import { agentStateMetricsForStorage, validAgentStateDisplay, agentStateActivity
 import { normalizeAgentStateMetrics } from "@/lib/agentState/store";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { procBackend } from "@/lib/proc";
+import { systemLoad } from "@/lib/proc/load";
 import type { ProcBackend } from "@/lib/proc";
 import { systemBootEpoch, systemBootEpochAsync } from "@/lib/processIdentity";
 import crypto from "node:crypto";
@@ -143,6 +144,7 @@ export function parseResourcesFixture(raw: string): ResourcesPayload {
     && finiteNonNegative(system.ramAvailable)
     && finiteNonNegative(system.swapTotal)
     && finiteNonNegative(system.swapUsed)
+    && validResourceLoad(system)
     && typeof system.capturedAt === "string"
     && Number.isFinite(Date.parse(system.capturedAt))
   );
@@ -187,7 +189,10 @@ function validResourceViewer(value: unknown): value is ResourcesViewer {
 }
 
 function timestampSystemMemory(system: ReturnType<ProcBackend["systemMemory"]>): ResourcesPayload["system"] {
-  return system ? { ...system, capturedAt: new Date().toISOString() } : null;
+  /* The load average rides on every memory stamp: the same poll, the same
+     payload, no second timer. A host that cannot report one omits both keys. */
+  const load = system ? systemLoad() : null;
+  return system ? { ...system, ...(load ?? {}), capturedAt: new Date().toISOString() } : null;
 }
 
 type CaptureResourceSystem = (previous?: ResourcesPayload["system"]) => ResourcesPayload["system"];
@@ -1115,13 +1120,22 @@ function nullableBoolean(value: unknown): value is boolean | null {
   return value === null || typeof value === "boolean";
 }
 
+/** Both load keys are present together or absent together; an older payload and a host with no load average carry neither. */
+function validResourceLoad(value: { loadAverage?: unknown; cpuCores?: unknown }): boolean {
+  const hasLoad = value.loadAverage !== undefined;
+  const hasCores = value.cpuCores !== undefined;
+  if (!hasLoad && !hasCores) return true;
+  return finiteNonNegative(value.loadAverage) && Number.isSafeInteger(value.cpuCores) && (value.cpuCores as number) > 0;
+}
+
 function validResourceSystem(value: unknown): boolean {
   if (value === null) return true;
-  if (!record(value) || !exactKeys(value, ["ramTotal", "ramAvailable", "swapTotal", "swapUsed", "capturedAt"])) return false;
+  if (!record(value) || !exactKeys(value, ["ramTotal", "ramAvailable", "swapTotal", "swapUsed", "capturedAt"], ["loadAverage", "cpuCores"])) return false;
   return finiteNonNegative(value.ramTotal)
     && finiteNonNegative(value.ramAvailable)
     && finiteNonNegative(value.swapTotal)
     && finiteNonNegative(value.swapUsed)
+    && validResourceLoad(value)
     && typeof value.capturedAt === "string"
     && Number.isFinite(Date.parse(value.capturedAt));
 }
@@ -1322,11 +1336,23 @@ export function readCachedResourceSessions(): { sessions: ResourceSession[]; sta
       || observation.value.payload.sessionsStale === true || observation.degradedReason !== undefined };
 }
 
+/** The stored system reading keeps the five memory keys earlier releases read
+    strictly: the load average is a live display value, and an older MCP server or
+    a rolled-back Viewer rejects the whole observation if it finds the load pair. */
+function systemForStorage(system: ResourcesPayload["system"]): ResourcesPayload["system"] {
+  if (!system) return system;
+  const { ramTotal, ramAvailable, swapTotal, swapUsed, capturedAt } = system;
+  return { ramTotal, ramAvailable, swapTotal, swapUsed, capturedAt };
+}
+
 export function serializeResourceObservationForStorage(observation: ResourceObservation<CollectedResources>): string {
   const payload = observation.value.payload;
-  const storedObservation = payload.agentState
-    ? { ...observation, value: { ...observation.value, payload: { ...payload, agentState: agentStateMetricsForStorage(payload.agentState) } } }
-    : observation;
+  const storedPayload = {
+    ...payload,
+    system: systemForStorage(payload.system),
+    ...(payload.agentState ? { agentState: agentStateMetricsForStorage(payload.agentState) } : {}),
+  };
+  const storedObservation = { ...observation, value: { ...observation.value, payload: storedPayload } };
   return JSON.stringify({ version: RESOURCE_OBSERVATION_SCHEMA_VERSION, observation: storedObservation }) + "\n";
 }
 

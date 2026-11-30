@@ -827,6 +827,10 @@ export interface ResourcesSystem {
   ramAvailable: number;
   swapTotal: number;
   swapUsed: number;
+  /** One-minute load average and the core count it is read against. Both are
+      absent on a host with no load average (Windows) and in older payloads. */
+  loadAverage?: number;
+  cpuCores?: number;
   /** ISO timestamp of the snapshot behind these numbers. */
   capturedAt: string;
 }

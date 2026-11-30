@@ -3929,6 +3929,8 @@ export const uk: Record<keyof typeof en, Message> = {
 
   // ResourcesFooter
   "resources.ram": "RAM",
+  "resources.cpu": "CPU",
+  "resources.cpuLoad": "навантаження {load} / {cores}",
   "resources.swap": "Swap",
   "resources.free": "{amount} вільно",
   "resources.stale": "дані про ресурси застарілі: {stale}",
