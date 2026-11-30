@@ -13,6 +13,7 @@ import { createUrlAllowed, deriveCloneUsername, offersCloneCreate, randomCloneNa
 import { knownRelay } from "./knownRelays";
 import { refreshRelayTargets } from "./poller";
 import { targetSchema } from "./protocol";
+import { answeredElsewhereResponse } from "./targetOwnership";
 import {
   readRelayStore, RELAY_DEFAULT_MODEL, RelayStoreBusy, withRelayStoreLock, withFileLockAsync,
   type PairedRelay, type RelayCloneCreated, type RelayCloneRequest, type RelayCloneSetupFailure,
@@ -52,13 +53,15 @@ function samePairing(held: PairedRelay, live: PairedRelay): boolean {
 /** Each operation serializes with the other clone operations for this pairing without holding the relay store lock across HTTP. */
 async function withCloneRelay<T>(relayId: string, assertCaller: AssertCaller | undefined, run: (relay: PairedRelay) => Promise<T>): Promise<T> {
   const key = createHash("sha256").update(relayId).digest("hex");
+  let admitted = false;
   try {
     return await withFileLockAsync(statePath("external-relay", "clone-operations", key), () => {
+      admitted = true;
       assertCaller?.();
       return run(pairedRelay(relayId));
     }, Date.now() + CLONE_CALL_MS);
   } catch (error) {
-    if (error instanceof RelayStoreBusy) throw new ExternalRelayError("clone_request_busy", 409);
+    if (!admitted && error instanceof RelayStoreBusy) throw new ExternalRelayError("clone_request_busy", 409);
     throw error;
   }
 }
@@ -225,12 +228,16 @@ async function finishCloneSetup(relay: PairedRelay, created: RelayCloneCreated, 
     assertCaller?.();
     let live = pairedRelay(relay.id);
     if (!samePairing(relay, live)) throw new ExternalRelayError("clone_pairing_changed", 409);
-    if (targetId && !currentTarget(live)) {
-      await refreshRelayTargets(relay.id);
+    if (targetId && (created.routeUnconfirmed || !currentTarget(live))) {
+      if (created.routeUnconfirmed) step = "route";
+      const refreshed = await refreshRelayTargets(relay.id);
       assertCaller?.();
+      if (refreshed !== "changed" && refreshed !== "unchanged")
+        throw new ExternalRelayError(refreshed === "credential_rejected" ? "unauthorized" : "unreachable");
       live = pairedRelay(relay.id);
       if (!samePairing(relay, live)) throw new ExternalRelayError("clone_pairing_changed", 409);
     }
+    step = "engine";
     const target = currentTarget(live);
     if (!target || !targetId) throw new ExternalRelayError("not_found", 404);
     const username = validCloneUsername(created.username) ? created.username : undefined;
@@ -248,47 +255,71 @@ async function finishCloneSetup(relay: PairedRelay, created: RelayCloneCreated, 
       });
     }
     step = "route";
-    if (target.answered_elsewhere) throw new ExternalRelayError("answered_elsewhere", 409);
-    if (target.answered_by !== "install") {
-      const result = await cloneCall(relay, `/targets/${encodeURIComponent(targetId)}`, "PATCH", assertCaller, { answered_by: "install" }, current => {
-        const row = currentTarget(current);
-        if (!row?.engine || !row.model || current.cloneCreated?.request_id !== created.request_id)
-          throw new ExternalRelayError("not_found", 404);
-        if (row.answered_elsewhere) throw new ExternalRelayError("answered_elsewhere", 409);
+    if (!target.answered_elsewhere && target.answered_by !== "install") {
+      const unconfirmed: RelayCloneCreated = { ...created, routeUnconfirmed: true };
+      await updateCloneRelay(relay, item => {
+        assertCaller?.();
+        return { ...item, cloneCreated: unconfirmed };
       });
-      const remote = targetSchema.parse(result.body);
-      if (remote.target_id !== targetId || remote.answered_by !== "install" || remote.answered_elsewhere)
-        throw new ExternalRelayError("answered_elsewhere", 409);
+      created = unconfirmed;
+      let remote;
+      try {
+        const result = await cloneCall(relay, `/targets/${encodeURIComponent(targetId)}`, "PATCH", assertCaller, { answered_by: "install" }, current => {
+          const row = currentTarget(current);
+          if (!row?.engine || !row.model || current.cloneCreated?.request_id !== created.request_id)
+            throw new ExternalRelayError("not_found", 404);
+          if (row.answered_elsewhere) throw new ExternalRelayError("answered_elsewhere", 409, null, { answered_elsewhere: true });
+        });
+        remote = targetSchema.parse(result.body);
+      } catch (error) {
+        if (!(error instanceof ExternalRelayError) || !answeredElsewhereResponse(error.status, error.payload, targetId)) throw error;
+        remote = { target_id: targetId, name: target.name, fallback: target.fallback, answered_by: "service" as const, answered_elsewhere: true };
+      }
+      if (remote.target_id !== targetId) throw new ExternalRelayError("malformed", 502);
+      if (remote.answered_by !== "install" && !remote.answered_elsewhere)
+        throw new ExternalRelayError("route_refused", 409);
+      const { routeUnconfirmed: _unconfirmed, ...routed } = created;
       await updateCloneRelay(relay, item => ({
         ...item,
+        cloneCreated: routed,
         targets: item.targets.map(row => row.id === targetId ? {
           ...row, name: remote.name, fallback: remote.fallback,
           answered_by: remote.answered_by, answered_elsewhere: remote.answered_elsewhere,
         } : row),
       }));
+      created = routed;
     }
     step = "forget";
-    const { setup: _setup, ...finished } = created;
+    const { setup: _setup, routeUnconfirmed: _unconfirmed, ...finished } = created;
     await updateCloneRelay(relay, item => ({ ...item, cloneCreated: undefined, cloneResult: { ...finished, status: "created" } }));
     return createdStatus(finished);
   } catch (error) {
     assertCaller?.();
     const code = error instanceof ExternalRelayError ? error.code : error instanceof z.ZodError ? "malformed" : "local_error";
     const setup = { failed: step, code };
-    await updateCloneRelay(relay, item => ({ ...item, cloneCreated: { ...created, setup } })).catch(() => undefined);
+    const knownRefusal = step === "route" && error instanceof ExternalRelayError && error.status >= 400 && error.status < 500;
+    const retry = { ...created, setup, ...(knownRefusal ? { routeUnconfirmed: undefined } : {}) };
+    await updateCloneRelay(relay, item => ({ ...item, cloneCreated: retry })).catch(() => undefined);
     return createdStatus({ ...created, setup });
   }
 }
 
 export function checkCloneRequest(relayId: string, requestId: string, assertCaller?: AssertCaller): Promise<CloneRequestStatus> {
   return withCloneRelay(relayId, assertCaller, async relay => {
-    if (relay.cloneCreated?.request_id === requestId) return finishCloneSetup(relay, relay.cloneCreated, assertCaller);
+    const setup = relay.cloneCreated?.request_id === requestId ? relay.cloneCreated : undefined;
+    if (setup?.target_id) return finishCloneSetup(relay, setup, assertCaller);
     const ended = relay.cloneResult;
     if (ended?.request_id === requestId)
       return ended.status === "created" ? createdStatus(ended) : { status: ended.status, reason: ended.reason };
 
     const result = await cloneCall(relay, cloneRequestPath(requestId), "GET", assertCaller);
     const status = cloneRequestStatusSchema.parse(result.body);
+    if (setup) {
+      if (status.status !== "created" || !status.target_id) return finishCloneSetup(relay, setup, assertCaller);
+      const found = { ...setup, target_id: status.target_id };
+      await updateCloneRelay(relay, live => ({ ...live, cloneCreated: found }));
+      return finishCloneSetup(relay, found, assertCaller);
+    }
     if (status.status === "pending" || relay.cloneRequest?.request_id !== requestId) return status;
     const request = relay.cloneRequest;
     if (status.status !== "created") {

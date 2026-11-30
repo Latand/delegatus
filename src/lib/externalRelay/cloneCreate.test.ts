@@ -148,14 +148,14 @@ test("keeps a failed setup through a reread and resumes its unfinished route ste
     calls.push(`${req.method} ${req.url}`);
     if (req.method === "POST") return { status: 201, body: { status: "pending", request_id: "draft", create_url: CREATE_URL, expires_at: "2099-01-01T00:10:00Z" } };
     if (req.url === "/v1/targets") return { body: { targets: [target] } };
-    if (req.method === "PATCH") return fail ? { status: 409, body: { error: { code: "answered_elsewhere" } } }
+    if (req.method === "PATCH") return fail ? { status: 409, body: { error: { code: "route_refused" } } }
       : { body: { ...target, answered_by: "install" } };
     return { body: { status: "created", request_id: "draft", target_id: "new", username: "confirmed_name_bot", reason: "photo_failed" } };
   });
   try {
     pair(server.origin);
     await createCloneRequest("celestia", { name: "Night Owl" });
-    const failed = { status: "created", reason: "photo_failed", setup: { failed: "route", code: "answered_elsewhere" } };
+    const failed = { status: "created", reason: "photo_failed", setup: { failed: "route", code: "route_refused" } };
     expect(await checkCloneRequest("celestia", "draft")).toMatchObject(failed);
     expect(stored().cloneCreated?.setup).toEqual(failed.setup);
     expect(await refused(createCloneRequest("celestia", {}))).toMatchObject({ code: "clone_setup_pending" });
@@ -166,5 +166,50 @@ test("keeps a failed setup through a reread and resumes its unfinished route ste
     expect(stored().cloneResult).toMatchObject({ status: "created", photo_failed: true });
     expect(stored().targets[0]).toMatchObject({ name: "Confirmed Name", engine: "codex-cloud", model: "gpt-6.1-sol", answered_by: "install" });
     expect(calls).toEqual(["POST /v1/clone-requests", "GET /v1/clone-requests/draft", "GET /v1/targets", "PATCH /v1/targets/new", "PATCH /v1/targets/new"]);
+  } finally { await server.close(); }
+});
+
+test("refreshes the relay after a lost routing reply and does not send the applied write twice", async () => {
+  let routed = false;
+  const calls: string[] = [];
+  const target = () => ({ target_id: "new", name: "Night Owl", answered_by: routed ? "install" : "service", fallback: "service" });
+  const server = await startTestRelay(req => {
+    calls.push(`${req.method} ${req.url}`);
+    if (req.method === "POST") return { status: 201, body: { status: "pending", request_id: "draft", create_url: CREATE_URL, expires_at: "2099-01-01T00:10:00Z" } };
+    if (req.url === "/v1/targets") return { body: { targets: [target()] } };
+    if (req.method === "PATCH") { routed = true; return { drop: true }; }
+    return { body: { status: "created", request_id: "draft", target_id: "new", username: "night_owl_bot" } };
+  });
+  try {
+    pair(server.origin);
+    await createCloneRequest("celestia", { name: "Night Owl" });
+    expect(await checkCloneRequest("celestia", "draft")).toMatchObject({ status: "created", setup: { failed: "route" } });
+    expect(stored().cloneCreated?.routeUnconfirmed).toBe(true);
+    expect(await checkCloneRequest("celestia", "draft")).toEqual({ status: "created", target_id: "new", username: "night_owl_bot" });
+    expect(stored().cloneCreated).toBeUndefined();
+    expect(stored().targets[0]?.answered_by).toBe("install");
+    expect(calls).toEqual(["POST /v1/clone-requests", "GET /v1/clone-requests/draft", "GET /v1/targets", "PATCH /v1/targets/new", "GET /v1/targets"]);
+  } finally { await server.close(); }
+});
+
+test("keeps a clone answered by another installation without taking over", async () => {
+  const calls: string[] = [];
+  const server = await startTestRelay(req => {
+    calls.push(`${req.method} ${req.url}`);
+    if (req.url === "/v1/targets") return { body: { targets: [{
+      target_id: "new", name: "Night Owl", answered_by: "service", fallback: "service", answered_elsewhere: true,
+    }] } };
+    return { body: { status: "created", request_id: "draft", target_id: "new", username: "night_owl_bot" } };
+  });
+  try {
+    const relay = pair(server.origin);
+    updateRelayStore(store => ({ ...store, relays: [{ ...relay, cloneCreated: {
+      request_id: "draft", target_id: null, name: "Night Owl", username: "night_owl_bot", photo_failed: false,
+      createdAt: "2026-10-11T12:00:00Z",
+    } }] }));
+    expect(await checkCloneRequest("celestia", "draft")).toMatchObject({ status: "created", target_id: "new" });
+    expect(stored().cloneCreated).toBeUndefined();
+    expect(stored().targets[0]).toMatchObject({ answered_by: "service", answered_elsewhere: true });
+    expect(calls).toEqual(["GET /v1/clone-requests/draft", "GET /v1/targets"]);
   } finally { await server.close(); }
 });

@@ -54,10 +54,12 @@ export type RelayCloneCreated = {
   photo_failed: boolean;
   createdAt: string;
   setup?: RelayCloneSetupFailure;
+  /** A routing write may have reached the service. Refresh before retrying it. */
+  routeUnconfirmed?: true;
 };
 /** The latest finished request for the card, independent of pending setup work. */
 export type RelayCloneResult =
-  | (Omit<RelayCloneCreated, "setup"> & { status: "created" })
+  | (Omit<RelayCloneCreated, "setup" | "routeUnconfirmed"> & { status: "created" })
   | { request_id: string; status: "expired" | "failed"; reason?: string };
 export type PairedRelay = {
   id: string;

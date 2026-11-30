@@ -65,7 +65,10 @@ export function assertRelayCloneCaller(request: NextRequest): void {
 }
 
 export function cloneRouteError(error: unknown): NextResponse {
-  if (!(error instanceof ExternalRelayError)) return relayRouteError(error);
+  if (!(error instanceof ExternalRelayError)) {
+    const response = relayRouteError(error);
+    return response.status === 500 ? NextResponse.json({ error: "local_error" }, { status: 502 }) : response;
+  }
   return NextResponse.json({
     error: error.code,
     code: error.code,
