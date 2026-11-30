@@ -14,7 +14,7 @@ export function publicationPushBudgetMs(changed: readonly string[] | null, retry
   if (retryAfterDeadline) return DEADLINE_RETRY_PUBLICATION_PUSH_MS;
   if (changed === null) return RUNTIME_PUBLICATION_PUSH_MS;
   if (changed.some(file => file === "Dockerfile" || file.startsWith("bin/") || file.startsWith("src/runtime-host/"))) return RUNTIME_PUBLICATION_PUSH_MS;
-  return changed.some(file => /^src\/lib\/pipelines\/(?:engine(?:\.[^/]+)?\.ts|git\.ts|parkedPublication\.test\.ts)$/.test(file))
+  return changed.some(file => /^src\/lib\/pipelines\/(?:engine(?:\.[^/]+)?\.ts|git\.ts|parkedPublication\.test\.ts|publication(?:\.test)?\.ts)$/.test(file))
     ? PIPELINE_PUBLICATION_PUSH_MS : DEFAULT_PUBLICATION_PUSH_MS;
 }
 

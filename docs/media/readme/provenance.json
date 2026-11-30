@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "classification": "synthetic",
   "generator": "scripts/capture-readme-media.ts",
-  "generatorSha256": "917b760e578c07d2a48d840ec30ae676c04b1cb79e6f2b7c9417d270f04514f5",
+  "generatorSha256": "3d8d6d3334f58cd626a8f4e753d184e52edb51b5ba1b6ae9296b2918d44bc131",
   "seed": "scripts/readme-demo-state.ts",
-  "seedSha256": "19650ca24e809736702ef4cf1e2f3be32e761139070b8de4404092d0d289a714",
+  "seedSha256": "591ffb9ebec6872c8999e3eecd810ebc11046f211ebb47bb7f47735d2d0a4848",
   "command": "bun run build && bun scripts/capture-readme-media.ts",
   "assets": [
     {
@@ -21,14 +21,14 @@
         "height": 418
       },
       "colorScheme": "dark",
-      "rasterTiles": 17,
+      "rasterTiles": 18,
       "renderBack": {
         "worstTileMean": 4.296,
         "changedTileShare": 0,
-        "meanDifference": 0.23,
-        "ringsClipped": 0
+        "meanDifference": 0.228,
+        "ringsClipped": 1
       },
-      "sha256": "7ed023c9239d0eb0e18c9e0aa918c6f4f68812122a5cec373d2fc35f45e42e78"
+      "sha256": "8de77b26a8d42b4b67f05baad904841a4bfcda58f2337513c6f88624742e54b9"
     },
     {
       "path": "orchestrator.svg",
@@ -47,11 +47,11 @@
       "rasterTiles": 14,
       "renderBack": {
         "worstTileMean": 13.513,
-        "changedTileShare": 0.032,
-        "meanDifference": 0.613,
+        "changedTileShare": 0.033,
+        "meanDifference": 0.617,
         "ringsClipped": 1
       },
-      "sha256": "821a43b092af7c8f408b32fac70b26ca88acd38935b8127fa5e3cfc621255b31"
+      "sha256": "891563ac8f8c39d620a01e20820a4ed3c04471a0f9e616260988b35944ea469c"
     },
     {
       "path": "conversation.svg",
@@ -70,11 +70,11 @@
       "rasterTiles": 16,
       "renderBack": {
         "worstTileMean": 14.152,
-        "changedTileShare": 0.007,
-        "meanDifference": 0.356,
+        "changedTileShare": 0.006,
+        "meanDifference": 0.351,
         "ringsClipped": 2
       },
-      "sha256": "ce00f16a0510c0b5a436adbe300f0f40ed2f5adbe27d5201bebec885e22ab8a6"
+      "sha256": "caa63d1d0846e3e7c8044a32fdc1514f7cfa43ea9583c3a3da80f86f9f30a75a"
     },
     {
       "path": "pipeline.svg",
@@ -90,37 +90,37 @@
         "height": 920
       },
       "colorScheme": "dark",
-      "rasterTiles": 22,
+      "rasterTiles": 23,
       "renderBack": {
         "worstTileMean": 8.39,
         "changedTileShare": 0,
-        "meanDifference": 0.169,
-        "ringsClipped": 0
+        "meanDifference": 0.165,
+        "ringsClipped": 1
       },
-      "sha256": "0eb4de040ff1c53559a826c30af647fccec7fdcf6c869c4ca3a82f06c6845d09"
+      "sha256": "e43f3f1661853798edf88a97169e48fc988bb0a00c61b8d148024f6641224138"
     },
     {
       "path": "card-menu.svg",
       "description": "A task card's ⋯ menu: the columns in a row, icon actions with what hiding leaves running, the priorities, and the sections that open in place.",
       "viewport": {
-        "width": 1728,
+        "width": 2560,
         "height": 944
       },
       "crop": {
-        "x": 562,
+        "x": 706,
         "y": 106,
-        "width": 837,
+        "width": 936,
         "height": 418
       },
       "colorScheme": "dark",
-      "rasterTiles": 21,
+      "rasterTiles": 22,
       "renderBack": {
-        "worstTileMean": 4.934,
+        "worstTileMean": 4.588,
         "changedTileShare": 0,
-        "meanDifference": 0.299,
-        "ringsClipped": 0
+        "meanDifference": 0.282,
+        "ringsClipped": 1
       },
-      "sha256": "eeecd241e88292d3b97c65aab396abeb76fac353ccff8e7f0dcc5366613f0ae9"
+      "sha256": "84f9e38984f190c709de81dc45e7f4efb4970efe0410af096c23fd8bee183fe5"
     },
     {
       "path": "accounts.svg",
@@ -136,14 +136,14 @@
         "height": 321
       },
       "colorScheme": "dark",
-      "rasterTiles": 19,
+      "rasterTiles": 20,
       "renderBack": {
         "worstTileMean": 2.702,
         "changedTileShare": 0,
         "meanDifference": 0.217,
-        "ringsClipped": 0
+        "ringsClipped": 1
       },
-      "sha256": "a991610644efcd14a9c5f728852f0c16cf1edad88d284d06c9c151ff4b083abf"
+      "sha256": "9796a6e7bd04deb27fbb4809ae9b59f292b1e3cb02da507066b481c156453ff2"
     },
     {
       "path": "phone-conversation.svg",
@@ -155,12 +155,12 @@
       "colorScheme": "dark",
       "rasterTiles": 1,
       "renderBack": {
-        "worstTileMean": 12.052,
-        "changedTileShare": 0.02,
-        "meanDifference": 0.752,
+        "worstTileMean": 11.718,
+        "changedTileShare": 0.018,
+        "meanDifference": 0.736,
         "ringsClipped": 0
       },
-      "sha256": "01a7fb98ea3398b577b25c2094cd053686bf300ce0a4076510e51615beec7d12"
+      "sha256": "a8373efa1d864be9921d32f3be3286f5b0c10ee0da5087fc750d19aeb5cc2cb7"
     },
     {
       "path": "phone-board.svg",
@@ -174,10 +174,10 @@
       "renderBack": {
         "worstTileMean": 12.37,
         "changedTileShare": 0.022,
-        "meanDifference": 0.422,
+        "meanDifference": 0.42,
         "ringsClipped": 0
       },
-      "sha256": "0e93d1cb2c697ad2382ee17d3ec5f4ef29dabb07c9bec04fca5f38c2b96410b0"
+      "sha256": "1aa62cad8ce3f501e3cd44c0c4eaa609aad59d510d80998be5a5176d2e4d525e"
     }
   ]
 }

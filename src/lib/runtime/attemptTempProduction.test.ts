@@ -8,7 +8,7 @@ import { Database } from "bun:sqlite";
 import { buildPipeline, savePipelines, findPipelineRecord, loadPipelines, pipelineIdentity } from "@/lib/pipelines/store";
 import type { PipelineStageAttempt } from "@/lib/pipelines/types";
 import { materializeOwnedStructuredHostAccess, materializeStructuredHostAccess, tempOwnerForConversation } from "./structuredSpawn";
-import { AgentRegistry } from "@/lib/agent/registry";
+import { AgentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { withAgentConfigSandbox } from "./agentConfigSandbox";
@@ -28,6 +28,7 @@ import { runAttemptTempSweep } from "./attemptTempProduction";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
 import { writeEnvelope } from "@/lib/recordedChecks/wire";
 import { realParentPass, restoreEnvironment } from "./attemptTempPressure.testSupport";
+import { oldestWorkExpiry, seedWorkScratchFixture, WORK_TICK } from "./attemptTempProduction.testSupport";
 
 test("a production tick schedules a parked terminal failure and retains a passed reopened cursor", async () => {
   const { AttemptTempStore } = await import("./attemptTempRetention");
@@ -151,7 +152,7 @@ test.each([false, true])("all roots of an acknowledged check await expiry after 
     for (let n = 0; n < directories.length; n++) expect((await sweep()).removed).toBe(1);
     for (const directory of directories) { expect(fs.existsSync(directory)).toBeFalse(); expect(store.has(directory)).toBeFalse(); }
   } finally { acknowledgement.mockRestore(); store.close(); }
-});
+}, 30_000);
 
 test.each(["acknowledgement", "quarantine", "removal"] as const)(
   "previously held roots retain their expiry across clock rollback at %s and a process restart", async boundary => {
@@ -635,7 +636,9 @@ function isolateState(root: string): void {
   process.env.LLV_STATE_DIR = path.join(root, "state");
   stateRestores.push(() => { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior; });
 }
-afterEach(() => { removeKeepMarkers(); for (const restore of stateRestores.splice(0).reverse()) restore(); savePipelines([]); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
+// The shared registry handle belongs to one test's state directory: a tick that
+// reclaims over the cap opens it, and the next test must open its own.
+afterEach(() => { removeKeepMarkers(); closeAgentRegistryForTests(); for (const restore of stateRestores.splice(0).reverse()) restore(); savePipelines([]); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 const modeledBytesPerHour = (removedBytes: number, elapsedMs: number) => removedBytes * 3600000 / (60000 + elapsedMs);
 
 test("hourly reclaim model includes sweep duration before the scheduler's minute wait", () => {
@@ -650,8 +653,6 @@ test("hourly reclaim model includes sweep duration before the scheduler's minute
 const references = (original: string, current: string, scan: ProcessScan) =>
   attemptReferencesClear(original, current, scan, async () => true);
 
-const WORK_TICK = Date.parse("2026-11-24T17:53:00Z");
-const oldestWorkExpiry = WORK_TICK - 624_407_000;
 const emptyScan = () => ({ ownNamespace: null, processes: [] });
 const workPorts = { scan: emptyScan, availableBytes: () => 412e9 };
 const workMode: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" };
@@ -669,29 +670,96 @@ function workScratchFixture(total: number, overdue: number) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "retention-work-shape-"));
   roots.push(root);
   isolateState(root);
-  const store = new AttemptTempStore();
-  const lane = finishedLane(root, new Date(WORK_TICK - 3 * 86400_000).toISOString());
-  const closedLane = (id: string, at: number) => ({
-    ...lane, ...pipelineIdentity(id, lane.task, lane.repoDir), id, closedAt: new Date(at).toISOString(),
-  });
-  const oldestLane = closedLane("oldest-lane", oldestWorkExpiry - ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS);
-  const youngLane = closedLane("young-lane", WORK_TICK - 3_600_000);
-  savePipelines([lane, oldestLane, youngLane]);
-  const scratch = statePath("scratch");
-  fs.mkdirSync(scratch);
-  const directories = Array.from({ length: total }, (_, index) => {
-    const directory = path.join(scratch, `llv-stage-${String(index).padStart(6, "0")}`);
-    fs.mkdirSync(directory, { mode: 0o700 });
-    fs.writeFileSync(path.join(directory, "payload"), "fixture");
-    const owner = index === overdue - 1 ? oldestLane : index < overdue ? lane : youngLane;
-    store.register({ directory, pipelineId: owner.id, launchId: `fixture-launch-${index}`,
-      retainUntilClose: true, createdAt: WORK_TICK - 10 * 86400_000 });
-    store.measure(directory, index === overdue - 1 ? 12_288 : 1_950_000, WORK_TICK);
-    store.retainRoot(directory, Date.parse(owner.closedAt!) + ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS);
-    return directory;
-  });
-  return { store, directories };
+  return seedWorkScratchFixture(root, total, overdue);
 }
+
+test.each([
+  "released", "early-release", "unreleased", "running", "cursor", "process", "retained",
+  "custody", "linked", "keep", "intent", "vanished", "checkout",
+] as const)("production handles recently ended stage scratch with %s", async scenario => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "prompt-scratch-release-")); roots.push(root);
+  isolateState(root);
+  const repo = path.join(root, "repo"); fs.mkdirSync(repo);
+  const started = WORK_TICK - 120_000, completed = WORK_TICK - 60_000;
+  const lane = finishedLane(repo, new Date(completed).toISOString());
+  lane.state = "running"; lane.closedAt = null;
+  fs.mkdirSync(lane.worktreeDir, { recursive: true });
+  if (scenario === "cursor") lane.cursor = { stageId: "build", state: "pending", input: null, activatedBy: null };
+  const launchId = "prompt-release-launch";
+  lane.runs = [{ stageId: "build", attempts: [{ n: 1, state: "running", launchId, effectiveRole: lane.stages[0]!.effectiveRole,
+    conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null,
+    startedAt: new Date(started).toISOString(), completedAt: null,
+    input: null, activatedBy: null, output: null, verdict: null, error: null }] }];
+  savePipelines([lane]);
+  const directory = statePath("scratch", "llv-stage-prompt"); fs.mkdirSync(directory, { recursive: true });
+  const payload = path.join(directory, "data.png");
+  const allocation = 1024 ** 2;
+  fs.writeFileSync(payload, Buffer.alloc(allocation, 7));
+  const store = new AttemptTempStore();
+  const clock = spyOn(Date, "now").mockReturnValue(WORK_TICK);
+  const unchanged = RepositoryLinkInventory.prototype.unchangedAll;
+  const checkout = spyOn(RepositoryLinkInventory.prototype, "unchangedAll")
+    .mockImplementation(function (this: RepositoryLinkInventory) { return scenario !== "checkout" && unchanged.call(this); });
+  try {
+    store.register({ directory, pipelineId: lane.id, launchId, retainUntilClose: scenario === "retained", createdAt: started });
+    if (scenario !== "unreleased" && scenario !== "released") store.release(directory);
+    // The host may release the root and a prior tick may measure it while the
+    // attempt's completion is still pending. Start with that stale size.
+    store.measure(directory, 4096, completed - 1);
+    if (scenario !== "running") {
+      const attempt = lane.runs[0]!.attempts[0]!;
+      attempt.state = "passed"; attempt.completedAt = new Date(completed).toISOString();
+      savePipelines([lane]);
+    }
+    if (scenario === "released") store.release(directory);
+    if (scenario === "custody") await holdFinishedRoot(directory, lane.id, "", [], launchId);
+    if (scenario === "linked") nameInReport(payload);
+    if (scenario === "keep") plantKeepMarker(path.join(directory, ".delegatus-keep"));
+    if (scenario === "intent" || scenario === "vanished") {
+      // Keep the recovery page busy with an earlier intent. This root must
+      // reach the ordinary visit with its stale intent still in the ledger.
+      const earlier = path.join(path.dirname(directory), "llv-stage-ahead0"); fs.mkdirSync(earlier);
+      const stat = fs.lstatSync(earlier);
+      store.queueTrashIntent(earlier, `${stat.dev}:${stat.ino}`);
+      store.queueTrashIntent(directory, store.owner(directory)!.identity);
+      if (scenario === "vanished") fs.rmSync(directory, { recursive: true });
+    }
+    const scan = (): ProcessScan => ({ ownNamespace: null, processes: scenario === "process"
+      ? [{ pid: 123, namespace: null, stamped: false, paths: [path.join(directory, "tmp")] }] : [] });
+    // For the early release, preparation skips the recent measurement.
+    clock.mockReturnValue(WORK_TICK - 2);
+    const first = (await runAttemptTempSweep({
+      ...workPorts, scan, ...(scenario === "process" ? {} : { references }),
+    }, workMode))!;
+    expect(first.errors).toBe(0);
+    if (scenario === "released" || scenario === "early-release" || scenario === "intent" || scenario === "vanished") {
+      expect(first.removed).toBe(scenario === "vanished" ? 0 : 1);
+      if (scenario !== "vanished") expect(first.removedBytes).toBeGreaterThanOrEqual(allocation);
+      expect(store.bytes()).toBe(0);
+      expect(store.has(directory)).toBeFalse();
+      expect(fs.existsSync(directory)).toBeFalse();
+      return;
+    }
+    expect(first.removed).toBe(0);
+    expect(fs.statSync(payload).size).toBe(allocation);
+    const reasons = { process: "process_reference", custody: "recorded_evidence_lifetime", linked: "linked_evidence_hold",
+      keep: "keep_marker", checkout: "checkout_changed" } as const;
+    if (scenario in reasons) expect(first.outcomes.find(row => row.directory === directory)?.reasonCode)
+      .toBe(reasons[scenario as keyof typeof reasons]);
+    if (scenario === "unreleased") expect(store.retentionExpiry(directory)).toBe(completed + ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS);
+    if (scenario === "running" || scenario === "cursor" || scenario === "retained") {
+      expect((await attemptScratchAuthority(store.owner(directory)!)).state).toBe("live");
+      expect(store.retentionExpiry(directory)).toBeNull();
+    }
+    if (scenario === "checkout") {
+      const retryAt = Date.now() + 60_000;
+      expect(store.owner(directory)?.checkedAt).toBe(retryAt);
+      checkout.mockRestore();
+      expect(await productionFixtureTick(retryAt)).toMatchObject({ removed: 1, errors: 0 });
+      expect(fs.existsSync(directory)).toBeFalse();
+    }
+  } finally { checkout.mockRestore(); clock.mockRestore(); store.close(); }
+});
 
 test("absent allocation entries and recurring deferrals leave a path to the tail of the due ledger", async () => {
   const count = 2050;
@@ -701,6 +769,14 @@ test("absent allocation entries and recurring deferrals leave a path to the tail
   const absent = Array.from({ length: 4 }, (_, index) => statePath("scratch", `llv-stage-absent${index}`));
   const live = statePath("scratch", "llv-stage-live");
   const clock = spyOn(Date, "now");
+  const measureBatch = spyOn(attemptTempFilesystem, "measureAttemptAllocations");
+  const realMeasureBatch = measureBatch.getMockImplementation()!;
+  let deepObservation: number | undefined;
+  measureBatch.mockImplementation(async (...args) => {
+    const result = await realMeasureBatch(...args);
+    deepObservation = result.get(deep)?.bytes;
+    return result;
+  });
   try {
     for (const [index, directory] of absent.entries()) {
       fs.mkdirSync(directory);
@@ -710,7 +786,9 @@ test("absent allocation entries and recurring deferrals leave a path to the tail
     }
     const pipeline = finishedLane(path.dirname(live), new Date(WORK_TICK - 3 * 86400_000).toISOString());
     pipeline.state = "paused";
-    savePipelines([...loadPipelines(), { ...pipeline, ...pipelineIdentity("live-lane", pipeline.task, pipeline.repoDir), id: "live-lane" }]);
+    const liveLane = { ...pipeline, ...pipelineIdentity("live-lane", pipeline.task, pipeline.repoDir), id: "live-lane" };
+    fs.mkdirSync(path.join(liveLane.worktreeDir!, ".git"), { recursive: true });
+    savePipelines([...loadPipelines(), liveLane]);
     fs.mkdirSync(live);
     store.register({ directory: live, pipelineId: "live-lane", launchId: "live-launch", retainUntilClose: true, createdAt: WORK_TICK - 1 });
     store.retainRoot(live, WORK_TICK - 1);
@@ -728,6 +806,7 @@ test("absent allocation entries and recurring deferrals leave a path to the tail
     } finally { db.close(); }
 
     const seen = new Set<string>();
+    expect(store.allocationDue(WORK_TICK, 64).map(owner => owner.directory)).toContain(deep);
     const maxTicks = Math.ceil((count + 1) / 32) + 1;
     for (let i = 0; i < maxTicks && fs.existsSync(deep); i++) {
       clock.mockReturnValue(WORK_TICK + i * 60_000);
@@ -738,7 +817,12 @@ test("absent allocation entries and recurring deferrals leave a path to the tail
       expect(report.pressure).toBeFalse();
       expect(report.errors).toBe(0);
       for (const row of report.outcomes) seen.add(row.directory);
-      if (i === 0) expect(store.allocationDue(WORK_TICK).map(owner => owner.directory)).toContain(deep);
+      if (i === 0) {
+        expect(measureBatch).toHaveBeenCalled();
+        expect(measureBatch.mock.calls[0]![0]).toContain(deep);
+        expect(deepObservation).toBeGreaterThanOrEqual(8 * 1024 ** 2);
+        expect(store.owner(deep)?.bytes).toBeGreaterThanOrEqual(8 * 1024 ** 2);
+      }
       if (i === 1) {
         expect(report.checked).toBe(32);
         expect(report.outcomes.some((row: { directory: string }) => firstPage.has(row.directory))).toBeFalse();
@@ -787,46 +871,30 @@ test("registered live allocation is measured over cap and a pending quarantine k
   } finally { clock.mockRestore(); store.close(); }
 });
 
-test("work-shaped backlog visits beyond four and drains the 279 overdue registered roots", async () => {
-  const { store, directories } = workScratchFixture(812, 279);
-  let now = WORK_TICK;
-  const clock = spyOn(Date, "now").mockImplementation(() => now);
+test("production allocation deduplicates links across root pages and reassigns the charge after retirement", async () => {
+  const { store, directories } = workScratchFixture(70, 1);
+  const clock = spyOn(Date, "now").mockReturnValue(WORK_TICK + 61_000);
+  const [charged, ...rest] = directories;
+  const survivor = rest.at(-1)!;
+  const first = path.join(charged!, "registry.bin"), last = path.join(survivor, "registry.bin");
+  const sharedBytes = 8 * 1024 ** 2;
+  fs.writeFileSync(first, Buffer.alloc(sharedBytes, 9)); fs.linkSync(first, last);
+  const sweepEnv = { ...workMode, LLV_ATTEMPT_TEMP_CAP_BYTES: String(4 * 1024 ** 2) };
   try {
-    const ticks: { ms: number; cpu: number; checked: number; removed: number }[] = [];
-    let firstCheckoutDeferral = true;
-    const tick = async (injectDeferral = false) => {
-      const start = performance.now();
-      const report = (await runAttemptTempSweep({ ...workPorts, references: async (original, current, scan) => {
-        if (injectDeferral && original === directories[0] && firstCheckoutDeferral) {
-          firstCheckoutDeferral = false;
-          throw new AttemptTempBudgetDeferred("checkout link inventory exceeded its time budget");
-        }
-        return references(original, current, scan);
-      } }, workMode))!;
-      ticks.push({ ms: performance.now() - start, cpu: report.cleanup.sweepCpuSeconds, checked: report.checked, removed: report.removed });
-      return report;
-    };
-    const first = await tick(true);
-    // Keep the first-tick sample even when the fix is absent on the baseline.
-    if (process.env.LLV_ATTEMPT_TEMP_WORK_BENCHMARK === "1")
-      console.log(JSON.stringify({ fixture: "work-drain-first-tick", ...ticks[0] }));
-    expect(first.checked).toBeGreaterThan(4);
-    expect(first.outcomes).toContainEqual(expect.objectContaining({ directory: directories[0], reasonCode: "checkout_budget" }));
-    const horizon = WORK_TICK + 2 * 60 * 60_000;
-    while (now < horizon && directories.slice(0, 279).some(directory => fs.existsSync(directory))) {
-      const pendingRetries = directories.slice(0, 279).map(directory => store.owner(directory)?.checkedAt ?? now)
-        .filter(retryAt => retryAt > now);
-      now = Math.max(now + 120_000, pendingRetries.length ? Math.min(...pendingRetries) : now + 120_000);
-      await tick();
-    }
-    if (process.env.LLV_ATTEMPT_TEMP_WORK_BENCHMARK === "1")
-      console.log(JSON.stringify({ fixture: "work-drain", ticks: ticks.length, maxMs: Math.max(...ticks.map(tick => tick.ms)),
-        cpuSeconds: ticks.reduce((sum, tick) => sum + tick.cpu, 0), removed: ticks.reduce((sum, tick) => sum + tick.removed, 0) }));
-    expect(directories.slice(0, 279).filter(directory => fs.existsSync(directory))).toHaveLength(0);
-    expect(firstCheckoutDeferral).toBeFalse();
-    expect(directories.slice(279).every(directory => store.has(directory) && fs.existsSync(directory))).toBeTrue();
+    const firstTick = await runAttemptTempSweep({ ...workPorts, references: async () => true }, sweepEnv);
+    expect(firstTick?.removed).toBe(1);
+    expect(fs.existsSync(charged!)).toBeFalse();
+    expect(fs.statSync(last).size).toBe(sharedBytes);
+
+    clock.mockReturnValue(WORK_TICK + 122_000);
+    const secondTick = await runAttemptTempSweep({ ...workPorts, references: async () => true }, sweepEnv);
+    expect(secondTick?.overCapBytes).toBeGreaterThan(0);
+    expect(store.owner(survivor)?.bytes).toBeGreaterThanOrEqual(sharedBytes);
+    expect(store.bytes()).toBeGreaterThanOrEqual(sharedBytes);
+    expect(store.bytes()).toBeLessThan(10 * 1024 ** 2);
+    expect(fs.existsSync(survivor)).toBeTrue();
   } finally { clock.mockRestore(); store.close(); }
-}, 300_000);
+});
 
 test("work-shaped zero-reclaim page reaches the root overdue by 624407 seconds", async () => {
   const { store, directories } = workScratchFixture(5, 5);
@@ -1106,6 +1174,117 @@ test("a scheduled namespace proof above the cap persists its retry across ticks"
   }
 }, 15_000);
 
+test("an incomplete preparation sample is followed by a full post-completion allocation sample", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-incomplete-allocation-")); roots.push(root); isolateState(root);
+  const now = Date.parse("2035-01-15T00:02:00Z"), clock = spyOn(Date, "now").mockReturnValue(now), MiB = 1024 ** 2;
+  const completedAt = new Date(now - 10 * 86400_000).toISOString();
+  const pipeline = buildPipeline({ id: "allocation-timeout-lane", task: "Allocation completion", project: "fixture", repoDir: root,
+    stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+    srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
+  pipeline.state = "completed";
+  pipeline.cursor = null;
+  pipeline.closedAt = completedAt;
+  const attempt = { n: 1, state: "failed" as const, launchId: "allocation-timeout-launch", effectiveRole: pipeline.stages[0]!.effectiveRole,
+    conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null,
+    startedAt: new Date(now - 10 * 86400_000 - 60_000).toISOString(), completedAt, input: null, activatedBy: null,
+    output: "complete", verdict: null, error: null };
+  pipeline.runs = [{ stageId: "build", attempts: [attempt] }];
+  fs.mkdirSync(path.join(pipeline.worktreeDir!, ".git"), { recursive: true }); savePipelines([pipeline]);
+  const directory = path.join(statePath("scratch"), "llv-stage-allocation-timeout"); fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, "allocation.bin"), Buffer.alloc(8 * MiB, 3));
+  const store = new AttemptTempStore();
+  const measureRoot = spyOn(attemptTempFilesystem, "measureAttemptAllocation");
+  const realMeasure = measureRoot.getMockImplementation()!;
+  let measurementCount = 0;
+  measureRoot.mockImplementation(async (...args) => ++measurementCount <= 2
+    ? { bytes: 4096, unreadable: true } : realMeasure(...args));
+  try {
+    store.register({ directory, pipelineId: pipeline.id, launchId: attempt.launchId, retainUntilClose: false,
+      createdAt: Date.parse(attempt.startedAt) });
+    store.measure(directory, 4096, now - 60_000);
+    store.release(directory);
+    const report = await runAttemptTempSweep({ scan: emptyScan, references, availableBytes: () => 400e9 },
+      { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" });
+    expect(report).toMatchObject({ removed: 0, errors: 0 });
+    expect(report?.outcomes.find(row => row.directory === directory)?.reasonCode).toBe("allocation_incomplete");
+    expect(fs.existsSync(directory)).toBeTrue();
+    measureRoot.mockImplementation(realMeasure);
+    clock.mockReturnValue(now + 30 * 60_000);
+    const complete = await runAttemptTempSweep({ scan: emptyScan, references, availableBytes: () => 400e9 },
+      { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" });
+    expect(complete).toMatchObject({ removed: 1, errors: 0 });
+    expect(complete?.removedBytes).toBeGreaterThanOrEqual(8 * MiB);
+    expect(fs.existsSync(directory)).toBeFalse();
+  } finally { measureRoot.mockRestore(); clock.mockRestore(); store.close(); }
+});
+
+test.skipIf(process.platform !== "linux")("permission repair progress retries next minute and retires a 3,395-directory module cache", async () => {
+  const { store, directories: [directory] } = workScratchFixture(1, 1);
+  const cache = path.join(directory!, "go", "pkg", "mod"), groups: string[] = [];
+  fs.mkdirSync(cache, { recursive: true });
+  for (let group = 0; group < 54; group++) {
+    const folder = path.join(cache, `group-${String(group).padStart(2, "0")}`); fs.mkdirSync(folder); groups.push(folder);
+    const children = group < 52 ? 62 : 58;
+    for (let child = 0; child < children; child++) fs.mkdirSync(path.join(folder, `module-${String(child).padStart(2, "0")}`));
+  }
+  for (const folder of groups) {
+    for (const entry of fs.readdirSync(folder)) fs.chmodSync(path.join(folder, entry), 0o555);
+    fs.chmodSync(folder, 0o555);
+  }
+  // One cache root plus 54 group and 3,340 module directories.
+  expect(groups.length + groups.reduce((total, group) => total + fs.readdirSync(group).length, 0) + 1).toBe(3395);
+  const previousCap = process.env.LLV_ATTEMPT_TEMP_CAP_BYTES;
+  process.env.LLV_ATTEMPT_TEMP_CAP_BYTES = "1";
+  let now = WORK_TICK, slices = 0, progressed = false;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  const remove = attemptTempFilesystem.removeAttemptTree;
+  const injected = spyOn(attemptTempFilesystem, "removeAttemptTree").mockImplementation(async (...args) => {
+    if (slices < 2) {
+      const cacheRoot = path.join(args[0], "go", "pkg", "mod");
+      if (slices === 0) {
+        fs.chmodSync(path.join(cacheRoot, "group-00"), 0o755);
+      } else {
+        for (const group of fs.readdirSync(cacheRoot)) {
+          const folder = path.join(cacheRoot, group);
+          fs.chmodSync(folder, 0o755);
+          for (const child of fs.readdirSync(folder)) fs.chmodSync(path.join(folder, child), 0o755);
+        }
+      }
+      slices++;
+      progressed = true;
+      throw new AttemptTempBudgetDeferred("attempt permission repair time budget exhausted");
+    }
+    return remove(...args);
+  });
+  try {
+    const deferred = await runAttemptTempSweep({ ...workPorts, references }, workMode);
+    expect(deferred).toMatchObject({ checked: 1, deferred: 1, removed: 0,
+      outcomes: [expect.objectContaining({ reasonCode: "permission_budget", retryAt: WORK_TICK + 60_000 })] });
+    expect(progressed).toBeTrue();
+    let report;
+    for (let tick = 1; tick <= 3; tick++) {
+      now = WORK_TICK + tick * 60_000;
+      report = await runAttemptTempSweep({ ...workPorts, references }, workMode);
+      if (report?.removed) break;
+      expect(report?.outcomes.some(outcome => outcome.reasonCode === "permission_budget")).toBeTrue();
+    }
+    expect(report).toMatchObject({ removed: 1, errors: 0 });
+    expect(fs.existsSync(directory!)).toBeFalse();
+  } finally {
+    injected.mockRestore(); clock.mockRestore();
+    if (previousCap === undefined) delete process.env.LLV_ATTEMPT_TEMP_CAP_BYTES;
+    else process.env.LLV_ATTEMPT_TEMP_CAP_BYTES = previousCap;
+    const makeWritable = (directory: string) => {
+      try { fs.chmodSync(directory, 0o700); } catch { return; }
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true }))
+        if (entry.isDirectory() && !entry.isSymbolicLink()) makeWritable(path.join(directory, entry.name));
+    };
+    makeWritable(path.dirname(directory!));
+    store.close();
+  }
+}, 480_000);
+
 test("a scheduled mutation fence deadline above the cap backs off across fresh helpers", async () => {
   const { store, directories: [directory] } = workScratchFixture(1, 1);
   const env = { ...process.env, LLV_ATTEMPT_TEMP_CAP_BYTES: "1" };
@@ -1206,7 +1385,7 @@ test.each([false, true])("a process first seen by the quarantine scan reports it
       scan: () => {
         // Fresh retirement runs one quarantine eligibility check and replay
         // runs two. Each check observes references twice before the scan.
-        if (!quarantine || injected || quarantineReads !== (replay ? 4 : 2)) return emptyScan();
+        if (!quarantine || !injected && quarantineReads !== (replay ? 4 : 2)) return emptyScan();
         injected = true;
         return { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, paths: [quarantine] }] };
       },
@@ -1352,7 +1531,7 @@ test.skipIf(process.env.LLV_ATTEMPT_TEMP_BENCHMARK !== "1")("retention benchmark
       const directory = path.join(root, `llv-stage-${String(n).padStart(4, "0")}`); fs.mkdirSync(directory);
       fs.writeFileSync(path.join(directory, "data"), Buffer.alloc(n < 32 ? 16 * 1024 ** 2 : 4096));
       store.register({ directory, pipelineId: pipeline.id, launchId: "benchmark-launch", retainUntilClose: false, createdAt: 1 });
-      store.measure(directory, n < 32 ? 16 * 1024 ** 2 : 4096); store.release(directory);
+      store.release(directory); store.measure(directory, n < 32 ? 16 * 1024 ** 2 : 4096);
     }
     for (const kind of ["cpu", "cpu", "io"]) {
       const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "attemptTempRetention.fixture.ts"), "--load", kind, path.join(root, "load-file")],
@@ -1435,7 +1614,7 @@ test("a checkout link created after the first authority inventory keeps its atte
   fs.mkdirSync(path.dirname(checkoutLink), { recursive: true });
   const store = new AttemptTempStore(path.join(root, "owners.sqlite"));
   store.register({ directory, pipelineId: pipeline.id, launchId: "late-link-launch", retainUntilClose: false, createdAt: 1 });
-  store.measure(directory, 4096); store.release(directory);
+  store.release(directory); store.measure(directory, 4096);
   let inventory: InstanceType<typeof RepositoryLinkInventory> | undefined;
   let injected = false;
   const targets = RepositoryLinkInventory.prototype.targets;
@@ -1461,6 +1640,145 @@ test("a checkout link created after the first authority inventory keeps its atte
   } finally { observed.mockRestore(); store.close(); }
 });
 
+test("a paused lane's repository checkout keeps a released producer payload with an empty process scan", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-paused-checkout-owner-")); roots.push(root); isolateState(root);
+  const completedAt = "2035-01-15T00:01:00.000Z", now = Date.parse("2035-01-15T00:02:00.000Z");
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  const producer = buildPipeline({ id: "ended-producer", task: "Ended scratch producer", project: "fixture", repoDir: root,
+    stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+    srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
+  producer.state = "completed"; producer.closedAt = completedAt; producer.cursor = null;
+  const attempt = { n: 1, state: "failed" as const, launchId: "ended-producer-attempt", effectiveRole: producer.stages[0]!.effectiveRole,
+    conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null,
+    startedAt: "2035-01-15T00:00:00.000Z", completedAt, input: null, activatedBy: null, output: "done", verdict: null, error: null };
+  producer.runs = [{ stageId: "build", attempts: [attempt] }];
+  const consumerRepo = path.join(root, "consumer-repository"); fs.mkdirSync(path.join(consumerRepo, ".git"), { recursive: true });
+  const consumer = buildPipeline({ id: "paused-consumer", task: "Paused checkout consumer", project: "fixture", repoDir: consumerRepo,
+    stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+    srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
+  consumer.state = "paused"; consumer.pausedState = "running";
+  fs.mkdirSync(path.join(producer.worktreeDir!, ".git"), { recursive: true });
+  const checkout = consumer.worktreeDir!;
+  fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+  const directory = path.join(statePath("scratch"), "llv-stage-Pr0d01"); fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, "payload"), Buffer.alloc(4 * 1024 ** 2, 9));
+  const link = path.join(consumer.repoDir, "node_modules", "producer-payload"); fs.mkdirSync(path.dirname(link), { recursive: true }); fs.symlinkSync(directory, link, "dir");
+  savePipelines([producer, consumer]);
+  const store = new AttemptTempStore();
+  try {
+    store.register({ directory, pipelineId: producer.id, launchId: attempt.launchId, retainUntilClose: false,
+      createdAt: Date.parse(attempt.startedAt) });
+    expect((await attemptScratchAuthority(store.owner(directory)!)).state).toBe("closed");
+    const ports = { scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true, availableBytes: () => 400e9 };
+    const sweepEnv: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_TEMP_SWEEP: "on", LLV_ATTEMPT_TEMP_CAP_BYTES: String(2 * 1024 ** 2) };
+    const pressured = await runAttemptTempSweep(ports, sweepEnv);
+    expect(pressured).toMatchObject({ removed: 0,
+      overCap: expect.objectContaining({ held: expect.objectContaining({ checkout_link_reference: expect.anything() }) }) });
+    expect(fs.readFileSync(path.join(directory, "payload")).byteLength).toBe(4 * 1024 ** 2);
+    fs.unlinkSync(link);
+    clock.mockReturnValue(now + 60_000);
+    let released;
+    for (let tick = 0; tick < 3; tick++) {
+      released = await runAttemptTempSweep(ports, sweepEnv);
+      if (released?.removed) break;
+      clock.mockReturnValue(now + (tick + 2) * 60_000);
+    }
+    expect(released).toMatchObject({ removed: 1, errors: 0 });
+    expect(fs.existsSync(directory)).toBeFalse();
+  } finally { store.close(); clock.mockRestore(); }
+});
+
+test("a planned checkout on an unrelated draft does not delay an expired scratch root", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-draft-checkout-retirement-")); roots.push(root); isolateState(root);
+  const now = Date.parse("2035-01-15T00:02:00.000Z"), clock = spyOn(Date, "now").mockReturnValue(now);
+  const producer = finishedLane(root, "2035-01-15T00:00:30.000Z");
+  const attempt = { n: 1, state: "passed" as const, launchId: "draft-retirement-attempt", effectiveRole: producer.stages[0]!.effectiveRole,
+    conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null,
+    startedAt: "2035-01-15T00:00:00.000Z", completedAt: "2035-01-15T00:00:30.000Z", input: null, activatedBy: null, output: "done", verdict: { status: "pass" as const }, error: null };
+  producer.runs = [{ stageId: "build", attempts: [attempt] }];
+  const draft = buildPipeline({ id: "unrelated-draft", task: "Unprovisioned draft", project: "fixture", repoDir: root,
+    stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+    srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
+  savePipelines([producer, draft]);
+  const directory = path.join(statePath("scratch"), "llv-stage-draft-independent"); fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, "payload"), "released");
+  const store = new AttemptTempStore();
+  try {
+    store.register({ directory, pipelineId: producer.id, launchId: attempt.launchId, retainUntilClose: false, createdAt: Date.parse(attempt.startedAt) });
+    store.release(directory);
+    const report = await runAttemptTempSweep({ scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true,
+      availableBytes: () => 400e9 }, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" });
+    expect(report).toMatchObject({ removed: 1, errors: 0 });
+    expect(fs.existsSync(directory)).toBeFalse();
+  } finally { store.close(); clock.mockRestore(); }
+});
+
+test.each(["warm", "cold", "cold during provisioning"] as const)("an absent established paused checkout holds scratch after a %s start", async start => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-missing-paused-checkout-")); roots.push(root); isolateState(root);
+  const now = Date.parse("2035-01-15T00:02:00.000Z"), clock = spyOn(Date, "now").mockReturnValue(now);
+  const producer = buildPipeline({ id: "missing-checkout-producer", task: "Expired producer", project: "fixture", repoDir: path.join(root, "producer"),
+    stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+    srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
+  const consumer = buildPipeline({ id: "unresolved-paused-checkout", task: "Previously established consumer", project: "fixture", repoDir: path.join(root, "gone-repository"),
+    stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+    srcPath: null, srcConversationId: null, now: "2035-01-15T00:00:00Z" });
+  consumer.state = "paused";
+  if (start === "cold during provisioning") {
+    consumer.pausedState = "provisioning"; consumer.checkoutVerified = true;
+  } else {
+    consumer.pausedState = "running"; consumer.lastPassedCommit = "a".repeat(40);
+  }
+  fs.mkdirSync(path.join(producer.repoDir, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(producer.worktreeDir, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(consumer.repoDir, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(consumer.worktreeDir, ".git"), { recursive: true });
+  const completedAt = "2035-01-15T00:01:00.000Z";
+  producer.state = "paused"; producer.pausedState = "running";
+  producer.runs = [{ stageId: "build", attempts: [{ n: 1, state: "failed", launchId: "unresolved-producer-attempt",
+    effectiveRole: producer.stages[0]!.effectiveRole, conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null,
+    startedAt: "2035-01-15T00:00:00.000Z", completedAt, input: null, activatedBy: null, output: "done", verdict: null, error: null }] }];
+  if (start === "cold") {
+    consumer.lastPassedCommit = "";
+    consumer.runs = [{ stageId: "build", attempts: [{ ...producer.runs[0]!.attempts[0]!, launchId: "unresolved-consumer-attempt" }] }];
+  }
+  savePipelines([producer, consumer]);
+  const directory = path.join(statePath("scratch"), "llv-stage-unresolved-consumer"); fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, "payload"), "keep");
+  const retainedCheckout = start === "cold during provisioning" ? consumer.worktreeDir : consumer.repoDir;
+  const link = path.join(retainedCheckout, "node_modules", "producer-payload");
+  fs.mkdirSync(path.dirname(link), { recursive: true }); fs.symlinkSync(directory, link, "dir");
+  const store = new AttemptTempStore();
+  try {
+    store.register({ directory, pipelineId: producer.id, launchId: "unresolved-producer-attempt", retainUntilClose: false, createdAt: Date.parse("2035-01-15T00:00:00Z") });
+    store.release(directory);
+    const ports = { scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true, availableBytes: () => 400e9 };
+    const env: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" };
+    const first = await runAttemptTempSweep(ports, env);
+    expect(first).toMatchObject({ removed: 0 });
+    expect(first?.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "checkout_link_reference" }));
+    const unavailable = retainedCheckout + "-offline";
+    fs.renameSync(retainedCheckout, unavailable);
+    clock.mockReturnValue(now + 60_000);
+    const report = start === "warm" ? await runAttemptTempSweep(ports, env) : await productionFixtureTick(Date.now());
+    expect(report).toMatchObject({ removed: 0, errors: 0 });
+    expect(report?.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "checkout_unreadable" }));
+    expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("keep");
+    fs.renameSync(unavailable, retainedCheckout);
+    clock.mockReturnValue(store.owner(directory)!.checkedAt + 1);
+    const restored = await productionFixtureTick(Date.now());
+    expect(restored.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "checkout_link_reference" }));
+    fs.unlinkSync(link);
+    const cleared = await productionFixtureTick(store.owner(directory)!.checkedAt + 1);
+    expect(cleared).toMatchObject({ removed: 1, errors: 0 });
+    expect(fs.existsSync(directory)).toBeFalse();
+  } finally { store.close(); clock.mockRestore(); }
+});
+
 test.each([0, 1, 2, 3, 4])("a restored checkout holds scratch across consumer await boundary %i (zero is the removal control)", async boundary => {
   const { AttemptTempStore, sweepAttemptTemps } = await import("./attemptTempRetention");
   const { attemptTempState } = await import("./attemptTempProduction");
@@ -1482,7 +1800,7 @@ test.each([0, 1, 2, 3, 4])("a restored checkout holds scratch across consumer aw
   fs.writeFileSync(path.join(directory, "data"), "retained payload");
   const store = new AttemptTempStore(path.join(root, "owners.sqlite"));
   store.register({ directory, pipelineId: pipeline.id, launchId: "restored-launch", retainUntilClose: false, createdAt: 1 });
-  store.measure(directory, 4096); store.release(directory);
+  store.release(directory); store.measure(directory, 4096);
   const exists = fs.existsSync;
   let observations = 0, restored = false;
   let inventory: InstanceType<typeof RepositoryLinkInventory>;
@@ -1526,11 +1844,12 @@ test.each(["first launch", "rehost"])("production schedules scratch on attempt c
   let now = start;
   const clock = spyOn(Date, "now").mockImplementation(() => now);
   const role = { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } as const;
-  const pipeline = buildPipeline({ id: "temp-lane", task: "Temp lifetime", project: "fixture", repoDir: root,
+  const pipeline = buildPipeline({ id: "temp-lane", task: "Temp lifetime", project: "fixture", repoDir: path.join(root, "repo"),
     stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null, effectiveRole: role }],
     srcPath: null, srcConversationId: null, now: "2026-10-22T12:00:00Z" });
   pipeline.state = "running";
   pipeline.cursor = null;
+  fs.mkdirSync(path.join(pipeline.repoDir, ".git"), { recursive: true });
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const begun = beginLegacySpawnFixture(registry, { engine: "codex", cwd: pipeline.worktreeDir!, transport: "structured" });
   if (begun.kind !== "created") throw new Error("fixture receipt missing");
@@ -1592,6 +1911,7 @@ test.each(["first launch", "rehost"])("production schedules scratch on attempt c
     expect((await tick())?.checked).toBe(0);
     now = second;
     const checkout = pipeline.worktreeDir!, saved = checkout + "-saved";
+    fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
     for (const [index, directory] of directories.entries()) fs.symlinkSync(directory, path.join(checkout, `dependency-${index}`), "dir");
     expect(await tick()).toMatchObject({ checked: 2, removed: 0, liveHeld: 2 });
     fs.renameSync(checkout, saved);

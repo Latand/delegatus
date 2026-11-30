@@ -1,3 +1,4 @@
+import { hasTelegramPrototypeReference, unescapeTelegramPrototypeReply } from "@/lib/prototypeReview/reference";
 import { hasHistoryMedia, hasInboundMedia, MAX_INPUT_MEDIA_REFS, normalizeInputMediaDescriptor, validateInputMediaDescriptor, validateMediaInput, type InputMedia } from "./mediaInputValidation";
 import { z } from "zod";
 
@@ -163,7 +164,7 @@ const toolSchema = z.object({
   parameters: z.record(z.string(), z.unknown()).refine((value) => Buffer.byteLength(JSON.stringify(value)) <= 8192).optional(),
   audience: z.enum(["admin", "owner"]).optional(),
 });
-export const relayAnswerDescription = "Only while you answer a relay message as its owner: text is your reply posted in the chat (without it, your last message is posted); format, buttons, mentions and attachments choose how it is delivered. format rich_markdown renders the Markdown subset and length in your prompt; buttons are https links; mentions annotates person labels at original Unicode-scalar offsets; attachments select exactly one path under your document roots or an unexpired media_ref downloaded in this request. Photo references use stable attachment_id values from the receipt; several photos form one carousel with your message. Each call replaces the previous one. Refused in every other conversation and after the answer.";
+export const relayAnswerDescription = "Only while you answer a relay message as its owner: text is your reply posted verbatim in the chat (if omitted, only a <relay_reply> block or a standalone relay control in the final message can supply text); format, buttons, mentions and attachments choose how it is delivered. format rich_markdown renders the Markdown subset and length in your prompt; buttons are https links; mentions annotates person labels at original Unicode-scalar offsets; attachments select exactly one path under your document roots or an unexpired media_ref downloaded in this request. Photo references use stable attachment_id values from the receipt; several photos form one carousel with your message. Each call replaces the previous one. Refused in every other conversation and after the answer.";
 export const relayAnswerSchema = z.object({
   text: z.string().min(1).max(32000).optional().describe("Your reply as posted in the chat."),
   mentions: z.array(mentionSchema).max(16).optional(),
@@ -215,7 +216,7 @@ export const inputSchema = z.object({
   const ownerTrigger = ownerRequesterTrigger(input);
   for (const [index, message] of input.conversation.entries()) {
     const prototypeReply = message === ownerTrigger
-      && /#proto-[a-f0-9]{8}\b/i.test(message.text.replace(/\\([#-])/g, "$1"));
+      && hasTelegramPrototypeReference(unescapeTelegramPrototypeReply(message.text));
     if ([...message.text].length > 16000 && !prototypeReply) context.addIssue({ code: "custom",
       path: ["conversation", index, "text"], message: "expected at most 16000 Unicode code points" });
   }

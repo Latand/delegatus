@@ -123,14 +123,18 @@ commands. Ordinary files can use the remaining workers in the same selection.
 When Linux portable runners share their parent service, a selection containing
 gate-harness or privacy files uses one worker. Each explicit head file runs
 with fresh state, HOME and TMPDIR under the OS temp root. Only files failing on
-the branch are sampled on the merge base with `origin/main`, filtered to the
-failing assertions; runner errors require the full file. A green branch needs
-no baseline checkout. Only complete baseline assertion samples with two matching
-fresh observations are cached for 24 hours; diagnostics and confirmation rounds
-always run fresh. Only new failures block;
-output retains pre-existing failures, describe ancestry, test names and
-between-tests errors. An incomplete baseline for a red branch blocks unless
-both sides are broken the same way, which lists as pre-existing.
+the branch are sampled as whole files on the merge base with `origin/main`.
+A green branch needs no baseline checkout. Only complete baseline assertion
+samples with two matching fresh observations are cached for 24 hours.
+Confirmation rounds run whole files on both sides and retain each observed
+failure signature. An unmatched assertion can clear only after all three
+confirmation pairs finish clean and record a pass for that case on both
+revisions. A repeated unmatched failure, an ambiguous identity, or a skipped
+case blocks. Evidence from rewritten head inputs is refused. Incomplete samples
+can match only when both runs have the same terminal diagnostic and status,
+and each observed failure has an unambiguous registration. A deadline leaves
+the unfinished comparison retryable when there is no independent refusal.
+Output retains the original diagnostics, describe ancestry and test names.
 Samples report elapsed time. Each file has five minutes. Head and baseline
 phases start at 15 minutes and grow by one minute per four files above 30,
 rounded up, within a shared 40-minute comparison ceiling.
@@ -219,6 +223,18 @@ The shipped role prompts tell a stage agent to isolate "any state-directory
 variable the project's instruction files name". Here that is `LLV_STATE_DIR`:
 besides HOME, XDG_CONFIG_HOME and TMPDIR, isolate `LLV_STATE_DIR` for every
 test run.
+
+Keep the stage's `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR` and `GOMODCACHE` when
+isolating HOME or the XDG directories. Use the shared package caches in place and leave
+uv at its default link mode. Never copy a cache into scratch. A check that
+needs a clean cache can explicitly set its own cache directory under TMPDIR and record that
+choice in its report. If a check modifies installed files, use
+`UV_LINK_MODE=copy` for that environment only. A restricted stage that needs
+to install can explicitly select a cache under TMPDIR.
+
+Reuse one scratch copy of large state across probes. Use a Git worktree for
+repository probes, or hardlink files that each probe only reads. Delete each
+probe directory as soon as its run and subprocesses finish.
 
 ## This repository is public — publication surfaces carry no identities
 
@@ -363,6 +379,13 @@ creates no key, sends no member cookie or agent identity, validates and pins a
 resolved loopback address, and refuses redirects. Keep secrets inside that
 process and out of arguments and output. Tests run the real command against an
 isolated port-0 server; never use a live installation for a regression test.
+
+The operator runs `scripts/rebuild.sh` from the terminal. A deployer launched
+through Delegatus by the project seat or the operator's own session with
+`confirm: "deploy"` uses `deploy_exact_sha` for the SHA approved at launch.
+That confirmation authorizes the deployment for the life of the launch, up to
+six hours. The deployer polls `deployment_status` for the result and keeps its
+launch environment pointed at its isolated state.
 
 A Deployer working on a Delegatus checkout install reads `docs/deploy-checkout.md`
 and runs the committed `scripts/deploy-checkout.py` procedure with its private

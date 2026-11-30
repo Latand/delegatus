@@ -17,7 +17,7 @@ import {
   type OrchestratorSeatStatus,
 } from "./seatState";
 import { incumbentHostLive, type OrchestratorIncumbent } from "./incumbent";
-import { useOrchestratorIncumbent } from "./useOrchestratorIncumbent";
+import { useOrchestratorIncumbent, type OrchestratorIncumbentRead } from "./useOrchestratorIncumbent";
 import { useSeatConfirm } from "./useSeatConfirm";
 import { useSeatBindingFeedback } from "./useSeatBindingFeedback";
 import { useSeatSurface } from "./useSeatSurface";
@@ -65,12 +65,16 @@ export function useSeatPanel(input: {
   holdsSeat: boolean;
   /** The sheet is open — the incumbent's slower read is paid for only then. */
   open: boolean;
+  /** The caller's incumbent read, when it needed one to find the seat's
+      conversation. Given one, this hook starts none of its own. */
+  incumbentRead?: OrchestratorIncumbentRead;
 }): SeatPanel | null {
-  const { project, files, seat, holdsSeat, open } = input;
+  const { project, files, seat, holdsSeat, open, incumbentRead } = input;
   const { status, failed, refresh } = seat;
   const seatConversationId = status?.seat?.conversationId ?? null;
 
-  const { incumbent: read, stale: readStale, refresh: refreshIncumbent } = useOrchestratorIncumbent(project, holdsSeat && open);
+  const ownIncumbent = useOrchestratorIncumbent(incumbentRead ? null : project, !incumbentRead && holdsSeat && open);
+  const { incumbent: read, stale: readStale, refresh: refreshIncumbent } = incumbentRead ?? ownIncumbent;
   /* A reading is only about the conversation it names: right after a rotation
      the seat has already advanced to the successor while this slower poll still
      describes the predecessor. */

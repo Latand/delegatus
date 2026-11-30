@@ -733,6 +733,8 @@ export type TempSweepOptions = {
   /** Registered disposable roots have their own durable authority and streamed
    * preservation inspection. Legacy/unowned roots always require snapshots. */
   disposable?: boolean;
+  /** Preserve an over-cap idle window across a quarantined attempt replay. */
+  idleRequiredMs?: number;
   /** Recovered roots keep their original journal until expired authority admits replay. */
   keepRefusedTrash?: boolean;
   measure?: (directory: string) => Promise<number>;
@@ -836,6 +838,8 @@ export async function removeTreeViaTrash(directory: string, options: {
   /** Marks the intent as a stray's, so an interrupted removal is replayed
       under the stray proof rather than refused for its unowned name. */
   stray?: boolean;
+  /** Carries attempt over-cap freshness authority across ordinary replay. */
+  idleRequiredMs?: number;
   cleaner?: import("@/lib/cleaner/diskJournal").CleanerAuditBinding;
 }): Promise<boolean> {
   const trash = path.join(path.dirname(directory), `.delegatus-trash-${path.basename(directory)}-${randomUUID()}`);
@@ -846,6 +850,7 @@ export async function removeTreeViaTrash(directory: string, options: {
   const identity = `${original.dev}:${original.ino}`;
   const snapshot = options.disposable ? null : snapshotTree(directory);
   writeJsonDurably(options.journal, { directory, trash, uid, identity, snapshot, ...(options.disposable ? { disposable: true } : {}),
+    ...(Number.isFinite(options.idleRequiredMs) && options.idleRequiredMs! > 0 ? { idleRequiredMs: options.idleRequiredMs } : {}),
     ...(options.stray ? { stray: true } : {}), ...(options.context ? { context: options.context } : {}), ...(options.cleaner ? { cleaner: options.cleaner } : {}) });
   fs.renameSync(directory, trash);
   const moved = fs.lstatSync(trash);
@@ -1408,7 +1413,6 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         if (options.onlyDirectories && !fs.existsSync(journal)) continue;
         const row = JSON.parse(fs.readFileSync(journal, "utf8"));
         if (options.onlyDirectories && !options.onlyDirectories.includes(row.directory)) continue;
-        if (options.eligible && !await options.eligible(row.trash)) continue;
         if (path.dirname(row.directory) !== root.via + root.path
           || !(isOwnedTempName(path.basename(row.directory)) || detachedOwner(root, path.basename(row.directory))
             || (row.stray === true && strayCandidate(root, path.basename(row.directory))))) continue;
@@ -1418,6 +1422,10 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         const removalBegan = owner === "gate" && !!row.snapshot?.entries?.[GATE_ALLOCATION_FILE];
         const quarantine = journaledTrash(journal, row);
         const left = fs.existsSync(quarantine);
+        // Resolve a native remover's post-journal claim before eligibility;
+        // the original journal path can be empty while the partial tree lives
+        // under the claim name.
+        if (options.eligible && !await options.eligible(quarantine)) continue;
         // Attempt retirement accounts for its own replays in its ledger. Only a
         // directory beside the original is walked: a journal can name any path.
         const bytes = left && !options.onlyDirectories && path.dirname(quarantine) === path.dirname(row.directory)
@@ -1642,6 +1650,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         if (options.eligible && !await options.eligible(reachable)) { await keep("inUse", bytes); continue; }
         if (options.mode !== "dry-run" && !await removeTreeViaTrash(reachable, {
           journal: trashJournal(root, candidate), remove: options.remove, disposable: options.disposable,
+          ...(options.idleRequiredMs ? { idleRequiredMs: options.idleRequiredMs } : {}),
           ...(stray ? { stray: true } : {}),
           held: async trash => (options.eligible && !await options.eligible(trash)) || await trashMounted(root, trash, candidate, bytes)
             || (!owner && trashHolds(root, trash, candidate, bytes)),

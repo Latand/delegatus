@@ -8,9 +8,9 @@ import { spawnNoticeFinalMessage } from "@/lib/spawnNotice/production";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { requestSchema, type ExternalRelayRequest } from "./protocol";
-import { contextRequest } from "./request.fixture";
+import { relayReply, contextRequest } from "./request.fixture";
 import { ownerTierFor } from "./profile";
-import { observeOwnerTurn, ownerAnswer, ownerRunPrompt, ownerStopRetryDelayMs, runOwnerAgent, revokeOwnerRuns, settleOwnerFirstPrompt, confirmOwnerStop, type OwnerRunPorts } from "./ownerRun";
+import { observeOwnerTurn, ownerAnswer, ownerRunPrompt, ownerStopRetryDelayMs, ownerTranscriptReply, runOwnerAgent, revokeOwnerRuns, settleOwnerFirstPrompt, confirmOwnerStop, type OwnerRunPorts } from "./ownerRun";
 import { reserveRun, readRunLedger, externalRelayFile, dropRun, updateRelayStore, type PairedRelay } from "./store";
 import { sweepExternalRelayOrphans } from "./poller";
 import { appDirIn } from "../../../bin/appDir.mjs";
@@ -125,7 +125,7 @@ test("owner final answers refuse truncated JSON credentials", async () => {
   for (const text of [`{"password":"${secret}`, `{"api_key":{"value":"${secret}"`,
     JSON.stringify({ detail: `{"password":"${secret}` })]) {
     expect(() => ownerAnswer(text, request(), instruction())).toThrow();
-    const run = start({ launch, observe: async () => ({ state: "ended", finalText: text }),
+    const run = start({ launch, observe: async () => ({ state: "ended", finalText: relayReply(text) }),
       stop: async () => {}, pollMs: 1 });
     expect(await run.done).toMatchObject({ status: "failed", answer: null });
   }
@@ -180,6 +180,56 @@ test("owner answers scrub whole opaque tokens before vendor-family redaction", (
   }
 });
 
+test("owner transcript controls keep first-line meaning in guest and handed-off turns", () => {
+  const text = "[handoff]\nA provider note follows.";
+  expect(ownerTranscriptReply(text)).toBeNull();
+  expect(ownerTranscriptReply(text, true)).toBe("[handoff]");
+  expect(ownerTranscriptReply("[ignore]\nA provider note follows.", true)).toBe("[ignore]");
+  expect(ownerAnswer(text, request(), instruction(), [], true)).toMatchObject({ action: "handoff" });
+});
+
+test("runOwnerAgent retains a first-line handoff beside a framed reply for guests and handed-off turns", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-observed-handoff-"));
+  const transcript = path.join(root, "transcript.jsonl"), id = "conversation_observed_handoff";
+  const startedAt = "2026-10-17T12:00:00Z", completedAt = "2026-10-17T12:00:02Z";
+  const registry = agentRegistry();
+  const conversation = spyOn(registry, "conversation").mockReturnValue({ id, engine: "codex", generations: [{ id: "generation_handoff", path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_observed_handoff", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-rq_1", claimedAt: startedAt, launchedAt: startedAt };
+  try {
+    fs.writeFileSync(transcript, [
+      { timestamp: startedAt, payload: { type: "user_message", message: "owner prompt" } },
+      { timestamp: completedAt, payload: { type: "task_complete", last_agent_message: "[handoff]\n<relay_reply>\nThe full group reply.\n</relay_reply>" } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    const observed = await observeOwnerTurn(turn, sources);
+    expect(observed.finalText).toBe("[handoff]\n<relay_reply>\nThe full group reply.\n</relay_reply>");
+    for (const context of ["guest", "handed-off"] as const) {
+      const relayRequest = request();
+      if (context === "guest") (relayRequest as unknown as { delivery: string }).delivery = "guest";
+      const run = runOwnerAgent({ request: relayRequest, owner: instruction(), target, accountId: "answer", hardCapMs: 1000,
+        onConversation: () => {}, handoffOutcome: context === "handed-off" ? () => "accepted" : undefined,
+        ports: { launch, observe: async () => await observeOwnerTurn(turn, sources), stop: async () => {}, pollMs: 1 } });
+      expect(await run.done).toMatchObject({ status: "done", answer: { action: "handoff" } });
+    }
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("owner transcript parses the reply before redaction even when narration contains a credential", () => {
+  const credential = "fixture-sensitive-credential";
+  const clean = `Narration contains ${credential}.\n${relayReply("The user-facing answer is clean.")}`;
+  expect(ownerTranscriptReply(clean)).toBe("The user-facing answer is clean.");
+  expect(ownerTranscriptReply('{"action":"reply","text":"commentary"}')).toBeNull();
+  const bounded = request(); bounded.answer.max_chars = 4000;
+  expect(ownerAnswer(ownerTranscriptReply(clean), bounded, instruction(), [credential])?.text).toBe("The user-facing answer is clean.");
+});
+
 test("production owner observation scrubs raw transcript answers before ordinary notice shaping", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-answer-reader-"));
   const transcript = path.join(root, "transcript.jsonl");
@@ -189,36 +239,139 @@ test("production owner observation scrubs raw transcript answers before ordinary
   const registry = agentRegistry();
   const reader = spyOn(registry, "conversation");
   const id = "conversation_reader_fixture";
+  let selectedEngine: "codex" | "claude" = "codex";
   const sources = { registry: () => ({
+    conversation: () => ({ id, engine: selectedEngine, generations: [{ id: "generation_reader_fixture", path: transcript }] }),
     spawnReceiptForClientAttempt: () => ({ state: "completed", conversationId: id, launchId: "launch_reader_fixture", artifactPath: transcript }),
     readOnlySnapshot: () => ({ heldDeliveries: {} }),
     deliverySnapshotForOperation: () => ({ heldDeliveries: {}, deliveryOperationOwners: {} }),
   }), now: Date.now, liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: new Date().toISOString() }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
   try {
     for (const engine of ["codex", "claude"] as const) {
+      selectedEngine = engine;
       reader.mockReturnValue({ engine, generations: [{ path: transcript }] } as ReturnType<AgentRegistry["conversation"]>);
-      fs.writeFileSync(transcript, JSON.stringify(engine === "codex"
-        ? { payload: { type: "task_complete", last_agent_message: value } }
-        : { type: "assistant", message: { content: [{ type: "text", text: value }] } }) + "\n");
+      const deliveredPrompt = engine === "codex" ? { timestamp: "1970-01-01T00:00:00Z", payload: { type: "user_message", message: "owner prompt" } }
+        : { type: "user", timestamp: "1970-01-01T00:00:00Z", message: { content: [{ type: "text", text: "owner prompt" }] } };
+      const writeTurn = (terminal: object) => fs.writeFileSync(transcript, [deliveredPrompt, terminal].map(row => JSON.stringify(row)).join("\n") + "\n");
+      writeTurn(engine === "codex"
+        ? { timestamp: "2026-10-17T12:00:01Z", payload: { type: "task_complete", last_agent_message: value } }
+        : { type: "assistant", timestamp: "2026-10-17T12:00:01Z", message: { stop_reason: "end_turn", content: [{ type: "text", text: value }] } });
       expect(spawnNoticeFinalMessage(id).text).toContain(value.slice(0, 27));
       const observed = await observeOwnerTurn({ clientAttemptId: "relay-owner-reader-fixture", claimedAt: new Date(0).toISOString() }, sources);
       expect(observed).toMatchObject({ state: "ended", finalText: "[redacted]", turnError: null });
-      const source = "  😀 Person  ";
-      fs.writeFileSync(transcript, JSON.stringify(engine === "codex"
-        ? { payload: { type: "task_complete", last_agent_message: source } }
-        : { type: "assistant", message: { content: [{ type: "text", text: source }] } }) + "\n");
-      expect(spawnNoticeFinalMessage(id).text).toBe(source.trim());
-      expect(await observeOwnerTurn({ clientAttemptId: "relay-owner-reader-fixture", claimedAt: new Date(0).toISOString() }, sources))
-        .toMatchObject({ state: "ended", finalText: source });
-      fs.writeFileSync(transcript, JSON.stringify(engine === "codex"
-        ? { payload: { type: "turn_aborted", reason: value } }
-        : { type: "system", level: "error", content: value }) + "\n");
+      const reply = "  😀 Person  ";
+      const source = `I will write the reply. ${value}\n` + relayReply(reply);
+      writeTurn(engine === "codex"
+        ? { timestamp: "2026-10-17T12:00:01Z", payload: { type: "task_complete", last_agent_message: source } }
+        : { type: "assistant", timestamp: "2026-10-17T12:00:01Z", message: { stop_reason: "end_turn", content: [{ type: "text", text: source }] } });
+      const notice = spawnNoticeFinalMessage(id).text!;
+      expect(notice).toContain(relayReply(reply));
+      expect(notice).not.toContain(value);
+      const framed = await observeOwnerTurn({ clientAttemptId: "relay-owner-reader-fixture", claimedAt: new Date(0).toISOString() }, sources);
+      expect(framed).toMatchObject({ state: "ended", finalText: `<relay_reply>\n${reply}\n</relay_reply>` });
+      expect(ownerTranscriptReply(framed.finalText)).toBe(reply);
+      writeTurn(engine === "codex"
+        ? { timestamp: "2026-10-17T12:00:01Z", payload: { type: "turn_aborted", reason: value } }
+        : { type: "system", timestamp: "2026-10-17T12:00:01Z", level: "error", content: value });
       expect(await observeOwnerTurn({ clientAttemptId: "relay-owner-reader-fixture", claimedAt: new Date(0).toISOString() }, sources))
         .toMatchObject({ state: "ended", turnError: "[redacted]" });
     }
   } finally {
     reader.mockRestore();
     if (original === undefined) delete process.env.LLV_SPAWN_CAPABILITY; else process.env.LLV_SPAWN_CAPABILITY = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("first-turn owner answers use only the terminal record for Codex and Claude", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-terminal-answer-"));
+  const transcript = path.join(root, "transcript.jsonl");
+  const id = "conversation_terminal_answer_fixture";
+  const startedAt = "2026-10-17T12:00:00Z", completedAt = "2026-10-17T12:00:02Z";
+  const registry = agentRegistry();
+  const conversation = spyOn(registry, "conversation");
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_terminal_answer_fixture", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const run = { clientAttemptId: "relay-owner-terminal-answer-fixture", claimedAt: startedAt, launchedAt: startedAt };
+  try {
+    for (const engine of ["codex", "claude"] as const) {
+      conversation.mockReturnValue({ id, engine, generations: [{ id: `generation-${engine}`, path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+      const rows = engine === "codex" ? [
+        { timestamp: startedAt, payload: { type: "task_started", turn_id: "turn-current" } },
+        { timestamp: startedAt, payload: { type: "user_message", message: "owner prompt" } },
+        { timestamp: "2026-10-17T12:00:01Z", payload: { type: "agent_message", turn_id: "turn-current", message: "Draft written before a tool call." } },
+        { timestamp: completedAt, payload: { type: "task_complete", turn_id: "turn-current", last_agent_message: null } },
+      ] : [
+        { type: "user", timestamp: startedAt, message: { content: [{ type: "text", text: "owner prompt" }] } },
+        { type: "assistant", timestamp: "2026-10-17T12:00:01Z", message: { stop_reason: "tool_use", content: [{ type: "text", text: "Draft written before a tool call." }, { type: "tool_use", name: "lookup" }] } },
+        { type: "assistant", timestamp: completedAt, message: { stop_reason: "end_turn", content: [] } },
+      ];
+      fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+      const observed = await observeOwnerTurn(run, sources);
+      expect(observed).toMatchObject({ state: "ended", finalText: null, turnError: null });
+      expect(ownerTranscriptReply(observed.finalText)).toBeNull();
+    }
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); conversation.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fresh owner observation waits for a prompt-bound terminal record before settling without text", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-silent-terminal-"));
+  const transcript = path.join(root, "transcript.jsonl");
+  const id = "conversation_silent_terminal_fixture";
+  const startedAt = "2026-10-17T12:00:00Z";
+  const completedAt = "2026-10-17T12:00:02Z";
+  const registry = agentRegistry();
+  const reader = spyOn(registry, "conversation").mockReturnValue({ id, engine: "codex", generations: [{ id: "generation_fixture", path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_silent_terminal_fixture", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-silent-terminal-fixture", claimedAt: startedAt, launchedAt: startedAt };
+  try {
+    fs.writeFileSync(transcript, [
+      { timestamp: startedAt, type: "event_msg", payload: { type: "task_started", turn_id: "turn-owner-A" } },
+      { timestamp: startedAt, type: "event_msg", payload: { type: "user_message", message: "owner prompt" } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "running", firstMessagePending: false });
+    fs.appendFileSync(transcript, JSON.stringify({ timestamp: completedAt, type: "event_msg", payload: { type: "task_complete", turn_id: "turn-owner-B" } }) + "\n");
+    expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "running", firstMessagePending: false });
+    fs.appendFileSync(transcript, JSON.stringify({ timestamp: completedAt, type: "event_msg", payload: { type: "task_complete", turn_id: "turn-owner-A" } }) + "\n");
+    expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "ended", finalText: null, firstMessagePending: false });
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); reader.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fresh Claude owner observation accepts a textless end_turn after its delivered prompt", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-claude-silent-terminal-"));
+  const transcript = path.join(root, "transcript.jsonl");
+  const id = "conversation_claude_silent_terminal";
+  const startedAt = "2026-10-17T12:00:00Z";
+  const completedAt = "2026-10-17T12:00:02Z";
+  const registry = agentRegistry();
+  const reader = spyOn(registry, "conversation").mockReturnValue({ id, engine: "claude", generations: [{ id: "generation_fixture", path: transcript }] } as unknown as ReturnType<AgentRegistry["conversation"]>);
+  const receipt = spyOn(registry, "spawnReceiptForClientAttempt").mockReturnValue({ state: "completed", conversationId: id,
+    launchId: "launch_claude_silent_terminal_fixture", artifactPath: transcript } as unknown as ReturnType<AgentRegistry["spawnReceiptForClientAttempt"]>);
+  const delivery = spyOn(registry, "deliverySnapshotForOperation").mockReturnValue({ heldDeliveries: {}, deliveryOperationOwners: {} } as ReturnType<AgentRegistry["deliverySnapshotForOperation"]>);
+  const sources = { registry: () => registry, now: () => Date.parse(completedAt),
+    liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: completedAt }] } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-claude-silent-terminal-fixture", claimedAt: startedAt, launchedAt: startedAt };
+  try {
+    fs.writeFileSync(transcript, JSON.stringify({ type: "user", timestamp: startedAt, message: { content: [{ type: "text", text: "owner prompt" }] } }) + "\n");
+    expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "running" });
+    fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: completedAt,
+      message: { content: [], stop_reason: "end_turn" } }) + "\n");
+    expect(await observeOwnerTurn(turn, sources)).toMatchObject({ state: "ended", finalText: null, firstMessagePending: false });
+  } finally {
+    delivery.mockRestore(); receipt.mockRestore(); reader.mockRestore();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -311,7 +464,7 @@ test("an unconfirmed live stop backs off to its cap, so the pending warning slow
 test("normal spawn fields and final turn are used without a child or progress stream", async () => {
   const bodies: Record<string, unknown>[] = [], bound: string[] = [];
   const run = start({ launch: async body => { bodies.push(body); return launch(); },
-    observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => {}, pollMs: 1 }, 1000, id => bound.push(id));
+    observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, pollMs: 1 }, 1000, id => bound.push(id));
   expect(run.pid).toBeNull();
   expect(await run.done).toMatchObject({ status: "done", answer: { action: "reply", text: "Done", reply_to: "m1" } });
   expect(bodies).toHaveLength(1);
@@ -324,7 +477,7 @@ test("initial owner prompt exposes its durable delivery cursor after binding", a
   const run = runOwnerAgent({ request: request(), owner: instruction(), target, accountId: "answer", hardCapMs: 1000,
     onConversation: (_id, initialPrompt) => { binding = initialPrompt; }, ports: {
       launch: async () => ({ status: 202, body: { conversationId: "conversation_owner", launchId: "launch_owner", initialMessage: "delivered" } }),
-      observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => {}, pollMs: 1,
+      observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, pollMs: 1,
     } });
   await run.done;
   expect(binding).toEqual({ operationId: "spawn_message_launch_owner", initialMessage: "delivered" });
@@ -366,7 +519,7 @@ test("hard cap interrupts even while observation is unresponsive", async () => {
 test("queued first message is observed through the same receipt and can answer without cancellation", async () => {
   const stops: string[] = [], progress: unknown[] = []; let observations = 0;
   const ports: OwnerRunPorts = { launch: async () => ({ status: 202, body: { conversationId: "conversation_queued", initialMessage: "queued" } }),
-    observe: async () => ++observations < 3 ? { state: "running", firstMessagePending: true } : { state: "ended", firstMessagePending: false, finalText: "Done" },
+    observe: async () => ++observations < 3 ? { state: "running", firstMessagePending: true } : { state: "ended", firstMessagePending: false, finalText: relayReply("Done") },
     stop: async (_id, action) => { stops.push(action); }, pollMs: 10 };
   const run = runOwnerAgent({ request: request(), owner: instruction(), target, accountId: "answer", hardCapMs: 1000, ports,
     onConversation: () => {}, onProgress: value => progress.push(value), deadline: relayRequestDeadline({}, Date.now()) });
@@ -406,7 +559,7 @@ test("a delivered owner prompt survives slow conversation attribution", async ()
   const deadline = relayRequestDeadline({ deadline_at: new Date(Date.now() + 10_150).toISOString() });
   const run = start({
     launch: async () => ({ status: 202, body: { conversationId: "conversation_delivered", initialMessage: "delivered" } }),
-    observe: async () => ({ state: "ended", finalText: "Done" }),
+    observe: async () => ({ state: "ended", finalText: relayReply("Done") }),
     stop: async (_id, action) => { stops.push(action); },
     pollMs: 5,
   }, 1000, async () => { await Bun.sleep(300); }, deadline);
@@ -621,9 +774,19 @@ test("continuation observation waits for an assistant after the delivered user",
       { timestamp: at, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "new request" }] } } ];
     fs.writeFileSync(transcript, records.map(r => JSON.stringify(r)).join("\n") + "\n");
     expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "running" });
+    fs.writeFileSync(transcript, [
+      { timestamp: at, payload: { type: "task_started", turn_id: "turn-continuation-A" } },
+      { timestamp: at, payload: { type: "user_message", message: "new request" } },
+      { timestamp: "2026-10-17T12:00:01Z", payload: { type: "task_complete", turn_id: "turn-continuation-B" } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "running" });
+    fs.appendFileSync(transcript, JSON.stringify({ timestamp: "2026-10-17T12:00:02Z", payload: { type: "task_complete", turn_id: "turn-continuation-A" } }) + "\n");
+    expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({
+      state: "ended", conversationId: id, finalText: null, firstMessagePending: false,
+    });
     fs.appendFileSync(transcript, Array.from({ length: 144 }, (_, index) => JSON.stringify({ timestamp: `2026-10-17T12:00:00.${String(index).padStart(3, "0")}Z`,
       payload: { type: "tool_output", message: "x".repeat(64 * 1024) } })).join("\n") + "\n");
-    fs.appendFileSync(transcript, JSON.stringify({ timestamp: "2026-10-17T12:00:01Z", payload: { type: "agent_message", message: "  😀 New answer  " } }) + "\n");
+    fs.appendFileSync(transcript, JSON.stringify({ timestamp: "2026-10-17T12:00:01Z", payload: { type: "task_complete", last_agent_message: "  😀 New answer  " } }) + "\n");
     expect(fs.statSync(transcript).size).toBeGreaterThan(8 * 1024 * 1024);
     expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "ended", finalText: "  😀 New answer  " });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -651,7 +814,10 @@ test("Claude continuation observation retains a delivered turn across large tool
       message: { content: [{ type: "tool_result", content: "x".repeat(64 * 1024) }] } })).join("\n") + "\n");
     expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "running" });
     fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: "2026-10-17T12:00:01Z",
-      message: { content: [{ type: "text", text: "  😀 New Claude answer  " }] } }) + "\n");
+      message: { content: [], stop_reason: "end_turn" } }) + "\n");
+    expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "ended", finalText: null });
+    fs.appendFileSync(transcript, JSON.stringify({ type: "assistant", timestamp: "2026-10-17T12:00:01Z",
+      message: { stop_reason: "end_turn", content: [{ type: "text", text: "  😀 New Claude answer  " }] } }) + "\n");
     expect(fs.statSync(transcript).size).toBeGreaterThan(8 * 1024 * 1024);
     expect(await observeOwnerContinuation(turn, sources, receipt as never)).toMatchObject({ state: "ended", finalText: "  😀 New Claude answer  " });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -681,8 +847,8 @@ test("Codex and Claude continuation readers skip one oversized record without lo
         ? { timestamp: "2026-10-17T12:00:00.500Z", payload: { type: "tool_output", message: "x".repeat(2 * 1024 * 1024) } }
         : { type: "user", timestamp: "2026-10-17T12:00:00.500Z", message: { content: [{ type: "tool_result", content: "x".repeat(2 * 1024 * 1024) }] } };
       const answer = engine === "codex"
-        ? { timestamp: "2026-10-17T12:00:01Z", payload: { type: "agent_message", message: "New answer" } }
-        : { type: "assistant", timestamp: "2026-10-17T12:00:01Z", message: { content: [{ type: "text", text: "New answer" }] } };
+        ? { timestamp: "2026-10-17T12:00:01Z", payload: { type: "task_complete", last_agent_message: "New answer" } }
+        : { type: "assistant", timestamp: "2026-10-17T12:00:01Z", message: { stop_reason: "end_turn", content: [{ type: "text", text: "New answer" }] } };
       const writeRecords = (...rows: object[]) => fs.writeFileSync(transcript, `${rows.map(row => JSON.stringify(row)).join("\n")}\n`);
       const observation = () => observeOwnerContinuation(turn, sources, () => receipt(id).then(value => ({ ...value, conversationId: id }) as never));
       const olderContext = Array.from({ length: 4 }, (_, index) => engine === "codex"
@@ -712,8 +878,8 @@ test("owner continuation preserves source scalars across a reverse read boundary
       let source = "", content = Buffer.alloc(0);
       for (let pad = 0; pad < 4; pad++) {
         source = "😀".repeat(18000) + " Person" + " ".repeat(pad);
-        const answer = engine === "codex" ? { payload: { type: "task_complete", last_agent_message: source } }
-          : { type: "assistant", message: { content: [{ type: "text", text: source }] } };
+        const answer = engine === "codex" ? { timestamp: at, payload: { type: "task_complete", last_agent_message: source } }
+          : { type: "assistant", timestamp: at, message: { stop_reason: "end_turn", content: [{ type: "text", text: source }] } };
         content = Buffer.from(JSON.stringify(user) + "\n" + JSON.stringify(answer) + "\n");
         if ((content[content.length - 65536]! & 0xc0) === 0x80) break;
       }
@@ -724,6 +890,52 @@ test("owner continuation preserves source scalars across a reverse read boundary
       expect(observed.finalText === source).toBe(true);
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("continuation redaction change tracks selected reply contents only", async () => {
+  const { observeOwnerContinuation } = await import("./ownerRun");
+  const { openOwnerAnswer } = await import("./ownerAnswer");
+  const { richRequest } = await import("./rich.fixture");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owner-selected-redaction-"));
+  const transcript = path.join(root, "transcript.jsonl"), id = "conversation_selected_redaction";
+  const at = "2026-10-17T12:00:00Z", ended = "2026-10-17T12:00:02Z";
+  const credential = "q".repeat(27) + ["", "sk", "r".repeat(12)].join("-");
+  const oldCredential = process.env.LLV_SPAWN_CAPABILITY;
+  process.env.LLV_SPAWN_CAPABILITY = credential;
+  const registry = { conversation: () => ({ id, engine: "codex", generations: [{ id: "generation", path: transcript }] }) } as unknown as AgentRegistry;
+  const sources = { registry: () => registry, liveness: async () => [{ reason: "host_alive_turn_idle", lastRecordAt: ended }], now: () => Date.parse(ended) } as unknown as Pick<SeatTickSources, "registry" | "liveness" | "now">;
+  const turn = { clientAttemptId: "relay-owner-selected-redaction", conversationId: id, claimedAt: at, continuation: { operationId: "relay-owner-selected-redaction" } };
+  const receipt = async () => ({ state: "delivered", acceptedAt: at, settledAt: ended, conversationId: id });
+  try {
+    const observe = () => observeOwnerContinuation(turn, sources, receipt as never);
+    fs.writeFileSync(transcript, [
+      { timestamp: at, payload: { type: "user_message", message: "continue" } },
+      { timestamp: ended, payload: { type: "task_complete", last_agent_message: `Narration before reply.\n${relayReply("😀 Person")}` } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    const cleanObservation = await observe();
+    expect(cleanObservation).toMatchObject({ state: "ended", finalText: relayReply("😀 Person") });
+    expect(cleanObservation.finalTextChanged).toBeUndefined();
+    const rich = richRequest(); rich.request_id = "rq_owner_mentions_after_narration";
+    rich.input.conversation[0]!.author.key = "person";
+    rich.input.requester = { key: "person", is_owner: true, is_admin: true, is_anonymous_admin: false,
+      can_delete_messages: true, can_restrict_members: true };
+    const parts = openOwnerAnswer("relay-selected-reply", rich, root, [], () => true);
+    parts.parts().text = "  😀 Person";
+    parts.parts().mentions = [{ author_key: "person", offset: 4, length: 6 }];
+    try {
+      const run = runOwnerAgent({ request: rich, owner: instruction(), target, accountId: "answer", hardCapMs: 1000,
+        onConversation: () => {}, ports: { launch, observe: async () => cleanObservation, stop: async () => {}, pollMs: 1 } });
+      expect(await run.done).toMatchObject({ status: "done", answer: { text: "  😀 Person", mentions: [{ author_key: "person", offset: 4, length: 6 }] } });
+    } finally { await parts.dispose(); }
+    fs.writeFileSync(transcript, [
+      { timestamp: at, payload: { type: "user_message", message: "continue" } },
+      { timestamp: ended, payload: { type: "task_complete", last_agent_message: relayReply(credential) } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    expect(await observe()).toMatchObject({ state: "ended", finalText: relayReply("[redacted]"), finalTextChanged: true });
+  } finally {
+    if (oldCredential === undefined) delete process.env.LLV_SPAWN_CAPABILITY; else process.env.LLV_SPAWN_CAPABILITY = oldCredential;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("queued owner continuation authority is bound to its durable operation and conversation", async () => {

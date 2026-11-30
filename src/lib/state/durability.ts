@@ -7,9 +7,11 @@ import path from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 
 import { databaseFileIdentity, databaseSwapMarker } from "./currentDatabase";
+import { CORE_ROLLBACK_MIRRORS, type RollbackMirrorStep } from "./checkpointRollbackMirrors";
 import { fsyncPath, writeJsonDurably } from "./durableJson";
 import { PIPELINE_REFERENCE_TRIGGERS } from "./pipelineControllerReferences";
 import { describeSchemaCompileFailure, IncompatibleSchemaError, schemaCompileFailure, sqliteRuntimeVersion } from "./schemaCompatibility";
+import type { HotStateAuthority } from "./hotStateAuthority";
 
 /**
  * The state databases survive a crash (#1870 slice 10,
@@ -1147,7 +1149,8 @@ export function backupsDue(stateDirectory: string, lastRevisions: ReadonlyMap<st
 export interface BackupWorkerRequest {
   stateDirectory: string;
   lastRevisions: [string, string][];
-  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery";
+  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery" | "waiting-form-refs";
+  fence?: Pick<HotStateAuthority, "epoch" | "releaseRevision">;
   revision?: string;
   owner?: import("@/lib/processIdentity").ProcessIdentity;
 }
@@ -1158,6 +1161,7 @@ export interface BackupWorkerResponse {
   recoveryFailure?: string;
   worktreeRecoveryFinished?: true;
   worktreeRecovery?: { folded: number; leftAlone: number };
+  waitingFormRefsFinished?: true;
   checkpoint?: import("./hotStateAuthority").HotStateCheckpoint["revisions"];
   checkpointFailure?: string;
 }
@@ -1177,6 +1181,41 @@ export function answerBackupWorkerRequest(request: BackupWorkerRequest, onDataba
 }
 
 const BACKUP_WORKER_TIMEOUT_MS = 15 * MINUTE;
+
+class DurabilityWorkerTimeoutError extends Error {}
+
+type CheckpointStep = RollbackMirrorStep | "worker-start" | "worker-exit";
+type MirrorSizes = Partial<Record<keyof typeof CORE_ROLLBACK_MIRRORS, number>>;
+
+/** Keep only an allowlisted step and its observed start. Arbitrary stderr
+    never enters the deployment record, even if a line spans several chunks. */
+function checkpointTiming(sizes: MirrorSizes) {
+  let step: CheckpointStep = "worker-start";
+  let started = performance.now();
+  let line = "";
+  let oversized = false;
+  return {
+    read(chunk: string) {
+      const parts = chunk.split("\n");
+      for (const [index, part] of parts.entries()) {
+        if (line.length + part.length > 64) oversized = true;
+        if (!oversized) line += part;
+        if (index === parts.length - 1) break;
+        const match = /^\[checkpoint-step\] (flows|pipelines|pipelines_archive|workflows|legacy-mirrors|worker-exit)$/.exec(line);
+        if (!oversized && match) {
+          step = match[1] as CheckpointStep;
+          started = performance.now();
+        }
+        line = "";
+        oversized = false;
+      }
+    },
+    summary(outcome: "timeout" | "failed") {
+      const bytes = sizes[step as keyof MirrorSizes] ?? "unknown";
+      return `checkpoint timing origin=adapter-fallback collection=${step} elapsed=${Math.round(performance.now() - started)}ms prior-bytes=${bytes} outcome=${outcome}`;
+    },
+  };
+}
 
 export function stateBackupWorkerLaunch(cwd = process.cwd()): { executable: string; workerPath: string } {
   const source = path.join(cwd, "src/lib/stateBackup.worker.ts");
@@ -1224,11 +1263,28 @@ export async function checkStateDatabasesInWorker(stateDirectory: string, onData
 
 /** Rollback mirrors can contain retained history. Their encoding and fsync
     run in the leased worker while the Viewer remains able to acknowledge. */
-export async function checkpointHotStateRollbackMirrorsInWorker(stateDirectory: string, timeoutMs = 10_000) {
-  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "checkpoint" }, { timeoutMs });
-  if (response.checkpointFailure) throw new Error(response.checkpointFailure);
-  if (!response.checkpoint) throw new Error("the checkpoint worker returned no revisions");
-  return response.checkpoint;
+export async function checkpointHotStateRollbackMirrorsInWorker(
+  stateDirectory: string,
+  { epoch, releaseRevision }: Pick<HotStateAuthority, "epoch" | "releaseRevision">,
+  fallback?: { timeoutMs: number; workerDeadline: number; mirrorSizes: MirrorSizes },
+) {
+  const timing = fallback && checkpointTiming(fallback.mirrorSizes);
+  try {
+    const response = await runDurabilityWorker({
+      stateDirectory, lastRevisions: [], operation: "checkpoint", fence: { epoch, releaseRevision },
+    }, {
+      timeoutMs: fallback?.timeoutMs ?? 10_000,
+      deadline: fallback?.workerDeadline,
+      onCheckpointStderr: timing?.read,
+    });
+    if (response.checkpointFailure) throw new Error(response.checkpointFailure);
+    if (!response.checkpoint) throw new Error("the checkpoint worker returned no revisions");
+    return response.checkpoint;
+  } catch (error) {
+    if (!timing) throw error;
+    const outcome = error instanceof DurabilityWorkerTimeoutError ? "timeout" : "failed";
+    throw new Error(`${errorText(error).slice(0, 240)}; ${timing.summary(outcome)}`, { cause: error });
+  }
 }
 
 /** The catalog and transcript evidence are read synchronously. Run recovery
@@ -1245,13 +1301,21 @@ export async function recoverWorktreesInWorker(stateDirectory: string, signal: A
   return recovery;
 }
 
+export async function migrateWaitingFormRefsInWorker(stateDirectory: string, signal: AbortSignal): Promise<void> {
+  assertStateStartupMutation(stateDirectory, "Waiting form reference migration");
+  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "waiting-form-refs" }, { signal });
+  if (response.waitingFormRefsFinished !== true) throw new Error("the Waiting form reference migration worker returned no verdict");
+}
+
 async function runDurabilityWorker(
   request: BackupWorkerRequest,
   options: {
     launch?: { executable: string; workerPath: string };
     timeoutMs?: number;
+    deadline?: number;
     signal?: AbortSignal;
     onDatabaseChecked?: DatabaseCheckProgress;
+    onCheckpointStderr?: (chunk: string) => void;
   } = {},
 ): Promise<BackupWorkerResponse> {
   const { stateDirectory } = request;
@@ -1260,15 +1324,21 @@ async function runDurabilityWorker(
   options.signal?.throwIfAborted();
   // Readiness waits for the activation verdict, so that worker inherits the
   // Viewer's scheduling priority. Background backups can yield CPU.
-  const useNice = request.operation !== "activation" && fs.existsSync("/usr/bin/nice");
+  const useNice = request.operation !== "activation" && request.operation !== "waiting-form-refs" && fs.existsSync("/usr/bin/nice");
+  const timeoutMs = Math.min(options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS,
+    options.deadline === undefined ? Infinity : Math.floor(options.deadline - performance.now()));
+  if (timeoutMs <= 0) throw new DurabilityWorkerTimeoutError("hot-state checkpoint exhausted its quiescence deadline before launch");
   /* Under a lease: a pass that outlives its Viewer would keep the service's
      cgroup populated after it (src/lib/helperLease.ts). */
   const child = spawnLeasedHelper("state-backup", {
     command: useNice ? "/usr/bin/nice" : launch.executable,
     args: [...(useNice ? ["-n", "10", launch.executable] : []), launch.workerPath],
     cwd: process.cwd(),
-    env: { ...process.env, LLV_STATE_DIR: stateDirectory },
-  }, stateDirectory, { input: true, stdout: "pipe", stderr: "inherit", followRelease: false });
+    env: { ...process.env, LLV_STATE_DIR: stateDirectory, LLV_CHECKPOINT_TIMING: options.onCheckpointStderr ? "1" : undefined },
+  }, stateDirectory, { input: true, stdout: "pipe", stderr: options.onCheckpointStderr ? "pipe" : "inherit", followRelease: false });
+  if (options.onCheckpointStderr) {
+    child.stderr!.setEncoding("utf8").on("data", options.onCheckpointStderr);
+  }
   const input = leasedHelperInput(child);
   const response = await new Promise<BackupWorkerResponse>((resolve, reject) => {
     let output = "";
@@ -1278,7 +1348,7 @@ async function runDurabilityWorker(
       endLeasedHelper(child);
       // Activation may open stores next; wait for the guardian to reap the
       // worker before reporting its timeout, so recovery cannot race imports.
-    }, options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS);
+    }, timeoutMs);
     timeout.unref?.();
     const abort = () => endLeasedHelper(child);
     options.signal?.addEventListener("abort", abort, { once: true });
@@ -1312,7 +1382,7 @@ async function runDurabilityWorker(
       cleanup();
       try {
         options.signal?.throwIfAborted();
-        if (timedOut) throw new Error(`the backup worker ran past ${options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS} ms and was stopped`);
+        if (timedOut) throw new DurabilityWorkerTimeoutError(`the backup worker ran past ${timeoutMs} ms and was stopped`);
         if (code !== 0) throw new Error(`the backup worker exited with ${code ?? signal}`);
         resolve(JSON.parse(output.trim().split("\n").at(-1) ?? "") as BackupWorkerResponse);
       } catch (error) {

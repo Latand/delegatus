@@ -902,6 +902,7 @@ export async function openFixture(
      an operator's screen draws it; everything else is measured at 1. */
   deviceScaleFactor = 1,
   now?: Date,
+  frozenAt?: Date,
 ) {
   const context = await browser.newContext({
     viewport, deviceScaleFactor, colorScheme: scheme, reducedMotion: motion,
@@ -911,6 +912,10 @@ export async function openFixture(
   if (lang) await context.addInitScript(`try { localStorage.setItem("llv_lang", ${JSON.stringify(lang)}); } catch {}`);
   const page = await context.newPage();
   if (now) await page.clock.setFixedTime(now);
+  if (frozenAt) {
+    await page.clock.install({ time: frozenAt });
+    await page.clock.pauseAt(frozenAt);
+  }
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await page.goto(url);
@@ -1292,15 +1297,19 @@ export async function captureDoneFrames(browser: Browser, phone: boolean) {
     });
     for (const width of phone ? [390] : [800,1440]) for (const lang of ["en","uk"] as const) for (const theme of ["light","dark"] as const) for (const state of ["retained","missing","error"] as const) {
       const name = `${width}-${lang}-${theme}-${state}`;
-      const { page,context,pageErrors } = await openFixture(browser,`${server.base}?${new URLSearchParams({lang,open:"1",done:"1",doneframes:state,"done-frame-src":saved.src})}`,{width,height:phone?844:900},theme,lang,"reduce",phone);
+      /* «Готово» lives above the orchestrator's report log (docs/design/legatus/build-plan.md, slice 1). */
+      const { page,context,pageErrors } = await openFixture(browser,`${server.base}?${new URLSearchParams({lang,done:"1",...(phone ? {} : {seat:"beside"}),doneframes:state,"done-frame-src":saved.src})}`,{width,height:phone?844:900},theme,lang,"reduce",phone);
       try {
         if (phone) {
-          await page.waitForFunction(()=>Number(document.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count"))>1);
-          await page.locator('[data-mobile2-open="attention"]').click();
+          await page.locator("[data-mobile2-seat-open]").click({timeout:20_000});
+          await page.locator('[data-mobile2-open="reports"]').click({timeout:10_000});
+        } else {
+          const toggle = page.locator("[data-report-log-toggle]").first();
+          await toggle.waitFor({timeout:15_000});
+          if (await toggle.getAttribute("data-report-log-toggle") === "closed") await toggle.click();
         }
-        const section = page.locator(`[data-done-section="${phone ? "phone" : "desktop"}"][data-done-place="needs-you"]`);
+        const section = page.locator(`[data-report-log] [data-done-section="${phone ? "phone" : "desktop"}"][data-done-place="reports"]`);
         await section.waitFor();
-        if (!phone) await page.waitForFunction(()=>document.querySelectorAll("[data-needs-you-section]").length >= 3);
         if (state === "retained") {
           await page.waitForFunction(()=>{const image=document.querySelector<HTMLImageElement>("[data-done-thumb] img");return Boolean(image?.complete && image.naturalWidth);});
           const loaded=await section.locator("[data-done-thumb] img").evaluate((image)=>({width:(image as HTMLImageElement).naturalWidth,src:image.getAttribute("src")}));
@@ -2009,7 +2018,7 @@ export async function capturePrototypeQuestions(page: Page, phone: boolean) {
     });
     /* A button is as tall as its words need (44 at least): the recommended pill adds nothing. */
     const heightExcess = Math.max(...options.map(button => {
-      const style = getComputedStyle(button); const words = button.querySelector<HTMLElement>("span:not([data-prototype-mark])")!.getBoundingClientRect().height;
+      const style = getComputedStyle(button); const words = button.querySelector<HTMLElement>("[data-prototype-label]")!.getBoundingClientRect().height;
       const need = words + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
       return button.getBoundingClientRect().height - Math.max(44, need);
     }));
@@ -2026,7 +2035,28 @@ export async function capturePrototypeQuestions(page: Page, phone: boolean) {
       actionsWidth: frame.querySelector<HTMLElement>("[data-prototype-actions]")?.getBoundingClientRect().width ?? null,
       readonly: options.every(o => (o as HTMLButtonElement).disabled), skipped: Boolean(frame.querySelector("[data-prototype-skipped]")) };
   }, phone);
-  return { ...reading, skipRows };
+  const alignment = await capturePrototypeAlignment(page, phone ? "[data-mobile2-sheet=prototype-review]" : "[data-prototype-review] [role=dialog]");
+  return { ...reading, skipRows, alignment };
+}
+
+/** Where each option, «Інше» and skip row puts its first line of words, measured from the text range: a one-line row is centred, a wrapped one starts at the top. The mark and the pill are read against the first line. */
+export async function capturePrototypeAlignment(page: Page, scope: string) {
+  return page.locator(scope).evaluate(frame => [...frame.querySelectorAll<HTMLElement>("[data-prototype-option], [data-prototype-other], [data-prototype-question-skip]")].map(button => {
+    const label = button.querySelector<HTMLElement>("[data-prototype-label]")!;
+    const range = document.createRange(); range.selectNodeContents(label.firstChild!);
+    const textLines = new Set([...range.getClientRects()].map(rect => Math.round(rect.top)));
+    const first = range.getClientRects()[0]!; const row = button.getBoundingClientRect(); const style = getComputedStyle(button);
+    const mark = button.querySelector<HTMLElement>("[data-prototype-mark], [data-prototype-skip-mark]")!.getBoundingClientRect();
+    const pill = button.querySelector<HTMLElement>("[data-prototype-recommended]")?.getBoundingClientRect();
+    const centre = (box: { top: number; height: number }) => box.top + box.height / 2;
+    /* An inline pill that wraps under a one-line text makes the row two lines tall: it counts as a line and is not read against the first one. */
+    const pillWrapped = Boolean(pill) && centre(pill!) > first.bottom;
+    const lines = [...textLines, ...(pillWrapped ? [Infinity] : [])];
+    const inner = { top: row.top + parseFloat(style.borderTopWidth), bottom: row.bottom - parseFloat(style.borderBottomWidth) };
+    return { option: button.getAttribute("data-prototype-option") ?? button.getAttribute("data-prototype-other") ?? `skip:${button.getAttribute("data-prototype-question-skip")}`, lines: lines.length,
+      padding: parseFloat(style.paddingTop), above: first.top - inner.top, below: inner.bottom - first.bottom,
+      textOffset: centre(first) - (inner.top + inner.bottom) / 2, markOffset: centre(mark) - centre(first), pillOffset: pill && !pillWrapped ? centre(pill) - centre(first) : null };
+  }));
 }
 
 
@@ -2693,6 +2723,13 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   { surface: "privacy", name: "ping-refused", scene: "privacy-rest", query: "refuse=1", section: "privacy", steps: async (page) => page.locator("[data-telemetry-ping]").click(), defining: "[role=alert]" },
   { surface: "privacy", name: "direct-refused", scene: "privacy-rest", query: "refuse=1", section: "privacy", steps: async (page) => page.locator("[data-subscription-api] [role=switch]").click(), defining: "[data-subscription-api] [role=alert]" },
   { surface: "privacy", name: "swarm-refused", scene: "privacy-rest", query: "refuse=1", section: "privacy", steps: async (page) => page.locator("[data-swarm-setting] [role=switch]").click(), defining: "[data-swarm-setting] [role=alert]" },
+  { surface: "privacy", name: "commit-account-resolved", scene: "privacy-rest", section: "privacy",
+    defining: "[data-commit-account=resolved]" },
+  { surface: "privacy", name: "commit-account-unresolved", scene: "privacy-commit-account-unresolved", section: "privacy",
+    defining: "[data-commit-account=unresolved]" },
+  { surface: "privacy", name: "commit-attribution-off", scene: "privacy-rest", section: "privacy",
+    steps: async page => page.locator("[data-commit-attribution] [role=switch]").click(),
+    defining: "[data-commit-attribution] [role=switch][aria-checked=false]" },
   { surface: "privacy", name: "details", scene: "privacy-rest", section: "privacy", details: true, defining: "[data-settings-details]" },
   /* Telegram. */
   { surface: "telegram", name: "no-bot", scene: "telegram-none", section: "telegram", defining: "[data-telegram-bot-token='missing']" },

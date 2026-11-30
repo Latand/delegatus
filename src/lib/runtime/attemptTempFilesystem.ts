@@ -11,6 +11,7 @@ import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
 import { AttemptProtectionInventory } from "./attemptProtectionInventory";
+import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
 
 const exec = promisify(execFile);
 const inside = (file: string, root: string) => file === root || file.startsWith(root + path.sep);
@@ -1559,7 +1560,7 @@ const kibibytes = (output: string | undefined) => {
   return Number.isFinite(value) && value >= 0 ? value * 1024 : null;
 };
 
-export async function measureAttemptAllocation(directory: string, settings: NamespaceBudget = {}): Promise<{ bytes: number; unreadable: boolean }> {
+export async function measureAttemptAllocation(directory: string, settings: NamespaceBudget = {}): Promise<{ bytes: number; unreadable: boolean; reason?: string }> {
   if (settings.recordedOnly) {
     const blocks = fs.lstatSync(directory).blocks;
     return { bytes: Math.max(settings.bytes ?? 0, Number.isFinite(blocks) ? blocks * 512 : 0), unreadable: false };
@@ -1568,17 +1569,62 @@ export async function measureAttemptAllocation(directory: string, settings: Name
   const until = performance.now() + attemptTempRemaining(Math.max(0, Math.min(30_000, settings.budgetMs ?? 30_000)));
   if (attemptTempRemaining(until - performance.now()) <= 0) throw new AttemptTempBudgetDeferred("attempt measurement time budget exhausted");
   let partial: number | null = null;
+  let reason: string | undefined;
   try {
     const bytes = kibibytes((await run("du", ["-skx", "--", directory], Math.max(1, Math.floor(attemptTempRemaining(until - performance.now()))))).stdout);
     if (bytes !== null) return { bytes, unreadable: false };
-  } catch (error) { partial = kibibytes((error as { stdout?: string }).stdout); }
-  let bytes = partial ?? fs.lstatSync(directory).blocks * 512;
-  if (process.platform === "linux" && performance.now() < until) {
-    try { bytes = Math.max(bytes, kibibytes((await containerCommand(directory, "measure", directory, undefined, false, undefined,
-      { ...settings, budgetMs: attemptTempRemaining(until - performance.now()) })).stdout) ?? 0); }
-    catch { /* Keep the readable lower bound. */ }
+  } catch (error) {
+    partial = kibibytes((error as { stdout?: string }).stdout);
+    reason = attemptTempFailureDetail(error);
   }
-  return { bytes, unreadable: true };
+  const bytes = partial ?? fs.lstatSync(directory).blocks * 512;
+  if (process.platform === "linux" && performance.now() < until) {
+    try {
+      const namespaceBytes = kibibytes((await containerCommand(directory, "measure", directory, undefined, false, undefined,
+        { ...settings, budgetMs: attemptTempRemaining(until - performance.now()) })).stdout);
+      if (namespaceBytes !== null) return { bytes: namespaceBytes, unreadable: false };
+    }
+    catch (error) { reason = attemptTempFailureDetail(error); }
+  }
+  return { bytes, unreadable: true, ...(reason ? { reason } : {}) };
+}
+
+/** Each emitted row is a full root walk. A killed helper can leave verified
+ * rows for completed roots and a start marker for the interrupted operand. */
+export async function measureAttemptAllocations(directories: readonly string[], settings: NamespaceBudget = {}): Promise<Map<string, AttemptAllocationSample | null>> {
+  const result = new Map<string, AttemptAllocationSample | null>();
+  if (!directories.length) return result;
+  if (process.platform === "win32") {
+    for (const directory of directories) {
+      result.set(directory, null);
+      try {
+        const stat = fs.lstatSync(directory);
+        const sample = await measureAttemptAllocation(directory, settings);
+        if (!sample.unreadable) result.set(directory, { identity: `${stat.dev}:${stat.ino}`, bytes: sample.bytes, links: [] });
+      } catch { /* Keep the prior sample for this operand. */ }
+    }
+    return result;
+  }
+  const budget = attemptTempRemaining(Math.min(30_000, settings.budgetMs ?? 30_000));
+  if (budget <= 0) return result;
+  let stdout: string;
+  // The sweep itself can run from a compiled server bundle. Resolve this
+  // traced executable from the release root, which the sweep launcher sets.
+  const worker = path.join(process.cwd(), "src/lib/runtime/attemptTempAllocationWorker.ts");
+  try { stdout = (await run(process.execPath, [worker, ...directories], budget)).stdout; }
+  catch (error) { stdout = (error as { stdout?: string }).stdout ?? ""; }
+  // A killed helper may stop mid-write. Only parse newline-terminated rows.
+  let directory: string | undefined;
+  for (const line of stdout.slice(0, stdout.lastIndexOf("\n") + 1).split("\n")) {
+    if (/^\d+$/.test(line)) {
+      directory = directories[Number(line)];
+      if (directory !== undefined) result.set(directory, null);
+    } else if (directory !== undefined && line.startsWith("{")) {
+      result.set(directory, JSON.parse(line) as AttemptAllocationSample);
+      directory = undefined;
+    }
+  }
+  return result;
 }
 
 export async function allocatedAttemptBytes(directory: string, settings: NamespaceBudget = {}): Promise<number> {

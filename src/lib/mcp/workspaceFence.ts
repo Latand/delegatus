@@ -14,6 +14,7 @@ import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "@/lib/
 import { seatHoldsTelegramGrant } from "@/lib/team/seatTelegram";
 import { workspaceDirectory } from "@/lib/team/workspaces";
 import { assertWorkspaceExecution, runWithWorkspaceExecution } from "@/lib/team/workspaceExecution";
+import { composerUploadOwner } from "@/lib/composerUploads";
 import { selectedContextArg } from "./selectedContextTarget";
 import { McpToolRefusal, retainResponseAuthority, type McpToolBindings, type McpToolService } from "./server";
 import { captureBoardAliasProof, captureBoardCaller, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
@@ -139,7 +140,8 @@ export function withWorkspaceMcpFence(
       }
       if (!store) denied("team-store");
       const seatTelegram = SEAT_TELEGRAM_TOOLS.has(tool);
-      if (!PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
+      const recordedRead = tool === "recorded_check" && input.action === "read";
+      if (!recordedRead && !PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
       if (tool === "leave_lesson" && (input.rewrite || (input.lesson as { scope?: string } | undefined)?.scope === "machine")) denied("lesson-scope");
       let allowed = workspacePrincipalAccess(principal);
       // Arguments of these tools name chats and files, never project identities,
@@ -279,7 +281,11 @@ export function withWorkspaceMcpFence(
         return value;
       };
       let boardRefusal: ReturnType<typeof projectRefusal> | undefined;
-      return await runWithWorkspaceExecution(project => { assert(); if (project !== undefined && !allowed(project)) denied("execution-project"); }, async () => {
+      /* A restricted caller attaches the stored images of the projects it
+         reaches, and its own uploads under the name its capability gets on the
+         upload routes. */
+      const images = { uploader: composerUploadOwner({ kind: "agent", conversationId: callerId! }), allows: (project: string) => allowed(project) };
+      return await runWithWorkspaceExecution(project => { assert(); if (project !== undefined && !allowed(project)) denied("execution-project"); }, images, async () => {
         const result = await service.callTool(tool, args, { ...context,
           ...(boardRead ? { resolvedBoardProject: typeof args.project === "string" ? args.project : undefined,
             assertCaller() { context?.assertCaller?.(); assert(); } } : {}),

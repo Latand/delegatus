@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -51,6 +51,7 @@ beforeEach(() => {
   process.env.LLV_STATE_DIR = sandbox;
 });
 afterEach(() => {
+  setSystemTime();
   closeAgentRegistryForTests();
   resetLegacyDocumentStoresForTests();
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
@@ -63,6 +64,7 @@ const SEAT: DismissedBy = { kind: "manager", conversationId: "conversation_seat"
 
 test.each(["done", "relaunched"])("a %s launch leaves both waiting projections with a stored reason and Undo", async (settlement) => {
   const now = new Date("2026-10-14T17:00:00Z");
+  setSystemTime(now);
   const file = { path: "spawn:launch-settled", conversationId: "conversation_launch_settled", project: "repo-fixture", title: "Failed launch", mtime: now.getTime() / 1000 - 60,
     spawn: { state: "failed", admittedAt: now.getTime() - 60_000 } } as FileEntry;
   const task = { id: "task-launch", project: file.project, status: settlement === "done" ? "done" : "assigned", assignments: [
@@ -456,8 +458,23 @@ test("a task dismissal covers its waiting prototype, keeps its reason, and undo 
   expect(readAttentionDismissals().records[0]).toMatchObject({ kind: "prototype", subject: "prototype:review-a", taskId: task.id, by: SEAT, note: "The publishing lane has moved on" });
   await dismissAttention({ kind: "prototype", taskId: task.id, reviewId: "review-a" }, SEAT, { ports: h.ports, undo: true });
   expect(readAttentionDismissals().records).toEqual([]);
-  const old = await dismissAttention({ kind: "prototype", taskId: task.id, reviewId: "review-old" }, SEAT, { ports: h.ports });
-  expect(old.alreadyClear).toEqual([{ kind: "prototype", taskId: task.id, reviewId: "review-old" }]);
+});
+
+test("unresolved prototype dismissals refuse direct requests and omit the row from a task dismissal", async () => {
+  const reviewId = `pr_${"a".repeat(32)}`;
+  const task = { id: "task-prototype", project: "project-a", assignments: [], prototypeReview: {
+    latestReviewId: reviewId, waitingReviewId: reviewId, title: "Layout", rounds: 1, createdAt: "2026-09-24T09:00:00Z",
+  } } as unknown as BoardTask;
+  const parked = lane("review-lane", "needs_decision", { taskIds: [task.id] });
+  const h = harness({ tasks: [task], lanes: [parked] });
+  const known = { kind: "prototype" as const, taskId: task.id, reviewId };
+  const short = { ...known, reviewId: `pr_${"b".repeat(8)}` };
+  const missing = { ...known, reviewId: `pr_${"b".repeat(32)}` };
+  await expect(dismissAttention(short, SEAT, { ports: h.ports })).rejects.toMatchObject({ code: "REVIEW_NOT_FOUND" });
+  await expect(dismissAttention(missing, SEAT, { ports: h.ports })).rejects.toMatchObject({ code: "REVIEW_NOT_FOUND" });
+  task.prototypeReview = { ...task.prototypeReview!, latestReviewId: short.reviewId, waitingReviewId: short.reviewId };
+  const batch = await dismissAttention({ kind: "task", taskId: task.id }, SEAT, { ports: h.ports });
+  expect(batch).toMatchObject({ alreadyClear: [], dismissed: [{ kind: "pipeline", pipelineId: parked.id }] });
 });
 
 /* docs/design/attention-auto-resolve.md, acceptance 2: Delegatus clears what

@@ -1,7 +1,7 @@
 import { ROTATION_THRESHOLD_FRACTION } from "@/lib/orchestrator/contextPolicy";
 
 import { isAccountMutationContention } from "@/lib/accounts/contentionMessage";
-import { currentConversationFile } from "@/lib/accounts/identity";
+import { currentConversationFile, isArchivedPredecessor } from "@/lib/accounts/identity";
 import type { Locale, MessageKey, TFunction } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateStale } from "@/lib/orchestrator/prompt";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
@@ -13,7 +13,7 @@ import type { FileEntry } from "@/lib/types";
 
 import type { StripSurface } from "../agentCapabilities";
 import { diffTextLines } from "../feed/diff";
-import { attentionId } from "../attention";
+import { attentionReason, reasonAsksOperator } from "../attention";
 import type { IncumbentRotationCause, IncumbentTelegramAction, OrchestratorIncumbent } from "./incumbent";
 
 export type { SeatFailureRecord } from "@/lib/orchestrator/seatFailure";
@@ -487,11 +487,25 @@ export function rotateMandateLine(t: TFunction, view: RotateMandateView): string
  *  - `dead` — the host is gone, retired or unresumable; recovery is the
  *    banner's, and rotation is the way forward.
  */
-export type SeatLiveness = "resolving" | "live" | "waiting" | "stalled" | "resumable" | "dead";
+export type SeatLiveness = "resolving" | "live" | "waiting" | "stalled" | "resumable" | "dead" | "missing";
 
 /** What the dock's badge says from shared task motion, while retaining stronger
     lifecycle words for stalled, resumable, dead and unresolved seats. */
 export type SeatBadge = "needs-you" | "working" | Exclude<SeatLiveness, "live">;
+
+/**
+ * What the seat's own turn asks the operator, as an attention id: a question,
+ * a plan, a permission or a terminal prompt it stopped on. Its open questions
+ * in the report log are its reports and its forms, and a stuck delivery or a
+ * failed launch asks nobody (docs/design/legatus/build-plan.md, slice 1), so
+ * none of them makes the seat «need you».
+ */
+export function seatTurnAsks(file: FileEntry, now?: number): string | null {
+  /* An open report-log question ranks first in the queue's reading; the turn's own ask under it still counts. */
+  const reason = attentionReason(file.bridgeAsks?.length || file.bridgeAsk ? { ...file, bridgeAsks: [], bridgeAsk: null } : file, now);
+  if (!reason || !reasonAsksOperator(reason) || reason.kind === "delivery" || reason.kind === "launch") return null;
+  return reason.id;
+}
 
 /**
  * The badge a live seat wears: shared task motion for work and attention, or
@@ -509,7 +523,7 @@ export type SeatBadge = "needs-you" | "working" | Exclude<SeatLiveness, "live">;
 export function seatBadgeOf(state: OrchestratorLiveState): SeatBadge {
   const motion = taskMotion({
     status: "assigned",
-    needsYou: Boolean(state.attention),
+    needsYou: Boolean(state.attention) || state.formsWaiting === true,
     working: state.liveness === "live" ? 1 : 0,
     inFlight: false,
     pipelines: [],
@@ -573,12 +587,28 @@ export function resolveSeatFile(input: {
   currentPath: string | null;
 }): FileEntry | null {
   if (!input.conversationId) return null;
+  // Once status supplies an incumbent generation, a conversation-id hit may
+  // still be an archived stand-in. Bind only that generation and let the
+  // targeted transcript endpoint fill a board-window miss.
+  if (input.currentPath) {
+    const current = input.files.find((file) => file.path === input.currentPath);
+    if (current && !isArchivedPredecessor(current)) return current;
+    // The incumbent can still name a deleted or archived activation generation
+    // while the board already holds its replacement under the same durable id.
+    const recovered = currentConversationFile(input.files, input.conversationId);
+    if (!recovered || isArchivedPredecessor(recovered)) return null;
+    // The activation row cannot answer for another generation the incumbent
+    // names: the board has simply not learnt of that one yet.
+    return recovered.path === input.seatPath && input.currentPath !== input.seatPath ? null : recovered;
+  }
   const byId = currentConversationFile(input.files, input.conversationId);
-  if (byId) return byId;
+  if (byId && !isArchivedPredecessor(byId)) return byId;
+  if (byId && isArchivedPredecessor(byId)) return null;
   for (const path of [input.currentPath, input.seatPath]) {
     if (!path) continue;
     const entry = input.files.find((file) => file.path === path);
     if (!entry) continue;
+    if (isArchivedPredecessor(entry)) continue;
     /* The entry a path names may itself be a retired generation; its own id
        resolves forward to the one the operator is watching. */
     return (entry.conversationId ? currentConversationFile(input.files, entry.conversationId) : null) ?? entry;
@@ -597,10 +627,14 @@ export interface OrchestratorLiveState {
   seat: OrchestratorSeat;
   conversationId: string;
   liveness: SeatLiveness;
-  /** The attention id of the seat's conversation (`attentionId`), or null when
-      it is waiting on nobody. The QUEUE's own reading, verbatim — the dock must
-      count as waiting exactly what the island counts (issue #1167). */
+  /** The attention id of what the seat's own turn asks the operator (a
+      question, a plan, a permission), or null when it asks nothing
+      (`seatTurnAsks`). Its open questions in the report log, a stuck delivery
+      and a failed launch wait on nobody here, as in «Needs you». */
   attention: string | null;
+  /** A decision form of the seat's project waits for the operator: what
+      «Needs you» counts (docs/design/legatus/build-plan.md, slice 1). */
+  formsWaiting?: boolean;
   /** Why a `resolving` seat the server calls live has not bound, once the wait
       is past its bound; null whenever «opening» is still an honest answer. */
   bindFailure: SeatBindFailure | null;
@@ -647,12 +681,17 @@ export function deriveOrchestratorPanelState(input: {
   /** How long the dock has been unable to bind this seat's conversation, or
       null while it is bound (issue #1182). */
   unboundForMs?: number | null;
+  /** The direct seat transcript read reached a terminal outcome without a file. */
+  transcriptMissing?: boolean;
+  transcriptPending?: boolean;
   /** Epoch SECONDS, for the one reading that ages: the attention queue's
       stalled tier. Defaults to the wall clock, exactly as `attentionId` does. */
   now?: number;
+  /** A decision form of the seat's project waits for the operator. */
+  formsWaiting?: boolean;
 }): OrchestratorPanelState {
   const { status } = input;
-  const active = status?.seat && status.exists ? status.seat : null;
+  const active = status?.seat && (status.exists || input.file !== null || input.transcriptPending || input.transcriptMissing) ? status.seat : null;
   const pending = status?.pending ?? null;
   const clientError = unsettledClientError(status, input.submitFailure);
   const failure = currentSeatFailure(status?.lastFailure ?? null, active, status?.hostObservation ?? null);
@@ -661,7 +700,7 @@ export function deriveOrchestratorPanelState(input: {
   const failureTime = pending?.intent.error ? undefined : failure?.terminalizedAt;
 
   if (active?.conversationId) {
-    const liveness = seatLivenessOf({
+    const liveness = input.transcriptMissing ? "missing" : seatLivenessOf({
       file: input.file,
       surface: input.surface,
       incumbent: input.incumbent ?? null,
@@ -672,8 +711,9 @@ export function deriveOrchestratorPanelState(input: {
       seat: active,
       conversationId: active.conversationId,
       liveness,
-      attention: input.file ? attentionId(input.file, input.now) : null,
-      bindFailure: bindFailureOf({
+      attention: input.file ? seatTurnAsks(input.file, input.now) : null,
+      formsWaiting: input.formsWaiting === true,
+      bindFailure: !input.file && input.transcriptMissing ? "catalog" : bindFailureOf({
         liveness,
         hostLive: input.hostLive === true,
         file: input.file,

@@ -9,13 +9,13 @@ import type { EngineLimits, LimitsProvenance } from "@/lib/types";
 import { EngineMark } from "./EngineMark";
 import { Z } from "./layers";
 import { barColor, LimitWindowLine, quotaAsOfHint } from "./LimitRow";
-import { AntigravityBody, antigravityCardState, antigravityStateLine, antigravityStateTone, useAntigravityAccount } from "./onboarding/AntigravityCard";
+import { AntigravityBody, antigravityCardState, antigravityStateLine, antigravityStateTone, useAntigravityAccount } from "./onboarding/AntigravityAccount";
 import { windowLabel } from "./rateLimit";
 import { LINE_EDGE, ReserveBar, type SidebarFooterDensity } from "./railFooterDensity";
 import { engineTintOf } from "./utils";
 
 /**
- * Antigravity CLI quota row in the sidebar footer (docs/design/antigravity-engine.md §3.6).
+ * Sidebar quota row for the single account exposed by `listAntigravityAccounts()` in `src/lib/accounts/antigravity.ts`.
  *
  * Antigravity exposes quota state when a 5-hour window is exhausted (`RESOURCE_EXHAUSTED`).
  * The quota line appears when an active session quota reading is present and disappears

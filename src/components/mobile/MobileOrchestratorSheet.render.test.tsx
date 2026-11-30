@@ -127,8 +127,12 @@ for (const reason of ["catalog", "surface", null] as const) {
     expect(html).toContain("data-orchestrator-rotate");
     if (reason) {
       expect(html).toContain(`role="status" data-orchestrator-bind-failure="${reason}"`);
-      expect(decodeHTML(html)).toContain(translate("en", reason === "catalog" ? "orchPanel.bindStalledCatalog" : "orchPanel.bindStalledSurface"));
+      expect(decodeHTML(html)).toContain(translate("en", reason === "catalog" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalledSurface"));
+      if (reason === "catalog") expect(html).toContain(seat.path!);
       expect(html).toContain('min-h-11 w-full');
+      /* A landscape phone shows only the head of the body: the recovery state leads it. */
+      expect(html.indexOf("data-orchestrator-bind-failure")).toBeLessThan(html.indexOf("data-orchestrator-incumbent"));
     }
+    if (reason === "catalog") expect(html.indexOf("data-orchestrator-open-board")).toBeLessThan(html.indexOf("data-orchestrator-incumbent"));
   });
 }

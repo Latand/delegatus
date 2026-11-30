@@ -15,6 +15,9 @@ import { withControllerPipelineScope } from "./controllerScope";
 import { CpuAdmissionQueue } from "@/lib/runtime/cpuAdmission";
 import { DEFAULT_CPU_PRESSURE_POLICY } from "@/lib/runtime/cpuPressure";
 import { OperationLeaseExpiredError } from "@/lib/operationLease";
+import { captureProcessIdentity, processIdentityMayRun, type ProcessIdentity } from "@/lib/processIdentity";
+import { procBackend } from "@/lib/proc";
+import { ownFixtureTree, stopFixtureIdentity, stopFixtureTree } from "@/lib/testing/fixtureProcess";
 
 async function committing(publication: "internal" | "remote-branch" = "internal") {
   const h = harness();
@@ -357,13 +360,17 @@ test("the real controller returns while a 20 second fenced Git job remains pendi
   expect(pipelineControllerJobLanes()).toEqual([]);
 }, 60_000);
 
-test.each(["branch", "repository", "claim", "release", "remove", "archive", "progress", "raw-owner", "raw-peer"] as const)("a %s peer change retains stage-job authority fences", async change => {
+test.each(["branch", "repository", "claim", "release", "remove", "archive", "progress", "raw-owner", "raw-peer"] as const)("a %s change retains stage-job authority fences with a colliding peer", async change => {
   const { h, lane } = await committing();
   const peer = structuredClone(lane);
   peer.id = "controller-peer";
   Object.assign(peer, pipelineIdentity(peer.id, peer.task, peer.repoDir));
   peer.state = "closed"; peer.closedAt = h.ports.now(); peer.cursor = null;
-  peer.delivery = undefined; peer.publication = "internal"; peer.runs = peer.runs.map(run => ({ ...run, attempts: [] }));
+  peer.delivery = {
+    target: lane.delivery?.target ?? { repository: "fixture-repo", remote: "origin", branch: `refs/heads/${lane.branch}` },
+    disposition: "comparison", publish: "disabled", active: false, ownerId: lane.id, epoch: lane.delivery?.epoch ?? 1, journal: [],
+  };
+  peer.publication = "internal"; peer.runs = peer.runs.map(run => ({ ...run, attempts: [] }));
   if (change === "release") { peer.state = "paused"; peer.closedAt = null; }
   savePipelines([lane, peer]);
   const entered = latch(), release = latch();
@@ -722,7 +729,12 @@ test("a bounded reconciliation preserves another lane's CPU ticket and FIFO age"
   } finally { db.close(); queue.cancel(peer); }
 });
 
-test("a Viewer restart during a real push retains child custody and reconciles its outcome without another push", async () => {
+test("a Viewer restart during a real push retains child custody and reconciles its outcome without another push",
+  () => auditPushRestart(false), 50_000);
+
+test("a Viewer fixture stopped before push readiness drains Git and its hook", () => auditPushRestart(true), 30_000);
+
+async function auditPushRestart(abandonBeforeReady: boolean) {
   const box = await realWorktreeLane("controller-job-restart", BUILD_ONLY, "remote-branch");
   const lane = loadPipelines()[0]!;
   lane.cursor!.state = "committing";
@@ -730,69 +742,117 @@ test("a Viewer restart during a real push retains child custody and reconciles i
   savePipelines([lane]);
   fs.writeFileSync(path.join(box.worktree, "change.txt"), "accepted stage work\n");
   const hooks = path.join(box.root, "hooks"); fs.mkdirSync(hooks);
-  const entered = path.join(box.root, "push-entered"), release = path.join(box.root, "push-release");
+  const hold = path.join(box.root, "push-hold"), release = path.join(box.root, "push-release");
+  const entered = path.join(box.root, "push-entered"), started = path.join(box.root, "push-started");
   const count = path.join(box.root, "push-count");
   // Arguments are passed as Git configuration, so the hook needs no embedded path.
   fs.writeFileSync(path.join(hooks, "pre-push"), `#!/bin/sh
-test_root=$(git config fixture.root)
-printf '%s\\n' "$PPID" >> "$test_root/push-count"
-touch "$test_root/push-entered"
-while [ ! -e "$test_root/push-release" ]; do sleep 0.02; done
+test_root=$(git config fixture.root) || exit 1
+printf '%s %s\\n' "$PPID" "$$" >> "$test_root/push-count" || exit 1
+touch "$test_root/push-started" || exit 1
+${abandonBeforeReady ? "" : 'touch "$test_root/push-entered" || exit 1'}
+# Removing the fixture also ends the hold. Only an explicit release permits a push.
+while [ -e "$test_root/push-hold" ]; do sleep 0.02; done
+test -e "$test_root/push-release"
 `, { mode: 0o700 });
   await box.git(box.worktree, "config", "core.hooksPath", hooks);
   await box.git(box.worktree, "config", "fixture.root", box.root);
-  const children: ReturnType<typeof spawn>[] = [];
-  const start = () => {
+  fs.writeFileSync(hold, "");
+  type RecoveryChild = {
+    child: ReturnType<typeof spawn>;
+    closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+    output: () => string;
+  };
+  const children: RecoveryChild[] = [];
+  const start = (): RecoveryChild => {
     const env: NodeJS.ProcessEnv = { ...process.env, LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1" };
     for (const key of Object.keys(env)) if (/^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(key)) delete env[key];
-    const child = spawn(process.execPath, [path.resolve("src/lib/pipelines/fixtures/controllerJobResume.ts")], {
+    const child = ownFixtureTree(spawn(process.execPath, [path.resolve("src/lib/pipelines/fixtures/controllerJobResume.ts")], {
       cwd: process.cwd(), env, stdio: ["ignore", "pipe", "pipe"],
-    });
-    children.push(child);
+    }));
     let output = "";
     child.stdout!.on("data", chunk => { output += chunk; }); child.stderr!.on("data", chunk => { output += chunk; });
-    const exited = new Promise<void>((resolve, reject) => { child.once("error", reject); child.once("close", code => code === 0 ? resolve() : reject(new Error(`recovery child ${code}: ${output}`))); });
-    void exited.catch(() => {});
-    return { child, exited, output: () => output };
+    child.on("error", error => { output += error.message; });
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+    const run = { child, closed, output: () => output };
+    children.push(run);
+    return run;
   };
-  let gitPid: number | undefined;
+  const waitFor = async (ready: () => boolean, timeoutMs: number, message: () => string) => {
+    const deadline = performance.now() + timeoutMs;
+    while (!ready()) {
+      if (performance.now() >= deadline) throw new Error(message());
+      await Bun.sleep(20);
+    }
+  };
+  const expectExit = async (run: RecoveryChild, code: number | null, signal: NodeJS.Signals | null = null) => {
+    await until(run.closed, 10_000);
+    const result = await run.closed;
+    if (result.code !== code || result.signal !== signal) {
+      throw new Error(`unexpected recovery child exit ${result.code ?? result.signal}: ${run.output()}`);
+    }
+  };
+  const pushProcesses: ProcessIdentity[] = [];
+  const pushExited = () => pushProcesses.every(process => !processIdentityMayRun(process));
+  const waitForPushExit = () => waitFor(pushExited, 5_000, () => "fixture push and hook did not exit");
+  const cleanupErrors: unknown[] = [];
+  const cleanup = async (action: () => unknown | Promise<unknown>) => {
+    try { await action(); } catch (error) { cleanupErrors.push(error); }
+  };
+  let testError: { cause: unknown } | undefined;
   try {
     const first = start();
-    await until((async () => { while (!fs.existsSync(entered)) {
-      if (first.child.exitCode !== null) { await first.exited; throw new Error(`push hook was not reached: ${first.output()}; ${loadPipelines()[0]?.stateDetail}`); }
-      await new Promise(resolve => setTimeout(resolve, 10));
-    } })(), 15_000);
-    gitPid = Number(fs.readFileSync(count, "utf8").trim());
-    expect(gitPid).toBeGreaterThan(1);
-    // Only the recorded fixture Viewer dies; its detached Git child keeps the lock.
-    first.child.kill("SIGKILL");
-    await new Promise(resolve => first.child.once("exit", resolve));
-    const second = start(); await until(second.exited, 10_000);
-    expect(fs.readFileSync(count, "utf8").trim().split("\n")).toHaveLength(1);
-    fs.writeFileSync(release, "release\n");
-    await until((async () => {
-      for (;;) {
-        const head = await box.git(box.repo, "ls-remote", "origin", `refs/heads/${lane.branch}`);
-        if (head.startsWith((await box.git(box.worktree, "rev-parse", "HEAD")))) return;
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
-    })(), 10_000);
-    const third = start(); await until(third.exited, 10_000);
-    expect(fs.readFileSync(count, "utf8").trim().split("\n")).toHaveLength(1);
-    const recovered = loadPipelines()[0]!;
-    expect(recovered.delivery!.operation!.state).toBe("settled");
-    expect(recovered.delivery!.operation!.result).toMatchObject({ ok: true, remote: "published" });
+    await waitFor(() => fs.existsSync(started) || first.child.exitCode !== null || first.child.signalCode !== null, 15_000,
+      () => `push hook was not reached: ${first.output()}; ${loadPipelines()[0]?.stateDetail}`);
+    expect(fs.existsSync(started)).toBe(true);
+    const [gitPid, hookPid] = fs.readFileSync(count, "utf8").trim().split(/\s+/).map(Number);
+    const git = captureProcessIdentity(gitPid!);
+    const hook = captureProcessIdentity(hookPid!);
+    expect(git.startIdentity).toBeTruthy();
+    expect(hook.startIdentity).toBeTruthy();
+    expect(procBackend.readPpid(git.pid)).toBe(first.child.pid!);
+    expect(procBackend.readPpid(hook.pid)).toBe(git.pid);
+    pushProcesses.push(git, hook);
+    if (abandonBeforeReady) {
+      expect(fs.existsSync(entered)).toBe(false);
+    } else {
+      await waitFor(() => fs.existsSync(entered), 15_000, () => "push hook did not report readiness");
+      // The recorded fixture Viewer dies while its detached Git still holds the lock.
+      expect(first.child.kill("SIGKILL")).toBe(true);
+      await expectExit(first, null, "SIGKILL");
+      await expectExit(start(), 0);
+      expect(fs.readFileSync(count, "utf8").trim().split("\n")).toHaveLength(1);
+      fs.writeFileSync(release, "");
+      fs.unlinkSync(hold);
+      await waitForPushExit();
+      const expected = await box.git(box.worktree, "rev-parse", "HEAD");
+      expect(await box.git(box.repo, "ls-remote", "origin", `refs/heads/${lane.branch}`)).toBe(`${expected}\trefs/heads/${lane.branch}`);
+      await expectExit(start(), 0);
+      expect(fs.readFileSync(count, "utf8").trim().split("\n")).toHaveLength(1);
+      const recovered = loadPipelines()[0]!;
+      expect(recovered.delivery!.operation!.state).toBe("settled");
+      expect(recovered.delivery!.operation!.result).toMatchObject({ ok: true, remote: "published" });
+    }
+  } catch (error) {
+    testError = { cause: error };
   } finally {
-    fs.writeFileSync(release, "release\n");
-    for (const child of children) await stopFixtureProcess(child);
-    if (gitPid) await until((async () => { while (fs.existsSync(`/proc/${gitPid}`)) {
-      const state = fs.readFileSync(`/proc/${gitPid}/stat`, "utf8").split(") ")[1]?.[0];
-      if (state === "Z") return;
-      await new Promise(resolve => setTimeout(resolve, 10));
-    } })(), 5_000);
-    fs.rmSync(box.root, { recursive: true, force: true });
+    await cleanup(() => fs.rmSync(hold, { force: true }));
+    await Promise.all(children.map(async ({ child, closed }) => {
+      await cleanup(() => stopFixtureTree(child));
+      await cleanup(() => until(closed, 5_000));
+    }));
+    await cleanup(waitForPushExit);
+    await Promise.all(pushProcesses.filter(process => processIdentityMayRun(process)).map(process => cleanup(() => stopFixtureIdentity(process))));
+    if (abandonBeforeReady && !testError && !cleanupErrors.length) await cleanup(async () => {
+      expect(await box.git(box.repo, "ls-remote", "origin", `refs/heads/${lane.branch}`)).toBe("");
+    });
+    await cleanup(() => fs.rmSync(box.root, { recursive: true, force: true }));
   }
-}, 50_000);
+  if (cleanupErrors.length) throw new AggregateError(testError ? [testError.cause, ...cleanupErrors] : cleanupErrors, "fixture push cleanup failed");
+  if (testError) throw testError.cause;
+}
 
 
 test("continuation failures cannot starve later cancellation or host teardown across restart", async () => {
@@ -1333,23 +1393,26 @@ test("settlement polling reads revisions without cloning retained lane history",
 }), 15_000);
 
 
-test("shared compact authority observations keep each job's own lane out of its peer token", async () => {
+test("shared compact authority observations pin each job's lane and colliding peers", async () => {
   const { lane } = await committing();
   const peer = structuredClone(lane); peer.id = "authority-peer";
   Object.assign(peer, pipelineIdentity(peer.id, peer.task, peer.repoDir));
   peer.state = "closed"; peer.closedAt = "2026-10-22T00:00:00Z"; peer.cursor = null;
-  peer.runs = peer.runs.map(run => ({ ...run, attempts: [] })); peer.delivery = undefined;
+  peer.runs = peer.runs.map(run => ({ ...run, attempts: [] })); peer.delivery = {
+    target: { repository: "fixture-repo", remote: "origin", branch: `refs/heads/${lane.branch}` },
+    disposition: "comparison", publish: "disabled", active: false, ownerId: lane.id, epoch: 1, journal: [],
+  };
   savePipelines([lane, peer]);
   const { stageBranchOwnershipReader } = await import("./stageBranch");
-  const owner = stageBranchOwnershipReader(lane.id), other = stageBranchOwnershipReader(peer.id);
+  const owner = stageBranchOwnershipReader(lane), other = stageBranchOwnershipReader(peer);
   const originalOwner = await owner.read(), originalOther = await other.read();
   await withPipelineMutation(async (rows, persist) => {
     const current = rows.find(row => row.id === lane.id)!;
-    current.task += " changed branch";
+    current.task += " changed";
     Object.assign(current, pipelineIdentity(current.id, current.task, current.repoDir));
     await persist([current]);
   });
-  expect(await owner.read()).toBe(originalOwner);
+  expect(await owner.read()).not.toBe(originalOwner);
   expect(await other.read()).not.toBe(originalOther);
 });
 
