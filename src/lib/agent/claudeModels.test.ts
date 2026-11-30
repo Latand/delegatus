@@ -106,6 +106,18 @@ test("a picker reads a stored list at once and refreshes a stale one in the back
   expect(probes).toBe(2);
 });
 
+test("a list kept before alias rows named their release is read again at once, and kept if that read fails", async () => {
+  recordClaudeModelCatalog("/srv/accounts/main", INITIALIZE_MODELS.map(({ resolvedModel: _release, ...row }) => row));
+  let probes = 0;
+  const env = {} as NodeJS.ProcessEnv;
+  const fresh = await claudeModelCatalogFor("/srv/accounts/main", env, { probe: async () => { probes += 1; return INITIALIZE_MODELS; } });
+  expect(probes).toBe(1);
+  expect(fresh?.models[0]?.resolved).toBe("claude-opus-5-5");
+  recordClaudeModelCatalog("/srv/accounts/team", INITIALIZE_MODELS.map(({ resolvedModel: _release, ...row }) => row));
+  const kept = await claudeModelCatalogFor("/srv/accounts/team", env, { probe: async () => { throw new Error("offline"); } });
+  expect(kept?.models).toHaveLength(4);
+});
+
 test("a failed read leaves the pickers on the reviewed rows", async () => {
   const catalog = await claudeModelCatalogFor("/srv/accounts/main", {} as NodeJS.ProcessEnv, { probe: async () => { throw new Error("offline"); } });
   expect(catalog).toBeNull();

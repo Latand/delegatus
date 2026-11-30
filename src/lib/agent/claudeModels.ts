@@ -271,11 +271,14 @@ export async function claudeModelCatalogFor(
 ): Promise<ClaudeModelCatalog | null> {
   const stored = storedClaudeModelCatalog(home);
   const now = options.now ?? Date.now();
-  if (stored) {
+  /* A list kept before alias rows carried their release cannot tell which
+     API models it already runs: read it again now. */
+  const aliasWithoutRelease = stored?.models.some((model) => !/\d/.test(model.id) && !model.resolved) ?? false;
+  if (stored && !aliasWithoutRelease) {
     if (now - Date.parse(stored.capturedAt) > CLAUDE_MODEL_CATALOG_STALE_MS) void refreshClaudeModelCatalog(home, env, options.probe);
     return stored;
   }
-  return refreshClaudeModelCatalog(home, env, options.probe);
+  return (await refreshClaudeModelCatalog(home, env, options.probe)) ?? stored;
 }
 
 /*
