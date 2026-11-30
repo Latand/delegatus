@@ -879,7 +879,10 @@ cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/delegatu
 
 The approved deploy records both units' configured and effective weights.
 System reads the kernel values, so a missing controller or wrong weight raises
-a warning even if the manager accepted the settings. The administrator must
+a warning even if the manager accepted the settings. With BFQ, systemd v255
+maps `IOWeight=1000` to `io.bfq.weight=181` and `IOWeight=20` to
+`io.bfq.weight=20`; deploy, launcher and System apply that same mapping when
+reading the kernel. The administrator must
 delegate `io` to the per-user systemd manager and allow it through ancestor
 slices for I/O weights to take effect. The kernel and backing device scheduler
 also determine whether I/O weights control the workload. After the approved
@@ -926,7 +929,7 @@ user manager restarts, and production stays where it is. While this change was
 built, pre-push gates of its own lane set those values on the incident
 machine's live work slice, the last time on 2026-10-07 at 00:26 UTC. The slice
 held no process; the three drop-ins were removed with
-`systemctl --user revert delegatus-agents-work.slice` and the empty slice was
+`systemctl --user revert --no-reload delegatus-agents-work.slice` and the empty slice was
 stopped. The production unit was not touched.
 
 ## Optional, root only: dedicated CPUs for production
@@ -992,7 +995,8 @@ removes it afterwards:
 ```sh
 export LLV_GATE_SLICE=llvcputestgate$$.slice
 bash scripts/gate-slot.sh bun test ./scripts/gate-slot.test.ts   # and git push, which runs the hooks
-systemctl --user revert "$LLV_GATE_SLICE"; systemctl --user stop "$LLV_GATE_SLICE"
+# Remove only this fixture's drop-ins without reloading the live user manager.
+systemctl --user revert --no-reload "$LLV_GATE_SLICE"; systemctl --user stop "$LLV_GATE_SLICE"
 # The live work slice must still read inactive with no drop-ins:
 systemctl --user show delegatus-agents-work.slice -p ActiveState -p CPUWeight -p CPUQuotaPerSecUSec -p CPUQuotaPeriodUSec -p DropInPaths
 ```

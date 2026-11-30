@@ -72,9 +72,9 @@ test("apply upgrades stock files, verifies the loaded weights, and repairs a mis
   expect(fs.readFileSync(lost, "utf8")).toContain("IOWeight=20\n");
   expect(fs.readFileSync(custom, "utf8")).toContain("MemoryHigh=infinity");
   loaded.set(unit, loaded.get(unit)!.replace("IOWeight=1000", "IOWeight=100"));
-  await expect(applyCpuPlacement({ dir, unit, run })).rejects.toThrow("required weights");
+  await expect(applyCpuPlacement({ dir, unit, run })).rejects.toThrow("required Delegatus CPU and I/O weights");
   fs.writeFileSync(lost, "[Slice]\nCPUWeight=300\n");
-  await expect(applyCpuPlacement({ dir, unit, run })).rejects.toThrow("custom CPU drop-ins");
+  await expect(applyCpuPlacement({ dir, unit, run })).rejects.toThrow("retained CPU priority drop-in conflicts");
   expect(fs.readFileSync(lost, "utf8")).toContain("CPUWeight=300");
 });
 

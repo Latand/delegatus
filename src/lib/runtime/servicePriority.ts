@@ -20,8 +20,8 @@ export async function readServicePriority({
   const groups = viewerCgroup(await readFile(memberships, "utf8").catch(() => ""));
   if (!groups) return undefined;
   const [viewer, agents] = await Promise.all([
-    effectiveWeights(path.join(cgroupRoot, groups.viewer)),
-    effectiveWeights(path.join(cgroupRoot, groups.agents)),
+    effectiveWeights(path.join(cgroupRoot, groups.viewer), VIEWER_WEIGHT),
+    effectiveWeights(path.join(cgroupRoot, groups.agents), AGENT_WEIGHT),
   ]);
   return { viewer, agents, warning: !groups.siblings || viewer.cpu !== VIEWER_WEIGHT || viewer.io !== VIEWER_WEIGHT
     || agents.cpu !== AGENT_WEIGHT || agents.io !== AGENT_WEIGHT };

@@ -118,10 +118,11 @@ async function systemctl(args) {
 }
 
 /** @param {{unit: string, dir: string, run?: typeof systemctl}} options */
-export async function applyCpuPlacement({ unit, dir, run = systemctl }) {
+export async function applyCpuPlacement({ unit, dir, run = systemctl, forceReload = false }) {
   const results = installCpuPlacement({ unit, dir });
   if (results.slice(0, 2).some(result => result.outcome === "kept")) {
-    throw new Error("custom CPU drop-ins must be reconciled before Delegatus can apply priority");
+    const files = results.slice(0, 2).filter(result => result.outcome === "kept").map(result => result.path).join(", ");
+    throw new Error(`retained CPU priority drop-in conflicts with required weights: ${files}`);
   }
   const show = (name) => run(["show", name, "-p", "NeedDaemonReload", "-p", "DropInPaths", "-p", "Slice", "-p", "CPUWeight", "-p", "IOWeight"]);
   const read = async () => Promise.all([show(unit), show(AGENT_SLICE)]);
@@ -134,23 +135,27 @@ export async function applyCpuPlacement({ unit, dir, run = systemctl }) {
     const file = results[index].path;
     return names !== undefined && (` ${names} `.includes(` ${file} `) || ` ${names} `.includes(` ${file.replaceAll(" ", "\\x20")} `));
   });
-  if (results.some(result => result.outcome === "written" || result.outcome === "replaced")
+  if (forceReload || results.some(result => result.outcome === "written" || result.outcome === "replaced")
       || !loadedDropIns() || loaded.some(output => output.includes("NeedDaemonReload=yes"))) {
     await run(["daemon-reload"]);
     loaded = await read();
   }
-  if (!configured() || !loadedDropIns()) throw new Error("systemd did not load the Delegatus priority drop-ins with the required weights");
+  if (!configured()) throw new Error("systemd did not load the required Delegatus CPU and I/O weights");
+  if (!loadedDropIns()) throw new Error("systemd did not report both loaded Delegatus priority drop-ins");
 }
 
 /** Update only the service that owns the running launcher. */
 export async function refreshLauncherCpuPlacement() {
-  if (process.platform !== "linux" || !process.env.INVOCATION_ID) return;
-  const groups = viewerCgroup(await readFile("/proc/self/cgroup", "utf8"));
+  const testFixture = process.env.NODE_ENV === "test";
+  const membershipsPath = testFixture ? process.env.LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS : undefined;
+  if (process.platform !== "linux" || !process.env.INVOCATION_ID && !membershipsPath) return;
+  const cgroupRoot = testFixture ? process.env.LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT || "/sys/fs/cgroup" : "/sys/fs/cgroup";
+  const groups = viewerCgroup(await readFile(membershipsPath || "/proc/self/cgroup", "utf8"));
   if (!groups) return;
   await applyCpuPlacement({ unit: SERVICE_NAME, dir: await managerUnitDirectory() });
   const [viewer, agents] = await Promise.all([
-    effectiveWeights(path.join("/sys/fs/cgroup", groups.viewer)),
-    effectiveWeights(path.join("/sys/fs/cgroup", groups.agents)),
+    effectiveWeights(path.join(cgroupRoot, groups.viewer), VIEWER_WEIGHT),
+    effectiveWeights(path.join(cgroupRoot, groups.agents), AGENT_WEIGHT),
   ]);
   if (!groups.siblings || viewer.cpu !== VIEWER_WEIGHT || viewer.io !== VIEWER_WEIGHT
       || (agents.cpu !== null && agents.cpu !== AGENT_WEIGHT) || (agents.io !== null && agents.io !== AGENT_WEIGHT)) {

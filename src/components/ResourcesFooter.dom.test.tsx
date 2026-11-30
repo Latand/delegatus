@@ -423,7 +423,7 @@ test("the System panel names the low volume, the largest consumers first, and th
 
 /* The sidebar draws the same warning on the system block's grid (docs/design/sidebar-redesign.md):
    a line per low volume, one line of what takes the space, and a short line while new checkouts wait.
-   Behind "All windows" only the lines fit, and their tooltips say the rest. */
+   Behind "Windows + priority" only the lines fit, and their tooltips say the rest. */
 for (const density of ["line", "detail"] as const) {
   test(`the ${density} System block draws low disk space as grid lines, coloured by level`, () => {
     const GiB = 1024 ** 3;
@@ -485,7 +485,7 @@ for (const density of ["line", "detail"] as const) {
 }
 
 /* The desktop sidebar's drawings (docs/design/sidebar-redesign.md): the amber dot of an aged reading says why,
-   on the one-line block and behind "All windows", as the phone's full block does. */
+   on the one-line block and behind "Windows + priority", as the phone's full block does. */
 for (const density of ["line", "detail"] as const) {
   test(`a ${density} footer names why its memory reading is stale`, async () => {
     const realTimeout = globalThis.setTimeout;
@@ -517,7 +517,7 @@ for (const density of ["line", "detail"] as const) {
       expect([...element.querySelectorAll("[data-meter-bar]")].map((bar) => bar.getAttribute("data-meter-bar"))).toEqual(["72", "13"]);
       expect([...element.querySelectorAll("[data-meter-value]")].map((value) => value.textContent)).toEqual(["23 GiB / 32 GiB", "1.0 GiB / 8.0 GiB"]);
       expect(element.textContent).not.toContain("9.0 GiB");
-      /* How old the reading is stands on the screen only behind "All windows". */
+      /* How old the reading is stands on the screen only behind "Windows + priority". */
       expect(element.querySelector("[data-meter-note]")?.textContent ?? "").toContain(density === "detail" ? "captured" : "");
       expect(Boolean(element.querySelector("[data-meter-note]"))).toBe(density === "detail");
     } finally {

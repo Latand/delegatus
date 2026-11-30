@@ -466,6 +466,15 @@ class AdapterContracts(unittest.TestCase):
             for name, unit in units.items():
                 (parent / name / "io.weight").write_text("default " + unit["IOWeight"] + "\n")
             self.assertEqual(adapter.priority(viewer_group)["delegatus-agents.slice"]["io.weight"], "20")
+            for name in units:
+                (parent / name / "io.weight").unlink()
+                value = 181 if name == adapter.unit else 20
+                (parent / name / "io.bfq.weight").write_text(f"default {value}\n")
+            self.assertEqual(adapter.priority(viewer_group)[adapter.unit]["io.bfq.weight"], 181)
+            self.assertEqual(adapter.priority(viewer_group)["delegatus-agents.slice"]["io.bfq.weight"], 20)
+            (parent / "delegatus-agents.slice" / "io.bfq.weight").write_text("default 21\n")
+            with self.assertRaisesRegex(RuntimeError, "required I/O weight"):
+                adapter.priority(viewer_group)
             units["delegatus-agents.slice"]["CPUWeight"] = "100"
             with self.assertRaisesRegex(RuntimeError, "required CPU and I/O"):
                 adapter.priority(viewer_group)

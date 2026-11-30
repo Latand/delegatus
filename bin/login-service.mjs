@@ -4,7 +4,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import path from "node:path";
 import { assertLauncherAvailable, portFree } from "./launcher-adoption.mjs";
 import { cliRuntimeHostConfig } from "./server-runtime.mjs";
-import { installCpuPlacement } from "./install-cpu-placement.mjs";
+import { applyCpuPlacement } from "./install-cpu-placement.mjs";
 
 export const SERVICE_MARKER = 'Written by "delegatus service install". "delegatus service remove" deletes it.';
 import { SERVICE_NAME, AGENT_NAME, launchdDisabled, managerConfigHome, serviceCommand } from "./service-manager.mjs";
@@ -73,7 +73,7 @@ const COPY = {
     foreign: "This service file belongs to another installation; nothing was changed:",
     state: "The service would use a different state directory:", unsafe: "A path or setting contains a quote or control character; use a plain value.",
     absolute: "State, config and cache directories must use absolute paths.",
-    changed: "The service file changed during the command. Retry after checking it.", failed: "The service manager refused the command. Check its log and retry.",
+    changed: "The service file changed during the command. Retry after checking it.", priority: "Could not verify the required service priority. Reconcile retained systemd drop-ins, then rerun `delegatus service install` or use the printed restart command to relocate the running service.", failed: "The service manager refused the command. Check its log and retry.",
     already: "Already installed.", absent: "Not installed. Nothing to remove.", written: "Service file:", command: "Start command:", settings: "Captured settings:",
     running: "Delegatus is already running. The service starts it at your next login. To switch now: delegatus stop --all, then delegatus service install.",
     busy: "Port is busy; the service was not started:", next: "It starts at the next desktop login.",
@@ -93,7 +93,7 @@ const COPY = {
     foreign: "Цей файл служби належить іншій установці; нічого не змінено:",
     state: "Служба використовуватиме інший каталог стану:", unsafe: "Шлях або налаштування містить лапки чи керівний символ; використайте звичайне значення.",
     absolute: "Каталоги стану, налаштувань і кешу мають бути задані абсолютними шляхами.",
-    changed: "Файл служби змінився під час виконання команди. Перевірте його й повторіть спробу.", failed: "Менеджер служб відхилив команду. Перевірте журнал і повторіть спробу.",
+    changed: "Файл служби змінився під час виконання команди. Перевірте його й повторіть спробу.", priority: "Не вдалося перевірити потрібний пріоритет служби. Узгодьте збережені drop-in-файли systemd і повторіть `delegatus service install` або виконайте показану команду перезапуску для перенесення запущеної служби.", failed: "Менеджер служб відхилив команду. Перевірте журнал і повторіть спробу.",
     already: "Уже встановлено.", absent: "Не встановлено. Видаляти нічого.", written: "Файл служби:", command: "Команда запуску:", settings: "Збережені налаштування:",
     running: "Delegatus уже працює. Служба запустить його під час наступного входу. Щоб перейти зараз: delegatus stop --all, потім delegatus service install.",
     busy: "Порт зайнятий; службу не запущено:", next: "Запуск відбудеться під час наступного входу в робочий стіл.",
@@ -230,9 +230,12 @@ export async function runServiceCommand(args, { root, lang = "en", host = loginS
     if (changed) { replaceFile(file, previous, bytes, copy); log(`${copy.written} ${file}`); }
     const guarded = async args => { assertFile(file, bytes, copy); const result = await requireCall(args); assertFile(file, bytes, copy); return result; };
     if (linux) {
-      const placement = installCpuPlacement({ dir: path.dirname(file), unit: SERVICE_NAME });
-      if (changed || unit.NeedDaemonReload === "yes" || placement.some(({ outcome }) => outcome === "written" || outcome === "replaced")) {
-        await guarded(["daemon-reload"]);
+      try {
+        await applyCpuPlacement({ dir: path.dirname(file), unit: SERVICE_NAME,
+          forceReload: changed || unit.NeedDaemonReload === "yes",
+          run: async args => { const result = await guarded(args); return result.stdout; } });
+      } catch (error) {
+        throw new Error(`${copy.priority} ${error instanceof Error ? error.message : ""}`.trim());
       }
       if (unit.UnitFileState !== "enabled") await guarded(["enable", SERVICE_NAME]);
       if (unit.ActiveState === "failed") await guarded(["reset-failed", SERVICE_NAME]);

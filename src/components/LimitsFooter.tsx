@@ -366,7 +366,7 @@ function EngineLimitsBlock({
   const hasWindows = Boolean(accountLimits && (accountLimits.session || accountLimits.weekly || accountLimits.tiers?.length));
   const stale = accountLimits?.capturedAt && now - accountLimits.capturedAt > LIMITS_FRESHNESS_S ? fmtAge(accountLimits.capturedAt) : null;
   const activeLabel = activeAccount?.label ?? t("accounts.trigger");
-  /* Every line names the weekly window (#2686): the session and tier windows sit in the tooltip and behind "All windows". */
+  /* Every line names the weekly window (#2686): the session and tier windows sit in the tooltip and behind "Windows + priority". */
   const weekly = weeklyQuota(quota);
   const staleWindow = staleQuotaWindow(quota);
   const staleHint = fmtQuotaStaleHint(Boolean(staleWindow), staleWindow?.observedAt ?? null, locale);
@@ -382,7 +382,7 @@ function EngineLimitsBlock({
   /* The line says what is left of the weekly window, and the bar draws that same share. */
   const color = weekly ? barColor(weekly.percent, tint.color) : tint.color;
   /* The compact footer names every account of the engine, one line each, in the order the account list
-     holds them; the active one stands in its place. "All windows" keeps the active account alone. */
+     holds them; the active one stands in its place. "Windows + priority" keeps the active account alone. */
   const otherAccounts = density === "line" ? accounts.accounts.filter((account) => account.id !== accounts.active) : [];
   const listsActive = accounts.accounts.some((account) => account.id === accounts.active);
   const several = otherAccounts.length > 0;
@@ -431,14 +431,14 @@ function EngineLimitsBlock({
       {several && listsActive
         ? accounts.accounts.map((account) => account.id === accounts.active ? <Fragment key={account.id}>{activeLine}</Fragment> : inactiveLine(account))
         : <>{activeLine}{otherAccounts.map(inactiveLine)}</>}
-      {/* Behind "All windows" a failed read says why in full, under its account. */}
+      {/* Behind "Windows + priority" a failed read says why in full, under its account. */}
       {density === "detail" && visibleFailureReason ? (
         <div className={`${LINE_EDGE} -mt-0.5 pb-1 ${anyStale ? "opacity-60" : ""}`}>
           <span data-meter-note="" className="block break-words text-[10px] leading-[13px] text-muted">{visibleFailureReason}</span>
         </div>
       ) : null}
       {density === "detail" && hasWindows ? (
-        /* Behind "All windows": the plan, then every window with its reset, on the edge the account starts on. */
+        /* Behind "Windows + priority": the plan, then every window with its reset, on the edge the account starts on. */
         <div data-limits-windows="" className={`${LINE_EDGE} pb-1 ${anyStale ? "opacity-60" : ""}`}>
           {accountLimits?.plan ? <span data-meter-note="" className="-mt-0.5 block truncate pb-0.5 text-[10px] leading-[13px] text-muted">{label} · {accountLimits.plan}</span> : null}
           <LimitWindowLine label={windowLabel(t, "session", accountLimits!.session?.windowMinutes)} window={accountLimits!.session} engineColor={tint.color} now={now} staleHint={fmtQuotaStaleHint(Boolean(quota.session?.stale), quota.session?.observedAt ?? null, locale)} />

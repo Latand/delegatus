@@ -29,6 +29,15 @@ test("reports effective CPU and default I/O weights and flags missing controller
   expect((await measure())?.warning).toBe(true);
   await make(agents, 20, 20);
   expect(await measure()).toEqual({ viewer: { cpu: 1000, io: 1000 }, agents: { cpu: 20, io: 20 }, warning: false });
+  await writeFile(path.join(cgroupRoot, parent, viewer, "io.bfq.weight"), "default 181\n");
+  await writeFile(path.join(cgroupRoot, parent, viewer, "io.weight"), "");
+  await writeFile(path.join(cgroupRoot, parent, agents, "io.bfq.weight"), "default 20\n");
+  await writeFile(path.join(cgroupRoot, parent, agents, "io.weight"), "");
+  expect(await measure()).toEqual({ viewer: { cpu: 1000, io: 1000 }, agents: { cpu: 20, io: 20 }, warning: false });
+  await writeFile(path.join(cgroupRoot, parent, agents, "io.bfq.weight"), "default 21\n");
+  expect((await measure())?.warning).toBe(true);
+  await writeFile(path.join(cgroupRoot, parent, agents, "io.bfq.weight"), "default 20\n");
+  await writeFile(path.join(cgroupRoot, parent, agents, "io.weight"), "default 20\n");
   const misplaced = "/app.slice/delegatus.service";
   await make(misplaced, 1000, 1000);
   await writeFile(memberships, `0::${parent}${misplaced}\n`);

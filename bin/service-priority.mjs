@@ -7,6 +7,14 @@ export const AGENT_SLICE = "delegatus-agents.slice";
 export const VIEWER_WEIGHT = 1000;
 export const AGENT_WEIGHT = 20;
 
+/** systemd's v255 mapping from io.weight (1..10000) to io.bfq.weight (1..1000). */
+export function bfqWeight(ioWeight) {
+  if (!Number.isInteger(ioWeight) || ioWeight < 1 || ioWeight > 10_000) return null;
+  return ioWeight <= 100
+    ? 100 - Math.floor((100 - ioWeight) * 99 / 99)
+    : 100 + Math.floor((ioWeight - 100) * 900 / 9_900);
+}
+
 /** @param {string} memberships procfs cgroup membership */
 export function viewerCgroup(memberships) {
   const membership = memberships.split("\n").find(line => line.startsWith("0::/"))?.slice(3);
@@ -28,8 +36,15 @@ function weight(value) {
 }
 
 /** @param {string} directory */
-export async function effectiveWeights(directory) {
+export async function effectiveWeights(directory, expectedIOWeight) {
   const read = (file) => readFile(path.join(directory, file), "utf8").catch(() => "");
-  const [cpu, io] = await Promise.all([read("cpu.weight"), read("io.weight")]);
-  return { cpu: weight(cpu.trim()), io: weight(/^default\s+(\d+)$/m.exec(io)?.[1]) };
+  const [cpu, io, bfq] = await Promise.all([read("cpu.weight"), read("io.weight"), read("io.bfq.weight")]);
+  const ordinary = /^default\s+(\d+)$/m.exec(io)?.[1];
+  const mapped = /^default\s+(\d+)$/m.exec(bfq)?.[1];
+  const ioWeight = ordinary !== undefined
+    ? weight(ordinary)
+    : mapped !== undefined && expectedIOWeight !== undefined && bfqWeight(expectedIOWeight) === Number(mapped)
+      ? expectedIOWeight
+      : weight(mapped);
+  return { cpu: weight(cpu.trim()), io: ioWeight };
 }

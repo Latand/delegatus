@@ -35,6 +35,16 @@ SAMPLE_TIMEOUT = 180
 PROTECTED_READERS = 4
 
 
+def bfq_weight(io_weight):
+    """systemd's v255 mapping from io.weight to io.bfq.weight."""
+    value = int(io_weight)
+    if not 1 <= value <= 10000:
+        return None
+    if value <= 100:
+        return 100 - ((100 - value) * 99 // 99)
+    return 100 + ((value - 100) * 900 // 9900)
+
+
 def census_identity(value):
     return (isinstance(value, dict) and type(value.get("pid")) is int and value["pid"] > 0
             and isinstance(value.get("startIdentity"), str) and bool(value["startIdentity"])
@@ -1900,20 +1910,25 @@ class Checkout:
             if actual != location and (actual or name == self.unit):
                 raise RuntimeError("priority units must be siblings")
             cgroup = self.cgroup_root / location.lstrip("/")
-            cpu, io = None, None
+            cpu, io, bfq = None, None, None
             if actual:
                 with contextlib.suppress(FileNotFoundError):
                     cpu = (cgroup / "cpu.weight").read_text().strip()
                 with contextlib.suppress(FileNotFoundError):
                     io = next((line.split()[1] for line in (cgroup / "io.weight").read_text().splitlines()
                                if line.startswith("default ")), None)
+                if io is None:
+                    with contextlib.suppress(FileNotFoundError):
+                        bfq = next((int(line.split()[1]) for line in (cgroup / "io.bfq.weight").read_text().splitlines()
+                                    if line.startswith("default ")), None)
+            effective_io = int(io) if io is not None else (int(expected) if bfq is not None and bfq_weight(expected) == bfq else None)
             result[name] = {"CPUWeight": unit["CPUWeight"], "IOWeight": unit["IOWeight"],
-                            "cpu.weight": cpu, "io.weight": io}
+                            "cpu.weight": cpu, "io.weight": io, "io.bfq.weight": bfq}
             if unit["CPUWeight"] != expected or unit["IOWeight"] != expected or (actual and cpu != expected):
                 raise RuntimeError("required CPU and I/O priority settings are missing or wrong")
-            if actual and io != expected:
+            if actual and effective_io != int(expected):
                 controllers = (cgroup.parent / "cgroup.controllers").read_text().split()
-                if io is not None or "io" in controllers:
+                if io is not None or bfq is not None or "io" in controllers:
                     raise RuntimeError("required I/O weight not in effect")
                 result[name]["warning"] = "I/O controller unavailable in the user slice"
         return result

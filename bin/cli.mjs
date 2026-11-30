@@ -1173,12 +1173,14 @@ async function main() {
   const startupLock = lockLauncherStartup(selfUpdate.record);
   assertLauncherAvailable(selfUpdate);
   const refreshPriority = async () => {
-    if (process.platform !== "linux" || !process.env.INVOCATION_ID) return;
+    const managedFixture = process.env.NODE_ENV === "test" && Boolean(process.env.LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS);
+    if (process.platform !== "linux" || !process.env.INVOCATION_ID && !managedFixture) return;
     try {
       const { refreshLauncherCpuPlacement } = await import("./install-cpu-placement.mjs");
       await refreshLauncherCpuPlacement();
-    } catch {
-      console.warn("[delegatus] Could not verify CPU and disk priority. Check the System panel.");
+    } catch (error) {
+      const fixtureReason = managedFixture && error instanceof Error ? ` ${error.message}` : "";
+      console.warn(`[delegatus] Could not verify CPU and disk priority. Check the System panel.${fixtureReason}`);
     }
   };
   // Before starting either serving process, including after a launcher handoff.
