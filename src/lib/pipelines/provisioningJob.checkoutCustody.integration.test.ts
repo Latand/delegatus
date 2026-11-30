@@ -1,3 +1,4 @@
+import { helperLeaseEntry } from "@/lib/helperLease";
 import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { removeProvisioningFixture, seedProvisioningPackage } from "../../../scripts/verify-provisioning-release.mjs";
 import { settlePipelineControllerJobs } from "./controllerJobs";
@@ -6,7 +7,7 @@ import { settlePipelineStopReadLanes } from "./controllerStopRead";
 import { BUILD_ONLY, createPipelineFromRequest, expect, fs, path, realWorktreeLane, test } from "./engine.fixture";
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
 import { driveProvisioning, replaceFixtureFile } from "./fixtures/provisioningJob.fixture";
-import { limitCheckoutCensus } from "./fixtures/provisionCheckoutCensus.preload";
+import { limitCheckoutCensus } from "./fixtures/provisionCheckoutCensus";
 import { commitPipelineStage } from "./git";
 import { findControllerPipeline } from "./store";
 
@@ -51,8 +52,7 @@ linuxInstall.each([
     let unrelated: ReturnType<typeof Bun.spawn<"pipe", "pipe", "ignore">> | undefined;
     let permitWriter: typeof unrelated;
     const previousSupervisor = process.env.LLV_PROVISION_FIXTURE_SUPERVISOR;
-    const previousBunOptions = process.env.BUN_OPTIONS;
-    const previousCensusPids = process.env.LLV_FIXTURE_CENSUS_PIDS;
+    const previousGuardian = process.env.LLV_HELPER_LEASE_ENTRY;
     const supervisor = path.join(root, "supervisor");
     const censusPids = path.join(root, "census-pids");
     const recordCensus = () => replaceFixtureFile(censusPids, [unrelated?.pid, permitWriter?.pid].filter(Boolean).join("\n"));
@@ -65,9 +65,22 @@ linuxInstall.each([
     try {
       fs.mkdirSync(supervisor, { mode: 0o700 });
       process.env.LLV_PROVISION_FIXTURE_SUPERVISOR = supervisor;
-      process.env.LLV_FIXTURE_CENSUS_PIDS = censusPids;
-      const preload = path.join(import.meta.dir, "fixtures", "provisionCheckoutCensus.preload.ts").replace(/[\\\s]/g, "\\$&");
-      process.env.BUN_OPTIONS = [previousBunOptions, `--preload ${preload}`].filter(Boolean).join(" ");
+      const preload = path.join(root, "worker-census.mjs");
+      const censusModule = path.join(import.meta.dir, "fixtures", "provisionCheckoutCensus.ts");
+      fs.writeFileSync(preload, `
+        import { limitCheckoutCensus } from ${JSON.stringify(censusModule)};
+        limitCheckoutCensus(${JSON.stringify(censusPids)});
+      `);
+      // Preload just the provisioning worker and keep the real guardian in
+      // its original process so lease ownership and the input pipe stay intact.
+      const guardian = path.join(root, "fixture-guardian.mjs");
+      fs.writeFileSync(guardian, `
+        if (process.argv[2] === "provision-toolchain" && process.argv[3] === "--" && process.argv.at(-1) === "prepare") {
+          process.argv.splice(5, 0, "--preload", ${JSON.stringify(preload)});
+        }
+        await import(${JSON.stringify(helperLeaseEntry())});
+      `);
+      process.env.LLV_HELPER_LEASE_ENTRY = guardian;
       const packageEnv = { ...process.env, BUN_INSTALL_CACHE_DIR: path.join(root, "lockfile-cache") };
       if (during) {
         supply = await seedProvisioningPackage(repo, root, packageEnv, process.execPath, async () => {
@@ -199,6 +212,7 @@ linuxInstall.each([
         const waiting = (await read())!.provisioningJob!;
         expect(waiting.interruption?.reason).toBe("provision-step-timeout");
         release.resolve();
+        await settleProvisioningJobsForTests();
         advance(waiting.retryAt! - wall);
       }
       if (during) {
@@ -293,10 +307,8 @@ linuxInstall.each([
         await settlePipelineStopReadLanes();
       } finally {
         restoreCensus();
-        if (previousBunOptions === undefined) delete process.env.BUN_OPTIONS;
-        else process.env.BUN_OPTIONS = previousBunOptions;
-        if (previousCensusPids === undefined) delete process.env.LLV_FIXTURE_CENSUS_PIDS;
-        else process.env.LLV_FIXTURE_CENSUS_PIDS = previousCensusPids;
+        if (previousGuardian === undefined) delete process.env.LLV_HELPER_LEASE_ENTRY;
+        else process.env.LLV_HELPER_LEASE_ENTRY = previousGuardian;
         if (previousSupervisor === undefined) delete process.env.LLV_PROVISION_FIXTURE_SUPERVISOR;
         else process.env.LLV_PROVISION_FIXTURE_SUPERVISOR = previousSupervisor;
         await removeProvisioningFixture(root);

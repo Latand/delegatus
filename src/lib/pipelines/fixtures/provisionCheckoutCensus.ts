@@ -12,8 +12,3 @@ export function limitCheckoutCensus(pidFile: string): () => void {
   }) as typeof readdir;
   return () => { fs.readdir = readdir; };
 }
-
-const pidFile = process.env.LLV_FIXTURE_CENSUS_PIDS;
-if (pidFile && process.argv[2] === "prepare" && process.argv[1]?.endsWith("/provisionToolchain.worker.ts")) {
-  limitCheckoutCensus(pidFile);
-}
