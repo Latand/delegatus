@@ -3042,7 +3042,7 @@ export async function claudeStartupHostOptions(
     memoryDelivery,
     mcpServers: entry.launchProfile?.mcpServers ?? ["viewer"],
     mcpStatePath: launchPaths?.mcpStatePath,
-    ...(entry.launchProfile?.ownerRelayHandoffOnly ? { tools: ["Read"] } : {}),
+    ...(entry.launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
     readOnly: launchProfileEngineReadOnly(entry.launchProfile),
     restricted: entry.launchProfile?.sandbox === "restricted",
     env: access.env,
