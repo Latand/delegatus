@@ -148,8 +148,10 @@ before its tag, so the 2.5.0 notes do not list them and this section does.
   generated hooks join adjacent trailer paragraphs, remove duplicate credits
   and respect the co-author setting ([#4586]).
 - **CPU admission lets a nested gate reuse its ancestor's slot** and no longer
-  blocks the queue head; waiters of the same effective priority class with
-  equal caps keep their first-in, first-out order ([#4592]).
+  blocks the queue head; eligible peers in the same effective priority class
+  with equal caps keep their first-in, first-out order. A waiter that can start
+  only in an occupied slot may be passed by a later waiter eligible for a free
+  slot ([#4592]).
 
 ### Security
 - **A spawned agent can no longer request or cancel a deployment over HTTP.**
