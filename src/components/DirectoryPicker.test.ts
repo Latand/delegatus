@@ -53,17 +53,6 @@ test("only a path naming a place from a fixed root is offered as a directory", (
   expect(isDirectoryPath("887 follow")).toBe(false);
 });
 
-test("a Windows place copied out of Explorer is a path, so it can be committed", () => {
-  expect(isDirectoryPath("D:\\projects\\atlas")).toBe(true);
-  expect(isDirectoryPath("d:/projects")).toBe(true);
-  expect(isDirectoryPath("\\\\wsl$\\Ubuntu\\home")).toBe(true);
-  expect(isDirectoryPath("\\\\wsl.localhost\\Ubuntu\\home")).toBe(true);
-  /* A drive letter alone, or one with no separator, is still a word to filter by. */
-  expect(isDirectoryPath("D:")).toBe(false);
-  expect(isDirectoryPath("D:projects")).toBe(false);
-  expect(isDirectoryPath("\\\\server\\share")).toBe(false);
-});
-
 test("the chosen directory heads the list exactly once", () => {
   expect(directoryChoices("/repos/b", ["/repos/a", "/repos/b", " /repos/b ", ""])).toEqual(["/repos/b", "/repos/a"]);
   expect(directoryChoices("", ["/repos/a"])).toEqual(["/repos/a"]);
@@ -80,4 +69,26 @@ test("an untouched query lists everything; a typed one filters and offers itself
   expect(typed).toEqual([{ key: "typed", value: "/elsewhere/checkout", kind: "typed" }]);
   /* A query that names a known directory exactly is not offered twice. */
   expect(directoryRows(known, "/repos/a", false).map((row) => row.kind)).toEqual(["known"]);
+});
+
+test("Windows drives follow the known directories as their own rows, filtered alike and never offered twice", () => {
+  const known = ["/home/user/repos/a"];
+  const drives = ["/mnt/c", "/mnt/d"];
+  expect(directoryRows(known, "", true, drives).map((row) => [row.kind, row.value])).toEqual([
+    ["known", "/home/user/repos/a"], ["drive", "/mnt/c"], ["drive", "/mnt/d"],
+  ]);
+  expect(directoryRows(known, "mnt/d", false, drives).map((row) => row.value)).toEqual(["/mnt/d"]);
+  expect(directoryRows(known, "/mnt/d", false, drives).map((row) => row.kind)).toEqual(["drive"]);
+  expect(directoryRows(known, "/mnt/d/projects/foo", false, drives).map((row) => [row.kind, row.value])).toEqual([
+    ["typed", "/mnt/d/projects/foo"],
+  ]);
+  /* Without drives (every system but WSL) the rows are what they were. */
+  expect(directoryRows(known, "", true)).toEqual([{ key: "known:/home/user/repos/a", value: "/home/user/repos/a", kind: "known" }]);
+});
+
+test("a Windows path is still a filter word for the picker's own path test", () => {
+  /* Conversion happens before this test, and only when the server reports WSL;
+     the unconverted text is never a directory on its own. */
+  expect(isDirectoryPath("D:\\projects\\atlas")).toBe(false);
+  expect(isDirectoryPath("\\\\wsl$\\Ubuntu\\home")).toBe(false);
 });

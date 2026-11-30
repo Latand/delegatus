@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import type { CreateProjectOutcome } from "@/hooks/useProjectCuration";
 import { useLocale } from "@/lib/i18n";
 import { folderName } from "@/lib/projects/folderName";
+import type { WslPickerInfo } from "@/lib/projects/windowsPaths";
 
 import { isDirectoryPath } from "./DirectoryPicker";
 import { useTeamView } from "./team/teamClient";
@@ -130,7 +131,23 @@ export function WorkspaceChoice({ target, className, labelClass }: { target: Cre
 function suggestionScope(query: string): string {
   const trimmed = query.trim();
   if (!isDirectoryPath(trimmed)) return "";
-  return trimmed.slice(0, Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\")) + 1);
+  return trimmed.slice(0, trimmed.lastIndexOf("/") + 1);
+}
+
+/** The answer's `wsl` part, which only a Viewer inside WSL 2 sends; anything
+    malformed reads as "not WSL", so the picker stays as it is elsewhere. */
+export function wslPickerInfoFrom(value: unknown): WslPickerInfo | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const { mountRoot, distro, drives } = record;
+  if (typeof mountRoot !== "string" || !mountRoot.startsWith("/") || !mountRoot.endsWith("/")) return null;
+  if (distro !== null && typeof distro !== "string") return null;
+  if (!Array.isArray(drives)) return null;
+  return {
+    mountRoot,
+    distro,
+    drives: drives.filter((drive): drive is string => typeof drive === "string" && drive.startsWith(mountRoot)),
+  };
 }
 
 /**
@@ -145,18 +162,21 @@ function suggestionScope(query: string): string {
  * answer: a word matching a directory under a quiet anchor, or a name past the
  * first screenful of a crowded one, is simply not in it. Only the server can
  * look, so it is asked each time the query moves. Closed, nothing is requested.
+ * Under WSL 2 the same answer says so (`wsl`), and the picker is handed that.
  */
 export function useDirectorySuggestions(enabled: boolean) {
   const [dirs, setDirs] = useState<readonly string[]>([]);
+  const [wsl, setWsl] = useState<WslPickerInfo | null>(null);
   const [query, setQuery] = useState("");
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
     fetch("/api/projects/directories?q=" + encodeURIComponent(query))
-      .then(async (response) => (response.ok ? await response.json() as { dirs?: unknown } : null))
+      .then(async (response) => (response.ok ? await response.json() as { dirs?: unknown; wsl?: unknown } : null))
       .then((payload) => {
         if (cancelled || !Array.isArray(payload?.dirs)) return;
         setDirs(payload.dirs.filter((dir): dir is string => typeof dir === "string"));
+        setWsl(wslPickerInfoFrom(payload.wsl));
       })
       .catch(() => {
         /* No suggestions is the pre-#1223 state: the path can still be typed. */
@@ -166,5 +186,5 @@ export function useDirectorySuggestions(enabled: boolean) {
     };
   }, [enabled, query]);
   const onQueryChange = (next: string, typed: boolean) => setQuery(typed ? next.trim() : suggestionScope(next));
-  return { dirs, setQuery, onQueryChange };
+  return { dirs, wsl, setQuery, onQueryChange };
 }

@@ -4,7 +4,7 @@ import path from "node:path";
 import { homeDirectory } from "@/lib/platformHome";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { normalizeSuggestionRoots } from "@/lib/projects/directorySuggestions";
-import { configuredProjectRoots, wslContext } from "@/lib/projects/windowsPaths";
+import { windowsDrives } from "@/lib/projects/wslEnvironment";
 import { knownProjectRoots } from "@/lib/scanner/projectDirectories";
 
 /** How many known project roots are folded into anchors; well past the number
@@ -72,22 +72,21 @@ export function defaultProjectsParent(): string {
  * has the most anchors and the least room. The default projects parent keeps its
  * place the same way: `boundedTarget` follows links, so a parent that links out
  * of home passes only because its own resolved form is in this list.
+ *
+ * Under WSL 2 the mounted, readable Windows drives (`/mnt/c`, `/mnt/d`, …)
+ * trail the list and keep their place past the cap too: the picker offers them
+ * as its «Windows drives» group, and a folder on one stays creatable however
+ * many anchors the scanner found. Off WSL there are none.
  */
 export function suggestionRoots(): string[] {
   const anchors: string[] = [];
   for (const root of knownProjectRoots(ANCHOR_SCAN_LIMIT)) anchors.push(anchorForProjectRoot(root));
   for (const entry of projectCurationSnapshot().manualProjects) anchors.push(anchorForProjectRoot(entry.root));
   const parent = defaultProjectsParent();
-  /* Roots the operator named (`DELEGATUS_PROJECT_ROOTS`) are a decision, not a
-     guess, so like home they keep their place past the anchor cap: a folder
-     such as `/mnt/d/projects` stays creatable however many anchors the scanner
-     found. They lead, because they are where this operator keeps projects. */
-  const configured = normalizeSuggestionRoots(configuredProjectRoots(process.env, wslContext()));
-  const reserved = new Set([...configured, parent]);
   return normalizeSuggestionRoots([
-    ...configured,
-    ...normalizeSuggestionRoots(anchors).filter((anchor) => !reserved.has(anchor)).slice(0, SUGGESTION_ROOT_LIMIT - 2),
+    ...normalizeSuggestionRoots(anchors).filter((anchor) => anchor !== parent).slice(0, SUGGESTION_ROOT_LIMIT - 2),
     parent,
     homeRoot(),
+    ...windowsDrives(),
   ]);
 }

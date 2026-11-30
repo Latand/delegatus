@@ -1,120 +1,72 @@
-import fs from "node:fs";
-import path from "node:path";
-
 /**
- * Windows folders for a Viewer that runs inside WSL 2.
+ * Windows paths for a Viewer that runs inside WSL 2. Pure and free of Node
+ * modules, so the create-project picker applies the same rule as the server.
  *
  * Under WSL the Windows drives are mounted at `/mnt/<letter>` (or under the
  * `[automount] root` that `/etc/wsl.conf` names), so `D:\projects\app` is the
  * Linux directory `/mnt/d/projects/app`. An operator copies the Windows form
- * out of Explorer; these helpers turn it into the Linux path the Viewer can
- * read, and read the operator's own project roots (`DELEGATUS_PROJECT_ROOTS`),
- * which may be written in either form.
+ * out of Explorer; this turns it into the Linux path the Viewer can read. The
+ * server tries `wslpath -u` first (`wslEnvironment.ts`) and falls back to this.
  */
 
-type Env = Readonly<Record<string, string | undefined>>;
-
-export interface WslContext {
-  /** Whether the Viewer runs inside WSL. */
-  wsl: boolean;
-  /** Where the Windows drives are mounted, with a trailing slash. */
+/** What a conversion needs to know about the WSL the Viewer runs in. */
+export interface WslPaths {
+  /** Where the Windows drives are mounted, with a trailing slash (`/mnt/`). */
   mountRoot: string;
+  /** `WSL_DISTRO_NAME`: the only distribution whose `\\wsl$\…` share names local files. */
+  distro: string | null;
 }
 
-const DEFAULT_MOUNT_ROOT = "/mnt/";
-
-function readText(filename: string): string {
-  try { return fs.readFileSync(filename, "utf8"); }
-  catch { return ""; }
+/** The Windows drives the server found mounted and readable, for the picker. */
+export interface WslPickerInfo extends WslPaths {
+  drives: readonly string[];
 }
 
-/** The `[automount] root` value of a `wsl.conf` text, normalized with a trailing slash. Pure. */
-export function automountRootFromWslConf(text: string): string {
-  let section = "";
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.replace(/[#;].*$/, "").trim();
-    if (!line) continue;
-    const header = /^\[(.+)\]$/.exec(line);
-    if (header) { section = header[1].trim().toLowerCase(); continue; }
-    if (section !== "automount") continue;
-    const entry = /^root\s*=\s*(.+)$/i.exec(line);
-    if (!entry) continue;
-    const value = entry[1].trim().replace(/^["']|["']$/g, "");
-    if (!path.posix.isAbsolute(value)) return DEFAULT_MOUNT_ROOT;
-    return value.endsWith("/") ? value : `${value}/`;
-  }
-  return DEFAULT_MOUNT_ROOT;
-}
+const DRIVE = /^([A-Za-z]):(?:[\\/](.*))?$/;
+const SHARE = /^[\\/]{2}(?:wsl\$|wsl\.localhost)[\\/]([^\\/]+)(?:[\\/](.*))?$/i;
 
-/** Whether these signals name a WSL kernel or a WSL session. Pure. */
-export function isWslFrom(env: Env, kernelRelease: string, platform: NodeJS.Platform): boolean {
-  if (platform !== "linux") return false;
-  if (env.WSL_DISTRO_NAME?.trim() || env.WSL_INTEROP?.trim()) return true;
-  return /microsoft|wsl/i.test(kernelRelease);
-}
-
-let cachedContext: WslContext | null = null;
-
-/** The running Viewer's WSL context, read once per process. */
-export function wslContext(): WslContext {
-  if (cachedContext) return cachedContext;
-  const wsl = isWslFrom(process.env, readText("/proc/sys/kernel/osrelease"), process.platform);
-  cachedContext = {
-    wsl,
-    mountRoot: wsl ? automountRootFromWslConf(readText("/etc/wsl.conf")) : DEFAULT_MOUNT_ROOT,
-  };
-  return cachedContext;
-}
-
-/** Test seam: forget the cached context. */
-export function resetWslContextForTests(): void {
-  cachedContext = null;
+function linuxTail(rest: string | undefined): string {
+  return (rest ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
 }
 
 /**
- * The Linux form of a Windows path, for a Viewer inside WSL. Pure.
+ * The Linux form of a Windows path, by the manual rule. Pure.
  *
  * - `D:\projects\app` and `D:/projects/app` become `<mountRoot>d/projects/app`.
  * - `\\wsl$\<distro>\srv\repos` and `\\wsl.localhost\<distro>\srv\repos`
- *   become `/srv/repos`: they are this distribution's own files seen from
- *   Windows.
+ *   become `/srv/repos`, and only when `<distro>` is this distribution
+ *   (compared case-insensitively): another distribution's files are not on
+ *   this filesystem, so its share is left as typed.
  *
- * Anything else, and every input outside WSL, is returned unchanged, so a
- * Linux path keeps its meaning and the existing checks still apply to it.
+ * Anything else, and every input without a WSL context, is returned unchanged.
  */
-export function linuxPathFromWindows(input: string, context: WslContext): string {
-  if (!context.wsl) return input;
+export function linuxPathFromWindows(input: string, wsl: WslPaths | null | undefined): string {
+  if (!wsl) return input;
   const value = input.trim();
-  const drive = /^([A-Za-z]):(?:[\\/](.*))?$/.exec(value);
+  const drive = DRIVE.exec(value);
   if (drive) {
-    const rest = (drive[2] ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
-    return `${context.mountRoot}${drive[1].toLowerCase()}${rest ? `/${rest}` : ""}`;
+    const rest = linuxTail(drive[2]);
+    return `${wsl.mountRoot}${drive[1].toLowerCase()}${rest ? `/${rest}` : ""}`;
   }
-  const share = /^[\\/]{2}(?:wsl\$|wsl\.localhost)[\\/][^\\/]+(?:[\\/](.*))?$/i.exec(value);
+  const share = SHARE.exec(value);
   if (share) {
-    const rest = (share[1] ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
-    return `/${rest}`;
+    if (!wsl.distro || share[1].toLowerCase() !== wsl.distro.toLowerCase()) return input;
+    return `/${linuxTail(share[2])}`;
   }
   return input;
 }
 
-/**
- * The operator's own project roots: `DELEGATUS_PROJECT_ROOTS` (legacy
- * `LLV_PROJECT_ROOTS`), a `;`-separated list. Under WSL an entry may be a
- * Windows path. Relative entries and the filesystem root are ignored: `/` as
- * a bound would be the whole machine. Pure.
- */
-export function configuredProjectRoots(env: Env, context: WslContext): string[] {
-  const raw = env.DELEGATUS_PROJECT_ROOTS ?? env.LLV_PROJECT_ROOTS ?? "";
-  const roots: string[] = [];
-  for (const part of raw.split(/[;\n]/)) {
-    const entry = part.trim();
-    if (!entry) continue;
-    const candidate = linuxPathFromWindows(entry, context);
-    if (!path.isAbsolute(candidate)) continue;
-    const normalized = path.resolve(candidate);
-    if (normalized === path.parse(normalized).root) continue;
-    if (!roots.includes(normalized)) roots.push(normalized);
-  }
-  return roots;
+/** A Windows place copied out of Explorer: a drive path with a separator
+    (`D:\projects`, `D:/projects`) or a `\\wsl$\…` / `\\wsl.localhost\…` share. */
+export function isWindowsPlace(query: string): boolean {
+  const trimmed = query.trim();
+  return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\(?:wsl\$|wsl\.localhost)\\/i.test(trimmed);
+}
+
+/** Whether a Linux path sits on a mounted Windows drive (`/mnt/d`, `/mnt/d/x`),
+    where git and bun run much slower than in the WSL filesystem. Pure. */
+export function onWindowsDrive(directory: string, mountRoot: string): boolean {
+  const value = directory.trim();
+  if (!value.startsWith(mountRoot)) return false;
+  return /^[a-z](?:\/|$)/.test(value.slice(mountRoot.length));
 }

@@ -1,59 +1,60 @@
 import { expect, test } from "bun:test";
 
-import {
-  automountRootFromWslConf,
-  configuredProjectRoots,
-  isWslFrom,
-  linuxPathFromWindows,
-  type WslContext,
-} from "./windowsPaths";
+import { isWindowsPlace, linuxPathFromWindows, onWindowsDrive, type WslPaths } from "./windowsPaths";
 
-const WSL: WslContext = { wsl: true, mountRoot: "/mnt/" };
-const LINUX: WslContext = { wsl: false, mountRoot: "/mnt/" };
+const WSL: WslPaths = { mountRoot: "/mnt/", distro: "Ubuntu" };
 
 test("a drive path copied out of Explorer names the mounted drive inside WSL", () => {
-  expect(linuxPathFromWindows("D:\\projects\\RF\\app", WSL)).toBe("/mnt/d/projects/RF/app");
+  expect(linuxPathFromWindows("D:\\projects\\foo", WSL)).toBe("/mnt/d/projects/foo");
+  expect(linuxPathFromWindows("D:/projects/foo", WSL)).toBe("/mnt/d/projects/foo");
   expect(linuxPathFromWindows("d:/projects/app/", WSL)).toBe("/mnt/d/projects/app");
   expect(linuxPathFromWindows("  C:\\  ", WSL)).toBe("/mnt/c");
   expect(linuxPathFromWindows("E:", WSL)).toBe("/mnt/e");
 });
 
 test("a custom automount root moves the drives with it", () => {
-  expect(linuxPathFromWindows("D:\\work", { wsl: true, mountRoot: "/" })).toBe("/d/work");
-  expect(linuxPathFromWindows("D:\\work", { wsl: true, mountRoot: "/win/" })).toBe("/win/d/work");
+  expect(linuxPathFromWindows("D:\\work", { mountRoot: "/", distro: null })).toBe("/d/work");
+  expect(linuxPathFromWindows("D:\\work", { mountRoot: "/win/", distro: null })).toBe("/win/d/work");
 });
 
-test("a \\\\wsl$ share names this distribution's own files", () => {
+test("a \\\\wsl$ or \\\\wsl.localhost share names local files only for this distribution", () => {
   expect(linuxPathFromWindows("\\\\wsl$\\Ubuntu\\srv\\repos\\atlas", WSL)).toBe("/srv/repos/atlas");
-  expect(linuxPathFromWindows("\\\\wsl.localhost\\Ubuntu\\srv\\repos", WSL)).toBe("/srv/repos");
+  expect(linuxPathFromWindows("\\\\wsl.localhost\\ubuntu\\srv\\repos\\", WSL)).toBe("/srv/repos");
+  expect(linuxPathFromWindows("\\\\WSL$\\UBUNTU", WSL)).toBe("/");
+  /* Another distribution's files are not on this filesystem. */
+  expect(linuxPathFromWindows("\\\\wsl$\\Debian\\srv\\repos", WSL)).toBe("\\\\wsl$\\Debian\\srv\\repos");
+  expect(linuxPathFromWindows("\\\\wsl.localhost\\Ubuntu-22.04\\srv", WSL)).toBe("\\\\wsl.localhost\\Ubuntu-22.04\\srv");
+  /* Without a distribution name there is nothing to compare against. */
+  expect(linuxPathFromWindows("\\\\wsl$\\Ubuntu\\srv", { mountRoot: "/mnt/", distro: null })).toBe("\\\\wsl$\\Ubuntu\\srv");
 });
 
-test("Linux paths, relative paths and every input outside WSL are left as typed", () => {
+test("Linux paths, relative paths, other shares and every input outside WSL are left as typed", () => {
   expect(linuxPathFromWindows("/srv/repos/atlas", WSL)).toBe("/srv/repos/atlas");
   expect(linuxPathFromWindows("notes/idea", WSL)).toBe("notes/idea");
+  expect(linuxPathFromWindows("D:projects", WSL)).toBe("D:projects");
   expect(linuxPathFromWindows("\\\\server\\share\\x", WSL)).toBe("\\\\server\\share\\x");
-  expect(linuxPathFromWindows("D:\\projects", LINUX)).toBe("D:\\projects");
+  expect(linuxPathFromWindows("D:\\projects", null)).toBe("D:\\projects");
+  expect(linuxPathFromWindows("\\\\wsl$\\Ubuntu\\srv", undefined)).toBe("\\\\wsl$\\Ubuntu\\srv");
 });
 
-test("WSL is recognized from its session variables or its kernel, and only on Linux", () => {
-  expect(isWslFrom({ WSL_DISTRO_NAME: "Ubuntu" }, "", "linux")).toBe(true);
-  expect(isWslFrom({}, "6.6.87.2-microsoft-standard-WSL2", "linux")).toBe(true);
-  expect(isWslFrom({}, "6.8.0-45-generic", "linux")).toBe(false);
-  expect(isWslFrom({ WSL_DISTRO_NAME: "Ubuntu" }, "", "darwin")).toBe(false);
+test("a Windows place is a drive path with a separator or a WSL share", () => {
+  expect(isWindowsPlace("D:\\projects\\atlas")).toBe(true);
+  expect(isWindowsPlace("d:/projects")).toBe(true);
+  expect(isWindowsPlace("\\\\wsl$\\Ubuntu\\home")).toBe(true);
+  expect(isWindowsPlace("\\\\wsl.localhost\\Ubuntu\\home")).toBe(true);
+  expect(isWindowsPlace("D:")).toBe(false);
+  expect(isWindowsPlace("D:projects")).toBe(false);
+  expect(isWindowsPlace("\\\\server\\share")).toBe(false);
+  expect(isWindowsPlace("/mnt/d")).toBe(false);
 });
 
-test("the automount root is read from wsl.conf, with /mnt/ as the default", () => {
-  expect(automountRootFromWslConf("")).toBe("/mnt/");
-  expect(automountRootFromWslConf("[boot]\nsystemd=true\n[automount]\nroot = /win\n")).toBe("/win/");
-  expect(automountRootFromWslConf("[automount]\nroot = \"/\" # drives at the top\n")).toBe("/");
-  expect(automountRootFromWslConf("[network]\nroot = /elsewhere\n")).toBe("/mnt/");
-  expect(automountRootFromWslConf("[automount]\nroot = relative\n")).toBe("/mnt/");
-});
-
-test("configured project roots take either form and never the whole machine", () => {
-  const env = { DELEGATUS_PROJECT_ROOTS: "D:\\projects; /srv/repos ;relative;/;D:/projects" };
-  expect(configuredProjectRoots(env, WSL)).toEqual(["/mnt/d/projects", "/srv/repos"]);
-  expect(configuredProjectRoots({ LLV_PROJECT_ROOTS: "/srv/repos" }, LINUX)).toEqual(["/srv/repos"]);
-  expect(configuredProjectRoots({ DELEGATUS_PROJECT_ROOTS: "D:\\projects" }, LINUX)).toEqual([]);
-  expect(configuredProjectRoots({}, WSL)).toEqual([]);
+test("only a folder on a mounted drive letter is on a Windows drive", () => {
+  expect(onWindowsDrive("/mnt/d/x", "/mnt/")).toBe(true);
+  expect(onWindowsDrive("/mnt/d", "/mnt/")).toBe(true);
+  expect(onWindowsDrive("/home/user/x", "/mnt/")).toBe(false);
+  expect(onWindowsDrive("/mnt", "/mnt/")).toBe(false);
+  expect(onWindowsDrive("/mnt/wsl/shared", "/mnt/")).toBe(false);
+  expect(onWindowsDrive("/mnt/data", "/mnt/")).toBe(false);
+  expect(onWindowsDrive("/d/x", "/")).toBe(true);
+  expect(onWindowsDrive("/srv/x", "/")).toBe(false);
 });

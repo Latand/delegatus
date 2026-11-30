@@ -9,7 +9,6 @@ import {
   projectIdentityFromRepositoryRoot,
   repositoryRootForPath,
 } from "@/lib/projects/identity";
-import { linuxPathFromWindows, wslContext } from "@/lib/projects/windowsPaths";
 
 /** A project the operator registered by hand, before any session exists in it. */
 export interface ManualProject {
@@ -109,9 +108,7 @@ export function createManualProject(
   if (!displayName) {
     return { ok: false, code: "INVALID_NAME", message: "project name must be 1-80 characters" };
   }
-  /* Under WSL a folder copied out of Explorer (`D:\projects\app`) names the
-     mounted drive; outside WSL the input is left as typed. */
-  const requested = linuxPathFromWindows(root.trim(), wslContext());
+  const requested = root.trim();
   if (!requested) {
     return { ok: false, code: "INVALID_ROOT", message: "root must be a directory path" };
   }
