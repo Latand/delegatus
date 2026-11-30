@@ -33,7 +33,7 @@ for (const handoffOnly of [false, true]) {
     const options = await claudeStructuredHostOptions({ spec: { engine: "claude", command: "claude", windowName: "owner-handoff", cwd: home, launchProfile: profile },
       account: { engine: "claude", accountId: "fixture", kind: "managed", home, transcriptRoot: home, env: { NODE_ENV: "test" } } },
     { env: process.env, host: {} });
-    expect(options.tools).toEqual(handoffOnly ? ["Read"] : undefined);
+    expect(options.ownerRelayHandoffOnly).toBe(handoffOnly ? true : undefined);
   });
 }
 
@@ -47,7 +47,7 @@ for (const handoffOnly of [false, true]) {
     try {
       const entry = registry.readOnlySnapshot().entries["claude:owner-handoff"]!;
       const options = await claudeStartupHostOptions(entry, null, null, process.env);
-      try { expect(options.tools).toEqual(handoffOnly ? ["Read"] : undefined); }
+      try { expect(options.ownerRelayHandoffOnly).toBe(handoffOnly ? true : undefined); }
       finally { options.releaseCleanup?.(); }
     } finally { registry.close(); }
   });
