@@ -401,6 +401,7 @@ export const ownerRateLimitSchema = z.object({ error: z.object({
   retry_after_s: z.number().int().min(1).max(60),
 }) });
 const callId = z.string().regex(/^[A-Za-z0-9_-]{22,64}$/);
+const toolResultCode = z.enum(["not_permitted", "unknown_tool", "quota_exhausted", "too_many_calls", "invalid_arguments", "unavailable"]);
 const toolResultSchema = z.object({
   call_id: callId,
   tool: z.string().max(64),
@@ -411,7 +412,7 @@ const toolResultSchema = z.object({
   delivered: z.boolean(),
   replayed: z.boolean(),
   calls_remaining: z.number().int().min(0).max(16),
-  code: z.enum(["not_permitted", "unknown_tool", "quota_exhausted", "too_many_calls", "invalid_arguments", "unavailable"]).optional(),
+  code: toolResultCode.optional(),
   cursor: callId.optional(),
   audience: z.enum(["admin", "owner"]).optional(),
   retry_after_s: z.number().int().min(1).max(60).optional(),
@@ -420,12 +421,11 @@ const toolResultSchema = z.object({
   expires_at: time.optional(),
 });
 // A settled action error remains definitive even if the service adds a code.
-const actionErrorResultSchema = toolResultSchema.extend({
-  status: z.literal("error"),
-  effect: z.literal("action"),
-  code: z.string().transform(code => code === "insufficient_balance" ? code : "unrecognized_service_code"),
-});
-export const toolCallResultSchema = z.union([toolResultSchema, actionErrorResultSchema]);
+export const toolCallResultSchema = toolResultSchema.extend({
+  code: z.union([toolResultCode, z.string().transform(code => code === "insufficient_balance" ? code : "unrecognized_service_code")]).optional(),
+}).refine(({ code, status, effect }) =>
+  (code !== "insufficient_balance" && code !== "unrecognized_service_code") || (status === "error" && effect === "action"),
+  { path: ["code"], message: "This code requires a settled action error" });
 export const lookupResultSchema = toolResultSchema.extend({
   tools: z.array(toolSchema).max(128).optional(),
   guidance: z.array(z.object({ tools: z.array(z.string().max(64)).max(128), text: boundedString(24000) })).max(128).optional(),
