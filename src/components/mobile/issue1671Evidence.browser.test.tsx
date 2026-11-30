@@ -1,5 +1,6 @@
 import { captureAppConnectForms, ownedBrowserSocketEnvironment, withAppConnectBrowserTemp, captureTaskDueFrames, captureTaskSummaryFrames, taskSummaryResponses } from "@/components/kanban/issue1695BrowserHarness";
 import { staleWorkingResponse } from "@/lib/agent/spawnProjection.fixture";
+import { MOBILE_NAV_STATE_KEY } from "@/components/mobile/mobileNav";
 import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
@@ -3095,13 +3096,14 @@ browserTest("#1978: copy controls stay apart and followed content and released p
 }, 300_000);
 
 /*
- * Two copy icons stacked in one expanded command share a right edge (the
- * command's control ends its meta row, the output's control hangs at the
- * body's own inset), at 390 and at 1280, en and uk, light and dark. Readings
+ * The command's copy follows its last word and the output's control keeps the
+ * body's right inset, so no two copy icons stand in one column; the command's
+ * target rectangle crosses no text outside its own block, at 390 (44 px target,
+ * finger) and at 1280, en and uk, light and dark. Readings
  * go to `evidence/shared-states-and-hints/copy-edge.json`; frames to
  * `.artifacts/shared-states-and-hints-copy/`.
  */
-browserTest("one right edge for the command's copy and the output's copy at 390 and 1280, en and uk", async () => {
+browserTest("the command's copy follows its command and covers no other text at 390 and 1280, en and uk", async () => {
   const out = path.resolve(".artifacts/shared-states-and-hints-copy");
   const evidence = path.resolve("evidence/shared-states-and-hints");
   fs.mkdirSync(out, { recursive: true });
@@ -3141,12 +3143,28 @@ browserTest("one right edge for the command's copy and the output's copy at 390 
           const body = copy?.closest(".bg-sunken") ?? null;
           const result = body?.querySelector(`[aria-label="${outputLabel}"]`) ?? null;
           const right = (element: Element | null) => element ? Math.round(element.getBoundingClientRect().right * 10) / 10 : null;
-          return { command: right(copy ?? null), output: right(result), commandCopies: document.querySelectorAll(`[aria-label="${commandLabel}"]`).length };
+          /* The control's target rectangle crosses no line of text outside the command's own block (its pre). */
+          const own = copy?.closest("pre") ?? null;
+          const target = copy?.getBoundingClientRect();
+          const covered: string[] = [];
+          if (body && own && target) {
+            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+              if (own.contains(node) || !(node.textContent ?? "").trim()) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              for (const line of range.getClientRects()) {
+                if (line.width > 0 && line.height > 0 && line.left < target.right && target.left < line.right && line.top < target.bottom && target.top < line.bottom) { covered.push((node.textContent ?? "").trim().slice(0, 24)); break; }
+              }
+            }
+          }
+          return { command: right(copy ?? null), output: right(result), commandCopies: document.querySelectorAll(`[aria-label="${commandLabel}"]`).length, covered, target: target ? [Math.round(target.width), Math.round(target.height)] : null };
         }, { command, output });
         readings[key] = reading;
         if (reading.commandCopies !== 1) failures.push(`${key}: ${reading.commandCopies} command copy controls, not one`);
+        if (reading.covered.length) failures.push(`${key}: the command's copy target covers text outside its command: ${reading.covered.join(" | ")}`);
         if (reading.command === null || reading.output === null) failures.push(`${key}: a copy control is missing ${JSON.stringify(reading)}`);
-        else if (Math.abs(reading.command - reading.output) > 1) failures.push(`${key}: the command's copy ends at ${reading.command}, the output's at ${reading.output}`);
+        else if (Math.abs(reading.command - reading.output) <= 1) failures.push(`${key}: the command's copy and the output's share a right edge (${reading.command}), one column of two copy icons`);
         await page.locator(`[aria-label="${command}"]`).locator("xpath=ancestor::*[contains(@class,'bg-sunken')][1]").screenshot({ path: path.join(out, `${key}.png`) });
         if (pageErrors.length) failures.push(`${key}: page errors ${pageErrors.join(" | ")}`);
         await page.close();
@@ -11007,6 +11025,15 @@ describe("short questionnaire rendered evidence", () => {
             expect(reading.optionHeight).toBeGreaterThanOrEqual(44);
             expect(reading.heightExcess).toBeLessThanOrEqual(1);
             expect(reading.markLetters).toBe(0);
+            /* A one-line option is centred in its row; a wrapped one starts at the top (10 px to the first line), and the mark and the pill stay level with the first line. */
+            for (const row of reading.alignment) {
+              if (row.lines === 1) expect(Math.abs(row.textOffset), `${row.option} centred`).toBeLessThanOrEqual(1.5);
+              else expect(row.above, `${row.option} wrapped starts at the top`).toBeLessThanOrEqual(10.5);
+              expect(Math.abs(row.markOffset), `${row.option} mark`).toBeLessThanOrEqual(1.5);
+              if (row.pillOffset !== null) expect(Math.abs(row.pillOffset), `${row.option} pill`).toBeLessThanOrEqual(1.5);
+            }
+            if (taskId === "t-disk") expect(reading.alignment.some(row => row.lines > 1)).toBe(true);
+            if (taskId === "t-search") expect(reading.alignment.some(row => row.lines === 1)).toBe(true);
             if (reading.stageWidth === null) expect(reading.title).toContain(lang === "uk" ? "Питання" : "Questions");
             for (const mark of reading.marks) expect(mark.multiple ? mark.radius < mark.width / 2 : mark.radius >= mark.width / 2).toBe(true);
             expect(reading.marks.some(m => !m.multiple) || taskId === "t-links").toBe(true);
@@ -16014,4 +16041,182 @@ describe("secure secret input slice 2", () => {
       await captureSecretRequestOutcomes(browser, `${out}-outcomes`, true);
     } finally { await browser.close(); sockets.close(); }
   }, 600_000);
+});
+
+describe("a closed conversation does not come back through Forward or a reload on the phone", () => {
+  /* Where the tab stands in its history, and the settled end state a close
+     leaves: the entry's place, no conversation in its stack or address, no sheet. */
+  type NavigationWindow = { navigation: { currentEntry: { index: number } } };
+  const historyIndex = (page: Page) => page.evaluate(() => (window as unknown as NavigationWindow).navigation.currentEntry.index);
+  const settledClosedAt = (page: Page, index: number) => page.waitForFunction(({ want, key }) => {
+    const entry = (history.state as Record<string, { stack: Array<{ kind: string }>; sheet: string | null }> | null)?.[key];
+    return (window as unknown as NavigationWindow).navigation.currentEntry.index === want
+      && !!entry && !entry.sheet && !entry.stack.some((screen) => screen.kind === "chat")
+      && !location.hash.includes("#c=")
+      && !document.querySelector('[data-testid="mobile-chat-shell"], [data-mobile2-go="board"]');
+  }, { want: index, key: MOBILE_NAV_STATE_KEY }, { timeout: 15_000 });
+  const settledOpenAt = (page: Page, index: number) => page.waitForFunction((want) => (window as unknown as NavigationWindow).navigation.currentEntry.index === want && location.hash.includes("#c=") && !document.querySelector('[data-mobile2-go="board"]'), index, { timeout: 15_000 });
+  browserTest("‹ then Forward then F5 leaves the conversation closed at 390x844 (en and uk, light and dark)", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "phone-close-forward");
+    fs.mkdirSync(out, { recursive: true });
+    const { base, stop } = await serveFixture();
+    const browser = await launchChromium();
+    const sequences: Record<string, string[]> = {};
+    try {
+      for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${locale}-${scheme}`;
+        const { page, context, pageErrors } = await openFixture(browser, `${base}/#p=atlas`, { width: 390, height: 844 }, scheme, locale, "reduce", true);
+        const urls: string[] = [];
+        const hash = async (label: string) => { urls.push(`${label}: ${await page.evaluate(() => location.hash)}`); console.log(`[url ${tag}] ${urls.at(-1)}`); };
+        try {
+          await page.locator('[data-phone-kanban-tab="inbox"]').click();
+          const row = page.locator(`[data-phone-card-agent="${RUNNING_PATH}"]`);
+          await row.waitFor();
+          await hash("board");
+          const stand = await historyIndex(page);
+          await row.click();
+          await page.locator('[data-testid="mobile-chat-shell"]').waitFor();
+          await hash("conversation open");
+          expect(urls.at(-1)).toContain("#c=");
+          await page.screenshot({ path: path.join(out, `${tag}-open.png`) });
+          await page.locator("[data-mobile2-back]").click();
+          await settledClosedAt(page, stand);
+          await hash("‹ closed it");
+          expect(urls.at(-1)).not.toContain("#c=");
+          await page.screenshot({ path: path.join(out, `${tag}-closed.png`) });
+          await page.goForward();
+          await settledClosedAt(page, stand + 1);
+          await hash("Forward");
+          expect(urls.at(-1)).not.toContain("#c=");
+          expect(await page.locator('[data-testid="mobile-chat-shell"]').count()).toBe(0);
+          await page.reload();
+          await page.locator('[data-phone-kanban-tab="inbox"]').waitFor();
+          await settledClosedAt(page, stand + 1);
+          await hash("F5");
+          expect(urls.at(-1)).not.toContain("#c=");
+          expect(await page.locator('[data-testid="mobile-chat-shell"]').count()).toBe(0);
+          await page.screenshot({ path: path.join(out, `${tag}-reloaded.png`) });
+          expect(pageErrors).toEqual([]);
+          sequences[tag] = urls;
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "url-sequence.json"), JSON.stringify(sequences, null, 2) + "\n");
+    } finally { await browser.close(); stop(); }
+  }, 240_000);
+
+  browserTest("the switch sheet's Board control, then Forward twice and F5, leaves the conversation closed from the board and from a task at 390x844 (en and uk, light and dark)", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "phone-close-from-sheet");
+    fs.mkdirSync(out, { recursive: true });
+    const { base, stop } = await serveFixture();
+    const browser = await launchChromium();
+    const sequences: Record<string, string[]> = {};
+    try {
+      for (const origin of ["board", "task"] as const) for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${origin}-${locale}-${scheme}`;
+        const { page, context, pageErrors } = await openFixture(browser, `${base}/${origin === "task" ? "?kanban=1" : ""}#p=atlas`, { width: 390, height: 844 }, scheme, locale, "reduce", true);
+        const urls: string[] = [];
+        const hash = async (label: string) => { urls.push(`${label}: ${await page.evaluate(() => location.hash)}`); console.log(`[url ${tag}] ${urls.at(-1)}`); };
+        const closed = async (label: string) => {
+          await hash(label);
+          expect(urls.at(-1)).not.toContain("#c=");
+          expect(await page.locator('[data-testid="mobile-chat-shell"]').count()).toBe(0);
+          expect(await page.locator('[data-mobile2-go="board"]').count()).toBe(0);
+        };
+        let stand = -1;
+        try {
+          if (origin === "task") {
+            await page.locator('[data-phone-card="task:t-long"]').waitFor();
+            await page.locator('[data-phone-card="task:t-long"]').click();
+            await page.waitForSelector('[data-mobile2-task="t-long"] [data-phone-task-body="t-long"]', { timeout: 10_000 });
+            stand = await historyIndex(page);
+            await page.locator("[data-phone-task-agent] button").first().click();
+          } else {
+            await page.locator('[data-phone-kanban-tab="inbox"]').click();
+            const row = page.locator(`[data-phone-card-agent="${RUNNING_PATH}"]`);
+            await row.waitFor();
+            stand = await historyIndex(page);
+            await row.click();
+          }
+          await page.locator('[data-testid="mobile-chat-shell"]').waitFor();
+          await hash("conversation open");
+          expect(urls.at(-1)).toContain("#c=");
+          await page.locator('[data-mobile2-open="switch"]').click();
+          await page.locator('[data-mobile2-go="board"]').waitFor();
+          await page.screenshot({ path: path.join(out, `${tag}-sheet.png`) });
+          await page.locator('[data-mobile2-go="board"]').click();
+          await settledClosedAt(page, stand);
+          await closed("Board closed it");
+          await page.goForward();
+          await settledClosedAt(page, stand + 1);
+          await closed("Forward");
+          await page.goForward();
+          await settledClosedAt(page, stand + 2);
+          await closed("Forward again");
+          await page.reload();
+          await settledClosedAt(page, stand + 2);
+          await closed("F5");
+          await page.screenshot({ path: path.join(out, `${tag}-reloaded.png`) });
+          expect(pageErrors).toEqual([]);
+          sequences[tag] = urls;
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "url-sequence.json"), JSON.stringify(sequences, null, 2) + "\n");
+    } finally { await browser.close(); stop(); }
+  }, 360_000);
+
+  browserTest("a switch sheet closed by its scrim before the ‹, then Forward twice and F5, leaves the conversation closed at 390x844 (en and uk, light and dark)", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "phone-close-after-scrim");
+    fs.mkdirSync(out, { recursive: true });
+    const { base, stop } = await serveFixture();
+    const browser = await launchChromium();
+    const sequences: Record<string, string[]> = {};
+    try {
+      for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${locale}-${scheme}`;
+        const { page, context, pageErrors } = await openFixture(browser, `${base}/#p=atlas`, { width: 390, height: 844 }, scheme, locale, "reduce", true);
+        const urls: string[] = [];
+        const hash = async (label: string) => { urls.push(`${label}: ${await page.evaluate(() => location.hash)}`); console.log(`[url ${tag}] ${urls.at(-1)}`); };
+        const closed = async (label: string) => {
+          await hash(label);
+          expect(urls.at(-1)).not.toContain("#c=");
+          expect(await page.locator('[data-testid="mobile-chat-shell"]').count()).toBe(0);
+          expect(await page.locator('[data-mobile2-go="board"]').count()).toBe(0);
+        };
+        try {
+          await page.locator('[data-phone-kanban-tab="inbox"]').click();
+          const row = page.locator(`[data-phone-card-agent="${RUNNING_PATH}"]`);
+          await row.waitFor();
+          const stand = await historyIndex(page);
+          await row.click();
+          await page.locator('[data-testid="mobile-chat-shell"]').waitFor();
+          await hash("conversation open");
+          expect(urls.at(-1)).toContain("#c=");
+          await page.locator('[data-mobile2-open="switch"]').click();
+          await page.locator('[data-mobile2-go="board"]').waitFor();
+          await page.screenshot({ path: path.join(out, `${tag}-sheet.png`) });
+          await page.locator("[data-mobile2-scrim]").click({ position: { x: 195, y: 40 } });
+          await page.locator('[data-mobile2-go="board"]').waitFor({ state: "detached" });
+          await settledOpenAt(page, stand + 1);
+          await hash("scrim closed the sheet");
+          expect(urls.at(-1)).toContain("#c=");
+          await page.locator("[data-mobile2-back]").click();
+          await settledClosedAt(page, stand);
+          await closed("‹ closed the conversation");
+          await page.goForward();
+          await settledClosedAt(page, stand + 1);
+          await closed("Forward");
+          await page.goForward();
+          await settledClosedAt(page, stand + 2);
+          await closed("Forward again");
+          await page.reload();
+          await settledClosedAt(page, stand + 2);
+          await closed("F5");
+          await page.screenshot({ path: path.join(out, `${tag}-reloaded.png`) });
+          expect(pageErrors).toEqual([]);
+          sequences[tag] = urls;
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "url-sequence.json"), JSON.stringify(sequences, null, 2) + "\n");
+    } finally { await browser.close(); stop(); }
+  }, 240_000);
 });

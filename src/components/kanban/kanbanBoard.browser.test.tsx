@@ -15,6 +15,7 @@ import type { Browser, LaunchOptions, Locator, Page } from "playwright-core";
 
 import { stubVoiceDevices } from "@/test-helpers/voiceDevicesStub";
 import { translate } from "@/lib/i18n";
+import { PROGRAM_IDS } from "@/components/onboarding/ProgramRowParts";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 import { stopFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { en } from "@/lib/i18n/en";
@@ -32,7 +33,7 @@ import { CONTROL_SELECTOR, LANE_HEIGHTS, NARROW_LANE_WIDTHS } from "@/lib/voiceC
 import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "@/lib/voiceCompanion/scenarios";
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
-import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype } from "./issue1695BrowserHarness";
+import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype } from "./issue1695BrowserHarness";
 import { kanbanLayoutMode } from "./KanbanBoard";
 import { ORCHESTRATOR_BURST_LIMIT, ORCHESTRATOR_WIRE_FADE_MS, ORCHESTRATOR_WIRE_HOLD_MS } from "./orchestratorArrows";
 import { WIRE_RIDE_ID } from "./orchestratorWires";
@@ -38447,6 +38448,15 @@ describe("short questionnaire rendered evidence", () => {
             expect(reading.optionHeight).toBeGreaterThanOrEqual(44);
             expect(reading.heightExcess).toBeLessThanOrEqual(1);
             expect(reading.markLetters).toBe(0);
+            /* A one-line option is centred in its row; a wrapped one starts at the top (10 px to the first line), and the mark and the pill stay level with the first line. */
+            for (const row of reading.alignment) {
+              if (row.lines === 1) expect(Math.abs(row.textOffset), `${row.option} centred`).toBeLessThanOrEqual(1.5);
+              else expect(row.above, `${row.option} wrapped starts at the top`).toBeLessThanOrEqual(10.5);
+              expect(Math.abs(row.markOffset), `${row.option} mark`).toBeLessThanOrEqual(1.5);
+              if (row.pillOffset !== null) expect(Math.abs(row.pillOffset), `${row.option} pill`).toBeLessThanOrEqual(1.5);
+            }
+            if (taskId === "t-disk") expect(reading.alignment.some(row => row.lines > 1)).toBe(true);
+            if (taskId === "t-search") expect(reading.alignment.some(row => row.lines === 1)).toBe(true);
             if (reading.stageWidth === null) expect(reading.title).toContain(lang === "uk" ? "Питання" : "Questions");
             for (const mark of reading.marks) expect(mark.multiple ? mark.radius < mark.width / 2 : mark.radius >= mark.width / 2).toBe(true);
             expect(reading.marks.some(m => !m.multiple) || taskId === "t-links").toBe(true);
@@ -38607,6 +38617,20 @@ describe("operator decision forms: the «Рішення» column beside the seat
     } finally { await browser.close(); server.stop(); }
   }, 300_000);
 
+  /* Each row of the open card (option, «Інше», skip) keeps its first line, its mark and its pill on the row's middle; a wrapped row starts at the top. */
+  const expectCardAligned = async (page: Page, scope: string, label: string) => {
+    const rows = await capturePrototypeAlignment(page, `${scope} [data-decision-card="open"]`);
+    expect(rows.length, `${label} rows`).toBeGreaterThan(0);
+    for (const row of rows) {
+      if (row.lines === 1) expect(Math.abs(row.textOffset), `${label} ${row.option} centred`).toBeLessThanOrEqual(1.5);
+      else expect(row.above, `${label} ${row.option} wrapped starts at the top`).toBeLessThanOrEqual(row.padding + 4.5);
+      expect(Math.abs(row.markOffset), `${label} ${row.option} mark`).toBeLessThanOrEqual(1.5);
+      if (row.pillOffset !== null) expect(Math.abs(row.pillOffset), `${label} ${row.option} pill`).toBeLessThanOrEqual(1.5);
+    }
+    expect(rows.some(row => row.lines === 1), `${label} has a one-line row`).toBe(true);
+    return rows;
+  };
+
   /* What one frame reads of the open form and the page around it. */
   const readForm = (page: Page, scope: string) => page.evaluate((root) => {
     const within = document.querySelector<HTMLElement>(root);
@@ -38657,6 +38681,7 @@ describe("operator decision forms: the «Рішення» column beside the seat
             await page.waitForTimeout(600);
             const lane = await readForm(page, "[data-decision-column]");
             readings[`${label}-proto`] = lane;
+            readings[`${label}-proto-alignment`] = await expectCardAligned(page, "[data-decision-column]", label);
             await page.screenshot({ path: path.join(OUT, `${label}-proto.png`) });
             if (lane.review !== LANE_ROUND || lane.thumbs.length !== 2 || lane.thumbsOverlap || lane.thumbs.some((thumb) => thumb.w !== 150 || thumb.h !== 90)) fail(`the lane's round reads ${JSON.stringify(lane)}`);
             if (lane.tabCount !== "3" || lane.rows !== 2 || !lane.sendReachable || lane.minOptionHeight < 36 || lane.titleCut || lane.horizontalOverflow) fail(`the column reads ${JSON.stringify(lane)}`);
@@ -38667,6 +38692,7 @@ describe("operator decision forms: the «Рішення» column beside the seat
             await page.waitForSelector(`[data-decision-card="open"][data-decision-review="${SEAT_ASK}"]`);
             const seat = await readForm(page, "[data-decision-column]");
             readings[`${label}-open`] = seat;
+            readings[`${label}-open-alignment`] = await expectCardAligned(page, "[data-decision-column]", label);
             await page.screenshot({ path: path.join(OUT, `${label}-open.png`) });
             if (!seat.sendReachable || seat.minOptionHeight < 36 || seat.titleCut || seat.horizontalOverflow) fail(`the seat's question reads ${JSON.stringify(seat)}`);
             const recommended = await page.locator(`[data-decision-review="${SEAT_ASK}"] [aria-checked="true"]`).count();
@@ -38750,6 +38776,7 @@ describe("operator decision forms: the «Рішення» column beside the seat
             const sheet = await readForm(page, '[data-mobile2-sheet="decisions"]');
             const tabs = await page.locator('[data-mobile2-sheet="decisions"] [data-decision-tab]').count();
             readings[`${label}-sheet`] = { ...sheet, tabs };
+            readings[`${label}-sheet-alignment`] = await expectCardAligned(page, '[data-mobile2-sheet="decisions"]', label);
             await page.screenshot({ path: path.join(OUT, `${label}-sheet.png`) });
             if (tabs !== 2 || sheet.review !== LANE_ROUND || sheet.thumbs.length !== 2 || !sheet.sendReachable || sheet.minOptionHeight < 44 || sheet.titleCut || sheet.horizontalOverflow || sheet.thumbsOverlap) fail(`the sheet reads ${JSON.stringify({ ...sheet, tabs })}`);
             await page.locator('[data-mobile2-sheet="decisions"] [data-decision-tab="reports"]').click();
@@ -46656,15 +46683,16 @@ describe("installer guide: old state, project search, newcomer clarity", () => {
           await page.waitForSelector("[data-kanban-board], [data-mobile-shell], main");
           await page.evaluate(() => window.dispatchEvent(new CustomEvent("llv:open-onboarding", { detail: { mode: "guide", step: "engines" } })));
           await page.waitForSelector("[data-onboarding-legacy-state]");
-          await page.waitForSelector("[data-onboarding-claude-signin]");
+          /* The Accounts step: Claude Code's row with its state in words (the second sign-in is said by its dot, read in the first-run block). */
+          await page.waitForSelector('[data-onboarding-programs] > [data-onboarding-engine="claude"] [data-onboarding-engine-header]');
           const notice = page.locator("[data-onboarding-legacy-state]");
           const reading: Record<string, unknown> = { at };
           reading.notice = await notice.locator("p").first().innerText();
-          reading.claudeSignin = await text("[data-onboarding-claude-signin]");
+          reading.claudeState = await text('[data-onboarding-programs] > [data-onboarding-engine="claude"] [data-onboarding-engine-header]');
           if (reading.notice !== translate(lang, "onboarding.legacy.notice")) failures.push(`${at}: notice reads ${reading.notice}`);
-          if (reading.claudeSignin !== translate(lang, "onboarding.engines.isolatedSignin")) failures.push(`${at}: Claude line reads ${reading.claudeSignin}`);
+          if (!String(reading.claudeState).trim()) failures.push(`${at}: Claude Code's row has no state in words`);
           await frame("engines-notice", ["[data-onboarding-legacy-state]"]);
-          await frame("engines-claude", ["[data-onboarding-claude-signin]"]);
+          await frame("engines-claude", ['[data-onboarding-programs] > [data-onboarding-engine="claude"] [data-onboarding-engine-header]']);
           await notice.locator("button").click();
           reading.cleanStartExpanded = await notice.locator("button").getAttribute("aria-expanded");
           reading.cleanStartLabel = await notice.locator("button").innerText();
@@ -46759,11 +46787,21 @@ describe("first-run guide: variant 1 on the real components", () => {
   /* One frame set per state: the fixture's `firstrun` token, the surface it draws and the lines that define it. */
   type Spec = { token: string; label: Record<Lang, string>; bot?: "none" | "fallback"; narrowOnly?: boolean; phoneOnly?: boolean };
   const SPECS: Spec[] = [
-    { token: "engines-both", label: { en: "Engines · both connected", uk: "Рушії · обидва підключені" } },
-    { token: "engines-claude-only", label: { en: "Engines · Claude only, Codex not installed", uk: "Рушії · лише Claude, Codex не встановлено" } },
-    { token: "engines-codex-only", label: { en: "Engines · Codex only, Claude signed out", uk: "Рушії · лише Codex, Claude без входу" } },
-    { token: "engines-signed-out", label: { en: "Engines · both installed, signed out", uk: "Рушії · обидва встановлені, без входу" } },
-    { token: "engines-no-cli", label: { en: "Engines · no agent CLI", uk: "Рушії · жодного CLI" } },
+    /* Onboarding v2, slice 2 (docs/design/onboarding-v2.md §12.3). The step keeps its stored id `engines` and reads
+       Accounts: one row per program. These five are the rows by what is installed and signed in. */
+    { token: "engines-both", label: { en: "Accounts · every program signed in, one account each", uk: "Акаунти · у кожній програмі вхід виконано, по одному акаунту" } },
+    { token: "engines-claude-only", label: { en: "Accounts · Claude Code signed in, Codex and Antigravity not installed", uk: "Акаунти · у Claude Code вхід виконано, Codex і Antigravity не встановлено" } },
+    { token: "engines-codex-only", label: { en: "Accounts · Codex signed in, Claude Code signed out", uk: "Акаунти · у Codex вхід виконано, Claude Code без входу" } },
+    { token: "engines-signed-out", label: { en: "Accounts · all four installed, nobody signed in", uk: "Акаунти · усі чотири встановлено, входу немає ніде" } },
+    { token: "engines-no-cli", label: { en: "Accounts · nothing installed: a command to copy on each row", uk: "Акаунти · нічого не встановлено: команда для копіювання в кожному рядку" } },
+    { token: "accounts-signing-in", label: { en: "Accounts · signing in: Claude Code awaits its code, Codex shows its device code", uk: "Акаунти · триває вхід: Claude Code чекає код, Codex показує код пристрою" } },
+    { token: "accounts-several", label: { en: "Accounts · several accounts: one low on its limit, one waiting for a sign-in", uk: "Акаунти · кілька акаунтів: в одного мало ліміту, один чекає входу" } },
+    { token: "accounts-terminal", label: { en: "Accounts · Antigravity and Copilot signed out, each in its own terminal", uk: "Акаунти · Antigravity і Copilot без входу, кожен у своєму терміналі" } },
+    { token: "accounts-windows", label: { en: "Accounts · a Windows host: PowerShell lines, and Codex needs WSL 2", uk: "Акаунти · Windows: рядки для PowerShell, а Codex потребує WSL 2" } },
+    /* The welcome: the cover of a guide that opened by itself with no step settled, by what the computer has. */
+    { token: "welcome-found", label: { en: "Welcome · an account found", uk: "Привітання · акаунт знайдено" } },
+    { token: "welcome-signed-out", label: { en: "Welcome · programs installed, nobody signed in", uk: "Привітання · програми встановлено, входу немає" } },
+    { token: "welcome-nothing", label: { en: "Welcome · no agent program installed", uk: "Привітання · жодної програми-агента не встановлено" } },
     { token: "orchestrator-one-press", label: { en: "Orchestrator · one press, both engines", uk: "Оркестратор · одне натискання, обидва рушії" } },
     { token: "orchestrator-claude-only", label: { en: "Orchestrator · Claude only", uk: "Оркестратор · лише Claude" } },
     { token: "orchestrator-codex-only", label: { en: "Orchestrator · Codex only", uk: "Оркестратор · лише Codex" } },
@@ -46786,19 +46824,35 @@ describe("first-run guide: variant 1 on the real components", () => {
     { token: "settings-memory-before", label: { en: "Settings · Delegatus memory, no orchestrator", uk: "Налаштування · пам’ять Delegatus, без оркестратора" } },
     { token: "settings-memory-after", label: { en: "Settings · Delegatus memory, orchestrator exists", uk: "Налаштування · пам’ять Delegatus, оркестратор є" } },
   ];
+  /* What the fixture's check learned of each installed program (`FIRST_RUN_INSTALLS`): the version and path its popover names. */
+  const FIRST_RUN_INSTALLED: Record<string, { version: string; path: string }> = {
+    claude: { version: "2.1.4", path: "~/.local/bin/claude" },
+    codex: { version: "0.170.0", path: "~/.npm-global/bin/codex" },
+    antigravity: { version: "1.5.17", path: "~/.local/bin/agy" },
+    copilot: { version: "1.0.87", path: "~/.bun/bin/copilot" },
+  };
+  /* The two ways the guide names the computer its commands run on (design §12.3, "This computer"). */
+  const MACHINE: Record<Lang, { here: string; host: string }> = {
+    en: { here: "on this computer", host: "on the computer running Delegatus" },
+    uk: { here: "на цьому комп’ютері", host: "на комп’ютері, де працює Delegatus" },
+  };
   /* The states of onboarding v2, slice 1. */
   const SLICE_1 = (token: string) => token.startsWith("first-visit") || token === "orchestrator-no-engine";
+  /* The states of slice 2: the Accounts rows and the welcome. */
+  const ROWS = (token: string) => token.startsWith("engines-") || token.startsWith("accounts-");
+  const WELCOME = (token: string) => token.startsWith("welcome-");
+  const SLICE_2 = (token: string) => ROWS(token) || WELCOME(token);
   /* The named widths in both languages and themes; 645 and 900 stand between them, in English and Ukrainian, light.
-     860 is the first width of the guide's desktop layout, drawn for the slice 1 states. */
+     860 is the first width of the guide's desktop layout, a named width too, drawn for the states of slices 1 and 2. */
   const WIDTHS: Array<{ width: number; themes: Array<"light" | "dark">; tokens?: (token: string) => boolean }> = [
     { width: 1440, themes: ["light", "dark"] },
     { width: 390, themes: ["light", "dark"] },
     { width: 900, themes: ["light"] },
     { width: 645, themes: ["light"] },
-    { width: 860, themes: ["light"], tokens: SLICE_1 },
+    { width: 860, themes: ["light", "dark"], tokens: (token) => SLICE_1(token) || SLICE_2(token) },
   ];
   /* Names, product words and code a Ukrainian line may keep in Latin letters. */
-  const LATIN = /^(?:Claude|Code|Codex|Copilot|GitHub|Delegatus|Telegram|Opus|GPT-6\.1-Sol|Sol|README|CLI|CSV|API|Max|Pro|atlas|atlas-api|src\/billing|curl|fsSL|https|bash|sh|install\.sh|claude\.ai|chatgpt\.com|codex|Account|A|B|Report|Bot|Team|Reports|OpenCode|Go|Messages|repo|uk|en|low|medium|high|xhigh|BotFather|team-reports|id|delegatus\.org)$/;
+  const LATIN = /^(?:Claude|Code|Codex|Copilot|GitHub|Delegatus|Telegram|Opus|GPT-6\.1-Sol|Sol|README|CLI|CSV|API|Max|Pro|atlas|atlas-api|src\/billing|curl|fsSL|https|bash|sh|install\.sh|claude\.ai|chatgpt\.com|codex|Account|A|B|Report|Bot|Team|Reports|OpenCode|Go|Messages|repo|uk|en|low|medium|high|xhigh|BotFather|team-reports|id|delegatus\.org|Antigravity|Google|OAuth|AI|agy|copilot|PowerShell|Windows|WSL|PATH|H|Plus|QK7P-M2XD|irm|iex|install\.ps1|antigravity\.google|claude\.ai\/oauth)$/;
 
   /* What one frame reads of the lines that define it, in the page. */
   const MEASURE = (args: { defining: string[] }) => {
@@ -47055,19 +47109,188 @@ describe("first-run guide: variant 1 on the real components", () => {
     };
   };
 
+  /* The program rows of the Accounts step, or of the welcome: which programs they are, every button the guide shows,
+     and what is wrong with a row. A row carries one status dot and its state in words; an account under it carries one
+     dot, and words beside any dot that is not green. A dot stands before its words, on their line. Under a finger
+     every control is a 44 px target. Every row leads with a mark of one size in one column; no words in a row are set
+     under 12 px, a sign-in block's among them; an empty field shows its whole placeholder; and the readings say how
+     often the step names "Check again" and by which words the guide names the computer. */
+  const PROGRAM_ROWS = (args: { coarse: boolean; recheck: string; here: string; host: string }) => {
+    const out = {
+      programs: [] as string[], problems: [] as string[], buttons: [] as Array<{ text: string; filled: boolean; inRow: boolean }>, states: [] as string[],
+      marks: [] as string[], smallest: null as number | null, placeholders: [] as Array<{ text: string; needs: number; has: number }>,
+      recheckNamed: { step: 0, rows: 0 }, machine: { here: false, host: false },
+    };
+    const dialog = document.querySelector("[data-onboarding-dialog]");
+    if (!dialog) { out.problems.push("the guide is not open"); return out; }
+    const rows = [...dialog.querySelectorAll<HTMLElement>("[data-onboarding-programs] > li")];
+    out.programs = rows.map((row) => row.getAttribute("data-onboarding-engine") ?? "");
+    out.buttons = [...dialog.querySelectorAll<HTMLElement>("button")].filter((button) => button.getClientRects().length && !button.hasAttribute("data-settings-dot"))
+      .map((button) => ({ text: (button.textContent ?? "").trim(), filled: /(^|\s)bg-brand(\s|$)/.test(button.className), inRow: Boolean(button.closest("[data-onboarding-programs] > li")) }));
+    const firstLine = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].find((rect) => rect.width > 0.5 && rect.height > 0.5) ?? null; };
+    const leads = (dot: HTMLElement, words: Element | null, who: string) => {
+      const glyph = dot.firstElementChild?.getBoundingClientRect();
+      const line = words ? firstLine(words) : null;
+      if (!glyph || !line) { out.problems.push(`${who}: the dot or its words are not drawn`); return; }
+      if (glyph.right > line.left + 0.5) out.problems.push(`${who}: the dot ends at ${Math.round(glyph.right)}px, after its words start at ${Math.round(line.left)}px`);
+      const middle = (glyph.top + glyph.bottom) / 2;
+      if (middle < line.top || middle > line.bottom) out.problems.push(`${who}: the dot is off its words' line`);
+    };
+    for (const row of rows) {
+      const name = row.getAttribute("data-onboarding-engine") ?? "";
+      const words = row.querySelector<HTMLElement>("[data-onboarding-engine-header]");
+      out.states.push(`${name}=${row.getAttribute("data-engine-state") ?? ""}: ${words?.textContent ?? ""}`);
+      const own = [...row.querySelectorAll<HTMLElement>("[data-settings-dot]")].filter((dot) => !dot.closest("[data-onboarding-account]"));
+      if (own.length !== 1) out.problems.push(`${name}: ${own.length} status dots on the row`);
+      if (!words?.textContent?.trim()) out.problems.push(`${name}: the row's state is not in words`);
+      if (own[0]) leads(own[0], words, name);
+      for (const account of row.querySelectorAll<HTMLElement>("[data-onboarding-account]")) {
+        const who = `${name}, account ${account.getAttribute("data-onboarding-account")}`;
+        const dots = [...account.querySelectorAll<HTMLElement>("[data-settings-dot]")];
+        if (dots.length !== 1) { out.problems.push(`${who}: ${dots.length} status dots`); continue; }
+        leads(dots[0]!, account.querySelector("[data-settings-row-label]"), who);
+        if (dots[0]!.getAttribute("data-settings-dot") !== "ok" && !account.querySelector("[data-onboarding-account-words]")?.textContent?.trim()) out.problems.push(`${who}: a dot that is not green has no words beside it`);
+      }
+    }
+    if (args.coarse) for (const control of dialog.querySelectorAll<HTMLElement>("[data-onboarding-body] button, [data-onboarding-body] a[href], [data-onboarding-body] input, [data-onboarding-body] select, footer button")) {
+      const box = control.getBoundingClientRect();
+      if (box.width && box.height && Math.min(box.width, box.height) < 43.5) out.problems.push(`a target under 44 px: «${(control.textContent || control.getAttribute("aria-label") || control.getAttribute("placeholder") || "").trim().slice(0, 30)}» ${Math.round(box.width)}×${Math.round(box.height)}`);
+    }
+    /* The mark column: every row draws a mark, all of one size, all starting at one edge. */
+    const marks = rows.map((row) => {
+      const mark = row.querySelector<HTMLElement>("[data-engine-mark]");
+      const drawn = mark?.querySelector("svg")?.getBoundingClientRect();
+      const box = mark?.getBoundingClientRect();
+      return { name: row.getAttribute("data-onboarding-engine") ?? "", box: box && drawn && drawn.width > 1 && drawn.height > 1 ? box : null };
+    });
+    out.marks = marks.map((mark) => mark.box ? `${mark.name}: ${Math.round(mark.box.width)}×${Math.round(mark.box.height)} at ${Math.round(mark.box.left * 10) / 10}` : `${mark.name}: none`);
+    for (const mark of marks) {
+      if (!mark.box) { out.problems.push(`${mark.name}: the row draws no mark`); continue; }
+      const first = marks.find((other) => other.box)!.box!;
+      if (Math.abs(mark.box.left - first.left) > 0.5 || Math.abs(mark.box.width - first.width) > 0.5 || Math.abs(mark.box.height - first.height) > 0.5) out.problems.push(`${mark.name}: its mark is ${Math.round(mark.box.width)}×${Math.round(mark.box.height)} at ${Math.round(mark.box.left)}px, the first row's ${Math.round(first.width)}×${Math.round(first.height)} at ${Math.round(first.left)}px`);
+    }
+    /* The smallest type a row draws, from the text nodes that take up room, and from each field. */
+    const size = (px: string) => Math.round(Number.parseFloat(px) * 10) / 10;
+    const small = new Map<string, number>();
+    for (const list of dialog.querySelectorAll<HTMLElement>("[data-onboarding-programs]")) {
+      const walker = document.createTreeWalker(list, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const text = (node.textContent ?? "").trim();
+        const parent = node.parentElement;
+        if (!text || !parent || parent.closest("[data-settings-dot-popover]")) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        if (![...range.getClientRects()].some((rect) => rect.width > 0.5 && rect.height > 0.5)) continue;
+        const px = size(getComputedStyle(parent).fontSize);
+        out.smallest = out.smallest === null ? px : Math.min(out.smallest, px);
+        if (px < 12) small.set(text.slice(0, 40), px);
+      }
+      for (const field of list.querySelectorAll<HTMLInputElement>("input")) {
+        for (const px of [size(getComputedStyle(field).fontSize), size(getComputedStyle(field, "::placeholder").fontSize)]) {
+          out.smallest = out.smallest === null ? px : Math.min(out.smallest, px);
+          if (px < 12) small.set(`field «${field.placeholder.slice(0, 30)}»`, px);
+        }
+      }
+    }
+    for (const [text, px] of small) out.problems.push(`«${text}» is set at ${px}px, under the rows' 12 px`);
+    /* An empty field's placeholder against the room the field has for it: the placeholder's own text range, set in the
+       placeholder's own face. */
+    for (const field of dialog.querySelectorAll<HTMLInputElement>("[data-onboarding-body] input[placeholder]")) {
+      if (field.value || !field.placeholder || !field.getClientRects().length) continue;
+      const own = getComputedStyle(field);
+      const shown = getComputedStyle(field, "::placeholder");
+      const probe = document.createElement("span");
+      probe.textContent = field.placeholder;
+      probe.style.cssText = "position:fixed;left:0;top:0;visibility:hidden;white-space:pre";
+      probe.style.font = shown.font;
+      probe.style.letterSpacing = shown.letterSpacing;
+      document.body.append(probe);
+      const range = document.createRange();
+      range.selectNodeContents(probe);
+      const needs = range.getBoundingClientRect().width;
+      probe.remove();
+      const has = field.clientWidth - Number.parseFloat(own.paddingLeft) - Number.parseFloat(own.paddingRight);
+      out.placeholders.push({ text: field.placeholder, needs: Math.round(needs * 10) / 10, has: Math.round(has * 10) / 10 });
+      if (needs > has + 0.5) out.problems.push(`the field cuts its placeholder «${field.placeholder}»: ${Math.round(needs)}px of words in ${Math.round(has)}px`);
+    }
+    /* How often the step names its "Check again" (the button is one), and how often a row does. */
+    const flat = (node: Element | null) => (node instanceof HTMLElement ? node.innerText : "").replaceAll("\u00a0", " ").replace(/\s+/g, " ");
+    const times = (text: string, part: string) => text.split(part).length - 1;
+    out.recheckNamed = { step: times(flat(dialog.querySelector("[data-onboarding-accounts-step]")), args.recheck), rows: times(flat(dialog.querySelector("[data-onboarding-accounts-step] [data-onboarding-programs]")), args.recheck) };
+    /* By which words the open guide names the computer. */
+    const all = flat(dialog);
+    out.machine = { here: all.includes(args.here), host: all.includes(args.host) };
+    return out;
+  };
+
+  /* An open status popover: inside the window and the guide, at most two lines, and over no words, measured from the
+     text ranges of everything else the guide draws. */
+  const DOT_POPOVER = () => {
+    const popover = document.querySelector<HTMLElement>("[data-settings-dot-popover]");
+    const dialog = document.querySelector("[data-onboarding-dialog]");
+    if (!popover || !dialog || getComputedStyle(popover).visibility !== "visible") return null;
+    const box = popover.getBoundingClientRect();
+    const frame = dialog.getBoundingClientRect();
+    const own = document.createRange();
+    own.selectNodeContents(popover);
+    const lines = new Set([...own.getClientRects()].filter((rect) => rect.width > 0.5).map((rect) => Math.round(rect.top))).size;
+    const covered: string[] = [];
+    const walker = document.createTreeWalker(dialog, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode as Text;
+      /* In a narrow card the dot's words open in the row itself: they are the popover, and cover nothing by standing there. */
+      if (!node.textContent?.trim() || !(node.parentElement?.getClientRects().length) || popover.contains(node)) continue;
+      const style = getComputedStyle(node.parentElement!);
+      if (style.visibility === "hidden" || style.clip.startsWith("rect")) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) {
+        if (rect.width <= 0.5 || rect.height <= 0.5) continue;
+        if (Math.min(rect.right, box.right) - Math.max(rect.left, box.left) > 0.5 && Math.min(rect.bottom, box.bottom) - Math.max(rect.top, box.top) > 0.5) { covered.push(node.textContent.trim().slice(0, 40)); break; }
+      }
+    }
+    /* In a narrow card the words open right under the line their dot leads: that line is what they must not say again. */
+    const lineAbove = popover.closest("[data-program-dot-row]")?.querySelector("[data-onboarding-account-words], [data-onboarding-engine-header]")?.textContent?.trim() ?? "";
+    return {
+      text: popover.textContent ?? "",
+      above: popover.hasAttribute("data-program-dot-inline") ? lineAbove : "",
+      lines,
+      inline: popover.hasAttribute("data-program-dot-inline"),
+      /* How far the opened words pushed anything they stand in sideways: a note wider than its card scrolls the step to show itself. */
+      sideways: (() => {
+        let most = 0;
+        for (let node = popover.parentElement; node; node = node.parentElement) most = Math.max(most, Math.abs(node.scrollLeft), node === dialog || dialog.contains(node) ? (getComputedStyle(node).overflowX === "visible" ? 0 : node.scrollWidth - node.clientWidth) : 0);
+        return Math.round(most);
+      })(),
+      inWindow: box.left >= 0 && box.top >= 0 && box.right <= innerWidth + 0.5 && box.bottom <= innerHeight + 0.5,
+      inGuide: box.left >= frame.left - 0.5 && box.top >= frame.top - 0.5 && box.right <= frame.right + 0.5 && box.bottom <= frame.bottom + 0.5,
+      covered,
+    };
+  };
+
   /* The defining lines of each state, by selector: the ones the frame is about. */
   const DEFINING = (token: string, phone: boolean): string[] => {
-    if (token === "engines-both") return ['[data-onboarding-current="engines"] h2 + p', '[data-onboarding-engine="claude"] [data-onboarding-engine-header]', '[data-onboarding-engine="codex"] [data-onboarding-engine-header]'];
-    if (token === "engines-claude-only") return ['[data-onboarding-current="engines"] h2 + p', '[data-onboarding-install="codex"]', "[data-onboarding-recheck]", '[data-onboarding-engine="codex"] [data-onboarding-engine-header]'];
-    if (token === "engines-codex-only") return ['[data-onboarding-engine="claude"] [data-onboarding-engine-header]', "[data-onboarding-claude-signin]"];
-    if (token === "engines-signed-out") return ["[data-onboarding-engines-note]", '[data-onboarding-engine="claude"] [data-onboarding-engine-header]'];
-    if (token === "engines-no-cli") return ["[data-onboarding-engines-note]", '[data-onboarding-install="claude"]', '[data-onboarding-install="codex"]', "[data-onboarding-recheck]", '[data-onboarding-engine="copilot"] [data-onboarding-engine-header]'];
+    /* Slice 2. Every Accounts frame is about its heading, its lead and the footer's button, then the rows that carry the state. */
+    const row = (program: string) => `[data-onboarding-programs] > [data-onboarding-engine="${program}"]`;
+    const head = ["[data-onboarding-accounts-step] h2", "[data-onboarding-accounts-lead]", "[data-onboarding-primary]"];
+    /* Where a row shows a command to paste, the sentence under the lead that says where to paste it and what to press. */
+    const recheck = ["[data-onboarding-recheck]", "[data-onboarding-recheck-hint]"];
+    if (token === "engines-both") return [...head, row("claude"), row("codex"), row("antigravity"), row("copilot")];
+    if (token === "engines-claude-only") return [...head, ...recheck, row("claude"), row("codex"), row("antigravity"), row("copilot")];
+    if (token === "engines-codex-only") return [...head, row("claude"), row("codex")];
+    if (token === "engines-signed-out") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity"), row("copilot")];
+    if (token === "engines-no-cli") return [...head, ...recheck, row("claude"), row("codex"), row("antigravity"), row("copilot")];
+    if (token === "accounts-signing-in") return [...head, row("claude"), row("codex")];
+    if (token === "accounts-several") return [...head, row("claude"), row("codex")];
+    if (token === "accounts-terminal") return [...head, "[data-onboarding-recheck]", row("antigravity"), row("copilot")];
+    if (token === "accounts-windows") return [...head, ...recheck, row("claude"), row("codex"), row("antigravity")];
+    if (token.startsWith("welcome-")) return ["[data-onboarding-welcome] h2", "[data-onboarding-welcome] h2 + p", "[data-onboarding-welcome-programs]", "[data-onboarding-welcome] [data-onboarding-programs]", "[data-onboarding-welcome-question]", "[data-onboarding-welcome-accounts]", ...(token === "welcome-found" ? ["[data-onboarding-welcome-continue]"] : [])];
     if (token === "orchestrator-one-press") return ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-orchestrator-create]"];
     if (token === "orchestrator-claude-only") return ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-orchestrator-roles]", "[data-onboarding-orchestrator-create]"];
     if (token === "orchestrator-codex-only") return ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-orchestrator-advice]", "[data-onboarding-orchestrator-roles]", "[data-onboarding-orchestrator-create]"];
-    if (token === "first-visit") return ["[data-telemetry-guide-notice]", "[data-onboarding-primary]", '[data-onboarding-current="engines"] h2'];
+    if (token === "first-visit") return ["[data-telemetry-guide-notice]", "[data-onboarding-primary]", "[data-onboarding-accounts-step] h2"];
     if (token === "first-visit-orchestrator") return ["[data-onboarding-orchestrator-no-engine]", '[data-onboarding-orchestrator-go="engines"]', "[data-telemetry-guide-notice]", "[data-onboarding-primary]", "[data-onboarding-orchestrator-no-project]", '[data-onboarding-orchestrator-go="project"]'];
-    if (token === "first-visit-dismissed") return ["[data-onboarding-primary]", '[data-onboarding-current="engines"] h2'];
+    if (token === "first-visit-dismissed") return ["[data-onboarding-primary]", "[data-onboarding-accounts-step] h2"];
     if (token === "first-visit-closed") return ["[data-telemetry-notice] p", "[data-telemetry-notice]"];
     if (token === "orchestrator-no-engine") return ["[data-onboarding-orchestrator-no-engine]", '[data-onboarding-orchestrator-go="engines"]', "[data-onboarding-primary]"];
     if (token === "later-memory-before") return ["[data-memory-source-line]", "[data-onboarding-memory-go]"];
@@ -47110,7 +47333,9 @@ describe("first-run guide: variant 1 on the real components", () => {
         const scenario = form || seated ? "orchestrator-first-walk" : "orchestrator-first&guide=installer";
         const firstVisit = spec.token.startsWith("first-visit");
         const noEngine = spec.token === "first-visit-orchestrator" || spec.token === "orchestrator-no-engine";
-        const url = `${served.base}?scenario=${scenario}&firstrun=${spec.token}${spec.bot ? `&bot=${spec.bot}` : ""}#p=atlas`;
+        /* The welcome belongs to a guide that opens by itself, which a page opened on a project never does: its states keep the bare address. */
+        const welcome = WELCOME(spec.token);
+        const url = `${served.base}?scenario=${scenario}&firstrun=${spec.token}${spec.bot ? `&bot=${spec.bot}` : ""}${welcome ? "" : "#p=atlas"}`;
         const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, new Date("2026-11-11T10:00:00Z"));
         const at = name;
         const file = (suffix = "") => path.join(frames, `${name}${suffix}.png`);
@@ -47126,11 +47351,17 @@ describe("first-run guide: variant 1 on the real components", () => {
             await page.locator("[data-onboarding-project]").first().click();
           };
           let shell = false;
-          if (!form && !settings) {
-            /* A first visit opens the guide on the step the guide itself chooses; every other state is opened on Engines. */
+          if (welcome) {
+            /* Nothing is dispatched: the first run opens the guide, and the guide opens on its cover. */
+            await page.waitForSelector("[data-onboarding-dialog] [data-onboarding-welcome]", { timeout: 60_000 });
+            await page.waitForFunction(() => document.querySelector("[data-onboarding-welcome]")?.getAttribute("data-onboarding-welcome") !== "loading", null, { timeout: 30_000 });
+          } else if (!form && !settings) {
+            /* A first visit opens the guide on the step the guide itself chooses; every other state is opened on Accounts. */
             await page.evaluate((step) => window.dispatchEvent(new CustomEvent("llv:open-onboarding", { detail: { mode: "guide", step } })), firstVisit ? null : "engines");
             await page.waitForSelector("[data-onboarding-dialog]");
             await page.waitForFunction(() => document.querySelector("[data-onboarding-engine=claude]")?.getAttribute("data-engine-state") !== "loading");
+            /* The rows have settled once none holds its place and the accounts read has named the footer's button. */
+            if (ROWS(spec.token)) await page.waitForFunction(() => !document.querySelector("[data-onboarding-programs] > [data-engine-state=loading]") && document.querySelectorAll("[data-onboarding-programs] > li").length === 4, null, { timeout: 30_000 });
             if (firstVisit) {
               await page.waitForSelector("[data-onboarding-dialog] [data-telemetry-guide-notice]", { timeout: 30_000 });
               if (spec.token === "first-visit-orchestrator") {
@@ -47257,8 +47488,49 @@ describe("first-run guide: variant 1 on the real components", () => {
             if (spec.token === "telegram-numbered" && firstScreen.cut.length) failures.push(`${name}: lines cut on the first screen: ${firstScreen.cut.join(" | ")}`);
             else if (firstScreen.cut.length) notes.push(`${name}: lines cut on the first screen: ${firstScreen.cut.join(" | ")}`);
           }
-          if (spec.token === "engines-signed-out" || spec.token === "engines-no-cli") {
-            if (first.offFirstScreen.includes("[data-onboarding-engines-note]")) failures.push(`${name}: the no-engine warning is not whole on the first screen`);
+          /* Slice 2: the heading and the main button are on the first screen at every width. */
+          if (SLICE_2(spec.token)) {
+            const mustShow = welcome ? ["[data-onboarding-welcome] h2", "[data-onboarding-welcome-accounts]", "[data-onboarding-welcome-continue]"] : ["[data-onboarding-accounts-step] h2", "[data-onboarding-primary]"];
+            for (const selector of first.offFirstScreen) if (mustShow.includes(selector)) failures.push(`${name}: ${selector} is not whole on the first screen`);
+          }
+          let slice2: Record<string, unknown> | null = null;
+          if (SLICE_2(spec.token)) {
+            const machine = MACHINE[lang];
+            const rows = await page.evaluate(PROGRAM_ROWS, { coarse: phone, recheck: translate(lang, "onboarding.engines.recheck"), here: machine.here, host: machine.host });
+            slice2 = { rows };
+            const listed = welcome ? PROGRAM_IDS.filter((program) => program !== "copilot") : [...PROGRAM_IDS];
+            if (rows.programs.join("|") !== listed.join("|")) failures.push(`${name}: the rows are ${rows.programs.join(", ")} and the program list is ${listed.join(", ")}`);
+            for (const problem of rows.problems) failures.push(`${name}: ${problem}`);
+            const label = translate(lang, "onboarding.engines.recheck");
+            const rechecks = rows.buttons.filter((button) => button.text === label);
+            if (rechecks.length > 1 || rechecks.some((button) => button.inRow)) failures.push(`${name}: ${rechecks.length} Check again buttons, ${rechecks.filter((button) => button.inRow).length} of them inside a row`);
+            /* A program that can still be installed by hand, or signed in from its own terminal, is what "Check again" looks for. */
+            const owed = !["engines-both", "accounts-several"].includes(spec.token);
+            if (!welcome && owed !== (rechecks.length === 1)) failures.push(`${name}: ${rechecks.length} Check again buttons where ${owed ? "one is" : "none is"} owed`);
+            if (welcome && rechecks.length) failures.push(`${name}: the welcome offers Check again`);
+            /* The step names the button twice where it stands: on the button, and in the one sentence that says when to
+               press it. That sentence stands under the lead while a row shows a command to paste, and then no row says it. */
+            const hinted = (await page.locator("[data-onboarding-recheck-hint]").count()) > 0;
+            if (!welcome && (rows.recheckNamed.step !== (owed ? 2 : 0) || (hinted && rows.recheckNamed.rows))) failures.push(`${name}: the step names Check again ${rows.recheckNamed.step} times, ${rows.recheckNamed.rows} of them in a row${hinted ? " under a sentence that already says it" : ""}; ${owed ? "the button and one sentence are" : "nothing is"} owed`);
+            /* One name for the computer in a frame: "this computer" in a browser on it, and on a phone the computer running Delegatus. */
+            if (rows.machine.here && rows.machine.host) failures.push(`${name}: the guide names the computer two ways, «${machine.here}» and «${machine.host}»`);
+            if (phone ? rows.machine.here : rows.machine.host) failures.push(`${name}: at ${width} px the guide says «${phone ? machine.here : machine.host}»`);
+            /* One filled button, or none where the state waits on something outside the page. */
+            const filledOwed: Record<string, string | null> = {
+              "engines-both": "onboarding.continue", "engines-claude-only": "onboarding.continue", "engines-codex-only": "onboarding.continue",
+              "engines-signed-out": "onboarding.engines.signIn", "engines-no-cli": null, "accounts-signing-in": "accounts.claudeLogin.submit",
+              "accounts-several": "onboarding.continue", "accounts-terminal": "onboarding.continue", "accounts-windows": null,
+              "welcome-found": "onboarding.welcome.continueWith", "welcome-signed-out": "onboarding.welcome.signIn", "welcome-nothing": "onboarding.welcome.chooseInstall",
+            };
+            const wantFilled = filledOwed[spec.token] ?? null;
+            const filledNow = rows.buttons.filter((button) => button.filled).map((button) => button.text);
+            if (filledNow.join("|") !== (wantFilled ? translate(lang, wantFilled as Parameters<typeof translate>[1]) : "")) failures.push(`${name}: the filled buttons are «${filledNow.join(" | ")}», expected «${wantFilled ? translate(lang, wantFilled as Parameters<typeof translate>[1]) : "none"}»`);
+            if (!welcome) {
+              /* The footer says what continuing means. */
+              const agent = !["engines-signed-out", "engines-no-cli", "accounts-signing-in", "accounts-windows"].includes(spec.token);
+              const footer = (await page.locator("[data-onboarding-primary]").innerText()).trim();
+              if (footer !== translate(lang, agent ? "onboarding.continue" : "onboarding.continueNoAgent")) failures.push(`${name}: the footer's button reads «${footer}»`);
+            }
           }
           if (spec.token === "telegram-numbered") {
             const contradicted = await page.evaluate((words) => document.body.innerText.includes(words), lang === "uk" ? "Не підключено" : "Not connected");
@@ -47291,12 +47563,8 @@ describe("first-run guide: variant 1 on the real components", () => {
             const line = await page.evaluate(() => document.querySelector("[data-memory-source-line]")?.textContent ?? "");
             if (!line.includes(translate(lang, "memorySource.limit"))) failures.push(`${name}: the Settings memory line does not say the import spends the plan's limit`);
           }
-          if (spec.token.startsWith("engines-")) {
-            const rechecks = await page.evaluate((label) => [...document.querySelectorAll<HTMLElement>("[data-onboarding-dialog] button")].filter((button) => button.getClientRects().length && button.textContent?.trim() === label).length, translate(lang, "onboarding.engines.recheck"));
-            if (rechecks > 1) failures.push(`${name}: ${rechecks} Check again buttons`);
-          }
           await page.screenshot({ path: file() });
-          const reading: Record<string, unknown> = { frame: name, width, lang, theme, token: spec.token, label: spec.label[lang], defining, offFirstScreen: first.offFirstScreen, ...(slice1 ?? {}) };
+          const reading: Record<string, unknown> = { frame: name, width, lang, theme, token: spec.token, label: spec.label[lang], defining, offFirstScreen: first.offFirstScreen, ...(slice1 ?? {}), ...(slice2 ?? {}) };
           for (const selector of defining) {
             if (first.missing.includes(selector)) continue;
             if (first.offFirstScreen.includes(selector)) {
@@ -47324,6 +47592,99 @@ describe("first-run guide: variant 1 on the real components", () => {
           const surfaceCheck = await page.evaluate(OVERLAPS, defining[0]!);
           if (surfaceCheck.overlaps.length) failures.push(`${name}: text overlaps: ${surfaceCheck.overlaps.join(" | ")}`);
           if (surfaceCheck.sideways > 1) failures.push(`${name}: scrolls sideways by ${surfaceCheck.sideways}px`);
+          /* Slice 2: every status dot is pressed, and its popover read where it opened. */
+          if (SLICE_2(spec.token)) {
+            /* A dot whose line already says all of its note is no button and opens nothing; every other one is pressed. */
+            const dots = page.locator("[data-onboarding-dialog] [data-onboarding-programs] button[data-settings-dot]");
+            const popovers: Array<Record<string, unknown>> = [];
+            /* Letters and digits alone, so a line and a note compare by their words. */
+            const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}%]+/gu, " ").trim();
+            const signedOutWords = translate(lang, "onboarding.engines.signedOut").replaceAll("\u00a0", " ");
+            const connectedWords = translate(lang, "onboarding.engines.connectedNoPlan").replaceAll("\u00a0", " ");
+            /* The frames that keep a popover on screen: the amber account among several, a program that is not installed (and
+               on Windows, where more places are searched), the welcome's first row, and Claude Code's row signed out (version
+               and path) and signed in (version and limit). */
+            const kept = spec.token === "accounts-several" ? 2 : ["engines-no-cli", "welcome-found", "engines-signed-out", "engines-claude-only", "accounts-windows"].includes(spec.token) ? 0 : -1;
+            for (let index = 0; index < await dots.count(); index += 1) {
+              const dot = dots.nth(index);
+              await dot.scrollIntoViewIfNeeded();
+              /* Whose dot it is: a program's own, or one account's among several, and the words it leads. */
+              const owner = await dot.evaluate((node) => ({
+                program: node.closest("[data-onboarding-engine]")?.getAttribute("data-onboarding-engine") ?? "",
+                account: node.closest("[data-onboarding-account]") !== null,
+                words: node.closest("[data-program-dot-row]")?.querySelector("[data-onboarding-account-words], [data-onboarding-engine-header]")?.textContent?.trim() ?? "",
+              }));
+              await dot.locator("span").first().click({ timeout: 5_000 });
+              await page.waitForFunction(() => { const popover = document.querySelector<HTMLElement>("[data-settings-dot-popover]"); return popover !== null && getComputedStyle(popover).visibility === "visible"; }, null, { timeout: 5_000 });
+              const popover = await page.evaluate(DOT_POPOVER);
+              const where = `${name}: the popover of dot ${index + 1}`;
+              if (!popover) failures.push(`${where} did not open`);
+              else {
+                popovers.push({ dot: index + 1, program: owner.program, account: owner.account, words: owner.words, text: popover.text, lines: popover.lines, inline: popover.inline, sideways: popover.sideways });
+                /* Design §3.2: an installed, signed-out program's popover holds its version and path, a signed-in one's its
+                   version. Copilot's signed-in popover keeps saying what Copilot runs. */
+                const install = FIRST_RUN_INSTALLED[owner.program];
+                owner.words = owner.words.replaceAll("\u00a0", " ");
+                if (!owner.account && install) {
+                  if (owner.words === signedOutWords && !(popover.text.includes(install.version) && popover.text.includes(install.path))) failures.push(`${where} of a signed-out ${owner.program} reads «${popover.text}» without version ${install.version} and path ${install.path}`);
+                  if (owner.program !== "copilot" && owner.words.startsWith(connectedWords) && !popover.text.includes(install.version)) failures.push(`${where} of a signed-in ${owner.program} reads «${popover.text}» without version ${install.version}`);
+                }
+                /* Words that open in the row repeat nothing of the line they stand under. */
+                if (popover.inline && popover.above) {
+                  const said = plain(popover.above);
+                  const again = popover.text.split(/(?<=[.!?])\s+/).map(plain).filter((sentence) => sentence && (sentence.includes(said) || said.includes(sentence)));
+                  if (again.length) failures.push(`${where} repeats the line above it («${popover.above}»): «${popover.text}»`);
+                }
+                /* Under 768 px the card is too narrow for a popover beside a name: the words open in the row. */
+                if (popover.inline !== width < 768) failures.push(`${where} ${popover.inline ? "opens in the row" : "floats"} at ${width} px`);
+                if (!popover.text.trim()) failures.push(`${where} is empty`);
+                if (!popover.inWindow || !popover.inGuide) failures.push(`${where} leaves the ${popover.inWindow ? "guide" : "window"}`);
+                if (popover.inline && popover.sideways > 1) failures.push(`${where} is wider than its card: the step scrolls sideways by ${popover.sideways}px`);
+                if (popover.lines > 2) failures.push(`${where} takes ${popover.lines} lines`);
+                if (popover.covered.length) failures.push(`${where} stands over words: ${popover.covered.join(" | ")}`);
+                if (lang === "uk") for (const piece of popover.text.split(/[\s·,;:()?!«»"—]+/)) {
+                  const part = piece.replace(/\.+$/, "");
+                  if (/^[A-Za-z][A-Za-z0-9./-]*$/.test(part) && !LATIN.test(part)) failures.push(`${where} keeps «${part}» in Latin letters`);
+                }
+              }
+              if (index === kept) await page.screenshot({ path: file("-pressed-dot") });
+              await page.keyboard.press("Escape");
+              await page.waitForSelector("[data-settings-dot-popover]", { state: "detached", timeout: 5_000 });
+            }
+            reading.popovers = popovers;
+            /* The dots that open nothing, by the name a screen reader hears. Under 768 px a program that is signing in is
+               one of them: its line says all of its note, in other words than the note's, which the comparison above cannot see. */
+            const quiet = await page.locator("[data-onboarding-dialog] [data-onboarding-programs] span[data-settings-dot][role=img]").evaluateAll((nodes) => nodes.map((node) => ({
+              program: node.closest("[data-onboarding-engine]")?.getAttribute("data-onboarding-engine") ?? "",
+              account: node.closest("[data-onboarding-account]") !== null,
+              state: node.closest("[data-engine-state]")?.getAttribute("data-engine-state") ?? "",
+              label: (node.getAttribute("aria-label") ?? "").replaceAll("\u00a0", " "),
+            })));
+            reading.quietDots = quiet;
+            const signingIn = await page.locator('[data-onboarding-dialog] [data-onboarding-programs] > [data-engine-state="signing-in"]').evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-onboarding-engine") ?? ""));
+            for (const program of signingIn) {
+              const silent = quiet.some((dot) => dot.program === program && !dot.account && dot.label.length > 0);
+              if (silent !== width < 768) failures.push(`${name}: the dot of ${program}, which is signing in, ${silent ? "opens nothing" : "opens its note"} at ${width} px`);
+            }
+            /* Escape closed each popover alone: the guide is still open. */
+            if (!(await page.locator("[data-onboarding-dialog]").count())) failures.push(`${name}: closing a popover closed the guide`);
+          }
+          /* The welcome's buttons lead where they say: with accounts found, on to Project with Accounts settled; otherwise into Accounts. */
+          if (welcome) {
+            const found = spec.token === "welcome-found";
+            await page.locator(found ? "[data-onboarding-welcome-continue]" : "[data-onboarding-welcome-accounts]").click({ timeout: 5_000 });
+            await page.waitForSelector(`[data-onboarding-current="${found ? "project" : "engines"}"]`, { timeout: 5_000 });
+            const after = await page.evaluate(() => ({
+              welcome: document.querySelectorAll("[data-onboarding-welcome]").length,
+              steps: document.querySelectorAll("[data-onboarding-step], [data-onboarding-step-list-toggle]").length,
+              accounts: document.querySelector('[data-onboarding-step="engines"] [data-step-mark]')?.getAttribute("data-step-mark") ?? null,
+            }));
+            reading.afterWelcome = after;
+            if (after.welcome || !after.steps) failures.push(`${name}: after the welcome's button the cover is ${after.welcome ? "still shown" : "gone"} and the step list has ${after.steps} entries`);
+            if (found && !phone && after.accounts !== "done") failures.push(`${name}: after Continue with these the Accounts step is marked ${after.accounts}`);
+            await page.waitForTimeout(200);
+            await page.screenshot({ path: file(found ? "-pressed-continue" : "-pressed-accounts") });
+          }
           /* The audit's press on Continue was refused: the notice took it. Here it lands, with the notice still shown. */
           if (spec.token === "first-visit") {
             await page.locator("[data-onboarding-primary]").click({ timeout: 5_000 });
@@ -49983,23 +50344,35 @@ describe("one set of hints and one row of controls: priority hints belong to the
             await toolRow.waitFor({ timeout: 10_000 });
             await toolRow.scrollIntoViewIfNeeded();
             await toolRow.click();
-            await page.waitForSelector('.gsheet [data-command-copy="meta"]', { timeout: 10_000 });
+            await page.waitForSelector('.gsheet .pane[data-stage] button[aria-label="' + t("tools.copyCommand") + '"]', { timeout: 10_000 });
             await page.waitForTimeout(300);
             const copy = await page.evaluate((labels) => {
-              const meta = document.querySelector<HTMLElement>('.gsheet [data-command-copy="meta"]')!;
-              const body = meta.closest<HTMLElement>(".rounded-surface") ?? meta.parentElement!.parentElement!;
+              const first = document.querySelector<HTMLElement>(`.gsheet .pane[data-stage] button[aria-label="${labels.command}"]`)!;
+              const body = first.closest<HTMLElement>(".rounded-surface")!;
               const buttons = [...body.querySelectorAll<HTMLElement>("button")];
               const command = buttons.filter((button) => button.getAttribute("aria-label") === labels.command);
               const output = buttons.filter((button) => [labels.output, labels.stderr].includes(button.getAttribute("aria-label") ?? ""));
               const pre = [...body.querySelectorAll<HTMLElement>("pre")].find((element) => (element.textContent ?? "").includes("rg --files"))!;
-              const preBox = pre.getBoundingClientRect();
               const cmdBox = command[0]?.getBoundingClientRect();
               const outBox = output[0]?.getBoundingClientRect();
-              const overlap = (a: DOMRect, b: DOMRect) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+              const foreignText = (target: DOMRect | undefined, scope: Element, own: Element) => {
+                const hits: string[] = [];
+                if (!target) return hits;
+                const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+                for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                  if (own.contains(node) || !(node.textContent ?? "").trim()) continue;
+                  const range = document.createRange();
+                  range.selectNodeContents(node);
+                  for (const line of range.getClientRects()) {
+                    if (line.width > 0 && line.height > 0 && line.left < target.right && target.left < line.right && line.top < target.bottom && target.top < line.bottom) { hits.push((node.textContent ?? "").trim().slice(0, 24)); break; }
+                  }
+                }
+                return hits;
+              };
+              /* The target's rectangle, painted or not, crosses no line of text outside the command's own block. */
+              const covered = foreignText(cmdBox, body, pre);
               return {
-                commandCopies: command.length, outputCopies: output.length, endsMetaRow: meta.contains(command[0] ?? null),
-                inPre: pre.contains(command[0] ?? null), overlapsCommand: cmdBox ? overlap(cmdBox, preBox) : null,
-                gap: cmdBox && outBox ? Math.round((outBox.top - cmdBox.bottom) * 10) / 10 : null, commandLine: Math.round(preBox.height * 10) / 10,
+                commandCopies: command.length, outputCopies: output.length, inPre: pre.contains(command[0] ?? null), covered,
                 cmdSize: cmdBox ? [Math.round(cmdBox.width), Math.round(cmdBox.height)] : null,
                 /* Two icons stacked in one block share a right edge. */
                 edgeDelta: cmdBox && outBox ? Math.round(Math.abs(cmdBox.right - outBox.right) * 10) / 10 : null,
@@ -50018,12 +50391,11 @@ describe("one set of hints and one row of controls: priority hints belong to the
               };
             }, { command: t("tools.copyCommand"), output: t("tools.copyOutput"), stderr: t("tools.copyStderr") });
             readings[`${label}-copy`] = copy;
-            if (copy.commandCopies !== 1 || !copy.endsMetaRow || copy.inPre) failures.push(`${label}: the command's copy is not one control ending its meta row ${JSON.stringify(copy)}`);
-            if (copy.overlapsCommand) failures.push(`${label}: the command's copy overlaps the command ${JSON.stringify(copy)}`);
-            if (copy.outputCopies >= 1 && (copy.gap === null || copy.gap < copy.commandLine)) failures.push(`${label}: the command's copy and the output's are ${copy.gap}px apart, under the command's line ${copy.commandLine}px`);
-            if (copy.outputCopies >= 1 && (copy.edgeDelta === null || copy.edgeDelta > 1)) failures.push(`${label}: the command's copy and the output's end ${copy.edgeDelta}px apart, not on one right edge`);
+            if (copy.commandCopies !== 1 || !copy.inPre) failures.push(`${label}: the command's copy is not one control on the command's own line ${JSON.stringify(copy)}`);
+            if (copy.covered.length) failures.push(`${label}: the command's copy target covers text outside its command: ${copy.covered.join(" | ")}`);
+            if (copy.outputCopies >= 1 && (copy.edgeDelta === null || copy.edgeDelta <= 1)) failures.push(`${label}: the command's copy and the output's share a right edge (${copy.edgeDelta}px apart), one column of two copy icons`);
             if (copy.dot && Math.abs(copy.dot.before - copy.dot.after) > 1) failures.push(`${label}: the dot sits ${copy.dot.before}px after the duration and ${copy.dot.after}px before the counter`);
-            const body = page.locator('.gsheet [data-command-copy="meta"]').first().locator("xpath=ancestor::div[contains(@class,'rounded-surface')][1]");
+            const body = page.locator(`.gsheet .pane[data-stage] button[aria-label="${t("tools.copyCommand")}"]`).first().locator("xpath=ancestor::div[contains(@class,'rounded-surface')][1]");
             await body.screenshot({ path: path.join(OUT, `${label}-command-copy.png`) });
           }
         } finally {
@@ -50260,5 +50632,341 @@ describe("secure secret input slice 2", () => {
       expect(await captureSecretRequestCards(browser, out, false)).toBe(24);
       await captureSecretRequestOutcomes(browser, `${out}-outcomes`, false);
     } finally { await browser.close(); sockets.close(); }
+  }, 600_000);
+});
+
+describe("a conversation opened from a task tile stays in the address", () => {
+  const card = (id: string) => `.card[data-id="task:${id}"]`;
+  const readerWindow = '[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader="conversation_export-impl"]';
+  browserTest("#c= while it is open, F5 reopens it, and a closed one stays closed after F5 (1440x900, en and uk, light and dark)", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "tile-conversation-address");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    const sequences: Record<string, string[]> = {};
+    try {
+      for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${lang}-${scheme}`;
+        const { context, page, pageErrors } = await openFixture(browser, server.base, VIEWPORT, scheme, lang);
+        const urls: string[] = [];
+        const hash = async (label: string) => { urls.push(`${label}: ${await page.evaluate(() => location.hash)}`); console.log(`[url ${tag}] ${urls.at(-1)}`); };
+        try {
+          await page.waitForSelector("[data-kanban-board] .card[data-id]", { state: "attached", timeout: 20_000 });
+          await page.waitForSelector("[data-kanban-seat] [data-orchestrator-panel]", { state: "attached", timeout: 20_000 });
+          await page.waitForSelector(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`, { timeout: 20_000 });
+          await hash("board");
+          await page.click(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`);
+          await page.waitForSelector(readerWindow, { timeout: 10_000 });
+          await hash("tile opened");
+          expect(urls.at(-1)).toBe("tile opened: #c=conversation_export-impl");
+          await page.screenshot({ path: path.join(out, `${tag}-open.png`) });
+          /* F5 while it is open lands on the same conversation. */
+          await page.reload();
+          await page.waitForSelector(readerWindow, { timeout: 20_000 });
+          await hash("F5 while open");
+          expect(urls.at(-1)).toBe("F5 while open: #c=conversation_export-impl");
+          await page.screenshot({ path: path.join(out, `${tag}-reloaded.png`) });
+          /* Closing takes it out of the address, and F5 does not bring it back. */
+          await page.click("[data-agent-window] .reader-slot:not([data-incoming]) [data-reader-close]");
+          await page.waitForFunction(() => !document.querySelector("[data-agent-window]"), undefined, { timeout: 5_000 });
+          await hash("closed");
+          expect(urls.at(-1)).not.toContain("#c=");
+          await page.reload();
+          await page.waitForSelector(`${card("t-export")} .tile[data-member="/repo/export-impl.jsonl"]`, { timeout: 20_000 });
+          await page.waitForSelector("[data-kanban-seat] [data-orchestrator-panel]", { state: "attached", timeout: 20_000 });
+          /* The settled address: nothing typed, no conversation to replay. */
+          await page.waitForFunction(() => !location.hash.includes("#c=") && !(history.state as { llvFocus?: unknown } | null)?.llvFocus && document.readyState === "complete", undefined, { timeout: 10_000 });
+          await hash("F5 after close");
+          expect(urls.at(-1)).not.toContain("#c=");
+          expect(await page.locator("[data-agent-window]").count()).toBe(0);
+          await page.screenshot({ path: path.join(out, `${tag}-closed-reloaded.png`) });
+          expect(pageErrors).toEqual([]);
+          sequences[tag] = urls;
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "url-sequence.json"), JSON.stringify(sequences, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+  }, 240_000);
+});
+
+describe("narrow board columns stay readable (#2194, #2209, #2184, #2077, #2093)", () => {
+  /*
+   * Rendered evidence over `issue1695Evidence.fixture.tsx` for the board's
+   * columns at 220, 250 and 280 px, at 1440 and 1600 px windows with the
+   * project sidebar open, en and uk, in the `stages`, `task-finish` and
+   * `pipeline-block` scenarios. Left alone, a 1440 window draws 280 px shelves
+   * (the scrolling layout) and a 1600 window 220 px ones (the narrow layout);
+   * the other widths are forced on the shelf tracks.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=… bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "narrow board columns"
+   *
+   * Every reading comes from rendered text ranges clipped by the ancestors
+   * that clip them, never from element boxes: a title's visible words, the
+   * pills' names, and ink-on-ink overlaps between a card's own pieces of text.
+   * What each issue asked for, as a failure list:
+   *   #2194 a shelf title shows at least its first three words, none broken;
+   *   #2209 a pill never draws under another chip, and its name is never cut;
+   *   #2184 no state word, age or counter paints over its neighbour;
+   *   #2077 a pipeline title beside its state keeps a readable width;
+   *   #2093 a long current stage name wraps in its pill, so the name is whole.
+   * Frames of the cards that fail, and of each board, go to
+   * `$LLV_EVIDENCE_DIR/narrow-columns`, never committed.
+   */
+  const OUT = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "narrow-columns");
+  const SCENARIOS = ["stages", "task-finish", "pipeline-block"] as const;
+  const WIDTHS = [220, 250, 280] as const;
+  const VIEWPORTS = [1440, 1600] as const;
+  /** The scrolling layout (a 1440 window) floors its shelves at 280 px and only the narrow layout (a 1600 window) draws 220 px ones, so a 1440 window at 220 or 250 px is a width the product never draws: it is read and kept in readings.json, and not asserted. */
+  const DRAWN = (viewport: number, width: number) => viewport === 1600 || width === 280;
+  /** The cards whose frames the review reads: a lane with its own title, a decision with a counter, a long stage name, a count that ran off the card. */
+  const FRAMED = new Set(["task:t-finish-done", "task:t-limits", "task:t-attach", "task:t-auth"]);
+  /** A pipeline title beside its state word keeps at least this much, or all of it. */
+  const MIN_HEAD_TITLE = 96;
+
+  interface ShelfReading {
+    id: string; status: string; width: number;
+    title: string; visibleWords: number; totalWords: number; brokenWords: string[];
+    pills: Array<{ name: string; cut: boolean; lines: number }>;
+    headTitles: Array<{ text: string; width: number; cut: boolean }>;
+    legacyHeadNotes: number;
+    /** Text ranges that paint, and the lane heads whose chevron sits on a line without any of the state's ink. */
+    inkCount: number; chevronAlone: string[]; wrappedOpeners: string[];
+    overlaps: string[]; escapes: string[];
+  }
+
+  /** One card, read from rendered text ranges. Runs in the page. */
+  const READ_CARD = (selector: string): ShelfReading | null => {
+    const card = document.querySelector<HTMLElement>(selector);
+    if (!card) return null;
+    type Box = { top: number; left: number; right: number; bottom: number };
+    const box = (el: Element): Box => { const r = el.getBoundingClientRect(); return { top: r.top, left: r.left, right: r.right, bottom: r.bottom }; };
+    const intersect = (a: Box, b: Box): Box => ({ top: Math.max(a.top, b.top), left: Math.max(a.left, b.left), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
+    const area = (r: Box) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
+    const union = (a: Box, b: Box): Box => ({ top: Math.min(a.top, b.top), left: Math.min(a.left, b.left), right: Math.max(a.right, b.right), bottom: Math.max(a.bottom, b.bottom) });
+    const frame = box(card);
+    const kindOf = (el: Element) => el.closest(".pret") ? "return" : el.closest(".pb-links, [data-pipeline-finish]") ? "chip" : el.closest(".pb-pill") ? "pill"
+      : el.closest(".pb-meta, .pb-age, .pstate-word, .pb-reason") ? "state" : el.closest(".pb-title") ? "head-title" : el.closest(".head .title") ? "title" : "other";
+    const ink: Array<{ el: Element; rect: Box; text: string; kind: string }> = [];
+    const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement;
+      if (!node.nodeValue?.trim() || !parent) continue;
+      /* A closed <details>, a hidden node: drawn nowhere, so no ink. */
+      if (!parent.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true })) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const rects = [...range.getClientRects()].filter((r) => r.width * r.height > 0.5).map((r) => ({ top: r.top, left: r.left, right: r.right, bottom: r.bottom }));
+      if (!rects.length) continue;
+      let rect = rects.reduce(union);
+      for (let up: Element | null = parent; up && up !== card.parentElement; up = up.parentElement) {
+        const style = getComputedStyle(up);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        rect = intersect(rect, box(up));
+      }
+      if (area(rect) > 0.5) ink.push({ el: parent, rect, text: node.nodeValue.trim().slice(0, 40), kind: kindOf(parent) });
+    }
+    const overlaps: string[] = [];
+    const escapes: string[] = [];
+    for (let i = 0; i < ink.length; i++) {
+      const a = ink[i]!;
+      if (a.rect.right > frame.right + 1 || a.rect.left < frame.left - 1) escapes.push(`${a.kind}: ${a.text}`);
+      for (let j = i + 1; j < ink.length; j++) {
+        const b = ink[j]!;
+        if (a.el.contains(b.el) || b.el.contains(a.el) || a.el === b.el) continue;
+        if (area(intersect(a.rect, b.rect)) > 0.5) overlaps.push(`${a.kind}/${b.kind}: ${a.text} | ${b.text}`);
+      }
+    }
+    /* A lane head's chevron shares a line with the ink of its state word or age. */
+    const chevronAlone: string[] = [];
+    for (const opener of card.querySelectorAll<HTMLElement>(".pb-head .pb-open")) {
+      const chevron = opener.querySelector<SVGElement>(":scope > svg");
+      const meta = opener.querySelector<HTMLElement>(".pb-meta");
+      if (!chevron || !meta || !meta.textContent?.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(meta);
+      const lines = [...range.getClientRects()].filter((r) => r.width > 0.5);
+      const mark = chevron.getBoundingClientRect();
+      if (!lines.some((r) => r.top < mark.bottom - 0.5 && r.bottom > mark.top + 0.5)) chevronAlone.push((meta.textContent ?? "").trim());
+    }
+    /* The task title: one range per word; the clamp shows its first two lines. */
+    const titleEl = card.querySelector<HTMLElement>(".head .title");
+    const clamp = titleEl?.querySelector<HTMLElement>(".clamp") ?? titleEl;
+    const words: Array<{ text: string; tops: number[] }> = [];
+    if (clamp) {
+      const tw = document.createTreeWalker(clamp, NodeFilter.SHOW_TEXT);
+      for (let node = tw.nextNode(); node; node = tw.nextNode()) {
+        for (const match of (node.nodeValue ?? "").matchAll(/\S+/g)) {
+          const range = document.createRange();
+          range.setStart(node, match.index!); range.setEnd(node, match.index! + match[0].length);
+          const rects = [...range.getClientRects()].filter((r) => r.width > 0.5);
+          if (rects.length) words.push({ text: match[0], tops: [...new Set(rects.map((r) => Math.round(r.top)))] });
+        }
+      }
+    }
+    const tops = [...new Set(words.flatMap((w) => w.tops))].sort((x, y) => x - y);
+    const shown = new Set(tops.slice(0, 2));
+    const inShown = (w: { tops: number[] }) => w.tops.every((top) => shown.has(top));
+    return {
+      id: card.dataset.id ?? "", status: card.closest<HTMLElement>(".column[data-status]")?.dataset.status ?? "", width: Math.round(frame.right - frame.left),
+      title: (clamp?.textContent ?? "").trim(),
+      visibleWords: words.filter((w) => w.tops.some((top) => shown.has(top))).length, totalWords: words.length,
+      brokenWords: words.filter((w) => w.tops.length > 1 && inShown(w)).map((w) => w.text),
+      pills: [...card.querySelectorAll<HTMLElement>(".pb-pill")].filter((pill) => !pill.classList.contains("fold") && !pill.classList.contains("more")).map((pill) => {
+        const name = pill.querySelector<HTMLElement>(".pb-name")!;
+        const range = document.createRange(); range.selectNodeContents(name);
+        return { name: (name.textContent ?? "").trim(), cut: name.scrollWidth > name.clientWidth + 1, lines: new Set([...range.getClientRects()].filter((r) => r.width > 0.5).map((r) => Math.round(r.top))).size };
+      }),
+      headTitles: [...card.querySelectorAll<HTMLElement>(".pb-title")].map((el) => ({ text: (el.textContent ?? "").trim(), width: Math.round(el.getBoundingClientRect().width), cut: el.scrollWidth > el.clientWidth + 1 })),
+      legacyHeadNotes: card.querySelectorAll(".sec-head .progress, [data-pipeline-head-note]").length,
+      inkCount: ink.length, chevronAlone,
+      wrappedOpeners: [...card.querySelectorAll<HTMLElement>(".pb-head .pb-open")].filter((opener) => {
+        const title = opener.querySelector<HTMLElement>(".pb-title");
+        const meta = opener.querySelector<HTMLElement>(".pb-meta");
+        if (!title || !meta?.textContent?.trim()) return false;
+        const a = title.getBoundingClientRect(); const b = meta.getBoundingClientRect();
+        return !(a.top < b.bottom && a.bottom > b.top);
+      }).map((opener) => (opener.querySelector(".pb-title")?.textContent ?? "").trim()),
+      overlaps, escapes,
+    };
+  };
+
+  /** Waits on what the readings need: web fonts loaded, then two frames, and (for a card) its text drawn, since `content-visibility` skips a card that is off screen. */
+  const painted = async (page: Page, selector?: string) => {
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    if (selector) await page.waitForFunction((sel) => {
+      const card = document.querySelector<HTMLElement>(sel);
+      const text = card?.querySelector<HTMLElement>(".head .title, .pb-title, .pb-name");
+      return !!text && text.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true }) && text.getClientRects().length > 0;
+    }, selector, { timeout: 30_000 });
+    await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  };
+
+  /** Every card of the three non-Assigned columns, one pass: each is scrolled into view first, since a card off screen keeps its content skipped. */
+  const readShelves = async (page: Page): Promise<ShelfReading[]> => {
+    const ids = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.column[data-status]:not([data-status="assigned"]) .card[data-id]')].map((el) => el.dataset.id!));
+    const readings: ShelfReading[] = [];
+    for (const id of ids) {
+      const selector = `[data-kanban-board] .card[data-id="${id}"]`;
+      await page.locator(selector).scrollIntoViewIfNeeded();
+      await painted(page, selector);
+      const reading = await page.evaluate(READ_CARD, selector);
+      if (reading) readings.push(reading);
+    }
+    return readings;
+  };
+
+  const forceShelfWidth = (page: Page, width: number) => page.addStyleTag({ content: `
+    .kb .board { --c-inbox: ${width}px !important; --c-blocked: ${width}px !important; --c-done: ${width}px !important; }
+    .kb .board.scroll .column[data-status="inbox"], .kb .board.scroll .column[data-status="blocked"], .kb .board.scroll .column[data-status="done"] { --kb-column-width: ${width}px !important; }` });
+
+  /** The failures a reading carries, each named by the issue that asked for the check. */
+  const failuresOf = (r: ShelfReading): string[] => {
+    const failures: string[] = [];
+    if (r.visibleWords < Math.min(3, r.totalWords)) failures.push(`#2194 title shows ${r.visibleWords} of ${r.totalWords} words: ${r.title}`);
+    for (const word of r.brokenWords) failures.push(`#2194 title word broken across lines: ${word}`);
+    for (const pill of r.pills) if (pill.cut) failures.push(`#2209/#2093 stage name cut: ${pill.name}`);
+    for (const line of r.overlaps) failures.push(`${/pill|chip/.test(line.split(":")[0]!) ? "#2209" : "#2184"} ink overlap ${line}`);
+    for (const head of r.headTitles) if (head.cut && head.width < MIN_HEAD_TITLE) failures.push(`#2077 pipeline title collapses to ${head.width}px: ${head.text}`);
+    if (r.legacyHeadNotes) failures.push(`#2077 ${r.legacyHeadNotes} header stage note(s) drawn`);
+    for (const line of r.escapes) failures.push(`#2184 ink leaves the card: ${line}`);
+    for (const meta of r.chevronAlone) failures.push(`#2184 lane head chevron wraps alone, away from: ${meta}`);
+    if (!r.inkCount) failures.push("card has no readable ink: its content is still skipped or hidden");
+    return failures;
+  };
+
+  browserTest("shelf titles, stage pills, chips, state words and counters read at 220, 250 and 280 px, 1440 and 1600 px windows, en and uk", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "narrow-columns-bundle"));
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, ShelfReading[]> = {};
+    const failures: string[] = [];
+    try {
+      for (const scenario of SCENARIOS) for (const viewport of VIEWPORTS) for (const lang of ["en", "uk"] as const) for (const width of WIDTHS) {
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=${scenario}`, { width: viewport, height: 900 }, "light", lang, "no-preference", false, 2);
+        try {
+          await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
+          await painted(page);
+          for (let n = 0; n < 3 && await page.locator("[data-attention-toast-dismiss]").count(); n++) await page.locator("[data-attention-toast-dismiss]").first().click();
+          const seat = page.locator("[data-kanban-seat]");
+          if (await seat.count() && await seat.getAttribute("data-collapsed") !== "1") await seat.locator("[data-seat-collapse]").click();
+          await forceShelfWidth(page, width);
+          await painted(page);
+          const key = `${scenario}-${viewport}-${lang}-${width}`;
+          readings[key] = await readShelves(page);
+          const natural = (viewport === 1440 && width === 280) || (viewport === 1600 && width === 220);
+          if (natural) await page.locator("[data-kanban-board]").screenshot({ path: path.join(OUT, `board-${key}.png`) });
+          for (const reading of readings[key]!) {
+            const found = DRAWN(viewport, width) ? failuresOf(reading) : [];
+            for (const line of found) failures.push(`${key} ${reading.id}: ${line}`);
+            if (found.length || (FRAMED.has(reading.id) && DRAWN(viewport, width))) {
+              const selector = `[data-kanban-board] .card[data-id="${reading.id}"]`;
+              await page.locator(selector).scrollIntoViewIfNeeded();
+              await page.locator(selector).screenshot({ path: path.join(OUT, `card-${key}-${reading.id.replace(/\W+/g, "-")}.png`) });
+            }
+          }
+          if (pageErrors.length) failures.push(`${key} page errors ${pageErrors.join(" | ")}`);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(OUT, "readings.json"), JSON.stringify(readings, null, 2));
+    fs.writeFileSync(path.join(OUT, "failures.json"), JSON.stringify(failures, null, 2));
+    expect(failures).toEqual([]);
+  }, 900_000);
+
+  browserTest("a widened Done column in the narrow layout (1600 px window) keeps the lane head lines it had, en and uk", async () => {
+    const server = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "narrow-columns-widened-bundle"));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) {
+        const { context, page } = await openFixture(browser, `${server.base}?scenario=task-finish`, { width: 1600, height: 900 }, "light", lang, "no-preference", false, 2);
+        try {
+          await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
+          await painted(page);
+          for (let n = 0; n < 3 && await page.locator("[data-attention-toast-dismiss]").count(); n++) await page.locator("[data-attention-toast-dismiss]").first().click();
+          const seat = page.locator("[data-kanban-seat]");
+          if (await seat.count() && await seat.getAttribute("data-collapsed") !== "1") await seat.locator("[data-seat-collapse]").click();
+          expect(await page.locator("[data-kanban-board] .board").evaluate((el) => el.classList.contains("narrow"))).toBe(true);
+          await page.evaluate(() => document.querySelector<HTMLButtonElement>('[data-col-width="done"]')!.click());
+          await page.waitForFunction(() => document.querySelector<HTMLElement>('.column[data-status="done"]')?.classList.contains("wide"));
+          await page.waitForFunction(() => !document.querySelector("[data-column-layout]"));
+          await painted(page);
+          const done = await page.locator('.column[data-status="done"]').evaluate((el) => Math.round(el.getBoundingClientRect().width));
+          expect(done).toBeGreaterThan(440);
+          /* The widened column keeps the head's own rules: the title stays on the line of its state word and the chevron beside it, as on main. */
+          const readings = (await readShelves(page)).filter((r) => r.status === "done");
+          expect(readings.some((r) => r.id === "task:t-finish-done")).toBe(true);
+          for (const r of readings) {
+            for (const wrapped of r.wrappedOpeners) failures.push(`${lang} ${r.id}: widened lane head wraps its title off the state: ${wrapped}`);
+            for (const meta of r.chevronAlone) failures.push(`${lang} ${r.id}: chevron wraps alone, away from ${meta}`);
+          }
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+
+  browserTest("wide-layout lane heads keep their title, state and chevron on the lines they had at 1920 and 2560 px, en and uk", async () => {
+    const server = await serveEvidenceFixture(path.join(process.env.TMPDIR ?? os.tmpdir(), "narrow-columns-wide-bundle"));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const viewport of [1920, 2560] as const) for (const lang of ["en", "uk"] as const) {
+        const { context, page } = await openFixture(browser, `${server.base}?scenario=task-finish`, { width: viewport, height: 900 }, "light", lang, "no-preference", false, 2);
+        try {
+          await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
+          await painted(page);
+          const seat = page.locator("[data-kanban-seat]");
+          if (await seat.count() && await seat.getAttribute("data-collapsed") !== "1") await seat.locator("[data-seat-collapse]").click();
+          for (const reading of await readShelves(page)) {
+            /* The wide layout keeps the head's own rules: no opener wraps, and a title stays on the line of its state word. */
+            for (const meta of reading.chevronAlone) failures.push(`${viewport}-${lang} ${reading.id}: chevron wraps alone, away from ${meta}`);
+            for (const wrapped of reading.wrappedOpeners) failures.push(`${viewport}-${lang} ${reading.id}: lane head wraps: ${wrapped}`);
+            if (!reading.inkCount) failures.push(`${viewport}-${lang} ${reading.id}: card has no readable ink`);
+          }
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
   }, 600_000);
 });

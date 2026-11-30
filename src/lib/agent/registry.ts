@@ -1,3 +1,4 @@
+import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type IncomingDeliveryHealth } from "@/lib/runtime/incomingDeliveryHealth";
 import { invalidateAgentState } from "@/lib/agentState/invalidation";
@@ -43,6 +44,7 @@ import {
   systemBootEpoch,
   type ProcessIdentity,
 } from "@/lib/processIdentity";
+import { procBackend } from "@/lib/proc";
 import { durableSemanticTitle, firstMeaningfulPromptLine, SPAWN_TITLE_REQUIRED_ERROR } from "@/lib/title";
 import { ACCOUNT_MUTATION_ADMISSION_WAIT_MS, AccountMutationBusyError, withAccountMutationLock, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
@@ -413,6 +415,8 @@ export interface SpawnReceipt {
   parentSource: "explicit" | "inferred-caller" | null;
   /** Admission-attested explicit Telegram grant from an operator seat. */
   telegramSeatGrant?: boolean;
+  /** Authority to deploy one commit for the life of this launch. */
+  deployGrant?: DeployerGrant | null;
   createdAt: string;
   /** Runtime admission acknowledged; the host's setup ceiling starts here. */
   hostSetupStartedAt?: string;
@@ -421,7 +425,27 @@ export interface SpawnReceipt {
   preHostWriterRefusal?: true;
   /** Pre-session custody. `preparing` proves no engine exec was admitted;
       `executing` without process evidence remains an uncertain launch. */
-  hostSetup?: { phase: "preparing" | "executing"; processes: ProcessIdentity[]; cleanupConfirmed?: true; execPermitGranted?: true; execProcessRecorded?: true; adoptionClaimEpoch?: number };
+  hostSetup?: {
+    phase: "preparing" | "executing";
+    processes: ProcessIdentity[];
+    cleanupConfirmed?: true;
+    /** Cleanup failed; reconciliation must retain the captured process identities. */
+    cleanupIncomplete?: true;
+    /** A tree could not be captured; a later dead-root check cannot replace it. */
+    cleanupTreeUnverified?: true;
+    /** Descendants captured before cleanup can orphan them from their setup roots. */
+    cleanupSurvivors?: ProcessIdentity[];
+    /** PIDs whose identity could not be captured; stay fenced while any PID exists. */
+    cleanupUnresolvedPids?: number[];
+    /** Roots whose whole tree was positively proven gone: a pre-termination
+        snapshot taken while the root was alive, or its own verified stop. */
+    cleanupCovered?: ProcessIdentity[];
+    execPermitGranted?: true;
+    execProcessRecorded?: true;
+    /** Reaped waiters whose owner never published permission to start. */
+    startWithheld?: ProcessIdentity[];
+    adoptionClaimEpoch?: number;
+  };
   /** Revocation tombstone observed by the admission writer. Legacy means none. */
   memberRevocationId?: string | null;
   state: "starting" | "pane-bound" | "host-verified" | "prompt-delivered" | "path-pending" | "completed" | "failed" | "conflicted";
@@ -489,9 +513,24 @@ interface StructuredSpawnFailureOptions {
   /** A synchronous refusal before acceptance already reached its caller. */
   announce?: boolean;
   retainRegisteredHost?: boolean;
+  /** Release this exact owner atomically after its confirmed setup cleanup. */
+  releaseSetupOwner?: ProcessIdentity;
+  /** Custody observed by the launch owner when the earlier cleanup write was refused. */
+  setupCleanupEvidence?: StructuredSetupCleanupEvidence;
   startingRecovery?: { now: number; timeoutMs: number };
   /** A recovery observation must still hold inside the failure transaction. */
   recoveryFence?: (file: RegistryFile, receipt: SpawnReceipt) => boolean;
+}
+
+export interface StructuredSetupCleanupEvidence {
+  refused?: { identity: ProcessIdentity; engine: boolean }[];
+  startWithheld?: ProcessIdentity[];
+  cleanupIncomplete?: true;
+  cleanupTreeUnverified?: true;
+  cleanupSurvivors?: ProcessIdentity[];
+  cleanupUnresolvedPids?: number[];
+  /** Roots a pre-termination snapshot or a verified owned stop covered. */
+  cleanupCovered?: ProcessIdentity[];
 }
 
 interface StructuredSpawnFailureClaim {
@@ -611,6 +650,8 @@ export interface SpawnRequest {
   parentSource?: "explicit" | "inferred-caller" | null;
   /** Requested by the launch route only after it checks the parent seat. */
   telegramSeatGrant?: boolean;
+  /** Attested by the spawn route and timestamped when it reserves the receipt. */
+  deployGrant?: DeployerGrantApproval | null;
   parentSessionKey?: SessionKey | null;
   parentArtifactPath?: string | null;
   role?: string | null;
@@ -2360,6 +2401,8 @@ export function missingSetupProcess(setup: NonNullable<SpawnReceipt["hostSetup"]
     its boundary; a waiter-only receipt remains ambiguous. */
 function setupHasExecProcessEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
   if (setup.execProcessRecorded === true) return true;
+  const withheld = setup.startWithheld;
+  if (withheld?.length) return setup.processes.every(process => withheld.some(waiter => sameSetupProcess(process, waiter)));
   const first = setup.processes[0];
   if (!first) return false;
   if (setup.processes.some(identity => identity.pid !== first.pid)) return true;
@@ -2368,12 +2411,116 @@ function setupHasExecProcessEvidence(setup: NonNullable<SpawnReceipt["hostSetup"
   return starts.size >= 2;
 }
 
+function sameSetupProcess(left: ProcessIdentity, right: ProcessIdentity): boolean {
+  return left.bootEpoch === right.bootEpoch && sameRecordedProcessIdentity(left, right);
+}
+
+function retainSetupProcess(setup: NonNullable<SpawnReceipt["hostSetup"]>, identity: ProcessIdentity, engine: boolean): void {
+  if (!setup.processes.some(process => sameRecordedProcessIdentity(process, identity))) setup.processes.push(clone(identity));
+  if (engine) {
+    setup.phase = "executing";
+    setup.execPermitGranted = true;
+    setup.execProcessRecorded = true;
+    delete setup.cleanupConfirmed;
+  }
+}
+
 /** A local PID lookup can clear setup custody only in the recorded domain. */
 export function setupProcessMayOwn(identity: ProcessIdentity): boolean {
   const current = systemBootEpoch();
   if (!identity.bootEpoch || !current) return true;
   if (identity.bootEpoch === current) return processIdentityMayOwn(identity);
   return !bootEpochProvesExit(identity.bootEpoch, current);
+}
+
+function recordSetupCleanupEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>, evidence: StructuredSetupCleanupEvidence): void {
+  if (evidence.cleanupIncomplete) setup.cleanupIncomplete = true;
+  if (evidence.cleanupTreeUnverified) setup.cleanupTreeUnverified = true;
+  if (evidence.cleanupSurvivors?.length) {
+    const known = new Set((setup.cleanupSurvivors ?? []).map(identity => `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`));
+    for (const identity of normalizeStructuredTerminationSurvivors(evidence.cleanupSurvivors)!) {
+      const key = `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`;
+      if (!known.has(key)) (setup.cleanupSurvivors ??= []).push(clone(identity));
+      known.add(key);
+    }
+    setup.cleanupSurvivors!.sort((left, right) => left.pid - right.pid
+      || String(left.startIdentity).localeCompare(String(right.startIdentity)));
+  }
+  if (evidence.cleanupUnresolvedPids?.length) {
+    setup.cleanupUnresolvedPids = [...new Set([...(setup.cleanupUnresolvedPids ?? []), ...evidence.cleanupUnresolvedPids])].sort((a, b) => a - b);
+  }
+  for (const { identity, engine } of evidence.refused ?? []) {
+    normalizeStructuredTerminationSurvivors([identity]);
+    retainSetupProcess(setup, identity, engine);
+  }
+  for (const waiter of normalizeStructuredTerminationSurvivors(evidence.startWithheld ?? [])!) {
+    if (setup.processes.some(process => sameSetupProcess(process, waiter))
+      && !setup.startWithheld?.some(process => sameSetupProcess(process, waiter))) {
+      (setup.startWithheld ??= []).push(waiter);
+    }
+  }
+  for (const root of normalizeStructuredTerminationSurvivors(evidence.cleanupCovered ?? [])!) {
+    if (!setup.cleanupCovered?.some(known => sameCoveredProcess(known, root))) (setup.cleanupCovered ??= []).push(root);
+  }
+}
+
+/** Identities from the custody writer and from a process snapshot may differ
+    only in whether the boot epoch was captured. */
+function sameCoveredProcess(left: ProcessIdentity, right: ProcessIdentity): boolean {
+  return left.pid === right.pid && left.startIdentity === right.startIdentity
+    && (left.bootEpoch === undefined || right.bootEpoch === undefined || left.bootEpoch === right.bootEpoch);
+}
+
+/** Recorded launch roots without positive proof that their process tree is
+    gone. A setup without an exec permit never let an engine start, and a
+    withheld waiter never received its permit. Adoption and staged hosts keep
+    their own custody. A root that is merely dead proves nothing: its detached
+    descendants may have been reparented away from every later census. */
+function unprovenSetupRoots(receipt: Pick<SpawnReceipt, "key">,
+  setup: NonNullable<SpawnReceipt["hostSetup"]>): ProcessIdentity[] {
+  if (receipt.key || setup.adoptionClaimEpoch !== undefined || setup.execPermitGranted !== true) return [];
+  return setup.processes.filter(root => !setup.startWithheld?.some(waiter => sameCoveredProcess(waiter, root))
+    && !setup.cleanupCovered?.some(covered => sameCoveredProcess(covered, root)));
+}
+
+/** The one predicate for "this launch's setup tree is gone". The launch
+    owner's confirmation, failure settlement and reconciliation write
+    cleanupConfirmed only through it, and retiring a failed launch or releasing
+    its owner after a setup failure asks it again. A pending incomplete cleanup
+    can still settle once its captured survivors exit; an unverified tree never
+    can. */
+export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key">,
+  setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
+  return !setup.cleanupTreeUnverified && !missingSetupProcess(setup)
+    && !setup.processes.some(setupProcessMayOwn)
+    && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
+    && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid))
+    && unprovenSetupRoots(receipt, setup).length === 0;
+}
+
+/** The single write decision for setup cleanup confirmation. The launch owner
+    reports what it observed; a dead root it could not prove is persisted as an
+    unresolved, unverified tree, so no later reconciliation can confirm it. */
+function settleSetupCleanup(receipt: Pick<SpawnReceipt, "key">, setup: NonNullable<SpawnReceipt["hostSetup"]>,
+  evidence: StructuredSetupCleanupEvidence | undefined, owner: boolean): boolean {
+  if (evidence) recordSetupCleanupEvidence(setup, evidence);
+  if (owner) {
+    const unproven = unprovenSetupRoots(receipt, setup).filter(root => !setupProcessMayOwn(root));
+    if (unproven.length) {
+      setup.cleanupUnresolvedPids = [...new Set([...(setup.cleanupUnresolvedPids ?? []), ...unproven.map(root => root.pid)])]
+        .sort((left, right) => left - right);
+      setup.cleanupIncomplete = true;
+      setup.cleanupTreeUnverified = true;
+    }
+  }
+  if (evidence?.cleanupIncomplete || !setupTreeProvenGone(receipt, setup)) {
+    if (evidence?.cleanupIncomplete) setup.cleanupIncomplete = true;
+    delete setup.cleanupConfirmed;
+    return false;
+  }
+  delete setup.cleanupIncomplete;
+  setup.cleanupConfirmed = true;
+  return true;
 }
 
 function launchSetupAdmissionOwner(receipt: LaunchSetupReceipt): ProcessIdentity | null {
@@ -2390,15 +2537,26 @@ export function launchSetupIdentities(receipt: LaunchSetupReceipt): ProcessIdent
     !!identity && Number.isInteger(identity.pid) && identity.pid > 0);
 }
 
+function failedUnstagedStructuredSetup(receipt: SpawnReceipt): boolean {
+  return receipt.state === "failed" && receipt.transport === "structured"
+    && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath && !receipt.completionMode
+    && receipt.artifactLifecycle !== "materialized" && receipt.hostSetup?.adoptionClaimEpoch === undefined;
+}
+
+/** Failed before staging, with complete, confirmed setup custody if it began. */
+export function failedUnstagedLaunchSetup(receipt: SpawnReceipt): boolean {
+  const setup = receipt.hostSetup;
+  return receipt.purpose === "launch" && failedUnstagedStructuredSetup(receipt)
+    && (setup ? setup.cleanupConfirmed === true && !setup.cleanupIncomplete && setupTreeProvenGone(receipt, setup)
+      : !receipt.hostSetupStartedAt);
+}
+
 function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt) {
   const setup = unconfirmedLaunchSetup(receipt);
   // A preparing receipt can predate recording its waiter. Recovery needs
   // recorded process evidence before it writes a cleanup confirmation.
-  return receipt.state === "failed" && receipt.transport === "structured" && setup
-    && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath && !receipt.completionMode
-    && receipt.artifactLifecycle !== "materialized"
-    && setup.adoptionClaimEpoch === undefined && setup.processes.length > 0
-    && !missingSetupProcess(setup) && !setup.processes.some(setupProcessMayOwn);
+  return failedUnstagedStructuredSetup(receipt) && setup && setup.processes.length > 0
+    && setupTreeProvenGone(receipt, setup);
 }
 
 const LAUNCH_SETUP_CLEANUP_BATCH = 32;
@@ -5007,6 +5165,13 @@ function normalizePendingOrchestratorSeatIdentity(value: unknown): IdentityWaveS
 function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnReceipt {
   if (value.hostSetup && (!["preparing", "executing"].includes(value.hostSetup.phase)
     || !Array.isArray(value.hostSetup.processes)
+    || value.hostSetup.startWithheld !== undefined && !Array.isArray(value.hostSetup.startWithheld)
+    || value.hostSetup.cleanupSurvivors !== undefined && !Array.isArray(value.hostSetup.cleanupSurvivors)
+    || value.hostSetup.cleanupCovered !== undefined && !Array.isArray(value.hostSetup.cleanupCovered)
+    || value.hostSetup.cleanupUnresolvedPids !== undefined && (!Array.isArray(value.hostSetup.cleanupUnresolvedPids)
+      || value.hostSetup.cleanupUnresolvedPids.some(pid => !Number.isSafeInteger(pid) || pid <= 0))
+    || value.hostSetup.cleanupIncomplete !== undefined && value.hostSetup.cleanupIncomplete !== true
+    || value.hostSetup.cleanupTreeUnverified !== undefined && value.hostSetup.cleanupTreeUnverified !== true
     || value.hostSetup.execPermitGranted !== undefined && value.hostSetup.execPermitGranted !== true
     || value.hostSetup.execProcessRecorded !== undefined && value.hostSetup.execProcessRecorded !== true
     || value.hostSetup.adoptionClaimEpoch !== undefined && (!Number.isSafeInteger(value.hostSetup.adoptionClaimEpoch)
@@ -5029,7 +5194,21 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
       ...(value.hostSetup.adoptionClaimEpoch === undefined ? {} : { adoptionClaimEpoch: value.hostSetup.adoptionClaimEpoch }),
       ...(value.hostSetup.execPermitGranted === true ? { execPermitGranted: true } : {}),
       ...(value.hostSetup.execProcessRecorded === true ? { execProcessRecorded: true } : {}),
-      ...(value.hostSetup.cleanupConfirmed === true ? { cleanupConfirmed: true } : {}) } : undefined,
+      ...(value.hostSetup.startWithheld === undefined ? {} : {
+        startWithheld: normalizeStructuredTerminationSurvivors(value.hostSetup.startWithheld),
+      }),
+      ...(value.hostSetup.cleanupSurvivors === undefined ? {} : {
+        cleanupSurvivors: normalizeStructuredTerminationSurvivors(value.hostSetup.cleanupSurvivors),
+      }),
+      ...(value.hostSetup.cleanupCovered === undefined ? {} : {
+        cleanupCovered: normalizeStructuredTerminationSurvivors(value.hostSetup.cleanupCovered),
+      }),
+      ...(value.hostSetup.cleanupUnresolvedPids === undefined ? {} : {
+        cleanupUnresolvedPids: [...new Set(value.hostSetup.cleanupUnresolvedPids)].sort((a, b) => a - b),
+      }),
+      ...(value.hostSetup.cleanupConfirmed === true ? { cleanupConfirmed: true } : {}),
+      ...(value.hostSetup.cleanupIncomplete === true ? { cleanupIncomplete: true } : {}),
+      ...(value.hostSetup.cleanupTreeUnverified === true ? { cleanupTreeUnverified: true } : {}) } : undefined,
     memoryCap: memoryCap ?? undefined,
     clientAttemptId: typeof value.clientAttemptId === "string" ? value.clientAttemptId : null,
     requestDigest: typeof value.requestDigest === "string" ? value.requestDigest : null,
@@ -5084,6 +5263,8 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
       : null,
     parentSource: value.parentSource === "explicit" || value.parentSource === "inferred-caller" ? value.parentSource : null,
     telegramSeatGrant: value.telegramSeatGrant === true,
+    deployGrant: value.agentRole === "deployer" && (!value.purpose || value.purpose === "launch")
+      ? normalizeDeployerGrant(value.deployGrant) : null,
     state,
     artifactLifecycle: value.artifactLifecycle === "materialized" ? "materialized" : "pending",
     key: value.key && typeof value.key === "object" && (value.key.engine === "claude" || value.key.engine === "codex" || value.key.engine === "copilot" || value.key.engine === "antigravity") && typeof value.key.sessionId === "string" ? value.key : null,
@@ -7696,6 +7877,38 @@ export class AgentRegistry {
     });
   }
 
+  /** Check the current capability and its launch history in one keyed read.
+      Pending successor capabilities can identify a caller without holding a grant. */
+  deployerLaunchForDigest(digest: string, callerId: ViewerConversationId): {
+    launchId: string; grant: DeployerGrant | null; retired: boolean; project: string | null; cwd: string | null;
+  } | null {
+    return this.readKeyed(file => {
+      const receipt = registryRowsMatching(file, "receipts", "spawnCapabilityDigest", digest)[0];
+      if (receipt?.agentRole !== "deployer") return null;
+      const canonical = resolveConversationAlias(file, receipt.conversationId);
+      if (canonical !== resolveConversationAlias(file, callerId)) return null;
+      if (receipt.purpose !== "launch" || !receipt.deployGrant) {
+        return { launchId: receipt.launchId, grant: null, retired: false, project: null, cwd: null };
+      }
+      const conversation = file.conversations[canonical];
+      const host = receipt.key ? file.entries[sessionKeyId(receipt.key)] : null;
+      // Stop updates the host row before the receipt adopts its exit evidence.
+      const exitProcess = host?.hostExitProcess ?? host?.structuredHost?.exitProcess ?? host?.structuredHost?.process;
+      const retired = !!receipt.hostExit || receipt.state === "failed" || receipt.state === "conflicted"
+        || host?.status === "dead" || host?.status === "unhosted"
+        || !!exitProcess && processIdentityStatus(exitProcess) === "dead"
+        || !!readHostExit(exitProcess)?.exit
+        || !!conversation?.supersededBy
+        || registryReceiptsForConversation(file, canonical).some(other => other.launchId !== receipt.launchId
+          && (other.createdAt > receipt.createdAt || other.createdAt === receipt.createdAt && other.purpose !== "launch"));
+      return {
+        launchId: receipt.launchId, grant: clone(receipt.deployGrant), retired,
+        project: conversation?.projectOwnership?.project ?? null,
+        cwd: conversation?.generations.at(-1)?.launchProfile?.cwd ?? receipt.cwd,
+      };
+    }, { skipColdKeyInitialization: true });
+  }
+
   /** One startup host and its membership identities, under a keyed read
       transaction. Linked-task admission optionally includes path identities.
       No lazy row or lookup escapes into the ownership callback. */
@@ -7795,7 +8008,9 @@ export class AgentRegistry {
         if (!receipt) continue;
         const setup = unconfirmedLaunchSetup(receipt);
         const admission = launchSetupAdmissionOwner(receipt);
-        if ((setup && (missingSetupProcess(setup) || setup.processes.some(setupProcessMayOwn)))
+        if ((setup && (missingSetupProcess(setup) || setup.processes.some(setupProcessMayOwn)
+          || setup.cleanupSurvivors?.some(setupProcessMayOwn)
+          || setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid)) || setup.cleanupTreeUnverified))
           || (admission && processIdentityMayOwn(admission))) {
           return receipt.launchId;
         }
@@ -7818,11 +8033,15 @@ export class AgentRegistry {
       const keys = (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
         ? this.sqliteStore!.launchSetupKeys({ after, limit: LAUNCH_SETUP_CLEANUP_BATCH })
         : Object.keys(file.receipts).filter(key => key > after && file.receipts[key]!.state === "failed"
-          && unconfirmedLaunchSetup(file.receipts[key]!)).sort().slice(0, LAUNCH_SETUP_CLEANUP_BATCH);
+          && (unconfirmedLaunchSetup(file.receipts[key]!) || file.receipts[key]!.hostSetup?.cleanupConfirmed
+            && file.receipts[key]!.admissionOwner)).sort().slice(0, LAUNCH_SETUP_CLEANUP_BATCH);
       this.launchSetupCleanupAfter = keys.length === LAUNCH_SETUP_CLEANUP_BATCH ? keys.at(-1)! : "";
       return keys.flatMap(key => {
         const receipt = file.receipts[key];
-        return receipt && failedLaunchSetupCanBeConfirmed(receipt) ? [{
+        return receipt && (failedLaunchSetupCanBeConfirmed(receipt)
+          || receipt.state === "failed" && receipt.hostSetup?.cleanupConfirmed
+            && !receipt.hostSetup.cleanupIncomplete && receipt.admissionOwner
+            && setupTreeProvenGone(receipt, receipt.hostSetup)) ? [{
           launchId: receipt.launchId, conversationId: receipt.conversationId,
           owner: detachedRow(receipt.admissionOwner), setup: detachedRow(receipt.hostSetup),
         }] : [];
@@ -7837,8 +8056,19 @@ export class AgentRegistry {
         if (!current || current.conversationId !== observed.conversationId
           || !isDeepStrictEqual(detachedRow(current.admissionOwner), observed.owner)
           || !isDeepStrictEqual(detachedRow(current.hostSetup), observed.setup)
-          || !failedLaunchSetupCanBeConfirmed(current)) continue;
-        current.hostSetup!.cleanupConfirmed = true;
+          || !(failedLaunchSetupCanBeConfirmed(current)
+            || current.state === "failed" && current.hostSetup?.cleanupConfirmed
+              && !current.hostSetup.cleanupIncomplete && current.admissionOwner)) continue;
+        // Reconciliation observes; it never turns a dead root into proof.
+        if (current.hostSetup && !settleSetupCleanup(current, current.hostSetup, undefined, false)) continue;
+        if (current.hostSetup) {
+          current.hostSetup.cleanupUnresolvedPids = current.hostSetup.cleanupUnresolvedPids?.filter(pid => procBackend.pidAlive(pid));
+        }
+        if (failedUnstagedLaunchSetup(current)
+          && current.admissionOwner
+          && isDeepStrictEqual(detachedRow(current.admissionOwner), observed.owner)) {
+          current.admissionOwner = null;
+        }
       }
     }, { deliveryOnly: true, skipColdKeyInitialization: true });
     if (this.sqliteMode === "read" || this.sqliteMode === "sqlite") await this.whenWriterHeld(correlation, confirm);
@@ -8705,6 +8935,13 @@ export class AgentRegistry {
           ? input.parentSource
           : null,
         telegramSeatGrant,
+        deployGrant: !rejection && !conversationId && purpose === "launch" && childRole === "deployer" && input.deployGrant
+          ? normalizeDeployerGrant({
+            ...input.deployGrant,
+            issuedAt: createdAt,
+            expiresAt: new Date(Date.parse(createdAt) + DEPLOYER_GRANT_TTL_MS).toISOString(),
+          })
+          : null,
         createdAt,
         ...(profile.workspace && !profile.workspace.fromMessage
           ? { memberRevocationId: memberLaunchRevocationId(profile.workspace.memberId) } : {}),
@@ -8919,13 +9156,7 @@ export class AgentRegistry {
         delete receipt.hostSetup.cleanupConfirmed;
         return;
       }
-      receipt.hostSetup.phase = "executing";
-      receipt.hostSetup.execPermitGranted = true;
-      delete receipt.hostSetup.cleanupConfirmed;
-      if (native && !receipt.hostSetup.processes.some(process => sameRecordedProcessIdentity(process, native))) {
-        receipt.hostSetup.processes.push(clone(native));
-      }
-      if (native) receipt.hostSetup.execProcessRecorded = true;
+      retainSetupProcess(receipt.hostSetup, native, true);
     }));
     if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody");
   }
@@ -8945,22 +9176,31 @@ export class AgentRegistry {
         if (entry?.claimOwner !== structuredClaimOwner(owner) || entry.claimEpoch !== receipt.hostSetup.adoptionClaimEpoch)
           throw new Error("structured adoption custody changed");
       } else if (receipt.state !== "starting") throw new Error("structured setup is no longer admitted");
-      if (!receipt.hostSetup.processes.some(process => sameRecordedProcessIdentity(process, waiter)))
-        receipt.hostSetup.processes.push(clone(waiter));
+      retainSetupProcess(receipt.hostSetup, waiter, false);
     }));
     if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody");
   }
 
-  /** Returns false when an executing setup has no recorded engine evidence. */
-  confirmStructuredHostSetupCleanup(launchId: string, owner: ProcessIdentity): boolean {
+  /** Save evidence from the launch owner even if a process may still run. */
+  confirmStructuredHostSetupCleanup(launchId: string, owner: ProcessIdentity, evidence?: StructuredSetupCleanupEvidence): boolean {
     return this.mutate(file => {
       const receipt = file.receipts[launchId];
       if (!receipt?.admissionOwner || !sameRecordedProcessIdentity(receipt.admissionOwner, owner))
         throw new Error("structured setup custody changed");
-      if (receipt.hostSetup && missingSetupProcess(receipt.hostSetup)) return false;
-      if (receipt.hostSetup?.processes.some(setupProcessMayOwn))
+      const setup = receipt.hostSetup;
+      if (!setup) return true;
+      // The launch owner reports what it observed; that report is judged by
+      // the one proof rule. An authority that ran its own Stop ladder first
+      // (revocation, adoption, pre-exec interrupted recovery) confirms its own
+      // stop, but that confirmation never makes a failed launch retirable:
+      // retirement and owner release ask setupTreeProvenGone themselves.
+      if (evidence) return settleSetupCleanup(receipt, setup, evidence, true);
+      if (missingSetupProcess(setup)) return false;
+      if (setup.processes.some(setupProcessMayOwn) || setup.cleanupSurvivors?.some(setupProcessMayOwn)
+        || setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid)))
         throw new Error("structured setup process cleanup is not confirmed");
-      if (receipt.hostSetup) receipt.hostSetup.cleanupConfirmed = true;
+      delete setup.cleanupIncomplete;
+      setup.cleanupConfirmed = true;
       return true;
     });
   }
@@ -9894,6 +10134,17 @@ export class AgentRegistry {
     }
     receipt.state = "failed";
     receipt.error = error;
+    if (options.setupCleanupEvidence && receipt.admissionOwner
+      && options.releaseSetupOwner
+      && sameRecordedProcessIdentity(receipt.admissionOwner, options.releaseSetupOwner)
+      && receipt.hostSetup) {
+      settleSetupCleanup(receipt, receipt.hostSetup, options.setupCleanupEvidence, true);
+    }
+    if (options.releaseSetupOwner && receipt.admissionOwner
+      && sameRecordedProcessIdentity(receipt.admissionOwner, options.releaseSetupOwner)
+      && receipt.hostSetup?.cleanupConfirmed && failedUnstagedLaunchSetup(receipt)) {
+      receipt.admissionOwner = null;
+    }
     const refusalCause = error.replace(/^structured spawn interrupted before identity staging: /, "");
     if (!receipt.hostSetup && !receipt.hostSetupStartedAt && !receipt.key && !receipt.pane
       && !receipt.verifiedHost && !receipt.artifactPath

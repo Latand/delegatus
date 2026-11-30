@@ -162,6 +162,11 @@ export interface RuntimeHostClient {
       Answers the settled entry; there is no operation receipt to answer. */
   nativeQueueSettleCompacted?(request: NativeQueueCompactedProof): Promise<NativeQueueCompactedSettlement>;
   readSession?(identity: RuntimeSessionRead, options?: RuntimeReadOptions): Promise<RuntimeSession | null>;
+  launchDispatchEvidence?(conversationId: string, launchOperationId: string, messageOperationId: string, options?: RuntimeReadOptions): Promise<{
+    snapshotSeq: number; retentionFloorSeq: number; admissionSeq: number | null; admissionProducerKind: string | null;
+    admissionProducerKey: string | null; messageSeen: boolean; nativeTurnSeen: boolean; sessionPresent: boolean;
+    sessionHost: string | null; complete: boolean;
+  }>;
   startupSessionEvidence?(ids: readonly string[], options?: RuntimeReadOptions & { includeEvidence?: boolean; pendingOperationsAfter?: RuntimeStartupOperationCursor }): Promise<RuntimeStartupSessionEvidence | null>;
   filesRevision?(): Promise<number>;
   snapshot(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<RuntimeSnapshot>;
@@ -238,6 +243,10 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
     // Startup can wait for a slow host without changing interactive deadlines
     // or sending the caller's transport policy over the wire.
     return this.call("session-read", { ...identity }, options?.timeoutMs ?? this.timeoutMs, options?.signal) as Promise<RuntimeSession | null>;
+  }
+  launchDispatchEvidence(conversationId: string, launchOperationId: string, messageOperationId: string, options?: RuntimeReadOptions) {
+    return this.call("launch-dispatch-evidence", { conversationId, launchOperationId, messageOperationId },
+      options?.timeoutMs ?? this.timeoutMs, options?.signal) as ReturnType<NonNullable<RuntimeHostClient["launchDispatchEvidence"]>>;
   }
   async startupSessionEvidence(conversationIds: readonly string[], options: RuntimeReadOptions & { includeEvidence?: boolean; pendingOperationsAfter?: RuntimeStartupOperationCursor } = {}): Promise<RuntimeStartupSessionEvidence | null> {
     let result: Partial<RuntimeStartupSessionEvidence> | null;

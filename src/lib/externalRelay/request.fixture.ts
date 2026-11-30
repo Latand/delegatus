@@ -59,3 +59,10 @@ export const contextRequest = {
     x_future: 1,
   },
 } as const;
+
+/** Final transcript frame used by the native owner relay. */
+export function relayReply(text: string): string {
+  return `<relay_reply>
+${text}
+</relay_reply>`;
+}

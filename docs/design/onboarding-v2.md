@@ -1,8 +1,8 @@
 # Onboarding v2: a welcome, accounts with install and sign-in, roles from the accounts, the ChatGPT plan
 
 Status: design decided by the operator on 2026-11-25 (section 0.1), with a
-build plan in slices (section 12). Slice 1 (section 12.2) is built; nothing
-else here is in the product.
+build plan in slices (section 12). Slices 1 and 2 (sections 12.2 and 12.3)
+are built; nothing else here is in the product.
 
 In this tree since 2026-11-26: this document and
 [the subscription study](onboarding-v2-subscription.md). The prototype
@@ -277,8 +277,10 @@ dot leads, and at most one action. The dot's popover is two short lines at
 most and opens beside the row's name, where it covers no words: the product's
 `StatusDot` already places a popover that way for a Settings row, given the
 row and its label. Copilot has no mark in `EngineMark`, whose fallback is a
-neutral dot; beside the status dot that reads as two statuses, so the Copilot
-row leaves the mark's place empty until the product draws one. In the cards
+neutral dot; beside the status dot that reads as two statuses, and an empty
+place reads as an image that failed to load. So until the product draws a
+Copilot mark its row holds goggles in the neutral ink, an outline beside the
+spark, the disc and the arch. In the cards
 variant a card's left edge is the engine's identity colour, and status colours
 stay out of it. Copilot's tint in the build is a green one step from the
 "Connected" green, so its card takes the neutral border colour until the
@@ -298,8 +300,8 @@ Install shares: it runs under your user, without administrator rights.
 |---|---|---|---|---|
 | Not installed | Not installed | grey; popover says where it was looked for | Install, with one line beside it naming the source and the folder before the press: "Installs from claude.ai into ~/.local/bin" | — |
 | Installing | current step and seconds | amber | Cancel | three-step progress; Details with the installer's address, the folder and the log tail |
-| Install failed | Install failed (amber text, the dot's tone) | amber; popover holds the cause | Try again | the reason, then "Or run this command yourself, then press Check again beside this step's heading", the command to copy and Details on its line |
-| Installed, signed out | Installed, signed out | amber; popover holds version and path | Sign in for Claude Code and Codex; none for Antigravity and Copilot | Antigravity: its terminal sign-in (section 4.4). Copilot: one sentence, "Run copilot in a terminal on this computer and sign in there, then press Check again beside this step's heading" |
+| Install failed | Install failed (amber text, the dot's tone) | amber; popover holds the cause | Try again | the reason, then "Or run this command yourself", the command to copy and Details on its line |
+| Installed, signed out | Installed, signed out | amber; popover holds version and path | Sign in for Claude Code and Codex; none for Antigravity and Copilot | Antigravity: its terminal sign-in (section 4.4). Copilot: "Run copilot in a terminal on this computer and sign in there. Then press Check again beside this step's heading." |
 | Signing in | Signing in | amber | — | the engine's own sign-in block (section 4.4) |
 | Signed in, one account | Connected · plan | green; popover holds the version and the limit left | "Add an account" as a text action; on a phone it stands under the row, where the list of several accounts ends too | — |
 | Several accounts | "3 accounts · 1 needs sign-in" | green, or amber when one waits, and then its popover names the account that waits | — | one row per account: its dot, its name and plan, and, whenever the dot is not green, the reason in words on a line under the name ("18% of the session limit left"; "needs sign-in", with "Sign in" at the row's end); "Add an account" |
@@ -327,11 +329,14 @@ green dot too ("Signed in.").
 A step shows one "Check again", as the guide does today, and it looks for all
 four programs. So it belongs to no program's row: it stands at the end of the
 heading's line, on the first screen at both widths, while any program is not
-installed and while Copilot is installed and signed out. Every row that waits
-for a command run by hand (a failed install, Copilot not installed or signed
-out, every row on Windows) ends its sentence with where that button is:
-"then press Check again beside this step's heading". Today's guide puts the
-button on the first missing card, where it reads as that card's own.
+installed and while Copilot is installed and signed out. The step says once
+when to press it. While a row shows a command to copy, one sentence under
+the step's lead says it for every row and names the shell and the computer:
+"Paste a program's command into Terminal on this computer, then press Check
+again." Otherwise only Copilot's row waits for a command run by hand, and
+its sentence ends with it: "Then press Check again beside this step's
+heading." Today's guide puts the button on the first missing card, where it
+reads as that card's own.
 
 ### 3.3 Roles
 
@@ -472,8 +477,8 @@ the row.
 - **Copilot.** The guide starts no sign-in for it (Q5). A signed-out Copilot
   row holds one sentence and no button: run `copilot` in a terminal on this
   computer (in a browser on another device, "on the computer running
-  Delegatus"), sign in there, then press "Check again" beside the step's
-  heading. No press on a Copilot row opens another program's sign-in.
+  Delegatus") and sign in there, then press "Check again" beside the
+  step's heading. No press on a Copilot row opens another program's sign-in.
 - **Another account.** "Add an account" under a signed-in program starts the
   same sign-in for a new account. It is disabled while a sign-in is pending and
   its dot's popover says why.
@@ -750,7 +755,7 @@ there.
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | Detection | as today | as today, plus Homebrew and `Codex.app` | as today; add `%LOCALAPPDATA%\agy\bin\agy.exe`, where the vendor's PowerShell installer puts Antigravity |
-| Install button: Claude Code, Antigravity | vendor `install.sh` (probed) | the same scripts; they name darwin and clear the quarantine flag (read, unprobed) | the row shows the vendor's PowerShell line to copy and points at the step's "Check again"; no button until it is probed on Windows |
+| Install button: Claude Code, Antigravity | vendor `install.sh` (probed) | the same scripts; they name darwin and clear the quarantine flag (read, unprobed) | the row shows the vendor's PowerShell line to copy, and the step's sentence names PowerShell and "Check again"; no button until it is probed on Windows |
 | Install button: Codex | package through the updater | the same | none: Codex needs WSL 2; the row says so, and inside WSL the Linux column applies |
 | Sign-in: Claude, Codex | as today | as today | as today (Codex inside WSL 2) |
 | Sign-in: Antigravity | `agy` in a terminal, then Check | the same | the same, in PowerShell |
@@ -1113,6 +1118,107 @@ step to the list and touches none of the files that pull request rewrites.
   3.2. The driver counts four program rows against the program list, one
   dot per row, and one "Check again" outside the rows.
 - **Review.** M.
+- **Built, 2026-11-26.** The step reads Accounts and keeps the id `engines`.
+  `EnginesStep.tsx` is the four rows; `ProgramRowParts.tsx` holds what a row
+  and the welcome share (the mark, the name, the state line and its dot, the
+  command to copy), and `AntigravityAccount.tsx` keeps Antigravity's read,
+  its terminal sign-in and the body the sidebar footer and the phone's
+  accounts screen draw. `EngineCardParts.tsx` and `AntigravityCard.tsx` are
+  gone. `AccountsPanel.tsx` exports the sign-in block a row embeds
+  (`AccountSignInBlock`) and the form that names a new account
+  (`AddAccountForm`); `CopilotFooterRow.tsx` needed no change, the row reads
+  its existing account hook.
+  - *The welcome* (`WelcomeStep.tsx`) is shown when `useOnboarding` opened
+    the guide itself and the marker holds no settled step. "Continue with
+    these" marks `engines` done and opens Project, the step after Accounts
+    until Roles is numbered (slice 4). A third state stands beside the
+    table's two: programs installed and nobody signed in, whose button reads
+    "Sign in to an account".
+  - *Until the install job exists* (slice 3) the nothing-found state says
+    "The next step shows the command that installs each one" where the table
+    says Delegatus can install one, and the Accounts lead leaves out the
+    sentence about installing into the home folder.
+  - *Rows.* A dot's popover holds one or two short lines: what the state
+    line leaves out, and for a signed-in account the share of its session
+    limit left with the hour it starts over. An installed, signed-out
+    program's popover names its version and the path its command was found
+    at ("Version 2.1.4 at ~/.local/bin/claude"); a signed-in one's names the
+    version and the limit left, or the version and the path when no limit
+    has been read. Both come from the check the rows already wait for: the
+    one bounded `--version` run per program that says whether the command
+    starts (`cliReport` in `src/lib/accounts/engineConnection.ts`) also
+    keeps the resolved path and the first dotted triple of a clean answer.
+    `GET /api/accounts` and the re-probe `GET /api/accounts/cli` carry them
+    as `cliInstalls`, for Copilot too. A path under the home reads from
+    `~`, so the answer carries no user name; a command found through PATH
+    alone has no path, and a `--version` that fails has no version, and
+    then the popover says the part that is known or keeps its sentence. A
+    path longer than a popover's line keeps its last folders and the file
+    behind "…". A program that is not installed never quotes either. The
+    popover is placed against the row's name and state alone, so
+    it ends before an action beside them. Under 768 px the list is about
+    300 px wide (a phone, and a window where the step list stands beside
+    it): beside "Claude Code" that leaves a popover some 130 px, which two
+    short lines do not fit. There a row's action stands under its head and
+    the dot's words open in the row itself, under the state line, where
+    they cover nothing. Words that open there stand right under the line
+    their dot leads, so they add only what that line leaves out: under
+    "12% of the session limit left" an amber account's note reads "Resets
+    at 11:35." alone. Where the words say all of it (no hour known, "needs
+    sign-in", "signing in") the dot opens nothing there. A program's own
+    line follows the same rule as an account's: under "Signing in" its dot
+    opens nothing, and neither does a sentence kept for want of a version
+    and a path when it only says the line again ("Signed in." under
+    "Connected", "No account is signed in yet." under "Installed, signed
+    out"). The
+    floating popover of a wide card keeps both sentences, and the dot's
+    label for a screen reader keeps both at every width. Escape closes an
+    open popover alone and the next
+    Escape closes the guide. The footer reads "Continue without an agent" on a border until
+    Claude Code, Codex or Antigravity has a signed-in account, and the
+    visited step's warning mark in the list follows the same rule.
+  - *This computer.* True when the page was reached at a loopback address on
+    a screen that is not a phone, the signal `/api/chatgpt-plan` already
+    reads; otherwise the sentence names the computer running Delegatus. The
+    welcome's list heading, the sentence over the commands to paste, and the
+    Antigravity and Copilot sentences all follow that one rule, so a frame
+    names the computer one way.
+  - *After the visual review of 2026-11-28.* The step says once when to
+    press "Check again" (section 3.2): under its lead while a row shows a
+    command, and then a row that is not installed holds its command and the
+    copy control alone; otherwise at the end of Copilot's sentence. A sign-in block
+    inside a row is set at the row's 12 px (`GUIDE` in `AccountsPanel.tsx`),
+    where the accounts panel's own is 10 to 11 px. Under 768 px Claude
+    Code's code field takes the row's whole line, its hint follows, and
+    "Submit code" stands beside "Cancel" on the next line; the placeholder
+    is set in the sans face and is whole at every width. The Ukrainian
+    sign-in block addresses the reader formally, as the guide does. The
+    Copilot row draws goggles in its mark's place.
+  - *Windows.* `GET /api/onboarding` names the host's system. On `win32` a
+    missing row shows the vendor's PowerShell line (all three answered on
+    2026-11-26) and Codex reads "Needs WSL 2 on Windows". Antigravity's
+    line installs `%LOCALAPPDATA%\agy\bin\agy.exe` and extends the user's
+    PATH, which a Delegatus that is already running never sees, so the
+    Windows search probes that folder for `agy` by name: from
+    `LOCALAPPDATA`, then from its usual place under the home
+    (`windowsAgentBinaryCandidates` in `bin/agent-binaries.mjs`, the one
+    list the launcher and the Viewer's resolver in `src/lib/agent/cli.ts`
+    both read). "Check again" after the install finds it with no restart.
+    A missing program's popover names `AppData\Local` among the places
+    searched there.
+  - *The guide no longer carries* the provider form, the usage header or
+    "Remove": they stay on the accounts screen (A3).
+  - *Frames:* the states `welcome-*`, `engines-*` and `accounts-*` of the
+    kanban driver's guide block, at 1440, 900, 860, 645 and 390; 860 in
+    both themes, as 1440 and 390 are. The block presses every dot and
+    checks that a signed-out program's popover names its version and path,
+    a signed-in one's its version, that words opened in a narrow row
+    repeat nothing of the line above them, that they wrap inside their
+    card and scroll the step nowhere sideways, and that under 768 px the
+    dot of a program that is signing in opens nothing. It also measures
+    every empty field's placeholder against the field, the smallest type a
+    row draws, one mark of one size per row, how often the step names
+    "Check again", and that no frame names the computer two ways.
 
 ### 12.4 Slice 3: the install job and its button
 

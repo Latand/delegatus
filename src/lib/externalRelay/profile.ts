@@ -12,6 +12,17 @@ import { RELAY_MEMBER_ANSWERS_PER_HOUR } from "./settingsView";
 export type RelayAnswerProfile = { webSearch: boolean; pageRead?: boolean; owner?: true; prototype?: string };
 
 export type OwnerInstruction = { localContext?: import("./ownerOutboundContext").OwnerOutboundContext | null; messageId: string; text: string; requestText: string | null; bridgeReport?: OwnerBridgeContext | null; entry?: RelayRunEntry };
+/** Keep prompt and chain identity tied to the author of the message being answered. */
+export function effectiveRequester(request: ExternalRelayRequest): ExternalRelayRequest["input"]["requester"] {
+  const requester = request.input.requester;
+  const trigger = request.input.respond_to && request.input.conversation.find(message => message.id === request.input.respond_to);
+  if (!requester) return requester;
+  const member = (key: string) => ({ ...requester, key, is_admin: false, can_restrict_members: false,
+    can_delete_messages: false, is_owner: false, is_anonymous_admin: false });
+  if (!trigger || trigger.author.self) return member(requester.key);
+  if (!requesterTrigger(request.input) || requester.is_owner && !ownerRequesterTrigger(request.input)) return member(trigger.author.key);
+  return requester;
+}
 /** A verified Telegram private owner destination must match the paired user.
  * Group destinations and opaque requester keys carry no comparable user ID. */
 export function ownerBindingRefusal(relay: Pick<PairedRelay, "owner">, request: ExternalRelayRequest): string | null {

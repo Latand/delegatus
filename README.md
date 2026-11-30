@@ -9,7 +9,7 @@
 
 Delegatus lets you hand software work to AI coding agents and get it back
 done. You tell an orchestrator what you want. It plans the work, starts
-Claude Code, Codex and GitHub Copilot agents to do it, has other agents
+Claude Code, Codex, GitHub Copilot and Antigravity agents to do it, has other agents
 review and check the result, and reports back. Turn on merging and it merges
 what passes review as well. It runs on its own and stops to ask you only when
 a decision is yours. You watch and steer from a board in your browser or on
@@ -74,8 +74,11 @@ cover removal and updates.
 3. Start Delegatus: `bunx delegatus-cli`. If neither CLI is found, the start
    output says how to install each.
 4. Open `http://127.0.0.1:8898/` if your browser did not open it for you.
-5. Follow the setup guide. It signs you in to your agent CLIs, asks for a
-   project folder and creates the project's orchestrator.
+5. Follow the setup guide. It opens on a welcome that lists the agent programs
+   it found, shows one row per program to sign in, asks for a project folder
+   and creates the project's orchestrator. Agent commits need a signed-in
+   GitHub account, even in a local project with no remote: until the account
+   resolves, creating a commit stops with sign-in instructions.
    Using a service that speaks the Anthropic Messages API? See
    [Compatible providers](docs/guide/accounts-and-roles.md#compatible-providers).
 6. Tell the orchestrator what you want done.
@@ -174,7 +177,9 @@ More: [Pipelines in depth](docs/guide/pipelines.md).
 
 Delegatus shows every Claude Code, Codex and Copilot conversation on your
 machine as a readable chat, whoever started it, with diffs, command output and
-one search across all of them.
+one search across all of them. Antigravity conversations that Delegatus
+captured through its own agent host appear the same way; a session started
+directly in the `agy` command line is not read.
 
 ![A Claude Code conversation: an edit shown as a diff, a test run with its output, and the answer](docs/media/readme/conversation.svg)
 
@@ -182,7 +187,8 @@ Each account shows the limits its engine reports. Claude and Codex show a
 five-hour and a weekly window as the plan reports them, so a Codex plan that
 reports only a weekly window shows only that; Claude adds per-model windows.
 Antigravity shows a five-hour window only, and Copilot shows its monthly
-allowance.
+allowance. Behind a row with enough weekly history, a dimmed line draws that
+week's burndown.
 
 <p align="center">
   <img src="docs/media/readme/accounts.svg" width="343" alt="Claude accounts with their five-hour, weekly and per-model limits (Codex shows the five-hour and weekly windows its plan reports, Antigravity a five-hour window only, Copilot a monthly allowance)">

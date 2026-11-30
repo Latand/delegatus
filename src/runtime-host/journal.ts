@@ -527,6 +527,13 @@ const operationRetryIndexes = declaredIndexes([
         WHERE state IN ('pending', 'retained')`,
 ]);
 
+/** Positive native-turn evidence for a session entity: a recorded sighting, an
+    open turn, or an unsettled native admission claim. */
+function sessionHasPositiveTurnEvidence(session: Partial<RuntimeSession> | null | undefined): boolean {
+  return session?.nativeTurnSeen === true || session?.turn === "running" || session?.turn === "interrupt_requested"
+    || (Array.isArray(session?.nativeTurnClaims) && session.nativeTurnClaims.length > 0);
+}
+
 export class RuntimeJournal {
   private readonly db: Database;
   private readonly nativeQueue: NativeQueueJournal;
@@ -1762,6 +1769,61 @@ export class RuntimeJournal {
     if (!row) return null;
     const matched = JSON.parse(row.state_json) as RuntimeSession;
     return { ...this.presentSession(matched), retirementBlocked: this.retirementBlocked(matched.conversationId) };
+  }
+
+  /** Indexed, snapshot-fenced proof for a launch's dispatch boundary. The
+      retention floor and matching rows are read in one SQLite snapshot. */
+  launchDispatchEvidence(conversationId: string, launchOperationId: string, messageOperationId: string) {
+    if (![conversationId, launchOperationId, messageOperationId].every(value => typeof value === "string" && value.length > 0)) {
+      throw new Error("runtime launch evidence identity is invalid");
+    }
+    this.db.exec("BEGIN");
+    try {
+      const floorSeq = Number(this.meta("anchor_seq"));
+      const snapshotSeq = Number(this.meta("published_seq"));
+      const launchEvent = this.db.query<{ seq: number; producer_kind: string; producer_key: string | null }, [string]>(
+        "SELECT seq, producer_kind, producer_key FROM events WHERE scope = ? AND kind = 'receipt' ORDER BY seq LIMIT 1",
+      ).get(`operation:${launchOperationId}`);
+      const launchOperation = this.db.query<{ event_seq: number; conversation_id: string; idempotency_key: string }, [string]>(
+        "SELECT event_seq, conversation_id, idempotency_key FROM operations WHERE operation_id = ?",
+      ).get(launchOperationId);
+      const launch = launchEvent ?? (launchOperation && launchOperation.conversation_id === conversationId ? {
+        seq: launchOperation.event_seq, producer_kind: "viewer-command",
+        producer_key: `operation:${conversationId}:${launchOperation.idempotency_key}`,
+      } : null);
+      const message = this.db.query<{ present: number }, [string]>(
+        "SELECT 1 AS present FROM events WHERE scope = ? LIMIT 1",
+      ).get(`operation:${messageOperationId}`);
+      // The conversation is launch-specific. Keep positive turn evidence
+      // decisive even after compaction removes the launch admission row.
+      const turn = this.db.query<{ present: number }, [string]>(
+        "SELECT 1 AS present FROM events WHERE scope = ? AND kind IN ('turn-started','turn-ended') LIMIT 1",
+      ).get(`session:${conversationId}`);
+      const sessionRow = this.db.query<{ state_json: string }, [string]>(
+        "SELECT state_json FROM entities WHERE kind = 'session' AND id = ?",
+      ).get(conversationId);
+      const sessionState = sessionRow ? JSON.parse(sessionRow.state_json) as RuntimeSession : null;
+      const sessionTurnEvidence = sessionHasPositiveTurnEvidence(sessionState);
+      const result = {
+        snapshotSeq, retentionFloorSeq: floorSeq,
+        admissionSeq: launch?.seq ?? null,
+        admissionProducerKind: launch?.producer_kind ?? null,
+        admissionProducerKey: launch?.producer_key ?? null,
+        messageSeen: !!message, nativeTurnSeen: !!turn || sessionTurnEvidence, sessionPresent: !!sessionState,
+        sessionHost: sessionState?.host ?? null,
+        // Once compaction crosses the admission, absence of a turn in the
+        // retained interval cannot prove that dispatch never began. Positive
+        // turn evidence remains decisive even when its admission was pruned.
+        complete: snapshotSeq >= (launch?.seq ?? 0)
+          && (launch ? floorSeq <= launch.seq || !!turn || sessionTurnEvidence
+            : floorSeq > 0 && sessionTurnEvidence),
+      };
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* transaction already ended */ }
+      throw error;
+    }
   }
 
   /** Older receipts recover kill authorship from their durable command. Audit
@@ -3465,6 +3527,7 @@ export class RuntimeJournal {
       const turnId = typeof payload.turnId === "string" ? payload.turnId : null;
       const next: RuntimeSession = {
         ...previous,
+        nativeTurnSeen: true,
         revision: event.revision,
         turn: event.kind === "turn-started" ? "running" : "idle",
         activeTurnId: event.kind === "turn-started" && turnId ? turnId : null,
@@ -3951,7 +4014,16 @@ export class RuntimeJournal {
   }
 
   private upsertEntity(kind: string, id: string, revision: number, value: unknown, seq: number): void {
-    if (kind === "session") value = this.storedSession(id, value as RuntimeSession);
+    if (kind === "session") {
+      const incoming = value as RuntimeSession;
+      // Every session writer reaches this row through here. Positive turn
+      // evidence, from the stored row or from this write, is persisted as
+      // nativeTurnSeen so that no later projection (failure, host dead, turn
+      // idle) and no compaction can turn it back into absence.
+      const sticky = sessionHasPositiveTurnEvidence(incoming)
+        || sessionHasPositiveTurnEvidence(this.entity<RuntimeSession>("session", id, false));
+      value = this.storedSession(id, sticky ? { ...incoming, nativeTurnSeen: true } : incoming);
+    }
     this.db.query(`
       INSERT INTO entities(kind, id, revision, state_json, checkpoint_seq, updated_at)
       VALUES (?, ?, ?, ?, ?, (SELECT created_at FROM events WHERE seq = ?))
@@ -4157,7 +4229,11 @@ export class RuntimeJournal {
   private metaSet(key: string, value: string): void { this.db.query("INSERT INTO journal_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, value); }
 }
 
-function presentSession(session: RuntimeSession): RuntimeSession {
+function presentSession(stored: RuntimeSession): RuntimeSession {
+  // Dispatch custody evidence stays in the journal row; launchDispatchEvidence
+  // reads it there. Presented sessions keep their published shape.
+  const { nativeTurnSeen: _custody, ...session } = stored;
+  void _custody;
   return {
     ...session,
     liveTurn: session.turn === "running" ? normalizeRuntimeLiveTurn(session.liveTurn) : null,

@@ -98,7 +98,7 @@ import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/mi
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
-import { agentRegistry, deliveryMayHaveArrived, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
@@ -2432,7 +2432,7 @@ export function defaultPipelinePorts(
       const receiptFence = JSON.stringify(before);
       const current = () => !signal.aborted && JSON.stringify(registry.spawnReceipt(launchId)) === receiptFence;
       const failure = before.error ?? "";
-      if (interruptedStageLaunch(failure)) {
+      if (interruptedStageLaunch(failure) && !isLaunchWriterRefusal(failure)) {
         if (unstartedStageLaunchRefusal(registry.readOnlySnapshot(), before, failure)) return false;
         return await prepublicationStageJournalProof(client, before, failure, signal) && current()
           && unstartedStageLaunchRefusal(registry.readOnlySnapshot(), before, failure) === null;
@@ -2442,62 +2442,44 @@ export function defaultPipelinePorts(
       }
       // Original ids, without retry-leaf lookup. A failed receipt alone says
       // nothing about whether its first message reached the native host.
+      const messageId = `spawn_message_${launchId}`;
+      const writerRefusal = isLaunchWriterRefusal(failure);
+      const preHostRefusal = isPreHostWriterRefusal(failure);
+      if (writerRefusal && (!failedUnstagedLaunchSetup(before)
+        || before.hostSetup?.processes.some(process => processIdentityStatus(process) !== "dead")
+        || before.admissionOwner && processIdentityMayRun(before.admissionOwner)
+        || registry.conversation(before.conversationId))) return false;
+      // The first message needs a staged identity. Complete unstaged cleanup
+      // provides a durable proof even after the admission event is pruned.
+      const durableProof = writerRefusal && (preHostRefusal
+        ? before.preHostWriterRefusal === true && !before.hostSetup && !before.hostSetupStartedAt
+        : true);
       const [launch, message] = await Promise.all([
-        client.operationStatus(launchId), client.operationStatus(`spawn_message_${launchId}`),
+        client.operationStatus(launchId), client.operationStatus(messageId),
       ]);
-      const durablePreHostProof = before.preHostWriterRefusal === true;
       if (launch && (launch.operationId !== launchId || launch.receipt.operationId !== launchId || launch.receipt.kind !== "spawn"
         || launch.receipt.conversationId !== before.conversationId
-        || !["failed", "rejected"].includes(launch.receipt.status))
-        || !launch && !durablePreHostProof || message !== null) return false;
-      if (isLaunchWriterRefusal(before.error ?? "")) {
-        if (before.transport !== "structured" || before.purpose !== "launch"
-          || before.key || before.pane || before.verifiedHost || before.artifactPath
-          || before.hostSetup && (!before.hostSetup.cleanupConfirmed
-            || before.hostSetup.execPermitGranted === true || before.hostSetup.phase === "executing"
-            || before.hostSetup.processes.some(process => processIdentityStatus(process) !== "dead"))
-          || before.admissionOwner && processIdentityMayRun(before.admissionOwner)
-          || registry.conversation(before.conversationId)) return false;
-        if (!before.hostSetup && !before.hostSetupStartedAt && durablePreHostProof
-          && isPreHostWriterRefusal(before.error ?? "")) {
-          // This receipt marker survives journal compaction. Continue through
-          // the journal scan so retained native turn evidence remains decisive.
-          const delivery = registry.deliverySnapshotForOperation(`spawn_message_${launchId}`);
-          if (!current() || Object.keys(delivery.heldDeliveries).length
-            || Object.keys(delivery.deliveryOperationOwners).length || registry.conversation(before.conversationId)) return false;
-        }
-      }
-      // Null lookup can also mean compaction. Require the original admission
-      // in a contiguous retained journal tail through a fixed current cursor,
-      // with neither a first-message receipt nor a native turn after it.
-      const snapshot = await readRuntimeSnapshot(client, "metadata");
-      let after = Math.max(snapshot.retentionFloorSeq, snapshot.snapshotSeq - 4_096);
-      let admitted = false;
-      let covered = after === snapshot.snapshotSeq;
-      for (let page = 0; page < 64 && !covered; page += 1) {
-        const replay = await client.events(after, signal);
-        if (replay.reset || replay.events.length === 0) return false;
-        for (const event of replay.events) {
-          if (event.seq > snapshot.snapshotSeq) break;
-          if (event.scope.type === "operation" && event.scope.id === launchId
-            && event.producer.kind === "viewer-command"
-            && launch && event.producer.eventKey === `operation:${before.conversationId}:${launch.receipt.idempotencyKey}`) admitted = true;
-          if ((event.scope.type === "operation" && event.scope.id === `spawn_message_${launchId}`)
-            || ((event.kind === "turn-started" || event.kind === "turn-ended")
-              && (event.payload.conversationId === before.conversationId
-                || event.scope.type === "session" && event.scope.id === before.conversationId))) return false;
-        }
-        const last = replay.events.at(-1)!.seq;
-        if (last <= after) return false;
-        after = last;
-        covered = after >= snapshot.snapshotSeq;
-      }
-      if ((!admitted && !durablePreHostProof) || !covered) return false;
-      const evidence = registry.deliverySnapshotForOperation(`spawn_message_${launchId}`, { recipientEvidence: true });
+        || !["failed", "rejected"].includes(launch.receipt.status) || launch.receipt.reason !== failure)
+        || !launch && !durableProof || message !== null) return false;
+      if (!client.launchDispatchEvidence) return false;
+      const evidence = await client.launchDispatchEvidence(before.conversationId, launchId, messageId, { signal });
+      if ((!evidence.complete && !durableProof) || evidence.messageSeen || evidence.nativeTurnSeen || evidence.sessionHost === "hosted"
+        || !durableProof && evidence.admissionProducerKind !== "viewer-command"
+        || launch && evidence.admissionProducerKey !== `operation:${before.conversationId}:${launch.receipt.idempotencyKey}`
+        || !launch && !durableProof) return false;
+      const [again, currentLaunch, currentMessage] = await Promise.all([
+        client.launchDispatchEvidence(before.conversationId, launchId, messageId, { signal }),
+        client.operationStatus(launchId), client.operationStatus(messageId),
+      ]);
+      if ((!again.complete && !durableProof) || again.messageSeen || again.nativeTurnSeen || again.sessionHost === "hosted" || again.admissionSeq !== evidence.admissionSeq
+        || currentMessage !== null || JSON.stringify(currentLaunch?.receipt) !== JSON.stringify(launch?.receipt)) return false;
+      const deliveryEvidence = registry.deliverySnapshotForOperation(messageId, { recipientEvidence: true });
       if (!current()) return false;
-      return !Object.values(evidence.heldDeliveries).some((delivery) =>
-        delivery.command.operationId === `spawn_message_${launchId}`
-          && (delivery.attempts !== 0 || delivery.state !== "failed" || deliveryMayHaveArrived(evidence, delivery)));
+      if (durableProof && (Object.keys(deliveryEvidence.heldDeliveries).length
+        || Object.keys(deliveryEvidence.deliveryOperationOwners).length || registry.conversation(before.conversationId))) return false;
+      return !Object.values(deliveryEvidence.heldDeliveries).some((delivery) =>
+        delivery.command.operationId === messageId
+          && (delivery.attempts !== 0 || delivery.state !== "failed" || deliveryMayHaveArrived(deliveryEvidence, delivery)));
     },
     fencedFirstMessageRetrySafe: (launchId, conversationId, eligible) => withViewerOperation("pipelines.evidence", async () => {
       const before = registry.spawnReceipt(launchId);
@@ -18967,8 +18949,10 @@ async function applyPipelinePatch(
         recordHandLaunch(pipeline, actor, ports.now());
         if (unreservedSpawnRetry && stage && attempt?.launchId) {
           const original = ports.spawnReceipt(attempt.launchId);
-          if (original?.error && interruptedStageLaunch(original.error)) {
-            attempt.error = original.error;
+          const failure = original?.error;
+          const interrupted = failure && interruptedStageLaunch(failure);
+          if (interrupted) attempt.error = failure;
+          if (interrupted || failure && isLaunchWriterRefusal(failure) && pipeline.cursor?.state === "pending") {
             await newAttempt(pipeline, stage, ports.now(), req.repeatReason ?? "unknown");
           }
         }

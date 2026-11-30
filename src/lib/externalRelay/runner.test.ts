@@ -24,7 +24,7 @@ import { advertisedSlots, completeRelayRequest, HANDOFF_DETAIL, memberLimitDetai
 import { relayActivity, relayOutcomeLabel } from "./activity";
 import { changeRun, dropRun, externalRelayFile, readRelayStore, readRunLedger, reserveRun, updateRelayStore, type PairedRelay } from "./store";
 import { confirmRelayPairing } from "./pairing";
-import { contextRequest, sampleRequest, serviceClaims } from "./request.fixture";
+import { relayReply, contextRequest, sampleRequest, serviceClaims } from "./request.fixture";
 import { countMemberAnswers, listAnswerRecords, readAnswerRecord, settleInterruptedAnswer } from "./answers";
 import { startTestRelay, deadlineNegotiatedCapture } from "./testRelay";
 import { saveTasks, loadTasks } from "@/lib/tasks/store";
@@ -223,7 +223,7 @@ for (const refusalBeforeAck of [false, true]) test(`accepted completion releases
     input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } };
   const pending = runClaimedRequestWithLeaseWorker(paired, request, undefined, { leaseWorker: true, ownerPorts: {
     launch: async () => ({ status: 202, body: { conversationId: "conversation_slot-completion" } }),
-    observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => { throw Error("settled work must not be stopped"); },
+    observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => { throw Error("settled work must not be stopped"); },
   } }).then(value => ({ value }), error => ({ error }));
   try {
     await cleanupEntered;
@@ -392,7 +392,7 @@ for (const scenario of ["member", "owner-off-unknown", "unknown", "decided", "su
         tools: [], conversation: contextRequest.input.conversation.map(m => ({ ...m, text })) } }, undefined, {
       command: stub("const a=process.argv.slice(2);await Bun.stdin.text();await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:'Normal',reply_to:'m1'}));"),
       ownerPorts: { launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_ordinary" } }; },
-        observe: async () => ({ state: "ended", finalText: "Normal" }), stop: async () => {}, pollMs: 5 },
+        observe: async () => ({ state: "ended", finalText: relayReply("Normal") }), stop: async () => {}, pollMs: 5 },
     });
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Normal" } });
     expect(launches).toBe(scenario === "member" || scenario === "owner-off-unknown" ? 0 : 1);
@@ -462,7 +462,7 @@ test("heartbeat 1 acknowledges the claim before account selection and a held own
     input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
     ownerPorts: { launch: async () => { spawnStarted = true; launchedAfterAck = beats.length > 0; await slowSpawn;
       return { status: 202, body: { conversationId: "conversation_early_ack" } }; },
-      observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => {}, pollMs: 1 },
+      observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, pollMs: 1 },
   });
   try {
     for (let i = 0; i < 100 && !spawnStarted; i++) await Bun.sleep(5);
@@ -660,7 +660,7 @@ test("heartbeat sends stay on their grid despite acknowledgement latency", async
       liveness: { ...contextRequest.liveness, heartbeat_interval_s: 2 },
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
       ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_cadence" } }),
-        observe: async () => sends.length >= 6 ? { state: "ended", finalText: "Done" } : { state: "running" }, stop: async () => {}, pollMs: 20 },
+        observe: async () => sends.length >= 6 ? { state: "ended", finalText: relayReply("Done") } : { state: "running" }, stop: async () => {}, pollMs: 20 },
     });
     expect(result?.outcome).toBe("answered");
     expect(sends.length).toBeGreaterThanOrEqual(6);
@@ -749,7 +749,7 @@ test("a queued step crossing a grid point sends the overdue regular heartbeat im
       launch: async () => ({ status: 202, body: { conversationId: "conversation_grid", initialMessage: "queued" } }),
       observe: async () => {
         const queued = sends.find(beat => beat.label === "queued");
-        return queued && sends.some(beat => beat.seq > queued.seq) ? { state: "ended", finalText: "Done" } : { state: "running", firstMessagePending: true };
+        return queued && sends.some(beat => beat.seq > queued.seq) ? { state: "ended", finalText: relayReply("Done") } : { state: "running", firstMessagePending: true };
       }, stop: async () => {}, pollMs: 5,
     } });
     expect(result?.outcome).toBe("answered");
@@ -1111,7 +1111,7 @@ test("an immediately admitted owner can answer in the final ten seconds", async 
       deadline_at: new Date(deadlineAt).toISOString(), answer: { ...contextRequest.answer, max_chars: 1000, progress: "none" },
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, { ownerPorts: {
         launch: async () => ({ status: 202, body: { conversationId: "conversation_deadline", initialMessage: "delivered" } }),
-        observe: async () => ({ state: "ended", finalText: "Done" }),
+        observe: async () => ({ state: "ended", finalText: relayReply("Done") }),
         stop: async () => {}, pollMs: 5,
       } });
     expect(result?.outcome).toBe("answered");
@@ -1136,7 +1136,7 @@ test("a confirmed owner run outlives the service deadline and delivers its answe
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
       ownerPorts: {
         launch: async () => ({ status: 202, body: { conversationId: "conversation_past_deadline", initialMessage: "delivered" } }),
-        observe: async () => { await Bun.sleep(1100); return { state: "ended", finalText: "Done" }; },
+        observe: async () => { await Bun.sleep(1100); return { state: "ended", finalText: relayReply("Done") }; },
         stop: async (_id, action) => { stops.push(action); }, pollMs: 5,
       },
     });
@@ -1597,12 +1597,13 @@ test("the member limit declines a member past it, per chat, and never counts the
   const script = stub(
     `const a=process.argv.slice(2);await Bun.stdin.text();await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:'Done',reply_to:null}));`,
   );
-  const ask = (n: number, requester: Record<string, unknown> | null, chat = "chat_key_aaaaaaaaaaaa", target?: Partial<PairedRelay["targets"][number]>) => {
+  const ask = (n: number, requester: Record<string, unknown> | null, chat = "chat_key_aaaaaaaaaaaa", target?: Partial<PairedRelay["targets"][number]>, triggerAuthorKey?: string) => {
     const paired = relay(`${server.origin}/v1`);
     paired.targets[0] = { ...paired.targets[0]!, id: "target_limit", memberLimitPerHour: 2, ...target };
+    const input = askedBy(sampleRequest.input, triggerAuthorKey ? { key: triggerAuthorKey } : requester);
     return runClaimedRequest(paired, {
       ...sampleRequest, request_id: `rq_limit_${n}`, target_id: paired.targets[0]!.id, chat: { key: chat },
-      input: askedBy(sampleRequest.input, requester),
+      input: { ...input, requester },
     }, undefined, { command: script });
   };
   const member = { key: "u_m", is_admin: false, can_restrict_members: false, can_delete_messages: false, is_owner: false, is_anonymous_admin: false };
@@ -1622,6 +1623,9 @@ test("the member limit declines a member past it, per chat, and never counts the
     expect(await ask(4, member, "chat_key_bbbbbbbbbbbb")).toMatchObject({ outcome: "answered" });
     expect(await ask(5, { ...member, is_admin: true })).toMatchObject({ outcome: "answered" });
     expect(await ask(6, { ...member, is_owner: true })).toMatchObject({ outcome: "answered" });
+    const spoofedOwner = { ...member, key: "claimed-owner", is_admin: true, is_owner: true };
+    expect(await ask(15, member, "chat_key_cccccccccccc", { memberLimitPerHour: 1 })).toMatchObject({ outcome: "answered" });
+    expect(await ask(16, spoofedOwner, "chat_key_cccccccccccc", { memberLimitPerHour: 1 }, member.key)).toMatchObject({ outcome: "declined", reason: "invalid_request" });
     // Another member is not affected; 0 and null are no limit; no requester block is never counted.
     expect(await ask(7, { ...member, key: "u_other" })).toMatchObject({ outcome: "answered" });
     expect(await ask(8, member, undefined, { memberLimitPerHour: 0 })).toMatchObject({ outcome: "answered" });
@@ -1638,6 +1642,26 @@ test("the member limit declines a member past it, per chat, and never counts the
     await server.close();
   }
 }, 60_000);
+
+test("conflicting owner and admin claims are refused before member admission", async () => {
+  const server = await startTestRelay((req) => ({ body: req.url?.endsWith("/complete") ? { status: "accepted", duplicate: false } : { status: "ok" } }));
+  const script = stub(`const a=process.argv.slice(2);await Bun.stdin.text();await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:'Done',reply_to:null}));`);
+  try {
+    const paired = relay(`${server.origin}/v1`);
+    paired.targets[0]!.id = "target_claimed_member";
+    paired.targets[0]!.memberLimitPerHour = 1;
+    const conflicting = { key: "claimed-owner", is_admin: true, can_restrict_members: true, can_delete_messages: true,
+      is_owner: true, is_anonymous_admin: false };
+    const request = (id: string, requester: typeof conflicting) => ({
+      ...sampleRequest, request_id: id, target_id: paired.targets[0]!.id, chat: { key: "chat_key_claimed_member" },
+      input: { ...sampleRequest.input, requester },
+    });
+    expect(await runClaimedRequest(paired, request("rq_claimed_member_1", conflicting), undefined, { command: script })).toMatchObject({ outcome: "declined", reason: "invalid_request" });
+    expect(readAnswerRecord(paired.id, paired.targets[0]!.id, "rq_claimed_member_1")?.requester).toBeNull();
+    const next = await runClaimedRequest(paired, request("rq_claimed_member_2", { ...conflicting, key: "u1", is_owner: false, is_admin: false }), undefined, { command: script });
+    expect(next).toMatchObject({ outcome: "answered" });
+  } finally { await server.close(); }
+}, 30_000);
 
 test("pre-launch capacity and drain declines leave the member's allowance available", async () => {
   const { drainFile, writeDrain, releaseDrain } = await import("@/lib/selfUpdate/drain");
@@ -3121,7 +3145,7 @@ test("short owner reply continues the earlier relay answer", async () => {
           earlier_request: { message_id: "earlier-request", text: earlierText } });
         return { status: 202, body: { conversationId: "conversation_reply_fixture" } };
       },
-      observe: async () => ({ state: "ended", finalText: "Fix completed." }), stop: async () => {}, pollMs: 1,
+      observe: async () => ({ state: "ended", finalText: relayReply("Fix completed.") }), stop: async () => {}, pollMs: 1,
     } });
     expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", reply_to: message.id } });
     expect(launches).toBe(1);
@@ -3141,7 +3165,7 @@ test("owner message without a target selects an account and launches once", asyn
       input: { ...contextRequest.input, request_text: "Роби", requester: { ...contextRequest.input.requester, is_owner: true },
         conversation: contextRequest.input.conversation.map(message => ({ ...message, text: "Роби", reply_to: null })) } }, undefined,
       { ownerPorts: { launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_unresolved_fixture" } }; },
-        observe: async () => ({ state: "ended", finalText: "Please clarify." }), stop: async () => {}, pollMs: 1 } });
+        observe: async () => ({ state: "ended", finalText: relayReply("Please clarify.") }), stop: async () => {}, pollMs: 1 } });
     expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply", text: expect.any(String) } });
     expect(select).toHaveBeenCalled();
     expect(launches).toBe(1);
@@ -3218,7 +3242,7 @@ for (const explicitReply of [false, true])
           else expect(run.ownerTurn).not.toHaveProperty("bridgeReport");
           expect(ownerRelayTargetMatches(run.conversationId!, "project-a", "seat-a")).toBe(!explicitReply);
           expect(ownerRelayTargetMatches(run.conversationId!, "project-b", "seat-b")).toBe(true);
-          return { state: "ended", finalText: "Передано до місця проєкту." };
+          return { state: "ended", finalText: relayReply("Передано до місця проєкту.") };
         }, stop: async () => {}, pollMs: 1 } });
     expect(result).toMatchObject({ outcome: "answered" });
     expect(launches).toBe(1);
@@ -3257,7 +3281,7 @@ for (const scenario of ["answer", "owner_tools", "lease_lost", "hard_cap", "inva
             expect(readRunLedger().runs[0]).toMatchObject({ conversationId: "conversation_owner_runner", childPid: null,
               ownerTurn: { request: { text: contextRequest.input.conversation[0]!.text, requestText: null } } });
             if (!beats.length || scenario === "lease_lost" && beats.length < 2 || scenario === "hard_cap") return { state: "running" };
-            return { state: "ended", finalText: "Owner reply" };
+            return { state: "ended", finalText: relayReply("Owner reply") };
           },
           stop: async (_id, action) => { stops.push(action); }, pollMs: 5,
         },
@@ -3310,7 +3334,7 @@ test("owner tier run keeps an enrolment code in chat history out of its run ledg
           expect(replay).toMatchObject({ request_id: id, input: { conversation: [{ text: "@clone please add me [enrolment code]" }, { text: "Hello" }] } });
           expect(requestSchema.safeParse(replay).success).toBe(true);
           observed = true;
-          return { state: "ended", finalText: "Owner reply" };
+          return { state: "ended", finalText: relayReply("Owner reply") };
         },
         stop: async () => {}, pollMs: 5,
       },
@@ -3790,7 +3814,7 @@ for (const worker of [false, true]) test(`owner ${seam} failure keeps its runtim
       return { ok: true, structured: true, target: turn.conversationId!, outcome: "held", operationId: turn.continuation!.operationId };
     },
     observe: async turn => !turn.continuation
-      ? seam === "fresh-receipt" ? observeOwnerTurn(turn, sources) : { state: "ended", finalText: "Done" }
+      ? seam === "fresh-receipt" ? observeOwnerTurn(turn, sources) : { state: "ended", finalText: relayReply("Done") }
       : observeOwnerContinuation(turn, sources),
     stop: async () => {}, stopRetryMs: 1, pollMs: 1,
   };
@@ -3815,8 +3839,11 @@ for (const worker of [false, true]) test(`owner ${seam} failure keeps its runtim
     }
     const record = readAnswerRecord(paired.id, "target_1", requestId);
     expect(record).toMatchObject({ diagnostic: { source: "observation", message: expect.stringContaining(reason) } });
-    expect(completion).toMatchObject({ outcome: "answered", answer: { action: "reply", text: "Your request could not be completed. Please try again." } });
+    const text = seam === "continuation-receipt" ? "The agent session could not start." : "Your request could not be completed. Please try again.";
+    const expected = { outcome: "answered", answer: { action: "reply", text, reply_to: request.input.respond_to } };
+    expect(completion).toMatchObject(expected);
     expect(completions).toHaveLength(1);
+    expect(completions).toMatchObject([expected]);
     expect(JSON.stringify(journal)).toContain(requestId);
     expect(JSON.stringify(journal)).toContain(reason);
     for (const surface of [completion, record, journal, completions]) {
@@ -3867,7 +3894,7 @@ for (const worker of [false, true]) test(`owner admission registry ${failure} re
       if (failure === "exception") throw Error(reason);
       return { status: 409, body: { conversationId: begun.receipt.conversationId, error: reason } };
     },
-    observe: async () => ({ state: "ended", finalText: "Next request completed" }),
+    observe: async () => ({ state: "ended", finalText: relayReply("Next request completed") }),
     noExecution: async run => ownerAttemptHasNoExecution(run, registry),
     stop: async () => { stops++; throw Error("unregistered conversation cannot be stopped"); },
   };
@@ -4107,7 +4134,7 @@ for (const releaseFails of [false, true]) for (const worker of [false, true]) te
     const next = await runClaimedRequestWithLeaseWorker(paired, { ...contextRequest, request_id: `${requestId}-next`, chat: { key: `bounded-stop-${worker}` },
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, { leaseWorker: worker,
       ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: `conversation_next_${worker}`, initialMessage: "delivered" } }),
-        observe: async () => ({ state: "ended", finalText: "Ready" }), stop: async () => { throw Error("unexpected stop"); } } });
+        observe: async () => ({ state: "ended", finalText: relayReply("Ready") }), stop: async () => { throw Error("unexpected stop"); } } });
     expect(next).toMatchObject({ outcome: "answered", answer: { text: "Ready" } });
     expect(stops).toBe(before);
   } finally {
@@ -4330,7 +4357,7 @@ test.each(["negotiated", "legacy", "locally refused"] as const)("owner Markdown 
       observe: async () => {
         if (rich) expect(await relayAnswerOp(conversationId, { text: markdown, format: "rich_markdown" }))
           .toMatchObject({ format: "rich_markdown" });
-        return { state: "ended", finalText: rich ? "Final transcript message" : markdown };
+        return { state: "ended", finalText: "I will prepare the reading list.\n" + relayReply(rich ? "Draft transcript answer" : markdown) };
       },
       stop: async () => { throw new Error("a settled reply needs no cancellation"); },
       pollMs: 1,
@@ -4374,7 +4401,7 @@ test("owner credentials, host paths and key material never reach completion, ans
     const outcome = await runClaimedRequest(paired, { ...contextRequest, request_id: "owner_scrubbed",
       answer: { ...contextRequest.answer, max_chars: 32000 },
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
-      ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_scrubbed" } }), observe: async () => ({ state: "ended", finalText }), stop: async () => {} },
+      ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_scrubbed" } }), observe: async () => ({ state: "ended", finalText: relayReply(finalText) }), stop: async () => {} },
     });
     expect(outcome).toMatchObject({ outcome: "answered", answer: { text: expect.stringContaining("Done") } });
     const record = readAnswerRecord(paired.id, "target_1", "owner_scrubbed");
@@ -4387,7 +4414,7 @@ test("owner credentials, host paths and key material never reach completion, ans
     const encodedOutcome = await runClaimedRequest(paired, { ...contextRequest, request_id: "owner_encoded",
       input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
       ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_encoded" } }),
-        observe: async () => ({ state: "ended", finalText: `{"detail":"${encoded}"}` }), stop: async () => {} },
+        observe: async () => ({ state: "ended", finalText: relayReply(`{"detail":"${encoded}"}`) }), stop: async () => {} },
     });
     expect(encodedOutcome).toMatchObject({ outcome: "answered", answer: { text: "[redacted]" } });
     expect(completions[1]).toMatchObject({ answer: { text: "[redacted]" } });
@@ -4399,7 +4426,7 @@ test("owner credentials, host paths and key material never reach completion, ans
       const result = await runClaimedRequest(paired, { ...contextRequest, request_id: id,
         input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
         ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_partial" } }),
-          observe: async () => ({ state: "ended", finalText: partial }), stop: async () => {} },
+          observe: async () => ({ state: "ended", finalText: relayReply(partial) }), stop: async () => {} },
       });
       expect(result).toMatchObject({ outcome: "answered", answer: { text: "[redacted]" } });
       expect(completions.at(-1)).toMatchObject({ answer: { text: "[redacted]" } });
@@ -4414,7 +4441,7 @@ test("owner credentials, host paths and key material never reach completion, ans
         answer: { ...contextRequest.answer, max_chars: 32000 },
         input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } }, undefined, {
         ownerPorts: { launch: async () => ({ status: 202, body: { conversationId: "conversation_opaque" } }),
-          observe: async () => ({ state: "ended", finalText: JSON.stringify({ detail: opaque }) }), stop: async () => {} },
+          observe: async () => ({ state: "ended", finalText: relayReply(JSON.stringify({ detail: opaque })) }), stop: async () => {} },
       });
       const opaqueRecord = readAnswerRecord(paired.id, "target_1", id);
       expect(opaqueOutcome).toMatchObject({ outcome: "answered" });
@@ -4635,6 +4662,7 @@ test.each(["ok","lease_lost","refused","media_only_refused","outside","ignore"])
 
 test.each([["claude",false,false],["codex",false,false],["codex",true,false],["claude",false,true]] as const)("owner %s returns rich text, buttons and a document through the real MCP binding (lease loss=%s, relay_answer text=%s)", async (engine, leaseLost, composed)=>{
   const { richRequest }=await import("./rich.fixture");
+  const { recordOwnerRelayHandoffOutcome } = await import("./ownerAuthority");
   const { viewerMcpBindings, productionDomainDependencies }=await import("@/lib/mcp/bindings");
   const ownerHome=fs.mkdtempSync(path.join("/tmp","relay-rich-owner-"));
   const handoff=path.join(ownerHome,"handoff");
@@ -4655,7 +4683,8 @@ test.each([["claude",false,false],["codex",false,false],["codex",true,false],["c
   const conversationId=`conversation_owner_rich_${engine}_${composed}`;
   const binding=(via?:{deputy:string},kind="agent")=>viewerMcpBindings(undefined,{get:async()=>({}),post:async()=>({})},{...productionDomainDependencies,callerAttribution:()=>({kind,conversationId,role:null,...(via?{via}:{})})} as never);
   const own=binding();let observedError:unknown;
-  const text=composed ? "# Report\n\nThe chat reply cites its [source](https://example.com/source) inline." : leaseLost ? "Owner reply" : ("# Report\n\n"+"Long report. ".repeat(500)).trimEnd();
+  const text=composed ? "# Report\n\nThe chat reply cites its [source](https://example.com/source) inline.\n\n" +
+    "The group can review the details in the report. ".repeat(6).trimEnd() : leaseLost ? "Owner reply" : ("# Report\n\n"+"Long report. ".repeat(500)).trimEnd();
   // With relay_answer text, the last message stays in the session.
   const lastMessage=composed ? "Answered in the chat.\n\nSources:\n- [Source](https://example.com/source)" : text;
   try {
@@ -4676,9 +4705,10 @@ test.each([["claude",false,false],["codex",false,false],["codex",true,false],["c
         try{
           await expect(binding({deputy:"seat"}).relay_answer({format:"rich_markdown"})).rejects.toMatchObject({details:{code:"relay_answer_unavailable"}});
           await expect(binding(undefined,"voice-gateway").relay_answer({format:"rich_markdown"})).rejects.toMatchObject({details:{code:"relay_answer_unavailable"}});
+          if (composed) expect(await recordOwnerRelayHandoffOutcome(conversationId, { status: "accepted", project: null, code: null })).toBe(true);
           await own.relay_answer({...(composed?{text}:{}),format:"rich_markdown",mentions:[{author_key:"u1",offset:2,length:6}],buttons:[[{text:"Open",url:"https://example.com/report"}]],attachments:[{path:file,kind:"document",caption:"Report"}]});
         }catch(error){observedError=error;}
-        return {state:"ended",finalText:lastMessage};
+        return {state:"ended",finalText:composed ? "I will draft a response.\n" + relayReply(lastMessage) : relayReply(lastMessage)};
       },stop:async()=>{},pollMs:1}});
     if(observedError)throw observedError;
     expect(result).toMatchObject({outcome:"answered",answer:{text}});
@@ -4751,7 +4781,7 @@ test.each([false, true])("owner reply chains reuse one conversation, learn bot a
       const listed = await relayServiceToolsOp("conversation_chain_fixture", { op: "list" });
       expect(listed).toHaveProperty("tools.0");
       if (rich) expect(await relayAnswerOp("conversation_chain_fixture", { format: "rich_markdown", buttons })).toMatchObject({ format: "rich_markdown", buttons });
-      return { state: "ended", finalText: text };
+      return { state: "ended", finalText: relayReply(text) };
     }, stop: async () => {}, pollMs: 1,
   };
   try {
@@ -4793,7 +4823,7 @@ for (const refusal of ["history", "account", "accepted-failure"] as const) test(
       return { ok: false, structured: true, outcome: "failed", status: 409, admission: "refused",
         error: refusal === "history" ? "Conversation history is unavailable" : "The conversation account is unavailable" };
     },
-    observe: async turn => turn.continuation && refusal === "accepted-failure" ? { state: "failed" } : { state: "ended", finalText: "Done" },
+    observe: async turn => turn.continuation && refusal === "accepted-failure" ? { state: "failed" } : { state: "ended", finalText: relayReply("Done") },
     stop: async () => {}, pollMs: 1,
   };
   try {
@@ -4834,7 +4864,7 @@ test.each([0, 10000])("continued owner latency: five identical-input pairs (%s h
   const ports: import("./ownerRun").OwnerRunPorts = {
     launch: async body => { launches++; engine(String(body.prompt)); return { status: 202, body: { conversationId: `conversation_latency_${launches}` } }; },
     continue: async (turn, prompt) => { sends++; engine(prompt); return { ok: true, structured: true, target: turn.conversationId!, outcome: "held", operationId: turn.clientAttemptId }; },
-    observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => {}, pollMs: 1,
+    observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, pollMs: 1,
   };
   try {
     for (let pair = 0; pair < 5; pair++) {
@@ -4898,7 +4928,7 @@ test("owner pins survive member subthreads and refuse another chat or requester"
     launch: async () => ({ status: 202, body: { conversationId: `conversation_scope_${++launches}` } }),
     continue: async turn => { deliveries.push(turn.conversationId!); return { ok: true, structured: true,
       target: turn.conversationId!, outcome: "held", operationId: turn.clientAttemptId }; },
-    observe: async () => ({ state: "ended", finalText: "Done" }), stop: async () => {}, pollMs: 1,
+    observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, pollMs: 1,
   };
   const command = stub(`const args=process.argv.slice(2);await Bun.stdin.text();await Bun.write(args[args.indexOf('--output-last-message')+1],JSON.stringify({action:"reply",text:"Done",reply_to:null}));`);
   const make = (id: string, parent: string | null, owner: boolean, key = "fixture-owner") => ({ ...contextRequest,
@@ -4969,7 +4999,7 @@ test("owner tool lease loss closes service tools and preserves one owner answer"
       launch: async () => ({ status: 202, body: { conversationId: "conversation_owner_lease_loss" } }),
       observe: async () => {
         if (!observed) { observed = true; await bindings.relay_service_tools({ op: "call", calls: [{ tool: "get_media", arguments: {} }] }); }
-        return { state: "ended", finalText: "Saved owner answer" };
+        return { state: "ended", finalText: relayReply("Saved owner answer") };
       }, stop: async (_id, action) => { stops.push(action); }, pollMs: 1,
     } });
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Saved owner answer" } });
@@ -5000,7 +5030,7 @@ test("a definitive completion lease refusal delivers the durable owner answer on
   try {
     const result = await runClaimedRequest(paired, request, undefined, { leaseWorker: false,
       ownerPorts: { launch: async () => { launches++; return { status: 202, body: { conversationId: "conversation_completion_lease_refused" } }; },
-        observe: async () => ({ state: "ended", finalText: "Retained owner answer" }), stop: async () => {} },
+        observe: async () => ({ state: "ended", finalText: relayReply("Retained owner answer") }), stop: async () => {} },
     });
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Retained owner answer" } });
     expect(launches).toBe(1);
@@ -5254,7 +5284,7 @@ test(`owner ${mode} answers an oversized required parent through a context file`
         operationId: turn.clientAttemptId, receipt: { operationId: turn.clientAttemptId, idempotencyKey: turn.clientAttemptId,
           conversationId: turn.conversationId!, kind: "send" as const, status: "delivered" as const, at: "2026-11-11T12:00:00.000Z", revision: 1 } };
     },
-    observe: async () => ({ state: "ended" as const, finalText: "Ready" }), stop: async () => {}, pollMs: 1,
+    observe: async () => ({ state: "ended" as const, finalText: relayReply("Ready") }), stop: async () => {}, pollMs: 1,
   }, cloudTransport: async () => { cloud++; throw new Error("an overflowing context must stay local"); } };
   try {
     if (mode === "cloud") {
@@ -5488,7 +5518,7 @@ test.each([...unreadableMediaCases])(`unreadable reply media preserves the text 
   try {
     const result = await runClaimedRequest(paired, request, undefined, { command: fake, timeoutMs: 10000,
       ownerPorts: { launch: async body => { launches++; fs.writeFileSync(marker, String(body.prompt)); return { status: 202, body: { conversationId: "conversation_unreadable_media" } }; },
-        observe: async () => ({ state: "ended", finalText: "Two short posts" }), stop: async () => {}, pollMs: 1 } });
+        observe: async () => ({ state: "ended", finalText: relayReply("Two short posts") }), stop: async () => {}, pollMs: 1 } });
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Two short posts" } });
     expect(completions).toHaveLength(1);
     expect(downloads).toBe((mode.includes("gif") || mode.includes("animation") || ["oversize", "unavailable"].includes(mode)) ? 0 : 1);

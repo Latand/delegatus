@@ -1,6 +1,6 @@
 import { recordedCheckInput } from "./input";
-import { openRecordedChecks, recordedExecutionState, RecordedCheckCapacityError } from "./store";
-import { handoffRecordedCheck, callingAttempt, verifyLiveCustody, consumerPermitted, acknowledgeRecordedCheck } from "./service";
+import { openRecordedChecks, readRecorded, recordedExecutionState, RecordedCheckCapacityError, type CheckRow, type RecordedCheckStore } from "./store";
+import { handoffRecordedCheck, callingAttempt, verifyLiveCustody, consumerPermitted, receiptReaderPermitted, acknowledgeRecordedCheck } from "./service";
 import { observeRecordedCheck } from "./observer";
 import { statePath } from "@/lib/configDir";
 export class RecordedCheckRefusal extends Error {
@@ -8,16 +8,33 @@ export class RecordedCheckRefusal extends Error {
   constructor(message: string, options: { status: number }) { super(message); this.status = options.status; }
 }
 
-export async function recordedCheck(args: Record<string, unknown>, caller: string): Promise<Record<string, unknown>> {
+function parseRequest(args: Record<string, unknown>, caller: string) {
   if (!caller) throw new RecordedCheckRefusal("recorded checks require an attributed conversation", { status: 403 });
   const { clientRequestId, ...body } = args;
   if (typeof clientRequestId !== "string" || !clientRequestId || clientRequestId.length > 256) throw new RecordedCheckRefusal("a bounded request identity is required", { status: 400 });
-  const input = recordedCheckInput.strict().parse(body);
+  return { clientRequestId, input: recordedCheckInput.strict().parse(body) };
+}
+
+export function readRecordedCheck(args: Record<string, unknown>, caller: string, callerCurrent = () => true) {
+  const { input } = parseRequest(args, caller);
+  if (input.action !== "read") throw new RecordedCheckRefusal("receipt read requires the read action", { status: 400 });
+  const answer = readRecorded(store => {
+    const row = input.receiptId ? store.get(input.receiptId) : null;
+    if (!row || !receiptReaderPermitted(row, caller)) return null;
+    return recordedCheckAnswer(row, input.cursor, store, () => callerCurrent() && receiptReaderPermitted(row, caller));
+  }, null);
+  if (!answer) throw new RecordedCheckRefusal("recorded check receipt is unavailable to this consumer", { status: 403 });
+  return answer;
+}
+
+export async function recordedCheck(args: Record<string, unknown>, caller: string): Promise<Record<string, unknown>> {
+  if (args?.action === "read") return readRecordedCheck(args, caller);
+  const { clientRequestId, input } = parseRequest(args, caller);
   let row;
   if (input.action === "handoff") {
     if (!input.ticket) throw new RecordedCheckRefusal("handoff requires the existing recorded ticket", { status: 400 });
     try {
-      row = await handoffRecordedCheck(caller, String(clientRequestId), input.ticket, { binding: callingAttempt, verify: verifyLiveCustody, observe: observeRecordedCheck });
+      row = await handoffRecordedCheck(caller, clientRequestId, input.ticket, { binding: callingAttempt, verify: verifyLiveCustody, observe: observeRecordedCheck });
     } catch (error) {
       if (!(error instanceof RecordedCheckCapacityError)) throw error;
       const binding = callingAttempt(caller);
@@ -30,25 +47,26 @@ export async function recordedCheck(args: Record<string, unknown>, caller: strin
     const store = await openRecordedChecks();
     try { row = input.receiptId ? store.get(input.receiptId) : null; } finally { store.close(); }
     if (!row || !consumerPermitted(row, caller)) throw new RecordedCheckRefusal("recorded check receipt is unavailable to this consumer", { status: 403 });
-    if (input.action === "acknowledge") {
-      if (input.resultRevision === undefined || !input.resultDigest || !input.evidenceDigest || !input.disposition) throw new RecordedCheckRefusal("acknowledgement requires the current result and evidence revision", { status: 400 });
-      row = await acknowledgeRecordedCheck(row, caller, { resultRevision: input.resultRevision, resultDigest: input.resultDigest,
-        evidenceDigest: input.evidenceDigest, disposition: input.disposition });
-    }
+    if (input.resultRevision === undefined || !input.resultDigest || !input.evidenceDigest || !input.disposition) throw new RecordedCheckRefusal("acknowledgement requires the current result and evidence revision", { status: 400 });
+    row = await acknowledgeRecordedCheck(row, caller, { resultRevision: input.resultRevision, resultDigest: input.resultDigest,
+      evidenceDigest: input.evidenceDigest, disposition: input.disposition });
   }
-  const count = row.result?.evidenceCount ?? 0;
-  const start = Math.min(count, input.cursor ?? 0);
   const store = await openRecordedChecks();
-  let page;
   try {
     if (!consumerPermitted(row, caller)) throw new RecordedCheckRefusal("recorded check consumer changed during read", { status: 403 });
-    page = row.result ? store.evidencePage(row.id, row.result.revision, start) : [];
-  }
-  finally { store.close(); }
+    return recordedCheckAnswer(row, input.cursor, store);
+  } finally { store.close(); }
+}
+
+function recordedCheckAnswer(row: CheckRow, offset: number | undefined, store: RecordedCheckStore, canReturn?: () => boolean) {
+  const count = row.result?.evidenceCount ?? 0;
+  const start = Math.min(count, offset ?? 0);
+  const page = row.result ? store.evidencePage(row.id, row.result.revision, start) : [];
   const cursor = start + page.length;
   const terminal = row.result?.terminal;
   const report = terminal?.report;
   const execution = recordedExecutionState(row);
+  if (canReturn && !canReturn()) throw new RecordedCheckRefusal("recorded check consumer changed during read", { status: 403 });
   return ({ receiptId: row.id, status: execution === "not-started" ? "not-started" : row.admission === "accepted" ? "custody-accepted" : "interrupted-unknown",
     execution, executionScope: "this-registered-run",
     deadline: row.descriptor.manifest.deadline, sourceDigest: row.descriptor.descriptorDigest, reason: row.reason,
@@ -59,6 +77,6 @@ export async function recordedCheck(args: Record<string, unknown>, caller: strin
         report: report ? { commandExit: report.commandExit, commandSignal: report.commandSignal, cleanup: report.cleanup, phase: report.phase, kind: report.kind } : null } : null } : null,
     evidenceDirectory: statePath("evidence", "recorded-checks", row.binding.pipeline, row.id),
     acknowledgement: row.acknowledgement, notification: row.notification ? { state: row.notification.state, operation: row.notification.operation } : null,
-    cursorClamped: input.cursor !== undefined && start !== input.cursor,
+    cursorClamped: offset !== undefined && start !== offset,
     truncated: cursor < count, nextCursor: cursor < count ? cursor : null });
 }
