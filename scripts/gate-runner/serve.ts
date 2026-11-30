@@ -133,6 +133,7 @@ function packageCaches(source: NodeJS.ProcessEnv, runnerHome: string) {
   return {
     BUN_INSTALL_CACHE_DIR: source.BUN_INSTALL_CACHE_DIR?.trim() || path.join(runnerHome, ".bun", "install", "cache"),
     UV_CACHE_DIR: source.UV_CACHE_DIR?.trim() || path.join(source.XDG_CACHE_HOME?.trim() || path.join(runnerHome, ".cache"), "uv"),
+    PIP_CACHE_DIR: source.PIP_CACHE_DIR?.trim() || path.join(source.XDG_CACHE_HOME?.trim() || path.join(runnerHome, ".cache"), "pip"),
     GOMODCACHE: source.GOMODCACHE?.trim() || path.join(goPath, "pkg", "mod"),
   };
 }

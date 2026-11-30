@@ -692,7 +692,14 @@ test.each([
     input: null, activatedBy: null, output: null, verdict: null, error: null }] }];
   savePipelines([lane]);
   const directory = statePath("scratch", "llv-stage-prompt"); fs.mkdirSync(directory, { recursive: true });
-  const payload = path.join(directory, "data.png");
+  const payload = path.join(directory, "tmp", "data.png");
+  const uv = path.join(directory, "tmp", "relay-round.fixture", "uv");
+  const reviewCache = path.join(directory, "tmp", "review-cache");
+  const cachePaths = [uv, reviewCache, path.join(directory, "tmp", "home", ".cache", "pip")];
+  for (const cache of cachePaths) {
+    fs.mkdirSync(cache, { recursive: true });
+    fs.writeFileSync(path.join(cache, "entry"), "package");
+  }
   const allocation = 1024 ** 2;
   fs.writeFileSync(payload, Buffer.alloc(allocation, 7));
   const store = new AttemptTempStore();
@@ -742,6 +749,7 @@ test.each([
     }
     expect(first.removed).toBe(0);
     expect(fs.statSync(payload).size).toBe(allocation);
+    expect(cachePaths.map(cache => fs.readFileSync(path.join(cache, "entry"), "utf8"))).toEqual(["package", "package", "package"]);
     const reasons = { process: "process_reference", custody: "recorded_evidence_lifetime", linked: "linked_evidence_hold",
       keep: "keep_marker", checkout: "checkout_changed" } as const;
     if (scenario in reasons) expect(first.outcomes.find(row => row.directory === directory)?.reasonCode)
