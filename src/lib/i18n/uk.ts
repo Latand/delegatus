@@ -2266,6 +2266,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "attach.uploadTimedOut": "Час завантаження вичерпано. Повторіть спробу.",
   "attach.uploadUnverified": "Не вдалося перевірити завантаження. Повторіть спробу.",
   "attach.uploading": "{name}: завантаження {percent}%",
+  "attach.uploadingNamed": "{name}: завантаження…",
   "attach.readingAria": "завантаження {name}",
   "attach.removeAria": "Прибрати {name}",
   "attach.retryAria": "Повторити {name}",

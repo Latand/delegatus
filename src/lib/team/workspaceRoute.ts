@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { tokensMatch } from "@/lib/authToken";
 import { agentCapabilityClaim, internalServiceClaim } from "@/lib/agent/callerClaims";
+import { composerUploadOwner } from "@/lib/composerUploads";
+import { teamActor } from "./actor";
 import { MEMBER_REQUIRED_CODE } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
@@ -137,6 +139,11 @@ async function pidProjectIndex(): Promise<(value: string | number) => (string | 
   };
 }
 
+/* An upload's body is the file itself and names no resource. The gate leaves it
+   unread, so the composer upload still streams to disk, and the query names the
+   project the file is attached for. */
+const UPLOAD_ROUTES = new Set(["/api/composer-upload", "/api/task-attachments"]);
+
 /** Every supplied resource is checked, including copied parents and nested targets. */
 async function targetProjects(route: string, request: Request, ctx?: Context): Promise<(string | null)[]> {
   const url = new URL(request.url);
@@ -215,7 +222,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) projects.push(await workspaceConversationProject(value));
   };
   for (const [key, value] of url.searchParams) await check(key, value);
-  if (!["GET", "HEAD"].includes(request.method)) {
+  if (!["GET", "HEAD"].includes(request.method) && !UPLOAD_ROUTES.has(route)) {
     // Clone keeps the exact body and headers for the production parser.
     if (!(request.headers.get("content-type") ?? "").includes("application/json")) return [null];
     let body: unknown;
@@ -345,6 +352,14 @@ function unavailable(): NextResponse {
 }
 
 export class WorkspaceRefusal extends Error {}
+
+/** The only upload owner whose stored images this caller may read or attach: a
+ * teammate is held to their own uploads. null is no limit, which is what the
+ * owner and an install without a team have. */
+export function limitedUploader(request: NextRequest): string | null {
+  const scope = requestWorkspaceScope(request);
+  return scope && !scope.owner ? composerUploadOwner(teamActor(request)) : null;
+}
 
 export function assertWorkspaceReadProject(request: Request, project: string): void {
   const scope = requestWorkspaceScope(request);

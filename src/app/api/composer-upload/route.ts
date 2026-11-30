@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { proxy } from "@/proxy";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { teamActor } from "@/lib/team";
+import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { ComposerUploadError, composerUploadOwner, receiveComposerUpload } from "@/lib/composerUploads";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
@@ -10,7 +11,7 @@ export const dynamic = "force-dynamic";
 
 // Like /api/streams, this route runs the real perimeter itself: Next's proxy
 // body clone would otherwise buffer the entire upload before the first write.
-export async function POST(request: NextRequest): Promise<Response> {
+async function workspacePOST(request: NextRequest): Promise<Response> {
   const rejected = rejectCrossOrigin(request);
   if (rejected) return rejected;
   const gate = proxy(request);
@@ -36,3 +37,5 @@ export async function POST(request: NextRequest): Promise<Response> {
     });
   }
 }
+
+export const POST = workspaceRoute("/api/composer-upload", workspacePOST);

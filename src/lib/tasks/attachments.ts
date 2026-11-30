@@ -36,6 +36,30 @@ export function readAttachment(sha256: string, ext: string): { data: Buffer; mim
   }
 }
 
+/* Who uploaded each stored image. The bytes are shared by address, so the
+   record is one empty file per uploader, kept beside the store and outside the
+   directory the sweep lists. */
+function uploadersDir(dir: string, name: string): string {
+  return path.join(dir, "..", "task-uploaders", name);
+}
+
+function uploaderRecord(att: Pick<TaskAttachment, "sha256" | "ext">, owner: string): string {
+  const stored = attachmentPath(att);
+  return path.join(uploadersDir(path.dirname(stored), path.basename(stored)), crypto.createHash("sha256").update(owner).digest("hex"));
+}
+
+/** Notes that `owner` (see `composerUploadOwner`) uploaded these bytes. */
+export function recordAttachmentUploader(att: Pick<TaskAttachment, "sha256" | "ext">, owner: string): void {
+  const record = uploaderRecord(att, owner);
+  fs.mkdirSync(path.dirname(record), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(record, "", { mode: 0o600 });
+}
+
+/** The ref must be a validated one: it becomes part of a path. */
+export function attachmentUploadedBy(att: Pick<TaskAttachment, "sha256" | "ext">, owner: string): boolean {
+  return fs.existsSync(uploaderRecord(att, owner));
+}
+
 export type StoreAttachmentResult =
   | { ok: true; attachment: TaskAttachment }
   | { ok: false; error: string; status: number };
@@ -104,6 +128,7 @@ export function sweepAttachments(tasks: readonly BoardTask[], nowMs: number, dir
         const stat = fs.statSync(full);
         if (nowMs - stat.mtimeMs < TTL_MS) continue;
         fs.unlinkSync(full);
+        fs.rmSync(uploadersDir(dir, name), { recursive: true, force: true });
       } catch {
         /* raced by another sweep or a fresh write — leave it be */
       }

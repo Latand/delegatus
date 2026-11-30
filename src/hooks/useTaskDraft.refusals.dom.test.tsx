@@ -4,7 +4,8 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
 import { TaskComposer } from "@/components/tasks/TaskComposer";
-import { useTaskDraft } from "@/hooks/useTaskDraft";
+import { useTaskDraft, type UseTaskDraftReturn } from "@/hooks/useTaskDraft";
+import { setLocale, translate } from "@/lib/i18n";
 import { MAX_INBOX_IMAGE_BYTES } from "@/lib/imagePolicy";
 
 /*
@@ -53,9 +54,22 @@ function fileOf(name: string, type: string, size = 12): File {
   return file;
 }
 
+/** What a create would have taken: the text and the stored images. */
+let created: { text: string; images: string[] }[] = [];
+const held: { draft: UseTaskDraftReturn | null } = { draft: null };
+const current = () => held.draft!;
+
 function Harness() {
-  const draft = useTaskDraft("orbit-api", () => {});
-  return <TaskComposer draft={draft} placeholder="What needs doing?" createLabel="Create" />;
+  const draft = useTaskDraft("orbit-api", (text) => {
+    created.push({ text: text ?? current().composer.textRef.current, images: current().stagedAttachments().map((att) => att.id) });
+  });
+  /* eslint-disable-next-line react-hooks/immutability -- test harness exposing the hook return for assertions */
+  held.draft = draft;
+  return (
+    <form onSubmit={(event) => { event.preventDefault(); void draft.composer.submit(); }}>
+      <TaskComposer draft={draft} placeholder="What needs doing?" createLabel="Create" />
+    </form>
+  );
 }
 
 let roots: Root[] = [];
@@ -73,9 +87,11 @@ beforeEach(() => {
   dom.document.body.replaceChildren();
   roots = [];
   uploadAttempts = 0;
+  created = [];
+  setLocale("en");
   dom.localStorage.clear();
 });
-afterEach(async () => { for (const r of roots) flushSync(() => r.unmount()); roots = []; await tick(); });
+afterEach(async () => { for (const r of roots) flushSync(() => r.unmount()); roots = []; setLocale("en"); delete G.fetch; await tick(); });
 
 function mount(): HTMLElement {
   const host = dom.document.createElement("div");
@@ -119,7 +135,7 @@ test("round-3 finding 2: every file the task composer refuses is named, not only
   expect(status).toContain("too large");
 });
 
-test("round-3 finding 2: a failed upload joins the same message instead of erasing the refusals before it", async () => {
+test("round-3 finding 2: a failed upload is named beside its own place and erases no refusal before it", async () => {
   const host = mount();
   G.fetch = async () => {
     uploadAttempts += 1;
@@ -137,8 +153,8 @@ test("round-3 finding 2: a failed upload joins the same message instead of erasi
     delete G.fetch;
   }
 
-  /* The upload is the one refusal that happens after the screen, and it used to
-     overwrite everything the screen had already said. Both files are named. */
+  /* The upload is the one refusal that happens after the screen. It used to
+     overwrite everything the screen had already said; both files are named. */
   expect(uploadAttempts).toBe(1);
   const status = statusText(host);
   expect(status).toContain("notes.pdf");
@@ -167,4 +183,124 @@ test("an accepted image still stages as a durable ref and says nothing about ref
   expect(uploadAttempts).toBe(1);
   expect(statusText(host)).toBe("");
   expect(host.querySelectorAll("img")).toHaveLength(1);
+});
+
+const stored = (id: string) => ({ id, sha256: "a".repeat(64), ext: "png", mime: "image/png", bytes: 12, createdAt: "2026-01-01T00:00:00.000Z" });
+
+/** Each upload request is held until the test answers it. */
+function heldUploads() {
+  const requests: { url: string; answer(status: number, body: unknown): Promise<void> }[] = [];
+  G.fetch = (input: string) => new Promise((resolve) => {
+    requests.push({
+      url: String(input),
+      async answer(status, body) {
+        resolve({ ok: status < 300, status, json: async () => body } as unknown as Response);
+        await tick();
+        await tick();
+      },
+    });
+  });
+  return requests;
+}
+
+const sendButton = (host: HTMLElement) => host.querySelector('button[data-composer-send]') as HTMLButtonElement;
+const places = (host: HTMLElement) => Array.from(host.querySelectorAll("[data-task-upload]"));
+const button = (host: HTMLElement, label: string) => host.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement | null;
+
+/** Every way the draft can be handed to its create. */
+async function tryToCreate(host: HTMLElement): Promise<void> {
+  flushSync(() => sendButton(host).click());
+  flushSync(() => host.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event));
+  /* Dictation's path: it calls the composer's submit itself. */
+  await current().composer.submit("spoken words");
+  const textarea = host.querySelector("textarea")!;
+  const key = Object.keys(textarea).find((k) => k.startsWith("__reactProps$"))!;
+  flushSync(() => (textarea as unknown as Record<string, { onKeyDown(event: unknown): void }>)[key]!.onKeyDown({ key: "Enter", shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} }));
+  await tick();
+}
+
+test.each(["en", "uk"] as const)("[%s] a failed upload keeps the text and the image, says why, and creates nothing until a retry stores it", async (locale) => {
+  setLocale(locale);
+  const requests = heldUploads();
+  const host = mount();
+  flushSync(() => current().composer.setText("fix the layout"));
+  drop(host, [fileOf("diagram.png", "image/png")]);
+  await tick();
+  expect(requests[0]!.url).toBe("/api/task-attachments?project=orbit-api");
+
+  /* On its way up: already held back, and said so. */
+  expect(places(host).map((node) => node.getAttribute("data-task-upload"))).toEqual(["uploading"]);
+  expect(host.textContent).toContain(translate(locale, "attach.uploadingNamed", { name: "diagram.png" }));
+  expect(host.textContent).toContain(translate(locale, "img.blockedReading"));
+  await tryToCreate(host);
+  expect(created).toEqual([]);
+
+  await requests[0]!.answer(403, { error: "workspace access denied" });
+  expect(places(host).map((node) => node.getAttribute("data-task-upload"))).toEqual(["failed"]);
+  expect(places(host)[0]!.textContent).toBe("diagram.png: workspace access denied");
+  expect(host.textContent).toContain(translate(locale, "img.blockedFailed"));
+  expect(sendButton(host).getAttribute("aria-disabled")).toBe("true");
+  await tryToCreate(host);
+  expect(created).toEqual([]);
+  expect(current().composer.textRef.current).toBe("fix the layout");
+  expect(places(host)).toHaveLength(1);
+
+  flushSync(() => button(host, translate(locale, "attach.retryAria", { name: "diagram.png" }))!.click());
+  await requests[1]!.answer(200, { ok: true, attachment: stored("att-retried") });
+  expect(places(host)).toHaveLength(0);
+  expect(host.querySelector("img")!.getAttribute("src")).toContain("&project=orbit-api");
+  flushSync(() => sendButton(host).click());
+  await tick();
+  expect(created).toEqual([{ text: "fix the layout", images: ["att-retried"] }]);
+});
+
+test("removing a failed image is the way to create without it, and the other images stay", async () => {
+  const requests = heldUploads();
+  const host = mount();
+  flushSync(() => current().composer.setText("fix the layout"));
+  drop(host, [fileOf("first.png", "image/png"), fileOf("second.png", "image/png")]);
+  await tick();
+  await requests[0]!.answer(200, { ok: true, attachment: stored("att-first") });
+  await requests[1]!.answer(503, {});
+  await tryToCreate(host);
+  expect(created).toEqual([]);
+
+  flushSync(() => button(host, translate("en", "attach.removeAria", { name: "second.png" }))!.click());
+  expect(places(host)).toHaveLength(0);
+  flushSync(() => sendButton(host).click());
+  await tick();
+  expect(created).toEqual([{ text: "fix the layout", images: ["att-first"] }]);
+});
+
+test("an image removed while uploading never comes back", async () => {
+  const requests = heldUploads();
+  const host = mount();
+  drop(host, [fileOf("diagram.png", "image/png")]);
+  await tick();
+  flushSync(() => button(host, translate("en", "attach.removeAria", { name: "diagram.png" }))!.click());
+  await requests[0]!.answer(200, { ok: true, attachment: stored("att-late") });
+  expect(places(host)).toHaveLength(0);
+  expect(current().stagedAttachments()).toEqual([]);
+});
+
+test("closing and reopening the composer keeps saying which image is missing, and still creates nothing", async () => {
+  const requests = heldUploads();
+  const host = mount();
+  flushSync(() => current().composer.setText("fix the layout"));
+  drop(host, [fileOf("diagram.png", "image/png")]);
+  await tick();
+  await requests[0]!.answer(503, {});
+  flushSync(() => roots.pop()!.unmount());
+
+  const reopened = mount();
+  expect(current().composer.textRef.current).toBe("fix the layout");
+  expect(places(reopened)[0]!.textContent).toBe(`diagram.png: ${translate("en", "attach.notRestored")}`);
+  /* Its bytes are gone, so there is nothing to retry. */
+  expect(button(reopened, translate("en", "attach.retryAria", { name: "diagram.png" }))).toBeNull();
+  await tryToCreate(reopened);
+  expect(created).toEqual([]);
+  flushSync(() => button(reopened, translate("en", "attach.removeAria", { name: "diagram.png" }))!.click());
+  flushSync(() => sendButton(reopened).click());
+  await tick();
+  expect(created).toEqual([{ text: "fix the layout", images: [] }]);
 });

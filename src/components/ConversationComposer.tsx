@@ -2297,6 +2297,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     /* #1224: this composer delivers a general file by writing it to the
        conversation's inbox and naming its path, so it takes any file. */
     acceptFiles: true,
+    uploadProject: file.project,
     /* Queue-first (issue #561): a submitted message lives in the durable
        outbox, so the field never locks behind an in-flight delivery. */
     holdInputWhileBusy: false,
@@ -3651,6 +3652,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       if (retainedFallback.state === "failed" && !retainedFallback.deliveryUncertain) retryOutbox(cardId, retainedFallback.id);
       return;
     }
+    /* A quick answer and an idle fallback carry their own attachments. */
+    if (!preserveDraft && !options?.idleParallelFallback && composer.attachmentsUnsent()) return;
     const draftRevision = composer.draftRevision.current;
     const requestedText = overrideText ?? textRef.current;
     const requestedImages: PendingImage[] = preserveDraft ? [] : (options?.idleParallelFallback?.images ?? attachments.imagesRef.current).map((image) => ({ ...image }));
@@ -5023,6 +5026,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       setStatus({ kind: "err", text: t("queue.queueUnavailable") });
       return;
     }
+    if (composer.attachmentsUnsent()) return;
     if (!requestedText && !requestedImages.length && !requestedFiles.length) return;
     /* The hand-off carries and clears the whole tray, so a document an
        unanswered Add to context is carrying would be queued a second time, or
@@ -5509,6 +5513,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       }
       return;
     }
+    if (composer.attachmentsUnsent()) return;
     const requestedText = textRef.current.trim();
     const requestedImages = attachments.imagesRef.current.map((image) => ({ ...image }));
     if (!requestedText && !requestedImages.length) return;

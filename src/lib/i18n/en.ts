@@ -2298,6 +2298,7 @@ export const en = {
   "attach.uploadTimedOut": "Upload timed out. Retry the attachment.",
   "attach.uploadUnverified": "Could not verify the upload. Retry the attachment.",
   "attach.uploading": "{name}: uploading {percent}%",
+  "attach.uploadingNamed": "{name}: uploading…",
   "attach.readingAria": "loading {name}",
   "attach.removeAria": "Remove {name}",
   "attach.retryAria": "Retry {name}",

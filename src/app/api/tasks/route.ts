@@ -1,6 +1,6 @@
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import { operatorTimeZone } from "@/lib/operator/settings";
-import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute, assertWorkspaceProject } from "@/lib/team/workspaceRoute";
+import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute, assertWorkspaceProject, limitedUploader } from "@/lib/team/workspaceRoute";
 import fs from "node:fs";
 
 import { NextRequest, NextResponse } from "next/server";
@@ -8,7 +8,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
-import { attachmentPath, sweepAttachments } from "@/lib/tasks/attachments";
+import { attachmentPath, attachmentUploadedBy, sweepAttachments } from "@/lib/tasks/attachments";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { projectTaskPipelineIds, type TaskPipelineReadModel } from "@/lib/pipelines/taskBinding";
 import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
@@ -85,12 +85,15 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
     return NextResponse.json({ error: "invalid JSON" }, { status: 400 });
   }
 
+  const uploader = limitedUploader(req);
   const result = mutateTasksFile<CreateTaskResult>((state) => {
     assertWorkspaceProject(req, typeof body.project === "string" ? body.project : null);
     const outcome = createTask(state.tasks, body, state.recentCreates, {
       /* An attachment ref only becomes task-owned once its bytes are actually
-         in the store — a stale/forged ref is rejected loudly, never dangling. */
-      attachmentExists: (att) => fs.existsSync(attachmentPath(att)),
+         in the store — a stale/forged ref is rejected loudly, never dangling.
+         A teammate attaches only images they uploaded: another upload answers
+         as if it were not stored. */
+      attachmentExists: (att) => fs.existsSync(attachmentPath(att)) && (uploader === null || attachmentUploadedBy(att, uploader)),
       defaultDue: true, dueTimeZone: operatorTimeZone() ?? undefined,
       explicit: true, seatHolding: taskSeatHoldingSnapshot(), statusActor: OPERATOR_PAUSE_RESUME_ACTOR,
     });

@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { newClientRequestId, uploadTaskAttachment } from "@/components/tasks/taskApi";
 import { useComposer } from "@/hooks/useComposer";
-import { attachmentDisplayName, refusalStatusText, screenAttachments, type AttachmentRefusal } from "@/lib/attachmentIntake";
+import { attachmentDisplayName, refusalStatusText, screenAttachments } from "@/lib/attachmentIntake";
 import { getLocale, translate } from "@/lib/i18n";
 import { isTaskAttachment } from "@/lib/tasks/attachmentModel";
 import { defaultTaskDue } from "@/lib/tasks/helpers";
@@ -23,6 +23,9 @@ interface TaskDraftV1 {
   dueTz?: string;
   /** Staged, already-uploaded refs — durable, so they survive reload. */
   attachments: TaskAttachment[];
+  /** Names of picked images that are not stored: their bytes do not survive a
+      reload, and the draft must go on saying they are missing. */
+  unsent?: string[];
   updatedAt: string;
 }
 
@@ -31,6 +34,16 @@ interface DraftSnapshot {
   dueAt?: string;
   dueTz?: string;
   attachments: TaskAttachment[];
+  unsent?: string[];
+}
+
+/** An image picked but not stored: on its way up (no `error`), or waiting for a
+    retry or a removal. `file` is null once only its name survived. */
+export interface TaskUpload {
+  id: string;
+  name: string;
+  file: File | null;
+  error?: string;
 }
 
 function readDraft(project: string): DraftSnapshot {
@@ -45,6 +58,7 @@ function readDraft(project: string): DraftSnapshot {
           dueAt: typeof draft.dueAt === "string" ? draft.dueAt : undefined,
           dueTz: typeof draft.dueTz === "string" ? draft.dueTz : undefined,
           attachments: Array.isArray(draft.attachments) ? draft.attachments.filter(isTaskAttachment) : [],
+          unsent: Array.isArray(draft.unsent) ? draft.unsent.filter((name) => typeof name === "string") : [],
         };
       }
     }
@@ -66,7 +80,9 @@ function readDraft(project: string): DraftSnapshot {
  * per project in `localStorage`. Images are uploaded the moment they are picked
  * or pasted (not at commit), so the staged refs — text and deadline alongside —
  * survive reload and carry across every entry point. Esc/close keeps the draft;
- * an explicit discard clears it.
+ * an explicit discard clears it. Nothing is created while a picked image is
+ * still uploading or has failed to: it stays on the draft until it is stored or
+ * removed.
  */
 export function useTaskDraft(project: string, submit: (overrideText?: string) => void | Promise<void>) {
   /* Read the persisted draft once at mount (a stable value, never re-set). */
@@ -91,15 +107,21 @@ export function useTaskDraft(project: string, submit: (overrideText?: string) =>
     attachments: initial.attachments,
   });
 
+  const [uploads, setUploads] = useState<TaskUpload[]>(() => (initial.unsent ?? []).map((name) => ({
+    id: newClientRequestId(), name, file: null, error: translate(getLocale(), "attach.notRestored"),
+  })));
+  const uploadsRef = useRef(uploads);
+
   const persist = (text: string) => {
     if (typeof window === "undefined") return;
     try {
       const { dueAt: at, dueTz: tz, attachments: atts } = stateRef.current;
-      if (!text && !at && atts.length === 0) {
+      const unsent = uploadsRef.current.map((upload) => upload.name);
+      if (!text && !at && atts.length === 0 && unsent.length === 0) {
         window.localStorage.removeItem(draftKey(project));
         return;
       }
-      const draft: TaskDraftV1 = { v: 1, project, text, dueAt: at, dueTz: tz, attachments: atts, updatedAt: new Date().toISOString() };
+      const draft: TaskDraftV1 = { v: 1, project, text, dueAt: at, dueTz: tz, attachments: atts, ...(unsent.length ? { unsent } : {}), updatedAt: new Date().toISOString() };
       window.localStorage.setItem(draftKey(project), JSON.stringify(draft));
     } catch {
       /* storage full / disabled: the draft just won't survive reload */
@@ -109,7 +131,10 @@ export function useTaskDraft(project: string, submit: (overrideText?: string) =>
   const composer = useComposer({
     initialText: () => initial.text,
     persistText: persist,
-    submit,
+    blocked: uploads.length > 0,
+    /* `blocked` stops the button and Enter; a form submit and dictation arrive
+       here, and are judged by the list as it stands now. */
+    submit: (overrideText) => (uploadsRef.current.length ? undefined : submit(overrideText)),
   });
 
   const setDue = (next: { dueAt: string; dueTz: string }) => {
@@ -127,6 +152,27 @@ export function useTaskDraft(project: string, submit: (overrideText?: string) =>
     persist(composer.textRef.current);
   };
 
+  const commitUploads = (next: TaskUpload[]) => {
+    uploadsRef.current = next;
+    setUploads(next);
+    persist(composer.textRef.current);
+  };
+
+  const upload = async (id: string) => {
+    const file = uploadsRef.current.find((slot) => slot.id === id)?.file;
+    if (!file) return;
+    const res = await uploadTaskAttachment(file, project);
+    /* Removed while it was on its way: never bring it back. */
+    if (!uploadsRef.current.some((slot) => slot.id === id)) return;
+    if ("error" in res) {
+      commitUploads(uploadsRef.current.map((slot) => (slot.id === id ? { ...slot, error: res.error } : slot)));
+      return;
+    }
+    stateRef.current = { ...stateRef.current, attachments: [...stateRef.current.attachments, res.attachment] };
+    setAttachments(stateRef.current.attachments);
+    commitUploads(uploadsRef.current.filter((slot) => slot.id !== id));
+  };
+
   /** Screen the gesture through the ONE shared intake contract every composer
       consumes (#1224), upload each accepted file to the content-addressed store,
       and stage the durable ref (persisted at once so it survives reload).
@@ -134,27 +180,27 @@ export function useTaskDraft(project: string, submit: (overrideText?: string) =>
       composed and receipted long before anything could be written — so
       `acceptFiles: false` refuses one BY NAME rather than dropping it.
 
-      Every refusal in the gesture, screening and upload alike, is written to
-      the status as ONE message. A `setStatus` per file overwrote the previous
-      one, so all but the last refused file vanished unnamed: the silent discard
-      this issue exists to remove, in the second composer instead of the first.
-      That is why the contract lives in one module now and not in each. */
+      Every file the screen refuses is written to the status as ONE message. A
+      `setStatus` per file overwrote the previous one, so all but the last
+      refused file vanished unnamed: the silent discard this issue exists to
+      remove, in the second composer instead of the first. That is why the
+      contract lives in one module now and not in each. An accepted file holds
+      its own place until it is stored, and a failed upload says why there. */
   const addFiles = async (files: File[]) => {
     const { accepted, refusals } = screenAttachments(files, { acceptFiles: false });
-    const refused: AttachmentRefusal[] = [...refusals];
-    for (const { file, kind } of accepted) {
-      const res = await uploadTaskAttachment(file);
-      if ("error" in res) {
-        refused.push({ name: attachmentDisplayName(file, kind), reason: res.error });
-        continue;
-      }
-      const ref = res.attachment;
-      stateRef.current = { ...stateRef.current, attachments: [...stateRef.current.attachments, ref] };
-      setAttachments(stateRef.current.attachments);
-      persist(composer.textRef.current);
-    }
-    if (refused.length) composer.setStatus({ kind: "err", text: refusalStatusText(refused) });
+    if (refusals.length) composer.setStatus({ kind: "err", text: refusalStatusText(refusals) });
+    const added = accepted.map(({ file, kind }): TaskUpload => ({ id: newClientRequestId(), name: attachmentDisplayName(file, kind), file }));
+    if (!added.length) return;
+    commitUploads([...uploadsRef.current, ...added]);
+    for (const slot of added) await upload(slot.id);
   };
+
+  const retryUpload = (id: string) => {
+    commitUploads(uploadsRef.current.map((slot) => (slot.id === id ? { ...slot, error: undefined } : slot)));
+    void upload(id);
+  };
+
+  const removeUpload = (id: string) => commitUploads(uploadsRef.current.filter((slot) => slot.id !== id));
 
   const removeAttachment = (id: string) => {
     stateRef.current = { ...stateRef.current, attachments: stateRef.current.attachments.filter((att) => att.id !== id) };
@@ -170,6 +216,8 @@ export function useTaskDraft(project: string, submit: (overrideText?: string) =>
     setDefaultDue(defaultTaskDue());
     requestIdRef.current = newClientRequestId();
     stateRef.current = { dueAt: undefined, dueTz: undefined, attachments: [] };
+    uploadsRef.current = [];
+    setUploads([]);
     setDueAt(undefined);
     setDueTz(undefined);
     setAttachments([]);
@@ -207,7 +255,11 @@ export function useTaskDraft(project: string, submit: (overrideText?: string) =>
   };
 
   return {
+    project,
     composer,
+    uploads,
+    retryUpload,
+    removeUpload,
     dueAt,
     dueTz,
     defaultDue,

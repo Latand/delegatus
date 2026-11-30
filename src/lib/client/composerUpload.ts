@@ -2,8 +2,9 @@ import { getLocale, translate } from "@/lib/i18n";
 import { isComposerUploadRef, type ComposerUploadRef } from "@/lib/filePolicy";
 
 /** XHR exposes upload progress on desktop and mobile Safari. The File goes
- * straight to the network, without a base64 or JSON copy. */
-export function uploadComposerFile(file: File, signal: AbortSignal, progress: (percent: number) => void): Promise<ComposerUploadRef> {
+ * straight to the network, without a base64 or JSON copy. `project` is the
+ * conversation's, which a teammate's upload is admitted against. */
+export function uploadComposerFile(file: File, signal: AbortSignal, progress: (percent: number) => void, project?: string): Promise<ComposerUploadRef> {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
     let settled = false;
@@ -15,7 +16,7 @@ export function uploadComposerFile(file: File, signal: AbortSignal, progress: (p
       else resolve(upload!);
     };
     const abort = () => { request.abort(); finish(new Error(translate(getLocale(), "attach.uploadInterrupted"))); };
-    request.open("POST", "/api/composer-upload");
+    request.open("POST", project ? `/api/composer-upload?project=${encodeURIComponent(project)}` : "/api/composer-upload");
     request.timeout = 15 * 60 * 1000;
     request.setRequestHeader("content-type", "application/octet-stream");
     request.upload.onprogress = event => {

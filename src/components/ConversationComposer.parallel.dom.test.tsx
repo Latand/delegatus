@@ -18,6 +18,8 @@ import { addTaskChip, readTaskChips, resetTaskChipsForTests, reloadTaskChipsForT
 import { setComposerAdmissionTimingForTests } from "./composerAdmissionDeadline";
 import { composerSubmissionPayloads } from "@/lib/composerSubmissionPayloads";
 import { translate } from "@/lib/i18n";
+import { STREAM_INBOX_FILE_BYTES } from "@/lib/filePolicy";
+import { failingUploads } from "@/test-helpers/composerUploads";
 import { enqueueOutbox, readOutbox, resetOutboxForTests, updateOutbox } from "./conversation/outbox";
 import { useOutboxRowActions } from "./conversation/OutboxBubbles";
 import { messageRowModel } from "./conversation/messageRow";
@@ -195,6 +197,43 @@ function parallel(host: HTMLElement) {
   props.onKeyDown({ key: "Enter", shiftKey: true, ctrlKey: true, metaKey: false, altKey: false,
     nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} });
 }
+
+test("a failed upload stops Ask in parallel: nothing is asked and the words stay", async () => {
+  publishSeatProject("conv-queuefirst", "viewer");
+  const asked: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (init?.method === "POST") asked.push(url);
+    if (url.startsWith("/api/orchestrator/seat")) return Response.json({ seat: null });
+    return Response.json({ targets: {}, operations: [], receipts: [] });
+  }) as typeof fetch;
+  const uploads = failingUploads();
+  const { host, root } = await renderInto(<ConversationComposer file={file} />);
+  try {
+    await settle(() => appendComposerDraft("conv-queuefirst", "keep this ask"));
+    const textarea = host.querySelector("textarea")!;
+    const propsKey = Object.keys(textarea).find((key) => key.startsWith("__reactProps$"))!;
+    await settle(() => (textarea as unknown as Record<string, { onDrop(event: unknown): void }>)[propsKey]!.onDrop({
+      dataTransfer: { files: [{ name: "recording.ogg", type: "audio/ogg", size: STREAM_INBOX_FILE_BYTES + 1 }] }, preventDefault() {}, stopPropagation() {},
+    }));
+    await settle(() => uploads.requests[0]!.onerror!());
+    for (const node of host.querySelectorAll("span")) {
+      const key = Object.keys(node).find((candidate) => candidate.startsWith("__reactProps$"));
+      const props = key ? (node as unknown as Record<string, { onContextMenu?: (event: unknown) => void }>)[key] : null;
+      if (typeof props?.onContextMenu !== "function") continue;
+      await settle(() => props.onContextMenu!({ preventDefault() {}, stopPropagation() {} }));
+      break;
+    }
+    const ask = [...document.querySelectorAll("button")].find((button) => button.textContent?.includes(translate("en", "composer.askInParallel")))!;
+    await settle(() => ask.click());
+    expect(asked).toEqual([]);
+    expect(readOutbox("conv-queuefirst")).toHaveLength(0);
+    expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("keep this ask");
+  } finally {
+    uploads.restore();
+    await act(async () => root.unmount());
+  }
+});
 
 function RetryParallelFallback({ entryId }: { entryId: string }) {
   const actions = useOutboxRowActions("conv-queuefirst", readOutbox("conv-queuefirst"));

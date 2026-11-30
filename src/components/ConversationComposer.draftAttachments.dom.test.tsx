@@ -24,6 +24,8 @@ import { createRoot, type Root } from "react-dom/client";
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
 import type { FileEntry } from "@/lib/types";
 import { setLocale, translate } from "@/lib/i18n";
+import { STREAM_INBOX_FILE_BYTES } from "@/lib/filePolicy";
+import { failingUploads } from "@/test-helpers/composerUploads";
 import { installConversationComposerRuntimeForTests, resetConversationComposerRuntimeForTests } from "@/test-helpers/conversationComposerRuntime";
 
 const dom = new Window();
@@ -108,7 +110,8 @@ function structuredView(conversationId: string): RuntimeSessionView {
 
 const VIEWS: Record<string, RuntimeSessionView> = { [CONVERSATION_ID]: structuredView(CONVERSATION_ID) };
 
-import { ConversationComposer } from "./ConversationComposer";
+import { appendComposerDraft, ConversationComposer } from "./ConversationComposer";
+import { readOutbox, resetOutboxForTests } from "./conversation/outbox";
 
 const realFetch = globalThis.fetch;
 
@@ -128,6 +131,7 @@ afterEach(() => {
   document.body.replaceChildren();
   localStorage.clear();
   sessionStorage.clear();
+  resetOutboxForTests();
 });
 
 function genuinelyDeadViewerFile(): FileEntry {
@@ -266,3 +270,45 @@ test("removing the un-restored slot clears the marker, and a staged image still 
   expect(sessionStorage.getItem(`llvDraftFiles:${CONVERSATION_ID}`)).toBeNull();
   await act(async () => { second.root.unmount(); });
 });
+
+test.each(["en", "uk"] as const)(
+  "[%s] a failed upload keeps the words and the file, says why beside it, and sends nothing",
+  async (locale) => {
+    setLocale(locale);
+    quietWire();
+    const uploads = failingUploads();
+    const { host, root } = await renderComposer();
+    try {
+      await act(async () => { appendComposerDraft(CONVERSATION_ID, "see the recording"); });
+      dropInto(host, [{ name: "recording.ogg", type: "audio/ogg", size: STREAM_INBOX_FILE_BYTES + 1 }]);
+      await act(async () => {
+        uploads.requests[0]!.onerror!();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      /* The upload is made for the conversation's project, which is what a
+         teammate is admitted against. */
+      expect(uploads.requests[0]!.url).toBe("/api/composer-upload?project=viewer");
+      expect(host.querySelector('[data-testid="attachment-errors"]')?.textContent)
+        .toBe(`recording.ogg: ${translate(locale, "attach.uploadFailed")}`);
+      expect(host.textContent).toContain(translate(locale, "attach.blockedFailed"));
+
+      /* A form submit arrives past the button's own gate. */
+      await act(async () => {
+        host.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event);
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(readOutbox(CONVERSATION_ID)).toEqual([]);
+      expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("see the recording");
+      expect(tiles(host).map((tile) => tile.getAttribute("data-status"))).toEqual(["error"]);
+
+      /* Removing the file is the person's own choice to send without it. */
+      const remove = host.querySelector(`button[aria-label="${translate(locale, "attach.removeAria", { name: "recording.ogg" })}"]`) as HTMLButtonElement;
+      await act(async () => { remove.click(); });
+      expect(host.querySelector('[data-testid="attachment-errors"]')).toBeNull();
+      expect(host.textContent).not.toContain(translate(locale, "attach.blockedFailed"));
+    } finally {
+      uploads.restore();
+      await act(async () => { root.unmount(); });
+    }
+  },
+);
