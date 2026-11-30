@@ -32,10 +32,27 @@ function hostWithoutPort(host: string): string {
   return match[1]!.replace(/^\[|\]$/g, "").toLowerCase();
 }
 
+/** `DELEGATUS_ALLOWED_HOSTS` (legacy `LLV_ALLOWED_HOSTS`): extra Host names,
+ * separated by commas, semicolons or spaces. Each entry is one literal name or
+ * address; there are no wildcards. */
+export function configuredAllowedHosts(env: NodeJS.ProcessEnv = process.env): string[] {
+  const raw = env.DELEGATUS_ALLOWED_HOSTS ?? env.LLV_ALLOWED_HOSTS ?? "";
+  return raw.split(/[\s,;]+/).map((entry) => entry.trim()).filter((entry) => entry && !entry.includes("*"));
+}
+
+function configuredHostName(host: string): string {
+  return isIP(host) === 6 ? host.toLowerCase() : hostWithoutPort(host);
+}
+
+function isOperatorAllowedHost(name: string): boolean {
+  return Boolean(name && process.env.LLV_TOKEN)
+    && configuredAllowedHosts().some(host => configuredHostName(host) === name);
+}
+
 function allowedHostNames(): Set<string> {
   const allowedHosts = new Set(LOOPBACK_HOSTS);
   const add = (host: string | undefined) => {
-    const name = host && isIP(host) === 6 ? host.toLowerCase() : hostWithoutPort(host ?? "");
+    const name = configuredHostName(host ?? "");
     // Even a wildcard bind adds only its literal address, never other names.
     if (name) allowedHosts.add(name);
   };
@@ -60,7 +77,7 @@ export function rejectForeignHost(req: NextRequest): NextResponse<ApiError> | nu
   if (name && name === configuredPublicOrigin()?.hostname) {
     return publicOriginForRequest(req) ? null : forbidden();
   }
-  if (name && allowedHostNames().has(name)) return null;
+  if (name && (allowedHostNames().has(name) || isOperatorAllowedHost(name))) return null;
   // An operator's address Save probes the proposed Host before committing it.
   // Only that outstanding nonce's self-check POST may use the proposed name;
   // the nonce grants no reads, other peer actions or lasting Host permission.
@@ -76,30 +93,30 @@ export function rejectCrossOrigin(req: NextRequest): NextResponse<ApiError> | nu
   // the browser's same-origin checks pass, carrying a Host header the attacker
   // controls. Pin Host to known names regardless of Origin/Sec-Fetch-Site; the
   // optional tailnet hostname is pinned explicitly, preserving the allowlist.
-  const allowedHosts = allowedHostNames();
   const hostRejection = rejectForeignHost(req);
   if (hostRejection) return hostRejection;
 
   const origin = req.headers.get("origin");
-  const publicOrigin = configuredPublicOrigin();
-  if (origin !== null && publicOrigin) {
-    // Public browser requests use exactly the configured HTTPS origin. Also
-    // prevent that origin from writing through a loopback-addressed request.
-    let originName: string | undefined;
-    try { originName = new URL(origin).hostname; } catch { /* rejected below */ }
-    if (publicOriginForRequest(req) || originName === publicOrigin.hostname) {
-      if (!publicOriginForRequest(req) || origin !== publicOrigin.origin) return forbidden();
-    }
-  }
   if (origin !== null) {
-    let originHost: string | null;
     try {
-      originHost = new URL(origin).host;
+      const parsedOrigin = new URL(origin);
+      const publicOrigin = configuredPublicOrigin();
+      const requestPublicOrigin = publicOrigin && publicOriginForRequest(req);
+      if (requestPublicOrigin || parsedOrigin.hostname === publicOrigin?.hostname) {
+        // The configured public HTTPS origin is pinned to its own authority.
+        if (origin !== requestPublicOrigin?.origin) return forbidden();
+      } else {
+        const host = req.headers.get("host") ?? "";
+        const originName = hostWithoutPort(parsedOrigin.host);
+        if (isOperatorAllowedHost(hostWithoutPort(host)) || isOperatorAllowedHost(originName)) {
+          // Use the actual Host authority, including its port, for extra names.
+          if (origin !== new URL(`${req.nextUrl.protocol}//${host}`).origin) return forbidden();
+        } else if (!allowedHostNames().has(originName)) return forbidden();
+      }
     } catch {
       // Covers the literal "null" opaque origin (sandboxed iframe, file://).
-      originHost = null;
+      return forbidden();
     }
-    if (originHost === null || !allowedHosts.has(hostWithoutPort(originHost))) return forbidden();
   }
   const site = req.headers.get("sec-fetch-site");
   if (site !== null && site !== "same-origin" && site !== "none") return forbidden();

@@ -5,7 +5,7 @@ import { tokensMatch } from "@/lib/authToken";
 import { isTeamAuthPage, teamGate, teamPerimeter } from "@/lib/team/gate";
 import { statePath } from "@/lib/configDir";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
-import { rejectForeignHost } from "@/lib/sameOrigin";
+import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
 import { admitsMcpHttpAccess } from "@/lib/mcp/httpAccess";
 
 const AUTH_COOKIE = "llv_auth";
@@ -72,6 +72,12 @@ export function proxy(request: NextRequest): NextResponse {
   // signed frames. Credentials never authorize an attacker-chosen DNS name.
   const foreignHost = rejectForeignHost(request);
   if (foreignHost) return foreignHost;
+  // Enforce the shared write-origin rule for every API mutation, including
+  // handlers whose own authorization is a cookie or bearer token.
+  if (request.nextUrl.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+    const crossOrigin = rejectCrossOrigin(request);
+    if (crossOrigin) return crossOrigin;
+  }
   // The readiness route discloses only this process's public build revision.
   // Its handler still requires the launcher's exact revision, and the normal
   // host check above remains in force. Let it reach the handler even when an

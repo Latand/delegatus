@@ -7,6 +7,7 @@ import { linkedPeer } from "@/lib/links/linked";
 import { readSelf } from "@/lib/links/self";
 import { sharedProjects, usedGrant } from "@/lib/links/state";
 import { unauthorizedPeer } from "@/lib/links/peerResponse";
+import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -34,6 +35,8 @@ async function json(req: NextRequest): Promise<unknown> {
 }
 
 export async function POST(req: NextRequest, context: Context): Promise<NextResponse> {
+  const rejection = rejectCrossOrigin(req);
+  if (rejection) return rejection;
   const path = (await context.params).path.join("/");
   if (path === "pair/probe") {
     try { const result = probePair((await json(req) as { id?: unknown }).id, req.headers.get("authorization")); return answer(result.body, result.status); }
@@ -110,6 +113,8 @@ export async function GET(req: NextRequest, context: Context): Promise<NextRespo
 }
 
 export async function DELETE(req: NextRequest, context: Context): Promise<NextResponse> {
+  const rejection = rejectCrossOrigin(req);
+  if (rejection) return rejection;
   const path = (await context.params).path.join("/");
   const grant = authorizePeer(req.headers.get("x-delegatus-peer"));
   if (!grant) return unauthorized();
