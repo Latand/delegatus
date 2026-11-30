@@ -314,14 +314,24 @@ export function distanceFrom(box: Box, anchor: Box): number {
 
 /** The winning place with its score, so a caller can tell a clean place from one that still covers a control. */
 export function rankSpendPlacement(candidates: SpendCandidate[], text: WindowText, frame?: SpendFrame): { candidate: SpendCandidate; score: SpendScore } | null {
+  const ranker = spendRanker(candidates, text, frame);
+  ranker.run();
+  return ranker.best();
+}
+
+/** A ranking that can stop and go on: `run` scores places in order until the clock passes `until` and answers whether every place is scored. Run to the end, it chooses what `rankSpendPlacement` chooses. */
+export type SpendRanker = { run(until?: number): boolean; best(): { candidate: SpendCandidate; score: SpendScore } | null };
+
+export function spendRanker(candidates: SpendCandidate[], text: WindowText, frame?: SpendFrame): SpendRanker {
   let best: SpendCandidate | null = null;
   let bestScore: number[] = [];
+  let next = 0;
   const cuttable = [...text.own, ...(text.ownTitle ?? []), ...(text.ownState ?? [])];
   /* Two places that clamp to the same box are one place: the earlier is scored and the later is skipped. Both keep their names, which a scroll looks the choice up by. */
   const boxes = new Set<string>();
-  for (const raw of candidates) {
+  const score = (raw: SpendCandidate) => {
     const key = `${Math.round(raw.left)}:${Math.round(raw.top)}:${Math.round(raw.width)}:${Math.round(raw.height)}`;
-    if (boxes.has(key)) continue;
+    if (boxes.has(key)) return;
     boxes.add(key);
     const candidate = frame ? settleSpendPlacement(raw, cuttable, frame) : raw;
     const box = boxOf(candidate);
@@ -346,8 +356,19 @@ export function rankSpendPlacement(candidates: SpendCandidate[], text: WindowTex
       if (at === ranks.length - 1 && !best) beats = true;
     }
     if (beats) { best = candidate; bestScore = score; }
-  }
-  return best ? { candidate: best, score: bestScore } : null;
+  };
+  return {
+    run(until = Infinity) {
+      /* The clock is read every few places: one place costs a fraction of a millisecond. */
+      while (next < candidates.length) {
+        score(candidates[next]!);
+        next += 1;
+        if (next % 8 === 0 && performance.now() >= until) break;
+      }
+      return next >= candidates.length;
+    },
+    best: () => (best ? { candidate: best, score: bestScore } : null),
+  };
 }
 
 /** The part of `rect` that no scrolling or clipping ancestor of `from` hides; null when none of it shows. */
@@ -374,51 +395,134 @@ export function shownPart(from: Element, rect: DOMRect, clips: Map<Element, Box 
 /** What a person can press. The card itself is inert (its pointer events belong to its own buttons), so it is not listed. */
 const CONTROLS = "button, a[href], input, select, textarea, summary, [role=button], [role=tab], [role=menuitem], [contenteditable=true], [data-card-state-dot]";
 
-/** The window's text boxes, split into the card's own title, the words of its state line, text outside the cards that is not a column header (the tab row, the sidebar), every other card's title with the column headers, the card's own other text, and the neighbouring cards' other text, as many nodes as `limit`; and the boxes of the controls a person can press, apart from the marks (`trigger`) and the seat: the neighbouring cards' controls on their own, the column headers' controls on their own, and every other control (the tab row's, the card's own) together. */
-export function windowTextBoxes(card: Element, skip: Element, limit = 8000, trigger?: Element): { own: Box[]; ownTitle: Box[]; ownState: Box[]; chrome: Box[]; foreign: Box[]; neighbours: Box[]; controls: Box[]; headerControls: Box[]; neighbourControls: Box[] } {
-  const own: Box[] = [];
-  const chrome: Box[] = [];
-  const ownTitle: Box[] = [];
-  const ownState: Box[] = [];
-  const foreign: Box[] = [];
-  const neighbours: Box[] = [];
-  const controls: Box[] = [];
-  const headerControls: Box[] = [];
-  const neighbourControls: Box[] = [];
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  const range = document.createRange();
-  const clips = new Map<Element, Box | null>();
-  let seen = 0;
-  for (let node = walker.nextNode(); node && seen < limit; node = walker.nextNode()) {
-    seen += 1;
-    const parent = node.parentElement;
-    if (!parent || !node.nodeValue?.trim() || skip.contains(node) || ["SCRIPT", "STYLE"].includes(parent.tagName)) continue;
-    range.selectNodeContents(node);
-    for (const rect of range.getClientRects()) {
-      if (rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 && rect.left < innerWidth && rect.top < innerHeight) {
-        const shown = shownPart(parent, rect, clips);
-        if (!shown) continue;
-        if (card.contains(node) && parent.closest(".title, h3")) ownTitle.push(shown);
-        else if (card.contains(node) && parent.closest(".card-state-words")) ownState.push(shown);
-        else if (parent.closest(".col-head, .title, h3")) foreign.push(shown);
-        else if (!parent.closest("[data-kanban-card]")) chrome.push(shown);
-        else if (card.contains(node)) own.push(shown);
-        else neighbours.push(shown);
-      }
+/**
+ * What the browser may skip rendering (`content-visibility: auto`): the board's cards and the feed's entries. A skipped
+ * one stands outside the window, and its own box says so cheaply; a geometry read inside it, or even `checkVisibility`
+ * on an element inside it, makes Chromium lay it out or recompute its styles first.
+ */
+const SKIPPABLE = "[data-kanban-card], .feed-cv";
+
+/**
+ * Whether what `el` holds can show, so its geometry is worth reading. The body of a closed `<details>` is
+ * `content-visibility: hidden` and a skipped `content-visibility: auto` subtree is not rendered either: a geometry read
+ * inside either, and even a computed style, makes Chromium lay that subtree out first (the arguments of one collapsed
+ * tool call in the seat's feed cost 50 ms), so both are passed over unread, the closed `<details>` recognised from the
+ * document alone. Under `display: none` there is nothing to lay out and a read answers empty at no cost, and an element
+ * with no box of its own (`display: contents`) still has its children's: both are read.
+ */
+const rendered = (el: Element): boolean => {
+  if (el.checkVisibility?.({ contentVisibilityAuto: true }) !== false) return true;
+  /* Shown but for `content-visibility: auto`: skipped. */
+  if (el.checkVisibility()) return false;
+  const shut = el.closest("details:not([open])");
+  return !shut || el.closest("summary")?.parentElement === shut;
+};
+
+/** The window's text and control boxes, by what they belong to (see `windowTextReader`). */
+export type WindowTextBoxes = { own: Box[]; ownTitle: Box[]; ownState: Box[]; chrome: Box[]; foreign: Box[]; neighbours: Box[]; controls: Box[]; headerControls: Box[]; neighbourControls: Box[] };
+type TextGroup = "ownTitle" | "ownState" | "foreign" | "chrome" | "own" | "neighbours";
+type ControlGroup = "controls" | "headerControls" | "neighbourControls";
+
+/**
+ * A reader of the window's text boxes, split into the card's own title, the words of its state line, text outside the cards that is not a column header (the tab row, the sidebar), every other card's title with the column headers, the card's own other text, and the neighbouring cards' other text, as many nodes as `limit`; and the boxes of the controls a person can press, apart from the marks (`trigger`) and the seat: the neighbouring cards' controls on their own, the column headers' controls on their own, and every other control (the tab row's, the card's own) together.
+ * Which nodes there are and what each belongs to is read once, when the reader is made; each call reads only where they
+ * stand now, so the scroller search pays for the document's structure once and for the geometry at each of its steps.
+ * Only what can show is measured: a card or a feed entry (SKIPPABLE) whose box no clipping ancestor lets into the window
+ * is skipped whole, before anything inside it is asked. On a board of a hundred cards, reading every card's text laid
+ * out what the browser had skipped: hundreds of milliseconds for each opening, and seconds when the scroller search
+ * read the window a few dozen times.
+ */
+export function windowTextReader(card: Element, skip: Element, limit = 8000, trigger?: Element): () => WindowTextBoxes {
+  type Scanned = { texts: { node: Text; parent: Element; group?: TextGroup }[]; pressable: { el: Element; group?: ControlGroup }[]; roots: Element[] };
+  let budget = limit;
+  /* The text and controls directly under `top`, with the skippable elements inside it set aside unread: each is scanned when it first shows. */
+  const scan = (top: Element): Scanned => {
+    const found: Scanned = { texts: [], pressable: [], roots: [] };
+    const walker = document.createTreeWalker(top, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType !== Node.ELEMENT_NODE) return NodeFilter.FILTER_ACCEPT;
+        const el = node as Element;
+        if (el === skip || el.tagName === "SCRIPT" || el.tagName === "STYLE" || el.tagName === "TEMPLATE") return NodeFilter.FILTER_REJECT;
+        if (el.matches(SKIPPABLE)) { found.roots.push(el); return NodeFilter.FILTER_REJECT; }
+        if (el.matches(CONTROLS) && !trigger?.contains(el) && !el.closest("[data-kanban-seat]")) found.pressable.push({ el });
+        return NodeFilter.FILTER_SKIP;
+      },
+    });
+    for (let node = walker.nextNode(); node && budget > 0; node = walker.nextNode()) {
+      budget -= 1;
+      const parent = node.parentElement;
+      if (parent && node.nodeValue?.trim()) found.texts.push({ node: node as Text, parent });
     }
-  }
-  range.detach();
-  for (const el of document.querySelectorAll<HTMLElement>(CONTROLS)) {
-    if (skip.contains(el) || trigger?.contains(el) || el.closest("[data-kanban-seat]")) continue;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) continue;
-    if (getComputedStyle(el).visibility === "hidden") continue;
-    const shown = shownPart(el, rect, clips);
-    if (!shown) continue;
+    /* The text cap stops the text, not the controls: an icon button carries none. */
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) { /* the filter gathers the rest of the controls and roots */ }
+    return found;
+  };
+  /* The scan of a root starts at the root itself: its own controls and its children. */
+  const scanRoot = (root: Element): Scanned => {
+    const found = scan(root);
+    if (root.matches(CONTROLS) && !trigger?.contains(root) && !root.closest("[data-kanban-seat]")) found.pressable.unshift({ el: root });
+    return found;
+  };
+  const outside = scan(document.body);
+  const inside = new Map<Element, Scanned>();
+  /** What a text belongs to, read once: the card's own title, its state words, a header or another card's title, the chrome outside the cards, the card's other text, a neighbour's. */
+  const textGroup = (node: Text, parent: Element): TextGroup => {
+    const owner = parent.closest("[data-kanban-card]");
+    const mine = card.contains(node);
+    return mine && parent.closest(".title, h3") ? "ownTitle" : mine && parent.closest(".card-state-words") ? "ownState"
+      : parent.closest(".col-head, .title, h3") ? "foreign" : !owner ? "chrome" : mine ? "own" : "neighbours";
+  };
+  const controlGroup = (el: Element): ControlGroup => {
     const owner = el.closest("[data-kanban-card]");
-    (owner && !card.contains(owner) ? neighbourControls : !owner && el.closest(".col-head") ? headerControls : controls).push(shown);
-  }
-  return { own, ownTitle, ownState, chrome, foreign, neighbours, controls, headerControls, neighbourControls };
+    return owner && !card.contains(owner) ? "neighbourControls" : !owner && el.closest(".col-head") ? "headerControls" : "controls";
+  };
+  return () => {
+    const out: WindowTextBoxes = { own: [], ownTitle: [], ownState: [], chrome: [], foreign: [], neighbours: [], controls: [], headerControls: [], neighbourControls: [] };
+    const clips = new Map<Element, Box | null>();
+    const shows = new Map<Element, boolean>();
+    const range = document.createRange();
+    /** Whether a skippable element shows none of itself in the window, read from its own box. The card the bubble belongs to always shows. */
+    const away = (root: Element) => {
+      if (root === card || root.contains(card)) return false;
+      const rect = root.getBoundingClientRect();
+      return rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight || !shownPart(root, rect, clips);
+    };
+    const measure = (found: Scanned) => {
+      for (const text of found.texts) {
+        const { node, parent } = text;
+        if (!node.isConnected) continue;
+        let renders = shows.get(parent);
+        if (renders === undefined) { renders = rendered(parent); shows.set(parent, renders); }
+        if (!renders) continue;
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) {
+          if (rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 && rect.left < innerWidth && rect.top < innerHeight) {
+            const shown = shownPart(parent, rect, clips);
+            if (shown) out[text.group ??= textGroup(node, parent)].push(shown);
+          }
+        }
+      }
+      for (const control of found.pressable) {
+        const { el } = control;
+        if (!el.isConnected || !rendered(el)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) continue;
+        if (getComputedStyle(el).visibility === "hidden") continue;
+        const shown = shownPart(el, rect, clips);
+        if (shown) out[control.group ??= controlGroup(el)].push(shown);
+      }
+      /* A skippable element inside is read only when its own box shows, so nothing inside a skipped one is asked. */
+      for (const root of found.roots) {
+        if (!root.isConnected || away(root)) continue;
+        let within = inside.get(root);
+        if (!within) { within = scanRoot(root); inside.set(root, within); }
+        measure(within);
+      }
+    };
+    measure(outside);
+    range.detach();
+    return out;
+  };
 }
 
 /** How far, and in what steps, the card's scrollers are tried when no place avoids everything that must stay clear: far enough to lift the card clear of the band the popover needs, a little the other way. */
