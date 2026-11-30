@@ -3,6 +3,13 @@ import { publicationApp403, publicationDeadlineKind, publicationDeadlineOnly, pu
 import { FORGE_PUSH_MINT_MARKER } from "../../../bin/forge-app-token.mjs";
 import type { Pipeline } from "./types";
 import { admissionLockWait } from "../../../scripts/cpu-admission-lock";
+import { DEFAULT_PUBLICATION_PUSH_MS, PIPELINE_PUBLICATION_PUSH_MS, publicationPushBudgetMs } from "./gateBudget";
+
+test("publication controller changes receive the extended push budget", () => {
+  expect(publicationPushBudgetMs(["src/lib/pipelines/publication.ts"])).toBe(PIPELINE_PUBLICATION_PUSH_MS);
+  expect(publicationPushBudgetMs(["src/lib/pipelines/publication.test.ts"])).toBe(PIPELINE_PUBLICATION_PUSH_MS);
+  expect(publicationPushBudgetMs(["docs/change.md"])).toBe(DEFAULT_PUBLICATION_PUSH_MS);
+});
 
 test.each(["remote: fatal error in commit_refs_rules", "! [remote rejected] HEAD -> lane (pre-receive hook declined)"])(
   "a remote ref refusal retains its diagnostic: %s", async line => {
