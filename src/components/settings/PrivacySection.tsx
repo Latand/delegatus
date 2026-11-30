@@ -231,6 +231,7 @@ export function PrivacySection() {
         <DetailsRow lines={[
           status && !status.locked ? { label: t("settings.privacy.detail.ping"), value: <Prose text={markLiterals(telemetryNotice[locale])} /> } : null,
           { label: t("settings.privacy.detail.limits"), value: <Prose text={t("subscriptionApi.usage")} /> },
+          { label: t("settings.privacy.detail.models"), value: <Prose text={t("subscriptionApi.models")} /> },
           { label: t("settings.privacy.detail.summaries"), value: <Prose text={t("subscriptionApi.memory")} /> },
           { label: t("settings.privacy.detail.newInstalls"), value: t("subscriptionApi.default") },
           { label: t("telemetry.swarm.label"), value: t("telemetry.swarm.description") },

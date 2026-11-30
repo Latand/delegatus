@@ -62,7 +62,8 @@ export function claudeModelsFromInitialize(models: unknown): ClaudeDiscoveredMod
        display name is the family ("Opus"). */
     const release = text(item?.description, 400).split(" · ")[0]?.trim() ?? "";
     const name = release && release.length <= 40 ? release : text(item?.displayName, 40) || id;
-    rows.set(id, { id, label: /\[1m\]$/i.test(id) ? `${name} (1M)` : name, shortLabel: name });
+    const resolved = text(item?.resolvedModel, 128);
+    rows.set(id, { id, label: /\[1m\]$/i.test(id) ? `${name} (1M)` : name, shortLabel: name, ...(resolved && MODEL_ID.test(resolved) ? { resolved } : {}) });
   }
   return [...rows.values()];
 }
@@ -80,7 +81,7 @@ function readStore(): StoredCatalogs {
       const models = (item.models as unknown[]).flatMap((model): ClaudeDiscoveredModel[] => {
         const row = record(model);
         return row && typeof row.id === "string" && valid(row.id) && typeof row.label === "string" && typeof row.shortLabel === "string"
-          ? [{ id: row.id, label: row.label, shortLabel: row.shortLabel }] : [];
+          ? [{ id: row.id, label: row.label, shortLabel: row.shortLabel, ...(typeof row.resolved === "string" && MODEL_ID.test(row.resolved) ? { resolved: row.resolved } : {}) }] : [];
       });
       if (models.length) catalogs[home] = { home, capturedAt: item.capturedAt, models, ...(item.provider === true ? { provider: true as const } : {}) };
     }
@@ -275,4 +276,93 @@ export async function claudeModelCatalogFor(
     return stored;
   }
   return refreshClaudeModelCatalog(home, env, options.probe);
+}
+
+/*
+ * The account's full model list from Anthropic (`GET /v1/models`), read only
+ * while the operator allows direct subscription API calls. Claude Code's own
+ * menu leaves out models the account can run (Mythos); this list names them.
+ * The request carries the subscription OAuth token, sends no conversation
+ * text and spends no tokens.
+ */
+const MODELS_URL = "https://api.anthropic.com/v1/models?limit=1000";
+const apiKey = (home: string) => `api:${home}`;
+
+/** The rows of a `GET /v1/models` answer, newest first as Anthropic orders
+    them, named without the "Claude" prefix ("Mythos 5.2"). Pure. */
+export function claudeModelsFromApi(body: unknown): ClaudeDiscoveredModel[] {
+  const data = record(body)?.data;
+  if (!Array.isArray(data)) return [];
+  const rows = new Map<string, ClaudeDiscoveredModel>();
+  for (const raw of data) {
+    const item = record(raw);
+    const id = text(item?.id, 128);
+    if (!id || !MODEL_ID.test(id) || rows.has(id) || record(item)?.type !== "model") continue;
+    const name = text(item?.display_name, 60).replace(/^Claude\s+/i, "") || id;
+    rows.set(id, { id, label: name, shortLabel: name });
+  }
+  return [...rows.values()];
+}
+
+/** Claude Code's rows first, then the API's models the CLI rows do not
+    already run: the newest release of each family, then the older ones. A
+    1M-context row stands for its own context only, so the plain release still
+    gets a row. Pure. */
+export function mergeClaudeModelLists(cli: readonly ClaudeDiscoveredModel[], api: readonly ClaudeDiscoveredModel[]): ClaudeDiscoveredModel[] {
+  const covered = new Set(cli.flatMap((row) => [row.id, ...(row.resolved && !/\[1m\]$/i.test(row.id) ? [row.resolved] : [])]));
+  const extra = api.filter((row) => !covered.has(row.id));
+  const family = (id: string) => /^claude-([a-z]+)-/.exec(id)?.[1] ?? id;
+  /* A family whose current release the CLI already offers has no newer row to add. */
+  const seen = new Set([...covered].map(family));
+  const newest: ClaudeDiscoveredModel[] = [];
+  const older: ClaudeDiscoveredModel[] = [];
+  for (const row of extra) {
+    if (seen.has(family(row.id))) older.push(row);
+    else { seen.add(family(row.id)); newest.push(row); }
+  }
+  return [...cli, ...newest, ...older];
+}
+
+export function storedClaudeApiModels(home: string): ClaudeModelCatalog | null {
+  return readStore().catalogs[apiKey(home)] ?? null;
+}
+
+function recordClaudeApiModels(home: string, models: ClaudeDiscoveredModel[], now = new Date()): ClaudeModelCatalog | null {
+  if (!models.length) return null;
+  const store = readStore();
+  const catalog = { home, capturedAt: now.toISOString(), models };
+  const next = { version: 1 as const, catalogs: { ...store.catalogs, [apiKey(home)]: catalog } };
+  writeStore(next);
+  registerClaudeModelCatalog(unionOf(next));
+  return catalog;
+}
+
+const apiInFlight = new Map<string, Promise<ClaudeModelCatalog | null>>();
+
+/** The account's `/v1/models` list for a picker: the stored one, read again
+    once stale, or read now when none is stored. The token is read only
+    when a read goes out; a refused or failed read keeps the stored list.
+    The caller checks the operator's consent first. */
+export async function claudeApiModelsFor(
+  home: string,
+  readOauthToken: () => string | null,
+  options: { now?: number; fetch?: typeof fetch } = {},
+): Promise<ClaudeModelCatalog | null> {
+  const stored = storedClaudeApiModels(home);
+  if (stored && (options.now ?? Date.now()) - Date.parse(stored.capturedAt) <= CLAUDE_MODEL_CATALOG_STALE_MS) return stored;
+  const running = apiInFlight.get(home);
+  if (running) return running;
+  const next = (async () => {
+    const oauthToken = readOauthToken();
+    if (!oauthToken) return stored;
+    const response = await (options.fetch ?? fetch)(MODELS_URL, {
+      redirect: "error",
+      headers: { authorization: "Bearer " + oauthToken, "anthropic-beta": "oauth-2025-04-20", "anthropic-version": "2023-06-01" },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!response.ok) return stored;
+    return recordClaudeApiModels(home, claudeModelsFromApi(await response.json())) ?? stored;
+  })().catch(() => stored).finally(() => apiInFlight.delete(home));
+  apiInFlight.set(home, next);
+  return next;
 }

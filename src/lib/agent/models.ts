@@ -73,6 +73,8 @@ export interface ClaudeDiscoveredModel {
   id: string;
   label: string;
   shortLabel: string;
+  /** The release an alias row runs (`opus` → `claude-opus-5-5`), when the CLI names it. */
+  resolved?: string;
 }
 
 /* The discovered catalogue lives on the global object, not in this module: the

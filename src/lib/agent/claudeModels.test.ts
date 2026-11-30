@@ -5,6 +5,9 @@ import path from "node:path";
 
 import {
   CLAUDE_MODEL_CATALOG_STALE_MS,
+  claudeApiModelsFor,
+  claudeModelsFromApi,
+  mergeClaudeModelLists,
   claudeModelCatalogFor,
   claudeProviderCatalogFor,
   claudeProviderLaunchModel,
@@ -42,10 +45,10 @@ const INITIALIZE_MODELS = [
 
 test("the initialize model list becomes picker rows named by release, without the default row", () => {
   expect(claudeModelsFromInitialize(INITIALIZE_MODELS)).toEqual([
-    { id: "opus", label: "Opus 5.5", shortLabel: "Opus 5.5" },
-    { id: "claude-fable-5-2[1m]", label: "Fable 5.2 (1M)", shortLabel: "Fable 5.2" },
-    { id: "sonnet", label: "Sonnet 5.5", shortLabel: "Sonnet 5.5" },
-    { id: "haiku", label: "Haiku 5.5", shortLabel: "Haiku 5.5" },
+    { id: "opus", label: "Opus 5.5", shortLabel: "Opus 5.5", resolved: "claude-opus-5-5" },
+    { id: "claude-fable-5-2[1m]", label: "Fable 5.2 (1M)", shortLabel: "Fable 5.2", resolved: "claude-fable-5-2" },
+    { id: "sonnet", label: "Sonnet 5.5", shortLabel: "Sonnet 5.5", resolved: "claude-sonnet-5-5" },
+    { id: "haiku", label: "Haiku 5.5", shortLabel: "Haiku 5.5", resolved: "claude-haiku-5-5" },
   ]);
 });
 
@@ -125,6 +128,55 @@ for await (const line of console) {
   const models = await probeClaudeModels({ binary: bin, env: { ...process.env }, timeoutMs: 10_000 });
   expect(claudeModelsFromInitialize(models).map((model) => model.id)).toEqual(["opus", "claude-fable-5-2[1m]", "sonnet", "haiku"]);
   expect(fs.readFileSync(seen, "utf8")).toContain("--no-session-persistence");
+});
+
+/* A trimmed `GET /v1/models` answer, newest first. */
+const API_MODELS = { data: [
+  { type: "model", id: "claude-mythos-5-2", display_name: "Claude Mythos 5.2" },
+  { type: "model", id: "claude-fable-5-2", display_name: "Claude Fable 5.2" },
+  { type: "model", id: "claude-haiku-5-5", display_name: "Claude Haiku 5.5" },
+  { type: "model", id: "claude-sonnet-5-5", display_name: "Claude Sonnet 5.5" },
+  { type: "model", id: "claude-opus-5-5", display_name: "Claude Opus 5.5" },
+  { type: "model", id: "claude-mythos-5-1", display_name: "Claude Mythos 5.1" },
+  { type: "model", id: "claude-opus-4-8", display_name: "Claude Opus 4.8" },
+  { type: "model", id: "bad id", display_name: "Bad" },
+], has_more: false };
+
+test("the API list joins Claude Code's rows: newest of each family first, then older ones, nothing the CLI already runs", () => {
+  const api = claudeModelsFromApi(API_MODELS);
+  expect(api.map((row) => row.label)).toEqual(["Mythos 5.2", "Fable 5.2", "Haiku 5.5", "Sonnet 5.5", "Opus 5.5", "Mythos 5.1", "Opus 4.8"]);
+  const merged = mergeClaudeModelLists(claudeModelsFromInitialize(INITIALIZE_MODELS), api);
+  expect(merged.map((row) => row.id)).toEqual([
+    "opus", "claude-fable-5-2[1m]", "sonnet", "haiku",
+    /* Fable 5.2 stays: the CLI offers only its 1M-context row. */
+    "claude-mythos-5-2", "claude-fable-5-2",
+    "claude-mythos-5-1", "claude-opus-4-8",
+  ]);
+  expect(mergeClaudeModelLists([], api).map((row) => row.id).slice(0, 5)).toEqual(["claude-mythos-5-2", "claude-fable-5-2", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]);
+});
+
+test("the API list is read with the subscription token, kept, admitted at launch, and kept again when a read fails", async () => {
+  const seen: { url: string; headers: Record<string, string> }[] = [];
+  const answer = (status: number) => (async (url: string | URL | Request, init?: RequestInit) => {
+    seen.push({ url: String(url), headers: init?.headers as Record<string, string> });
+    return new Response(JSON.stringify(API_MODELS), { status });
+  }) as typeof fetch;
+  expect(validateLaunchModel("claude", "claude-mythos-5-2")).toHaveProperty("error");
+  const first = await claudeApiModelsFor("/srv/accounts/main", () => "fixture-oauth", { fetch: answer(200) });
+  expect(first?.models[0]?.id).toBe("claude-mythos-5-2");
+  expect(seen[0]?.url).toBe("https://api.anthropic.com/v1/models?limit=1000");
+  expect(seen[0]?.headers.authorization).toBe("Bearer fixture-oauth");
+  expect(seen[0]?.headers["anthropic-beta"]).toBe("oauth-2025-04-20");
+  expect(validateLaunchModel("claude", "claude-mythos-5-2")).toEqual({ model: "claude-mythos-5-2" });
+  await claudeApiModelsFor("/srv/accounts/main", () => "fixture-oauth", { fetch: answer(200) });
+  expect(seen).toHaveLength(1);
+  const stale = Date.now() + CLAUDE_MODEL_CATALOG_STALE_MS + 1;
+  const kept = await claudeApiModelsFor("/srv/accounts/main", () => "fixture-oauth", { fetch: answer(401), now: stale });
+  expect(kept?.models).toHaveLength(7);
+  expect(seen).toHaveLength(2);
+  /* No token, no request. */
+  expect(await claudeApiModelsFor("/srv/accounts/other", () => null, { fetch: answer(200) })).toBeNull();
+  expect(seen).toHaveLength(2);
 });
 
 const PROVIDER = { model: "model-large", smallFastModel: "model-small" };
