@@ -8,7 +8,7 @@ import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import type { AccountContext } from "./contracts";
 
 /**
- * Antigravity CLI (`agy`) account boundary (docs/design/antigravity-engine.md §3.6).
+ * Delegatus exposes one Antigravity CLI account with sessions in `accounts/antigravity/default/sessions` beside `stateDir()`.
  *
  * `agy 1.5.13` resolves Google OAuth credentials from the host machine's
  * signed-in account even when `HOME` is redirected, so v1 models a single host
@@ -141,6 +141,19 @@ export function antigravityHomeOwningSessionPath(pathname: string): string | nul
     if (target.startsWith(root + path.sep)) return account.home;
   }
   return null;
+}
+
+/** ACP's "authentication required" code, and the words an agy build uses when it refuses a session for lack of a Google sign-in. One rule for the launch path and the probe. */
+export const ACP_AUTH_REQUIRED_CODE = -32000;
+
+/* agy answers a spent quota with the same -32000 as a missing sign-in; the account is still signed in then. */
+const QUOTA_REFUSAL = /quota|exhaust|rate.?limit|too many requests/i;
+
+export function isAntigravityAuthFailure(failure: { code?: unknown; message?: unknown }): boolean {
+  const message = typeof failure.message === "string" ? failure.message : "";
+  if (QUOTA_REFUSAL.test(message)) return false;
+  if (failure.code === ACP_AUTH_REQUIRED_CODE) return true;
+  return /auth|sign.?in|log.?in|credential|oauth/i.test(message);
 }
 
 export function antigravityAccountContext(account: AntigravityAccount): AccountContext {

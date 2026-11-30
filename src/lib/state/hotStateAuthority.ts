@@ -247,11 +247,25 @@ export function publishHotStateAuthority(
   directory: string,
   mode: HotStateAuthorityMode,
   releaseRevision: string | null,
-  options: { checkpoint?: HotStateCheckpoint; epoch?: number; activationReadyAt?: string; releaseReadyAt?: string; activationOwner?: ProcessIdentity; retirementOwner?: ProcessIdentity } = {},
+  options: {
+    checkpoint?: HotStateCheckpoint;
+    epoch?: number;
+    activationReadyAt?: string;
+    releaseReadyAt?: string;
+    activationOwner?: ProcessIdentity;
+    retirementOwner?: ProcessIdentity;
+    expectedCurrent?: HotStateAuthority | null;
+  } = {},
 ): HotStateAuthority {
   if (releaseRevision !== null && !validRevision(releaseRevision)) throw new Error("hot-state release revision is invalid");
-  return withFileTransactionSync(authorityFile(directory), "hot-state authority is busy", () =>
-    writeHotStateAuthority(directory, readHotStateAuthority(directory), mode, releaseRevision, options));
+  return withFileTransactionSync(authorityFile(directory), "hot-state authority is busy", () => {
+    const current = readHotStateAuthority(directory);
+    const expected = options.expectedCurrent;
+    if (expected !== undefined && (expected === null ? current !== null : !sameAuthority(current, expected))) {
+      throw new Error("hot-state authority changed before publication");
+    }
+    return writeHotStateAuthority(directory, current, mode, releaseRevision, options);
+  });
 }
 
 /** Restore the previous semantic state through a newer epoch if the transient
@@ -285,8 +299,10 @@ export function acknowledgeHotStateFence(
   directory: string,
   request: Pick<HotStateAuthority, "epoch" | "releaseRevision">,
   revisions: HotStateCheckpoint["revisions"],
+  { wait = true }: { wait?: boolean } = {},
 ): HotStateAuthority {
-  return withFileTransactionSync(authorityFile(directory), "hot-state authority is busy", () => {
+  const transaction = wait ? withFileTransactionSync : withFileTransactionAttempt;
+  return transaction(authorityFile(directory), "hot-state authority is busy", () => {
     const current = readHotStateAuthority(directory);
     if (!current
       || current.mode !== "fencing"
@@ -303,6 +319,8 @@ export function acknowledgeHotStateFence(
     return writeHotStateAuthority(directory, current, "fencing", current.releaseRevision, {
       epoch: current.epoch,
       checkpoint: { acknowledgedAt: new Date().toISOString(), revisions },
+      ...(current.activationReadyAt ? { activationReadyAt: current.activationReadyAt } : {}),
+      ...(current.releaseReadyAt ? { releaseReadyAt: current.releaseReadyAt } : {}),
     });
   });
 }

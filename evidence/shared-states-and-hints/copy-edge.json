@@ -1,0 +1,85 @@
+{
+  "readings": {
+    "390-en-light": {
+      "command": 224.5,
+      "output": 352,
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        44,
+        44
+      ]
+    },
+    "390-en-dark": {
+      "command": 224.5,
+      "output": 352,
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        44,
+        44
+      ]
+    },
+    "390-uk-light": {
+      "command": 224.5,
+      "output": 352,
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        44,
+        44
+      ]
+    },
+    "390-uk-dark": {
+      "command": 224.5,
+      "output": 352,
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        44,
+        44
+      ]
+    },
+    "1280-en-light": {
+      "command": 732.5,
+      "output": 1244,
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        22,
+        22
+      ]
+    },
+    "1280-en-dark": {
+      "command": 732.5,
+      "output": 1244,
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        22,
+        22
+      ]
+    },
+    "1280-uk-light": {
+      "command": 732.5,
+      "output": 1244,
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        22,
+        22
+      ]
+    },
+    "1280-uk-dark": {
+      "command": 732.5,
+      "output": 1244,
+      "commandCopies": 1,
+      "covered": [],
+      "target": [
+        22,
+        22
+      ]
+    }
+  },
+  "failures": []
+}

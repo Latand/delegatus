@@ -12,7 +12,7 @@ import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransactionSync } from "@/lib/state/fileTransaction";
 import { attemptTempConfigParent } from "@/lib/runtime/attemptTempPaths";
 import { agentConfigSandboxRoot } from "@/lib/runtime/agentConfigSandbox";
-import { systemBootEpoch } from "@/lib/processIdentity";
+import { cachedSystemBootEpoch, systemBootEpoch } from "@/lib/processIdentity";
 import { enterStageHost, includeIdleHostViews, openHostTempRoots, stageHostNamespace, tempViewAvailable } from "@/lib/state/hostTempViews";
 
 /**
@@ -187,7 +187,7 @@ export function attemptRetentionCategory(retention?: { periodDays: number; dueBy
   scratchPeriodDays?: number; evidencePeriodDays?: number }): string {
   if (!retention) return "Тимчасові дані агентів";
   const until = retention.until === null ? "—" : new Date(retention.until).toISOString().slice(0, 10);
-  return `Тимчасові дані агентів (scratch: понад ${(retention.scratchPeriodDays ?? 1) * 24} год після підтвердженого завершення; докази: ${retention.evidencePeriodDays ?? retention.periodDays} днів; ${retention.scratchPeriodDays === undefined ? "облік строків оновлюється; " : ""}загалом ${formatDiskBytes(retention.dueBytes)} найближчими проходами; ще ${formatDiskBytes(retention.upcomingBytes)} — до ${until})`;
+  return `Тимчасові дані агентів. Звільнений scratch етапу підлягає прибиранню після завершення спроби. Строк для незвільненого scratch — понад ${(retention.scratchPeriodDays ?? 1) * 24} год, для доказів — ${retention.evidencePeriodDays ?? retention.periodDays} днів. ${retention.scratchPeriodDays === undefined ? "Облік строків оновлюється. " : ""}До прибирання загалом ${formatDiskBytes(retention.dueBytes)} найближчими проходами, ще ${formatDiskBytes(retention.upcomingBytes)} — до ${until}`;
 }
 export function diskPressureLabel(pressure: DiskPressure): string {
   const low = pressure.volumes.filter(row => row.level === "warning" || row.level === "critical");
@@ -285,8 +285,12 @@ export async function readDiskPressureInHelper(ports: {
   // MCP may run in the host namespace while the Viewer runs in Docker. Its
   // narrower volume view cannot close the Viewer's episode or repeat its
   // consumer walks. Every resources read gets the authoritative report.
-  if (ports.readOnly ?? process.env.LLV_STATE_OWNER === "mcp")
-    return readReport(file) ?? observeDiskPressure([], null, new Date(now()).toISOString());
+  if (ports.readOnly ?? process.env.LLV_STATE_OWNER === "mcp") {
+    // An empty report has no episode to fence. A cold Darwin response can
+    // serve it while resource discovery reads the boot identity.
+    const kernelBoot = process.platform === "darwin" ? cachedSystemBootEpoch() : undefined;
+    return readReport(file) ?? observeDiskPressure([], null, new Date(now()).toISOString(), kernelBoot);
+  }
   let cached = readers.get(directory);
   if (!cached) {
     const prior = readReport(file);

@@ -3,30 +3,27 @@
 import { useEffect, useId, useRef, useState } from "react";
 
 import { intlLocale } from "@/components/activity/format";
-import { compact } from "@/components/activity/tokenParts";
+import { compact, money } from "@/components/activity/tokenParts";
 import { EngineMark } from "@/components/EngineMark";
 import { TooltipBubble } from "@/components/TooltipBubble";
-import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
+import type { SpendBudget, SpendRange, TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
 
+import { COMPACT_SUFFIX, clearOf, coversNothingForbidden, rankSpendPlacement, scrollOffsets, scrollersOf, settleSpendPlacement, spendCandidates, windowTextBoxes, type Box, type SpendKind } from "./spendPopoverPlacement";
 import { useTaskSpend } from "./taskSpendSummaries";
 
-/*
- * How much of each provider's limit a task spent (docs/design/task-limit-spend.md
- * §7.2, variant 2 as approved). The card's state line ends with each provider's
- * engine mark and a scale of four cells, with no digits; the numbers and each
- * account's week sit behind it, in the state dot's kind of popover. Every
- * figure is an estimate, about ±30 %: an approximate one reads «≈», a lower
- * bound «≥», and a provider whose accounts have no limit readings says so in
- * words and shows its tokens only. Claude first, then Codex, everywhere.
- */
+/** The bubble's compact arrangement (the providers side by side) is a data attribute the stylesheet reads; the placement sets it while it measures. */
+function setCompact(bubble: HTMLElement, compact: boolean) {
+  if (compact) bubble.dataset.spendCompact = "";
+  else delete bubble.dataset.spendCompact;
+}
 
 const ENGINE_NAME = { claude: "Claude", codex: "Codex" } as const;
 
-type Kind = "num" | "tiny" | "floor" | "norate";
+type Kind = "num" | "tiny" | "floor" | "tokens";
 
 function providerKind(provider: TaskSpendProvider): Kind {
-  if (provider.bound === "norate") return "norate";
+  if (provider.bound === "tokens") return "tokens";
   if (provider.bound === "floor") return "floor";
   return provider.weeklyPp < 1 ? "tiny" : "num";
 }
@@ -43,48 +40,35 @@ const providerCells = (provider: TaskSpendProvider) => spendCells(provider.bound
 
 const decimal = (value: number, locale: Locale) => new Intl.NumberFormat(intlLocale(locale), { maximumFractionDigits: 1 }).format(value);
 
-/** A lower bound never rounds up. */
-function floorText(pp: number, locale: Locale): string {
-  return pp >= 1 ? `${Math.floor(pp)}%` : `${decimal(Math.floor(pp * 10) / 10, locale)}%`;
+function estimatePercent(pp: number, locale: Locale): string {
+  if (pp < 0.1) return "<0.1%";
+  return `${decimal(Math.round(pp * 10) / 10, locale)}%`;
 }
 
-/** The provider's headline figure: «≈3%», «<1%», «≥12%». */
-function headline(provider: TaskSpendProvider, locale: Locale): string {
-  const kind = providerKind(provider);
-  if (kind === "floor") return `≥${floorText(provider.weeklyPp, locale)}`;
-  if (kind === "tiny") return "<1%";
-  return `≈${Math.round(provider.weeklyPp)}%`;
+function accountPlan(account: TaskSpendAccount): string | null {
+  if (account.plan === "max" && account.planTier === "default_claude_max_20x") return "Max 20×";
+  if (account.plan === "max" && account.planTier === "default_claude_max_5x") return "Max 5×";
+  const plan = account.plan?.trim();
+  return plan ? plan.charAt(0).toUpperCase() + plan.slice(1) : null;
 }
 
-/** An account's figure, its sign apart so the digits start at one x on every line. */
-function accountFigure(pp: number, floor: boolean, locale: Locale): { sign: string; num: string } {
-  if (floor) return { sign: "≥", num: floorText(pp, locale) };
-  if (pp >= 1) return { sign: "", num: `${Math.round(pp)}%` };
-  if (pp >= 0.1) return { sign: "", num: `${decimal(Math.round(pp * 10) / 10, locale)}%` };
-  return { sign: "<", num: `${decimal(0.1, locale)}%` };
-}
+const GRADE_ORDER: SpendBudget["grade"][] = ["measured", "measured-thin", "published", "inferred"];
 
-const wholeOrUnder = (pp: number) => (pp >= 1 ? `${Math.round(pp)}%` : "<1%");
-
-function planName(plan: string | null): string | null {
-  const trimmed = plan?.trim();
-  return trimmed ? trimmed.charAt(0).toUpperCase() + trimmed.slice(1) : null;
-}
-
-function accountName(account: TaskSpendAccount): string {
-  return [account.label, planName(account.plan)].filter(Boolean).join(" · ");
+/** One budget line per provider: the widest range its accounts' plans give, at the weakest grade among them. */
+function budgetText(budgets: SpendBudget[], locale: Locale, t: TFunction): string | null {
+  if (!budgets.length) return null;
+  const number = new Intl.NumberFormat(intlLocale(locale), { maximumFractionDigits: 0 });
+  const grade = budgets.reduce((worst, b) => (GRADE_ORDER.indexOf(b.grade) > GRADE_ORDER.indexOf(worst) ? b.grade : worst), budgets[0].grade);
+  return t("taskSpend.budget", {
+    low: number.format(Math.min(...budgets.map(b => b.low))), high: number.format(Math.max(...budgets.map(b => b.high))), grade: t(`taskSpend.grade.${grade}`),
+  });
 }
 
 /** What a screen reader hears for the marks: one clause per provider. */
 export function taskSpendAria(t: TFunction, summary: TaskSpendSummary, locale: Locale): string {
-  const parts = summary.providers.map((provider) => {
-    const engine = ENGINE_NAME[provider.engine];
-    const kind = providerKind(provider);
-    if (kind === "norate") return t("taskSpend.aria.norate", { engine });
-    if (kind === "tiny") return t("taskSpend.aria.tiny", { engine });
-    if (kind === "floor") return t("taskSpend.aria.floor", { engine, value: floorText(provider.weeklyPp, locale) });
-    return t("taskSpend.aria.approx", { engine, value: `${Math.round(provider.weeklyPp)}%` });
-  });
+  const parts = summary.providers.map(provider => t("taskSpend.aria.tokens", {
+    engine: ENGINE_NAME[provider.engine], tokens: compact(provider.tokens, locale),
+  }));
   return t("taskSpend.aria", { parts: parts.join(", ") });
 }
 
@@ -97,7 +81,7 @@ function Scale({ cells }: { cells: number }) {
 }
 
 function Marks({ summary }: { summary: TaskSpendSummary }) {
-  const { t } = useLocale();
+  const { locale } = useLocale();
   return (
     <>
       {summary.providers.map((provider) => {
@@ -105,9 +89,8 @@ function Marks({ summary }: { summary: TaskSpendSummary }) {
         return (
           <span key={provider.engine} className="spend-p" data-engine={provider.engine} data-kind={kind}>
             <EngineMark engine={provider.engine} size={12} />
-            {kind === "norate" ? <span className="spend-n">{t("taskSpend.unknown")}</span> : (
+            {kind === "tokens" ? <span className="spend-n">{compact(provider.tokens, locale)}</span> : (
               <>
-                {kind === "floor" ? <span className="scale-floor" aria-hidden>≥</span> : null}
                 <Scale cells={providerCells(provider)} />
               </>
             )}
@@ -118,85 +101,96 @@ function Marks({ summary }: { summary: TaskSpendSummary }) {
   );
 }
 
-function Meter({ provider, account }: { provider: TaskSpendProvider; account: TaskSpendAccount }) {
+/** The sign stands against its figure here, as it does in the share: «≈$196», «≈12.4%». */
+function usd(value: number, locale: Locale): string {
+  return value > 0 && value < 0.01 ? `<$${decimalCents(0.01, locale)}` : money(value, locale).replace("≈ ", "≈");
+}
+
+const decimalCents = (value: number, locale: Locale) =>
+  new Intl.NumberFormat(intlLocale(locale), { maximumFractionDigits: 2 }).format(value);
+
+/**
+ * The share as the headline prints it, with its range at the same precision: «≈1.5% of week (1–2.6%)».
+ * A lower bound prints as «≥12.4% of week», never a two-sided range.
+ */
+function shareText(pp: number, range: SpendRange | null, locale: Locale, t: TFunction, floor = false): string {
+  const bound = (value: number) => decimal(Math.round(value * 10) / 10, locale);
+  if (floor) return t("taskSpend.share", { value: `≥${decimal(Math.floor(pp * 10 + 1e-9) / 10, locale)}%` });
+  const span = range ? ` (${bound(range.low)}–${bound(range.high)}%)` : "";
+  return `${t("taskSpend.share", { value: pp < 0.1 ? "<0.1%" : `≈${estimatePercent(pp, locale)}` })}${span}`;
+}
+
+/** Model ids stay whole: a line breaks between ids, never inside one. */
+function ModelIds({ models }: { models: readonly string[] }) {
+  return <>{models.map((model, at) => <span key={model}>{at > 0 ? ", " : null}<span className="model-id">{model}</span></span>)}</>;
+}
+
+/** A message that names models around a `{models}` slot, with each id kept whole. */
+function withModels(template: (models: string) => string, models: readonly string[]) {
+  const [before = "", after = ""] = template("\u0000").split("\u0000");
+  return <>{before}<ModelIds models={models} />{after}</>;
+}
+
+function SpendProvider({ provider }: { provider: TaskSpendProvider }) {
   const { t, locale } = useLocale();
-  const name = accountName(account);
-  if (account.weeklyPp === null) {
-    return (
-      <span className="meter" data-spend-account={account.key}>
-        <span className="meter-label">{name}</span>
-        <span className="meter-figure"><span className="meter-value">{t("taskSpend.accountNoRate", { tokens: compact(account.tokens, locale) })}</span></span>
-      </span>
-    );
-  }
-  const figure = accountFigure(account.weeklyPp, provider.bound === "floor", locale);
-  const used = account.week ? Math.max(0, Math.min(100, account.week.usedPercent)) : null;
-  /* The task's part of this week, drawn at the end of what the week has used. */
-  const part = used !== null && account.week?.taskPp ? Math.min(used, Math.max(0, account.week.taskPp)) : 0;
+  const engine = ENGINE_NAME[provider.engine];
+  const kind = providerKind(provider);
+  const partial = provider.apiUsd !== null && provider.unpricedTokens > 0;
+  const api = provider.apiUsd === null
+    ? (provider.unpricedModels.length ? withModels(models => t("taskSpend.noApiModels", { models }), provider.unpricedModels) : t("taskSpend.noApi"))
+    : t(provider.apiPricedTokens < provider.tokens ? "taskSpend.partialApi" : "taskSpend.api", { value: usd(provider.apiUsd, locale) });
+  const accounts = provider.accounts ?? [];
+  const several = accounts.length > 1;
+  const budget = provider.basis && provider.basis !== "measured" ? budgetText(provider.budgets, locale, t) : null;
+  /* A guest has no account lines, so the provider's own share leads its basis line. */
+  const guestShare = provider.accounts === null ? (kind === "tokens" ? null : shareText(provider.weeklyPp, provider.range, locale, t, kind === "floor")) : null;
+  /* Tokens with no share say why: a missing plan or budget has its own line, otherwise the model has no price to weigh them by. */
+  const noShare = kind === "tokens" && !provider.issues.some(issue => issue !== "historicalPriceCoverage")
+    ? t(provider.unpricedModels.length || provider.apiUsd === null ? "taskSpend.noShare.unpriced" : "taskSpend.noShare.other") : null;
+  const basis = provider.basis ? [guestShare, t(`taskSpend.basis.${provider.basis}`), budget].filter(Boolean).join(" · ") : null;
   return (
-    <span className="meter" data-spend-account={account.key}>
-      <span className="meter-label">{name}</span>
-      {/* The figure and its bar wrap as one, so a label too long for the line leaves them together at its end. */}
-      <span className="meter-figure">
-        <span className="meter-value">
-          {t("taskSpend.task")} <b className="meter-task"><span className="meter-sign">{figure.sign}</span><span className="meter-num">{figure.num}</span></b>
-          {used !== null ? <> · {t("taskSpend.week", { value: `${Math.round(used)}%` })}</> : null}
+    <span className="pop-block" data-spend-provider={provider.engine} data-kind={kind}>
+      <span className="pop-row">
+        <EngineMark engine={provider.engine} size={12} />
+        <span className="pop-main">
+          <b>{engine}</b>
+          {" "}{t("taskSpend.tokens", { tokens: compact(provider.tokens, locale) })} · <span className="spend-unit">{api}</span>
         </span>
-        {used !== null ? (
-          <span className="meter-bar" aria-hidden>
-            <span className="week" style={{ width: `${used}%` }} />
-            {part > 0 ? <span className="task" data-engine={provider.engine} style={{ left: `${used - part}%`, width: `${part}%` }} /> : null}
-          </span>
-        ) : null}
       </span>
+      {provider.floor ? <span className="pop-sub meter-note pop-warn">{t("taskSpend.floor.before-counting")}</span> : null}
+      {accounts.map((account) => {
+        const hasShare = account.weeklyPp !== null;
+        /* One account with no share has nothing to add to its provider's line. */
+        if (!several && !hasShare) return null;
+        const label = account.key === "unknown" ? t("taskSpend.unattributed") : account.label;
+        const plan = accountPlan(account);
+        const parts = [
+          label,
+          plan,
+          hasShare ? shareText(account.weeklyPp!, account.range, locale, t, kind === "floor") : t("taskSpend.tokens", { tokens: compact(account.tokens, locale) }),
+          several && account.apiUsd !== null ? usd(account.apiUsd, locale) : null,
+        ].filter(Boolean);
+        return <span key={account.key} className="pop-sub meter-note" data-spend-account={account.key}>{parts.join(" · ")}</span>;
+      })}
+      {basis ? <span className="pop-sub meter-note pop-basis">{basis}</span> : null}
+      {noShare ? <span className="pop-sub meter-note" data-spend-reason="">{noShare}</span> : null}
+      {[...new Set(provider.issues)].map(issue => <span key={issue} className="pop-sub meter-note" data-spend-reason="">{t(`taskSpend.issue.${issue}`)}</span>)}
+      {partial ? <span className="pop-sub meter-note">
+        {t("taskSpend.unpriced", { tokens: compact(provider.unpricedTokens, locale) })}
+        {provider.unpricedModels.length > 0 ? <> (<ModelIds models={provider.unpricedModels} />)</> : null}
+      </span> : null}
     </span>
   );
 }
 
-/** The popover's lines, also the phone task screen's «Limits» section. */
-function SpendLines({ summary }: { summary: TaskSpendSummary }) {
+/** The card popover and the phone task screen share the same estimates: each figure once per provider. */
+function SpendLines({ summary, total = false }: { summary: TaskSpendSummary; total?: boolean }) {
   const { t, locale } = useLocale();
-  const rated = summary.providers.some((provider) => provider.bound !== "norate");
-  /* Who has no limit readings: each account to the owner, the provider to anyone else. */
-  const unread = summary.providers.filter((provider) => provider.bound === "norate").flatMap((provider) =>
-    provider.accounts ? provider.accounts.map((account) => `${ENGINE_NAME[provider.engine]} ${account.label}`) : [ENGINE_NAME[provider.engine]]);
-  const blocks = summary.providers.map((provider) => {
-    const engine = ENGINE_NAME[provider.engine];
-    if (provider.bound === "norate") {
-      const accounts = provider.accounts;
-      const tokens = compact(provider.tokens, locale);
-      const sub = accounts?.length === 1
-        ? t("taskSpend.norateAccount", { account: accountName(accounts[0]!), tokens })
-        : t("taskSpend.norateTokens", { tokens });
-      return (
-        <span key={provider.engine} className="pop-row" data-spend-provider={provider.engine} data-kind="norate">
-          <EngineMark engine={provider.engine} size={12} />
-          <span className="pop-main"><b>{engine}</b> — {t("taskSpend.norateHead")}<span className="pop-sub">{sub}</span></span>
-        </span>
-      );
-    }
-    const sessions = (provider.accounts ?? []).filter((account) => account.sessionPp !== null && account.sessionPp > 0);
-    return (
-      <span key={provider.engine} className="pop-block" data-spend-provider={provider.engine} data-kind={providerKind(provider)}>
-        <span className="pop-row">
-          <EngineMark engine={provider.engine} size={12} />
-          <span className="pop-main"><b>{engine} {headline(provider, locale)}</b> {t("taskSpend.ofWeek")}</span>
-        </span>
-        {provider.accounts?.map((account) => <Meter key={account.key} provider={provider} account={account} />)}
-        {provider.floor ? <span className="pop-sub meter-note pop-warn">{t(`taskSpend.floor.${provider.floor}`)}</span> : null}
-        {sessions.map((account) => (
-          <span key={account.key} className="pop-sub meter-note" data-spend-session={account.key}>
-            {t("taskSpend.session", { value: wholeOrUnder(account.sessionPp!), account: account.label })}
-          </span>
-        ))}
-      </span>
-    );
-  });
-  const note = [rated ? t("taskSpend.estimate") : null, unread.length ? t("taskSpend.noReadings", { accounts: unread.join(", ") }) : null].filter(Boolean).join(". ");
+  const tokens = summary.providers.reduce((sum, p) => sum + p.tokens, 0);
   return (
     <>
-      {blocks}
-      {note ? <span className="pop-note">{note}</span> : null}
+      {summary.providers.map(provider => <SpendProvider key={provider.engine} provider={provider}/>)}
+      {total && summary.providers.length > 1 ? <span className="pop-note">{t("taskSpend.tokens", { tokens: compact(tokens, locale) })}</span> : null}
     </>
   );
 }
@@ -212,15 +206,27 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
   const summary = useTaskSpend(taskId);
   const ref = useRef<HTMLSpanElement>(null);
   const pressed = useRef(false);
+  const kind = useRef<SpendKind | null>(null);
+  const ownText = useRef<{ card: Box; boxes: Box[] } | null>(null);
+  /** Set when the placement scrolled the card to make room: the marks have moved from under a stationary mouse, which the browser reports as a leave. */
+  const scrolled = useRef(false);
+  const pointerAt = useRef<{ x: number; y: number } | null>(null);
   const bubbleId = useId();
   const [open, setOpen] = useState(false);
+  /** A pointer event at the spot where the mouse came in: the browser's report of content moving under it, not a movement of the mouse. */
+  const standing = (event: { clientX: number; clientY: number }) => !!pointerAt.current && Math.hypot(event.clientX - pointerAt.current.x, event.clientY - pointerAt.current.y) < 3;
   useEffect(() => {
-    if (!open) return;
+    if (!open) { kind.current = null; ownText.current = null; scrolled.current = false; return; }
     const away = (event: PointerEvent) => {
       if (!ref.current?.contains(event.target as Node)) setOpen(false);
     };
+    /* A scroll that made room leaves the mouse over something else and no leave to wait for: the first real move off the marks closes it. */
+    const moved = (event: PointerEvent) => {
+      if (scrolled.current && event.pointerType === "mouse" && !standing(event) && !ref.current?.contains(event.target as Node)) setOpen(false);
+    };
     document.addEventListener("pointerdown", away, true);
-    return () => document.removeEventListener("pointerdown", away, true);
+    document.addEventListener("pointermove", moved, true);
+    return () => { document.removeEventListener("pointerdown", away, true); document.removeEventListener("pointermove", moved, true); };
   }, [open]);
   if (!summary?.providers.length) return null;
   const label = taskSpendAria(t, summary, locale);
@@ -236,8 +242,8 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
       aria-expanded={open}
       aria-describedby={open ? bubbleId : undefined}
       /* A mouse opens it by hovering; a tap focuses and clicks it, so only the click toggles it. */
-      onPointerEnter={(event) => { if (event.pointerType === "mouse") setOpen(true); }}
-      onPointerLeave={(event) => { if (event.pointerType === "mouse") setOpen(false); }}
+      onPointerEnter={(event) => { if (event.pointerType === "mouse") { pointerAt.current = { x: event.clientX, y: event.clientY }; setOpen(true); } }}
+      onPointerLeave={(event) => { if (event.pointerType === "mouse" && !(scrolled.current && standing(event))) setOpen(false); }}
       onPointerDown={() => { pressed.current = true; }}
       onFocus={() => { if (!pressed.current) setOpen(true); }}
       onBlur={() => { pressed.current = false; setOpen(false); }}
@@ -249,9 +255,88 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
     >
       <Marks summary={summary} />
       {open ? (
-        <TooltipBubble id={bubbleId} anchorRef={ref} side="top" align="right" className="card-state-pop spend-pop">
+        <TooltipBubble id={bubbleId} anchorRef={ref} side="top" align="right" className="card-state-pop spend-pop"
+          place={bubble => {
+            const card = ref.current?.closest<HTMLElement>("[data-kanban-card]");
+            if (!card) return null;
+            /** The board, the seat and the bubble's places as they stand now. */
+            const read = () => {
+              const anchor = ref.current!.getBoundingClientRect();
+              const board = card.closest<HTMLElement>("[data-kanban-board]")?.getBoundingClientRect();
+              const seat = [...document.querySelectorAll<HTMLElement>("[data-kanban-seat]")].map(el => el.getBoundingClientRect()).filter(box => box.width > 0 && box.height > 0);
+              const input = {
+                viewport: { width: window.innerWidth, height: window.innerHeight }, card: card.getBoundingClientRect(), anchor,
+                bounds: board, avoid: seat.filter(box => box.bottom <= anchor.top + 1 || box.top >= anchor.bottom - 1),
+                /* Two providers can stand side by side; one has nothing to rearrange. */
+                compactable: summary.providers.length > 1,
+              };
+              const sizeAt = (maxWidth: number, compact = false) => {
+                setCompact(bubble, compact);
+                bubble.style.maxWidth = `${maxWidth}px`;
+                const box = bubble.getBoundingClientRect();
+                return { width: box.width, height: box.height };
+              };
+              const candidates = spendCandidates(input, sizeAt);
+              const outer = {
+                left: Math.max(8, board?.left ?? 8), top: Math.max(8, board?.top ?? 8),
+                right: Math.min(input.viewport.width - 8, board?.right ?? Infinity), bottom: Math.min(input.viewport.height - 8, board?.bottom ?? Infinity),
+              };
+              return { input, anchor, candidates, frame: { card: input.card, area: clearOf(outer, anchor, input.avoid) }, seats: seat.length };
+            };
+            /** The covered text is measured once per opening; a scroll or resize keeps that choice. */
+            const choose = () => {
+              const view = read();
+              const text = windowTextBoxes(card, bubble, undefined, ref.current ?? undefined);
+              const ranked = rankSpendPlacement(view.candidates, { ...text, anchor: view.anchor, keepOut: view.input.avoid }, view.frame);
+              return { view, text, ranked };
+            };
+            if (!kind.current) {
+              let chosen = choose();
+              /* Nothing in the window avoids everything that must stay clear (a band between the seat and the window's edge, with the tab row and the card's own title in it):
+                 move what the card stands in by a few pixels, the smallest first, until a place does, and keep the first that works; none, and the card goes back. */
+              if (chosen.ranked && !coversNothingForbidden(chosen.ranked.score)) {
+                search: for (const scroller of scrollersOf(card)) {
+                  const from = scroller.scrollTop;
+                  /* A scroller at its end reaches the same offset from several steps: it is tried once. */
+                  const reached = new Set([Math.round(from)]);
+                  for (const by of scrollOffsets()) {
+                    scroller.scrollTop = from + by;
+                    if (reached.has(Math.round(scroller.scrollTop))) continue;
+                    reached.add(Math.round(scroller.scrollTop));
+                    const next = choose();
+                    /* The marks stay in view, whole and not under the seat, so the bubble still belongs to what is on screen. */
+                    const marks = next.view.anchor;
+                    const top = document.elementFromPoint(marks.left + marks.width / 2, marks.top + marks.height / 2);
+                    if (!next.ranked || next.view.seats !== next.view.input.avoid.length || !top || !ref.current?.contains(top)) continue;
+                    if (coversNothingForbidden(next.ranked.score)) { chosen = next; scrolled.current = true; break search; }
+                  }
+                  scroller.scrollTop = from;
+                }
+              }
+              kind.current = chosen.ranked?.candidate.kind ?? "over";
+              ownText.current = { card: chosen.view.input.card, boxes: [...chosen.text.own, ...chosen.text.ownTitle, ...chosen.text.ownState] };
+            }
+            const { input, candidates, frame } = read();
+            const raw = candidates.find(c => c.kind === kind.current) ?? candidates[0];
+            if (!raw) return null;
+            /* The card's own text moves with the card: the lines it cut when the choice was made are cut again from the card's box now. */
+            const measured = ownText.current;
+            const shift = measured ? { x: input.card.left - measured.card.left, y: input.card.top - measured.card.top } : { x: 0, y: 0 };
+            const lines = (measured?.boxes ?? []).map(b => ({ left: b.left + shift.x, right: b.right + shift.x, top: b.top + shift.y, bottom: b.bottom + shift.y }));
+            const chosen = settleSpendPlacement(raw, lines, frame);
+            setCompact(bubble, raw.kind.endsWith(COMPACT_SUFFIX));
+            bubble.style.maxWidth = `${chosen.maxWidth}px`;
+            const widened = chosen.width > raw.width + 0.5 ? chosen.width : undefined;
+            const taller = chosen.height > raw.height + 0.5 ? chosen.height : undefined;
+            if (widened) bubble.style.width = `${widened}px`;
+            if (taller) bubble.style.minHeight = `${taller}px`;
+            return { left: chosen.left, top: chosen.top, maxWidth: Math.max(chosen.maxWidth, chosen.width), width: widened, minHeight: taller };
+          }}>
           <span data-spend-pop={taskId}>
-            <span className="pop-title">{t("taskSpend.title")}</span>
+            <span className="pop-title">
+              {t("taskSpend.title")}
+              {summary.providers.length > 1 ? <span className="pop-total"> · {t("taskSpend.tokens", { tokens: compact(summary.providers.reduce((sum, p) => sum + p.tokens, 0), locale) })}</span> : null}
+            </span>
             <SpendLines summary={summary} />
           </span>
         </TooltipBubble>
@@ -275,7 +360,7 @@ export function PhoneTaskSpend({ taskId, headingClass }: { taskId: string; headi
   return (
     <section data-phone-task-spend={taskId} className="flex shrink-0 flex-col gap-2">
       <h2 className={`${headingClass} m-0`}>{t("taskSpend.section")}</h2>
-      <div className="phone-spend"><SpendLines summary={summary} /></div>
+      <div className="phone-spend"><SpendLines summary={summary} total /></div>
     </section>
   );
 }

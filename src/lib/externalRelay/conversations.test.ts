@@ -102,15 +102,92 @@ test("late cleanup and attribution cannot overwrite a successor's chain reservat
   }
 });
 test("a requester and their authority scope every chain", () => {
-  expect(conversationAuthority()).toBeNull();
-  expect(conversationAuthority(contextRequest.input.requester)).toBe("admin");
+  const absent = request();
+  absent.input.requester = null;
+  expect(conversationAuthority(absent)).toBeNull();
+  const administrator = request();
+  administrator.input.requester = { ...administrator.input.requester!, is_admin: true };
+  expect(conversationAuthority(administrator)).toBe("admin");
   const first = reserveChainConversation(relay, target, request(), "owner-tier")!;
   releaseConversation(first.id);
   const reply = request("reply", "root");
-  expect(reserveChainConversation(relay, target, reply, "member")!.id).not.toBe(first.id);
-  expect(reserveChainConversation(relay, target, { ...reply, chat: { key: "other-chat" } }, "owner-tier")!.id).not.toBe(first.id);
-  expect(reserveChainConversation(relay, target, { ...reply, input: { ...reply.input, requester: { ...reply.input.requester!, key: "another-requester" } } }, "owner-tier")!.id).not.toBe(first.id);
-  expect(reserveChainConversation(relay, target, reply, "owner-tier")!.id).toBe(first.id);
+  const member = reserveChainConversation(relay, target, reply, "member")!;
+  expect(member.id).not.toBe(first.id); releaseConversation(member.id);
+  const otherChat = reserveChainConversation(relay, target, { ...reply, chat: { key: "other-chat" } }, "owner-tier")!;
+  expect(otherChat.id).not.toBe(first.id); releaseConversation(otherChat.id);
+  const continuation = reserveChainConversation(relay, target, reply, "owner-tier")!;
+  expect(continuation.id).toBe(first.id); releaseConversation(continuation.id);
+  const anotherRequester = { ...reply, input: { ...reply.input, requester: { ...reply.input.requester!, key: "another-requester" } } };
+  anotherRequester.input.conversation[0]!.author.key = "another-requester";
+  const otherMember = reserveChainConversation(relay, target, anotherRequester, "owner-tier")!;
+  expect(otherMember.id).not.toBe(first.id); releaseConversation(otherMember.id);
+});
+test("conflicting owner metadata cannot select an owner chain, while the verified owner can continue", () => {
+  const ownerRequest = request();
+  ownerRequest.input.requester = { ...ownerRequest.input.requester!, is_admin: false, is_owner: true };
+  const record = reserveChainConversation(relay, target, ownerRequest, "owner")!;
+  releaseConversation(record.id);
+  const ownerReply = request("owner-reply", "root");
+  ownerReply.input.conversation.unshift({ ...ownerRequest.input.conversation[0]!, id: "root", reply_to: null });
+  ownerReply.input.requester = { ...ownerRequest.input.requester! };
+  expect(reserveChainConversation(relay, target, ownerReply, "owner")!.id).toBe(record.id);
+  releaseConversation(record.id);
+
+  const conflict = request("guest-reply", "root");
+  conflict.input.conversation.unshift({ ...ownerRequest.input.conversation[0]!, id: "root", reply_to: null });
+  conflict.input.conversation[1]!.author.key = "guest-key";
+  conflict.input.requester = { ...ownerRequest.input.requester! };
+  const downgraded = reserveChainConversation(relay, target, conflict, "member")!;
+  expect(downgraded.id).not.toBe(record.id);
+  expect(downgraded.requesterKey).toBe("guest-key");
+  const prompt = conversationTurnPrompt(conflict, record, "[round]").prompt;
+  expect(prompt).toContain('"key":"guest-key"');
+  expect(prompt).toContain('"is_admin":false');
+  expect(prompt).toContain('"is_owner":false');
+});
+
+test("conversation authority requires verified trigger authorship for owner tiers", () => {
+  const verified = request("owner");
+  verified.input.requester = { ...verified.input.requester!, is_owner: true, is_admin: false, is_anonymous_admin: false };
+  verified.input.conversation[0]!.author.key = verified.input.requester.key;
+  expect(conversationAuthority(verified)).toBe("owner");
+  expect(conversationAuthority(verified, true)).toBe("owner-tier");
+
+  const mismatched = structuredClone(verified);
+  mismatched.input.conversation[0]!.author.key = "member-key";
+  expect(conversationAuthority(mismatched)).toBe("member");
+  expect(conversationAuthority(mismatched, true)).toBe("member");
+
+  const selfAuthored = structuredClone(verified);
+  selfAuthored.input.conversation[0]!.author.self = true;
+  expect(conversationAuthority(selfAuthored, true)).toBe("member");
+
+  const anonymous = structuredClone(verified);
+  anonymous.input.requester!.is_anonymous_admin = true;
+  expect(conversationAuthority(anonymous, true)).toBe("member");
+});
+
+for (const asyncReservation of [false, true]) test(`${asyncReservation ? "async" : "sync"} downgraded photo reservation pins the verified member for the next reply`, async () => {
+  const photo = request("photo", "root");
+  photo.input.conversation.unshift({ ...request().input.conversation[0]!, id: "root", reply_to: null });
+  photo.input.conversation[1]!.author.key = "member-key";
+  photo.input.requester = { ...photo.input.requester!, is_owner: true, is_admin: true };
+  const first = asyncReservation
+    ? await reserveChainConversationAsync(relay, target, photo, "member", Date.now() + 5000)
+    : reserveChainConversation(relay, target, photo, "member");
+  expect(first?.requesterKey).toBe("member-key");
+  if (asyncReservation) await releaseConversationAsync(first!.id, {}, Date.now() + 5000, "photo");
+  else releaseConversation(first!.id);
+
+  const reply = request("reply", "photo");
+  reply.input.conversation.unshift(...photo.input.conversation);
+  reply.input.conversation.at(-1)!.author.key = "member-key";
+  reply.input.requester = { ...photo.input.requester!, key: "member-key", is_owner: false, is_admin: false };
+  const next = asyncReservation
+    ? await reserveChainConversationAsync(relay, target, reply, "member", Date.now() + 5000)
+    : reserveChainConversation(relay, target, reply, "member");
+  expect(next?.id).toBe(first?.id);
+  expect(next?.requesterKey).toBe("member-key");
 });
 test("an owner skips a member pin; learned bot anchors survive a truncated window", () => {
   const owner = reserveChainConversation(relay, target, request(), "owner-tier")!; releaseConversation(owner.id);

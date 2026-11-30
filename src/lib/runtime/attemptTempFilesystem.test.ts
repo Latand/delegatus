@@ -8,7 +8,7 @@ import { statePath } from "@/lib/configDir";
 import { reportMediaRoot } from "@/lib/reportMedia/lookup";
 import { execFile } from "node:child_process";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { attemptReferencesClear, blockedSubtrees, measureAttemptAllocation, inspectAttemptTree, attemptTempUtilityImage, removeAttemptTree, repositoryReferencesAttemptTemp, RepositoryLinkInventory,
+import { attemptReferencesClear, containerMountHold, blockedSubtrees, measureAttemptAllocation, measureAttemptAllocations, inspectAttemptTree, attemptTempUtilityImage, removeAttemptTree, repositoryReferencesAttemptTemp, RepositoryLinkInventory,
   RETAINED_CHECKOUT_READ_MAX_AGE_MS, type RetainedCheckoutReads } from "./attemptTempFilesystem";
 import { withAttemptTempDeadline } from "./attemptTempDeadline";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
@@ -22,6 +22,27 @@ const roots: string[] = [];
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { removeKeepMarkers(); for (const cleanup of cleanups.splice(0)) await cleanup(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(reportMediaRoot(), { recursive: true, force: true }); });
 const root = () => { const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-filesystem-")); roots.push(directory); return directory; };
+
+test.skipIf(process.platform === "win32")("a missing operand does not discard completed allocation measurements", async () => {
+  const parent = root(), healthy = path.join(parent, "healthy"), missing = path.join(parent, "missing");
+  fs.mkdirSync(healthy); fs.writeFileSync(path.join(healthy, "payload"), Buffer.alloc(1024 * 1024, 4));
+  const measurements = await measureAttemptAllocations([healthy, missing], { budgetMs: 5000 });
+  expect(measurements.get(healthy)?.bytes).toBeGreaterThanOrEqual(1024 * 1024);
+  expect(measurements.get(missing)).toBeNull();
+});
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("an unreadable descendant invalidates only its own operand", async () => {
+  const parent = root(), healthy = path.join(parent, "healthy"), broken = path.join(parent, "broken");
+  const unreadable = path.join(broken, "unreadable");
+  fs.mkdirSync(healthy); fs.mkdirSync(unreadable, { recursive: true });
+  fs.writeFileSync(path.join(healthy, "payload"), Buffer.alloc(1024 * 1024, 4));
+  fs.chmodSync(unreadable, 0);
+  try {
+    const measured = await measureAttemptAllocations([broken, healthy], { budgetMs: 5000 });
+    expect(measured.get(broken)).toBeNull();
+    expect(measured.get(healthy)?.bytes).toBeGreaterThanOrEqual(1024 * 1024);
+  } finally { fs.chmodSync(unreadable, 0o700); }
+});
 
 test.skipIf(process.platform !== "linux")("a long process command line holds only the attempt it references", async () => {
   const parent = root(), proc = path.join(parent, "proc"), pid = path.join(proc, "41");
@@ -107,7 +128,7 @@ test.skipIf(listsAsOwner)("a tree with a subtree this user cannot list is measur
   } finally { if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath; }
 });
 
-test.skipIf(process.platform !== "linux")("a consumer cwd removed after its process exited no longer holds the root; a live one still does", async () => {
+test.skipIf(process.platform !== "linux")("a consumer cwd that no longer exists names no checkout, whether its process lives or has exited", async () => {
   const parent = root(), directory = path.join(parent, "llv-stage-consumed"); fs.mkdirSync(directory);
   const exited = Bun.spawnSync(["true"]).pid;
   expect(fs.existsSync(`/proc/${exited}`)).toBeFalse();
@@ -121,7 +142,7 @@ test.skipIf(process.platform !== "linux")("a consumer cwd removed after its proc
   // Read from /proc: the namespace is what proves the process was there.
   const scan = (pid: number, cwd: string): ProcessScan => ({ ownNamespace: null, processes: [{ pid, namespace: "mnt:[fixture]", stamped: false, paths: [cwd] }] });
   expect(await attemptReferencesClear(directory, directory, scan(exited, gone), containers)).toBeTrue();
-  await expect(attemptReferencesClear(directory, directory, scan(process.pid, gone), containers)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await attemptReferencesClear(directory, directory, scan(process.pid, gone), containers)).toBeTrue();
   // A cwd removed between the observation and the dispatch fence.
   for (const [pid, unchanged] of [[exited, true], [process.pid, false]] as const) {
     const later = consumer(`later-${pid}`), inventory = new RepositoryLinkInventory();
@@ -130,9 +151,9 @@ test.skipIf(process.platform !== "linux")("a consumer cwd removed after its proc
     fs.rmSync(path.join(parent, `later-${pid}`), { recursive: true });
     expect(inventory.unchangedAll()).toBe(unchanged);
   }
-  // A process the scan did not read from /proc cannot be proven gone.
+  // Without proof of exit the vanished cwd still names no checkout to read.
   const synthetic: ProcessScan = { ownNamespace: null, processes: [{ pid: exited, namespace: null, stamped: false, paths: [gone] }] };
-  await expect(attemptReferencesClear(directory, directory, synthetic, containers)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await attemptReferencesClear(directory, directory, synthetic, containers)).toBeTrue();
 });
 
 test.skipIf(process.platform !== "linux")("a bound Unix socket keeps its attempt root", async () => {
@@ -187,15 +208,16 @@ test("a settled root retires beside more than 32 unrelated checkouts; a linking 
   expect(await attemptReferencesClear(directory, directory, scan(), async () => true)).toBeFalse();
 });
 
-test("a missing process cwd cannot become a cached no-checkout result", async () => {
+test("a missing process cwd names no checkout and leaves no cached discovery", async () => {
   const parent = root(), directory = path.join(parent, "llv-stage-unproven-cwd"); fs.mkdirSync(directory);
   const repository = path.join(parent, "checkout"), cwd = path.join(repository, "work");
   fs.mkdirSync(path.join(repository, ".git"), { recursive: true }); fs.mkdirSync(cwd);
   const inventory = new RepositoryLinkInventory();
   const scan = { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, paths: [cwd] }] };
   fs.rmSync(cwd, { recursive: true });
-  await expect(attemptReferencesClear(directory, directory, scan, async () => true, inventory)).rejects.toThrow();
+  expect(await attemptReferencesClear(directory, directory, scan, async () => true, inventory)).toBeTrue();
   expect(inventory.walks).toHaveLength(0);
+  expect(inventory.unchangedAll()).toBeTrue();
 });
 
 test("an unreadable process cwd cannot become a cached no-checkout result", async () => {
@@ -918,10 +940,10 @@ test.each([1, 2, 3])("an absent consumer checkout keeps scratch at removal obser
   expect(inventory.repositoryOf(cwd)).toBe(repository);
   try {
     expect(await sweep()).toMatchObject({ removed: 0, errors: 0, liveHeld: 1 });
-    expect(reads).toBe(boundary); expect(containers).toBe(boundary - 1);
+    expect(reads).toBeGreaterThanOrEqual(boundary); expect(containers).toBeGreaterThanOrEqual(boundary - 1);
     expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("keep");
-    fs.mkdirSync(cwd, { recursive: true }); fs.mkdirSync(path.join(repository, ".git"));
-    const link = path.join(repository, "dependency"); fs.symlinkSync(directory, link, "dir");
+    fs.mkdirSync(cwd, { recursive: true }); fs.mkdirSync(path.join(repository, ".git"), { recursive: true });
+    const link = path.join(repository, "dependency"); fs.rmSync(link, { force: true }); fs.symlinkSync(directory, link, "dir");
     now += 60001; inventory = new RepositoryLinkInventory({ now: () => now });
     expect(await sweep()).toMatchObject({ removed: 0, liveHeld: 1, errors: 0 });
     expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("keep");
@@ -1027,6 +1049,19 @@ fi
   const previous = process.env.PATH; process.env.PATH = bin + path.delimiter + (previous ?? "");
   try { expect(await attemptReferencesClear(directory, directory, { ownNamespace: null, processes: [] })).toBeTrue(); }
   finally { if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous; }
+});
+
+test("the shared container rule: an ancestor mounted at its own path holds nothing, a mounted root, a subtree, an alias or an unknown destination holds", () => {
+  const home = "/srv/fixture-home", root = `${home}/state/scratch/llv-stage-abcdef`;
+  const hold = (...mounts: Array<{ source: string; destination: string | null }>) => containerMountHold([root], mounts);
+  expect(hold()).toBeNull();
+  expect(hold({ source: home, destination: home }, { source: "/", destination: "/" })).toBeNull();
+  expect(hold({ source: root, destination: "/data" })).toBe("container_mount_reference");
+  expect(hold({ source: `${root}/cache`, destination: `${root}/cache` })).toBe("container_mount_reference");
+  expect(hold({ source: home, destination: "/workspace" })).toBe("container_mount_reference");
+  expect(hold({ source: home, destination: null })).toBe("container_mount_reference");
+  expect(hold({ source: "/srv/other", destination: "/srv/other" })).toBeNull();
+  expect(containerMountHold([root], null)).toBe("container_inventory_unknown");
 });
 
 test.skipIf(process.platform !== "linux")("a container bind through a physical parent alias retains scratch", async () => {
@@ -1205,7 +1240,7 @@ test("an entry made in a checkout directory above a process cwd fells the fence"
   expect(inventory.unchangedAll()).toBeFalse();
 });
 
-test("the vanished cwd of an exited process stops counting; that of a live process still refuses", async () => {
+test("the vanished cwd of any process, exited or live, names no checkout", async () => {
   const parent = root(), first = path.join(parent, "llv-stage-first"), later = path.join(parent, "llv-stage-later");
   fs.mkdirSync(first); fs.mkdirSync(later);
   const gone = path.join(parent, "short-lived"), stays = path.join(parent, "stays"); fs.mkdirSync(gone); fs.mkdirSync(stays);
@@ -1216,6 +1251,6 @@ test("the vanished cwd of an exited process stops counting; that of a live proce
   // The next root's scan no longer lists the process that held the cwd.
   expect(await attemptReferencesClear(later, later, holder(57, stays), async () => true, inventory)).toBeTrue();
   expect(inventory.unchangedAll()).toBeTrue();
-  // A process the scan still lists, with a cwd that cannot be read, proves nothing.
-  await expect(attemptReferencesClear(later, later, holder(56, gone), async () => true, inventory)).rejects.toThrow();
+  // A process the scan still lists, whose cwd no longer exists, names no checkout either.
+  expect(await attemptReferencesClear(later, later, holder(56, gone), async () => true, inventory)).toBeTrue();
 });

@@ -226,6 +226,17 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (body && typeof body === "object" && !Array.isArray(body)) input = body as Record<string, unknown>;
     await check("body", body);
   }
+  if (route === "/api/recorded-check") {
+    if (input.action !== "read") return [null];
+    const { recordedCheckInput } = await import("@/lib/recordedChecks/input");
+    const { clientRequestId, ...envelope } = input;
+    if (typeof clientRequestId !== "string" || !clientRequestId || clientRequestId.length > 256
+      || !recordedCheckInput.strict().safeParse(envelope).success) return [null];
+    const receiptId = input.receiptId;
+    if (typeof receiptId !== "string" || !/^[a-f0-9]{64}$/.test(receiptId) || !callerConversationId(request)) return [null];
+    const { readRecorded } = await import("@/lib/recordedChecks/store");
+    projects.push(readRecorded(store => store.get(receiptId)?.binding.project ?? null, null));
+  }
   if (route === "/api/logs/stream") {
     const { parseLogStreamSubs } = await import("@/lib/logTailStream");
     for (const sub of parseLogStreamSubs(url.searchParams.get("subs"))) projects.push(await workspaceConversationProject(sub.path));
@@ -299,7 +310,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
     if (!scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
     return (async () => {
       let projects: (string | null)[];
-      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/spawn/validate"].includes(route);
+      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
       const managerWrite = route === "/api/projects/settings" && request.method === "PUT"
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
       const permitted = (project: string | null) => read ? scope!.access(project) !== "none"

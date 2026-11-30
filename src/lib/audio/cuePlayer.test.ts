@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 
-import { createCuePlayer, distantIntervalMs, TYPING_VOICES, type CueContext, type CuePrefs, type CueTransport, type EventStartRequest, type TypingStartRequest } from "./cuePlayer";
+import { createCuePlayer, distantIntervalMs, TYPING_VOICES, type CallTonesRequest, type CueContext, type CuePrefs, type CueTransport, type EventStartRequest, type TypingStartRequest } from "./cuePlayer";
 import type { CueCaption } from "./captions";
 import type { AudioCue, CueRequest } from "./cues";
 import { createFakeTimers } from "./fakeTimers.fixture";
@@ -10,6 +10,7 @@ function recorder(options: { refuse?: boolean } = {}) {
   const typing: TypingStartRequest[] = [];
   const events: EventStartRequest[] = [];
   const cut: string[] = [];
+  const tones: CallTonesRequest[] = [];
   const transport: CueTransport = {
     startTyping(request) {
       if (options.refuse) return null;
@@ -21,8 +22,13 @@ function recorder(options: { refuse?: boolean } = {}) {
       events.push(request);
       return { cut: () => void cut.push(request.sound) };
     },
+    startTones(request) {
+      if (options.refuse) return false;
+      tones.push(request);
+      return true;
+    },
   };
-  return { transport, typing, events, cut, finish: (index: number) => typing[index]!.onEnded() };
+  return { transport, typing, events, cut, tones, finish: (index: number) => typing[index]!.onEnded() };
 }
 
 let prefs: CuePrefs;
@@ -220,6 +226,50 @@ describe("event sounds (S3–S9) and the context", () => {
     cues.play({ cue: "your-move", eventId: "y" });
     timers.advance(3_000);
     expect(sink.events).toEqual([{ sound: "your-move", volume: 0.5, pan: 0, batch: 1 }]);
+  });
+
+  test("during a call, unflagged step and launched requests stay silent and every other class plays at -6 dB", () => {
+    context.voiceCall = true;
+    const { cues, sink, timers } = player();
+    /* The desk's own requests, such as the new-agent card's launch sound. */
+    expect(cues.play({ cue: "step", eventId: "desk-step", pipeline: "p1" })).toBe("disabled");
+    expect(cues.play({ cue: "launched", eventId: "desk-launch" })).toBe("disabled");
+    for (const cue of ["your-move", "fault", "reply", "released", "landed"] as const) cues.play({ cue, eventId: `call-${cue}` });
+    timers.advance(120_000);
+    /* A sound a higher one cut plays once more in full, so compare the classes that sounded. */
+    expect([...new Set(sink.events.map((event) => event.sound))].sort()).toEqual(["fault", "landed", "released", "reply", "your-move"]);
+    expect(new Set(sink.events.map((event) => event.volume))).toEqual(new Set([0.5]));
+  });
+
+  test("a voice that is audible holds an event sound, and it plays 300 ms after the voice falls silent", () => {
+    const { cues, sink, timers } = player();
+    cues.setSpeaking(true);
+    expect(cues.play({ cue: "released", eventId: "d1" })).toBe("scheduled");
+    timers.advance(5_000);
+    expect(sink.events).toEqual([]);
+    cues.setSpeaking(false);
+    timers.advance(299);
+    expect(sink.events).toEqual([]);
+    timers.advance(1);
+    expect(sink.events.map((event) => event.sound)).toEqual(["released"]);
+  });
+
+  test("the call's own sounds play at once, over a voice, with the envelope they were given and no call attenuation", () => {
+    context.voiceCall = true;
+    const { cues, sink } = player();
+    cues.setSpeaking(true);
+    const request: CallTonesRequest = { frequencies: [660, 990], peak: 0.05, toneSeconds: 0.07, gapSeconds: 0.02, attackSeconds: 0.008 };
+    expect(cues.playTones(request)).toBe("played");
+    expect(sink.tones).toEqual([request]);
+    /* The master switch governs them, nothing else does. */
+    prefs.cuesEnabled = false;
+    expect(cues.playTones(request)).toBe("disabled");
+    expect(sink.tones).toHaveLength(1);
+  });
+
+  test("call sounds report a device that will not play, without throwing", () => {
+    const { cues } = player(recorder({ refuse: true }));
+    expect(cues.playTones({ frequencies: [660], peak: 0.05, toneSeconds: 0.07, gapSeconds: 0.02, attackSeconds: 0.008 })).toBe("blocked");
   });
 
   test("a call that connects while a sound waits in its window keeps S3 out", () => {

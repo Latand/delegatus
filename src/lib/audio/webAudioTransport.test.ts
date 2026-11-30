@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import type { CallTonesRequest } from "./cuePlayer";
 import { createWebAudioTransports, type AudioContextLike, type AudioParamLike, type CueEngine } from "./webAudioTransport";
 
 /**
@@ -135,6 +136,7 @@ function fakeClock() {
 function fakeEngine(settledAt = 10.15) {
   const slices: { at: number; gain: number; pan: number; distant?: boolean; ended: (() => void) | null; stopped: boolean }[] = [];
   const sounds: { id: string; at: number; volume: number; batch: number; cutAt: number | null }[] = [];
+  const tones: CallTonesRequest[] = [];
   const engine: CueEngine = {
     settledAt: () => settledAt,
     slice(_context, _buffer, options) {
@@ -147,8 +149,9 @@ function fakeEngine(settledAt = 10.15) {
       sounds.push(sound);
       return { cut: (at) => { sound.cutAt = at; } };
     },
+    tones(_context, request) { tones.push(request); },
   };
-  return { engine, slices, sounds };
+  return { engine, slices, sounds, tones };
 }
 
 /** Decode is async; a start attempt kicks it and the next one succeeds. */
@@ -728,9 +731,37 @@ describe("degradation", () => {
       settledAt: () => 0,
       slice: () => { throw new Error("graph gone"); },
       sound: () => { throw new Error("graph gone"); },
+      tones: () => { throw new Error("graph gone"); },
     };
     const transports = createWebAudioTransports(() => context, okFetch(), fakeClock().timers, broken);
     expect(transports.cues.startEvent({ sound: "reply", volume: 1, pan: 0, batch: 1 })).toBeNull();
+  });
+
+  describe("call tones", () => {
+    const request: CallTonesRequest = { frequencies: [660, 990], peak: 0.05, toneSeconds: 0.07, gapSeconds: 0.02, attackSeconds: 0.008 };
+
+    test("a running graph plays them at once, as asked", () => {
+      const context = fakeContext();
+      const synth = fakeEngine();
+      const transports = createWebAudioTransports(() => context, okFetch(), fakeClock().timers, synth.engine);
+      expect(transports.cues.startTones(request)).toBe(true);
+      expect(synth.tones).toEqual([request]);
+    });
+
+    test("a graph still waking up is asked to resume and still gets the sound", () => {
+      const context = fakeContext("suspended");
+      const synth = fakeEngine();
+      const transports = createWebAudioTransports(() => context, okFetch(), fakeClock().timers, synth.engine);
+      expect(transports.cues.startTones(request)).toBe(true);
+      expect(context.resumed()).toBe(1);
+      expect(synth.tones).toHaveLength(1);
+    });
+
+    test("no graph, or an engine that throws, is silence", () => {
+      expect(createWebAudioTransports(() => null, okFetch(), fakeClock().timers, fakeEngine().engine).cues.startTones(request)).toBe(false);
+      const broken: CueEngine = { ...fakeEngine().engine, tones: () => { throw new Error("graph gone"); } };
+      expect(createWebAudioTransports(() => fakeContext(), okFetch(), fakeClock().timers, broken).cues.startTones(request)).toBe(false);
+    });
   });
 
   test("the first slice before the buffer exists is dropped, and it kicks the decode", async () => {

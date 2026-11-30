@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { findSeatRound } from "@/lib/prototypeReview/seatRounds";
 import { currentPrototypeSummary, prototypeReviewSummary } from "@/lib/prototypeReview/model";
+import { ABBREVIATED_PROTOTYPE_ID } from "@/lib/prototypeReview/reference";
 import { nativeAssociationDecisionApproves } from "@/lib/attention/nativeAssociationForm";
 import { redactMonitorText } from "@/lib/monitor/redact";
 
@@ -235,6 +236,17 @@ export function readAttentionDismissals(filePath = attentionDismissalsFile(), no
 /** A task patch can resolve its decision form while holding the task writer. */
 export function readExistingAttentionDismissals(filePath = attentionDismissalsFile()): AttentionDismissalsFileV1 {
   return dismissalsStore.readExisting(filePath);
+}
+
+const prototypeIndex = dismissalsStore.existingIndex(file => {
+  const index = attentionDismissalIndex(file);
+  for (const key of index.keys()) if (!key.startsWith("prototype:")) index.delete(key);
+  return index;
+});
+
+/** Decisions look up prototype keys, including aliases contributed by other subjects. */
+export function readExistingPrototypeDismissals(filePath = attentionDismissalsFile()): Map<string, AttentionDismissalV1> {
+  return prototypeIndex(filePath);
 }
 
 /** Each conversation's dismissal, by durable id and by transcript path, for
@@ -552,6 +564,10 @@ export async function dismissAttention(target: DismissalTarget, by: DismissedBy,
   for (const request of requested) {
     if (request.kind !== "prototype" || seen.has(`prototype:${request.reviewId}`)) continue;
     seen.add(`prototype:${request.reviewId}`);
+    if (ABBREVIATED_PROTOTYPE_ID.test(request.reviewId)) {
+      if (target.kind === "prototype") throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found; use its full review ID", 404);
+      continue;
+    }
     const task = request.taskId === null ? null : ports.task(request.taskId);
     const round = request.taskId === null ? findSeatRound(request.reviewId)
       : (task?.prototypeReviews ?? task?.prototypeReviewReplica?.rounds ?? []).find(round => round.id === request.reviewId);
@@ -564,11 +580,16 @@ export async function dismissAttention(target: DismissalTarget, by: DismissedBy,
     const subject = `prototype:${request.reviewId}`;
     const result = mutate((records) => {
       const held = records.find(record => record.subject === subject && record.taskId === request.taskId);
+      if (!round && summary?.waitingReviewId !== request.reviewId && !held) return { result: null };
       if (undo) return held ? { records: records.filter(record => record !== held), result: true } : { result: false };
       if ((!round && summary?.waitingReviewId !== request.reviewId) || held) return { result: false };
       return { records: [...records, { kind: "prototype", taskId: request.taskId, subject, conversationId: null, path: null, at, by, reason: null, reasonId: null,
         ...(note ? { note } : {}), ...(options.operationKey ? { operationKey: options.operationKey } : {}) }], result: true };
     }, now);
+    if (result === null) {
+      if (target.kind === "prototype") throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found", 404);
+      continue;
+    }
     (result ? dismissed : alreadyClear).push(answer);
   }
 

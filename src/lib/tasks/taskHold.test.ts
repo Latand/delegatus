@@ -5,7 +5,9 @@ import { loadTasks, mutateTasks, saveTasks } from "./store";
 import { taskRevision } from "./revision";
 import { expect, test } from "bun:test";
 import { createTask, patchTask } from "./commands";
+import { holdEditorDraft, holdEditorPatch } from "./hold";
 import { TASK_HOLD_KINDS, type BoardTask, type TaskHold } from "./types";
+import { uniqueShortId } from "@/lib/shortIds";
 
 const NOW = "2026-10-02T10:00:00.000Z";
 const LATER = "2026-10-02T11:00:00.000Z";
@@ -105,6 +107,58 @@ test.each([...TASK_HOLD_KINDS])("agent %s holds preserve the work column and mig
     expect(updated.task.status).toBe(kind === "operator" ? "blocked" : starting.assignments.length ? "assigned" : "inbox");
     expect(updated.task.hold?.kind).toBe(kind);
   }
+});
+
+test("new form holds require full review IDs while exact checklist refs remain valid", () => {
+  const short = "pr_12345678";
+  const full = `${short}${"a".repeat(24)}`;
+  const input = { project: "fixture", text: "Wait for a decision", placement: "unplaced", hold: { kind: "operator", note: "Choose an option", ref: short } };
+  expect(createTask([], input, [], { actor: "agent", now: () => NOW, id: () => "short-create" }))
+    .toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", field: "hold.ref" });
+  const original = task();
+  expect(patchTask([original], original.id, { hold: input.hold }, NOW, { actor: "agent" }))
+    .toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", field: "hold.ref" });
+  expect(original.hold).toBeUndefined();
+  const created = createTask([], { ...input, hold: { ...input.hold, ref: full } }, [], { actor: "agent", now: () => NOW, id: () => "full-create" });
+  expect(created).toMatchObject({ ok: true, task: { hold: { ref: full } } });
+  const updated = patchTask([original], original.id, { hold: { ...input.hold, ref: full } }, NOW, { actor: "agent" });
+  expect(updated).toMatchObject({ ok: true, task: { hold: { ref: full } } });
+  const checklist = createTask([], { ...input, steps: [{ id: short, text: "Confirm exact step", state: "open" }], hold: input.hold }, [],
+    { actor: "agent", now: () => NOW, id: () => "checklist-create" });
+  expect(checklist).toMatchObject({ ok: true, task: { hold: { ref: short }, steps: [{ id: short }] } });
+});
+
+test.each(["add", "remove"] as const)("a task patch that %ss a checklist step validates the hold against the resulting checklist", action => {
+  const ref = "pr_12345678";
+  const step = { id: ref, text: "Confirm exact step", state: "open" as const };
+  const hold = { kind: "operator", note: "Choose an option", ref };
+  const original = task(action === "remove" ? { steps: [step] } : {});
+  const result = patchTask([original], original.id, { steps: action === "add" ? [step] : null, hold }, NOW, { actor: "agent" });
+  if (action === "add") {
+    expect(result).toMatchObject({ ok: true, task: { hold: { ref }, steps: [step] } });
+  } else {
+    expect(result).toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", field: "hold.ref" });
+    expect(original.steps).toEqual([step]);
+    expect(original.hold).toBeUndefined();
+  }
+});
+
+test("a prefix emitted by collision formatting cannot be written as a form hold", () => {
+  const stem = "pr_12345678";
+  const full = `${stem}${"a".repeat(24)}`;
+  const ref = uniqueShortId(full, [full, `${stem}${"b".repeat(24)}`]);
+  expect(ref).toBe(`${stem}a`);
+  const hold = { kind: "operator", note: "Choose an option", ref };
+  const original = task();
+  expect(patchTask([original], original.id, { hold }, NOW)).toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", field: "hold.ref" });
+  const step = { id: ref, text: "Confirm exact step", state: "open" as const };
+  expect(patchTask([{ ...original, steps: [step] }], original.id, { hold }, NOW)).toMatchObject({ ok: true, task: { hold: { ref } } });
+});
+
+test.each([1, 7, 31])("a new hold refuses a form prefix with %i hex digits", digits => {
+  const original = task();
+  const hold = { kind: "operator", note: "Choose an option", ref: `pr_${"a".repeat(digits)}` };
+  expect(patchTask([original], original.id, { hold }, NOW)).toMatchObject({ ok: false, code: "TASK_INVALID_FIELD", field: "hold.ref" });
 });
 
 test("explicit blocked writes are clamped with their reason and completion always clears it", () => {
@@ -227,25 +281,27 @@ test("operator undo restores hold age and provenance, requires its revision, and
   expect(patchTask([moved], moved.id, { ...request, expectedRevision: "stale" }, LATER, { actor: "operator" }).ok).toBe(false);
   expect(patchTask([moved], moved.id, request, LATER, { actor: "agent" }).ok).toBe(false);
 
-  const operatorHeld = ok(patchTask([task()], "hold-task", { hold: { kind: "operator", note: "Choose a setting" } }, NOW, { actor: "operator" })).task;
+  const operatorHeld = ok(patchTask([task()], "hold-task", { hold: { kind: "operator", note: "Choose a setting", ref: "fixture-round" } }, NOW, { actor: "operator" })).task;
   const operatorMoved = ok(patchTask([operatorHeld], operatorHeld.id, { status: "assigned" }, LATER)).task;
   const operatorRestored = ok(patchTask([operatorMoved], operatorMoved.id, {
     status: "blocked", restoreHold: operatorHeld.hold, expectedProject: operatorMoved.project,
     expectedRevision: taskRevision(operatorMoved),
   }, LATER, { actor: "operator" }));
-  expect(operatorRestored.task).toMatchObject({ status: "blocked", hold: { kind: "operator" } });
+  expect(operatorRestored.task).toMatchObject({ status: "blocked", hold: { kind: "operator", ref: "fixture-round" } });
 });
 
-for (const [kind, expected] of [["PR", "pr"], [" Issue ", "issue"], ["banana", "unstated"], ["unstated", "unstated"]] as const) {
+for (const [kind, expected] of [["PR", "pr"], [" Issue ", "issue"], [" Operator ", "operator"], ["banana", "unstated"], ["unstated", "unstated"]] as const) {
   test(`hold kind ${JSON.stringify(kind)} normalizes across create, update and steps`, () => {
-    const hold = { kind, ref: 123, note: "After the dependency finishes" };
+    const hold = { kind, ref: expected === "operator" ? "fixture-round" : 123, note: "After the dependency finishes" };
     const steps = [{ id: "dependency", text: "Finish dependency", state: "open", hold }];
     const created = ok(createTask([], { project: "fixture", placement: "unplaced", text: "Wait for dependency", hold, steps }, [], { now: () => NOW, id: () => "normalized-hold" }));
     const updated = ok(patchTask(created.tasks, created.task.id, { hold, steps }, LATER));
     for (const result of [created, updated]) {
       expect(result.task.hold?.kind).toBe(expected);
       expect(result.task.steps?.[0]?.hold?.kind).toBe(expected);
-      expect(result.task.hold?.ref).toBe(expected === "pr" || expected === "issue" ? "123" : undefined);
+      const ref = expected === "unstated" ? undefined : String(hold.ref);
+      expect(result.task.hold?.ref).toBe(ref);
+      expect(result.task.steps?.[0]?.hold?.ref).toBe(ref);
       if (kind === "banana") {
         expect(result.notes).toEqual([
           'Unknown hold kind "banana" normalized to unstated.',
@@ -264,3 +320,23 @@ for (const [kind, expected] of [["PR", "pr"], [" Issue ", "issue"], ["banana", "
     expect(updated.task.hold?.since).toBe(NOW);
   });
 }
+
+test("the hold editor submits no stale ref after a kind change and keeps an operator hold's exact ref", () => {
+  const prHold = ok(patchTask([task()], "hold-task", { hold: { kind: "pr", note: "Wait for the change", ref: "41" } }, NOW, { actor: "operator" })).task;
+  // Switching a PR hold to an operator hold clears the number the input no longer shows.
+  const draft = holdEditorDraft(prHold.hold, "operator");
+  expect(draft).toEqual({ ref: "", until: "" });
+  const switched = ok(patchTask([prHold], prHold.id, { hold: holdEditorPatch({ kind: "operator", note: "Choose a setting", ...draft }) }, LATER, { actor: "operator" })).task;
+  expect(switched.hold).toMatchObject({ kind: "operator", note: "Choose a setting" });
+  expect(switched.hold).not.toHaveProperty("ref");
+  // Editing the note of an existing operator hold leaves its exact ref in place.
+  const operatorHold = ok(patchTask([task()], "hold-task", { hold: { kind: "operator", note: "Choose a setting", ref: "fixture-round" } }, NOW, { actor: "operator" })).task;
+  const same = holdEditorDraft(operatorHold.hold, "operator");
+  expect(same.ref).toBe("fixture-round");
+  const renamed = ok(patchTask([operatorHold], operatorHold.id, { hold: holdEditorPatch({ kind: "operator", note: "Choose another setting", ...same }) }, LATER, { actor: "operator" })).task;
+  expect(renamed.hold).toMatchObject({ kind: "operator", note: "Choose another setting", ref: "fixture-round" });
+  // A date or ref belongs only to the kinds that store one.
+  expect(holdEditorPatch({ kind: "task", note: "n", ref: "aabbccdd", until: "2026-10-03T10:00:00.000Z" })).toEqual({ kind: "task", note: "n", ref: "aabbccdd" });
+  expect(holdEditorPatch({ kind: "postponed", note: "n", ref: "41", until: "2026-10-03T10:00:00.000Z" })).toEqual({ kind: "postponed", note: "n", until: "2026-10-03T10:00:00.000Z" });
+  expect(holdEditorDraft(prHold.hold, "pr").ref).toBe("41");
+});

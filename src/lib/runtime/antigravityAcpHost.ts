@@ -9,6 +9,7 @@ import { StringDecoder } from "node:string_decoder";
 import {
   ANTIGRAVITY_DEFAULT_ACCOUNT_ID,
   antigravityDefaultHome,
+  isAntigravityAuthFailure,
   readAntigravityAuthState,
   recordAntigravityAuthState,
 } from "@/lib/accounts/antigravity";
@@ -793,7 +794,8 @@ export function antigravityTranscriptPath(antigravityHome: string, sessionId: st
 
 /** Builds the filtered, confined child environment for `agy acp`.
     Applies `withAgentConfigSandbox` (matching Claude/Codex/Copilot hosts) and
-    confines `HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, and `XDG_STATE_HOME`
+    confines `HOME`, `XDG_DATA_HOME`, and `XDG_STATE_HOME`. Package caches are
+    explicitly pinned to shared roots; the launch sandbox controls their writes.
     so native `agy` state stays under Delegatus's managed directories instead
     of writing into the operator's `~/.gemini/` or XDG roots. */
 export function antigravityChildEnv(
@@ -1213,15 +1215,8 @@ export class AntigravityAcpHost implements EngineHost {
     }
   }
 
-  private async handshake(resumeSessionId: string | null): Promise<void> {
-    const initialized = record(await this.request("initialize", {
-      protocolVersion: ACP_PROTOCOL_VERSION,
-      clientCapabilities: {},
-    }));
-    const agentInfo = record(initialized?.agentInfo);
-    this.protocolVersion = stringField(agentInfo, "version")
-      ?? (initialized?.protocolVersion !== undefined ? String(initialized.protocolVersion) : null);
-
+  /** `session/resume` or `session/new`, with the session id and the payload it answered. */
+  private async openSession(resumeSessionId: string | null): Promise<{ sessionId: string; sessionPayload: JsonObject | null }> {
     let sessionId: string;
     let sessionPayload: JsonObject | null = null;
     if (resumeSessionId) {
@@ -1261,6 +1256,30 @@ export class AntigravityAcpHost implements EngineHost {
       if (!minted) throw new Error("Antigravity session/new returned no session id");
       sessionId = validateAntigravitySessionId(minted);
     }
+    return { sessionId, sessionPayload };
+  }
+
+  private async handshake(resumeSessionId: string | null): Promise<void> {
+    const initialized = record(await this.request("initialize", {
+      protocolVersion: ACP_PROTOCOL_VERSION,
+      clientCapabilities: {},
+    }));
+    const agentInfo = record(initialized?.agentInfo);
+    this.protocolVersion = stringField(agentInfo, "version")
+      ?? (initialized?.protocolVersion !== undefined ? String(initialized.protocolVersion) : null);
+
+    let opened: { sessionId: string; sessionPayload: JsonObject | null };
+    try {
+      opened = await this.openSession(resumeSessionId);
+    } catch (error) {
+      /* A refusal of a fresh session for lack of a Google sign-in is the one launch observation that says signed out.
+         A failed resume says nothing about the account (the stored session may be gone), and a spent quota is not a sign-out. */
+      if (resumeSessionId === null && isAntigravityAuthFailure({ code: (error as { rpcCode?: unknown }).rpcCode, message: error instanceof Error ? error.message : "" })) {
+        try { recordAntigravityAuthState({ authenticated: false, tierName: null, tierId: null, checkedAt: new Date().toISOString() }); } catch { /* best-effort metadata update */ }
+      }
+      throw error;
+    }
+    const { sessionId, sessionPayload } = opened;
 
     const tier = record(record(record(sessionPayload?._meta)?.antigravity)?.tier);
     this.tierName = stringField(tier, "name");
