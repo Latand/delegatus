@@ -29,14 +29,16 @@ const AT = "2026-10-11T11:00:00.000Z";
 const EXPIRES = "2099-01-01T00:10:00.000Z";
 const REQUEST = ["11111111", "2222", "4333", "8444", "555555555555"].join("-");
 const CREATE_URL = "https://t.me/newbot/manager_bot/night_owl_bot";
-const REQUEST_WIRE = { request_id: REQUEST, create_url: CREATE_URL, expires_at: EXPIRES };
+const REQUEST_WIRE = { request_id: REQUEST, create_url: CREATE_URL, expires_at: EXPIRES, status: "pending" as const };
 const COLLECTION = "/api/external-relay/relays/celestia/clone-requests";
 const TARGET = { target_id: "new", name: "Confirmed Name", answered_by: "service", fallback: "service" };
-const startedReply = z.strictObject({ request_id: z.string(), create_url: z.string(), expires_at: z.string() });
+const startedReply = z.strictObject({ request_id: z.string(), create_url: z.string(), expires_at: z.string(), status: z.literal("pending") });
 const pendingReply = z.strictObject({ request_id: z.string(), create_url: z.string(), expires_at: z.string(), status: z.literal("pending") });
 const createdReply = z.strictObject({ request_id: z.string(), create_url: z.string(), expires_at: z.string(), status: z.literal("created"), target_id: z.string(), username: z.string() });
 const rateLimitedReply = z.strictObject({ error: z.strictObject({ code: z.literal("rate_limited"), message: z.string(), retry_after_s: z.number().int().positive() }) });
 const photoUpload = z.strictObject({ photo: z.strictObject({ kind: z.literal("jpeg"), data: z.string().min(1) }) });
+const targetReply = z.strictObject({ target_id: z.string(), name: z.string(), answered_by: z.string(), fallback: z.string() });
+const targetsReply = z.strictObject({ targets: z.array(targetReply) });
 
 type Transport = "http" | "stdio";
 
@@ -108,7 +110,7 @@ async function fixture(transport: Transport) {
     }
     if (req.url === `/v1/clone-requests/${REQUEST}`) {
       if (req.method === "DELETE") {
-        if (createdOnDelete) status = "created";
+        status = createdOnDelete ? "created" : "expired";
         return { status: 204 };
       }
       if (req.method === "PATCH") {
@@ -119,8 +121,8 @@ async function fixture(transport: Transport) {
         ? createdReply.parse({ ...REQUEST_WIRE, status: "created", target_id: "new", username: "confirmed_name_bot" })
         : pendingReply.parse({ ...REQUEST_WIRE, status: "pending" }) };
     }
-    if (req.method === "GET" && req.url === "/v1/targets") return { body: { targets: [TARGET] } };
-    if (req.method === "PATCH" && req.url === "/v1/targets/new") return { body: { ...TARGET, answered_by: "install" } };
+    if (req.method === "GET" && req.url === "/v1/targets") return { body: targetsReply.parse({ targets: [TARGET] }) };
+    if (req.method === "PATCH" && req.url === "/v1/targets/new") return { body: targetReply.parse({ ...TARGET, answered_by: "install" }) };
     return { status: 404, body: { error: { code: "unexpected_call" } } };
   });
   updateRelayStore(store => ({
@@ -275,6 +277,9 @@ test.each(["http", "stdio"] as const)("SDK %s enforces live seats, open request 
     }] });
     expect(JSON.stringify(list)).not.toMatch(/private|owner|chat_?id|credential/i);
     const create = { action: "create", name: "Night Owl", clientRequestId: "seat-create" };
+    expect(await seat({ ...create, name: "Night\u0085Owl", clientRequestId: "c1-control-name" }))
+      .toMatchObject({ ok: false, code: "refused_here" });
+    expect(f.wire).toEqual([]);
     expect(await seat(create)).toMatchObject({ ok: true, requestId: REQUEST });
     const open = readRelayStore().relays[0]?.cloneRequest;
     expect(await seat({ ...create, clientRequestId: "duplicate-create" })).toMatchObject({
@@ -289,6 +294,8 @@ test.each(["http", "stdio"] as const)("SDK %s enforces live seats, open request 
     }
     expect(f.wire).toHaveLength(1);
     expect(await seat({ action: "cancel", requestId: REQUEST, clientRequestId: "cancel-owl" })).toMatchObject({ ok: true, cancelled: true });
+    expect(readRelayStore().relays[0]?.cloneRequest).toBeUndefined();
+    expect(readRelayStore().relays[0]?.cloneResult).toBeUndefined();
     f.limit();
     expect(await seat({ ...create, clientRequestId: "rate-limited" })).toMatchObject({
       ok: false, code: "clone_daily_limit", details: { retryAfterSeconds: 120 },

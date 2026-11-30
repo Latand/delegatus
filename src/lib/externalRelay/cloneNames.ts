@@ -24,7 +24,7 @@ export function validCloneUsername(value: string): boolean {
 export function validCloneName(value: string): boolean {
   const trimmed = value.trim();
   const length = [...trimmed].length;
-  return length >= 1 && length <= CLONE_NAME_MAX && !/[\x00-\x1f\x7f]/.test(trimmed);
+  return length >= 1 && length <= CLONE_NAME_MAX && !/[\x00-\x1f\x7f-\x9f]/.test(trimmed);
 }
 
 /* Ukrainian by the national transliteration table (2010), with the Russian

@@ -345,8 +345,10 @@ export type CloneCancelResult = { cancelled: true } | { cancelled: false; status
 export function cancelCloneRequest(relayId: string, requestId: string, assertCaller?: AssertCaller): Promise<CloneCancelResult> {
   return withCloneRelay(relayId, assertCaller, async relay => {
     const request = requireOpen(relay, requestId);
+    let deleteAccepted = false;
     try {
       await cloneCall(relay, cloneRequestPath(requestId), "DELETE", assertCaller, undefined, live => requireOpen(live, requestId));
+      deleteAccepted = true;
     } catch (error) {
       if (!(error instanceof ExternalRelayError && error.status === 404)) throw error;
     }
@@ -362,6 +364,10 @@ export function cancelCloneRequest(relayId: string, requestId: string, assertCal
     }
     assertCaller?.();
     if (status.status === "pending") {
+      await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined }));
+      return { cancelled: true };
+    }
+    if (status.status === "expired" && deleteAccepted) {
       await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined }));
       return { cancelled: true };
     }
