@@ -34,7 +34,7 @@ function swapColor(usedPercent: number): string {
   return "var(--color-muted)";
 }
 
-/** Load average against the core count: amber from 70% of the cores busy, red once the run queue exceeds them. */
+/** Load average against the core count: amber from 70% of the cores, red once the run queue reaches the core count. */
 function cpuColor(loadPercent: number): string {
   if (loadPercent >= 100) return "var(--color-danger)";
   if (loadPercent >= 70) return "var(--color-warning)";
@@ -680,7 +680,7 @@ export function CleanupPanel({
       </header>
       <div className="max-h-[min(420px,60vh)] overflow-y-auto py-1">
         {onWorktrees ? <button type="button" data-open-worktrees="" onClick={onWorktrees}
-          className="block w-full border-b border-border px-3 py-3 text-left text-xs hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
+          className="block min-h-[44px] w-full border-b border-border px-3 py-3 text-left text-xs hover:bg-sunken sm:min-h-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
           <span className="font-semibold">{t("worktrees.title")} →</span>
           {worktreeSweep ? <span className="mt-1 block text-muted">{t("worktrees.aggregate", {
             n: Object.values(worktreeSweep.keptCounts).reduce((sum, count) => sum + (count ?? 0), 0),

@@ -26,6 +26,14 @@ export function systemLoad(
   return { loadAverage, cpuCores };
 }
 
+/* The kernel's run queue counts runnable tasks on every logical CPU of the host,
+   so the load average is read against all of them: os.cpus().length.
+   os.availableParallelism() follows this process's affinity mask and Bun 1.4
+   caps it at 20, so it under-counts a large or cpuset-limited host. The count
+   does not change while the process lives, so it is read once. */
+let hostCores: number | undefined;
+
 function defaultCores(): number {
-  return typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
+  hostCores ??= os.cpus().length;
+  return hostCores;
 }

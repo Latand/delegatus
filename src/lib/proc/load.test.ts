@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import os from "node:os";
 
 import { systemLoad } from "./load";
 
@@ -28,4 +29,9 @@ test("the real host answers with a finite figure and a whole core count", () => 
   expect(load).not.toBeNull();
   expect(Number.isFinite(load!.loadAverage)).toBe(true);
   expect(load!.cpuCores).toBeGreaterThanOrEqual(1);
+});
+
+test("the load is read against every logical CPU of the host, as the kernel run queue is", () => {
+  if (process.platform !== "linux") return;
+  expect(systemLoad()?.cpuCores).toBe(os.cpus().length);
 });

@@ -695,6 +695,26 @@ describe("resource observation", () => {
     expect(parsePersistedResourceObservation(serialized)?.value.payload.agentState?.stuckByEngine.antigravity).toBe(0);
   });
 
+  test("resource observation writes keep the system reading in the shape earlier releases read", () => {
+    const diagnostic = { fresh: true, status: "complete" as const, durationMs: 0, phases: {
+      systemMemory: 0, readFiles: 0, readHosts: 0, ppidMap: 0, processMemory: 0, attach: 0, serialization: 0,
+    } };
+    const memory = { ramTotal: 32, ramAvailable: 9, swapTotal: 8, swapUsed: 1, capturedAt: "2100-01-02T12:00:00.000Z" };
+    const live = { ...memory, loadAverage: 5.8, cpuCores: 24 };
+    const observation = { generation: 1, startedAt: 1, completedAt: 2, collectorId: "load-shape-fixture",
+      value: { payload: { system: live, sessions: [] }, diagnostic, hostCount: 0, treeCount: 0, targets: [] } };
+    const serialized = serializeResourceObservationForStorage(observation);
+    const stored = JSON.parse(serialized).observation.value.payload.system;
+    /* The five keys the strict reader before the load average accepted, and no others. */
+    expect(Object.keys(stored).sort()).toEqual(["capturedAt", "ramAvailable", "ramTotal", "swapTotal", "swapUsed"]);
+    expect(stored).toEqual(memory);
+    expect(parsePersistedResourceObservation(serialized)?.value.payload.system).toEqual(memory);
+    /* The live payload the footer reads keeps the pair. */
+    expect(observation.value.payload.system).toEqual(live);
+    const empty = serializeResourceObservationForStorage({ ...observation, value: { ...observation.value, payload: { system: null, sessions: [] } } });
+    expect(JSON.parse(empty).observation.value.payload.system).toBeNull();
+  });
+
   test("worker pre-Antigravity resource metrics are normalized and malformed buckets are rejected", async () => {
     const message = JSON.parse(EMPTY_FRESH_WORKER_MESSAGE);
     for (const agentState of [preAntigravityMetrics, { ...preAntigravityMetrics, stuckByEngine: { codex: null } }]) {

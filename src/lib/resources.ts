@@ -1336,11 +1336,23 @@ export function readCachedResourceSessions(): { sessions: ResourceSession[]; sta
       || observation.value.payload.sessionsStale === true || observation.degradedReason !== undefined };
 }
 
+/** The stored system reading keeps the five memory keys earlier releases read
+    strictly: the load average is a live display value, and an older MCP server or
+    a rolled-back Viewer rejects the whole observation if it finds the load pair. */
+function systemForStorage(system: ResourcesPayload["system"]): ResourcesPayload["system"] {
+  if (!system) return system;
+  const { ramTotal, ramAvailable, swapTotal, swapUsed, capturedAt } = system;
+  return { ramTotal, ramAvailable, swapTotal, swapUsed, capturedAt };
+}
+
 export function serializeResourceObservationForStorage(observation: ResourceObservation<CollectedResources>): string {
   const payload = observation.value.payload;
-  const storedObservation = payload.agentState
-    ? { ...observation, value: { ...observation.value, payload: { ...payload, agentState: agentStateMetricsForStorage(payload.agentState) } } }
-    : observation;
+  const storedPayload = {
+    ...payload,
+    system: systemForStorage(payload.system),
+    ...(payload.agentState ? { agentState: agentStateMetricsForStorage(payload.agentState) } : {}),
+  };
+  const storedObservation = { ...observation, value: { ...observation.value, payload: storedPayload } };
   return JSON.stringify({ version: RESOURCE_OBSERVATION_SCHEMA_VERSION, observation: storedObservation }) + "\n";
 }
 
