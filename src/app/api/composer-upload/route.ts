@@ -2,7 +2,7 @@ import type { NextRequest } from "next/server";
 import { proxy } from "@/proxy";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { teamActor } from "@/lib/team";
-import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { uploadProjectAllowed, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { ComposerUploadError, composerUploadOwner, receiveComposerUpload } from "@/lib/composerUploads";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
@@ -20,14 +20,16 @@ async function workspacePOST(request: NextRequest): Promise<Response> {
     const owner = composerUploadOwner(teamActor(request));
     if (!request.body) throw new ComposerUploadError("attachment is empty");
     const length = request.headers.get("content-length");
+    const changed = () => new ComposerUploadError("attachment upload authorization changed; attach the file again", 403);
     const upload = await withViewerOperation("composer.upload", () => receiveComposerUpload(request.body!, owner, {
       ...(length !== null ? { expectedBytes: Number(length) } : {}),
       signal: request.signal,
       authorize() {
         const answer = proxy(request);
-        if (answer.headers.get("x-middleware-next") !== "1" || composerUploadOwner(teamActor(request)) !== owner) {
-          throw new ComposerUploadError("attachment upload authorization changed; attach the file again", 403);
-        }
+        if (answer.headers.get("x-middleware-next") !== "1" || composerUploadOwner(teamActor(request)) !== owner) throw changed();
+      },
+      authorizePublication() {
+        if (!uploadProjectAllowed(request)) throw changed();
       },
     }));
     return Response.json({ upload }, { headers: { "cache-control": "no-store" } });

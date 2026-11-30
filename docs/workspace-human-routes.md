@@ -21,6 +21,16 @@ chosen by the server, and only the owner may bind an existing folder
 (`docs/design/create-project-by-name.md`). Resource-panel pane targets
 and the `kill-target` action on `/api/conversation-host` and `/api/tmux`
 require the owner, including beside an authorized conversation identity.
+
+A member names the project of an upload in `?project=`, and both upload routes
+check it again before they publish what arrived. A member's attachments are
+their own: a streamed upload and a task image are accepted from their recorded
+uploader alone (task create and send, and MCP `create_task` for a member-bound
+agent). A stored runtime image reference is accepted from the install owner, and
+in a queue edit that keeps the images of a version the same member queued. A
+parallel question with images is retried by the member who asked or the install
+owner. A team install tells the browser to store no task image.
+
 A person with no workspace opens the Team page and its own sign-in/session surface. Foreign project requests return
 403 `workspace_forbidden`; aggregate reads filter their source rows. Scoped
 board responses use private validators scoped to the member and their current
@@ -114,7 +124,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/board/maintenance/worktrees` | POST | owner |
 | `/api/board/work-time` | GET | project |
 | `/api/bridge` | GET, POST | owner |
-| `/api/composer-upload` | POST | owner |
+| `/api/composer-upload` | POST | project |
 | `/api/conversation-host` | GET, POST | project |
 | `/api/conversation-host/targets` | POST | project |
 | `/api/conversations` | GET | collection |
@@ -245,7 +255,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/structured-user/provenance` | POST | owner |
 | `/api/subscription-api-consent` | GET, PUT | owner |
 | `/api/task-album` | GET | project |
-| `/api/task-attachments` | GET, POST | owner |
+| `/api/task-attachments` | GET, POST | project |
 | `/api/task-icons` | GET | team |
 | `/api/task-spend` | GET | project |
 | `/api/tasks` | GET, POST | collection |

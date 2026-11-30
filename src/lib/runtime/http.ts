@@ -18,6 +18,8 @@ import { recordOperatorMessageAdmission } from "@/lib/suggestions/store";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, recordConversationEvent, refuseAnonymous, settleMessageAuthor, teamActor, type PriorSubmission } from "@/lib/team";
 import { admitConversationMember } from "@/lib/team/authorship";
+import { limitedUploader } from "@/lib/team/workspaceRoute";
+import { ATTACHMENT_NOT_YOURS } from "@/lib/tasks/attachmentModel";
 import { agentMessageOrigin } from "./agentMessageAuthor";
 
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
@@ -295,6 +297,15 @@ async function dispatchRuntimeCommand(
   } catch (error) {
     return stopped(NextResponse.json({ error: error instanceof Error ? error.message : "runtime command is invalid" }, { status: 400 }),
       "intake", "command-invalid");
+  }
+  /* A content address names bytes anyone's message may have stored, and no
+     record says whose they are, so a teammate sends pictures inline. Refs this
+     route derived from inline bytes (`rawImages`) are the caller's own. */
+  if ((command.kind === "send" || command.kind === "steer") && command.images?.length && !rawImages && limitedUploader(request) !== null) {
+    return stopped(NextResponse.json({
+      error: "stored images cannot be sent by reference; attach them again",
+      code: ATTACHMENT_NOT_YOURS, delivery: "refused" satisfies AttachmentDeliveryOutcome,
+    }, { status: 403 }), "intake", "image-refused");
   }
   /* The key is claimed the moment a message-bearing command is known to be
      well formed — before the inbox write, before admission, before anything

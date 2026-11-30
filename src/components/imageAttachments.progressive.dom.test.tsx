@@ -5,7 +5,9 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
 import { useComposer, type UseComposerReturn } from "@/hooks/useComposer";
-import { STREAM_INBOX_FILE_BYTES } from "@/lib/filePolicy";
+import { uploadComposerFile } from "@/lib/client/composerUpload";
+import { attachmentMegabytes, MAX_INBOX_FILE_BYTES, STREAM_INBOX_FILE_BYTES } from "@/lib/filePolicy";
+import { setLocale, translate } from "@/lib/i18n";
 import { failingUploads } from "@/test-helpers/composerUploads";
 
 import { ImagePreviewStrip, useImageAttachments, type UseImageAttachmentsReturn } from "./imageAttachments";
@@ -183,6 +185,33 @@ test("a large recording shows progress, retains failure for retry, and submits o
   } finally {
     if (saved === undefined) delete G.XMLHttpRequest;
     else G.XMLHttpRequest = saved;
+  }
+});
+
+/* The server answers an upload in English; the person reads their language. */
+test.each(["en", "uk"] as const)("[%s] a refused upload says why in the reader's language", async (locale) => {
+  setLocale(locale);
+  const uploads = failingUploads();
+  const answers: [number, string, string][] = [
+    [401, JSON.stringify({ error: "sign in required", code: "member_required" }), translate(locale, "attach.refusedSignIn")],
+    [403, JSON.stringify({ error: "workspace access denied", code: "workspace_forbidden" }), translate(locale, "attach.refusedAccess")],
+    [408, JSON.stringify({ error: "attachment upload failed" }), translate(locale, "attach.uploadInterrupted")],
+    [413, "<html>too large</html>", translate(locale, "attach.tooLarge", { max: attachmentMegabytes(MAX_INBOX_FILE_BYTES) })],
+    [503, JSON.stringify({ error: "upload staging is full; retry after older uploads expire" }), translate(locale, "attach.refusedUnavailable")],
+    [500, JSON.stringify({ error: "attachment upload failed; try attaching the file again" }), translate(locale, "attach.refusedUpload", { status: 500 })],
+  ];
+  try {
+    for (const [status, responseText, said] of answers) {
+      const request = uploadComposerFile(new dom.File(["synthetic"], "recording.ogg") as unknown as File, new AbortController().signal, () => {});
+      const held = uploads.requests.at(-1)!;
+      held.status = status;
+      held.responseText = responseText;
+      held.onload!();
+      await expect(request).rejects.toThrow(said);
+    }
+  } finally {
+    uploads.restore();
+    setLocale("en");
   }
 });
 

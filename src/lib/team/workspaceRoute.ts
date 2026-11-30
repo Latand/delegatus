@@ -256,6 +256,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
   if ((route === "/api/spawn" || route === "/api/spawn/validate") && request.method === "POST" && !supplied("cwd")) return [null];
   if (route === "/api/pipelines" && request.method === "POST" && (!supplied("project") || !supplied("repoDir"))) return [null];
   if (route === "/api/pipelines/preflight" && !supplied("repoDir")) return [null];
+  if (UPLOAD_ROUTES.has(route) && !supplied("project")) return [null];
   if ((route.startsWith("/api/runtime/") && !["/api/runtime/snapshot", "/api/runtime/stream", "/api/runtime/delivery-progress"].includes(route)) && !supplied("conversationId")) return [null];
   if ((route === "/api/conversation-host" || route === "/api/tmux" || route.startsWith("/api/session")) && !supplied("path") && !supplied("conversationId")) return [null];
   // Taskless forms address the authenticated seat's project. The route has no
@@ -359,6 +360,16 @@ export class WorkspaceRefusal extends Error {}
 export function limitedUploader(request: NextRequest): string | null {
   const scope = requestWorkspaceScope(request);
   return scope && !scope.owner ? composerUploadOwner(teamActor(request)) : null;
+}
+
+/** Whether the caller may still act in the project an upload names. The gate
+ * admits an upload before its body arrives, which takes as long as the network
+ * does, so the handler asks again before it publishes anything. */
+export function uploadProjectAllowed(request: NextRequest): boolean {
+  const scope = requestWorkspaceScope(request);
+  if (!scope || scope.owner) return true;
+  const named = new URL(request.url).searchParams.getAll("project");
+  return named.length > 0 && named.every(project => scope.canAct(project));
 }
 
 export function assertWorkspaceReadProject(request: Request, project: string): void {

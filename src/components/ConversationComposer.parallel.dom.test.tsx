@@ -198,6 +198,18 @@ function parallel(host: HTMLElement) {
     nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} });
 }
 
+/** The send control's context menu, where "Ask in parallel" has its row. */
+async function openParallelMenu(host: HTMLElement): Promise<void> {
+  for (const node of host.querySelectorAll("span")) {
+    const key = Object.keys(node).find((candidate) => candidate.startsWith("__reactProps$"));
+    const props = key ? (node as unknown as Record<string, { onContextMenu?: (event: unknown) => void }>)[key] : null;
+    if (typeof props?.onContextMenu !== "function") continue;
+    await settle(() => props.onContextMenu!({ preventDefault() {}, stopPropagation() {} }));
+    return;
+  }
+  throw new Error("the send control exposed no context menu");
+}
+
 test("a failed upload stops Ask in parallel: nothing is asked and the words stay", async () => {
   publishSeatProject("conv-queuefirst", "viewer");
   const asked: string[] = [];
@@ -217,13 +229,7 @@ test("a failed upload stops Ask in parallel: nothing is asked and the words stay
       dataTransfer: { files: [{ name: "recording.ogg", type: "audio/ogg", size: STREAM_INBOX_FILE_BYTES + 1 }] }, preventDefault() {}, stopPropagation() {},
     }));
     await settle(() => uploads.requests[0]!.onerror!());
-    for (const node of host.querySelectorAll("span")) {
-      const key = Object.keys(node).find((candidate) => candidate.startsWith("__reactProps$"));
-      const props = key ? (node as unknown as Record<string, { onContextMenu?: (event: unknown) => void }>)[key] : null;
-      if (typeof props?.onContextMenu !== "function") continue;
-      await settle(() => props.onContextMenu!({ preventDefault() {}, stopPropagation() {} }));
-      break;
-    }
+    await openParallelMenu(host);
     const ask = [...document.querySelectorAll("button")].find((button) => button.textContent?.includes(translate("en", "composer.askInParallel")))!;
     await settle(() => ask.click());
     expect(asked).toEqual([]);
@@ -399,6 +405,66 @@ test("legacy idle fallback records refusals so Send and row Retry reuse its seal
   } finally { await act(async () => rendered.root.unmount()); }
 });
 
+
+/* A refused fallback is retained and the draft stays. A file added to that
+   draft and failing must hold every action that would retry it. */
+for (const action of ["Ask in parallel", "Send"] as const) test(`${action} retries no retained fallback while the draft shows a failed upload`, async () => {
+  publishSeatProject("conv-queuefirst", "viewer");
+  const wires: Record<string, unknown>[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.startsWith("/api/orchestrator/ghost?")) return Response.json({ conversationId: "conv-queuefirst", busy: true });
+    if (url === "/api/orchestrator/ghost") return Response.json({ ok: false, code: "seat_not_busy" }, { status: 409 });
+    if (url === "/api/conversation-host" && init?.method === "POST") {
+      wires.push(JSON.parse(String(init.body)));
+      return Response.json({ ok: false, error: "refused before admission" }, { status: 400 });
+    }
+    return Response.json({ targets: {}, seat: null, operations: [], receipts: [] });
+  }) as typeof fetch;
+  const uploads = failingUploads();
+  const { host, root } = await renderInto(<ConversationComposer file={file} />);
+  const textarea = () => host.querySelector("textarea") as HTMLTextAreaElement;
+  /* A form submit arrives past the Send button's gate, and the send menu's own
+     row never reads it. */
+  const press = async () => {
+    if (action === "Send") {
+      await settle(() => host.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event));
+      return;
+    }
+    await openParallelMenu(host);
+    await settle(() => [...document.querySelectorAll("button")].find((button) => button.textContent?.includes(translate("en", "composer.askInParallel")))!.click());
+  };
+  try {
+    await settle(() => appendComposerDraft("conv-queuefirst", "keep this ask"));
+    await settle(() => parallel(host));
+    for (let i = 0; i < 60 && readOutbox("conv-queuefirst")[0]?.state !== "failed"; i++) await settle(() => {});
+    expect(wires).toHaveLength(1);
+    expect(textarea().value).toBe("keep this ask");
+    const key = wires[0]!.idempotencyKey;
+
+    const propsKey = Object.keys(textarea()).find((candidate) => candidate.startsWith("__reactProps$"))!;
+    await settle(() => (textarea() as unknown as Record<string, { onDrop(event: unknown): void }>)[propsKey]!.onDrop({
+      dataTransfer: { files: [{ name: "recording.ogg", type: "audio/ogg", size: STREAM_INBOX_FILE_BYTES + 1 }] }, preventDefault() {}, stopPropagation() {},
+    }));
+    await settle(() => uploads.requests[0]!.onerror!());
+    await press();
+    for (let i = 0; i < 10; i++) await settle(() => {});
+    expect(wires).toHaveLength(1);
+    expect(textarea().value).toBe("keep this ask");
+    expect(host.querySelector('[data-testid="attachment-errors"]')?.textContent).toContain("recording.ogg");
+
+    /* Removing the file gives the action back: the retained message goes again
+       under its own key. */
+    await settle(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${translate("en", "attach.removeAria", { name: "recording.ogg" })}"]`)!.click());
+    await press();
+    for (let i = 0; i < 60 && wires.length < 2; i++) await settle(() => {});
+    expect(wires).toHaveLength(2);
+    expect(wires[1]!.idempotencyKey).toBe(key);
+  } finally {
+    uploads.restore();
+    await act(async () => root.unmount());
+  }
+});
 
 test("late idle fallback delivers to the original conversation after a card switch", async () => {
   publishSeatProject("conv-queuefirst", "viewer");

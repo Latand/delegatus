@@ -10,6 +10,8 @@ import type { NativeQueueAction, NativeQueueRecord } from "@/lib/runtime/nativeQ
 import type { RuntimeSendSettings } from "@/lib/runtime/contracts";
 import type { StructuredImageRef } from "@/lib/runtime/structuredContent";
 import type { SelectedContextRef } from "@/lib/selection/selectedContext";
+import { getLocale, translate } from "@/lib/i18n";
+import { ATTACHMENT_NOT_YOURS } from "@/lib/tasks/attachmentModel";
 
 /**
  * The operator's view of the native Codex queue, and the one place a control on
@@ -274,7 +276,8 @@ export function useNativeQueue(
         binding: replayBinding ?? { threadId, accountId },
         ...command,
       });
-      const error = typeof answer.body.error === "string" ? answer.body.error : "";
+      const error = answer.body.code === ATTACHMENT_NOT_YOURS ? translate(getLocale(), "queue.picturesNotYours")
+        : typeof answer.body.error === "string" ? answer.body.error : "";
       const carriesReceipt = Boolean(answer.body.receipt) || typeof answer.body.operationId === "string";
       /* NO RECEIPT AT ALL. The route answered before the journal did — a parser
          refusal, an ownership conflict, a host that is not there — so there is no

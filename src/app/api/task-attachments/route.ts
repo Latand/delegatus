@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { composerUploadOwner } from "@/lib/composerUploads";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
-import { refuseAnonymous, teamActor } from "@/lib/team";
-import { limitedUploader, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { refuseAnonymous, teamActor, teamMode } from "@/lib/team";
+import { limitedUploader, uploadProjectAllowed, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { attachmentUploadedBy, readAttachment, recordAttachmentUploader, storeAttachment } from "@/lib/tasks/attachments";
 import { isoNow } from "@/lib/tasks/helpers";
 import type { TaskAttachment } from "@/lib/tasks/types";
@@ -25,8 +25,11 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ApiError> | 
   if (!found || uploader !== null && !attachmentUploadedBy({ sha256: sha, ext: ext as TaskAttachment["ext"] }, uploader)) {
     return NextResponse.json({ error: "attachment not found" }, { status: 404 });
   }
+  /* A team's browser profile can be signed in as one person and then another,
+     and a stored response would answer the second without asking the server. */
+  const cache = teamMode() === "team" ? "private, no-store" : "private, max-age=31536000, immutable";
   return new NextResponse(new Uint8Array(found.data), {
-    headers: { "content-type": found.mime, "cache-control": "private, max-age=31536000, immutable" },
+    headers: { "content-type": found.mime, "cache-control": cache },
   });
 }
 
@@ -43,6 +46,7 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
   const actor = teamActor(req);
   const anonymous = refuseAnonymous(actor);
   if (anonymous) return anonymous;
+  const owner = composerUploadOwner(actor);
 
   let form: FormData;
   try {
@@ -54,9 +58,16 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
   if (!(file instanceof File)) return NextResponse.json({ error: "file is required" }, { status: 400 });
 
   const data = Buffer.from(await file.arrayBuffer());
+  /* The body took as long as the network did, and the session or the project
+     can be taken away meanwhile. Ask again, with nothing awaited between here
+     and the writes. */
+  const current = teamActor(req);
+  if (current.kind === "anonymous" || composerUploadOwner(current) !== owner || !uploadProjectAllowed(req)) {
+    return NextResponse.json({ error: "attachment upload authorization changed; attach the file again", code: "workspace_forbidden" }, { status: 403 });
+  }
   const result = storeAttachment(data, file.type, isoNow());
   if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status });
-  recordAttachmentUploader(result.attachment, composerUploadOwner(actor));
+  recordAttachmentUploader(result.attachment, owner);
   return NextResponse.json({ ok: true, attachment: result.attachment });
 }
 

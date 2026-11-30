@@ -1,6 +1,9 @@
 "use client";
 
+import { uploadRefusalText } from "@/lib/client/uploadRefusal";
 import { getLocale, translate } from "@/lib/i18n";
+import { MAX_INBOX_IMAGE_BYTES } from "@/lib/imagePolicy";
+import { ATTACHMENT_NOT_YOURS } from "@/lib/tasks/attachmentModel";
 import type { AssignmentRef, BoardTask, TaskAttachment, TaskBoardVisibility, TaskStatus } from "@/lib/tasks/types";
 
 /** Fired after any successful task mutation so pollers refresh immediately. */
@@ -25,7 +28,7 @@ export interface TaskSendResult {
   failed: number;
 }
 
-type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string; status: number };
+type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string; status: number; code?: string };
 
 async function request<T>(url: string, method: string, body?: unknown): Promise<ApiResult<T>> {
   try {
@@ -33,11 +36,12 @@ async function request<T>(url: string, method: string, body?: unknown): Promise<
       method,
       ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
     });
-    const json = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
+    const json = (await res.json().catch(() => null)) as (T & { error?: string; code?: string }) | null;
     if (!res.ok || !json) {
       return {
         ok: false,
         status: res.status,
+        code: json?.code,
         error: json?.error ?? translate(getLocale(), "tasks.failed", { status: res.status }),
       };
     }
@@ -91,9 +95,9 @@ export async function uploadTaskAttachment(file: File, project: string): Promise
   form.set("file", file);
   try {
     const res = await fetch(`/api/task-attachments?project=${encodeURIComponent(project)}`, { method: "POST", body: form });
-    const json = (await res.json().catch(() => null)) as { attachment?: TaskAttachment; error?: string } | null;
+    const json = (await res.json().catch(() => null)) as { attachment?: TaskAttachment } | null;
     if (!res.ok || !json?.attachment) {
-      return { error: json?.error ?? translate(getLocale(), "tasks.failed", { status: res.status }) };
+      return { error: uploadRefusalText(res.status, MAX_INBOX_IMAGE_BYTES) };
     }
     return { attachment: json.attachment };
   } catch {
@@ -209,5 +213,6 @@ export async function sendTask(id: string, paths: string[], clientRequestId?: st
     paths,
     ...(clientRequestId ? { clientRequestId } : {}),
   });
-  return res.ok ? res.data : { error: res.error };
+  if (res.ok) return res.data;
+  return { error: res.code === ATTACHMENT_NOT_YOURS ? translate(getLocale(), "tasks.sendImageNotYours") : res.error };
 }

@@ -23,10 +23,15 @@ interface TaskDraftV1 {
   dueTz?: string;
   /** Staged, already-uploaded refs — durable, so they survive reload. */
   attachments: TaskAttachment[];
-  /** Names of picked images that are not stored: their bytes do not survive a
-      reload, and the draft must go on saying they are missing. */
-  unsent?: string[];
+  /** Picked images that are not stored: their bytes do not survive a reload,
+      and the draft must go on saying they are missing. */
+  unsent?: UnsentImage[];
   updatedAt: string;
+}
+
+interface UnsentImage {
+  id: string;
+  name: string;
 }
 
 interface DraftSnapshot {
@@ -34,7 +39,7 @@ interface DraftSnapshot {
   dueAt?: string;
   dueTz?: string;
   attachments: TaskAttachment[];
-  unsent?: string[];
+  unsent?: UnsentImage[];
 }
 
 /** An image picked but not stored: on its way up (no `error`), or waiting for a
@@ -58,7 +63,7 @@ function readDraft(project: string): DraftSnapshot {
           dueAt: typeof draft.dueAt === "string" ? draft.dueAt : undefined,
           dueTz: typeof draft.dueTz === "string" ? draft.dueTz : undefined,
           attachments: Array.isArray(draft.attachments) ? draft.attachments.filter(isTaskAttachment) : [],
-          unsent: Array.isArray(draft.unsent) ? draft.unsent.filter((name) => typeof name === "string") : [],
+          unsent: Array.isArray(draft.unsent) ? draft.unsent.filter((slot) => typeof slot?.id === "string" && typeof slot.name === "string") : [],
         };
       }
     }
@@ -72,6 +77,23 @@ function readDraft(project: string): DraftSnapshot {
     /* corrupt storage: start clean rather than throw at mount */
   }
   return { text: "", attachments: [] };
+}
+
+/** An upload that succeeded after its composer closed. The stored draft may
+    have been edited since, so only this image's own place changes, and only
+    while the draft still holds it. A late failure writes nothing: the place
+    already says the image is missing. */
+function storeLateUpload(project: string, id: string, attachment: TaskAttachment): void {
+  try {
+    const draft = JSON.parse(window.localStorage.getItem(draftKey(project)) ?? "null") as TaskDraftV1 | null;
+    if (!draft?.unsent?.some((slot) => slot.id === id)) return;
+    const unsent = draft.unsent.filter((slot) => slot.id !== id);
+    window.localStorage.setItem(draftKey(project), JSON.stringify({
+      ...draft, attachments: [...draft.attachments, attachment], unsent: unsent.length ? unsent : undefined, updatedAt: new Date().toISOString(),
+    }));
+  } catch {
+    /* storage unavailable: the place stays marked missing */
+  }
 }
 
 /**
@@ -107,16 +129,21 @@ export function useTaskDraft(project: string, submit: (overrideText?: string) =>
     attachments: initial.attachments,
   });
 
-  const [uploads, setUploads] = useState<TaskUpload[]>(() => (initial.unsent ?? []).map((name) => ({
-    id: newClientRequestId(), name, file: null, error: translate(getLocale(), "attach.notRestored"),
+  const [uploads, setUploads] = useState<TaskUpload[]>(() => (initial.unsent ?? []).map((slot) => ({
+    ...slot, file: null, error: translate(getLocale(), "attach.notRestored"),
   })));
   const uploadsRef = useRef(uploads);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const persist = (text: string) => {
     if (typeof window === "undefined") return;
     try {
       const { dueAt: at, dueTz: tz, attachments: atts } = stateRef.current;
-      const unsent = uploadsRef.current.map((upload) => upload.name);
+      const unsent = uploadsRef.current.map(({ id, name }) => ({ id, name }));
       if (!text && !at && atts.length === 0 && unsent.length === 0) {
         window.localStorage.removeItem(draftKey(project));
         return;
@@ -162,6 +189,12 @@ export function useTaskDraft(project: string, submit: (overrideText?: string) =>
     const file = uploadsRef.current.find((slot) => slot.id === id)?.file;
     if (!file) return;
     const res = await uploadTaskAttachment(file, project);
+    /* A closed composer writes nothing of its own: what it holds is older than
+       the draft another one may be editing now. */
+    if (!mounted.current) {
+      if (!("error" in res)) storeLateUpload(project, id, res.attachment);
+      return;
+    }
     /* Removed while it was on its way: never bring it back. */
     if (!uploadsRef.current.some((slot) => slot.id === id)) return;
     if ("error" in res) {

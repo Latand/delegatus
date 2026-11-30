@@ -14,6 +14,7 @@ import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "@/lib/
 import { seatHoldsTelegramGrant } from "@/lib/team/seatTelegram";
 import { workspaceDirectory } from "@/lib/team/workspaces";
 import { assertWorkspaceExecution, runWithWorkspaceExecution } from "@/lib/team/workspaceExecution";
+import { composerUploadOwner } from "@/lib/composerUploads";
 import { selectedContextArg } from "./selectedContextTarget";
 import { McpToolRefusal, retainResponseAuthority, type McpToolBindings, type McpToolService } from "./server";
 import { captureBoardAliasProof, captureBoardCaller, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
@@ -280,7 +281,10 @@ export function withWorkspaceMcpFence(
         return value;
       };
       let boardRefusal: ReturnType<typeof projectRefusal> | undefined;
-      return await runWithWorkspaceExecution(project => { assert(); if (project !== undefined && !allowed(project)) denied("execution-project"); }, async () => {
+      /* A restricted caller attaches only what it uploaded itself, under the
+         name its capability gets on the upload routes. */
+      const uploader = composerUploadOwner({ kind: "agent", conversationId: callerId! });
+      return await runWithWorkspaceExecution(project => { assert(); if (project !== undefined && !allowed(project)) denied("execution-project"); }, uploader, async () => {
         const result = await service.callTool(tool, args, { ...context,
           ...(boardRead ? { resolvedBoardProject: typeof args.project === "string" ? args.project : undefined,
             assertCaller() { context?.assertCaller?.(); assert(); } } : {}),

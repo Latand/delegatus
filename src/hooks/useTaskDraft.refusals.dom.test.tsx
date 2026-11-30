@@ -4,6 +4,7 @@ import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
 import { TaskComposer } from "@/components/tasks/TaskComposer";
+import { sendTask } from "@/components/tasks/taskApi";
 import { useTaskDraft, type UseTaskDraftReturn } from "@/hooks/useTaskDraft";
 import { setLocale, translate } from "@/lib/i18n";
 import { MAX_INBOX_IMAGE_BYTES } from "@/lib/imagePolicy";
@@ -159,7 +160,7 @@ test("round-3 finding 2: a failed upload is named beside its own place and erase
   const status = statusText(host);
   expect(status).toContain("notes.pdf");
   expect(status).toContain("diagram.png");
-  expect(status).toContain("the attachment store is unavailable");
+  expect(status).toContain(translate("en", "attach.refusedUnavailable"));
 });
 
 test("an accepted image still stages as a durable ref and says nothing about refusals", async () => {
@@ -235,9 +236,10 @@ test.each(["en", "uk"] as const)("[%s] a failed upload keeps the text and the im
   await tryToCreate(host);
   expect(created).toEqual([]);
 
-  await requests[0]!.answer(403, { error: "workspace access denied" });
+  /* The server's English answer is said in the reader's language. */
+  await requests[0]!.answer(403, { error: "workspace access denied", code: "workspace_forbidden" });
   expect(places(host).map((node) => node.getAttribute("data-task-upload"))).toEqual(["failed"]);
-  expect(places(host)[0]!.textContent).toBe("diagram.png: workspace access denied");
+  expect(places(host)[0]!.textContent).toBe(`diagram.png: ${translate(locale, "attach.refusedAccess")}`);
   expect(host.textContent).toContain(translate(locale, "img.blockedFailed"));
   expect(sendButton(host).getAttribute("aria-disabled")).toBe("true");
   await tryToCreate(host);
@@ -303,4 +305,60 @@ test("closing and reopening the composer keeps saying which image is missing, an
   flushSync(() => sendButton(reopened).click());
   await tick();
   expect(created).toEqual([{ text: "fix the layout", images: [] }]);
+});
+
+/* A composer that closed with an upload on its way writes nothing of its own
+   when it settles: the draft may have been edited in the reopened one. */
+for (const [outcome, status, body] of [
+  ["success", 200, { ok: true, attachment: stored("att-late") }],
+  ["failure", 503, {}],
+] as const) test.each(["while reopened", "while closed"] as const)(`a late upload ${outcome} %s keeps the current draft`, async (when) => {
+  const requests = heldUploads();
+  const first = mount();
+  flushSync(() => current().composer.setText("fix the layout"));
+  drop(first, [fileOf("diagram.png", "image/png")]);
+  await tick();
+  flushSync(() => roots.pop()!.unmount());
+
+  const reopened = mount();
+  flushSync(() => current().composer.setText("fix the layout and the header"));
+  if (when === "while closed") flushSync(() => roots.pop()!.unmount());
+  await requests[0]!.answer(status, body);
+  const draft = JSON.parse(dom.localStorage.getItem("llvTaskDraft:orbit-api")!) as { text: string; attachments: { id: string }[]; unsent?: { name: string }[] };
+  expect(draft.text).toBe("fix the layout and the header");
+  if (when === "while reopened") {
+    /* The open composer still says the picture is missing and creates nothing. */
+    expect(places(reopened).map((node) => node.getAttribute("data-task-upload"))).toEqual(["failed"]);
+    await tryToCreate(reopened);
+    expect(created).toEqual([]);
+    expect(current().composer.textRef.current).toBe("fix the layout and the header");
+    return;
+  }
+  const next = mount();
+  expect(current().composer.textRef.current).toBe("fix the layout and the header");
+  expect(current().stagedAttachments().map((att) => att.id)).toEqual(outcome === "success" ? ["att-late"] : []);
+  expect(places(next)).toHaveLength(outcome === "success" ? 0 : 1);
+});
+
+test("a late upload of a picture the reopened draft removed never comes back", async () => {
+  const requests = heldUploads();
+  const first = mount();
+  drop(first, [fileOf("diagram.png", "image/png")]);
+  await tick();
+  flushSync(() => roots.pop()!.unmount());
+  const reopened = mount();
+  flushSync(() => current().composer.setText("without the picture"));
+  flushSync(() => button(reopened, translate("en", "attach.removeAria", { name: "diagram.png" }))!.click());
+  flushSync(() => roots.pop()!.unmount());
+  await requests[0]!.answer(200, { ok: true, attachment: stored("att-late") });
+  mount();
+  expect(current().composer.textRef.current).toBe("without the picture");
+  expect(current().stagedAttachments()).toEqual([]);
+});
+
+test.each(["en", "uk"] as const)("[%s] a task send refused for another person's image says so in the reader's language", async (locale) => {
+  setLocale(locale);
+  G.window = dom;
+  G.fetch = async () => ({ ok: false, status: 403, json: async () => ({ error: "this task has an image someone else uploaded", code: "attachment_not_yours" }) } as unknown as Response);
+  expect(await sendTask("task-fixture", ["/fixture/session.jsonl"])).toEqual({ error: translate(locale, "tasks.sendImageNotYours") });
 });

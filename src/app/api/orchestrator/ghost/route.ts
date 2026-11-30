@@ -1,4 +1,4 @@
-import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { limitedUploader, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
 import { seatDeputyView } from "@/lib/orchestrator/deputyView";
@@ -10,6 +10,7 @@ import { readDeputyOwnLines } from "@/lib/orchestrator/deputySweep";
 import { productionDeputyCommandPorts } from "@/lib/orchestrator/deputyCommandPorts";
 import { admitRuntimeImagePayload } from "@/lib/runtime/runtimeImageAdmission";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
+import { ATTACHMENT_NOT_YOURS } from "@/lib/tasks/attachmentModel";
 import type { ApiError } from "@/lib/types";
 import { refuseAnonymous, teamActor } from "@/lib/team";
 import { TeamError } from "@/lib/team/members";
@@ -41,6 +42,14 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<Record<stri
   }
   const { images, error: imageError } = admitRuntimeImagePayload(body);
   if (imageError) return NextResponse.json({ error: imageError.error, admission: "refused" }, { status: imageError.status });
+  /* A retry delivers the saved pictures again, so a teammate retries a question
+     that carries pictures only when it is their own. */
+  if (typeof body.retryAskId === "string" && limitedUploader(req) !== null) {
+    const saved = readDeputies().find((candidate) => candidate.askId === body.retryAskId);
+    if (saved?.ask.images && (actor.kind !== "member" || saved.ask.memberId !== actor.memberId)) {
+      return NextResponse.json({ error: "only the person who asked with these images can retry this question", code: ATTACHMENT_NOT_YOURS, admission: "refused" }, { status: 403 });
+    }
+  }
   try {
     const result = await askOrchestratorInParallel(typeof body.retryAskId === "string" ? {
       retryAskId: body.retryAskId, clientRequestId: typeof body.clientRequestId === "string" ? body.clientRequestId : "",

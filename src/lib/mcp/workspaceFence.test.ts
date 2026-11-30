@@ -22,6 +22,7 @@ import { queuePipelineCreation, admitQueuedPipelineCreations, queuedPipelineCrea
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { POST as taskSendPOST } from "@/app/api/tasks/[id]/send/route";
+import { recordAttachmentUploader, storeAttachment } from "@/lib/tasks/attachments";
 import { POST as ghostPOST } from "@/app/api/orchestrator/ghost/route";
 import * as deputyPorts from "@/lib/orchestrator/deputyCommandPorts";
 import { askOrchestratorInParallel, type DeputyCommandPorts } from "@/lib/orchestrator/deputyCommand";
@@ -874,6 +875,31 @@ test("an existing conversation designated for a member keeps its seat scope acro
   expect(() => beginOrchestratorSeatIntent({ project: own, mandate: "Refused", clientRequestId: "workspace-seat-refused", mode: "existing", conversationId: "conversation_member", workspace, now: AT })).toThrow("workspace access denied");
 });
 
+
+test("a restricted caller attaches to a new task only images uploaded under its own name", async () => {
+  const stored = (seed: number, uploader: string) => {
+    const result = storeAttachment(Buffer.from([0x89, 0x50, 0x4e, 0x47, seed]), "image/png", AT);
+    if (!result.ok) throw new Error(result.error);
+    recordAttachmentUploader(result.attachment, uploader);
+    return result.attachment;
+  };
+  /* The project's seat, which makes `own` a project `create_task` may name; its
+     launch binds it to the member. */
+  designateCaller();
+  const mine = stored(1, "agent:conversation_member");
+  const others = [stored(2, "member:m_other"), stored(3, `member:${owner.id}`), stored(4, `member:${member.id}`)];
+  const missing = { ...mine, sha256: "0".repeat(64) };
+  const create = (attachments: unknown[], clientRequestId: string) => service.callTool("create_task",
+    { clientRequestId, project: own, text: "Fix the layout", dueAt: "2099-01-01T00:00:00.000Z", attachments });
+  for (const [index, image] of [...others, missing].entries()) {
+    expect(await create([mine, image], `foreign-image-${index}`)).toMatchObject({ ok: false, error: "attachment not found in store" });
+  }
+  expect(await create([mine], "own-image")).toMatchObject({ ok: true });
+  /* A caller under no member restriction attaches as before. */
+  snapshot.conversations.conversation_member = conversation("conversation_member", own, false) as never;
+  rebuild();
+  expect(await create(others, "unrestricted-images")).toMatchObject({ ok: true });
+});
 
 for (const failure of [false, true, "revoke-after-first"] as const) test(`member task fan-out binds every target before delivery; authority failure=${failure}`, async () => {
   const registry = new AgentRegistry(path.join(root, "task-send-registry.json"));

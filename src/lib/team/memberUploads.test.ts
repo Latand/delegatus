@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 
 import type { Member } from "./contract";
@@ -38,9 +38,13 @@ const { POST: tmuxPOST } = await import("@/app/api/tmux/route");
 const { setConversationHostDependenciesForTests } = await import("@/app/api/conversation-host/dependencies");
 const { handleRuntimeCommand } = await import("@/lib/runtime/http");
 const { handleNativeQueue } = await import("@/lib/runtime/nativeQueueHttp");
+const { admitRuntimeImagePayload } = await import("@/lib/runtime/runtimeImageAdmission");
 const { RuntimeJournal } = await import("@/runtime-host/journal");
 const { loadTasksForList, mutateTasks } = await import("@/lib/tasks/store");
 const { attachmentPath } = await import("@/lib/tasks/attachments");
+const { runtimeImageRefsForUploads } = await import("@/lib/runtime/runtimeImageStore");
+const { POST: ghostPOST } = await import("@/app/api/orchestrator/ghost/route");
+const { beginDeputy } = await import("@/lib/orchestrator/deputies");
 
 const W1 = `w_${"a".repeat(32)}`;
 const W2 = `w_${"b".repeat(32)}`;
@@ -187,7 +191,7 @@ const createTask = (actor: Member | null, attachments: unknown[]) => gated(json(
   project: "repo-alpha", text: "Fix the layout in the screenshot", placement: "unplaced", attachments, clientRequestId: `task-fixture-${++sequence}`,
 }), tasksPOST);
 
-async function sendTask(actor: Member | null, taskId: string): Promise<{ status: number; delivered: string[] }> {
+async function sendTask(actor: Member | null, taskId: string): Promise<{ status: number; code: string | undefined; delivered: string[] }> {
   const delivered: string[] = [];
   const handler = (taskSendPOST as unknown as { withDependencies: (request: NextRequest, ctx: { params: Promise<{ id: string }> }, dependencies: unknown) => Promise<Response> }).withDependencies;
   const route = workspaceRoute("/api/tasks/[id]/send", (request: NextRequest, ctx: { params: Promise<{ id: string }> }) => handler(request, ctx, {
@@ -196,7 +200,7 @@ async function sendTask(actor: Member | null, taskId: string): Promise<{ status:
     deliverConversationMessage: async (message: { text: string }) => { delivered.push(message.text); return { ok: true, outcome: "delivered-to-live", target: "fixture" }; },
   }));
   const answer = await gated(json(`/api/tasks/${taskId}/send`, actor, { paths: [transcript] }), request => route(request, { params: Promise.resolve({ id: taskId }) }));
-  return { status: answer.status, delivered };
+  return { status: answer.status, code: (await answer.json()).code as string | undefined, delivered };
 }
 
 function foundTeam(): void {
@@ -330,7 +334,11 @@ test("without a team the operator uploads, reads and attaches with no project na
   expect(answer.status, answer.error).toBe(202);
   const image = await uploadedImage(null, "");
   expect((await readImage(null, image, null)).status).toBe(200);
-  expect((await createTask(null, [image])).status).toBe(200);
+  const created = await createTask(null, [image]);
+  expect(created.status).toBe(200);
+  const sent = await sendTask(null, (await created.json()).task.id);
+  expect(sent.status).toBe(200);
+  expect(sent.delivered[0]).toContain(attachmentPath(image as never));
 });
 
 test("upload routes ask for a project the member has access to", async () => {
@@ -360,4 +368,293 @@ test("a member removed from the workspace can no longer upload to it", async () 
   teamStore().removeWorkspaceMember(W1, author.id);
   expect((await uploadFile(author)).status).toBe(403);
   expect((await uploadImage(author)).status).toBe(403);
+});
+
+async function taskWith(actor: Member | null, images: unknown[]): Promise<string> {
+  const created = await createTask(actor, images);
+  const body = await created.json();
+  expect(created.status, JSON.stringify(body)).toBe(200);
+  return body.task.id as string;
+}
+
+const messagesSent = () => teamStore().events({ limit: 20, actions: ["message.sent"] }).length;
+
+test("a teammate sends a task only when they uploaded every image on it", async () => {
+  foundTeam();
+  let seed = 0;
+  for (const [holder, other] of [[author, teammate], [owner, author]] as const) {
+    const image = await uploadedImage(holder, undefined, ++seed);
+    const taskId = await taskWith(holder, [image]);
+    const before = messagesSent();
+    const refused = await sendTask(other, taskId);
+    expect(refused).toEqual({ status: 403, code: "attachment_not_yours", delivered: [] });
+    /* Refused before anything is recorded as sent. */
+    expect(messagesSent()).toBe(before);
+    for (const sender of [holder, owner]) {
+      const sent = await sendTask(sender, taskId);
+      expect(sent.status).toBe(200);
+      expect(sent.delivered[0]).toContain(attachmentPath(image as never));
+    }
+  }
+  /* The owner may build a task from several people's pictures; one picture that
+     is not the sender's own holds the whole delivery back. */
+  const mixed = await taskWith(owner, [await uploadedImage(author, undefined, 20), await uploadedImage(owner, "", 21)]);
+  expect(await sendTask(author, mixed)).toEqual({ status: 403, code: "attachment_not_yours", delivered: [] });
+  expect((await sendTask(owner, mixed)).delivered).toHaveLength(1);
+  /* A task without pictures is any project member's to send. */
+  const plain = await taskWith(owner, []);
+  expect((await sendTask(teammate, plain)).delivered).toHaveLength(1);
+});
+
+/* The runtime store reads the header, so these two carry an IHDR chunk name. */
+const picture = (seed: number) => ({ base64: Buffer.concat([Buffer.from(PNG.subarray(0, 8)), Buffer.from([0, 0, 0, 13]), Buffer.from("IHDR"), Buffer.alloc(8, seed)]).toString("base64"), mime: "image/png" });
+const INLINE = picture(1);
+const OTHER_INLINE = picture(2);
+/** The content address of `INLINE`, which anyone who saw the picture can name. */
+const STORED = runtimeImageRefsForUploads([INLINE])[0]!;
+
+async function sendImages(kind: "send" | "steer", actor: Member | null, images: unknown[], key: string) {
+  const admitted: { images?: unknown; imageRefs?: unknown }[] = [];
+  const route = workspaceRoute(`/api/runtime/${kind}`, (request: NextRequest) => handleRuntimeCommand(request, kind, {
+    enabled: () => true, structuredEnabled: () => true, client: () => null, registry: agentRegistry,
+    recordOperatorRequest: () => null, recordOperatorAdmission: () => false,
+    enqueue: async input => {
+      admitted.push(input);
+      return { ok: true, structured: true, target: conversationId, outcome: "queued", operationId: `op_${key}`, receipt: { operationId: `op_${key}`, status: "queued" } } as never;
+    },
+  }));
+  const answer = await gated(json(`/api/runtime/${kind}`, actor, { conversationId, idempotencyKey: key, text: "look at this", images }), route);
+  return { status: answer.status, body: await answer.json(), admitted };
+}
+
+test.each(["send", "steer"] as const)("a teammate sends a picture inline on /api/runtime/%s and never by another's stored address", async (kind) => {
+  foundTeam();
+  const inline = await sendImages(kind, author, [INLINE], `${kind}-inline`);
+  expect(inline.status, JSON.stringify(inline.body)).toBe(202);
+  expect(inline.admitted.map(input => input.images)).toEqual([[INLINE]]);
+  const refused = await sendImages(kind, teammate, [STORED], `${kind}-by-address`);
+  expect(refused.status).toBe(403);
+  expect(refused.body).toMatchObject({ code: "attachment_not_yours", delivery: "refused" });
+  expect(refused.admitted).toEqual([]);
+  /* One inline picture does not carry a stored address in beside it. */
+  const mixed = await sendImages(kind, teammate, [OTHER_INLINE, STORED], `${kind}-mixed`);
+  expect(mixed.status).toBe(400);
+  expect(mixed.admitted).toEqual([]);
+  const unchanged = await sendImages(kind, owner, [STORED], `${kind}-owner`);
+  expect(unchanged.status, JSON.stringify(unchanged.body)).toBe(202);
+  expect(unchanged.admitted.map(input => input.imageRefs)).toEqual([[STORED]]);
+});
+
+test("without a team a stored address is sent as before", async () => {
+  const sent = await sendImages("send", null, [STORED], "solo-by-address");
+  expect(sent.status, JSON.stringify(sent.body)).toBe(202);
+  expect(sent.admitted.map(input => input.imageRefs)).toEqual([[STORED]]);
+});
+
+/** The queue route over one real journal, so an edit meets the entry its add made. */
+function queueFixture() {
+  const journal = new RuntimeJournal(":memory:", { structuredHosts: true });
+  const binding = { threadId: "thread-fixture", accountId: "account-a" };
+  journal.append({ scope: `session:${conversationId}`, kind: "session-status", payload: {
+    conversationId, sessionKey: { engine: "codex", sessionId: binding.threadId }, hostKind: "codex-app-server",
+    host: "hosted", turn: "running", activeTurnId: "turn-fixture", accountId: binding.accountId,
+    capabilities: { steer: true, structuredAttention: true, nativeQueue: true },
+  } });
+  const route = workspaceRoute("/api/runtime/queue", (request: NextRequest) => handleNativeQueue(request, {
+    client: () => ({
+      command: async (command: Parameters<typeof journal.executeOperation>[0]) => journal.executeOperation(command),
+      nativeQueueRead: async (id: string) => journal.nativeQueueRead(id),
+    }) as never,
+    enabled: () => true, kick: () => {}, progress: null,
+    admitImages: images => admitRuntimeImagePayload({ images }),
+    storeImages: uploads => runtimeImageRefsForUploads(uploads),
+  }));
+  const write = async (actor: Member | null, body: Record<string, unknown>) => {
+    const answer = await gated(json("/api/runtime/queue", actor, { conversationId, binding, ...body }), route);
+    return { status: answer.status, body: await answer.json() };
+  };
+  return {
+    journal,
+    entries: () => journal.nativeQueueRead(conversationId),
+    async add(actor: Member | null, images: unknown[], key: string) {
+      const answer = await write(actor, { action: "add", idempotencyKey: key, text: "after this turn", images });
+      if (answer.status !== 202) return { ...answer, entryId: "", operationId: "" };
+      const { operationId, receipt } = answer.body as { operationId: string; receipt: { nativeQueue: { entryId: string } } };
+      return { ...answer, operationId, entryId: receipt.nativeQueue.entryId };
+    },
+    update(actor: Member | null, entryId: string, expectedRevision: number, images: unknown[], key: string) {
+      return write(actor, { action: "update", idempotencyKey: key, entryId, expectedRevision, text: "new words", images });
+    },
+    /** Codex took the entry or its edit, so the next edit may start. */
+    acknowledge(operationId: string) {
+      journal.nativeQueueTransition(operationId, { phase: "acknowledged", nativeSubmissionId: `submission-${journal.nativeQueueRead(conversationId)[0]!.entryId}` });
+    },
+  };
+}
+
+test("a teammate queues a picture inline and no one else's stored address, on add and on edit", async () => {
+  foundTeam();
+  const queue = queueFixture();
+  const mine = await queue.add(author, [INLINE], "queue-author");
+  expect(mine.status, JSON.stringify(mine.body)).toBe(202);
+  queue.acknowledge(mine.operationId);
+  const held = queue.entries()[0]!.versions[0]!.images;
+  expect(held).toEqual([STORED]);
+
+  const added = await queue.add(teammate, [STORED], "queue-by-address");
+  expect(added.status).toBe(403);
+  expect(added.body.code).toBe("attachment_not_yours");
+  /* Editing another member's entry may not keep that member's picture. */
+  const foreign = await queue.update(teammate, mine.entryId, 1, held, "edit-foreign");
+  expect(foreign.status).toBe(403);
+  expect(queue.entries()).toHaveLength(1);
+  expect(queue.entries()[0]!.versions).toHaveLength(1);
+
+  /* The member who queued it keeps it, and a replay of that edit is answered. */
+  const kept = await queue.update(author, mine.entryId, 1, held, "edit-own");
+  expect(kept.status, JSON.stringify(kept.body)).toBe(202);
+  expect(queue.entries()[0]!.versions.at(-1)!.images).toEqual([STORED]);
+  const replay = await queue.update(author, mine.entryId, 1, held, "edit-own");
+  expect(replay.status, JSON.stringify(replay.body)).toBe(202);
+  expect(queue.entries()[0]!.versions).toHaveLength(2);
+
+  /* An own entry is no door to a picture it does not hold. */
+  const theirs = await queue.add(teammate, [OTHER_INLINE], "queue-teammate");
+  expect(theirs.status).toBe(202);
+  const borrowed = await queue.update(teammate, theirs.entryId, 1, [STORED], "edit-borrowed");
+  expect(borrowed.status).toBe(403);
+  expect(queue.entries().find(entry => entry.entryId === theirs.entryId)!.versions).toHaveLength(1);
+});
+
+test("the owner and an install without a team edit a queued entry as before", async () => {
+  foundTeam();
+  const queue = queueFixture();
+  const mine = await queue.add(author, [INLINE], "queue-for-owner");
+  queue.acknowledge(mine.operationId);
+  const edited = await queue.update(owner, mine.entryId, 1, [STORED], "edit-by-owner");
+  expect(edited.status, JSON.stringify(edited.body)).toBe(202);
+  resetTeamStoreForTests();
+  fs.rmSync(path.join(process.env.LLV_STATE_DIR!), { recursive: true, force: true });
+  const solo = queueFixture();
+  const added = await solo.add(null, [STORED], "queue-solo-by-address");
+  expect(added.status, JSON.stringify(added.body)).toBe(202);
+});
+
+test("a teammate retries a parallel question with pictures only when it is their own", async () => {
+  foundTeam();
+  const begun = beginDeputy({
+    project: "repo-alpha", seatConversationId: conversationId, seatEpoch: 1, seatPath: null, clientRequestId: "ask-with-picture",
+    imageRefs: [STORED], ask: { text: "what is wrong here", images: 1, sender: null, memberId: author.id },
+  });
+  expect(begun.kind).toBe("begun");
+  const retry = async (actor: Member) => {
+    const answer = await gated(json("/api/orchestrator/ghost", actor, { retryAskId: begun.deputy.askId, clientRequestId: `retry-by-${actor.id}` }), ghostPOST);
+    return { status: answer.status, body: await answer.json() };
+  };
+  const refused = await retry(teammate);
+  expect(refused.status).toBe(403);
+  expect(refused.body).toMatchObject({ code: "attachment_not_yours", admission: "refused" });
+  /* The asker and the owner reach the command, which answers about the seat. */
+  for (const actor of [author, owner]) {
+    const answered = await retry(actor);
+    expect(answered.status, JSON.stringify(answered.body)).toBe(409);
+    expect(answered.body.code).toBe("launch_failed");
+  }
+});
+
+const uploadStore = () => path.join(process.env.LLV_STATE_DIR!, "composer-uploads");
+const storedEntries = (directory: string) => fs.existsSync(directory) ? fs.readdirSync(directory) : [];
+const taskStores = () => ["tasks", "task-uploaders"].flatMap(name => storedEntries(path.join(process.env.LLV_STATE_DIR!, "attachments", name)));
+
+/** A body whose second part arrives only after `meanwhile` has run. */
+function slowBody(parts: [Uint8Array, Uint8Array], meanwhile: () => void) {
+  let step = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (step === 1) meanwhile();
+      controller.enqueue(parts[step]!);
+      if (++step === parts.length) controller.close();
+    },
+  }, { highWaterMark: 0 });
+}
+
+function slowComposerUpload(actor: Member | null, meanwhile: () => void) {
+  return composerPOST(new NextRequest("http://localhost/api/composer-upload?project=repo-alpha", {
+    method: "POST", headers: headers(actor, { "content-type": "application/octet-stream" }),
+    body: slowBody([PNG, PNG], meanwhile), duplex: "half",
+  } as never));
+}
+
+function slowImageUpload(actor: Member | null, meanwhile: () => void) {
+  const encoder = new TextEncoder();
+  const head = encoder.encode('--fixture\r\nContent-Disposition: form-data; name="file"; filename="screenshot.png"\r\nContent-Type: image/png\r\n\r\n');
+  return gated(new NextRequest("http://localhost/api/task-attachments?project=repo-alpha", {
+    method: "POST", headers: headers(actor, { "content-type": "multipart/form-data; boundary=fixture" }),
+    body: slowBody([new Uint8Array([...head, ...PNG]), encoder.encode("\r\n--fixture--\r\n")], meanwhile), duplex: "half",
+  } as never), attachmentPOST);
+}
+
+/* Access to the named project goes while the membership of another stays, so
+   the identity gate still passes. */
+const loses = {
+  "the project": () => teamStore().removeWorkspaceMember(W1, author.id),
+  "the session": () => teamStore().updateMember({ ...author, status: "revoked", revokedAt: new Date().toISOString() }),
+};
+
+for (const [what, lose] of Object.entries(loses)) test(`a member who loses ${what} while a body is on its way publishes nothing`, async () => {
+  foundTeam();
+  teamStore().putWorkspaceMember(W2, author.id, "member", owner.id, new Date().toISOString());
+  for (const upload of [slowComposerUpload, slowImageUpload]) {
+    let ran = false;
+    const answer = await upload(author, () => { ran = true; lose(); });
+    expect(ran, upload.name).toBe(true);
+    expect(answer.status, upload.name).toBe(403);
+    expect(storedEntries(uploadStore())).toEqual([]);
+    expect(taskStores()).toEqual([]);
+    teamStore().updateMember(author);
+    teamStore().putWorkspaceMember(W1, author.id, "member", owner.id, new Date().toISOString());
+    cookies.set(author.id, mintSession(teamStore(), author.id, "claim", device, Date.now()).value);
+  }
+});
+
+test("a slow body from a member who keeps access is stored by both upload routes", async () => {
+  foundTeam();
+  expect((await slowComposerUpload(author, () => {})).status).toBe(200);
+  expect((await slowImageUpload(author, () => {})).status).toBe(200);
+  expect(storedEntries(uploadStore())).toHaveLength(1);
+  expect(taskStores()).toHaveLength(2);
+});
+
+test("access removed while the composer upload's manifest is being written leaves no upload", async () => {
+  foundTeam();
+  teamStore().putWorkspaceMember(W2, author.id, "member", owner.id, new Date().toISOString());
+  const files = (await import("node:fs/promises")).default;
+  const write = files.writeFile.bind(files);
+  let manifests = 0;
+  const spy = spyOn(files, "writeFile").mockImplementation((async (target: Parameters<typeof write>[0], ...rest: unknown[]) => {
+    await (write as (...args: unknown[]) => Promise<void>)(target, ...rest);
+    if (String(target).endsWith("manifest.json")) { manifests++; teamStore().removeWorkspaceMember(W1, author.id); }
+  }) as never);
+  try {
+    expect((await uploadFile(author)).status).toBe(403);
+  } finally { spy.mockRestore(); }
+  expect(manifests).toBe(1);
+  expect(storedEntries(uploadStore())).toEqual([]);
+});
+
+test("a team install never lets a browser store a task image, so the next session is asked again", async () => {
+  foundTeam();
+  const image = await uploadedImage(author);
+  for (const reader of [author, owner]) {
+    const shown = await readImage(reader, image);
+    expect(shown.status).toBe(200);
+    expect(shown.headers.get("cache-control")).toBe("private, no-store");
+  }
+  /* The same address, asked by the next session in that browser. */
+  expect((await readImage(teammate, image)).status).toBe(404);
+});
+
+test("an install without a team keeps caching task images", async () => {
+  const image = await uploadedImage(null, "");
+  expect((await readImage(null, image, null)).headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
 });

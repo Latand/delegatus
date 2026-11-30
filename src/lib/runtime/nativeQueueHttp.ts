@@ -11,8 +11,12 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, refuseAnonymous, settleMessageAuthor, teamActor } from "@/lib/team";
 import { admitConversationMember } from "@/lib/team/authorship";
 import type { TeamActor } from "@/lib/team/contract";
+import { existingTeamStore } from "@/lib/team/store";
+import { limitedUploader } from "@/lib/team/workspaceRoute";
+import { ATTACHMENT_NOT_YOURS } from "@/lib/tasks/attachmentModel";
 import { structuredDeliveryHostForConversation } from "./structuredDeliveryController";
 import type { NativeQueueSnapshot } from "./nativeCodexQueue";
+import type { NativeQueueCommand, NativeQueueRecord } from "./nativeQueueContracts";
 import { parseRuntimeCommand } from "./commands";
 import type { RuntimeOperationResult } from "./contracts";
 import { nativeQueueDeliveryKey } from "./deliveryDedup";
@@ -98,6 +102,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
   catch { return NextResponse.json({ error: "invalid JSON" }, { status: 400 }); }
   let files: InboxFileUpload[] = [];
   let batch = "";
+  let inlinePictures = false;
   /* #1629: the composer stages attachments as bytes, exactly as it does for an
      ordinary send, so a queued message must be able to carry them. The bytes are
      admitted and content-addressed HERE and the command carries refs — the same
@@ -119,6 +124,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
       const admitted = dependencies.admitImages(payload.images);
       if (admitted.error) return NextResponse.json({ error: admitted.error.error }, { status: admitted.error.status });
       body = { ...(body as Record<string, unknown>), images: dependencies.storeImages(admitted.images) };
+      inlinePictures = true;
     }
     /* #1652: a general attachment takes the road it takes on an ordinary send.
        The same admission refuses a bad file with its reason, the bytes land in
@@ -147,6 +153,17 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
   }
   try { command = parseRuntimeCommand("native-queue", body); }
   catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "invalid native queue command" }, { status: 400 }); }
+  /* Stored refs are held to the same rule as on a send: a teammate supplies
+     pictures inline. An edit may also keep the pictures of the version it
+     replaces when they queued that version themselves. */
+  if (command.kind === "native-queue" && command.images?.length && !inlinePictures && limitedUploader(request) !== null) {
+    let kept: boolean;
+    try { kept = await keepsOwnPictures(await client.nativeQueueRead(command.conversationId), command, person); }
+    catch { return NextResponse.json({ error: "native queue history is unavailable", retryable: true }, { status: 503 }); }
+    if (!kept) {
+      return NextResponse.json({ error: "only the person who queued these images can keep them in an edit", code: ATTACHMENT_NOT_YOURS }, { status: 403 });
+    }
+  }
   /* A8: the composer's Queue-for-Codex hand-off is an accepted message the
      moment the journal commits it. Its owner row and record exist before the
      command leaves this process, under an operation id the row mints and every
@@ -302,6 +319,17 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
     }
     return admit(staged);
   });
+}
+
+/** Whether every picture of an edit is on the version it replaces, and the
+ * editor is the member recorded as that version's author. */
+function keepsOwnPictures(entries: readonly NativeQueueRecord[], command: NativeQueueCommand, person: TeamActor): boolean {
+  if (command.action !== "update" || person.kind !== "member" || !command.entryId || !command.expectedRevision) return false;
+  const held = entries.find((entry) => entry.entryId === command.entryId)
+    ?.versions.find((version) => version.revision === command.expectedRevision)?.images ?? [];
+  if (!command.images?.every((image) => held.some((kept) => kept.sha256 === image.sha256 && kept.mime === image.mime && kept.bytes === image.bytes))) return false;
+  const key = nativeQueueDeliveryKey(command.entryId, command.expectedRevision);
+  return existingTeamStore()?.messageAuthors([key]).get(key)?.memberId === person.memberId;
 }
 
 const HANDING_OFF = "handing the message to Codex's queue";

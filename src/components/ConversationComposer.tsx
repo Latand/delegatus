@@ -3645,6 +3645,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const queueSubmit = (overrideText?: string, options?: { preserveDraft?: boolean; policy?: "steer-if-active"; idleParallelFallback?: { images: PendingImage[]; chips: ReturnType<typeof readTaskChips> } }) => {
     if (parallelRequests.has(cardId) || composerSubmissionSaving(cardId)) return;
     const preserveDraft = options?.preserveDraft ?? false;
+    /* The tray is read before a retained fallback may be retried: that retry is
+       this draft's own send, and would leave without the unfinished file. A
+       quick answer and an idle fallback carry their own attachments. */
+    if (!preserveDraft && !options?.idleParallelFallback && composer.attachmentsUnsent()) return;
     const retainedFallback = retainedParallelFallback(overrideText ?? textRef.current);
     if (retainedFallback) {
       // Retry stays on the original key; a pending/uncertain copy cannot send
@@ -3652,8 +3656,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       if (retainedFallback.state === "failed" && !retainedFallback.deliveryUncertain) retryOutbox(cardId, retainedFallback.id);
       return;
     }
-    /* A quick answer and an idle fallback carry their own attachments. */
-    if (!preserveDraft && !options?.idleParallelFallback && composer.attachmentsUnsent()) return;
     const draftRevision = composer.draftRevision.current;
     const requestedText = overrideText ?? textRef.current;
     const requestedImages: PendingImage[] = preserveDraft ? [] : (options?.idleParallelFallback?.images ?? attachments.imagesRef.current).map((image) => ({ ...image }));
@@ -5503,6 +5505,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      along; documents are refused by name rather than dropped. */
   const askInParallel = () => {
     if (!seatProject || parallelRequests.has(cardId) || busy || voiceSending || sendBlocked) return;
+    if (composer.attachmentsUnsent()) return;
     const retainedFallback = retainedParallelFallback(textRef.current);
     if (retainedFallback) {
       // A failed idle fallback still owns this authored generation. Retry its
@@ -5513,7 +5516,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       }
       return;
     }
-    if (composer.attachmentsUnsent()) return;
     const requestedText = textRef.current.trim();
     const requestedImages = attachments.imagesRef.current.map((image) => ({ ...image }));
     if (!requestedText && !requestedImages.length) return;
