@@ -6,10 +6,13 @@ import { useState, type ReactNode } from "react";
 import { accountSessionLeft, accountSignInAvailable, accountSignInPhase, AccountSignInBlock, AddAccountForm, useAccountSignIn } from "@/components/AccountsPanel";
 import { copilotSignedIn, useCopilotAccounts, type CopilotAccounts } from "@/components/CopilotFooterRow";
 import { antigravityCardState, AntigravitySignIn, type AntigravityAccount, type AntigravityCliPresence } from "@/components/onboarding/AntigravityAccount";
-import { DotNotePlace, InstallCommand, ProgramHead, RowDot, TONE_INK, useNarrowRows, useOnHost, type ProgramId, type ProgramInstall, type ProgramInstalls, type ProgramStateWords } from "@/components/onboarding/ProgramRowParts";
+import { InstallFailureBody, installPhase, InstallProgress, InstallSourceLine, installStateWords, type RowInstall } from "@/components/onboarding/ProgramInstall";
+import { DotNotePlace, InstallCommand, ProgramHead, RowDot, TONE_INK, useNarrowRows, useOnHost, usePhoneRows, type ProgramId, type ProgramInstall, type ProgramInstalls, type ProgramStateWords } from "@/components/onboarding/ProgramRowParts";
+import { NO_INSTALL, type AgentInstall } from "@/components/onboarding/useAgentInstall";
 import { formatResetClock } from "@/components/rateLimit";
 import type { DotTone } from "@/components/settings/StatusDot";
 import { NONTERMINAL_CLAUDE_LOGIN_PHASES, type AccountOption, type EngineAccountsState } from "@/hooks/useEngineAccounts";
+import type { InstallProgram } from "@/lib/agentInstall/sources";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { agentInstallCommand, type HostPlatform } from "@/lib/onboarding/agentInstallCommands";
 
@@ -22,10 +25,14 @@ import { agentInstallCommand, type HostPlatform } from "@/lib/onboarding/agentIn
  * accounts panel draws (`AccountSignInBlock`); several accounts of one program
  * unfold as a list under its row, with "Add an account" last. Antigravity
  * shows its terminal sign-in and "Check sign-in", Copilot one sentence. A
- * program that is not installed shows its command to copy. One "Check again"
- * stands beside the step's heading and looks for all four, and the step says
- * once when to press it: under its lead while a row shows a command to paste,
- * otherwise at the end of Copilot's sentence, the one row that then waits.
+ * program that is not installed holds Install where this host runs the
+ * install job (§4.3): the row then follows the job through its three steps
+ * with Cancel, and after a failure says why and holds "Try again" over the
+ * command to run by hand. Where the host runs no installer the row shows the
+ * command to copy. One "Check again" stands beside the step's heading and
+ * looks for all four, and the step says once when to press it: under its lead
+ * while a row shows a command to paste, otherwise at the end of Copilot's
+ * sentence, the one row that then waits.
  */
 
 export type CliPresence = "found" | "missing" | null;
@@ -172,16 +179,108 @@ export function antigravityRowWords(agy: Pick<AntigravityAccount, "cli" | "auth"
 }
 
 /** A row of the list: its head on one line with the action beside it, and what its state calls for under it. */
-function ProgramRow({ program, kind, words, action, children }: { program: ProgramId; kind: string; words: ProgramStateWords | null; action?: ReactNode; children?: ReactNode }) {
+function ProgramRow({ program, kind, words, action, wrap = false, children }: {
+  program: ProgramId;
+  kind: string;
+  words: ProgramStateWords | null;
+  action?: ReactNode;
+  /** A phone's row with a short action: it stands beside the state, and goes under the head on a screen too narrow for both. */
+  wrap?: boolean;
+  children?: ReactNode;
+}) {
   return (
     <li data-onboarding-engine={program} data-engine-state={kind} className="flex min-w-0 flex-col gap-2 px-4 py-3">
-      <div className="flex min-w-0 items-center gap-x-3">
+      <div className={`flex min-w-0 items-center gap-x-3 ${wrap ? "flex-wrap gap-y-2" : ""}`}>
         <ProgramHead program={program} state={words} />
         {action ? <span data-settings-row-value="" className="flex shrink-0 items-center">{action}</span> : null}
       </div>
       {children ? <div className="flex min-w-0 flex-col gap-2 pl-[30px] max-sm:pl-0">{children}</div> : null}
     </li>
   );
+}
+
+/** The programs the install job installs; Copilot keeps its instruction. */
+const rowInstall = (install: AgentInstall, program: InstallProgram): RowInstall => ({
+  mode: install.offer.mode,
+  job: install.jobs[program] ?? null,
+  busy: install.busy[program] === true,
+  start: () => install.start(program),
+  cancel: () => install.cancel(program),
+});
+
+/** Whether a missing program's row holds Install or "Try again" now. */
+const offersInstall = (install: RowInstall) => install.mode === "button" && installPhase(install) !== "installing";
+
+/** Whether a missing program's row shows a command to paste: where the host runs no installer, and after a failed install. */
+const showsCommand = (install: RowInstall) => {
+  const phase = installPhase(install);
+  if (phase === "failed") return install.job?.failure?.code !== "unsupported_platform";
+  return phase === "idle" && install.mode === "command";
+};
+
+/**
+ * A program that is not installed (design §3.2 and §4.3). Where the host runs
+ * the install job the row holds Install, and under its head the line that
+ * says what it will do; while the job runs, its current step with the seconds, Cancel and the
+ * three-step progress; after a failure, "Try again" over the reason, the
+ * command to run by hand and Details. Only the owner of the install holds the
+ * buttons: anybody else reads the same state. Where the host runs no installer
+ * the row shows its command, and on a system the vendors have no build for,
+ * one sentence.
+ */
+function MissingProgramRow({ program, words, install, platform, primary, stacked }: {
+  program: InstallProgram;
+  /** "Not installed", with where it was looked for. */
+  words: ProgramStateWords | null;
+  install: RowInstall;
+  platform: HostPlatform;
+  /** This row's button is the step's next thing to press. */
+  primary: boolean;
+  stacked: boolean;
+}) {
+  const { t } = useLocale();
+  const phone = usePhoneRows();
+  const phase = installPhase(install);
+  const job = install.job;
+  const acts = install.mode === "button";
+  const face = primary ? FILLED : BORDERED;
+  /* Install and Try again are short enough to stand beside "Not installed" and "Install failed" on a phone, whose list
+     keeps the sheet's width. In a window's narrow card, and for Cancel beside a step and its seconds, there is no room:
+     the action stands under the head, as every other row's does there. */
+  const under = stacked && !phone;
+  if (job && phase === "installing") {
+    /* An install that has ended is only being looked up: there is nothing left to cancel. */
+    const cancel = acts && job.state === "running"
+      ? <button type="button" data-onboarding-install-cancel={program} data-onboarding-row-action="" disabled={install.busy} onClick={install.cancel} className={`${BUTTON} ${BORDERED}`}>{t("onboarding.install.cancel")}</button> : null;
+    return (
+      <ProgramRow program={program} kind="installing" words={installStateWords(job, "installing", t)} action={stacked ? null : cancel}>
+        {stacked && cancel ? <div>{cancel}</div> : null}
+        <InstallProgress job={job} />
+      </ProgramRow>
+    );
+  }
+  if (job && phase === "failed") {
+    const retry = acts
+      ? <button type="button" data-onboarding-install-start={program} data-onboarding-row-action="" disabled={install.busy} onClick={install.start} className={`${BUTTON} ${face}`}>{t("onboarding.install.retry")}</button> : null;
+    return (
+      <ProgramRow program={program} kind="install-failed" words={installStateWords(job, "failed", t)} action={under ? null : retry} wrap={phone}>
+        {under && retry ? <div>{retry}</div> : null}
+        <InstallFailureBody program={program} job={job} platform={platform} />
+      </ProgramRow>
+    );
+  }
+  if (install.mode === "no_build") {
+    return <ProgramRow program={program} kind="missing" words={words}><p data-onboarding-install-no-build="" className="text-ui text-secondary">{t("onboarding.install.noBuild")}</p></ProgramRow>;
+  }
+  if (!acts) {
+    return <ProgramRow program={program} kind="missing" words={words}><InstallCommand engine={program} install={agentInstallCommand(program, platform)} /></ProgramRow>;
+  }
+  const start = <button type="button" data-onboarding-install-start={program} data-onboarding-row-action="" disabled={install.busy} onClick={install.start} className={`${BUTTON} ${face}`}>{t("onboarding.install.button")}</button>;
+  /* The line that says what the button will do stands under the row's head at every width. Beside the button it took
+     the place the status dot's popover opens in: in a list some 640 px wide the two did not fit on one line, and the
+     popover then stood over the next row's words. In a window's narrow card the button follows the line there. */
+  if (under) return <ProgramRow program={program} kind="missing" words={words}><InstallSourceLine program={program} /><div>{start}</div></ProgramRow>;
+  return <ProgramRow program={program} kind="missing" words={words} action={start} wrap={phone}><InstallSourceLine program={program} /></ProgramRow>;
 }
 
 function AddAccountAction({ program, disabled, onClick }: { program: ProgramId; disabled: boolean; onClick: () => void }) {
@@ -241,11 +340,13 @@ function AccountLine({ state, account, now, signIn }: { state: EngineAccountsSta
 }
 
 /** A Claude Code or Codex row over the engine's account store. */
-function AccountsRow({ state, cli, install, now, platform, primary, lead, stacked }: {
+function AccountsRow({ state, cli, install, installer, now, platform, primary, lead, stacked }: {
   state: EngineAccountsState;
   cli: CliPresence;
   /** Where the program's command was found and its version, for the dot's popover. */
   install?: ProgramInstall;
+  /** The install job's share of this row, while the program is not installed. */
+  installer: RowInstall;
   now: number;
   platform: HostPlatform;
   /** This row's action is the step's next thing to press. */
@@ -272,11 +373,10 @@ function AccountsRow({ state, cli, install, now, platform, primary, lead, stacke
   const add = <AddAccountAction program={engine} disabled={busy || running || adding} onClick={() => setAdding(true)} />;
   const form = adding ? <AddAccountForm state={state} disabled={running} onClose={() => setAdding(false)} /> : null;
 
+  if (kind === "missing") return <MissingProgramRow program={engine} words={words} install={installer} platform={platform} primary={primary} stacked={stacked} />;
   let action: ReactNode = null;
   let body: ReactNode = null;
-  if (kind === "missing") {
-    body = <InstallCommand engine={engine} install={agentInstallCommand(engine, platform)} />;
-  } else if (kind === "unsupported") {
+  if (kind === "unsupported") {
     body = <p className="text-ui text-secondary">{t("onboarding.engines.needsWslHelp")}</p>;
   } else if (kind === "signed-out") {
     /* A Claude sign-in that failed says so under the row and offers its own Retry. */
@@ -312,14 +412,23 @@ function AccountsRow({ state, cli, install, now, platform, primary, lead, stacke
   return <ProgramRow program={engine} kind={kind} words={words} action={action}>{body}</ProgramRow>;
 }
 
-function AntigravityRow({ agy, cli, install, platform, onHost }: { agy: AntigravityAccount; cli: AntigravityCliPresence; install?: ProgramInstall; platform: HostPlatform; onHost: boolean }) {
+function AntigravityRow({ agy, cli, install, installer, platform, onHost, primary, stacked }: {
+  agy: AntigravityAccount;
+  cli: AntigravityCliPresence;
+  install?: ProgramInstall;
+  installer: RowInstall;
+  platform: HostPlatform;
+  onHost: boolean;
+  primary: boolean;
+  stacked: boolean;
+}) {
   const { t } = useLocale();
   const state = antigravityCardState(agy, cli);
+  const words = antigravityRowWords(agy, cli, t, install, platform);
+  if (state === "missing") return <MissingProgramRow program="antigravity" words={words} install={installer} platform={platform} primary={primary} stacked={stacked} />;
   return (
-    <ProgramRow program="antigravity" kind={state} words={antigravityRowWords(agy, cli, t, install, platform)}>
-      {state === "missing" ? (
-        <InstallCommand engine="antigravity" install={agentInstallCommand("antigravity", platform)} />
-      ) : state === "signed-out" || state === "unknown" ? <AntigravitySignIn agy={agy} onHost={onHost} /> : null}
+    <ProgramRow program="antigravity" kind={state} words={words}>
+      {state === "signed-out" || state === "unknown" ? <AntigravitySignIn agy={agy} onHost={onHost} /> : null}
     </ProgramRow>
   );
 }
@@ -372,7 +481,7 @@ export function anyAgentSignedIn(claude: Pick<EngineAccountsState, "accounts">, 
   return engineReady(claude, cli.claude) || engineReady(codex, cli.codex) || antigravityCardState(antigravity, cli.antigravity ?? antigravity.cli) === "connected";
 }
 
-export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, now, platform = "linux", onRecheck }: {
+export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, install = NO_INSTALL, now, platform = "linux", onRecheck }: {
   claude: EngineAccountsState;
   codex: EngineAccountsState;
   /** Antigravity's recorded sign-in and its check; the dialog owns it because the mapping rows read it too. */
@@ -380,6 +489,8 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, no
   cli: { claude: CliPresence; codex: CliPresence; antigravity?: CliPresence };
   /** What the same check learned of each installed program: its path and version, which the status popovers name. */
   installs?: ProgramInstalls;
+  /** The install job as this host offers it; without it a missing program shows its command to copy. */
+  install?: AgentInstall;
   now: number;
   /** The system Delegatus runs on: on Windows a row shows the PowerShell line, and Codex asks for WSL 2. */
   platform?: HostPlatform;
@@ -400,7 +511,21 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, no
     const only = state.accounts[0];
     return !only || (only.login?.result?.status !== "failure" && accountSignInAvailable(state.engine, only));
   };
-  const next: "claude" | "codex" | null = !lead || awaitingCode ? null : startsHere(claude, cli.claude) ? "claude" : startsHere(codex, cli.codex) ? "codex" : null;
+  /* The install job's share of each row, for the programs that are not installed. */
+  const missing: Record<InstallProgram, boolean> = {
+    claude: accountsRowKind(claude, cli.claude, platform, false) === "missing",
+    codex: accountsRowKind(codex, cli.codex, platform, false) === "missing",
+    antigravity: agyCli === "missing",
+  };
+  const installer: Record<InstallProgram, RowInstall> = { claude: rowInstall(install, "claude"), codex: rowInstall(install, "codex"), antigravity: rowInstall(install, "antigravity") };
+  const programs: readonly InstallProgram[] = ["claude", "codex", "antigravity"];
+  /* While an install runs the next act happens outside the page: no row holds the filled button. */
+  const installing = programs.some((program) => missing[program] && installPhase(installer[program]) === "installing");
+  const installsHere = (program: InstallProgram) => missing[program] && offersInstall(installer[program]);
+  const next: InstallProgram | null = !lead || awaitingCode || installing ? null
+    : installsHere("claude") || startsHere(claude, cli.claude) ? "claude"
+      : installsHere("codex") || startsHere(codex, cli.codex) ? "codex"
+        : installsHere("antigravity") ? "antigravity" : null;
   const copilotState = copilotKind(copilot);
   /* The button stands there while a program can still be installed by hand, and while Copilot waits for a sign-in made in its own terminal. */
   const offersRecheck = cli.claude === "missing" || cli.codex === "missing" || agyCli === "missing" || copilotState === "missing" || copilotState === "signed-out";
@@ -408,10 +533,14 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, no
   /* When to press it is said once for the step. While a row shows a command to paste, one sentence under the lead says
      it for every row, naming the shell and the computer by the rule the welcome and the other rows follow ("this
      computer" only in a browser on the computer that runs Delegatus). Otherwise Copilot's row says it. */
-  const pastes = accountsRowKind(claude, cli.claude, platform, false) === "missing" || accountsRowKind(codex, cli.codex, platform, false) === "missing" || agyCli === "missing";
+  const pastes = programs.some((program) => missing[program] && showsCommand(installer[program]));
+  /* A Viewer in a container shows the command for the host, which is never the computer the page calls "this". */
+  const here = onHost && install.offer.reason !== "container";
   const pasteHint = !pastes ? null
-    : platform === "win32" ? (onHost ? "onboarding.engines.recheckHint.powerShellHere" : "onboarding.engines.recheckHint.powerShellHost")
-      : onHost ? "onboarding.engines.recheckHint.pasteHere" : "onboarding.engines.recheckHint.pasteHost";
+    : platform === "win32" ? (here ? "onboarding.engines.recheckHint.powerShellHere" : "onboarding.engines.recheckHint.powerShellHost")
+      : here ? "onboarding.engines.recheckHint.pasteHere" : "onboarding.engines.recheckHint.pasteHost";
+  /* While a row offers Install, the lead ends with what every Install shares. */
+  const leadInstall = programs.some(installsHere);
   return (
     <div data-onboarding-accounts-step="" className="flex flex-col gap-3">
       <div>
@@ -419,14 +548,14 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, no
           <h2 className="text-title font-bold text-primary">{t("onboarding.engines.heading")}</h2>
           {offersRecheck ? <RecheckAll onClick={recheckAll} /> : null}
         </div>
-        <p data-onboarding-accounts-lead="" className="mt-2 text-body leading-[1.45] text-secondary">{t("onboarding.engines.lead")}</p>
+        <p data-onboarding-accounts-lead="" className="mt-2 text-pretty text-body leading-[1.45] text-secondary">{t("onboarding.engines.lead")}{leadInstall ? ` ${t("onboarding.engines.leadInstall")}` : ""}</p>
         {pasteHint ? <p data-onboarding-recheck-hint="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t(pasteHint)}</p> : null}
       </div>
       <ul data-onboarding-programs="" className="flex flex-col divide-y divide-border rounded-[12px] border border-border bg-card">
-        <AccountsRow state={claude} cli={cli.claude} install={installs.claude} now={now} platform={platform} primary={next === "claude"} lead={lead} stacked={stacked} />
-        <AccountsRow state={codex} cli={cli.codex} install={installs.codex} now={now} platform={platform} primary={next === "codex"} lead={lead} stacked={stacked} />
-        <AntigravityRow agy={antigravity} cli={agyCli} install={installs.antigravity} platform={platform} onHost={onHost} />
-        <CopilotRow accounts={copilot} install={installs.copilot} onHost={onHost} recheckSaid={pastes} />
+        <AccountsRow state={claude} cli={cli.claude} install={installs.claude} installer={installer.claude} now={now} platform={platform} primary={next === "claude"} lead={lead && !installing} stacked={stacked} />
+        <AccountsRow state={codex} cli={cli.codex} install={installs.codex} installer={installer.codex} now={now} platform={platform} primary={next === "codex"} lead={lead && !installing} stacked={stacked} />
+        <AntigravityRow agy={antigravity} cli={agyCli} install={installs.antigravity} installer={installer.antigravity} platform={platform} onHost={here} primary={next === "antigravity"} stacked={stacked} />
+        <CopilotRow accounts={copilot} install={installs.copilot} onHost={here} recheckSaid={pastes} />
       </ul>
     </div>
   );

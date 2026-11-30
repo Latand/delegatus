@@ -23,6 +23,38 @@ export function installedTarget(binary: string): string {
   return target;
 }
 
+/** Where a first install puts the command: a folder `agentBinaryCandidates` searches (`bin/agent-binaries.mjs`). */
+export function codexFirstInstallBinary(home: string): string {
+  return path.join(home, ".local", "bin", "codex");
+}
+
+/** Whether something already stands at the install location. A link this updater made earlier into its own versions
+ * folder, whose target is gone, is removed and counts as nothing; whatever else is there stays untouched. */
+export function firstInstallLocationTaken(binary: string): boolean {
+  let stat: fs.Stats;
+  try { stat = fs.lstatSync(binary); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  if (!stat.isSymbolicLink() || fs.existsSync(binary)) return true;
+  const target = path.resolve(path.dirname(binary), fs.readlinkSync(binary));
+  if (!target.startsWith(`${path.join(updateDirectory(binary), "versions")}${path.sep}`)) return true;
+  fs.unlinkSync(binary);
+  return false;
+}
+
+/** The first install's one shared write: the executable link, created only where nothing stands. From then on
+ * `installedTarget` recognizes the install, and so does the updater. */
+export function linkFirstInstall(binary: string, target: string): void {
+  if (!path.isAbsolute(binary) || path.basename(binary) !== "codex") throw new UnsupportedCodexInstallError("unknown install location");
+  // symlink(2) refuses an existing name, so a command that appeared meanwhile is never replaced.
+  fs.symlinkSync(target, binary);
+  try {
+    if (installedTarget(binary) !== fs.realpathSync(target)) throw new Error("installed CLI link does not name the prepared package");
+  } catch (error) {
+    try { if (fs.lstatSync(binary).isSymbolicLink() && fs.readlinkSync(binary) === target) fs.unlinkSync(binary); } catch { /* The link is already gone. */ }
+    throw error;
+  }
+}
+
 export function withCliSwitch<T>(binary: string, operation: () => T | Promise<T>): Promise<T> {
   return withFileTransaction(path.join(updateDirectory(binary), "switch"), "Codex CLI switch busy", operation);
 }

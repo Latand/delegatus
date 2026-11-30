@@ -96,6 +96,8 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/accounts/codex/terminal` | POST | owner |
 | `/api/accounts/copilot` | DELETE, GET, POST | owner |
 | `/api/accounts/copilot/models` | GET | owner |
+| `/api/accounts/install` | GET, POST | owner |
+| `/api/accounts/install/[operationId]` | DELETE, GET | owner |
 | `/api/activity` | GET | collection |
 | `/api/activity/tokens` | GET | collection |
 | `/api/agent` | GET | owner |
