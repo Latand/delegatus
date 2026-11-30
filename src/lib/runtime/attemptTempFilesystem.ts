@@ -88,7 +88,7 @@ const ATTEMPT_TEMP_RSS_HIGH_WATER_BYTES = 224 * 1024 ** 2;
 /** Bound each active checkout snapshot well below the worker recycle threshold.
  * A small link count can still retain many megabytes when resolved targets are
  * long paths, so count the strings as they are accumulated as well as RSS. */
-export const REPOSITORY_ACTIVE_BYTES_LIMIT = 4 * 1024 ** 2;
+export const REPOSITORY_ACTIVE_BYTES_LIMIT = 16 * 1024 ** 2;
 const segments = (file: string) => file.split(path.sep).filter(Boolean);
 
 /** Walks a path the way the kernel does, one component at a time, where the

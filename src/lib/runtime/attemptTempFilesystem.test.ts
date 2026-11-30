@@ -551,18 +551,27 @@ test("reads kept across ticks serve unchanged checkouts; a changed or aged check
   expect(fourth.walks).toHaveLength(3);
 });
 
-test("large unchanged duplicate-link proofs reuse bounded state and a late reference invalidates it", async () => {
+test("large unchanged link proofs above the active cap reuse bounded state and catch a late reference", async () => {
   const parent = root(), repository = path.join(parent, "repository-0"), work = path.join(repository, "work");
-  const target = path.join(parent, "unrelated-target"); fs.mkdirSync(target);
+  let target = parent;
+  for (let index = 0; index < 16; index++) target = path.join(target, "d".repeat(180));
+  fs.mkdirSync(target, { recursive: true });
   const protectedRoot = path.join(parent, "llv-stage-reference-target"); fs.mkdirSync(protectedRoot);
   const processes = repositoryProcesses(parent, 1), retained: RetainedCheckoutReads = new Map();
-  for (let index = 0; index < 1_000; index++) fs.symlinkSync(target, path.join(work, `link-${index}`), "dir");
+  for (let index = 0; index < 1_000; index++) {
+    const destination = path.join(target, `target-${index}`);
+    fs.writeFileSync(destination, "fixture");
+    fs.symlinkSync(destination, path.join(work, `link-${index}`));
+  }
   const clear = (inventory: RepositoryLinkInventory) => attemptReferencesClear(protectedRoot, protectedRoot,
     { ownNamespace: null, processes }, async () => true, inventory);
   const first = new RepositoryLinkInventory({ retained, now: () => 10_000 });
   expect(await clear(first)).toBeTrue();
   expect(first.walks).toEqual([repository]);
-  expect([...retained.values()][0]!.lexicalTargets).toHaveLength(1);
+  const proof = [...retained.values()][0]!;
+  expect(proof.lexicalTargets).toHaveLength(1_000);
+  expect(proof.weight).toBeGreaterThan(4 * 1024 ** 2);
+  expect(proof.weight).toBeLessThanOrEqual(REPOSITORY_ACTIVE_BYTES_LIMIT);
   const continued = new RepositoryLinkInventory({ retained, now: () => 11_000 });
   expect(await clear(continued)).toBeTrue();
   expect(continued.walks).toEqual([]);
