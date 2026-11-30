@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { shortId } from "@/lib/shortIds";
+
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "memory-mcp-budget-"));
 const previousState = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
@@ -60,7 +62,7 @@ test("search_memory open stays bounded, and rejects an overlong caller key", asy
   for (const clientRequestId of ["open-key", `o${"\u0002".repeat(255)}`]) {
     const result = await service.callTool("search_memory", { clientRequestId, id });
     expect(result.ok, JSON.stringify(result)).toBe(true);
-    expect(result).toMatchObject({ item: { id } });
+    expect(result).toMatchObject({ item: { id: shortId(id) } });
     expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(16_000);
   }
   const rejected = await service.callTool("search_memory", { clientRequestId: "r".repeat(20_000), query: "widget" });
@@ -78,7 +80,7 @@ test("search_memory budgets clamped limit metadata when opening an escaped topic
     const result = await service.callTool("search_memory", { clientRequestId: `clamped-open-${limit}`, id, limit });
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error("search_memory open must succeed");
-    expect(result).toMatchObject({ item: { id } });
+    expect(result).toMatchObject({ item: { id: shortId(id) } });
     expect(result.clamped).toBeDefined();
     expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(16_000);
   }
