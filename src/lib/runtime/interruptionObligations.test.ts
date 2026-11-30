@@ -1083,14 +1083,16 @@ test("cut deduplication retains legacy pid/start equality across boot metadata",
 function stateDisk(obligations: string) {
   const database = path.join(path.dirname(obligations), "state.sqlite");
   const pending = `${obligations}.pending.jsonl`;
-  const disk = { marker: 41n, database: 41n, pending: 41n, boot: 100, inode: 12n };
+  const device = BigInt(41);
+  const ctime = BigInt(101_000_000_000);
+  const disk = { marker: device, database: device, pending: device, boot: 100, inode: BigInt(12) };
   const stat = fs.statSync;
   const statSpy = spyOn(fs, "statSync").mockImplementation(((file: unknown, ...args: unknown[]) => {
     const status = Reflect.apply(stat, fs, [file, ...args]) as fs.Stats | fs.BigIntStats | undefined;
-    if (status && typeof status.dev === "bigint") {
+    if (status && "ctimeNs" in status) {
       if (file === database) { status.dev = disk.database; status.ino = disk.inode; }
-      if (file === pending) { status.dev = disk.pending; status.mtimeNs = status.ctimeNs = 101_000_000_000n; }
-      if (file === obligations) { status.dev = disk.marker; status.ctimeNs = 101_000_000_000n; }
+      if (file === pending) { status.dev = disk.pending; status.mtimeNs = status.ctimeNs = ctime; }
+      if (file === obligations) { status.dev = disk.marker; status.ctimeNs = ctime; }
     }
     return status;
   }) as typeof fs.statSync);
@@ -1123,7 +1125,7 @@ for (const rebind of ["startup", "recipient writer", "general writer"] as const)
       expectRetainedGenerationCanRead(obligations);
       const before = fs.readFileSync(obligations, "utf8");
       fixture.disk.boot = 200;
-      fixture.moveAll(42n);
+      fixture.moveAll(BigInt(42));
       expect(recipientInterruptionEvidence(obligations, [cut.conversationId]).records).toEqual([cut]);
       expect(fs.readFileSync(obligations, "utf8")).toBe(before);
       if (rebind === "startup") await initializeRecipientInterruptionIndex(obligations);
@@ -1171,12 +1173,12 @@ for (const change of ["second database volume", "second journal volume", "same b
         // overlapping inode number. Its empty result would drop the owed cut.
         fs.renameSync(fixture.database, path.join(directory, "previous.sqlite"));
         fs.renameSync(path.join(other, "state.sqlite"), fixture.database);
-        fixture.disk.database = 42n;
+        fixture.disk.database = BigInt(42);
       } else {
-        fixture.moveAll(42n);
+        fixture.moveAll(BigInt(42));
         fixture.disk.boot = change === "same boot" ? 100 : change === "unknown boot" ? 0 : 200;
-        if (change === "second journal volume") fixture.disk.pending = 43n;
-        if (change === "new inode") fixture.disk.inode = 13n;
+        if (change === "second journal volume") fixture.disk.pending = BigInt(43);
+        if (change === "new inode") fixture.disk.inode = BigInt(13);
         if (change === "rewritten journal") fs.appendFileSync(fixture.pending, "{}\n");
       }
       expect(() => recipientInterruptionEvidence(obligations, [cut.conversationId]))
@@ -1199,20 +1201,20 @@ test.skipIf(process.platform !== "linux")("recipient evidence rechecks the live 
     await initializeRecipientInterruptionIndex(obligations);
     const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
     fixture.disk.boot = 200;
-    fixture.moveAll(42n);
+    fixture.moveAll(BigInt(42));
     const recipients = SqliteStateCollection.prototype.interruptionRecipients;
     const query = spyOn(SqliteStateCollection.prototype, "interruptionRecipients").mockImplementation(function (
       this: SqliteStateCollection<unknown>, ...args
     ) {
       const records = recipients.apply(this, args);
-      fixture.moveAll(43n);
+      fixture.moveAll(BigInt(43));
       return records;
     });
     try {
       expect(() => recipientInterruptionEvidence(obligations, [cut.conversationId]))
         .toThrow("source marker missing or mismatched");
     } finally { query.mockRestore(); }
-    fixture.moveAll(42n);
+    fixture.moveAll(BigInt(42));
     expect(recipientInterruptionEvidence(obligations, [cut.conversationId]).records).toEqual([cut]);
   } finally { fixture.restore(); }
 });

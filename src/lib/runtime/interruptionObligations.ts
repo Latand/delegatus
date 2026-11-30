@@ -226,7 +226,7 @@ function predateLinuxBoot(markerCtime: bigint, pendingCtime: bigint): boolean {
     const seconds = /^btime (\d+)$/m.exec(fs.readFileSync("/proc/stat", "utf8"))?.[1];
     if (!seconds) return false;
     // btime rounds down to seconds. Require both files to predate that bound.
-    const boot = BigInt(seconds) * 1_000_000_000n;
+    const boot = BigInt(seconds) * BigInt(1_000_000_000);
     return markerCtime < boot && pendingCtime < boot;
   } catch {
     return false;
