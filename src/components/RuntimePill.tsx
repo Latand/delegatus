@@ -9,6 +9,7 @@ import { useOverlayEscape } from "@/hooks/useOverlayEscape";
 import { Z } from "@/components/layers";
 import { type AccountLimits, useAccountName, useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { usePipelineRecord } from "@/hooks/useFiles";
+import { useClaudeModelCatalog } from "@/hooks/useClaudeModelCatalog";
 import { accountIdFromPath } from "@/lib/accounts/badge";
 import { conversationIdentity } from "@/lib/accounts/identity";
 import {
@@ -238,6 +239,8 @@ export function RuntimePill({
       .catch(() => {});
     return () => { cancelled = true; };
   }, [engine, runsOnAccount]);
+  /* Claude's model rows are the ones this account's Claude Code lists. */
+  useClaudeModelCatalog(runsOnAccount, engine === "claude");
   const effortScaleForModel = useCallback((model: string | null | undefined) => {
     const catalogEfforts = engine === "copilot" ? copilotModels?.find((entry) => entry.id === model)?.efforts : null;
     return engine ? effortScale(engine, model, catalogEfforts) ?? [] : [];

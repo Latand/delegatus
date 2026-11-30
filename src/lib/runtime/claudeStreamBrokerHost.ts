@@ -33,6 +33,7 @@ import { hardenedRedact } from "@/lib/view/compactText";
 import { claudeProviderForHome, readClaudeProviderRuntime, UnsafeClaudeHomeError } from "@/lib/accounts/claude";
 import { startClaudeProviderRelay } from "./claudeProviderRelay";
 import { providerCredentialRevision } from "@/lib/accounts/claudeProviderHealth";
+import { recordClaudeModelCatalogQuietly } from "@/lib/agent/claudeModels";
 
 import type {
   DeliveryReceipt,
@@ -1335,7 +1336,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       ...options, releaseCleanup: () => { relay?.close(); options.releaseCleanup?.(); },
     });
     try {
-      if (options.claudeConfigDir) await host.verifyViewerMcp();
+      if (options.claudeConfigDir) {
+        const initialized = await host.verifyViewerMcp();
+        /* The CLI's `initialize` answer lists the models this account may
+           run; the pickers offer that list (a provider account's endpoint
+           names its own models, which this list does not describe). */
+        if (!options.providerAccount) recordClaudeModelCatalogQuietly(options.claudeConfigDir, initialized.models);
+      }
       host.restore(initialDeliveries);
       host.reconcileTranscript(options.readTranscript
         ? options.readTranscript(options.cwd, sessionId)
@@ -1352,7 +1359,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
   }
 
-  private async verifyViewerMcp(): Promise<void> {
+  private async verifyViewerMcp(): Promise<JsonObject> {
     const deadline = Date.now() + this.requestTimeoutMs;
     const request = (subtype: string) => new Promise<JsonObject>((resolve, reject) => {
       if (this.unavailable()) return reject(new Error("Viewer MCP launch failed: Claude closed during startup"));
@@ -1365,7 +1372,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.write({ type: "control_request", request_id: requestId, request: { subtype } });
     });
     try {
-      await request("initialize");
+      const initialized = await request("initialize");
       // The CLI acknowledges initialize before its MCP connections settle.
       // Wait for its own catalog under the same launch deadline.
       for (;;) {
@@ -1374,7 +1381,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
           ? status.mcpServers.find(entry => stringField(entry, "name") === "viewer") : null;
         if (stringField(viewer, "status") !== "pending") {
           assertViewerMcpTools(status.mcpServers, structuredHostStamp());
-          return;
+          return initialized;
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw new Error("Claude Viewer tool discovery timed out while pending");

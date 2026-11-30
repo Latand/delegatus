@@ -5,6 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ultraRowOf, useCodexTierOffer } from "@/components/codexTierOffer";
 import { RuntimePillFace, RuntimePopover, RuntimeSheet, tierWord, type AccountChoice, type RuntimePanel, type SpeedTier } from "@/components/RuntimePill";
 import { useAccountName } from "@/hooks/useEngineAccounts";
+import { useClaudeModelCatalog } from "@/hooks/useClaudeModelCatalog";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { effortScale } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, listedModels } from "@/lib/agent/models";
@@ -57,9 +58,11 @@ export function DraftRuntimePill({ launch, disabled = false, projectAccounts }: 
      Copilot has no pool, so a member is never offered it; a draft already on it keeps its own row until it moves. */
   const offered = useCallback((entry: LaunchEngine) => !member
     || (entry === "copilot" || entry === "antigravity" ? entry === engine : projectAccounts ? engineOffered(projectAccounts.engines[entry]) : entry === engine), [member, projectAccounts, engine]);
-  const modelOptions = useMemo(() => AGENT_LAUNCH_ENGINES.filter(offered).flatMap((entry) => listedModels(entry, entry === engine ? launch.model : null).map((model) => ({
+  /* Claude's rows are the ones the launch account's Claude Code lists. */
+  const claudeRows = useClaudeModelCatalog(engine === "claude" ? launch.launchAccountId : "", offered("claude"));
+  const modelOptions = useMemo(() => AGENT_LAUNCH_ENGINES.filter(offered).flatMap((entry) => listedModels(entry, entry === engine ? launch.model : null, entry === "claude" ? claudeRows : undefined).map((model) => ({
     ...model, id: entry === engine ? model.id : foreignModel(entry, model.id), label: `${launchEngineLabel(entry)} · ${model.label}`,
-  }))), [engine, launch.model, offered]);
+  }))), [engine, launch.model, offered, claudeRows]);
   const efforts = effortScale(engine, launch.model) ?? [];
   /* Speed is Codex's, and only a Codex launch carries it: the choice is kept for a return to Codex and
      said nowhere while another engine is chosen. */

@@ -66,8 +66,88 @@ const COPILOT_MODEL_ID = /^[a-z0-9][a-z0-9.-]*$/;
    id (`gemini-4-neon-xhigh`). The CLI remains the final arbiter. */
 const ANTIGRAVITY_MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 
-export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity", readonly AgentModelOption[]> = {
-  claude: [
+/** A Claude model as the installed Claude Code offers it to one account: a row
+    of the `models` list its stream-json `initialize` answer carries (the list
+    its own `/model` menu shows). `id` is the value `--model` takes. */
+export interface ClaudeDiscoveredModel {
+  id: string;
+  label: string;
+  shortLabel: string;
+}
+
+/* The discovered catalogue lives on the global object, not in this module: the
+   Viewer's startup bundle, its route bundles and the browser each load their
+   own copy of this module, and every copy must read the one list. */
+type ClaudeCatalogRegistry = {
+  models: readonly ClaudeDiscoveredModel[];
+  rows: readonly AgentModelOption[];
+  version: number;
+  listeners: Set<() => void>;
+};
+const CLAUDE_REGISTRY_KEY = "__delegatusClaudeModelCatalog";
+
+function claudeRegistry(): ClaudeCatalogRegistry {
+  const holder = globalThis as typeof globalThis & { [CLAUDE_REGISTRY_KEY]?: ClaudeCatalogRegistry };
+  holder[CLAUDE_REGISTRY_KEY] ??= { models: [], rows: CLAUDE_REVIEWED_MODELS, version: 0, listeners: new Set() };
+  return holder[CLAUDE_REGISTRY_KEY]!;
+}
+
+function claudeUse(id: string): AgentModelOption["use"] {
+  const family = normalizeClaudeLaunchModel(id);
+  return family === "opus" ? "review" : family === "sonnet" ? "implement" : "general";
+}
+
+/** The Claude rows pickers offer. With a discovered catalogue, its rows lead in
+    the CLI's own order and are the only fresh choices; a reviewed row the CLI
+    does not list stays as a retired row, so a saved selection keeps its label
+    and still launches. Without one, the reviewed rows stand as they are. */
+export function claudeCatalogRows(
+  discovered: readonly ClaudeDiscoveredModel[],
+  reviewed: readonly AgentModelOption[] = CLAUDE_REVIEWED_MODELS,
+): AgentModelOption[] {
+  if (!discovered.length) return [...reviewed];
+  const listed = discovered.map((model): AgentModelOption => ({ id: model.id, label: model.label, shortLabel: model.shortLabel, use: claudeUse(model.id) }));
+  const ids = new Set(listed.map((row) => row.id));
+  /* A kept row is no fresh choice, so it is no alias of one either. */
+  const kept = reviewed.filter((row) => !ids.has(row.id)).map((row): AgentModelOption => {
+    const copy: AgentModelOption = { ...row, retired: true };
+    delete copy.duplicateOf;
+    return copy;
+  });
+  return [...listed, ...kept];
+}
+
+/** Install the catalogue the installed Claude Code reported. An empty list
+    returns the pickers to the reviewed rows. Listeners hear only a change. */
+export function registerClaudeModelCatalog(models: readonly ClaudeDiscoveredModel[]): void {
+  const registry = claudeRegistry();
+  const unique = [...new Map(models.map((model) => [model.id, model])).values()];
+  if (JSON.stringify(unique) === JSON.stringify(registry.models)) return;
+  registry.models = unique;
+  registry.rows = claudeCatalogRows(unique);
+  registry.version += 1;
+  for (const listener of registry.listeners) listener();
+}
+
+/** The discovered Claude catalogue now installed; empty while none is. */
+export function registeredClaudeModels(): readonly ClaudeDiscoveredModel[] {
+  return claudeRegistry().models;
+}
+
+/** Subscribe to catalogue changes (`useSyncExternalStore` shape). */
+export function subscribeClaudeModelCatalog(listener: () => void): () => void {
+  const { listeners } = claudeRegistry();
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function claudeModelCatalogVersion(): number {
+  return claudeRegistry().version;
+}
+
+/* The reviewed Claude rows: what a Viewer offers before Claude Code has
+   reported its own list, and what keeps older saved selections readable. */
+const CLAUDE_REVIEWED_MODELS: readonly AgentModelOption[] = [
     // Claude Code 2.1.280 resolves the `opus` alias to claude-opus-5-5 on
     // first-party auth, so the alias row names what it launches.
     { id: "opus", label: "Opus 5.5", shortLabel: "Opus 5.5", use: "review" },
@@ -88,7 +168,12 @@ export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity
     { id: "haiku", label: "Haiku 5.5", shortLabel: "Haiku 5.5", use: "general", duplicateOf: "claude-haiku-5-5" },
     { id: "claude-haiku-5-5", label: "Haiku 5.5", shortLabel: "Haiku 5.5", use: "general" },
     { id: "claude-haiku-4-5", label: "Haiku 4.5", shortLabel: "Haiku 4.5", use: "general", retired: true },
-  ],
+];
+
+export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity", readonly AgentModelOption[]> = {
+  /* Claude's rows follow the catalogue the installed Claude Code reported
+     (registerClaudeModelCatalog), and the reviewed rows until it has. */
+  get claude() { return claudeRegistry().rows; },
   codex: [
     // Catalogue order is independent of the shipped launch fallback below.
     // Fresh menus offer the current rows; the retired rows keep saved
@@ -139,8 +224,8 @@ export const ENGINE_MODELS: Record<"claude" | "codex" | "copilot" | "antigravity
 export function listedModels(
   engine: "claude" | "codex" | "copilot" | "antigravity",
   current?: string | null | readonly (string | null | undefined)[],
+  rows: readonly AgentModelOption[] = ENGINE_MODELS[engine],
 ): readonly AgentModelOption[] {
-  const rows = ENGINE_MODELS[engine];
   const order = (Array.isArray(current) ? current : [current]).flatMap((value) => typeof value === "string" && value.trim() ? [value.trim()] : []);
   const kept = new Set(order);
   for (const row of rows) {

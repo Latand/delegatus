@@ -1200,6 +1200,8 @@ export async function registerViewerRuntime(): Promise<void> {
   // The validated persisted catalog is prepared without contacting any server.
   void import("./voiceTools/hub").then(({ voiceToolHub }) => voiceToolHub().store.load())
     .catch(() => console.error("[voice-tools] REGISTRY_UNAVAILABLE"));
+  // The Claude models the installed CLI last listed, so a launch on one is admitted.
+  void import("./agent/claudeModels").then(({ registerStoredClaudeModelCatalogs }) => registerStoredClaudeModelCatalogs()).catch(() => {});
   // Background diagnostics never hold readiness or reach the runtime host.
   void import("./loopProfilerServing").then(({ startServingLoopProfiler }) => startServingLoopProfiler(viewerLoopMonitor)).catch(() => {});
   await installServingNextRenderMonitor();
