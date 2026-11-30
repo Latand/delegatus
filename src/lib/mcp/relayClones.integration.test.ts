@@ -59,8 +59,8 @@ async function fixture(transport: Transport) {
   await symlink(outside, escaped);
   const registry = agentRegistry();
   const project = projectForCwd(temp)!;
-  const launch = async (label: string, suffix: string) => {
-    const receipt = registry.beginSpawn("codex", temp, { title: label, cwd: temp });
+  const launch = async (label: string, suffix: string, workspace?: { workspaceId: string; memberId: string }) => {
+    const receipt = registry.beginSpawn("codex", temp, { title: label, cwd: temp, ...(workspace ? { workspace } : {}) });
     const capability = registry.rotateSpawnCapabilityForReceipt(receipt.launchId);
     const sessionId = ["66666666", "7777", "4888", "8999", suffix].join("-");
     const artifactPath = path.join(temp, `${label}.jsonl`);
@@ -75,6 +75,7 @@ async function fixture(transport: Transport) {
   };
   const seat = await launch("seat", "000000000001");
   const worker = await launch("worker", "000000000002");
+  const workspaceSeat = await launch("workspace-seat", "000000000003", { workspaceId: "workspace-fixture", memberId: "member-fixture" });
   const designate = (actor: typeof seat, clientRequestId: string) => {
     beginOrchestratorSeatIntent({ project, clientRequestId, mandate: "Coordinate the project", mode: "spawn", now: AT });
     const result = completeOrchestratorSeatIntent({
@@ -140,10 +141,11 @@ async function fixture(transport: Transport) {
       : registry.conversationIdForSpawnCapabilityDigest(spawnCapabilityDigest(value)),
   });
   return {
-    viewer, wire, inside, outside, unreadable, escaped, seat, worker,
+    viewer, wire, inside, outside, unreadable, escaped, seat, worker, workspaceSeat,
     created: () => { status = "created"; },
     limit: () => { limited = true; },
     replaceSeat: () => designate(worker, "designate-fixture-successor"),
+    designateWorkspaceSeat: () => designate(workspaceSeat, "designate-workspace-fixture-seat"),
     async client(capability: string) {
       const client = new Client({ name: "clone-sdk-fixture", version: "1.0.0" });
       clients.push(client);
@@ -251,6 +253,12 @@ test.each(["http", "stdio"] as const)("SDK %s enforces live seats, open request 
     });
     f.replaceSeat();
     expect(await seat(create)).toMatchObject({ ok: false, code: "relay_clones_refused" });
+    f.designateWorkspaceSeat();
+    const scoped = await fetch(new URL(COLLECTION, f.viewer.url), {
+      method: "POST", headers: { ...headers, [VIEWER_SPAWN_CAPABILITY_HEADER]: f.workspaceSeat.capability }, body: "{}",
+    });
+    expect(scoped.status).toBe(403);
+    expect(await scoped.json()).toMatchObject({ error: "relay_clones_refused" });
     expect(f.wire.map(({ method }) => method)).toEqual(["POST", "DELETE", "POST"]);
   } finally { await f.close(); }
 }, 30_000);

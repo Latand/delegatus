@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { ZodError } from "zod";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { accessKeyWithheld } from "@/lib/team";
+import { conversationWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { callerConversationId, requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
 import { matchesOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
@@ -16,6 +17,8 @@ export const RELAY_CLONE_MCP_CALLER_HEADER = "x-delegatus-mcp-clone-caller";
 /** Recheck the designated seat or registered operator root against the live registry. */
 export function relayCloneConversationAllowed(conversation: string): boolean {
   const registry = agentRegistry();
+  // The pairing is installation-wide. Match the MCP workspace fence for member-bound conversations.
+  if (conversationWorkspacePrincipal(id => registry.conversation(id as `conversation_${string}`), conversation)) return false;
   if (isCurrentOperatorSeat(conversation, registry)) return true;
   const current = registry.conversationAuthorityFacts(conversation);
   if (!current?.hasGeneration || current.superseded) return false;

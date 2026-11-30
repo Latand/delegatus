@@ -155,7 +155,7 @@ test("keeps a failed setup through a reread and resumes its unfinished route ste
   try {
     pair(server.origin);
     await createCloneRequest("celestia", { name: "Night Owl" });
-    const failed = { status: "created", reason: "photo_failed", setup: { failed: "route", code: "route_refused" } };
+    const failed = { status: "created", reason: "photo_failed", setup: { failed: "route", code: "route_refused" } } as const;
     expect(await checkCloneRequest("celestia", "draft")).toMatchObject(failed);
     expect(stored().cloneCreated?.setup).toEqual(failed.setup);
     expect(await refused(createCloneRequest("celestia", {}))).toMatchObject({ code: "clone_setup_pending" });

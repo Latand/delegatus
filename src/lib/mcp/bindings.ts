@@ -9830,7 +9830,6 @@ export function viewerMcpBindings(
       return send("/api/external-relay/trusted-requesters/proposal", operation, callerCapabilityHeaders(), context);
     },
     relay_clones: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => relayClones(args, controlDependencies, context), {
-      receiptIdentity: relayClonesIdentity,
       authorizeReceipt: (_args: McpToolArgs, context?: McpToolCallContext) => {
         const identity = relayClonesIdentity();
         return () => {
