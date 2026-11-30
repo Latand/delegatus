@@ -353,7 +353,7 @@ test("service-verified owner on guest delivery gets a request-local seat handoff
         expect(input.mcpServers).toContain("viewer");
         return { status: 202, body: { conversationId: "conversation_verified_guest_owner" } };
       },
-      observe: async () => ({ state: "ended", finalText: relayReply("Sent to the project-b orchestrator.") }),
+      observe: async () => ({ state: "ended", finalText: relayReply("I can only reply here.") }),
       stop: async () => {}, pollMs: 1,
     } });
     expect(launches).toBe(1);
@@ -384,7 +384,7 @@ test("service-verified owner on guest delivery gets a request-local seat handoff
     expect(launchPrompt).not.toContain("PRIVATE_GUEST_MEMORY");
     expect(readConversations()).toEqual([]);
     expect(result).toMatchObject({ outcome: "answered", answer: {
-      action: "reply", text: "Sent to the project-b orchestrator.", reply_to: null,
+      action: "reply", text: "The handoff attempt ended without a receipt from Delegatus.", reply_to: null,
     } });
   } finally { await server.close(); }
 }, 30_000);
@@ -448,6 +448,8 @@ test("summarizing a quoted project discussion on guest delivery never launches t
         cloudCalls++;
         expect(input.prompt).toContain(trigger.text);
         expect(input.prompt).toContain(request.input.instructions!);
+        expect(input.prompt).toContain("Delegatus has a separate relay route");
+        expect(input.prompt).toContain("the routing step did not select a project handoff");
         return JSON.stringify({ action: "reply", text: "Here is the summary.", reply_to: null });
       },
       ownerPorts: { launch: async () => { localLaunches++; return { status: 202, body: { conversationId: "conversation_unexpected_owner" } }; },
@@ -483,6 +485,8 @@ test("guest delivery cannot enter owner tier when the triggering author mismatch
 test("an ordinary guest requester receives no owner-tier handoff", async () => {
   const request = guest();
   setGuestRequester(request, false);
+  request.input.request_text = "Forward this to Delegatus.";
+  request.input.conversation.find(message => message.id === request.input.respond_to)!.text = request.input.request_text;
   const command = path.join(root, "non-owner-guest-agent");
   fs.writeFileSync(command, `#!${process.execPath}
 await Bun.stdin.text();
