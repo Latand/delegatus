@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { statePath } from "@/lib/configDir";
-import { registerClaudeModelCatalog, type ClaudeDiscoveredModel } from "./models";
+import { modelDisplayName, registerClaudeModelCatalog, type ClaudeDiscoveredModel } from "./models";
 
 /**
  * The Claude models each account may run, as the installed Claude Code reports
@@ -58,11 +58,16 @@ export function claudeModelsFromInitialize(models: unknown): ClaudeDiscoveredMod
     const item = record(raw);
     const id = text(item?.value, 128);
     if (!id || id === "default" || !MODEL_ID.test(id) || rows.has(id)) continue;
-    /* The description leads with the release ("Opus 5.5 · Best for …"), the
-       display name is the family ("Opus"). */
-    const release = text(item?.description, 400).split(" · ")[0]?.trim() ?? "";
-    const name = release && release.length <= 40 ? release : text(item?.displayName, 40) || id;
+    /* The name of the release the row runs. The `/model` menu's description
+       leads with it ("Opus 5.5 · Best for …"); a launch's answer describes the
+       row by its use alone ("For complex work and everyday tasks"), so the
+       resolved release id names it then. The display name is the family. */
     const resolved = text(item?.resolvedModel, 128);
+    const release = text(item?.description, 400).split(" · ")[0]?.trim() ?? "";
+    const named = /^(?:Claude\s+)?[A-Z][a-z]+ \d+(?:\.\d+)?$/.test(release) ? release.replace(/^Claude\s+/, "") : "";
+    const releaseId = resolved.replace(/-20\d{6}$/, "");
+    const fromRelease = releaseId && modelDisplayName("claude", releaseId) !== releaseId ? modelDisplayName("claude", releaseId) : "";
+    const name = named || fromRelease || text(item?.displayName, 40) || id;
     rows.set(id, { id, label: /\[1m\]$/i.test(id) ? `${name} (1M)` : name, shortLabel: name, ...(resolved && MODEL_ID.test(resolved) ? { resolved } : {}) });
   }
   return [...rows.values()];
@@ -111,14 +116,21 @@ export function registerStoredClaudeModelCatalogs(): void {
   registerClaudeModelCatalog(unionOf(readStore()));
 }
 
+/* Claude Code answers `initialize` differently in the two places it is asked:
+   the bare probe gets its `/model` menu, a launch under the Viewer's spawn
+   settings gets a longer list without the 1M rows. Each is kept on its own,
+   so neither replaces a row the other made launchable. */
+export type ClaudeCatalogSource = "probe" | "launch";
+const catalogKey = (home: string, source: ClaudeCatalogSource) => source === "launch" ? `launch:${home}` : home;
+
 /** Keep the models an `initialize` answer lists for the account at `home`.
     An answer with no usable rows changes nothing. */
-export function recordClaudeModelCatalog(home: string, models: unknown, now = new Date()): ClaudeModelCatalog | null {
+export function recordClaudeModelCatalog(home: string, models: unknown, now = new Date(), source: ClaudeCatalogSource = "probe"): ClaudeModelCatalog | null {
   const rows = claudeModelsFromInitialize(models);
   if (!rows.length) return null;
   const store = readStore();
   const catalog = { home, capturedAt: now.toISOString(), models: rows };
-  const next = { version: 1 as const, catalogs: { ...store.catalogs, [home]: catalog } };
+  const next = { version: 1 as const, catalogs: { ...store.catalogs, [catalogKey(home, source)]: catalog } };
   writeStore(next);
   registerClaudeModelCatalog(unionOf(next));
   return catalog;
@@ -127,12 +139,12 @@ export function recordClaudeModelCatalog(home: string, models: unknown, now = ne
 /** {@link recordClaudeModelCatalog} for a launch path: a failure to keep the
     list never fails the launch. */
 export function recordClaudeModelCatalogQuietly(home: string, models: unknown): void {
-  try { recordClaudeModelCatalog(home, models); }
+  try { recordClaudeModelCatalog(home, models, new Date(), "launch"); }
   catch { /* the pickers keep the last list they had */ }
 }
 
-export function storedClaudeModelCatalog(home: string): ClaudeModelCatalog | null {
-  return readStore().catalogs[home] ?? null;
+export function storedClaudeModelCatalog(home: string, source: ClaudeCatalogSource = "probe"): ClaudeModelCatalog | null {
+  return readStore().catalogs[catalogKey(home, source)] ?? null;
 }
 
 /** Where a provider account's model list waits for its launcher

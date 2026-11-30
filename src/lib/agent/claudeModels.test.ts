@@ -16,6 +16,7 @@ import {
   claudeModelsFromInitialize,
   probeClaudeModels,
   recordClaudeModelCatalog,
+  recordClaudeModelCatalogQuietly,
   registerStoredClaudeModelCatalogs,
   storedClaudeModelCatalog,
 } from "./claudeModels";
@@ -50,6 +51,29 @@ test("the initialize model list becomes picker rows named by release, without th
     { id: "sonnet", label: "Sonnet 5.5", shortLabel: "Sonnet 5.5", resolved: "claude-sonnet-5-5" },
     { id: "haiku", label: "Haiku 5.5", shortLabel: "Haiku 5.5", resolved: "claude-haiku-5-5" },
   ]);
+});
+
+/* How a launch under the Viewer's spawn settings answers (trimmed): uses, not releases, in the descriptions. */
+const LAUNCH_MODELS = [
+  { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus", description: "For complex work and everyday tasks" },
+  { value: "fable", resolvedModel: "claude-fable-5-2", displayName: "Fable", description: "For your toughest challenges" },
+  { value: "claude-haiku-4-5-20251001", resolvedModel: "claude-haiku-4-5-20251001", displayName: "Haiku", description: "Fastest for quick answers" },
+  { value: "claude-mythos-5-2", resolvedModel: "claude-mythos-5-2", displayName: "Mythos", description: "Mythos 5.2 · Research preview" },
+];
+
+test("a launch's answer names each row by the release it runs, not by its use", () => {
+  expect(claudeModelsFromInitialize(LAUNCH_MODELS).map((row) => row.label)).toEqual(["Opus 5.5", "Fable 5.2", "Haiku 4.5", "Mythos 5.2"]);
+});
+
+test("a launch's list is kept beside the menu's list: neither removes a row the other made launchable", () => {
+  recordClaudeModelCatalog("/srv/accounts/main", INITIALIZE_MODELS);
+  recordClaudeModelCatalogQuietly("/srv/accounts/main", LAUNCH_MODELS);
+  expect(storedClaudeModelCatalog("/srv/accounts/main")?.models.map((row) => row.id)).toEqual(["opus", "claude-fable-5-2[1m]", "sonnet", "haiku"]);
+  expect(storedClaudeModelCatalog("/srv/accounts/main", "launch")?.models.map((row) => row.id)).toEqual(["opus", "fable", "claude-haiku-4-5-20251001", "claude-mythos-5-2"]);
+  expect(validateLaunchModel("claude", "claude-fable-5-2[1m]")).toEqual({ model: "claude-fable-5-2[1m]" });
+  expect(validateLaunchModel("claude", "claude-mythos-5-2")).toEqual({ model: "claude-mythos-5-2" });
+  const merged = mergeClaudeModelLists(storedClaudeModelCatalog("/srv/accounts/main")!.models, storedClaudeModelCatalog("/srv/accounts/main", "launch")!.models);
+  expect(merged.map((row) => row.id)).toEqual(["opus", "claude-fable-5-2[1m]", "sonnet", "haiku", "claude-mythos-5-2", "fable", "claude-haiku-4-5-20251001"]);
 });
 
 test("unsafe, duplicate and malformed rows are dropped, and a missing description falls back to the display name", () => {

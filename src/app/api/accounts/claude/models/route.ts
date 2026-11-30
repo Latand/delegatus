@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { activeClaudeAccountId, claudeManagedEnvironment, listClaudeAccounts, listSavedClaudeProviderModels } from "@/lib/accounts/claude";
 import { readClaudeCredentials } from "@/lib/accounts/claudeCredentials";
 import { subscriptionApiConsent } from "@/lib/accounts/subscriptionApiConsent";
-import { claudeApiModelsFor, claudeModelCatalogFor, claudeProviderCatalogFor, mergeClaudeModelLists, registerStoredClaudeModelCatalogs } from "@/lib/agent/claudeModels";
+import { claudeApiModelsFor, claudeModelCatalogFor, claudeProviderCatalogFor, mergeClaudeModelLists, registerStoredClaudeModelCatalogs, storedClaudeModelCatalog } from "@/lib/agent/claudeModels";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -39,6 +39,7 @@ export async function GET(request: NextRequest) {
     accountId: account.id,
     provider: false,
     capturedAt: catalog?.capturedAt ?? null,
-    models: mergeClaudeModelLists(catalog?.models ?? [], api?.models ?? []),
+    /* The `/model` menu first, then what launches reported beyond it, then Anthropic's list. */
+    models: mergeClaudeModelLists(mergeClaudeModelLists(catalog?.models ?? [], storedClaudeModelCatalog(account.home, "launch")?.models ?? []), api?.models ?? []),
   });
 }
