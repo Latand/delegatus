@@ -1,7 +1,8 @@
 /**
  * The seat's side of a link proposal: the one decision form the operator
- * answers by confirming on the other install, and the word back to the seat
- * once it ends (docs/design/linked-installs.md M.14).
+ * answers, by confirming on the other install and, where this install owes an
+ * answer of its own, on the form, and the word back to the seat once it ends
+ * (docs/design/linked-installs.md M.14).
  */
 import { currentSeat } from "@/lib/orchestrator/seatChannel";
 import { operatorLocale } from "@/lib/operator/settings";
@@ -15,30 +16,47 @@ import { existingTeamStore } from "@/lib/team/store";
 
 import { setProposalForm, proposalView, type LinkProposal, type ProposalSeatPorts, type ProposalView } from "./linkProposals";
 import { readSelf } from "./self";
+import { readPeers } from "./state";
 
 export const LINK_QUESTION = "link-installs";
 const clip = (value: string, length: number) => value.length > length ? `${value.slice(0, length - 1)}…` : value;
 
-/** The form: its one link opens the confirmation on the other install. A team
-    install also needs its owner's answer here (`proposalSeatPorts.held`). */
-export function linkProposalForm(view: ProposalView, here: string, language: "en" | "uk", ownerAnswers = false): PublishPrototypeInput {
+/** Who has to answer the form here before this install connects to `url`: on a
+    team install its owner, on a solo install the operator when no link record,
+    in any state, names that address. Null when nobody has to. */
+export function answerOwedHere(url: string): "owner" | "operator" | null {
+  if (teamMode() === "team") return "owner";
+  return readPeers().peers.some((peer) => peer.url === url) ? null : "operator";
+}
+
+/** The form: its one link opens the confirmation on the other install. `owed`
+    names the answer this install also needs here (`proposalSeatPorts.held`).
+    For an address with no link record the recommended option is the refusal, so
+    only choosing to allow it approves. */
+export function linkProposalForm(view: ProposalView, here: string, language: "en" | "uk", owed: ReturnType<typeof answerOwedHere> = null): PublishPrototypeInput {
   const uk = language === "uk";
   const machine = clip(here, 40), host = clip(view.host, 60);
   const projects = view.projects.length ? clip(view.projects.join(", "), 60) : "";
-  const owner = !ownerAnswers ? "" : uk
-    ? " Потім власник цієї інсталяції відповідає тут: без цього вона не під’єднається."
-    : " Then the owner of this install answers here: it connects only after that.";
+  const shared = !projects ? "" : uk ? ` і поділитися: ${projects}` : ` and share ${projects}`;
+  const confirm = uk
+    ? ` Підтвердьте на тій машині за посиланням; там буде код ${view.match}.`
+    : ` Confirm on that machine through the link; it shows the code ${view.match}.`;
+  const rest = owed === "operator" ? uk
+    ? ` Зв’язку з цією адресою ще не записано: дозвольте тут і підтвердьте там (код ${view.match}).`
+    : ` No link to it is on record: allow it here and confirm there (code ${view.match}).`
+    : owed !== "owner" ? confirm : confirm + (uk
+      ? " Потім власник цієї інсталяції відповідає тут: без цього вона не під’єднається."
+      : " Then the owner of this install answers here: it connects only after that.");
+  const local = owed === "operator";
   return {
     clientRequestId: `link-proposal:${view.id}`,
     title: uk ? "Пов’язати інсталяції" : "Link installs",
     questions: [{
       id: LINK_QUESTION, skippable: false,
-      text: uk
-        ? `Пов’язати ${machine} з ${host}${projects ? ` і поділитися: ${projects}` : ""}? Підтвердьте на тій машині за посиланням; там буде код ${view.match}.${owner}`
-        : `Link ${machine} with ${host}${projects ? ` and share ${projects}` : ""}? Confirm on that machine through the link; it shows the code ${view.match}.${owner}`,
+      text: uk ? `Пов’язати ${machine} з ${host}${shared}?${rest}` : `Link ${machine} with ${host}${shared}?${rest}`,
       options: [
-        { label: uk ? "Підтверджу на тій сторінці" : "I confirm on that page", recommended: true },
-        { label: uk ? "Не пов’язувати" : "Do not link" },
+        { label: local ? uk ? "Дозволити; підтверджу на тій сторінці" : "Allow; I confirm on that page" : uk ? "Підтверджу на тій сторінці" : "I confirm on that page", ...(local ? {} : { recommended: true }) },
+        { label: uk ? "Не пов’язувати" : "Do not link", ...(local ? { recommended: true } : {}) },
       ],
       links: [{ href: view.confirmUrl!, label: uk ? `Відкрити підтвердження на ${view.host}` : `Open the confirmation on ${view.host}` }],
     }],
@@ -49,7 +67,7 @@ export function linkProposalForm(view: ProposalView, here: string, language: "en
 export async function publishLinkProposalForm(proposal: LinkProposal, authorize: () => void): Promise<string> {
   if (proposal.source.kind !== "seat") throw new Error("only a seat's proposal has a form");
   const view = proposalView(proposal);
-  const form = linkProposalForm(view, readSelf()?.label ?? "", operatorLocale() ?? "en", teamMode() === "team");
+  const form = linkProposalForm(view, readSelf()?.label ?? "", operatorLocale() ?? "en", answerOwedHere(proposal.url));
   const round = await publishPrototype(form, null, { conversationId: proposal.source.conversationId }, proposal.source.project, undefined, authorize,
     new Set([view.confirmUrl!]));
   setProposalForm(proposal.id, round.id);
@@ -82,14 +100,20 @@ export const proposalSeatPorts: ProposalSeatPorts = {
   },
   /* Connecting with a pair code is the owner's action on a team install, so
      there a seat's proposal waits for an owner to choose the link on its form.
-     A solo install has one operator, whose confirmation on the other side is
-     the whole consent. */
+     On a solo install an address with no link record waits for the operator to
+     allow it on that form: a seat steered to a stranger's address would
+     otherwise link as soon as the stranger confirmed. An agent's answer, a
+     skip and an answer in the operator's own words allow nothing. */
   held(proposal) {
-    if (teamMode() !== "team") return false;
+    const owed = answerOwedHere(proposal.url);
+    if (!owed) return false;
     const decision = formDecision(proposal);
-    const by = decision?.decidedBy;
+    if (!decision || !chose(decision, 0)) return true;
+    const by = decision.decidedBy;
+    if (owed === "operator") return !(by?.kind === "operator" && !decision.skipped && !decision.rejected
+      && !decision.answers?.some((answer) => answer.other || answer.customText));
     const member = by?.kind === "member" ? existingTeamStore()?.member(by.memberId) : null;
-    return !(decision && member?.role === "owner" && member.status === "active" && chose(decision, 0));
+    return !(member?.role === "owner" && member.status === "active");
   },
   async settled(proposal) {
     if (proposal.source.kind !== "seat") return true;
