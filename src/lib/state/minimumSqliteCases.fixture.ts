@@ -508,20 +508,20 @@ test("a v1 deployment cursor requires pagination restart after SQLite 3.39 index
       .run(JSON.stringify({ deploymentId: "deployment-c", createdAt: "2026-10-11T04:58:00.999Z", updatedAt: "2026-10-11T04:58:00.999Z" }));
     const oldOrder = `COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
       CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000)`;
-    const oldFirstPage = db.query<{ id: string; started_at: number }, []>(`SELECT id, ${oldOrder} AS started_at FROM entities
-      INDEXED BY deployment_list_started WHERE kind='deployment' ORDER BY started_at DESC, id DESC LIMIT 1`).all();
+    const oldFirstPage = db.query(`SELECT id, ${oldOrder} AS started_at FROM entities
+      INDEXED BY deployment_list_started WHERE kind='deployment' ORDER BY started_at DESC, id DESC LIMIT 1`).all() as Array<{ id: string; started_at: number }>;
     expect(oldFirstPage.map(row => row.id)).toEqual(["deployment-z"]);
-    const oldContinuation = db.query<{ id: string }, [number, number, string]>(`SELECT id FROM entities INDEXED BY deployment_list_started
+    const oldContinuation = db.query(`SELECT id FROM entities INDEXED BY deployment_list_started
       WHERE kind='deployment' AND (${oldOrder} < ? OR (${oldOrder} = ? AND id < ?))
-      ORDER BY ${oldOrder} DESC, id DESC LIMIT 1`).get(oldFirstPage[0]!.started_at, oldFirstPage[0]!.started_at, oldFirstPage[0]!.id);
+      ORDER BY ${oldOrder} DESC, id DESC LIMIT 1`).get(oldFirstPage[0]!.started_at, oldFirstPage[0]!.started_at, oldFirstPage[0]!.id) as { id: string } | null;
     expect(oldContinuation?.id).toBe("deployment-a");
   } finally { db.close(); }
   const firstPageKey: number = (() => {
     const old = new sqlite.Database(filename, { readonly: true });
     try {
-      return Number(old.query<{ started_at: number }, []>(`SELECT COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
+      return Number((old.query(`SELECT COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
         CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000) AS started_at
-        FROM entities INDEXED BY deployment_list_started WHERE kind='deployment' AND id='deployment-z'`).get()!.started_at);
+        FROM entities INDEXED BY deployment_list_started WHERE kind='deployment' AND id='deployment-z'`).get() as { started_at: number }).started_at);
     } finally { old.close(); }
   })();
   const oldCursor = Buffer.from(JSON.stringify([1, firstPageKey, "deployment-z"])).toString("base64url");
