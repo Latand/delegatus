@@ -7,7 +7,7 @@ import { linkedPeer } from "@/lib/links/linked";
 import { readSelf } from "@/lib/links/self";
 import { sharedProjects, usedGrant } from "@/lib/links/state";
 import { unauthorizedPeer } from "@/lib/links/peerResponse";
-import { linkStoreBusy, linkStoreStep, SYNC_BODY_BYTES, syncCause } from "@/lib/links/syncFailure";
+import { linkStoreBusy, linkStoreStep, SYNC_BODY_BYTES, SYNC_LIMIT_HEADER, syncCause, syncDetail } from "@/lib/links/syncFailure";
 import { claimLinkRequest, createLinkRequest } from "@/lib/links/linkRequests";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
@@ -42,6 +42,13 @@ async function json(req: NextRequest): Promise<unknown> {
 function served(grant: Parameters<typeof markGrantSync>[0], error: string | null, detail?: string): void {
   if (error) console.warn(`[linked boards] sync serve failed: ${error}${detail ? ` (${detail})` : ""}`);
   markGrantSync(grant, error, detail ?? null);
+}
+/** A page that failed a check, with the check's name for the caller. */
+function refusedPage(limit: string): NextResponse {
+  const response = answer({ error: "malformed" }, 400);
+  const name = syncDetail(limit);
+  if (name) response.headers.set(SYNC_LIMIT_HEADER, name);
+  return response;
 }
 
 export async function POST(req: NextRequest, context: Context): Promise<NextResponse> {
@@ -80,7 +87,7 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
     // gets the same 401 as any stranger and writes nothing.
     const current = authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync");
     if (current?.id !== grant.id) return unauthorized();
-    if (refusal) { served(current, "malformed", refusal); return answer({ error: "malformed", limit: refusal }, 400); }
+    if (refusal) { served(current, "malformed", refusal); return refusedPage(refusal); }
     try {
       const result = await incomingSync(current, input);
       if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
@@ -123,11 +130,8 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
         }
       }
       if (result.status === 200) served(current, null);
-      else {
-        const body = result.body as { error?: string; limit?: string };
-        served(current, body.error ?? "unavailable", body.limit);
-      }
-      return answer(result.body, result.status);
+      else served(current, (result.body as { error?: string }).error ?? "unavailable", result.limit);
+      return result.limit ? refusedPage(result.limit) : answer(result.body, result.status);
     } catch (error) {
       if (error instanceof SeatMessageRefusal) { served(current, error.code); return answer({ error: error.code }, error.code === "quota" ? 429 : 400); }
       // A writer that outlasted the wait is the caller's to try again; anything

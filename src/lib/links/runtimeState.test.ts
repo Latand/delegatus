@@ -18,6 +18,7 @@ test("scheduler and API bundles share freshness, cursors and per-link serializat
   const shared = [{ key: project, name: "widget" }];
   const sharedHash = createHash("sha256").update(JSON.stringify(shared)).digest("hex").slice(0, 8);
   let active = 0, maximum = 0, calls = 0, fail = false, malformed = false;
+  let refusal: string | null = null;
   let release!: () => void;
   let entered!: () => void;
   let shutdownTaskPageWorker: (() => Promise<void>) | undefined;
@@ -31,7 +32,8 @@ test("scheduler and API bundles share freshness, cursors and per-link serializat
     if (++calls === 1) { entered(); await held; }
     await new Promise((resolve) => setTimeout(resolve, 10));
     res.setHeader("content-type", "application/json");
-    if (fail) { res.writeHead(429); res.end(JSON.stringify({ error: "quota" })); }
+    if (refusal) { res.writeHead(400, { "x-delegatus-limit": refusal }); res.end(JSON.stringify({ error: "malformed" })); }
+    else if (fail) { res.writeHead(429); res.end(JSON.stringify({ error: "quota" })); }
     else res.end(JSON.stringify({ v: 1, store, s: sharedHash, ...(wire.have !== sharedHash ? { shared, index: 0, total: 1 } : {}),
       tasks: { cursor: malformed ? "invalid" : [0], ...(wire.tasks?.scan ? { scan: null, at: [0] } : {}) },
       ...(wire.push ? { ack: { push: wire.push.through ?? wire.push.scan } } : {}),
@@ -97,6 +99,14 @@ test("scheduler and API bundles share freshness, cursors and per-link serializat
     const invalid = await api.peersGET(new NextRequest("http://localhost/api/links/peers", { headers: { host: "localhost" } })).json();
     expect(invalid.peers[0]).toMatchObject({ error: "malformed", detail: "task-cursor" });
     malformed = false;
+    // The other install refused a page: the link says the check its header names, and repeats nothing that is no plain name.
+    for (const [sent, said] of [["task-rows", "task-rows"], ["<b>not a name</b>", "peer-refusal"]] as const) {
+      refusal = sent;
+      await expect(api.syncPeer(peer)).rejects.toThrow("malformed");
+      const told = await api.peersGET(new NextRequest("http://localhost/api/links/peers", { headers: { host: "localhost" } })).json();
+      expect(told.peers[0]).toMatchObject({ error: "malformed", detail: said });
+    }
+    refusal = null;
     fail = true;
     await expect(scheduler.syncPeer(peer)).rejects.toThrow("quota");
     const failed = await api.peersGET(new NextRequest("http://localhost/api/links/peers", { headers: { host: "localhost" } })).json();

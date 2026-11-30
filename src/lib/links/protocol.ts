@@ -195,9 +195,9 @@ export function removePeer(id: string): Link | undefined {
 export const sharedDigest = (projects: SharedProject[]) => sha(JSON.stringify(projects)).slice(0, 8);
 const partialShared = sharedLinkState("protocol.partialShared", () => new Map<string, { hash: string; total: number; rows: SharedProject[]; at: number }>());
 
-export async function incomingSync(grant: Grant, input: unknown): Promise<{ status: number; body: object; agreed?: boolean }> {
+export async function incomingSync(grant: Grant, input: unknown): Promise<{ status: number; body: object; agreed?: boolean; limit?: string }> {
   // Every refusal names the limit or field it failed, for the caller's message.
-  const malformed = (limit: string) => ({ status: 400, body: { error: "malformed", limit } });
+  const malformed = (limit: string) => ({ status: 400, body: { error: "malformed" }, limit });
   const changed = { status: 409, body: { error: "sharing-changed" } };
   if (partialShared.size) for (const [id, pending] of partialShared) if (Date.now() - pending.at > 600_000) partialShared.delete(id);
   if (!input || typeof input !== "object" || (input as Record<string, unknown>).v !== 1) return malformed("version");

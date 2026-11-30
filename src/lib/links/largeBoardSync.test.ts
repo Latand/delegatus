@@ -5,11 +5,13 @@
  * again (docs/design/linked-installs.md M.13). Both installs are their own
  * process on port 0, started and stopped by this file.
  */
+import fs from "node:fs";
+import path from "node:path";
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { createLinkTestInstalls, type Captured } from "./testInstalls";
 
 const fixtures = createLinkTestInstalls();
-const { key, install, request, link, tasksOf, captured, patchOn, seedTranscript } = fixtures;
+const { root, key, install, request, link, tasksOf, captured, patchOn, seedTranscript } = fixtures;
 afterEach(fixtures.stopAll);
 afterAll(fixtures.cleanup);
 
@@ -94,6 +96,26 @@ test("a work-sized board on a busy store reaches the other install whole, each t
   expect(lanes).toHaveLength(75);
   expect(await peerRow(a)).toMatchObject({ state: "active", error: null });
 }, 240_000);
+
+test("a refused page keeps the body every release sends and names the failed check beside it, on both sides", async () => {
+  const a = await install("limit-A");
+  const b = await install("limit-B");
+  const peerId = await link(a, b, { projects: [key] }, b, false);
+  const peer = JSON.parse(fs.readFileSync(path.join(root, "limit-A", "links/peers.json"), "utf8")).peers[0] as { token: string; grantId: string };
+  const refused = async (body: string) => {
+    const answer = await fetch(`${b}/api/peer/v1/boards/sync`, { method: "POST", body,
+      headers: { "content-type": "application/json", "x-delegatus-peer": `${peer.grantId}.${peer.token}` } });
+    return [answer.status, await answer.json(), answer.headers.get("x-delegatus-limit"), (await grantRow(b)).detail];
+  };
+  // One refusal of the body itself and one of what it holds.
+  expect(await refused(" ".repeat(1_048_577))).toEqual([400, { error: "malformed" }, "request-bytes", "request-bytes"]);
+  expect(await refused("{}")).toEqual([400, { error: "malformed" }, "version", "version"]);
+  // An answer over the cap is refused by the caller, which names it too.
+  await request(b, "/test/pad-answer?to=1048577");
+  const answer = await request(a, `/api/links/peers/${peerId}`, "POST");
+  expect([answer.status, answer.body.error, answer.body.detail]).toEqual([409, "malformed", "reply-bytes"]);
+  expect(await peerRow(a)).toMatchObject({ state: "failing", error: "malformed", detail: "reply-bytes" });
+}, 60_000);
 
 test("a store that stays busy past the wait is reported as busy on both sides, and the next sync recovers", async () => {
   const a = await install("busy-A");

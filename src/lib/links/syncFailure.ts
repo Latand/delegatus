@@ -10,6 +10,9 @@ import { PrivacyWorkError, privacyFailureOf } from "@/lib/memory/privacyFailure"
 
 /** The most bytes one `boards/sync` request or answer may hold, on both sides. */
 export const SYNC_BODY_BYTES = 1_048_576;
+/** A refused page answers the body every release sends, `{"error":"malformed"}`;
+    the limit or field it failed travels in this response header. */
+export const SYNC_LIMIT_HEADER = "x-delegatus-limit";
 /** How long one store write of a sync waits for another writer. */
 export const LINK_STORE_WAIT_MS = 10_000;
 let storeWaitMs = LINK_STORE_WAIT_MS;

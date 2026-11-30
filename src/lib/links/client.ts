@@ -16,7 +16,7 @@ import { TASK_WIRE_VERSION } from "./taskWire";
 import { acceptAgents, agentCursors, agentPart, decodeCursor, dropAgents, encodeCursor } from "./agentFeed";
 
 import { acceptSeatMessages, drainSeatMessages, messagesPending, seatMessagesPart, validSeatMessagePart, SeatMessageRefusal, type SeatMessagePart } from "./seatMessages";
-import { linkStoreBusy, linkStoreStep, SYNC_BODY_BYTES, syncCause, syncDetail } from "./syncFailure";
+import { linkStoreBusy, linkStoreStep, SYNC_BODY_BYTES, SYNC_LIMIT_HEADER, syncCause, syncDetail } from "./syncFailure";
 
 /** `detail` names the limit, field or cause behind `code`. */
 export class LinkError extends Error { constructor(readonly code: string, readonly detail?: string) { super(code); } }
@@ -58,7 +58,8 @@ export async function peerTarget(input: string, scope: "board:sync" = "board:syn
   return { url, address: addresses[0]! };
 }
 
-export async function call(target: Target, route: string, method: "GET" | "POST" | "DELETE", body?: object, headers: Record<string, string> = {}, hostOverride?: string, timeout = 5000): Promise<{ status: number; body: Record<string, unknown>; bytesRead: number; bytesWritten: number }> {
+/** `limit` is the check a refused page failed, when the other install names it. */
+export async function call(target: Target, route: string, method: "GET" | "POST" | "DELETE", body?: object, headers: Record<string, string> = {}, hostOverride?: string, timeout = 5000): Promise<{ status: number; body: Record<string, unknown>; limit?: string; bytesRead: number; bytesWritten: number }> {
   const encoded = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
   if (encoded && encoded.length > SYNC_BODY_BYTES) throw new LinkError("malformed", "request-bytes");
   const lost = (error: Error) => error instanceof LinkError ? error : new LinkError("unreachable");
@@ -74,7 +75,7 @@ export async function call(target: Target, route: string, method: "GET" | "POST"
       response.on("data", (chunk: Buffer) => { size += chunk.length; if (size > SYNC_BODY_BYTES) { response.destroy(new LinkError("malformed", "reply-bytes")); return; } chunks.push(chunk); });
       response.on("end", () => {
         if (!response.complete) { reject(new LinkError("unreachable")); return; }
-        try { resolve({ status: response.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), bytesRead: response.socket?.bytesRead ?? 0, bytesWritten: response.socket?.bytesWritten ?? 0 }); }
+        try { resolve({ status: response.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), limit: syncDetail(response.headers[SYNC_LIMIT_HEADER]), bytesRead: response.socket?.bytesRead ?? 0, bytesWritten: response.socket?.bytesWritten ?? 0 }); }
         catch { reject(new LinkError("not-delegatus")); }
       });
       response.on("error", error => reject(lost(error)));
@@ -251,7 +252,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       if (answer.status === 429 && answer.body.error === "quota") throw new LinkError("quota");
       if (answer.status === 409 && answer.body.error === "clock") throw new LinkError("clock");
       // An install that names no limit predates the naming.
-      if (answer.status === 400 && answer.body.error === "malformed") throw new LinkError("malformed", syncDetail(answer.body.limit) ?? "peer-refusal");
+      if (answer.status === 400 && answer.body.error === "malformed") throw new LinkError("malformed", answer.limit ?? "peer-refusal");
       if ((answer.status === 503 && answer.body.error === "busy") || (answer.status === 409 && answer.body.error === "sharing-changed")) {
         // Nothing was acknowledged, so the next call carries the same cursors.
         if (retries >= SYNC_RETRY_DELAYS_MS.length) throw new LinkError(answer.body.error as string);

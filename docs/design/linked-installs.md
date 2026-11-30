@@ -2556,6 +2556,11 @@ take yet made the caller repeat the whole exchange until its 1 000-call bound.
 | `peer-failed` / `local-failed` | any other failure, there or here | a fixed cause: `worker-timeout`, `disk-full`, `internal`, … |
 | `sharing-changed` | the shared lists kept changing | none |
 
+A receiver that refuses a page answers the body every release sends,
+`400 {"error":"malformed"}`, and names the failed check in the
+`x-delegatus-limit` response header. A caller reads the header; without it, or
+when it is no plain name, the detail reads `peer-refusal`.
+
 The log line is `[linked boards] sync failed: <code> (<detail>)` on the caller
 and `[linked boards] sync serve failed: <code> (<detail>)` on the receiver. No
 detail holds a message, a path or row text.
