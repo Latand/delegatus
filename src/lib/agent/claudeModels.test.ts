@@ -137,11 +137,14 @@ function providerHome(): string {
 
 test("a provider account's endpoint models are offered with its configured models first and handed to its launcher", () => {
   const home = providerHome();
-  const catalog = recordClaudeProviderModels(home, PROVIDER, ["model-other", "model-large", "bad\nid"]);
-  expect(catalog.models.map((model) => model.id)).toEqual(["model-large", "model-small", "model-other"]);
+  const catalog = recordClaudeProviderModels(home, PROVIDER, ["model-other", "model-large", "bad\nid", "vendor/model:free"]);
+  expect(catalog.models.map((model) => model.id)).toEqual(["model-large", "model-small", "model-other", "vendor/model:free"]);
+  /* The stored list reads back whole, provider spellings included. */
+  expect(storedClaudeModelCatalog(home)?.models.map((model) => model.id)).toEqual(["model-large", "model-small", "model-other", "vendor/model:free"]);
+  expect(claudeProviderLaunchModel(home, PROVIDER, "vendor/model:free")).toBe("vendor/model:free");
   expect(catalog.provider).toBe(true);
   const file = path.join(home, PROVIDER_MODELS_FILE);
-  expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(["model-large", "model-small", "model-other"]);
+  expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(["model-large", "model-small", "model-other", "vendor/model:free"]);
   expect(fs.statSync(file).mode & 0o777).toBe(0o600);
   expect(validateLaunchModel("claude", "model-other")).toEqual({ model: "model-other" });
 });

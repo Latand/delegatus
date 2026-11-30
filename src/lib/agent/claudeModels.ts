@@ -34,6 +34,12 @@ const PROBE_TIMEOUT_MS = 20_000;
    and the 1M-context form (`claude-fable-5-2[1m]`). */
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,119}(?:\[1m\])?$/i;
 
+/* A provider model id as the account form admits one: printable, untrimmed
+   whitespace-free, at most 128 characters, no backslash. */
+function providerModelId(id: string): boolean {
+  return id.length > 0 && id.length <= 128 && id.trim() === id && !/[\u0000-\u001f\u007f\\]/.test(id);
+}
+
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
@@ -69,9 +75,11 @@ function readStore(): StoredCatalogs {
     for (const [home, raw] of Object.entries(value.catalogs as Record<string, unknown>)) {
       const item = record(raw);
       if (!item || typeof item.capturedAt !== "string" || !Array.isArray(item.models)) continue;
+      /* A provider endpoint names its models its own way (`vendor/model:tag`). */
+      const valid = item.provider === true ? providerModelId : (id: string) => MODEL_ID.test(id);
       const models = (item.models as unknown[]).flatMap((model): ClaudeDiscoveredModel[] => {
         const row = record(model);
-        return row && typeof row.id === "string" && MODEL_ID.test(row.id) && typeof row.label === "string" && typeof row.shortLabel === "string"
+        return row && typeof row.id === "string" && valid(row.id) && typeof row.label === "string" && typeof row.shortLabel === "string"
           ? [{ id: row.id, label: row.label, shortLabel: row.shortLabel }] : [];
       });
       if (models.length) catalogs[home] = { home, capturedAt: item.capturedAt, models, ...(item.provider === true ? { provider: true as const } : {}) };
@@ -136,8 +144,7 @@ type ProviderModelConfig = { model: string; smallFastModel: string | null };
     first. They are offered in the pickers for that account and launch as
     themselves. */
 export function recordClaudeProviderModels(home: string, config: ProviderModelConfig, ids: readonly string[], now = new Date()): ClaudeModelCatalog {
-  const ordered = [...new Set([config.model, ...(config.smallFastModel ? [config.smallFastModel] : []), ...ids])]
-    .filter((id) => id.length <= 128 && !/[\u0000-\u001f\u007f\\]/.test(id) && id.trim() === id && id.length > 0);
+  const ordered = [...new Set([config.model, ...(config.smallFastModel ? [config.smallFastModel] : []), ...ids])].filter(providerModelId);
   const catalog: ClaudeModelCatalog = { home, capturedAt: now.toISOString(), provider: true, models: ordered.map((id) => ({ id, label: id, shortLabel: id })) };
   const target = path.join(home, PROVIDER_MODELS_FILE);
   const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
