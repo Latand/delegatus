@@ -211,9 +211,10 @@ test("stable Viewer proxy answers while a large deployment index migration runs"
     .run("deployment-z", JSON.stringify(deployment("deployment-z", "2026-10-11T04:58:01.000Z")));
   db.exec("DROP INDEX deployment_list_started");
   db.exec("CREATE INDEX deployment_list_started ON entities(CAST(round(unixepoch(json_extract(state_json, '$.createdAt'), 'subsec') * 1000) AS INTEGER) DESC, id DESC) WHERE kind='deployment'");
-  const large = "synthetic journal payload ".repeat(38_000);
+  const large = "synthetic journal payload ".repeat(380_000);
   const insert = db.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('session',?,1,?,2,2)");
   for (let index = 0; index < 32; index++) insert.run(`large-${index}`, JSON.stringify({ data: large }));
+  expect(fs.statSync(filename).size).toBeGreaterThan(250 * 1024 * 1024);
   journal.close();
 
   const upstream = http.createServer((_request, response) => { response.writeHead(200); response.end("viewer-ready"); });

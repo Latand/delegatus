@@ -499,14 +499,35 @@ test("a v1 deployment cursor requires pagination restart after SQLite 3.39 index
   seed(filename, "journal-julianday", pipeline("fixture"));
   const db = new sqlite.Database(filename);
   try {
+    db.exec("DROP INDEX deployment_list_started");
+    db.exec(`CREATE INDEX deployment_list_started ON entities(
+      COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
+        CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000) DESC, id DESC)
+      WHERE kind='deployment'`);
     db.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('deployment','deployment-c',1,?,3,1)")
       .run(JSON.stringify({ deploymentId: "deployment-c", createdAt: "2026-10-11T04:58:00.999Z", updatedAt: "2026-10-11T04:58:00.999Z" }));
+    const oldOrder = `COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
+      CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000)`;
+    const oldFirstPage = db.query<{ id: string; started_at: number }, []>(`SELECT id, ${oldOrder} AS started_at FROM entities
+      INDEXED BY deployment_list_started WHERE kind='deployment' ORDER BY started_at DESC, id DESC LIMIT 1`).all();
+    expect(oldFirstPage.map(row => row.id)).toEqual(["deployment-z"]);
+    const oldContinuation = db.query<{ id: string }, [number, number, string]>(`SELECT id FROM entities INDEXED BY deployment_list_started
+      WHERE kind='deployment' AND (${oldOrder} < ? OR (${oldOrder} = ? AND id < ?))
+      ORDER BY ${oldOrder} DESC, id DESC LIMIT 1`).get(oldFirstPage[0]!.started_at, oldFirstPage[0]!.started_at, oldFirstPage[0]!.id);
+    expect(oldContinuation?.id).toBe("deployment-a");
   } finally { db.close(); }
-  const legacyKey = -8640000000000000;
-  const oldCursor = Buffer.from(JSON.stringify([1, legacyKey, "deployment-z"])).toString("base64url");
+  const firstPageKey = (() => {
+    const old = new sqlite.Database(filename, { readonly: true });
+    try {
+      return old.query<{ started_at: number }, []>(`SELECT COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
+        CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000) AS started_at
+        FROM entities INDEXED BY deployment_list_started WHERE kind='deployment' AND id='deployment-z'`).get()!.started_at;
+    } finally { old.close(); }
+  })();
+  const oldCursor = Buffer.from(JSON.stringify([1, firstPageKey, "deployment-z"])).toString("base64url");
   const journal = new RuntimeJournal(filename);
   try {
-    expect(parseViewerDeploymentListCursor(oldCursor)).toEqual([legacyKey, "deployment-z", false, true]);
+    expect(parseViewerDeploymentListCursor(oldCursor)).toEqual([firstPageKey, "deployment-z", false, true]);
     expect(() => journal.listViewerDeployments({ limit: 1, cursor: oldCursor })).toThrow("restart pagination");
     expect(journal.listViewerDeployments({ limit: 3 }).deployments.map(row => row.deploymentId))
       .toEqual(["deployment-a", "deployment-z", "deployment-c"]);
