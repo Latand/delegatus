@@ -17,6 +17,9 @@ import * as peers from "@/app/api/links/peers/route";
 import * as peerOne from "@/app/api/links/peers/[id]/route";
 import * as grants from "@/app/api/links/grants/route";
 import * as shared from "@/app/api/links/shared/route";
+import * as authorizeRoute from "@/app/api/links/authorize/route";
+import * as connectRoute from "@/app/api/links/connect/route";
+import { listProposals, pollLinkProposals } from "./linkProposals";
 import * as filesRoute from "@/app/api/files/route";
 import { boardOpen } from "./boardPresence";
 import { LinkedBoardSchedule, productionSchedulePorts } from "./schedule";
@@ -48,6 +51,9 @@ import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDeliver
 import { seatMessageReceipt, recoverSeatMessage, seatMessageRetryFence } from "./seatMessages";
 import { setForgeLookupForTests, forgeRenamesSettledForTests } from "@/lib/projects/forgeRename";
 import { setLinkedSeatEnqueueForTests } from "./seatMessageDelivery";
+import { setLinkStoreWaitForTests } from "./syncFailure";
+import { shutdownTaskPageWorker } from "./taskPageWorker";
+import { drainFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import * as seatMessageRoute from "@/app/api/orchestrator/message/route";
 
@@ -62,12 +68,14 @@ fs.mkdirSync(dir, { recursive: true });
 await agentRegistry().prepareReadOnlySnapshot(undefined, { recoveryIndexes: true });
 let seatCrash: "before" | "after" | null = null;
 let dropSeatAnswer = false;
-let seatDeliveryMode: "hold" | null = null;
+let seatDeliveryMode: "hold" | "retry" | null = null;
 let seatDeliveryHeld = false;
 let seatRuntimeCommands = 0;
 let releaseSeatDelivery: (() => void) | null = null;
 setLinkedSeatEnqueueForTests(async message => {
   if (seatCrash === "before") process.exit(0);
+  // The recipient's host cannot take the words yet: nothing is admitted.
+  if (seatDeliveryMode === "retry") return { ok: false, status: 503, error: "fixture host unavailable" } as Awaited<ReturnType<typeof enqueueStructuredMessage>>;
   const result = await enqueueStructuredMessage(message, {
   enabled: () => true, registry: agentRegistry, client: () => ({
     readSession: async ({ conversationId }: { conversationId: string }) => {
@@ -140,6 +148,8 @@ Date.now = () => realNow() + clockOffset;
 let capturing = true;
 /** A sync answer padded to this many bytes. */
 let padAnswer = 0;
+/** Ends the hold `/test/hold-writer` took, before its time runs out. */
+let releaseWriter: (() => void) | null = null;
 /* Store spies (M.9 "Idle call, work"): every statement this process runs on
    any SQLite database, counted as a `state_rows` read or as a write. */
 const store = { rowReads: 0, writes: 0 };
@@ -203,7 +213,7 @@ const server = http.createServer(async (request, response) => {
     if (path === "/test/seat-delivery") {
       const mode = query.get("mode");
       if (mode === "release") releaseSeatDelivery?.();
-      else if (mode === "hold") seatDeliveryMode = mode;
+      else if (mode === "hold" || mode === "retry") seatDeliveryMode = mode;
       else if (mode === "reset") seatDeliveryMode = null;
       json(response, { held: seatDeliveryHeld, commands: seatRuntimeCommands }); return;
     }
@@ -392,6 +402,59 @@ const server = http.createServer(async (request, response) => {
       json(response, { ids });
       return;
     }
+    if (path === "/test/work-board") {
+      // A board the size of a long-running installation: long task text and
+      // details (two bytes a character), most tasks closed, many of them past
+      // the export window. Every choice follows the row's index.
+      const input = body() as { project: string; count: number };
+      const words = ["перевірити", "синхронізацію", "дошки", "\"лапки\"", "рядок\nнаступний", "review", "stage", "handover", "сторінку", "ліміт"];
+      const prose = (seed: number, length: number) => {
+        let text = "";
+        for (let n = seed; text.length < length; n++) text += `${words[(n * 7 + seed) % words.length]} `;
+        return text.slice(0, length).trim();
+      };
+      const rows: { id: string; exported: boolean; open: boolean }[] = [];
+      mutateTasks((tasks) => {
+        const next = tasks.slice();
+        for (let i = 0; i < input.count; i++) {
+          const details = i % 3 === 0 ? 20_000 : i % 3 === 1 ? 6_000 : 900;
+          const outcome = createTask(next, { project: input.project, text: `Fixture ${i}: ${prose(i, i % 10 === 0 ? 5_900 : 140)}`,
+            details: prose(i + 3, details), placement: "unplaced", board: "hidden" }, [], { explicit: true });
+          if (!outcome.ok) throw new Error(outcome.error);
+          const task = outcome.task;
+          const closed = i % 5 < 3, recent = i % 40 < 12;
+          if (closed) { task.status = "done"; task.doneAt = new Date(Date.now() - (recent ? (i % 40) * 3 : 100 + (i % 40)) * 3_600_000).toISOString(); }
+          else task.status = i % 5 === 3 ? "inbox" : "assigned";
+          next.push(task);
+          rows.push({ id: task.id, exported: !closed || recent, open: !closed });
+        }
+        return { tasks: next, result: null };
+      });
+      json(response, { rows });
+      return;
+    }
+    if (path === "/test/hold-writer") {
+      // Another writer holds the task collection, as on a board written all the
+      // time. Answers once it holds it; releases after `ms`, or when told to.
+      mutateTasks(() => ({ tasks: undefined, result: null }));
+      const held = new SqliteStateCollection<{ id?: string }>(statePath("state.sqlite"), { collection: "tasks", schemaVersion: 1,
+        busyMessage: "test writer busy", key: (row) => `t:${row.id}`, decode: (value) => value as { id?: string }, clone: structuredClone });
+      await new Promise<void>((acquired) => { void held.admit(async () => { acquired(); await new Promise<void>((release) => { releaseWriter = release; setTimeout(release, Number(query.get("ms"))).unref(); }); }); });
+      json(response, { held: true }); return;
+    }
+    if (path === "/test/release-writer") { releaseWriter?.(); releaseWriter = null; json(response, { released: true }); return; }
+    // The helpers this server started end before it is stopped, so a busy machine finds none left behind.
+    if (path === "/test/stop-helpers") {
+      await Promise.race([Promise.all([shutdownTaskPageWorker(), drainFilesResponseWorker("test server stopping", 1_000)]), Bun.sleep(3_000)]).catch(() => {});
+      json(response, { stopped: true }); return;
+    }
+    if (path === "/test/capability") {
+      const active = orchestratorSeatFor(String(body().project)).active;
+      json(response, { capability: agentRegistry().rotateSpawnCapabilityForConversation(active!.conversationId!)?.capability }); return;
+    }
+    // One deterministic pass of the proposal poller.
+    if (path === "/test/poll-links") { await pollLinkProposals(); json(response, listProposals()); return; }
+    if (path === "/test/link-wait") { setLinkStoreWaitForTests(query.get("ms") === null ? null : Number(query.get("ms"))); json(response, { ok: true }); return; }
     if (path === "/test/prompts") {
       /* Tasks whose text starts as a prompt, each made by its production path:
          the transcript scan's admission, a recovered launch's display prompt, a
@@ -539,6 +602,8 @@ const server = http.createServer(async (request, response) => {
     } else if (path === "/api/links/grants") result = method === "GET" ? grants.GET(req) : grants.DELETE(req);
     else if (path === "/api/links/agents") result = agentsRoute.GET(req);
     else if (path === "/api/links/shared") result = method === "GET" ? shared.GET(req) : method === "PATCH" ? await shared.PATCH(req) : await shared.POST(req);
+    else if (path === "/api/links/authorize") result = method === "GET" ? authorizeRoute.GET(req) : await authorizeRoute.POST(req);
+    else if (path === "/api/links/connect") result = method === "GET" ? connectRoute.GET(req) : method === "DELETE" ? connectRoute.DELETE(req) : await connectRoute.POST(req);
     else if (path === "/api/files") result = method === "HEAD" ? filesRoute.HEAD(req) : await filesRoute.GET(req);
     else if (path === "/api/tasks") result = method === "GET" ? await tasksRoute.GET(req) : await tasksRoute.POST(req);
     else if (path.startsWith("/api/tasks/")) {

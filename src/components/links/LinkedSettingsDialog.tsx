@@ -12,8 +12,12 @@ import { OPEN_LINKED_SETTINGS_EVENT } from "./openLinkedSettings";
 import { LinkConnectForm } from "./LinkConnectForm";
 import { LinkCopyButton } from "./LinkCopyButton";
 import { LinkStep } from "./LinkStep";
-import { connectErrorMessage, forwardedNamesAddress, hostSeen, isDrawnState, linkSeverity, peerErrorMessage, requestErrorMessage } from "./linkSeverity";
+import { connectErrorMessage, forwardedNamesAddress, hostSeen, isDrawnState, linkSeverity, peerErrorMessage, requestErrorMessage, SYNC_ERRORS } from "./linkSeverity";
 import { mintRefusalMessage } from "./mintRefusal";
+import { LinkProposeForm } from "./LinkProposeForm";
+import { LinkProxySnippet } from "./LinkProxySnippet";
+import { proxyCanFix } from "@/lib/links/proxySnippet";
+import type { ProposalView } from "@/lib/links/linkProposals";
 
 type State = {
   self: { label: string; publicUrl: string | null; check: { code: string; at: string; expected?: unknown; seen?: unknown } | null } | null;
@@ -23,10 +27,22 @@ type State = {
   tailnetUrl?: string | null;
 };
 type SharedState = { shared: { v: 1; all: boolean; projects: string[] }; known: { key: string; name: string }[]; states: { id: string; label: string; projects: { key: string; name: string; state: string }[] }[] };
-type PeerState = { peers: { id: string; label: string; url: string; state: string; error: string | null; lastCall: number | null }[] };
-type GrantState = { grants: { id: string; label: string; created: number; requests: number; today: number; sevenDays: number; lastUsed: number | null; lastCall?: number | null; state?: string; error?: string | null }[] };
+type PeerState = { peers: { id: string; label: string; url: string; state: string; error: string | null; detail?: string | null; lastCall: number | null }[] };
+type GrantState = { grants: { id: string; label: string; created: number; requests: number; today: number; sevenDays: number; lastUsed: number | null; lastCall?: number | null; state?: string; error?: string | null; detail?: string | null }[] };
 type Role = "accept" | "connect";
 type CodeState = { id: string; expiresAt: number; wrongAttempts: number; used: boolean; burned: boolean };
+
+/** An address check older than this is run again when the dialog opens. */
+const CHECK_STALE_MS = 60_000;
+
+/** An address another machine can reach with the pairing protocol: https, not this machine's own. */
+function publicHttps(publicUrl: string | null | undefined): boolean {
+  if (!publicUrl) return false;
+  try {
+    const url = new URL(publicUrl);
+    return url.protocol === "https:" && url.hostname !== "localhost" && url.hostname !== "[::1]" && !/^127(?:\.\d{1,3}){3}$/.test(url.hostname);
+  } catch { return false; }
+}
 
 // The board's own freshness bound (RemoteAgents.tsx): a success older than this
 // reads as stale here too.
@@ -70,6 +86,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
   const [linkReadError, setLinkReadError] = useState(false);
   const [selfError, setSelfError] = useState<string | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
+  const [connectDetail, setConnectDetail] = useState<{ detail: string | null; name: string }>({ detail: null, name: "" });
   const [linkError, setLinkError] = useState<string | null>(null);
   const [codeError, setCodeError] = useState<string | null>(null);
   const [connectedTo, setConnectedTo] = useState<string | null>(null);
@@ -81,6 +98,9 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
   const [codeStatus, setCodeStatus] = useState<CodeState | null>(null);
   const [mintRefusal, setMintRefusal] = useState<string | null>(null);
   const [role, setRole] = useState<Role | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [proposals, setProposals] = useState<ProposalView[]>([]);
+  const [proposeError, setProposeError] = useState<string | null>(null);
   const grantsAtMint = useRef<Set<string>>(new Set());
   const [now, setNow] = useState(() => Date.now());
   // Cached successes continue to age even when link metadata cannot be read.
@@ -118,16 +138,29 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
     setPeers(await p.json() as PeerState);
     setGrants(await g.json() as GrantState);
   };
+  const readProposals = () => fetch("/api/links/connect")
+    .then((response) => response.ok ? response.json() as Promise<{ proposals?: ProposalView[] }> : null)
+    .then((result) => { if (result?.proposals) setProposals(result.proposals); })
+    .catch(() => { /* The next read retries. */ });
   useEffect(() => {
     let active = true;
     void fetch("/api/links").then(async (response) => {
       if (!response.ok) throw new Error("settings unavailable");
       return response.json() as Promise<State>;
-    }).then((state) => {
+    }).then(async (state) => {
       if (!active) return;
       setValue(state);
       setAddress(state.self?.publicUrl ?? "");
       setLabel(state.self?.label ?? "");
+      // The address is checked on opening; an answer from a while ago says nothing about today's proxy.
+      const at = Date.parse(state.self?.check?.at ?? "");
+      if (!state.self?.publicUrl || !state.keyOn || Date.now() - at < CHECK_STALE_MS) return;
+      setChecking(true);
+      try {
+        const response = await fetch("/api/links", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "check" }) });
+        if (response.ok && active) setValue(await response.json() as State);
+      } catch { /* The stored answer stays, and "Check this address" asks again. */ }
+      finally { if (active) setChecking(false); }
     }).catch(() => { if (active) setLoadError(true); });
     let readingLinks = false;
     const readLinks = () => {
@@ -138,13 +171,42 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
     };
     readLinks();
     const timer = window.setInterval(readLinks, 5000);
+    void readProposals();
     return () => { active = false; window.clearInterval(timer); };
   }, []);
+  const waiting = proposals.some((proposal) => proposal.status === "waiting" || proposal.status === "connecting");
+  useEffect(() => {
+    if (!waiting) return;
+    const poll = window.setInterval(() => void readProposals(), 2000);
+    // The link appears among the machines as soon as the wait ends.
+    return () => { window.clearInterval(poll); void refresh().catch(() => {}); };
+  }, [waiting]);
+  const propose = async (input: { url: string; name: string }): Promise<string | null> => {
+    setBusy(true); setProposeError(null); setNotice(null);
+    try {
+      const response = await fetch("/api/links/connect", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url: input.url, ...(input.name ? { name: input.name } : {}) }) });
+      const result = await response.json() as { proposal?: ProposalView; error?: string };
+      if (!response.ok || !result.proposal) { setProposeError(result.error ?? "unavailable"); return null; }
+      const proposal = result.proposal;
+      setProposals((rows) => [...rows.filter((row) => row.id !== proposal.id && row.url !== proposal.url), proposal]);
+      return proposal.confirmUrl ?? null;
+    } catch { setProposeError("unavailable"); return null; }
+    finally { setBusy(false); }
+  };
+  const withdraw = async (id: string) => {
+    setBusy(true); setProposeError(null);
+    try {
+      const response = await fetch(`/api/links/connect?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!response.ok) setProposeError("unavailable");
+      await readProposals();
+    } catch { setProposeError("unavailable"); }
+    finally { setBusy(false); }
+  };
   // The role is picked once, when the first answers are in: a machine with a
-  // saved address or someone connected to it accepts, any other connects.
+  // public https address or someone connected to it accepts, any other connects.
   const ready = loadError || linkReadError || (value !== null && grants !== null);
   useEffect(() => {
-    if (role === null && ready) setRole(value?.self?.publicUrl || grants?.grants.length ? "accept" : "connect");
+    if (role === null && ready) setRole(publicHttps(value?.self?.publicUrl) || grants?.grants.length ? "accept" : "connect");
   }, [ready]);
   const act = async (body: object) => {
     setBusy(true);
@@ -175,8 +237,8 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
     setBusy(true); setConnectError(null); setConnectedTo(null); setLinkError(null); setNotice(null);
     try {
       const response = await fetch("/api/links/peers", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) });
-      const result = await response.json() as { peer?: { label?: string }; error?: string };
-      if (!response.ok) { setConnectError(result.error ?? "unavailable"); await refresh().catch(() => {}); return; }
+      const result = await response.json() as { peer?: { label?: string }; error?: string; detail?: string };
+      if (!response.ok) { setConnectError(result.error ?? "unavailable"); setConnectDetail({ detail: result.detail ?? null, name: input.name || input.url }); await refresh().catch(() => {}); return; }
       setConnectedTo(result.peer?.label ?? input.name ?? input.url);
       await refresh().catch(() => {});
     } catch { setConnectError("unavailable"); }
@@ -244,6 +306,9 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
     { id: "accept", title: t("links.role.accept"), hint: t("links.role.acceptHint") },
     { id: "connect", title: t("links.role.connect"), hint: t("links.role.connectHint") },
   ];
+  /* An address that can be accepted at: saved, and nothing blocks it. */
+  const accepts = Boolean(value?.keyOn && savedAddress && severity !== "blocking" && severity !== "error" && !checking);
+  const snippetAddress = savedAddress ?? address;
   const noGrantsOrPeers = peers !== null && grants !== null && !peers.peers.length && !grants.grants.length;
   const hasLinks = Boolean(peers?.peers.length || grants?.grants.length);
   const connectedMachines = (
@@ -256,10 +321,10 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
         <p className="font-semibold text-primary">{t("links.peerRow", { name: peer.label })}</p>
         <p className="text-muted">{peer.state === "revoked" ? t("links.revoked") : peer.url}</p>
         <SyncLine lastCall={peer.lastCall} failing={peer.state !== "active"} now={syncNow} />
-        {peer.error ? <p className="mt-1 text-danger" data-linked-peer-error={peer.error}>{peerErrorMessage(t, peer.error, peer.label)}</p> : null}
+        {peer.error ? <p className="mt-1 text-danger" data-linked-peer-error={peer.error}>{peerErrorMessage(t, peer.error, peer.label, peer.detail)}</p> : null}
         <div className="mt-2 flex gap-2"><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/peers/${encodeURIComponent(peer.id)}`, "POST")} className="min-h-11 rounded-[8px] border border-border px-3 text-primary disabled:opacity-50">{t("links.syncNow")}</button><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/peers/${encodeURIComponent(peer.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3 text-primary">{t("links.remove")}</button></div>
       </div>)}
-      {grants?.grants.map((grant) => <div key={grant.id} data-linked-grant="" className="flex items-center justify-between gap-2 rounded-[8px] border border-border p-3 text-ui"><div><p>{t("links.grantRow", { name: grant.label })} · {t("links.counts", { today: grant.today, seven: grant.sevenDays })}</p><SyncLine lastCall={grant.lastCall ?? null} failing={Boolean(grant.error)} now={syncNow} />{grant.error ? <p className="mt-1 text-danger" data-linked-grant-error={grant.error}>{peerErrorMessage(t, grant.error, grant.label)}</p> : null}</div><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/grants?id=${encodeURIComponent(grant.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3">{t("links.revoke")}</button></div>)}
+      {grants?.grants.map((grant) => <div key={grant.id} data-linked-grant="" className="flex items-center justify-between gap-2 rounded-[8px] border border-border p-3 text-ui"><div><p>{t("links.grantRow", { name: grant.label })} · {t("links.counts", { today: grant.today, seven: grant.sevenDays })}</p><SyncLine lastCall={grant.lastCall ?? null} failing={Boolean(grant.error)} now={syncNow} />{grant.error ? <p className="mt-1 text-danger" data-linked-grant-error={grant.error}>{peerErrorMessage(t, grant.error, grant.label, grant.detail, "grant")}</p> : null}</div><button type="button" disabled={busy} onClick={() => void linkedAction(`/api/links/grants?id=${encodeURIComponent(grant.id)}`, "DELETE")} className="min-h-11 rounded-[8px] border border-border px-3">{t("links.revoke")}</button></div>)}
     </section>
   );
   return (
@@ -270,11 +335,13 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
           <button type="button" aria-label={t("common.close")} onClick={onClose} className="flex h-11 w-11 items-center justify-center rounded-[8px] text-muted hover:bg-sunken"><X className="h-5 w-5" /></button>
         </header>
         <div className="space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
-          <p className="text-ui text-muted">{t("links.intro")}</p>
+          {/* On a phone a blocker takes the introduction's place, so it reads whole on the first screen. */}
+          <p className={`text-ui text-muted ${severity === "blocking" ? "max-sm:hidden" : ""}`}>{t("links.intro")}</p>
           {loadError || linkReadError ? <p role="alert" data-linked-state="unavailable" data-linked-severity="error" className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{t("links.state.unavailable")}</p> : null}
           {shown === "open-to-internet" ? <p data-linked-banner="" role="note" className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{t("links.state.open-to-internet")}</p> : null}
           {hasLinks ? connectedMachines : null}
-          <div role="radiogroup" aria-label={t("links.role.label")} className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {/* The role is picked already: a phone shows the two names side by side and leaves the screen to its steps. */}
+          <div role="radiogroup" aria-label={t("links.role.label")} className="grid grid-cols-2 gap-2 sm:gap-3">
             {roles.map((option) => (
               <button
                 key={option.id}
@@ -295,7 +362,7 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
                 className={`min-h-11 rounded-[8px] border px-3 py-2 text-left ${role === option.id ? "border-accent bg-accent/5" : "border-border"}`}
               >
                 <span className="block text-body font-semibold text-primary">{option.title}</span>
-                <span className="mt-1 block text-ui text-muted">{option.hint}</span>
+                <span className="mt-1 block text-ui text-muted max-sm:sr-only">{option.hint}</span>
               </button>
             ))}
           </div>
@@ -325,21 +392,32 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
                   </div> : null}
                   {severity === "warning" && savedAddress ? <div className="flex flex-wrap items-center gap-2"><p className="min-w-0 flex-1 break-words">{t("links.checkFromOther", { address: savedAddress })}</p><LinkCopyButton text={savedAddress} label={t("links.copyAddress")} /></div> : null}
                 </div> : null}
+                {shown && severity === "blocking" && proxyCanFix(shown) && value?.entry.publishable && snippetAddress ? <LinkProxySnippet address={snippetAddress} port={value.entry.port} /> : null}
                 {selfRequestError ? <p role="alert" data-linked-severity="error" className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{selfRequestError}</p> : null}
-                {value?.self?.check?.at ? <p className="text-ui text-muted">{t("links.checkedAt", { date: new Date(value.self.check.at).toLocaleString() })}</p> : null}
+                {checking ? <p role="status" data-linked-checking="" className="text-ui text-muted">{t("links.checking")}</p>
+                  : value?.self?.check?.at ? <p className="text-ui text-muted">{t("links.checkedAt", { date: new Date(value.self.check.at).toLocaleString() })}</p> : null}
                 <div className="flex flex-wrap gap-2">
                   {!value?.keyOn ? <button type="button" disabled={busy} onClick={() => void act({ action: "key" })} className="min-h-11 rounded-[8px] bg-accent px-4 text-ui font-semibold text-white disabled:opacity-50">{t("links.turnOnKey")}</button> : null}
                   <button type="button" disabled={busy || !value} onClick={() => void act({ action: "save", publicUrl: address, label })} className="min-h-11 rounded-[8px] bg-accent px-4 text-ui font-semibold text-white disabled:opacity-50">{t("links.save")}</button>
                   <button type="button" disabled={busy || !value?.self?.publicUrl} onClick={() => void act({ action: "check" })} className="min-h-11 rounded-[8px] border border-border px-4 text-ui font-semibold text-primary disabled:opacity-50">{t("links.check")}</button>
                 </div>
               </LinkStep>
-              <LinkStep n={2} title={t("links.accept.step2")} waiting={value !== null && !savedAddress}>
-                <p className="text-ui text-muted">{value !== null && !savedAddress ? t("links.accept.step2Waiting") : t("links.accept.step2Body")}</p>
+              <LinkStep n={2} title={t("links.accept.start")} waiting={!accepts}>
+                <p className="text-ui text-muted">{accepts ? t("links.accept.startBody") : t("links.accept.startWaiting")}</p>
+                {accepts && savedAddress ? <div className="flex flex-wrap items-center gap-2"><span data-linked-start-address="" className="min-w-0 flex-1 break-all font-mono text-ui select-all text-primary">{savedAddress}</span><LinkCopyButton text={savedAddress} label={t("links.copyAddress")} /></div> : null}
                 <p className="text-ui text-muted">{t("links.pairingDescription")}</p>
+              </LinkStep>
+            </ol>
+            <details className="mt-5 space-y-4 border-t border-border pt-3" data-linked-code="accept" open={code !== null || mintRefusal !== null || undefined}>
+              <summary className="flex min-h-11 cursor-pointer items-center text-ui font-semibold text-secondary">{t("links.codeFallback")}</summary>
+              <p className="text-ui text-muted">{t("links.codeFallbackHint")}</p>
+            <ol className="space-y-5" aria-label={t("links.codeFallback")}>
+              <LinkStep n={1} title={t("links.accept.step2")} waiting={value !== null && !savedAddress}>
+                <p className="text-ui text-muted">{value !== null && !savedAddress ? t("links.accept.step2Waiting") : t("links.accept.step2Body")}</p>
                 <button type="button" disabled={busy || !value?.keyOn || !value.self?.publicUrl || ["needs-remote-entry", "http-public", "open-to-internet"].includes(value.state ?? "")} onClick={() => void allow()} className="min-h-11 rounded-[8px] bg-accent px-4 text-ui font-semibold text-white disabled:opacity-50">{t("links.allow")}</button>
                 {mintRefusal ? <p role="alert" data-linked-mint-refusal={mintRefusal} className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{mintRefusalMessage(t, mintRefusal)}</p> : null}
               </LinkStep>
-              <LinkStep n={3} title={t("links.accept.step3")} waiting={!code}>
+              <LinkStep n={2} title={t("links.accept.step3")} waiting={!code}>
                 {code ? <>
                   <p className="text-ui text-muted">{t("links.accept.step3Body")}</p>
                   <div className="space-y-2 rounded-[8px] border border-border bg-sunken p-3 text-ui" data-pair-code="">
@@ -363,21 +441,31 @@ export function LinkedSettingsDialog({ onClose }: { onClose: () => void }) {
                 </> : <p className="text-ui text-muted">{t("links.accept.step3Waiting")}</p>}
               </LinkStep>
             </ol>
+            </details>
           </div>
           <div hidden={role !== "connect"} data-linked-panel="connect">
-            <ol className="space-y-5" aria-label={t("links.pairing")}>
+            <section className="space-y-2" aria-label={t("links.propose.title")}>
+              <h4 className="text-body font-semibold text-primary">{t("links.propose.title")}</h4>
+              <p className="text-ui text-muted">{t("links.propose.body")}</p>
+              <LinkProposeForm busy={busy} error={proposeError} proposals={proposals} onPropose={propose} onCancel={(id) => void withdraw(id)} />
+            </section>
+            <details className="mt-5 space-y-4 border-t border-border pt-3" data-linked-code="connect" open={connectError !== null || connectedTo !== null || undefined}>
+              <summary className="flex min-h-11 cursor-pointer items-center text-ui font-semibold text-secondary">{t("links.codeFallback")}</summary>
+              <p className="text-ui text-muted">{t("links.codeFallbackHint")}</p>
+            <ol className="space-y-5" aria-label={t("links.codeFallback")}>
               <LinkStep n={1} title={t("links.connectStep.step1")}>
                 <p className="text-ui text-muted">{t("links.connectStep.step1Body")}</p>
               </LinkStep>
               <LinkStep n={2} title={t("links.connectStep.step2")}>
                 <p className="text-ui text-muted">{t("links.connectStep.step2Body")}</p>
                 <LinkConnectForm busy={busy} onConnect={(input) => void connect(input)} />
-                {connectError ? <p role="alert" data-linked-connect-error={connectError} className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{connectErrorMessage(t, connectError)}</p> : null}
+                {connectError ? <p role="alert" data-linked-connect-error={connectError} className="rounded-[8px] bg-danger-soft px-3 py-2 text-ui text-danger">{SYNC_ERRORS.has(connectError) ? peerErrorMessage(t, connectError, connectDetail.name, connectDetail.detail) : connectErrorMessage(t, connectError)}</p> : null}
               </LinkStep>
               <LinkStep n={3} title={t("links.connectStep.step3")} waiting={!connectedTo}>
                 {connectedTo ? <p role="status" data-linked-connected="" className="rounded-[8px] bg-success-soft px-3 py-2 text-ui text-success">{t("links.connectedThere", { name: connectedTo })}</p> : <p className="text-ui text-muted">{t("links.connectStep.step3Waiting")}</p>}
               </LinkStep>
             </ol>
+            </details>
           </div>
           {hasLinks ? null : connectedMachines}
           <section className="space-y-3 border-t border-border pt-5" aria-label={t("links.sharedProjects")}>

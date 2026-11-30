@@ -6722,6 +6722,7 @@ describe("linked boards M1 settings", () => {
           return route.fulfill({ json: { codes: [{ id: "ABCDEF", expiresAt: Date.now() + 600_000, wrongAttempts: 0, used: false, burned: false }] } });
         });
         await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+        await page.locator('details[data-linked-code="accept"] > summary').click();
         await page.getByRole("button", { name: "Allow a connection" }).click();
         const code = page.locator('[data-pair-code]');
         await code.waitFor();
@@ -6772,6 +6773,7 @@ describe("linked boards M1 settings", () => {
         await page.locator('[data-linked-settings] input[type="checkbox"]').waitFor();
         expect(await page.getByRole("button", { name: "Revoke" }).count()).toBe(0);
         expect(await page.locator(`[data-shared-project="${key}"]`).count()).toBe(0);
+        await page.locator('details[data-linked-code="accept"] > summary').click();
         await page.getByRole("button", { name: "Allow a connection" }).click();
         await page.locator('[data-code-state="open"]').waitFor();
         paired = true;
@@ -6821,6 +6823,7 @@ describe("linked boards M1 settings", () => {
         await page.locator('[data-linked-peer="active"] button').first().click();
         await page.locator('[data-linked-peer="revoked"]').waitFor();
         expect(await page.locator('[data-linked-peer="revoked"] button').first().isDisabled()).toBe(false);
+        await page.locator('details[data-linked-code="accept"] > summary').click();
         await page.getByRole("button", { name: "Allow a connection" }).click();
         await page.locator('[data-pair-code]').waitFor();
         /* The new code answers with no attempts; the attempts arrive with the
@@ -6877,6 +6880,127 @@ describe("linked boards M1 settings", () => {
       fs.writeFileSync(evidence, JSON.stringify(readings, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   });
+});
+
+describe("one-click linking", () => {
+  const key = `repo-${"a".repeat(32)}`;
+  const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "linked-handoff");
+  const request = "0123456789abcdef0123456789abcdef";
+  const blocked = { code: "host-rewritten", at: "2026-11-30T09:00:00.000Z", expected: "work.example.test",
+    seen: { host: "127.0.0.1:8898", forwardedHost: "work.example.test", forwardedProto: "https", forwarded: null, unknown: [] } };
+  const settings = (publicUrl: string | null, check: object | null, state: string) => ({ self: { label: "work", publicUrl, check }, state, entry: { port: 8897, publishable: true, localVouches: false }, keyOn: true });
+  const waiting = { id: "proposal-1", url: "https://work.example.test", host: "work.example.test", match: "7KQ4-M2XD", status: "waiting", expiresAt: Date.parse("2026-11-30T09:10:00.000Z"), projects: ["widget"], source: "operator",
+    confirmUrl: `https://work.example.test/links/authorize?request=${request}` };
+  const quiet = { "/api/links/shared": { shared: { v: 1, all: false, projects: [key] }, known: [{ key, name: "widget" }], states: [] }, "/api/links/grants": { grants: [] } };
+  const surfaces: { name: string; query: string; responses: Record<string, unknown>; dialog: boolean; defining: string[]; reveal?: string }[] = [
+    { name: "blocked-proxy", query: "", dialog: true, defining: ['[data-linked-state="host-rewritten"]'], reveal: "[data-linked-proxy-snippet]",
+      responses: { ...quiet, "/api/links": settings("https://work.example.test", blocked, "host-rewritten"), "/api/links/peers": { peers: [] }, "/api/links/connect": { proposals: [] } } },
+    { name: "waiting", query: "", dialog: true, defining: ["[data-linked-match]", "a[data-linked-confirm]"],
+      responses: { ...quiet, "/api/links": settings(null, null, "ok"), "/api/links/peers": { peers: [] }, "/api/links/connect": { proposals: [waiting] } } },
+    { name: "failed-check", query: "", dialog: true, defining: ["[data-linked-peer-error]"],
+      responses: { ...quiet, "/api/links": settings(null, null, "ok"), "/api/links/connect": { proposals: [] },
+        "/api/links/peers": { peers: [{ id: "peer", label: "work", url: "https://work.example.test", state: "failing", error: "malformed", detail: "task-row.details", lastCall: null }] } } },
+    { name: "confirm", query: `?scenario=link-authorize&request=${request}`, dialog: false, defining: ["[data-link-authorize-heading]", "[data-link-authorize-match]", "[data-link-authorize-link]"],
+      responses: { "/api/links/authorize": { id: request, state: "pending", peer: "home-pc", peerId: "5f0c2a91", match: "7KQ4-M2XD", expiresAt: Date.parse("2026-11-30T09:10:00.000Z"), here: { label: "work", url: "https://work.example.test" },
+        projects: [{ key, name: "widget", here: true, shared: false }, { key: `repo-${"b".repeat(32)}`, name: "notes", here: false, shared: false }], refusal: null } } },
+    { name: "confirm-blocked", query: `?scenario=link-authorize&request=${request}`, dialog: false, defining: ["[data-link-authorize-heading]", '[data-link-authorize-blocked="open-to-internet"]'],
+      responses: { "/api/links/authorize": { id: request, state: "pending", peer: "home-pc", peerId: "5f0c2a91", match: "7KQ4-M2XD", expiresAt: Date.parse("2026-11-30T09:10:00.000Z"), here: { label: "work", url: "https://work.example.test" }, projects: [], refusal: "open-to-internet" } } },
+  ];
+  /* Every line of text under `selector` stands whole inside the window and its own scroller. */
+  const cut = (page: Page, selector: string) => page.evaluate((selector) => {
+    const element = document.querySelector<HTMLElement>(selector);
+    if (!element) return ["missing"];
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const bounds = element.closest<HTMLElement>("[data-linked-settings] .overflow-y-auto, [data-link-authorize]")?.getBoundingClientRect() ?? new DOMRect(0, 0, innerWidth, innerHeight);
+    return [...range.getClientRects()].filter((box) => box.width > 0 && (box.left < -0.5 || box.right > innerWidth + 0.5 || box.top < bounds.top - 0.5 || box.bottom > Math.min(bounds.bottom, innerHeight) + 0.5))
+      .map((box) => `${Math.round(box.left)},${Math.round(box.top)},${Math.round(box.right)},${Math.round(box.bottom)}`);
+  }, selector);
+
+  browserTest("the dialog, its proxy fix, the wait and the confirmation read whole at three widths in both languages and themes", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const readings: Record<string, unknown> = {};
+    for (const surface of surfaces) {
+      const server = await serveEvidenceFixture(out, undefined, surface.responses);
+      const browser = await chromium.launch(LAUNCH);
+      try {
+        for (const width of [1440, 768, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}${surface.query}`, { width, height: 844 }, theme, lang, "reduce", width === 390);
+          const name = `${surface.name}-${width}-${theme}-${lang}`;
+          try {
+            if (surface.dialog) {
+              await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+              await page.locator("[data-linked-settings]").waitFor();
+            }
+            for (const selector of surface.defining) await page.locator(selector).waitFor();
+            const first = Object.fromEntries(await Promise.all(surface.defining.map(async (selector) => [selector, await cut(page, selector)] as const)));
+            await page.screenshot({ path: path.join(out, `${name}.png`) });
+            if (surface.reveal) {
+              await page.locator(surface.reveal).scrollIntoViewIfNeeded();
+              await page.screenshot({ path: path.join(out, `${name}-snippet.png`) });
+            }
+            const overflow = await page.evaluate(() => {
+              const root = document.querySelector<HTMLElement>("[data-linked-settings]") ?? document.querySelector<HTMLElement>("[data-link-authorize]")!;
+              return { page: document.documentElement.scrollWidth > innerWidth, surface: [root, ...root.querySelectorAll<HTMLElement>(".overflow-y-auto")].some((node) => node.scrollWidth > node.clientWidth + 1) };
+            });
+            const small = width === 390 ? await page.evaluate((scope) => [...document.querySelectorAll<HTMLElement>(`${scope} button, ${scope} a[href], ${scope} summary`)]
+              .filter((node) => node.offsetParent !== null).map((node) => ({ text: node.textContent?.trim().slice(0, 40), height: Math.round(node.getBoundingClientRect().height) })).filter((node) => node.height < 44),
+              surface.dialog ? "[data-linked-settings]" : "[data-link-authorize]") : [];
+            readings[name] = { cut: first, overflow, small };
+            expect([name, first]).toEqual([name, Object.fromEntries(surface.defining.map((selector) => [selector, []]))]);
+            expect([name, overflow]).toEqual([name, { page: false, surface: false }]);
+            expect([name, small]).toEqual([name, []]);
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      } finally { await browser.close(); server.stop(); }
+    }
+    const evidence = path.resolve("evidence/linked-handoff/rendered.json");
+    fs.mkdirSync(path.dirname(evidence), { recursive: true });
+    fs.writeFileSync(evidence, JSON.stringify({ command: "LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<chromium> bun test src/components/kanban/kanbanBoard.browser.test.tsx -t 'one-click linking' (isolated roots, gate-slot.sh)", readings }, null, 2) + "\n");
+  }, 240_000);
+
+  browserTest("the rail's project menu carries both entries, whole beside the rail", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, quiet);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const width of [1440, 1024]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 844 }, theme, lang, "reduce");
+        const name = `rail-menu-${width}-${theme}-${lang}`;
+        try {
+          const row = page.locator('[data-rail-row="atlas"]');
+          await row.hover();
+          await page.locator('[data-rail-row-menu="atlas"]').click();
+          await page.locator('[data-row-menu-item="share"][aria-checked]').waitFor();
+          await page.locator(`[data-row-menu-item="share"] [data-row-menu-why]`, { hasText: translate(lang, "links.shareOff") }).or(page.locator(`[data-row-menu-item="share"] [data-row-menu-why]`, { hasText: translate(lang, "links.cannotShare") })).or(page.locator(`[data-row-menu-item="share"] [data-row-menu-why]`, { hasText: translate(lang, "links.shareOn") })).waitFor();
+          expect(await page.locator('[data-row-menu-item="links"]').textContent()).toContain(translate(lang, "links.title"));
+          expect([name, await cut(page, "[data-row-menu]")]).toEqual([name, []]);
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      // The phone's project row menu is a sheet: a long press on the row opens it.
+      for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, server.base, { width: 390, height: 844 }, theme, lang, "reduce", true);
+        const name = `rail-menu-390-${theme}-${lang}`;
+        try {
+          await page.locator('[data-mobile2-open="projects"]').click();
+          await page.locator('[data-mobile2-longpress="atlas"]').dispatchEvent("contextmenu");
+          const links = page.locator('[data-row-menu-item="links"]');
+          await links.waitFor();
+          await links.scrollIntoViewIfNeeded();
+          for (const id of ["share", "links"]) {
+            const row = `[data-row-menu-item="${id}"]`;
+            expect([name, id, await cut(page, row)]).toEqual([name, id, []]);
+            expect((await page.locator(row).boundingBox())!.height).toBeGreaterThanOrEqual(44);
+          }
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 150_000);
 });
 
 describe("#1695 K1+K2 kanban board", () => {
