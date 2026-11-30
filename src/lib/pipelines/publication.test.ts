@@ -3,6 +3,13 @@ import { publicationApp403, publicationDeadlineKind, publicationDeadlineOnly, pu
 import { FORGE_PUSH_MINT_MARKER } from "../../../bin/forge-app-token.mjs";
 import type { Pipeline } from "./types";
 import { admissionLockWait } from "../../../scripts/cpu-admission-lock";
+import { DEFAULT_PUBLICATION_PUSH_MS, PIPELINE_PUBLICATION_PUSH_MS, publicationPushBudgetMs } from "./gateBudget";
+
+test("publication controller changes receive the extended push budget", () => {
+  expect(publicationPushBudgetMs(["src/lib/pipelines/publication.ts"])).toBe(PIPELINE_PUBLICATION_PUSH_MS);
+  expect(publicationPushBudgetMs(["src/lib/pipelines/publication.test.ts"])).toBe(PIPELINE_PUBLICATION_PUSH_MS);
+  expect(publicationPushBudgetMs(["docs/change.md"])).toBe(DEFAULT_PUBLICATION_PUSH_MS);
+});
 
 test.each(["remote: fatal error in commit_refs_rules", "! [remote rejected] HEAD -> lane (pre-receive hook declined)"])(
   "a remote ref refusal retains its diagnostic: %s", async line => {
@@ -44,6 +51,15 @@ test("a clean owned test-file deadline is retryable execution evidence", () => {
   const output = "touched-tests: head: example.test.ts: runner deadline expired; comparison budget exhausted";
   expect(publicationDeadlineKind(output)).toBe("execution");
   expect(publicationDeadlineOnly(output)).toBe(true);
+});
+
+test("an admitted check exit 75 without terminal detail is a retryable deadline", () => {
+  const output = ["pre-push: privacy", "PRIVACY GATE: PASS", "pre-push: CPU admission for publication checks",
+    "pre-push: publication checks CPU wait: 83265 ms (excluded from execution budget)", "admitted checks exited 75"].join("\n");
+  expect(publicationDeadlineKind(output)).toBe("execution");
+  expect(publicationDeadlineOnly(output)).toBe(true);
+  expect(publicationDeadlineOnly(`${output}\nNEW scripts/example.test.ts: assertion`)).toBe(false);
+  expect(publicationDeadlineOnly(`${output}\nowned runner: budget cleanup failed: child remains`)).toBe(false);
 });
 
 test.each(["types", "eslint", "touched tests", "frozen install", "touched tests: failed (1)", "Linux tests: failed (1)"])("a started %s phase prevents an admission retry", async phase => {
