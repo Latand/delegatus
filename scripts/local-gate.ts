@@ -15,6 +15,7 @@ import { cacheDirectory, checkEnvironment, environmentFingerprint, fileFingerpri
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
 import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
 import { publicationDeadlineOnly, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
+import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
 import { gatePlan, isTest, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
@@ -369,7 +370,7 @@ async function stopStep(pid: number, token: string): Promise<string | null> {
 }
 
 /** `cancelled`: stopped by `cancel`, never by the deadline. */
-interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string }
+interface Outcome { code: number | null; stopped: boolean; ranMs: number | null; preparing?: boolean; leaked?: string; cancelled?: boolean; signal?: string; refusedBeforeStop?: boolean; incompleteComparison?: boolean }
 /** The step supervisor can disappear while its command remains an orphan.
  * Callers holding disposable inputs must keep them when this verdict is lost. */
 export class UnconfirmedStepExit extends Error {
@@ -439,7 +440,8 @@ function comparatorAllowsFlakyRetry(output: string): boolean {
   const failures = output.split("\n").filter(line => line.startsWith("NEW "));
   return failures.length === Number(summary[1])
     && failures.every(line => /^NEW .+: <between-tests error> /.test(line))
-    && !/gate error \(blocking\)|surviving owned processes|survived teardown|budget cleanup failed|guardian.*(?:failed|could not|surviving)/.test(output);
+    && !incompleteComparisonCount(output) && !ownedTestCleanupRefusal(output)
+    && !/gate error \(blocking\)/.test(output);
 }
 
 const comparableStep = (step: Step) => ["touched tests", "Linux tests", "native Codex shared contracts"].includes(step.name);
@@ -598,15 +600,17 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (!completionConfirmed) throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
         // A runner's deadline cannot erase a refusal it already printed. Use
         // the same full-output veto as publication, before logs are truncated.
-        if (outcome.stopped && destination && existsSync(destination)
-          && !publicationDeadlineOnly(`${readFileSync(destination, "utf8")}\nowned runner: deadline expired`)) {
-          return { ...outcome, stopped: false, cancelled: false, code: 1 };
+        const output = (outcome.stopped || comparableStep(step)) && destination && existsSync(destination)
+          ? readFileSync(destination, "utf8") : "";
+        if (outcome.stopped && (ownedTestCleanupRefusal(output)
+          || !publicationDeadlineOnly(`${output}\nowned runner: deadline expired`))) {
+          return { ...outcome, stopped: false, cancelled: false, code: 1, refusedBeforeStop: true };
         }
-        return outcome;
+        return comparableStep(step) && incompleteComparisonCount(output) ? { ...outcome, incompleteComparison: true } : outcome;
       };
       try {
         const first = await run(log);
-        if (mode !== "pre-push" || first.code !== 1 || first.stopped || first.leaked || cancel?.aborted
+        if (mode !== "pre-push" || first.code !== 1 || first.stopped || first.refusedBeforeStop || first.leaked || cancel?.aborted
           || !comparableStep(step) || !log || !existsSync(log)) return first;
         const original = readFileSync(log, "utf8");
         if (!comparatorAllowsFlakyRetry(original)) return first;
@@ -618,10 +622,13 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
           if (existsSync(retryLog)) writeFileSync(log, readFileSync(retryLog));
           return retry;
         }
-        if (retry.stopped || retry.cancelled) {
+        if (retry.stopped || retry.cancelled || retry.code === 75 || (retry.code === 0 && retry.incompleteComparison)) {
           // A retry without a verdict cannot erase the first decisive refusal,
           // even if another lane reached the group's deadline first.
           say(`${mode}: ${step.name}: failed (1); flaky retry got no verdict, retaining the comparator refusal`);
+          if (retry.incompleteComparison && existsSync(retryLog)) {
+            for (const line of readFileSync(retryLog, "utf8").split("\n").filter(line => line.startsWith("touched-tests: warning: "))) say(line);
+          }
           for (const line of original.split("\n").filter(line => line.startsWith("NEW "))) say(line);
           return first;
         }
@@ -664,7 +671,7 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
             throw new UnconfirmedStepExit(step.name, outcome.signal, outcome.code);
           throw new Error(`${isOutcome(ready) ? step.name : ready.command[0]} failed (${outcome.code})`);
         }
-        if (!outcome.stopped && outcome.code === 0) options.passes?.passed(step);
+        if (!outcome.stopped && !outcome.incompleteComparison && outcome.code === 0) options.passes?.passed(step);
         continue;
       }
       // Grouped steps take their machine admission together and wait for none
@@ -691,9 +698,9 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
             if (!outcome.cancelled && !settle(member, outcome)) throw new Error(String(outcome.code));
             const showOutput = ["touched tests", "Linux tests", "eslint"].includes(member.name);
             const output = !outcome.stopped && existsSync(log) ? readFileSync(log, "utf8").trimEnd() : "";
-            if (showOutput && output) say(output);
+            if ((showOutput || outcome.incompleteComparison) && output) say(output);
             const taskPeak = showOutput ? null : gateTaskDiagnostics(output).peak;
-            if (!outcome.stopped && !outcome.cancelled && outcome.code === 0) options.passes?.passed(member);
+            if (!outcome.stopped && !outcome.cancelled && !outcome.incompleteComparison && outcome.code === 0) options.passes?.passed(member);
             if (!outcome.stopped) say(`${mode}: ${member.name}: passed in ${seconds(Date.now() - started)}${taskPeak ? `; ${taskPeak}` : ""}`);
             return outcome;
           } catch (error) { errors.set(at, error); cancel.abort(); return null; }
@@ -744,7 +751,7 @@ class AdmittedGateFailed extends Error {
 /** One ledger spans the slot handoff. Nested supervisors may create their
  * own ledgers; the admitted hook still credits this invocation's queue wait.
  * Cancellation remains owned by execute throughout admission and execution. */
-export async function runAdmittedChecks(command: string[], root: string, env: NodeJS.ProcessEnv, deadline: PushDeadline | null, cancel?: AbortSignal): Promise<void> {
+export async function runAdmittedChecks(command: string[], root: string, env: NodeJS.ProcessEnv, deadline: PushDeadline | null, cancel?: AbortSignal, outputLog?: string): Promise<void> {
   const budget = cpuWaitBudget(env);
   console.error("pre-push: CPU admission for publication checks");
   try {
@@ -752,7 +759,7 @@ export async function runAdmittedChecks(command: string[], root: string, env: No
       ...budget.env, LLV_GATE_ADMISSION_WAIT_ROOTS: budget.env.LLV_CPU_WAIT_ROOTS,
       ...(deadline ? { LLV_GATE_PUSH_DEADLINE: String(deadline.at + (deadline.cpuWaitMs ?? 0)) } : {}),
       LLV_OWNED_RUN_TIMEOUT_MS: String(supervisorTimeoutMs(deadline ? deadline.at + (deadline.cpuWaitMs ?? 0) : Date.now() + 15 * 60_000, env)),
-    }, Infinity, undefined, cancel);
+    }, Infinity, outputLog, cancel);
     if (outcome.leaked) throw new ContainmentFailed("admitted checks", outcome.leaked, outcome.cancelled);
     if (outcome.cancelled) return;
     if (outcome.stopped) throw new NoVerdict({ name: "push checks", command }, deadline ?? { startedAt: Date.now() - (outcome.ranMs ?? 0), at: Date.now() }, outcome);
@@ -952,6 +959,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const imagePreparation = publicationPrepare && process.platform === "linux" && process.env.LLV_DOCKER_NSENTER_SHIMS === "1";
   const peakRss = imagePreparation ? samplePublicationRss() : undefined;
   let sandboxRetained = false;
+  const cloudIncompleteTestFiles = new Set<string>();
   try {
     // Pre-push checks see one canonical environment, so a producer's pass and
     // the publication of the same tree share a key (scripts/gate-cache.ts).
@@ -1064,6 +1072,9 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         const changed = receipt.components ? Object.keys(checkComponents).filter(name => checkComponents[name] !== receipt.components![name]) : ["component record unavailable"];
         throw new Error(`publication check inputs changed; changed components: ${changed.length ? changed.join(", ") : "receipt digest"}`);
       }
+      const selectedTests = new Set(files.filter(file => isTest(file)).map(file => file.split(path.sep).join("/")));
+      if ((receipt.incompleteTestFiles ?? []).some(file => !isSafeIncompleteTestPath(file) || !selectedTests.has(file))) throw new Error("publication check receipt test warnings are outside the requested selection");
+      for (const file of receipt.incompleteTestFiles ?? []) console.error(`touched-tests: warning: ${file} remained incomplete after the longer whole-file retry; any unjudged tests were omitted`);
     }
     const branch = spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout?.trim();
     const passes = mode === "pre-push" && !transport ? stepPasses(root, base, steps, console.error, workerEnv) : undefined;
@@ -1096,9 +1107,10 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       const privacy = (cancel?: AbortSignal) => runSteps(mode, steps.filter(step => step.name === "privacy"), { ...options, cancel });
       const memoryBytes = imagePreparation && steps.some(step => step.name === "types" || step.name === "Viewer build")
         ? String(publicationMemoryBytes(process.env.NODE_OPTIONS)) : undefined;
-      const localChecks = (cancel: AbortSignal) => runAdmittedChecks(
-        ["bash", "scripts/gate-slot.sh", process.execPath, gateScript, "pre-push", "--admitted"], root,
-        { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PUBLICATION_MEMORY_BYTES: memoryBytes, LLV_GATE_PLAN_HANDOFF: planHandoff }, deadline, cancel);
+  const localChecks = (cancel: AbortSignal) => runAdmittedChecks(
+          ["bash", "scripts/gate-slot.sh", process.execPath, gateScript, "pre-push", "--admitted"], root,
+          { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PUBLICATION_MEMORY_BYTES: memoryBytes, LLV_GATE_PLAN_HANDOFF: planHandoff },
+          deadline, cancel, publicationPrepare ? path.join(sandbox, "admitted-checks.log") : undefined);
       const privacyHead = git(root, ["rev-parse", "HEAD"]);
       const checks = async (cancel: AbortSignal) => {
         if (!config) return localChecks(cancel);
@@ -1120,12 +1132,16 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         }
         let cloudRefusal: string | undefined;
         const cloudDeadline = deadline?.at ?? Date.now() + 15 * 60_000;
-        const code = await runCloudChecks({ head, tree, base, inputs, bundle, deadlineAt: cloudDeadline,
+        const code = await runCloudChecks({ head, tree, base, inputs, bundle, deadlineAt: cloudDeadline, testFiles: files.filter(file => isTest(file)).map(file => file.split(path.sep).join("/")),
           timeoutMs: Math.max(1, cloudDeadline - Date.now()) },
           new AppServerCloudTransport(config, undefined, () => {}), async () => {
             console.error("pre-push: Cloud unavailable after confirmation; running the same checks locally once");
             await localChecks(cancel); return 0;
-          }, cancel, line => { cloudRefusal = line; console.error(line); });
+          }, cancel, line => {
+            const warning = /^pre-push: Cloud checks warning: (.+) remained incomplete after whole-file retry$/.exec(line);
+            if (warning && isSafeIncompleteTestPath(warning[1]!)) cloudIncompleteTestFiles.add(warning[1]!);
+            cloudRefusal = line; console.error(line);
+          });
         if (git(root, ["rev-parse", "HEAD"]) !== head || git(root, ["status", "--porcelain", "--untracked-files=normal"])) throw new Error("source changed during Cloud checks");
         if (code !== 0) throw new AdmittedGateFailed(code, cloudRefusal);
       };
@@ -1166,7 +1182,14 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     if (publicationPrepare) {
       const checksMs = Math.max(0, Math.round(performance.now() - checksStarted));
       assertPublicationInputs("checks");
-      writePublicationCheckReceipt(receiptFile!, binding!, fingerprint([publicationInputs!.key, steps, publicationObservationInputs(process.env)]), checkComponents, checksMs, peakRss?.sample());
+      const warningFiles = publicationPrepare ? [...new Set([
+        ...incompleteComparisonFiles(readdirSync(sandbox).filter(name => name.endsWith(".log"))
+          .map(name => readFileSync(path.join(sandbox, name), "utf8")).join("\n")),
+        ...cloudIncompleteTestFiles,
+      ])].slice(0, 32) : [];
+      const selectedTests = new Set(files.filter(file => isTest(file)).map(file => file.split(path.sep).join("/")));
+      if (warningFiles.some(file => !isSafeIncompleteTestPath(file) || !selectedTests.has(file))) throw new Error("touched-test warning is outside the requested publication selection");
+      writePublicationCheckReceipt(receiptFile!, binding!, fingerprint([publicationInputs!.key, steps, publicationObservationInputs(process.env)]), checkComponents, checksMs, peakRss?.sample(), warningFiles);
     }
   } catch (error) {
     if (error instanceof UnconfirmedStepExit) {

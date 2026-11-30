@@ -94,7 +94,7 @@ test("fixture contract", async () => {
     writeFileSync(${JSON.stringify(waiting)}, "");
     await Bun.sleep(60_000);
   }
-  process.exit(124);`}
+  process.exit(2);`}
 });
 `);
   f.git("config", "core.hooksPath", "/dev/null");

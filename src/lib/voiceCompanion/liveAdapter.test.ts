@@ -247,8 +247,154 @@ test("a start that never connects plays no cue, and two sessions in a row play t
   expect(heard(over.played)).toEqual(["connect", "disconnect", "connect", "disconnect"]);
 });
 
+/** What the call told the tab's shared audio, in order. */
+function recordedAudio() {
+  const log: string[] = [];
+  return { log, audio: { connected: (on: boolean) => { log.push(on ? "lease" : "release"); }, speaking: (speaker: "operator" | "agent" | null) => { log.push(`speaking:${speaker}`); } } };
+}
+
+test("the call takes the voice lease when it connects and releases it once, whichever way it ends", async () => {
+  const endings: Array<[string, (f: ReturnType<typeof fixture>) => Promise<void>]> = [
+    ["the operator hangs up", f => f.adapter.close()],
+    ["the media is lost", async f => { f.callbacks.lost("PROVIDER_ERROR"); await f.adapter.close(); }],
+    ["the server closes it", async f => { f.push(f.event({ type: "session.closed", reason: "tool", incomplete: false })); await f.adapter.refresh(); await f.adapter.close(); }],
+    ["the page leaves", f => f.adapter.dispose()],
+  ];
+  for (const [label, end] of endings) {
+    const { log, audio } = recordedAudio();
+    const f = fixture({ audio });
+    expect(log, `${label}: nothing before the call`).toEqual([]);
+    await f.adapter.start({ project: "fixture", locale: "en" });
+    expect(log, `${label}: connected`).toEqual(["lease"]);
+    await end(f);
+    await f.adapter.close();
+    expect(log, label).toEqual(["lease", "release"]);
+  }
+  /* A start that never connects holds nothing. */
+  const refused = recordedAudio();
+  const g = fixture({ audio: refused.audio });
+  g.media.open = async () => { throw new Error("MICROPHONE_REFUSED"); };
+  await expect(g.adapter.start({ project: "fixture", locale: "en" })).rejects.toThrow("MICROPHONE_REFUSED");
+  await g.adapter.close();
+  expect(refused.log).toEqual([]);
+});
+
+test("the call tells the shared audio when its voice is audible and when the operator speaks, and nothing once it ends", async () => {
+  const { log, audio } = recordedAudio();
+  const f = fixture({ audio });
+  await f.adapter.start({ project: "fixture", locale: "en" });
+  log.length = 0;
+  f.callbacks.playback({ rms: 0.5, playedMs: 40, speaking: true });
+  f.callbacks.playback({ rms: 0.5, playedMs: 80, speaking: true });
+  expect(log).toEqual(["speaking:agent"]);
+  /* The voice goes quiet while the operator talks: the operator is the one heard. */
+  f.callbacks.input(true);
+  f.callbacks.playback({ rms: 0, playedMs: 120, speaking: false });
+  f.callbacks.input(false);
+  expect(log).toEqual(["speaking:agent", "speaking:operator", "speaking:null"]);
+  f.callbacks.playback({ rms: 0.4, playedMs: 200, speaking: true });
+  log.length = 0;
+  await f.adapter.close();
+  expect(log).toEqual(["release"]);
+  f.callbacks.playback({ rms: 0.4, playedMs: 240, speaking: true });
+  expect(log).toEqual(["release"]);
+  await f.adapter.dispose();
+});
+
+test("the operator speaking reaches the shared audio from the transcript poll, with the real media silent about its microphone", async () => {
+  const { log, audio } = recordedAudio();
+  const f = fixture({ audio });
+  await f.adapter.start({ project: "fixture", locale: "en" });
+  log.length = 0;
+  /* No `input` callback ever fires: the poll alone says the operator is mid-sentence. */
+  f.push(f.event({ type: "transcript.snapshot", speaker: "operator", itemId: "operator-1", text: "please", final: false }));
+  await f.adapter.refresh();
+  expect(log).toEqual(["speaking:operator"]);
+  f.push(f.event({ type: "transcript.final", speaker: "operator", itemId: "operator-1", text: "please deploy" }));
+  await f.adapter.refresh();
+  expect(log).toEqual(["speaking:operator", "speaking:null"]);
+  /* The voice talking over an open operator line is the one heard. */
+  f.push(f.event({ type: "transcript.snapshot", speaker: "operator", itemId: "operator-2", text: "and", final: false }));
+  await f.adapter.refresh();
+  f.callbacks.playback({ rms: 0.5, playedMs: 40, speaking: true });
+  expect(log.slice(2)).toEqual(["speaking:operator", "speaking:agent"]);
+  await f.adapter.close();
+  await f.adapter.dispose();
+});
+
+test("on the live-model backend the operator's line ends the hold: the next fragment, or a short quiet, and a held earcon plays 300 ms later", async () => {
+  const { createEventLane } = await import("@/lib/audio/eventLane");
+  const clock = { now: () => 0 };
+  const log: string[] = [];
+  const plays: Array<[string, number]> = [];
+  const lane = createEventLane({
+    timers: { now: () => clock.now(), schedule: (run, ms) => setTimeout(run, ms), cancel: handle => clearTimeout(handle as ReturnType<typeof setTimeout>) },
+    lengthMs: () => 400,
+    start: sound => { plays.push([sound, clock.now()]); return { cut: () => {} }; },
+  });
+  const audio = { connected: () => {}, speaking: (speaker: "operator" | "agent" | null) => { log.push(`speaking:${speaker}`); lane.setSpeaking(speaker !== null); } };
+  const f = await served(audio);
+  clock.now = f.now;
+  /* The operator talks, and the voice answers: their line is finalized by the next fragment, as a snapshot, never a `transcript.final`. */
+  await f.hears("please deploy it");
+  expect(log).toEqual(["speaking:operator"]);
+  lane.request({ sound: "released" });
+  f.advance(100);
+  expect(plays).toEqual([]);
+  await f.says("on it");
+  /* The operator's line is closed; the voice starts inside the 300 ms tail, which keeps the sound waiting. */
+  expect(log).toEqual(["speaking:operator", "speaking:null"]);
+  f.advance(100);
+  f.callbacks.playback({ rms: 0.5, playedMs: 40, speaking: true });
+  f.advance(1_000);
+  expect(plays).toEqual([]);
+  f.callbacks.playback({ rms: 0, playedMs: 400, speaking: false });
+  expect(log).toEqual(["speaking:operator", "speaking:null", "speaking:agent", "speaking:null"]);
+  const silent = f.now();
+  f.advance(299);
+  expect(plays).toEqual([]);
+  f.advance(1);
+  expect(plays).toEqual([["released", silent + 300]]);
+  f.advance(1_000);
+
+  /* An operator line left open by a silent backing turn stops holding after the quiet bound; polls that bring nothing new do not extend it. */
+  log.length = 0;
+  await f.hears("and then");
+  expect(log).toEqual(["speaking:operator"]);
+  lane.request({ sound: "reply" });
+  f.advance(1_000);
+  await f.adapter.refresh();
+  expect(log).toEqual(["speaking:operator"]);
+  f.advance(500);
+  expect(log).toEqual(["speaking:operator", "speaking:null"]);
+  const quiet = f.now();
+  f.advance(300);
+  expect(plays.map(play => play[0])).toEqual(["released", "reply"]);
+  expect(plays[1]![1]).toBe(quiet + 300);
+  await f.adapter.close();
+  await f.adapter.dispose();
+});
+
+test("a start that fails after the voice was heard leaves no speaker behind, and a later call starts clean", async () => {
+  const { log, audio } = recordedAudio();
+  const f = fixture({ audio });
+  f.media.answer = async () => { f.callbacks.connection("connected"); f.callbacks.playback({ rms: 0.5, playedMs: 40, speaking: true }); f.callbacks.input(true); };
+  f.failPolls();
+  await expect(f.adapter.start({ project: "fixture", locale: "en" })).rejects.toThrow();
+  await f.adapter.close();
+  /* Never connected: no lease, and no speaker for a later call's lease to inherit. */
+  expect(log).toEqual([]);
+  f.healPolls();
+  f.media.answer = async () => { f.callbacks.connection("connected"); };
+  await f.adapter.start({ project: "fixture", locale: "en" });
+  expect(log).toEqual(["lease"]);
+  await f.adapter.close();
+  expect(log).toEqual(["lease", "release"]);
+  await f.adapter.dispose();
+});
+
 /** The production adapter against the production session service, with fake media and a fake provider. */
-async function served() {
+async function served(audio?: import("./liveAdapter").CallAudio) {
   const { CompanionStorage } = await import("./storage");
   const { CompanionAdmission } = await import("./admission");
   const { CompanionLiveSessions } = await import("./liveSession");
@@ -261,7 +407,7 @@ async function served() {
   let callbacks!: MediaCallbacks;
   let clock = 1_000;
   const media: CompanionMedia = { open: async () => "v=0", answer: async () => { callbacks.connection("connected"); }, mute: () => {}, interrupt: () => {}, close: async () => {} };
-  const adapter = new OfficialVoiceCompanionAdapter({ pollMs: 100_000, now: () => clock, media: cb => { callbacks = cb; return media; },
+  const adapter = new OfficialVoiceCompanionAdapter({ pollMs: 100_000, now: () => clock, ...(audio ? { audio } : {}), media: cb => { callbacks = cb; return media; },
     fetch: (async (url: string, init?: RequestInit) => {
       if (!init?.body) {
         const query = new URL(url, "http://127.0.0.1").searchParams;
@@ -282,6 +428,14 @@ async function served() {
   return {
     adapter, get state() { return state; }, get callbacks() { return callbacks; },
     advance(ms: number) { clock += ms; jest.advanceTimersByTime(ms); },
+    now: () => clock,
+    /** One operator fragment from the provider, then the next poll. */
+    async hears(text: string) {
+      at += 3_000;
+      provider.replay(providerId, { type: "session.input_transcript.delta", event_id: `in-${at}`, delta: text, start_ms: at, end_ms: at + 400 });
+      await service.drain(sessionId);
+      await adapter.refresh();
+    },
     /** One companion line from the provider, then the next poll; each starts after a display pause. */
     async says(text: string) {
       at += 3_000;

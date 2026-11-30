@@ -844,7 +844,7 @@ export function CreateProjectForm({
   const [offerCreateRoot, setOfferCreateRoot] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const { dirs, setQuery: setSuggestQuery, onQueryChange } = useDirectorySuggestions(existingOpen);
+  const { dirs, wsl, setQuery: setSuggestQuery, onQueryChange } = useDirectorySuggestions(existingOpen);
 
   const chooseRoot = (next: string) => {
     setRoot(next);
@@ -1000,6 +1000,7 @@ export function CreateProjectForm({
           disabled={busy}
           ariaLabel={t("rail.newProjectRoot")}
           openSignal={openSignal}
+          wsl={wsl}
           onQueryChange={onQueryChange}
           onChange={chooseRoot}
         />

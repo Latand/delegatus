@@ -342,6 +342,7 @@ export function buildRegistryPerformanceDataset(
       delegationDepth: isRoot(target) ? 0 : 1,
       parentConversationId: isRoot(target) ? null : conversationId(contradicted ? rootOf(target) + every : rootOf(target)),
       telegramSeatGrant: claims(target),
+      deployGrant: null,
       launchProfile: {
         ...emptyLaunchProfile({ cwd: `/repo/project-${target % shape.projects}` }),
         title: `Synthetic launch ${index}`,

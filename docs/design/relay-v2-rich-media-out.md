@@ -779,17 +779,17 @@ run.
 When `caps.rich`, `ownerRunPrompt` adds the `<format>` section as trusted
 formatting guidance. This applies to both initial and continued owner turns.
 
-With rich-message negotiation the agent gives its chat reply as
-`relay_answer({text})`; the prompt tells it to call `relay_answer`, when it is
-available, before it finishes. The final assistant message stays in the
-session and is posted only when no call supplied `text`. A run without
-`relay_answer`, such as a Codex Cloud run, is told that its last message is
-the chat reply. The reply uses `rich_markdown` by default, including
-when a call omits `format`. Markdown bold, italic, links and lists pass to the
-service's renderer intact. `relay_answer({format: "plain"})` explicitly
-selects literal text. Each call replaces the prior parts, including `text`,
-and an omitted format returns to the rich default. Without negotiation the
-final assistant message is the chat reply, as before.
+With rich-message negotiation the agent submits its chat reply in
+`relay_answer.text`. Each call replaces the previous parts, including text.
+The reply uses `rich_markdown` by default. Markdown bold, italic, links and
+lists pass to the service's renderer. Setting `format` to `plain` selects
+literal text.
+
+A native run can supply text inside one `<relay_reply>` block in its final
+message. Each marker occupies its own line. The relay reads the block when
+the tool did not supply text. A standalone `[ignore]` or `[handoff]` remains
+a relay control. Codex Cloud uses the JSON answer's `text` field. The chat
+receives the selected reply after the usual redaction and format checks.
 
 `ownerAnswer` scrubs the reply text before validating it. The scrub keeps
 public URLs and their Markdown delimiters intact, including ordinary query

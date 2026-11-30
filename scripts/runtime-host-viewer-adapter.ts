@@ -16,6 +16,8 @@ import { captureProcessIdentity, processIdentityStatus } from "../src/lib/proces
 import { retireFencedManagedViewer, type ManagedContainerIdentity } from "../src/runtime-host/managedRetirement";
 import { managedNativePreservationArgs } from "../src/runtime-host/managedNativePreservation";
 import { writeJsonDurably } from "../src/lib/state/durableJson";
+import { CORE_ROLLBACK_MIRRORS } from "../src/lib/state/checkpointRollbackMirrors";
+import { FileTransactionBusyError } from "../src/lib/state/fileTransaction";
 
 import type {
   ViewerHealthEvidence,
@@ -106,7 +108,11 @@ import {
   INCUMBENT_RELEASE_POLL_MS,
   INCUMBENT_RELEASE_TIMEOUT_MS,
   PROMOTE_ACTION_TIMEOUT_MS,
+  PROMOTE_PUBLICATION_BUDGET_MS,
+  ROLLBACK_ACTION_TIMEOUT_MS,
+  ROLLBACK_READINESS_TIMEOUT_MS,
 } from "../src/runtime-host/deploymentHotState";
+import { adapterFailureOutput } from "../src/runtime-host/deploymentFailureReport";
 import {
   candidateLogExcerpt,
   hasViewerDeploymentCapability,
@@ -163,6 +169,7 @@ function removeDurableFile(filename: string): void {
 
 let reportedAdapterPhase: string | null = null;
 let adapterAction = "unknown";
+let adapterActionStarted = 0;
 
 function reportAdapterPhase(action: string, phase: string): void {
   if (!adapterPhaseFile) return;
@@ -435,17 +442,96 @@ async function containerExists(container: string): Promise<boolean> {
   }
 }
 
-async function startCandidate(candidate: ViewerReleaseIdentity): Promise<void> {
+async function startCandidate(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
   const port = Number(new URL(candidate.endpoint).port);
   if (await containerExists(candidate.container)) {
     const state = await command(["docker", "inspect", "--format", "{{.State.Status}}", candidate.container]);
     if (state !== "running" && !await isCandidatePortAvailable(port)) throw new Error("candidate Viewer port is unavailable before restart");
+    beforeStart?.();
     await command(["docker", "start", candidate.container]);
     return;
   }
-  if (!await isCandidatePortAvailable(port)) throw new Error("candidate Viewer port is unavailable before start");
+  await createCandidateContainer(candidate, beforeStart);
+}
+
+async function createCandidateContainer(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
+  if (!await isCandidatePortAvailable(Number(new URL(candidate.endpoint).port))) throw new Error("candidate Viewer port is unavailable before start");
   const composeService = viewerComposeServiceFromConfig(fs.readFileSync(composeConfigFile(candidate.container), "utf8"));
+  beforeStart?.();
   await command(viewerCandidateDockerArgs(candidate, composeService, { runtimeSocket }));
+}
+
+interface RollbackIncumbent {
+  id: string;
+  startedAt: string;
+  status: "created" | "exited" | "restarting" | "running";
+}
+
+async function inspectRollbackIncumbent(previous: ViewerReleaseIdentity): Promise<RollbackIncumbent | null> {
+  const result = await commandResult(["docker", "container", "inspect", "--format",
+    '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"status":{{json .State.Status}},"startedAt":{{json .State.StartedAt}}}',
+    previous.container], { timeoutMs: PROBE_TIMEOUT_MS });
+  if (result.code !== 0 && /No such (?:container|object)/.test(result.stderr)) return null;
+  try {
+    if (result.code !== 0) throw new Error("container inspection failed");
+    const value = JSON.parse(result.stdout) as Partial<RollbackIncumbent & ManagedContainerIdentity>;
+    if (typeof value.id !== "string" || !/^[a-f0-9]{64}$/.test(value.id)
+      || value.image !== previous.image || value.revision !== previous.revision || value.managed !== "1"
+      || typeof value.startedAt !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(value.startedAt)
+      || !Number.isFinite(Date.parse(value.startedAt))
+      || (value.status !== "created" && value.status !== "exited" && value.status !== "restarting" && value.status !== "running")
+      || (value.status === "running" && value.startedAt.startsWith("0001-"))) throw new Error("container identity did not match");
+    return { id: value.id, startedAt: value.startedAt, status: value.status };
+  } catch (error) {
+    throw new Error("rollback incumbent identity is unverifiable", { cause: error });
+  }
+}
+
+async function startRollbackIncumbent(previous: ViewerReleaseIdentity, assertRestored: () => void): Promise<void> {
+  if (previous.hotStateBackend !== HOT_STATE_BACKEND) {
+    await startCandidate(previous, assertRestored);
+    return;
+  }
+  const incumbent = await inspectRollbackIncumbent(previous);
+  assertRestored();
+  if (!incumbent) {
+    await createCandidateContainer(previous, assertRestored);
+    return;
+  }
+  if (incumbent.status === "restarting") return;
+  const running = incumbent.status === "running";
+  let restart = false;
+  if (running) {
+    // Older instrumentation fails once for the lifetime of its process. Use
+    // the current Docker generation's logs so a successful restart erases the
+    // authorization to restart again, even if the adapter itself restarts.
+    const logs = await commandResult(["docker", "logs", "--since", incumbent.startedAt, "--tail", "200", incumbent.id],
+      { timeoutMs: PROBE_TIMEOUT_MS });
+    assertRestored();
+    if (logs.code !== 0) throw new Error("rollback incumbent identity has no verifiable generation logs");
+    const fenceFailure = "hot-state cutover cannot replace an active rollback fence";
+    if ([logs.stdout, logs.stderr].some(output => output.includes(fenceFailure))) {
+      // Next can wrap the error, and a newer Viewer can recover after logging
+      // it. Require a fresh 500 from this release before restarting it.
+      const { root } = viewerHealthRequestPlan(previous.endpoint, optionalServiceToken(previous), probeHeadersFrom(stateDir));
+      const response = await fetchStatus(root.url, root.headers, { readBody: false });
+      assertRestored();
+      restart = response.status === 500;
+    }
+  } else {
+    const port = Number(new URL(previous.endpoint).port);
+    const available = await isCandidatePortAvailable(port);
+    assertRestored();
+    if (!available) throw new Error("rollback incumbent port is unavailable before start");
+  }
+  const current = await inspectRollbackIncumbent(previous);
+  assertRestored();
+  if (current?.id !== incumbent.id || current.startedAt !== incumbent.startedAt || current.status !== incumbent.status) {
+    throw new Error("rollback incumbent identity changed before start or restart");
+  }
+  if (running && !restart) return;
+  await command(restart ? ["docker", "restart", "--time", "5", incumbent.id] : ["docker", "start", incumbent.id],
+    { timeoutMs: restart ? 12_000 : PROBE_TIMEOUT_MS });
 }
 
 async function retireRelease(candidate: ViewerReleaseIdentity): Promise<void> {
@@ -530,11 +616,16 @@ function probeFailureReason(error: unknown): string {
   return "transport failure";
 }
 
-async function fetchStatus(url: string, headers: Record<string, string> = {}): Promise<ProbeResponse> {
+async function fetchStatus(
+  url: string,
+  headers: Record<string, string> = {},
+  { readBody = true }: { readBody?: boolean } = {},
+): Promise<ProbeResponse> {
   const startedAt = Date.now();
   try {
     const response = await fetch(url, { headers: { connection: "close", ...headers }, redirect: "manual", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
-    const text = await response.text();
+    const text = readBody ? await response.text() : "";
+    if (!readBody) await response.body?.cancel();
     return { status: response.status, text, elapsedMs: Date.now() - startedAt };
   } catch (error) {
     return { status: 0, text: "", elapsedMs: Date.now() - startedAt, error: probeFailureReason(error) };
@@ -682,16 +773,28 @@ async function verifyViewer(
   endpoint: string,
   expectedAssetsEndpoint?: string,
   reportPhase?: (phase: string) => void,
+  restartBudgetMs?: number,
+  assertRestored?: () => void,
 ): Promise<ViewerHealthEvidence> {
   const evidence = await waitForViewerReadiness({
     endpoint,
-    inspect: () => containerState(candidate.container),
-    probe: () => probeRoutes(candidate, endpoint, expectedAssetsEndpoint, reportPhase),
+    inspect: async () => {
+      assertRestored?.();
+      const state = await containerState(candidate.container);
+      assertRestored?.();
+      return state;
+    },
+    probe: async () => {
+      const health = await probeRoutes(candidate, endpoint, expectedAssetsEndpoint, reportPhase);
+      assertRestored?.();
+      return health;
+    },
     ...(expectedAssetsEndpoint ? {
       // The host bounds the entire verify-promoted action, including MCP
       // retries. Individual probes can keep retrying while startup progresses.
       timeoutMs: null,
     } : {}),
+    ...(restartBudgetMs === undefined ? {} : { timeoutMs: restartBudgetMs, awaitRestart: true }),
   });
   if (evidence.ok) return evidence;
   const containerLog = await candidateContainerLog(candidate.container);
@@ -1078,7 +1181,8 @@ function switchTarget(
   fallbackRuntime?: ViewerMcpRuntimeIdentity,
   fence?: HotStateAuthority | null,
   phase?: (value: string) => void,
-): ViewerMcpRuntimePublicationEvidence {
+  rollbackBoundary?: Pick<ViewerReleaseSwitchIntent, "previousTarget" | "previousAuthority">,
+): { publication: ViewerMcpRuntimePublicationEvidence; authority: HotStateAuthority | null } {
   const runtime = target.mcpRuntime ?? fallbackRuntime;
   if (!runtime) throw new Error("release MCP runtime identity is missing");
   if (runtime.source === "managed" && runtime.revision !== target.revision) {
@@ -1086,6 +1190,10 @@ function switchTarget(
   }
   const currentTarget = readCurrentRelease();
   const previousAuthority = readHotStateAuthority(stateDir);
+  if (rollbackBoundary) {
+    if (JSON.stringify(currentTarget) !== JSON.stringify(rollbackBoundary.previousTarget)) throw new Error("rollback target changed before restore");
+    if (!sameAuthority(previousAuthority, rollbackBoundary.previousAuthority)) throw new Error("rollback authority changed before restore");
+  }
   const sameRelease = currentTarget?.revision === target.revision
     && currentTarget.endpoint === target.endpoint && authorityMatchesRelease(previousAuthority, target);
   if (!sameRelease && currentTarget?.hotStateBackend === HOT_STATE_BACKEND
@@ -1110,6 +1218,7 @@ function switchTarget(
     phase?.("recording the Viewer release switch intent");
     writeDurableJson(releaseSwitchIntentFile, intent);
   }
+  let targetWriteAttempted = false;
   try {
     if (!sameRelease) {
       phase?.("publishing hot-state authority");
@@ -1120,12 +1229,13 @@ function switchTarget(
           stateDir,
           target.hotStateBackend === HOT_STATE_BACKEND ? "sqlite" : "legacy",
           target.revision,
-          fence?.checkpoint ? {
-            checkpoint: fence.checkpoint,
+          {
+            expectedCurrent: previousAuthority,
+            ...(fence?.checkpoint ? { checkpoint: fence.checkpoint } : {}),
             ...(restoresFencedRelease && fence.activationReadyAt ? { activationReadyAt: fence.activationReadyAt } : {}),
             ...(restoresFencedRelease && fence.releaseReadyAt ? { releaseReadyAt: fence.releaseReadyAt } : {}),
             ...(restoresFencedRelease && fence.activationOwner ? { activationOwner: fence.activationOwner } : {}),
-          } : {},
+          },
         );
       } else if (target.hotStateBackend === HOT_STATE_BACKEND) {
         const acknowledgedFence = fence?.mode === "fencing"
@@ -1148,13 +1258,22 @@ function switchTarget(
       && process.env.NODE_ENV === "test"
       && process.env.LLV_TEST_EXIT_AFTER_HOT_STATE_AUTHORITY === "1") process.exit(86);
     phase?.("publishing the Viewer release target");
+    if (rollbackBoundary) {
+      if (!sameAuthority(readHotStateAuthority(stateDir), transitionAuthority ?? previousAuthority)) {
+        throw new Error("rollback authority changed before target publication");
+      }
+      if (JSON.stringify(readCurrentRelease()) !== JSON.stringify(currentTarget)) throw new Error("rollback target changed before publication");
+    }
+    targetWriteAttempted = true;
     writeReleaseTarget(targetFile, target);
     if (intent) removeDurableFile(releaseSwitchIntentFile);
   } catch (error) {
     let restoreError: unknown = null;
     try {
-      if (currentTarget) writeReleaseTarget(targetFile, currentTarget);
-      else removeReleaseTarget(targetFile);
+      if (targetWriteAttempted) {
+        if (currentTarget) writeReleaseTarget(targetFile, currentTarget);
+        else removeReleaseTarget(targetFile);
+      }
     } catch (failure) {
       restoreError = failure;
     }
@@ -1178,10 +1297,13 @@ function switchTarget(
     throw error;
   }
   return {
-    action,
-    ...runtime,
-    publishedAt: new Date().toISOString(),
-    durable: true,
+    publication: {
+      action,
+      ...runtime,
+      publishedAt: new Date().toISOString(),
+      durable: true,
+    },
+    authority: transitionAuthority ?? previousAuthority,
   };
 }
 
@@ -1190,33 +1312,69 @@ function authorityMatchesRelease(authority: HotStateAuthority | null, target: Vi
     && (target.hotStateBackend === HOT_STATE_BACKEND ? authority.mode === "sqlite" : authority.mode === "legacy");
 }
 
+// Keep a slice of publication for durable authority, intent and target writes.
+const FENCE_PUBLICATION_RESERVE_MS = 15_000;
+// The lease guardian may spend 1.5s on TERM and another 1s on KILL.
+const CHECKPOINT_REAP_RESERVE_MS = 3_000;
+const MIRROR_BUDGET_UNIT = 8 * 1024 * 1024;
+const MISSING_MIRROR_BYTES = 15 * MIRROR_BUDGET_UNIT; // Rounded up from the observed four-mirror total.
+
+function checkpointFenceDeadline(): number {
+  const now = performance.now();
+  const defaultDeadline = adapterAction === "rollback" ? ROLLBACK_ACTION_TIMEOUT_MS : PROMOTE_ACTION_TIMEOUT_MS;
+  const window = Math.min(1, hostActionDeadlineMs() / defaultDeadline)
+    * (PROMOTE_PUBLICATION_BUDGET_MS - FENCE_PUBLICATION_RESERVE_MS);
+  const started = adapterAction === "promote" || adapterAction === "rollback" ? adapterActionStarted : now;
+  return started + window;
+}
+
+async function priorRollbackMirrorSizes() {
+  const sizes: Partial<Record<keyof typeof CORE_ROLLBACK_MIRRORS, number>> = {};
+  await Promise.all((Object.keys(CORE_ROLLBACK_MIRRORS) as Array<keyof typeof CORE_ROLLBACK_MIRRORS>).map(async collection => {
+    try {
+      const file = await fs.promises.lstat(path.join(stateDir, CORE_ROLLBACK_MIRRORS[collection]));
+      if (file.isFile() && Number.isSafeInteger(file.size)) sizes[collection] = file.size;
+    } catch { /* An unreadable or missing mirror contributes the measured default. */ }
+  }));
+  return sizes;
+}
+
 async function checkpointHotStateFence(
   request: HotStateAuthority,
   revision: string,
+  deadline: number,
   candidate?: ViewerReleaseIdentity,
 ): Promise<HotStateAuthority> {
-  const deadline = Date.now() + 30_000;
+  const readFence = () => {
+    const current = readHotStateAuthority(stateDir);
+    if (current?.mode !== "fencing" || current.epoch !== request.epoch
+      || current.releaseRevision !== revision) throw new Error("hot-state fence changed while awaiting Viewer quiescence or checkpoint");
+    return current;
+  };
+  const withinFence = (ceilingMs: number, step: string) => {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error(`hot-state fence deadline exhausted during ${step}`);
+    return Math.min(ceilingMs, remaining);
+  };
   if (request.activationOwner) {
-    const started = Date.now();
+    const started = performance.now();
     for (;;) {
-      const current = readHotStateAuthority(stateDir);
-      if (!current || current.mode !== "fencing" || current.epoch !== request.epoch
-        || current.releaseRevision !== revision) throw new Error("hot-state fence changed while awaiting Viewer quiescence");
+      const current = readFence();
       if (current.checkpoint) return current;
       // Only positive death permits the adapter to checkpoint for the Viewer.
       // A live or unreadable identity keeps its startup/release barrier.
       if (processIdentityStatus(request.activationOwner) === "dead") break;
-      if (candidate && Date.now() - started >= 10_000) {
+      if (candidate && performance.now() - started >= 10_000) {
         reportAdapterPhase("rollback", "retiring the unresponsive managed Viewer");
         await retireFencedManagedViewer(candidate, request.activationOwner, {
           inspect: async container => {
             const result = await command(["docker", "container", "inspect", "--format",
-              '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"running":{{json .State.Running}}}', container], { timeoutMs: 2_000 });
+              '{"id":{{json .Id}},"image":{{json .Config.Image}},"revision":{{json (index .Config.Labels "dev.live-log-viewer.revision")}},"managed":{{json (index .Config.Labels "dev.live-log-viewer.managed")}},"running":{{json .State.Running}}}', container], { timeoutMs: withinFence(2_000, "container inspection") });
             return JSON.parse(result) as ManagedContainerIdentity;
           },
-          stop: async id => { await command(["docker", "container", "stop", "--time", "5", id], { timeoutMs: 8_000 }); },
+          stop: async id => { await command(["docker", "container", "stop", "--time", "5", id], { timeoutMs: withinFence(8_000, "managed Viewer stop") }); },
           preserveNativeProcesses: async (owner, id) => {
-            await command(["docker", "exec", "--user", "0", id, ...managedNativePreservationArgs(owner)], { timeoutMs: 5_000 });
+            await command(["docker", "exec", "--user", "0", id, ...managedNativePreservationArgs(owner)], { timeoutMs: withinFence(5_000, "native process preservation") });
           },
           fenceStands: () => {
             const current = readHotStateAuthority(stateDir);
@@ -1227,6 +1385,7 @@ async function checkpointHotStateFence(
             const [{ SqliteAgentRegistryStore }, { normalizeRegistry }] = await Promise.all([
               import("../src/lib/agent/sqliteRegistryStore"), import("../src/lib/agent/registry"),
             ]);
+            withinFence(Infinity, "managed retirement boundary");
             const registry = new SqliteAgentRegistryStore(path.join(stateDir, "agent-registry.sqlite"), {
               readOnly: true, normalize: normalizeRegistry, initialSnapshot: normalizeRegistry({ version: 2, entries: {}, receipts: {} }),
             });
@@ -1241,34 +1400,44 @@ async function checkpointHotStateFence(
         });
         break;
       }
-      if (Date.now() - started >= 30_000) throw new Error("Viewer did not acknowledge hot-state quiescence within 30000 ms");
-      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      if (performance.now() - started >= 30_000) throw new Error("Viewer did not acknowledge hot-state quiescence within 30000 ms");
+      await Bun.sleep(withinFence(25, "Viewer quiescence"));
     }
   }
   const previousExplicitRevision = process.env[HOT_STATE_RELEASE_REVISION_ENV];
   process.env[HOT_STATE_RELEASE_REVISION_ENV] = revision;
   try {
-    const { checkpointHotStateRollbackMirrorsInWorker } = await import("../src/lib/state/durability");
+    const [{ checkpointHotStateRollbackMirrorsInWorker }, mirrorSizes] = await Promise.all([
+      import("../src/lib/state/durability"), priorRollbackMirrorSizes(),
+    ]);
     /* The adapter reaches this only for a Viewer it has established is dead,
        carrying that release's own revision. It owns the fence for this step,
        so the barrier (#1905) admits the mirror writes — and only these. */
-    const remaining = deadline - Date.now() - 2_000; // Reserve helper cleanup.
-    if (remaining <= 0) throw new Error("hot-state checkpoint exhausted its quiescence deadline");
-    const revisions = await checkpointHotStateRollbackMirrorsInWorker(stateDir, Math.min(10_000, remaining));
-    const current = readHotStateAuthority(stateDir);
-    if (current?.mode === "fencing"
-      && current.epoch === request.epoch
-      && current.releaseRevision === revision
-      && current.checkpoint) return current;
-    try {
-      return acknowledgeHotStateFence(stateDir, request, revisions);
-    } catch (error) {
-      const acknowledged = readHotStateAuthority(stateDir);
-      if (acknowledged?.mode === "fencing"
-        && acknowledged.epoch === request.epoch
-        && acknowledged.releaseRevision === revision
-        && acknowledged.checkpoint) return acknowledged;
-      throw error;
+    const ready = readFence();
+    if (ready.checkpoint) return ready;
+    const sizes = Object.values(mirrorSizes);
+    const totalBytes = sizes.reduce((total, bytes) => total + bytes, 0);
+    const sizedBytes = sizes.length === Object.keys(CORE_ROLLBACK_MIRRORS).length
+      ? totalBytes : Math.max(totalBytes, MISSING_MIRROR_BYTES);
+    const timeoutMs = 10_000 + 1_000 * Math.ceil(sizedBytes / MIRROR_BUDGET_UNIT);
+    const revisions = await checkpointHotStateRollbackMirrorsInWorker(stateDir, request, {
+      timeoutMs, mirrorSizes, workerDeadline: deadline - CHECKPOINT_REAP_RESERVE_MS,
+    })
+      .catch((error: unknown) => {
+        throw new Error(`hot-state fence checkpoint for release ${revision.slice(0, 12)} failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      });
+    for (;;) {
+      withinFence(Infinity, "checkpoint acknowledgement");
+      const current = readFence();
+      if (current.checkpoint) return current;
+      try {
+        return acknowledgeHotStateFence(stateDir, request, revisions, { wait: false });
+      } catch (error) {
+        const acknowledged = readFence();
+        if (acknowledged.checkpoint) return acknowledged;
+        if (!(error instanceof FileTransactionBusyError)) throw error;
+        await Bun.sleep(withinFence(25, "checkpoint acknowledgement"));
+      }
     }
   } finally {
     if (previousExplicitRevision === undefined) delete process.env[HOT_STATE_RELEASE_REVISION_ENV];
@@ -1287,14 +1456,17 @@ async function fenceCurrentSqliteRelease(
   if (previous.releaseRevision !== revision) {
     throw new Error("active hot-state authority differs from the rollback source release");
   }
+  if (previous.mode === "fencing" && previous.checkpoint) return previous;
+  const deadline = checkpointFenceDeadline();
   const request = publishHotStateAuthority(stateDir, "fencing", revision,
     {
+      expectedCurrent: previous,
       ...(previous.activationReadyAt ? { activationReadyAt: previous.activationReadyAt } : {}),
       ...(previous.releaseReadyAt ? { releaseReadyAt: previous.releaseReadyAt } : {}),
       ...(retiringCandidate ? { retirementOwner: captureProcessIdentity(process.pid) } : {}),
     });
   try {
-    return await checkpointHotStateFence(request, revision, retiringCandidate);
+    return await checkpointHotStateFence(request, revision, deadline, retiringCandidate);
   } catch (error) {
     // A failed containment attempt retains the fence. Unknown owner death
     // cannot restore writer authority or authorize the rollback checkpoint.
@@ -1313,8 +1485,9 @@ function budgetMs(name: string, fallback: number, floor: number): number {
     that number, so a configured budget cannot restore the inversion of #1216
     where the host killed the adapter before the adapter could report. */
 function hostActionDeadlineMs(): number {
-  const published = Number(process.env.LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS || PROMOTE_ACTION_TIMEOUT_MS);
-  return Number.isFinite(published) && published > 0 ? published : PROMOTE_ACTION_TIMEOUT_MS;
+  const fallback = adapterAction === "rollback" ? ROLLBACK_ACTION_TIMEOUT_MS : PROMOTE_ACTION_TIMEOUT_MS;
+  const published = Number(process.env.LLV_DEPLOYMENT_ADAPTER_ACTION_DEADLINE_MS || fallback);
+  return Number.isFinite(published) && published > 0 ? published : fallback;
 }
 
 /* #1216. An SQLite promote hands hot state from a live incumbent to the
@@ -1375,7 +1548,7 @@ async function promoteTarget(
   const fence = current?.hotStateBackend === HOT_STATE_BACKEND && current.revision !== candidate.revision
     ? await fenceCurrentSqliteRelease(current.revision, candidate)
     : null;
-  const publication = switchTarget(candidate, "activate", undefined, fence, phase);
+  const { publication } = switchTarget(candidate, "activate", undefined, fence, phase);
   const hotStateHandOver = await handOverHotState(candidate, current, phase);
   /* The hand-over outcome travels with the publication evidence so the
      deployment journal keeps it even when the promote finishes between two
@@ -1412,7 +1585,7 @@ async function reconcileMcpRuntime(
   const runtime = mcpRuntimeStore.stagePreparedPackage(deploymentPackageRoot, `runtime-host-bootstrap-${revision}`, revision);
   try {
     mcpRuntimeStore.installStableLauncher(deploymentPackageRoot);
-    const publication = switchTarget({ ...previous, mcpRuntime: runtime }, "activate");
+    const { publication } = switchTarget({ ...previous, mcpRuntime: runtime }, "activate");
     const probeEnvironment = mcpProbeEnvironment(stableEndpoint, targetFile, process.env, optionalServiceToken(previous));
     const health = await probeMcpRuntime({
       command: process.execPath,
@@ -1533,6 +1706,7 @@ async function main(): Promise<unknown> {
   if (process.env.LLV_DEPLOYMENT_ADAPTER_PROTOCOL !== "1") throw new Error("deployment adapter protocol is required");
   const action = process.argv[2];
   adapterAction = String(action ?? "unknown");
+  adapterActionStarted = performance.now();
   const input = JSON.parse(await Bun.stdin.text()) as Record<string, unknown>;
   reportAdapterPhase(String(action ?? "unknown"), "recovering an interrupted Viewer release switch");
   recoverInterruptedReleaseSwitch();
@@ -1592,25 +1766,43 @@ async function main(): Promise<unknown> {
   if (action === "candidate-log") return candidateContainerLog(release(input.candidate).container, 200);
   if (action === "rollback") {
     const previous = release(input.previous);
-    reportAdapterPhase(action, "starting the rollback Viewer release");
-    await startCandidate(previous);
     const previousMcpRuntime = mcpRuntime(input.previousMcpRuntime);
     const candidate = release(input.candidate);
     reportAdapterPhase(action, "fencing the promoted SQLite release");
+    const currentTarget = readCurrentRelease();
+    if (currentTarget && !targetMatches(currentTarget, candidate) && !targetMatches(currentTarget, previous)) {
+      throw new Error("rollback target belongs to a different release");
+    }
     const currentAuthority = readHotStateAuthority(stateDir);
     const restoredFence = currentAuthority?.mode === "fencing"
       && currentAuthority.releaseRevision === previous.revision && currentAuthority.checkpoint
+      && targetMatches(currentTarget, previous)
       ? currentAuthority : null;
     const fence = restoredFence ?? await fenceCurrentSqliteRelease(candidate.revision, previous, candidate);
-    const publication = switchTarget(
+    const { publication, authority } = switchTarget(
       previous,
       "restore",
       previousMcpRuntime,
       fence,
       (phase) => reportAdapterPhase(action, phase),
+      { previousTarget: currentTarget, previousAuthority: fence ?? currentAuthority },
     );
+    const assertRestored = () => {
+      const current = readHotStateAuthority(stateDir);
+      if (!authorityMatchesRelease(current, previous) || current?.epoch !== authority?.epoch) {
+        throw new Error("rollback authority changed after restore");
+      }
+      if (JSON.stringify(readCurrentRelease()) !== JSON.stringify(previous)) throw new Error("rollback target changed after restore");
+    };
+    assertRestored();
+    reportAdapterPhase(action, "starting the rollback Viewer release");
+    await startRollbackIncumbent(previous, assertRestored);
+    assertRestored();
     reportAdapterPhase(action, "verifying the rollback Viewer release");
-    const evidence = await verifyViewer(previous, previous.endpoint);
+    const remaining = Math.max(1, hostActionDeadlineMs() - (performance.now() - adapterActionStarted) - PROBE_TIMEOUT_MS);
+    const evidence = await verifyViewer(previous, previous.endpoint, undefined, undefined,
+      Math.min(remaining, budgetMs("LLV_ROLLBACK_READINESS_TIMEOUT_MS", ROLLBACK_READINESS_TIMEOUT_MS, 100)), assertRestored);
+    assertRestored();
     if (!evidence.ok) throw new Error(evidence.detail ?? "rollback release health gate failed");
     return publication;
   }
@@ -1653,7 +1845,7 @@ if (import.meta.main) {
   try {
     output = `${JSON.stringify(await main())}\n`;
   } catch (error) {
-    output = `${error instanceof Error ? error.message : "deployment adapter failed"}\n`;
+    output = adapterFailureOutput(error instanceof Error ? error.message : "deployment adapter failed");
     exitCode = 1;
   }
   const stream = exitCode === 0 ? process.stdout : process.stderr;

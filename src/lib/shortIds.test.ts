@@ -4,7 +4,7 @@ import { shortId, matchesShortId, resolveShortId, shortenHashesInText, shortIdsI
 const hash = "a1b2c3d4" + "e".repeat(56);
 const sha = hash.slice(0, 40);
 const uuid = ["a1b2c3d4", "0000", "4000", "8000", "000000000000"].join("-");
-const values = [hash, sha, `repo-${hash.slice(0, 32)}`, `dir-${hash.slice(0, 32)}`, `pr_${hash.slice(0, 32)}`,
+const values = [hash, sha, `repo-${hash.slice(0, 32)}`, `dir-${hash.slice(0, 32)}`,
   `m_${hash.slice(0, 24)}`, `roles-3-${hash.slice(0, 20)}`, `evt_${hash.slice(0, 24)}`, `rpt_${hash.slice(0, 24)}`, `task-legacy:${hash}`, `task-v1:${uuid}`];
 
 test.each(values)("short ids preserve the type and resolve case-insensitively: %s", value => {
@@ -54,10 +54,14 @@ test.each(values)("opaque references round-trip exactly with stable sibling iden
   expect(input).toEqual({ hold: { ref }, steps: [{ ref }], revision: hash });
 });
 
-test("prototype media URLs carry usable short review and media references", () => {
+test("decision form IDs stay full in answers, status text and links", () => {
   const review = `pr_${hash.slice(0, 32)}`;
   const url = `/api/image?taskId=task-1&prototype=${review}&media=${hash}`;
-  expect(shortIdsInAnswer({ url }).url).toBe(`/api/image?taskId=task-1&prototype=pr_a1b2c3d4&media=a1b2c3d4`);
+  const error = `Open decision form ${review}`;
+  expect(shortIdsInAnswer({ id: review, error, url })).toEqual({
+    id: review, error, url: `/api/image?taskId=task-1&prototype=${review}&media=a1b2c3d4`,
+  });
+  expect(resolveShortId([review], review.slice(0, 11))).toEqual({ kind: "match", value: review });
 });
 
 test("only the server's consent labels shorten embedded digests in labels", () => {

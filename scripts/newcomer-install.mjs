@@ -174,7 +174,8 @@ export async function startCase(label, env, expected, { directory, rows, retenti
         if (response.status === 200 && output.includes(expected.message)) {
           const probe = await fetch(`http://127.0.0.1:${port}/api/accounts/cli`, { signal: AbortSignal.timeout(5_000) });
           if (probe.status !== 200) throw new Error(`CLI presence returned ${probe.status}`);
-          presence = await probe.json();
+          const reportedPresence = await probe.json();
+          presence = Object.fromEntries(Object.keys(expected.presence).map((cli) => [cli, reportedPresence?.[cli]]));
           break;
         }
       } catch { /* The Viewer is still becoming ready; the outer bound holds. */ }
@@ -292,7 +293,7 @@ async function main() {
     report.globalBin = publicFixtureText(shell("bun pm bin -g", env), home);
     report.binEntries = readdirSync(path.join(home, ".bun/bin"));
     const entries = [["neither-cli", env, {
-      message: "Claude Code CLI and Codex CLI were not found", presence: { claude: "missing", codex: "missing" },
+      message: "Claude Code CLI and Codex CLI were not found", presence: { claude: "missing", codex: "missing", antigravity: "missing" },
       installer: "curl -fsSL https://claude.ai/install.sh | bash",
     }]];
     const audit = path.join(fixture, "stub-calls.txt");
@@ -305,13 +306,13 @@ async function main() {
       shell(promptCommand(variant, `${agent} mcp add viewer`), withStub);
       entries.push([`path-${agent}`, withStub, {
         message: `Agent CLI: ${agent}. Sign in`, available: true,
-        presence: { claude: agent === "claude" ? "found" : "missing", codex: agent === "codex" ? "found" : "missing" },
+        presence: { claude: agent === "claude" ? "found" : "missing", codex: agent === "codex" ? "found" : "missing", antigravity: "missing" },
       }]);
     }
     const caseFailures = await runCases(cases, entries);
     stub("codex", path.join(home, "Applications/Codex.app/Contents/Resources"), audit);
     const desktopFailures = await runCases(cases, [["desktop-bundle", env, {
-      message: "Agent CLI: codex. Sign in", available: true, presence: { claude: "missing", codex: "found" },
+      message: "Agent CLI: codex. Sign in", available: true, presence: { claude: "missing", codex: "found", antigravity: "missing" },
     }]]);
     finalizeCases(report, audit, home, [...caseFailures, ...desktopFailures]);
   } catch (error) {

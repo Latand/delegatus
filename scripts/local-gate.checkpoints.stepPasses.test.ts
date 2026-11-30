@@ -112,16 +112,18 @@ test("incomplete file", () => { appendFileSync(${JSON.stringify(marker)}, "b\\n"
     cwd: f.dir, env, encoding: "utf8", timeout: 30_000,
   });
   const countA = () => readFileSync(marker, "utf8").split("\n").filter(value => value.startsWith("a:")).length;
-  const first = run(); expect(first.status, first.stdout + first.stderr).toBe(1);
+  const first = run(); expect(first.status, first.stdout + first.stderr).toBe(0);
+  expect(first.stdout + first.stderr).toContain("warning: b.test.ts remained incomplete");
   expect(readFileSync(marker, "utf8").split("\n").filter(value => value.startsWith("a:"))).toEqual(["a:22"]);
-  const warm = run(); expect(warm.status, warm.stdout + warm.stderr).toBe(1);
+  const warm = run(); expect(warm.status, warm.stdout + warm.stderr).toBe(0);
+  expect(warm.stdout + warm.stderr).toContain("warning: b.test.ts remained incomplete");
   expect(warm.stdout + warm.stderr).toContain("reused complete green head file a.test.ts");
   expect(countA()).toBe(1);
 
   const beforeWarmChange = countA();
   writeFileSync(startup, "umask 077\n");
   const changedWarm = run(), changedOutput = changedWarm.stdout + changedWarm.stderr;
-  expect(changedWarm.status, changedOutput).toBe(1);
+  expect(changedWarm.status, changedOutput).toBe(0);
   expect(changedOutput).not.toContain("reused complete green head file a.test.ts");
   expect(changedOutput).toContain("head file a.test.ts:");
   const afterWarmChange = countA();
@@ -132,7 +134,7 @@ test("incomplete file", () => { appendFileSync(${JSON.stringify(marker)}, "b\\n"
   rmSync(cache, { recursive: true, force: true });
   const beforeColdChange = countA();
   const changedCold = run(), coldOutput = changedCold.stdout + changedCold.stderr;
-  expect(changedCold.status, coldOutput).toBe(1);
+  expect(changedCold.status, coldOutput).toBe(0);
   expect(coldOutput).not.toContain("reused complete green head file");
   expect(coldOutput).toContain("head file a.test.ts:");
   expect(countA()).toBeGreaterThan(beforeColdChange);

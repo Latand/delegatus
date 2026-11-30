@@ -107,6 +107,7 @@ import { NoHealthyClaudeAccountError } from "@/lib/accounts/spawnHealth";
 import { attributeNamedAccountChoice } from "@/lib/accounts/accountOverrides";
 import { machinePassAuthority } from "@/lib/memory/curation/store";
 import { canonicalProject } from "@/lib/projects/aliases";
+import { attestDeployerGrant } from "@/lib/orchestrator/deployerGrant";
 
 const SUGGEST_SCAN_LIMIT = 80;
 const SUGGEST_MAX = 10;
@@ -371,7 +372,7 @@ export async function spawnSuggestions(req: NextRequest): Promise<NextResponse<S
  */
 export function spawnLauncherFor(
   req: Pick<NextRequest, "headers">,
-  body: { launcherConversationId?: unknown; notifyLauncher?: unknown },
+  body: { launcherConversationId?: unknown; deployerLauncher?: unknown; notifyLauncher?: unknown },
   authenticatedCaller: AuthenticatedSpawnCaller | null,
 ): { value: SpawnLauncher | null } | { error: string } {
   if (body.notifyLauncher !== undefined && typeof body.notifyLauncher !== "boolean") {
@@ -394,7 +395,7 @@ export function spawnLauncherFor(
   return { value: null };
 }
 
-type SpawnCommandBody = { engine?: unknown; model?: unknown; cwd?: unknown; prompt?: unknown; title?: unknown; images?: unknown; src?: unknown; parent?: unknown; parentConversationId?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; inheritedServiceTier?: unknown; account?: unknown; accountId?: unknown; clientAttemptId?: unknown; taskId?: unknown; role?: unknown; roleParams?: unknown; confirm?: unknown; reviews?: unknown; allowSubagents?: unknown; mcpServers?: unknown; plugins?: unknown; project?: unknown; supersedes?: unknown; launcherConversationId?: unknown; notifyLauncher?: unknown; ownerRelayHandoffOnly?: unknown };
+type SpawnCommandBody = { engine?: unknown; model?: unknown; cwd?: unknown; prompt?: unknown; title?: unknown; images?: unknown; src?: unknown; parent?: unknown; parentConversationId?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; inheritedServiceTier?: unknown; account?: unknown; accountId?: unknown; clientAttemptId?: unknown; taskId?: unknown; role?: unknown; roleParams?: unknown; confirm?: unknown; reviews?: unknown; allowSubagents?: unknown; mcpServers?: unknown; plugins?: unknown; project?: unknown; supersedes?: unknown; launcherConversationId?: unknown; deployerLauncher?: unknown; notifyLauncher?: unknown; ownerRelayHandoffOnly?: unknown };
 
 export async function executeSpawnRequest(
   req: NextRequest,
@@ -819,6 +820,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       && authenticatedCaller.conversationId !== parentConversationId) {
       return refuse("telegram MCP requires the orchestrator seat's own spawn capability");
     }
+    const deployerService = body.deployerLauncher !== undefined && !existingAttempt
+      ? internalServiceClaim(req, { readOnly: true }) : null;
     /* Session origin, and with it every grant this launch receives: an
        operator-launched root session is one with no agent caller, no lineage
        parent and no role preset. Plugins (#687) and MCP servers (#739) read the
@@ -938,6 +941,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       parentConversationId,
       parentSource,
       telegramSeatGrant,
+      deployGrant: deployerService?.claim === "valid" && deployerService.service === "mcp"
+        ? attestDeployerGrant(registry, body.deployerLauncher, role.value?.role, role.value?.params, cwd, explicitProject)
+        : null,
       parentSessionKey,
       parentArtifactPath,
       role: role.value?.role ?? null,

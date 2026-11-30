@@ -4,7 +4,7 @@ import path from "node:path";
 
 /** One publication owns one handoff. No credential is written here. */
 export const PUBLICATION_TRANSPORT_MS = 60_000;
-const MAX_RECEIPT_BYTES = 4096;
+const MAX_RECEIPT_BYTES = 16_384;
 
 /** Read a declaration without executing an older gate's unknown arguments. */
 export function publicationPreparationVersion(root: string): 1 | 2 | 3 | undefined {
@@ -39,6 +39,14 @@ export interface PublicationCheckReceipt {
   checksMs?: number;
   /** Sampled peak of the local preparation process tree, in bytes. */
   peakRssBytes?: number;
+  /** Bounded repository-relative test paths whose comparison remained incomplete. */
+  incompleteTestFiles?: string[];
+}
+
+function validIncompleteTestFiles(value: unknown): value is string[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.length <= 32 && value.every(file => typeof file === "string"
+    && file.length <= 512 && !file.startsWith("/") && !/[\\\r\n\0]/.test(file)
+    && file.split("/").every(part => part && part !== "." && part !== "..")));
 }
 
 function validPeakRss(value: number | undefined): boolean {
@@ -73,15 +81,17 @@ export function readPublicationCheckReceipt(file: string, binding: string, now =
     throw new Error("publication check receipt is stale or belongs to another operation");
   }
   validateComponents(value.components);
+  if (!validIncompleteTestFiles(value.incompleteTestFiles)) throw new Error("publication check receipt test warnings are invalid");
   if (!validPeakRss(value.peakRssBytes)) throw new Error("publication check receipt peak RSS is invalid");
   return value;
 }
 
-export function writePublicationCheckReceipt(file: string, binding: string, inputs: string, components?: Record<string, string>, checksMs?: number, peakRssBytes?: number): void {
+export function writePublicationCheckReceipt(file: string, binding: string, inputs: string, components?: Record<string, string>, checksMs?: number, peakRssBytes?: number, incompleteTestFiles?: string[]): void {
   validateComponents(components);
   if (checksMs !== undefined && (!Number.isSafeInteger(checksMs) || checksMs < 0)) throw new Error("publication check receipt timing is invalid");
   if (!validPeakRss(peakRssBytes)) throw new Error("publication check receipt peak RSS is invalid");
-  const value: PublicationCheckReceipt = { version: 1, binding, inputs, completedAt: Date.now(), components, checksMs, peakRssBytes };
+  if (!validIncompleteTestFiles(incompleteTestFiles)) throw new Error("publication check receipt test warnings are invalid");
+  const value: PublicationCheckReceipt = { version: 1, binding, inputs, completedAt: Date.now(), components, checksMs, peakRssBytes, incompleteTestFiles };
   const contents = JSON.stringify(value);
   if (Buffer.byteLength(contents) > MAX_RECEIPT_BYTES) throw new Error("publication check receipt exceeds size limit");
   fs.writeFileSync(file, contents, { flag: "wx", mode: 0o600 });

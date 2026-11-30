@@ -397,6 +397,17 @@ describe("feed session parity with one-shot parse", () => {
     expect(JSON.stringify(feed.items)).not.toContain(marker);
   });
 
+  test("codex session note leaves out a model field the session_meta does not carry", () => {
+    const note = (payload: Record<string, unknown>) => itemsOfKind(buildFeed(codexFile, [JSON.stringify({ type: "session_meta", timestamp: "t0", payload })], false, ""), "note").map((item) => (item as { text: string }).text);
+    const [withModel] = note({ model: "gpt-5.2", cwd: "/tmp" });
+    const [withoutModel] = note({ cwd: "/tmp" });
+    const [bare] = note({});
+    expect(withModel).toMatch(/ · gpt-5\.2 · \/tmp$/);
+    expect(withoutModel).toMatch(/^[^·]+ · \/tmp$/);
+    expect(withoutModel).not.toContain(" ·  · ");
+    expect(bare).not.toMatch(/·\s*$/);
+  });
+
   test("codex rollout: echo dedup, shell calls, compaction pair, service rows", () => {
     const lines = [
       JSON.stringify({ type: "session_meta", timestamp: "t0", payload: { model: "gpt-5.2", cwd: "/tmp" } }),

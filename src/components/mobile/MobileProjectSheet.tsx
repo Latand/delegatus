@@ -406,7 +406,7 @@ function CreateProjectRows({ onCreate, onCreated }: { onCreate: CreateProject; o
   const [name, setName] = useState("");
   const [existingOpen, setExistingOpen] = useState(false);
   const [root, setRoot] = useState("");
-  const { dirs, setQuery: setSuggestQuery, onQueryChange } = useDirectorySuggestions(existingOpen);
+  const { dirs, wsl, setQuery: setSuggestQuery, onQueryChange } = useDirectorySuggestions(existingOpen);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [twin, setTwin] = useState<string | null>(null);
@@ -483,6 +483,7 @@ function CreateProjectRows({ onCreate, onCreated }: { onCreate: CreateProject; o
           dirs={dirs}
           disabled={busy}
           ariaLabel={t("rail.newProjectRoot")}
+          wsl={wsl}
           onQueryChange={onQueryChange}
           onChange={(next) => {
             setRoot(next);
