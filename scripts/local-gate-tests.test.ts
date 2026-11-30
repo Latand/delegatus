@@ -415,6 +415,36 @@ test.each(cases)("endpoint ready", ({ online }) => expect(online).toBe(true));`)
   expect(cli.stdout).toContain("NEW example.test.ts: endpoint ready");
   expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoint ready");
 });
+test("duplicate registrations keep their match across comments and an unrelated passing test", () => {
+  const f = fixture(`import { test, expect } from "bun:test";
+import cases from "./cases";
+test.each(cases)("endpoint ready", ({ online }) => expect(online).toBe(true));`);
+  writeFileSync(path.join(f.dir, "cases.ts"), `export default [{ online: false }, { online: true }];`);
+  f.git("add", "cases.ts"); f.git("commit", "-m", "base fixture");
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
+import cases from "./cases";
+/* a harmless note
+   about the test */
+test.each(cases)("endpoint ready", ({ online }) => expect(online).toBe(true));
+test("unrelated passing test", () => expect(true).toBe(true));`);
+  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
+  expect(cli.status, cli.stdout + cli.stderr).toBe(0);
+  expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: endpoint ready");
+  expect(cli.stdout).not.toContain("NEW example.test.ts: endpoint ready");
+});
+test("comment-shaped template contents stay in the row mapping when reordered", () => {
+  const sourceFor = (rows: string[]) => `import { test, expect } from "bun:test";
+const cases = \`${rows.join("\\n")}\`.split("\\n");
+test.each(cases)("template row", row => expect(row).toBe("// secondary"));`;
+  const f = fixture(sourceFor(["// primary", "// secondary"]));
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(path.join(f.dir, "example.test.ts"), sourceFor(["// secondary", "// primary"]));
+  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
+  expect(cli.status, cli.stdout + cli.stderr).toBe(1);
+  expect(cli.stdout).toContain("NEW example.test.ts: template row");
+  expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: template row");
+});
 test("report errors are retained; incomplete reports and unidentifiable errors are refused", async () => {
   const xml = '<testsuites tests="1" failures="0"><testsuite><testcase file="f.test.ts" name="Ω &amp; &quot;quoted&quot;&#10;next" classname="outer &gt; inner" /></testsuite></testsuites>';
   const output = '# Unhandled error between tests\n----------------\nerror: failure in /checkout/file.ts\n----------------\n 1 error\n';

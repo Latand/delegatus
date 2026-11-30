@@ -46,6 +46,22 @@ test.each([false, true] as const)("a newly ambiguous head name retains its initi
   }
 });
 
+test("an established duplicate excess remains blocking when a different confirmation baseline expires", async () => {
+  const failed = { ...assertion, occurrence: 0, registration: "shared", registrationFingerprint: "rows", sourceLine: 9, ambiguous: true };
+  const peer = { ...failed, occurrence: 1 };
+  const transient = { ...assertion, name: "transient", occurrence: 0 };
+  const base = run([failed], [peer, transient]);
+  const head = run([failed, peer, transient]);
+  const error = await confirmFailures(base, head, async side => {
+    if (side === "base") throw new BudgetExhausted("transient baseline confirmation deadline");
+    return run([failed, peer], [transient]);
+  }).catch(error => error);
+  const ending = comparatorEnding(error);
+  expect(ending.code).toBe(1);
+  expect(ending.line).toContain("NEW example.test.ts: target");
+  expect(ending.line).toContain("transient baseline confirmation deadline");
+});
+
 test("a complete whole-file retry replaces the earlier duplicate inventory", () => {
   const firstFailure = { ...assertion, occurrence: 1, registration: "same", sourceFingerprint: "table", sourceLine: 9 };
   const firstPass = { ...assertion, occurrence: 0, registration: "same", sourceFingerprint: "table", sourceLine: 9 };
@@ -58,6 +74,45 @@ test("a complete whole-file retry replaces the earlier duplicate inventory", () 
   const verdict = compareTests(baseline, head);
   expect(verdict.introduced).toEqual([]);
   expect(verdict.preexisting).toEqual([retryFailure]);
+});
+
+test("a complete head failure survives recovery of an incomplete baseline and clears only after paired confirmation", async () => {
+  const failed = { ...assertion, registration: "row", registrationFingerprint: "mapping", sourceLine: 9 };
+  const passed = { ...failed };
+  const firstBase: TestRun = { failures: [], passed: [], completed: [], incomplete: { [assertion.file]: "before registration" }, elapsedMs: 0 };
+  const retriedBase = run([], [passed]);
+  const firstHead = run([failed]);
+  const retriedHead: TestRun = { failures: [], passed: [], skipped: [passed], completed: [assertion.file], elapsedMs: 0 };
+  const baseline = mergeFileRetry(firstBase, retriedBase);
+  const head = mergeFileRetry(firstHead, retriedHead, { preserveCompleteFailures: true });
+  expect(head.failures).toEqual([failed]);
+  expect(head.skipped).toEqual([]);
+  const verdict = await confirmFailures(baseline, head, () => run([], [passed]));
+  expect(verdict.introduced).toEqual([]);
+  expect(verdict.flaky).toEqual([failed]);
+});
+
+test("duplicate confirmation keeps each unmatched row diagnostic across equal-count rounds", async () => {
+  const row = (occurrence: number, provenance: string): TestSite => ({ ...assertion, name: "same name", occurrence, provenance,
+    registration: "shared", registrationFingerprint: "rows", sourceLine: 9, ambiguous: true });
+  const primary = row(0, "primary failure");
+  const secondary = row(1, "secondary failure");
+  const tertiary = row(2, "tertiary failure");
+  const transient = { ...assertion, name: "transient", occurrence: 0 };
+  const base = run([primary], [row(1, "passing secondary"), row(2, "passing tertiary"), transient]);
+  const head = run([primary, secondary, transient], [row(2, "passing tertiary")]);
+  let round = 0;
+  const verdict = await confirmFailures(base, head, side => {
+    if (side === "base") return base;
+    round++;
+    const current = round === 1 ? tertiary : row(1, "fourth failure");
+    return current.occurrence === 1
+      ? run([primary, current], [row(2, "passing tertiary"), transient])
+      : run([primary, current], [row(1, "passing secondary"), transient]);
+  });
+  const diagnostics = verdict.introduced.map(site => site.provenance);
+  expect(diagnostics).toContain("secondary failure");
+  expect(diagnostics).toContain("tertiary failure");
 });
 
 test.each(["base", "head", "both", "neither"] as const)("paired workers overlap and retain refusals when %s sides exhaust their budget", async budgetSide => {

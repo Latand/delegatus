@@ -9,10 +9,11 @@ import { SaxesParser } from "saxes";
 import { gateInputSnapshot, gateTemporaryRoot, ISOLATED_DIRECTORY_KEYS, isolatedEnvironment, SUPERVISOR_MARGIN_MS } from "./local-gate";
 import { cacheDirectory, checkInputEnvironment, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { decisiveRefusal } from "../src/lib/pipelines/publication";
+import ts from "typescript";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
 import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
 
-export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; sourceFingerprint?: string }
+export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; sourceFingerprint?: string; registrationFingerprint?: string }
 export interface TestRun { failures: TestSite[]; passed: TestSite[]; skipped?: TestSite[]; elapsedMs: number; completed: string[]; selections?: Record<string, string>; incomplete?: Record<string, string> }
 const escapedTemporaryRoot = path.join(gateTemporaryRoot(), "delegatus-test-comparison-").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const privateTestRoot = new RegExp(`${escapedTemporaryRoot}[a-zA-Z0-9]{6}[/\\\\]test-[a-zA-Z0-9]{6}`, "g");
@@ -42,7 +43,7 @@ const comparisonKey = (site: TestSite) => site.kind === "test" && site.occurrenc
 const completedSiteKey = (site: TestSite) => site.kind === "test"
   ? testNameKey(site)
   : comparisonKey(site);
-const registrationKey = (site: TestSite) => JSON.stringify([site.sourceFingerprint, site.registration, site.occurrence ?? 0]);
+const registrationKey = (site: TestSite) => JSON.stringify([site.registrationFingerprint ?? site.sourceFingerprint, site.registration, site.occurrence ?? 0]);
 const mergeObservedSites = (first: readonly TestSite[], retry: readonly TestSite[], identityOf = comparisonKey) => {
   const merged = [...first];
   const counts = new Map<string, number>();
@@ -56,6 +57,106 @@ const mergeObservedSites = (first: readonly TestSite[], retry: readonly TestSite
   return merged;
 };
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+
+const registrationEvidenceCache = new Map<string, string | undefined>();
+const sourceFingerprintCache = new Map<string, string>();
+function sourceFingerprintFor(sourcePath: string, source: string): string {
+  const cacheKey = JSON.stringify([sourcePath, digest(source)]);
+  const cached = sourceFingerprintCache.get(cacheKey);
+  if (cached) return cached;
+  const value = digest(ts.createPrinter({ removeComments: true })
+    .printFile(ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true)));
+  if (sourceFingerprintCache.size >= 1024) sourceFingerprintCache.delete(sourceFingerprintCache.keys().next().value!);
+  sourceFingerprintCache.set(cacheKey, value);
+  return value;
+}
+function registrationEvidence(root: string, sourcePath: string, source: string, line: number): string | undefined {
+  const cacheKey = JSON.stringify([sourcePath, digest(source), line]);
+  if (registrationEvidenceCache.has(cacheKey)) return registrationEvidenceCache.get(cacheKey);
+  const printer = ts.createPrinter({ removeComments: true });
+  const sourceFile = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true);
+  let registration: ts.Statement | undefined;
+  const findStatement = (node: ts.Node) => {
+    if (ts.isStatement(node)) {
+      const startLine = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line;
+      const endLine = sourceFile.getLineAndCharacterOfPosition(node.end).line;
+      if (startLine <= line - 1 && endLine >= line - 1
+        && (!registration || node.end - node.getStart(sourceFile) < registration.end - registration.getStart(sourceFile))) registration = node;
+    }
+    ts.forEachChild(node, findStatement);
+  };
+  findStatement(sourceFile);
+  if (!registration) return undefined;
+
+  const rootPath = path.resolve(root);
+  const rootRealpath = realpathSync(rootPath);
+  const dependencies = new Map<string, string>();
+  const resolveLocal = (from: string, specifier: string) => {
+    const base = path.resolve(path.dirname(from), specifier);
+    const candidates = path.extname(base) ? [base] : [base, ...[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json"].map(ext => `${base}${ext}`),
+      ...["index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs", "index.json"].map(name => path.join(base, name))];
+    return candidates.find(candidate => {
+      if (!candidate.startsWith(`${rootPath}${path.sep}`) || !existsSync(candidate)) return false;
+      try { return realpathSync(candidate).startsWith(`${rootRealpath}${path.sep}`); } catch { return false; }
+    });
+  };
+  const visit = (file: string, text: string, depth: number) => {
+    if (depth > 16 || dependencies.has(file)) return;
+    if (file.endsWith(".json")) { dependencies.set(file, digest(text)); return; }
+    const parsed = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+    dependencies.set(file, digest(printer.printFile(parsed)));
+    const imports: string[] = [];
+    const collect = (node: ts.Node) => {
+      if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+        if (node.moduleSpecifier.text.startsWith(".")) imports.push(node.moduleSpecifier.text);
+      }
+      ts.forEachChild(node, collect);
+    };
+    collect(parsed);
+    for (const specifier of imports) {
+      const resolved = resolveLocal(file, specifier);
+      if (resolved) visit(resolved, readFileSync(resolved, "utf8"), depth + 1);
+    }
+  };
+  const collect = (node: ts.Node) => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      if (node.moduleSpecifier.text.startsWith(".")) {
+        const resolved = resolveLocal(sourcePath, node.moduleSpecifier.text);
+        if (resolved) visit(resolved, readFileSync(resolved, "utf8"), 0);
+      }
+    }
+    ts.forEachChild(node, collect);
+  };
+  collect(sourceFile);
+  const statement = printer.printNode(ts.EmitHint.Unspecified, registration, sourceFile);
+  const referenced = new Set<string>();
+  const collectIdentifiers = (node: ts.Node) => {
+    if (ts.isIdentifier(node)) referenced.add(node.text);
+    ts.forEachChild(node, collectIdentifiers);
+  };
+  collectIdentifiers(registration);
+  const localBindings = new Map<string, ts.Node>();
+  const collectBindings = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)
+      && ts.isVariableStatement(node.parent.parent) && node.parent.parent.parent === sourceFile) localBindings.set(node.name.text, node);
+    else if (ts.isFunctionDeclaration(node) && node.name && node.parent === sourceFile) localBindings.set(node.name.text, node);
+    ts.forEachChild(node, collectBindings);
+  };
+  collectBindings(sourceFile);
+  const localInputs: string[] = [];
+  for (const name of referenced) {
+    const binding = localBindings.get(name);
+    if (!binding) continue;
+    localInputs.push(printer.printNode(ts.EmitHint.Unspecified, binding, sourceFile));
+    if (ts.isVariableDeclaration(binding) && binding.initializer) collectIdentifiers(binding.initializer);
+    else if (ts.isFunctionDeclaration(binding)) collectIdentifiers(binding);
+  }
+  const inputFiles = [...dependencies.entries()].map(([file, content]) => [path.relative(rootPath, file), content]).sort(([a], [b]) => a!.localeCompare(b!));
+  const evidence = digest(JSON.stringify([statement, localInputs.sort(), inputFiles]));
+  if (registrationEvidenceCache.size >= 4096) registrationEvidenceCache.delete(registrationEvidenceCache.keys().next().value!);
+  registrationEvidenceCache.set(cacheKey, evidence);
+  return evidence;
+}
 const MIN_PHASE_BUDGET_MS = 15 * 60_000;
 const COMPARISON_BUDGET_MS = 40 * 60_000;
 const FILE_BUDGET_MS = 5 * 60 * 1000;
@@ -189,12 +290,16 @@ const fileDiagnostics = (run: TestRun) => run.failures.filter(site => site.kind 
 const describeSite = (site: TestSite) => singleTestLine(`${site.file}: ${site.suite ? `${site.suite} > ` : ""}${diagnosticName(site)}`);
 const emptyRun = (): TestRun => ({ failures: [], passed: [], completed: [], elapsedMs: 0 });
 const withoutIncompleteFailures = (run: TestRun) => run.failures.filter(site => !run.incomplete?.[site.file]);
-export function mergeFileRetry(first: TestRun, retry: TestRun): TestRun {
+export function mergeFileRetry(first: TestRun, retry: TestRun, options: { preserveCompleteFailures?: boolean } = {}): TestRun {
   // A complete longer run is a fresh inventory of the whole file. Pooling it
   // with the earlier partial inventory can make identical retries conflict.
   const replaced = new Set(retry.completed);
   const retain = (site: TestSite) => !replaced.has(site.file);
   const firstGroups = indexTestOutcomes(first), retryGroups = indexTestOutcomes(retry);
+  const retainedFailures = options.preserveCompleteFailures
+    ? first.failures.filter(site => replaced.has(site.file) && first.completed.includes(site.file)) : [];
+  const retainedFailureRows = new Set(retainedFailures.filter(site => site.kind === "test").map(registrationKey));
+  const retainRetryOutcome = (site: TestSite) => !replaced.has(site.file) || !retainedFailureRows.has(registrationKey(site));
   const failureKey = (site: TestSite) => {
     if (!site.ambiguous || site.kind !== "test") return completedSiteKey(site);
     const name = testNameKey(site);
@@ -203,9 +308,10 @@ export function mergeFileRetry(first: TestRun, retry: TestRun): TestRun {
       ? name : JSON.stringify([name, registrationKey(site)]);
   };
   return {
-    failures: mergeObservedSites(withoutIncompleteFailures(first).filter(retain), withoutIncompleteFailures(retry), failureKey),
-    passed: mergeObservedSites(first.passed.filter(retain), retry.passed),
-    skipped: mergeObservedSites((first.skipped ?? []).filter(retain), retry.skipped ?? []),
+    failures: mergeObservedSites(withoutIncompleteFailures(first).filter(retain),
+      [...retainedFailures, ...withoutIncompleteFailures(retry).filter(retainRetryOutcome)], failureKey),
+    passed: mergeObservedSites(first.passed.filter(retain), retry.passed.filter(retainRetryOutcome)),
+    skipped: mergeObservedSites((first.skipped ?? []).filter(retain), (retry.skipped ?? []).filter(retainRetryOutcome)),
     completed: [...new Set([...first.completed, ...retry.completed])],
     elapsedMs: first.elapsedMs + retry.elapsedMs,
   };
@@ -220,6 +326,7 @@ export async function confirmFailures(base: TestRun, head: TestRun,
   const observedBase = emptyRun(), observedHead = emptyRun();
   const duplicates = new Map<string, ReturnType<typeof compareTests>>();
   const duplicateNames = new Set<string>();
+  const duplicateBaseRows = new Set<string>();
   const establishedUnmatched = new Map<string, TestSite>();
   let observations = 0;
   const isDuplicate = (site: TestSite) => site.kind === "test" && (site.ambiguous === true || duplicateNames.has(testNameKey(site)));
@@ -230,6 +337,11 @@ export async function confirmFailures(base: TestRun, head: TestRun,
     for (const run of [baseRun, headRun]) {
       for (const [name, group] of indexTestOutcomes(run)) {
         if (group.failures.length + group.passed.length + group.skipped.length > 1) duplicateNames.add(name);
+      }
+    }
+    for (const site of baseRun.failures) {
+      if (site.kind === "test" && duplicateNames.has(testNameKey(site))) {
+        duplicateBaseRows.add(JSON.stringify([occurrenceKey(site), site.registration]));
       }
     }
     const pairedFiles = new Set<string>();
@@ -262,7 +374,10 @@ export async function confirmFailures(base: TestRun, head: TestRun,
     };
     const paired = compareTests(casePairs(baseRun), casePairs(headRun), (site, baseline) => matchedBase.set(site, baseline));
     for (const site of paired.introduced) {
-      if (site.kind === "test" && !site.ambiguous) establishedUnmatched.set(occurrenceKey(site), site);
+      if (site.kind === "test") {
+        const row = JSON.stringify([occurrenceKey(site), site.registration]);
+        if (!duplicateBaseRows.has(row) || establishedUnmatched.has(row)) establishedUnmatched.set(row, site);
+      }
     }
     const byName = new Map<string, ReturnType<typeof compareTests>>();
     for (const outcome of ["introduced", "preexisting", "fixed", "absent"] as const) {
@@ -275,7 +390,16 @@ export async function confirmFailures(base: TestRun, head: TestRun,
     }
     for (const [name, result] of byName) {
       const previous = duplicates.get(name);
-      if (!previous || result.introduced.length > previous.introduced.length) duplicates.set(name, result);
+      if (!previous) duplicates.set(name, result);
+      else {
+        const seen = new Set(previous.introduced.map(site => JSON.stringify([occurrenceKey(site), site.registration])));
+        previous.introduced.push(...result.introduced.filter(site => {
+          const key = JSON.stringify([occurrenceKey(site), site.registration]);
+          if (seen.has(key) || (duplicateBaseRows.has(key) && !establishedUnmatched.has(key))) return false;
+          seen.add(key);
+          return true;
+        }));
+      }
     }
     observedBase.completed = [...new Set([...observedBase.completed, ...baseRun.completed])];
     observedBase.passed = mergeObservedSites(observedBase.passed, baseRun.passed);
@@ -320,7 +444,7 @@ export async function confirmFailures(base: TestRun, head: TestRun,
 
   record(base, head);
   for (const site of classify().introduced) {
-    if (site.kind === "test" && !site.ambiguous) establishedUnmatched.set(occurrenceKey(site), site);
+    if (site.kind === "test") establishedUnmatched.set(JSON.stringify([occurrenceKey(site), site.registration]), site);
   }
   const originalHead = new Set(head.failures.map(completedSiteKey));
   const cleanConfirmations = new Map<string, number>();
@@ -363,7 +487,8 @@ export async function confirmFailures(base: TestRun, head: TestRun,
         || repeatedHead.has(completedSiteKey(site)) || !base.completed.includes(site.file)
         || (site.kind === "error" && (!site.name.startsWith("<between-tests error> ") || confirmedDiagnostics.has(site.file))));
       for (const site of establishedUnmatched.values()) {
-        if (duplicateNames.has(testNameKey(site)) && !known.some(other => occurrenceKey(other) === occurrenceKey(site))) known.push(site);
+        if (isDuplicate(site) && !known.some(other => JSON.stringify([occurrenceKey(other), other.registration])
+          === JSON.stringify([occurrenceKey(site), site.registration]))) known.push(site);
       }
       const causes = rejected.map(side => side.reason instanceof Error ? side.reason.message : String(side.reason));
       if (result.baseProblems.length || known.length || rejected.some(side => !(side.reason instanceof BudgetExhausted))) {
@@ -500,10 +625,9 @@ export function parseReport(xml: string, output: string, file: string, root: str
   const sourcePath = path.resolve(root, file);
   const source = existsSync(sourcePath) ? readFileSync(sourcePath, "utf8") : undefined;
   const sourceLines = source?.split(/\r?\n/) ?? [];
-  // Ignore standalone comments so adding a note does not invalidate stable
-  // JUnit registration evidence. Executable source and data remain pinned.
-  const sourceFingerprint = source === undefined ? undefined : digest(source
-    .split(/\r?\n/).filter(line => !/^\s*(?:\/\/|\/\*)/.test(line.trim())).join("\n"));
+  // TypeScript's parser preserves comment-shaped text in template literals
+  // while printer comment removal ignores actual comments.
+  const sourceFingerprint = source === undefined ? undefined : sourceFingerprintFor(sourcePath, source);
   let cleanupFailure: string | undefined;
   let tests = 0, namedFailures = 0, skipped = 0;
   let totals: Record<string, string> | undefined;
@@ -545,8 +669,9 @@ export function parseReport(xml: string, output: string, file: string, root: str
     testcaseOccurrences.set(identity, occurrence + 1);
     const line = attrs.line && /^\d+$/.test(attrs.line) ? Number(attrs.line) : 0;
     const registration = line > 0 && sourceLines[line - 1] !== undefined ? digest(sourceLines[line - 1]!.trim()) : undefined;
+    const registrationFingerprint = source === undefined || !line ? undefined : registrationEvidence(root, sourcePath, source, line);
     const site: TestSite = { file, suite: attrs.classname ?? "", suitePath, name: attrs.name, kind: "test", occurrence,
-      registration, sourceLine: line || undefined, sourceFingerprint, ...(filtered ? { selection } : {}) };
+      registration, sourceLine: line || undefined, sourceFingerprint, registrationFingerprint, ...(filtered ? { selection } : {}) };
     if (diagnostic) {
       const message = diagnostic.message ?? body;
       if (!message.trim()) throw new Error("unidentified JUnit failure");
@@ -1264,7 +1389,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
         if ((headIncomplete || baseIncomplete) && (headIncomplete || retriedHead.completed.includes(file))
           && (!baseFiles.has(file) || baseIncomplete || retriedBase.completed.includes(file))) warned.push(file);
       }
-      head = mergeFileRetry(head, retriedHead);
+  head = mergeFileRetry(head, retriedHead, { preserveCompleteFailures: true });
       baseline = mergeFileRetry(baseline, retriedBase);
       // A completed head assertion needs a baseline verdict. Preserve hard
       // runner/diagnostic evidence and assertions in independently judged files.

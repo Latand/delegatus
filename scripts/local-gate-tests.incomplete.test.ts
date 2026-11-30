@@ -122,6 +122,7 @@ test.each([{ retriedRows: [1] }, { retriedRows: [0, 1] }])(
       return side === "head" ? head : run(retriedRows, true);
     });
     expect(result.introduced.map(site => site.name)).toEqual(["same row"]);
+    expect(result.introduced.map(site => site.occurrence)).toEqual([1]);
     expect(result.preexisting.map(site => site.name).sort()).toEqual(["same row", "unrelated"]);
   },
 );
