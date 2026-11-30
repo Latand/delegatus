@@ -2410,6 +2410,9 @@ async function check(
      the gather pages from and starts the hourly bound, and a rotation means
      taking the payload back out of the queue the row carried it across the
      rotation for. */
+  if (legatus && sources.seatFor(canonical).active?.conversationId) {
+    await sources.reconcileOperatorLaunchAgenda?.(Math.min(policy.itemsPerWake, 32));
+  }
   const opening = sources.now();
   const openingSeat = sources.seatFor(canonical).active ?? null;
   const openingInterval = wakeIntervalFor(canonical, opening, sources);

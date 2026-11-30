@@ -184,7 +184,9 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     return NextResponse.json({ error: "invalid JSON" }, { status: 400 });
   }
 
-  if (!acceptNativeRelayHandoff(req, body as Record<string, unknown>))
+  // The orchestrator endpoint already verified the original envelope before
+  // constructing its forwarded request and attaching the caller resolver.
+  if (body.orchestratorRelayProject === undefined && !acceptNativeRelayHandoff(req, body as Record<string, unknown>))
     return NextResponse.json({ error: "native caller handoff is unavailable" }, { status: 403 });
 
   const voiceBinding = (body as { voiceDelegatus?: { sessionId?: unknown; proposalId?: unknown } }).voiceDelegatus;
@@ -339,7 +341,7 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     return NextResponse.json({ ok: false, outcome: "failed", code: NO_STRUCTURED_HOST_CODE, error: NO_STRUCTURED_HOST_ERROR }, { status: 409 });
   }
 
-  if (caller && currentLegatusSeat(caller) && !hasAction) {
+  if (body.orchestratorRelayProject === undefined && caller && currentLegatusSeat(caller) && !hasAction) {
     const registry = agentRegistry();
     const byId = conversationId ? registry.conversation(conversationId as `conversation_${string}`) : null;
     const byPath = filePath ? registry.conversationForPath(filePath) : null;

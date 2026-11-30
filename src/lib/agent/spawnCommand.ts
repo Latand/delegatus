@@ -1,6 +1,6 @@
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
-import { recordOperatorLaunch } from "@/lib/monitor/seatAgenda";
+import { notifyLegatus } from "@/lib/monitor/seatAgenda";
 import { preflightCodexProtocol } from "@/lib/accounts/codexPinnedProtocol";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds } from "@/lib/tasks/proactiveExecution";
@@ -214,7 +214,6 @@ export interface SpawnCommandDependencies {
 
   /** The activity dashboard's request ledger; never throws. */
   recordOperatorRequest?: typeof recordOperatorRequest;
-  recordOperatorLaunch?: typeof recordOperatorLaunch;
   /** Whether an engine's command resolves and it has a signed-in account
       (#1876). A role-shaped launch onto an engine that is not ready is refused
       before any receipt exists; absent means no check. */
@@ -265,7 +264,6 @@ export const productionSpawnCommandDependencies: SpawnCommandDependencies = {
     .flatMap(pipeline => pipeline.taskIds))],
 
   recordOperatorRequest,
-  recordOperatorLaunch,
   engineReadiness: (engine, project) => engine === "claude" || engine === "codex" || engine === "antigravity" ? engineReadiness(engine, project) : "connected",
 };
 
@@ -411,24 +409,12 @@ export async function executeSpawnRequest(
     return NextResponse.json({ error: "invalid JSON" }, { status: 400 });
   }
 
-  const response = await withSpawnDiagnostics(body?.clientAttemptId, () => executeParsedSpawnRequest(req, body, {
+  return withSpawnDiagnostics(body?.clientAttemptId, () => executeParsedSpawnRequest(req, body, {
     ...dependencies,
     // Preserve the request's egress boundary even when a deferred driver invokes
     // its stored callback from a different asynchronous context.
     defer: work => dependencies.defer(bindSpawnDiagnostics(work)),
   }));
-  if (response.ok && dependencies.recordOperatorLaunch && directOperatorActivityAuthority(req).ok
-    && !body?.src && !body?.parent && !body?.parentConversationId) {
-    try {
-      const launched = await response.clone().json() as SpawnResponse;
-      const rawCwd = typeof body.cwd === "string" ? body.cwd.trim() : "";
-      const project = typeof body.project === "string" ? validExplicitProject(body.project)
-        : rawCwd ? admittedSpawnProject(rawCwd) : null;
-      if (project && launched.ok && launched.conversationId && !launched.parent
-        && launched.state !== "failed" && launched.state !== "conflict") await dependencies.recordOperatorLaunch(project, launched.conversationId);
-    } catch { console.error("[seat tick] operator launch event could not be recorded"); }
-  }
-  return response;
 }
 
 async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBody, dependencies: SpawnCommandDependencies): Promise<NextResponse<SpawnResponse | ApiError>> {
@@ -984,6 +970,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         },
       }] : [],
     });
+    const signalOperatorLaunch = (receipt: SpawnReceipt) => {
+      if (receipt.operatorLaunchWake?.state !== "pending") return;
+      try { notifyLegatus(); }
+      catch { console.error("[seat tick] operator launch notification failed; the wake is pending"); }
+    };
     const preflightLaunchProfile = emptyLaunchProfile({
       cwd,
       model: selectedModel.model,
@@ -1218,13 +1209,20 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     const commitAccountAdmission = existingAttempt ? undefined : await dependencies.prepareAccountAdmission?.(account.accountId);
     // Retry deferred membership without holding the registry writer. Keeping
     // the original reservation result also keeps responsibility for dispatch.
-    const begun = await beginAccountSpawnRequest(canonicalSpawnRequest(
+    const launchRequest = canonicalSpawnRequest(
       receiptAccountId,
       spec.launchProfile,
       digest,
       existingAttempt?.accountPin ?? (requestedAccount !== undefined),
-    ), () => {
+    );
+    const operatorLaunchProject = spawnProject && !isLegatusProject(spawnProject)
+      && !body.src && !body.parent && !body.parentConversationId && !parentConversationId ? spawnProject : null;
+    const begun = await beginAccountSpawnRequest(launchRequest, () => {
       authorizeLaunch();
+      if (operatorLaunchProject) {
+        // The writer admits this provenance alongside the original receipt.
+        launchRequest.operatorLaunchWakeProject = directOperatorActivityAuthority(req).ok ? operatorLaunchProject : undefined;
+      }
       assertRequestedAccountBinding();
       const autonomous = authenticatedCaller?.kind === "agent" || req.headers.get(VIEWER_AUTONOMOUS_SPAWN_HEADER) === "1";
       if ((dependencies.autonomousAdmissionHeld?.() || (autonomous && activeDrain()))
@@ -1353,6 +1351,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         parentArtifactPath,
         pipelineSourceConversationId,
       }, queuedTitle)));
+      signalOperatorLaunch(queuedReceipt);
     }
     const adoptMaterializedAttempt = async (receipt: typeof begun.receipt, agentPath: string): Promise<void> => {
       if (!pipelineSourceConversationId || !dependencies.adoptPipelineAttemptFromSource) return;
@@ -1531,7 +1530,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       try { imageRefs = dependencies.storeImages(images); }
       catch (error) { throw new RuntimeImageStorageError(error instanceof Error ? error.message : String(error)); }
       const now = dependencies.runtimeAdmissionRetry?.now?.() ?? Date.now();
-      return registry.deliveryWriteOrBusy({ label: "registry.queueStructuredAdmission", operationId: receipt.launchId }, () => {
+      const queued = await registry.deliveryWriteOrBusy({ label: "registry.queueStructuredAdmission", operationId: receipt.launchId }, () => {
         const current = registry.spawnReceipt(receipt.launchId);
         if (current?.queuedPinnedSpawn) return current;
         return registry.queuePinnedSpawn(receipt.launchId, {
@@ -1543,6 +1542,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           parentArtifactPath, pipelineSourceConversationId,
         }, receipt.launchProfile.title ?? launchTitle);
       });
+      signalOperatorLaunch(queued);
+      return queued;
     };
     if (begun.kind === "replay") {
       const structured = identityMaterializationFence(registry.readOnlySnapshot()).isStructured(queuedReceipt);

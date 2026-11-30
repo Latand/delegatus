@@ -2041,7 +2041,7 @@ async function sendMessage(
       ...(orchestratorRelayProject && context?.binding?.sendPayload?.requesterRequestId
         ? { requesterRequestId: context.binding.sendPayload.requesterRequestId } : {}),
     };
-    outcome = await withNativeRelayHandoff(body, nativeOrchestratorRelayCaller(),
+    outcome = await withNativeRelayHandoff(body, nativeOrchestratorRelayCaller(!orchestratorRelayProject),
       headers => dispatchControl(control)(orchestratorRelayProject ? "/api/orchestrator/message" : "/api/conversation-host", body,
         { ...callerCapabilityHeaders(), ...headers }));
   } catch (error) {
@@ -8901,14 +8901,16 @@ function requireOrchestratorRelayCaller(dependencies: ViewerMcpDomainDependencie
 /** Pin the real peer's identity before the first project-resolution await.
  * Never derive this handoff from tool arguments or injected attribution. Each
  * use resolves authority afresh, outside the tool's memoized attribution. */
-function nativeOrchestratorRelayCaller(): (() => string) | null {
+function nativeOrchestratorRelayCaller(onlyLegatus = false): (() => string) | null {
   if (!currentMcpHttpCaller()?.nativePeer || callerCapability() !== undefined) return null;
-  return resolveMcpCallerValue(productionDomainDependencies, "native-orchestrator-relay", () => {
+  return resolveMcpCallerValue(productionDomainDependencies, onlyLegatus ? "native-legatus-send" : "native-orchestrator-relay", () => {
     const authority = () => attentionCallerAuthority(attentionCallerSources());
     const original = authority();
     const refused = () => { throw new McpDispatchNotExecutedError("the native relay caller changed or could not be verified", { code: "orchestrator_relay_refused" }); };
-    if (original.kind === "unidentified" || !original.conversationId) return refused();
+    if (original.kind === "unidentified" || !original.conversationId) return onlyLegatus ? null : refused();
     const id = original.conversationId;
+    const legatus = currentLegatusSeat(id);
+    if (onlyLegatus && !legatus) return null;
     const generation = () => {
       const conversation = agentRegistry().conversation(id as `conversation_${string}`);
       const current = conversation?.generations.at(-1);
@@ -8916,10 +8918,10 @@ function nativeOrchestratorRelayCaller(): (() => string) | null {
         ? JSON.stringify([current.id, current.path, conversation.projectOwnership]) : null;
     };
     const pinned = generation();
-    const seat = authorizedManagerSeats(productionManagerAuthoritySources()).find(candidate => candidate.conversationId === id);
+    const seat = onlyLegatus ? undefined : authorizedManagerSeats(productionManagerAuthoritySources())
+      .find(candidate => candidate.conversationId === id);
     // This handoff repairs designated-seat relays only. Other relay producers
     // retain their existing authenticated capability and operator paths.
-    const legatus = currentLegatusSeat(id);
     if (!pinned || (!seat?.project && !legatus)) return refused();
     const project = seat?.project ?? legatus!.project;
     const epoch = orchestratorSeatFor(project).active?.seatEpoch;
@@ -8928,7 +8930,7 @@ function nativeOrchestratorRelayCaller(): (() => string) | null {
       if (current.kind === "unidentified" || current.conversationId !== id
         || current.nativeProof !== original.nativeProof || generation() !== pinned
         || orchestratorSeatFor(project).active?.seatEpoch !== epoch
-        || (!authorizedManagerSeats(productionManagerAuthoritySources()).some(candidate => candidate.conversationId === id && candidate.project === project)
+        || ((onlyLegatus || !authorizedManagerSeats(productionManagerAuthoritySources()).some(candidate => candidate.conversationId === id && candidate.project === project))
           && currentLegatusSeat(id)?.project !== project)) return refused();
       return id;
     };

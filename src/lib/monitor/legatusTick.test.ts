@@ -16,7 +16,7 @@ import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { clearSeatRoundsForTests } from "@/lib/prototypeReview/seatRounds";
 import { readSeatTickSettings, defaultSeatTickSettings } from "./seatTickSettings";
-import { acknowledgeSeatAgenda, legatusMessageReceipt, pendingSeatAgenda, queueLegatusMessage, recordOperatorLaunch } from "./seatAgenda";
+import { acknowledgeSeatAgenda, legatusMessageReceipt, pendingSeatAgenda, queueLegatusMessage } from "./seatAgenda";
 
 const DESTINATION = "agenda-destination";
 const WORKER = "conversation_agenda_destination";
@@ -66,6 +66,12 @@ function withAgenda(rig: ReturnType<typeof harness>) {
   return rig;
 }
 
+function seedOperatorLaunch(project: string, conversationId: string) {
+  using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+  db.query("INSERT OR IGNORE INTO seat_agenda(id, kind, target, source_project, ref, text) VALUES (?, 'operator-launch', '', ?, ?, '')")
+    .run(`operator-launch:${conversationId}`, project, conversationId);
+}
+
 test("a designated Legatus writes an attributed schedule history row through HTTP", () => isolated(async project => {
   const seat = designate(project, LEGATUS);
   const write = (body: object) => settingsPUT(request("/api/monitor/seat-tick/settings?view=summary", "PUT", { project: DESTINATION, ...body }));
@@ -88,6 +94,7 @@ test("a designated Legatus writes an attributed schedule history row through HTT
   }).seat_tick_settings!;
   const report = await tick({ project, clientRequestId: "legatus-own-read" });
   expect(report.defaultWakeIntervalMinutes).toBe(30);
+  expect(await tick({ clientRequestId: "legatus-implicit-project" })).toMatchObject({ project, defaultWakeIntervalMinutes: 30 });
   setCallerConversationResolverForTests(() => destinationWorker);
   expect((await write({ wakeIntervalMinutes: 19, reason: "New timing", actor: { kind: "legatus" } })).status).toBe(200);
   expect(readSeatTickSettings(DESTINATION).setBy?.kind).toBe("agent");
@@ -178,8 +185,7 @@ test("forms from different projects and an operator launch coalesce behind one L
   const taskRound = await publishPrototype(formInput, taskId, source);
   const seatRound = await publishPrototype({ ...formInput, clientRequestId: "choose-layout" }, null, source, DESTINATION);
   expect((await publishPrototype(formInput, taskId, source)).id).toBe(taskRound.id);
-  await recordOperatorLaunch(DESTINATION, destinationWorker);
-  await recordOperatorLaunch(DESTINATION, destinationWorker);
+  seedOperatorLaunch(DESTINATION, destinationWorker);
   expect(pendingSeatAgenda(project, 10).map(row => row.kind)).toEqual(["legatus-question", "legatus-question", "operator-launch"]);
 
   const stateFile = path.join(process.env.LLV_STATE_DIR!, "legatus-tick.json");
@@ -221,7 +227,7 @@ test("reopening a completed task creates one new waiting-form episode", () => is
   const round = await publishPrototype({ clientRequestId: "reopen-form", title: "Choose a path", questions }, taskId, { conversationId: destinationWorker });
   expect(pendingSeatAgenda(project, 10)).toHaveLength(1);
   await queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, clientMessageId: "keep-message", text: "Keep this pending", urgent: false });
-  await recordOperatorLaunch(DESTINATION, destinationWorker);
+  seedOperatorLaunch(DESTINATION, destinationWorker);
 
   const waiting = loadTasks()[0]!;
   const doneAt = new Date(Date.parse(round.createdAt) + 60_000).toISOString();

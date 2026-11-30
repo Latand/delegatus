@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
@@ -36,6 +37,8 @@ import { ActivityStore } from "@/lib/activity/store";
 import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { mintSession } from "@/lib/team/sessions";
+import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 
 const previousStateDir = process.env.LLV_STATE_DIR;
 const routeSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-spawn-route-tests-"));
@@ -127,6 +130,64 @@ function structuredRouteDependencies(cwd: string): SpawnRouteTestDependencies {
     }),
   };
 }
+
+test("an admitted operator launch survives an agenda write failure and wakes Legatus once after restart", async () => {
+  const cwd = fs.mkdtempSync(path.join(routeSandbox, "operator-launch-wake-"));
+  const state = path.join(cwd, "state");
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = state;
+  const project = "operator-launch-fixture";
+  const attempt = "operator-launch-wake-fixture";
+  const runReader = async (mode: "refused" | "consume" | "again") => {
+    const child = Bun.spawn([process.execPath, "--eval", `
+      import { defaultSeatTickSources } from "./src/lib/monitor/seatTickSources";
+      import { ensureLegatusProject } from "./src/lib/orchestrator/legatusSeat";
+      import { agendaVersionFor } from "./src/lib/monitor/seatAgenda";
+      const sources = defaultSeatTickSources();
+      const mode = process.argv.at(-1);
+      const project = ensureLegatusProject();
+      let writeRefused = false;
+      try { await sources.reconcileOperatorLaunchAgenda?.(5); }
+      catch (error) {
+        if (mode !== "refused" || !String(error).includes("fixture agenda refusal")) throw error;
+        writeRefused = true;
+      }
+      const rows = sources.seatAgenda(project, 5);
+      if (mode === "consume") await sources.acknowledgeAgenda(project, rows.map(agendaVersionFor));
+      console.log(JSON.stringify({ rows, writeRefused }));
+    `, mode], { stdout: "pipe", stderr: "pipe", env: process.env });
+    const [stdout, stderr, code] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
+    if (code !== 0) throw new Error(stderr);
+    return JSON.parse(stdout.trim().split("\n").at(-1)!);
+  };
+  try {
+    ensureLegatusProject();
+    const filename = path.join(state, "state.sqlite");
+    await initializeStateCollectionsAsync(filename, []);
+    using db = new Database(filename);
+    db.exec(`CREATE TRIGGER fixture_refuse_operator_wake BEFORE INSERT ON seat_agenda
+      WHEN NEW.kind = 'operator-launch' BEGIN SELECT RAISE(ABORT, 'fixture agenda refusal'); END`);
+    const response = await withSandboxRuntimeSocket(() => POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
+      method: "POST",
+      headers: { host: "127.0.0.1", origin: "http://127.0.0.1", "sec-fetch-site": "same-origin",
+        "content-type": "application/json", "user-agent": "Mozilla/5.0", cookie: `llv_operator=${soloBrowserSession()}` },
+      body: JSON.stringify({ engine: "claude", cwd, project, prompt: "Inspect the queue", clientAttemptId: attempt }),
+    }), { ...POST.productionDependencies, ...structuredRouteDependencies(cwd), defer: () => {}, engineReadiness: () => "connected" }));
+    const body = await response.json();
+    expect({ status: response.status, body }).toMatchObject({ status: 202, body: { ok: true } });
+    expect(agentRegistry().spawnReceiptForClientAttempt(attempt)).toMatchObject({ conversationId: body.conversationId });
+    expect(await runReader("refused")).toEqual({ rows: [], writeRefused: true });
+    db.exec("DROP TRIGGER fixture_refuse_operator_wake");
+    expect(await runReader("consume")).toMatchObject({ writeRefused: false,
+      rows: [{ kind: "operator-launch", source_project: project, ref: body.conversationId }] });
+    expect(await runReader("again")).toEqual({ rows: [], writeRefused: false });
+    expect(db.query("SELECT id, pending FROM seat_agenda WHERE kind = 'operator-launch'").all())
+      .toEqual([{ id: `operator-launch:${body.conversationId}`, pending: 0 }]);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+  }
+}, 25_000);
 
 test("a pinned preflight waits out a short foreign holder and keeps a 2 s timeout replayable without a failed receipt", async () => {
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "pinned-contention-"));

@@ -89,12 +89,17 @@ const nativeTest = process.platform === "linux" ? test : test.skip;
 async function nativeRelayFixture(hooks: {
   scan?: () => void;
   http?: (req: NextRequest) => void;
+  direct?: "worker" | "legatus";
 } = {}) {
   const { captureProcessIdentity } = await import("@/lib/processIdentity");
   const { productionDomainDependencies, productionViewerControlDependencies } = await import("@/lib/mcp/bindings");
   const { runAsMcpHttpCaller } = await import("@/lib/mcp/callerContext");
   const { nativePeerProof, verifyNativePeer } = await import("@/lib/mcp/nativePeer");
-  const sender = actor("project-a", "orchestrator", "codex", "conversation_native_sender");
+  const sender = actor(hooks.direct ? undefined : "project-a", "orchestrator", "codex", "conversation_native_sender");
+  if (hooks.direct === "legatus") {
+    const { ensureLegatusProject } = await import("./legatusSeat");
+    designate(ensureLegatusProject(), sender.id);
+  }
   const recipient = actor("project-b", "orchestrator", "codex", "conversation_native_recipient");
   const entry = Object.values(registry.readOnlySnapshot().entries).find(row => row.artifactPath === registry.conversation(sender.id)!.generations.at(-1)!.path)!;
   const identity = captureProcessIdentity(process.pid);
@@ -102,12 +107,12 @@ async function nativeRelayFixture(hooks: {
   delete process.env.LLV_SPAWN_CAPABILITY;
   const envelopes: Record<string, unknown>[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
-    expect(new URL(request.url).pathname).toBe("/api/orchestrator/message");
+    expect(new URL(request.url).pathname).toBe(hooks.direct ? "/api/conversation-host" : "/api/orchestrator/message");
     const req = new NextRequest(request);
     envelopes.push(await req.clone().json());
     expect(req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)).toBe(false);
     hooks.http?.(req);
-    return orchestratorPOST(req);
+    return hooks.direct ? POST(req) : orchestratorPOST(req);
   } });
   const oldEndpoint = process.env.LLV_VIEWER_CONTROL_URL;
   process.env.LLV_VIEWER_CONTROL_URL = server.url.origin;
@@ -130,13 +135,15 @@ async function nativeRelayFixture(hooks: {
   const service = createMcpToolService(tools, store, undefined, { recovery: viewerMcpRecoverableTools(domain) });
   const args = { clientRequestId: "native-relay", project: "project-b", text: "Please inspect the queued work.",
     origin: { kind: "operator" }, callerConversationId: recipient.id };
+  const name = hooks.direct ? "send_message" : "send_message_to_orchestrator";
+  const input = hooks.direct ? { clientRequestId: args.clientRequestId, conversationId: recipient.id, text: args.text } : args;
   return { sender, recipient, envelopes, entry,
     call: async (peer?: typeof identity) => {
-      const body = JSON.stringify({ name: "send_message_to_orchestrator", arguments: args });
+      const body = JSON.stringify({ name, arguments: input });
       const proof = await nativePeerProof(body);
       try {
         const verified = await verifyNativePeer(proof.header, body);
-        return await runAsMcpHttpCaller({ nativePeer: peer ?? verified }, () => service.callTool("send_message_to_orchestrator", args));
+        return await runAsMcpHttpCaller({ nativePeer: peer ?? verified }, () => service.callTool(name, input));
       } finally { proof.close(); }
     },
     close: async () => {
@@ -146,6 +153,32 @@ async function nativeRelayFixture(hooks: {
     },
   };
 }
+
+nativeTest("a verified native worker's direct send dispatches once", async () => {
+  const { pendingSeatAgenda } = await import("@/lib/monitor/seatAgenda");
+  const worker = await nativeRelayFixture({ direct: "worker" });
+  try {
+    const sent = await worker.call();
+    expect(sent).toMatchObject({ ok: true, conversationId: worker.recipient.id });
+    expect(await worker.call()).toMatchObject({ ok: true, operationId: sent.operationId });
+    expect(worker.envelopes).toHaveLength(1);
+    expect(delivered).toHaveLength(1);
+    expect(pendingSeatAgenda("project-b", 5)).toEqual([]);
+  } finally { await worker.close(); }
+});
+
+nativeTest("a verified native Legatus direct send enters the busy project seat agenda", async () => {
+  const { pendingSeatAgenda } = await import("@/lib/monitor/seatAgenda");
+  const fixture = await nativeRelayFixture({ direct: "legatus" });
+  try {
+    const sent = await fixture.call();
+    expect(sent).toMatchObject({ ok: true, conversationId: fixture.recipient.id });
+    expect(await fixture.call()).toMatchObject({ ok: true, operationId: sent.operationId });
+    expect(fixture.envelopes).toHaveLength(1);
+    expect(delivered).toEqual([]);
+    expect(pendingSeatAgenda("project-b", 5)).toMatchObject([{ kind: "legatus-message", sender: fixture.sender.id }]);
+  } finally { await fixture.close(); }
+});
 
 nativeTest("native MCP relay crosses the production HTTP handoff with the original envelope and one attributed receipt", async () => {
   realAdmission();

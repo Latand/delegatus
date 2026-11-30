@@ -1149,21 +1149,23 @@ export function seatTickDecision(input: SeatTickCheckInput): SeatTickDecision {
   const cards = [...decision.cards, ...settingsCards(input)];
   const agenda = input.seatAgenda ?? [];
   if (!agenda.length || !input.seat || !input.settings.enabled) return { ...decision, cards };
-  const agendaVerdict = agendaWake(agenda, input.policy.itemsPerWake);
   if (decision.verdict.kind === "wake" && !decision.verdict.catchUp) {
-    // Add as many queued Legatus messages as fit; only items carried in this
-    // verdict receive delivery credit. Keep the ordinary page within budget.
-    const available = Math.max(0, input.policy.itemsPerWake - agendaVerdict.items.length);
-    const ordinaryItems = decision.verdict.items.slice(0, available);
-    const items = [...agendaVerdict.items, ...ordinaryItems];
+    // Keep priority signals at the head of both the item page and its rendered
+    // text. The renderer can omit later lines without crediting those items.
+    const ordinary = decision.verdict.items;
+    const firstRoutine = ordinary.findIndex(item => !item.diskPressureEpisode
+      && !(item.kind === "signal" && item.id.startsWith("prototype-answer:")));
+    const priorityCount = firstRoutine === -1 ? ordinary.length : firstRoutine;
+    const agendaVerdict = agendaWake(agenda, input.policy.itemsPerWake - priorityCount);
+    const available = input.policy.itemsPerWake - agendaVerdict.items.length;
+    const items = [...ordinary.slice(0, priorityCount), ...agendaVerdict.items, ...ordinary.slice(priorityCount, available)];
     return { ...decision, cards, verdict: { ...decision.verdict, items,
       reasons: [...decision.verdict.reasons, ...agendaVerdict.reasons],
-      deferred: decision.verdict.deferred + Math.max(0, agenda.length - agendaVerdict.items.length)
-        + decision.verdict.items.length - ordinaryItems.length } };
+      deferred: decision.verdict.deferred + agendaVerdict.deferred + ordinary.length + agendaVerdict.items.length - items.length } };
   }
   if ((decision.verdict.kind === "quiet" || decision.verdict.kind === "proactive")
     && seatTickWakeDue(input.state.lastWakeAt ?? input.seat.designatedAt ?? null, input.now, input.settings.wakeIntervalMs)) {
-    return { ...decision, cards, verdict: agendaVerdict };
+    return { ...decision, cards, verdict: agendaWake(agenda, input.policy.itemsPerWake) };
   }
   return { ...decision, cards };
 }

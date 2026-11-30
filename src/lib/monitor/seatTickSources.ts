@@ -1,4 +1,4 @@
-import { acknowledgeSeatAgenda, pendingSeatAgenda } from "./seatAgenda";
+import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
@@ -612,6 +612,7 @@ export interface SeatTickSources {
       the next deploy. A project nobody configured reads the defaults. */
   settings: (project: string) => SeatTickSettings;
   seatAgenda?: typeof pendingSeatAgenda;
+  reconcileOperatorLaunchAgenda?: (limit: number) => Promise<void>;
   acknowledgeAgenda?: typeof acknowledgeSeatAgenda;
   /** Open pull requests in the project's repository (#1289), through the same
       `gh` seam as the proposal source. Read at most once per wake interval, and
@@ -819,6 +820,7 @@ export function defaultSeatTickSources(): SeatTickSources {
   return {
     ...admission,
     seatAgenda: pendingSeatAgenda,
+    reconcileOperatorLaunchAgenda: limit => reconcileOperatorLaunchAgenda(admission.registry(), limit),
     acknowledgeAgenda: acknowledgeSeatAgenda,
     prepareMemoryProblems,
     prepareRead: () => preparing ??= withViewerOperation("seat-tick.prepare", () => performanceSpans.wait("seat-tick.prepare", async () => {

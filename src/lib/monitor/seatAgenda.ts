@@ -1,12 +1,14 @@
 import { SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import type { AgentRegistry } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
 import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { initializeStateCollectionsAsync, sharedStateReadonlyDatabase, stateTransactionAsync } from "@/lib/state/sqliteStateStore";
+import { assertSeatTickWork, seatTickMutation, seatTickWorkRemainingMs } from "./seatTickWork";
 
 export interface SeatAgendaEntry {
   seq: number;
@@ -72,14 +74,22 @@ export async function acknowledgeSeatAgenda(project: string, versions: readonly 
   });
 }
 
-export async function recordOperatorLaunch(project: string, conversationId: string): Promise<void> {
-  if (isLegatusProject(project)) return;
+/** The receipt is the outbox. If either writer fails or the Viewer exits
+ * between writes, the stable agenda ID makes the next attempt idempotent. */
+export async function reconcileOperatorLaunchAgenda(registry: AgentRegistry, limit: number): Promise<void> {
+  const pending = registry.pendingOperatorLaunchWakes(limit);
+  if (!pending.length) return;
   const dbPath = filename();
-  if (!readableAgenda()) await initializeStateCollectionsAsync(dbPath, []);
-  const inserted = await stateTransactionAsync(dbPath, "seat-agenda", db => db.query(
-    "INSERT OR IGNORE INTO seat_agenda(id, kind, target, source_project, ref, text) VALUES (?, 'operator-launch', '', ?, ?, '')",
-  ).run(`operator-launch:${conversationId}`, project, conversationId).changes);
-  if (inserted) notifyLegatus();
+  if (!readableAgenda()) await seatTickMutation("initializeOperatorLaunchAgenda", () => initializeStateCollectionsAsync(dbPath, []));
+  await seatTickMutation("recordOperatorLaunchAgenda", () => stateTransactionAsync(dbPath, "seat-agenda", db => {
+    const insert = db.query(`INSERT INTO seat_agenda(id, kind, target, source_project, ref, text)
+      VALUES (?, 'operator-launch', '', ?, ?, '') ON CONFLICT(id) DO NOTHING`);
+    for (const { conversationId, project } of pending) insert.run(`operator-launch:${conversationId}`, project, conversationId);
+  }));
+  assertSeatTickWork();
+  const remaining = seatTickWorkRemainingMs();
+  await registry.recordOperatorLaunchWakes(pending.map(wake => wake.launchId),
+    remaining === undefined ? undefined : Date.now() + remaining);
 }
 
 function messageId(conversationId: string, clientMessageId: string): string {
