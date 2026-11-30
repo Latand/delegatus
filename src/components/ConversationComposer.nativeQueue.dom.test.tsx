@@ -6,6 +6,8 @@ import { createRoot, type Root } from "react-dom/client";
 
 import type { FileEntry } from "@/lib/types";
 import { setLocale, translate } from "@/lib/i18n";
+import { STREAM_INBOX_FILE_BYTES } from "@/lib/filePolicy";
+import { failingUploads } from "@/test-helpers/composerUploads";
 import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 import type { NativeQueueDependencies } from "@/hooks/useNativeQueue";
 import type { NativeQueueRecord } from "@/lib/runtime/nativeQueueContracts";
@@ -280,6 +282,35 @@ async function openSendMenu(host: HTMLElement): Promise<void> {
     return;
   }
   throw new Error("the send control exposed no context menu");
+}
+
+/* A file that did not upload holds every secondary submission too: the menu's
+   own actions never read the Send button's gate. */
+for (const action of ["queue.queueMessage", "queue.steerMessage"] as const) {
+  test(`a failed upload stops ${action}: nothing is sent and the words stay`, async () => {
+    turn = "running";
+    const uploads = failingUploads();
+    const { host, root } = await mount();
+    try {
+      await settle(() => appendComposerDraft(CARD, "see the recording"));
+      const textarea = host.querySelector("textarea")!;
+      const key = Object.keys(textarea).find((candidate) => candidate.startsWith("__reactProps$"))!;
+      await settle(() => (textarea as unknown as Record<string, { onDrop(event: unknown): void }>)[key]!.onDrop({
+        dataTransfer: { files: [{ name: "recording.ogg", type: "audio/ogg", size: STREAM_INBOX_FILE_BYTES + 1 }] }, preventDefault() {}, stopPropagation() {},
+      }));
+      await settle(() => uploads.requests[0]!.onerror!());
+      await openSendMenu(host);
+      await settle(() => menuAction(host, translate("en", action))!.click());
+      expect(queueWrites).toEqual([]);
+      expect(sends).toEqual([]);
+      expect(readRetainedQueueAdmissions(CARD)).toEqual([]);
+      expect(host.querySelector("textarea")!.value).toBe("see the recording");
+      expect(host.querySelectorAll('[data-testid="attachment-tile"]')).toHaveLength(1);
+    } finally {
+      uploads.restore();
+      await act(async () => root.unmount());
+    }
+  });
 }
 
 test("Enter still sends, and a send still interrupts the running turn", async () => {

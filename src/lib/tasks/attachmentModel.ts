@@ -9,6 +9,9 @@ import type { TaskAttachment } from "./types";
 
 export const VALID_EXT = new Set<TaskAttachment["ext"]>(["png", "jpg", "gif", "webp"]);
 
+/** The code of a refusal to name a stored picture of no project the caller reaches. */
+export const ATTACHMENT_OUTSIDE_PROJECT = "attachment_outside_project";
+
 /** Serving mime for a stored extension — the inverse of the upload whitelist. */
 export const EXT_MIME: Record<TaskAttachment["ext"], string> = {
   png: "image/png",

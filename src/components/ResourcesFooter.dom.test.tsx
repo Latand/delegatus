@@ -562,3 +562,83 @@ for (const density of ["full", "line"] as const) {
     expect(element.textContent).toContain("unreadable");
   });
 }
+
+/* CPU load sits beside RAM in the rail block: the one-minute load average against the core count,
+   amber from 70% of the cores and red at the core count, the same bars and tokens as memory and swap. */
+for (const density of ["full", "line", "detail"] as const) {
+  for (const locale of ["en", "uk"] as const) {
+    test(`the ${density} footer shows CPU load beside RAM in ${locale}`, async () => {
+      const realTimeout = globalThis.setTimeout;
+      const realFetch = globalThis.fetch;
+      globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
+      setLocale(locale);
+      const load = { loadAverage: 5.8, cpuCores: 24 };
+      globalThis.fetch = (async () => Response.json({
+        system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3, swapUsed: 1024 ** 3, capturedAt: new Date().toISOString(), ...load },
+        sessions: [],
+      })) as unknown as typeof fetch;
+      const element = document.createElement("div");
+      document.body.append(element);
+      const root: Root = createRoot(element);
+      const wait = async () => {
+        for (let waited = 0; waited < 100 && !element.querySelector("button"); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
+      };
+      try {
+        flushSync(() => { root.render(<ResourcesFooter density={density} />); });
+        await wait();
+        const text = element.textContent ?? "";
+        const word = locale === "en" ? "load 5.8 / 24" : "навантаження 5.8 / 24";
+        expect(text).toContain(word);
+        expect(text.indexOf("RAM")).toBeLessThan(text.indexOf("CPU"));
+        expect(text.indexOf("CPU")).toBeLessThan(text.indexOf("Swap"));
+        if (density !== "full") {
+          expect(element.querySelector("button")!.title).toContain(`CPU ${word}`);
+          expect([...element.querySelectorAll("[data-meter-bar]")].map((bar) => bar.getAttribute("data-meter-bar"))).toEqual(["72", "24", "13"]);
+        }
+      } finally {
+        flushSync(() => { root.unmount(); });
+        element.remove();
+        globalThis.setTimeout = realTimeout;
+        globalThis.fetch = realFetch;
+        setLocale("en");
+      }
+    });
+  }
+}
+
+test("the CPU bar turns amber at 70% of the cores and red at the core count", async () => {
+  const realTimeout = globalThis.setTimeout;
+  const realFetch = globalThis.fetch;
+  globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
+  setLocale("en");
+  const colourFor = async (loadAverage: number | null) => {
+    globalThis.fetch = (async () => Response.json({
+      system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 20 * 1024 ** 3, swapTotal: 0, swapUsed: 0, capturedAt: new Date().toISOString(), ...(loadAverage === null ? {} : { loadAverage, cpuCores: 10 }) },
+      sessions: [],
+    })) as unknown as typeof fetch;
+    const element = document.createElement("div");
+    document.body.append(element);
+    const root: Root = createRoot(element);
+    try {
+      flushSync(() => { root.render(<ResourcesFooter density="line" />); });
+      for (let waited = 0; waited < 100 && !element.querySelector("button"); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
+      const lines = [...element.querySelectorAll("[data-meter-line]")];
+      const cpu = lines.find((line) => line.textContent?.includes("CPU"));
+      return cpu ? (cpu.querySelector("[data-meter-bar] span") as HTMLElement).style.backgroundColor : "absent";
+    } finally {
+      flushSync(() => { root.unmount(); });
+      element.remove();
+    }
+  };
+  try {
+    expect(await colourFor(6.9)).toBe("var(--color-muted)");
+    expect(await colourFor(7)).toBe("var(--color-warning)");
+    expect(await colourFor(10)).toBe("var(--color-danger)");
+    expect(await colourFor(25)).toBe("var(--color-danger)");
+    /* A host with no load average draws no CPU line at all. */
+    expect(await colourFor(null)).toBe("absent");
+  } finally {
+    globalThis.setTimeout = realTimeout;
+    globalThis.fetch = realFetch;
+  }
+});

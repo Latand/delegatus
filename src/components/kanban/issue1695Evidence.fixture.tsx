@@ -4448,7 +4448,13 @@ if (COLD_LINK) (window as unknown as { __coldLink: typeof coldLink }).__coldLink
    signed in, nothing installed. `accounts-*` are the Accounts rows the engines states do not reach: a sign-in under way
    on both programs (Claude Code awaits its code, Codex shows its device code), several accounts of one program with one
    low on its limit and one waiting for a sign-in, Antigravity and Copilot signed out in their own terminals, and a
-   Windows host with nothing installed. */
+   Windows host with nothing installed.
+   `accounts-install*` are the install job on those rows (§12.4), all with nothing installed: `accounts-installing` holds
+   Claude Code's install at its second step; `accounts-install-failed`, `-failed-more` and `-failed-early` end the three
+   programs' installs with every failure the job reports; `accounts-installed` runs a pressed install through its steps
+   until the program is found; `accounts-install-command` is a Viewer in a container, which shows the command for the
+   host; `accounts-install-unsupported` is a system the vendors publish no build for. Every other state with a missing
+   program is a Linux host that offers Install. */
 const FIRST_RUN = params.get("firstrun") ?? "";
 const FIRST_RUN_FORM = FIRST_RUN.startsWith("form-");
 const FIRST_VISIT = FIRST_RUN.startsWith("first-visit");
@@ -4458,7 +4464,7 @@ const FIRST_RUN_ENGINES: "both" | "claude-only" | "codex-only" | "signed-out" | 
   FIRST_RUN === "engines-claude-only" || FIRST_RUN === "orchestrator-claude-only" || FIRST_RUN === "welcome-found" ? "claude-only"
   : FIRST_RUN === "engines-codex-only" || FIRST_RUN === "orchestrator-codex-only" ? "codex-only"
   : FIRST_RUN === "engines-signed-out" || FIRST_RUN === "orchestrator-no-engine" || FIRST_RUN === "welcome-signed-out" ? "signed-out"
-  : FIRST_RUN === "engines-no-cli" || FIRST_VISIT || FIRST_RUN === "welcome-nothing" || FIRST_RUN === "accounts-windows" ? "no-cli"
+  : FIRST_RUN === "engines-no-cli" || FIRST_VISIT || FIRST_RUN === "welcome-nothing" || FIRST_RUN === "accounts-windows" || FIRST_RUN.startsWith("accounts-install") ? "no-cli"
   : FIRST_RUN === "accounts-signing-in" ? "signing-in" : FIRST_RUN === "accounts-several" ? "several" : "both";
 /* The states that are about the agent programs themselves: the welcome, the Accounts rows, and a first visit. */
 const FIRST_RUN_WELCOME = FIRST_RUN.startsWith("welcome-");
@@ -4518,6 +4524,85 @@ const FIRST_RUN_INSTALLS = {
   antigravity: frInstall(FIRST_RUN_AGY.cli === "found", "~/.local/bin/agy", "1.5.17"),
   copilot: frInstall(FIRST_RUN_COPILOT.cli.present, "~/.bun/bin/copilot", "1.0.87"),
 };
+/* The install job behind the Accounts rows, as `/api/accounts/install` and its poll answer it. No installer runs here:
+   each state names what its jobs read as when the page opens and at the first poll after it. */
+type FrInstallProgram = "claude" | "codex" | "antigravity";
+type FrInstallJob = {
+  operationId: string; program: FrInstallProgram; state: "running" | "succeeded" | "failed" | "canceled"; step: "download" | "install" | "check"; elapsedMs: number;
+  failure: { code: string; exitCode: number | null; started: boolean } | null;
+  details: { source: string; folder: string; sha256: string | null; log: string[] } | null;
+};
+const FR_INSTALL_OFFER = FIRST_RUN === "accounts-windows" ? { mode: "command", reason: "platform" }
+  : FIRST_RUN === "accounts-install-command" ? { mode: "command", reason: "container" }
+  : FIRST_RUN === "accounts-install-unsupported" ? { mode: "no_build", reason: "platform" }
+  : { mode: "button", reason: null };
+const FR_INSTALL_SOURCE: Record<FrInstallProgram, { source: string; folder: string }> = {
+  claude: { source: "https://claude.ai/install.sh", folder: "~/.local/bin" },
+  codex: { source: "@openai/codex from https://registry.npmjs.org", folder: "~/.local/bin/.delegatus-codex" },
+  antigravity: { source: "https://antigravity.google/cli/install.sh", folder: "~/.local/bin" },
+};
+const frJob = (program: FrInstallProgram, over: Partial<FrInstallJob> = {}, log: string[] = []): FrInstallJob => ({
+  operationId: `install-${program}`, program, state: "running", step: "download", elapsedMs: 400, failure: null,
+  details: { ...FR_INSTALL_SOURCE[program], sha256: program === "codex" ? null : "9f2c".repeat(16), log }, ...over,
+});
+const frFailedJob = (program: FrInstallProgram, code: string, exitCode: number | null, started: boolean, elapsedMs: number, log: string[]): FrInstallJob =>
+  frJob(program, { state: "failed", step: code === "not_found_after_install" ? "check" : started ? "install" : "download", elapsedMs, failure: { code, exitCode, started } }, log);
+/* What each state's jobs become at the first poll. Until then they read as running, the way a page finds them. */
+const FR_INSTALL_ENDS: Partial<Record<FrInstallProgram, FrInstallJob>> = FIRST_RUN === "accounts-installing" ? {
+  claude: frJob("claude", { step: "install", elapsedMs: 12_400 }, ["Setting up Claude Code...", "Downloading Claude Code 2.1.4", "Verifying the download", "Installing into ~/.local/bin"]),
+} : FIRST_RUN === "accounts-install-failed" ? {
+  claude: frFailedJob("claude", "installer_failed", 3, true, 9_200, ["Setting up Claude Code...", "Downloading Claude Code 2.1.4", "tar: write error: unexpected end of file", "Installation failed"]),
+  codex: frFailedJob("codex", "no_space", null, false, 300, ["delegatus: failed: 612368384 bytes free in the home folder"]),
+  antigravity: frFailedJob("antigravity", "download_failed", null, false, 30_000, ["delegatus: failed: the download did not complete (TimeoutError)"]),
+} : FIRST_RUN === "accounts-install-failed-more" ? {
+  claude: frFailedJob("claude", "timeout", null, true, 300_000, ["Setting up Claude Code...", "Downloading Claude Code 2.1.4", "delegatus: failed: the installer ran past its time limit"]),
+  codex: frFailedJob("codex", "not_found_after_install", 0, true, 41_000, ["delegatus: fetching the package", "delegatus: linking the command", "delegatus: failed: the installer finished and the program was not found"]),
+  antigravity: frFailedJob("antigravity", "unsupported_platform", null, false, 100, ["delegatus: failed: no install for linux riscv64"]),
+} : FIRST_RUN === "accounts-install-failed-early" ? {
+  claude: frFailedJob("claude", "installer_failed", null, false, 600, ["delegatus: failed: bash could not be started"]),
+  codex: frFailedJob("codex", "installer_failed", null, true, 74_000, ["delegatus: fetching the package", "delegatus: checking the version against this Delegatus", "delegatus: failed: the compatibility check failed: native queue fixture"]),
+} : {};
+const frInstallJobs: Partial<Record<FrInstallProgram, FrInstallJob>> = Object.fromEntries(Object.keys(FR_INSTALL_ENDS).map((program) => [program, frJob(program as FrInstallProgram)]));
+/* A pressed install walks its steps poll by poll and ends with the program found. */
+const FR_INSTALL_WALK: Array<Partial<FrInstallJob>> = [
+  { step: "download", elapsedMs: 1_200 }, { step: "install", elapsedMs: 4_000 }, { step: "check", elapsedMs: 7_600 }, { state: "succeeded", step: "check", elapsedMs: 7_900 },
+];
+const frInstallWalk: Partial<Record<FrInstallProgram, number>> = {};
+const frInstalledNow = new Set<FrInstallProgram>();
+function firstRunInstallAnswer(path: string, method: string, init?: RequestInit): Response | null {
+  if (path === "/api/accounts/install" && method === "GET") return json({ offer: FR_INSTALL_OFFER, jobs: { claude: frInstallJobs.claude ?? null, codex: frInstallJobs.codex ?? null, antigravity: frInstallJobs.antigravity ?? null } });
+  if (path === "/api/accounts/install" && method === "POST") {
+    const program = (JSON.parse(String(init?.body ?? "{}")) as { program: FrInstallProgram }).program;
+    frInstallJobs[program] = frJob(program, { elapsedMs: 0 });
+    frInstallWalk[program] = 0;
+    return json({ install: frInstallJobs[program] }, 202);
+  }
+  const operation = /^\/api\/accounts\/install\/([^/]+)$/.exec(path)?.[1];
+  if (!operation) return null;
+  const held = Object.values(frInstallJobs).find((job) => job?.operationId === operation);
+  if (!held) return json({ code: "not_found" }, 404);
+  if (method === "DELETE") return json({ install: frInstallJobs[held.program] = { ...held, state: "canceled" } });
+  const walked = frInstallWalk[held.program];
+  if (walked !== undefined) {
+    const next = { ...held, ...FR_INSTALL_WALK[Math.min(walked, FR_INSTALL_WALK.length - 1)] };
+    frInstallWalk[held.program] = walked + 1;
+    if (next.state === "succeeded") frInstalledNow.add(held.program);
+    return json({ install: frInstallJobs[held.program] = next });
+  }
+  return json({ install: frInstallJobs[held.program] = FR_INSTALL_ENDS[held.program] ?? held });
+}
+/* The accounts read and its re-probe once a pressed install has ended: the program is there, with no account yet. */
+function frAccountsNow() {
+  const found = (program: FrInstallProgram) => frInstalledNow.has(program);
+  const engine = <T extends { cli: string }>(program: FrInstallProgram, state: T) => found(program) ? { ...state, cli: "found" } : state;
+  const installs = {
+    ...FIRST_RUN_INSTALLS,
+    ...(found("claude") ? { claude: frInstall(true, "~/.local/bin/claude", "2.1.4") } : {}),
+    ...(found("codex") ? { codex: frInstall(true, "~/.local/bin/codex", "0.170.0") } : {}),
+    ...(found("antigravity") ? { antigravity: frInstall(true, "~/.local/bin/agy", "1.5.17") } : {}),
+  };
+  return { claude: engine("claude", FIRST_RUN_ACCOUNTS.claude), codex: engine("codex", FIRST_RUN_ACCOUNTS.codex), antigravity: found("antigravity") ? "found" : FIRST_RUN_AGY.cli, installs };
+}
 /* The factory catalog as `GET /api/roles` answers it, so the Roles row counts what a fresh install would move. */
 const frRoles = () => ({
   schemaVersion: 2, revision: "rev-evidence",
@@ -4569,13 +4654,17 @@ function firstRunAnswer(url: URL, method: string, init?: RequestInit): Response 
     return json(method === "PUT" ? { marker } : { marker, legacyState: false, seatTickCheckMinutes: 5, hostPlatform: FIRST_RUN === "accounts-windows" ? "win32" : "linux" });
   }
   /* Antigravity is answered for the states that are about the programs; the others keep the page's own answer. */
-  if (path === "/api/accounts/antigravity" && FIRST_RUN_PROGRAMS) return json(FIRST_RUN_AGY);
+  if (path === "/api/accounts/antigravity" && FIRST_RUN_PROGRAMS) return json(frInstalledNow.has("antigravity") ? { cli: "found", accounts: [{ auth: "signed_out", plan: null }] } : FIRST_RUN_AGY);
   if (path === "/api/telemetry" && FIRST_VISIT) {
     if (method === "PUT") Object.assign(firstVisitTelemetry, JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
     return json(firstVisitTelemetry);
   }
-  if (path === "/api/accounts" && method === "GET") return json({ ...FIRST_RUN_ACCOUNTS, cliInstalls: FIRST_RUN_INSTALLS });
-  if (path === "/api/accounts/cli") return json({ claude: FIRST_RUN_ACCOUNTS.claude.cli, codex: FIRST_RUN_ACCOUNTS.codex.cli, ...(FIRST_RUN_PROGRAMS ? { antigravity: FIRST_RUN_AGY.cli } : {}), cliInstalls: FIRST_RUN_INSTALLS });
+  if (FIRST_RUN_PROGRAMS) {
+    const install = firstRunInstallAnswer(path, method, init);
+    if (install) return install;
+  }
+  if (path === "/api/accounts" && method === "GET") { const now = frAccountsNow(); return json({ claude: now.claude, codex: now.codex, cliInstalls: now.installs }); }
+  if (path === "/api/accounts/cli") { const now = frAccountsNow(); return json({ claude: now.claude.cli, codex: now.codex.cli, ...(FIRST_RUN_PROGRAMS ? { antigravity: now.antigravity } : {}), cliInstalls: now.installs }); }
   if (path === "/api/accounts/copilot" && method === "GET") return json(FIRST_RUN_COPILOT);
   if (path === "/api/roles") return json(frRoles());
   if (path === "/api/telegram/bot") return json({ bot: TELEGRAM_BOT_STATUS });
@@ -4604,6 +4693,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (SCENARIO === "account-row" && /^\/api\/(?:accounts|transfer\/accounts|account-project-bindings|limits\/history)/.test(url.pathname)) return serverFetch(input, init);
   if (DECISIONS === "secrets" && url.pathname.startsWith("/api/secret-requests/")) return serverFetch(input, init);
   const method = (init?.method ?? "GET").toUpperCase();
+  // #4273's rendered driver owns the board window, the seat reads and the
+  // transcript feed, so its loading/opened/missing states come from its response map.
+  if (SCENARIO === "seat-head" && params.get("seat-driver") === "1"
+    && (["/api/files", "/api/logs"].includes(url.pathname) || url.pathname.startsWith("/api/orchestrator/seat"))) {
+    return serverFetch(url.pathname + url.search, init);
+  }
   if (FIRST_RUN) {
     const answered = firstRunAnswer(url, method, init);
     if (answered) return answered;
@@ -5686,6 +5781,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     /* `memory=calm|swap|tmp`: RAM, swap and a tmpfs /tmp, quiet or over one warning line. */
     const memory = new URLSearchParams(location.search).get("memory");
     const swapUsed = (memory === "swap" ? 6 : 1) * 1024 ** 3;
+    /* `load=calm|busy|over`: one-minute load average over 24 cores, 5.8 (quiet), 18 (amber) or 30 (red); absent without it. */
+    const loadAverage = ({ calm: 5.8, busy: 18, over: 30 } as Record<string, number>)[new URLSearchParams(location.search).get("load") ?? ""];
     const host = (target: string, title: string, over: Record<string, unknown>) => ({
       target, panePid: 4_100, kind: "structured", path: null, engine: "claude", title, project: LEDGER, activity: "idle", lastActiveAt: iso(6 * 60 * MIN), cwd: "/repo/ledger",
       rssBytes: 600 * 1024 ** 2, swapBytes: 0, procCount: 3, model: "opus", role: "builder", conversationId: null, stage: "implement", ownership: "owned", seat: false, turnBusy: false, ...over,
@@ -5705,7 +5802,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
           ? [{ kind: "state", bytes: 2.1 * 1024 ** 3, measuredAt: iso(0) }, { kind: "worktrees", bytes: 187 * 1024 ** 3, measuredAt: iso(0) }, { kind: "temp", bytes: 15 * 1024 ** 3, measuredAt: iso(0) }]
           : [{ kind: "worktrees", bytes: 90 * 1024 ** 3, measuredAt: iso(0) }],
       } } : {}),
-      system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3, swapUsed, capturedAt: iso(30) },
+      system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3, swapUsed, ...(loadAverage === undefined ? {} : { loadAverage, cpuCores: 24 }), capturedAt: iso(30) },
       ...(memory ? { memoryPressure: {
         at: iso(0), swapWarnPercent: 50, tmpWarnBytes: 4e9,
         episode: memory === "calm" ? null : iso(MIN), reasons: memory === "calm" ? [] : [memory],

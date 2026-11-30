@@ -88,8 +88,15 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
       kept.push({ path: row.directory, bytes: row.bytes, reason: "scratch ancestry or keep marker" });
       return false;
     }).map(row => [row.directory, row]));
-    const authority: NonNullable<AttemptTempSweepOptions["authority"]> = (owner, inventory) =>
-      attemptTempAuthority(owner, inventory, ports.now ?? Date.now, 0, "attempt");
+    const authority: NonNullable<AttemptTempSweepOptions["authority"]> = async (owner, inventory) => {
+      const [attempt, scratch] = await Promise.all([
+        attemptTempAuthority(owner, inventory, ports.now ?? Date.now, 0, "attempt"),
+        attemptTempAuthority(owner, inventory, ports.now ?? Date.now, 0, "scratch"),
+      ]);
+      const checkouts = [...new Set([...(attempt.checkouts ?? []), ...(scratch.checkouts ?? [])])];
+      return { ...attempt, ...(checkouts.length ? { checkouts } : {}),
+        isCurrent: () => attempt.isCurrent() && scratch.isCurrent() };
+    };
     const inUse = scratchRootUseCheck();
     const refusal: NonNullable<NonNullable<AttemptTempSweepOptions["selection"]>["refusal"]> = owner =>
       scratchSelectionRefusal(selected.get(owner.directory), owner, inUse)
