@@ -898,6 +898,14 @@ CPU weights 1000 and 100 and omitted I/O weights. The kernel CPU weights were
 controllers were `cpu memory pids`. The observation cannot recover the loaded
 settings before the runtime overrides.
 
+At 13:01 UTC, a CPU scope fixture's cleanup triggered a user-manager reload.
+The agent slice's old `cpu.conf` was read after the runtime CPU drop-in.
+At 13:11 UTC, `systemctl show` and the kernel both reported CPU weight 100
+for the agent slice while its runtime file still contained 20. The fixture
+now removes its private overrides without a manager reload. The production
+writer replaces the old CPU-only file, so future reloads read the required
+weight from persistent configuration.
+
 For Docker, the managed serving containers use elevated CPU shares and block
 I/O weights. The Compose testing container requests lower CPU and I/O weights.
 The Docker engine and cgroup driver translate those values into host controls.
