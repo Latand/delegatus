@@ -95,18 +95,16 @@ case "$1" in
   *) exit 2 ;;
 esac
 `, { mode: 0o755 });
-  const managedFixture = {
-    ...fixture,
-    env: {
-      ...fixture.env,
-      NODE_ENV: "test",
-      INVOCATION_ID: "fixture-managed-service",
-      PATH: `${commands}:${fixture.env.PATH}`,
-      LLV_TEST_CPU_PLACEMENT_CONFIG: config,
-      LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT: cgroups,
-      LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS: memberships,
-    },
+  const managedEnv: NodeJS.ProcessEnv = {
+    ...fixture.env,
+    NODE_ENV: "test",
+    INVOCATION_ID: "fixture-managed-service",
+    PATH: `${commands}:${fixture.env.PATH}`,
+    LLV_TEST_CPU_PLACEMENT_CONFIG: config,
+    LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT: cgroups,
+    LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS: memberships,
   };
+  const managedFixture = { ...fixture, env: managedEnv };
   const { port, child, output } = await start(managedFixture);
   const before = await until(() => {
     const record = readRecord(fixture.state);
