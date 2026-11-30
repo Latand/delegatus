@@ -144,12 +144,11 @@ test("poll-loop sign-in refusal settles asynchronously while SQLite is busy", as
     message: { message_id: 1, date: T0 + 1, chat: privateChat, from: SENDER, text: "/start fixture-code" },
   }]));
 
-  let writer: Database | null = null;
+  const writer = new Database(statePath("telegram", "bot.sqlite"), { strict: true });
   let releaseTimer: ReturnType<typeof setTimeout> | null = null;
   transport.handlers.sendMessage = () => {
-    writer = new Database(statePath("telegram", "bot.sqlite"), { strict: true });
     writer.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
-    releaseTimer = setTimeout(() => writer?.exec("COMMIT"), 60);
+    releaseTimer = setTimeout(() => writer.exec("COMMIT"), 60);
     return refused(429, "temporary refusal", { retryAfterSeconds: 1 });
   };
 
@@ -162,8 +161,8 @@ test("poll-loop sign-in refusal settles asynchronously while SQLite is busy", as
   } finally {
     clearInterval(heartbeat);
     if (releaseTimer) clearTimeout(releaseTimer);
-    if (writer?.inTransaction) writer.exec("ROLLBACK");
-    writer?.close();
+    if (writer.inTransaction) writer.exec("ROLLBACK");
+    writer.close();
   }
 });
 

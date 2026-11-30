@@ -501,7 +501,7 @@ test("a rate-limited review resumes only the original clone and exact part plan"
   service.setChat(id, "review-private", true);
   relay.targets.push({ ...relay.targets[0]!, id: "second-clone" });
   targetCatalog.targets.push({ ...targetCatalog.targets[0]!, target_id: "second-clone", name: "Second clone" });
-  await directory.refresh(relay);
+  expect(await directory.route(id)).not.toBeNull();
   const parts = ["Part one", "Part two"].map(markdown => ({ markdown, plainText: markdown, images: [] as Array<{ id: string; blob: Blob }> }));
   const sendReview = (messages = parts) => (service as unknown as { sendRich(input: unknown): Promise<unknown> }).sendRich({
     clientRequestId: "paused-review", chat: "review-private", message: messages[0], parts: messages,
@@ -510,7 +510,8 @@ test("a rate-limited review resumes only the original clone and exact part plan"
     : { body: cloneReceipt(100 + sends.length) };
   await expect(sendReview()).rejects.toMatchObject({ code: "rate_limited", extra: { sentMessageIds: [101] } });
   targetCatalog.targets.reverse();
-  await directory.refresh(relay);
+  now += 16 * 60_000;
+  await directory.discoverChats();
   await expect(sendReview([parts[0]!, { ...parts[1]!, markdown: "Changed part" }])).rejects.toMatchObject({ code: "send_uncertain" });
   expect(sends).toHaveLength(2);
   answer = () => ({ body: cloneReceipt(103) });
