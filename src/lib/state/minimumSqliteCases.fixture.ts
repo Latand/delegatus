@@ -439,7 +439,7 @@ test("the runtime journal pages exact millisecond start times on the minimum SQL
       expect(page.deployments.map(row => row.deploymentId)).toEqual([id]);
       const hasMore = index < expected.length - 1;
       expect(page.hasMore).toBe(hasMore);
-      expect(parseViewerDeploymentListCursor(page.nextCursor ?? undefined)).toEqual(hasMore ? [Date.parse(startedAt), id, false] : null);
+      expect(parseViewerDeploymentListCursor(page.nextCursor ?? undefined)).toEqual(hasMore ? [Date.parse(startedAt), id, false, false] : null);
       cursor = page.nextCursor ?? undefined;
     }
   } finally { journal.close(); }
@@ -491,6 +491,25 @@ test("deployment index migration backs up committed WAL rows and lets an older r
     expect(digest(backup)).toBe(backupDigest);
     expect(rows(filename, "PRAGMA schema_version")).toEqual(schemaVersion);
   } finally { oldWriter.close(); oldReader.close(); }
+});
+
+test("a v1 deployment cursor keeps its SQLite 3.39 ordering after index migration", async () => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { filename } = sandbox();
+  seed(filename, "journal-julianday", pipeline("fixture"));
+  const legacyKey = -8640000000000000;
+  const oldCursor = Buffer.from(JSON.stringify([1, legacyKey, "deployment-z"])).toString("base64url");
+  expect(rows(filename, `SELECT id FROM entities INDEXED BY deployment_list_started WHERE kind='deployment'
+    ORDER BY COALESCE(CAST(round(unixepoch(json_extract(state_json, '$.createdAt'), 'subsec') * 1000) AS INTEGER),
+    CAST(round(unixepoch(json_extract(state_json, '$.updatedAt'), 'subsec') * 1000) AS INTEGER), ${legacyKey}) DESC, id DESC LIMIT 1`))
+    .toEqual([{ id: "deployment-z" }]);
+  const journal = new RuntimeJournal(filename);
+  try {
+    expect(parseViewerDeploymentListCursor(oldCursor)).toEqual([legacyKey, "deployment-z", false, true]);
+    const continuation = journal.listViewerDeployments({ limit: 1, cursor: oldCursor });
+    expect(continuation.deployments.map(row => row.deploymentId)).toEqual(["deployment-a"]);
+    expect(continuation.hasMore).toBe(false);
+  } finally { journal.close(); }
 });
 
 test("deployment index migration leaves the old schema usable after a backup refusal and an interrupted rebuild", async () => {

@@ -18,6 +18,7 @@ import type { NativeQueueCommand, NativeQueueCompactedProof, NativeQueueCompacte
 import { parseRuntimeCommand } from "@/lib/runtime/commands";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { Worker } from "node:worker_threads";
 
 import { structuredHostsEnabled } from "@/lib/runtime/flags";
 import { Database } from "bun:sqlite";
@@ -166,6 +167,7 @@ function deploymentTimestampMs(field: "createdAt" | "updatedAt"): string {
 // hosts. The query uses the indexed expression for both order and cursors.
 export const DEPLOYMENT_LIST_STARTED_AT = `COALESCE(${deploymentTimestampMs("createdAt")}, ${deploymentTimestampMs("updatedAt")}, -8640000000000000)`;
 const deploymentListIndex = `CREATE INDEX deployment_list_started ON entities(${DEPLOYMENT_LIST_STARTED_AT} DESC, id DESC) WHERE kind = 'deployment'`;
+const legacyDeploymentListStartedAt = "COALESCE(CAST(round(unixepoch(json_extract(state_json, '$.createdAt'), 'subsec') * 1000) AS INTEGER), CAST(round(unixepoch(json_extract(state_json, '$.updatedAt'), 'subsec') * 1000) AS INTEGER), -8640000000000000)";
 
 function backupDeploymentListMigration(filename: string, hasOldIndex: boolean): void {
   const directory = dirname(filename);
@@ -218,6 +220,23 @@ function installDeploymentListIndex(db: Database): void {
       db.exec("DROP INDEX IF EXISTS deployment_list_started");
       db.exec(deploymentListIndex);
     }).immediate();
+  });
+}
+
+async function migrateDeploymentListIndexOffThread(filename: string): Promise<void> {
+  assertStateStartupMutation(dirname(filename), "runtime journal deployment list index");
+  await new Promise<void>((resolve, reject) => {
+    const worker = new Worker(new URL("./deploymentListMigration.worker.ts", import.meta.url), { workerData: { filename, indexSql: deploymentListIndex } });
+    let settled = false;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      void worker.terminate();
+      if (error) reject(error); else resolve();
+    };
+    worker.once("message", (message: { error?: string }) => finish(message.error ? new Error(message.error) : undefined));
+    worker.once("error", finish);
+    worker.once("exit", (code) => { if (!settled) finish(new Error(`deployment list migration worker exited with code ${code}`)); });
   });
 }
 
@@ -580,6 +599,21 @@ export class RuntimeJournal {
   private readonly initialization: Generator<void>;
 
   static async open(filename: string, options: RuntimeJournalOptions = {}): Promise<RuntimeJournal> {
+    // The stable entry listener is already live while the release-fenced host
+    // opens its journal. Run the full-journal backup and index rebuild away
+    // from that serving event loop before opening the main connection.
+    if (filename !== ":memory:") {
+      const probe = new Database(filename, { create: true, strict: true });
+      let needsMigration = false;
+      try {
+        probe.exec(`PRAGMA busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`);
+        const index = probe.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='index' AND name='deployment_list_started'").get();
+        const hasEntities = Boolean(probe.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entities'").get());
+        const hasDeployments = hasEntities && Boolean(probe.query("SELECT 1 FROM entities WHERE kind='deployment' LIMIT 1").get());
+        needsMigration = index?.sql !== deploymentListIndex && (Boolean(index) || hasDeployments);
+      } finally { probe.close(); }
+      if (needsMigration) await migrateDeploymentListIndexOffThread(filename);
+    }
     const journal = new RuntimeJournal(filename, { ...options, [cooperativeOpen]: true });
     try {
       while (!journal.initialization.next().done) {
@@ -2032,6 +2066,7 @@ export class RuntimeJournal {
   listViewerDeployments(options: ViewerDeploymentListOptions = {}): ViewerDeploymentList {
     const limit = viewerDeploymentListLimit(options.limit);
     const cursor = parseViewerDeploymentListCursor(options.cursor);
+    const startedAt = cursor?.[3] ? legacyDeploymentListStartedAt : DEPLOYMENT_LIST_STARTED_AT;
     const projection = options.compact ? `json_object(
       'deploymentId', json_extract(state_json, '$.deploymentId'),
       'phase', json_extract(state_json, '$.phase'),
@@ -2042,10 +2077,10 @@ export class RuntimeJournal {
       'error', substr(json_extract(state_json, '$.error'), 1, 301)
     )` : "state_json";
     const rows = this.db.query<{ id: string; started_at: number; value: string }, [number, number, string, number] | [number]>(`
-      SELECT id, ${DEPLOYMENT_LIST_STARTED_AT} AS started_at, ${projection} AS value
+      SELECT id, ${startedAt} AS started_at, ${projection} AS value
       FROM entities INDEXED BY deployment_list_started WHERE kind = 'deployment'
-      ${cursor ? `AND ${DEPLOYMENT_LIST_STARTED_AT} <= ? AND (${DEPLOYMENT_LIST_STARTED_AT}, id) < (?, ?)` : ""}
-      ORDER BY ${DEPLOYMENT_LIST_STARTED_AT} DESC, id DESC LIMIT ?
+      ${cursor ? `AND ${startedAt} <= ? AND (${startedAt}, id) < (?, ?)` : ""}
+      ORDER BY ${startedAt} DESC, id DESC LIMIT ?
     `).all(...(cursor ? [cursor[0], cursor[0], cursor[1], limit + 1] as [number, number, string, number] : [limit + 1] as [number]));
     const hasMore = rows.length > limit;
     const page = rows.slice(0, limit);

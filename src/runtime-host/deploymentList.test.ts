@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
@@ -12,6 +13,7 @@ import { DEPLOYMENT_LIST_STARTED_AT, RuntimeJournal } from "./journal";
 import { RuntimeHost } from "./host";
 import { PreserializedJson } from "./preserializedJson";
 import { serveRuntimeHost } from "./socket";
+import { serveViewerDeploymentProxy } from "./deploymentProxy";
 
 function deployment(id: string, createdAt = "2026-09-20T12:00:00.000Z"): ViewerDeploymentStatus {
   return {
@@ -198,6 +200,50 @@ test("index backfills legacy rows and stays correct for old-host writes and muta
     expect(journal.snapshot().deployments).toContainEqual(updated);
   } finally { legacy.close(); journal.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+test("stable Viewer proxy answers while a large deployment index migration runs", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-list-migration-proxy-"));
+  const filename = path.join(directory, "journal.sqlite");
+  const journal = new RuntimeJournal(filename);
+  const db = (journal as unknown as { db: Database }).db;
+  seed(journal, 0);
+  db.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('deployment',?,1,?,1,1)")
+    .run("deployment-z", JSON.stringify(deployment("deployment-z", "2026-10-11T04:58:01.000Z")));
+  db.exec("DROP INDEX deployment_list_started");
+  db.exec("CREATE INDEX deployment_list_started ON entities(CAST(round(unixepoch(json_extract(state_json, '$.createdAt'), 'subsec') * 1000) AS INTEGER) DESC, id DESC) WHERE kind='deployment'");
+  const large = "synthetic journal payload ".repeat(38_000);
+  const insert = db.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('session',?,1,?,2,2)");
+  for (let index = 0; index < 32; index++) insert.run(`large-${index}`, JSON.stringify({ data: large }));
+  journal.close();
+
+  const upstream = http.createServer((_request, response) => { response.writeHead(200); response.end("viewer-ready"); });
+  upstream.listen(0, "127.0.0.1");
+  await new Promise<void>(resolve => upstream.once("listening", resolve));
+  const upstreamAddress = upstream.address();
+  if (!upstreamAddress || typeof upstreamAddress === "string") throw new Error("fixture Viewer did not bind a TCP port");
+  const targetFile = path.join(directory, "viewer-release.json");
+  fs.writeFileSync(targetFile, JSON.stringify({ endpoint: `http://127.0.0.1:${upstreamAddress.port}`, image: "fixture", container: "fixture", revision: "fixture" }));
+  const proxy = serveViewerDeploymentProxy(targetFile, 0);
+  await new Promise<void>(resolve => proxy.once("listening", resolve));
+  const proxyAddress = proxy.address();
+  if (!proxyAddress || typeof proxyAddress === "string") throw new Error("stable proxy did not bind a TCP port");
+  let migrationSettled = false;
+  const opening = RuntimeJournal.open(filename).then(opened => { migrationSettled = true; return opened; });
+  try {
+    const response = await fetch(`http://127.0.0.1:${proxyAddress.port}/`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("viewer-ready");
+    expect(migrationSettled).toBe(false);
+    const migrated = await opening;
+    expect(migrated.listViewerDeployments({ limit: 1 }).deployments[0]?.deploymentId).toBe("deployment-z");
+    migrated.close();
+  } finally {
+    if (!migrationSettled) await opening.then(journal => journal.close(), () => undefined);
+    proxy.close();
+    upstream.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 120_000);
 
 test("the started-at expression equals the subsec form it replaced, without needing SQLite 3.42", () => {
   // The previous expression, kept here as the reference. Bun's own SQLite runs both.
