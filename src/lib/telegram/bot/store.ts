@@ -687,7 +687,8 @@ export class TelegramBotStore {
   claimSend(callerKey: string, clientRequestId: string, chatId: string, now: Date, resumePlan?: string): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
     return this.transaction(() => {
       const existing = this.sendRow(callerKey, clientRequestId);
-      const resume = existing?.state === "failed" && existing.errorCode === "rate_limited" && existing.messageIds.length > 0 ? existing : undefined;
+      const resume = existing?.state === "failed" && existing.errorCode === "rate_limited"
+        && (existing.messageIds.length > 0 || existing.botId !== null) ? existing : undefined;
       if (resume && (resume.chatId !== chatId || (resumePlan !== undefined && resume.resumePlan !== resumePlan)))
         return { claimed: false as const, row: existing! };
       if (existing && !resume && (existing.state !== "failed" || existing.messageIds.length > 0)) return { claimed: false as const, row: existing };
@@ -806,6 +807,23 @@ export class TelegramBotStore {
       const ids = [...new Set([...existing, ...input.sent.map(message => message.messageId)])];
       this.db.query("UPDATE sends SET chat_id=?, message_ids=?, parts=? WHERE caller_key=? AND client_request_id=?")
         .run(input.chatId, JSON.stringify(ids), ids.length, input.callerKey, input.clientRequestId);
+    });
+  }
+
+  /** Commits a confirmed prefix and its resumable refusal as one state change. */
+  completePartialSend(input: Parameters<TelegramBotStore["completeSend"]>[0] & { errorCode: string }): void {
+    const at = input.now.toISOString();
+    this.transaction(() => {
+      const insert = this.db.query(`INSERT OR REPLACE INTO messages
+        (chat_id, message_id, direction, date, kind, text, reply_to_message_id, topic_id, sent_by_conversation_id, sent_by_unidentified, file_name)
+        VALUES (?1, ?2, 'out', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`);
+      for (const message of input.sent) insert.run(input.chatId, message.messageId, message.date, message.kind ?? "text", message.text,
+        message.replyToMessageId, message.topicId, input.conversationId, input.conversationId ? 0 : 1, message.filename ?? null);
+      this.db.query("UPDATE chats SET last_post_at=?2, last_post_conversation_id=?3, last_post_unidentified=?4 WHERE chat_id=?1")
+        .run(input.chatId, at, input.conversationId, input.conversationId ? 0 : 1);
+      this.db.query(`UPDATE sends SET state='failed', error_code=?, chat_id=?, message_ids=?, parts=?, sent_at=NULL
+        WHERE caller_key=? AND client_request_id=?`).run(input.errorCode, input.chatId,
+        JSON.stringify(input.sent.map(message => message.messageId)), input.sent.length, input.callerKey, input.clientRequestId);
     });
   }
 

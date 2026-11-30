@@ -11,6 +11,8 @@ export interface ClonePostingPort {
   peek(chatId: string): CloneRoute | null;
   confirmationSender(chatId: string): string | null;
   privateRefusal?(): string | null;
+  hasPairing?(): boolean;
+  refreshAuthority?(): Promise<void>;
   valid(route: CloneRoute, chatId: string): boolean;
   invalidate(route: CloneRoute, kind: "stale" | "unsupported"): void;
   send(route: CloneRoute, input: CloneSendInput, options: CloneSendOptions): Promise<CloneSendResult>;
@@ -20,6 +22,8 @@ export const productionClonePosting: ClonePostingPort = {
   route: (chat, options) => cloneDirectory().route(chat, options), peek: chat => cloneDirectory().peek(chat),
   confirmationSender: chat => cloneDirectory().confirmationSender(chat),
   privateRefusal: () => cloneDirectory().privateRefusal(),
+  hasPairing: () => cloneDirectory().hasPairing(),
+  refreshAuthority: () => cloneDirectory().refreshAuthoritySnapshot(),
   valid: (route, chat) => cloneDirectory().valid(route, chat), invalidate: (route, kind) => cloneDirectory().invalidate(route, kind),
   send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options),
 };
@@ -109,7 +113,12 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
           classified: { code: "clone_files_unsupported" as const, fallback: false } };
         await persistKey?.(itemCommon, part);
         const receipt = await port.send(route, itemCommon, { signal: options?.signal, partIndex: part, payload: itemPayload,
-          beforeSend: async () => { await authorize(); if (!port.valid(route, String(params.chat_id))) throw new TelegramBotError("chat_not_allowed", "clone coverage changed"); } });
+          beforeSend: async () => {
+            await authorize();
+            await port.refreshAuthority?.();
+            await authorize();
+            if (!port.valid(route, String(params.chat_id))) throw new TelegramBotError("chat_not_allowed", "clone coverage changed");
+          } });
         if (receipt.kind !== "sent") {
           if (messages.length) return { ok: false as const, kind: "network_failed" as const, status: null,
             description: null, migrateToChatId: null, retryAfterSeconds: receipt.kind === "refused" ? receipt.retryAfterSeconds ?? null : null,
@@ -130,6 +139,12 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
     const result = await port.send(route, common, { signal: options?.signal, partIndex: options?.partIndex ?? 0,
       ...(payload ? { payload } : {}),
       beforeSend: async () => {
+        try { await authorize(); }
+        catch (error) {
+          if (error instanceof TelegramBotError && error.code === "confirmation_invalid") confirmationRefusal = error;
+          throw error;
+        }
+        await port.refreshAuthority?.();
         try { await authorize(); }
         catch (error) {
           if (error instanceof TelegramBotError && error.code === "confirmation_invalid") confirmationRefusal = error;

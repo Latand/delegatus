@@ -89,6 +89,17 @@ test("an unused authentication refusal after a dropped request does not settle t
     sleep: async ms => { now += ms; } })).toEqual({ kind: "uncertain" });
   expect(attempts).toBe(2);
 });
+test("pre-ledger unused multipart refusal after a dropped request remains uncertain", async () => {
+  let now = 1000, attempts = 0;
+  const relay = await server(() => ++attempts === 1 ? { drop: true }
+    : { status: 413, body: { error: { code: "too_large", key_state: "unused" } } });
+  expect(await sendAsClone(relay, "fixture-clone", input(), { payload: { input: input(), files: [], method: "sendDocument" } as never,
+    now: () => now, deadline: now + 500, sleep: async ms => { now += ms; } })).toEqual({ kind: "uncertain" });
+  expect(attempts).toBe(2);
+});
+test.each(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"])("local %s failure never authorizes Bot API fallback", code => {
+  expect(classifyCloneFailure(Object.assign(new Error("local connectivity"), { code }))).toMatchObject({ kind: "uncertain" });
+});
 test("generic HTTP failures and malformed refusal envelopes do not prove non-delivery", () => {
   expect(classifyCloneFailure(new ExternalRelayError("telegram_unavailable", 503, null, { error: { code: "telegram_unavailable" } }))).toBeNull();
   expect(classifyCloneFailure(new ExternalRelayError("chat_not_allowed", 403, null, { error: { code: "chat_not_allowed" } }))).toBeNull();
@@ -103,7 +114,7 @@ test("a taken or pending key overrides a nominal refusal code", () => {
       .toEqual({ kind: "uncertain" });
   }
 });
-test("closed port falls back; oversized payloads and withdrawn authority issue no request; logs contain only fixed metadata", async () => {
+test("closed port remains uncertain; oversized payloads and withdrawn authority issue no request; logs contain only fixed metadata", async () => {
   let count = 0;
   const relay = await server(() => { count++; return { body: cloneReceipt() }; });
   const logs: string[] = [], log = spyOn(console, "info").mockImplementation(value => { logs.push(String(value)); });
@@ -118,7 +129,7 @@ test("closed port falls back; oversized payloads and withdrawn authority issue n
     for (const secret of [relay.credential, input().text, String(input().chat_id), input().client_key, "fixture-clone"])
       expect(logs.join("\n")).not.toContain(secret);
     await servers[0]!.close(); servers.shift();
-    expect(await sendAsClone(relay, "fixture-clone", input())).toMatchObject({ kind: "refused", code: "network_failed", fallback: true });
+    expect(await sendAsClone(relay, "fixture-clone", input())).toEqual({ kind: "uncertain" });
   } finally { log.mockRestore(); }
 });
 

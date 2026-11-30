@@ -63,9 +63,9 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
   if (methods) return null;
   if (!(error instanceof ExternalRelayError)) {
     return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ConnectionRefused"].includes(String((error as NodeJS.ErrnoException)?.code))
-      ? { kind: "refused", code: "network_failed", fallback: true } : null;
+      ? { kind: "uncertain" } : null;
   }
-  return error.code === "dns_error" ? { kind: "refused", code: "network_failed", fallback: true } : null;
+  return null;
 }
 export interface CloneSendOptions {
   deadline?: number; signal?: AbortSignal; beforeSend?: () => void | Promise<void>;
@@ -118,10 +118,10 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
           }
           // No exception text, body or arbitrary relay code leaves this boundary.
           const classified = classifyCloneFailure(error, !!options.payload);
-          const provenUnused = error instanceof ExternalRelayError
-            && (error.payload as { error?: { key_state?: unknown } } | undefined)?.error?.key_state === "unused"
-            && !(error.status === 401 && error.code === "unauthorized");
-          if (classified) { outcome = unresolvedAttempt && !provenUnused && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified; break; }
+          // A later unused-key response can precede ledger lookup (for
+          // example multipart validation). It cannot settle an earlier
+          // request whose response was lost.
+          if (classified) { outcome = unresolvedAttempt && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified; break; }
           unresolvedAttempt = true;
           if (error instanceof ExternalRelayError && error.status === 409 && error.code === "send_in_progress")
             delay = Math.max(100, Math.ceil((error.retryAfterSeconds ?? 1) * 1000));

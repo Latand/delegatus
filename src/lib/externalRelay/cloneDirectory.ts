@@ -4,7 +4,7 @@ import { statePath } from "@/lib/configDir";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { ExternalRelayError, relayCall } from "./client";
 import { knownRelay } from "./knownRelays";
-import { readRelayStore, writeRelaySnapshot, type PairedRelay } from "./store";
+import { readRelayStore, readRelayStoreAsync, writeRelaySnapshot, type PairedRelay } from "./store";
 import { clonePairingIdentity, CloneCapabilitiesDirectory, type CloneCapabilities } from "./cloneCapabilities";
 
 const chatSchema = z.object({ chat_id: z.number().int().safe().negative(), title: z.string().max(1024) });
@@ -27,7 +27,7 @@ export function cloneSenderIdentity({ relay, targetId }: Pick<CloneRoute, "relay
 }
 export const cloneRouteId = (relayId: string, targetId: string) => `clone:${relayId}:${targetId}`;
 export interface DiscoveredCloneChat { chatId: string; title: string }
-export interface CloneDirectoryPorts { file: string; relays(): PairedRelay[]; now(): number; origin: string }
+export interface CloneDirectoryPorts { file: string; relays(): PairedRelay[]; readRelays?(): Promise<PairedRelay[]>; now(): number; origin: string }
 const same = (entry: Pick<Entry, "relayId" | "apiBase" | "pairedAt">, relay: PairedRelay) =>
   entry.relayId === relay.id && entry.apiBase === relay.api_base && entry.pairedAt === relay.pairedAt;
 const SOFT_TTL = 15 * 60000, MIN_FETCH_INTERVAL = 60000;
@@ -37,21 +37,35 @@ const SOFT_TTL = 15 * 60000, MIN_FETCH_INTERVAL = 60000;
 export class CloneDirectory {
   readonly #capabilities: CloneCapabilitiesDirectory;
   readonly #entries = new Map<string, Entry>();
+  #pendingEntries: Entry[] = [];
   readonly #flights = new Map<string, Promise<void>>();
   readonly #maps = new WeakMap<Snapshot, Map<string, Snapshot["targets"][number]>>();
   #writing = Promise.resolve();
+  #authorityRelays: PairedRelay[] = [];
   constructor(private readonly ports: CloneDirectoryPorts) {
     this.#capabilities = new CloneCapabilitiesDirectory(`${ports.file}.send.json`, () => this.relays(), ports.now);
     try {
       if (fs.statSync(ports.file).size > 128 * 1024 * 1024) return;
       const parsed = z.object({ v: z.literal(1), entries: z.array(entrySchema).max(100) }).parse(JSON.parse(fs.readFileSync(ports.file, "utf8")));
-      for (const entry of parsed.entries) {
-        const relay = this.relays().find(r => same(entry, r));
-        if (relay && (!entry.snapshot || same(entry.snapshot, relay))) this.#entries.set(entry.relayId, entry);
-      }
+      this.#pendingEntries = parsed.entries;
     } catch { /* Missing or invalid artifacts provide no coverage. */ }
   }
-  private relays() { return this.ports.relays().filter(r => !r.paused && r.origin === this.ports.origin).slice(0, 100); }
+  private relays() { return this.#authorityRelays.filter(relay => !relay.paused && relay.origin === this.ports.origin); }
+  private async refreshAuthority(): Promise<PairedRelay[]> {
+    const records = this.ports.readRelays ? await this.ports.readRelays() : this.ports.relays();
+    this.#authorityRelays = records.filter(relay => relay.origin === this.ports.origin).slice(0, 100);
+    for (const entry of this.#pendingEntries) {
+      const relay = this.#authorityRelays.find(candidate => !candidate.paused && same(entry, candidate));
+      if (relay && (!entry.snapshot || same(entry.snapshot, relay))) this.#entries.set(entry.relayId, entry);
+    }
+    this.#pendingEntries = [];
+    for (const [id, entry] of this.#entries) {
+      const relay = this.#authorityRelays.find(candidate => !candidate.paused && same(entry, candidate));
+      if (!relay || (entry.snapshot && !same(entry.snapshot, relay))) this.#entries.delete(id);
+    }
+    return this.#authorityRelays.filter(relay => !relay.paused);
+  }
+  async refreshAuthoritySnapshot(): Promise<void> { await this.refreshAuthority(); }
   private persist() {
     const relays = this.relays();
     for (const [id, entry] of this.#entries) if (!relays.some(r => same(entry, r))) this.#entries.delete(id);
@@ -195,7 +209,7 @@ export class CloneDirectory {
   }
   async route(chatId: string, options: CloneRouteOptions = {}): Promise<CloneRoute | null> {
     // A cold lookup has one five-second budget across pairings, not per pairing.
-    const live = this.relays();
+    const live = await this.refreshAuthority();
     const relays = chatId.startsWith("-") ? live : this.privateRelays(live, chatId, options.preferred);
     if (!this.peek(chatId, options.preferred)) await Promise.all(relays.filter(r => !this.snapshot(r)).map(r => this.refresh(r)));
     const route = this.peek(chatId, options.preferred);
@@ -207,12 +221,15 @@ export class CloneDirectory {
     return this.peek(chatId, options.preferred);
   }
   privateRefusal(): string | null {
-    const paired = this.ports.relays().filter(relay => relay.origin === this.ports.origin && relay.owner.namespace === "telegram");
+    const paired = this.#authorityRelays.filter(relay => relay.owner.namespace === "telegram");
     if (!paired.length) return null;
     return paired.every(relay => relay.paused) ? "Celestia pairing is paused" : "Celestia has no verified active clone for this private chat";
   }
+  hasPairing(): boolean {
+    return this.#authorityRelays.some(relay => relay.owner.namespace === "telegram");
+  }
   async discoverChats(): Promise<DiscoveredCloneChat[]> {
-    const relays = this.relays();
+    const relays = await this.refreshAuthority();
     await Promise.all(relays.map(relay => {
       const snapshot = this.snapshot(relay);
       return !snapshot || this.ports.now() - snapshot.fetchedAt >= SOFT_TTL ? this.refresh(relay) : Promise.resolve();
@@ -276,6 +293,7 @@ const shared = globalThis as typeof globalThis & { [sharedKey]?: { file: string;
 export function cloneDirectory(): CloneDirectory {
   const file = statePath("external-relay/clone-directory.json");
   if (shared[sharedKey]?.file !== file) shared[sharedKey] = { file, directory: new CloneDirectory({ file,
-    relays: () => readRelayStore().relays, now: Date.now, origin: knownRelay("celestia")!.origin }) };
+    relays: () => readRelayStore().relays, readRelays: async () => (await readRelayStoreAsync()).relays,
+    now: Date.now, origin: knownRelay("celestia")!.origin }) };
   return shared[sharedKey]!.directory;
 }

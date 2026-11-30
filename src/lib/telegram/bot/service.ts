@@ -333,8 +333,9 @@ export class TelegramBotService {
       if (!current || refusal) throw new TelegramBotError(refusal?.code ?? "chat_not_allowed", refusal?.reason ?? "The destination is no longer available.");
     };
   }
-  private admitFileSend(kind: "document" | "media", chat: ChatRow, options: FileSendOptions, files: FileConfirmationView["files"], reasons: DocumentWarning[], approval?: FileSendApproval) {
+  private async admitFileSend(kind: "document" | "media", chat: ChatRow, options: FileSendOptions, files: FileConfirmationView["files"], reasons: DocumentWarning[], approval?: FileSendApproval) {
     if (!approval && !reasons.length) return;
+    await this.deps.clones?.refreshAuthority?.();
     const senders = this.fileSenderIdentities(chat);
     const snapshot = { kind, chatId: chat.chatId, chatTitle: chat.title, topicId: options.topicId, options, files, reasons };
     if (approval) {
@@ -1514,8 +1515,8 @@ export class TelegramBotService {
           if (result.kind === "network_failed" || result.kind === "timed_out")
             throw unfinished();
           const sentMessageIds = posted.map(message => message.messageId);
-          store.completeSend({ callerKey, clientRequestId: key, chatId, conversationId: null, now: this.deps.now(), sent: posted });
-          store.failSend(callerKey, key, error.code, sentMessageIds, posted.length);
+          store.completePartialSend({ callerKey, clientRequestId: key, chatId, conversationId: null,
+            now: this.deps.now(), sent: posted, errorCode: error.code });
           if (error.code === "rate_limited") throw new TelegramBotError("rate_limited",
             `the clone confirmed that the next review part was not sent; retry the same review key after ${Math.max(1, result.retryAfterSeconds ?? 1)} seconds`,
             { sentMessageIds, retryAfterSeconds: Math.max(1, result.retryAfterSeconds ?? 1), refusals: selection.fields().refusals });
@@ -1584,7 +1585,7 @@ export class TelegramBotService {
         if (caption.length > PHOTO_CAPTION_MAX_CHARS) throw new TelegramBotError("text_too_long", `photo ${index + 1} caption exceeds 1024 characters`);
         images.push({ path: filename, caption, ...await photoBlob(filename, index, roots, environment, reasons) });
       }
-      fileAuthority = this.admitFileSend("media", chat, { ...this.fileOptions(input, chat), images: images.map(image => ({ path: image.path, caption: image.caption })) },
+      fileAuthority = await this.admitFileSend("media", chat, { ...this.fileOptions(input, chat), images: images.map(image => ({ path: image.path, caption: image.caption })) },
         images.map(image => ({ path: image.path, resolvedPath: image.resolvedPath, filename: path.basename(image.path), sha256: image.sha256, bytes: image.blob.size })), reasons, approval);
     } catch (error) {
       store.failSend(sendCallerKey, sendRequestId, error instanceof TelegramBotError ? error.code : "photo_invalid", []);
@@ -1622,12 +1623,19 @@ export class TelegramBotService {
       result = await transport.call<TgSent | TgSent[]>(method, { ...params, chat_id: Number(chatId) });
     }
     if (!result.ok && result.confirmedMessages?.length) {
-      const confirmed = result.confirmedMessages.filter((message): message is TgSent => !!message && typeof message === "object"
+      const confirmedOriginals = result.confirmedMessages.filter((message): message is TgSent => !!message && typeof message === "object"
         && Number.isSafeInteger((message as TgSent).message_id) && Number.isSafeInteger((message as TgSent).date))
-        .map((message, index) => ({ messageId: message.message_id, date: message.date,
+      const confirmed = confirmedOriginals.map((message, index) => ({ messageId: message.message_id, date: message.date,
           text: images[index]?.caption ?? message.caption ?? "[Photo]", replyToMessageId: replyTo, topicId, kind: "photo" as const }));
-      if (confirmed.length) store.recordConfirmedPrefix({ callerKey: sendCallerKey, clientRequestId: sendRequestId,
-        chatId, conversationId: input.conversationId ?? null, sent: confirmed });
+      if (confirmed.length) {
+        for (const [index, message] of confirmed.entries()) {
+          const original = confirmedOriginals[index]!;
+          const readable = (original.caption ?? (format === "html" ? telegramHtmlText(images[index]!.caption) : images[index]!.caption)) || "[Photo]";
+          await this.publishConfirmed(selection.botId, original, chatId, topicId, readable, { ...publication, target: selection.target });
+        }
+        store.recordConfirmedPrefix({ callerKey: sendCallerKey, clientRequestId: sendRequestId,
+          chatId, conversationId: input.conversationId ?? null, sent: confirmed });
+      }
     }
     if (!result.ok) {
       if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", "Telegram did not confirm the media send, so it may already be posted; retry only with the same clientRequestId", { refusals: selection.fields().refusals });
@@ -1684,7 +1692,7 @@ export class TelegramBotService {
     try {
       document = loadDocument(input.document, this.documentRoots(store).roots, this.deps.documentEnvironment(), reasons);
       const filename = (input.document as { path: string }).path;
-      fileAuthority = this.admitFileSend("document", chat, { ...this.fileOptions(input, chat), document: { path: filename, filename: document.filename, caption: document.caption } },
+      fileAuthority = await this.admitFileSend("document", chat, { ...this.fileOptions(input, chat), document: { path: filename, filename: document.filename, caption: document.caption } },
         [{ path: filename, resolvedPath: document.real, filename: document.filename, sha256: document.sha256, bytes: document.bytes }], reasons, approval);
     } catch (error) {
       const refused = error instanceof TelegramBotError ? error : error instanceof DocumentRefusal

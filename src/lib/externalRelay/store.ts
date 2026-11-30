@@ -232,6 +232,18 @@ export function readRelayStore(): RelayStore {
     throw error;
   }
 }
+/** Async authority snapshot for long-lived loops; never prunes or writes relay settings. */
+export async function readRelayStoreAsync(): Promise<RelayStore> {
+  const file = externalRelayFile("relays");
+  let store: RelayStore;
+  try { store = JSON.parse(await fs.promises.readFile(file, "utf8")) as RelayStore; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { v: 1, installId: randomUUID(), label: "Delegatus", relays: [], pending: [] };
+    throw error;
+  }
+  if (store.v !== 1 || !Array.isArray(store.relays) || !Array.isArray(store.pending)) throw new Error("invalid relay store");
+  return store;
+}
 /** Authority reads never create settings or prune pending pairings. */
 export function pairedTelegramOwner(userId: string): boolean {
   try {

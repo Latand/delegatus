@@ -41,6 +41,7 @@ beforeEach(async () => {
   relay = clonePairing(server.origin);
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
+    refreshAuthority: () => directory.refreshAuthoritySnapshot(),
     confirmationSender: chat => directory.confirmationSender(chat), privateRefusal: () => directory.privateRefusal(),
     invalidate: (r, kind) => directory.invalidate(r, kind),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
@@ -152,6 +153,7 @@ test("pairing-only clone discovery, allowlisting and idempotent send work withou
   discoveries = 0;
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
+    refreshAuthority: () => directory.refreshAuthoritySnapshot(),
     confirmationSender: chat => directory.confirmationSender(chat),
     invalidate: (r, kind) => directory.invalidate(r, kind), discoverChats: () => directory.discoverChats(),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
@@ -370,6 +372,7 @@ test.each(["document", "media"] as const)("pairing-only MCP %s reports unavailab
   store = deps.openStore();
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
+    refreshAuthority: () => directory.refreshAuthoritySnapshot(),
     confirmationSender: chat => directory.confirmationSender(chat),
     invalidate: (r, reason) => directory.invalidate(r, reason), discoverChats: () => directory.discoverChats(),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,

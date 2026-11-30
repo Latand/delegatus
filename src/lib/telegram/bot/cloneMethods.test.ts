@@ -23,7 +23,7 @@ import { externalRelayFile, updateRelayStore, writeRelayFile } from "@/lib/exter
 import { TelegramBotService, productionTelegramBotDependencies, setTelegramBotServiceForTests } from "./service";
 import { FakeBotTransport, fakeBotToken, ok } from "./fakeTransport";
 import { officeParts, officeZip } from "./officeDocuments.fixture";
-import { outboundState } from "./outbound";
+import { outboundState, scopedOutbound } from "./outbound";
 import { DOCUMENT_MAX_BYTES } from "./contracts";
 import { telegramBotTokenPath } from "./transport";
 import { TelegramBotError } from "./errors";
@@ -84,6 +84,7 @@ beforeEach(async () => {
   relay = clonePairing(server.origin); relay.features = ["clone_send_methods"];
   directory = new CloneDirectory({ file: path.join(state, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
+    refreshAuthority: () => directory.refreshAuthoritySnapshot(),
     confirmationSender: chat => directory.confirmationSender(chat),
     privateRefusal: () => directory.privateRefusal(),
     discoverChats: () => directory.discoverChats(),
@@ -519,6 +520,52 @@ test("a rate-limited review resumes only the original clone and exact part plan"
   expect(relayRequests.filter(url => url?.includes("/send")).every(url => url?.includes("fixture-clone"))).toBe(true);
   expect(sends[2]!.input.chat_id).toBe(Number(id));
 });
+test("a first-part rate limit binds destination and clone before retry", async () => {
+  const id = "700000107";
+  store.recordLookedUpChat({ id: Number(id), type: "private" }, null, new Date(now));
+  service.setChat(id, "first-part-private", true);
+  relay.targets.push({ ...relay.targets[0]!, id: "second-clone" });
+  targetCatalog.targets.push({ ...targetCatalog.targets[0]!, target_id: "second-clone", name: "Second clone" });
+  const messages = ["First", "Second"].map(markdown => ({ markdown, plainText: markdown, images: [] as Array<{ id: string; blob: Blob }> }));
+  const invoke = (chat = "first-part-private") => (service as unknown as { sendRich(input: unknown): Promise<unknown> }).sendRich({
+    clientRequestId: "first-part-rate-limit", chat, message: messages[0], parts: messages,
+  });
+  answer = () => sends.length === 1 ? { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } }
+    : { body: cloneReceipt(100 + sends.length) };
+  await expect(invoke()).rejects.toMatchObject({ code: "rate_limited" });
+  let destinationChangeRejected = false;
+  try { await invoke("reports"); } catch { destinationChangeRejected = true; }
+  expect(destinationChangeRejected).toBe(true);
+  expect(sends).toHaveLength(1);
+  targetCatalog.targets.reverse(); now += 60_001;
+  answer = () => ({ body: cloneReceipt(100 + sends.length) });
+  await expect(invoke()).resolves.toMatchObject({ sentBy: { name: "Report clone" } });
+  expect(sends).toHaveLength(3);
+  expect(relayRequests.filter(url => url?.includes("/send")).every(url => url?.includes("fixture-clone"))).toBe(true);
+});
+test("an unpaired standalone Bot API installation keeps its sender candidates", async () => {
+  port.hasPairing = () => false;
+  port.route = async () => null;
+  expect(await service.send({ conversationId: null, clientRequestId: "standalone", chat: "reports", text: "Standalone" }))
+    .toMatchObject({ sentBy: { name: "Fixture bot" } });
+  expect(bot.callsOf("sendMessage")).toHaveLength(1);
+  expect(sends).toHaveLength(0);
+});
+
+test("private fallback re-reads receiving-bot membership after Relay refuses", async () => {
+  const id = "700000108";
+  store.recordLookedUpChat({ id: Number(id), type: "private" }, "member", new Date(now));
+  service.setChat(id, "membership-race", true);
+  answer = () => ({ status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } });
+  const send = port.send;
+  port.send = async (route, input, options) => {
+    store.recordLookedUpChat({ id: Number(id), type: "private" }, "kicked", new Date(now));
+    return send(route, input, options);
+  };
+  await expect(service.send({ conversationId: null, clientRequestId: "membership-race", chat: "membership-race", text: "Race" }))
+    .rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
 test("an uncertain later album item retains the confirmed photo for replies", async () => {
   answer = () => sends.length === 1 ? { body: cloneReceipt(101) }
     : { status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } };
@@ -528,6 +575,8 @@ test("an uncertain later album item retains the confirmed photo for replies", as
   expect(store.sentMessages(String(group.id), [101])).toEqual([{ messageId: 101, date: Math.floor(Date.parse("2026-10-20T12:00:00Z") / 1000),
     text: "Fixture photo", replyToMessageId: 17, topicId: 12 }]);
   expect(sends).toHaveLength(2);
+  expect(await scopedOutbound(store.filename, "clone:paired-clone-fixture:fixture-clone", String(group.id), 12, Math.floor(now / 1000)))
+    .toMatchObject([{ messageId: 101, text: "Fixture photo" }]);
   expect(bot.callsOf("sendPhoto")).toHaveLength(0);
 });
 test.each(["photo", "document"] as const)("an uncertain %s replay keeps its original client key", async kind => {
@@ -706,11 +755,11 @@ test("caller deadline cancels the real child upload and leaves its durable claim
   expect(store.sendRow("document:fixture-writer", "child-cancel-upload")?.state).toBe("pending");
   expect(sends).toHaveLength(1); expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
-test("a later explicit unused state permits fallback after a lost reply", async () => {
+test("a later pre-ledger unused state cannot permit fallback after a lost reply", async () => {
   answer = () => sends.length === 1 ? { drop: true } : { status: 413, body: { error: { code: "too_large", key_state: "unused" } } };
-  expect(await document()).toMatchObject({ sentBy: { name: "Fixture bot" }, refusals: [expect.objectContaining({ code: "document_too_large" })] });
+  await expect(document()).rejects.toMatchObject({ code: "send_uncertain" });
   expect(sends).toHaveLength(2); expect(sends[0]!.raw).toEqual(sends[1]!.raw);
-  expect(bot.callsOf("sendDocument")).toHaveLength(1);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
 test.each(["missing", "duplicate", "extra"] as const)("%s individual album receipt remains uncertain without another bot", async mode => {
   const ids = mode === "duplicate" ? [101, 101] : mode === "extra" ? [101, 102] : undefined;

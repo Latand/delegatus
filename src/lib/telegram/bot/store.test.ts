@@ -79,6 +79,16 @@ test("poll-loop refusal settlement retries a held SQLite writer without blocking
   }
 });
 
+test("confirmed partial send commits its messages and resumable failed state atomically", () => {
+  store.claimSend("review", "partial", String(TEAM.id), NOW, "fixed-plan");
+  store.completePartialSend({ callerKey: "review", clientRequestId: "partial", chatId: String(TEAM.id), conversationId: null,
+    now: NOW, errorCode: "rate_limited", sent: [{ messageId: 88, date: T0, text: "prefix", replyToMessageId: null, topicId: null }] });
+  expect(store.sendRow("review", "partial")).toMatchObject({ state: "failed", errorCode: "rate_limited", messageIds: [88], parts: 1 });
+  expect(store.sentMessages(String(TEAM.id), [88])).toHaveLength(1);
+  expect(store.claimSend("review", "partial", String(TEAM.id), NOW, "fixed-plan")).toMatchObject({ claimed: true, resume: { messageIds: [88] } });
+  expect(store.claimSend("review", "partial", String(OLD_GROUP.id), NOW, "fixed-plan")).toMatchObject({ claimed: false });
+});
+
 test("message intake: chats appear from what the bot sees, texts, captions and media kinds are kept", () => {
   const applied = store.applyUpdates([
     update({ message: message(TEAM, 10, T0) }),

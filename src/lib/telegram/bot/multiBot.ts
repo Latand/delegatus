@@ -356,7 +356,7 @@ export class BotSelector {
               });
             }) };
           candidates.unshift({ bot: clone, checked: true });
-        } else {
+        } else if (this.clones.hasPairing?.() ?? true) {
           const destination = chat.alias ?? chat.chatId;
           const refusal = reason ?? (chat.type === "private" ? this.clones.privateRefusal?.() : null);
           await record({ id: route?.id ?? "clone:unavailable", name: route?.name ?? "Celestia", username: null },
@@ -368,8 +368,12 @@ export class BotSelector {
       }
       for (const candidate of candidates) {
         const bot = candidate.bot;
-        const membership = candidate.checked ? candidate.membership ?? null : bot.tokenState === "rejected" ? null : await this.check(bot, chat);
-        if (chat.type === "private" && bot.receiving && (chat.botStatus === "kicked" || chat.botStatus === "left")) {
+        // A Relay round trip can outlive a private chat's membership change.
+        // Refresh Bot API eligibility after that await, immediately before dispatch.
+        const membership = candidate.checked ? candidate.membership ?? null : bot.tokenState === "rejected" ? null
+          : await this.check(bot, chat, chat.type === "private");
+        const dispatchChat = this.store.chat(chat.chatId) ?? chat;
+        if (dispatchChat.type === "private" && bot.receiving && (dispatchChat.botStatus === "kicked" || dispatchChat.botStatus === "left")) {
           await record(bot, new TelegramBotError("bot_not_in_chat", "the receiving bot was removed from this private chat"), "check");
           continue;
         }
@@ -407,6 +411,12 @@ export class BotSelector {
           db.query("UPDATE sends SET bot_id=?, bot_identity=?, clone_sender_id=? WHERE caller_key=? AND client_request_id=? AND state='pending'")
             .run(bot.id, JSON.stringify(publicBot(bot)), bot.clone ? cloneSenderIdentity(bot.clone) : null, caller, key);
         });
+        const finalChat = this.store.chat(chat.chatId) ?? chat;
+        if (finalChat.type === "private" && bot.receiving && (finalChat.botStatus === "kicked" || finalChat.botStatus === "left")) {
+          const error = new TelegramBotError("bot_not_in_chat", "the receiving bot was removed from this private chat");
+          await record(bot, error, "check");
+          continue;
+        }
         authorize(bot, params.chat_id);
         if (!available(bot)) throw new TelegramBotError("chat_not_allowed", "the selected bot was removed");
         retryBot = null;
