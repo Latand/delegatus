@@ -216,6 +216,23 @@ test("peer without a designated seat refuses delivery, and relay authority marke
   expect((await request(b, "/test/seat-deliveries")).body as unknown as unknown[]).toHaveLength(0);
 }, 30_000);
 
+test("a message the recipient cannot take yet leaves this sync to end, and waits for the next one", async () => {
+  const a = await install("waiting-seat-a"), b = await install("waiting-seat-b"); const id = await link(a, b);
+  for (const base of [a, b]) await request(base, "/test/seat", "POST", { project: key });
+  await sync(a, id);
+  await request(b, "/test/seat-delivery?mode=retry");
+  const sent = await request(a, "/test/seat-send", "POST", { project: key, machine: id, text: "Waiting for the host.", clientMessageId: "waiting-host" });
+  expect(sent.status).toBe(200);
+  await captured(b);
+  await sync(a, id);
+  expect((await captured(b)).length).toBeLessThanOrEqual(3);
+  expect((await request(a, `/test/seat-receipt?operationId=${sent.body.operationId}`)).body).toMatchObject({ state: "queued" });
+  expect(((await request(a, "/api/links/peers")).body.peers as { state: string; error: string | null }[])[0]).toMatchObject({ state: "active", error: null });
+  await request(b, "/test/seat-delivery?mode=reset");
+  await sync(a, id);
+  expect((await request(a, `/test/seat-receipt?operationId=${sent.body.operationId}`)).body).toMatchObject({ state: "accepted" });
+}, 60_000);
+
 test("real scanned shared agents carry registry tasks, pipeline stages, roles and seat presence both ways", async () => {
   const a = await install("scan-role-a"), b = await install("scan-role-b"); const id = await link(a, b);
   for (const [base, name] of [[a, "scan-role-a"], [b, "scan-role-b"]] as const) {

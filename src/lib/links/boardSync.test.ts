@@ -1142,10 +1142,10 @@ test("a sync body of 1 MiB + 1 B or a shared page of 101 entries is malformed an
   const padded = held + " ".repeat(1_048_577 - Buffer.byteLength(held));
   expect(Buffer.byteLength(padded)).toBe(1_048_577);
   const tooLarge = await send(padded);
-  expect([tooLarge.status, await tooLarge.json()]).toEqual([400, { error: "malformed" }]);
+  expect([tooLarge.status, await tooLarge.json()]).toEqual([400, { error: "malformed", limit: "request-bytes" }]);
   const shared = Array.from({ length: 101 }, (_, index) => ({ key: `repo-${index.toString(16).padStart(32, "0")}`, name: `project-${index}` }));
   const tooMany = await send(JSON.stringify({ ...JSON.parse(held), shared, index: 0, total: 101 }));
-  expect([tooMany.status, await tooMany.json()]).toEqual([400, { error: "malformed" }]);
+  expect([tooMany.status, await tooMany.json()]).toEqual([400, { error: "malformed", limit: "shared" }]);
   expect((await taskOn(b, task.id))?.text).toBe("Before");
   expect((await figures(b)).revisions).toEqual(revision);
   // The same body within the bounds applies.
@@ -1158,7 +1158,7 @@ test("a sync body of 1 MiB + 1 B or a shared page of 101 entries is malformed an
   const before = (await figures(a)).revisions;
   await request(b, "/test/pad-answer?to=1048577");
   const refused = await request(a, `/api/links/peers/${peerId}`, "POST");
-  expect([refused.status, refused.body.error]).toEqual([409, "malformed"]);
+  expect([refused.status, refused.body.error, refused.body.detail]).toEqual([409, "malformed", "reply-bytes"]);
   expect((await taskOn(a, task.id))?.text).toBe("Pushed edit");
   expect((await figures(a)).revisions.tasks).toBe(before.tasks);
   await request(b, "/test/pad-answer?to=0");

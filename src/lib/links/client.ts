@@ -15,11 +15,19 @@ import { forgetTaskExchange, taskExchange, TaskSyncError } from "./taskExchange"
 import { TASK_WIRE_VERSION } from "./taskWire";
 import { acceptAgents, agentCursors, agentPart, decodeCursor, dropAgents, encodeCursor } from "./agentFeed";
 
-import { acceptSeatMessages, drainSeatMessages, messagesPending, seatMessagesPart, validSeatMessagePart, SeatMessageRefusal } from "./seatMessages";
+import { acceptSeatMessages, drainSeatMessages, messagesPending, seatMessagesPart, validSeatMessagePart, SeatMessageRefusal, type SeatMessagePart } from "./seatMessages";
+import { linkStoreBusy, linkStoreStep, SYNC_BODY_BYTES, syncCause, syncDetail } from "./syncFailure";
 
-export class LinkError extends Error { constructor(readonly code: string) { super(code); } }
-/** Shared-list pages, task pages both ways and scans, bounded per sync. */
+/** `detail` names the limit, field or cause behind `code`. */
+export class LinkError extends Error { constructor(readonly code: string, readonly detail?: string) { super(code); } }
+/** Shared-list pages, task pages both ways and scans, bounded per sync. A sync
+    that is still moving rows there ends and the next one continues. */
 const MAX_SYNC_CALLS = 1_000;
+/** One sync call can wait for the other install's store before it answers. */
+const SYNC_CALL_TIMEOUT_MS = 45_000;
+/** Waits before the same call is sent again to an install that said it is busy. */
+const SYNC_RETRY_DELAYS_MS = [250, 1_000, 3_000];
+const LOGGED_CODES = new Set(["malformed", "clock", "quota", "revoked", "not-found", "unreachable", "not-delegatus", "sharing-changed", "busy", "peer-failed", "local-busy", "local-failed", "version", "invalid-address", "http-public"]);
 const lastMoved = sharedLinkState("client.lastMoved", () => new Map<string, number>());
 /** Rows the last completed sync with this link moved, for A's schedule. */
 export function lastSyncMoved(id: string): number { return lastMoved.get(id) ?? 0; }
@@ -50,38 +58,42 @@ export async function peerTarget(input: string, scope: "board:sync" = "board:syn
   return { url, address: addresses[0]! };
 }
 
-async function call(target: Target, route: string, method: "GET" | "POST" | "DELETE", body?: object, headers: Record<string, string> = {}, hostOverride?: string): Promise<{ status: number; body: Record<string, unknown>; bytesRead: number; bytesWritten: number }> {
+export async function call(target: Target, route: string, method: "GET" | "POST" | "DELETE", body?: object, headers: Record<string, string> = {}, hostOverride?: string, timeout = 5000): Promise<{ status: number; body: Record<string, unknown>; bytesRead: number; bytesWritten: number }> {
   const encoded = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+  if (encoded && encoded.length > SYNC_BODY_BYTES) throw new LinkError("malformed", "request-bytes");
+  const lost = (error: Error) => error instanceof LinkError ? error : new LinkError("unreachable");
   const transport = target.url.protocol === "https:" ? https : http;
   return new Promise((resolve, reject) => {
     const request = transport.request({ hostname: target.address, port: target.url.port || (target.url.protocol === "https:" ? 443 : 80),
-      servername: net.isIP(bare(target.url.hostname)) ? undefined : bare(target.url.hostname), path: route, method, timeout: 5000,
+      servername: net.isIP(bare(target.url.hostname)) ? undefined : bare(target.url.hostname), path: route, method, timeout,
       headers: { host: hostOverride ?? target.url.host, ...(encoded ? { "content-type": "application/json", "content-length": String(encoded.length) } : {}), ...headers },
       agent: false,
     }, (response) => {
       const chunks: Buffer[] = [];
       let size = 0;
-      response.on("data", (chunk: Buffer) => { size += chunk.length; if (size > 1_048_576) { response.destroy(new LinkError("malformed")); return; } chunks.push(chunk); });
+      response.on("data", (chunk: Buffer) => { size += chunk.length; if (size > SYNC_BODY_BYTES) { response.destroy(new LinkError("malformed", "reply-bytes")); return; } chunks.push(chunk); });
       response.on("end", () => {
         if (!response.complete) { reject(new LinkError("unreachable")); return; }
         try { resolve({ status: response.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), bytesRead: response.socket?.bytesRead ?? 0, bytesWritten: response.socket?.bytesWritten ?? 0 }); }
         catch { reject(new LinkError("not-delegatus")); }
       });
-      response.on("error", reject);
+      response.on("error", error => reject(lost(error)));
     });
     request.on("timeout", () => request.destroy(new LinkError("unreachable")));
-    request.on("error", reject);
+    request.on("error", error => reject(lost(error)));
     request.end(encoded);
   });
 }
 
-export async function connectPeer(input: { url: string; code: string; name?: string }): Promise<Link> {
+/** `keepFailedSync` answers with the link even when its first sync fails: the
+    link exists once the code is redeemed, and its row says what failed. */
+export async function connectPeer(input: { url: string; code: string; name?: string }, options: { keepFailedSync?: boolean } = {}): Promise<Link> {
   const target = await peerTarget(input.url);
   const code = input.code.toUpperCase().replace(/[IL]/g, "1").replace(/O/g, "0").replace(/-/g, "");
   if (!/^[0-9A-HJKMNP-TV-Z]{16}$/.test(code)) throw new LinkError("invalid-code");
   const self = ensureSelf();
   if (!self) throw new LinkError("this-install-unset");
-  const ownStore = ownBoardStoreId();
+  const ownStore = await linkStoreStep("own-store", ownBoardStoreId);
   const id = code.slice(0, 6);
   const port = target.url.port || (target.url.protocol === "https:" ? "443" : "80");
   for (const host of LOOPBACK_PROBE_HOSTS(port)) {
@@ -118,7 +130,8 @@ export async function connectPeer(input: { url: string; code: string; name?: str
   const link: Link = { id: remote.id, url: target.url.origin, token: grant.token, grantId: grant.id, install: remote.id,
     label: input.name?.trim().slice(0, 100) || remote.label.slice(0, 100), store: answer.body.storeId, state: "active", lastCall: null, error: null };
   putPeer(link);
-  await syncPeer(link.id);
+  try { await syncPeer(link.id); }
+  catch (error) { if (!options.keepFailedSync) throw error; }
   return findPeer(link.id)!;
 }
 
@@ -180,6 +193,8 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
     const agentState = agentCursors(`peer:${id}`);
     let agentMore = false;
     let messageMoved = 0;
+    const offeredMessages = new Set<string>();
+    let retries = 0;
     let tp: TelegramPublicationPart = { v: 1 };
     let publicationCalls = 0;
     // Each sync confirms the current lists before exporting queued words.
@@ -214,20 +229,20 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       stillLinked();
       if (sharedDigest(sharedProjects()) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
       const outboundAgents = linked.size && agentCapable.has(id) ? await agentPart(`peer:${id}`, agentState.pushed, linked, agentState.pushOffset) : null;
+      const ownStore = await linkStoreStep("own-store", ownBoardStoreId);
+      const sm: SeatMessagePart = messagesAgreed && !send && remoteTotal === null
+        ? await linkStoreStep("seat-part", () => { stillLinked(); return seatMessagesPart(linkedPeer("peer", id)); }) : { v: 1 };
       stillLinked();
       if (sharedDigest(sharedProjects()) !== currentHash || sharedDigest(remoteProjects(id)) !== currentRemoteHash) throw new LinkError("sharing-changed");
       const pushAgents = outboundAgents && ("rows" in outboundAgents || "reset" in outboundAgents) ? outboundAgents : null;
       const push = pushAgents ? { ...(taskParts.push ?? {}), agents: pushAgents } : taskParts.push;
-      const messageLink = linkedPeer("peer", id);
-      const sm = messagesAgreed && !send && remoteTotal === null ? seatMessagesPart(messageLink) : { v: 1 as const };
-      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, sm, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownBoardStoreId(), now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
+      const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, sm, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,
         ...(batch ? { shared: batch, index: sent, total: local.length } : {}),
         ...(remoteTotal !== null ? { want: received.length } : {}), ...taskParts,
-        ...(linked.size ? { agents: encodeCursor(agentState.pull), ...(agentState.pullOffset ? { agentPage: agentState.pullOffset } : {}) } : {}), ...(push ? { push } : {}) }, { "x-delegatus-peer": `${peer.grantId}.${peer.token}` });
-      let messageMore = false;
+        ...(linked.size ? { agents: encodeCursor(agentState.pull), ...(agentState.pullOffset ? { agentPage: agentState.pullOffset } : {}) } : {}), ...(push ? { push } : {}) }, { "x-delegatus-peer": `${peer.grantId}.${peer.token}` }, undefined, SYNC_CALL_TIMEOUT_MS);
       const live = stillLinked();
       if (answer.status === 401) {
-        putPeer({ ...live, state: "revoked", error: "revoked" });
+        putPeer({ ...live, state: "revoked", error: "revoked", detail: undefined });
         dropAgents(`peer:${id}`);
         agentCapable.delete(id);
         remoteAgentEpoch.delete(id);
@@ -235,9 +250,18 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       }
       if (answer.status === 429 && answer.body.error === "quota") throw new LinkError("quota");
       if (answer.status === 409 && answer.body.error === "clock") throw new LinkError("clock");
-      if (answer.status === 400 && answer.body.error === "malformed") throw new LinkError("malformed");
+      // An install that names no limit predates the naming.
+      if (answer.status === 400 && answer.body.error === "malformed") throw new LinkError("malformed", syncDetail(answer.body.limit) ?? "peer-refusal");
+      if ((answer.status === 503 && answer.body.error === "busy") || (answer.status === 409 && answer.body.error === "sharing-changed")) {
+        // Nothing was acknowledged, so the next call carries the same cursors.
+        if (retries >= SYNC_RETRY_DELAYS_MS.length) throw new LinkError(answer.body.error as string);
+        await new Promise(resolve => setTimeout(resolve, SYNC_RETRY_DELAYS_MS[retries++]));
+        continue;
+      }
+      if (answer.status === 500 && answer.body.error === "peer-failed") throw new LinkError("peer-failed", syncDetail(answer.body.cause) ?? "internal");
+      retries = 0;
       if (answer.status !== 200 || answer.body.v !== 1 || typeof answer.body.s !== "string" || !/^[0-9a-f]{8}$/.test(answer.body.s)) throw new LinkError("not-delegatus");
-      if (typeof answer.body.store !== "string" || !/^[0-9a-f-]{36}$/.test(answer.body.store)) throw new LinkError("malformed");
+      if (typeof answer.body.store !== "string" || !/^[0-9a-f-]{36}$/.test(answer.body.store)) throw new LinkError("malformed", "store");
       if (answer.body.store !== peer.store) {
         // M.8: a recreated store on B is rebuilt by a resync in both directions.
         peer = { ...live, store: answer.body.store };
@@ -249,28 +273,34 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       }
       store = answer.body.store;
       let publicationMore = false;
-      if (answer.body.tp !== undefined && !validTelegramPublicationPart(answer.body.tp)) throw new LinkError("malformed");
+      if (answer.body.tp !== undefined && !validTelegramPublicationPart(answer.body.tp)) throw new LinkError("malformed", "tp");
 
-      if (answer.body.sm !== undefined && !validSeatMessagePart(answer.body.sm)) throw new LinkError("malformed");
-      recordSeatMessages(`peer:${id}`, answer.body.sm !== undefined);
-      if (messageLink && answer.body.sm !== undefined) {
-        messageMoved += acceptSeatMessages(messageLink, answer.body.sm);
-        messageMore = !!(sm.out?.length || sm.ack?.length || answer.body.sm.out?.length || answer.body.sm.ack?.length);
-        if (messageMore) messageMoved++;
+      if (answer.body.sm !== undefined && !validSeatMessagePart(answer.body.sm)) throw new LinkError("malformed", "sm");
+      const messages = answer.body.sm as SeatMessagePart | undefined;
+      await linkStoreStep("seat-capability", () => { stillLinked(); recordSeatMessages(`peer:${id}`, messages !== undefined); });
+      if (messages !== undefined) {
+        messageMoved += await linkStoreStep("seat-messages", () => {
+          stillLinked();
+          const link = linkedPeer("peer", id);
+          return link ? acceptSeatMessages(link, messages) : 0;
+        });
+        for (const message of sm.out ?? []) offeredMessages.add(message.id);
+        if (sm.out?.length || sm.ack?.length || messages.out?.length || messages.ack?.length) messageMoved++;
       }
       try {
-        exchange?.accept(answer.body, linked);
+        await exchange?.accept(answer.body, linked, () => { stillLinked(); });
       } catch (error) {
-        if (error instanceof TaskSyncError) throw new LinkError(error.code);
+        if (error instanceof TaskSyncError) throw new LinkError(error.code, error.detail);
         throw error;
       }
+      stillLinked();
       if (pushAgents) {
         if (answer.body.agentAck === undefined && (answer.body.need === true || answer.body.s !== remoteHash)) {
           // B cannot accept agent rows until both shared lists agree. Keep the
           // cursor and retry the same delta after processing its new list.
           agentMore = true;
         } else {
-          if (answer.body.agentAck !== pushAgents.cursor) throw new LinkError("malformed");
+          if (answer.body.agentAck !== pushAgents.cursor) throw new LinkError("malformed", "agent-ack");
           const resetting = agentState.pushOffset > 0 || pushAgents.reset === true;
           if (pushAgents.more && resetting) agentState.pushOffset = (pushAgents.reset ? 0 : agentState.pushOffset) + (pushAgents.rows?.length ?? 0);
           else { agentState.pushed = decodeCursor(pushAgents.cursor)!; agentState.pushOffset = 0; }
@@ -279,7 +309,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       }
       if (answer.body.agents !== undefined) {
         const part = answer.body.agents as { cursor?: unknown; more?: unknown; reset?: unknown; rows?: unknown[] };
-        if (!acceptAgents(`peer:${id}`, part, linked)) throw new LinkError("malformed");
+        if (!acceptAgents(`peer:${id}`, part, linked)) throw new LinkError("malformed", "agent-rows");
         const nextEpoch = decodeCursor(part.cursor)!.epoch;
         const previousEpoch = remoteAgentEpoch.get(id);
         if (previousEpoch && previousEpoch !== nextEpoch) { agentState.pushed = null; agentState.pushOffset = 0; agentMore = true; }
@@ -290,14 +320,14 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
         else { agentState.pull = decodeCursor(part.cursor)!; agentState.pullOffset = 0; }
         agentMore ||= part.more === true;
       }
-      exchange?.save();
+      await linkStoreStep("task-cursor", () => { stillLinked(); exchange?.save(); });
       if (batch) {
         sent += batch.length;
         if (sent === local.length) { send = false; lastSent.set(sentKey, localHash); }
       }
       const changedRemote = remoteTotal !== null && answer.body.s !== receivingHash;
       if (changedRemote) {
-        if (++remoteRestarts > 2) throw new LinkError("malformed");
+        if (++remoteRestarts > 2) throw new LinkError("malformed", "shared-restarts");
         remoteTotal = null;
         receivingHash = null;
         received = [];
@@ -305,21 +335,23 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       if (!changedRemote && answer.body.shared !== undefined) {
         const page = answer.body.shared;
         if (!Array.isArray(page) || page.length > 100 || !page.every(isSharedProject) ||
-            answer.body.index !== received.length || typeof answer.body.total !== "number" || answer.body.total > 10_000 || received.length + page.length > answer.body.total) throw new LinkError("malformed");
+            answer.body.index !== received.length || typeof answer.body.total !== "number" || answer.body.total > 10_000 || received.length + page.length > answer.body.total) throw new LinkError("malformed", "shared");
         if (remoteTotal === null) receivingHash = answer.body.s;
         remoteTotal = answer.body.total;
         received.push(...page);
         if (received.length === remoteTotal) {
-          if (sharedDigest(received) !== answer.body.s) throw new LinkError("malformed");
+          if (sharedDigest(received) !== answer.body.s) throw new LinkError("malformed", "shared-digest");
           remote = received;
           remoteHash = sharedDigest(remote);
-          updateRemoteProjects(id, remote, store);
+          const rows = remote, held = store;
+          await linkStoreStep("remote-projects", () => { stillLinked(); updateRemoteProjects(id, rows, held); });
           remoteTotal = null;
           receivingHash = null;
           received = [];
         }
       } else if (remoteTotal === null && answer.body.s === remoteHash) {
-        updateRemoteProjects(id, remote, store);
+        const rows = remote, held = store;
+        await linkStoreStep("remote-projects", () => { stillLinked(); updateRemoteProjects(id, rows, held); });
       }
       if (answer.body.need === true && !send && sent === local.length) {
         send = true; sent = 0; lastSent.delete(sentKey);
@@ -338,7 +370,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
         publicationMore = publicationCalls < 4 && !!(tp.out?.length || tp.ack?.length || (!advertised && tp.destination));
       }
       if (recovering && messagesAgreed) {
-        putPeer({ ...stillLinked(), state: "active", error: null });
+        putPeer({ ...stillLinked(), state: "active", error: null, detail: undefined });
         recovering = false;
       }
       const deliveryLink = linkedPeer("peer", id);
@@ -347,14 +379,20 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       const localKeys = new Set(local.map((project) => project.key));
       const linkedAfter = new Set(remote.map((project) => project.key).filter((key) => localKeys.has(key)));
       const linkedSame = linkedAfter.size === linked.size && [...linkedAfter].every((key) => linked.has(key));
-      if (!send && remoteTotal === null && answer.body.s === remoteHash && answer.body.need !== true && (!linked.size || !exchange?.pending()) && !agentMore && !messageMore && !publicationMore && !messagesPending(id) && (linkedSame || !exchange)) break;
+      // A word the peer holds without answering waits for the next sync.
+      if (!send && remoteTotal === null && answer.body.s === remoteHash && answer.body.need !== true && (!linked.size || !exchange?.pending()) && !agentMore && !publicationMore && !messagesPending(id, offeredMessages) && (linkedSame || !exchange)) break;
       agentMore = false;
-      if (calls === MAX_SYNC_CALLS - 1) throw new LinkError("malformed");
+      if (calls === MAX_SYNC_CALLS - 1) {
+        // Cursors are saved page by page, so a long sync resumes where it
+        // stopped. Only one that moved nothing at all is a failure.
+        if (!exchange?.movedRows) throw new LinkError("malformed", "sync-calls");
+        break;
+      }
     }
-    exchange?.save();
+    await linkStoreStep("task-cursor", () => { stillLinked(); exchange?.save(); });
     lastMoved.set(id, (exchange?.movedRows ?? 0) + messageMoved);
     const live = stillLinked();
-    const current = { ...live, state: "active" as const, lastCall: Date.now(), error: null };
+    const current = { ...live, state: "active" as const, lastCall: Date.now(), error: null, detail: undefined };
     if (live.state !== "active" || live.error !== null || live.lastCall === null) putPeer(current);
     // Last-call freshness is only needed in memory; do not rewrite peers.json on idle calls.
     markPeerCall(id, current.lastCall);
@@ -362,13 +400,15 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
   } catch (error) {
     if (error instanceof LinkError && error.code === "revoked") throw error;
     const live = findPeer(id);
-    const code = error instanceof LinkError || error instanceof SeatMessageRefusal ? error.code : "unreachable";
-    if (sameLink(live, peer) && live.state !== "revoked" && (live.state !== "failing" || live.error !== code)) {
-      putPeer({ ...live, state: "failing", error: code });
+    // Anything this machine raised itself is said as its own, by a fixed cause.
+    const failure = error instanceof LinkError ? error
+      : error instanceof SeatMessageRefusal ? new LinkError(error.code)
+      : linkStoreBusy(error) ? new LinkError("local-busy") : new LinkError("local-failed", syncCause(error));
+    if (sameLink(live, peer) && live.state !== "revoked" && (live.state !== "failing" || live.error !== failure.code || live.detail !== failure.detail)) {
+      putPeer({ ...live, state: "failing", error: failure.code, detail: failure.detail });
     }
-    const known = new Set(["malformed", "clock", "quota", "revoked", "not-found", "unreachable", "not-delegatus", "sharing-changed"]);
-    console.warn(`[linked boards] sync failed: ${known.has(code) ? code : "unavailable"}`);
-    throw error;
+    console.warn(`[linked boards] sync failed: ${LOGGED_CODES.has(failure.code) ? failure.code : "unavailable"}${failure.detail ? ` (${failure.detail})` : ""}`);
+    throw failure;
   }
 }
 

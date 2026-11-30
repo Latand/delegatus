@@ -2514,6 +2514,117 @@ Slice 5 is replaced by M1–M3.
 | incremental deltas, bounded pages, adaptive polling, no transcript bytes, bounded memory, no per-sync file rewrite, numeric budgets measured in tests | M.5, M.6, M.9, M.10 (§2.7 counts) |
 | out of MVP: transcripts, remote control, dispatch, cross-orchestrator messages; activity stays its own slice | §11 rows, M.11 |
 
+### M.13 A busy store, and a sync that stops
+
+Added 2026-11-30, after two installs on the same revision could not sync and
+said they ran different versions.
+
+**Cause.** Reproduced between two isolated installs holding a work-sized board
+(1 300 tasks with long two-byte text and details, 75 open lanes, live agent
+rows) while another writer used the receiver's task store. Every page the
+receiver builds first ran the one-time task repair, which took the task writer
+only to find the repair already recorded or still to do. The state store admits
+a writer without waiting, so on a board written continuously the page worker
+failed every time, the repair was never recorded as done in that process, and
+the peer route answered every failure of any kind `400 {"error":"malformed"}`.
+The caller read that as a version difference. Sizes were not at fault: no
+request or answer of the fixture passes the 1 MiB bound, and pages already stop
+at 200 rows and 512 KiB.
+
+A second path reached the same words: a seat message the recipient could not
+take yet made the caller repeat the whole exchange until its 1 000-call bound.
+
+**What holds now.**
+
+- The repair's receipt is read without the writer. The first scan of a long
+  board writes its export omissions once a page, where it wrote one row at a
+  time.
+- Every store step of a sync, on both sides and in the page worker, waits for a
+  busy writer asynchronously, at most 10 s a step, and re-checks the link after
+  the wait. A free store costs nothing extra.
+- A call waits 45 s for its answer. A busy peer answers `503 busy`, a sharing
+  list changed during the call answers `409 sharing-changed`; the caller sends
+  the same cursors again after 0.25, 1 and 3 s.
+- A call carries each unanswered seat message once. A sync that reaches 1 000
+  calls while rows still move ends there and the next one continues from the
+  saved cursors.
+
+| Code on the link | Meaning | Detail shown and logged |
+|---|---|---|
+| `malformed` | a page failed a check | the limit or field: `reply-bytes`, `request-bytes`, `task-rows`, `task-row.<field>`, `task-ack`, `sm`, `tp`, `shared`, `shared-digest`, `agent-rows`, `agent-ack`, `sync-calls`, … |
+| `busy` / `local-busy` | a store stayed busy past the wait, there or here | none |
+| `peer-failed` / `local-failed` | any other failure, there or here | a fixed cause: `worker-timeout`, `disk-full`, `internal`, … |
+| `sharing-changed` | the shared lists kept changing | none |
+
+The log line is `[linked boards] sync failed: <code> (<detail>)` on the caller
+and `[linked boards] sync serve failed: <code> (<detail>)` on the receiver. No
+detail holds a message, a path or row text.
+
+### M.14 One-click linking
+
+Added 2026-11-30. Requirement: linking two installs takes one operator
+confirmation, and the pair code never passes through a person or an agent's
+browser. The code flow of §2 stays, for an install without these routes.
+
+1. **Ask.** The connecting install (A), from its operator or its project's
+   seat, draws a 256-bit secret and sends B only its SHA-256, with its install
+   id, label and the projects it proposes to share:
+   `POST /api/peer/v1/link/request`. B answers a request id, valid 10 minutes.
+   Both derive the same eight-character match code from the digest.
+2. **Confirm.** The operator opens `/links/authorize?request=<id>` on B (from
+   A's dialog, or from the seat's decision form) and presses **Link**. The page
+   shows the peer's label, the match code and each proposed project. Confirming
+   needs a signed-in browser page of B's operator (the owner on a team
+   install), passes the same-origin check, refuses framing, and runs the
+   address check again.
+3. **Collect.** A asks `POST /api/peer/v1/link/claim` with the request id and
+   the secret until B answers. B mints the code at that moment with `mintCode`,
+   so each check of §2 and §3 runs once more, binds it to A's install id, and
+   returns it once. A redeems it at once through `POST /api/peer/v1/pair`. The
+   code is not stored, shown or logged on A; B keeps its digest, as for any
+   code. The confirmed projects are shared on B when the grant is made, and on
+   A when the link is.
+
+**The pairing checks, by hand and with one click.**
+
+| Property | Pair code by hand (§2) | One click |
+|---|---|---|
+| Who grants | B's operator presses "Allow a connection" | B's operator presses "Link" on a signed-in page; no key holder, agent or cross-site page can |
+| Who can redeem | whoever holds the code | only the install the request named, and only with the secret that never left A |
+| Transport | HTTPS or loopback (§3.2) | the same, for request, claim and pair |
+| Lifetime, reuse, attempts | 10 min, once, 20 attempts, 5 a minute | the code the same; a request lives 10 min, collects once, ends after 5 wrong secrets |
+| Unsafe proxy | no code is minted or redeemed | no request for an open entry; the confirmation and the collection each run the check; redemption is unchanged; A's loopback probe is unchanged |
+| Seen by a person | the code, on screen and clipboard | never |
+
+**Consent on the connecting side.** From the dialog, A's operator starts the
+link. A seat's proposal puts the address on a decision form in front of that
+operator, and "Do not link" withdraws it. On a team install connecting is the
+owner's action, as `POST /api/links/peers` already keeps it, so A collects
+nothing until an active owner chooses the link on that form. On a solo install
+the confirmation on B is the only press. The route that connects with a code has
+no gate there that separates an agent from its operator, and a proposal adds
+none: a seat steered into proposing a stranger's address would be linked once
+that stranger confirmed, with its own project shared. The form and Linked
+installs show the address, and removing the link ends it.
+
+**What is new, and its bounds.** Anyone who can reach B's address can file a
+request, as anyone can already try a code: at most 5 open and 10 in ten
+minutes, each gone after ten. B lists none of them anywhere; the page shows only
+the request its own address names. A stranger would have to hand B's operator
+that address and have them press Link past a label and a match code their own
+machine does not show. A grant alone shares nothing, except on an install set to
+share every project, as today. The refusal a stranger gets says only
+`not-ready`.
+
+**The seat's tools.** `link_check_address`, `link_propose` and
+`link_share_project` admit the project's designated seat or the operator's own
+session. A proposal publishes one decision form (the existing seat form,
+[operator-decision-forms](operator-decision-forms.md)) whose server-built link
+opens the confirmation on B; answering "Do not link" withdraws it. Neither the
+link nor a code is returned to the agent. The seat hears the outcome as a
+message. On the connecting side the poller asks every 3 s while a proposal
+waits and resumes it after a restart.
+
 ## 10. Later phase: projects and work on a linked install
 
 After the activity slices, and only on top of them. §10.1 is superseded by the

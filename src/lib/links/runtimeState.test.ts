@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -88,9 +88,14 @@ test("scheduler and API bundles share freshness, cursors and per-link serializat
     const identity = { id: self, prefix: "11111111" };
     expect(api.taskExchange(exchangeLink, identity)).toBe(scheduler.taskExchange(exchangeLink, identity));
     malformed = true;
-    await expect(api.syncPeer(peer)).rejects.toThrow("malformed");
+    const warned = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await expect(api.syncPeer(peer)).rejects.toThrow("malformed");
+      // The log names the check that failed.
+      expect(warned.mock.calls).toContainEqual(["[linked boards] sync failed: malformed (task-cursor)"]);
+    } finally { warned.mockRestore(); }
     const invalid = await api.peersGET(new NextRequest("http://localhost/api/links/peers", { headers: { host: "localhost" } })).json();
-    expect(invalid.peers[0].error).toBe("malformed");
+    expect(invalid.peers[0]).toMatchObject({ error: "malformed", detail: "task-cursor" });
     malformed = false;
     fail = true;
     await expect(scheduler.syncPeer(peer)).rejects.toThrow("quota");

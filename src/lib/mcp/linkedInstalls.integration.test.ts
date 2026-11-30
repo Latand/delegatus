@@ -1,0 +1,158 @@
+/**
+ * The seat links two installs through the MCP tools (docs/design/linked-installs.md
+ * M.14): the SDK client, the tool policy and receipts, the exported route and a
+ * second install in its own process. The operator's one press on the accepting
+ * install is the only step a person takes; no code reaches the agent.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { afterAll, expect, test } from "bun:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { NextRequest } from "next/server";
+import { checkEnvironment } from "../../../scripts/gate-cache";
+import { createGateSandbox, isolatedEnvironment } from "../../../scripts/local-gate";
+
+const original = { ...process.env }, root = createGateSandbox();
+Object.assign(process.env, isolatedEnvironment(root, checkEnvironment(original)), { LLV_TOKEN: "key" });
+delete process.env.LLV_SPAWN_CAPABILITY;
+const { POST: mcpPOST } = await import("@/app/api/mcp/route");
+const { POST: linkPOST } = await import("@/app/api/links/agent/route");
+const peerRoute = await import("@/app/api/peer/v1/[...path]/route");
+const selfCheck = await import("@/app/api/peer/v1/self-check/route");
+const { setMcpHttpDependenciesForTests } = await import("./http");
+const { agentRegistry, closeAgentRegistryForTests } = await import("@/lib/agent/registry");
+const { spawnCapabilityDigest } = await import("@/lib/agent/callerClaims");
+const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
+const { createMcpToolService, MemoryMcpReceiptStore, McpToolRefusal } = await import("./server");
+const { viewerMcpBindings, viewerMcpToolPolicy } = await import("./bindings");
+const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+const { findSeatRound, loadSeatRounds } = await import("@/lib/prototypeReview/seatRounds");
+const { recordProjectRemote } = await import("@/lib/projects/aliases");
+const { projectIdentityFromRemote } = await import("@/lib/projects/identity");
+const { saveAddress } = await import("@/lib/links/self");
+const { sharedProjects } = await import("@/lib/links/state");
+const { peerRows } = await import("@/lib/links/protocol");
+const { pollLinkProposals, readProposals, stopLinkProposalPoller } = await import("@/lib/links/linkProposals");
+const { LINK_QUESTION } = await import("@/lib/links/linkProposalSeat");
+const { createLinkTestInstalls } = await import("@/lib/links/testInstalls");
+const { shutdownTaskPageWorker } = await import("@/lib/links/taskPageWorker");
+
+const installs = createLinkTestInstalls();
+const servers: { stop(force: boolean): void }[] = [];
+const clients: Client[] = [];
+afterAll(async () => {
+  stopLinkProposalPoller();
+  for (const client of clients) await client.close();
+  for (const server of servers) server.stop(true);
+  await shutdownTaskPageWorker();
+  setMcpHttpDependenciesForTests(null); closeAgentRegistryForTests();
+  await installs.cleanup();
+  for (const key of Object.keys(process.env)) if (!(key in original)) delete process.env[key];
+  Object.assign(process.env, original); fs.rmSync(root, { recursive: true, force: true });
+});
+
+const CODE = /\b[0-9A-HJKMNP-TV-Z]{6}-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}\b/;
+
+test("a seat checks the address, proposes the link, the operator presses once, and the shared project links both ways", async () => {
+  // The accepting machine is a second install in its own process.
+  const work = await installs.install("work");
+  const identity = projectIdentityFromRemote(`https://${installs.remote}`, root)!;
+  recordProjectRemote(identity);
+  const project = identity.project;
+  expect(project).toBe(installs.key);
+  const registry = agentRegistry();
+  const seatId = "conversation_fixture_link_seat", workerId = "conversation_fixture_link_worker";
+  const capability = (conversationId: `conversation_${string}`) => {
+    const started = registry.beginSpawnRequest({ engine: "codex", cwd: root, explicitProject: project, transport: "structured", conversationId, role: "builder", clientAttemptId: conversationId,
+      launchProfile: emptyLaunchProfile({ cwd: root, project, title: "Linking fixture", role: "worker" }) });
+    if (started.kind !== "created") throw new Error("fixture spawn not created");
+    registry.settleSpawn(started.receipt.launchId, { key: { engine: "codex", sessionId: conversationId }, artifactPath: path.join(root, `${conversationId}.jsonl`), cwd: root, accountId: "default", status: "unhosted", host: null,
+      claimEpoch: 0, claimOwner: null, pendingAction: null });
+    return registry.rotateSpawnCapabilityForReceipt(started.receipt.launchId);
+  };
+  const seatCapability = capability(seatId), workerCapability = capability(workerId);
+  beginOrchestratorSeatIntent({ project, mandate: "Own the fixture project", clientRequestId: "link-seat", mode: "existing", conversationId: seatId });
+  completeOrchestratorSeatIntent({ project, clientRequestId: "link-seat", conversationId: seatId, path: null });
+
+  const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (incoming) => {
+    const pathname = new URL(incoming.url).pathname;
+    const request = new NextRequest(incoming);
+    if (pathname === "/api/mcp") return mcpPOST(request);
+    if (pathname === "/api/links/agent") return linkPOST(request);
+    if (pathname === "/api/peer/v1/self-check") return selfCheck.POST(request);
+    if (pathname.startsWith("/api/peer/v1/")) return peerRoute.POST(request, { params: Promise.resolve({ path: pathname.slice("/api/peer/v1/".length).split("/") }) });
+    return new Response("not found", { status: 404 });
+  } });
+  servers.push(listener);
+  // A proxy in front of this install that rewrites Host, as the live one did.
+  const rewriting = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (incoming) => {
+    const url = new URL(incoming.url);
+    const headers = new Headers(incoming.headers);
+    headers.set("host", `127.0.0.1:${listener.port}`);
+    return fetch(`http://127.0.0.1:${listener.port}${url.pathname}${url.search}`, { method: incoming.method, headers, body: incoming.body });
+  } });
+  servers.push(rewriting);
+
+  const bindings = viewerMcpBindings(undefined, { post: async (pathname, body, headers) => {
+    const answer = await fetch(new URL(pathname, listener.url), { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+    const result = await answer.json() as Record<string, unknown>;
+    if (!answer.ok) throw new McpToolRefusal(String(result.error), { code: String(result.code), status: answer.status, retryable: answer.status >= 500 });
+    return result;
+  } });
+  const service = createMcpToolService(bindings, new MemoryMcpReceiptStore(), viewerMcpToolPolicy());
+  setMcpHttpDependenciesForTests({ service: async () => service, conversationForCapability: (value) => registry.conversationIdForSpawnCapabilityDigest(spawnCapabilityDigest(value)) });
+  const client = async (value: string) => { const made = new Client({ name: "link-fixture", version: "1" }); clients.push(made);
+    await made.connect(new StreamableHTTPClientTransport(new URL("/api/mcp", listener.url), { requestInit: { headers: { "x-llv-spawn-capability": value } } })); return made; };
+  const seat = await client(seatCapability), worker = await client(workerCapability);
+  const call = async (who: Client, name: string, args: Record<string, unknown>) => (await who.callTool({ name, arguments: args })).structuredContent as Record<string, unknown>;
+
+  expect(await call(worker, "link_propose", { clientRequestId: "worker-propose", address: work })).toMatchObject({ ok: false, code: "not_permitted" });
+  expect(await call(worker, "link_share_project", { clientRequestId: "worker-share" })).toMatchObject({ ok: false, code: "not_permitted" });
+  expect(readProposals()).toEqual([]);
+
+  expect(await call(seat, "link_check_address", {})).toMatchObject({ ok: true, address: null, canAcceptLinks: false, linked: [] });
+  // The address is the operator's to save; the check then names the fault and the corrected proxy.
+  expect((await saveAddress(`http://127.0.0.1:${rewriting.port}`, "pc")).refusal).toBeUndefined();
+  const faulty = await call(seat, "link_check_address", {}) as { check: string; canAcceptLinks: boolean; proxy: { target: string; caddy: string; nginx: string } };
+  expect(faulty).toMatchObject({ check: "host-rewritten", canAcceptLinks: false });
+  expect(faulty.proxy.caddy).toContain(`127.0.0.1:${rewriting.port} {`);
+  expect(faulty.proxy.caddy).toContain(`reverse_proxy ${faulty.proxy.target}`);
+  expect(faulty.proxy.nginx).toContain("proxy_set_header Host $http_host;");
+  expect((await saveAddress(`http://127.0.0.1:${listener.port}`, "pc")).refusal).toBeUndefined();
+  expect(await call(seat, "link_check_address", {})).toMatchObject({ check: "ok", canAcceptLinks: true });
+
+  expect(await call(seat, "link_propose", { clientRequestId: "foreign-project", address: work, project: `repo-${"f".repeat(32)}` })).toMatchObject({ ok: false, code: "not_permitted" });
+  const proposed = await call(seat, "link_propose", { clientRequestId: "propose", address: work, project }) as { proposal: { id: string; status: string; reviewId: string; match: string; confirmUrl?: string } };
+  expect(proposed).toMatchObject({ ok: true, proposal: { status: "waiting" } });
+  // Neither the confirmation address nor a code reaches the agent.
+  expect(proposed.proposal.confirmUrl).toBeUndefined();
+  expect(JSON.stringify(proposed)).not.toMatch(CODE);
+  const form = findSeatRound(proposed.proposal.reviewId)!;
+  expect(form.questions).toHaveLength(1);
+  expect(form.questions![0]!.id).toBe(LINK_QUESTION);
+  const confirmUrl = form.questions![0]!.links![0]!.href;
+  expect(confirmUrl.startsWith(`${work}/links/authorize?request=`)).toBe(true);
+  // Asking again answers with the same proposal and form.
+  const again = await call(seat, "link_propose", { clientRequestId: "propose-again", address: work, project });
+  expect(again).toMatchObject({ proposal: { id: proposed.proposal.id, reviewId: proposed.proposal.reviewId } });
+  expect(loadSeatRounds()).toHaveLength(1);
+  expect(await pollLinkProposals()).toBe(true);
+  expect(peerRows()).toEqual([]);
+
+  // The operator's one press, on the accepting install's page.
+  const request = new URL(confirmUrl).searchParams.get("request")!;
+  const pressed = await fetch(`${work}/api/links/authorize`, { method: "POST", headers: { cookie: "llv_auth=key", "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    body: JSON.stringify({ request, decision: "link", share: [project] }) });
+  expect([pressed.status, (await pressed.json() as { state: string }).state]).toEqual([200, "approved"]);
+  await pollLinkProposals();
+  expect(readProposals()[0]).toMatchObject({ status: "linked" });
+  expect(findSeatRound(proposed.proposal.reviewId)!.decision).toMatchObject({ decidedBy: { kind: "agent" } });
+  expect(sharedProjects().map((row) => row.key)).toEqual([project]);
+  const linked = await call(seat, "link_share_project", { clientRequestId: "share" }) as { machines: { machine: string; project: string }[] };
+  expect(linked).toMatchObject({ ok: true, shared: true, machines: [{ machine: "work", project: "linked" }] });
+  expect(await call(seat, "link_share_project", { clientRequestId: "share-unknown", machine: "elsewhere" })).toMatchObject({ ok: false, code: "machine_unknown" });
+  expect((await call(seat, "link_check_address", {}) as { linked: { machine: string; project: string }[] }).linked).toMatchObject([{ machine: "work", project: "linked" }]);
+  const grants = await (await fetch(`${work}/api/links/grants`)).json() as { grants: { label: string }[] };
+  expect(grants.grants).toMatchObject([{ label: "pc" }]);
+}, 90_000);
