@@ -8,7 +8,7 @@ export function limitCheckoutCensus(pidFile: string): () => void {
     if (directory === "/proc" && options === undefined) {
       return readFileSync(pidFile, "utf8").split("\n").filter(Boolean);
     }
-    return readdir(directory, options);
+    return Reflect.apply(readdir, fs, [directory, options]);
   }) as typeof readdir;
   return () => { fs.readdir = readdir; };
 }
