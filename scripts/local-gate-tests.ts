@@ -96,7 +96,7 @@ function registrationEvidence(root: string, sourcePath: string, source: string, 
     const candidates = path.extname(base) ? [base] : [base, ...[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json"].map(ext => `${base}${ext}`),
       ...["index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs", "index.json"].map(name => path.join(base, name))];
     return candidates.find(candidate => {
-      if (!candidate.startsWith(`${rootPath}${path.sep}`) || !existsSync(candidate)) return false;
+      if (!candidate.startsWith(`${rootPath}${path.sep}`) || !existsSync(candidate) || !statSync(candidate).isFile()) return false;
       try { return realpathSync(candidate).startsWith(`${rootRealpath}${path.sep}`); } catch { return false; }
     });
   };
