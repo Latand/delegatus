@@ -1762,6 +1762,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "dirPicker.noMatch": "нічого не збігається — впиши шлях, щоб узяти власний",
   "dirPicker.noneKnown": "відомих директорій ще немає — впиши шлях",
   "dirPicker.count": "{shown} з {total} директорій",
+  "dirPicker.windowsDrives": "Диски Windows",
+  "dirPicker.windowsDriveHint": "На диску Windows git і bun працюють повільніше; тека в домашній теці WSL швидша.",
   "draft.reasoning": "модель",
   "draft.role": "роль",
   "draft.roleAria": "Рольовий пресет агента",
