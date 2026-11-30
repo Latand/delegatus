@@ -76,7 +76,9 @@ cover removal and updates.
 4. Open `http://127.0.0.1:8898/` if your browser did not open it for you.
 5. Follow the setup guide. It opens on a welcome that lists the agent programs
    it found, shows one row per program to sign in, asks for a project folder
-   and creates the project's orchestrator. Agent commits need a signed-in
+   and creates the project's orchestrator. On Linux a row of a program that
+   is missing holds **Install**, which installs Claude Code, Codex or
+   Antigravity into your home folder. Agent commits need a signed-in
    GitHub account, even in a local project with no remote: until the account
    resolves, creating a commit stops with sign-in instructions.
    Using a service that speaks the Anthropic Messages API? See

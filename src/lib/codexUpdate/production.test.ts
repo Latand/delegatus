@@ -103,6 +103,27 @@ test("a timed out command kills and verifies an unrefed descendant before reject
   expect(procBackend.pidAlive(pid) && !procBackend.processExited(pid)).toBeFalse();
 });
 
+test("a canceled first install ends the running command with its group, and a cancel before the start runs nothing", async () => {
+  const root = directory(), pidFile = path.join(root, "canceled-descendant.pid"), marker = path.join(root, "started");
+  const source = `const {spawn}=require('node:child_process');const fs=require('node:fs');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});child.unref();fs.writeFileSync(${JSON.stringify(pidFile)},String(child.pid));setInterval(()=>{},1000);`;
+  const cancel = new AbortController();
+  const run = runUpdateCommand(process.execPath, ["-e", source], { NODE_ENV: "test" }, 30_000, undefined, undefined, cancel.signal);
+  const deadline = Date.now() + 5_000;
+  while (!fs.existsSync(pidFile) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  cancel.abort();
+  await expect(run).rejects.toThrow("command canceled");
+  const pid = Number(fs.readFileSync(pidFile, "utf8"));
+  expect(procBackend.pidAlive(pid) && !procBackend.processExited(pid)).toBeFalse();
+  await expect(runUpdateCommand(process.execPath, ["-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)},'')`], { NODE_ENV: "test" }, 5_000, undefined, undefined, cancel.signal)).rejects.toThrow("command canceled");
+  expect(fs.existsSync(marker)).toBeFalse();
+  /* The ports hand the same signal to the package install. */
+  const stub = path.join(root, "bun");
+  fs.writeFileSync(stub, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(marker)},'')\n`, { mode: 0o700 });
+  const ports = productionUpdatePorts({ bun: stub, probeFile: "unused", scratch: path.join(root, "scratch"), versionsDirectory: path.join(root, "versions"), current: () => true, report: async () => {}, signal: cancel.signal });
+  await expect(ports.install("0.164.0", path.join(root, "versions"))).rejects.toThrow("command canceled");
+  expect(fs.existsSync(marker)).toBeFalse();
+});
+
 test.skipIf(process.env.CODEX_UPDATE_NATIVE_SMOKE !== "1")("package artifacts install and probe a real CLI in a private prefix", async () => {
   const root = directory();
   const ports = productionUpdatePorts({ bun: process.execPath, probeFile: path.resolve("dist/gate/codex-probe.test.ts"), scratch: path.join(root, "scratch"), current: () => true, report: async () => {} });
