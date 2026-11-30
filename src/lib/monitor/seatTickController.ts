@@ -2598,7 +2598,8 @@ async function check(
     appendRecord(record); return record;
   }
   input = withAgenda(input);
-  if (responseHeld && !seatTickDecision(input).verdict.urgentLegatus) {
+  const agendaDecision = seatTickDecision(input);
+  if (responseHeld && !(agendaDecision.verdict.kind === "wake" && agendaDecision.verdict.urgentLegatus)) {
     const fresh = readState(canonical);
     const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
       seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,

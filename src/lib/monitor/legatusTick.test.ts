@@ -283,7 +283,7 @@ test("a member-scoped Legatus sees and relays only projects in that member's rea
   using receipts = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
   expect(receipts.query<{ id: string; pending: number }, []>("SELECT id, pending FROM seat_agenda WHERE target = '' ORDER BY id").all())
     .toEqual([{ id: "allowed-form", pending: 0 }, { id: "outside-form", pending: 1 }]);
-  expect(receipts.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM seat_agenda WHERE target = 'agenda-outside' AND kind = 'legatus-message' AND sender = ?").get(LEGATUS)?.count).toBe(0);
+  expect(receipts.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM seat_agenda WHERE target = 'agenda-outside' AND kind = 'legatus-message' AND sender = ?").get(LEGATUS)?.count).toBe(0);
 }));
 
 test("forms from different projects and an operator launch coalesce behind one Legatus wake", () => isolated(async project => {
