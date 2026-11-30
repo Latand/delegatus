@@ -1159,6 +1159,33 @@ function LiveView({
   const { t } = useLocale();
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
+      {/* The state of the seat's transcript leads: a landscape phone shows
+          under 180px of this body above the pinned actions. */}
+      {state.bindFailure ? (
+        <div role="status" data-orchestrator-bind-failure={state.bindFailure} className="shrink-0 rounded-control border border-warning/30 bg-warning/10 px-3 py-2 text-ui text-primary">
+          <p className="font-semibold">{t(state.bindFailure === "catalog" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}</p>
+          {state.bindFailure === "surface" ? <p>{t("orchPanel.bindStalledSurface")}</p> : null}
+          {state.bindFailure === "catalog" && state.seat.path ? <p className="break-all font-mono">{state.seat.path}</p> : null}
+        </div>
+      ) : null}
+      {file ? null : (
+        <div className="flex shrink-0 flex-col items-center gap-1 px-4 text-center">
+          {state.bindFailure ? null : (
+            <>
+              <LoaderCircle className="h-5 w-5 animate-spin text-muted" aria-hidden />
+              <p className="text-body font-semibold text-primary" role="status">{t("orchPanel.resolving")}</p>
+              <p className="text-ui leading-4 text-muted">{t("orchPanel.resolvingHint")}</p>
+            </>
+          )}
+          <a
+            href={"#c=" + encodeURIComponent(state.conversationId)}
+            data-orchestrator-open-board
+            className="inline-flex min-h-11 items-center text-ui font-semibold text-accent underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+          >
+            {t("orchPanel.openOnBoard")}
+          </a>
+        </div>
+      )}
       <SeatIdentity
         state={state}
         incumbent={incumbent}
@@ -1172,13 +1199,6 @@ function LiveView({
       <WorkerLimitChip project={project} workers={incumbent?.workers} phone />
       {onOpenReports ? <MobileSeatReportsRow project={project} onOpen={onOpenReports} /> : null}
       {previousRow}
-      {state.bindFailure ? (
-        <div role="status" data-orchestrator-bind-failure={state.bindFailure} className="rounded-control border border-warning/30 bg-warning/10 px-3 py-2 text-ui text-primary">
-          <p className="font-semibold">{t(state.bindFailure === "catalog" ? "orchPanel.transcriptNotFound" : "orchPanel.bindStalled")}</p>
-          {state.bindFailure === "surface" ? <p>{t("orchPanel.bindStalledSurface")}</p> : null}
-          {state.bindFailure === "catalog" && state.seat.path ? <p className="break-all font-mono">{state.seat.path}</p> : null}
-        </div>
-      ) : null}
       {state.transition ? <TransitionCard transition={state.transition} /> : null}
       {orchestratorQuietBannerEligible(state, file) ? <Note tone="warning">{t("orchPanel.stalled")}</Note> : null}
       {state.liveness === "resumable" ? <Note tone="quiet">{t("orchPanel.resumable")}</Note> : null}
@@ -1197,24 +1217,6 @@ function LiveView({
         <span className="shrink-0 text-label font-medium text-muted">{t("mobile2.seat.editMandateHint")}</span>
       </button>
       <p className="shrink-0 text-caption leading-4 text-muted">{t("mobile2.seat.successorNote")}</p>
-      {file ? null : (
-        <Centered>
-          {state.bindFailure ? null : (
-            <>
-              <LoaderCircle className="h-5 w-5 animate-spin text-muted" aria-hidden />
-              <p className="text-body font-semibold text-primary" role="status">{t("orchPanel.resolving")}</p>
-              <p className="text-ui leading-4 text-muted">{t("orchPanel.resolvingHint")}</p>
-            </>
-          )}
-          <a
-            href={"#c=" + encodeURIComponent(state.conversationId)}
-            data-orchestrator-open-board
-            className="inline-flex min-h-11 items-center text-ui font-semibold text-accent underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-          >
-            {t("orchPanel.openOnBoard")}
-          </a>
-        </Centered>
-      )}
     </div>
   );
 }

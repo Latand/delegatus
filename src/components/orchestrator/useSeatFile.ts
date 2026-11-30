@@ -11,24 +11,35 @@ export function useSeatFile(input: {
   project: string;
   files: readonly FileEntry[];
   conversationId: string | null;
+  /** The seat's generation: an answer belongs to the one it was asked for. */
+  seatEpoch: number | null;
   seatPath: string | null;
   currentPath: string | null;
+  /** Whether a read may start. An answer already on hand outlives it. */
   enabled: boolean;
 }): { file: FileEntry | null; transcriptMissing: boolean; transcriptPending: boolean; retryTranscript: () => void } {
-  const { project, files, conversationId, seatPath, currentPath, enabled } = input;
+  const { project, files, conversationId, seatEpoch, seatPath, currentPath, enabled } = input;
   const boardFile = useMemo(() => resolveSeatFile({ files, conversationId, seatPath, currentPath }),
     [files, conversationId, seatPath, currentPath]);
   const [attempt, retryTranscript] = useReducer((value: number) => value + 1, 0);
-  // A change in the incumbent's generation invalidates a previous answer.
-  const key = enabled && conversationId
-    ? JSON.stringify([project, conversationId, seatPath, currentPath ?? seatPath, attempt])
+  // A row at another path than the one the incumbent has moved to may be an
+  // earlier generation, so it only stands in while the targeted read asks.
+  const standIn = boardFile !== null && currentPath !== null && currentPath !== seatPath && boardFile.path !== currentPath;
+  const bound = boardFile !== null && !standIn;
+  // A rebind or a change of the seat's generation asks for a new answer.
+  const key = conversationId
+    ? JSON.stringify([project, conversationId, seatEpoch, seatPath, currentPath ?? seatPath, attempt])
     : null;
   const [lookup, setLookup] = useState<{ key: string; file: FileEntry | null } | null>(null);
-  const hasBoardFile = boardFile !== null;
-  const found = lookup && lookup.key === key ? lookup.file : null;
+  // The board's own row supersedes whatever was answered before it arrived.
+  if (bound && lookup) setLookup(null);
+  const answer = lookup && lookup.key === key ? lookup : null;
+  const found = answer?.file ?? null;
+  const hasFound = found !== null;
 
   useEffect(() => {
-    if (!key || hasBoardFile) return;
+    // A miss is asked again whenever reading resumes, and stays on show meanwhile.
+    if (!key || !enabled || bound || hasFound) return;
     const controller = new AbortController();
     const finish = (file: FileEntry | null) => {
       if (controller.signal.aborted) return;
@@ -53,12 +64,12 @@ export function useSeatFile(input: {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [key, hasBoardFile, project, conversationId]);
+  }, [key, enabled, bound, hasFound, project, conversationId]);
 
   return {
-    file: boardFile ?? found,
-    transcriptMissing: !boardFile && key !== null && lookup?.key === key && !found,
-    transcriptPending: !boardFile && key !== null && lookup?.key !== key,
+    file: !bound && found && found.path !== boardFile?.path ? found : boardFile ?? found,
+    transcriptMissing: !boardFile && answer !== null && !found,
+    transcriptPending: !boardFile && enabled && key !== null && answer === null,
     retryTranscript,
   };
 }

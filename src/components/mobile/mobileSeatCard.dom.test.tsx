@@ -1019,6 +1019,100 @@ test("a predecessor row cannot stand in for the mobile incumbent path", async ()
   expect(sheet(host)?.textContent).not.toContain("Transcript not found");
 });
 
+const lookups = () => requests.filter((request) => request.url.startsWith("/api/orchestrator/seat/transcript?")).length;
+const missingBadge = translate("en", "orchPanel.badgeTranscriptMissing");
+
+test("a terminal seat verdict outlives its sheet, and is asked again on reopening, a new generation or the file's arrival", async () => {
+  incumbentAnswer = { project: "atlas", designated: true, conversationId: "conv_orchestrator", transcriptPath: orchestrator.path,
+    engine: "claude", model: "opus", liveness: { hostState: "alive", lifecycle: "running" } };
+  const read = (seatEpoch: number) => ({
+    status: { seat: seat({ seatEpoch }), pending: null, exists: false }, failed: false, refresh: async () => {},
+  }) as unknown as Parameters<typeof MobileSeatCard>[0]["seat"];
+  let current = read(4);
+  let files: FileEntry[] = [];
+  const cardView = () => <MobileNavContext.Provider value={nav}>
+    <MobileSeatCard project="atlas" projectName="Atlas" files={files} seat={current} now={NOW} onOpenConversation={() => {}} />
+  </MobileNavContext.Provider>;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  roots.add(root);
+  const show = async () => {
+    flushSync(() => root.render(cardView()));
+    await settle(root, cardView(), 8);
+  };
+  const open = async () => { flushSync(() => openButton(host).click()); await show(); };
+  const close = async () => { flushSync(() => nav.closeSheet()); await show(); };
+
+  await show();
+  await open();
+  expect(badge(host)?.textContent).toBe(missingBadge);
+  expect(lookups()).toBe(1);
+  await close();
+  expect(sheet(host)).toBeNull();
+  expect(badge(host)?.textContent).toBe(missingBadge);
+  expect(lookups()).toBe(1);
+
+  // Reopening asks again and keeps the verdict on show until the answer lands.
+  let answer!: (response: Response) => void;
+  transcriptAnswer = () => new Promise((resolve) => { answer = resolve; });
+  await open();
+  expect(lookups()).toBe(2);
+  expect(badge(host)?.textContent).toBe(missingBadge);
+  answer(Response.json({ conversationId: "conv_orchestrator", file: null }));
+  await show();
+  await close();
+
+  // A new generation of the seat owes nothing to the previous verdict.
+  current = read(5);
+  await show();
+  expect(badge(host)?.textContent).not.toBe(missingBadge);
+  transcriptAnswer = async () => Response.json({ conversationId: "conv_orchestrator", file: null });
+  await open();
+  expect(lookups()).toBe(3);
+  await close();
+  expect(badge(host)?.textContent).toBe(missingBadge);
+
+  // The file's arrival replaces the verdict, and it does not come back by itself.
+  files = [orchestrator];
+  await show();
+  expect(badge(host)?.textContent).not.toBe(missingBadge);
+  files = [];
+  await show();
+  expect(badge(host)?.textContent).not.toBe(missingBadge);
+});
+
+for (const [name, boardRows] of [
+  ["the activation row alone", ["activation"]],
+  ["an intermediate generation", ["archived", "intermediate"]],
+] as const) {
+  test(`${name} on the board gives way to the newer transcript the incumbent names`, async () => {
+    const newest = { ...orchestrator, path: "/orchestrator-newest.jsonl", name: "orchestrator-newest.jsonl" };
+    const intermediate = { ...orchestrator, path: "/orchestrator-intermediate.jsonl", name: "orchestrator-intermediate.jsonl" };
+    const rows = { activation: orchestrator, intermediate, archived: { ...orchestrator, migratedTo: intermediate.path } as FileEntry };
+    const files = boardRows.map((row) => rows[row]);
+    seatAnswer = { seat: seat(), pending: null, exists: true };
+    incumbentAnswer = { project: "atlas", designated: true, conversationId: "conv_orchestrator", transcriptPath: newest.path,
+      engine: "claude", model: "opus", liveness: { hostState: "alive", lifecycle: "running" } };
+    transcriptAnswer = async () => Response.json({ conversationId: "conv_orchestrator", file: newest });
+    const opened: string[] = [];
+    const cardView = () => <MobileNavContext.Provider value={nav}>
+      <MobileSeatCard project="atlas" projectName="Atlas" files={files} now={NOW} onOpenConversation={(file) => opened.push(file.path)} />
+    </MobileNavContext.Provider>;
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    roots.add(root);
+    flushSync(() => root.render(cardView()));
+    await settle(root, cardView());
+    flushSync(() => host.querySelector<HTMLButtonElement>("[data-mobile2-seat-controls]")!.click());
+    await settle(root, cardView(), 12);
+    expect(lookups()).toBeGreaterThan(0);
+    flushSync(() => confirmButton(host).click());
+    expect(opened).toEqual([newest.path]);
+  });
+}
+
 test("a stalled mobile transcript body aborts at the deadline and exposes recovery actions", async () => {
   seatAnswer = { seat: seat(), pending: null, exists: false };
   incumbentAnswer = { project: "atlas", designated: true, conversationId: "conv_orchestrator", engine: "claude", model: "opus",

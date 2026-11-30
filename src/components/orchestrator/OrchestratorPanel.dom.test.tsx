@@ -909,6 +909,30 @@ test("a board predecessor cannot suppress lookup of the incumbent path", async (
   expect(host.textContent).not.toContain("Transcript not found");
 });
 
+test("the activation row on the board gives way to the newer transcript the incumbent names", async () => {
+  /* No migratedTo marker yet: the board knows the activation row alone. */
+  seatStatus = { seat: activeSeat(), pending: null, exists: true };
+  const newer = { ...orchestratorFile, path: "/transcripts/orch.newer.jsonl", name: "orch.newer.jsonl" };
+  incumbentStatus = incumbent({ transcriptPath: newer.path, liveness: { lifecycle: "running", hostState: "alive", silentForMs: 0 } });
+  let reads = 0;
+  transcriptRead = async () => {
+    reads += 1;
+    return Response.json({ conversationId: newer.conversationId, file: newer });
+  };
+  const said = (text: string) => JSON.stringify({ timestamp: "2026-01-01T00:00:00.000Z", type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text }] } });
+  tailLines.set(orchestratorFile.path, [said("Said on the activation transcript")]);
+  tailLines.set(newer.path, [said("Said on the newer transcript")]);
+  const host = mount([orchestratorFile]);
+  await settle();
+  flushSync(() => undefined);
+
+  expect(reads).toBeGreaterThan(0);
+  const column = host.querySelector('[data-orchestrator-conversation="conversation_orch"]')!;
+  expect(column.textContent).toContain("Said on the newer transcript");
+  expect(column.textContent).not.toContain("Said on the activation transcript");
+});
+
 test("a late lookup cannot replace the new seat after rotation", async () => {
   const late = Promise.withResolvers<Response>();
   let oldSignal: AbortSignal | null | undefined;

@@ -322,6 +322,62 @@ test("recovered seat actions follow the current transcript after the activation 
   expect(host.querySelector('[data-mobile2-sheet="seat"] [data-orchestrator-confirm]')?.textContent).toContain(translate("en", "mobile2.seat.open"));
 });
 
+for (const [form, indexedId] of [
+  ["the seat's durable id", "conversation_old_seat"],
+  ["its own native id", "conversation_native_replacement"],
+] as const) {
+  test(`seat actions appear on the incumbent's current transcript indexed under ${form}`, async () => {
+    const replacement = conversation({
+      path: "/repo/atlas/replacement-seat-generation.jsonl", conversationId: indexedId, project: PROJECT, title: "Replaced seat",
+    });
+    seatAnswer = {
+      seat: {
+        project: PROJECT, seatEpoch: 4, conversationId: "conversation_old_seat",
+        path: "/repo/atlas/deleted-activation.jsonl", mandate: "Run the board",
+        state: "active", designatedAt: "2026-01-01T00:00:00Z",
+        intent: { clientRequestId: "replaced-seat", mode: "existing", error: null },
+      },
+      pending: null,
+      exists: false,
+    };
+    incumbentAnswer = { project: PROJECT, designated: true, conversationId: "conversation_old_seat",
+      transcriptPath: replacement.path, engine: "claude", model: "opus", liveness: { hostState: "alive", lifecycle: "running" } };
+    const host = mount({
+      files: [replacement], catalogKnown: true, catalogConversationCount: 1,
+      focusRequest: { path: replacement.path, nonce: 1, catalog: true },
+    });
+    const focusedPath = () => host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')?.getAttribute("data-link-path");
+    expect(await waitFor(() => focusedPath() === replacement.path)).toBe(true);
+    expect(await waitFor(() => host.querySelector("[data-mobile2-open='reports']") !== null)).toBe(true);
+
+    flushSync(() => host.querySelector<HTMLButtonElement>("[data-mobile2-open='menu']")!.click());
+    const menuRow = (name: string) => host.querySelector<HTMLButtonElement>(`[data-mobile2-sheet="menu"] [data-mobile2-menu-row="${name}"]`);
+    expect(await waitFor(() => menuRow("reports") !== null && menuRow("seat") !== null)).toBe(true);
+    flushSync(() => menuRow("seat")!.click());
+    expect(await waitFor(() => host.querySelector('[data-mobile2-sheet="seat"] [data-orchestrator-confirm]') !== null)).toBe(true);
+  });
+}
+
+test("the board's footer offers no create over a recorded seat whose transcript is missing", async () => {
+  seatAnswer = {
+    seat: {
+      project: PROJECT, seatEpoch: 4, conversationId: "conversation_old_seat",
+      path: "/repo/atlas/deleted-activation.jsonl", mandate: "Run the board",
+      state: "active", designatedAt: "2026-01-01T00:00:00Z",
+      intent: { clientRequestId: "lost-seat", mode: "existing", error: null },
+    },
+    pending: null,
+    exists: false,
+  };
+  boardPrefs = { viewMode: "scheme" };
+  const host = mount({ files: [conversation({ activity: "live", proc: "running", pid: 41 })], catalogKnown: true, catalogConversationCount: 1 });
+  const dock = () => host.querySelector<HTMLButtonElement>("[data-mobile2-board-dock]");
+  expect(await waitFor(() => row(host)?.getAttribute("data-mobile2-seat-state") === "resolving" && dock() !== null)).toBe(true);
+  expect(dock()!.textContent).not.toContain(translate("en", "mobile2.seat.createDock"));
+  flushSync(() => dock()!.click());
+  expect(await waitFor(() => host.querySelector('[data-mobile2-sheet="seat"] [data-orchestrator-bind-failure="catalog"]') !== null)).toBe(true);
+});
+
 test("a project with nothing in it still offers the invitation — the leaf where an orchestrator is most wanted", async () => {
   const host = mount();
   expect(await waitFor(() => row(host)?.getAttribute("data-mobile2-seat-state") === "draft")).toBe(true);

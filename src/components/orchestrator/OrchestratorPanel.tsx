@@ -273,7 +273,8 @@ export function OrchestratorPanel({
   const seatPath = status?.seat?.path ?? null;
   const currentPath = incumbent?.transcriptPath ?? null;
   const { file, transcriptMissing, transcriptPending, retryTranscript } = useSeatFile({
-    project, files, conversationId: seatConversationId, seatPath, currentPath, enabled: seated && !collapsed,
+    project, files, conversationId: seatConversationId, seatEpoch: status?.seat?.seatEpoch ?? null, seatPath, currentPath,
+    enabled: seated && !collapsed,
   });
   const surface = useSeatSurface(file);
 

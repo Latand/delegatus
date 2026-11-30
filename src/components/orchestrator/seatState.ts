@@ -596,7 +596,10 @@ export function resolveSeatFile(input: {
     // The incumbent can still name a deleted or archived activation generation
     // while the board already holds its replacement under the same durable id.
     const recovered = currentConversationFile(input.files, input.conversationId);
-    return recovered && !isArchivedPredecessor(recovered) ? recovered : null;
+    if (!recovered || isArchivedPredecessor(recovered)) return null;
+    // The activation row cannot answer for another generation the incumbent
+    // names: the board has simply not learnt of that one yet.
+    return recovered.path === input.seatPath && input.currentPath !== input.seatPath ? null : recovered;
   }
   const byId = currentConversationFile(input.files, input.conversationId);
   if (byId && !isArchivedPredecessor(byId)) return byId;

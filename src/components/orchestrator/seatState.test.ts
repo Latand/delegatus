@@ -704,6 +704,15 @@ describe("the dock binds the seat by its durable conversation id (#1182)", () =>
     expect(resolveSeatFile({ files: [successor], conversationId: null, seatPath: successorPath, currentPath: successorPath })).toBeNull();
   });
 
+  test("the activation row cannot stand in for a newer generation the incumbent names", () => {
+    /* The board holds only the activation row, before its migratedTo marker
+       arrives, and the status read already names the successor. */
+    const activation = file();
+    expect(resolveSeatFile({
+      files: [activation], conversationId: "conversation_orchestrator", seatPath: activation.path, currentPath: successorPath,
+    })).toBeNull();
+  });
+
   test("a missing incumbent path recovers the current transcript by conversation id", () => {
     const successor = file({ path: successorPath, name: "orchestrator.successor.jsonl" });
     expect(resolveSeatFile({

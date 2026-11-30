@@ -417,8 +417,11 @@ function ProjectDashboardView({
   const seatFile = resolveSeatFile({ files, conversationId: seatId,
     seatPath: seatRead.status?.seat?.path ?? null, currentPath: seatIncumbent?.transcriptPath ?? null });
   const seatPath = seatFile?.path ?? seatRead.status?.seat?.path ?? null;
+  /* A recorded seat whose transcript the board lacks is still a seat (the card
+     reads it, and says when it is missing); the footer offers no create over it. */
   const seatState = deriveOrchestratorPanelState({ status: seatRead.status, statusFailed: seatRead.failed,
-    submitting: false, submitFailure: null, file: seatFile, surface: null });
+    submitting: false, submitFailure: null, file: seatFile, surface: null,
+    transcriptPending: seatId !== null && seatFile === null });
   /* The DESKTOP's read of the seat (#1841). The phone's read above is gated on
      its board leaf; this one is not gated on a face, because on the
      Conversations face the board, which used to do this reading, is not
