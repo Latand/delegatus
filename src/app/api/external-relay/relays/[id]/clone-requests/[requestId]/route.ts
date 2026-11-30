@@ -1,27 +1,49 @@
 import { NextRequest, NextResponse } from "next/server";
-import { guardRelayRoute, relayRouteError } from "@/lib/externalRelay/routeGuard";
-import { cancelCloneRequest, checkCloneRequest } from "@/lib/externalRelay/cloneCreate";
+import { z } from "zod";
+
+import { assertRelayCloneCaller, cloneRouteError, guardRelayRoute, refusedHere } from "@/lib/externalRelay/routeGuard";
+import { cancelCloneRequest, checkCloneRequest, cloneId, setClonePhoto } from "@/lib/externalRelay/cloneCreate";
+import { readBoundedJson } from "@/lib/keys/access";
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 type Context = { params: Promise<{ id: string; requestId: string }> };
+const photo = z.union([z.strictObject({ file: z.string().min(1).max(4096) }), z.strictObject({ none: z.literal(true) })]);
+
 export async function GET(req: NextRequest, context: Context) {
-  const denied = guardRelayRoute(req);
+  const denied = guardRelayRoute(req, { seats: true });
   if (denied) return denied;
   try {
     const { id, requestId } = await context.params;
-    return NextResponse.json({ request: await checkCloneRequest(id, requestId) });
+    if (!cloneId.safeParse(requestId).success) return refusedHere();
+    return NextResponse.json({ request: await checkCloneRequest(id, requestId, () => assertRelayCloneCaller(req)) });
   } catch (error) {
-    return relayRouteError(error);
+    return cloneRouteError(error);
   }
 }
-export async function DELETE(req: NextRequest, context: Context) {
-  const denied = guardRelayRoute(req);
+
+export async function PATCH(req: NextRequest, context: Context) {
+  const denied = guardRelayRoute(req, { seats: true });
   if (denied) return denied;
   try {
     const { id, requestId } = await context.params;
-    await cancelCloneRequest(id, requestId);
+    const body = photo.safeParse(await readBoundedJson(req, 24_576));
+    if (!body.success || !cloneId.safeParse(requestId).success) return refusedHere();
+    return NextResponse.json(await setClonePhoto(id, requestId, "file" in body.data ? body.data.file : null, () => assertRelayCloneCaller(req)));
+  } catch (error) {
+    return cloneRouteError(error);
+  }
+}
+
+export async function DELETE(req: NextRequest, context: Context) {
+  const denied = guardRelayRoute(req, { seats: true });
+  if (denied) return denied;
+  try {
+    const { id, requestId } = await context.params;
+    if (!cloneId.safeParse(requestId).success) return refusedHere();
+    await cancelCloneRequest(id, requestId, () => assertRelayCloneCaller(req));
     return new NextResponse(null, { status: 204 });
   } catch (error) {
-    return relayRouteError(error);
+    return cloneRouteError(error);
   }
 }
