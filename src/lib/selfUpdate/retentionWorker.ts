@@ -2,6 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { spawnLeasedHelper, leasedHelperInput, endLeasedHelper } from "@/lib/helperLease";
+import { backgroundCommand, lowerSpawnedPriority } from "@/lib/maintenance/backgroundPriority";
+import { RETENTION_RSS_CAP_BYTES } from "@/lib/maintenance/limits";
+import { watchProcessMemory } from "@/lib/maintenance/processUsage";
+import { trackBackgroundWorker } from "@/lib/maintenance/workers";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { validRetentionScan, type RetentionScan } from "./retentionInspection";
@@ -22,6 +26,23 @@ export function retentionWorkerLaunch(cwd = process.cwd()): RetentionLaunch {
   return { executable: process.execPath, entry: source };
 }
 
+/** A release retention helper at background priority, listed for the System
+ * panel and ended above its memory cap. */
+export function spawnRetentionHelper(launch: RetentionLaunch, extra: readonly string[], onMemoryCap: () => void): ChildProcess {
+  const command = backgroundCommand(launch.executable, [launch.entry, ...(launch.args ?? []), ...extra]);
+  const child = spawnLeasedHelper("self-update.retention", {
+    command: command.command, args: command.args, cwd: process.cwd(),
+    env: { ...process.env, LLV_STATE_OWNER: "tool" },
+  }, undefined, { input: true, stdout: "pipe", stderr: "inherit" });
+  lowerSpawnedPriority(child);
+  trackBackgroundWorker("release-retention", child).job("release-retention");
+  if (child.pid !== undefined) {
+    const memory = watchProcessMemory(child.pid, RETENTION_RSS_CAP_BYTES, onMemoryCap);
+    child.once("close", memory.stop);
+  }
+  return child;
+}
+
 /** One pass owns one leased helper and one outstanding bounded request. Closing
  * waits for the recorded guardian and its contained children, including on failure. */
 export class RetentionWorker implements RetentionInspection {
@@ -36,10 +57,7 @@ export class RetentionWorker implements RetentionInspection {
     if (this.child) endLeasedHelper(this.child);
   }
   private start() {
-    const child = this.child = spawnLeasedHelper("self-update.retention", {
-      command: this.launch.executable, args: [this.launch.entry, ...(this.launch.args ?? [])], cwd: process.cwd(),
-      env: { ...process.env, LLV_STATE_OWNER: "tool" },
-    }, undefined, { input: true, stdout: "pipe", stderr: "inherit" });
+    const child = this.child = spawnRetentionHelper(this.launch, [], () => this.fail(new Error("retention helper exceeded its memory cap")));
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", (chunk: string) => {
       if (this.failure) return;

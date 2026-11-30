@@ -44,10 +44,17 @@ export interface CommitAttributionSetting {
   changedAt: string;
 }
 
+/** The automatic disk cleaner's switch. Machine-local: a transfer leaves it. */
+export interface DiskCleanerSetting {
+  value: boolean;
+  changedAt: string;
+}
+
 export interface OperatorSettings {
   locale: OperatorLocaleSetting | null;
   timeZone: OperatorTimeZoneSetting | null;
   commitAttribution: CommitAttributionSetting | null;
+  diskCleaner: DiskCleanerSetting | null;
 }
 
 interface OperatorSettingsFile {
@@ -55,6 +62,7 @@ interface OperatorSettingsFile {
   locale?: OperatorLocaleSetting;
   timeZone?: OperatorTimeZoneSetting;
   commitAttribution?: CommitAttributionSetting;
+  diskCleaner?: DiskCleanerSetting;
 }
 
 const cache = cachedJsonFile(decodeSettings, "operator/settings");
@@ -93,7 +101,8 @@ function timeZoneOf(value: unknown): OperatorTimeZoneSetting | null {
   return { value: record.value, changedAt: record.changedAt };
 }
 
-function commitAttributionOf(value: unknown): CommitAttributionSetting | null {
+/** The shape of every on/off setting. */
+function switchOf(value: unknown): CommitAttributionSetting | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   if (typeof record.value !== "boolean" || typeof record.changedAt !== "string") return null;
@@ -101,12 +110,14 @@ function commitAttributionOf(value: unknown): CommitAttributionSetting | null {
 }
 
 function decodeSettings(raw: string | null): OperatorSettings {
-  let settings: OperatorSettings = { locale: null, timeZone: null, commitAttribution: null };
+  const unset: OperatorSettings = { locale: null, timeZone: null, commitAttribution: null, diskCleaner: null };
+  let settings = unset;
   try {
     const parsed = JSON.parse(raw ?? "") as Partial<OperatorSettingsFile>;
-    if (parsed.schemaVersion === 1) settings = { locale: localeOf(parsed.locale), timeZone: timeZoneOf(parsed.timeZone), commitAttribution: commitAttributionOf(parsed.commitAttribution) };
+    if (parsed.schemaVersion === 1) settings = { locale: localeOf(parsed.locale), timeZone: timeZoneOf(parsed.timeZone),
+      commitAttribution: switchOf(parsed.commitAttribution), diskCleaner: switchOf(parsed.diskCleaner) };
   } catch {
-    settings = { locale: null, timeZone: null, commitAttribution: null };
+    settings = unset;
   }
   return settings;
 }
@@ -121,6 +132,16 @@ export function operatorLocale(): OperatorLocale | null {
     return readOperatorSettings().locale?.value ?? null;
   } catch {
     return null;
+  }
+}
+
+/** On unless the operator switched it off. Read live, so the switch applies
+    without a restart. */
+export function operatorDiskCleanerEnabled(): boolean {
+  try {
+    return readOperatorSettings().diskCleaner?.value !== false;
+  } catch {
+    return true;
   }
 }
 
@@ -140,6 +161,7 @@ function write(settings: OperatorSettings): boolean {
     ...(settings.locale ? { locale: settings.locale } : {}),
     ...(settings.timeZone ? { timeZone: settings.timeZone } : {}),
     ...(settings.commitAttribution ? { commitAttribution: settings.commitAttribution } : {}),
+    ...(settings.diskCleaner ? { diskCleaner: settings.diskCleaner } : {}),
   };
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -156,6 +178,7 @@ export interface OperatorSettingsUpdate {
   source?: OperatorLocaleSource;
   timeZone?: string;
   commitAttribution?: boolean;
+  diskCleaner?: boolean;
 }
 
 /**
@@ -190,6 +213,10 @@ function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSett
   }
   if (typeof update.commitAttribution === "boolean" && current.commitAttribution?.value !== update.commitAttribution) {
     next.commitAttribution = { value: update.commitAttribution, changedAt: now };
+    changed = true;
+  }
+  if (typeof update.diskCleaner === "boolean" && current.diskCleaner?.value !== update.diskCleaner) {
+    next.diskCleaner = { value: update.diskCleaner, changedAt: now };
     changed = true;
   }
   if (!changed) return current;

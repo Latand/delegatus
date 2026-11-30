@@ -260,12 +260,12 @@ test("memory pressure after registration Git yields discovery and the retry buil
     const result = await base.git(args, cwd);
     pressured = true;
     return result;
-  }, pause: () => pressured }));
+  }, pause: () => pressured }), () => false);
   await expect(admittedSweep()).rejects.toMatchObject({ reason: "memory" });
   expect(gitReads).toBe(1);
   expect(fs.existsSync(dir)).toBe(true);
   const resumed = await withSweepWalk(sweepMonotonicNow() + 60_000, () => sweepMergedWorktrees(ports({
-    pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "pressure/yield" })], prs: [merged(71, "pressure/yield", tip)] })));
+    pipelines: [pipeline({ repoDir: root, worktreeDir: dir, branch: "pressure/yield" })], prs: [merged(71, "pressure/yield", tip)] })), () => false);
   expect(resumed.removed).toEqual([expect.objectContaining({ path: dir, pr: expect.objectContaining({ number: 71 }) })]);
   expect(fs.existsSync(dir)).toBe(false);
 });

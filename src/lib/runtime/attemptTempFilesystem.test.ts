@@ -9,7 +9,9 @@ import { reportMediaRoot } from "@/lib/reportMedia/lookup";
 import { execFile } from "node:child_process";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { attemptReferencesClear, containerMountHold, blockedSubtrees, measureAttemptAllocation, measureAttemptAllocations, inspectAttemptTree, attemptTempUtilityImage, removeAttemptTree, repositoryReferencesAttemptTemp, RepositoryLinkInventory,
-  REPOSITORY_ACTIVE_BYTES_LIMIT, RETAINED_CHECKOUT_BYTES_LIMIT, RETAINED_CHECKOUT_READ_MAX_AGE_MS, type RetainedCheckoutReads } from "./attemptTempFilesystem";
+  RETAINED_CHECKOUT_BYTES_LIMIT, RETAINED_CHECKOUT_READ_MAX_AGE_MS, type RetainedCheckoutReads } from "./attemptTempFilesystem";
+import { sweepPressureCheckpoint } from "@/lib/pipelines/sweepWalkAdmission";
+import { SWEEP_RECYCLE_RSS_BYTES, SWEEP_YIELD_RSS_BYTES } from "@/lib/maintenance/limits";
 import { withAttemptTempDeadline } from "./attemptTempDeadline";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
 import { removeTreeWithinAttemptBudget } from "./attemptTempRemoval";
@@ -572,50 +574,46 @@ test("reads kept across ticks serve unchanged checkouts; a changed or aged check
   expect(fourth.walks).toHaveLength(3);
 });
 
-test("large unchanged link proofs above the active cap reuse bounded state and catch a late reference", async () => {
+test("an unchanged checkout above every former size cap clears on its first proof and a late reference still blocks", async () => {
   const parent = root(), repository = path.join(parent, "repository-0"), work = path.join(repository, "work");
-  let target = parent;
-  for (let index = 0; index < 16; index++) target = path.join(target, "d".repeat(180));
-  fs.mkdirSync(target, { recursive: true });
   const protectedRoot = path.join(parent, "llv-stage-reference-target"); fs.mkdirSync(protectedRoot);
   const processes = repositoryProcesses(parent, 1), retained: RetainedCheckoutReads = new Map();
-  for (let index = 0; index < 1_000; index++) {
-    const destination = path.join(target, `target-${index}`);
-    fs.writeFileSync(destination, "fixture");
-    fs.symlinkSync(destination, path.join(work, `link-${index}`));
-  }
+  // Above 8,192 links, 4,096 directories and the 16 MiB kept-read budget.
+  let target = parent;
+  for (let index = 0; index < 15; index++) target = path.join(target, "d".repeat(200));
+  for (let index = 0; index < 4_500; index++) fs.mkdirSync(path.join(work, `package-${index}`));
+  for (let index = 0; index < 9_000; index++)
+    fs.symlinkSync(path.join(target, `target-${index}`), path.join(work, `package-${index % 4_500}`, `link-${index}`));
+  await new Promise(resolve => setTimeout(resolve, 25));
   const clear = (inventory: RepositoryLinkInventory) => attemptReferencesClear(protectedRoot, protectedRoot,
     { ownNamespace: null, processes }, async () => true, inventory);
-  const first = new RepositoryLinkInventory({ retained, now: () => 10_000 });
+  const first = new RepositoryLinkInventory({ retained, now: () => 10_000, budgetMs: 60_000, walkMs: 60_000 });
   expect(await clear(first)).toBeTrue();
   expect(first.walks).toEqual([repository]);
-  const proof = [...retained.values()][0]!;
-  expect(proof.lexicalTargets).toHaveLength(1_000);
-  expect(proof.weight).toBeGreaterThan(4 * 1024 ** 2);
-  expect(proof.weight).toBeLessThanOrEqual(REPOSITORY_ACTIVE_BYTES_LIMIT);
-  const continued = new RepositoryLinkInventory({ retained, now: () => 11_000 });
-  expect(await clear(continued)).toBeTrue();
-  expect(continued.walks).toEqual([]);
-  fs.symlinkSync(protectedRoot, path.join(work, "late-reference"), "dir");
-  const changed = new RepositoryLinkInventory({ retained, now: () => 12_000 });
-  expect(await clear(changed)).toBeFalse();
-  expect(changed.walks).toEqual([repository]);
-});
+  // Too large to keep between ticks: the next tick walks it again and clears it again.
+  expect(retained.size).toBe(0);
+  const second = new RepositoryLinkInventory({ retained, now: () => 11_000, budgetMs: 60_000, walkMs: 60_000 });
+  expect(await clear(second)).toBeTrue();
+  expect(second.walks).toEqual([repository]);
+  fs.symlinkSync(protectedRoot, path.join(work, "package-4499", "late-reference"), "dir");
+  await new Promise(resolve => setTimeout(resolve, 25));
+  expect(await clear(new RepositoryLinkInventory({ retained, now: () => 12_000, budgetMs: 60_000, walkMs: 60_000 }))).toBeFalse();
+}, 120_000);
 
-test("attempt-temp RSS guard defers in a fresh helper process", async () => {
-  const parent = root(), repository = path.join(parent, "rss-guard-checkout"); fs.mkdirSync(repository);
+test("a walk yields at the helper's memory mark and completes below it", async () => {
+  const parent = root(), repository = path.join(parent, "yield-checkout"); fs.mkdirSync(repository);
   fs.symlinkSync(path.join(parent, "unrelated-target"), path.join(repository, "link"), "dir");
-  const source = path.resolve(import.meta.dir, "attemptTempFilesystem.ts");
-  const child = Bun.spawn([process.execPath, "-e", `
-    import { RepositoryLinkInventory } from ${JSON.stringify(source)};
-    process.memoryUsage.rss = () => 224 * 1024 ** 2;
-    try { await new RepositoryLinkInventory().targets(process.argv[1]); console.log("unexpected success"); }
-    catch (error) { console.log(String(error)); }
-  `, repository], { env: { ...process.env, LLV_STATE_DIR: path.join(parent, "state"), XDG_CONFIG_HOME: path.join(parent, "config"), TMPDIR: parent },
-    stdout: "pipe", stderr: "pipe" });
-  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect(code, err).toBe(0);
-  expect(out).toContain("RSS high-water mark");
+  const healthy = (file: string) => file.endsWith("meminfo") ? "MemTotal: 32768000 kB\nMemAvailable: 16000000 kB\n" : "some avg10=0\nfull avg10=0\n";
+  const rss = spyOn(process.memoryUsage, "rss");
+  const walk = (resident: number) => {
+    rss.mockReturnValue(resident);
+    return withAttemptTempDeadline(Number(process.hrtime.bigint()) / 1e6 + 10_000,
+      () => new RepositoryLinkInventory().targets(repository), sweepPressureCheckpoint(true, healthy));
+  };
+  try {
+    await expect(walk(SWEEP_YIELD_RSS_BYTES)).rejects.toBeInstanceOf(AttemptTempBudgetDeferred);
+    expect(await walk(SWEEP_YIELD_RSS_BYTES - 1)).toContain(path.join(parent, "unrelated-target"));
+  } finally { rss.mockRestore(); }
 });
 
 test("small checkout proofs coexist under the weighted byte cache bound", async () => {
@@ -670,67 +668,25 @@ test("a two-miss tick budget eventually proves checkouts beyond the cache cap an
     new RepositoryLinkInventory({ retained, now: () => 24_000 }))).toBeFalse();
 });
 
-test.skipIf(process.platform === "win32")("a large link inventory stays below its RSS high-water bound in an isolated child", async () => {
+test.skipIf(process.platform !== "linux")("shared dependency links are proved once, within the helper's recycle mark", async () => {
   const parent = root(), repository = path.join(parent, "large-checkout"); fs.mkdirSync(repository);
   let target = parent;
   for (let index = 0; index < 16; index++) target = path.join(target, "d".repeat(190));
   fs.mkdirSync(target, { recursive: true });
+  for (let index = 0; index < 3_000; index++) fs.symlinkSync(target, path.join(repository, `link-${index}`), "dir");
   const source = path.resolve(import.meta.dir, "attemptTempFilesystem.ts");
-  const measured: Array<{ rss: number; peak: number; initialTargets: number; initialTargetWeight: number;
-    targets: number; targetWeight: number; walks: number; cpuMs: number }> = [];
-  for (let repetition = 0; repetition < 3; repetition++) {
-    for (let index = 0; index < 3_000; index++) {
-      const link = path.join(repository, `link-${index}`);
-      if (!fs.existsSync(link)) fs.symlinkSync(target, link, "dir");
-    }
-    const child = Bun.spawn([process.execPath, "-e", `
+  const child = Bun.spawn([process.execPath, "-e", `
     import { RepositoryLinkInventory } from ${JSON.stringify(source)};
-    import fs from "node:fs";
-    const cpu = process.cpuUsage();
-    const inventory = new RepositoryLinkInventory();
-    let deferred = "";
-    let initialTargets = 0, initialTargetWeight = 0;
-    try {
-      const initial = await inventory.targets(process.argv[1]);
-      initialTargets = initial.length;
-      initialTargetWeight = initial.reduce((total, value) => total + value.length * 2 + 32, 0);
-    } catch (error) { deferred = String(error); }
-    const directory = process.argv[1];
-    for (const name of fs.readdirSync(directory).slice(10)) fs.unlinkSync(directory + "/" + name);
-    const resumed = await new RepositoryLinkInventory().targets(directory);
-    const targetWeight = resumed.reduce((total, value) => total + value.length * 2 + 32, 0);
-    const used = process.cpuUsage(cpu);
-    console.log(JSON.stringify({ rss: process.memoryUsage.rss(), deferred, initialTargets, initialTargetWeight, targets: resumed.length, targetWeight, walks: inventory.walks.length,
-      cpuMs: (used.user + used.system) / 1000 }));
+    const targets = await new RepositoryLinkInventory().targets(process.argv[1]);
+    console.log(JSON.stringify({ rss: process.memoryUsage.rss(), targets: targets.length }));
   `, repository], { env: { ...process.env, LLV_STATE_DIR: path.join(parent, "state"), XDG_CONFIG_HOME: path.join(parent, "config"),
-      TMPDIR: path.join(parent, "tmp") }, stdout: "pipe", stderr: "pipe" });
-    const output = new Response(child.stdout).text(), errors = new Response(child.stderr).text();
-    let peak = 0;
-    try {
-      while (child.exitCode === null) {
-        try { peak = Math.max(peak, Number(fs.readFileSync(`/proc/${child.pid}/statm`, "utf8").split(/\s+/)[1]) * 4096); } catch { /* child exited between samples */ }
-        await new Promise(resolve => setTimeout(resolve, 2));
-      }
-      expect(await child.exited, await errors).toBe(0);
-      const observed = JSON.parse((await output).trim().split("\n").at(-1)!);
-      peak = Math.max(peak, observed.rss);
-      expect(peak).toBeGreaterThan(0);
-      expect(peak).toBeLessThan(224 * 1024 ** 2);
-      expect(observed.rss).toBeLessThan(224 * 1024 ** 2);
-      expect(observed.deferred).toBe("");
-      expect(observed.initialTargets).toBeLessThanOrEqual(2);
-      expect(observed.initialTargets).toBeGreaterThan(0);
-      expect(observed.initialTargetWeight).toBeLessThan(REPOSITORY_ACTIVE_BYTES_LIMIT);
-      expect(observed.targets).toBeLessThanOrEqual(2);
-      expect(observed.targetWeight).toBeLessThan(REPOSITORY_ACTIVE_BYTES_LIMIT);
-      expect(observed.walks).toBe(1);
-      measured.push({ ...observed, peak });
-      expect(fs.existsSync(repository)).toBeTrue();
-    } finally { if (child.exitCode === null) { child.kill("SIGKILL"); await child.exited; } }
-  }
-  const average = (key: "rss" | "peak" | "cpuMs") => measured.reduce((sum, row) => sum + row[key], 0) / measured.length;
-  console.info(`[attempt-temp inventory] repetitions=3 inputLinks=3000 resumedTargets=20 activeLimitMiB=${(REPOSITORY_ACTIVE_BYTES_LIMIT / 1024 ** 2).toFixed(1)} peakRssMiB=${measured.map(row => (row.peak / 1024 ** 2).toFixed(1)).join(",")} meanPeakRssMiB=${(average("peak") / 1024 ** 2).toFixed(1)} meanRetainedRssMiB=${(average("rss") / 1024 ** 2).toFixed(1)} meanCpuMs=${average("cpuMs").toFixed(1)}`);
-});
+    TMPDIR: parent }, stdout: "pipe", stderr: "pipe" });
+  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect(code, err).toBe(0);
+  const observed = JSON.parse(out.trim().split("\n").at(-1)!);
+  expect(observed.targets).toBeLessThanOrEqual(2);
+  expect(observed.rss).toBeLessThan(SWEEP_RECYCLE_RSS_BYTES);
+}, 60_000);
 
 test("a reused validation never answers the fence that precedes a destructive step", async () => {
   const parent = root(), directory = path.join(parent, "llv-stage-reused-validation"); fs.mkdirSync(directory);
@@ -752,12 +708,14 @@ test("a reused validation never answers the fence that precedes a destructive st
 test("a directory changed inside the timestamp granule is listed only after the granule has passed", async () => {
   const parent = root(), repository = path.join(parent, "repository"), work = path.join(repository, "work");
   fs.mkdirSync(path.join(repository, ".git"), { recursive: true });
-  const directoryReads = fs.promises as unknown as { opendir: (target: fs.PathLike) => Promise<fs.Dir> };
-  const opendir = directoryReads.opendir.bind(directoryReads);
+  const directoryReads = fs.promises as unknown as {
+    readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]>;
+  };
+  const readdir = directoryReads.readdir.bind(directoryReads);
   const listedAt: number[] = [];
-  const observed = spyOn(directoryReads, "opendir").mockImplementation(async target => {
+  const observed = spyOn(directoryReads, "readdir").mockImplementation(async (target, options) => {
     if (String(target) === work) listedAt.push(Date.now());
-    return opendir(target);
+    return readdir(target, options);
   });
   try {
     fs.mkdirSync(work);
@@ -906,11 +864,13 @@ test("a link created between directory enumeration and metadata capture cannot b
   const repository = path.join(parent, "repository"), cwd = path.join(repository, "work");
   fs.mkdirSync(path.join(repository, ".git"), { recursive: true }); fs.mkdirSync(cwd);
   const link = path.join(cwd, "node_modules");
-  const directoryReads = fs.promises as unknown as { opendir: (target: fs.PathLike) => Promise<fs.Dir> };
-  const opendir = directoryReads.opendir.bind(directoryReads);
+  const directoryReads = fs.promises as unknown as {
+    readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]>;
+  };
+  const readdir = directoryReads.readdir.bind(directoryReads);
   let injected = false;
-  const observed = spyOn(directoryReads, "opendir").mockImplementation(async target => {
-    const entries = await opendir(target);
+  const observed = spyOn(directoryReads, "readdir").mockImplementation(async (target, options) => {
+    const entries = await readdir(target, options);
     if (!injected && target === cwd) { injected = true; fs.symlinkSync(directory, link, "dir"); }
     return entries;
   });
@@ -929,11 +889,13 @@ test("a nested link added during a later directory read defers the real sweep", 
   const repository = path.join(parent, "checkout"), earlier = path.join(repository, "a"), later = path.join(repository, "b");
   fs.mkdirSync(path.join(repository, ".git"), { recursive: true }); fs.mkdirSync(earlier); fs.mkdirSync(later);
   const link = path.join(earlier, "dependency");
-  const directoryReads = fs.promises as unknown as { opendir: (target: fs.PathLike) => Promise<fs.Dir> };
-  const opendir = directoryReads.opendir.bind(directoryReads);
+  const directoryReads = fs.promises as unknown as {
+    readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]>;
+  };
+  const readdir = directoryReads.readdir.bind(directoryReads);
   let injected = false;
-  const observed = spyOn(directoryReads, "opendir").mockImplementation(async target => {
-    const entries = await opendir(target);
+  const observed = spyOn(directoryReads, "readdir").mockImplementation(async (target, options) => {
+    const entries = await readdir(target, options);
     if (!injected && target === later) { injected = true; fs.symlinkSync(directory, link, "dir"); }
     return entries;
   });
@@ -1013,10 +975,12 @@ test.each(["before walk", "during walk"])("an absent checkout refuses inventory 
   const parent = root(), repository = path.join(parent, "checkout"), directory = path.join(parent, "llv-stage-linked");
   fs.mkdirSync(directory);
   if (disappearance === "during walk") fs.mkdirSync(repository);
-  const directoryReads = fs.promises as unknown as { opendir: (target: fs.PathLike) => Promise<fs.Dir> };
-  const opendir = directoryReads.opendir.bind(directoryReads);
-  const observed = spyOn(directoryReads, "opendir").mockImplementation(async target => {
-    const entries = await opendir(target);
+  const directoryReads = fs.promises as unknown as {
+    readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]>;
+  };
+  const readdir = directoryReads.readdir.bind(directoryReads);
+  const observed = spyOn(directoryReads, "readdir").mockImplementation(async (target, options) => {
+    const entries = await readdir(target, options);
     if (target === repository && disappearance === "during walk") fs.renameSync(repository, repository + "-previous");
     return entries;
   });

@@ -1,16 +1,26 @@
 import fs from "node:fs";
 import { statePath } from "@/lib/configDir";
 import { sweepMonotonicNow } from "@/lib/runtime/attemptTempDeadline";
+import { SWEEP_YIELD_RSS_BYTES } from "@/lib/maintenance/limits";
 
-type Deferral = "busy" | "memory";
+type Deferral = "busy" | "memory" | "backoff";
 
 export class SweepWalkDeferred extends Error {
-  constructor(readonly reason: Deferral) {
+  /** `walkMs` is how long the helper held the request before deferring it. */
+  constructor(readonly reason: Deferral, readonly walkMs?: number) {
     super(`cleanup walk deferred (${reason})`);
   }
 }
 
-export const WORKTREE_SWEEP_RSS_HIGH_WATER_BYTES = 224 * 1024 ** 2;
+/** The helper's tree grew past its memory cap and was ended. */
+export class SweepMemoryCapExceeded extends Error {
+  constructor(label: string, readonly rssBytes: number, capBytes: number) {
+    super(`${label} exceeded its ${Math.round(capBytes / 1024 ** 2)} MiB memory cap`);
+  }
+}
+/** The request ran past its deadline and its helper was ended. */
+export class SweepTimeCapExceeded extends Error {}
+
 const PRESSURE_SAMPLE_MS = 250;
 let pressureSample: { at: number; value: boolean } | undefined;
 
@@ -36,12 +46,16 @@ export function sweepMemoryPressured(read?: (file: string) => string, now = swee
 
 /** Within one admitted job, leave at the next safe checkpoint after pressure
  * starts. An already dispatched mutation keeps its own cleanup deadline. */
-export function sweepPressureCheckpoint(checkRss = false, read?: (file: string) => string, now = sweepMonotonicNow) {
-  let pressured = false;
+export function sweepPressureCheckpoint(checkRss = false, read?: (file: string) => string, now = sweepMonotonicNow,
+  rss = () => process.memoryUsage.rss()) {
+  let pressured = false, rssAt: number | undefined;
   return (at: number) => {
-    if (!pressured) {
-      pressured = sweepMemoryPressured(read, now === sweepMonotonicNow ? at : now())
-        || checkRss && process.memoryUsage.rss() >= WORKTREE_SWEEP_RSS_HIGH_WATER_BYTES;
+    if (!pressured) pressured = sweepMemoryPressured(read, now === sweepMonotonicNow ? at : now());
+    // A walk asks at every step; reading its own size costs microseconds each
+    // time, so it is sampled on the same interval as the machine's pressure.
+    if (!pressured && checkRss && (rssAt === undefined || at < rssAt || at - rssAt >= PRESSURE_SAMPLE_MS)) {
+      rssAt = at;
+      pressured = rss() >= SWEEP_YIELD_RSS_BYTES;
     }
     return pressured;
   };

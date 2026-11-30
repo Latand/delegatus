@@ -11,7 +11,8 @@ import { AttemptTempStore } from "@/lib/runtime/attemptTempRetention";
 import { finishedLane } from "@/lib/runtime/attemptTempRetention.testSupport";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { createCleanerJournal, cleanerJournalFile, diskCleanerStateFile } from "./diskJournal";
-import { runCleanerSweep } from "./diskSweep";
+import { ProcessOwnersUnreadable, runCleanerSweep } from "./diskSweep";
+import * as attemptTempFilesystem from "@/lib/runtime/attemptTempFilesystem";
 import { diskCleanerAllowed } from "./diskState";
 import { createTask } from "@/lib/tasks/commands";
 import { saveTasks } from "@/lib/tasks/store";
@@ -308,3 +309,60 @@ test.skipIf(process.platform !== "linux")("a bare Git evidence repository is pre
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+test.skipIf(process.platform !== "linux")("a slice that cannot read owners walks nothing, and one that loses them stops at that root", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "disk-cleaner-owners-"));
+  const saved = { state: process.env.LLV_STATE_DIR, port: process.env.PORT, cleaner: process.env.LLV_CLEANER };
+  process.env.LLV_STATE_DIR = path.join(root, "state"); delete process.env.PORT; delete process.env.LLV_CLEANER;
+  const now = Date.UTC(2031, 10, 23), closed = new Date(now - 5 * 3600_000).toISOString();
+  const id = createHash("sha256").update("cleaner owners fixture").digest("hex").slice(0, 36);
+  const measure = spyOn(attemptTempFilesystem, "measureAttemptAllocation");
+  try {
+    const repo = path.join(root, "repo");
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+    const lane = finishedLane(repo, closed);
+    lane.runs = [{ stageId: "build", attempts: [{
+      n: 1, state: "passed", launchId: "fixture-launch", effectiveRole: lane.stages[0]!.effectiveRole,
+      conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null, startedAt: closed, completedAt: closed,
+      input: null, activatedBy: null, output: null, verdict: null, error: null,
+    }] }];
+    savePipelines([lane]);
+    const directories = ["first", "second", "third"].map(name => statePath("scratch", `llv-stage-${name}`));
+    const store = new AttemptTempStore();
+    try {
+      for (const directory of directories) {
+        fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(directory, "payload"), "preserve");
+        store.register({ directory, pipelineId: lane.id, launchId: "fixture-launch", retainUntilClose: false, createdAt: now - 86400_000 });
+      }
+    } finally { store.close(); }
+    createCleanerJournal(id);
+    writeJsonDurably(diskCleanerStateFile(), { id, startedAt: now, project: lane.project, mode: "on", episode: null, before: [] });
+    const unreadable = () => { throw new ProcessOwnersUnreadable("process reference inventory contains unreadable owners"); };
+    let containers = 0;
+    const ports = (scan: NonNullable<Parameters<typeof runCleanerSweep>[1]>["scan"]) =>
+      ({ scan, now: () => now, containerReferences: async () => { containers++; return true; } });
+    for (const request of [{ id, class: "owners" }, { id, class: "attempt-temp", after: "" }, { id, class: "evidence" }] as const) {
+      expect(await runCleanerSweep(request, ports(unreadable))).toEqual({ kept: [], errors: 1, next: null, more: false, ownersUnreadable: true });
+    }
+    expect(measure).not.toHaveBeenCalled();
+    expect(containers).toBe(0);
+    expect(fs.readFileSync(cleanerJournalFile(id), "utf8")).toBe("");
+    // Readable at the start, unreadable at the first root's proof: the later roots are not walked.
+    const readable = { ownNamespace: "fixture", processes: [] };
+    const result = await runCleanerSweep({ id, class: "attempt-temp", after: "" },
+      ports(roots => roots.length > 1 ? unreadable() : readable));
+    expect(result).toMatchObject({ ownersUnreadable: true, next: null, more: false });
+    expect(result.errors).toBeGreaterThan(0);
+    expect(measure).toHaveBeenCalledTimes(1);
+    for (const directory of directories) expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("preserve");
+    expect(await runCleanerSweep({ id, class: "owners" }, ports(() => readable))).toEqual({ kept: [], errors: 0, next: null, more: false });
+  } finally {
+    measure.mockRestore();
+    closeAgentRegistryForTests();
+    for (const [key, value] of Object.entries({ LLV_STATE_DIR: saved.state, PORT: saved.port, LLV_CLEANER: saved.cleaner })) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);

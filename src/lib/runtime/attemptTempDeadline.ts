@@ -1,7 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
 
-// hrtime has the same monotonic origin in the parent and its helper.
+/** The wall clock a parent and its helper share. A deadline crosses between
+ * them as a reading of it, converted to each process's monotonic clock. */
+export const sweepWallClock = { now: () => Date.now() };
+/** This process's monotonic clock. Under Bun its origin is the process start,
+ * so a reading never crosses to another process. */
 export const sweepMonotonicNow = () => Number(process.hrtime.bigint()) / 1e6;
 export const ATTEMPT_TEMP_REPLY_MARGIN_MS = 1000;
 const tick = new AsyncLocalStorage<{ until: number; pause?: (now: number) => boolean }>();

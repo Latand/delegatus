@@ -85,11 +85,6 @@ const allExited = (pids: readonly (number | null)[] | undefined) => process.plat
 /** `/proc` entries describe processes; none of them is a working checkout. */
 const procCwd = (cwd: string) => { const resolved = path.resolve(cwd); return resolved === "/proc" || resolved.startsWith("/proc/"); };
 const LINK_HOP_LIMIT = 256;
-const ATTEMPT_TEMP_RSS_HIGH_WATER_BYTES = 224 * 1024 ** 2;
-/** Bound each active checkout snapshot well below the worker recycle threshold.
- * A small link count can still retain many megabytes when resolved targets are
- * long paths, so count the strings as they are accumulated as well as RSS. */
-export const REPOSITORY_ACTIVE_BYTES_LIMIT = 16 * 1024 ** 2;
 const segments = (file: string) => file.split(path.sep).filter(Boolean);
 
 /** Walks a path the way the kernel does, one component at a time, where the
@@ -144,27 +139,15 @@ function resolveObservedPhysicalPaths(candidate: string): string[] {
   return followLinkChain(target);
 }
 /** A link target under its lexical name and under each physical one. */
-const observedTargets = (targets: readonly string[]) =>
-  {
-    const observed: string[] = [];
-    const unique = new Set<string>();
-    let weight = 0;
-    const add = (target: string) => {
-      if (unique.has(target)) return;
-      weight += target.length * 2 + 32;
-      if (weight > REPOSITORY_ACTIVE_BYTES_LIMIT)
-        throw new AttemptTempBudgetDeferred("checkout resolved-target inventory exceeded its active memory bound");
-      unique.add(target); observed.push(target);
-    };
-    for (const target of targets) {
+const observedTargets = (targets: readonly string[]) => {
+  const observed = new Set<string>();
+  for (const target of targets) {
     checkAttemptTempDeadline();
-    if (process.memoryUsage.rss() >= ATTEMPT_TEMP_RSS_HIGH_WATER_BYTES)
-      throw new AttemptTempBudgetDeferred("checkout link inventory reached its RSS high-water mark");
-      add(path.resolve(target));
-      for (const physical of resolveObservedPhysicalPaths(target)) add(physical);
-    }
-    return observed;
-  };
+    observed.add(path.resolve(target));
+    for (const physical of resolveObservedPhysicalPaths(target)) observed.add(physical);
+  }
+  return [...observed];
+};
 
 /** A relative link target, joined to the link's directory without collapsing
  * `..` across a component that may itself be a link. Leading `..` inside the
@@ -198,11 +181,6 @@ const granuleRemainingMs = (stat: fs.Stats, now: number) => {
 
 /** Directory reads in flight at once during one checkout walk. */
 const REPOSITORY_WALK_CONCURRENCY = 8;
-// A single checkout can contain thousands of long symlink targets. Bound the
-// active snapshot independently from the cross-request cache; overflow stays
-// fail-closed and can be retried after the checkout changes.
-const REPOSITORY_LINK_LIMIT = 8192;
-const REPOSITORY_PENDING_DIRECTORY_LIMIT = 4096;
 
 /** How many times a caller that tolerates a changing directory reads or waits
  * on one before it accepts the newest listing. */
@@ -220,31 +198,19 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
   const rootStat = fs.lstatSync(directory);
   const rootDevice = rootStat.dev;
   const links: string[] = [], directories: RepositoryDirectoryVersion[] = [];
-  let activeBytes = 0;
-  const reserve = (value: string, overhead: number) => {
-    activeBytes += value.length * 2 + overhead;
-    if (activeBytes > REPOSITORY_ACTIVE_BYTES_LIMIT)
-      throw new AttemptTempBudgetDeferred("checkout link snapshot exceeded its active memory bound");
-  };
   const checkBudget = () => {
     checkAttemptTempDeadline();
-    if (process.memoryUsage.rss() >= ATTEMPT_TEMP_RSS_HIGH_WATER_BYTES)
-      throw new AttemptTempBudgetDeferred("checkout link inventory reached its RSS high-water mark");
     if (attemptTempRemaining(deadline - performance.now()) <= 0) throw new AttemptTempBudgetDeferred("checkout link inventory exceeded its time budget");
   };
   const readEntries = async (current: string) => {
     const remaining = attemptTempRemaining(deadline - performance.now());
     if (remaining <= 0) throw new AttemptTempBudgetDeferred("checkout link inventory exceeded its time budget");
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const opening = fs.promises.opendir(current);
     try {
       return await Promise.race([
-        opening,
+        fs.promises.readdir(current, { withFileTypes: true }),
         new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new AttemptTempBudgetDeferred("checkout link inventory exceeded its time budget")), remaining); }),
       ]);
-    } catch (error) {
-      void opening.then(directory => directory.close().catch(() => undefined), () => undefined);
-      throw error;
     } finally { if (timer) clearTimeout(timer); }
   };
   /** Reads one directory and returns the subdirectories still to read. */
@@ -258,7 +224,6 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
     let before = fs.lstatSync(current);
     const skipMount = () => {
       if (before.dev === rootDevice) return false;
-      reserve(current, 128);
       directories.push({ path: current, identity: `${before.dev}:${before.ino}`, mtimeMs: before.mtimeMs, ctimeMs: before.ctimeMs, mount: true });
       return true;
     };
@@ -289,46 +254,23 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
     for (let reads = 1; !sameVersion(before, after); reads++) {
       if (!tolerateChange) throw new AttemptTempBudgetDeferred("checkout changed during link inventory; retry next tick");
       // The directory is gone or no longer a directory: it holds no link.
-      if (!after?.isDirectory() || after.isSymbolicLink()) { await entries.close().catch(() => undefined); return []; }
+      if (!after?.isDirectory() || after.isSymbolicLink()) return [];
       if (reads >= TOLERATED_DIRECTORY_READS) break;
       before = after;
-      await entries.close().catch(() => undefined);
       entries = await readEntries(current);
       checkBudget();
       after = fs.lstatSync(current, { throwIfNoEntry: false });
     }
-    if (!after?.isDirectory() || after.isSymbolicLink()) {
-      await entries.close().catch(() => undefined);
-      if (current === directory || !tolerateChange) throw new AttemptTempBudgetDeferred("checkout changed during link inventory; retry next tick");
-      return [];
-    }
-    reserve(current, 128);
+    if (!after?.isDirectory() || after.isSymbolicLink()) return [];
     directories.push({ path: current, identity: `${after.dev}:${after.ino}`, mtimeMs: after.mtimeMs, ctimeMs: after.ctimeMs });
     // The budget is read once per directory (above), not once per entry: a
     // dependency tree holds millions of plain files, and reading the clock for
     // each of them made a walk thirty times slower than the listing it performs.
-    return consumeEntries(current, entries);
-  };
-  const consumeEntries = async (current: string, entries: fs.Dir): Promise<string[]> => {
     const subdirectories: string[] = [];
-    let read = 0;
-    try {
-      for await (const entry of entries) {
-        if (++read % 256 === 0) checkBudget();
-        if (entry.isSymbolicLink()) {
-          if (links.length >= REPOSITORY_LINK_LIMIT) throw new AttemptTempBudgetDeferred("checkout link inventory exceeded its active memory bound");
-          const link = path.join(current, entry.name);
-          reserve(link, 32);
-          links.push(link);
-        } else if (entry.isDirectory() && entry.name !== ".git") {
-          if (directories.length + subdirectories.length >= REPOSITORY_PENDING_DIRECTORY_LIMIT)
-            throw new AttemptTempBudgetDeferred("checkout directory inventory exceeded its active memory bound");
-          const child = path.join(current, entry.name);
-          reserve(child, 32);
-          subdirectories.push(child);
-        }
-      }
-    } finally { await entries.close().catch(() => undefined); }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) links.push(path.join(current, entry.name));
+      else if (entry.isDirectory() && entry.name !== ".git") subdirectories.push(path.join(current, entry.name));
+    }
     return subdirectories;
   };
   // Directory reads overlap on the thread pool; a large checkout is one walk
@@ -363,20 +305,15 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
 async function repositoryLinkTargets(repository: string, timeout?: number, tolerateChange = false): Promise<RepositoryLinkSnapshot> {
   const deadline = performance.now() + attemptTempRemaining(timeout ?? 15_000);
   const inventory = await repositoryLinks(repository, timeout, tolerateChange), lexicalTargets: string[] = [];
+  // Repeated dependency links commonly point at one shared cache target. Their
+  // proof is identical, so each target is kept once.
   const uniqueTargets = new Set<string>();
-  let lexicalBytes = 0;
   for (const link of inventory.links) {
     checkAttemptTempDeadline();
     let target: string;
     try { target = uncollapsedLinkTarget(repository, link, fs.readlinkSync(link)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-    // Repeated dependency links commonly point at one shared cache target.
-    // Their proof is identical, so retain one target and keep the active
-    // snapshot bounded by distinct destinations instead of raw link count.
     if (!uniqueTargets.has(target)) {
-      lexicalBytes += target.length * 2 + 32;
-      if (lexicalBytes > REPOSITORY_ACTIVE_BYTES_LIMIT)
-        throw new AttemptTempBudgetDeferred("checkout lexical-target inventory exceeded its active memory bound");
       uniqueTargets.add(target);
       lexicalTargets.push(target);
     }

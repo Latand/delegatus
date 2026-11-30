@@ -1,4 +1,4 @@
-import { withAttemptTempDeadline, sweepMonotonicNow } from "./runtime/attemptTempDeadline";
+import { withAttemptTempDeadline, sweepMonotonicNow, sweepWallClock } from "./runtime/attemptTempDeadline";
 import { runTempSweepInHelper, scanProcesses } from "./tempSweep";
 import { runAttemptTempSweep } from "./runtime/attemptTempProduction";
 import { runApprovedAttemptTempSweep } from "./runtime/attemptTempApproved";
@@ -10,6 +10,8 @@ import { createInterface } from "node:readline";
 import { statePath } from "./configDir";
 import { waitForStateLock } from "./state/lockWait";
 import { SweepWalkDeferred, sweepPressureCheckpoint, withSweepWalk } from "./pipelines/sweepWalkAdmission";
+import { acquireSweepWorkerLease, sweepWorkerLeaseWanted } from "./pipelines/sweepWorkerLease";
+import { SWEEP_RECYCLE_RSS_BYTES } from "./maintenance/limits";
 import { WorktreeSweepDiscovery } from "./pipelines/worktreeSweepDiscovery";
 import { WorktreeSweepCache } from "./pipelines/worktreeSweepCache";
 import { productionWorktreeSweepPorts, runWorktreeSweep } from "./pipelines/worktreeSweep";
@@ -19,16 +21,34 @@ import type { SweepRequest } from "./pipelines/worktreeSweepWorker";
 console.log = (...args) => console.error(...args);
 console.info = (...args) => console.error(...args);
 console.debug = (...args) => console.error(...args);
+/** A walk's claim waits this long for another holder to hand over. */
+const LEASE_WAIT_MS = 30_000;
 let cache: WorktreeSweepCache | undefined;
 let discovery: WorktreeSweepDiscovery | undefined;
+let lease: (() => void) | undefined;
 const lines = createInterface({ input: process.stdin });
+/** Replace this helper above its memory mark, or when another claims the lease. */
+const recycle = () => process.memoryUsage.rss() >= SWEEP_RECYCLE_RSS_BYTES || sweepWorkerLeaseWanted() ? { recycle: true } : {};
 const reply = (report: unknown) => {
-  process.stdout.write(JSON.stringify({ report, ...(process.memoryUsage.rss() >= 224 * 1024 ** 2 ? { recycle: true } : {}) }) + "\n");
+  process.stdout.write(JSON.stringify({ report, ...recycle() }) + "\n");
 };
 for await (const line of lines) {
   try {
     if (line.length > 8192) throw new Error("worktree sweep request exceeded its bound");
-    const request = JSON.parse(line) as SweepRequest & { deadline: number };
+    const request = JSON.parse(line) as SweepRequest & { deadlineAt: number; deadline: number };
+    // Each process has its own monotonic origin: the parent's deadline arrives on
+    // the shared wall clock and is converted to this process's clock on receipt.
+    request.deadline = sweepMonotonicNow() + (request.deadlineAt - sweepWallClock.now());
+    if (!lease) {
+      // One sweep worker per install: this process holds the lease until it exits.
+      const wait = request.kind === "disk-pressure" || request.kind === "memory" ? 2_000
+        : Math.min(LEASE_WAIT_MS, (Number.isFinite(request.deadline) ? request.deadline - sweepMonotonicNow() : 0) - 5_000);
+      lease = await acquireSweepWorkerLease(wait) ?? undefined;
+      if (!lease) {
+        process.stdout.write(JSON.stringify({ deferred: "busy", recycle: true }) + "\n");
+        continue;
+      }
+    }
     if (request.kind === "disk-pressure") {
       reply(await readDiskPressureInHelper({ probeOnly: true }));
       continue;
@@ -40,15 +60,14 @@ for await (const line of lines) {
     }
     if (!Number.isFinite(request.deadline)) throw new Error("invalid sweep request deadline");
     const report = await withSweepWalk(request.deadline, () => {
-      const pause = sweepPressureCheckpoint(request.kind === "worktrees");
+      const pause = sweepPressureCheckpoint(true);
       if (pause(sweepMonotonicNow())) throw new SweepWalkDeferred("memory");
       return withAttemptTempDeadline(request.deadline, () => runSweep(request, () => pause(sweepMonotonicNow())), pause);
     });
     reply(report);
   } catch (error) {
-    const recycle = process.memoryUsage.rss() >= 224 * 1024 ** 2 ? { recycle: true } : {};
-    const response = error instanceof SweepWalkDeferred ? { deferred: error.reason, ...recycle }
-      : { error: error instanceof Error ? error.message : String(error), ...recycle };
+    const response = error instanceof SweepWalkDeferred ? { deferred: error.reason, ...recycle() }
+      : { error: error instanceof Error ? error.message : String(error), ...recycle() };
     process.stdout.write(JSON.stringify(response) + "\n");
   }
 }

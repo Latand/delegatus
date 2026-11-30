@@ -928,6 +928,8 @@ export interface ResourcesPayload {
   tempSweep?: ReturnType<typeof import("./tempSweep").tempSweepStatus>;
   /** Files-response result cleanup: removed and kept counts with bytes. */
   filesResponseSweep?: ReturnType<typeof import("./scanner/filesResponseResults").filesResponseSweepStatus>;
+  /** Delegatus's background maintenance: running processes and last results. */
+  background?: import("./maintenance/types").BackgroundWork;
   system: ResourcesSystem | null;
   sessions: ResourceSession[];
   /** When the session table was captured. The system block carries its own

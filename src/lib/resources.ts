@@ -39,6 +39,7 @@ import { recordHelperGroup } from "@/lib/helperLease";
 import { fsyncPath } from "@/lib/state/durableJson";
 
 import { RESOURCE_STRUCTURED_HOST_LIMIT, type FileEntry, type ResourceSession, type ResourcesPayload, type ResourcesViewer } from "./types";
+import type { BackgroundWork } from "./maintenance/types";
 
 /**
  * System memory pressure + per-agent-session memory attribution, the data
@@ -166,13 +167,24 @@ export function parseResourcesFixture(raw: string): ResourcesPayload {
   if (candidate.viewer !== undefined && candidate.viewer !== null && !validResourceViewer(candidate.viewer)) {
     throw new Error("invalid resources fixture: viewer must be a Delegatus process section");
   }
+  if (candidate.background !== undefined && !validBackgroundWork(candidate.background)) {
+    throw new Error("invalid resources fixture: background must be a background work report");
+  }
   return {
     system: system ?? null,
     sessions: candidate.sessions,
     ...(sessionsCapturedAt !== undefined ? { sessionsCapturedAt } : {}),
     ...(candidate.sessionsStale !== undefined ? { sessionsStale: candidate.sessionsStale } : {}),
     ...(candidate.viewer !== undefined ? { viewer: candidate.viewer } : {}),
+    ...(candidate.background !== undefined ? { background: candidate.background } : {}),
   };
+}
+
+function validBackgroundWork(value: unknown): value is BackgroundWork {
+  return record(value) && ["on", "dry-run", "off", "forced-off"].includes(value.cleaner as string) && Array.isArray(value.workers)
+    && value.workers.every((worker) => record(worker) && typeof worker.id === "string" && typeof worker.running === "boolean"
+      && (worker.cpuPercent === null || finiteNonNegative(worker.cpuPercent)) && (worker.rssBytes === null || finiteNonNegative(worker.rssBytes))
+      && Array.isArray(worker.passes) && Array.isArray(worker.waiting));
 }
 
 function validResourceViewer(value: unknown): value is ResourcesViewer {
@@ -2738,6 +2750,25 @@ async function withViewerSection(read: ResourcesRead, deadline?: number): Promis
   return { ...read, payload: { ...read.payload, viewer, viewerUnavailable: unavailable } };
 }
 
+/** Only the Viewer started these processes, so only it reports them. A failed
+    reading leaves the section out. */
+async function readViewerBackgroundWork(): Promise<BackgroundWork | null> {
+  if (stateOwner() !== "viewer") return null;
+  try {
+    const [{ readBackgroundWork }, { diskCleanerEnvironment, diskCleanerMode }] = await Promise.all([
+      import("@/lib/maintenance/workers"), import("@/lib/cleaner/mode"),
+    ]);
+    const { operatorDiskCleanerEnabled } = await import("@/lib/operator/settings");
+    const enabled = operatorDiskCleanerEnabled();
+    const mode = diskCleanerMode(process.env, enabled);
+    const cleaner = diskCleanerEnvironment(process.env) === "off" ? "forced-off" : !enabled ? "off" : mode ?? "forced-off";
+    return await readBackgroundWork({ cleaner });
+  } catch (error) {
+    console.error(`[resources] background work unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
+
 export async function readResourcesWithDiagnostic(fresh = false, options: ResourcesReadOptions = {}): Promise<ResourcesRead> {
   const fixturePath = process.env.LLV_RESOURCES_FIXTURE;
   if (fixturePath) {
@@ -2772,6 +2803,7 @@ export async function readResourcesWithDiagnostic(fresh = false, options: Resour
   );
   const { currentMemoryPressure } = await import("@/lib/state/memoryPressure");
   const memoryPressure = currentMemoryPressure();
+  const background = await readViewerBackgroundWork();
   return {
     ...read,
     payload: {
@@ -2779,6 +2811,7 @@ export async function readResourcesWithDiagnostic(fresh = false, options: Resour
       agentState: readAgentStateMetrics(agentRegistry()),
       diskPressure: pressure,
       ...(memoryPressure ? { memoryPressure } : {}),
+      ...(background ? { background } : {}),
       worktreeSweep: worktreeSweepStatus(),
       tempSweep: tempSweepStatus(),
       releaseRetention: releaseRetentionStatus(),

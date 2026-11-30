@@ -3,15 +3,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { WorktreeSweepWorker, stopWorktreeSweepWorker } from "./worktreeSweepWorker";
+import { attemptTempTally, scheduledSweep, stopWorktreeSweepWorker, worktreePassTally, WorktreeSweepWorker } from "./worktreeSweepWorker";
 import { SWEEP_CACHE_TREES } from "./worktreeSweepCache";
 import { runWorktreeSweep } from "./worktreeSweep";
 import { readWorktreePage } from "./worktreeDrilldown";
-import { sweepMemoryPressured, sweepPressureCheckpoint, WORKTREE_SWEEP_RSS_HIGH_WATER_BYTES } from "./sweepWalkAdmission";
+import { SweepMemoryCapExceeded, sweepMemoryPressured, sweepPressureCheckpoint, SweepTimeCapExceeded, SweepWalkDeferred } from "./sweepWalkAdmission";
+import { SWEEP_YIELD_RSS_BYTES } from "../maintenance/limits";
+import { passState, resetPassLedgerForTests } from "../maintenance/passLedger";
 
 const roots: string[] = [];
 const workers: WorktreeSweepWorker[] = [];
 const previous = process.env.SWEEP_TEST_ROOT;
+const shared = globalThis as typeof globalThis & { __delegatusWorktreeSweepWorker?: WorktreeSweepWorker };
 afterEach(async () => {
   for (const worker of workers.splice(0)) await worker.close();
   await stopWorktreeSweepWorker();
@@ -105,6 +108,26 @@ function productionFixture() {
   return { root, env, command: [process.execPath, "--preload", preload, entry] };
 }
 
+/** The production entry with a healthy memory reading, so the operator's own
+ * pressure never decides a test. It stands in for the Viewer's shared worker. */
+function healthyProductionWorker(timeoutMs = 20_000) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-healthy-")); roots.push(root);
+  const preload = path.join(root, "healthy.ts");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    const read = fs.readFileSync;
+    fs.readFileSync = function(file, ...args) {
+      if (file === "/proc/meminfo") return "MemTotal: 32768000 kB\\nMemAvailable: 16384000 kB\\nSwapTotal: 0 kB\\nSwapFree: 0 kB\\n";
+      if (file === "/proc/pressure/memory") return "some avg10=0.00\\nfull avg10=0.00\\n";
+      return read.call(this, file, ...args);
+    };
+  `);
+  const worker = new WorktreeSweepWorker({ executable: process.execPath, entry: "--preload",
+    args: [preload, path.join(import.meta.dir, "../worktreeSweep.worker.ts")] }, timeoutMs);
+  workers.push(worker);
+  return shared.__delegatusWorktreeSweepWorker = worker;
+}
+
 async function waitForFile(file: string) {
   const deadline = Date.now() + 10_000;
   while (!fs.existsSync(file) && Date.now() < deadline) await Bun.sleep(5);
@@ -144,7 +167,7 @@ test.skipIf(process.platform !== "linux")("healthy proc pressure reads are share
 });
 
 test("an admitted worktree checks its RSS high-water mark at the next traversal checkpoint", () => {
-  const rss = spyOn(process.memoryUsage, "rss").mockReturnValue(WORKTREE_SWEEP_RSS_HIGH_WATER_BYTES);
+  const rss = spyOn(process.memoryUsage, "rss").mockReturnValue(SWEEP_YIELD_RSS_BYTES);
   try {
     const checkpoint = sweepPressureCheckpoint(true, file => file.endsWith("meminfo")
       ? "MemTotal: 32768000 kB\nMemAvailable: 12000000 kB\n"
@@ -152,6 +175,19 @@ test("an admitted worktree checks its RSS high-water mark at the next traversal 
     expect(checkpoint(0)).toBeTrue();
     expect(rss).toHaveBeenCalledTimes(1);
   } finally { rss.mockRestore(); }
+});
+
+test("a walk reads its own size once per pressure interval and still yields at the mark", () => {
+  let resident = SWEEP_YIELD_RSS_BYTES - 1, reads = 0;
+  const checkpoint = sweepPressureCheckpoint(true, file => file.endsWith("meminfo")
+    ? "MemTotal: 32768000 kB\nMemAvailable: 12000000 kB\n" : "some avg10=0\nfull avg10=0\n",
+  sweepMonotonicNow, () => { reads++; return resident; });
+  for (let step = 0; step < 10_000; step++) expect(checkpoint(1_000 + step / 100)).toBeFalse();
+  expect(reads).toBe(1);
+  resident = SWEEP_YIELD_RSS_BYTES;
+  expect(checkpoint(1_249)).toBeFalse();
+  expect(checkpoint(1_250)).toBeTrue();
+  expect(reads).toBe(2);
 });
 
 test.skipIf(process.platform !== "linux")("production helper serializes walks across processes while volume reads stay available", async () => {
@@ -185,7 +221,7 @@ test.skipIf(process.platform !== "linux")("production helper serializes walks ac
   const output = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
   let pending = "";
   const query = async (kind: string) => {
-    child.stdin.write(JSON.stringify({ kind, deadline: sweepMonotonicNow() + 10_000 }) + "\n");
+    child.stdin.write(JSON.stringify({ kind, deadlineAt: Date.now() + 10_000 }) + "\n");
     while (!pending.includes("\n")) {
       const chunk = await output.read();
       if (chunk.done) throw new Error(await childError);
@@ -244,7 +280,7 @@ test("production helper returns attempt reports and survives its own abandoned l
 test("a helper at its RSS threshold is replaced before the next attempt request", async () => {
   const { root, env, command } = productionFixture();
   const saved = { ...process.env };
-  const settings = { ...env, SWEEP_FIXTURE_RSS_MIB: "257" };
+  const settings = { ...env, SWEEP_FIXTURE_RSS_MIB: "321" };
   Object.assign(process.env, settings);
   const worker = new WorktreeSweepWorker({ executable: command[0], entry: command[1], args: command.slice(2) }, 20_000);
   try {
@@ -263,7 +299,7 @@ test("a helper at its RSS threshold is replaced before the next attempt request"
 test("a helper deferred at the RSS guard is recycled before the next continuation request", async () => {
   const { root, env, command } = productionFixture();
   const saved = { ...process.env };
-  const settings = { ...env, SWEEP_FIXTURE_RSS_MIB: "230" };
+  const settings = { ...env, SWEEP_FIXTURE_RSS_MIB: "650" };
   Object.assign(process.env, settings);
   const worker = new WorktreeSweepWorker({ executable: command[0]!, entry: command[1]!, args: command.slice(2) }, 20_000);
   workers.push(worker);
@@ -288,7 +324,7 @@ test("production maintenance keeps Docker dry and all ledger writes inside its f
   });
   const stdout = new Response(child.stdout).text(), stderr = new Response(child.stderr).text();
   try {
-    child.stdin.write(JSON.stringify({ kind: "maintenance", deadline: sweepMonotonicNow() + 20000 }) + "\n"); child.stdin.end();
+    child.stdin.write(JSON.stringify({ kind: "maintenance", deadlineAt: Date.now() + 20000 }) + "\n"); child.stdin.end();
     expect(await child.exited, await stderr).toBe(0);
     const frames = (await stdout).trim().split("\n").map(line => JSON.parse(line));
     expect(frames).toHaveLength(1);
@@ -303,7 +339,7 @@ test("production helper takeover of a killed helper lease emits only reply frame
   const { root, env, command } = productionFixture();
   const holder = Bun.spawn(command, { env: { ...env, SWEEP_LEASE_CONTROL: "hold" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   try {
-    holder.stdin.write(JSON.stringify({ kind: "attempt-temp", deadline: sweepMonotonicNow() + 20000 }) + "\n");
+    holder.stdin.write(JSON.stringify({ kind: "attempt-temp", deadlineAt: Date.now() + 20000 }) + "\n");
     await waitForFile(path.join(root, "held"));
     expect(Number(fs.readFileSync(path.join(root, "held"), "utf8"))).toBe(holder.pid);
     holder.kill("SIGKILL");
@@ -313,7 +349,7 @@ test("production helper takeover of a killed helper lease emits only reply frame
     const stdout = new Response(successor.stdout).text();
     const stderr = new Response(successor.stderr).text();
     try {
-      successor.stdin.write((JSON.stringify({ kind: "attempt-temp", deadline: sweepMonotonicNow() + 20000 }) + "\n").repeat(2));
+      successor.stdin.write((JSON.stringify({ kind: "attempt-temp", deadlineAt: Date.now() + 20000 }) + "\n").repeat(2));
       successor.stdin.end();
       expect(await successor.exited).toBe(0);
       const frames = (await stdout).trim().split("\n").map(line => JSON.parse(line));
@@ -373,6 +409,7 @@ for (const flag of ["--malformed", "--wrong-kind", "--exit", "--oversize", "--ha
 },20_000);
 
 test("production entry runs off thread against isolated empty state", async () => {
+  healthyProductionWorker();
   const report = await runWorktreeSweep({ LLV_WORKTREE_SWEEP: "dry-run" });
   expect(report?.errors).toEqual([]);
   expect(report?.removed).toEqual([]);
@@ -386,7 +423,7 @@ test("a drilldown publication failure still returns the production report and pe
   fs.mkdirSync(target);
   const marker = path.join(target, "keep");
   fs.writeFileSync(marker, "owned test obstruction");
-  const worker = new WorktreeSweepWorker(); workers.push(worker);
+  const worker = healthyProductionWorker();
   try {
     const report = await worker.run("dry-run");
     expect(report).not.toBeNull();
@@ -415,45 +452,49 @@ test("a restored full cache admits a new root within its persistent bound across
 },30_000);
 
 
-test("temp serializes with worktrees while disk observations coalesce on their own lease", async () => {
+test("temp serializes with worktrees and disk observations coalesce in the same helper", async () => {
   const { root, worker } = fixture();
-  const worktrees = worker.run("dry-run");
-  const temp = worker.temp();
-  expect(worker.temp()).toBe(temp);
-  const disk = worker.diskPressure();
-  expect(worker.diskPressure()).toBe(disk);
-  expect((await worktrees).errors).toEqual([]);
-  expect((await temp)?.removed).toEqual([]);
-  expect((await disk).volumes.length).toBeGreaterThan(0);
-  expect(fs.readFileSync(path.join(root, "requests"), "utf8").trim().split("\n").sort()).toEqual(["disk-pressure", "temp"]);
-  expect(await worker.temp({ NODE_ENV: "test", LLV_TEMP_SWEEP: "off" })).toBeNull();
-  await worker.close();
-  expect((await launch().diskPressure()).volumes.length).toBeGreaterThan(0);
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-state-")); roots.push(state);
+  const priorState = process.env.LLV_STATE_DIR; process.env.LLV_STATE_DIR = state;
+  try {
+    const worktrees = worker.run("dry-run");
+    const temp = worker.temp();
+    expect(worker.temp()).toBe(temp);
+    const disk = worker.diskPressure();
+    expect(worker.diskPressure()).toBe(disk);
+    expect((await worktrees).errors).toEqual([]);
+    expect((await temp)?.removed).toEqual([]);
+    expect((await disk).volumes.length).toBeGreaterThan(0);
+    // The queued reading goes ahead of the queued walk.
+    expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("disk-pressure\ntemp\n");
+    expect(new Set(fs.readFileSync(path.join(root, "served-pids"), "utf8").trim().split("\n")).size).toBe(1);
+    expect(await worker.temp({ NODE_ENV: "test", LLV_TEMP_SWEEP: "off" })).toBeNull();
+    await worker.close();
+    expect((await launch().diskPressure()).volumes.length).toBeGreaterThan(0);
+  } finally { if (priorState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = priorState; }
 }, 30_000);
 
+/** Resolves once the held fixture request reports its pid. */
+function held(root: string, name = "busy-pid") {
+  return new Promise<void>((resolve, reject) => {
+    const watcher = fs.watch(root, (_event, file) => {
+      if (String(file) === name) { clearTimeout(timer); watcher.close(); resolve(); }
+    });
+    const timer = setTimeout(() => { watcher.close(); reject(new Error("fixture did not acknowledge hold")); }, 10_000);
+    if (fs.existsSync(path.join(root, name))) { clearTimeout(timer); watcher.close(); resolve(); }
+  });
+}
+const served = (root: string) => new Set(fs.readFileSync(path.join(root, "served-pids"), "utf8").trim().split("\n"));
 
-test("fresh disk pressure returns while a worktree sweep holds the leased helper", async () => {
+test("while a walk holds the one helper, readings answer from the last one and walks queue behind it", async () => {
   const { root, worker } = fixture("--hold-worktree", 10_000);
-  const shared = globalThis as typeof globalThis & { __delegatusWorktreeSweepWorker?: WorktreeSweepWorker };
   shared.__delegatusWorktreeSweepWorker = worker;
   const { readDiskPressure } = await import("../state/diskPressure");
   const initial = await readDiskPressure();
-  const readyPath = path.join(root, "busy-pid");
-  const ready = new Promise<void>((resolve, reject) => {
-    const watcher = fs.watch(root, (_event, file) => {
-      if (String(file) !== path.basename(readyPath)) return;
-      clearTimeout(timer);
-      watcher.close();
-      resolve();
-    });
-    const timer = setTimeout(() => {
-      watcher.close();
-      reject(new Error("worktree sweep did not acknowledge the hold"));
-    }, 5_000);
-  });
   const sweep = worker.run("on");
+  const attempt = worker.attemptTemp();
   try {
-    await ready;
+    await held(root);
     const readDir = fs.readdirSync;
     let processScans = 0;
     const scan = spyOn(fs, "readdirSync").mockImplementation(((directory: fs.PathLike, ...args: unknown[]) => {
@@ -461,63 +502,45 @@ test("fresh disk pressure returns while a worktree sweep holds the leased helper
       return Reflect.apply(readDir, fs, [directory, ...args]);
     }) as typeof readDir);
     const probe = spyOn(fs, "statfsSync").mockImplementation(() => { throw new Error("volume probe on caller"); });
+    const base = Date.parse(initial.at), clock = spyOn(Date, "now");
     try {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const bounded = await Promise.race([
-        readDiskPressure().then(report => ({ report })),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("fresh disk read waited behind sweep")), 1_000); }),
-      ]).finally(() => { if (timer) clearTimeout(timer); });
-      expect(bounded.report.at).toBe(initial.at);
-      expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("disk-pressure\n");
+      // Fresh, then older than the 30 s cache: both are the last reading, with its own time.
+      for (const age of [0, 95_000]) {
+        clock.mockImplementation(() => base + age);
+        expect((await worker.diskPressure()).at).toBe(initial.at);
+      }
+      // A memory reading says nothing once it is a minute old.
+      expect(await worker.memory()).toBeNull();
       expect(probe).not.toHaveBeenCalled();
       expect(processScans).toBe(0);
-    } finally { scan.mockRestore(); probe.mockRestore(); }
-  } finally {
-    fs.writeFileSync(path.join(root, "release-worktree"), "release");
-  }
+    } finally { clock.mockRestore(); scan.mockRestore(); probe.mockRestore(); }
+    expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("disk-pressure\n");
+  } finally { fs.writeFileSync(path.join(root, "release-worktree"), "release"); }
   expect((await sweep).errors).toEqual([]);
-  expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("disk-pressure\n");
+  expect(await attempt).toMatchObject({ checked: 0, removed: 0 });
+  expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("disk-pressure\nattempt-temp\n");
+  expect(served(root).size).toBe(1);
 }, 20_000);
 
-
-test("disk-pressure cache misses observe independently of a held sweep", async () => {
+test("a first disk reading behind a walk uses the stored report instead of waiting", async () => {
   const { root, worker } = fixture("--hold-worktree", 10_000);
-  const shared = globalThis as typeof globalThis & { __delegatusWorktreeSweepWorker?: WorktreeSweepWorker };
-  shared.__delegatusWorktreeSweepWorker = worker;
-  const { readDiskPressure } = await import("../state/diskPressure");
-  const ready = new Promise<void>((resolve, reject) => {
-    const watcher = fs.watch(root, (_event, file) => {
-      if (String(file) !== "busy-pid") return;
-      clearTimeout(timer);
-      watcher.close();
-      resolve();
-    });
-    const timer = setTimeout(() => {
-      watcher.close();
-      reject(new Error("worktree sweep did not acknowledge the hold"));
-    }, 5_000);
-  });
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-state-")); roots.push(state);
+  const priorState = process.env.LLV_STATE_DIR; process.env.LLV_STATE_DIR = state;
+  const stored = { at: "2026-11-30T10:00:00.000Z", episode: null, volumes: [], consumers: [], warningBytes: 0, criticalBytes: 0 };
+  fs.writeFileSync(path.join(state, "disk-pressure-report.json"), JSON.stringify(stored));
   const sweep = worker.run("on");
   try {
-    await ready;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const result = await Promise.race([
-      readDiskPressure().then(
-        report => ({ report }),
-        error => ({ error }),
-      ),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("disk cache miss waited behind sweep")), 1_000); }),
-    ]).finally(() => { if (timer) clearTimeout(timer); });
-    expect("report" in result && result.report.volumes.length).toBeGreaterThan(0);
-    expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("disk-pressure\n");
+    await held(root);
+    expect(await worker.diskPressure()).toEqual(stored);
+    expect(fs.existsSync(path.join(root, "requests"))).toBeFalse();
   } finally {
     fs.writeFileSync(path.join(root, "release-worktree"), "release");
+    await sweep;
+    if (priorState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = priorState;
   }
-  expect((await sweep).errors).toEqual([]);
-  expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("disk-pressure\n");
 }, 20_000);
 
-test("memory readings coalesce on the disk reader's lease while a worktree sweep runs apart", async () => {
+test("memory readings coalesce in the helper that serves disk readings", async () => {
   const { root, worker } = fixture();
   const first = worker.memory();
   expect(worker.memory()).toBe(first);
@@ -525,10 +548,11 @@ test("memory readings coalesce on the disk reader's lease while a worktree sweep
   expect(await first).toEqual({ ram: { usedBytes: 1, totalBytes: 2 }, swap: { usedBytes: 0, totalBytes: 0 }, tmp: null });
   expect((await disk).volumes.length).toBeGreaterThan(0);
   expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("memory\ndisk-pressure\n");
+  expect(served(root).size).toBe(1);
 }, 30_000);
 
 for (const kind of ["temp", "disk-pressure", "memory"] as const) {
-  for (const flag of ["--malformed", "--wrong-kind", "--exit", "--oversize", "--hang"]) test(`${kind} refuses ${flag} under the shared lease`, async () => {
+  for (const flag of ["--malformed", "--wrong-kind", "--exit", "--oversize", "--hang"]) test(`${kind} refuses ${flag} in the one helper`, async () => {
     const { root, worker } = fixture(flag, 2_000);
     await worker.run("dry-run");
     await expect(kind === "temp" ? worker.temp() : kind === "memory" ? worker.memory() : worker.diskPressure()).rejects.toThrow();
@@ -540,27 +564,27 @@ for (const kind of ["temp", "disk-pressure", "memory"] as const) {
 
 test("stop cancels queued temp and disk jobs without starting a replacement helper", async () => {
   const { root, worker } = fixture("--hang", 2_000);
-  await worker.run("dry-run");
-  const ready = new Promise<void>((resolve, reject) => {
-    const watcher = fs.watch(root, (_event, file) => {
-      if (String(file) !== "busy-pid") return;
-      clearTimeout(timer); watcher.close(); resolve();
-    });
-    const timer = setTimeout(() => { watcher.close(); reject(new Error("worker did not enter the busy fixture")); }, 10_000);
-  });
-  const active = worker.run("on");
-  const activeResult = Promise.allSettled([active]);
-  await ready;
-  const temp = worker.temp();
-  const disk = worker.diskPressure();
-  const results = Promise.allSettled([temp, disk]);
-  await worker.close();
-  expect((await activeResult)[0].status).toBe("rejected");
-  expect((await results).every(result => result.status === "rejected")).toBe(true);
-  expect(fs.existsSync(path.join(root, "requests"))).toBe(false);
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-state-")); roots.push(state);
+  const priorState = process.env.LLV_STATE_DIR; process.env.LLV_STATE_DIR = state;
+  try {
+    await worker.run("dry-run");
+    const ready = held(root);
+    const active = worker.run("on");
+    const activeResult = Promise.allSettled([active]);
+    await ready;
+    const temp = worker.temp();
+    const disk = worker.diskPressure();
+    const results = Promise.allSettled([temp, disk]);
+    await worker.close();
+    expect((await activeResult)[0].status).toBe("rejected");
+    expect((await results).every(result => result.status === "rejected")).toBe(true);
+    expect(fs.existsSync(path.join(root, "requests"))).toBe(false);
+    expect(served(root).size).toBe(1);
+  } finally { if (priorState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = priorState; }
 }, 20_000);
 
 test("production readers never scan processes or probe volumes on the calling loop", async () => {
+  healthyProductionWorker();
   const { runTempSweep } = await import("../tempSweep");
   const { readDiskPressure } = await import("../state/diskPressure");
   const read = fs.readdirSync;
@@ -607,30 +631,13 @@ test("attempt retirement coalesces through the owned worker", async () => {
 });
 
 test("temporary data maintenance coalesces and carries its deadline through the owned worker", async () => {
-  const { root, worker } = fixture(); const before = sweepMonotonicNow(), request = worker.maintenance();
+  const { root, worker } = fixture(); const before = Date.now(), request = worker.maintenance();
   expect(worker.maintenance()).toBe(request); expect(await request).toMatchObject({ checked: 0, removed: 0 });
-  expect(Number(fs.readFileSync(path.join(root, "maintenance-deadline"), "utf8"))).toBeGreaterThan(before);
+  const deadlineAt = Number(fs.readFileSync(path.join(root, "maintenance-deadline"), "utf8"));
+  expect(deadlineAt).toBeGreaterThan(before);
+  expect(deadlineAt).toBeLessThanOrEqual(Date.now() + 10_000);
   expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("maintenance\n");
 });
-
-test("an attempt tick finishes on its own lease while a worktree pass remains held", async () => {
-  const { root, worker } = fixture("--hold-worktree", 10_000);
-  await worker.run("dry-run");
-  const ready = new Promise<void>((resolve, reject) => {
-    const watcher = fs.watch(root, (_event, file) => {
-      if (String(file) === "busy-pid") { clearTimeout(timer); watcher.close(); resolve(); }
-    });
-    const timer = setTimeout(() => { watcher.close(); reject(new Error("fixture did not acknowledge hold")); }, 5_000);
-  });
-  const worktree = worker.run("on");
-  await ready;
-  try {
-    expect(await worker.attemptTemp()).toMatchObject({ checked: 0, removed: 0 });
-    expect(fs.existsSync(path.join(root, "release-worktree"))).toBeFalse();
-    expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("attempt-temp\n");
-  } finally { fs.writeFileSync(path.join(root, "release-worktree"), "release"); await worktree; }
-  expect(await worker.attemptTemp()).toMatchObject({ checked: 0, removed: 0 });
-}, 20_000);
 
 for (const flag of ["--malformed", "--wrong-kind", "--exit", "--oversize", "--hang"]) test(`attempt retirement refuses ${flag} and reaps its helper`, async () => {
   const { worker } = fixture(flag, 2000);
@@ -639,27 +646,200 @@ for (const flag of ["--malformed", "--wrong-kind", "--exit", "--oversize", "--ha
   expect((await worker.run("dry-run"))!.errors).toEqual([]);
 }, 20000);
 
-test("a stale disk reading refreshes independently while an attempt tick is held", async () => {
+test("a queued attempt tick runs after the held pass in the same helper", async () => {
+  const { root, worker } = fixture("--hold-worktree", 10_000);
+  await worker.run("dry-run");
+  const ready = held(root);
+  const worktree = worker.run("on");
+  await ready;
+  let tick: Promise<unknown>;
+  try {
+    tick = worker.attemptTemp();
+    await Bun.sleep(50);
+    expect(fs.existsSync(path.join(root, "requests"))).toBeFalse();
+  } finally { fs.writeFileSync(path.join(root, "release-worktree"), "release"); }
+  await worktree;
+  expect(await tick!).toMatchObject({ checked: 0, removed: 0 });
+  expect(served(root).size).toBe(1);
+}, 20_000);
+
+test("a tick queued behind a walk far longer than its own window still runs", async () => {
+  const { root } = fixture();
+  let ahead = 0;
+  const clock = { now: () => sweepMonotonicNow() + ahead, setTimeout, clearTimeout };
+  const worker = new WorktreeSweepWorker({ executable: process.execPath, entry: path.join(import.meta.dir, "worktreeSweep.fixture.ts"), args: ["--hold-worktree"] },
+    10_000, clock);
+  workers.push(worker);
+  const walk = worker.run("on");
+  const attempt = worker.attemptTemp();
+  try {
+    await held(root);
+    // Half an hour passes while the walk ahead of the tick holds the helper.
+    ahead = 30 * 60_000;
+  } finally { fs.writeFileSync(path.join(root, "release-worktree"), "release"); }
+  await walk;
+  expect(await attempt).toMatchObject({ checked: 0, removed: 0 });
+  expect(worker.lastDeferral).toBeNull();
+  expect(worker.lastWalkMs).toBeLessThan(60_000);
+  expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("attempt-temp\n");
+}, 20_000);
+
+test("a stale disk reading answers at once while an attempt tick is held", async () => {
   const { root, worker } = fixture("--hold-attempt");
   const observed = await worker.diskPressure();
   const tick = worker.attemptTemp();
   try {
-    const deadline = Date.now() + 10_000;
-    while (!fs.existsSync(path.join(root, "attempt-busy")) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
-    expect(fs.existsSync(path.join(root, "attempt-busy"))).toBeTrue();
+    await held(root, "attempt-busy");
     const base = Date.parse(observed.at);
     const clock = spyOn(Date, "now");
     try {
-      clock.mockImplementation(() => base + 45_000);
-      expect((await worker.diskPressure()).volumes.length).toBeGreaterThan(0);
       clock.mockImplementation(() => base + 95_000);
-      expect((await worker.diskPressure()).volumes.length).toBeGreaterThan(0);
+      expect((await worker.diskPressure()).at).toBe(observed.at);
     } finally { clock.mockRestore(); }
-    expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("disk-pressure\nattempt-temp\ndisk-pressure\ndisk-pressure\n");
+    expect(fs.readFileSync(path.join(root, "requests"), "utf8")).toBe("disk-pressure\nattempt-temp\n");
   } finally { fs.writeFileSync(path.join(root, "release-attempt"), "release"); }
   expect(await tick).toMatchObject({ checked: 0, removed: 0 });
+  expect(served(root).size).toBe(1);
 }, 20_000);
 
+test.skipIf(process.platform !== "linux")("a helper whose tree passes the memory cap is ended and the next request gets a fresh one", async () => {
+  const { root } = fixture("--grow", 20_000);
+  const capped = new WorktreeSweepWorker({ executable: process.execPath, entry: path.join(import.meta.dir, "worktreeSweep.fixture.ts"), args: ["--grow"] },
+    20_000, workerClock, { memoryCapBytes: 250 * 1024 ** 2, memoryIntervalMs: 25 });
+  workers.push(capped);
+  const failure = await capped.attemptTemp().catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(SweepMemoryCapExceeded);
+  expect((failure as SweepMemoryCapExceeded).rssBytes).toBeGreaterThan(250 * 1024 ** 2);
+  const pid = Number(fs.readFileSync(path.join(root, "grown"), "utf8"));
+  expect(() => process.kill(pid, 0)).toThrow();
+  expect(capped.lastPeakRssBytes).toBeGreaterThan(250 * 1024 ** 2);
+  expect((await capped.run("dry-run")).errors).toEqual([]);
+}, 30_000);
+
+test("a request past its time cap is ended as a time cap", async () => {
+  const { worker } = fixture("--hang", 1_000);
+  await worker.run("dry-run");
+  expect(await worker.run("on").catch((error: unknown) => error)).toBeInstanceOf(SweepTimeCapExceeded);
+}, 20_000);
+
+test.skipIf(process.platform !== "linux")("one install runs one sweep worker: a second claimant waits, and the holder yields to it", async () => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-one-")); roots.push(state);
+  const priorState = process.env.LLV_STATE_DIR; process.env.LLV_STATE_DIR = state;
+  try {
+    // The claimant's window leaves it a short wait on the lease.
+    const first = healthyProductionWorker(), second = healthyProductionWorker(12_000);
+    expect(await first.attemptTemp()).toMatchObject({ checked: 0 });
+    // The second helper waits its window out and defers: the first still holds the install.
+    expect(await second.attemptTemp()).toBeNull();
+    expect(second.lastDeferral).toBe("busy");
+    // The holder answers its next request, then leaves for the waiting claimant.
+    expect(await first.attemptTemp()).toMatchObject({ checked: 0 });
+    expect(await second.attemptTemp()).toMatchObject({ checked: 0 });
+    expect(second.lastDeferral).toBeNull();
+  } finally {
+    for (const worker of workers.splice(0)) await worker.close();
+    if (priorState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = priorState;
+  }
+}, 60_000);
+
+const HOUR = 60 * 60_000;
+/** A fresh state directory and in-memory ledger for one back-off scenario. */
+async function backoffState(scenario: (state: string) => Promise<void>) {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-backoff-")); roots.push(state);
+  const priorState = process.env.LLV_STATE_DIR; process.env.LLV_STATE_DIR = state;
+  try { await scenario(state); }
+  finally {
+    resetPassLedgerForTests();
+    if (priorState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = priorState;
+  }
+}
+
+test("a scheduled sweep that removed nothing and failed waits 1 h, then 4 h, and a removal resets it", () => backoffState(async state => {
+  let at = Date.UTC(2026, 10, 30, 14), runs = 0;
+  let tick: { removed: number; errors: number } = { removed: 0, errors: 7 };
+  const sweep = () => scheduledSweep("attempt-temp", async () => { runs++; return tick; }, {
+    tally: report => report, waiting: () => ({ removed: -1, errors: 0 }), now: () => at, ownsRelease: () => true });
+  await sweep();
+  for (const offset of [60_000, HOUR - 1]) { at = Date.UTC(2026, 10, 30, 14) + offset; expect((await sweep()).removed).toBe(-1); }
+  expect(runs).toBe(1);
+  at = Date.UTC(2026, 10, 30, 15);
+  await sweep();
+  expect(runs).toBe(2);
+  expect(passState("attempt-temp")).toMatchObject({ failures: 2, notBefore: at + 4 * HOUR, last: { removed: 0, errors: 7 } });
+  // A restarted Viewer reads the same wait from the state directory.
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { scheduledSweep } from ${JSON.stringify(path.join(import.meta.dir, "worktreeSweepWorker.ts"))};
+    let ran = false;
+    await scheduledSweep("attempt-temp", async () => { ran = true; return null; }, { tally: () => null, waiting: () => null, now: () => ${at + 4 * HOUR - 1} });
+    console.log(ran);
+  `], { env: { ...process.env, LLV_STATE_DIR: state }, stdout: "pipe", stderr: "pipe" });
+  expect((await new Response(child.stdout).text()).trim()).toBe("false");
+  at += 4 * HOUR; tick = { removed: 2, errors: 1 };
+  await sweep();
+  expect(passState("attempt-temp")).toMatchObject({ failures: 0, notBefore: null, last: { removed: 2, errors: 1 } });
+}));
+
+test("caps and crashes back off, deferrals and a lost release do not", () => backoffState(async () => {
+  const at = Date.UTC(2026, 10, 30, 14);
+  const run = (error: unknown, ownsRelease = true, kind: "temp" | "worktrees" | "temporary-data" = "temp") => scheduledSweep(kind,
+    () => Promise.reject(error), { tally: () => null, waiting: () => null, now: () => at, ownsRelease: () => ownsRelease }).catch(() => null);
+  await run(new SweepWalkDeferred("memory"));
+  expect(passState("temp")).toMatchObject({ last: null, notBefore: null, waiting: { reason: "memory" } });
+  await run(new Error("worktree sweep worker exited with 143"), false);
+  await run(new Error("temp sweep is already running"));
+  await run(new Error("worktree sweep worker stopped"));
+  expect(passState("temp").last).toBeNull();
+  await run(new SweepMemoryCapExceeded("temp sweep", 900 * 1024 ** 2, 768 * 1024 ** 2));
+  expect(passState("temp")).toMatchObject({ failures: 1, notBefore: at + HOUR, last: { outcome: "memory-cap" } });
+  await run(new SweepTimeCapExceeded("worktree sweep exceeded 1 ms"), true, "worktrees");
+  expect(passState("worktrees").last).toMatchObject({ outcome: "time-cap", removed: 0, errors: 1 });
+  await run(new Error("boom"), true, "temporary-data");
+  expect(passState("temporary-data").last).toMatchObject({ outcome: "failed" });
+}));
+
+test("a long-running Viewer's deadline reaches a young helper as the same window", async () => {
+  const { root, env } = productionFixture();
+  const preload = path.join(root, "window-preload.ts"), seen = path.join(root, "window");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    import { spyOn } from "bun:test";
+    const deadline = await import(${JSON.stringify(path.join(import.meta.dir, "../runtime/attemptTempDeadline.ts"))});
+    const production = await import(${JSON.stringify(path.join(import.meta.dir, "../runtime/attemptTempProduction.ts"))});
+    spyOn(production, "runAttemptTempSweep").mockImplementation(async () => {
+      fs.writeFileSync(${JSON.stringify(seen)}, String(deadline.attemptTempRemaining()));
+      return { checked: 0, removed: 0 };
+    });
+  `);
+  const healthy = path.join(root, "preload.ts");
+  const saved = { ...process.env };
+  Object.assign(process.env, env);
+  // The parent has run for hours: its monotonic clock reads far past the helper's.
+  const aged = { now: () => sweepMonotonicNow() + 10 * HOUR, setTimeout, clearTimeout };
+  const worker = new WorktreeSweepWorker({ executable: process.execPath, entry: "--preload",
+    args: [healthy, "--preload", preload, path.join(import.meta.dir, "../worktreeSweep.worker.ts")] }, 20_000, aged);
+  workers.push(worker);
+  try {
+    expect(await worker.attemptTemp()).toMatchObject({ checked: 0 });
+    const window = Number(fs.readFileSync(seen, "utf8"));
+    expect(window).toBeGreaterThan(0);
+    expect(window).toBeLessThanOrEqual(19_000);
+  } finally {
+    await worker.close();
+    for (const key of Object.keys(env)) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
+  }
+}, 30_000);
+
+test("a worktree pass tallies across its slices and attempt ticks count every removal path", () => {
+  const slice = (removed: number, errors: number, complete: boolean, visited = 1) => ({ removed: Array(removed).fill({}), trimmed: [],
+    errors: Array(errors).fill("e"), progress: { complete, visited } }) as unknown as Parameters<typeof worktreePassTally>[0];
+  expect(worktreePassTally(slice(0, 2, false))).toBeNull();
+  expect(worktreePassTally(slice(1, 1, true))).toEqual({ removed: 1, errors: 3 });
+  // A slice that visited nothing ends the continuation, so its tally is final.
+  expect(worktreePassTally(slice(0, 1, false, 0))).toEqual({ removed: 0, errors: 1 });
+  expect(attemptTempTally(null)).toBeNull();
+  expect(attemptTempTally({ removed: 1, errors: 2, copies: { removed: 3, errors: 4 },
+    unregistered: { removed: 5, finishedInterrupted: 1 } } as never)).toEqual({ removed: 10, errors: 6 });
+});
 
 test("a full pass releases its helper heap before idle and queued work gets a new lease", async () => {
   const { root, worker } = fixture("--complete-pass");

@@ -72,3 +72,22 @@ test("the attribution opt-out round-trips and only accepts booleans", async () =
     commitAttribution: { value: false }, commitAccount: { state: "resolved", login: fixtureForgeAccount.login },
   });
 });
+
+test("the disk cleaner switch round-trips, reports a forcing environment and re-enabling ends the back-off", async () => {
+  const { passState, recordPass } = await import("@/lib/maintenance/passLedger");
+  const previous = process.env.LLV_CLEANER;
+  delete process.env.LLV_CLEANER;
+  try {
+    expect((await put({ diskCleaner: "off" })).status).toBe(400);
+    expect((await put({ diskCleaner: false }, "http://evil.invalid")).status).toBe(403);
+    recordPass("disk-cleaner", { at: new Date().toISOString(), outcome: "failed", removed: 0, errors: 1 }, { scope: "fixture:on" });
+    expect(await (await put({ diskCleaner: false })).json()).toMatchObject({ diskCleaner: { value: false }, diskCleanerEnvironment: null });
+    expect(passState("disk-cleaner").notBefore).not.toBeNull();
+    expect(await (await put({ diskCleaner: true })).json()).toMatchObject({ diskCleaner: { value: true } });
+    expect(passState("disk-cleaner")).toMatchObject({ failures: 0, notBefore: null });
+    process.env.LLV_CLEANER = "off";
+    expect(await (await get()).json()).toMatchObject({ diskCleaner: { value: true }, diskCleanerEnvironment: "off" });
+  } finally {
+    if (previous === undefined) delete process.env.LLV_CLEANER; else process.env.LLV_CLEANER = previous;
+  }
+});

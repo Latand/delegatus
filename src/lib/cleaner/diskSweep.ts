@@ -20,18 +20,27 @@ import { cleanerJournal, diskCleanerStateFile, type CleanerHold, type CleanerSli
 
 const THREE_HOURS = 3 * 60 * 60_000;
 export type CleanerSweepRequest =
+  /** Reads the process inventory alone, before any phase walks. */
+  | { id: string; class: "owners" }
   | { id: string; class: "attempt-temp"; after: string }
   | { id: string; class: "evidence" };
-export type CleanerSweepResult = CleanerSlice & { next: string | null; more: boolean };
+export type CleanerSweepResult = CleanerSlice & { next: string | null; more: boolean;
+  /** Running processes could not be read, so no removal can be proven. */
+  ownersUnreadable?: true;
+  /** How long the sweep worker held this slice, set by its parent. */
+  walkMs?: number };
+
+/** Without a complete inventory of who holds what, the pass removes nothing. */
+export class ProcessOwnersUnreadable extends Error {}
 
 function productionScan(directories: readonly string[]) {
   if (retentionUnderTest()) throw new Error("disk cleaner tests must supply a private process scan");
   const view = retentionProcessScan(path.dirname(directories[0]!));
-  if (view.uncertain?.length) throw new Error("process reference inventory contains unreadable owners");
+  if (view.uncertain?.length) throw new ProcessOwnersUnreadable("process reference inventory contains unreadable owners");
   // Preserve the full cwd inventory for checkout links as well as the
   // stricter observer's cross-mount references.
   const full = scanProcesses("/proc", directories);
-  if (!full.ownNamespace) throw new Error("process reference inventory unavailable");
+  if (!full.ownNamespace) throw new ProcessOwnersUnreadable("process reference inventory unavailable");
   return { ...full, processes: [...full.processes, ...view.processes] };
 }
 
@@ -62,15 +71,37 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
 } = {}): Promise<CleanerSweepResult> {
   const empty = { kept: [], errors: 0, next: null, more: false };
   const pass = readDiskCleanerPass();
-  const allowed = () => diskCleanerAllowed(request.id, pass ?? undefined);
+  let unreadable = false;
+  const allowed = () => !unreadable && diskCleanerAllowed(request.id, pass ?? undefined);
   if (!pass?.project.trim() || !allowed()) return empty;
   const { mode } = pass;
-  const scan = ports.scan ?? productionScan;
+  const read = ports.scan ?? productionScan;
+  // The first unreadable owner ends the slice: every later candidate would be
+  // walked in full only to fail the same proof.
+  const scan: AttemptTempSweepOptions["scan"] = directories => {
+    try { return read(directories); }
+    catch (error) {
+      if (error instanceof ProcessOwnersUnreadable) {
+        if (!unreadable) console.error("[disk cleaner] pass stopped", error.message);
+        unreadable = true;
+      }
+      throw error;
+    }
+  };
+  const stopped = (kept: CleanerHold[], errors: number): CleanerSweepResult =>
+    ({ ...empty, kept, errors: Math.max(1, errors), ownersUnreadable: true });
+  try { scan([statePath("scratch")]); }
+  catch (error) {
+    if (unreadable) return stopped([], 1);
+    throw error;
+  }
+  if (request.class === "owners") return empty;
   const journal = cleanerJournal(request.id, request.class);
   if (request.class === "evidence") {
     const report = await runTemporaryDataSweep({ scan, now: ports.now, containerReferences: ports.containerReferences,
       cleaner: { id: request.id, allowed, journal, processClear: (original, target) => attemptProcessReferencesClear(original, target, scan([original, target])) } },
       { ...process.env, LLV_TEMP_SWEEP: mode }, Date.now() + attemptTempRemaining(8000));
+    if (unreadable) return stopped(report?.keptRows ?? [], report?.errors ?? 1);
     return report ? { ...empty, kept: report.keptRows, errors: report.errors, more: report.more } : empty;
   }
   const store = new AttemptTempStore();
@@ -111,6 +142,7 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
         directories: [...selected.keys()],
         current: owner => refusal(owner) === null,
         refusal,
+        next: () => !unreadable,
         watches: [diskCleanerStateFile(), statePath("viewer-release.json"), statePath("scratch"), attemptTempConfigParent()]
           .filter(file => fs.existsSync(file)),
       },
@@ -119,6 +151,7 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
     for (const row of report?.outcomes ?? []) {
       if (row.disposition !== "removed") kept.push({ path: row.directory, bytes: row.bytes, reason: row.reason });
     }
+    if (unreadable) return stopped(kept, report?.errors ?? 1);
     // A slice can run out of budget before reaching its last item. Resume
     // after the last visited target; a single difficult root cannot starve
     // the page because its own owner already had a bounded inspection.

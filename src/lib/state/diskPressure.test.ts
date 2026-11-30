@@ -37,7 +37,15 @@ test("the leased pressure probe performs no consumer walk even during a disk epi
     probe: () => ({ volume: "fixture", freeBytes: GiB }), caches: new Map(), dockerUsage: async () => [] };
   const readdir = spyOn(fs.promises, "readdir");
   const opendir = spyOn(fs.promises, "opendir");
+  // The consumer walk yields under memory pressure; the host's own never decides this.
+  const read = fs.readFileSync.bind(fs);
+  const memory = spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...args: unknown[]) =>
+    file === "/proc/meminfo" ? "MemTotal: 32768000 kB\nMemAvailable: 16384000 kB\n"
+      : file === "/proc/pressure/memory" ? "some avg10=0.00\nfull avg10=0.00\n"
+        : (read as (...input: unknown[]) => unknown)(file, ...args)) as typeof fs.readFileSync);
   try {
+    // Past any reading the admission cache took from the host.
+    await Bun.sleep(260);
     const pressure = await readDiskPressureInHelper({ ...options, probeOnly: true });
     expect(pressure.episode).toBe(new Date(now).toISOString());
     expect(pressure.consumers).toEqual([]);
@@ -47,6 +55,7 @@ test("the leased pressure probe performs no consumer walk even during a disk epi
     expect(opendir).toHaveBeenCalled();
     expect(measured.consumers.find(row => row.kind === "state")?.bytes).toBeGreaterThanOrEqual(8192);
   } finally {
+    memory.mockRestore();
     readdir.mockRestore();
     opendir.mockRestore();
     if (old === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = old;

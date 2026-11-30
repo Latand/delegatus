@@ -1,8 +1,9 @@
 import { createInterface } from "node:readline";
 import type { ChildProcess } from "node:child_process";
-import { spawnLeasedHelper, leasedHelperInput, endLeasedHelper } from "@/lib/helperLease";
+import { leasedHelperInput, endLeasedHelper } from "@/lib/helperLease";
+import { recordPass, type PassOutcome } from "@/lib/maintenance/passLedger";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { retentionWorkerLaunch, type RetentionInspection } from "./retentionWorker";
+import { retentionWorkerLaunch, spawnRetentionHelper, type RetentionInspection } from "./retentionWorker";
 import type { LauncherRecord } from "./launcher";
 import type { RetentionCurrent, RetentionInputs, RetentionReport } from "./retention";
 import { cleanerJournal } from "@/lib/cleaner/diskJournal";
@@ -23,7 +24,7 @@ const scheduleDeadline = (expire: () => void, ms: number) => { const timer = set
  * The final read before a removal claims its release: `fence` must answer
  * true only while the owner refuses every new hold on it, and runs before
  * `current`, so a hold either precedes that read or is refused. */
-export async function runRetentionPass(record: LauncherRecord, inputs: RetentionInputs, options: {
+export async function runRetentionPass(launcherRecord: LauncherRecord, inputs: RetentionInputs, options: {
   reportFile: string; env: Readonly<Record<string, string | undefined>>;
   current: () => Current | Promise<Current>;
   fence?: (claim: string) => boolean;
@@ -34,10 +35,15 @@ export async function runRetentionPass(record: LauncherRecord, inputs: Retention
   return withViewerOperation("self-update.retention", async () => {
     options.signal?.throwIfAborted();
     const launch = options.launch ?? retentionWorkerLaunch();
-    const child: ChildProcess = spawnLeasedHelper("self-update.retention", {
-      command: launch.executable, args: [launch.entry, ...(launch.args ?? []), "--retention-pass"], cwd: process.cwd(),
-      env: { ...process.env, LLV_STATE_OWNER: "tool" },
-    }, undefined, { input: true, stdout: "pipe", stderr: "inherit" });
+    const startedAt = Date.now();
+    let overMemory = false;
+    let reportFailure: (error: Error) => void = () => {};
+    const child: ChildProcess = spawnRetentionHelper(launch, ["--retention-pass"], () => {
+      overMemory = true;
+      reportFailure(new Error("retention pass exceeded its memory cap"));
+    });
+    const record = (outcome: PassOutcome, removed: number, errors: number) => recordPass("release-retention",
+      { at: new Date().toISOString(), outcome, removed, errors, durationMs: Date.now() - startedAt }, { backoff: false });
     const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
     let cancelDeadline: (() => void) | undefined;
     let abort: (() => void) | undefined;
@@ -45,6 +51,7 @@ export async function runRetentionPass(record: LauncherRecord, inputs: Retention
       return await new Promise<RetentionReport>((resolve, reject) => {
         let output = ""; let settled = false;
         const fail = (error: Error) => { if (settled) return; settled = true; reject(error); endLeasedHelper(child); };
+        reportFailure = fail;
         abort = () => fail(new Error("retention owner stopped"));
         options.signal?.addEventListener("abort", abort, { once: true });
         if (options.signal?.aborted) { abort(); return; }
@@ -72,14 +79,18 @@ export async function runRetentionPass(record: LauncherRecord, inputs: Retention
                 }, () => { if (!settled) input.write(JSON.stringify({ id: message.id, error: "retention owner unavailable" }) + "\n"); });
               } else if (message.kind === "report" && validReport(message.report)) {
                 settled = true; resolve(message.report);
+                record("done", message.report.removed.length, message.report.errors.length);
               } else throw new Error("invalid retention pass reply");
             } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
           }
         });
-        input.write(JSON.stringify({ kind: "retain", record, inputs, reportFile: options.reportFile, now: options.now, cleanerId: options.cleanerId,
+        input.write(JSON.stringify({ kind: "retain", record: launcherRecord, inputs, reportFile: options.reportFile, now: options.now, cleanerId: options.cleanerId,
           env: { LLV_SELF_UPDATE_KEEP_RELEASES: options.env.LLV_SELF_UPDATE_KEEP_RELEASES,
             LLV_RETENTION_RUN_ID: options.env.LLV_RETENTION_RUN_ID } }) + "\n");
       });
+    } catch (error) {
+      if (!options.signal?.aborted) record(overMemory ? "memory-cap" : "failed", 0, 1);
+      throw error;
     } finally {
       cancelDeadline?.();
       if (abort) options.signal?.removeEventListener("abort", abort);

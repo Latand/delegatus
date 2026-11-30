@@ -4614,6 +4614,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const answered = firstRunAnswer(url, method, init);
     if (answered) return answered;
   }
+  /* `&background=1`: the driver answers the System snapshot and the disk cleaner's switch. */
+  if (new URLSearchParams(location.search).has("background") && ["/api/resources", "/api/operator/settings"].includes(url.pathname)) {
+    return serverFetch(url.pathname + url.search, init);
+  }
   /* The lane review case answers these from the driver's own server, through
      the real route handlers over a real repository (docs/design/lane-diff-comments.md). */
   if (new URLSearchParams(location.search).has("laneReview")

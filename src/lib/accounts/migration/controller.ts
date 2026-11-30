@@ -24,6 +24,11 @@ import { pathForPanePid, reconcileTasks } from "@/lib/tasks/reconcile";
 import { loadTasksForList, mutateTasks } from "@/lib/tasks/store";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { spawnViewerResidentWorker } from "@/lib/viewerWorkerLifecycle";
+import { backgroundCommand, lowerSpawnedPriority } from "@/lib/maintenance/backgroundPriority";
+import { MIGRATION_RSS_CAP_BYTES } from "@/lib/maintenance/limits";
+import { recordPass, type PassOutcome } from "@/lib/maintenance/passLedger";
+import { processTreeUsage, watchProcessMemory } from "@/lib/maintenance/processUsage";
+import { trackBackgroundWorker } from "@/lib/maintenance/workers";
 
 import { reconcileMigrationInventory, reconcileMigrations, type HeldDeliveryPort } from "./coordinator";
 import { createMigrationDeliveryPort } from "./deliveryPort";
@@ -437,13 +442,18 @@ export function pollAccountMigrationInventory(
     timer.unref?.();
     return () => clearTimeout(timer);
   },
+  report: (outcome: "done" | "failed", durationMs: number) => void = () => {},
 ): () => void {
   let stopped = false;
   let cancel = () => {};
   const run = () => {
+    const startedAt = Date.now();
+    let outcome: "done" | "failed" = "done";
     void controller.poll().catch(error => {
+      outcome = "failed";
       console.error("[account migration controller] durable reconciliation tick failed", error);
     }).finally(() => {
+      report(outcome, Date.now() - startedAt);
       if (!stopped) cancel = schedule(run, ACCOUNT_MIGRATION_PASS_INTERVAL_MS);
     });
   };
@@ -451,9 +461,36 @@ export function pollAccountMigrationInventory(
   return () => { stopped = true; cancel(); };
 }
 
+/** A poll still running after this long ends the sidecar. */
+const INVENTORY_PASS_CAP_MS = 30 * 60_000;
+/** A sidecar ended at its memory cap waits this long before a fresh one. */
+const INVENTORY_MEMORY_RESTART_MS = 15 * 60_000;
+
+function recordInventoryPass(outcome: PassOutcome, durationMs?: number): void {
+  recordPass("account-migrations", { at: new Date().toISOString(), outcome, removed: 0, errors: outcome === "done" ? 0 : 1,
+    ...(durationMs === undefined ? {} : { durationMs }) }, { backoff: false });
+}
+
+/** A stuck poll ends this sidecar. The Viewer starts a fresh one, and the
+    durable reconciliation resumes from its stored position. */
+function boundedPoll(controller: Pick<AccountMigrationController, "poll">): Pick<AccountMigrationController, "poll"> {
+  return {
+    poll: async () => {
+      const timer = setTimeout(() => {
+        console.error("[account migration controller] inventory pass exceeded its time cap");
+        recordInventoryPass("time-cap", INVENTORY_PASS_CAP_MS);
+        process.exit(75);
+      }, INVENTORY_PASS_CAP_MS);
+      timer.unref?.();
+      try { return await controller.poll(); }
+      finally { clearTimeout(timer); }
+    },
+  };
+}
+
 function startInventoryController(registry: AgentRegistry, quota: QuotaController): void {
   const controller = globalController.__llvAccountMigrationController ??= new AccountMigrationController(registry, quota);
-  globalController.__llvAccountMigrationStopPolling ??= pollAccountMigrationInventory(controller);
+  globalController.__llvAccountMigrationStopPolling ??= pollAccountMigrationInventory(boundedPoll(controller), undefined, recordInventoryPass);
 }
 
 function inventoryWorkerLaunch(cwd = process.cwd()): { executable: string; workerPath: string } {
@@ -472,22 +509,29 @@ function inventoryWorkerLaunch(cwd = process.cwd()): { executable: string; worke
 function startInventoryControllerWorker(): void {
   if (globalController.__llvAccountMigrationInventoryWorker) return;
   const launch = inventoryWorkerLaunch();
-  const useNice = fs.existsSync("/usr/bin/nice");
-  const child = spawnViewerResidentWorker(useNice ? "/usr/bin/nice" : launch.executable, [
-    ...(useNice ? ["-n", "10", launch.executable] : []),
-    launch.workerPath,
-  ], {
+  const command = backgroundCommand(launch.executable, [launch.workerPath]);
+  const child = spawnViewerResidentWorker(command.command, command.args, {
     cwd: process.cwd(),
     env: {
       ...withoutUnsupportedApiCredentials(process.env),
       LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER: "1",
     },
   });
+  lowerSpawnedPriority(child);
+  trackBackgroundWorker("account-migrations", child);
   globalController.__llvAccountMigrationInventoryWorker = child;
+  let restartMs = INVENTORY_WORKER_RESTART_MS;
+  const memory = child.pid === undefined ? undefined : watchProcessMemory(child.pid, MIGRATION_RSS_CAP_BYTES, rss => {
+    console.error("[account migration controller] inventory worker exceeded its memory cap", { rssMiB: Math.round(rss / 1024 ** 2) });
+    restartMs = INVENTORY_MEMORY_RESTART_MS;
+    recordInventoryPass("memory-cap");
+    child.kill("SIGKILL");
+  }, { sample: async pid => (await processTreeUsage(pid))?.rssBytes ?? null });
   child.once("error", (error) => {
     console.error("[account migration controller] inventory worker failed to start", error);
   });
   child.once("exit", (code, signal) => {
+    memory?.stop();
     if (globalController.__llvAccountMigrationInventoryWorker === child) {
       globalController.__llvAccountMigrationInventoryWorker = undefined;
     }
@@ -496,7 +540,7 @@ function startInventoryControllerWorker(): void {
     const timer = setTimeout(() => {
       globalController.__llvAccountMigrationInventoryWorkerRestart = undefined;
       startInventoryControllerWorker();
-    }, INVENTORY_WORKER_RESTART_MS);
+    }, restartMs);
     timer.unref?.();
     globalController.__llvAccountMigrationInventoryWorkerRestart = timer;
   });

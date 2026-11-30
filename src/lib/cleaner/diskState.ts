@@ -15,7 +15,10 @@ export type DiskCleanerPass = {
   deferredAt?: number;
   evidenceSlices?: number;
   pressureLevels?: Record<string, "ok" | "warning" | "critical" | "unknown">;
-  phase?: "releases" | "evidence" | "scratch";
+  /** `owners` checks the process inventory before anything is walked. */
+  phase?: "owners" | "releases" | "evidence" | "scratch";
+  /** Walking time spent across deferred and resumed invocations. */
+  activeMs?: number;
   kept?: CleanerHold[];
   errors?: number;
   incomplete?: boolean;
@@ -24,11 +27,15 @@ export type DiskCleanerPass = {
     at: number;
     after: CleanerSpace[];
     removed: Record<DiskCleanerClass, number>;
+    /** Removals the journal confirms; passes before this field recorded bytes only. */
+    removedCount?: number;
     uncertain: number;
     kept: CleanerHold[];
     errors: number;
     incomplete: boolean;
     retained?: { fingerprint: string; stamp: string; retryAt: number };
+    /** The pass stopped early because running processes could not be read. */
+    ownersUnreadable?: true;
     pressureLevels?: Record<string, "ok" | "warning" | "critical" | "unknown">;
   };
   card?: boolean;
@@ -49,7 +56,7 @@ export function readDiskCleanerPass(): DiskCleanerPass | null {
 export function diskCleanerAllowed(id: string, expected?: Pick<DiskCleanerPass, "project" | "mode">) {
   const currentMode = diskCleanerMode(process.env);
   const pass = readDiskCleanerPass();
-  return viewerReleaseOwnsTraffic() && !!currentMode && process.env.LLV_CLEANER !== "off" && pass?.id === id && !pass.finished
+  return viewerReleaseOwnsTraffic() && !!currentMode && pass?.id === id && !pass.finished
     && pass.mode === currentMode
     && (!expected || pass.project === expected.project && pass.mode === expected.mode);
 }
