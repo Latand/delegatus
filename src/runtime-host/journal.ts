@@ -181,7 +181,7 @@ function backupDeploymentListMigration(filename: string, hasOldIndex: boolean): 
     const source = new Database(filename, { readonly: true });
     try {
       source.exec(`PRAGMA busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`);
-      source.run("VACUUM INTO ?", partial);
+      source.query("VACUUM INTO ?").run(partial);
     } finally { source.close(); }
 
     const backup = new Database(partial, { readwrite: true });
@@ -206,7 +206,7 @@ function installDeploymentListIndex(db: Database): void {
   const current = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'deployment_list_started'");
   if (current.get()?.sql === deploymentListIndex) return;
   assertStateStartupMutation(dirname(db.filename), "runtime journal deployment list index");
-  measureBlocking("startup-deployment-list-index", "runtime-journal", () => {
+  measureBlocking("state-write-lock", "runtime-journal/deployment-list-index", () => {
     db.transaction(() => {
       const index = current.get();
       if (index?.sql === deploymentListIndex) return;
