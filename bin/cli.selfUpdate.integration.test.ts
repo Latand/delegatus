@@ -95,13 +95,19 @@ case "$1" in
   *) exit 2 ;;
 esac
 `, { mode: 0o755 });
-  fixture.env.NODE_ENV = "test";
-  fixture.env.INVOCATION_ID = "fixture-managed-service";
-  fixture.env.PATH = `${commands}:${fixture.env.PATH}`;
-  fixture.env.LLV_TEST_CPU_PLACEMENT_CONFIG = config;
-  fixture.env.LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT = cgroups;
-  fixture.env.LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS = memberships;
-  const { port, child, output } = await start(fixture);
+  const managedFixture = {
+    ...fixture,
+    env: {
+      ...fixture.env,
+      NODE_ENV: "test",
+      INVOCATION_ID: "fixture-managed-service",
+      PATH: `${commands}:${fixture.env.PATH}`,
+      LLV_TEST_CPU_PLACEMENT_CONFIG: config,
+      LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT: cgroups,
+      LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS: memberships,
+    },
+  };
+  const { port, child, output } = await start(managedFixture);
   const before = await until(() => {
     const record = readRecord(fixture.state);
     return record.web.state === "healthy" && record.runtimeHost.state === "healthy" ? record : null;
