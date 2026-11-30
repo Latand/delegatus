@@ -1,7 +1,9 @@
 # Scheduled board maintenance window
 
-Board maintenance remains off by default. Its optional `maintenance.window`
-restricts new scheduled maintenance launches only. Explicit messages, seat
+Board maintenance is on by default (see
+[board maintainer](board-maintainer.md#amendment-2026-11-30-on-by-default-stuck-lanes)).
+Its optional `maintenance.window` restricts new scheduled maintenance launches
+only. Explicit messages, seat
 wakes, active pipelines and reconciliation of running maintenance continue
 independently. The launch interval remains a minimum elapsed-time gap.
 

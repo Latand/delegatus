@@ -126,8 +126,8 @@ test("the sheet lists conversations and needs_decision pipelines as one list und
   expect(laneLine.className).not.toContain("truncate");
   expect(laneLine.className).toContain("[overflow-wrap:anywhere]");
   const laneAge = rows[0]!.querySelector("[data-attention-age]")!;
-  /* The desktop panel's words for the same wait (`fmtAge`), minutes up to 90. */
-  expect(laneAge.textContent).toBe("60m ago");
+  /* The desktop panel's words for the same wait: how long the lane has been stopped. */
+  expect(laneAge.textContent).toBe("stopped 1h");
   expect(laneAge.className).toContain("shrink-0");
   /* Every row is a 44 px target. */
   for (const row of rows) expect(row.className).toContain("min-h-11");
