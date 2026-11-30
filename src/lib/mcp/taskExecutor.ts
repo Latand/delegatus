@@ -147,9 +147,15 @@ export function taskExecutorLaunch(cwd = process.cwd()) {
   const source = path.join(cwd, "src/lib/mcpTask.worker.ts");
   const bundled = path.join(cwd, ".next/server/mcp-task-worker.js");
   const containerBun = "/usr/local/bin/bun-container";
+  /* A checkout runs the worker from source, so it never meets a stale bundle.
+     The packaged standalone tree also carries `src/lib/mcpTask.worker.ts`
+     (file tracing copies it) but not the modules the bundles already hold,
+     which the worker imports at run time: there the bundle is the worker.
+     This module's own source tells the two trees apart. */
+  const checkout = fs.existsSync(source) && fs.existsSync(path.join(cwd, "src/lib/mcp/taskExecutor.ts"));
   return {
     executable: fs.existsSync(containerBun) ? containerBun : process.versions.bun ? process.execPath : process.env.LLV_BUN_EXECUTABLE || "bun",
-    workerPath: fs.existsSync(source) ? source : bundled,
+    workerPath: checkout ? source : fs.existsSync(bundled) || !fs.existsSync(source) ? bundled : source,
   };
 }
 
