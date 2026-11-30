@@ -20,7 +20,7 @@ import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { assertWorkspaceMcpCall, workspaceGuardedBindings } from "./workspaceFence";
 import { hasWorkspaceExecution } from "@/lib/team/workspaceExecution";
-import { conversationWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { conversationWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { previewAgentMemoryCap, PIPELINE_MEMORY_DEFAULT_ROLE } from "@/lib/runtime/agentMemorySettings";
 import { readSelf } from "@/lib/links/self";
 import { readFileConfirmationLink } from "@/lib/telegram/bot/fileConfirmationContract";
@@ -5084,7 +5084,11 @@ function resolveOrchestratorToolProject(named: string, dependencies: ViewerMcpDo
       throw new ProjectNameRefusal("unknown service project or seat", { code: "project_not_found" });
     }
     recordSeatProjectSuccessions(seatLaunchCwd, true);
-    return resolveNamedProject(named, namedProjectDirectory(dependencies), requireActiveSeat);
+    const project = resolveNamedProject(named, namedProjectDirectory(dependencies), requireActiveSeat);
+    const legatus = currentLegatusSeat(attributionOf(dependencies).conversationId);
+    if (legatus?.workspace && !workspacePrincipalAllows(legatus.workspace, project))
+      throw new McpToolRefusal("Legatus cannot reach a project outside its member's workspaces", { code: "project_scope_refused", status: 403, retryable: false });
+    return project;
   }
   catch (error) {
     if (error instanceof ProjectNameRefusal) throw new McpToolRefusal(error.message, error.details);
@@ -6736,6 +6740,13 @@ function boardAttribution(dependencies: ViewerMcpDomainDependencies): CallerAttr
 /** The authenticated designation remains the policy after name resolution. */
 function boardReadProject(requested: string, dependencies: ViewerMcpDomainDependencies): string {
   const caller = boardAttribution(dependencies);
+  const legatus = currentLegatusSeat(caller.conversationId);
+  if (legatus) {
+    if (legatus.workspace && !workspacePrincipalAllows(legatus.workspace, requested)) {
+      throw new McpToolRefusal("Legatus cannot read a project outside its member's reach", { code: "project_scope_refused", status: 403, retryable: false });
+    }
+    return requested || canonicalProject(legatus.project);
+  }
   if (caller.kind !== "manager" && caller.kind !== "gateway") return requested;
   const seat = caller.conversationId && (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(), caller.conversationId))
     .find(candidate => candidate.conversationId === caller.conversationId);

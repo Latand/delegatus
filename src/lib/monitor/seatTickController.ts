@@ -1,4 +1,5 @@
 import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { legatusCanReachProject } from "@/lib/orchestrator/legatusSeat";
 import { agendaVersionFor, bindSeatAgendaNotification } from "./seatAgenda";
 import { automaticReplacementHold } from "@/lib/orchestrator/seatTurnFence";
 import { wakeResponseRecoveryKey } from "./seatWakeResponse";
@@ -2247,7 +2248,12 @@ async function check(
   let responseHeld = false;
   let responseDetail: string | undefined;
   const responseGuard = () => {
-    if (sources.wakeResponse && readState(canonical).wakeResponse) throw new DeliveryAdmissionRefusedError("wake-response-pending");
+    const state = readState(canonical);
+    const urgentLegatus = state.outstandingWake?.commit.urgentLegatus;
+    if (sources.wakeResponse && state.wakeResponse && !urgentLegatus)
+      throw new DeliveryAdmissionRefusedError("wake-response-pending");
+    if (urgentLegatus && !legatusCanReachProject(canonical))
+      throw new DeliveryAdmissionRefusedError("legatus-project-scope-changed");
   };
   const reconcileResponse = async () => {
     const row = readState(canonical).wakeResponse;
@@ -2581,7 +2587,9 @@ async function check(
   if (!legatus && !priorityInput) await sources.recordRuleReports?.(input.project, new Date(input.now).toISOString());
   const authDetail = await recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, dependencies.seatAuth ?? {});
   const autoRotateDetail = priorityInput ? null : await runSeatAutoRotation(input, sources, readState, writeState, ensureCard, deliver, dependencies.seatAutoRotation ?? {});
-  if (responseHeld) {
+  const urgentAgendaPending = !!openingSeat?.conversationId
+    && !!sources.seatAgenda?.(canonical, Math.min(policy.itemsPerWake + 1, 32)).some(entry => entry.urgent === 1 && entry.sender);
+  if (responseHeld && !urgentAgendaPending) {
     const fresh = readState(canonical);
     const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
       seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
@@ -2590,6 +2598,14 @@ async function check(
     appendRecord(record); return record;
   }
   input = withAgenda(input);
+  if (responseHeld && !seatTickDecision(input).verdict.urgentLegatus) {
+    const fresh = readState(canonical);
+    const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
+      seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
+      deferred: 0, eventsThrough: fresh.eventsThrough ?? 0, delivery: null,
+      detail: [responseDetail ?? "Delivered wake remains unanswered. Ordinary agenda sends remain fenced.", authDetail, autoRotateDetail].filter(Boolean).join("; ") };
+    appendRecord(record); return record;
+  }
   let proposalIssues: readonly ProposalIssue[] = [];
   if (needsWorkSources(seatTickDecision(input).verdict)) {
     proposalIssues = await (dependencies.proposalIssues ?? defaultProposalIssues)(input.project, sources);

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { NextRequest } from "next/server";
-import { fs, path, NOW, MINUTE, harness, runSeatTickCheck } from "./seatTickController.fixture";
+import { emptySeatTickState, fs, path, NOW, MINUTE, harness, readSeatTickState, runSeatTickCheck, writeSeatTickState } from "./seatTickController.fixture";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { internalServiceHeaders, setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
@@ -16,7 +16,10 @@ import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { clearSeatRoundsForTests } from "@/lib/prototypeReview/seatRounds";
 import { readSeatTickSettings, defaultSeatTickSettings } from "./seatTickSettings";
-import { acknowledgeSeatAgenda, legatusMessageReceipt, pendingSeatAgenda, queueLegatusMessage } from "./seatAgenda";
+import { acknowledgeSeatAgenda, legatusMessageReceipt, pendingSeatAgenda, queueLegatusMessage, SeatAgendaRefusal } from "./seatAgenda";
+import { teamStore, resetTeamStoreForTests } from "@/lib/team/store";
+import { createWorkspace } from "@/lib/team/workspaces";
+import { memberWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 
 const DESTINATION = "agenda-destination";
 const WORKER = "conversation_agenda_destination";
@@ -25,9 +28,9 @@ let destinationWorker = WORKER;
 let fixtureSequence = 0;
 const AT = new Date(NOW).toISOString();
 
-function designate(project: string, conversationId: string) {
+function designate(project: string, conversationId: string, workspace?: { memberId: string; workspaceId: string | null }) {
   const clientRequestId = `designate-${conversationId}`;
-  beginOrchestratorSeatIntent({ project, conversationId, clientRequestId, mandate: "Review the agenda", mode: "existing", now: AT });
+  beginOrchestratorSeatIntent({ project, conversationId, clientRequestId, mandate: "Review the agenda", mode: "existing", now: AT, ...(workspace ? { workspace } : {}) });
   const result = completeOrchestratorSeatIntent({ project, conversationId, clientRequestId, path: null, now: AT });
   if (result.kind !== "activated") throw new Error("fixture seat could not be designated");
   return { ...result.seat, conversationId };
@@ -49,6 +52,7 @@ async function isolated(run: (project: string) => Promise<void>) {
     await run(project);
   }
   finally {
+    resetTeamStoreForTests();
     setCallerConversationResolverForTests(null);
   }
 }
@@ -175,6 +179,113 @@ test("an ordinary Legatus message waits for the destination's wake and an urgent
   expect(rig.sent[1]!.text).toContain("Review the approved plan.");
 }));
 
+test("an urgent Legatus message queues while a delivered wake still owes its response", () => isolated(async project => {
+  designate(project, LEGATUS);
+  const destination = designate(DESTINATION, destinationWorker);
+  const send = async (clientMessageId: string, text: string, urgent: boolean) => {
+    const response = await messagePOST(request("/api/orchestrator/message", "POST", { project: DESTINATION, clientMessageId, text, urgent }));
+    expect(response.status).toBe(202);
+    return await response.json() as { operationId: string };
+  };
+  const priorResponse = { clientMessageId: "prior-delivered-wake", operationId: "prior-operation",
+    conversationId: destinationWorker, seatEpoch: destination.seatEpoch,
+    deliveredAt: new Date(NOW + 60 * MINUTE).toISOString(), progressAt: new Date(NOW + 64 * MINUTE).toISOString(),
+    boundMs: 20 * MINUTE, action: "pending" as const };
+  const stateFile = path.join(process.env.LLV_STATE_DIR!, "legatus-existing-wake.json");
+  const options: Parameters<typeof harness>[0] = { seat: destination, stateFile, turn: "busy",
+    seatActivity: { lifecycle: "running" }, now: NOW + 65 * MINUTE,
+    state: { wakeResponse: priorResponse }, settings: defaultSeatTickSettings(DESTINATION) };
+  writeSeatTickState(DESTINATION, { ...emptySeatTickState(), seatEpoch: destination.seatEpoch, wakeResponse: priorResponse }, stateFile);
+  const rig = withAgenda(harness(options));
+  rig.deps.sources!.wakeResponse = async () => ({ answered: false });
+  const ordinary = await send("pending-ordinary-message", "Review the approved plan.", false);
+  const urgent = await send("pending-urgent-message", "Review the release hold.", true);
+
+  options.delivery = { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "fixture-pending-urgent" };
+  await runSeatTickCheck(DESTINATION, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.sent[0]).toMatchObject({ policy: "queue", origin: { role: "legatus", conversationId: LEGATUS } });
+  expect(rig.sent[0]!.text).toContain("Review the release hold.");
+  expect(readSeatTickState(DESTINATION, stateFile).wakeResponse).toEqual(priorResponse);
+  expect(legatusMessageReceipt(urgent.operationId)?.state).toBe("queued");
+  expect(legatusMessageReceipt(ordinary.operationId)?.state).toBe("queued");
+
+  options.wakeState = "landed";
+  await runSeatTickCheck(DESTINATION, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+  expect(legatusMessageReceipt(urgent.operationId)?.state).toBe("delivered");
+  expect(legatusMessageReceipt(ordinary.operationId)?.state).toBe("queued");
+  expect(pendingSeatAgenda(DESTINATION, 10).map(row => row.id)).toContain(ordinary.operationId);
+  expect(readSeatTickState(DESTINATION, stateFile).wakeResponse).toEqual(priorResponse);
+}));
+
+test("a member-scoped Legatus sees and relays only projects in that member's reach", () => isolated(async project => {
+  const store = teamStore();
+  const owner = { id: "workspace-owner-fixture", name: "Owner", role: "owner" as const, status: "active" as const,
+    color: "teal" as const, telegram: null, createdAt: AT, createdBy: "claim", revokedAt: null };
+  const member = { ...owner, id: `workspace-member-${fixtureSequence}`, name: "Member", role: "member" as const };
+  store.insertMember(owner);
+  store.insertMember(member);
+  const allowedWorkspace = `w_${String(fixtureSequence).padStart(32, "0")}`;
+  const outsideWorkspace = `w_${String(fixtureSequence + 10_000).padStart(32, "0")}`;
+  createWorkspace(store, owner, { id: allowedWorkspace, name: "Reachable", projects: [DESTINATION] });
+  createWorkspace(store, owner, { id: outsideWorkspace, name: "Outside", projects: ["agenda-outside"] });
+  store.putWorkspaceMember(allowedWorkspace, member.id, "member", owner.id, AT);
+  const scoped = memberWorkspacePrincipal(store, member.id, project)!;
+  const legatusSeat = designate(project, LEGATUS, scoped);
+  designate(DESTINATION, destinationWorker);
+  designate("agenda-outside", "conversation_agenda_outside");
+  {
+    using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+    const insert = db.query("INSERT INTO seat_agenda(id, kind, target, source_project, ref, text) VALUES (?, 'legatus-question', '', ?, ?, '')");
+    insert.run("allowed-form", DESTINATION, "allowed-form");
+    insert.run("outside-form", "agenda-outside", "outside-form");
+  }
+
+  expect(pendingSeatAgenda(project, 10).map(row => row.ref)).toEqual(["allowed-form"]);
+  const stateFile = path.join(process.env.LLV_STATE_DIR!, "member-legatus-state.json");
+  writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: legatusSeat.seatEpoch }, stateFile);
+  const options: Parameters<typeof harness>[0] = { seat: legatusSeat, stateFile, turn: "idle", now: NOW + MINUTE,
+    settings: defaultSeatTickSettings(project) };
+  const rig = withAgenda(harness(options));
+  const tick = await runSeatTickCheck(project, rig.deps);
+  expect(tick?.delivery?.outcome).toBe("delivered");
+  expect(tick?.verdict).toBe("wake");
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.sent[0]!.text).toContain(DESTINATION);
+  expect(rig.sent[0]!.text).not.toContain("agenda-outside");
+  await runSeatTickCheck(project, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+
+  await expect(queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, clientMessageId: "member-legatus-allowed",
+    text: "Reachable request", urgent: false })).resolves.toMatchObject({ outcome: "accepted" });
+  await expect(queueLegatusMessage({ conversationId: LEGATUS, project: "agenda-outside", clientMessageId: "member-legatus-outside",
+    text: "Outside request", urgent: false })).rejects.toBeInstanceOf(SeatAgendaRefusal);
+  expect(pendingSeatAgenda("agenda-outside", 10)).toEqual([]);
+  const settings = viewerMcpBindings(undefined, undefined, {
+    ...productionDomainDependencies,
+    callerAttribution: () => ({ kind: "agent", conversationId: LEGATUS, role: "legatus" }),
+  }).seat_tick_settings!;
+  await expect(settings({ project: "agenda-outside", clientRequestId: "scoped-seat-settings" })).rejects.toThrow("outside its member");
+  const taskRows = [
+    { id: "reachable-task", project: DESTINATION, status: "inbox", placement: "unplaced", text: "Reachable" },
+    { id: "outside-task", project: "agenda-outside", status: "inbox", placement: "unplaced", text: "Outside" },
+  ];
+  const board = viewerMcpBindings(undefined, undefined, {
+    ...productionDomainDependencies,
+    callerAttribution: () => ({ kind: "agent", conversationId: LEGATUS, role: "legatus" }),
+    taskSelectionSource: () => null as never,
+    listTaskRecords: () => taskRows as never,
+    loadTasks: () => taskRows as never,
+  }).list_tasks!;
+  await expect(board({ project: DESTINATION })).resolves.toMatchObject({ tasks: [{ id: "reachable-task" }] });
+  await expect(board({ project: "agenda-outside" })).rejects.toThrow("outside its member's reach");
+  using receipts = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+  expect(receipts.query<{ id: string; pending: number }, []>("SELECT id, pending FROM seat_agenda WHERE target = '' ORDER BY id").all())
+    .toEqual([{ id: "allowed-form", pending: 0 }, { id: "outside-form", pending: 1 }]);
+  expect(receipts.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM seat_agenda WHERE target = 'agenda-outside' AND kind = 'legatus-message' AND sender = ?").get(LEGATUS)?.count).toBe(0);
+}));
+
 test("forms from different projects and an operator launch coalesce behind one Legatus wake", () => isolated(async project => {
   const seat = designate(project, LEGATUS);
   const formInput = { clientRequestId: "choose-release", title: "Choose next steps", questions };
@@ -195,6 +306,14 @@ test("forms from different projects and an operator launch coalesce behind one L
     const rig = withAgenda(harness(options));
     return runSeatTickCheck(project, rig.deps).then(record => ({ rig, record }));
   };
+  const board = viewerMcpBindings(undefined, undefined, {
+    ...productionDomainDependencies,
+    callerAttribution: () => ({ kind: "agent", conversationId: LEGATUS, role: "legatus" }),
+    taskSelectionSource: () => null as never,
+    listTaskRecords: () => [{ id: "installation-task", project: "another-project", status: "inbox", placement: "unplaced", text: "Installation-wide" }] as never,
+    loadTasks: () => [{ id: "installation-task", project: "another-project", status: "inbox", placement: "unplaced", text: "Installation-wide" }] as never,
+  }).list_tasks!;
+  await expect(board({ project: "another-project" })).resolves.toMatchObject({ tasks: [{ id: "installation-task" }] });
   const first = await check();
   expect(first.record?.reasons).toEqual(["legatus-question", "operator-launch"]);
   expect(first.rig.sent).toHaveLength(1);

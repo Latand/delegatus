@@ -8,6 +8,10 @@ import { workspaceScope } from "./workspaceAccess";
 import { orchestratorWorkspacePrincipalsOrUnknown } from "@/lib/orchestrator/seats";
 import { authorizedManagerSeats } from "@/lib/orchestrator/authority";
 import { TeamError } from "./members";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+
+/** Durable marker for a Legatus seat bound to all projects its member can reach. */
+export const MEMBER_WORKSPACE_SET = "__member_workspace_set__";
 
 export type WorkspacePrincipal = NonNullable<LaunchProfile["workspace"]>;
 
@@ -111,6 +115,7 @@ export function conversationWorkspaceReach(snapshot: RegistryFile | ((id: string
 export function memberWorkspacePrincipal(store: TeamStore, memberId: string, project: string | null): WorkspacePrincipal | null {
   const member = store.member(memberId);
   if (member?.role === "owner" && member.status === "active") return null;
+  if (isLegatusProject(project ?? "")) return { memberId, workspaceId: MEMBER_WORKSPACE_SET };
   return { memberId, workspaceId: project ? workspaceDirectory(store).workspaceOf(project) : null };
 }
 
@@ -132,8 +137,10 @@ export function workspacePrincipalAllows(principal: WorkspacePrincipal, project:
 
 /** A single synchronous guard shares one live membership snapshot. */
 export function workspacePrincipalAccess(principal: WorkspacePrincipal, store = existingTeamStore()): (project: string | null | undefined) => boolean {
-  if (!store || !principal.workspaceId) return () => false;
+  if (!store) return () => false;
   const scope = workspaceScope(store, principal.memberId);
+  if (principal.workspaceId === MEMBER_WORKSPACE_SET) return project => scope.canAct(project);
+  if (!principal.workspaceId) return () => false;
   const projects = new Set(scope.workspaces.find(workspace => workspace.id === principal.workspaceId)?.projects ?? []);
   return project => Boolean(project && scope.canAct(project) && projects.has(canonicalProject(project)));
 }

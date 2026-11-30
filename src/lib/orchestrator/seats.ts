@@ -1,5 +1,7 @@
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
+import { MEMBER_WORKSPACE_SET, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
+import { existingTeamStore } from "@/lib/team/store";
+import { workspaceScope } from "@/lib/team/workspaceAccess";
 import { TeamError } from "@/lib/team/members";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { reportHeaderName } from "@/lib/projects/settings";
@@ -634,7 +636,12 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput & { repl
 export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginSeatIntentResult | NotReplayedSeatIntent;
 export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginSeatIntentResult | NotReplayedSeatIntent {
   return withAccountMutationLock(() => {
-    if (input.workspace && !workspacePrincipalAllows(input.workspace, input.project)) throw new TeamError("workspace_forbidden", "workspace access denied", 403);
+    const store = input.workspace?.workspaceId === MEMBER_WORKSPACE_SET ? existingTeamStore() : null;
+    const memberLegatusDesignation = !!store && input.workspace?.workspaceId === MEMBER_WORKSPACE_SET && isLegatusProject(input.project)
+      && store.member(input.workspace.memberId)?.status === "active"
+      && workspaceScope(store, input.workspace.memberId).projectFilter.allowed.length > 0;
+    if (input.workspace && !memberLegatusDesignation && !workspacePrincipalAllows(input.workspace, input.project))
+      throw new TeamError("workspace_forbidden", "workspace access denied", 403);
     return mutateSeats<BeginSeatIntentResult | NotReplayedSeatIntent>((file) => {
     const project = canonicalOrchestratorProject(input.project);
     const active = file.seats[project];
