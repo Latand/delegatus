@@ -1,12 +1,14 @@
 "use client";
 
-import { ArrowRightLeft, Check, RotateCcw } from "lucide-react";
+import { ArrowRightLeft, Check, Link2, RotateCcw, Share2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { Archive, ArchiveRestore, ChevronLeft, ChevronRight, Crown, PencilLine, Trash2 } from "@/components/icons";
 import { Z } from "@/components/layers";
 import { useModalLayer } from "@/components/modalLayer";
+import { openLinkedSettings } from "@/components/links/openLinkedSettings";
+import { useShareProject } from "@/components/links/useShareProject";
 import { BAR_MENU_ROW } from "@/components/ProjectBar";
 import { useLocale } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
@@ -80,6 +82,8 @@ interface Item {
   off: boolean;
   danger?: boolean;
   opens?: boolean;
+  /** A switch row: whether it is on. */
+  checked?: boolean;
   act: () => void;
 }
 
@@ -102,6 +106,7 @@ export function ProjectRowMenu({ target, at, row, view, rights, actions, loaded,
   onClose: (refocus: boolean) => void;
 }) {
   const { t } = useLocale();
+  const share = useShareProject(target.project);
   const panel = useRef<HTMLDivElement>(null);
   const [spot, setSpot] = useState<{ left: number; top: number } | null>(null);
   const [page, setPage] = useState<Page>("rest");
@@ -274,6 +279,26 @@ export function ProjectRowMenu({ target, at, row, view, rights, actions, loaded,
       act: () => { onToggleCrown(target.project, !target.crowned); onClose(true); },
     });
   }
+  /* This project and the other machines (docs/design/linked-installs.md M.14). The switch stays in the menu
+     and flips there; the dialog opens over the page. */
+  const sharing = rights.share;
+  items.push({
+    id: "share",
+    icon: <Share2 className={`${ICON} text-muted`} aria-hidden />,
+    label: t("links.shareProject"),
+    line: sharing ? t(share.line) : t("rail.row.ownerShares"),
+    off: !sharing || (share.disabled && !share.failed),
+    checked: share.enabled,
+    act: () => { if (share.view) void share.toggle(); else share.retry(); },
+  });
+  items.push({
+    id: "links",
+    icon: <Link2 className={`${ICON} text-muted`} aria-hidden />,
+    label: t("links.title"),
+    line: sharing ? t("rail.row.linksHint") : t("rail.row.ownerShares"),
+    off: !sharing,
+    act: () => { onClose(false); openLinkedSettings(); },
+  });
   const tail: Item[] = [];
   if (actions) {
     if (target.archived) {
@@ -327,7 +352,8 @@ export function ProjectRowMenu({ target, at, row, view, rights, actions, loaded,
     <button
       key={item.id}
       type="button"
-      role="menuitem"
+      role={item.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+      aria-checked={item.checked}
       data-row-menu-stop=""
       data-row-menu-item={item.id}
       aria-disabled={item.off ? true : undefined}
@@ -341,6 +367,7 @@ export function ProjectRowMenu({ target, at, row, view, rights, actions, loaded,
         {item.line ? <span data-row-menu-why={item.off ? "off" : "hint"} className={`text-[11px] font-normal leading-[14px] ${item.off ? "text-secondary" : "text-muted"}`}>{item.line}</span> : null}
       </span>
       {item.opens && !item.off && item.id === "move" ? <ChevronRight className={`${ICON} text-muted`} aria-hidden /> : null}
+      {item.checked ? <Check className={`${ICON} text-accent`} aria-hidden /> : null}
     </button>
   );
   const backRow = (

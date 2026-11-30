@@ -43,13 +43,15 @@ Object.assign(globalThis, {
 });
 
 type Answer = { status: number; body: unknown };
+/* The sharing routes are answered only where a test asks about them. */
+let linkedRoutes = false;
 const requests: Array<{ url: string; method: string; body: unknown }> = [];
 let answerFor: (url: string, method: string, body: unknown) => Promise<Answer> | Answer = () => ({ status: 404, body: {} });
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = String(input);
   const method = init?.method ?? "GET";
   /* The rail's footer polls its own routes; only the project's routes are this file's. */
-  if (!/^\/api\/(projects\/settings|conversations|log\/project-delete)/.test(url)) return { ok: false, status: 503, json: async () => ({}) } as Response;
+  if (!/^\/api\/(projects\/settings|conversations|log\/project-delete)/.test(url) && !(linkedRoutes && url.startsWith("/api/links/"))) return { ok: false, status: 503, json: async () => ({}) } as Response;
   const body = init?.body ? JSON.parse(String(init.body)) : null;
   requests.push({ url, method, body });
   const answer = await answerFor(url, method, body);
@@ -82,6 +84,7 @@ beforeEach(() => {
   crowned.length = 0;
   archived.length = 0;
   answerFor = () => ({ status: 404, body: {} });
+  linkedRoutes = false;
 });
 afterEach(async () => {
   if (root) await act(async () => { root?.unmount(); });
@@ -185,10 +188,10 @@ describe("at rest and opening", () => {
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
     expect(trigger.className).not.toContain("opacity-0 ");
     /* Without workspaces there is nowhere to move to, so no Move row. */
-    expect(items()).toEqual([["rename", false], ["crown", false], ["archive", false], ["delete", false]]);
+    expect(items()).toEqual([["rename", false], ["crown", false], ["share", false], ["links", false], ["archive", false], ["delete", false]]);
     /* Every row has its second line. */
     expect([...menu()!.querySelectorAll("[data-row-menu-why]")].map((line) => line.textContent)).toEqual([
-      t("rail.row.renameHint"), t("rail.row.crownHint"), t("rail.row.archiveHint"), t("rail.row.deleteHint"),
+      t("rail.row.renameHint"), t("rail.row.crownHint"), t("links.shareFailed"), t("rail.row.linksHint"), t("rail.row.archiveHint"), t("rail.row.deleteHint"),
     ]);
     await click(trigger);
     expect(menu()).toBeNull();
@@ -241,7 +244,7 @@ describe("at rest and opening", () => {
   test("a project with an agent working keeps Archive and Delete closed with its reason", async () => {
     const host = await render();
     await click(host.querySelector("[data-rail-row-menu='busy-lab']"));
-    expect(items()).toEqual([["rename", false], ["crown", false], ["archive", true], ["delete", true]]);
+    expect(items()).toEqual([["rename", false], ["crown", false], ["share", false], ["links", false], ["archive", true], ["delete", true]]);
     for (const id of ["archive", "delete"]) {
       const row = menu()!.querySelector(`[data-row-menu-item='${id}']`)!;
       expect(row.querySelector("[data-row-menu-why='off']")?.textContent).toBe(t("rail.row.working"));
@@ -316,7 +319,7 @@ describe("rename", () => {
     expect(items().map(([id]) => id)).not.toContain("reset");
     await act(async () => { answer({ status: 200, body: { ok: true, project: "atlas", name: "Atlas web", archived: false } }); });
     await settle();
-    expect(items().map(([id]) => id)).toEqual(["rename", "reset", "crown", "archive", "delete"]);
+    expect(items().map(([id]) => id)).toEqual(["rename", "reset", "crown", "share", "links", "archive", "delete"]);
     expect(menu()!.querySelector("[data-row-menu-item='reset'] [data-row-menu-why]")?.textContent).toBe(t("rail.row.resetNameHint", { folder: "atlas-checkout" }));
     await click(menu()!.querySelector("[data-row-menu-item='reset']"));
     expect(requests.at(-1)).toEqual({ url: "/api/projects/settings", method: "PUT", body: { project: "atlas", name: null } });
@@ -329,7 +332,7 @@ describe("rename", () => {
       const host = await render();
       await click(host.querySelector("[data-rail-row-menu='atlas']"));
       await settle();
-      expect(items().map(([id]) => id)).toEqual(["rename", "crown", "archive", "delete"]);
+      expect(items().map(([id]) => id)).toEqual(["rename", "crown", "share", "links", "archive", "delete"]);
       await act(async () => { root?.unmount(); });
       root = null;
       dom.document.body.replaceChildren();
@@ -414,7 +417,7 @@ describe("crown, archive, delete", () => {
     const shelf = await render({ archivedProjects: new Set(["atlas"]), selected: "busy-lab" });
     await click(shelf.querySelector("[data-rail-archive]"));
     await click(shelf.querySelector("[data-rail-archived] [data-rail-row-menu='atlas']"));
-    expect(items().map(([id]) => id)).toEqual(["rename", "unarchive", "delete"]);
+    expect(items().map(([id]) => id)).toEqual(["rename", "share", "links", "unarchive", "delete"]);
     await click(menu()!.querySelector("[data-row-menu-item='unarchive']"));
     expect(requests.at(-1)).toEqual({ url: "/api/projects/settings", method: "PUT", body: { project: "atlas", archived: false } });
   });
@@ -513,22 +516,72 @@ describe("who may do what", () => {
   }
 
   test("without workspaces everything opens and there is no move", () => {
-    expect(projectRights(null, "shop")).toEqual({ crown: true, rename: true, archive: true, delete: true, move: null, targets: [], current: null });
+    expect(projectRights(null, "shop")).toEqual({ crown: true, rename: true, archive: true, delete: true, share: true, move: null, targets: [], current: null });
   });
 
   test("the owner moves anywhere, Unassigned included", () => {
-    expect(projectRights(view({ canManage: true }), "shop")).toEqual({ crown: true, rename: true, archive: true, delete: true, move: true, targets: [CLIENT, RESEARCH, null], current: CLIENT });
+    expect(projectRights(view({ canManage: true }), "shop")).toEqual({ crown: true, rename: true, archive: true, delete: true, share: true, move: true, targets: [CLIENT, RESEARCH, null], current: CLIENT });
   });
 
   test("a manager edits assigned projects and can place Unassigned ones before editing them", () => {
     const manager = view({ managedWorkspaceIds: [CLIENT] });
-    expect(projectRights(manager, "shop")).toEqual({ crown: true, rename: true, archive: true, delete: true, move: true, targets: [CLIENT, null], current: CLIENT });
-    expect(projectRights(manager, "loose")).toEqual({ crown: false, rename: false, archive: false, delete: false, move: true, targets: [CLIENT], current: null });
-    expect(projectRights(manager, "lab")).toEqual({ crown: true, rename: false, archive: false, delete: true, move: false, targets: [], current: RESEARCH });
+    expect(projectRights(manager, "shop")).toEqual({ crown: true, rename: true, archive: true, delete: true, share: false, move: true, targets: [CLIENT, null], current: CLIENT });
+    expect(projectRights(manager, "loose")).toEqual({ crown: false, rename: false, archive: false, delete: false, share: false, move: true, targets: [CLIENT], current: null });
+    expect(projectRights(manager, "lab")).toEqual({ crown: true, rename: false, archive: false, delete: true, share: false, move: false, targets: [], current: RESEARCH });
   });
 
   test("a member renames, moves and archives nothing; deletes inside their own workspace", () => {
-    expect(projectRights(view({ managedWorkspaceIds: [] }), "shop")).toEqual({ crown: true, rename: false, archive: false, delete: true, move: false, targets: [], current: CLIENT });
-    expect(projectRights(view({}), "loose")).toEqual({ crown: false, rename: false, archive: false, delete: false, move: false, targets: [], current: null });
+    expect(projectRights(view({ managedWorkspaceIds: [] }), "shop")).toEqual({ crown: true, rename: false, archive: false, delete: true, share: false, move: false, targets: [], current: CLIENT });
+    expect(projectRights(view({}), "loose")).toEqual({ crown: false, rename: false, archive: false, delete: false, share: false, move: false, targets: [], current: null });
+  });
+});
+
+describe("this project and the other machines", () => {
+  const shared = (projects: string[], all = false, known = [{ key: "atlas", name: "atlas" }]) => ({ status: 200, body: { shared: { v: 1, all, projects }, known } });
+
+  test("the menu shares the project in place and opens Linked installs", async () => {
+    linkedRoutes = true;
+    let projects: string[] = [];
+    answerFor = (url, method, body) => {
+      if (!url.startsWith("/api/links/shared")) return { status: 200, body: { ok: true, name: null } };
+      if (method === "PATCH") projects = (body as { enabled: boolean }).enabled ? ["atlas"] : [];
+      return shared(projects);
+    };
+    const opened: string[] = [];
+    const listen = () => opened.push("linked");
+    dom.addEventListener("delegatus:open-linked-settings", listen);
+    try {
+      const host = await render();
+      await click(host.querySelector("[data-rail-row-menu='atlas']"));
+      const share = () => menu()!.querySelector("[data-row-menu-item='share']")!;
+      expect([share().getAttribute("role"), share().getAttribute("aria-checked"), share().querySelector("[data-row-menu-why]")!.textContent])
+        .toEqual(["menuitemcheckbox", "false", t("links.shareOff")]);
+      expect(share().textContent).toContain(t("links.shareProject"));
+      await click(share());
+      expect(requests.filter((sent) => sent.method === "PATCH")).toEqual([{ url: "/api/links/shared", method: "PATCH", body: { project: "atlas", enabled: true } }]);
+      /* The switch flips where it stands: the menu stays open. */
+      expect([share().getAttribute("aria-checked"), share().querySelector("[data-row-menu-why]")!.textContent]).toEqual(["true", t("links.shareOn")]);
+      const links = menu()!.querySelector("[data-row-menu-item='links']")!;
+      expect(links.textContent).toContain(t("links.title"));
+      await click(links);
+      expect(opened).toEqual(["linked"]);
+      expect(menu()).toBeNull();
+    } finally { dom.removeEventListener("delegatus:open-linked-settings", listen); }
+  });
+
+  test("a project with no remote, or with everything shared, says why the switch is closed", async () => {
+    linkedRoutes = true;
+    for (const [reply, line] of [[shared([], false, []), "links.cannotShare"], [shared([], true), "links.shareEverything"]] as const) {
+      answerFor = (url) => url.startsWith("/api/links/shared") ? reply : { status: 200, body: { ok: true, name: null } };
+      const host = await render();
+      await click(host.querySelector("[data-rail-row-menu='atlas']"));
+      const share = menu()!.querySelector("[data-row-menu-item='share']")!;
+      expect([share.getAttribute("aria-disabled"), share.querySelector("[data-row-menu-why]")!.textContent]).toEqual(["true", t(line)]);
+      await click(share);
+      expect(requests.some((sent) => sent.method === "PATCH")).toBe(false);
+      await act(async () => { root?.unmount(); });
+      root = null;
+      dom.document.body.replaceChildren();
+    }
   });
 });

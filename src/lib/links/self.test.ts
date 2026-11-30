@@ -686,8 +686,9 @@ test("a code minted for an unverified address redeems through the real routes wh
   await close(closed);
   fs.mkdirSync(path.dirname(selfFile()), { recursive: true });
   fs.writeFileSync(selfFile(), JSON.stringify({ v: 1, installId: "00000000-0000-0000-0000-000000000001", label: "B", publicUrl: `http://127.0.0.1:${port}`, check: null }));
-  const redeem = (code: string) => peerRoute(new NextRequest("http://board.example.test/api/peer/v1/pair", {
-    method: "POST", headers: { host: "board.example.test", "content-type": "application/json" },
+  // A peer calls the address the self file names, so that is the Host the route's write fence reads.
+  const redeem = (code: string) => peerRoute(new NextRequest(`http://127.0.0.1:${port}/api/peer/v1/pair`, {
+    method: "POST", headers: { host: `127.0.0.1:${port}`, "content-type": "application/json" },
     body: JSON.stringify({ code, install: "00000000-0000-0000-0000-000000000002", label: "home" }),
   }), { params: Promise.resolve({ path: ["pair"] }) });
   const minted = await codesRoute(operatorRequest("/api/links/codes"));

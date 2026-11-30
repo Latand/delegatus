@@ -101,6 +101,14 @@ export function proxy(request: NextRequest): NextResponse {
     response.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
     response.headers.set("Referrer-Policy", "no-referrer");
   }
+  /* The link confirmation grants another install access. Its own press has to
+     carry a real Origin, and under `no-referrer` the Fetch standard lets a
+     browser send "null", which the origin rule refuses. */
+  if (request.nextUrl.pathname === "/links/authorize") {
+    response.headers.set("X-Frame-Options", "DENY");
+    response.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
+    response.headers.set("Referrer-Policy", "same-origin");
+  }
   return response;
 }
 

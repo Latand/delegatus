@@ -70,6 +70,9 @@ export function createLinkTestInstalls() {
     if (!child) return;
     installProcesses.delete(url);
     if (child.exitCode !== null || child.signalCode !== null) return;
+    // A server held by its test answers nothing; it is stopped either way.
+    await fetch(`${url}/test/stop-helpers`, { signal: AbortSignal.timeout(4_000) }).then((answer) => answer.arrayBuffer()).catch(() => {});
+    if (child.exitCode !== null || child.signalCode !== null) return;
     await new Promise<void>((resolve) => { child.once("exit", () => resolve()); child.kill("SIGTERM"); });
   }
 
