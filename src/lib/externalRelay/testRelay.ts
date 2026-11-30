@@ -38,7 +38,9 @@ const shortFollowup = /could you make one|make one like this/i.test(current)
 const acceptsSuggestion = forwarding && quoted.some(row => row.assistant === true
   && /suggest|send|forward|delegatus|пропоную|передати|делегатус/i.test(String(row.text || '')));
 const explicitWork = namedDelegatus && forwarding && !/[?]\\s+\\w/i.test(current);
-const output = { seat_handoff: explicitWork || shortFollowup || acceptsSuggestion };
+const publicationDecision = current === "keep the compact labels." && input.delegatus_publications?.some(row =>
+  row.kind === "bridge_report" && row.relation === "reply_chain" && row.project.key === "project-b");
+const output = { seat_handoff: explicitWork || shortFollowup || acceptsSuggestion || !!publicationDecision };
 const outputFile = args[args.indexOf('--output-last-message') + 1];
 if (args.includes('--output-last-message')) fs.writeFileSync(outputFile, JSON.stringify(output));
 else {
@@ -54,9 +56,14 @@ export function ownerAnswerFixture(root: string, answer: Record<string, unknown>
   fs.writeFileSync(command, `#!${process.execPath}
 const args = process.argv.slice(2);
 await Bun.stdin.text();
+const output = ${JSON.stringify(answer)};
+if (args.includes('--output-last-message')) {
+  require('fs').writeFileSync(args[args.indexOf('--output-last-message') + 1], JSON.stringify(output));
+  process.exit(0);
+}
 const tools = args[args.indexOf('--tools') + 1] === 'WebSearch' ? ['StructuredOutput', 'WebSearch'] : ['StructuredOutput'];
 console.log(JSON.stringify({ type: 'system', subtype: 'init', tools, mcp_servers: [] }));
-console.log(JSON.stringify({ type: 'result', subtype: 'success', structured_output: ${JSON.stringify(answer)} }));
+console.log(JSON.stringify({ type: 'result', subtype: 'success', structured_output: output }));
 `, { mode: 0o700 });
   return command;
 }

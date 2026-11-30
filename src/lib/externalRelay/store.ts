@@ -126,7 +126,9 @@ export type RunRecord = {
     diagnostic?: OwnerTurnDiagnostic; continuation?: { operationId: string; retryOfOperationId?: string; deadlineAt?: string; failureReason?: string; primaryFailure?: OwnerTurnDiagnostic["primaryFailure"] }; clientAttemptId: string; prototype?: true;
     /** A carried switch still has to be present when a prototype decision is written. */
     prototypeGrant?: Pick<TrustedRequesterEntry, "id" | "project">;
-    request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext; admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;
+    request?: { text: string; requestText: string | null }; bridgeReport?: OwnerBridgeContext;
+    publications?: import("./ownerPublications").OwnerPublication[];
+    admissionComplete?: boolean; cancel?: "interrupt" | "kill"; confirmed?: boolean;
     /** When the cutoff was first written; older rows are stamped on recovery. */
     cancelledAt?: string;
     /** Terminal local recovery; executor termination is still unproven. The

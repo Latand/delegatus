@@ -110,7 +110,7 @@ export function admitOrchestratorRelay(
   if (!conversationId && request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) {
     return relayRefused("caller_unidentified", "the relay caller's conversation could not be identified");
   }
-  const handoff = conversationId ? ownerRelayHandoff(text, conversationId) : null;
+  const handoff = conversationId ? ownerRelayHandoff(text, conversationId, project) : null;
   const relayPayload = handoff?.payload;
   const requester = handoff?.requester === true;
   if ((requester && !relayPayload) || (expectedRequesterRequestId !== undefined && expectedRequesterRequestId !== relayPayload?.requesterRequestId))

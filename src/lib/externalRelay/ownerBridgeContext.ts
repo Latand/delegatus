@@ -20,7 +20,7 @@ export interface OwnerBridgeContextPorts {
   chatId(alias: string): string | null;
 }
 
-function recordedChatId(alias: string): string | null {
+export function recordedChatId(alias: string): string | null {
   const file = statePath("telegram/bot.sqlite");
   if (!fs.existsSync(file)) return null;
   const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;

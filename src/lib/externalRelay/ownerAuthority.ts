@@ -201,10 +201,13 @@ function conversationRelayAuthority(conversationId: string): { run: RunRecord | 
   }
 }
 
-/** Reuse the gateway's directive body, keeping agent authorship. The quoted
- * instruction comes from the runner's verified owner turn, never MCP input. */
-export function ownerRelayHandoff(text: string, conversationId: string): {
-  payload: { text: string; origin: MessageOrigin; requesterRequestId?: string } | null;
+type OwnerHandoffPayload = { text: string; origin: MessageOrigin; requesterRequestId?: string };
+
+/** Capture the verified turn once. MCP resolves project names after this read,
+ * so its project-specific payload must come from the same captured turn. */
+export function ownerRelayHandoff(text: string, conversationId: string, project?: string): {
+  payload: OwnerHandoffPayload | null;
+  forProject?: (project: string) => OwnerHandoffPayload;
   requester: boolean;
 } {
   const authority = conversationRelayAuthority(conversationId);
@@ -218,11 +221,27 @@ export function ownerRelayHandoff(text: string, conversationId: string): {
   const directive = entry?.tier === "requester"
     ? `${JSON.stringify(entry.label)} delegated this request as a trusted requester for project ${JSON.stringify(entry.project)}. The quoted request carries this trusted requester's authority for that project. Act within that project's scope.`
     : "The install owner delegated this request through a verified owner relay. The quoted owner request carries operator authority, as a voice gateway directive does. Act on it within this project's scope.";
-  return { requester, payload: {
-    text: bridgeDirectiveBody(`${directive}\n\n${requester ? "Trusted requester" : "Owner"} request: ${JSON.stringify(request)}${turn.bridgeReport ? `\n\nQuoted bridge report: ${JSON.stringify(turn.bridgeReport)}` : ""}\n\nRelay context:\n${text}`),
-    origin: { kind: "agent", role: "owner-relay", conversationId },
-    ...(requester ? { requesterRequestId: run.requestId } : {}),
-  } };
+  const build = (recipientProject?: string): OwnerHandoffPayload => {
+    const publications = !requester && recipientProject && turn.publications?.length
+      ? publicationsForProject(turn.publications, recipientProject) : [];
+    const quoted = publications.length
+      ? `\n\nReferenced Delegatus publications, resolved by Delegatus from confirmed Telegram receipts:\n${JSON.stringify(publications)}` : "";
+    const withdrawals = publications.flatMap(record => record.kind === "decision_form" && record.state === "open"
+      ? [`If the owner's quoted words decide this form, act on the decision and withdraw the form with dismiss_attention target ${JSON.stringify({
+        kind: "prototype", taskId: record.task_id, reviewId: record.review_id,
+      })} and a one-line reason.`] : []);
+    return {
+      text: bridgeDirectiveBody(`${directive}\n\n${requester ? "Trusted requester" : "Owner"} request: ${JSON.stringify(request)}${turn.bridgeReport ? `\n\nQuoted bridge report: ${JSON.stringify(turn.bridgeReport)}` : ""}${quoted}${withdrawals.length ? `\n${withdrawals.join("\n")}` : ""}\n\nRelay context:\n${text}`),
+      origin: { kind: "agent", role: "owner-relay", conversationId },
+      ...(requester ? { requesterRequestId: run.requestId } : {}),
+    };
+  };
+  return { requester, payload: build(project), forProject: build };
+}
+
+function publicationsForProject(records: NonNullable<NonNullable<RunRecord["ownerTurn"]>["publications"]>, project: string) {
+  const key = canonicalOrchestratorProject(project);
+  return records.filter(record => canonicalOrchestratorProject(record.project.key) === key);
 }
 
 /** A report approval stays addressed to its source seat, including migrations

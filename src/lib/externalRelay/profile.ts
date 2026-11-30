@@ -11,7 +11,8 @@ import { RELAY_MEMBER_ANSWERS_PER_HOUR } from "./settingsView";
  */
 export type RelayAnswerProfile = { webSearch: boolean; pageRead?: boolean; owner?: true; prototype?: string };
 
-export type OwnerInstruction = { localContext?: import("./ownerOutboundContext").OwnerOutboundContext | null; messageId: string; text: string; requestText: string | null; bridgeReport?: OwnerBridgeContext | null; entry?: RelayRunEntry };
+export type OwnerInstruction = { localContext?: import("./ownerOutboundContext").OwnerOutboundContext | null; messageId: string; text: string; requestText: string | null; bridgeReport?: OwnerBridgeContext | null;
+  publications?: import("./ownerPublications").OwnerPublication[] | null; entry?: RelayRunEntry };
 /** Keep prompt and chain identity tied to the author of the message being answered. */
 export function effectiveRequester(request: ExternalRelayRequest): ExternalRelayRequest["input"]["requester"] {
   const requester = request.input.requester;
