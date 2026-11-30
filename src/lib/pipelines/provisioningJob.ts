@@ -899,6 +899,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
       if (!result.ok) throw new Error(result.error);
       await checkAddExit();
       await write(current => {
+        current.checkoutVerified = true;
         if (slot.admittedAdd) {
           const restored = transientWait(current, slot.admittedAdd);
           if (restored) current.provisioningWait = restored;
