@@ -189,11 +189,19 @@ Of the variables ending in `_API_KEY`, only `ANTHROPIC_API_KEY`,
 
 - `DELEGATUS_CODEX_CREDIT_GUARD_USED_PERCENT` — stop using a Codex account that holds paid credits when a session or weekly window reaches this percentage (default `99`). Accepts numbers greater than `0` and less than `100`; invalid values use `99`. The guard applies to each account's reported balance, including pinned launches and queued turns. A stale guarded reading stays blocked until a fresh reading establishes headroom.
 
+**Network settings**
+
+- `DELEGATUS_ALLOWED_HOSTS` — extra Host names the Viewer accepts while the
+  access key is enabled. Use literal names or addresses separated by commas,
+  semicolons or spaces. Wildcards are ignored. This can admit LAN or tailnet
+  addresses when a port proxy forwards to a Viewer bound to all interfaces.
+  Browser writes involving one of these names require the request's exact
+  origin, including its scheme and port.
+
 **Language and diagnostics**
 
 - `DELEGATUS_LANG` — `en` or `uk`: the language of CLI messages.
 - `DELEGATUS_DEBUG` — `1` prints startup diagnostics in the terminal.
-- `DELEGATUS_ALLOWED_HOSTS` — more Host names the Viewer answers to, separated by commas, semicolons or spaces: for example the LAN address and the tailnet IP of a machine that forwards its port to a Viewer started with `--hostname 0.0.0.0` (a Windows port proxy in front of WSL 2). Each entry is one literal name or address, with no wildcards. The names count only while the access key is on, which a non-local `--hostname` turns on.
   An install from the package bounds its event-loop diagnostics: each process
   writes `[viewer loop-gap]` reports up to 64 KiB per hour, and a
   `[performance summary]` a minute after start and then every 15 minutes,
