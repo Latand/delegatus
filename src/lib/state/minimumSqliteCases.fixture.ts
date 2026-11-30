@@ -516,12 +516,12 @@ test("a v1 deployment cursor requires pagination restart after SQLite 3.39 index
       ORDER BY ${oldOrder} DESC, id DESC LIMIT 1`).get(oldFirstPage[0]!.started_at, oldFirstPage[0]!.started_at, oldFirstPage[0]!.id);
     expect(oldContinuation?.id).toBe("deployment-a");
   } finally { db.close(); }
-  const firstPageKey = (() => {
+  const firstPageKey: number = (() => {
     const old = new sqlite.Database(filename, { readonly: true });
     try {
-      return old.query<{ started_at: number }, []>(`SELECT COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
+      return Number(old.query<{ started_at: number }, []>(`SELECT COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
         CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000) AS started_at
-        FROM entities INDEXED BY deployment_list_started WHERE kind='deployment' AND id='deployment-z'`).get()!.started_at;
+        FROM entities INDEXED BY deployment_list_started WHERE kind='deployment' AND id='deployment-z'`).get()!.started_at);
     } finally { old.close(); }
   })();
   const oldCursor = Buffer.from(JSON.stringify([1, firstPageKey, "deployment-z"])).toString("base64url");
