@@ -5,7 +5,8 @@ import { settleProvisioningJobsForTests } from "./provisioningJob";
 import { settlePipelineStopReadLanes } from "./controllerStopRead";
 import { BUILD_ONLY, createPipelineFromRequest, expect, fs, path, realWorktreeLane, test } from "./engine.fixture";
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
-import { driveProvisioning, incompleteInstallerCensusRetryAt } from "./fixtures/provisioningJob.fixture";
+import { driveProvisioning, replaceFixtureFile } from "./fixtures/provisioningJob.fixture";
+import { limitCheckoutCensus } from "./fixtures/provisionCheckoutCensus.preload";
 import { commitPipelineStage } from "./git";
 import { findControllerPipeline } from "./store";
 
@@ -35,7 +36,7 @@ linuxInstall.each([
     const removeWorkspaceOutput = mode === "remove-workspace-output";
     const interrupted = afterReceipt || mode === "resume" || mode === "replace-on-rerun" || mode === "replace-during-rerun";
     const replaced = during || beforeApply || mode === "replace-before-write" || mode === "replace-on-rerun";
-    let wall = Date.now(), monotonic = 0, wallOffset = 0;
+    let wall = Date.now(), monotonic = 0;
     const timers = new Set<{ at: number; run: () => void }>();
     const advance = (ms: number) => {
       wall += ms;
@@ -50,15 +51,23 @@ linuxInstall.each([
     let unrelated: ReturnType<typeof Bun.spawn<"pipe", "pipe", "ignore">> | undefined;
     let permitWriter: typeof unrelated;
     const previousSupervisor = process.env.LLV_PROVISION_FIXTURE_SUPERVISOR;
+    const previousBunOptions = process.env.BUN_OPTIONS;
+    const previousCensusPids = process.env.LLV_FIXTURE_CENSUS_PIDS;
     const supervisor = path.join(root, "supervisor");
+    const censusPids = path.join(root, "census-pids");
+    const recordCensus = () => replaceFixtureFile(censusPids, [unrelated?.pid, permitWriter?.pid].filter(Boolean).join("\n"));
+    recordCensus();
+    const restoreCensus = limitCheckoutCensus(censusPids);
     const events = path.join(supervisor, "events.ndjson");
     const installsStarted = () => fs.existsSync(events)
       ? fs.readFileSync(events, "utf8").trim().split("\n").filter(line => JSON.parse(line).type === "bound-install-start").length
       : 0;
-    let readyWorkers = 0, startsBeforeWorker = 0, lastWaitWorker = 0, startsDeferredBeforeMarker = 0;
     try {
       fs.mkdirSync(supervisor, { mode: 0o700 });
       process.env.LLV_PROVISION_FIXTURE_SUPERVISOR = supervisor;
+      process.env.LLV_FIXTURE_CENSUS_PIDS = censusPids;
+      const preload = path.join(import.meta.dir, "fixtures", "provisionCheckoutCensus.preload.ts").replace(/[\\\s]/g, "\\$&");
+      process.env.BUN_OPTIONS = [previousBunOptions, `--preload ${preload}`].filter(Boolean).join(" ");
       const packageEnv = { ...process.env, BUN_INSTALL_CACHE_DIR: path.join(root, "lockfile-cache") };
       if (during) {
         supply = await seedProvisioningPackage(repo, root, packageEnv, process.execPath, async () => {
@@ -85,8 +94,8 @@ linuxInstall.each([
       await git(repo, "commit", "-m", "checkout relative fixture inputs");
       await git(repo, "push", "origin", "main");
       delete h.ports.provisionExec;
-      h.ports.now = () => new Date(interrupted ? wall : Date.now() + wallOffset).toISOString();
-      if (interrupted) h.ports.provisionClock = { wallMs: () => wall, monotonicMs: () => monotonic,
+      h.ports.now = () => new Date(wall).toISOString();
+      h.ports.provisionClock = { wallMs: () => wall, monotonicMs: () => monotonic,
         arm(delay, run) {
           const timer = { at: monotonic + delay, run };
           timers.add(timer);
@@ -97,24 +106,7 @@ linuxInstall.each([
       const read = () => findControllerPipeline(lane.id);
       const rootModules = path.join(lane.worktreeDir, "node_modules");
       const marker = path.join(rootModules, ".delegatus-install-receipt.json");
-      const driveInstall = (done: () => Promise<boolean>) => driveProvisioning(h.ports, async () => {
-        const retryAt = incompleteInstallerCensusRetryAt((await read())?.provisioningJob);
-        // A shared-host process can exit during the real census. Deliver the
-        // ordinary re-probe for an incomplete read within the fixture deadline.
-        if (retryAt !== undefined) {
-          if (lastWaitWorker !== readyWorkers) {
-            const starts = installsStarted() - startsBeforeWorker;
-            expect(starts).toBeLessThanOrEqual(1);
-            // An incomplete census can follow the durable marker write. A
-            // replay can consume that marker without starting another install.
-            if (!fs.existsSync(marker)) startsDeferredBeforeMarker += starts;
-            lastWaitWorker = readyWorkers;
-          }
-          if (interrupted && retryAt > wall) advance(retryAt - wall);
-          if (!interrupted) wallOffset = Math.max(wallOffset, retryAt - Date.now());
-        }
-        return done();
-      }, remaining());
+      const driveInstall = (done: () => Promise<boolean>) => driveProvisioning(h.ports, done, remaining());
       let startsAtReplacement: number | undefined;
       const target = inputKind === "workspace" ? path.join(lane.worktreeDir, "packages", "fixture", "node_modules") : rootModules;
       const launch = h.ports.spawnAgent;
@@ -140,10 +132,6 @@ linuxInstall.each([
         foreignInode = fs.statSync(target, { bigint: true }).ino;
       };
       h.ports.provisionToolchainReply = async (id, type, effect) => {
-        if (id === lane.id && type === "ready") {
-          readyWorkers++;
-          startsBeforeWorker = installsStarted();
-        }
         if (id === lane.id && type === "privateReceipt" && afterReceipt && !receiptHeld) {
           receiptHeld = true;
           firstPermit.resolve();
@@ -162,6 +150,7 @@ linuxInstall.each([
           unrelated = Bun.spawn(["python3", "-c",
             "import ctypes,sys; assert ctypes.CDLL(None).prctl(4,0,0,0,0)==0; print('ready',flush=True); sys.stdin.read(1)"],
           { cwd: lane.worktreeDir, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+          recordCensus();
           const reader = unrelated.stdout.getReader();
           try {
             await until(reader.read().then(frame => {
@@ -179,6 +168,7 @@ linuxInstall.each([
           permitWriter = Bun.spawn([process.execPath, "--no-env-file", "-e",
             'console.log("ready"); for await (const chunk of Bun.stdin.stream()) if (chunk.length) break;', "install"],
           { cwd: lane.worktreeDir, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+          recordCensus();
           const reader = permitWriter.stdout.getReader();
           try {
             await until(reader.read().then(frame => {
@@ -201,7 +191,7 @@ linuxInstall.each([
         const slot = (await findControllerPipeline(lane.id))!.provisioningJob!;
         expect(slot.privateIntent?.inode).toBe(String(fs.statSync(rootModules, { bigint: true }).ino));
         expect(fs.existsSync(marker)).toBe(afterReceipt);
-        expect(installsStarted() - startsDeferredBeforeMarker).toBe(afterReceipt ? 1 : 0);
+        expect(installsStarted()).toBe(afterReceipt ? 1 : 0);
         if (afterReceipt) expect(slot.privateReceipt?.workspaceDigest).toMatch(/^[a-f0-9]{64}$/);
         retainedInode = fs.statSync(target, { bigint: true }).ino;
         advance(slot.deadlineAt - wall);
@@ -214,9 +204,13 @@ linuxInstall.each([
       if (during) {
         let reachedBun = false;
         void requestedPackage.promise.then(() => { reachedBun = true; });
-        await driveInstall(async () => reachedBun);
+        await driveInstall(async () => {
+          const row = await read();
+          expect(row?.state, row?.stateDetail ?? "").not.toBe("needs_decision");
+          return reachedBun;
+        });
         startsAtReplacement = installsStarted();
-        expect(startsAtReplacement - startsDeferredBeforeMarker).toBe(1);
+        expect(startsAtReplacement).toBe(1);
         replace();
         sendPackage.resolve();
       }
@@ -231,18 +225,18 @@ linuxInstall.each([
         expect(installsStarted()).toBe(0);
         permitWriter!.stdin.end();
         expect(await permitWriter!.exited).toBe(0);
-        wallOffset = Math.max(wallOffset, waiting.retryAt! - Date.now());
+        permitWriter = undefined;
+        recordCensus();
+        advance(waiting.retryAt! - wall);
       }
       await driveInstall(async () => {
         const row = await read();
         return row?.state === "needs_decision" || (launches === 1 && row?.runs[0]?.attempts[0]?.state === "running");
       });
       const row = (await findControllerPipeline(lane.id))!;
-      expect(installPermits).toBeGreaterThanOrEqual(interrupted && !afterReceipt ? 2 : 1);
-      // A census after replacement can defer the worker that reached Bun.
-      // The replacement must prevent any further bound install.
+      expect(installPermits, row.stateDetail ?? "").toBeGreaterThanOrEqual(interrupted && !afterReceipt ? 2 : 1);
       if (startsAtReplacement !== undefined) expect(installsStarted()).toBe(startsAtReplacement);
-      else expect(installsStarted() - startsDeferredBeforeMarker).toBe(replaced && !beforeApply ? 0 : 1);
+      else expect(installsStarted()).toBe(replaced && !beforeApply ? 0 : 1);
       if (!replaced && !removeWorkspaceOutput) {
         expect(row.state, row.stateDetail ?? "").toBe("running");
         expect(launches).toBe(1);
@@ -298,6 +292,11 @@ linuxInstall.each([
         await settlePipelineControllerJobs();
         await settlePipelineStopReadLanes();
       } finally {
+        restoreCensus();
+        if (previousBunOptions === undefined) delete process.env.BUN_OPTIONS;
+        else process.env.BUN_OPTIONS = previousBunOptions;
+        if (previousCensusPids === undefined) delete process.env.LLV_FIXTURE_CENSUS_PIDS;
+        else process.env.LLV_FIXTURE_CENSUS_PIDS = previousCensusPids;
         if (previousSupervisor === undefined) delete process.env.LLV_PROVISION_FIXTURE_SUPERVISOR;
         else process.env.LLV_PROVISION_FIXTURE_SUPERVISOR = previousSupervisor;
         await removeProvisioningFixture(root);
