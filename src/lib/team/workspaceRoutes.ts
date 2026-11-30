@@ -46,7 +46,7 @@ export const WORKSPACE_ROUTES = {
   "/api/codex-update/check": "owner",
   // The handler returns only the state to members; it checks owner authority for writes and account fields.
   "/api/chatgpt-plan": "team",
-  "/api/composer-upload": "owner",
+  "/api/composer-upload": "project",
   "/api/conversation-host": "project",
   "/api/conversations": "collection",
   "/api/conversations/[conversationId]/migration": "project",
@@ -201,7 +201,7 @@ export const WORKSPACE_ROUTES = {
   "/api/structured-user/provenance": "owner",
   "/api/subscription-api-consent": "owner",
   "/api/task-album": "project",
-  "/api/task-attachments": "owner",
+  "/api/task-attachments": "project",
   "/api/task-icons": "team",
   "/api/task-spend": "project",
   "/api/tasks": "collection",

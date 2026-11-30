@@ -21,6 +21,22 @@ chosen by the server, and only the owner may bind an existing folder
 (`docs/design/create-project-by-name.md`). Resource-panel pane targets
 and the `kill-target` action on `/api/conversation-host` and `/api/tmux`
 require the owner, including beside an authorized conversation identity.
+
+A member names the project of an upload in `?project=`, and both upload routes
+check it again before they publish what arrived. The boundary for attachments is
+the project: a member reads, attaches, forwards and sends the images of the
+projects they can reach, whoever uploaded them. A task image belongs to the
+projects of the tasks that hold it (task create and send, thumbnails, and MCP
+`create_task` for a member-bound agent). A stored runtime image belongs to the
+projects a message brought it into, noted at send, steer, queue, the
+conversation host and a parallel question; a queue write may also name any
+picture that conversation's queue holds. A runtime image with no note (stored
+before notes existed, or brought in only by a new agent's first prompt) is named
+by its address by the owner alone until a message brings it in again. What nobody
+has sent stays with its uploader: a streamed composer upload is accepted from
+that person alone, and so is a task image that is on no task. A team install
+tells the browser to store no task image.
+
 A person with no workspace opens the Team page and its own sign-in/session surface. Foreign project requests return
 403 `workspace_forbidden`; aggregate reads filter their source rows. Scoped
 board responses use private validators scoped to the member and their current
@@ -114,7 +130,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/board/maintenance/worktrees` | POST | owner |
 | `/api/board/work-time` | GET | project |
 | `/api/bridge` | GET, POST | owner |
-| `/api/composer-upload` | POST | owner |
+| `/api/composer-upload` | POST | project |
 | `/api/conversation-host` | GET, POST | project |
 | `/api/conversation-host/targets` | POST | project |
 | `/api/conversations` | GET | collection |
@@ -245,7 +261,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/structured-user/provenance` | POST | owner |
 | `/api/subscription-api-consent` | GET, PUT | owner |
 | `/api/task-album` | GET | project |
-| `/api/task-attachments` | GET, POST | owner |
+| `/api/task-attachments` | GET, POST | project |
 | `/api/task-icons` | GET | team |
 | `/api/task-spend` | GET | project |
 | `/api/tasks` | GET, POST | collection |
