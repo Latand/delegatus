@@ -33,6 +33,7 @@ const nextConfig: NextConfig = {
     "/*": [
       "src/lib/accounts/protocol/*/stable.json",
       "src/lib/accounts/protocol/*/experimental.json",
+      "src/lib/runtime/attemptTempAllocationWorker.ts",
       ".next/server/file-scanner-worker.js",
       ".next/server/files-response-worker.js",
       ".next/server/evidence-html-worker.js",

@@ -175,11 +175,13 @@ function childDirectories(directory: string, bound: SuggestionBound, prefix = ""
 /** What the anchors offer without a path to complete: one level below each
     root, kept apart by root so no anchor can spend another's share. `withRoots`
     adds the roots themselves, which a typed prefix reaching down towards them
-    is asking about. */
-function anchoredGroups(bound: SuggestionBound, withRoots: boolean): string[][] {
+    is asking about. A `quiet` root bounds completion like any other but offers
+    no children here: a Windows drive's top level is system folders, not
+    project siblings, and reading it on every opening is a slow 9p listing. */
+function anchoredGroups(bound: SuggestionBound, withRoots: boolean, quiet: ReadonlySet<string>): string[][] {
   return bound.written.map((root) => [
     ...(withRoots ? [root] : []),
-    ...childDirectories(root, bound),
+    ...(quiet.has(root) ? [] : childDirectories(root, bound)),
   ]);
 }
 
@@ -234,10 +236,17 @@ function matchesTokens(directory: string, query: string): boolean {
  * read when it lies inside the bound, so completion descends exactly where the
  * operator points it and one level at a time. A query that reaches down
  * *towards* the roots from above completes to the roots themselves. Anything
- * else is a filter word, and filters the anchors' children.
+ * else is a filter word, and filters the anchors' children. `quietRoots` are
+ * roots whose children a browse does not list (see `anchoredGroups`).
  */
-export function suggestDirectories(query: string, roots: readonly string[], limit = SUGGESTION_LIMIT): string[] {
+export function suggestDirectories(
+  query: string,
+  roots: readonly string[],
+  limit = SUGGESTION_LIMIT,
+  quietRoots: readonly string[] = [],
+): string[] {
   const bound = suggestionBound(roots);
+  const quiet = new Set(normalizeSuggestionRoots(quietRoots));
   const trimmed = query.trim();
   if (path.isAbsolute(trimmed)) {
     /* Split on the raw query, not a normalized one: a trailing "." is a prefix
@@ -255,12 +264,12 @@ export function suggestDirectories(query: string, roots: readonly string[], limi
     }
     const lowered = trimmed.toLowerCase();
     return shareBudget(
-      anchoredGroups(bound, true).map((group) => group.filter((directory) => directory.toLowerCase().startsWith(lowered))),
+      anchoredGroups(bound, true, quiet).map((group) => group.filter((directory) => directory.toLowerCase().startsWith(lowered))),
       limit,
     );
   }
   return shareBudget(
-    anchoredGroups(bound, false).map((group) => (trimmed ? group.filter((directory) => matchesTokens(directory, trimmed)) : group)),
+    anchoredGroups(bound, false, quiet).map((group) => (trimmed ? group.filter((directory) => matchesTokens(directory, trimmed)) : group)),
     limit,
   );
 }

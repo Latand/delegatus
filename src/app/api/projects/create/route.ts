@@ -5,6 +5,7 @@ import { projectAliasResolver } from "@/lib/projects/aliases";
 import { createProjectByName, type VisibleProject } from "@/lib/projects/createByName";
 import { createManualProject, projectCurationSnapshot } from "@/lib/projects/curation";
 import { defaultProjectsParent, suggestionRoots } from "@/lib/projects/suggestionRoots";
+import { toLinuxPath, wslContext } from "@/lib/projects/wslEnvironment";
 import { conversationCatalogSnapshot } from "@/lib/scanner/conversationCatalog";
 import { projectDirectoryFallbacks } from "@/lib/scanner/projectDirectories";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
@@ -70,6 +71,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const record = payload && typeof payload === "object" && !Array.isArray(payload)
     ? payload as Record<string, unknown>
     : null;
+  /* Under WSL a folder copied out of Explorer (`D:\projects\app`) names its
+     mounted drive (`/mnt/d/projects/app`); off WSL the root stays as sent.
+     Converted before the authority check below, so no await follows it. */
+  const wsl = wslContext();
+  const sentRoot = wsl && typeof record?.root === "string" && record.root.length <= 4096 ? await toLinuxPath(record.root, wsl) : record?.root;
   // Reading the body yields; a rotated or revoked session must not admit a root.
   const currentAuthority = requireOperatorAuthority(request);
   if (!currentAuthority.ok) return NextResponse.json({ error: currentAuthority.error }, { status: currentAuthority.status, headers });
@@ -92,7 +98,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   if (workspaceId !== null && (!scope || !isWorkspaceId(workspaceId) || scope.role(workspaceId) === "none")) return refused();
 
   const name = typeof record?.name === "string" ? record.name : "";
-  const root = typeof record?.root === "string" ? record.root : "";
+  const root = typeof sentRoot === "string" ? sentRoot : "";
   if (!name.trim() || (rootGiven && typeof record?.root !== "string") || name.length > 256 || root.length > 4096) {
     return NextResponse.json({ error: "INVALID_REQUEST", message: "a project name is required" }, { status: 400, headers });
   }

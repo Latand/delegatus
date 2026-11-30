@@ -105,6 +105,159 @@ describe("accepted queued creation continuity", () => {
   }, 600_000);
 });
 
+describe("#4273 seat transcript recovery rendering", () => {
+  /* The board is answered with its newest rows only, and the seat's transcript is older than all of them. */
+  const BOARD_WINDOW = 3;
+  browserTest("long designated paths render loading, opened and missing states in both surfaces, languages and themes", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-transcript-recovery");
+    fs.mkdirSync(out, { recursive: true });
+    const conversationId = "conversation_orchestrator";
+    const seatPath = `/transcripts/${"quiet-seat-generation-".repeat(7)}.jsonl`;
+    const reply = "The board is moving; two lanes wait for review.";
+    const transcript = `${JSON.stringify({ timestamp: "2026-11-01T10:00:00.000Z", type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: reply }] } })}\n`;
+    const seat = {
+      project: "atlas", seatEpoch: 3, conversationId, path: seatPath, mandate: "Keep the board moving.", promptVersion: null,
+      predecessorConversationId: null, state: "active",
+      intent: { clientRequestId: "fixture-seat-designation", mode: "existing", launchId: null, error: null },
+      designatedAt: "2026-11-01T10:00:00.000Z", activatedAt: "2026-11-01T10:00:01.000Z",
+    };
+    const row = (file: { path: string; project: string; title: string; mtime: number; conversationId: string }) => ({
+      root: "claude-projects", name: file.path.split("/").at(-1)!, engine: "claude", kind: "session", fmt: "claude", parent: null,
+      size: Buffer.byteLength(transcript), activity: "idle", ...file,
+    });
+    const openedFile = row({ path: seatPath, project: "repo-former-alias", title: "Keep the board moving.", mtime: 1793527200, conversationId });
+    const catalogue = [openedFile, ...Array.from({ length: BOARD_WINDOW + 1 }, (_, index) => row({
+      path: `/transcripts/recent-${index}.jsonl`, project: "atlas", title: `Recent work ${index + 1}`,
+      mtime: openedFile.mtime + 3_600 + index, conversationId: `conversation_recent_${index}`,
+    }))];
+    const boardWindow = [...catalogue].sort((left, right) => right.mtime - left.mtime).slice(0, BOARD_WINDOW);
+    expect(boardWindow.map((file) => file.conversationId)).not.toContain(conversationId);
+    let mode: "loading" | "opened" | "missing" = "loading";
+    let boardReads = 0;
+    const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
+      "/api/files": () => {
+        boardReads += 1;
+        return Response.json({ files: boardWindow, projectCatalog: [{ project: "atlas", conversations: catalogue.length, smt: boardWindow[0]!.mtime }],
+          projectCwds: { atlas: "/repo/atlas" }, flows: [], pipelines: [], tasks: [], workflows: [], systemHealth: {} });
+      },
+      "/api/logs": async (request: Request) => {
+        const { reqs } = await request.json() as { reqs: Array<{ id: string; path: string; offset: number }> };
+        return Response.json({ chunks: Object.fromEntries(reqs.map((read) => {
+          const data = read.path === seatPath ? transcript : "";
+          const size = Buffer.byteLength(data);
+          return [read.id, { data: read.offset >= size ? "" : data, start: 0, offset: size, size }];
+        })) });
+      },
+      "/api/orchestrator/seat": () => Response.json({ seat, pending: null, exists: false, lastFailure: null, previous: [], currentTask: null, all: null }),
+      "/api/orchestrator/seat/status": () => Response.json({ project: "atlas", designated: true, conversationId,
+        transcriptPath: seatPath, engine: "claude", model: "opus", liveness: { lifecycle: "idle", hostState: "alive", silentForMs: 0 } }),
+      "/api/orchestrator/seat/transcript": () => mode === "opened"
+        ? Response.json({ conversationId, file: openedFile })
+        : mode === "loading"
+          ? new Response(new ReadableStream({ start() {} }), { headers: { "content-type": "application/json" } })
+          : Response.json({ conversationId, file: null }),
+    });
+    /* A defining element is read where it first appears: every line of its text inside the window and inside each
+       box that clips it, with nothing drawn over it. Nothing is scrolled first. */
+    const ink = (target: Locator) => target.evaluate((element) => {
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      const lines: Array<{ text: string; left: number; right: number; top: number; bottom: number; clipped: boolean; covered: boolean }> = [];
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (!node.textContent?.trim()) continue;
+        const range = document.createRange(); range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) {
+          if (rect.width < 1 || rect.height < 1) continue;
+          let clipped = rect.left < -1 || rect.top < -1 || rect.right > innerWidth + 1 || rect.bottom > innerHeight + 1;
+          for (let box = node.parentElement; box; box = box.parentElement) {
+            const style = getComputedStyle(box);
+            if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+              const clip = box.getBoundingClientRect();
+              if (rect.left < clip.left - 1 || rect.right > clip.right + 1 || rect.top < clip.top - 1 || rect.bottom > clip.bottom + 1) clipped = true;
+            }
+            /* A fixed box is clipped by the window alone. */
+            if (style.position === "fixed") break;
+          }
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          lines.push({ text: node.textContent.slice(0, 60), left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
+            clipped, covered: !hit || !element.contains(hit) });
+        }
+      }
+      return lines;
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Array<Record<string, unknown>> = [];
+    const failures: string[] = [];
+    try {
+      /* The phone upright and on its side, then the desktop at the narrow width between and at full width. */
+      const surfaces = [
+        { phone: true, width: 390, height: 844 },
+        { phone: true, width: 915, height: 390 },
+        { phone: false, width: 915, height: 900 },
+        { phone: false, width: 1440, height: 900 },
+      ];
+      for (const { phone, width, height } of surfaces) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        for (const state of ["loading", "opened", "missing"] as const) {
+          mode = state;
+          const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}-${theme}-${state}`;
+          const reads = boardReads;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&seat=gone&seat-driver=1#p=atlas`,
+            { width, height }, theme, lang, "reduce", phone, 1,
+            undefined, state === "loading" ? new Date("2026-11-01T10:00:00.000Z") : undefined);
+          try {
+            const frame: Record<string, unknown> = {};
+            const read = async (name: string, target: Locator) => {
+              await target.waitFor();
+              const lines = await ink(target);
+              frame[name] = lines;
+              if (!lines.length || lines.some((line) => line.clipped || line.covered)) {
+                failures.push(`${label} ${name}: ${JSON.stringify(lines.filter((line) => line.clipped || line.covered))}`);
+              }
+            };
+            if (phone) await page.locator("[data-mobile2-open=seat]").first().click();
+            const surface = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat] [data-orchestrator-panel]");
+            await surface.waitFor();
+            if (state === "loading") await read("status", surface.getByText(translate(lang, "orchPanel.resolving"), { exact: true }));
+            if (state === "opened") {
+              if (phone) await page.locator("[data-orchestrator-confirm]").getByText(translate(lang, "mobile2.seat.open")).click();
+              const conversation = page.locator(phone
+                ? `[data-testid="mobile-focused-pane"]:has([data-link-path="${seatPath}"])`
+                : `[data-orchestrator-conversation="${conversationId}"]`);
+              await read("transcript", conversation.getByText(reply, { exact: true }));
+            }
+            if (state === "missing") {
+              await read("status", surface.getByText(translate(lang, "orchPanel.transcriptNotFound"), { exact: true }));
+              await read("path", surface.getByText(seatPath, { exact: true }));
+              await read("rebind", surface.locator("[data-orchestrator-rebind]"));
+              if (phone) await read("rotate", surface.locator("[data-orchestrator-rotate]"));
+              await surface.locator("[data-orchestrator-open-board]").first().waitFor();
+              const badge = surface.locator(phone ? '[data-mobile2-seat-badge="danger"]' : '[data-orchestrator-badge="missing"]');
+              await badge.getByText(translate(lang, "orchPanel.badgeTranscriptMissing")).waitFor();
+              expect(await surface.getByText(translate(lang, "orchPanel.badgeResolving")).count(), label).toBe(0);
+            }
+            await page.screenshot({ path: path.join(out, `${label}.png`) });
+            if (state === "missing" && phone) {
+              /* The card keeps the verdict once its sheet is gone. */
+              await surface.locator("[data-mobile2-close]").click();
+              await surface.waitFor({ state: "detached" });
+              await page.locator('[data-testid="mobile-orchestrator-slot"] [data-mobile2-seat-badge="danger"]')
+                .getByText(translate(lang, "orchPanel.badgeTranscriptMissing")).waitFor();
+              await page.screenshot({ path: path.join(out, `${label}-closed.png`) });
+            }
+            expect(boardReads, label).toBeGreaterThan(reads);
+            expect(pageErrors, label).toEqual([]);
+            readings.push({ label, width, height, lang, theme, state, text: frame });
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "rendered.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", boardWindow: BOARD_WINDOW, readings, failures }, null, 2)}\n`);
+    expect(failures).toEqual([]);
+    expect(readings).toHaveLength(48);
+  }, 600_000);
+});
+
 describe("independent creation lock", () => {
   type CreationResult = { id?: string; accepted?: boolean; error?: string; warning?: string };
   type CreationWindow = typeof window & { createAcceptedEvidence(): Promise<CreationResult>; firstResult: CreationResult | null };
@@ -21484,6 +21637,180 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
     expect(failures).toEqual([]);
   }, 900_000);
 
+  /* The marks hung the tab (2026-11-30): on a board of a hundred cards one hover read every card's text, laying out
+     what `content-visibility: auto` had skipped, a few hundred milliseconds per opening, and the scroller search read it
+     again at each of its steps: ten seconds in one task, the popover never drawn and Chrome offering to close the page.
+     This case hovers the marks of each card with spend on that board, mid-column, under its column's header and at the
+     window's bottom edge, at 1440 and 915, and reads what the opening cost: the placement's own time under its User
+     Timing label (50 ms diagnostic target), every long task while the pointer rests there (none past 250 ms whatever its cause,
+     which the base failed by seconds), the bubble attached once and never detached under a resting pointer, and the
+     bubble whole inside the window. Then the right-edge card (the operator's shape) in en and uk, light and dark: the
+     hover, a click that keeps it open and a second that closes it, keyboard focus and Escape, and the cursor once the
+     pointer has left. Frames and readings go to TASK_SPEND_PNG_DIR (default `.artifacts/task-spend-hover`). */
+  browserTest("a hover over the marks on a board of a hundred cards opens the popover at once, once, and inside the window, at 1440 and 915", async () => {
+    const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend-hover");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], env: { ...process.env, TMPDIR: "/dev/shm" } });
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    /* The label TaskSpend measures each placement under (SPEND_PLACEMENT_MEASURE), written out so the case reads the same on a revision without it. */
+    const PLACEMENT = "delegatus:spend-popover-placement";
+    let slowestPlacementMs = 0;
+    const IDS = ["t-search", "t-export", "t-upload", "t-disk", "t-interrupt", "t-links"] as const;
+    type Watch = { long: { start: number; duration: number }[]; placements: number[]; scrolls: number; attached: number; detached: number };
+    /* What the page records from here on: long tasks, each placement's duration, the scrollers' writes and the bubble's comings and goings. */
+    const watch = (page: Page) => page.evaluate((placement) => {
+      const w = window as unknown as { __spendWatch: Watch };
+      w.__spendWatch = { long: [], placements: [], scrolls: 0, attached: 0, detached: 0 };
+      new PerformanceObserver((list) => { for (const e of list.getEntries()) w.__spendWatch.long.push({ start: e.startTime, duration: e.duration }); }).observe({ type: "longtask" });
+      new PerformanceObserver((list) => { for (const e of list.getEntries()) if (e.name === placement) w.__spendWatch.placements.push(e.duration); }).observe({ type: "measure" });
+      const scrollTop = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+      Object.defineProperty(Element.prototype, "scrollTop", { configurable: true, get() { return scrollTop.get!.call(this); }, set(value: number) { w.__spendWatch.scrolls += 1; scrollTop.set!.call(this, value); } });
+      const isBubble = (node: Node) => node instanceof HTMLElement && !!node.querySelector("[data-spend-pop]");
+      new MutationObserver((records) => {
+        for (const record of records) {
+          for (const node of record.addedNodes) if (isBubble(node)) w.__spendWatch.attached += 1;
+          for (const node of record.removedNodes) if (isBubble(node)) w.__spendWatch.detached += 1;
+        }
+      }).observe(document.body, { childList: true });
+    }, PLACEMENT);
+    const reset = (page: Page) => page.evaluate(() => { const w = (window as unknown as { __spendWatch: Watch }).__spendWatch; w.long = []; w.placements = []; w.scrolls = 0; w.attached = 0; w.detached = 0; });
+    const read = (page: Page) => page.evaluate(() => (window as unknown as { __spendWatch: Watch }).__spendWatch);
+    /* The bubble's box against the window, and whether it hangs from the document (portalled) rather than from a clipping container. */
+    const bubble = (page: Page, id: string) => page.evaluate((id) => {
+      const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)?.closest<HTMLElement>("[role=tooltip]");
+      if (!pop) return null;
+      const r = pop.getBoundingClientRect();
+      const marks = document.querySelector<HTMLElement>(`[data-spend="${id}"]`)!.getBoundingClientRect();
+      return {
+        box: { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom) },
+        inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && r.width > 0 && r.height > 0,
+        portalled: pop.parentElement === document.body, visible: getComputedStyle(pop).visibility !== "hidden",
+        marksRight: Math.round(marks.right), viewport: { width: innerWidth, height: innerHeight },
+      };
+    }, id);
+    const reveal = async (page: Page, id: string) => {
+      const host = page.locator(card(id));
+      if (await host.isVisible()) return;
+      const status = await host.evaluate((element) => element.closest<HTMLElement>(".column")?.dataset.status ?? "");
+      await page.locator(`.tabs-nav [data-tab="${status}"]`).first().click();
+    };
+    const centre = async (page: Page, id: string) => { const box = (await page.locator(`[data-spend="${id}"]`).boundingBox())!; return { x: box.x + box.width / 2, y: box.y + box.height / 2 }; };
+    /* The column settles after a scroll: cards the browser skipped (`content-visibility: auto`) take their real height
+       over the next frames, and a pointer placed before that rests on whatever moves under it. Wait until the marks and
+       their card have held still for 600 ms. */
+    const settle = (page: Page, id: string) => page.evaluate((id) => new Promise<void>((resolve) => {
+      const marks = document.querySelector<HTMLElement>(`[data-spend="${id}"]`)!;
+      const host = marks.closest<HTMLElement>("[data-kanban-card]")!;
+      let last = "";
+      let since = performance.now();
+      const until = performance.now() + 8_000;
+      const frame = () => {
+        const m = marks.getBoundingClientRect();
+        const c = host.getBoundingClientRect();
+        const now = `${m.left},${m.top},${c.top},${c.height}`;
+        if (now !== last) { last = now; since = performance.now(); }
+        if (performance.now() - since >= 600 || performance.now() > until) resolve(); else requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    }), id);
+    /* One hover with the pointer left resting on the marks: what it cost and how the bubble behaved. */
+    const hover = async (page: Page, id: string, label: string) => {
+      await page.mouse.move(1, 1);
+      await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 15_000 });
+      await settle(page, id);
+      await reset(page);
+      const at = await centre(page, id);
+      const started = Date.now();
+      await page.mouse.move(at.x, at.y);
+      const openedMs = await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 15_000 }).then(() => Date.now() - started, () => null);
+      await page.waitForTimeout(1_500);
+      const seen = await read(page);
+      const placed = await bubble(page, id);
+      const longest = Math.max(0, ...seen.long.map((task) => task.duration));
+      slowestPlacementMs = Math.max(slowestPlacementMs, ...seen.placements);
+      const reading = { label, id, openedMs, longest: Math.round(longest), longTasks: seen.long.map((task) => Math.round(task.duration)), placements: seen.placements.map((ms) => Math.round(ms * 10) / 10), scrolls: seen.scrolls, attached: seen.attached, detached: seen.detached, bubble: placed };
+      readings.push(reading);
+      if (openedMs === null || openedMs > 1_000) failures.push(`${label} ${id}: the popover took ${openedMs ?? "over 15000"} ms to open`);
+      if (!seen.placements.length) failures.push(`${label} ${id}: no placement was measured under ${PLACEMENT}`);
+      if (longest > 250) failures.push(`${label} ${id}: a ${Math.round(longest)} ms task while the pointer rested on the marks`);
+      if (seen.attached !== 1 || seen.detached !== 0) failures.push(`${label} ${id}: under a resting pointer the bubble attached ${seen.attached} and detached ${seen.detached} times`);
+      if (!placed?.inside || !placed.portalled || !placed.visible) failures.push(`${label} ${id}: the bubble is not whole in the window ${JSON.stringify(placed)}`);
+      return reading;
+    };
+    try {
+      for (const width of [1440, 915] as const) for (const [lang, theme] of [["uk", "dark"], ["en", "dark"], ["en", "light"], ["uk", "light"]] as const) {
+        const label = `${lang}-${theme}-${width}`;
+        const height = 900;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=orchestrator-arrows&many=1&spend=1`, { width, height }, theme, lang, "reduce");
+        try {
+          await page.locator('[data-spend="t-search"]').waitFor({ state: "attached", timeout: 30_000 });
+          await watch(page);
+          /* The sweep: every card with spend, at three places in its column, in one language and theme per width. */
+          if (lang === "uk" && theme === "dark") {
+            for (const id of IDS) {
+              await reveal(page, id);
+              for (const block of ["center", "start", "end"] as const) {
+                await page.mouse.move(1, 1);
+                await page.locator(card(id)).evaluate((element, block) => element.scrollIntoView({ block, inline: "nearest" }), block);
+                await hover(page, id, `${label}-${block}`);
+              }
+            }
+          }
+          /* The operator's shape: the card whose marks stand nearest the window's right edge, right under its column's header. */
+          let edge: string = IDS[0];
+          let edgeRight = -1;
+          for (const id of IDS) {
+            await reveal(page, id);
+            const right = await page.locator(`[data-spend="${id}"]`).evaluate((el) => el.getBoundingClientRect().right);
+            if (right > edgeRight && right <= width) { edge = id; edgeRight = right; }
+          }
+          await reveal(page, edge);
+          await page.mouse.move(1, 1);
+          await page.locator(card(edge)).evaluate((element) => element.scrollIntoView({ block: "start", inline: "nearest" }));
+          const shown = await hover(page, edge, `${label}-right-edge`);
+          await page.screenshot({ path: path.join(out, `${label}-right-edge-hover.png`) });
+          const marks = page.locator(`[data-spend="${edge}"]`);
+          if (await marks.evaluate((el) => getComputedStyle(el).cursor) !== "help") failures.push(`${label} ${edge}: the marks do not show the help cursor while hovered`);
+          /* A click on the marks a hover opened keeps the bubble; a second click closes it. */
+          await page.mouse.down(); await page.mouse.up();
+          await page.waitForTimeout(200);
+          if (!(await bubble(page, edge))?.inside) failures.push(`${label} ${edge}: a click on the open marks closed the popover`);
+          await page.screenshot({ path: path.join(out, `${label}-right-edge-click.png`) });
+          await page.mouse.down(); await page.mouse.up();
+          if (!await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ state: "detached", timeout: 2_000 }).then(() => true, () => false)) failures.push(`${label} ${edge}: a second click leaves the popover open`);
+          /* The pointer leaves: the bubble goes and what is under the pointer now sets the cursor. */
+          await page.mouse.move(Math.max(1, shown.bubble ? shown.bubble.box.left - 40 : 1), 4);
+          if (!await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ state: "detached", timeout: 2_000 }).then(() => true, () => false)) failures.push(`${label} ${edge}: the popover stays after the pointer left`);
+          const cursorAfter = await page.evaluate((x) => { const el = document.elementFromPoint(x, 4); return el ? getComputedStyle(el).cursor : null; }, Math.max(1, shown.bubble ? shown.bubble.box.left - 40 : 1));
+          if (cursorAfter === "help") failures.push(`${label} ${edge}: the help cursor stays after the pointer left`);
+          /* The keyboard: focus opens it inside the window, Escape closes it. The clicks left the marks focused, so focus starts elsewhere. */
+          await page.mouse.move(1, 1);
+          await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+          await reset(page);
+          await marks.focus();
+          await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ timeout: 5_000 }).catch(() => failures.push(`${label} ${edge}: keyboard focus opens nothing`));
+          const focused = await bubble(page, edge);
+          const afterFocus = await read(page);
+          readings.push({ label: `${label}-focus`, id: edge, bubble: focused, placements: afterFocus.placements.map((ms) => Math.round(ms * 10) / 10), longTasks: afterFocus.long.map((task) => Math.round(task.duration)) });
+          if (!focused?.inside) failures.push(`${label} ${edge}: the focused popover is not whole in the window ${JSON.stringify(focused)}`);
+          await page.screenshot({ path: path.join(out, `${label}-right-edge-focus.png`) });
+          await page.keyboard.press("Escape");
+          if (!await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ state: "detached", timeout: 2_000 }).then(() => true, () => false)) failures.push(`${label} ${edge}: Escape leaves the popover open`);
+          readings.push({ label, edge, cursorAfter });
+        } finally { if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`); await context.close(); }
+      }
+    } finally {
+      await browser.close();
+      server.stop();
+      const placementTiming = { slowestMs: Math.round(slowestPlacementMs * 10) / 10, targetMs: 50 };
+      console.info(`Spend popover placement peaked at ${placementTiming.slowestMs} ms (diagnostic target ${placementTiming.targetMs} ms)`);
+      fs.writeFileSync(path.join(out, "hover-readings.json"), `${JSON.stringify({ capturedAt: new Date().toISOString(), placementTiming, readings, failures }, null, 2)}\n`);
+    }
+    expect(failures).toEqual([]);
+  }, 900_000);
+
   browserTest("a touch screen at desktop width: a tap opens the marks' popover and the state dot's, a second tap or a tap outside closes them", async () => {
     const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
     fs.mkdirSync(out, { recursive: true });
@@ -35952,7 +36279,9 @@ describe("disk warning destinations", () => {
 });
 
 /* RAM and swap stand once each, on their meters, as used of the total; /tmp
-   adds one line and a memory pressure episode its warning. */
+   adds one line and a memory pressure episode its warning. CPU load stands
+   once beside RAM: quiet in the calm frames, amber in the swap frames (18 of
+   24 cores) and red in the tmp frames (30 of 24). */
 describe("memory pressure on the System block", () => {
   browserTest("RAM, swap and /tmp stand once each and fit, calm and warning, at every density in both languages and themes", async () => {
     const out = path.resolve(process.env.LLV_MEMORY_PRESSURE_PNG_DIR ?? ".artifacts/memory-pressure");
@@ -35969,8 +36298,9 @@ describe("memory pressure on the System block", () => {
             for (const scheme of ["light", "dark"] as const) {
               const size = density === "full" ? { width: 390, height: 844 } : { width: 1280, height: 800 };
               const frame = `${density}-${state}-${lang}-${scheme}`;
+              const loadState = ({ calm: "calm", swap: "busy", tmp: "over" } as const)[state];
               const { context, page, pageErrors } = await openFixture(browser,
-                `${server.base}?disk-density=${density}&memory=${state}`, size, scheme, lang, "reduce", density === "full");
+                `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}`, size, scheme, lang, "reduce", density === "full");
               try {
                 await page.waitForSelector("[data-memory-pressure]");
                 const block = page.locator("[data-resources-footer]");
@@ -36002,9 +36332,16 @@ describe("memory pressure on the System block", () => {
                       const track = line.querySelector<HTMLElement>("[data-meter-bar]");
                       const fill = track?.firstElementChild as HTMLElement | null;
                       return { label: line.querySelector("[data-meter-label]")?.textContent ?? "", value: line.querySelector("[data-meter-value]")?.textContent ?? "",
-                        bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null };
+                        bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null,
+                        fill: fill ? getComputedStyle(fill).backgroundColor : null };
                     }),
                     statuses: footer.querySelectorAll('[role="status"]').length,
+                    /* The three bar colours as the theme resolves them. */
+                    palette: Object.fromEntries(["muted", "warning", "danger"].map((name) => {
+                      const probe = document.createElement("i"); probe.style.backgroundColor = `var(--color-${name})`; footer.append(probe);
+                      const colour = getComputedStyle(probe).backgroundColor; probe.remove();
+                      return [name, colour];
+                    })) as Record<"muted" | "warning" | "danger", string>,
                   };
                 });
                 const times = (part: string) => reading.text.split(part).length - 1;
@@ -36012,10 +36349,12 @@ describe("memory pressure on the System block", () => {
                 const tmpUsed = state === "tmp" ? "5.5 GiB" : "1.2 GiB";
                 const ofTotal = (used: string, total: string) => density === "full"
                   ? translate(lang, "resources.usedOfTotalInWords", { used, total }) : translate(lang, "resources.usedOfTotal", { used, total });
-                for (const fact of [ofTotal("23 GiB", "32 GiB"), ofTotal(swapUsed, "8.0 GiB"), translate(lang, "resources.usedOfTotal", { used: tmpUsed, total: "16 GiB" })])
+                const loadAverage = ({ calm: "5.8", busy: "18.0", over: "30.0" } as const)[loadState];
+                const loadFact = translate(lang, "resources.cpuLoad", { load: loadAverage, cores: 24 });
+                for (const fact of [loadFact, ofTotal("23 GiB", "32 GiB"), ofTotal(swapUsed, "8.0 GiB"), translate(lang, "resources.usedOfTotal", { used: tmpUsed, total: "16 GiB" })])
                   expect({ frame, fact, times: times(fact) }).toEqual({ frame, fact, times: 1 });
                 /* One RAM name, one swap name and one /tmp name outside the warning sentence. */
-                expect({ frame, ram: times(translate(lang, "resources.ram")) }).toEqual({ frame, ram: 1 });
+                expect({ frame, ram: times(translate(lang, "resources.ram")), cpu: times(translate(lang, "resources.cpu")) }).toEqual({ frame, ram: 1, cpu: 1 });
                 expect(reading.text).not.toContain(translate(lang, "resources.free", { amount: "9.0 GiB" }));
                 expect({ frame, cut: reading.cut, overflows: reading.overflows }).toEqual({ frame, cut: [], overflows: false });
                 const warning = translate(lang, "resources.memoryHigh");
@@ -36023,8 +36362,11 @@ describe("memory pressure on the System block", () => {
                 if (state === "swap") expect(reading.text).toContain(translate(lang, "resources.memorySwapHigh", { percent: "50" }));
                 if (state === "tmp") expect(reading.text).toContain(translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
                 if (density !== "full") {
-                  expect(reading.meters.map((meter) => meter.label)).toEqual([translate(lang, "resources.ram"), translate(lang, "resources.swap"), "/tmp"]);
-                  for (const meter of reading.meters) expect(Math.abs(meter.bar! - usedShare(meter.value)!)).toBeLessThanOrEqual(3);
+                  expect(reading.meters.map((meter) => meter.label)).toEqual([translate(lang, "resources.ram"), translate(lang, "resources.cpu"), translate(lang, "resources.swap"), "/tmp"]);
+                  const cpuShare = Math.min(100, (100 * Number(loadAverage)) / 24);
+                  for (const meter of reading.meters) expect(Math.abs(meter.bar! - (meter.label === translate(lang, "resources.cpu") ? cpuShare : usedShare(meter.value)!))).toBeLessThanOrEqual(3);
+                  const cpuFill = reading.meters.find((meter) => meter.label === translate(lang, "resources.cpu"))!.fill;
+                  expect({ frame, cpuFill }).toEqual({ frame, cpuFill: { calm: reading.palette.muted, busy: reading.palette.warning, over: reading.palette.danger }[loadState] });
                 }
                 expect(pageErrors).toEqual([]);
                 await block.screenshot({ path: path.join(out, `${frame}.png`) });
