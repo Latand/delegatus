@@ -278,7 +278,7 @@ test("a Claude Code sign-in that failed says so under the row and offers its own
   expect(buttonsNamed(item, "Retry")).toHaveLength(1);
 });
 
-test("a program with no account offers Add an account, which asks for a name and creates the account", async () => {
+test("a program with no account offers Sign in, which asks for a name and creates the account", async () => {
   const added: string[] = [];
   const codex = engineState("codex", [], "", { add: async (label: string) => { added.push(label); return true; } });
   const host = await mount(one(), codex);
@@ -286,7 +286,7 @@ test("a program with no account offers Add an account, which asks for a name and
   expect(item.getAttribute("data-engine-state")).toBe("signed-out");
   expect(words(host, "codex")).toBe("Installed, signed out");
   const add = item.querySelector<HTMLButtonElement>("[data-onboarding-add-account=codex]")!;
-  expect(add.textContent).toBe("Add an account");
+  expect(add.textContent).toBe("Sign in");
   await act(async () => { add.click(); });
   const form = item.querySelector<HTMLFormElement>("[data-account-add-form=codex]")!;
   /* The form takes the action's place: the row still holds one way on. */

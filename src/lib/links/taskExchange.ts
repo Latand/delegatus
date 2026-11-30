@@ -13,8 +13,10 @@ import { applyTaskRows } from "./taskApply";
 import { isPosition, PAGE_ROWS, type Position } from "./taskFeed";
 import { readLogPageInWorker as readLogPage, readScanPageInWorker as readScanPage } from "./taskPageWorker";
 import { decodeWireRow, MalformedRow, TASK_BOARD_WIRE_VERSION, TASK_PROTOTYPE_WIRE_VERSION, type WireRow } from "./taskWire";
+import { linkStoreStep } from "./syncFailure";
 
-export const TaskSyncError = sharedLinkState("taskExchange.errorClass", () => class TaskSyncError extends Error { constructor(readonly code: "malformed" | "clock" | "quota") { super(code); } });
+/** `detail` names the check a malformed answer failed. */
+export const TaskSyncError = sharedLinkState("taskExchange.errorClass", () => class TaskSyncError extends Error { constructor(readonly code: "malformed" | "clock" | "quota", readonly detail?: string) { super(code); } });
 
 /** A scan covers at most this many projects; more wait for the next scan. */
 export const SCAN_PROJECTS = 200;
@@ -147,8 +149,10 @@ export class TaskExchange {
     return request;
   }
 
-  /** Folds one answer in: applies B's rows, then advances what B acknowledged. */
-  accept(body: Record<string, unknown>, linked: ReadonlySet<string>): void {
+  /** Folds one answer in: applies B's rows, then advances what B acknowledged.
+      `still` throws when the link this answer came over no longer stands; it
+      is asked after every wait for the store. */
+  async accept(body: Record<string, unknown>, linked: ReadonlySet<string>, still: () => void = () => {}): Promise<void> {
     const peerVersion = body.taskWireVersion;
     const upgradeVersion = typeof peerVersion === "number" && Number.isSafeInteger(peerVersion) && peerVersion > this.peerTaskWireVersion ? peerVersion : null;
     const tasks = body.tasks as Record<string, unknown> | undefined;
@@ -163,7 +167,7 @@ export class TaskExchange {
     if (this.inflight) {
       const ack = (body.ack as { push?: unknown } | undefined)?.push;
       const expected = this.inflight.kind === "log" ? this.inflight.through : this.inflight.next;
-      if (ack === undefined || encodedAck(ack as Position | string | null) !== encodedAck(expected)) throw new TaskSyncError("malformed");
+      if (ack === undefined || encodedAck(ack as Position | string | null) !== encodedAck(expected)) throw new TaskSyncError("malformed", "task-ack");
       this.movedRows += this.inflight.rows;
       if (this.inflight.kind === "log") {
         this.pushed = this.inflight.through;
@@ -192,11 +196,11 @@ export class TaskExchange {
       return;
     }
     const rows = this.decode(tasks.rows);
-    if (rows.length) this.apply(rows, linked);
+    if (rows.length) await linkStoreStep("task-apply", () => { still(); this.apply(rows, linked); });
     if (this.pullScan && tasks.scan !== undefined) {
-      if (tasks.scan !== null && typeof tasks.scan !== "string") throw new TaskSyncError("malformed");
+      if (tasks.scan !== null && typeof tasks.scan !== "string") throw new TaskSyncError("malformed", "task-scan");
       if (this.pullScan.full && this.pullScan.after === "") {
-        if (!isPosition(tasks.at)) throw new TaskSyncError("malformed");
+        if (!isPosition(tasks.at)) throw new TaskSyncError("malformed", "task-scan-at");
         this.pullScan.at = tasks.at;
       }
       if (tasks.scan === null) {
@@ -209,7 +213,7 @@ export class TaskExchange {
       if (upgradeVersion !== null) this.confirmPeerTaskWireUpgrade(upgradeVersion, replayPull);
       return;
     }
-    if (!isPosition(tasks.cursor)) throw new TaskSyncError("malformed");
+    if (!isPosition(tasks.cursor)) throw new TaskSyncError("malformed", "task-cursor");
     if (JSON.stringify(tasks.cursor) !== JSON.stringify(this.pull)) this.moved = true;
     this.pull = tasks.cursor;
     this.pullMore = tasks.more === true;
@@ -238,9 +242,9 @@ export class TaskExchange {
 
   private decode(value: unknown): WireRow[] {
     if (value === undefined) return [];
-    if (!Array.isArray(value) || value.length > PAGE_ROWS) throw new TaskSyncError("malformed");
+    if (!Array.isArray(value) || value.length > PAGE_ROWS) throw new TaskSyncError("malformed", "task-rows");
     try { return value.map(decodeWireRow); } catch (error) {
-      if (error instanceof MalformedRow) throw new TaskSyncError("malformed");
+      if (error instanceof MalformedRow) throw new TaskSyncError("malformed", `task-row.${error.field}`);
       throw error;
     }
   }
@@ -249,7 +253,7 @@ export class TaskExchange {
     let outcome;
     try { outcome = applyTaskRows(rows, { key: `peer:${this.link.id}`, install: this.link.install, prefix: this.peerPrefix, projects: linked }); }
     catch (error) {
-      if (error instanceof MalformedRow) throw new TaskSyncError("malformed");
+      if (error instanceof MalformedRow) throw new TaskSyncError("malformed", `task-row.${error.field}`);
       throw error;
     }
     if (outcome.refused) throw new TaskSyncError(outcome.refused);
