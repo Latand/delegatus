@@ -100,6 +100,21 @@ afterAll(() => { if (prior === undefined) delete process.env.LLV_STATE_DIR; else
 const common = (key: string) => ({ conversationId: "fixture-writer", clientRequestId: key, chat: "reports", topicId: 12, replyToMessageId: 17, silent: true });
 const document = (key = "pdf") => service.sendDocument({ ...common(key), document: { path: pdf, caption: "Fixture PDF" } });
 const media = (key = "photo", album = false) => service.sendMedia({ ...common(key), images: (album ? [photo, photo] : [photo]).map(path => ({ path, caption: "Fixture photo" })) });
+
+test.each([false, true])("allowlisted private photos and documents use the clone without rights discovery or a bot token, owner=%s", async owner => {
+  fs.rmSync(telegramBotTokenPath());
+  const chat = owner ? relay.owner.id : "700000102";
+  store.recordLookedUpChat({ id: Number(chat), type: "private" }, null, new Date(now));
+  service.setChat(chat, "owner-inbox", true);
+  await expect(service.sendMedia({ ...common("private-photo"), chat: "owner-inbox", topicId: undefined, images: [{ path: photo, caption: "Fixture photo" }] }))
+    .resolves.toMatchObject({ messageIds: [101], sentBy: { name: "Report clone" } });
+  await expect(service.sendDocument({ ...common("private-document"), chat: "owner-inbox", topicId: undefined, document: { path: pdf } }))
+    .resolves.toMatchObject({ messageIds: [102], sentBy: { name: "Report clone" } });
+  expect(sends.map(({ input }) => [input.chat_id, input.method])).toEqual([[Number(chat), "sendPhoto"], [Number(chat), "sendDocument"]]);
+  expect(rightsReads).toBe(0);
+  expect(bot.callsOf("sendPhoto")).toHaveLength(0);
+  expect(bot.callsOf("sendDocument")).toHaveLength(0);
+});
 async function restartDocument(key: string, file: { path: string; filename?: string } = { path: pdf }) {
   const script = `import {TelegramBotService,productionTelegramBotDependencies} from './src/lib/telegram/bot/service';
     import {FakeBotTransport} from './src/lib/telegram/bot/fakeTransport';
@@ -407,7 +422,7 @@ test("pairing replacement just before HTTP requires a fresh confirmation even wi
   port.send = (route, params, options) => {
     const beforeSend = options.beforeSend;
     return send(route, params, { ...options, beforeSend: async () => {
-      expect(route.relay).toBe(relay);
+      expect(route.relay).toEqual(relay);
       relay = { ...relay, credential: `${relay.credential} replacement` };
       await beforeSend?.();
     } });

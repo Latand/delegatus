@@ -30,5 +30,7 @@ export function telegramPostSignals(project: string, tasks: readonly BoardTask[]
     .filter(r => canonicalProject(r.project) === canonicalProject(project) && r.telegramPost && ["failed", "uncertain"].includes(r.telegramPost.state)
       && !isTelegramDestinationConfigurationReason(r.telegramPost.reason))
     .map(r => ({ id: `prototype-telegram:${r.id}:${r.telegramPost!.key}`, actionable: true,
-      label: `Prototype Telegram post ${r.telegramPost!.state}: ${r.telegramPost!.reason ?? "unavailable"}; reviewId ${r.id}. Read the review and resend with resend_prototype_review_telegram and a fresh clientRequestId.` }))];
+      label: `Prototype Telegram post ${r.telegramPost!.state}: ${r.telegramPost!.reason ?? "unavailable"}; reviewId ${r.id}. ${r.telegramPost!.state === "uncertain"
+        ? "Check which parts reached Telegram using the existing receipt."
+        : "Read the review and resend with resend_prototype_review_telegram and a fresh clientRequestId."}` }))];
 }

@@ -1,4 +1,4 @@
-import { cloneDirectory, type CloneRoute, type DiscoveredCloneChat } from "@/lib/externalRelay/cloneDirectory";
+import { cloneDirectory, type CloneRoute, type CloneRouteOptions, type DiscoveredCloneChat } from "@/lib/externalRelay/cloneDirectory";
 import { cloneClientKey, clonePayloadSupported, sendAsClone, type CloneSendInput, type CloneSendOptions, type CloneSendResult } from "@/lib/externalRelay/cloneSend";
 import type { TelegramChatBot } from "./contracts";
 import { TelegramBotError } from "./errors";
@@ -7,9 +7,10 @@ import { cloneHasFileMethod, cloneMethodAdmission, cloneMethodPayload, cloneMult
 
 export interface ClonePostingPort {
   discoverChats?(): Promise<DiscoveredCloneChat[]>;
-  route(chatId: string, options?: { discoverFileCapabilities?: boolean }): Promise<CloneRoute | null>;
+  route(chatId: string, options?: CloneRouteOptions): Promise<CloneRoute | null>;
   peek(chatId: string): CloneRoute | null;
   confirmationSender(chatId: string): string | null;
+  privateRefusal?(): string | null;
   valid(route: CloneRoute, chatId: string): boolean;
   invalidate(route: CloneRoute, kind: "stale" | "unsupported"): void;
   send(route: CloneRoute, input: CloneSendInput, options: CloneSendOptions): Promise<CloneSendResult>;
@@ -18,6 +19,7 @@ export const productionClonePosting: ClonePostingPort = {
   discoverChats: () => cloneDirectory().discoverChats(),
   route: (chat, options) => cloneDirectory().route(chat, options), peek: chat => cloneDirectory().peek(chat),
   confirmationSender: chat => cloneDirectory().confirmationSender(chat),
+  privateRefusal: () => cloneDirectory().privateRefusal(),
   valid: (route, chat) => cloneDirectory().valid(route, chat), invalidate: (route, kind) => cloneDirectory().invalidate(route, kind),
   send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options),
 };
@@ -26,8 +28,9 @@ export function cloneChatView(route: CloneRoute): TelegramChatBot {
     const rights = route.send?.rights;
     const member = rights ? !["left", "kicked"].includes(rights.status) : true;
     return { name: route.name, username: null, clone: { relay: route.relay.name }, assigned: false, member, status: rights?.status ?? null,
-      canPost: rights?.can_send_messages ?? (route.send?.limits.methods.includes("sendMessage") ? true : null), canSendPhotos: rights?.can_send_photos ?? null,
-      canSendDocuments: rights?.can_send_documents ?? null, canManageTopics: false,
+      canPost: rights?.can_send_messages ?? (route.send?.limits.methods.includes("sendMessage") ? true : null),
+      canSendPhotos: rights?.can_send_photos ?? (route.privateChat && route.send ? route.send.limits.methods.includes("sendPhoto") : null),
+      canSendDocuments: rights?.can_send_documents ?? (route.privateChat && route.send ? route.send.limits.methods.includes("sendDocument") : null), canManageTopics: false,
       reason: member === false ? "bot_not_in_chat" : rights?.can_send_messages === false ? "not_enough_rights" : null,
       checkedAt: rights?.read_at ?? null };
   }
@@ -46,23 +49,24 @@ export function cloneSupportRefusal(route: CloneRoute, caller: string, key: stri
   if (!route.methodsFeature && method === "sendMessage" && clonePayloadSupported(input)) return null;
   if (!route.methodsFeature || !route.send) return route.verifiedNoFileMethods
     ? "covers this chat but cannot send files yet" : "has no verified current relay file capabilities";
-  const admission = cloneMethodAdmission(method, params, input, route.send.limits, route.send.rights);
+  const admission = cloneMethodAdmission(method, params, input, route.send.limits, route.send.rights, route.privateChat);
   if (!("reason" in admission)) return null;
   return cloneHasFileMethod(route.send.limits) ? admission.reason : "covers this chat but cannot send files yet";
 }
 export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller: string, key: string, authorize: () => Promise<void>,
   persistKey?: (input: CloneSendInput, part: number) => Promise<void>): BotTransport {
   return { call: async <T,>(method: string, params: Record<string, unknown>, options?: Parameters<BotTransport["call"]>[2]) => {
-    if (!route.methodsFeature && method !== "sendMessage") throw new TelegramBotError("bad_request", "this clone sends group text only");
+    if (String(params.chat_id) !== route.chatId) throw new TelegramBotError("chat_not_allowed", "the clone destination changed");
+    if (!route.methodsFeature && method !== "sendMessage") throw new TelegramBotError("bad_request", "this clone sends text only");
     const common = cloneInput(route, caller, key, params, options?.partIndex ?? 0);
-    const payload = route.methodsFeature && route.send ? cloneMethodPayload(method, params, common, route.send.limits, route.send.rights) : null;
+    const payload = route.methodsFeature && route.send ? cloneMethodPayload(method, params, common, route.send.limits, route.send.rights, route.privateChat) : null;
     if (route.methodsFeature) {
       if (!payload) throw new TelegramBotError("bad_request", "clone method, limits or rights changed");
       const upload = payload.files.length ? cloneMultipart(payload) : null;
       if (upload && upload.byteLength > route.send!.limits.max_body_bytes) return {
         ok: false, kind: "http", status: null, description: "The multipart upload exceeds the clone relay's request size limit.",
         migrateToChatId: null, retryAfterSeconds: null,
-        classified: { code: "document_too_large", fallback: true } };
+        classified: { code: "document_too_large", fallback: !route.privateChat } };
       for (const file of payload.files) {
         const maxPixels = route.send!.limits.files[file.kind]?.max_pixels;
         if (maxPixels) {
@@ -71,7 +75,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
           try { const metadata = await sharp(Buffer.from(await file.blob.arrayBuffer())).metadata(); pixels = (metadata.width ?? Infinity) * (metadata.height ?? Infinity); } catch { /* Refuse unreadable dimensions. */ }
           if (pixels > maxPixels) return { ok: false, kind: "http", status: null,
             description: `The ${file.kind} attachment exceeds the clone relay's pixel limit or its dimensions could not be read.`, migrateToChatId: null, retryAfterSeconds: null,
-            classified: { code: "photo_invalid", fallback: true } };
+            classified: { code: "photo_invalid", fallback: !route.privateChat } };
         }
       }
     }
@@ -101,6 +105,6 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
       status: null, description: null, migrateToChatId: null,
       retryAfterSeconds: result.kind === "refused" ? result.retryAfterSeconds ?? null : null,
       classified: { code: result.kind === "uncertain" ? "send_uncertain" as const : result.code,
-        fallback: result.kind === "refused" && result.fallback } };
+        fallback: result.kind === "refused" && (route.privateChat ? result.destinationRefused === true : result.fallback) } };
   } };
 }

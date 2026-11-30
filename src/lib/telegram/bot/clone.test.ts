@@ -41,7 +41,7 @@ beforeEach(async () => {
   relay = clonePairing(server.origin);
   directory = new CloneDirectory({ file: path.join(process.env.LLV_STATE_DIR, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
-    confirmationSender: chat => directory.confirmationSender(chat),
+    confirmationSender: chat => directory.confirmationSender(chat), privateRefusal: () => directory.privateRefusal(),
     invalidate: (r, kind) => directory.invalidate(r, kind),
     send: (r, input, options) => sendAsClone(r.relay, r.targetId, input, { ...options, now: () => now, deadline: now + 300,
       sleep: async ms => { now += ms; } }) };
@@ -56,6 +56,24 @@ beforeEach(async () => {
   store = productionTelegramBotDependencies().openStore();
   store.recordLookedUpChat(group, "member", new Date(now)); service.setChat(String(group.id), "reports", true);
   await directory.route(String(group.id));
+});
+test.each(["unused", "uncertain", "received"] as const)("the other private destination uses the clone, with fallback governed by %s", async mode => {
+  const id = "700000102";
+  store.recordLookedUpChat({ id: Number(id), type: "private" }, "member", new Date(now));
+  service.setChat(id, "fixture-private", true);
+  answer = () => mode === "received" ? { body: cloneReceipt() }
+    : { status: 403, body: { error: { code: "chat_not_allowed", key_state: mode } } };
+  const input = { conversationId: null, clientRequestId: "other-private", chat: "fixture-private", text: "Fixture private" };
+  if (mode === "uncertain") {
+    await expect(service.send(input)).rejects.toMatchObject({ code: "send_uncertain" });
+    await expect(service.send(input)).rejects.toMatchObject({ code: "send_uncertain" });
+  } else {
+    const result = await service.send(input);
+    if (mode === "unused") expect(result.refusals).toMatchObject([{ code: "chat_not_allowed", reason: expect.stringContaining("fixture-private") }]);
+    else expect(result).toMatchObject({ sentBy: { name: "Report clone" }, messageIds: [101] });
+  }
+  expect(sends.map(send => send.chat_id)).toEqual([Number(id)]);
+  expect(bot.callsOf("sendMessage").map(call => call.params.chat_id)).toEqual(mode === "unused" ? [Number(id)] : []);
 });
 afterEach(async () => { store.close(); await service.remove(); await server.close(); });
 afterAll(() => { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior;
@@ -170,7 +188,7 @@ test("bridge HTML, silent, reply and topic reach the relay; operator test posts 
   await service.testPost("reports", "Fixture test");
   expect(sends).toHaveLength(2); expect(bot.callsOf("sendMessage")).toHaveLength(0);
 });
-test("assigned bots, private chats, uncovered groups and rich reviews stay on the bot", async () => {
+test("the clone leads in covered chats and the bot handles uncovered groups and unsupported rich messages", async () => {
   await service.assignBot(String(group.id), "fixture_bot"); await send("assigned");
   await service.assignBot(String(group.id), null);
   store.recordLookedUpChat({ id: 700000101, type: "private", first_name: "Fixture owner" }, "member", new Date(now));
@@ -181,7 +199,8 @@ test("assigned bots, private chats, uncovered groups and rich reviews stay on th
   await service.send({ conversationId: null, clientRequestId: "other", chat: "other", text: "Uncovered" });
   bot.handlers.sendRichMessage = () => ok({ message_id: 301, date: Math.floor(now / 1000) });
   await service.sendRichMessage({ clientRequestId: "review", chat: "reports", message: { markdown: "Review", images: [] } });
-  expect(sends).toHaveLength(0); expect(bot.callsOf("sendMessage")).toHaveLength(3);
+  expect(sends.map(send => send.chat_id)).toEqual([group.id, 700000101]);
+  expect(bot.callsOf("sendMessage")).toHaveLength(1);
 });
 test("media and documents stay on the bot even when a clone covers the group", async () => {
   const handoff = path.join(root, "handoff"); fs.mkdirSync(handoff, { recursive: true });
@@ -240,7 +259,7 @@ test.each(["document", "media"] as const)("MCP %s reports unavailable clone file
     expect(bot.callsOf("sendMessage")).toHaveLength(0);
 
     await service.assignBot(String(group.id), "fixture_bot");
-    expect(await call("assigned-file")).toMatchObject({ ok: false, code: "bot_not_in_chat" });
+    expect(await call("assigned-file")).toMatchObject({ ok: false, code: "clone_files_unsupported" });
     await service.assignBot(String(group.id), null);
     const route = port.route;
     try {

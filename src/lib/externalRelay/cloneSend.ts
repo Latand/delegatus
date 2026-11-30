@@ -7,6 +7,7 @@ import { ExternalRelayError, relayCall } from "./client";
 import { recordSentRelayReference } from "./publishedReferences";
 import type { PairedRelay } from "./store";
 import { cloneMultipart, type CloneMethodPayload } from "./cloneMethods";
+import { cloneRouteId } from "./cloneDirectory";
 
 export const cloneClientKey = (relayId: string, caller: string, request: string, part: number) =>
   "ck_" + createHash("sha256").update(JSON.stringify(["delegatus-clone-send-v1", relayId, caller, request, part])).digest("base64url").slice(0, 40);
@@ -18,7 +19,7 @@ export interface CloneMethodInput {
 /** Legacy text producers keep their existing required fields. */
 export interface CloneSendInput extends CloneMethodInput { text: string; parse_mode: "HTML" | null }
 export type CloneSendResult = { kind: "sent"; messageId: number; messageIds?: number[]; messageKey: string; sentAt: number; replayed: boolean }
-  | { kind: "refused"; code: TelegramBotErrorCode; fallback: boolean; retryAfterSeconds?: number; invalidate?: "stale" | "unsupported" }
+  | { kind: "refused"; code: TelegramBotErrorCode; fallback: boolean; destinationRefused?: true; retryAfterSeconds?: number; invalidate?: "stale" | "unsupported" }
   | { kind: "uncertain"; cause?: "send_uncertain" | "idempotency_conflict" };
 const receipt = z.object({ message_id: z.number().int().positive(), message_key: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   message_ids: z.array(z.number().int().positive()).min(1).max(10).optional(),
@@ -44,6 +45,7 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
         : ["format_invalid", "text_too_long"].includes(error.code) ? error.code as TelegramBotErrorCode
         : error.code === "clone_inactive" || error.code === "clone_not_in_chat" ? "bot_not_in_chat" : unused[error.status] ?? "telegram_failed";
       return { kind: "refused", code, fallback: code !== "rate_limited",
+        ...(error.status === 403 && error.code === "chat_not_allowed" ? { destinationRefused: true as const } : {}),
         ...(code === "rate_limited" ? { retryAfterSeconds: Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)) } : {}),
         ...(["clone_inactive", "clone_not_in_chat", "not_enough_rights"].includes(error.code) ? { invalidate: "stale" as const } : {}) };
     }
@@ -61,6 +63,7 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
   if (!code) return error.code === "dns_error" ? { kind: "refused", code: "network_failed", fallback: true } : null;
   return { kind: "refused", code: error.status === 400 && ["format_invalid", "text_too_long"].includes(error.code)
     ? error.code as TelegramBotErrorCode : code, fallback: true,
+    ...(error.status === 403 && error.code === "chat_not_allowed" ? { destinationRefused: true as const } : {}),
     ...([401, 403, 404].includes(error.status) || error.status === 409 ? { invalidate: "stale" as const } : {}),
     ...(error.status === 426 ? { invalidate: "unsupported" as const } : {}) };
 }
@@ -100,7 +103,8 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
           if (input.method === "sendMediaGroup" && (!data.message_ids || !Array.isArray(input.media) || data.message_ids.length !== input.media.length)) break;
           if (input.method && input.method !== "sendMediaGroup" && data.message_ids && data.message_ids.length !== 1) break;
           await waitForStateLock("relay.clone-send-reference", () => recordSentRelayReference(relay.api_base, targetId,
-            { messageKey: data.message_key, chatId: String(input.chat_id), messageId: data.message_id, topicId: input.message_thread_id ?? null }),
+            { messageKey: data.message_key, chatId: String(input.chat_id), messageId: data.message_id, topicId: input.message_thread_id ?? null,
+              senderId: cloneRouteId(relay.id, targetId) }),
           { waitMs: Math.max(0, Math.min(5000, deadline - now())) });
           outcome = { kind: "sent", messageId: data.message_id, ...(data.message_ids ? { messageIds: data.message_ids } : {}), messageKey: data.message_key,
             sentAt: Math.floor(Date.parse(data.sent_at) / 1000), replayed: data.replayed };

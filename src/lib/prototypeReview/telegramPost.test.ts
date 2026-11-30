@@ -25,6 +25,10 @@ import * as claude from "@/lib/accounts/claude";
 import { decodeHTML } from "entities";
 import { matchPrototypeAnswer, prototypeReference } from "./telegramAnswer";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
+import { cloneMethodDescriptor, cloneMethodsNow, decodeCloneMultipart } from "@/lib/externalRelay/cloneMethods.fixture";
+import { cloneReceipt } from "@/lib/externalRelay/clone.fixture";
+import { CloneDirectory } from "@/lib/externalRelay/cloneDirectory";
+import { sendAsClone } from "@/lib/externalRelay/cloneSend";
 import { requestSchema } from "@/lib/externalRelay/protocol";
 import { sampleRequest } from "@/lib/externalRelay/request.fixture";
 import { runClaimedRequest } from "@/lib/externalRelay/runner";
@@ -44,13 +48,13 @@ afterEach(async () => {
     expect(transport.callsOf("stopPoll")).toHaveLength(0);
   }
 });
-async function connected(publicationTarget?: bot.TelegramBotDependencies["publicationTarget"]) {
+async function connected(publicationTarget?: bot.TelegramBotDependencies["publicationTarget"], clones?: bot.TelegramBotDependencies["clones"]) {
   const root = await fs.mkdtemp(path.join(process.env.TMPDIR!, "rich-post-")); roots.push(root);
   const store = new TelegramBotStore(path.join(root, "bot.sqlite"));
   const transport = new FakeBotTransport(); transports.push(transport);
   let token: string | null = null;
   const published: string[] = [];
-  const service = new bot.TelegramBotService({ ...bot.productionTelegramBotDependencies(), openStore: () => store,
+  const service = new bot.TelegramBotService({ ...bot.productionTelegramBotDependencies(), clones, openStore: () => store,
     removeStoreFiles: () => {}, transportFor: () => transport, now: () => new Date("2026-10-11T13:00:00Z"), saveToken: t => { token = t; }, removeToken: () => { token = null; },
     withStoredToken: consume => token ? consume(token, "42") : null, publishMessage: receipt => { published.push(receipt.text); },
     ...(publicationTarget ? { publicationTarget } : {}) });
@@ -202,10 +206,9 @@ describe("pipeline and seat Telegram destinations", () => {
       expect(signals.map(signal => signal.id)).toEqual([
         `prototype-telegram:${taskRound.id}:task-send`, `prototype-telegram:${seatRound.id}:seat-send`,
       ]);
-      for (const signal of signals) {
-        expect(signal.actionable).toBe(true);
-        expect(signal.label).toContain("resend_prototype_review_telegram");
-      }
+      expect(signals.every(signal => signal.actionable)).toBe(true);
+      expect(signals[0]!.label).toContain("resend_prototype_review_telegram");
+      expect(signals[1]!.label).toContain("existing receipt");
       expect(telegramPostSignals("project-b", [telegramTask([taskRound])], [seatRound])).toEqual([]);
     });
   test("a transient post failure wakes the seat and an explicit resend delivers it", async () => {
@@ -274,6 +277,54 @@ describe("pipeline and seat Telegram destinations", () => {
       expect(transport.callsOf("sendRichMessage")).toHaveLength(1);
     } finally { refusal.mockRestore(); }
   });
+});
+
+test.each(["complete", "uncertain", "revoked"] as const)("ordered owner carousel parts keep their review reference when %s", async mode => {
+  const round = telegramRound(`clone-carousel-${mode}`);
+  const directory = roundDirectory(round.id);
+  await fs.mkdir(directory, { recursive: true }); roots.push(directory);
+  const bytes = await sharp({ create: { width: 40, height: 40, channels: 3, background: "white" } }).png().toBuffer();
+  const image = { id: createHash("sha256").update(bytes).digest("hex"), mime: "image/png" as const, bytes: bytes.length };
+  await fs.writeFile(storedMediaPath(await fs.realpath(prototypeRoot()), round.id, image), bytes);
+  round.variants = [{ number: 1, name: "Preview", description: "", videos: [],
+    frames: Array.from({ length: 23 }, (_, index) => ({ image, caption: `Frame ${index + 1}` })) }];
+  saveTasks([telegramTask([round])]);
+  const pairing = destinationRelay();
+  const requests: Array<{ client_key: string; chat_id: number; rich_message: { markdown: string; media: Array<{ id: string }> } }> = [];
+  let now = cloneMethodsNow;
+  const server = await startTestRelay(async (req, body) => {
+    if (req.url === "/.well-known/delegatus-relay.json") return { body: cloneMethodDescriptor(server.origin) };
+    if (req.url!.includes("include=chats")) return { body: { targets: [{ target_id: "first", name: "Fixture clone", active: true, chats: [] }] } };
+    expect(req.url).toBe("/api/relay/v1/targets/first/send");
+    const decoded = await decodeCloneMultipart(req.headers, body as Buffer);
+    requests.push(decoded.input as typeof requests[number]);
+    expect([...decoded.files.keys()]).toEqual(requests.at(-1)!.rich_message.media.map(item => item.id));
+    if (mode === "uncertain" && requests.length > 1) return { status: 409, body: { error: { code: "send_uncertain", key_state: "uncertain" } } };
+    if (mode === "revoked") updateRelayStore(s => ({ ...s, relays: s.relays.map(r => ({ ...r, paused: true })) }));
+    if (mode === "complete" && requests.length === 1) now += 61_000;
+    return { body: cloneReceipt(100 + requests.length) };
+  });
+  try {
+    const relay = { ...pairing, origin: server.origin, api_base: `${server.origin}/api/relay/v1`, features: ["clone_send_methods"] };
+    updateRelayStore(s => ({ ...s, relays: [{ ...pairing, api_base: relay.api_base }] }));
+    const clones = new CloneDirectory({ file: path.join(directory, "clone-directory.json"), relays: () => [relay], now: () => now, origin: server.origin });
+    const { store, transport } = await connected(undefined, { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat),
+      valid: (route, chat) => clones.valid(route, chat), confirmationSender: chat => clones.confirmationSender(chat), invalidate: (route, kind) => clones.invalidate(route, kind),
+      send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options, now: () => now, sleep: async delay => { now += delay; } }) });
+    const posted = await postPrototypeReviewToTelegram(round);
+    expect(posted?.state).toBe(mode === "complete" ? "sent" : "uncertain");
+    if (mode !== "complete") expect(await postPrototypeReviewToTelegram(round, "fresh-key")).toEqual(posted);
+    const limit = mode === "revoked" ? 10 : mode === "uncertain" ? 20 : 23;
+    expect(requests.flatMap(req => req.rich_message.media.map(item => item.id))).toEqual(Array.from({ length: limit }, (_, i) => `v1f${i + 1}`));
+    expect(requests.every(req => req.chat_id === Number(pairing.owner.id) && req.rich_message.markdown.includes(prototypeReference(round)))).toBe(true);
+    expect(requests.map(req => req.rich_message.markdown.includes("Повне рев’ю у Delegatus")))
+      .toEqual(mode === "complete" ? [false, false, true] : requests.map(() => false));
+    for (const req of requests) expect(matchPrototypeAnswer("1a", [telegramTask([round])], undefined, [], req.rich_message.markdown)?.round.id).toBe(round.id);
+    expect(new Set(requests.map(req => req.client_key)).size).toBe(Math.ceil(limit / 10));
+    expect(store.sendRow("prototype-review", round.id)).toMatchObject(mode === "complete" ? { state: "sent", messageIds: [101, 102, 103], parts: 3 } : { state: "pending" });
+    expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
+    expect(transport.callsOf("getChat")).toHaveLength(0);
+  } finally { await server.close(); }
 });
 
 test("rich rendering labels slides, recommendations and bounded copy buttons and escapes input", () => {

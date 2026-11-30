@@ -769,15 +769,21 @@ export async function runClaimedRequest(
     const requester = request.input.requester;
     // Non-owner guest delivery stays in the closed, request-local answer profile.
     const ownerMessage = ownerTierFor({ ownerTier: true }, request);
-    const ownerPrototype = () => {
+    let prototypeMatch: Promise<ReturnType<typeof matchPrototypeAnswer>> | undefined;
+    const ownerPrototype = () => prototypeMatch ??= (async () => {
       if (!ownerMessage) return null;
       const previousAnswer = readAnswerRecord(relay.id, target.id, requestId);
       const replayReviewId = previousAnswer?.profile?.owner && previousAnswer.requester?.key === requester?.key
         && previousAnswer.chatKey === (request.chat?.key ?? null) ? previousAnswer.profile.prototype : undefined;
       const trigger = request.input.conversation.find(message => message.id === ownerMessage.messageId);
       const parent = request.input.conversation.find(message => message.id === trigger?.reply_to && message.author.self);
-      return matchPrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, parent?.text);
-    };
+      const match = matchPrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, parent?.text);
+      if (match || !trigger?.reply_to) return match;
+      const context = await resolveOwnerOutboundContext(request, ownerMessage, relay).catch(() => null);
+      const localParent = context?.resolution === "explicit_parent" && context.origins[trigger.reply_to] === "review"
+        ? context.conversation.find(message => message.id === trigger.reply_to)?.text : undefined;
+      return localParent ? matchPrototypeAnswer(ownerMessage.text, undefined, replayReviewId, undefined, localParent) : null;
+    })();
     const elevationSettings = () => target.ownerTier || target.requesters || recovery ? readRelayStore() : null;
     const matchingElevation = (current: ReturnType<typeof elevationSettings>) => {
       if (!current) return null;
@@ -786,7 +792,7 @@ export async function runClaimedRequest(
       return paired && currentTarget && canonicalRelayProject(currentTarget.project) === canonicalRelayProject(target.project)
         ? elevatedRequesterFor(paired, currentTarget, request, current.relays) : null;
     };
-    if (!codeMatch && !dmTrigger && !recovery && requester && matchingElevation(elevationSettings())?.entry.tier === "requester" && !ownerPrototype()) {
+    if (!codeMatch && !dmTrigger && !recovery && requester && matchingElevation(elevationSettings())?.entry.tier === "requester" && !await ownerPrototype()) {
       runDir = await createOwnerRunDirectory();
       requesterLease = { requestId, leaseId, relayId: relay.id, targetId: target.id, runDir, stallMs, deadlineAt: serviceDeadline.at };
       await openRequesterLease(requesterLease);
@@ -859,7 +865,7 @@ export async function runClaimedRequest(
     const earlyMemberDecline = memberDecline();
     if (earlyMemberDecline) return await finish(earlyMemberDecline);
     const profile = answerProfileFor(requester);
-    const prototype = ownerPrototype();
+    const prototype = await ownerPrototype();
     const prototypeGrant = prototype && requesterEntries(relay, target).find(entry => entry.kind === "paired-owner"
       && entry.source === "earlier-switch" && canonicalRelayProject(entry.project) === canonicalRelayProject(target.project));
     // Settings can change while the transport starts and waits for a heartbeat.

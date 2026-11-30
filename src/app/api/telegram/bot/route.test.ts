@@ -277,7 +277,7 @@ test("with no bot connected the chats read still answers, with a note naming the
 test("paired clone discovery reaches the tokenless operator status and chat allowlist save", async () => {
   await service.remove();
   const relay = clonePairing("http://relay.invalid");
-  const route = { id: "fixture-route", relay, targetId: "fixture-clone", name: "Report clone" };
+  const route = { id: "fixture-route", relay, targetId: "fixture-clone", chatId: String(TEAM.id), name: "Report clone" };
   let discoveries = 0;
   service = new TelegramBotService({
     ...productionTelegramBotDependencies(),

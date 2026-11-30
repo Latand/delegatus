@@ -88,12 +88,12 @@ now supplies
 endpoint or its switch is unavailable. The regression below exercises the
 supported interface in isolated installs; it makes no production deployment claim.
 
-Prototype publication uses this private destination instead of the project's
-report group. Telegram confirms the recipient through `getChat`; a changed
-pairing, paused relay or replaced connected bot cancels the send before it
-starts. The review uses the existing durable send claim and does not grant
-general agent posting permission in the private chat. Without a pairing or an
-enabled target, it sends nowhere, and the relay panel shows why.
+Prototype publication uses this private destination and the selected active
+clone. Dispatch checks the pairing, target and recipient again. The bot can
+use `getChat` to verify the private recipient before a permitted fallback.
+Publishing uses the durable send claim and grants no general agent posting
+permission in the private chat. The relay panel explains a missing pairing
+or enabled target.
 If the selected first target has no engine or model, it is absent from the
 relay claim. Reviews stay off with an instruction to configure that target,
 using the existing controls; a later target never silently replaces it.

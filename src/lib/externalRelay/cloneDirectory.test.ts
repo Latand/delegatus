@@ -26,13 +26,23 @@ test("active binding is covered once; pause, disable, unpair, foreign origin and
   const f = await fixture(() => { calls++; return { body: cloneTargets() }; });
   const routes = await Promise.all(Array.from({ length: 10 }, () => f.directory.route(chat)));
   expect(calls).toBe(1); expect(routes[0]).toMatchObject({ targetId: "fixture-clone", name: "Report clone" });
-  expect(f.directory.peek("700000101")).toBeNull(); expect(f.directory.peek("-9999")).toBeNull();
+  expect(f.directory.peek("700000102")).toMatchObject({ targetId: "fixture-clone", privateChat: true });
+  expect(f.directory.peek("-9999")).toBeNull();
   f.relay.targets[0]!.enabled = false; expect(f.directory.peek(chat)).toBeNull();
   f.relay.targets[0]!.enabled = true; f.relay.paused = true; expect(f.directory.peek(chat)).toBeNull();
   f.relay.paused = false; f.relay.origin = "https://example.invalid"; expect(f.directory.peek(chat)).toBeNull();
   f.relay.origin = f.ports.origin; f.unpair(); expect(f.directory.peek(chat)).toBeNull();
   const ambiguous = await fixture(() => { const body = cloneTargets(); body.targets.push({ ...body.targets[0]!, target_id: "other" }); return { body }; });
   expect(await ambiguous.directory.route(chat)).toBeNull();
+});
+test("both private recipients route to an active clone for service authorization", async () => {
+  const f = await fixture(() => ({ body: cloneTargets() }));
+  const route = await f.directory.route("700000101");
+  expect(route).toMatchObject({ targetId: "fixture-clone", privateChat: true });
+  expect(await f.directory.route("700000102")).toMatchObject({ targetId: "fixture-clone", privateChat: true });
+  expect(f.directory.valid(route!, "700000102")).toBe(false);
+  f.relay.owner.id = "700000102";
+  expect(f.directory.valid(route!, "700000101")).toBe(false);
 });
 test("listing discovers only active groups covered by an enabled paired clone", async () => {
   let calls = 0;

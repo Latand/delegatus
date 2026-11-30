@@ -21,6 +21,7 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import path from "node:path";
 import { withFileTransaction } from "@/lib/state/fileTransaction";
 import type { OwnerDestinationFailure } from "@/lib/externalRelay/ownerDestination";
+import type { CloneSendLimits } from "@/lib/externalRelay/cloneMethods";
 import type { PrototypeTelegramPost } from "./types";
 import { readSelf } from "@/lib/links/self";
 import { publicEntry } from "@/lib/links/publicEntry";
@@ -40,7 +41,7 @@ export function prototypeTelegramLink(round: PrototypeReviewRound): string {
   return url.href;
 }
 // Bound the serialized Markdown as well as Telegram's parsed text.
-const RICH_TEXT_MAX_BYTES = 32_768;
+const RICH_TEXT_MAX_BYTES = 32_000;
 
 function shorten(value: string, limit: number): string {
   const points = Array.from(value);
@@ -121,14 +122,14 @@ function reviewCopy(round: PrototypeReviewRound, slides: readonly PrototypeSlide
 }
 type ReviewCopy = ReturnType<typeof reviewCopy>;
 
-function renderCompact(copy: ReviewCopy, shortenOptions: boolean, sample = false): TelegramRichMessage {
+function renderCompact(copy: ReviewCopy, shortenOptions: boolean, sample = false, includeLink = true): TelegramRichMessage {
   const { round, slides } = copy;
   const variants = round.variants.map(v => ({ ...v, description: shorten(v.description, 80) }));
   const previews = round.variants.flatMap(v => slides.filter(s => s.variantNumber === v.number).slice(0, 1)
     .map(s => ({ ...s, caption: shorten(s.caption, 80) })));
   const condensed = { ...copy, round: { ...round, variants }, slides: previews };
   if (!shortenOptions) {
-    const withFullOptions = renderReview(condensed, true, sample);
+    const withFullOptions = renderReview(condensed, true, sample, includeLink);
     if (Buffer.byteLength(withFullOptions.markdown) <= RICH_TEXT_MAX_BYTES) return withFullOptions;
   }
   // Retain both ends and grow the retained context until labels stay distinct.
@@ -136,13 +137,13 @@ function renderCompact(copy: ReviewCopy, shortenOptions: boolean, sample = false
     const labels = shortenDistinctLabels(q.options.map(option => shortenHashesInText(option.label)));
     return { ...q, options: q.options.map((option, i) => ({ ...option, label: labels[i]! })) };
   });
-  const withShortOptions = renderReview({ ...condensed, round: { ...condensed.round, questions } }, true, sample);
+  const withShortOptions = renderReview({ ...condensed, round: { ...condensed.round, questions } }, true, sample, includeLink);
   if (Buffer.byteLength(withShortOptions.markdown) <= RICH_TEXT_MAX_BYTES) return withShortOptions;
   const distinctOptions = round.questions?.map(question => ({ ...question, options: question.options.map((option, index) => ({
     ...option, label: `${shorten(shortenHashesInText(option.label), 8)} · ${String.fromCharCode(97 + index)}`,
   })) }));
   const final = renderReview({ ...copy, slides: [], round: { ...round, questions: distinctOptions,
-    title: shorten(round.title, 80), variants: variants.map(v => ({ ...v, name: shorten(v.name, 32), description: "" })) } }, true, sample);
+    title: shorten(round.title, 80), variants: variants.map(v => ({ ...v, name: shorten(v.name, 32), description: "" })) } }, true, sample, includeLink);
   if (Buffer.byteLength(final.markdown) > RICH_TEXT_MAX_BYTES)
     throw new Error("Telegram review exceeds the rich message byte budget after compact rendering");
   return final;
@@ -198,13 +199,56 @@ export function renderPrototypeTelegram(round: PrototypeReviewRound, slides: rea
   return renderBounded(reviewCopy(round, slides, taskTitle), sample);
 }
 
-function renderBounded(copy: ReviewCopy, sample = false): TelegramRichMessage {
-  const full = renderReview(copy, false, sample);
+function renderBounded(copy: ReviewCopy, sample = false, includeLink = true): TelegramRichMessage {
+  const full = renderReview(copy, false, sample, includeLink);
   if (Buffer.byteLength(full.markdown) <= RICH_TEXT_MAX_BYTES) return full;
-  return renderCompact(copy, false, sample);
+  return renderCompact(copy, false, sample, includeLink);
 }
 
-function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, compact: boolean, sample = false): TelegramRichMessage {
+async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits): Promise<TelegramRichMessage[]> {
+  const photo = limits.files.photo;
+  if (!photo || !photo.mime_types.includes("image/jpeg")) return [renderBounded(copy)];
+  const slides: PrototypeSlide[] = [];
+  for (const slide of copy.slides) {
+    const image = sharp(Buffer.from(await slide.blob.arrayBuffer()));
+    const { width = 0, height = 0 } = await image.metadata();
+    if (photo.mime_types.includes(slide.blob.type) && slide.blob.size <= photo.max_bytes
+      && (!photo.max_pixels || width * height <= photo.max_pixels)) {
+      slides.push(slide);
+      continue;
+    }
+    const edge = photo.max_pixels ? Math.floor(Math.sqrt(photo.max_pixels)) : 4096;
+    const bytes = await image.resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 85 }).toBuffer();
+    slides.push({ ...slide, blob: new Blob([Uint8Array.from(bytes)], { type: "image/jpeg" }) });
+  }
+  const batches: PrototypeSlide[][] = [[]];
+  let bytes = 0;
+  for (const slide of slides) {
+    let batch = batches.at(-1)!;
+    if (batch.length >= limits.max_files || (batch.length && bytes + slide.blob.size > limits.max_total_file_bytes)) {
+      batch = []; batches.push(batch); bytes = 0;
+    }
+    batch.push(slide); bytes += slide.blob.size;
+  }
+  const main = renderBounded({ ...copy, slides: batches[0]! }, false, batches.length === 1);
+  if (main.images.length !== batches[0]!.length) batches.unshift([]);
+  return batches.map((batch, index) => index === 0 ? renderBounded({ ...copy, slides: batch }, false, batches.length === 1)
+    : renderRelaySlides(copy.round, batch, index + 1, batches.length));
+}
+
+function renderRelaySlides(round: PrototypeReviewRound, slides: PrototypeSlide[], part: number, parts: number): TelegramRichMessage {
+  const title = `🧪 Кадри прототипу · ${part}/${parts}`;
+  const reference = prototypeReference(round);
+  const link = prototypeTelegramLink(round);
+  const reply = "Дайте текстову відповідь на це повідомлення або надішліть відповідь із форми.";
+  const frames = slides.map(slide => `![](tg://photo?id=${slide.id} ${JSON.stringify(shorten(slide.caption.replace(/[\r\n]/g, " "), 300))})`);
+  return { markdown: [`# ${inline(title)}`, reference, "", "<tg-slideshow>", ...frames, "</tg-slideshow>", "", reply,
+    ...(part === parts ? [`[Повне рев’ю у Delegatus](<${link}>)`] : [])].join("\n"),
+    plainText: [title, reference, reply, ...slides.map(slide => slide.caption), ...(part === parts ? [link] : [])].join("\n"),
+    images: slides.map(({ id, blob }) => ({ id, blob })) };
+}
+
+function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, compact: boolean, sample = false, includeLink = true): TelegramRichMessage {
   const title = `${sample ? "Зразок · " : ""}${round.variants.length ? "Прототип" : "Форма рішення"} · ${round.title}`;
   const reference = prototypeReference(round);
   const lines = [`# 🧪 ${inline(title)}`, reference, `<p>Проєкт: <b>${escapeText(projectName)}</b></p>`, "",
@@ -241,8 +285,10 @@ function renderReview({ round, slides, taskTitle, projectName }: ReviewCopy, com
   const link = prototypeTelegramLink(round);
   const count = variants.reduce((n, v) => n + v.frames.length, 0);
   const frames = count ? `${compact ? "Скорочене рев’ю · " : ""}Кадри: ${slides.length}/${count}. ` : "";
-  lines.push(`${frames}[Повне рев’ю у Delegatus](<${link}>)`, "");
-  plain.push(`${frames}Повне рев’ю у Delegatus: ${link}`, "");
+  if (includeLink) {
+    lines.push(`${frames}[Повне рев’ю у Delegatus](<${link}>)`, "");
+    plain.push(`${frames}Повне рев’ю у Delegatus: ${link}`, "");
+  }
   const example = questions.map((_, index) => `${index + 1}a`).join(", ");
   const reply = questions.length
     ? `Дайте текстову відповідь на це повідомлення. Наприклад, ${example}, «рекомендовані» або відповідь своїми словами. Застереження теж збережуться.`
@@ -269,6 +315,7 @@ async function postRound(round: PrototypeReviewRound, key: string): Promise<Prot
     if (!current) return undefined;
     if (key === round.id && current.telegramPost && current.telegramPost.key !== key) return current.telegramPost;
     if (round.telegramPost?.state === "pending" && round.telegramPost.key === key && current.telegramPost?.key !== key) return current.telegramPost;
+    if (current.telegramPost?.state === "uncertain" || current.telegramPost?.state === "pending" && current.telegramPost.key !== key) return current.telegramPost;
     // A durable pending claim survives a stopped process. The bot's journal
     // reconciles it under this same key without issuing a duplicate send.
     if (current.telegramPost?.key === key && current.telegramPost.state !== "pending") return current.telegramPost;
@@ -287,14 +334,14 @@ async function postRound(round: PrototypeReviewRound, key: string): Promise<Prot
       let unavailable: OwnerDestinationFailure | undefined;
       const result = await telegramBotService().sendOwnerReview({ clientRequestId: key,
         message: renderBounded(copy), fallbackMarkdown: fallback.markdown, fallbackPlainText: fallback.plainText,
-        limitFallback: renderCompact(copy, true) }, failure => { unavailable = failure; });
+        limitFallback: renderCompact(copy, true), cloneParts: limits => renderRelayReview(copy, limits) }, failure => { unavailable = failure; });
       if (!result) return record("failed", unavailable?.reason ?? "destination_unavailable", unavailable?.detail);
       return record("sent");
     } catch (error) {
       // Never log a task title, Telegram description, path or destination.
       const reason = error instanceof TelegramBotError ? error.code : "unavailable";
       console.warn("prototype Telegram post refused", reason);
-      return record(reason === "send_uncertain" ? "uncertain" : "failed", reason);
+      return record(reason === "send_uncertain" || reason === "send_partial" ? "uncertain" : "failed", reason);
     }
   });
 }

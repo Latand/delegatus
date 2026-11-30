@@ -6,6 +6,7 @@ import { publishedRelayReference, type PublishedRelayReference } from "./publish
 import type { ExternalRelayRequest } from "./protocol";
 import type { OwnerInstruction } from "./profile";
 import type { PairedRelay } from "./store";
+import { cloneRouteId } from "./cloneDirectory";
 
 type Message = ExternalRelayRequest["input"]["conversation"][number];
 export interface OwnerOutboundContext {
@@ -32,8 +33,7 @@ export async function resolveOwnerOutboundContext(request: ExternalRelayRequest,
   }): Promise<OwnerOutboundContext | null> {
   if (request.input.respond_to !== owner.messageId) return null;
   const trigger = request.input.conversation.find(m => m.id === owner.messageId);
-  const botId = ports.botId();
-  if (!trigger || !botId) return null;
+  if (!trigger) return null;
   const explicit = trigger.reply_to ? await ports.reference(trigger.reply_to) : null;
   const references: Array<{ id: string; reference: PublishedRelayReference }> = [];
   if (explicit) references.push({ id: trigger.reply_to!, reference: explicit });
@@ -48,13 +48,21 @@ export async function resolveOwnerOutboundContext(request: ExternalRelayRequest,
     || r.apiBase !== relay.api_base || r.targetId !== request.target_id)) return null;
   const scope = references[0]!.reference;
   if (references.some(({ reference: r }) => r.chatId !== scope.chatId || r.topicId !== scope.topicId)) return null;
+  const cloneId = cloneRouteId(relay.id, request.target_id);
+  if (references.some(({ reference: r }) => r.senderId !== undefined && r.senderId !== cloneId)) return null;
+  // An explicit parent fixes the sender. For an unthreaded turn use its most
+  // recent mapped self message, keeping an older bot receipt independently usable.
+  const anchorReference = (explicit ?? references.at(-1)!.reference);
+  const botId = anchorReference.senderId ?? ports.botId();
+  if (!botId) return null;
+  const mappedToSender = (reference: PublishedRelayReference) => reference.senderId === anchorReference.senderId;
   const before = Math.floor(Date.parse(trigger.sent_at) / 1000);
   const rows = (await ports.messages(botId, scope.chatId, scope.topicId!, before, explicit?.messageId)).filter(m =>
     samePublicationTarget(m.target, { relayId: relay.id, apiBase: relay.api_base, targetId: request.target_id, ownerId: relay.owner.id }));
   // Prove this bot actually owns an anchor; two bots may reuse message ids.
-  if (!rows.some(m => references.some(({ reference: r }) => r.messageId === m.messageId))) {
-    const anchor = await ports.messages(botId, scope.chatId, scope.topicId!, before, scope.messageId);
-    if (!anchor.some(m => m.messageId === scope.messageId && m.botId === botId && m.chatId === scope.chatId && m.topicId === scope.topicId
+  if (!rows.some(m => references.some(({ reference: r }) => mappedToSender(r) && r.messageId === m.messageId))) {
+    const anchor = await ports.messages(botId, scope.chatId, scope.topicId!, before, anchorReference.messageId);
+    if (!anchor.some(m => m.messageId === anchorReference.messageId && m.botId === botId && m.chatId === scope.chatId && m.topicId === scope.topicId
       && samePublicationTarget(m.target, { relayId: relay.id, apiBase: relay.api_base, targetId: request.target_id, ownerId: relay.owner.id }))) return null;
   }
   const previousOwner = request.input.conversation.filter(m => m.id !== trigger.id && !m.author.self
@@ -78,11 +86,11 @@ export async function resolveOwnerOutboundContext(request: ExternalRelayRequest,
       if (references.some(r => r.id === message.id)) continue;
       const reference = await ports.reference(message.id);
       if (reference && reference.apiBase === scope.apiBase && reference.targetId === scope.targetId
-        && reference.chatId === scope.chatId && reference.topicId === scope.topicId
+        && reference.chatId === scope.chatId && reference.topicId === scope.topicId && mappedToSender(reference)
         && selected.some(m => m.messageId === reference.messageId)) references.push({ id: message.id, reference });
     }
   }
-  const mapped = new Map(references.map(({ id, reference }) => [reference.messageId, id]));
+  const mapped = new Map(references.filter(({ reference }) => mappedToSender(reference)).map(({ id, reference }) => [reference.messageId, id]));
   const ids = new Set(request.input.conversation.map(m => m.id));
   const origins: OwnerOutboundContext["origins"] = {};
   const additions: Message[] = [];
