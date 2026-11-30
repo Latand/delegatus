@@ -1078,41 +1078,141 @@ test("cut deduplication retains legacy pid/start equality across boot metadata",
   }
 });
 
-/* Linux numbers a block device in the order disks attach: after a reboot the
-   same unchanged state files can read a new `st_dev` (a WSL 2 disk came back as
-   /dev/sdd where it was /dev/sde). A marker written before must still read. */
-function markerFromAnotherBoot(obligations: string, staleDevice: string) {
-  const marker = JSON.parse(fs.readFileSync(obligations, "utf8"));
-  const inode = String(marker.databaseIdentity).split(":").at(-1);
-  const stamp = String(marker.pendingStamp).split(":");
-  const pending = stamp.length === 5 ? stamp.slice(1) : stamp;
-  fs.writeFileSync(obligations, JSON.stringify({ ...marker, databaseIdentity: `${staleDevice}:${inode}`, pendingStamp: [staleDevice, ...pending].join(":") }, null, 2));
+// Keep real files and SQLite operations. Control the kernel observations that
+// would otherwise require privileged mounts and a reboot to reproduce.
+function stateDisk(obligations: string) {
+  const database = path.join(path.dirname(obligations), "state.sqlite");
+  const pending = `${obligations}.pending.jsonl`;
+  const disk = { marker: 41n, database: 41n, pending: 41n, boot: 100, inode: 12n };
+  const stat = fs.statSync;
+  const statSpy = spyOn(fs, "statSync").mockImplementation(((file: unknown, ...args: unknown[]) => {
+    const status = Reflect.apply(stat, fs, [file, ...args]) as fs.Stats | fs.BigIntStats | undefined;
+    if (status && typeof status.dev === "bigint") {
+      if (file === database) { status.dev = disk.database; status.ino = disk.inode; }
+      if (file === pending) { status.dev = disk.pending; status.mtimeNs = status.ctimeNs = 101_000_000_000n; }
+      if (file === obligations) { status.dev = disk.marker; status.ctimeNs = 101_000_000_000n; }
+    }
+    return status;
+  }) as typeof fs.statSync);
+  const read = fs.readFileSync;
+  const readSpy = spyOn(fs, "readFileSync").mockImplementation(((file: unknown, ...args: unknown[]) =>
+    file === "/proc/stat" ? (disk.boot ? `btime ${disk.boot}\n` : "") : Reflect.apply(read, fs, [file, ...args])) as typeof fs.readFileSync);
+  return {
+    disk, database, pending,
+    moveAll(device: bigint) { disk.database = disk.marker = disk.pending = device; },
+    restore() { readSpy.mockRestore(); statSpy.mockRestore(); },
+  };
 }
 
-test("recipient evidence survives a reboot that renumbered the state disk", async () => {
-  const obligations = path.join(directory, "renumbered-disk");
+// The retained generation requires both exact strings from the live files.
+function expectRetainedGenerationCanRead(obligations: string) {
+  const marker = JSON.parse(fs.readFileSync(obligations, "utf8"));
+  const database = fs.statSync(path.join(path.dirname(obligations), "state.sqlite"), { bigint: true });
+  const pending = fs.statSync(`${obligations}.pending.jsonl`, { bigint: true });
+  expect(marker.databaseIdentity).toBe(`${database.dev}:${database.ino}`);
+  expect(marker.pendingStamp).toBe([pending.dev, pending.ino, pending.size, pending.mtimeNs, pending.ctimeNs].join(":"));
+}
+
+for (const rebind of ["startup", "recipient writer", "general writer"] as const) {
+  test.skipIf(process.platform !== "linux")(`a prior-generation marker survives reboot and rollback through the ${rebind}`, async () => {
+    const obligations = path.join(directory, "renumbered-disk");
+    const fixture = stateDisk(obligations);
+    try {
+      await initializeRecipientInterruptionIndex(obligations);
+      const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
+      expectRetainedGenerationCanRead(obligations);
+      const before = fs.readFileSync(obligations, "utf8");
+      fixture.disk.boot = 200;
+      fixture.moveAll(42n);
+      expect(recipientInterruptionEvidence(obligations, [cut.conversationId]).records).toEqual([cut]);
+      expect(fs.readFileSync(obligations, "utf8")).toBe(before);
+      if (rebind === "startup") await initializeRecipientInterruptionIndex(obligations);
+      else {
+        const store = rebind === "recipient writer"
+          ? recipientInterruptionObligationStore(obligations, [cut.conversationId]) : interruptionObligationStore(obligations);
+        store.update(cut.id, { state: "discharged", resolution: "resumed after reboot" });
+        expect(recipientInterruptionEvidence(obligations, [cut.conversationId]).records)
+          .toMatchObject([{ id: cut.id, state: "discharged" }]);
+      }
+      expectRetainedGenerationCanRead(obligations);
+    } finally { fixture.restore(); }
+  });
+}
+
+test("the retained generation also reads marker stamps refreshed by writers", async () => {
+  const obligations = path.join(directory, "refreshed-journal");
   await initializeRecipientInterruptionIndex(obligations);
-  const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
-  const before = recipientInterruptionEvidence(obligations, [cut.conversationId]);
-  markerFromAnotherBoot(obligations, "424242");
-  const after = recipientInterruptionEvidence(obligations, [cut.conversationId]);
-  expect(after.records).toEqual(before.records);
-  /* Writers still work against the renumbered marker. */
-  interruptionObligationStore(obligations).update(cut.id, { state: "discharged", resolution: "resumed after reboot" });
-  expect(recipientInterruptionEvidence(obligations, [cut.conversationId]).records).toMatchObject([{ id: cut.id, state: "discharged" }]);
+  expectRetainedGenerationCanRead(obligations);
+  const store = interruptionObligationStore(obligations);
+  const cut = store.record(releaseCut).obligation;
+  // A write with no pending file recreates the empty witness.
+  fs.unlinkSync(`${obligations}.pending.jsonl`);
+  store.update(cut.id, { state: "discharged", resolution: "completed" });
+  expectRetainedGenerationCanRead(obligations);
+  // Pending replay likewise claims its input and publishes a fresh witness.
+  fs.appendFileSync(`${obligations}.pending.jsonl`, JSON.stringify(cut) + "\n");
+  expect(store.list()).toMatchObject([{ id: cut.id, state: "discharged" }]);
+  expectRetainedGenerationCanRead(obligations);
 });
 
-test("a replaced state database or a rewritten pending journal still refuses after a reboot", async () => {
-  const obligations = path.join(directory, "replaced-after-reboot");
-  await initializeRecipientInterruptionIndex(obligations);
-  const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
-  markerFromAnotherBoot(obligations, "424242");
-  fs.appendFileSync(`${obligations}.pending.jsonl`, "");
-  const marker = JSON.parse(fs.readFileSync(obligations, "utf8"));
-  fs.writeFileSync(obligations, JSON.stringify({ ...marker, databaseIdentity: "424242:1" }, null, 2));
-  expect(() => recipientInterruptionEvidence(obligations, [cut.conversationId])).toThrow(RecipientInterruptionEvidenceError);
-  fs.writeFileSync(obligations, JSON.stringify(marker, null, 2));
-  setSystemTime(new Date("2026-10-07T00:06:00.000Z"));
-  fs.appendFileSync(`${obligations}.pending.jsonl`, `${JSON.stringify({ stray: true })}\n`);
-  expect(() => recipientInterruptionEvidence(obligations, [cut.conversationId])).toThrow(RecipientInterruptionEvidenceError);
+for (const change of ["second database volume", "second journal volume", "same boot", "unknown boot", "new inode", "rewritten journal"] as const) {
+  test.skipIf(process.platform !== "linux" && change !== "second database volume")(`${change} refuses recipient evidence without rebinding the marker`, async () => {
+    const obligations = path.join(directory, "disk-change");
+    const fixture = stateDisk(obligations);
+    try {
+      await initializeRecipientInterruptionIndex(obligations);
+      const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
+      const before = fs.readFileSync(obligations, "utf8");
+      if (change === "second database volume") {
+        const other = path.join(directory, "other");
+        fs.mkdirSync(other);
+        await initializeRecipientInterruptionIndex(path.join(other, "disk-change"));
+        // The other volume's SQLite database has the same collection and an
+        // overlapping inode number. Its empty result would drop the owed cut.
+        fs.renameSync(fixture.database, path.join(directory, "previous.sqlite"));
+        fs.renameSync(path.join(other, "state.sqlite"), fixture.database);
+        fixture.disk.database = 42n;
+      } else {
+        fixture.moveAll(42n);
+        fixture.disk.boot = change === "same boot" ? 100 : change === "unknown boot" ? 0 : 200;
+        if (change === "second journal volume") fixture.disk.pending = 43n;
+        if (change === "new inode") fixture.disk.inode = 13n;
+        if (change === "rewritten journal") fs.appendFileSync(fixture.pending, "{}\n");
+      }
+      expect(() => recipientInterruptionEvidence(obligations, [cut.conversationId]))
+        .toThrow("source marker missing or mismatched");
+      expect(() => recipientInterruptionObligationStore(obligations, [cut.conversationId]).update(cut.id, { state: "discharged" }))
+        .toThrow("source marker missing or mismatched");
+      const store = interruptionObligationStore(obligations);
+      expect(() => store.list()).toThrow("unavailable or incomplete");
+      expect(() => store.update(cut.id, { state: "discharged" })).toThrow("unavailable or incomplete");
+      await expect(initializeRecipientInterruptionIndex(obligations)).rejects.toThrow("unavailable or incomplete");
+      expect(fs.readFileSync(obligations, "utf8")).toBe(before);
+    } finally { fixture.restore(); }
+  });
+}
+
+test.skipIf(process.platform !== "linux")("recipient evidence rechecks the live device after reading the rows", async () => {
+  const obligations = path.join(directory, "device-changed-during-read");
+  const fixture = stateDisk(obligations);
+  try {
+    await initializeRecipientInterruptionIndex(obligations);
+    const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
+    fixture.disk.boot = 200;
+    fixture.moveAll(42n);
+    const recipients = SqliteStateCollection.prototype.interruptionRecipients;
+    const query = spyOn(SqliteStateCollection.prototype, "interruptionRecipients").mockImplementation(function (
+      this: SqliteStateCollection<unknown>, ...args
+    ) {
+      const records = recipients.apply(this, args);
+      fixture.moveAll(43n);
+      return records;
+    });
+    try {
+      expect(() => recipientInterruptionEvidence(obligations, [cut.conversationId]))
+        .toThrow("source marker missing or mismatched");
+    } finally { query.mockRestore(); }
+    fixture.moveAll(42n);
+    expect(recipientInterruptionEvidence(obligations, [cut.conversationId]).records).toEqual([cut]);
+  } finally { fixture.restore(); }
 });
