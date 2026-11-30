@@ -6,14 +6,31 @@ import path from "node:path";
 
 // Set roots before importing the service: even a refused call must be isolated.
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-sizes-"));
+const fixtureEnvironment: Record<string, string> = {
+  LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
+  LLV_RUNTIME_HOST_SOCKET: path.join(sandbox, "absent.sock"),
+  LLV_RUNTIME_HOST_CONTROL_SOCKET: path.join(sandbox, "absent-control.sock"),
+};
 for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LLV_STATE_DIR", "LLV_CODEX_HOME", "LLV_CLAUDE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "TMPDIR"]) {
-  process.env[key] = path.join(sandbox, key);
-  fs.mkdirSync(process.env[key]!, { recursive: true });
+  const directory = path.join(sandbox, key);
+  fs.mkdirSync(directory, { recursive: true });
+  fixtureEnvironment[key] = directory;
 }
-process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
-process.env.LLV_RUNTIME_HOST_SOCKET = path.join(sandbox, "absent.sock");
-process.env.LLV_RUNTIME_HOST_CONTROL_SOCKET = path.join(sandbox, "absent-control.sock");
-afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+const previousEnvironment = Object.fromEntries(Object.keys(fixtureEnvironment).map(key => [key, process.env[key]]));
+Object.assign(process.env, fixtureEnvironment);
+const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
+// Receipt authorization reads the process registry even with a memory receipt store.
+const registry = new AgentRegistry();
+setAgentRegistryForTests(registry);
+afterAll(() => {
+  setAgentRegistryForTests(null);
+  registry.close();
+  for (const [key, value] of Object.entries(previousEnvironment)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  fs.rmSync(sandbox, { recursive: true, force: true });
+});
 
 const bindingModule = process.env.MCP_SIZE_BINDINGS ?? "./bindings";
 const { persistProjectAliases } = await import("@/lib/projects/aliases");
