@@ -154,16 +154,17 @@
    dot at the end of the first line and the age alone on the next. */
 .kb .board.narrow .card.shelf .pblock .pb-meta { flex-shrink: 1; min-width: 0; flex-direction: column; align-items: flex-end; gap: 0; }
 .kb .board.narrow .card.shelf .pblock .pb-meta .pb-sep { display: none; }
-/* A lane head that carries its own title, in a shelf: the title and the state
-   word did not fit one line in uk («Розмова: ширші відповіді» under
-   «завершено»), and the meta's shrink above let its nowrap words spill over the
-   title. The opener wraps instead: the title keeps the line when the state
-   cannot sit beside it, the state and its age take the next line, and neither
-   shrinks below what it says. The lane that has no title of its own (the
-   chain's tail above) keeps the rules above. */
-.kb .card.shelf .pblock .pb-head .pb-open { flex-wrap: wrap; row-gap: 0; }
-.kb .card.shelf .pblock .pb-head .pb-open .pb-title { max-width: 100%; }
-.kb .board .card.shelf .pblock .pb-head .pb-open .pb-meta { flex-shrink: 0; min-width: min-content; }
+/* A lane head that carries its own title, in a narrow shelf (the 220 px narrow
+   layout and the 280 px scrolling layout's shelves, never a reading column or
+   the wide layout): the title and the state word did not fit one line in uk
+   («Розмова: ширші відповіді» under «завершено»), and the meta's shrink above
+   let its nowrap words spill over the title. The title takes the line to
+   itself and the state, its age and the chevron take the next, so the chevron
+   always sits beside the state and never wraps alone. The lane that has no
+   title of its own (the chain's tail above) keeps the rules above. */
+.kb :is(.board.narrow, .board.scroll .column:not(.reading, .wide)) .card.shelf .pblock .pb-head .pb-open:has(.pb-meta:not(:empty)) { flex-wrap: wrap; row-gap: 0; }
+.kb :is(.board.narrow, .board.scroll .column:not(.reading, .wide)) .card.shelf .pblock .pb-head .pb-open:has(.pb-meta:not(:empty)) .pb-title { flex: 1 0 100%; max-width: 100%; }
+.kb :is(.board.narrow, .board.scroll .column:not(.reading, .wide)) .card.shelf .pblock .pb-head .pb-open:has(.pb-meta:not(:empty)) .pb-meta { flex-shrink: 0; min-width: min-content; }
 
 .pblock .stage-report { margin: 2px 0 0; font-size: var(--text-label); color: var(--color-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pblock .stage-findings { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; }
