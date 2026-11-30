@@ -35952,7 +35952,9 @@ describe("disk warning destinations", () => {
 });
 
 /* RAM and swap stand once each, on their meters, as used of the total; /tmp
-   adds one line and a memory pressure episode its warning. */
+   adds one line and a memory pressure episode its warning. CPU load stands
+   once beside RAM: quiet in the calm frames, amber in the swap frames (18 of
+   24 cores) and red in the tmp frames (30 of 24). */
 describe("memory pressure on the System block", () => {
   browserTest("RAM, swap and /tmp stand once each and fit, calm and warning, at every density in both languages and themes", async () => {
     const out = path.resolve(process.env.LLV_MEMORY_PRESSURE_PNG_DIR ?? ".artifacts/memory-pressure");
@@ -35969,8 +35971,9 @@ describe("memory pressure on the System block", () => {
             for (const scheme of ["light", "dark"] as const) {
               const size = density === "full" ? { width: 390, height: 844 } : { width: 1280, height: 800 };
               const frame = `${density}-${state}-${lang}-${scheme}`;
+              const loadState = ({ calm: "calm", swap: "busy", tmp: "over" } as const)[state];
               const { context, page, pageErrors } = await openFixture(browser,
-                `${server.base}?disk-density=${density}&memory=${state}`, size, scheme, lang, "reduce", density === "full");
+                `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}`, size, scheme, lang, "reduce", density === "full");
               try {
                 await page.waitForSelector("[data-memory-pressure]");
                 const block = page.locator("[data-resources-footer]");
@@ -36002,9 +36005,16 @@ describe("memory pressure on the System block", () => {
                       const track = line.querySelector<HTMLElement>("[data-meter-bar]");
                       const fill = track?.firstElementChild as HTMLElement | null;
                       return { label: line.querySelector("[data-meter-label]")?.textContent ?? "", value: line.querySelector("[data-meter-value]")?.textContent ?? "",
-                        bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null };
+                        bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null,
+                        fill: fill ? getComputedStyle(fill).backgroundColor : null };
                     }),
                     statuses: footer.querySelectorAll('[role="status"]').length,
+                    /* The three bar colours as the theme resolves them. */
+                    palette: Object.fromEntries(["muted", "warning", "danger"].map((name) => {
+                      const probe = document.createElement("i"); probe.style.backgroundColor = `var(--color-${name})`; footer.append(probe);
+                      const colour = getComputedStyle(probe).backgroundColor; probe.remove();
+                      return [name, colour];
+                    })) as Record<"muted" | "warning" | "danger", string>,
                   };
                 });
                 const times = (part: string) => reading.text.split(part).length - 1;
@@ -36012,10 +36022,12 @@ describe("memory pressure on the System block", () => {
                 const tmpUsed = state === "tmp" ? "5.5 GiB" : "1.2 GiB";
                 const ofTotal = (used: string, total: string) => density === "full"
                   ? translate(lang, "resources.usedOfTotalInWords", { used, total }) : translate(lang, "resources.usedOfTotal", { used, total });
-                for (const fact of [ofTotal("23 GiB", "32 GiB"), ofTotal(swapUsed, "8.0 GiB"), translate(lang, "resources.usedOfTotal", { used: tmpUsed, total: "16 GiB" })])
+                const loadAverage = ({ calm: "5.8", busy: "18.0", over: "30.0" } as const)[loadState];
+                const loadFact = translate(lang, "resources.cpuLoad", { load: loadAverage, cores: 24 });
+                for (const fact of [loadFact, ofTotal("23 GiB", "32 GiB"), ofTotal(swapUsed, "8.0 GiB"), translate(lang, "resources.usedOfTotal", { used: tmpUsed, total: "16 GiB" })])
                   expect({ frame, fact, times: times(fact) }).toEqual({ frame, fact, times: 1 });
                 /* One RAM name, one swap name and one /tmp name outside the warning sentence. */
-                expect({ frame, ram: times(translate(lang, "resources.ram")) }).toEqual({ frame, ram: 1 });
+                expect({ frame, ram: times(translate(lang, "resources.ram")), cpu: times(translate(lang, "resources.cpu")) }).toEqual({ frame, ram: 1, cpu: 1 });
                 expect(reading.text).not.toContain(translate(lang, "resources.free", { amount: "9.0 GiB" }));
                 expect({ frame, cut: reading.cut, overflows: reading.overflows }).toEqual({ frame, cut: [], overflows: false });
                 const warning = translate(lang, "resources.memoryHigh");
@@ -36023,8 +36035,11 @@ describe("memory pressure on the System block", () => {
                 if (state === "swap") expect(reading.text).toContain(translate(lang, "resources.memorySwapHigh", { percent: "50" }));
                 if (state === "tmp") expect(reading.text).toContain(translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
                 if (density !== "full") {
-                  expect(reading.meters.map((meter) => meter.label)).toEqual([translate(lang, "resources.ram"), translate(lang, "resources.swap"), "/tmp"]);
-                  for (const meter of reading.meters) expect(Math.abs(meter.bar! - usedShare(meter.value)!)).toBeLessThanOrEqual(3);
+                  expect(reading.meters.map((meter) => meter.label)).toEqual([translate(lang, "resources.ram"), translate(lang, "resources.cpu"), translate(lang, "resources.swap"), "/tmp"]);
+                  const cpuShare = Math.min(100, (100 * Number(loadAverage)) / 24);
+                  for (const meter of reading.meters) expect(Math.abs(meter.bar! - (meter.label === translate(lang, "resources.cpu") ? cpuShare : usedShare(meter.value)!))).toBeLessThanOrEqual(3);
+                  const cpuFill = reading.meters.find((meter) => meter.label === translate(lang, "resources.cpu"))!.fill;
+                  expect({ frame, cpuFill }).toEqual({ frame, cpuFill: { calm: reading.palette.muted, busy: reading.palette.warning, over: reading.palette.danger }[loadState] });
                 }
                 expect(pageErrors).toEqual([]);
                 await block.screenshot({ path: path.join(out, `${frame}.png`) });

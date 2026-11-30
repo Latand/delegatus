@@ -3974,6 +3974,8 @@ export const en = {
 
   // ResourcesFooter
   "resources.ram": "RAM",
+  "resources.cpu": "CPU",
+  "resources.cpuLoad": "load {load} / {cores}",
   "resources.swap": "Swap",
   "resources.free": "{amount} free",
   "resources.stale": "resource data is stale: {stale}",
