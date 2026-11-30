@@ -60,18 +60,34 @@ export async function stopRecordedGroup(identity: Readonly<ProcessIdentity>, gra
 }
 
 /**
+ * The shell that becomes the installer. Before it replaces itself with
+ * `bash <script>` (so the group leader stays the process that runs the script,
+ * and the identity on record is the installer's own) it leaves a guard in the
+ * group: a loop that ends the whole group once `limit` seconds have passed
+ * while the leader still runs. The guard belongs to the group and not to the
+ * Viewer, so the limit holds when the Viewer that started the installer is
+ * gone and no other Viewer has read the record yet. It leaves quietly when the
+ * leader ends first.
+ */
+const GUARDED_START = 'leader=$$; script=$1; limit=$2; ( while kill -0 "$leader" 2>/dev/null; do if [ "$limit" -le 0 ]; then kill -KILL 0; fi; sleep 1; limit=$((limit - 1)); done ) >/dev/null 2>&1 & exec bash "$script"';
+
+/** Seconds the group's own guard waits beyond the Viewer's timer, so the Viewer's timer names the timeout when it is alive. */
+export const GUARD_GRACE_MS = 2_000;
+
+/**
  * Starts `bash <script>` and answers once it is running, or null when it could
  * not be started. The script is a file the job downloaded: nothing is piped
  * into the shell.
  */
-export function startInstallerScript(options: { script: string; cwd: string; env: Record<string, string>; logFile: string; timeoutMs: number; shell?: string }): Promise<InstallerRun | null> {
+export function startInstallerScript(options: { script: string; cwd: string; env: Record<string, string>; logFile: string; timeoutMs: number; guardGraceMs?: number; shell?: string }): Promise<InstallerRun | null> {
   return new Promise((resolve) => {
     let log: number;
     try { log = fs.openSync(options.logFile, "a", 0o600); } catch { resolve(null); return; }
     let child: ReturnType<typeof spawn>;
     try {
       /* The installer's whole environment is the map it is handed: nothing is added from the Viewer's own. */
-      child = spawn(options.shell ?? "bash", [options.script], { cwd: options.cwd, env: options.env as NodeJS.ProcessEnv, detached: true, stdio: ["ignore", log, log] });
+      const guardSeconds = Math.max(1, Math.ceil((options.timeoutMs + (options.guardGraceMs ?? GUARD_GRACE_MS)) / 1000));
+      child = spawn(options.shell ?? "bash", ["-c", GUARDED_START, "installer-guard", options.script, String(guardSeconds)], { cwd: options.cwd, env: options.env as NodeJS.ProcessEnv, detached: true, stdio: ["ignore", log, log] });
     } catch {
       fs.closeSync(log);
       resolve(null);

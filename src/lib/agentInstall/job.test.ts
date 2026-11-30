@@ -241,10 +241,9 @@ echo "Checking rights"
 if ! read -r -s -p "[sudo] " reply; then echo "nothing to ask on"; exit 9; fi
 touch "$HOME/elevated"
 ` } });
-    const began = Date.now();
+    /* A read that blocked on the input would end as "timeout"; the exit code 9 is the closed input answering at once. */
     const ended = await settle(installer.start("claude"));
     expect(ended).toMatchObject({ state: "failed", step: "install", failure: { code: "installer_failed", exitCode: 9, started: true } });
-    expect(Date.now() - began).toBeLessThan(5_000);
     expect(fs.existsSync(path.join(home, "elevated"))).toBeFalse();
     expect(ended.details!.log).toContain("nothing to ask on");
   });
@@ -327,26 +326,29 @@ exit 3
   test("Codex installs through its package port: the steps, a failure with its code, a cancel and the time limit", async () => {
     const calls: string[] = [];
     let mode: "ok" | "exit" | "hold" = "ok";
-    const { installer, settle, home, requests } = work({}, { runTimeoutMs: 300, installPackage: async (program, source, context) => {
+    const packagePort: AgentInstallPorts["installPackage"] = async (program, source, context) => {
       calls.push(`${program}:${source.kind === "package" ? source.name : ""}`);
       if (mode === "exit") throw new InstallError("installer_failed", { exitCode: 23, started: true });
       if (mode === "hold") await new Promise<never>((_, reject) => context.signal.addEventListener("abort", () => reject(new InstallCanceled()), { once: true }));
       context.step("install");
-      fs.mkdirSync(path.join(home, ".local/bin"), { recursive: true });
-      fs.writeFileSync(path.join(home, ".local/bin/codex"), "#!/bin/sh\necho 'codex-cli 0.172.0'\n", { mode: 0o755 });
-    } });
+      fs.mkdirSync(path.join(context.home, ".local/bin"), { recursive: true });
+      fs.writeFileSync(path.join(context.home, ".local/bin/codex"), "#!/bin/sh\necho 'codex-cli 0.172.0'\n", { mode: 0o755 });
+    };
+    /* The success, exit and cancel runs have an ample deadline; only the hold that never ends gets a short one, in its own installer. */
+    const main = work({}, { installPackage: packagePort });
     mode = "exit";
-    expect((await settle(installer.start("codex"))).failure).toEqual({ code: "installer_failed", exitCode: 23, started: true });
+    expect((await main.settle(main.installer.start("codex"))).failure).toEqual({ code: "installer_failed", exitCode: 23, started: true });
     mode = "hold";
-    const held = installer.start("codex");
+    const held = main.installer.start("codex");
     await until(() => calls.length === 2, "the package install to begin");
-    expect(await installer.cancel(held.operationId)).toMatchObject({ state: "canceled" });
+    expect(await main.installer.cancel(held.operationId)).toMatchObject({ state: "canceled" });
     /* Left alone, the same hold runs into the job's time limit. */
-    expect((await settle(installer.start("codex"))).failure).toEqual({ code: "timeout", exitCode: null, started: true });
+    const short = work({}, { runTimeoutMs: 300, installPackage: packagePort });
+    expect((await short.settle(short.installer.start("codex"))).failure).toEqual({ code: "timeout", exitCode: null, started: true });
     mode = "ok";
-    expect(await settle(installer.start("codex"))).toMatchObject({ state: "succeeded", step: "check" });
+    expect(await main.settle(main.installer.start("codex"))).toMatchObject({ state: "succeeded", step: "check" });
     expect(calls).toEqual(Array(4).fill("codex:@openai/codex"));
-    expect(requests).toEqual([]);
+    expect(main.requests).toEqual([]);
   });
 
   test("finished installs keep the newest ten folders", async () => {
@@ -361,9 +363,9 @@ exit 3
 describe("the install job across a Viewer restart", () => {
   /* The one-per-program rule and Cancel live in the Viewer's memory, so they are tried against a Viewer that really
      died: another process starts the install and exits, and this one reads what it left. */
-  async function diedMidInstall() {
+  async function diedMidInstall(runTimeoutMs?: number) {
     const made = work({ "/claude/install.sh": { body: HELD } });
-    const viewer = spawn(process.execPath, [path.join(import.meta.dir, "job.fixture.ts"), made.root, made.base], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
+    const viewer = spawn(process.execPath, [path.join(import.meta.dir, "job.fixture.ts"), made.root, made.base, ...(runTimeoutMs === undefined ? [] : [String(runTimeoutMs)])], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
     let out = "", err = "";
     viewer.stdout!.on("data", (chunk: Buffer) => { out += chunk.toString(); });
     viewer.stderr!.on("data", (chunk: Buffer) => { err += chunk.toString(); });
@@ -395,6 +397,15 @@ describe("the install job across a Viewer restart", () => {
     expect(installer.get(operationId, true)).toMatchObject({ state: "succeeded", step: "check" });
     expect(running(leader)).toBeFalse();
   }, 30_000);
+
+  test("the five-minute limit holds with no Viewer: the group ends at its deadline though no route is read and no installer is built", async () => {
+    /* The Viewer that started the install died with its timer. Nothing here constructs an installer or reads a route. */
+    const { leader, child } = await diedMidInstall(500);
+    const other = bystander();
+    expect(running(leader)).toBeTrue();
+    await until(() => !running(leader) && !running(child), "the group's own limit to end it", 20_000);
+    expect(running(other.pid!)).toBeTrue();
+  }, 40_000);
 
   test("an install whose process is gone is closed as failed, and the row is free", async () => {
     const { ports, operationId, home, record, root, base, leader, child } = await diedMidInstall();

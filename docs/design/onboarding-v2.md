@@ -1276,7 +1276,10 @@ step to the list and touches none of the files that pull request rewrites.
     a sign-in page answered with 200 never reaches a shell. It is written to
     `<state>/agent-install/<operation>/install.sh` and run as `bash <file>`
     with standard input closed, in its own process group, for at most five
-    minutes. `job.json` beside it records the address, the file's path, size
+    minutes. The limit also lives in the group: the shell that becomes the
+    installer first leaves a guard in the group that ends it two seconds after
+    the Viewer's own timer, so the bound holds when the Viewer that started
+    the installer has died and no route has been read since. `job.json` beside it records the address, the file's path, size
     and SHA-256, the process group by its leader's pid, start token and boot,
     and how the install ended; `install.log` is the installer's own output,
     written by the installer through the descriptor it is handed. The ten

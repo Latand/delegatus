@@ -60,8 +60,8 @@ export function installFixturePorts(root: string, base: string, clock: InstallFi
 }
 
 if (import.meta.main) {
-  const [root, base] = process.argv.slice(2) as [string, string];
-  const ports = installFixturePorts(root, base);
+  const [root, base, runTimeoutMs] = process.argv.slice(2) as [string, string, string | undefined];
+  const ports = installFixturePorts(root, base, undefined, runTimeoutMs === undefined ? {} : { runTimeoutMs: Number(runTimeoutMs) });
   const started = new AgentInstaller(ports).start("claude");
   const record = path.join(ports.directory, started.operationId, "job.json");
   const deadline = Date.now() + 10_000;
