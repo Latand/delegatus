@@ -1,10 +1,11 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
+import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { MEMORY_RESPONSE_BYTES } from "@/lib/memory/index";
 import { memoryIndex } from "@/lib/memory/service";
@@ -18,6 +19,10 @@ const postRequest = (url: string, body: unknown) => new Request(url, {
 // The explicit-path gate gives each file a private TMPDIR but may leave its
 // directory creation to the test. The OS temp root itself must exist first.
 fs.mkdirSync(os.tmpdir(), { recursive: true });
+
+// Each case owns and deletes its state directory. The process-wide registry must
+// not carry a connection to a deleted directory into the next case.
+afterEach(() => closeAgentRegistryForTests());
 
 test("the real MCP binding searches both engines via the Viewer route, filters scope, opens bounded hits and records outcomes", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "memory-route-"));

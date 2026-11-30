@@ -260,7 +260,9 @@ export interface BoardTask {
   dueHistory?: {
     firstAt: string;
     slips: number;
-    last?: { at: string; from: string; to: string; by: "operator" | "agent"; reason?: string; conversationId?: string };
+    last?: { at: string; from: string; to: string; by: "operator" | "agent"; reason?: string; conversationId?: string;
+      /** The concrete step the move named (`dueStep.ts`). Never validated on read. */
+      step?: import("./dueStep").TaskDueStep };
   };
   /** IANA zone captured when `dueAt` was set/last edited: display and
       re-editing happen in this zone; overdue derives at render from `dueAt`. */

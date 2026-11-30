@@ -2200,6 +2200,66 @@ describe("board timeline manager view", () => {
   }
   const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
+  managerTest("a stopped lane says how long it has stood on its task row, at three widths, in both languages and themes", async () => {
+    const out = path.join(os.tmpdir(), `llv-manager-stopped-${process.pid}`); fs.mkdirSync(out, { recursive: true });
+    const evidence = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "stopped-lane-age", "gantt"); fs.mkdirSync(evidence, { recursive: true });
+    /* Hours since each stopped lane of the table last moved or was paused. A lane that runs or is done carries none. */
+    const stoppedFor = new Map(MANAGER_SPECS.filter(spec => spec.lane === "paused" || spec.lane === "needs_decision")
+      .map(spec => [idOf(spec.n), spec.lastEnd ?? spec.laneAt ?? spec.start]));
+    let current = await managerRecords("en");
+    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(current.payload), "/api/tasks": () => Response.json({ tasks: current.payload.tasks }) });
+    const fd = process.platform === "linux" ? fs.openSync(out, "r") : null;
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], ...(fd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${fd}` } }) });
+    const readings: unknown[] = [];
+    const failures: string[] = [];
+    const check = (ok: boolean, detail: string) => { if (!ok) failures.push(detail); };
+    try {
+      for (const lang of ["uk", "en"] as const) {
+        current = await managerRecords(lang);
+        /* Under two days the words count hours; from two days on, whole days. */
+        const stoodWords = (hours: number) => hours >= 48 ? (lang === "uk" ? `стоїть ${Math.floor(hours / 24)} д` : `stopped ${Math.floor(hours / 24)}d`) : (lang === "uk" ? "стоїть " : "stopped ");
+        for (const theme of ["light", "dark"] as const) for (const { width, height } of [{ width: 390, height: 844 }, { width: 1024, height: 768 }, { width: 1440, height: 900 }]) {
+          const tag = `${width}-${lang}-${theme}`;
+          const stored = { view: "timeline", hours: 24, expanded: { ...Object.fromEntries(Array.from({ length: 28 }, (_, index) => [idOf(index + 1), false])), ...GROUP_KEYS } };
+          const { page, context, pageErrors, phone } = await openManager(browser, served.base, { width, height, lang, theme, seat: false, stored });
+          try {
+            if (phone) {
+              const tab = page.locator('[data-phone-kanban-tab="timeline"]'); await tab.waitFor();
+              if (!await page.locator("[data-board-timeline]").count()) await tab.click();
+            }
+            await page.locator("[data-timeline-task]").first().waitFor(); await settleChart(page);
+            const rows = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".bt-task")].map(row => ({ task: row.getAttribute("data-timeline-task")!,
+              stopped: row.querySelector("[data-timeline-stopped]")?.textContent ?? null })));
+            check(rows.length === 28, `${tag}: ${rows.length} task rows, 28 expected`);
+            for (const row of rows) {
+              const hours = stoppedFor.get(row.task);
+              if (hours === undefined) check(row.stopped === null, `${tag}: ${row.task} runs or is done and reads «${row.stopped}»`);
+              else check(row.stopped !== null && row.stopped.startsWith(stoodWords(hours)), `${tag}: ${row.task} stood ${hours} h and reads «${row.stopped}»`);
+            }
+            /* Frames from the top of the list and from the row of the longest stop, each with its text inside the chart. */
+            for (const [state, taskId] of [["top", null], ["longest", idOf(1)], ["short", idOf(22)]] as const) {
+              if (taskId) { await page.locator(`[data-timeline-task="${taskId}"]`).evaluate(row => row.scrollIntoView({ block: "center" })); await settleChart(page).catch(() => undefined); }
+              const geometry = await timelineGeometry(page.locator("[data-board-timeline]"));
+              await page.screenshot({ path: path.join(evidence, `${tag}-${state}.png`) });
+              /* The words of a stopped row stand inside their label, on every width. */
+              const cut = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-timeline-stopped]")].flatMap(node => {
+                const label = node.closest(".bt-label")!.getBoundingClientRect();
+                return [...node.getClientRects()].some(rect => rect.left < label.left - 1 || rect.right > label.right + 1 || rect.top < label.top - 1 || rect.bottom > label.bottom + 1)
+                  ? [node.closest("[data-timeline-task]")!.getAttribute("data-timeline-task")!] : [];
+              }));
+              readings.push({ name: `${tag}-${state}`, width, lang, theme, stopped: rows.filter(row => row.stopped), cutStoppedWords: cut, textCut: geometry.failures });
+              check(cut.length === 0, `${tag}-${state}: stopped words leave their label on ${cut.join(", ")}`);
+              if (taskId === null) check(geometry.failures.length === 0, `${tag}-${state}: text cut by an edge: ${JSON.stringify(geometry.failures.slice(0, 5))}`);
+            }
+            check(pageErrors.length === 0, `${tag}: page errors ${pageErrors.join(" | ")}`);
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); if (fd !== null) fs.closeSync(fd); served.stop(); }
+    fs.writeFileSync(path.join(evidence, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", failures, readings }, null, 2) + "\n");
+    expect(failures).toEqual([]);
+  }, 600_000);
+
   managerTest("wheel over the chart with the seat panel open: the page first, down only, then the list; up never moves the page", async () => {
     const evidence = path.join(evidenceDirectory(), "scroll"); fs.mkdirSync(evidence, { recursive: true });
     const failures: string[] = [], readings: unknown[] = [];
@@ -38512,6 +38572,55 @@ describe("idle seat interval eligibility", () => {
   }, 120_000);
 });
 
+
+describe("stopped lanes show their age in «Needs you»", () => {
+  browserTest("the desktop panel and the phone sheet say how long each parked lane has stood, in both languages and themes", async () => {
+    const out = path.join(os.tmpdir(), `llv-stopped-needs-you-${process.pid}`); fs.mkdirSync(out, { recursive: true });
+    const evidence = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "stopped-lane-age", "needs-you"); fs.mkdirSync(evidence, { recursive: true });
+    const server = await serveEvidenceFixture(out, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: unknown[] = [];
+    const failures: string[] = [];
+    const check = (ok: boolean, detail: string) => { if (!ok) failures.push(detail); };
+    try {
+      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [390, 1024, 1440]) {
+        const phone = width === 390;
+        const tag = `${width}-${lang}-${theme}`;
+        /* The two parked lanes stand in two projects: the phone reads the overview's sheet, the desktop opens each folded group. */
+        const url = `${server.base}?lang=${lang}&stopped=long${phone ? "&overview=1" : "&open=1"}`;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        try {
+          await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+          if (phone) { await page.locator('[data-mobile2-open="attention"]').first().click(); await page.locator('[data-mobile2-sheet="attention"]').waitFor(); }
+          const rowAges = page.locator('[data-needs-you-kind="pipeline"] [data-attention-age]');
+          const laneAges = phone ? page.locator('[data-mobile2-sheet="attention"] [data-attention-age]') : rowAges;
+          await laneAges.first().waitFor();
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          while (await toast.count()) await toast.first().click();
+          const folded = page.locator("[data-needs-you-section][data-folded] [data-needs-you-fold]");
+          while (await folded.count()) await folded.first().click();
+          await page.waitForTimeout(250);
+          const ages = await laneAges.evaluateAll(nodes => nodes.map(node => {
+            const box = node.getBoundingClientRect();
+            const clipped = node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).display !== "inline";
+            return { words: node.textContent ?? "", left: box.left, right: box.right, clipped };
+          }));
+          /* The fixture's oldest lane has stood 22 days; another three days. */
+          const expected = lang === "uk" ? ["стоїть 22 д", "стоїть 3 д"] : ["stopped 22d", "stopped 3d"];
+          for (const words of expected) check(ages.some(age => age.words.includes(words)), `${tag}: no lane row reads «${words}»: ${ages.map(age => age.words).join(" | ")}`);
+          for (const age of ages) check(!age.clipped && age.left >= -1 && age.right <= width + 1, `${tag}: «${age.words}» is cut (${Math.round(age.left)}–${Math.round(age.right)} of ${width})`);
+          await page.screenshot({ path: path.join(evidence, `${tag}.png`) });
+          const oldest = laneAges.filter({ hasText: expected[0]! }).first();
+          if (await oldest.count()) { await oldest.evaluate(node => node.scrollIntoView({ block: "center" })); await page.waitForTimeout(150); await page.screenshot({ path: path.join(evidence, `${tag}-oldest.png`) }); }
+          check(pageErrors.length === 0, `${tag}: page errors ${pageErrors.join(" | ")}`);
+          readings.push({ name: tag, width, lang, theme, ages });
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(evidence, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", failures, readings }, null, 2) + "\n");
+    expect(failures).toEqual([]);
+  }, 300_000);
+});
 
 describe("operator-selected needs-you rules", () => {
   browserTest("completed reports and reversible prototype hiding at 1440 and 390", async () => {

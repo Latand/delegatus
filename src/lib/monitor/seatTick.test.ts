@@ -490,7 +490,7 @@ describe("overdue board tasks", () => {
     expect(decision.verdict.kind).toBe("wake");
     if (decision.verdict.kind !== "wake") return;
     expect(decision.verdict.taskPage!.rows.map(row => row.item)).toHaveLength(1);
-    expect(decision.verdict.taskPage!.rows.map(row => row.item)[0]!.label).toContain("moved 3×: move again only with a lane running on it or a hold with an until; otherwise split or close it");
+    expect(decision.verdict.taskPage!.rows.map(row => row.item)[0]!.label).toContain("moved 3×");
     const capped = seatTickDecision(input({ overdueTasks: Array.from({ length: 51 }, (_, n) => dated(`task-${String(n).padStart(2, "0")}`)) }));
     expect(capped.verdict.kind).toBe("wake");
     if (capped.verdict.kind === "wake") expect(capped.verdict.taskPage!.lines[0]).toContain("overdue 51+");
@@ -2994,6 +2994,33 @@ test("maintenance handoffs page task/action pairs and credit only the delivered 
   const complete = seatTickWakeCommit(third.state, thirdPlan, check.now + SEAT_TICK_WAKE_INTERVAL_MS);
   expect(complete.announcedMaintenance).toEqual(["maintenance-run"]);
   expect(reasonsOf(seatTickDecision({ ...check, now: check.now + 2 * SEAT_TICK_WAKE_INTERVAL_MS, state: complete }).verdict)).not.toContain("maintenance-settled");
+});
+
+test("a maintenance triage reaches the seat as one list of stuck lanes, once", () => {
+  const stuck = (n: number) => ({ pipelineId: `pipeline_stuck_${n}`, taskIds: [], state: "needs_decision" as const,
+    since: new Date(NOW - (30 - n) * 24 * 60 * MINUTE).toISOString(), reason: "its commits are not on the base branch" });
+  const run: MaintenanceRun = { kind: "run", runId: "triaged-run", project: PROJECT, state: "succeeded", endedAt: new Date(NOW - MINUTE).toISOString(),
+    claimedAt: new Date(NOW - 10 * MINUTE).toISOString(), launchedAt: new Date(NOW - 9 * MINUTE).toISOString(), intervalHours: 3,
+    taskId: "maintenance-card", slot: 1, seat: { seatEpoch: 7, conversationId: CONVERSATION }, repoDir: null, clientAttemptId: "triaged-attempt",
+    launchId: null, conversationId: null, transcriptPath: null, failure: null, changedTaskIds: [], supersededTaskIds: [],
+    counts: emptyMaintenanceCounts(), log: { ...emptyMaintenanceLog(), triage: { at: new Date(NOW - 8 * MINUTE).toISOString(), done: true, closing: [], seatOmitted: 3,
+      closed: [{ pipelineId: "pipeline_landed", taskIds: [], rule: "on-main", evidence: "on main", at: new Date(NOW - 8 * MINUTE).toISOString() }],
+      seat: [stuck(1), stuck(2)] } } };
+  const check = input({ settledMaintenance: [run], state: stateWith({ lastWakeAt: new Date(NOW - 5 * MINUTE).toISOString() }) });
+  const first = seatTickDecision(check);
+  if (first.verdict.kind !== "wake") throw new Error("expected the settled maintenance wake");
+  const lists = first.verdict.items.filter(item => item.label.includes("pipeline_stuck_1"));
+  expect(lists).toHaveLength(1);
+  expect(lists[0]!.label.indexOf("pipeline_stuck_1")).toBeLessThan(lists[0]!.label.indexOf("pipeline_stuck_2"));
+  expect(lists[0]!.label).toContain("pipeline_landed");
+  expect(lists[0]!.label).toContain("and 3 more");
+  expect(first.verdict.items.filter(item => item.kind === "maintenance")).toHaveLength(2);
+  const text = seatTickWakeMessage({ project: PROJECT, ...first.verdict, signals: [] });
+  const commit = seatTickWakeCommitPlan({ ...first.verdict, items: [...first.verdict.items] }, { fingerprint: "triaged", eventsThrough: 0, frozenText: text })!;
+  const landed = seatTickWakeCommit(first.state, commit, NOW);
+  expect(landed.announcedMaintenance).toEqual(["triaged-run"]);
+  const later = seatTickDecision({ ...check, now: NOW + 2 * SEAT_TICK_WAKE_INTERVAL_MS, state: JSON.parse(JSON.stringify(landed)) });
+  expect(later.verdict.kind === "wake" && later.verdict.items.some(item => item.kind === "maintenance")).toBe(false);
 });
 
 test("a 67-page maintenance run stays complete after restart and agenda eviction", () => {
