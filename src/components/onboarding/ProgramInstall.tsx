@@ -3,7 +3,7 @@
 import { Check, ChevronDown } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 
-import { InstallCommand, type ProgramStateWords } from "@/components/onboarding/ProgramRowParts";
+import { InstallCommand, useNarrowRows, type ProgramStateWords } from "@/components/onboarding/ProgramRowParts";
 import { INSTALL_SOURCES, INSTALL_STEPS, installFolderLabel, installSourceHost, type InstallFailure, type InstallJobView, type InstallOffer, type InstallProgram, type InstallStep } from "@/lib/agentInstall/sources";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { agentInstallCommand, type HostPlatform } from "@/lib/onboarding/agentInstallCommands";
@@ -89,12 +89,12 @@ function InstallDetails({ id, job }: { id: string; job: InstallJobView }) {
     <div id={id} data-onboarding-install-details="" className="flex min-w-0 flex-col gap-1.5 rounded-[8px] bg-sunken p-2 text-ui text-secondary">
       <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-0.5">
         <dt>{t("onboarding.install.details.source")}</dt>
-        <dd className="min-w-0"><code className="break-all font-mono text-primary">{details.source}</code></dd>
+        <dd className="min-w-0"><code className="[overflow-wrap:anywhere] font-mono text-primary">{details.source}</code></dd>
         <dt>{t("onboarding.install.details.folder")}</dt>
-        <dd className="min-w-0"><code className="break-all font-mono text-primary">{details.folder}</code></dd>
+        <dd className="min-w-0"><code className="[overflow-wrap:anywhere] font-mono text-primary">{details.folder}</code></dd>
       </dl>
       {details.log.length ? (
-        <pre aria-label={t("onboarding.install.details.log")} className="max-h-40 overflow-y-auto whitespace-pre-wrap break-all font-mono text-primary"><code>{details.log.join("\n")}</code></pre>
+        <pre aria-label={t("onboarding.install.details.log")} className="max-h-40 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-primary"><code>{details.log.join("\n")}</code></pre>
       ) : <p>{t("onboarding.install.details.noLog")}</p>}
     </div>
   );
@@ -105,25 +105,28 @@ export function InstallProgress({ job }: { job: InstallJobView }) {
   const { t } = useLocale();
   const id = useId();
   const [open, setOpen] = useState(false);
+  /* A third of a narrow card is under 100 px, less than a long word of a label: there the steps stand one under another,
+     each with its own bar. */
+  const narrow = useNarrowRows();
   const current = job.state === "succeeded" ? INSTALL_STEPS.length - 1 : INSTALL_STEPS.indexOf(job.step);
   return (
     <div data-onboarding-install-progress={job.program} className="flex min-w-0 flex-col gap-1.5">
-      <ol className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-ui">
+      {/* Each step stands over its own part of the bar: in a third of the row where it is wide, and in a row of its own
+          where it is narrow, so a label always stands over the part that belongs to it. */}
+      <ol className={`min-w-0 text-ui ${narrow ? "flex flex-col gap-2" : "grid grid-cols-3 gap-x-1"}`}>
         {INSTALL_STEPS.map((step, index) => {
           const state = index < current ? "done" : index === current ? "current" : "todo";
           return (
-            <li key={step} data-install-step={step} data-install-step-state={state} aria-current={state === "current" ? "step" : undefined} className={`inline-flex items-center gap-1.5 ${state === "current" ? "font-semibold text-primary" : "text-secondary"}`}>
-              <span aria-hidden className="inline-grid h-4 w-4 shrink-0 place-items-center tabular-nums">{state === "done" ? <Check className="h-3.5 w-3.5" /> : index + 1}</span>
-              {t(`onboarding.install.step.${step}` as Key)}
+            <li key={step} data-install-step={step} data-install-step-state={state} aria-current={state === "current" ? "step" : undefined} className={`flex min-w-0 flex-col gap-1.5 ${state === "current" ? "font-semibold text-primary" : "text-secondary"}`}>
+              <span className="flex min-w-0 items-start gap-1.5">
+                <span aria-hidden className="inline-grid h-4 w-4 shrink-0 place-items-center tabular-nums">{state === "done" ? <Check className="h-3.5 w-3.5" /> : index + 1}</span>
+                <span data-install-step-label="" className="min-w-0 text-pretty">{t(`onboarding.install.step.${step}` as Key)}</span>
+              </span>
+              <span aria-hidden data-install-step-bar="" className={`h-1 rounded-full ${state === "done" ? "bg-warning" : state === "current" ? "skeleton-pulse bg-warning motion-reduce:animate-none" : "bg-sunken"}`} />
             </li>
           );
         })}
       </ol>
-      <div aria-hidden className="grid grid-cols-3 gap-1">
-        {INSTALL_STEPS.map((step, index) => (
-          <span key={step} className={`h-1 rounded-full ${index < current ? "bg-warning" : index === current ? "skeleton-pulse bg-warning motion-reduce:animate-none" : "bg-sunken"}`} />
-        ))}
-      </div>
       {job.details ? (
         <>
           <div><DetailsToggle open={open} controls={id} onToggle={() => setOpen((value) => !value)} /></div>

@@ -307,13 +307,14 @@ test("a team member reads an install the owner started, with no Cancel and no De
   expect(said(claude().querySelector("[data-onboarding-install-command]"))).toBe("curl -fsSL https://claude.ai/install.sh | bash");
 });
 
-test("a system the vendors have no build for holds one sentence in each row: no button and no command", async () => {
+test("a system the vendors have no build for reads its own state word in each row and says what to do once, in the lead: no button and no command", async () => {
   offer = { mode: "no_build", reason: "platform" };
   const host = await mount();
   expect(starts(host)).toEqual([]);
   expect(host.querySelector("[data-onboarding-install-command]")).toBeNull();
-  expect(Array.from(host.querySelectorAll("[data-onboarding-install-no-build]")).map(said)).toEqual(Array(3).fill("This program has no build for this system."));
-  expect(["claude", "codex", "antigravity"].map((program) => words(host, program))).toEqual(Array(3).fill("Not installed"));
+  expect(host.querySelector("[data-onboarding-install-no-build]")).toBeNull();
+  expect(["claude", "codex", "antigravity"].map((program) => words(host, program))).toEqual(Array(3).fill("No build for this system"));
+  expect(said(host.querySelector("[data-onboarding-accounts-lead]"))).toContain("None of these programs has a build for this system. Run Delegatus on Linux, macOS or Windows");
   expect(host.querySelector("[data-onboarding-recheck-hint]")).toBeNull();
   expect(filled(host)).toEqual([]);
 });

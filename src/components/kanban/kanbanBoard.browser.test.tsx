@@ -47211,7 +47211,7 @@ describe("first-run guide: variant 1 on the real components", () => {
     { width: 860, themes: ["light", "dark"], tokens: (token) => SLICE_1(token) || SLICE_2(token) },
   ];
   /* Names, product words and code a Ukrainian line may keep in Latin letters. */
-  const LATIN = /^(?:Claude|Code|Codex|Copilot|GitHub|Delegatus|Telegram|Opus|GPT-6\.1-Sol|Sol|README|CLI|CSV|API|Max|Pro|atlas|atlas-api|src\/billing|curl|fsSL|https|bash|sh|install\.sh|claude\.ai|chatgpt\.com|codex|Account|A|B|Report|Bot|Team|Reports|OpenCode|Go|Messages|repo|uk|en|low|medium|high|xhigh|BotFather|team-reports|id|delegatus\.org|Antigravity|Google|OAuth|AI|agy|copilot|PowerShell|Windows|WSL|PATH|H|Plus|QK7P-M2XD|irm|iex|install\.ps1|antigravity\.google|claude\.ai\/oauth|npm)$/;
+  const LATIN = /^(?:Claude|Code|Codex|Copilot|GitHub|Delegatus|Telegram|Opus|GPT-6\.1-Sol|Sol|README|CLI|CSV|API|Max|Pro|atlas|atlas-api|src\/billing|curl|fsSL|https|bash|sh|install\.sh|claude\.ai|chatgpt\.com|codex|Account|A|B|Report|Bot|Team|Reports|OpenCode|Go|Messages|repo|uk|en|low|medium|high|xhigh|BotFather|team-reports|id|delegatus\.org|Antigravity|Google|OAuth|AI|agy|copilot|PowerShell|Windows|WSL|PATH|H|Plus|QK7P-M2XD|irm|iex|install\.ps1|antigravity\.google|claude\.ai\/oauth|npm|Linux|macOS|x64|arm64)$/;
 
   /* What one frame reads of the lines that define it, in the page. */
   const MEASURE = (args: { defining: string[] }) => {
@@ -47731,7 +47731,7 @@ describe("first-run guide: variant 1 on the real components", () => {
             if (spec.token === "engines-no-cli" || spec.token === "accounts-installed") await page.waitForSelector("[data-onboarding-install-start=antigravity]", { timeout: 30_000 });
             if (spec.token === "accounts-installing") await page.waitForSelector('[data-onboarding-engine=claude] [data-install-step=install][data-install-step-state=current]', { timeout: 30_000 });
             if (INSTALL_FAILURES[spec.token]) await page.waitForFunction((count) => document.querySelectorAll("[data-onboarding-programs] > [data-engine-state=install-failed]").length === count, Object.keys(INSTALL_FAILURES[spec.token]!).length, { timeout: 30_000 });
-            if (spec.token === "accounts-install-unsupported") await page.waitForSelector("[data-onboarding-install-no-build]", { timeout: 30_000 });
+            if (spec.token === "accounts-install-unsupported") await page.waitForSelector('[data-engine-state="no-build"]', { timeout: 30_000 });
             if (spec.token === "accounts-installed") {
               /* A real press: the row follows the job through its three steps, and the lookup after it finds the program. */
               const seen: string[] = [];
@@ -47944,6 +47944,16 @@ describe("first-run guide: variant 1 on the real components", () => {
                 start: flat(row.querySelector("[data-onboarding-install-start]")),
                 cancel: flat(row.querySelector("[data-onboarding-install-cancel]")),
                 steps: [...row.querySelectorAll("[data-install-step]")].map((step) => `${flat(step)}=${step.getAttribute("data-install-step-state")}`),
+                /* Each step's label stands inside its own part of the bar: its text's left edge lies between that segment's edges. */
+                stepsOutside: [...row.querySelectorAll("[data-install-step]")].filter((step) => {
+                  const bar = step.querySelector("[data-install-step-bar]")?.getBoundingClientRect();
+                  const label = step.querySelector("[data-install-step-label]");
+                  if (!bar || !label) return true;
+                  const range = document.createRange();
+                  range.selectNodeContents(label);
+                  const lines = [...range.getClientRects()].filter((box) => box.width > 0.5);
+                  return !lines.length || lines.some((box) => box.left < bar.left - 0.5 || box.right > bar.right + 0.5);
+                }).map((step) => step.getAttribute("data-install-step") ?? ""),
                 reason: flat(row.querySelector("[data-onboarding-install-reason]")),
                 orRun: flat(row.querySelector("[data-onboarding-install] > p")),
                 command: flat(row.querySelector("[data-onboarding-install-command]")),
@@ -47975,6 +47985,7 @@ describe("first-run guide: variant 1 on the real components", () => {
             const lead = (await page.locator("[data-onboarding-accounts-lead]").innerText()).replaceAll("\u00a0", " ");
             const offers = programs.filter((row) => row.start).length > 0;
             /* What every Install shares stands at the end of the lead while a row offers one, and nowhere else. */
+            if (spec.token === "accounts-install-unsupported" && !lead.endsWith(say("onboarding.engines.leadNoBuild"))) failures.push(`${name}: the lead does not say once what to do on a system with no build`);
             if (lead.endsWith(say("onboarding.engines.leadInstall")) !== offers) failures.push(`${name}: the lead ${offers ? "does not end" : "ends"} with what every Install shares while ${offers ? "a row" : "no row"} offers one`);
             for (const row of programs) {
               const where = `${name}: ${row.program}`;
@@ -47991,9 +48002,11 @@ describe("first-run guide: variant 1 on the real components", () => {
                 const owed = [`${say("onboarding.install.step.download")}=done`, `${say("onboarding.install.step.install")}=current`, `${say("onboarding.install.step.check")}=todo`];
                 if (row.steps.map((step) => step.replace(/^\d\s*/, "")).join("|") !== owed.join("|")) failures.push(`${where} lists its steps as ${row.steps.join(" | ")}`);
                 if (row.cancel !== say("onboarding.install.cancel") || row.start) failures.push(`${where} holds «${row.cancel || row.start}» where Cancel is owed`);
+                if (row.stepsOutside.length) failures.push(`${where}: the labels of ${row.stepsOutside.join(", ")} do not stand inside their own part of the bar`);
                 if (row.details !== 1) failures.push(`${where} holds ${row.details} Details controls`);
               } else if (spec.token === "accounts-install-unsupported") {
-                if (row.noBuild !== say("onboarding.install.noBuild") || row.start || row.command) failures.push(`${where} reads «${row.noBuild}» with ${row.start ? "a button" : row.command ? "a command" : "nothing else"}`);
+                /* A state word of its own, grey, apart from "Not installed"; the next step is said once in the lead, and no row repeats a sentence. */
+                if (row.words !== say("onboarding.install.noBuildState") || row.words === say("onboarding.engines.missing") || row.tone !== "off" || row.noBuild || row.start || row.command) failures.push(`${where} reads «${row.words}» (${row.tone} dot) with ${row.noBuild ? `the sentence «${row.noBuild}»` : row.start ? "a button" : row.command ? "a command" : "nothing else"}`);
               } else if (spec.token === "accounts-install-command") {
                 if (!row.command || row.start || row.source) failures.push(`${where}: a host that runs no installer shows ${row.command ? "its command" : "no command"}${row.start ? " and a button" : ""}`);
               } else if (spec.token === "accounts-installed" && row.program === "claude") {
@@ -48180,6 +48193,33 @@ describe("first-run guide: variant 1 on the real components", () => {
                   terms: [...block.querySelectorAll("dt")].map(flat), values: [...block.querySelectorAll("dd")].map(flat), log: flat(block.querySelector("pre")),
                   cut, sideways: Math.max(0, ...[block, ...block.querySelectorAll<HTMLElement>("*")].map((element) => element.scrollWidth - element.clientWidth)),
                   body: (() => { const body = document.querySelector<HTMLElement>("[data-onboarding-body]")!; return body.scrollWidth - body.clientWidth; })(),
+                  /* A word of the log or of the values that breaks across lines though it would fit one line whole. */
+                  splitWords: (() => {
+                    const split: string[] = [];
+                    for (const holder of block.querySelectorAll<HTMLElement>("pre, dd")) {
+                      const width = holder.clientWidth;
+                      const walker = document.createTreeWalker(holder, NodeFilter.SHOW_TEXT);
+                      while (walker.nextNode()) {
+                        const text = walker.currentNode as Text;
+                        for (const found of text.data.matchAll(/\S+/g)) {
+                          const range = document.createRange();
+                          range.setStart(text, found.index!);
+                          range.setEnd(text, found.index! + found[0].length);
+                          const lines = new Set([...range.getClientRects()].filter((box) => box.width > 0.5).map((box) => Math.round(box.top)));
+                          if (lines.size < 2) continue;
+                          const probe = document.createElement("span");
+                          probe.style.cssText = "position:absolute;visibility:hidden;white-space:nowrap";
+                          probe.className = "font-mono";
+                          probe.textContent = found[0];
+                          holder.appendChild(probe);
+                          const whole = probe.getBoundingClientRect().width;
+                          probe.remove();
+                          if (whole <= width) split.push(found[0]);
+                        }
+                      }
+                    }
+                    return split;
+                  })(),
                 };
               });
               const where = `${name}: Details of row ${index + 1}`;
@@ -48189,6 +48229,7 @@ describe("first-run guide: variant 1 on the real components", () => {
               if (details.terms.join("|") !== [translate(lang, "onboarding.install.details.source"), translate(lang, "onboarding.install.details.folder")].join("|")) failures.push(`${where} names ${details.terms.join(", ")}`);
               if (details.values.length !== 2 || details.values.some((value) => !value) || !details.log) failures.push(`${where} is missing its address, its folder or the installer's lines: ${details.values.join(" | ")} | ${details.log.slice(0, 40)}`);
               if (details.cut.length) failures.push(`${where} is cut at the side: ${details.cut.join(" | ")}`);
+              if (details.splitWords.length) failures.push(`${where} breaks words that fit a line: ${details.splitWords.join(" | ")}`);
               if (details.sideways > 1 || details.body > 1) failures.push(`${where} scrolls sideways: its block by ${details.sideways}px, the step by ${details.body}px`);
               if (index === 0) await page.screenshot({ path: file("-pressed-details") });
             }

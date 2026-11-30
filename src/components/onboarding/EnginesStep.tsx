@@ -270,7 +270,8 @@ function MissingProgramRow({ program, words, install, platform, primary, stacked
     );
   }
   if (install.mode === "no_build") {
-    return <ProgramRow program={program} kind="missing" words={words}><p data-onboarding-install-no-build="" className="text-ui text-secondary">{t("onboarding.install.noBuild")}</p></ProgramRow>;
+    /* The state line says it; what to do about it is said once, in the step's lead. */
+    return <ProgramRow program={program} kind="no-build" words={words ? { words: t("onboarding.install.noBuildState"), tone: "off", note: t("onboarding.install.noBuildNote"), inline: null } : null} />;
   }
   if (!acts) {
     return <ProgramRow program={program} kind="missing" words={words}><InstallCommand engine={program} install={agentInstallCommand(program, platform)} /></ProgramRow>;
@@ -541,6 +542,8 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, in
       : here ? "onboarding.engines.recheckHint.pasteHere" : "onboarding.engines.recheckHint.pasteHost";
   /* While a row offers Install, the lead ends with what every Install shares. */
   const leadInstall = programs.some(installsHere);
+  /* On a system with no build, the lead says once what to do, in place of what every Install shares. */
+  const leadNoBuild = programs.some((program) => missing[program] && installer[program].mode === "no_build" && installPhase(installer[program]) === "idle");
   return (
     <div data-onboarding-accounts-step="" className="flex flex-col gap-3">
       <div>
@@ -548,7 +551,7 @@ export function EnginesStep({ claude, codex, antigravity, cli, installs = {}, in
           <h2 className="text-title font-bold text-primary">{t("onboarding.engines.heading")}</h2>
           {offersRecheck ? <RecheckAll onClick={recheckAll} /> : null}
         </div>
-        <p data-onboarding-accounts-lead="" className="mt-2 text-pretty text-body leading-[1.45] text-secondary">{t("onboarding.engines.lead")}{leadInstall ? ` ${t("onboarding.engines.leadInstall")}` : ""}</p>
+        <p data-onboarding-accounts-lead="" className="mt-2 text-pretty text-body leading-[1.45] text-secondary">{t("onboarding.engines.lead")}{leadInstall ? ` ${t("onboarding.engines.leadInstall")}` : ""}{leadNoBuild ? ` ${t("onboarding.engines.leadNoBuild")}` : ""}</p>
         {pasteHint ? <p data-onboarding-recheck-hint="" className="mt-1 text-pretty text-body leading-[1.45] text-secondary">{t(pasteHint)}</p> : null}
       </div>
       <ul data-onboarding-programs="" className="flex flex-col divide-y divide-border rounded-[12px] border border-border bg-card">
