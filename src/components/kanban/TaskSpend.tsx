@@ -9,7 +9,7 @@ import { PLACEMENT_PENDING, TooltipBubble, type BubblePosition } from "@/compone
 import type { SpendBudget, SpendRange, TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
 
-import { COMPACT_SUFFIX, clearOf, coversNothingForbidden, rankSpendPlacement, scrollOffsets, scrollersOf, settleSpendPlacement, spendCandidates, spendRanker, windowTextReader, type Box, type SpendKind, type SpendRanker, type WindowTextBoxes } from "./spendPopoverPlacement";
+import { COMPACT_SUFFIX, clearOf, coversNothingForbidden, rankSpendPlacement, scrollOffsets, scrollersOf, settleSpendPlacement, spendCandidates, spendRanker, windowTextScanner, type Box, type SpendKind, type SpendRanker, type WindowTextBoxes } from "./spendPopoverPlacement";
 import { useTaskSpend } from "./taskSpendSummaries";
 
 /** The bubble's compact arrangement (the providers side by side) is a data attribute the stylesheet reads; the placement sets it while it measures. */
@@ -311,7 +311,8 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
     if (!kind.current) {
       /* An opening works its place out over a few tasks after its own, each short however many cards the board holds, and
          keeps the bubble hidden until the last. The opening reads nothing, so the layout its new bubble needs is not forced
-         inside it; the next task reads the board, the seat, the bubble's sizes and the window's text together, so they agree;
+         inside it; the next tasks walk the window's structure, each stopping at its budget; the one after them reads the board,
+         the seat, the bubble's sizes and the window's text together, so they agree;
          the ones after it rank the places, each stopping at its budget; the last ones search the scrollers when nothing in
          the window is clean. A measure before the search (a render, a scroll) starts the work over against the window as it
          now stands; one during the search comes from the search's own scrolls and leaves it to finish. */
@@ -402,15 +403,23 @@ export function TaskSpendMarks({ taskId, interactive }: { taskId: string; intera
         if (chosen.ranked && !coversNothingForbidden(chosen.ranked.score) && scrollersOf(card).length) later(() => search(chosen));
         else done(chosen);
       };
-      later(() => {
-        view = read();
-        readText = windowTextReader(card, bubble, undefined, ref.current ?? undefined);
-        const measured = performance.now();
-        text = readText();
-        measuring = performance.now() - measured;
-        ranker = spendRanker(view.candidates, { ...text, anchor: view.anchor, keepOut: view.input.avoid }, view.frame);
-        later(rank);
-      });
+      /* The window's structure is walked first, in tasks that each stop at the budget: on a busy page the whole walk took
+         up to 50 ms, and in the task that also measured, the first of an opening was the longest. The measuring comes after,
+         in a task of its own, so the board, the seat, the bubble's sizes and the window's text are read together. */
+      const scanner = windowTextScanner(card, bubble, undefined, ref.current ?? undefined);
+      const scan = () => {
+        if (!scanner.scan(performance.now() + SPEND_TASK_BUDGET_MS)) return later(scan);
+        later(() => {
+          view = read();
+          readText = scanner.read;
+          const measured = performance.now();
+          text = readText();
+          measuring = performance.now() - measured;
+          ranker = spendRanker(view.candidates, { ...text, anchor: view.anchor, keepOut: view.input.avoid }, view.frame);
+          later(rank);
+        });
+      };
+      later(scan);
       return PLACEMENT_PENDING;
     }
     const { input, candidates, frame } = read();

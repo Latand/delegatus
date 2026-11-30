@@ -418,25 +418,38 @@ const rendered = (el: Element): boolean => {
   return !shut || el.closest("summary")?.parentElement === shut;
 };
 
-/** The window's text and control boxes, by what they belong to (see `windowTextReader`). */
+/** The window's text and control boxes, by what they belong to (see `windowTextScanner`). */
 export type WindowTextBoxes = { own: Box[]; ownTitle: Box[]; ownState: Box[]; chrome: Box[]; foreign: Box[]; neighbours: Box[]; controls: Box[]; headerControls: Box[]; neighbourControls: Box[] };
 type TextGroup = "ownTitle" | "ownState" | "foreign" | "chrome" | "own" | "neighbours";
 type ControlGroup = "controls" | "headerControls" | "neighbourControls";
 
 /**
  * A reader of the window's text boxes, split into the card's own title, the words of its state line, text outside the cards that is not a column header (the tab row, the sidebar), every other card's title with the column headers, the card's own other text, and the neighbouring cards' other text, as many nodes as `limit`; and the boxes of the controls a person can press, apart from the marks (`trigger`) and the seat: the neighbouring cards' controls on their own, the column headers' controls on their own, and every other control (the tab row's, the card's own) together.
- * Which nodes there are and what each belongs to is read once, when the reader is made; each call reads only where they
- * stand now, so the scroller search pays for the document's structure once and for the geometry at each of its steps.
+ * Which nodes there are and what each belongs to is read once, by `scan`; each `read` reads only where they stand now,
+ * so the scroller search pays for the document's structure once and for the geometry at each of its steps.
+ * `scan(until)` walks the document's structure until the clock passes `until` and answers whether the walk is done; the
+ * next call goes on where it stopped. On a busy page the whole walk took up to 50 ms, so a popover's first task held the
+ * page as long as any; walked in slices, no task of it does. A walk whose place was taken out of the document between two
+ * calls starts again (twice at most, and then keeps what it found). The walk also scans each card or feed entry that
+ * shows, so the first `read` measures geometry only.
  * Only what can show is measured: a card or a feed entry (SKIPPABLE) whose box no clipping ancestor lets into the window
  * is skipped whole, before anything inside it is asked. On a board of a hundred cards, reading every card's text laid
  * out what the browser had skipped: hundreds of milliseconds for each opening, and seconds when the scroller search
  * read the window a few dozen times.
  */
-export function windowTextReader(card: Element, skip: Element, limit = 8000, trigger?: Element): () => WindowTextBoxes {
+export type WindowTextScanner = { scan(until?: number): boolean; read(): WindowTextBoxes };
+
+/** How many nodes the walk takes between two looks at the clock: one node costs well under a microsecond. */
+const NODES_PER_CLOCK = 64;
+/** How often a walk whose place left the document starts again before it keeps what it found. */
+const WALK_RESTARTS = 2;
+
+export function windowTextScanner(card: Element, skip: Element, limit = 8000, trigger?: Element): WindowTextScanner {
   type Scanned = { texts: { node: Text; parent: Element; group?: TextGroup }[]; pressable: { el: Element; group?: ControlGroup }[]; roots: Element[] };
   let budget = limit;
-  /* The text and controls directly under `top`, with the skippable elements inside it set aside unread: each is scanned when it first shows. */
-  const scan = (top: Element): Scanned => {
+  const pressable = (el: Element) => el.matches(CONTROLS) && !trigger?.contains(el) && !el.closest("[data-kanban-seat]");
+  /* A walk over the text and controls directly under `top`, with the skippable elements inside it set aside unread: each is scanned when it first shows. */
+  const walk = (top: Element) => {
     const found: Scanned = { texts: [], pressable: [], roots: [] };
     const walker = document.createTreeWalker(top, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
@@ -444,27 +457,45 @@ export function windowTextReader(card: Element, skip: Element, limit = 8000, tri
         const el = node as Element;
         if (el === skip || el.tagName === "SCRIPT" || el.tagName === "STYLE" || el.tagName === "TEMPLATE") return NodeFilter.FILTER_REJECT;
         if (el.matches(SKIPPABLE)) { found.roots.push(el); return NodeFilter.FILTER_REJECT; }
-        if (el.matches(CONTROLS) && !trigger?.contains(el) && !el.closest("[data-kanban-seat]")) found.pressable.push({ el });
+        if (pressable(el)) found.pressable.push({ el });
         return NodeFilter.FILTER_SKIP;
       },
     });
-    for (let node = walker.nextNode(); node && budget > 0; node = walker.nextNode()) {
-      budget -= 1;
-      const parent = node.parentElement;
-      if (parent && node.nodeValue?.trim()) found.texts.push({ node: node as Text, parent });
-    }
-    /* The text cap stops the text, not the controls: an icon button carries none. */
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) { /* the filter gathers the rest of the controls and roots */ }
-    return found;
+    let finished = false;
+    return {
+      found,
+      /** Whether the walk has left the document: the node it stands on was removed since the last step. */
+      lost: () => walker.currentNode !== top && !walker.currentNode.isConnected,
+      step(until: number) {
+        if (finished) return true;
+        let taken = 0;
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          /* The text cap stops the text, not the controls: an icon button carries none. */
+          if (budget > 0) {
+            budget -= 1;
+            const parent = node.parentElement;
+            if (parent && node.nodeValue?.trim()) found.texts.push({ node: node as Text, parent });
+          }
+          taken += 1;
+          if (taken % NODES_PER_CLOCK === 0 && performance.now() >= until) return false;
+        }
+        finished = true;
+        return true;
+      },
+    };
   };
   /* The scan of a root starts at the root itself: its own controls and its children. */
   const scanRoot = (root: Element): Scanned => {
-    const found = scan(root);
-    if (root.matches(CONTROLS) && !trigger?.contains(root) && !root.closest("[data-kanban-seat]")) found.pressable.unshift({ el: root });
-    return found;
+    const scanning = walk(root);
+    scanning.step(Infinity);
+    if (pressable(root)) scanning.found.pressable.unshift({ el: root });
+    return scanning.found;
   };
-  const outside = scan(document.body);
+  let outside = walk(document.body);
+  let restarts = 0;
   const inside = new Map<Element, Scanned>();
+  /* The cards and feed entries that show, waiting to be scanned once the document's walk is done. */
+  let shown: Element[] | null = null;
   /** What a text belongs to, read once: the card's own title, its state words, a header or another card's title, the chrome outside the cards, the card's other text, a neighbour's. */
   const textGroup = (node: Text, parent: Element): TextGroup => {
     const owner = parent.closest("[data-kanban-card]");
@@ -476,17 +507,41 @@ export function windowTextReader(card: Element, skip: Element, limit = 8000, tri
     const owner = el.closest("[data-kanban-card]");
     return owner && !card.contains(owner) ? "neighbourControls" : !owner && el.closest(".col-head") ? "headerControls" : "controls";
   };
-  return () => {
+  /** Whether a skippable element shows none of itself in the window, read from its own box. The card the bubble belongs to always shows. */
+  const away = (root: Element, clips: Map<Element, Box | null>) => {
+    if (root === card || root.contains(card)) return false;
+    const rect = root.getBoundingClientRect();
+    return rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight || !shownPart(root, rect, clips);
+  };
+  const scan = (until = Infinity): boolean => {
+    if (!shown) {
+      if (outside.lost() && restarts < WALK_RESTARTS) {
+        restarts += 1;
+        budget = limit;
+        outside = walk(document.body);
+      }
+      if (!outside.step(until)) return false;
+      shown = [...outside.found.roots];
+    }
+    /* Each card or feed entry that shows is scanned here, one at a time, with the ones that show inside it; the rest wait for a read that finds them shown. */
+    const clips = new Map<Element, Box | null>();
+    while (shown.length) {
+      const root = shown.shift()!;
+      if (!root.isConnected || inside.has(root) || away(root, clips)) continue;
+      const within = scanRoot(root);
+      inside.set(root, within);
+      shown.push(...within.roots);
+      /* At least one per call, so a call past its clock still goes on. */
+      if (shown.length && performance.now() >= until) return false;
+    }
+    return true;
+  };
+  const read = () => {
+    scan();
     const out: WindowTextBoxes = { own: [], ownTitle: [], ownState: [], chrome: [], foreign: [], neighbours: [], controls: [], headerControls: [], neighbourControls: [] };
     const clips = new Map<Element, Box | null>();
     const shows = new Map<Element, boolean>();
     const range = document.createRange();
-    /** Whether a skippable element shows none of itself in the window, read from its own box. The card the bubble belongs to always shows. */
-    const away = (root: Element) => {
-      if (root === card || root.contains(card)) return false;
-      const rect = root.getBoundingClientRect();
-      return rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight || !shownPart(root, rect, clips);
-    };
     const measure = (found: Scanned) => {
       for (const text of found.texts) {
         const { node, parent } = text;
@@ -513,16 +568,17 @@ export function windowTextReader(card: Element, skip: Element, limit = 8000, tri
       }
       /* A skippable element inside is read only when its own box shows, so nothing inside a skipped one is asked. */
       for (const root of found.roots) {
-        if (!root.isConnected || away(root)) continue;
+        if (!root.isConnected || away(root, clips)) continue;
         let within = inside.get(root);
         if (!within) { within = scanRoot(root); inside.set(root, within); }
         measure(within);
       }
     };
-    measure(outside);
+    measure(outside.found);
     range.detach();
     return out;
   };
+  return { scan, read };
 }
 
 /** How far, and in what steps, the card's scrollers are tried when no place avoids everything that must stay clear: far enough to lift the card clear of the band the popover needs, a little the other way. */
