@@ -11,7 +11,7 @@ import {
   setClonePhoto,
 } from "./cloneCreate";
 import { relayActivity } from "./activity";
-import { refreshTargetsForRead } from "./poller";
+import { refreshRelayTargets, refreshTargetsForRead } from "./poller";
 import { readRelayStore, updateRelayStore, type PairedRelay } from "./store";
 import { startTestRelay } from "./testRelay";
 
@@ -118,7 +118,7 @@ test("serializes concurrent creates and handles a missing relay cancellation id"
     await setClonePhoto("celestia", "draft", null);
     await cancelCloneRequest("celestia", "draft");
     expect(stored().cloneRequest).toBeUndefined();
-    expect(calls).toEqual(["POST /v1/clone-requests", "PATCH /v1/clone-requests/draft", "DELETE /v1/clone-requests/draft"]);
+    expect(calls).toEqual(["POST /v1/clone-requests", "PATCH /v1/clone-requests/draft", "DELETE /v1/clone-requests/draft", "GET /v1/clone-requests/draft"]);
   } finally { await server.close(); }
 });
 
@@ -166,6 +166,75 @@ test("keeps a failed setup through a reread and resumes its unfinished route ste
     expect(stored().cloneResult).toMatchObject({ status: "created", photo_failed: true });
     expect(stored().targets[0]).toMatchObject({ name: "Confirmed Name", engine: "codex-cloud", model: "gpt-6.1-sol", answered_by: "install" });
     expect(calls).toEqual(["POST /v1/clone-requests", "GET /v1/clone-requests/draft", "GET /v1/targets", "PATCH /v1/targets/new", "PATCH /v1/targets/new"]);
+  } finally { await server.close(); }
+});
+
+test("retries a target refresh when an in-flight pre-confirmation snapshot misses the clone", async () => {
+  let releaseStale!: () => void;
+  let staleStarted!: () => void;
+  const stale = new Promise<void>(resolve => { releaseStale = resolve; });
+  const started = new Promise<void>(resolve => { staleStarted = resolve; });
+  const calls: string[] = [];
+  const target = { target_id: "new", name: "Night Owl", answered_by: "service", fallback: "service" };
+  let targetReads = 0;
+  const server = await startTestRelay(async req => {
+    calls.push(`${req.method} ${req.url}`);
+    if (req.method === "POST") return { status: 201, body: { status: "pending", request_id: "draft", create_url: CREATE_URL, expires_at: "2099-01-01T00:10:00Z" } };
+    if (req.url === "/v1/targets") {
+      targetReads++;
+      if (targetReads === 1) { staleStarted(); await stale; return { body: { targets: [] } }; }
+      return { body: { targets: [target] } };
+    }
+    if (req.method === "PATCH") return { body: { ...target, answered_by: "install" } };
+    return { body: { status: "created", request_id: "draft", target_id: "new", username: "night_owl_bot" } };
+  });
+  try {
+    pair(server.origin);
+    await createCloneRequest("celestia", { name: "Night Owl" });
+    const oldSnapshot = refreshRelayTargets("celestia");
+    await started;
+    const pass = checkCloneRequest("celestia", "draft");
+    for (let attempt = 0; attempt < 100 && stored().cloneCreated?.target_id !== "new"; attempt++) await Bun.sleep(1);
+    expect(stored().cloneCreated?.target_id).toBe("new");
+    releaseStale();
+    await Promise.all([oldSnapshot, pass]);
+    expect(stored()).toMatchObject({
+      targets: [expect.objectContaining({ id: "new", engine: "codex-cloud", model: "gpt-6.1-sol", answered_by: "install" })],
+      cloneResult: { status: "created", request_id: "draft" },
+    });
+    expect(calls).toEqual([
+      "POST /v1/clone-requests", "GET /v1/targets", "GET /v1/clone-requests/draft",
+      "GET /v1/targets", "PATCH /v1/targets/new",
+    ]);
+  } finally { releaseStale(); await server.close(); }
+});
+
+test("cancel reconciles a Telegram confirmation and finishes setup without a status action", async () => {
+  const calls: string[] = [];
+  let status: "pending" | "created" = "pending";
+  const target = { target_id: "new", name: "Night Owl", answered_by: "service", fallback: "service" };
+  const server = await startTestRelay(req => {
+    calls.push(`${req.method} ${req.url}`);
+    if (req.method === "POST") return { status: 201, body: { status: "pending", request_id: "draft", create_url: CREATE_URL, expires_at: "2099-01-01T00:10:00Z" } };
+    if (req.method === "DELETE") { status = "created"; return { status: 204 }; }
+    if (req.url === "/v1/targets") return { body: { targets: [target] } };
+    if (req.method === "PATCH") return { body: { ...target, answered_by: "install" } };
+    return { body: { status, request_id: "draft", ...(status === "created" ? { target_id: "new", username: "night_owl_bot" } : {}) } };
+  });
+  try {
+    pair(server.origin);
+    await createCloneRequest("celestia", { name: "Night Owl" });
+    expect(await cancelCloneRequest("celestia", "draft")).toMatchObject({
+      cancelled: false, status: { status: "created", target_id: "new" },
+    });
+    expect(stored()).toMatchObject({
+      targets: [expect.objectContaining({ id: "new", engine: "codex-cloud", model: "gpt-6.1-sol", answered_by: "install" })],
+      cloneResult: { status: "created", request_id: "draft" },
+    });
+    expect(calls).toEqual([
+      "POST /v1/clone-requests", "DELETE /v1/clone-requests/draft", "GET /v1/clone-requests/draft",
+      "GET /v1/targets", "PATCH /v1/targets/new",
+    ]);
   } finally { await server.close(); }
 });
 

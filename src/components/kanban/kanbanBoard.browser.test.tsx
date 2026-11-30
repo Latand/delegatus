@@ -40610,10 +40610,46 @@ describe("Celestia clone creation in the relay card", () => {
               });
               const cutText = [...element.querySelectorAll<HTMLElement>("p, span")].filter(node => node.childElementCount === 0 && node.getClientRects().length > 0
                 && getComputedStyle(node).textOverflow !== "ellipsis" && node.scrollWidth > node.clientWidth + 1).map(node => node.textContent);
+              const alert = element.querySelector<HTMLElement>("[data-clone-setup-failed] [role=alert]");
+              let alertContrast: number | null = null;
+              if (alert) {
+                const style = getComputedStyle(alert);
+                const canvas = document.createElement("canvas");
+                canvas.width = canvas.height = 1;
+                const context = canvas.getContext("2d")!;
+                context.fillStyle = "#ffffff";
+                context.fillRect(0, 0, 1, 1);
+                const backgrounds: string[] = [];
+                for (let node: HTMLElement | null = alert; node; node = node.parentElement) {
+                  const color = getComputedStyle(node).backgroundColor;
+                  if (color !== "rgba(0, 0, 0, 0)" && color !== "transparent") backgrounds.push(color);
+                }
+                for (const color of backgrounds.reverse()) {
+                  context.fillStyle = color;
+                  context.fillRect(0, 0, 1, 1);
+                }
+                context.fillStyle = style.backgroundColor;
+                context.fillRect(0, 0, 1, 1);
+                const [r, g, b] = context.getImageData(0, 0, 1, 1).data;
+                const luminance = (values: number[]) => values.map(value => {
+                  const channel = value / 255;
+                  return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+                }).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index]!, 0);
+                const parse = (color: string) => {
+                  context.clearRect(0, 0, 1, 1);
+                  context.fillStyle = color;
+                  context.fillRect(0, 0, 1, 1);
+                  const pixel = context.getImageData(0, 0, 1, 1).data;
+                  return [pixel[0]!, pixel[1]!, pixel[2]!];
+                };
+                const [foreground, background] = [luminance(parse(style.color)), luminance([r!, g!, b!])].sort((a, b) => b - a);
+                alertContrast = Math.round(((foreground! + 0.05) / (background! + 0.05)) * 100) / 100;
+              }
               return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, defects, controls: controls.length,
-                coarsePointer: matchMedia("(pointer: coarse)").matches };
+                coarsePointer: matchMedia("(pointer: coarse)").matches, alertContrast };
             }, phone);
             expect(geometry).toMatchObject({ overflow: false, cutText: [], defects: [], coarsePointer: phone });
+            if (state === "setup-failed") expect(geometry.alertContrast).toBeGreaterThanOrEqual(4.5);
             expect(await card.locator("form, input[type='text'], [data-clone-open], [data-clone-again]").count()).toBe(0);
             await card.screenshot({ path: path.join(out, file) });
             readings.push({ lang, width, scheme, state, file, ...geometry });

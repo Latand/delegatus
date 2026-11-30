@@ -230,12 +230,15 @@ async function finishCloneSetup(relay: PairedRelay, created: RelayCloneCreated, 
     if (!samePairing(relay, live)) throw new ExternalRelayError("clone_pairing_changed", 409);
     if (targetId && (created.routeUnconfirmed || !currentTarget(live))) {
       if (created.routeUnconfirmed) step = "route";
-      const refreshed = await refreshRelayTargets(relay.id);
-      assertCaller?.();
-      if (refreshed !== "changed" && refreshed !== "unchanged")
-        throw new ExternalRelayError(refreshed === "credential_rejected" ? "unauthorized" : "unreachable");
-      live = pairedRelay(relay.id);
-      if (!samePairing(relay, live)) throw new ExternalRelayError("clone_pairing_changed", 409);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const refreshed = await refreshRelayTargets(relay.id);
+        assertCaller?.();
+        if (refreshed !== "changed" && refreshed !== "unchanged")
+          throw new ExternalRelayError(refreshed === "credential_rejected" ? "unauthorized" : "unreachable");
+        live = pairedRelay(relay.id);
+        if (!samePairing(relay, live)) throw new ExternalRelayError("clone_pairing_changed", 409);
+        if (currentTarget(live) || attempt === 1) break;
+      }
     }
     step = "engine";
     const target = currentTarget(live);
@@ -337,15 +340,43 @@ export function checkCloneRequest(relayId: string, requestId: string, assertCall
   });
 }
 
-export function cancelCloneRequest(relayId: string, requestId: string, assertCaller?: AssertCaller): Promise<void> {
+export type CloneCancelResult = { cancelled: true } | { cancelled: false; status: CloneRequestStatus };
+
+export function cancelCloneRequest(relayId: string, requestId: string, assertCaller?: AssertCaller): Promise<CloneCancelResult> {
   return withCloneRelay(relayId, assertCaller, async relay => {
-    requireOpen(relay, requestId);
+    const request = requireOpen(relay, requestId);
     try {
       await cloneCall(relay, cloneRequestPath(requestId), "DELETE", assertCaller, undefined, live => requireOpen(live, requestId));
     } catch (error) {
       if (!(error instanceof ExternalRelayError && error.status === 404)) throw error;
     }
-    await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined }));
+    // DELETE can return 204 after Celestia has already applied the Telegram
+    // confirmation. Read the authoritative state before dropping local work.
+    let status: CloneRequestStatus;
+    try {
+      status = cloneRequestStatusSchema.parse((await cloneCall(relay, cloneRequestPath(requestId), "GET", assertCaller)).body);
+    } catch (error) {
+      if (!(error instanceof ExternalRelayError && error.status === 404)) throw error;
+      await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined }));
+      return { cancelled: true };
+    }
+    assertCaller?.();
+    if (status.status === "pending") {
+      await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined }));
+      return { cancelled: true };
+    }
+    if (status.status === "created") {
+      const created: RelayCloneCreated = {
+        request_id: requestId, target_id: status.target_id ?? null,
+        name: request.name, username: status.username || request.username,
+        photo_failed: status.reason === "photo_failed", createdAt: new Date().toISOString(),
+      };
+      await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined, cloneCreated: created }));
+      return { cancelled: false, status: await finishCloneSetup(relay, created, assertCaller) };
+    }
+    const result = { request_id: requestId, status: status.status, reason: status.reason ?? undefined };
+    await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined, cloneResult: result }));
+    return { cancelled: false, status };
   });
 }
 

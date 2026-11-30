@@ -39,8 +39,10 @@ export async function POST(req: NextRequest) {
       case "status":
         return NextResponse.json({ requestId: args.requestId, ...await checkCloneRequest(id, args.requestId, assertCaller) });
       case "cancel":
-        await cancelCloneRequest(id, args.requestId, assertCaller);
-        return NextResponse.json({ requestId: args.requestId, cancelled: true });
+        {
+          const result = await cancelCloneRequest(id, args.requestId, assertCaller);
+          return NextResponse.json({ requestId: args.requestId, ...result });
+        }
       case "set_photo":
         return NextResponse.json(await setClonePhoto(id, args.requestId, "file" in args ? args.file : null, assertCaller));
     }

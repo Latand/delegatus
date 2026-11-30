@@ -41,8 +41,8 @@ export async function DELETE(req: NextRequest, context: Context) {
   try {
     const { id, requestId } = await context.params;
     if (!cloneId.safeParse(requestId).success) return refusedHere();
-    await cancelCloneRequest(id, requestId, () => assertRelayCloneCaller(req));
-    return new NextResponse(null, { status: 204 });
+    const result = await cancelCloneRequest(id, requestId, () => assertRelayCloneCaller(req));
+    return result.cancelled ? new NextResponse(null, { status: 204 }) : NextResponse.json(result);
   } catch (error) {
     return cloneRouteError(error);
   }

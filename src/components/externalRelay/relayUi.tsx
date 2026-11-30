@@ -24,7 +24,7 @@ export function Dot({ tone, className = "" }: { tone: "ok" | "warn" | "danger" |
   return <span aria-hidden className={`h-1.5 w-1.5 shrink-0 rounded-full ${fill} ${className}`} />;
 }
 
-export const alertLine = (text: string) => <p role="alert" className="rounded-control border border-danger/40 bg-danger/10 px-2 py-1.5 text-ui leading-4 text-danger">{text}</p>;
+export const alertLine = (text: string, foreground = "text-danger") => <p role="alert" className={`rounded-control border border-danger/40 bg-danger/10 px-2 py-1.5 text-ui leading-4 ${foreground}`}>{text}</p>;
 
 /** A relay-provided link is followed only when it is an ordinary web address. */
 export function safeLink(value: string | null): string | null {

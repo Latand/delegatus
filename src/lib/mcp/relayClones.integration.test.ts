@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
+import { z } from "zod";
 import { NextRequest } from "next/server";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -31,6 +32,11 @@ const CREATE_URL = "https://t.me/newbot/manager_bot/night_owl_bot";
 const REQUEST_WIRE = { request_id: REQUEST, create_url: CREATE_URL, expires_at: EXPIRES };
 const COLLECTION = "/api/external-relay/relays/celestia/clone-requests";
 const TARGET = { target_id: "new", name: "Confirmed Name", answered_by: "service", fallback: "service" };
+const startedReply = z.strictObject({ request_id: z.string(), create_url: z.string(), expires_at: z.string() });
+const pendingReply = z.strictObject({ request_id: z.string(), create_url: z.string(), expires_at: z.string(), status: z.literal("pending") });
+const createdReply = z.strictObject({ request_id: z.string(), create_url: z.string(), expires_at: z.string(), status: z.literal("created"), target_id: z.string(), username: z.string() });
+const rateLimitedReply = z.strictObject({ error: z.strictObject({ code: z.literal("rate_limited"), message: z.string(), retry_after_s: z.number().int().positive() }) });
+const photoUpload = z.strictObject({ photo: z.strictObject({ kind: z.literal("jpeg"), data: z.string().min(1) }) });
 
 type Transport = "http" | "stdio";
 
@@ -89,15 +95,29 @@ async function fixture(transport: Transport) {
   const wire: { method: string; url: string; body: unknown }[] = [];
   let status = "pending";
   let limited = false;
+  let createdOnDelete = false;
   const relay = await startTestRelay((req, body) => {
     wire.push({ method: req.method!, url: req.url!, body });
     if (req.url === "/v1/clone-requests" && req.method === "POST") {
-      return limited ? { status: 429, body: { error: { code: "daily_limit" } }, headers: { "retry-after": "120" } }
-        : { status: 201, body: { ...REQUEST_WIRE, status: "pending", target_id: null, username: null, reason: null } };
+      expect(body).toEqual({ name: "Night Owl", username: "night_owl_bot", photo: null });
+      if (limited) {
+        const reply = rateLimitedReply.parse({ error: { code: "rate_limited", message: "Daily clone limit reached", retry_after_s: 120 } });
+        return { status: 429, body: reply, headers: { "Retry-After": "120" } };
+      }
+      return { status: 201, body: startedReply.parse(REQUEST_WIRE) };
     }
     if (req.url === `/v1/clone-requests/${REQUEST}`) {
-      if (req.method === "DELETE") return { status: 204 };
-      return { body: { ...REQUEST_WIRE, status, target_id: status === "created" ? "new" : null, username: status === "created" ? "confirmed_name_bot" : null, reason: null } };
+      if (req.method === "DELETE") {
+        if (createdOnDelete) status = "created";
+        return { status: 204 };
+      }
+      if (req.method === "PATCH") {
+        photoUpload.parse(body);
+        return { body: pendingReply.parse({ ...REQUEST_WIRE, status: "pending" }) };
+      }
+      return { body: status === "created"
+        ? createdReply.parse({ ...REQUEST_WIRE, status: "created", target_id: "new", username: "confirmed_name_bot" })
+        : pendingReply.parse({ ...REQUEST_WIRE, status: "pending" }) };
     }
     if (req.method === "GET" && req.url === "/v1/targets") return { body: { targets: [TARGET] } };
     if (req.method === "PATCH" && req.url === "/v1/targets/new") return { body: { ...TARGET, answered_by: "install" } };
@@ -143,6 +163,7 @@ async function fixture(transport: Transport) {
   return {
     viewer, wire, inside, outside, unreadable, escaped, seat, worker, workspaceSeat,
     created: () => { status = "created"; },
+    createdOnDelete: () => { createdOnDelete = true; },
     limit: () => { limited = true; },
     replaceSeat: () => designate(worker, "designate-fixture-successor"),
     designateWorkspaceSeat: () => designate(workspaceSeat, "designate-workspace-fixture-seat"),
@@ -201,10 +222,31 @@ test.each(["http", "stdio"] as const)("SDK %s creates and attaches a PNG; one po
       "GET /v1/targets", "PATCH /v1/targets/new",
     ]);
     expect(f.wire[0]?.body).toEqual({ name: "Night Owl", username: "night_owl_bot", photo: null });
-    const { photo } = f.wire[1]!.body as { photo: { kind: string; data: string } };
+    const { photo } = photoUpload.parse(f.wire[1]!.body);
     expect(photo.kind).toBe("jpeg");
     expect(await sharp(Buffer.from(photo.data, "base64")).metadata()).toMatchObject({ format: "jpeg", width: 640, height: 640 });
     expect(f.wire[4]?.body).toEqual({ answered_by: "install" });
+  } finally { await f.close(); }
+}, 30_000);
+
+test.each(["http", "stdio"] as const)("SDK %s cancel reconciles a confirmation and completes setup without a status action", async transport => {
+  const f = await fixture(transport);
+  try {
+    const seat = await f.client(f.seat.capability);
+    expect(await seat({ action: "create", name: "Night Owl", clientRequestId: "cancel-race-create" }))
+      .toMatchObject({ ok: true, requestId: REQUEST });
+    f.createdOnDelete();
+    expect(await seat({ action: "cancel", requestId: REQUEST, clientRequestId: "cancel-race" })).toMatchObject({
+      ok: true, cancelled: false, status: { status: "created", target_id: "new" },
+    });
+    expect(readRelayStore().relays[0]).toMatchObject({
+      targets: [expect.objectContaining({ id: "new", engine: "codex-cloud", model: "gpt-6.1-sol", answered_by: "install" })],
+      cloneResult: { status: "created", request_id: REQUEST },
+    });
+    expect(f.wire.map(({ method, url }) => `${method} ${url}`)).toEqual([
+      "POST /v1/clone-requests", `DELETE /v1/clone-requests/${REQUEST}`, `GET /v1/clone-requests/${REQUEST}`,
+      "GET /v1/targets", "PATCH /v1/targets/new",
+    ]);
   } finally { await f.close(); }
 }, 30_000);
 
@@ -259,6 +301,6 @@ test.each(["http", "stdio"] as const)("SDK %s enforces live seats, open request 
     });
     expect(scoped.status).toBe(403);
     expect(await scoped.json()).toMatchObject({ error: "relay_clones_refused" });
-    expect(f.wire.map(({ method }) => method)).toEqual(["POST", "DELETE", "POST"]);
+    expect(f.wire.map(({ method }) => method)).toEqual(["POST", "DELETE", "GET", "POST"]);
   } finally { await f.close(); }
 }, 30_000);

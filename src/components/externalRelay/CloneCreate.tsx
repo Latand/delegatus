@@ -100,7 +100,7 @@ export function CloneStatus({ relayId, request, created, result, owner, here, na
         </p>
         {created?.setup ? (
           <div data-clone-setup-failed={created.setup.failed} className="pl-5">
-            {alertLine(t("externalRelay.clone.setupFailed", { error: errorText(created.setup.code) }))}
+            {alertLine(t("externalRelay.clone.setupFailed", { error: errorText(created.setup.code) }), "text-primary")}
           </div>
         ) : null}
         {clone.photo_failed ? <p data-clone-photo-failed="" className="pl-5 text-caption leading-4 text-warning">{t("externalRelay.clone.photoFailed")}</p> : null}

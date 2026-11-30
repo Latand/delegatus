@@ -117,6 +117,13 @@ test.each(terminal)("shows %s without creation or retry controls", async (_state
   expect(writes()).toEqual([]);
 });
 
+test("keeps setup failure text readable against the danger alert fill", async () => {
+  const card = await mount({ cloneCreated: { ...created, setup: { failed: "route", code: "unreachable" } } });
+  const alert = card.querySelector<HTMLElement>("[data-clone-setup-failed] [role=alert]")!;
+  expect(alert.className).toContain("text-primary");
+  expect(alert.className).not.toContain("text-danger");
+});
+
 test("keeps the empty state and gates the clone status on the descriptor", async () => {
   const card = await mount({ cloneRequest: request }, ["requester_context"]);
   expect(card.textContent).toContain("The relay service lists no targets for you yet.");
