@@ -66,7 +66,11 @@ export async function reclaimOverCapScratch(store: AttemptTempStore, ports: Over
     // Expired roots keep the expiry page's authority, its checkout dependency
     // included. A finish still inside its 24 hours is taken early only when the
     // whole lane has ended; an open lane keeps it.
-    return scratch.state === "closed" ? ports.laneAuthority(owner, inventory) : scratch;
+    if (scratch.state !== "closed") return scratch;
+    const lane = await ports.laneAuthority(owner, inventory);
+    const checkouts = [...new Set([...(scratch.checkouts ?? []), ...(lane.checkouts ?? [])])];
+    return { ...lane, ...(checkouts.length ? { checkouts } : {}),
+      isCurrent: () => scratch.isCurrent() && lane.isCurrent() };
   };
   /** The expiry page's rule: a root's window follows its recorded size, and a
    * root with no measurement or a saved traversal may take the largest. */
