@@ -52,6 +52,8 @@ import { seatMessageReceipt, recoverSeatMessage, seatMessageRetryFence } from ".
 import { setForgeLookupForTests, forgeRenamesSettledForTests } from "@/lib/projects/forgeRename";
 import { setLinkedSeatEnqueueForTests } from "./seatMessageDelivery";
 import { setLinkStoreWaitForTests } from "./syncFailure";
+import { shutdownTaskPageWorker } from "./taskPageWorker";
+import { drainFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import * as seatMessageRoute from "@/app/api/orchestrator/message/route";
 
@@ -146,6 +148,8 @@ Date.now = () => realNow() + clockOffset;
 let capturing = true;
 /** A sync answer padded to this many bytes. */
 let padAnswer = 0;
+/** Ends the hold `/test/hold-writer` took, before its time runs out. */
+let releaseWriter: (() => void) | null = null;
 /* Store spies (M.9 "Idle call, work"): every statement this process runs on
    any SQLite database, counted as a `state_rows` read or as a write. */
 const store = { rowReads: 0, writes: 0 };
@@ -431,12 +435,18 @@ const server = http.createServer(async (request, response) => {
     }
     if (path === "/test/hold-writer") {
       // Another writer holds the task collection, as on a board written all the
-      // time. Answers once it holds it; releases after `ms`.
+      // time. Answers once it holds it; releases after `ms`, or when told to.
       mutateTasks(() => ({ tasks: undefined, result: null }));
       const held = new SqliteStateCollection<{ id?: string }>(statePath("state.sqlite"), { collection: "tasks", schemaVersion: 1,
         busyMessage: "test writer busy", key: (row) => `t:${row.id}`, decode: (value) => value as { id?: string }, clone: structuredClone });
-      await new Promise<void>((acquired) => { void held.admit(async () => { acquired(); await new Promise((release) => setTimeout(release, Number(query.get("ms")))); }); });
+      await new Promise<void>((acquired) => { void held.admit(async () => { acquired(); await new Promise<void>((release) => { releaseWriter = release; setTimeout(release, Number(query.get("ms"))).unref(); }); }); });
       json(response, { held: true }); return;
+    }
+    if (path === "/test/release-writer") { releaseWriter?.(); releaseWriter = null; json(response, { released: true }); return; }
+    // The helpers this server started end before it is stopped, so a busy machine finds none left behind.
+    if (path === "/test/stop-helpers") {
+      await Promise.race([Promise.all([shutdownTaskPageWorker(), drainFilesResponseWorker("test server stopping", 1_000)]), Bun.sleep(3_000)]).catch(() => {});
+      json(response, { stopped: true }); return;
     }
     if (path === "/test/capability") {
       const active = orchestratorSeatFor(String(body().project)).active;

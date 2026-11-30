@@ -123,13 +123,14 @@ test("a store that stays busy past the wait is reported as busy on both sides, a
   const peerId = await link(a, b, { projects: [key] }, b, false);
   await workBoard(a, 20);
   await request(b, "/test/link-wait?ms=50");
-  await holdWriter(b, 8_000);
+  // Held far past the exchange and released by hand, however slow the machine.
+  await holdWriter(b, 60_000);
   const refused = await request(a, `/api/links/peers/${peerId}`, "POST");
   expect([refused.status, refused.body.error]).toEqual([409, "busy"]);
   expect(await peerRow(a)).toMatchObject({ state: "failing", error: "busy" });
   expect(await grantRow(b)).toMatchObject({ error: "busy" });
   await request(b, "/test/link-wait");
-  // The held writer ends on its own; the retry waits for it.
+  await request(b, "/test/release-writer");
   const recovered = await request(a, `/api/links/peers/${peerId}`, "POST");
   expect([recovered.status, recovered.body.error ?? null]).toEqual([200, null]);
   const peer = await peerRow(a);
