@@ -1,12 +1,13 @@
 "use client";
 
-import { CalendarClock, RotateCcw, X } from "lucide-react";
+import { CalendarClock, Loader2, RotateCcw, RotateCw, X } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { ComposerBar } from "@/components/ComposerBar";
 import { attachmentPreviewUrl } from "@/components/tasks/taskApi";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { UseTaskDraftReturn } from "@/hooks/useTaskDraft";
+import { refusalStatusText } from "@/lib/attachmentIntake";
 import { formatDue, fromDueInput, isOverdue, toDueInputValue } from "@/lib/tasks/helpers";
 import { getLocale, useLocale } from "@/lib/i18n";
 
@@ -76,7 +77,7 @@ function StagedAttachments({ draft }: { draft: UseTaskDraftReturn }) {
         {draft.attachments.map((att, idx) => (
           <div key={att.id} className="flex items-center gap-2 rounded-[8px] border border-border bg-card p-1.5">
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={attachmentPreviewUrl(att)} alt={t("img.previewAlt", { n: idx + 1 })} className="h-11 w-11 shrink-0 rounded border border-border object-cover" />
+            <img src={attachmentPreviewUrl(att, draft.project)} alt={t("img.previewAlt", { n: idx + 1 })} className="h-11 w-11 shrink-0 rounded border border-border object-cover" />
             <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-muted">{t("img.previewAlt", { n: idx + 1 })}</span>
             <button
               type="button"
@@ -96,7 +97,7 @@ function StagedAttachments({ draft }: { draft: UseTaskDraftReturn }) {
       {draft.attachments.map((att, idx) => (
         <div key={att.id} className="group/att relative">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={attachmentPreviewUrl(att)} alt={t("img.previewAlt", { n: idx + 1 })} className="h-10 w-10 rounded border border-border object-cover" />
+          <img src={attachmentPreviewUrl(att, draft.project)} alt={t("img.previewAlt", { n: idx + 1 })} className="h-10 w-10 rounded border border-border object-cover" />
           <button
             type="button"
             onClick={() => draft.removeAttachment(att.id)}
@@ -107,6 +108,42 @@ function StagedAttachments({ draft }: { draft: UseTaskDraftReturn }) {
           </button>
         </div>
       ))}
+    </div>
+  );
+}
+
+/** Picked images that are not stored: each on its way up, or saying why it did
+    not make it beside its own Retry and Remove. The task is not created while
+    any of them is here. */
+function UnsentAttachments({ draft }: { draft: UseTaskDraftReturn }) {
+  const { t } = useLocale();
+  const isMobile = useIsMobile();
+  if (!draft.uploads.length) return null;
+  const control = `flex shrink-0 items-center justify-center rounded-full border border-border bg-canvas text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
+    isMobile ? "h-11 w-11" : "h-6 w-6"
+  }`;
+  const glyph = isMobile ? "h-4 w-4" : "h-3 w-3";
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      {draft.uploads.map((slot) => (
+        <div key={slot.id} data-task-upload={slot.error ? "failed" : "uploading"} className="flex min-w-0 items-center gap-2 rounded-[8px] border border-border bg-card p-1.5">
+          {slot.error ? null : <Loader2 className={`${glyph} shrink-0 animate-spin text-muted`} aria-hidden />}
+          <span role="status" className={`min-w-0 flex-1 whitespace-pre-line break-words text-caption font-semibold ${slot.error ? "text-danger" : "text-muted"}`}>
+            {slot.error ? refusalStatusText([{ name: slot.name, reason: slot.error }]) : t("attach.uploadingNamed", { name: slot.name })}
+          </span>
+          {slot.error && slot.file ? (
+            <button type="button" onClick={() => draft.retryUpload(slot.id)} aria-label={t("attach.retryAria", { name: slot.name })} title={t("img.retry")} className={`${control} hover:text-accent`}>
+              <RotateCw className={glyph} aria-hidden />
+            </button>
+          ) : null}
+          <button type="button" onClick={() => draft.removeUpload(slot.id)} aria-label={t("attach.removeAria", { name: slot.name })} className={`${control} hover:text-danger`}>
+            <X className={glyph} aria-hidden />
+          </button>
+        </div>
+      ))}
+      <span className="text-caption font-semibold text-warning">
+        {t(draft.uploads.some((slot) => slot.error) ? "img.blockedFailed" : "img.blockedReading")}
+      </span>
     </div>
   );
 }
@@ -150,6 +187,7 @@ export function TaskComposer({
         }
       />
       <StagedAttachments draft={draft} />
+      <UnsentAttachments draft={draft} />
     </>
   );
 }

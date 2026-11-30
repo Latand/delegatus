@@ -575,7 +575,7 @@ test("curation has its own bounded timer, HTTP/MCP parity and no maintenance cas
   expect(written.status).toBe(200);
   const http = await written.json();
   expect(http.curation).toMatchObject({ enabled: false, intervalHours: 168, nextRunAt: null, waitingOn: "off" });
-  expect(http.maintenance).toMatchObject({ enabled: false, intervalHours: 3 });
+  expect(http.maintenance).toMatchObject({ enabled: true, intervalHours: 3 });
   const api = viewerMcpBindings(undefined, undefined, { callerProject: () => project, callerAttribution: () => ({ kind: "gateway", conversationId: null }), authorizedSeats: () => [] } as never);
   const tool = await api.seat_tick_settings({ clientRequestId: "curation-read", verbose: true });
   expect(tool.curation).toEqual(http.curation);

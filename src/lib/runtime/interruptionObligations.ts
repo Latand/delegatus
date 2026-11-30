@@ -192,9 +192,9 @@ const cutCollection = (directory: string) => `interruption_obligations:${path.ba
 /** The marker occupies the old directory itself. A legacy per-record writer
  * cannot reach a canonical payload through that path after cutover. Pending
  * journals remain canonical fallback inputs and invalidate recipient reads. */
-function cutSource(directory: string): CutSource | null {
-  let stat: fs.Stats | undefined;
-  try { stat = fs.statSync(directory); }
+function cutSource(directory: string, rebindUnderFence = false): CutSource | null {
+  let stat: fs.BigIntStats | undefined;
+  try { stat = fs.statSync(directory, { bigint: true }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   if (!stat || stat.isDirectory()) {
     if (fs.existsSync(sourceIntent(directory))) unavailableRecipientCuts();
@@ -203,8 +203,34 @@ function cutSource(directory: string): CutSource | null {
   const source = JSON.parse(fs.readFileSync(directory, "utf8")) as CutSource;
   if (source.format !== "interruption-sqlite-v2" || typeof source.epoch !== "string"
     || source.collection !== cutCollection(directory) || typeof source.backup !== "string"
-    || source.databaseIdentity !== databaseFileIdentity(cutDatabase(directory))) unavailableRecipientCuts();
-  return source;
+    || typeof source.databaseIdentity !== "string" || typeof source.pendingStamp !== "string") unavailableRecipientCuts();
+  const databaseIdentity = databaseFileIdentity(cutDatabase(directory));
+  if (source.databaseIdentity === databaseIdentity) return source;
+  // Linux may assign a new device number to the same disk at boot. Require the
+  // marker and both witnesses to agree on the new device, with only that field
+  // changing. A separately mounted database or journal cannot satisfy this.
+  const previous = /^(\d+):(\d+)$/.exec(source.databaseIdentity);
+  if (process.platform !== "linux" || !previous || databaseIdentity !== `${stat.dev}:${previous[2]}`) unavailableRecipientCuts();
+  const pending = fs.statSync(`${directory}.pending.jsonl`, { bigint: true, throwIfNoEntry: false });
+  if (!pending || pending.dev !== stat.dev || source.pendingStamp !== stampOf(pending, previous[1])
+    || !predateLinuxBoot(stat.ctimeNs, pending.ctimeNs)) unavailableRecipientCuts();
+  const rebound = { ...source, databaseIdentity, pendingStamp: stampOf(pending) };
+  // Readers compare live device numbers for the rest of the operation. A
+  // fenced writer can also retire the old device numbers for rollback.
+  if (rebindUnderFence) writeJsonDurably(directory, rebound);
+  return rebound;
+}
+
+function predateLinuxBoot(markerCtime: bigint, pendingCtime: bigint): boolean {
+  try {
+    const seconds = /^btime (\d+)$/m.exec(fs.readFileSync("/proc/stat", "utf8"))?.[1];
+    if (!seconds) return false;
+    // btime rounds down to seconds. Require both files to predate that bound.
+    const boot = BigInt(seconds) * BigInt(1_000_000_000);
+    return markerCtime < boot && pendingCtime < boot;
+  } catch {
+    return false;
+  }
 }
 
 function cutRows(directory: string): SqliteStateCollection<InterruptionObligation> {
@@ -246,10 +272,13 @@ function sealedCutList(directory: string): InterruptionObligation[] {
   return structuredClone(cached.records);
 }
 
+function stampOf(stat: fs.BigIntStats, device = String(stat.dev)): string {
+  return [device, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
 function fileStamp(filename: string): string | null {
   try {
-    const stat = fs.statSync(filename, { bigint: true });
-    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+    return stampOf(fs.statSync(filename, { bigint: true }));
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 }
 
@@ -262,7 +291,7 @@ function createEmptyPending(directory: string): string {
   fsyncPath(path.dirname(directory));
   const stat = fs.statSync(pending, { bigint: true });
   if (stat.size !== BigInt(0)) unavailableRecipientCuts();
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+  return stampOf(stat);
 }
 
 const INCOMPLETE_RECIPIENT_EVIDENCE = "recipient interruption evidence is unavailable or incomplete";
@@ -385,7 +414,7 @@ export async function initializeRecipientInterruptionIndex(directory: string, op
     return withFileTransactionAsync(`${directory}.pending.jsonl`, "interruption index initialization is busy", () => {
       check();
       readRecipientInterruptionEvidence(directory, []);
-      writeJsonDurably(sourceIntent(directory), { ...cutSource(directory)!, sealed: true });
+      writeJsonDurably(sourceIntent(directory), { ...cutSource(directory, true)!, sealed: true });
     }, admission());
   }
   await withFileTransactionAsync(`${directory}.pending.jsonl`, "interruption index initialization is busy", async () => {
@@ -409,7 +438,7 @@ export async function initializeRecipientInterruptionIndex(directory: string, op
           withCutRows(directory, rows => rows.interruptionRecipients([], RECIPIENT_RECORD_LIMIT));
         }
         check();
-        writeJsonDurably(sourceIntent(directory), { ...cutSource(directory)!, sealed: true });
+        writeJsonDurably(sourceIntent(directory), { ...cutSource(directory, true)!, sealed: true });
         return;
       }
     }
@@ -673,7 +702,7 @@ function createInterruptionObligationStore(
   initializing = false,
 ) {
   const fileFor = (id: string) => path.join(directory, `${id}.json`);
-  const source = () => initializing ? null : cutSource(directory);
+  const source = (rebindUnderFence = false) => initializing ? null : cutSource(directory, rebindUnderFence);
   const exists = (id: string) => source() ? withCutRows(directory, rows => rows.get(id)) !== null : fs.existsSync(fileFor(id));
   const remove = (id: string) => {
     if (source()) withCutRows(directory, rows => rows.patchSync(() => ({ records: [], deleteKeys: [id] })));
@@ -685,7 +714,7 @@ function createInterruptionObligationStore(
   let healthy = true;
   let journalReadable = true;
   const mutation = <T>(operation: () => T): T => {
-    const sealed = source();
+    const sealed = source(true);
     healthy = true;
     journalReadable = true;
     const result = operation();

@@ -2,10 +2,13 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { tokensMatch } from "@/lib/authToken";
 import { agentCapabilityClaim, internalServiceClaim } from "@/lib/agent/callerClaims";
+import { composerUploadOwner } from "@/lib/composerUploads";
+import { teamActor } from "./actor";
 import { MEMBER_REQUIRED_CODE } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
 import { workspaceScope } from "./workspaceAccess";
+import type { ImageReach } from "./workspaceExecution";
 import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
@@ -47,7 +50,7 @@ export function requestWorkspaceScope(request: Request): Scope | null {
 }
 
 /** Resolve authority from persisted ownership before accepting a caller's hint. */
-export async function workspaceConversationResolver(): Promise<(identity: string) => string | null> {
+export async function workspaceConversationResolver(options?: { skipColdKeyInitialization?: boolean }): Promise<(identity: string) => string | null> {
   const [{ agentRegistry }, { conversationProjectKey }, { conversationCatalogEntry }] = await Promise.all([
     import("@/lib/agent/registry"), import("@/lib/accounts/conversationProject"), import("@/lib/scanner/conversationCatalog"),
   ]);
@@ -55,13 +58,13 @@ export async function workspaceConversationResolver(): Promise<(identity: string
     const registry = agentRegistry();
     if (identity.startsWith("spawn:")) {
       const receipt = registry.spawnReceipt(identity.slice(6));
-      const owner = receipt ? registry.conversation(receipt.conversationId) : null;
+      const owner = receipt ? registry.conversation(receipt.conversationId, options) : null;
       return receipt ? conversationProjectKey(owner?.projectOwnership, receipt.launchProfile) : null;
     }
     const conversation = identity.startsWith("conversation_")
-      ? registry.conversation(identity as `conversation_${string}`)
-      : registry.conversationForPath(identity);
-    const profile = conversation?.generations.at(-1)?.launchProfile ?? registry.launchProfileForPath(identity);
+      ? registry.conversation(identity as `conversation_${string}`, options)
+      : registry.conversationForPath(identity, options);
+    const profile = conversation?.generations.at(-1)?.launchProfile ?? registry.launchProfileForPath(identity, options);
     const entry = conversationCatalogEntry(identity);
     return conversationProjectKey(conversation?.projectOwnership, profile, entry ? { project: entry.project } : {});
   };
@@ -136,6 +139,11 @@ async function pidProjectIndex(): Promise<(value: string | number) => (string | 
     return paths.get(pid)?.map(resolve) ?? [null];
   };
 }
+
+/* An upload's body is the file itself and names no resource. The gate leaves it
+   unread, so the composer upload still streams to disk, and the query names the
+   project the file is attached for. */
+const UPLOAD_ROUTES = new Set(["/api/composer-upload", "/api/task-attachments"]);
 
 /** Every supplied resource is checked, including copied parents and nested targets. */
 async function targetProjects(route: string, request: Request, ctx?: Context): Promise<(string | null)[]> {
@@ -215,7 +223,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) projects.push(await workspaceConversationProject(value));
   };
   for (const [key, value] of url.searchParams) await check(key, value);
-  if (!["GET", "HEAD"].includes(request.method)) {
+  if (!["GET", "HEAD"].includes(request.method) && !UPLOAD_ROUTES.has(route)) {
     // Clone keeps the exact body and headers for the production parser.
     if (!(request.headers.get("content-type") ?? "").includes("application/json")) return [null];
     let body: unknown;
@@ -249,6 +257,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
   if ((route === "/api/spawn" || route === "/api/spawn/validate") && request.method === "POST" && !supplied("cwd")) return [null];
   if (route === "/api/pipelines" && request.method === "POST" && (!supplied("project") || !supplied("repoDir"))) return [null];
   if (route === "/api/pipelines/preflight" && !supplied("repoDir")) return [null];
+  if (UPLOAD_ROUTES.has(route) && !supplied("project")) return [null];
   if ((route.startsWith("/api/runtime/") && !["/api/runtime/snapshot", "/api/runtime/stream", "/api/runtime/delivery-progress"].includes(route)) && !supplied("conversationId")) return [null];
   if ((route === "/api/conversation-host" || route === "/api/tmux" || route.startsWith("/api/session")) && !supplied("path") && !supplied("conversationId")) return [null];
   // Taskless forms address the authenticated seat's project. The route has no
@@ -345,6 +354,29 @@ function unavailable(): NextResponse {
 }
 
 export class WorkspaceRefusal extends Error {}
+
+/** The stored images this caller may read or attach: those of the projects they
+ * reach, as the gate reads them for this method, and their own uploads. null is
+ * no limit, which is what the owner and an install without a team have. */
+export function limitedImageReach(request: NextRequest): ImageReach | null {
+  const scope = requestWorkspaceScope(request);
+  if (!scope || scope.owner) return null;
+  const read = ["GET", "HEAD"].includes(request.method);
+  return {
+    uploader: composerUploadOwner(teamActor(request)),
+    allows: project => read ? scope.access(project) !== "none" : scope.canAct(project),
+  };
+}
+
+/** Whether the caller may still act in the project an upload names. The gate
+ * admits an upload before its body arrives, which takes as long as the network
+ * does, so the handler asks again before it publishes anything. */
+export function uploadProjectAllowed(request: NextRequest): boolean {
+  const scope = requestWorkspaceScope(request);
+  if (!scope || scope.owner) return true;
+  const named = new URL(request.url).searchParams.getAll("project");
+  return named.length > 0 && named.every(project => scope.canAct(project));
+}
 
 export function assertWorkspaceReadProject(request: Request, project: string): void {
   const scope = requestWorkspaceScope(request);

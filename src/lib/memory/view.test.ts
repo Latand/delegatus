@@ -131,7 +131,8 @@ test("ten thousand events use one row per month and event", () => {
 test("unauthenticated malformed or oversized envelopes do not count operator turns", async () => {
   const { POST } = await import("@/app/api/memory/inject/route");
   for (const body of ["broken fixture body", "x".repeat(128001)]) {
-    expect(await (await POST(new Request("http://localhost/api/memory/inject", { method: "POST", body }))).json()).toEqual({ block: "" });
+    // The memory hook sends Host and no Origin; the route's write fence needs an admitted Host.
+    expect(await (await POST(new Request("http://localhost/api/memory/inject", { method: "POST", headers: { host: "localhost" }, body }))).json()).toEqual({ block: "" });
   }
   expect(memoryIndex().injectionActivity()).toMatchObject({ failed: 0, skipped: 0 });
 });

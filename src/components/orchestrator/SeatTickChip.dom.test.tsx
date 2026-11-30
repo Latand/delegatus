@@ -711,7 +711,7 @@ const endedRun = (overrides: Partial<NonNullable<MaintenanceBlock["lastRun"]>> =
   ...overrides,
 });
 
-test("maintenance: off by default, the group follows the wakes with the agent line, the clause and no interval", async () => {
+test("maintenance: turned off, the group follows the wakes with the agent line, the clause and no interval", async () => {
   const { root } = await mount();
   await open(root);
   const group = mGroup()!;
@@ -720,7 +720,7 @@ test("maintenance: off by default, the group follows the wakes with the agent li
   expect(mSummary()).toBe("Maintenance off");
   expect(mSwitch().getAttribute("aria-checked")).toBe("false");
   /* What the switch starts, on which agent, and the clause about the wakes. */
-  expect(group.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, medium) tidies task statuses and texts.");
+  expect(group.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, medium) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
   expect(group.textContent).toContain("starts from tick checks and pauses while wakes are off");
   /* The interval belongs to a maintenance that is on. */
   expect(mInterval()).toBeNull();
@@ -1037,7 +1037,7 @@ test("choosing a model and an effort writes the maintainer row once, with the re
   /* The ladder follows the model: Luna has no `ultra`. */
   expect(optionsOf(effortSelect())).toEqual(["low", "medium", "high", "xhigh", "max"]);
   choose(effortSelect(), "high");
-  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6-Luna, high) tidies task statuses and texts.");
+  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6-Luna, high) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
   press(save());
   await settle(root);
 
@@ -1129,7 +1129,7 @@ test("a held agent write shows the runtime as stored at once, leaves nothing to 
     await new Promise((resolve) => setTimeout(resolve, 0));
     flushSync(() => root.render(view()));
     expect(effortSelect().value).toBe("high");
-    expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, high) tidies task statuses and texts.");
+    expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One Codex agent (GPT-6.1-Sol, high) tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
     expect(save()).toBeNull();
     expect(rolePuts()).toHaveLength(1);
     refuse();
@@ -1162,7 +1162,7 @@ test("when the agent mapping cannot be read, the picker is not offered and Setti
   await open(root);
   expect(body().querySelector("[data-seat-tick-agent]")).toBeNull();
   expect(body().querySelector("[data-seat-tick-agent-unreadable]")?.textContent).toContain("Settings → agent mapping");
-  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One agent tidies task statuses and texts.");
+  expect(mGroup()!.querySelector("[data-seat-tick-maintenance-about]")?.textContent).toBe("One agent tidies task statuses and texts. Stopped lanes already on the base branch or idle for 14 days are closed.");
 });
 
 test("the board's tick notice opens this project's panel and no other", async () => {

@@ -14,6 +14,7 @@ import { topScreen, useMobileNav, type MobileScreen } from "@/components/mobile/
 import { MobileSheet, MobileSheetSection } from "@/components/mobile/MobileSheet";
 import { BAR_PRESSED } from "@/components/ProjectBar";
 import type { AttentionNotice } from "@/lib/attention/types";
+import { timelineDuration } from "@/lib/board/taskTimelineView";
 import { projectTitle } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -466,7 +467,7 @@ function PrototypeRow({ notice, age, onOpen }: { notice: PrototypeReviewNotice; 
 }
 
 function PipelineRow({ row, age, current, onOpen, role }: { row: MobileBoardPipelineRow; age: number | null; current: boolean; onOpen?: () => void; role?: FrameRole }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const Tag = onOpen ? "button" : "div";
   return (
     <Tag
@@ -484,7 +485,7 @@ function PipelineRow({ row, age, current, onOpen, role }: { row: MobileBoardPipe
         <NeedsYouAskText ask={laneOperatorAsk(t, row.pipeline)} size="touch" />
         {age === null ? null : (
           <span className={META}>
-            <span data-attention-age className="shrink-0">{fmtAgeSeconds(age)}</span>
+            <span data-attention-age className="shrink-0">{t("lanes.stoppedFor", { duration: timelineDuration(age * 1000, locale, t) })}</span>
           </span>
         )}
       </span>

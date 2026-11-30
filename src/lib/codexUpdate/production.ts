@@ -48,14 +48,18 @@ async function stopAndVerifyGroup(child: ReturnType<typeof spawn>): Promise<void
   }
 }
 
+/** `signal` ends the command's own process group early: a first install canceled from the interface. */
 export function runUpdateCommand(binary: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number, cwd?: string,
-  beforeDeadline?: (pid: number) => Promise<void>): Promise<string> {
+  beforeDeadline?: (pid: number) => Promise<void>, signal?: AbortSignal): Promise<string> {
   if (beforeDeadline && process.env.NODE_ENV !== "test") throw new Error("command readiness seam is test-only");
+  if (signal?.aborted) return Promise.reject(new UpdateCommandFailure("command canceled", ""));
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, { env, cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     let output = "", diagnostic = "", bytes = 0, failure: Error | undefined, closed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stop = () => { failure ??= new Error("command deadline or output bound"); signalDetachedProcessGroup(child, "SIGKILL"); };
+    const cancel = () => { failure ??= new Error("command canceled"); signalDetachedProcessGroup(child, "SIGKILL"); };
+    signal?.addEventListener("abort", cancel, { once: true });
     if (beforeDeadline && child.pid) {
       void beforeDeadline(child.pid).then(() => { if (!failure && !closed) timer = setTimeout(stop, timeoutMs); }, error => {
         failure ??= error instanceof Error ? error : new Error(String(error));
@@ -68,6 +72,7 @@ export function runUpdateCommand(binary: string, args: string[], env: NodeJS.Pro
     child.once("close", async code => {
       closed = true;
       if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
       if (failure || code !== 0) {
         try { await stopAndVerifyGroup(child); }
         catch (error) { reject(new UpdateCommandFailure(`${failure?.message ?? `command exit ${code}`}; ${error instanceof Error ? error.message : "group cleanup failed"}`, diagnostic)); return; }
@@ -96,6 +101,8 @@ export function productionUpdatePorts(options: {
   bun: string; probeFile: string; scratch: string;
   current: () => boolean; report: UpdatePorts["report"];
   versionsDirectory?: string;
+  /** Ends the install and probe commands of a first install the operator canceled. */
+  signal?: AbortSignal;
 }): UpdatePorts {
   const env: NodeJS.ProcessEnv = { PATH: [path.dirname(options.bun), "/usr/local/bin", "/usr/bin", "/bin"].join(path.delimiter), LANG: "C.UTF-8", NODE_ENV: "test" };
   for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "CODEX_HOME", "LLV_STATE_DIR", "TMPDIR"]) {
@@ -103,7 +110,7 @@ export function productionUpdatePorts(options: {
     fs.mkdirSync(env[key]!, { recursive: true, mode: 0o700 });
   }
   const version = async (binary: string) => {
-    const value = await runUpdateCommand(binary, ["--version"], env, 5_000);
+    const value = await runUpdateCommand(binary, ["--version"], env, 5_000, undefined, undefined, options.signal);
     const match = /^codex-cli (\d+\.\d+\.\d+)\s*$/.exec(value);
     if (!match) throw new Error("unidentified CLI version");
     return match[1]!;
@@ -142,7 +149,7 @@ export function productionUpdatePorts(options: {
       fs.mkdirSync(prefix, { mode: 0o700 });
       fs.writeFileSync(path.join(prefix, "package.json"), JSON.stringify({ private: true, dependencies: { "@openai/codex": release } }));
       try {
-        await runUpdateCommand(options.bun, ["install", "--cwd", prefix, "--ignore-scripts", "--no-progress", "--registry", "https://registry.npmjs.org"], env, 120_000);
+        await runUpdateCommand(options.bun, ["install", "--cwd", prefix, "--ignore-scripts", "--no-progress", "--registry", "https://registry.npmjs.org"], env, 120_000, undefined, undefined, options.signal);
         return path.join(prefix, "node_modules/@openai/codex/bin/codex.js");
       } catch (error) { fs.rmSync(prefix, { recursive: true, force: true }); throw error; }
     },
@@ -170,7 +177,7 @@ export function productionUpdatePorts(options: {
       try { await runUpdateCommand(options.bun, ["test", "--timeout=60000", options.probeFile], {
         ...env, NODE_ENV: "test", NATIVE_CODEX_QUEUE_TEST_BINARY: binary,
         LLV_CODEX_BINARY: binary, LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
-      }, 90_000, options.scratch); } catch (error) { throw new CodexUpdateProbeFailure("native queue fixture", error); }
+      }, 90_000, options.scratch, undefined, options.signal); } catch (error) { throw new CodexUpdateProbeFailure("native queue fixture", error); }
     },
     idle: async () => {
       if (os.platform() === "win32") throw new Error("process inventory unavailable");

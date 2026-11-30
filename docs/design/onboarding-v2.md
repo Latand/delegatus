@@ -1,8 +1,8 @@
 # Onboarding v2: a welcome, accounts with install and sign-in, roles from the accounts, the ChatGPT plan
 
 Status: design decided by the operator on 2026-11-25 (section 0.1), with a
-build plan in slices (section 12). Slices 1 and 2 (sections 12.2 and 12.3)
-are built; nothing else here is in the product.
+build plan in slices (section 12). Slices 1, 2 and 3 (sections 12.2, 12.3
+and 12.4) are built; nothing else here is in the product.
 
 In this tree since 2026-11-26: this document and
 [the subscription study](onboarding-v2-subscription.md). The prototype
@@ -1263,6 +1263,104 @@ step to the list and touches none of the files that pull request rewrites.
   one recorded real install per program in an empty scratch home.
 - **Review.** L, with a security review: the Viewer downloads and runs a
   vendor's code as the user, which is a new trust boundary.
+- **Built, 2026-11-30.** `src/lib/agentInstall/` holds the table of sources
+  (`sources.ts`), the job (`job.ts`), the process-group runner
+  (`runner.ts`), the log (`log.ts`), Codex's package install (`codex.ts`),
+  the gates (`access.ts`) and the Viewer's one registry (`service.ts`). The
+  routes are `POST` and `GET /api/accounts/install` and `GET` and `DELETE
+  /api/accounts/install/[operationId]`.
+  - *The job.* A start names a program and nothing else; a body with any
+    other key answers 400. The script is fetched with a 2 MB and 30 s bound,
+    must stay on HTTPS through every redirect, each hop checked before it is
+    asked, and must begin as a script, so
+    a sign-in page answered with 200 never reaches a shell. It is written to
+    `<state>/agent-install/<operation>/install.sh` and run as `bash <file>`
+    with standard input closed, in its own process group, for at most five
+    minutes. The limit also lives in the group: the shell that becomes the
+    installer first leaves a guard in the group that ends it two seconds after
+    the Viewer's own timer, so the bound holds when the Viewer that started
+    the installer has died and no route has been read since. `job.json` beside it records the address, the file's path, size
+    and SHA-256, the process group by its leader's pid, start token and boot,
+    and how the install ended; `install.log` is the installer's own output,
+    written by the installer through the descriptor it is handed. The ten
+    newest finished jobs keep their folder.
+  - *The installer's environment.* It keeps the Viewer's home, user, `PATH`,
+    locale, proxy and certificate settings, and is handed nothing else of the
+    Viewer's environment: no Delegatus setting, no token and no key. This
+    reads "runs with the Viewer's own environment" as the home and the
+    network settings an installer needs.
+  - *Across a Viewer restart.* The one-per-program rule and Cancel are kept
+    by the record: a Viewer that starts while an installer another process
+    began still runs takes that job over under its operation id, so a second
+    press joins it, Cancel stops the recorded group, and the check decides
+    how it ended, because its exit code went with the process that started
+    it. A record whose process is gone is closed as failed.
+  - *Before the installer.* A program that is already found ends the job as
+    succeeded with nothing downloaded. Less than 1 GB free, and a system with
+    no build, fail before any request leaves.
+  - *Codex.* `installCodexFirst` in `src/lib/codexUpdate/update.ts` is the
+    entry before `updateCodex`: the updater's own `install`, `version` and
+    `probe` for the newest reviewed version (0.172.0 on the day of the
+    build), then `linkFirstInstall`, which creates `~/.local/bin/codex` with
+    `symlink(2)` and so never replaces a command that is already there. A
+    failure before the link removes the prefix the attempt owned. The job
+    first asks the registry for the pinned version within a bound, so a
+    registry that does not answer is `download_failed`. The updater's
+    commands take a cancel signal, which ends their process group.
+  - *Failures.* The six codes of section 4.3. `installer_failed` has three
+    sentences: with the exit code and "What it left is in Details" when the
+    installer ended by itself; "The installer stopped before it finished"
+    when it was ended and no code exists; "The installer could not start.
+    Nothing was changed." when it never ran. No sentence claims that nothing
+    was changed after an installer ran.
+  - *Gates.* A cross-origin request, an agent and a request with no browser
+    session answer 403; a team member answers 403 on a start and a cancel,
+    is offered no button, and reads a job's state without its Details. A
+    staging release and a Viewer in a container answer 409 with the command
+    for the named program; so do macOS and Windows, with their own line. A
+    system with no build answers 409 with no command.
+  - *The rows.* A missing program holds Install with its one line ("Installs
+    from claude.ai into ~/.local/bin", "Installs @openai/codex from npm into
+    Delegatus's folder"). The line stands under the row's head at every
+    width, where section 4.3 puts it beside the button on a desktop: the
+    guide's list is some 640 px wide at 1440 too, and beside the button the
+    line took the place the status dot's popover opens in, so the popover
+    stood over the next row's words (81 of 528 frames in the first render,
+    in Ukrainian at 1440 and in both languages at 900 and 860), and at 860
+    the line itself broke into three. Install and "Try again" stand beside
+    the state on
+    a phone, where the list keeps the sheet's width; in a window's narrow
+    card, and for Cancel, the action stands under the head as every other
+    row's does. The state line of a running install is the step and the
+    seconds the server counted; three named steps and a three-part bar stand
+    under it, and Details unfolds the address, the folder and the
+    installer's last twelve lines. A failed row holds the reason, "Or run
+    this command yourself", the command, and Details at the end of the
+    command's line or under it where the line has no room. While a row
+    offers Install the lead ends with "Install runs under your user, without
+    administrator rights." The welcome's nothing-found state says Delegatus
+    can install a program only on a host that offers the button.
+  - *Not built here.* The button on macOS: no run of the three installers on
+    a Mac in an empty home is recorded, so its rows show the command, as
+    section 12.4 says. Everything section 10 defers stays deferred: the
+    button on Windows and for Copilot, installing from a container, elevated
+    rights, uninstall and repair, a percentage.
+  - *Recorded real installs, 2026-11-30.* Each program once, through the job
+    itself with the compiled table, on Linux x64 in an empty scratch home
+    and with nothing of the machine's own home on `PATH`. Claude Code: 7.0 s,
+    version 2.1.332 at `~/.local/bin/claude`, a 9,822-byte script, 384 MB.
+    Antigravity: 6.1 s, version 1.5.20 at `~/.local/bin/agy`, a 7,643-byte
+    script, 269 MB. Codex: 3.2 s, version 0.172.0, `~/.local/bin/codex`
+    linked into `.delegatus-codex/versions/`, 429 MB, and the home holds
+    `.local` alone: no shell profile was written. Each script's SHA-256 is
+    in its job's record.
+  - *Frames:* the states `engines-no-cli` (idle), `accounts-installing`,
+    `accounts-installed` (a pressed install followed to "Installed, signed
+    out"), `accounts-install-failed`, `-failed-more` and `-failed-early`
+    (every failure sentence), `accounts-install-command` (a container) and
+    `accounts-install-unsupported` (no build) of the kanban driver's guide
+    block, at 1440, 900, 860, 645 and 390, with Details opened on every row
+    that holds one.
 
 ### 12.5 Slice 4: roles as a numbered step
 

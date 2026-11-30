@@ -194,6 +194,16 @@ test("the list is grouped by project, the project on screen first and open, the 
   expect(host.textContent).not.toContain("Next");
 });
 
+test("a lane row says how long its lane has been stopped; a conversation row keeps its plain age", async () => {
+  const state = world();
+  state.pipelines = [lane("lane-review", ALPHA)];
+  state.pipelines[0]!.runs = [{ stageId: "review", attempts: [{ n: 1, state: "failed", completedAt: iso(3 * 86_400 + 3_600), verdict: { status: "fail", findings: [] } }] }] as unknown as Pipeline["runs"];
+  const host = await mount(state);
+  const age = (row: string) => host.querySelector(`[data-needs-you-row="${row}"] [data-attention-age]`)!.textContent;
+  expect(age("lane-review")).toBe(`· ${translate("en", "lanes.stoppedFor", { duration: translate("en", "mobile2.kanban.ageDays", { count: 3 }) })}`);
+  expect(age("toolu-Base branch")).not.toContain("stopped");
+});
+
 test("on the Overview every project's section is open", async () => {
   const host = await mount(world(), null);
   expect([...host.querySelectorAll("[data-needs-you-section][data-folded]")]).toHaveLength(0);

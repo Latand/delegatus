@@ -189,6 +189,15 @@ Of the variables ending in `_API_KEY`, only `ANTHROPIC_API_KEY`,
 
 - `DELEGATUS_CODEX_CREDIT_GUARD_USED_PERCENT` — stop using a Codex account that holds paid credits when a session or weekly window reaches this percentage (default `99`). Accepts numbers greater than `0` and less than `100`; invalid values use `99`. The guard applies to each account's reported balance, including pinned launches and queued turns. A stale guarded reading stays blocked until a fresh reading establishes headroom.
 
+**Network settings**
+
+- `DELEGATUS_ALLOWED_HOSTS` — extra Host names the Viewer accepts while the
+  access key is enabled. Use literal names or addresses separated by commas,
+  semicolons or spaces. Wildcards are ignored. This can admit LAN or tailnet
+  addresses when a port proxy forwards to a Viewer bound to all interfaces.
+  Browser writes involving one of these names require the request's exact
+  origin, including its scheme and port.
+
 **Language and diagnostics**
 
 - `DELEGATUS_LANG` — `en` or `uk`: the language of CLI messages.

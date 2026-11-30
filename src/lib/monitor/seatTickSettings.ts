@@ -115,6 +115,8 @@ export interface SeatTickSettings {
   turboHistory?: TurboSetting[];
   release?: ReleaseSetting | null;
   autoRotate?: AutoRotateSetting | null;
+  /** Absent is the default (on); null is a stored record that could not be
+      read, which stays off until someone sets it again. */
   maintenance?: BoardMaintenanceSetting | null;
   curation?: BoardMaintenanceSetting | null;
   project: string;
@@ -287,7 +289,7 @@ function normalizeRow(project: string, value: unknown): SeatTickSettings {
     ...(normalizeRelease(raw.release) ? { release: normalizeRelease(raw.release) } : {}),
     ...(normalizeAutoRotate(raw.autoRotate) ? { autoRotate: normalizeAutoRotate(raw.autoRotate) } : {}),
     ...(normalizeMaintenance(raw.curation) ? { curation: normalizeMaintenance(raw.curation) } : {}),
-    ...(normalizeMaintenance(raw.maintenance, true) ? { maintenance: normalizeMaintenance(raw.maintenance, true) } : {}),
+    ...(raw.maintenance != null ? { maintenance: normalizeMaintenance(raw.maintenance, true) } : {}),
     enabled: raw.enabled !== false,
     wakeIntervalMinutes: normalizeInterval(raw.wakeIntervalMinutes),
     reason: typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.slice(0, REASON_LIMIT) : null,
@@ -452,6 +454,12 @@ export function writeSeatTickSettings(project: string, settings: SeatTickSetting
   }));
 }
 
+/** Board maintenance is on unless someone turned it off; a record that cannot
+    be read stays off. */
+function maintenanceEnabled(setting: SeatTickSettings["maintenance"]): boolean {
+  return setting === null ? false : setting?.enabled ?? true;
+}
+
 export function effectiveCurationSetting(settings: Pick<SeatTickSettings, "curation">) {
   const intervalHours = settings.curation?.intervalHours ?? 6;
   return { enabled: settings.curation?.enabled ?? true, intervalHours, intervalMs: intervalHours * 3_600_000 };
@@ -471,7 +479,7 @@ export function effectiveSeatTickSettings(
 ): EffectiveSeatTickSettings {
   settings = withValidatedMaintenanceWindow(settings);
   const intervalHours = settings.maintenance?.intervalHours ?? 3;
-  const maintenance = { enabled: settings.maintenance?.enabled ?? false, intervalHours, intervalMs: intervalHours * 3_600_000, window: settings.maintenance?.window ?? null };
+  const maintenance = { enabled: maintenanceEnabled(settings.maintenance), intervalHours, intervalMs: intervalHours * 3_600_000, window: settings.maintenance?.window ?? null };
   const expiry = settings.until ? Date.parse(settings.until) : Number.NaN;
   const lapsed = Number.isFinite(expiry) && expiry <= nowMs && !seatTickSettingsAreDefault(settings);
   const configured = settings.updatedAt !== null;
@@ -534,8 +542,8 @@ export function seatTickSettingsAfterLapse(
   lapsed: Pick<EffectiveSeatTickSettings, "reason" | "monitorPrompt" | "updatedAt" | "setBy"> & Partial<Pick<EffectiveSeatTickSettings, "instructionsReviewedAt" | "instructionLines" | "maintenanceSetting" | "curationSetting" | "autoRotate" | "release" | "autonomy" | "autonomyHistory" | "turbo" | "turboHistory">>,
 ): SeatTickSettings {
   const restored = defaultSeatTickSettings(project);
-  if (!lapsed.instructionsReviewedAt && !lapsed.reason && !lapsed.monitorPrompt && !lapsed.maintenanceSetting && !lapsed.curationSetting && !lapsed.autoRotate && !lapsed.release && !lapsed.autonomy && !lapsed.autonomyHistory?.length && !lapsed.turbo && !lapsed.turboHistory?.length) return restored;
-  return { ...restored, ...(lapsed.curationSetting ? { curation: lapsed.curationSetting } : {}), ...(lapsed.autonomy ? { autonomy: lapsed.autonomy } : {}), ...(lapsed.autonomyHistory ? { autonomyHistory: lapsed.autonomyHistory } : {}), ...(lapsed.turbo ? { turbo: lapsed.turbo } : {}), ...(lapsed.turboHistory ? { turboHistory: lapsed.turboHistory } : {}), ...(lapsed.release ? { release: lapsed.release } : {}), ...(lapsed.maintenanceSetting ? { maintenance: lapsed.maintenanceSetting } : {}), ...(lapsed.autoRotate ? { autoRotate: lapsed.autoRotate } : {}), instructionsReviewedAt: lapsed.instructionsReviewedAt, reason: lapsed.reason, ...(lapsed.instructionLines ? { instructionLines: lapsed.instructionLines } : {}), monitorPrompt: lapsed.monitorPrompt, updatedAt: lapsed.updatedAt, setBy: lapsed.setBy };
+  if (!lapsed.instructionsReviewedAt && !lapsed.reason && !lapsed.monitorPrompt && lapsed.maintenanceSetting === undefined && !lapsed.curationSetting && !lapsed.autoRotate && !lapsed.release && !lapsed.autonomy && !lapsed.autonomyHistory?.length && !lapsed.turbo && !lapsed.turboHistory?.length) return restored;
+  return { ...restored, ...(lapsed.curationSetting ? { curation: lapsed.curationSetting } : {}), ...(lapsed.autonomy ? { autonomy: lapsed.autonomy } : {}), ...(lapsed.autonomyHistory ? { autonomyHistory: lapsed.autonomyHistory } : {}), ...(lapsed.turbo ? { turbo: lapsed.turbo } : {}), ...(lapsed.turboHistory ? { turboHistory: lapsed.turboHistory } : {}), ...(lapsed.release ? { release: lapsed.release } : {}), ...(lapsed.maintenanceSetting !== undefined ? { maintenance: lapsed.maintenanceSetting } : {}), ...(lapsed.autoRotate ? { autoRotate: lapsed.autoRotate } : {}), instructionsReviewedAt: lapsed.instructionsReviewedAt, reason: lapsed.reason, ...(lapsed.instructionLines ? { instructionLines: lapsed.instructionLines } : {}), monitorPrompt: lapsed.monitorPrompt, updatedAt: lapsed.updatedAt, setBy: lapsed.setBy };
 }
 
 export type SeatTickSettingsChangeResult =
@@ -689,7 +697,7 @@ export function applySeatTickSettingsChange(
   if (Object.hasOwn(change, "maintenance")) {
     const raw = change.maintenance;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, error: "maintenance must be an object" };
-    const on = Object.hasOwn(raw, "enabled") ? raw.enabled : maintenance?.enabled ?? false;
+    const on = Object.hasOwn(raw, "enabled") ? raw.enabled : maintenanceEnabled(maintenance);
     if (typeof on !== "boolean") return { ok: false, error: "maintenance.enabled must be a boolean" };
     let hours = maintenance?.intervalHours ?? 3;
     if (Object.hasOwn(raw, "intervalHours")) {
@@ -802,7 +810,7 @@ export function applySeatTickSettingsChange(
     ...(turboHistory.length ? { turboHistory: turboHistory.slice(-TURBO_HISTORY_LIMIT) } : {}),
     ...(release ? { release } : {}),
     project: current.project,
-    ...(maintenance ? { maintenance } : {}),
+    ...(maintenance !== undefined ? { maintenance } : {}),
     ...(curation ? { curation } : {}),
     ...(autoRotate ? { autoRotate } : {}),
     enabled,

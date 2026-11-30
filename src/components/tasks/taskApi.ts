@@ -1,6 +1,8 @@
 "use client";
 
+import { uploadRefusalText } from "@/lib/client/uploadRefusal";
 import { getLocale, translate } from "@/lib/i18n";
+import { MAX_INBOX_IMAGE_BYTES } from "@/lib/imagePolicy";
 import type { AssignmentRef, BoardTask, TaskAttachment, TaskBoardVisibility, TaskStatus } from "@/lib/tasks/types";
 
 /** Fired after any successful task mutation so pollers refresh immediately. */
@@ -77,22 +79,23 @@ export async function createTask(input: CreateTaskInput): Promise<{ task: BoardT
 }
 
 /** The GET URL that serves a stored attachment's bytes — used for draft/card
-    thumbnails that must survive reload from the durable ref alone. */
-export function attachmentPreviewUrl(att: TaskAttachment): string {
-  return `/api/task-attachments?sha=${encodeURIComponent(att.sha256)}&ext=${encodeURIComponent(att.ext)}`;
+    thumbnails that must survive reload from the durable ref alone. A teammate
+    is admitted to the route by `project`. */
+export function attachmentPreviewUrl(att: TaskAttachment, project: string): string {
+  return `/api/task-attachments?sha=${encodeURIComponent(att.sha256)}&ext=${encodeURIComponent(att.ext)}&project=${encodeURIComponent(project)}`;
 }
 
 /** Uploads one image to the content-addressed store and returns its durable
     ref, which a later create attaches to the task (the task then owns the bytes
     for every delivery — no post-send hop that can silently drop them). */
-export async function uploadTaskAttachment(file: File): Promise<{ attachment: TaskAttachment } | { error: string }> {
+export async function uploadTaskAttachment(file: File, project: string): Promise<{ attachment: TaskAttachment } | { error: string }> {
   const form = new FormData();
   form.set("file", file);
   try {
-    const res = await fetch("/api/task-attachments", { method: "POST", body: form });
-    const json = (await res.json().catch(() => null)) as { attachment?: TaskAttachment; error?: string } | null;
+    const res = await fetch(`/api/task-attachments?project=${encodeURIComponent(project)}`, { method: "POST", body: form });
+    const json = (await res.json().catch(() => null)) as { attachment?: TaskAttachment } | null;
     if (!res.ok || !json?.attachment) {
-      return { error: json?.error ?? translate(getLocale(), "tasks.failed", { status: res.status }) };
+      return { error: uploadRefusalText(res.status, MAX_INBOX_IMAGE_BYTES) };
     }
     return { attachment: json.attachment };
   } catch {

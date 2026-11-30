@@ -1738,6 +1738,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       items: renderedVerdict.kind === "wake" ? renderedVerdict.items : [],
       seatOwnedLanes: verdict.seatOwnedLanes,
       taskPage: verdict.taskPage,
+      lanePage: verdict.lanePage,
       formPage: verdict.formPage,
       deferred: verdict.deferred,
       /* Said once, as counts (#1749, #1783): the children this check declined

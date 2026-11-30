@@ -620,7 +620,7 @@ and the reviewer's spot-checks (the acceptance asks for at least twenty).
 | C7 | One orchestrator per project | `docs/orchestrator.md:59-60`; `README.md:121-122` |
 | C8 | Tick stops off / 4 h / 1 h (default) / 10 min | `src/components/orchestrator/seatTickStops.ts:6-18`; `src/lib/monitor/seatTick.ts:118` |
 | C9 | Tick panel text delivered in full on every wake | `src/lib/monitor/seatTickSettings.ts:38-41` |
-| C10 | **Board maintenance** off by default, every 3 hours | `src/lib/monitor/seatTickSettings.ts:374-375` |
+| C10 | **Board maintenance** on by default, every 3 hours | `src/lib/monitor/seatTickSettings.ts` (`maintenanceEnabled`) |
 | C11 | **Auto-rotation** off by default, at 50% of context | `src/lib/monitor/seatTickSettings.ts:540-544`; `src/lib/orchestrator/contextPolicy.ts:20` |
 | C12 | Up to eight stages; own worktree and branch | `src/lib/pipelines/limits.ts:14-18`; `docs/pipelines.md:99` |
 | C13 | Verdicts pass, fail, needs decision; next stage receives the previous output | `src/lib/mcp/server.ts` (`stage_report`); `docs/pipelines.md:83`; `README.md:323-328` |

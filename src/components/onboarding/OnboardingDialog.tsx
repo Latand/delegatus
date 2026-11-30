@@ -32,6 +32,7 @@ import type { MemorySourceState } from "@/components/memory/MemorySourceRow";
 import { TelemetryNoticeSlot } from "@/components/telemetry/TelemetrySettings";
 import { putOnboarding, unfinishedFirstRun, useOnboarding, type OnboardingMarkerStatus, type OnboardingMode } from "./useOnboarding";
 import { VoiceStep } from "./VoiceStep";
+import { useAgentInstall } from "./useAgentInstall";
 import { WelcomeStep } from "./WelcomeStep";
 
 /**
@@ -171,6 +172,8 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   /* Antigravity's recorded sign-in, with one check when `agy` is installed and nothing has recorded it. */
   const antigravity = useAntigravityAccount({ autoProbe: true });
   const agyCli = cli.antigravity ?? antigravity.cli;
+  /* The install job behind the Accounts rows. An install that ends well is followed by the same reads "Check again" makes. */
+  const install = useAgentInstall(() => Promise.all([recheck(), claude.refresh(), codex.refresh(), antigravity.reload()]));
   const now = useNow();
   const [view, setView] = useState<OnboardingMode>(mode);
   /* One read of the bot per opening of the guide. The step lists are fixed by
@@ -447,7 +450,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
     </>
   );
   const content = cover ? (
-    <WelcomeStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} cliAnswered={cliAnswered} now={now} platform={hostPlatform} onContinue={() => leaveWelcome(true)} onAccounts={() => leaveWelcome(false)} />
+    <WelcomeStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} cliAnswered={cliAnswered} canInstall={install.offer.mode === "button"} now={now} platform={hostPlatform} onContinue={() => leaveWelcome(true)} onAccounts={() => leaveWelcome(false)} />
   ) : view === "mapping" || current === "agents" ? (
     <>
       {view === "mapping" ? <p className="mb-4 text-body leading-[1.45] text-secondary">{t("onboarding.agents.leadStandalone")}</p> : null}
@@ -491,7 +494,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
       newcomer={unfinishedFirstRun(marker, markerStatus)}
     />
   ) : (
-    <EnginesStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} now={now} platform={hostPlatform} onRecheck={recheckAll} />
+    <EnginesStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} install={install} now={now} platform={hostPlatform} onRecheck={recheckAll} />
   );
 
   const stepRow = (id: OnboardingStepId, index: number | null) => {

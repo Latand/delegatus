@@ -3,6 +3,8 @@
 import { ChevronDown, ChevronRight, KeyRound, MessageCircleQuestionMark, GalleryHorizontalEnd, PanelRight, PictureInPicture2, TriangleAlert, Undo2, X } from "lucide-react";
 import { useCallback, useState, type ReactNode } from "react";
 
+import { stoppedForText } from "@/components/pipelines/stoppedAge";
+import { BOARD_CLOCK_MS, useNowSeconds } from "@/hooks/useNowSeconds";
 import { projectTitle } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -287,7 +289,8 @@ function NeedsYouRow({ entry, pipelines, focused, onOpen, onDismiss }: {
   onOpen: () => void;
   onDismiss: () => void;
 }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
+  const nowSeconds = useNowSeconds(BOARD_CLOCK_MS);
   if (entry.kind === "update") return <AutoDrainDecision key={entry.decision.id} decision={entry.decision} />;
   if (entry.kind === "prototype") return <PrototypeRow entry={entry} onOpen={onOpen} />;
   if (entry.kind === "secret-request") return <SecretRow entry={entry} onOpen={onOpen} />;
@@ -314,7 +317,7 @@ function NeedsYouRow({ entry, pipelines, focused, onOpen, onDismiss }: {
         >
           <span className="flex w-full min-w-0 items-center gap-1.5">
             <RoleTag role={role} />
-            {since !== null ? <span data-attention-age className="shrink-0 text-[10.5px] text-muted">· {fmtAge(since)}</span> : null}
+            {since !== null ? <span data-attention-age className="shrink-0 text-[10.5px] text-muted">· {entry.kind === "pipeline" ? stoppedForText(t, locale, since * 1000, nowSeconds * 1000) : fmtAge(since)}</span> : null}
           </span>
           {/* An orchestrator's question is its own title, so it is shown whole. */}
           <span

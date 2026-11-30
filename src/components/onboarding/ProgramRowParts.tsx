@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { RectangleGoggles, RefreshCw } from "lucide-react";
 
@@ -75,26 +75,48 @@ export function useNarrowRows(): boolean {
   return useSyncExternalStore(subscribeNarrow, narrowNow, () => false);
 }
 
+const PHONE_QUERY = "(max-width: 639px)";
+const phoneNow = () => window.matchMedia(PHONE_QUERY).matches;
+const subscribePhone = (onChange: () => void) => {
+  const query = window.matchMedia(PHONE_QUERY);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+};
+
+/**
+ * Whether the rows stand in a phone's sheet, the narrow layout whose list
+ * keeps the sheet's whole width. A short action (Install, Try again) has room
+ * beside its row's state there; in the narrow card of a window, which shares
+ * its width with the step list, it has none.
+ */
+export function usePhoneRows(): boolean {
+  return useSyncExternalStore(subscribePhone, phoneNow, () => false);
+}
+
 /** The command a not-installed program shows, with its copy control. A surface that says nowhere else where the command
     is pasted (the sidebar footer, the phone's accounts screen) leads it with that sentence; the setup guide says it once
-    for the step. */
-export function InstallCommand({ engine, install, sentence }: { engine: string; install: { command: string; segments: readonly string[] }; sentence?: string }) {
+    for the step. `after` stands at the end of the command's line, a failed install's Details, and goes under the command
+    where the line has no room for both: the command never gives up the width its segments need. */
+export function InstallCommand({ engine, install, sentence, after }: { engine: string; install: { command: string; segments: readonly string[] }; sentence?: string; after?: ReactNode }) {
   const { t } = useLocale();
   const { command, segments } = install;
   return (
     <div data-onboarding-install={engine} className="flex min-w-0 flex-col gap-1.5">
       {sentence ? <p className="text-ui text-secondary">{sentence}</p> : null}
-      <div className="flex min-w-0 items-center gap-1">
-        {/* Breaks only after the flags and after the slashes; the copied text is the whole command. */}
-        <code data-onboarding-install-command="" className="min-w-0 rounded-[6px] bg-sunken px-2 py-1 font-mono text-ui text-primary">
-          {segments.map((segment, index) => (
-            <Fragment key={segment}>
-              {index > 0 ? <wbr /> : null}
-              <span className="whitespace-nowrap">{segment}</span>
-            </Fragment>
-          ))}
-        </code>
-        <CopyButton text={command} label={t("tools.copyCommand")} />
+      <div data-onboarding-install-line="" className="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1">
+        <div className="flex min-w-0 max-w-full items-center gap-1">
+          {/* Breaks only after the flags and after the slashes; the copied text is the whole command. */}
+          <code data-onboarding-install-command="" className="min-w-0 rounded-[6px] bg-sunken px-2 py-1 font-mono text-ui text-primary">
+            {segments.map((segment, index) => (
+              <Fragment key={segment}>
+                {index > 0 ? <wbr /> : null}
+                <span className="whitespace-nowrap">{segment}</span>
+              </Fragment>
+            ))}
+          </code>
+          <CopyButton text={command} label={t("tools.copyCommand")} />
+        </div>
+        {after}
       </div>
     </div>
   );

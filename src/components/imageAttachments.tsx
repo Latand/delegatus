@@ -198,6 +198,8 @@ export function useImageAttachments(handlers: {
   onAdded?: () => void;
   imageCapability?: RuntimeImageCapability | null;
   acceptFiles?: boolean;
+  /** The project a streamed upload is made for. */
+  uploadProject?: string;
 }) {
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
@@ -258,12 +260,14 @@ export function useImageAttachments(handlers: {
       uploads.current.set(id, controller);
       void uploadComposerFile(file, controller.signal, percent => {
         if (uploads.current.get(id) === controller) patch(id, attachment => ({ ...attachment, uploadPercent: percent }));
-      }).then(upload => {
+      }, handlers.uploadProject).then(upload => {
         if (uploads.current.get(id) !== controller) return;
         patch(id, attachment => ({ ...attachment, status: "ready", base64: "", upload, uploadPercent: undefined }));
       }, error => {
         if (uploads.current.get(id) !== controller) return;
-        patch(id, attachment => ({ ...attachment, status: "error", error: error instanceof Error ? error.message : translate(getLocale(), "attach.error") }));
+        patch(id, attachment => ({ ...attachment, status: "error", error: refusalStatusText([{
+          name: attachment.name, reason: error instanceof Error ? error.message : translate(getLocale(), "attach.error"),
+        }]) }));
       }).finally(() => { if (uploads.current.get(id) === controller) uploads.current.delete(id); });
       return;
     }
@@ -603,21 +607,37 @@ export function ImagePreviewStrip({
     </span>
   );
 
+  /* A file that did not make it says why in words beside its tile: the tile's
+     tooltip is out of reach on a phone. */
+  const failed = attachments.filter((attachment) => attachment.kind === "file" && attachment.status === "error" && attachment.error);
+  const failures = failed.length ? (
+    <ul data-testid="attachment-errors" className={`flex min-w-0 basis-full flex-col gap-0.5 ${isMobile ? "overflow-y-auto overscroll-contain px-2 pb-1" : ""}`}>
+      {failed.map((attachment) => (
+        <li key={attachment.id} className="min-w-0 whitespace-pre-line break-words text-caption font-semibold text-danger">{attachment.error}</li>
+      ))}
+    </ul>
+  ) : null;
+
   if (isMobile) {
     /* One bounded, horizontally scrolling first row (issue #440). Compact
        thumbnails and in-row actions keep every slot reachable while the
-       transcript retains the remaining height. */
+       transcript retains the remaining height. The tray stays a direct child
+       of the composer's region, whose height floor for it is written against
+       that, so any error words are a row of their own after it. */
     return (
-      <div
-        data-testid="attachment-tray"
-        aria-label={countLabel}
-        className="no-scrollbar flex max-h-16 min-w-0 max-w-full items-center gap-2 overflow-x-auto overscroll-x-contain px-2 pb-1 pt-2"
-      >
-        {attachments.map((attachment, idx) => (
-          <MobileAttachmentTile key={attachment.id} attachment={attachment} index={idx} onRemove={onRemove} onRetry={onRetry} />
-        ))}
-        {clearAll}
-      </div>
+      <>
+        <div
+          data-testid="attachment-tray"
+          aria-label={countLabel}
+          className="no-scrollbar flex max-h-16 min-w-0 max-w-full items-center gap-2 overflow-x-auto overscroll-x-contain px-2 pb-1 pt-2"
+        >
+          {attachments.map((attachment, idx) => (
+            <MobileAttachmentTile key={attachment.id} attachment={attachment} index={idx} onRemove={onRemove} onRetry={onRetry} />
+          ))}
+          {clearAll}
+        </div>
+        {failures}
+      </>
     );
   }
   return (
@@ -627,6 +647,7 @@ export function ImagePreviewStrip({
       ))}
       {hint}
       {clearAll}
+      {failures}
     </div>
   );
 }

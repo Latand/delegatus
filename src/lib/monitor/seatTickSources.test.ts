@@ -547,22 +547,28 @@ test("pause account conditions use fresh cached quota once per engine and refres
   const gathered = await gatherSeatTickInput(PROJECT, emptySeatTickState(), DEFAULT_SEAT_TICK_POLICY, ports);
   expect(reads).toBe(1);
   expect(gathered.pipelines.every(pipeline => pipeline.pauseConditionMet === false)).toBe(true);
-  expect(seatTickDecision(gathered).verdict.kind).toBe("quiet");
+  /* The lanes this seat is told to resume. Their stopped age is re-raised on
+     its own, whatever the condition says. */
+  const resumable = (input: typeof gathered) => {
+    const verdict = seatTickDecision(input).verdict;
+    return verdict.kind === "wake" ? verdict.items.filter(item => item.reminderKind === "pause").map(item => item.id) : [];
+  };
+  expect(resumable(gathered)).toEqual([]);
   observation.limits.weekly.usedPercent = 79;
   const recovered = refreshSeatTickInput(gathered, ports);
   expect(reads).toBe(2);
   expect(recovered.pipelines.every(pipeline => pipeline.pauseConditionMet === true)).toBe(true);
-  expect(seatTickDecision(recovered).verdict.kind).toBe("wake");
+  expect(resumable(recovered)).toEqual(["paused-first", "paused-second"]);
   observation.observedAt = pausedAt;
-  expect(seatTickDecision(refreshSeatTickInput(recovered, ports)).verdict.kind).toBe("quiet");
+  expect(resumable(refreshSeatTickInput(recovered, ports))).toEqual([]);
   observation.observedAt = new Date(NOW).toISOString();
   observation.limits.weekly.usedPercent = 80;
-  expect(seatTickDecision(refreshSeatTickInput(recovered, ports)).verdict.kind).toBe("quiet");
+  expect(resumable(refreshSeatTickInput(recovered, ports))).toEqual([]);
   observation.limits.weekly.usedPercent = 79;
   observation.engine = "claude";
-  expect(seatTickDecision(refreshSeatTickInput(recovered, ports)).verdict.kind).toBe("quiet");
+  expect(resumable(refreshSeatTickInput(recovered, ports))).toEqual([]);
   ports.registry = () => ({ ...registry, quotaObservations: () => { throw new Error("cached quota unavailable"); } }) as never;
-  expect(seatTickDecision(refreshSeatTickInput(recovered, ports)).verdict.kind).toBe("quiet");
+  expect(resumable(refreshSeatTickInput(recovered, ports))).toEqual([]);
 });
 
 test("an unrotated seat's next gather reads changed machine and project worker limits", async () => {
