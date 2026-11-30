@@ -32,6 +32,14 @@ function hostWithoutPort(host: string): string {
   return match[1]!.replace(/^\[|\]$/g, "").toLowerCase();
 }
 
+/** `DELEGATUS_ALLOWED_HOSTS` (legacy `LLV_ALLOWED_HOSTS`): extra Host names,
+ * separated by commas, semicolons or spaces. Each entry is one literal name or
+ * address; there are no wildcards. */
+export function configuredAllowedHosts(env: NodeJS.ProcessEnv = process.env): string[] {
+  const raw = env.DELEGATUS_ALLOWED_HOSTS ?? env.LLV_ALLOWED_HOSTS ?? "";
+  return raw.split(/[\s,;]+/).map((entry) => entry.trim()).filter((entry) => entry && !entry.includes("*"));
+}
+
 function allowedHostNames(): Set<string> {
   const allowedHosts = new Set(LOOPBACK_HOSTS);
   const add = (host: string | undefined) => {
@@ -45,7 +53,13 @@ function allowedHostNames(): Set<string> {
   const tailnetHost = process.env.LLV_TS_HOST;
   add(tailnetHost);
   const publicHost = process.env.LLV_PUBLIC_HOST;
-  if (process.env.LLV_TOKEN) add(publicHost);
+  if (process.env.LLV_TOKEN) {
+    add(publicHost);
+    // The operator's own names for a keyed Viewer reached through a port
+    // proxy or a second network (LAN addresses, a tailnet IP). Like the
+    // linked-install address, they count only while the key gates access.
+    for (const host of configuredAllowedHosts()) add(host);
+  }
   add(configuredPublicOrigin()?.hostname);
   return allowedHosts;
 }

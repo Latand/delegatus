@@ -8,7 +8,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { config, proxy } from "./proxy";
 
 const ACCESS_KEY = "test-access-key";
-const names = ["LLV_TOKEN", "LLV_TS_HOST", "LLV_PUBLIC_HOST", "HOSTNAME"] as const;
+const names = ["LLV_TOKEN", "LLV_TS_HOST", "LLV_PUBLIC_HOST", "HOSTNAME", "DELEGATUS_ALLOWED_HOSTS", "LLV_ALLOWED_HOSTS"] as const;
 const original = Object.fromEntries(names.map(name => [name, process.env[name]]));
 beforeEach(() => { for (const name of names) delete process.env[name]; });
 afterEach(() => {
@@ -117,6 +117,23 @@ test("the Telegram relay's production headers pass Host and write-origin checks"
     expect(proxy(request).headers.get("x-middleware-next")).toBe("1");
     expect(rejectCrossOrigin(request)).toBeNull();
   }
+});
+
+test("operator-allowed Hosts pass only while the key gates access, and only as literal names", () => {
+  process.env.HOSTNAME = "0.0.0.0";
+  process.env.DELEGATUS_ALLOWED_HOSTS = "192.0.2.10, 100.64.0.7;board-pc  *.example.test [fd00::7]";
+  const next = (host: string) => proxy(new NextRequest("http://127.0.0.1:8898/api/files", {
+    headers: { host, authorization: `Bearer ${ACCESS_KEY}` },
+  })).headers.get("x-middleware-next");
+  for (const host of ["192.0.2.10:8898", "100.64.0.7:8898", "BOARD-PC:8898", "[fd00::7]:8898"]) expect({ host, next: next(host) }).toEqual({ host, next: null });
+  process.env.LLV_TOKEN = ACCESS_KEY;
+  for (const host of ["192.0.2.10:8898", "100.64.0.7:8898", "BOARD-PC:8898", "[fd00::7]:8898"]) expect({ host, next: next(host) }).toEqual({ host, next: "1" });
+  for (const host of ["any.example.test", "192.0.2.11:8898", "board-pc.foreign.example.test"]) expect(proxy(new NextRequest("http://127.0.0.1:8898/api/files", { headers: { host } })).status).toBe(403);
+  /* A keyed request without credentials still meets the key on an allowed Host. */
+  expect(proxy(new NextRequest("http://192.0.2.10:8898/api/files", { headers: { host: "192.0.2.10:8898" } })).status).toBe(403);
+  delete process.env.DELEGATUS_ALLOWED_HOSTS;
+  process.env.LLV_ALLOWED_HOSTS = "192.0.2.10";
+  expect(next("192.0.2.10:8898")).toBe("1");
 });
 
 test("a configured IPv6 bind admits its bracketed HTTP authority", () => {
