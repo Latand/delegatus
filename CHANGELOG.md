@@ -29,8 +29,9 @@ before its tag, so the 2.5.0 notes do not list them and this section does.
   and say that Codex needs WSL 2. Escape with a status popover open closes the
   popover instead of the whole guide ([#4536]).
 - **Each account row draws its weekly burndown behind it.** A dimmed line of the
-  remaining quota, a dashed even-pace guide and a faint area, drawn from the
-  same history as the burndown popover. Rows with no series, a single sample,
+  remaining quota and a dashed even-pace guide, drawn from the same history as
+  the burndown popover; a row for an inactive account also gets a faint filled
+  area under the line. Rows with no series, a single sample,
   a failed read or no weekly window look as before ([#4570]).
 - **Legatus remembers the operator's decisions.** The scheduled memory curator
   reads up to 50 answered decision forms and delivered operator messages per
@@ -46,9 +47,10 @@ before its tag, so the 2.5.0 notes do not list them and this section does.
   deployment record names the launch and who issued the grant ([#4590]).
 - **Office documents go through the paired relay like PDFs.** Documents sent
   through a paired Telegram relay now include Word, Excel and PowerPoint files
-  when the relay advertises their types. When a relay cannot send a file, the
-  refusal names what stopped it (the missing method, the type, the size limit or
-  the chat right) instead of a generic message ([#4555]).
+  when the relay advertises their types. When a relay that supports files cannot
+  send one, the refusal names what stopped it (the missing method, the type, the
+  size limit or the chat right) instead of a generic message. A relay that can
+  send text only still gets the generic file-unavailable message ([#4555]).
 - **Voice calls share one audio channel with the event sounds.** During a
   Voice Delegatus call the event sounds wait while either side is speaking and
   for 300 milliseconds after, within the existing 15-second queue bound; step
@@ -69,17 +71,19 @@ before its tag, so the 2.5.0 notes do not list them and this section does.
   trailer on or off; it is on by default. Creating a commit or publishing a
   pipeline stops with sign-in instructions while the owner's account is not
   resolved ([#4516]).
-- **Group photos reach the relay agent within the sender's rights.** Photos on
-  mentions and replies in a group are delivered to the relay agent for members
-  and owners. A member's turn cannot open owner-only sessions and does not see
+- **Group photos forwarded by a compatible relay reach the relay agent within
+  the sender's rights.** When the paired relay forwards the photo of a group
+  mention or reply, it is delivered to the relay agent for members and owners;
+  group intake on the relay's side is a separate dependency. A member's turn cannot open owner-only sessions and does not see
   owner-only tools ([#4313]).
 
 ### Fixed
-- **The card spend popover stays clear of the controls around it.** It keeps off
-  the orchestrator seat, the card's own title and state line, the board's tab
-  row, the column headers and the card's buttons and chips ([#4571], [#4582]).
-  At 1440×900 with the seat open one popover has no clear place and covers the
-  seat's lowest strip, never its Dictate, Send or previous and next controls.
+- **The card spend popover is placed away from the controls around it.** It
+  prefers a position clear of the orchestrator seat, the card's own title and
+  state line, the board's tab row and the card's buttons and chips ([#4571],
+  [#4582]). Column header text is not always clear: on a crowded board, for
+  example at 1440×900 with the seat open, the popover can still cover part of a
+  header's text.
 - **The task chart scrolls steadily on touch screens.** A held touch gesture no
   longer ends after eight seconds of silence, the list keeps a fixed height
   during a gesture, and a drag on the strip below the last whole row scrolls the
@@ -102,17 +106,17 @@ before its tag, so the 2.5.0 notes do not list them and this section does.
 - **A recorded-check owner can read its own receipt** through the workspace
   fence: the originating conversation, or the current retry of the same stage in
   the same lane, while it has access to the project ([#4597]).
-- **Releases hand over under journal contention.** While the interruption
-  journal is held during appointment, the serving loop waits asynchronously
-  within a five-second bound instead of blocking about thirty seconds, and a
-  file-transaction lock whose owner died between creating and publishing it no
-  longer blocks contenders until the stale threshold ([#4569]). Release
-  demotion retries journal and registry admission within a bound and names the
-  blocking admission when it gives up, startup status reports whether a retry is
-  scheduled, running or stopped, and the candidate gate refuses a stopped retry
-  at once ([#4576]). The incumbent's hot-state checkpoint at the release fence no
-  longer repairs the database schema, so a promotion no longer rolls back for
-  that reason ([#4580]).
+- **Upgrades recover more reliably when the install is busy.** While another
+  step holds the upgrade's bookkeeping, the running server now waits for it
+  within a five-second limit instead of freezing for about thirty seconds, and a
+  lock left behind by a process that stopped before finishing it no longer
+  holds other work until it times out ([#4569]). When the old release cannot
+  step down at once, it retries within a limit and names what blocked it if it
+  gives up, the startup status says whether a retry is scheduled, running or
+  stopped, and the pre-promotion check refuses a release whose retry has stopped
+  ([#4576]). The old release's last save before the handover no longer rewrites
+  the database layout, so an upgrade no longer rolls back for that reason
+  ([#4580]).
 - **Pipelines recover from more stuck states.** A passed stage whose worktree
   head moved parks for a decision instead of publishing the stale commit
   ([#4552]). A passed stage settles its preserved head when another lane takes
@@ -126,14 +130,17 @@ before its tag, so the 2.5.0 notes do not list them and this section does.
   The relay delivers the full multiline answer within the negotiated format and
   size limits, and sends a short acknowledgement only when the handoff was
   accepted and the turn ended without an answer ([#4604]).
-- **A task's conversation stays in the address, and a closed phone chat leaves Forward.** Opening a conversation
-  from a board tile on desktop records it in the address, so a reload reopens
-  it and closing it restores the board's address. On the phone, going back from
-  a chat takes it out of reach of Forward ([#4591]).
+- **A task's conversation stays in the address, and the phone's ‹ control closes
+  a chat for good.** Opening a conversation from a board tile on desktop records
+  it in the address, so a reload reopens it and closing it restores the board's
+  address. On the phone, leaving a chat with its ‹ control takes it out of reach
+  of Forward; the browser's own Back and Forward buttons still reopen the chat
+  ([#4591]).
 - **Stage scratch is reclaimed when the attempt ledger is over its cap**,
-  whatever the free space. Finished roots are retired oldest first when their
-  whole lane has ended and their tree has been idle for three hours; an open
-  lane keeps its scratch. The cleaner's report stops counting protective holds
+  whatever the free space. Finished roots are retired oldest first. Early
+  reclamation applies once their whole lane has ended and their tree has been
+  idle for three hours; a finished, unprotected attempt in a lane that is still
+  open keeps its ordinary 24-hour expiry. The cleaner's report stops counting protective holds
   as errors ([#4556]). Stage test runs get a
   temp root outside hidden directories, so document tests no longer refuse the
   stage's own scratch ([#4557]).
@@ -141,7 +148,8 @@ before its tag, so the 2.5.0 notes do not list them and this section does.
   generated hooks join adjacent trailer paragraphs, remove duplicate credits
   and respect the co-author setting ([#4586]).
 - **CPU admission lets a nested gate reuse its ancestor's slot** and no longer
-  blocks the queue head; equal-cap peers keep their order ([#4592]).
+  blocks the queue head; waiters of the same effective priority class with
+  equal caps keep their first-in, first-out order ([#4592]).
 
 ### Security
 - **A spawned agent can no longer request or cancel a deployment over HTTP.**
