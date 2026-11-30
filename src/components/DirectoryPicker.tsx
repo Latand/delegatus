@@ -77,7 +77,15 @@ export type PickerRow = { key: string; value: string; kind: "known" | "typed" };
  */
 export function isDirectoryPath(query: string): boolean {
   const trimmed = query.trim();
-  return trimmed.startsWith("/") || trimmed === "~" || trimmed.startsWith("~/");
+  return trimmed.startsWith("/") || trimmed === "~" || trimmed.startsWith("~/") || isWindowsPlace(trimmed);
+}
+
+/** A Windows place copied out of Explorer: a drive path (`D:\projects`,
+    `D:/projects`) or a `\\wsl$\…` / `\\wsl.localhost\…` share. A Viewer inside
+    WSL turns it into the mounted Linux directory; any other Viewer refuses it
+    as a relative path, so offering it as a row costs nothing there. */
+function isWindowsPlace(query: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(query) || /^\\\\(?:wsl\$|wsl\.localhost)\\/i.test(query);
 }
 
 /** The known directories, current one first — relaunching from the same place

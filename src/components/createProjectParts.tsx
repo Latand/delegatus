@@ -130,7 +130,7 @@ export function WorkspaceChoice({ target, className, labelClass }: { target: Cre
 function suggestionScope(query: string): string {
   const trimmed = query.trim();
   if (!isDirectoryPath(trimmed)) return "";
-  return trimmed.slice(0, trimmed.lastIndexOf("/") + 1);
+  return trimmed.slice(0, Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\")) + 1);
 }
 
 /**

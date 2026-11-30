@@ -53,6 +53,17 @@ test("only a path naming a place from a fixed root is offered as a directory", (
   expect(isDirectoryPath("887 follow")).toBe(false);
 });
 
+test("a Windows place copied out of Explorer is a path, so it can be committed", () => {
+  expect(isDirectoryPath("D:\\projects\\atlas")).toBe(true);
+  expect(isDirectoryPath("d:/projects")).toBe(true);
+  expect(isDirectoryPath("\\\\wsl$\\Ubuntu\\home")).toBe(true);
+  expect(isDirectoryPath("\\\\wsl.localhost\\Ubuntu\\home")).toBe(true);
+  /* A drive letter alone, or one with no separator, is still a word to filter by. */
+  expect(isDirectoryPath("D:")).toBe(false);
+  expect(isDirectoryPath("D:projects")).toBe(false);
+  expect(isDirectoryPath("\\\\server\\share")).toBe(false);
+});
+
 test("the chosen directory heads the list exactly once", () => {
   expect(directoryChoices("/repos/b", ["/repos/a", "/repos/b", " /repos/b ", ""])).toEqual(["/repos/b", "/repos/a"]);
   expect(directoryChoices("", ["/repos/a"])).toEqual(["/repos/a"]);

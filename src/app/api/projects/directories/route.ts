@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { suggestDirectories } from "@/lib/projects/directorySuggestions";
 import { suggestionRoots } from "@/lib/projects/suggestionRoots";
+import { linuxPathFromWindows, wslContext } from "@/lib/projects/windowsPaths";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,7 +17,11 @@ export const dynamic = "force-dynamic";
  * completes inside those roots, anything else filters what they hold.
  */
 export async function GET(request: NextRequest): Promise<NextResponse> {
-  const query = request.nextUrl.searchParams.get("q") ?? "";
+  /* Under WSL a typed Windows path (`D:\projects\`) completes as its mounted
+     Linux directory; a trailing separator still asks for the folder's children. */
+  const raw = request.nextUrl.searchParams.get("q") ?? "";
+  const translated = linuxPathFromWindows(raw, wslContext());
+  const query = translated !== raw && /[\\/]$/.test(raw.trim()) ? `${translated}/` : translated;
   return NextResponse.json(
     { dirs: suggestDirectories(query, suggestionRoots()) },
     { headers: { "Cache-Control": "no-store" } },

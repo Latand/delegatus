@@ -215,6 +215,57 @@ function shareBudget(groups: readonly (readonly string[])[], limit: number): str
   return groups.flatMap((group, index) => group.slice(0, taken[index]));
 }
 
+/** One row of the folder window: a directory and whether it is a git checkout. */
+export interface BrowseEntry {
+  path: string;
+  name: string;
+  repository: boolean;
+}
+
+export interface BrowseAnswer {
+  /** The directory listed, or null when the answer lists the roots themselves. */
+  directory: string | null;
+  /** One level up, while that is still inside the bound; null means "the roots". */
+  parent: string | null;
+  entries: BrowseEntry[];
+  /** The directory held more entries than one read keeps. */
+  truncated: boolean;
+}
+
+/** A `.git` directory or worktree file marks a checkout. One stat, no git process. */
+function isRepository(directory: string): boolean {
+  try {
+    fs.statSync(path.join(directory, ".git"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The folder window's answer for `directory`: its child directories, each
+ * marked when it is a git checkout, or the roots themselves when `directory`
+ * is null or may not be read. It is the same bound as completion and creation
+ * (issue #1223): one directory read, nothing outside the roots, links followed.
+ */
+export function browseDirectory(directory: string | null, roots: readonly string[]): BrowseAnswer {
+  const bound = suggestionBound(roots);
+  const toEntry = (target: string): BrowseEntry => ({ path: target, name: path.basename(target) || target, repository: isRepository(target) });
+  const normalized = directory ? normalizeDirectory(directory) : null;
+  if (!normalized || !readableDirectory(normalized, bound)) {
+    return { directory: null, parent: null, entries: bound.written.map(toEntry), truncated: false };
+  }
+  const children = childDirectories(normalized, bound);
+  const up = path.dirname(normalized);
+  const parent = up !== normalized && withinSuggestionRoots(up, bound.written) ? up : null;
+  return {
+    directory: normalized,
+    parent,
+    entries: children.map(toEntry),
+    truncated: children.length >= SUGGESTION_ENTRY_SCAN_LIMIT,
+  };
+}
+
 /** Every whitespace-separated token appears somewhere in the path — the same
     filter the picker applies on the client, so both narrow alike. */
 function matchesTokens(directory: string, query: string): boolean {

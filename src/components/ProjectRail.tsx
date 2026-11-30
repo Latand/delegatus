@@ -19,6 +19,7 @@ export { createErrorText } from "./createProjectParts";
 import { createErrorText, FolderPreview, useCreateTarget, useDirectorySuggestions, WorkspaceChoice } from "./createProjectParts";
 import { CatalogFailureNotice } from "./CatalogFailureNotice";
 import { DirectoryPicker, splitDirectoryPath } from "./DirectoryPicker";
+import { FolderBrowserDialog } from "./FolderBrowserDialog";
 import { FlipRow } from "./FlipRow";
 import { HeaderMenuPanel } from "./headerMenu/HeaderMenu";
 import { ChevronLeft, ChevronRight, Crown, FolderPlus, MoreHorizontal, Search } from "./icons";
@@ -833,6 +834,7 @@ export function CreateProjectForm({
      picker is not drawn and its suggestions are not requested. */
   const [existingOpen, setExistingOpen] = useState(false);
   const [root, setRoot] = useState("");
+  const [browsing, setBrowsing] = useState(false);
   const [openSignal, setOpenSignal] = useState(0);
   const [error, setError] = useState<string | null>(null);
   /* DUPLICATE_NAME: the project that already carries this name, offered as «Open it». */
@@ -1000,6 +1002,29 @@ export function CreateProjectForm({
           openSignal={openSignal}
           onQueryChange={onQueryChange}
           onChange={chooseRoot}
+        />
+      ) : null}
+      {/* Its own row under the picker: the refusal line must stay above the
+          picker itself, which is a direct row of this form. */}
+      {existingOpen && !target.member ? (
+        <button
+          type="button"
+          data-folder-browser-open=""
+          disabled={busy}
+          className={`w-full ${buttonClass}`}
+          onClick={() => setBrowsing(true)}
+        >
+          {t("folderBrowser.open")}
+        </button>
+      ) : null}
+      {browsing ? (
+        <FolderBrowserDialog
+          initial={root}
+          onClose={() => setBrowsing(false)}
+          onChoose={(directory) => {
+            setBrowsing(false);
+            chooseRoot(directory);
+          }}
         />
       ) : null}
       {/* Under the open section the line sits with the picker and names what

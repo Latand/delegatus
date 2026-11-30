@@ -134,6 +134,26 @@ test("the default projects parent keeps its place past the anchor cap, just befo
   expect(roots.slice(-2)).toEqual([defaultProjectsParent(), HOME]);
 });
 
+test("roots the operator configured lead and keep their place past the anchor cap", () => {
+  catalogOfAnchors(SUGGESTION_ROOT_LIMIT + 4);
+  const configured = path.join(SANDBOX, "configured-root");
+  fs.mkdirSync(configured, { recursive: true });
+  const original = process.env.DELEGATUS_PROJECT_ROOTS;
+  process.env.DELEGATUS_PROJECT_ROOTS = `${configured};relative;/`;
+  try {
+    const roots = suggestionRoots();
+    expect(roots[0]).toBe(configured);
+    expect(roots).not.toContain("/");
+    expect(roots.slice(-2)).toEqual([defaultProjectsParent(), HOME]);
+    const inside = path.join(configured, "checkout");
+    fs.mkdirSync(inside, { recursive: true });
+    expect(createManualProject("Configured", inside, new Set(), { allowedRoots: roots }).ok).toBe(true);
+  } finally {
+    if (original === undefined) delete process.env.DELEGATUS_PROJECT_ROOTS;
+    else process.env.DELEGATUS_PROJECT_ROOTS = original;
+  }
+});
+
 test("a default parent that is also an anchor costs no slot", () => {
   const parent = path.join(HOME, "Projects");
   const checkout = path.join(parent, "first");

@@ -4,6 +4,7 @@ import path from "node:path";
 import { homeDirectory } from "@/lib/platformHome";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { normalizeSuggestionRoots } from "@/lib/projects/directorySuggestions";
+import { configuredProjectRoots, wslContext } from "@/lib/projects/windowsPaths";
 import { knownProjectRoots } from "@/lib/scanner/projectDirectories";
 
 /** How many known project roots are folded into anchors; well past the number
@@ -77,8 +78,15 @@ export function suggestionRoots(): string[] {
   for (const root of knownProjectRoots(ANCHOR_SCAN_LIMIT)) anchors.push(anchorForProjectRoot(root));
   for (const entry of projectCurationSnapshot().manualProjects) anchors.push(anchorForProjectRoot(entry.root));
   const parent = defaultProjectsParent();
+  /* Roots the operator named (`DELEGATUS_PROJECT_ROOTS`) are a decision, not a
+     guess, so like home they keep their place past the anchor cap: a folder
+     such as `/mnt/d/projects` stays creatable however many anchors the scanner
+     found. They lead, because they are where this operator keeps projects. */
+  const configured = normalizeSuggestionRoots(configuredProjectRoots(process.env, wslContext()));
+  const reserved = new Set([...configured, parent]);
   return normalizeSuggestionRoots([
-    ...normalizeSuggestionRoots(anchors).filter((anchor) => anchor !== parent).slice(0, SUGGESTION_ROOT_LIMIT - 2),
+    ...configured,
+    ...normalizeSuggestionRoots(anchors).filter((anchor) => !reserved.has(anchor)).slice(0, SUGGESTION_ROOT_LIMIT - 2),
     parent,
     homeRoot(),
   ]);
