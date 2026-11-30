@@ -126,7 +126,7 @@ test.each([{ retriedRows: [1] }, { retriedRows: [0, 1] }])(
   },
 );
 
-test.each([2, 3])("Bun object rows with a repeated formatted name count %i head failures", count => {
+test.each([2, 3])("Bun object rows with a repeated formatted name refuse changed failure rows", count => {
   const cases = (values: boolean[]) => `import { test, expect } from "bun:test";
 test.each(${JSON.stringify(values.map((ok, index) => ({ prompt: `design ${index}`, access: "read-write", sandbox: "full", ok })))})(
   "launches with an in-lane file for $access/$sandbox (%s)", ({ ok }) => expect(ok).toBe(true));`;
@@ -134,9 +134,11 @@ test.each(${JSON.stringify(values.map((ok, index) => ({ prompt: `design ${index}
   writeFileSync(path.join(f.dir, "example.test.ts"), cases([true, false, count === 2, false]));
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = cliAt(f, f.base);
-    expect(result.status, result.stdout + result.stderr).toBe(count - 2);
+    // The parameter source changed which same-named rows fail. Equal counts
+    // cannot establish that those are the same cases.
+    expect(result.status, result.stdout + result.stderr).toBe(1);
     expect(result.stdout).toContain("duplicate JUnit testcase identity: launches with an in-lane file for read-write/full (%s)");
-    expect(result.stdout).toContain(`${count - 2} new failures, 2 pre-existing failures`);
+    expect(result.stdout).toContain(`${count} new failures, 0 pre-existing failures`);
     expect(result.stdout).not.toContain("paired whole-file confirmation");
   }
 }, 30_000);
@@ -219,6 +221,18 @@ test("endpoint ready", () => expect(${JSON.stringify(b)}).toBe("ready"));`;
   const result = cliAt(f, f.base);
   expect(result.status, result.stdout + result.stderr).toBe(0);
   expect(result.stdout.match(/^PRE-EXISTING example.test.ts: endpoint ready/gm)).toHaveLength(2);
+});
+
+test("an appended comment preserves matching for distinct same-named registrations", () => {
+  const code = `import { test, expect } from "bun:test";
+test("same identity", () => expect(false).toBe(true));
+test("same identity", () => expect(true).toBe(false));`;
+  const f = fixture(code);
+  writeFileSync(path.join(f.dir, "example.test.ts"), `${code}\n// unrelated note\n`);
+  const result = cliAt(f, f.base);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("PRE-EXISTING example.test.ts: same identity");
+  expect(result.stdout).not.toContain("NEW example.test.ts: same identity");
 });
 
 test("newlines in a registered failure cannot create comparator verdict lines", () => {

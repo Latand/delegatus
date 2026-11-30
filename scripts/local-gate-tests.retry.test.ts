@@ -1,5 +1,5 @@
 import { cliAt, confirmFailures, expect, fixture, FLAKY_BUDGET_MS, FLAKY_RERUNS, path, readFileSync, root, scheduledFixture, scheduledSource, source, spawnSync, spyOn, test, type TestRun, type TestSite, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
-import { BudgetExhausted, comparatorEnding } from "./local-gate-tests";
+import { BudgetExhausted, comparatorEnding, compareTests, mergeFileRetry } from "./local-gate-tests";
 const assertion: TestSite = { file: "example.test.ts", suite: "", name: "target", kind: "test", occurrence: 0 };
 const run = (failures: TestSite[], passed: TestSite[] = []): TestRun =>
   ({ failures, passed, completed: [assertion.file], elapsedMs: 0 });
@@ -25,6 +25,39 @@ test("a mixed base confirmation with changed diagnostics stays blocking without 
   const result = await confirmFailures(run([matching], [assertion]), run([candidate]));
   expect(result.introduced).toEqual([candidate]);
   expect(result.preexisting).toEqual([]);
+});
+
+test.each([false, true] as const)("a newly ambiguous head name retains its initial unmatched failure through deadline=%s", async deadline => {
+  const failed: TestSite = { ...assertion, sourceLine: 9, registration: "shared" };
+  const namesake: TestSite = { ...failed, occurrence: 1 };
+  const base = run([], [failed]);
+  const head = run([failed]);
+  const error = await confirmFailures(base, head, side => {
+    if (side === "base" && deadline) throw new BudgetExhausted("baseline confirmation deadline");
+    return side === "base" ? base : run([failed], [namesake]);
+  }).catch(error => error);
+  if (deadline) {
+    const ending = comparatorEnding(error);
+    expect(ending.code).toBe(1);
+    expect(ending.line).toContain("NEW example.test.ts: target");
+    expect(ending.line).toContain("baseline confirmation deadline");
+  } else {
+    expect(error.introduced.some((site: TestSite) => site.name === failed.name)).toBeTrue();
+  }
+});
+
+test("a complete whole-file retry replaces the earlier duplicate inventory", () => {
+  const firstFailure = { ...assertion, occurrence: 1, registration: "same", sourceFingerprint: "table", sourceLine: 9 };
+  const firstPass = { ...assertion, occurrence: 0, registration: "same", sourceFingerprint: "table", sourceLine: 9 };
+  const retryFailure = { ...assertion, occurrence: 0, registration: "same", sourceFingerprint: "table", sourceLine: 9 };
+  const retryPass = { ...assertion, occurrence: 1, registration: "same", sourceFingerprint: "table", sourceLine: 9 };
+  const first = run([firstFailure], [firstPass]);
+  const retry = run([retryFailure], [retryPass]);
+  const head = retry;
+  const baseline = mergeFileRetry(first, retry);
+  const verdict = compareTests(baseline, head);
+  expect(verdict.introduced).toEqual([]);
+  expect(verdict.preexisting).toEqual([retryFailure]);
 });
 
 test.each(["base", "head", "both", "neither"] as const)("paired workers overlap and retain refusals when %s sides exhaust their budget", async budgetSide => {
