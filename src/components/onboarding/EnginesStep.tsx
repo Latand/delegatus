@@ -244,17 +244,17 @@ function MissingProgramRow({ program, words, install, platform, primary, stacked
   const job = install.job;
   const acts = install.mode === "button";
   const face = primary ? FILLED : BORDERED;
-  /* Install and Try again are short enough to stand beside "Not installed" and "Install failed" on a phone, whose list
-     keeps the sheet's width. In a window's narrow card, and for Cancel beside a step and its seconds, there is no room:
-     the action stands under the head, as every other row's does there. */
+  /* Install, Try again and Cancel are short enough to stand beside "Not installed", "Install failed" and a step with its
+     seconds on a phone, whose list keeps the sheet's width; where the line leaves no room for both, the action wraps under
+     the head. In a window's narrow card there is no room: the action stands under the head, as every other row's does there. */
   const under = stacked && !phone;
   if (job && phase === "installing") {
     /* An install that has ended is only being looked up: there is nothing left to cancel. */
     const cancel = acts && job.state === "running"
       ? <button type="button" data-onboarding-install-cancel={program} data-onboarding-row-action="" disabled={install.busy} onClick={install.cancel} className={`${BUTTON} ${BORDERED}`}>{t("onboarding.install.cancel")}</button> : null;
     return (
-      <ProgramRow program={program} kind="installing" words={installStateWords(job, "installing", t)} action={stacked ? null : cancel}>
-        {stacked && cancel ? <div>{cancel}</div> : null}
+      <ProgramRow program={program} kind="installing" words={installStateWords(job, "installing", t)} action={under ? null : cancel} wrap={phone}>
+        {under && cancel ? <div>{cancel}</div> : null}
         <InstallProgress job={job} />
       </ProgramRow>
     );
@@ -383,8 +383,8 @@ function AccountsRow({ state, cli, install, installer, now, platform, primary, l
     /* A Claude sign-in that failed says so under the row and offers its own Retry. */
     const failed = only !== null && phases[0] === "failed";
     if (only === null) {
-      /* A program with no account at all: a new account needs its name before the sign-in can start. */
-      action = adding ? null : <button type="button" data-onboarding-add-account={engine} data-onboarding-row-action="" disabled={busy} onClick={() => setAdding(true)} className={`${BUTTON} ${face}`}>{t("onboarding.engines.addAccount")}</button>;
+      /* A program with no account at all: the row offers "Sign in" (§3.2); a new account needs its name before the sign-in can start, so the press opens that form. */
+      action = adding ? null : <button type="button" data-onboarding-add-account={engine} data-onboarding-row-action="" disabled={busy} onClick={() => setAdding(true)} className={`${BUTTON} ${face}`}>{t("onboarding.engines.signIn")}</button>;
     } else if (!failed && accountSignInAvailable(engine, only)) {
       action = <button type="button" data-onboarding-sign-in={only.id} data-onboarding-row-action="" aria-label={t("mobile2.accounts.signInAria", { label: only.label })} disabled={busy} onClick={() => signIn.start(only)} className={`${BUTTON} ${face}`}>{t("onboarding.engines.signIn")}</button>;
     }

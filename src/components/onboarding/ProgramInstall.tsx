@@ -1,7 +1,7 @@
 "use client";
 
 import { Check, ChevronDown } from "lucide-react";
-import { useId, useState, type ReactNode } from "react";
+import { Fragment, useId, useState, type ReactNode } from "react";
 
 import { InstallCommand, useNarrowRows, type ProgramStateWords } from "@/components/onboarding/ProgramRowParts";
 import { INSTALL_SOURCES, INSTALL_STEPS, installFolderLabel, installSourceHost, type InstallFailure, type InstallJobView, type InstallOffer, type InstallProgram, type InstallStep } from "@/lib/agentInstall/sources";
@@ -80,6 +80,26 @@ function DetailsToggle({ open, controls, onToggle }: { open: boolean; controls: 
   );
 }
 
+/** An address or a folder inside Details. It breaks only after a slash, the way the install command does, so a file name
+    stays whole; a piece splits only when that piece alone is longer than the line (an inline-block is as wide as its
+    text up to the line, and breaks anywhere inside only past that). Words apart from a path keep their spaces. */
+function PathValue({ value }: { value: string }) {
+  return (
+    <code className="font-mono text-primary">
+      {value.split(/(\s+)/).map((word, wordIndex) => /^\s*$/.test(word) ? word : (
+        <Fragment key={wordIndex}>
+          {word.split(/(?<=\/)(?=[^/])/).map((piece, index) => (
+            <Fragment key={index}>
+              {index > 0 ? <wbr /> : null}
+              <span data-path-piece="" className="inline-block max-w-full [overflow-wrap:anywhere]">{piece}</span>
+            </Fragment>
+          ))}
+        </Fragment>
+      ))}
+    </code>
+  );
+}
+
 /** Details: the installer's address, the folder it installs into and the last lines of its own output. */
 function InstallDetails({ id, job }: { id: string; job: InstallJobView }) {
   const { t } = useLocale();
@@ -89,9 +109,9 @@ function InstallDetails({ id, job }: { id: string; job: InstallJobView }) {
     <div id={id} data-onboarding-install-details="" className="flex min-w-0 flex-col gap-1.5 rounded-[8px] bg-sunken p-2 text-ui text-secondary">
       <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-0.5">
         <dt>{t("onboarding.install.details.source")}</dt>
-        <dd className="min-w-0"><code className="[overflow-wrap:anywhere] font-mono text-primary">{details.source}</code></dd>
+        <dd className="min-w-0"><PathValue value={details.source} /></dd>
         <dt>{t("onboarding.install.details.folder")}</dt>
-        <dd className="min-w-0"><code className="[overflow-wrap:anywhere] font-mono text-primary">{details.folder}</code></dd>
+        <dd className="min-w-0"><PathValue value={details.folder} /></dd>
       </dl>
       {details.log.length ? (
         <pre aria-label={t("onboarding.install.details.log")} className="max-h-40 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-primary"><code>{details.log.join("\n")}</code></pre>
@@ -100,7 +120,9 @@ function InstallDetails({ id, job }: { id: string; job: InstallJobView }) {
   );
 }
 
-/** While an install runs: the three named steps, the current one marked, and a bar that claims no percentage. */
+/** While an install runs: the three named steps, the current one marked, and a bar that claims no percentage. A finished
+    step's part is the full tint, the current one's a lighter tint that pulses where motion is allowed (still lighter
+    where it is not), and a pending one's the empty track. */
 export function InstallProgress({ job }: { job: InstallJobView }) {
   const { t } = useLocale();
   const id = useId();
@@ -113,7 +135,7 @@ export function InstallProgress({ job }: { job: InstallJobView }) {
     <div data-onboarding-install-progress={job.program} className="flex min-w-0 flex-col gap-1.5">
       {/* Each step stands over its own part of the bar: in a third of the row where it is wide, and in a row of its own
           where it is narrow, so a label always stands over the part that belongs to it. */}
-      <ol className={`min-w-0 text-ui ${narrow ? "flex flex-col gap-2" : "grid grid-cols-3 gap-x-1"}`}>
+      <ol className={`min-w-0 text-ui ${narrow ? "flex flex-col gap-2" : "grid grid-cols-3 gap-x-4"}`}>
         {INSTALL_STEPS.map((step, index) => {
           const state = index < current ? "done" : index === current ? "current" : "todo";
           return (
@@ -122,7 +144,7 @@ export function InstallProgress({ job }: { job: InstallJobView }) {
                 <span aria-hidden className="inline-grid h-4 w-4 shrink-0 place-items-center tabular-nums">{state === "done" ? <Check className="h-3.5 w-3.5" /> : index + 1}</span>
                 <span data-install-step-label="" className="min-w-0 text-pretty">{t(`onboarding.install.step.${step}` as Key)}</span>
               </span>
-              <span aria-hidden data-install-step-bar="" className={`h-1 rounded-full ${state === "done" ? "bg-warning" : state === "current" ? "skeleton-pulse bg-warning motion-reduce:animate-none" : "bg-sunken"}`} />
+              <span aria-hidden data-install-step-bar="" className={`h-1 rounded-full ${state === "done" ? "bg-warning" : state === "current" ? "skeleton-pulse bg-warning/40" : "bg-sunken"}`} />
             </li>
           );
         })}

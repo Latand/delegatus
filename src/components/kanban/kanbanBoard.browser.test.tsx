@@ -47914,7 +47914,7 @@ describe("first-run guide: variant 1 on the real components", () => {
               "engines-signed-out": "onboarding.engines.signIn", "engines-no-cli": "onboarding.install.button", "accounts-signing-in": "accounts.claudeLogin.submit",
               "accounts-several": "onboarding.continue", "accounts-terminal": "onboarding.continue", "accounts-windows": null,
               /* Slice 3: the first program that can be installed holds the filled button; while an install runs, and where the host runs none, nobody does. */
-              "accounts-installing": null, "accounts-installed": "onboarding.engines.addAccount", "accounts-install-failed": "onboarding.install.retry",
+              "accounts-installing": null, "accounts-installed": "onboarding.engines.signIn", "accounts-install-failed": "onboarding.install.retry",
               "accounts-install-failed-more": "onboarding.install.retry", "accounts-install-failed-early": "onboarding.install.retry", "accounts-install-command": null, "accounts-install-unsupported": null,
               "welcome-found": "onboarding.welcome.continueWith", "welcome-signed-out": "onboarding.welcome.signIn", "welcome-nothing": "onboarding.welcome.chooseInstall",
             };
@@ -47944,6 +47944,29 @@ describe("first-run guide: variant 1 on the real components", () => {
                 start: flat(row.querySelector("[data-onboarding-install-start]")),
                 cancel: flat(row.querySelector("[data-onboarding-install-cancel]")),
                 steps: [...row.querySelectorAll("[data-install-step]")].map((step) => `${flat(step)}=${step.getAttribute("data-install-step-state")}`),
+                /* The paint of each step's part of the bar as the page draws it (reduced motion is on in these frames), so
+                   done, current and pending are told apart by what is still, and the empty room between one step's last
+                   word and the next step's first mark in the same line. */
+                bars: [...row.querySelectorAll("[data-install-step]")].map((step) => { const bar = step.querySelector("[data-install-step-bar]"); return bar ? `${getComputedStyle(bar).backgroundColor}/${getComputedStyle(bar).animationName}` : ""; }),
+                labelGap: (() => {
+                  const steps = [...row.querySelectorAll<HTMLElement>("[data-install-step]")];
+                  const gaps: number[] = [];
+                  steps.forEach((step, at) => {
+                    const next = steps[at + 1];
+                    const label = step.querySelector("[data-install-step-label]");
+                    if (!next || !label || Math.abs(next.getBoundingClientRect().top - step.getBoundingClientRect().top) > 2) return;
+                    const range = document.createRange();
+                    range.selectNodeContents(label);
+                    const right = Math.max(...[...range.getClientRects()].filter((box) => box.width > 0.5).map((box) => box.right));
+                    gaps.push(Math.round((next.getBoundingClientRect().left - right) * 10) / 10);
+                  });
+                  return gaps.length ? Math.min(...gaps) : null;
+                })(),
+                /* Cancel stands beside the state line, on its line, where it fits. */
+                cancelBeside: (() => {
+                  const cancel = row.querySelector("[data-onboarding-install-cancel]")?.getBoundingClientRect(), state = row.querySelector("[data-onboarding-engine-header]")?.getBoundingClientRect();
+                  return cancel && state ? cancel.left >= state.right - 0.5 && cancel.top < state.bottom && cancel.bottom > state.top : null;
+                })(),
                 /* Each step's label stands inside its own part of the bar: its text's left edge lies between that segment's edges. */
                 stepsOutside: [...row.querySelectorAll("[data-install-step]")].filter((step) => {
                   const bar = step.querySelector("[data-install-step-bar]")?.getBoundingClientRect();
@@ -48002,6 +48025,9 @@ describe("first-run guide: variant 1 on the real components", () => {
                 const owed = [`${say("onboarding.install.step.download")}=done`, `${say("onboarding.install.step.install")}=current`, `${say("onboarding.install.step.check")}=todo`];
                 if (row.steps.map((step) => step.replace(/^\d\s*/, "")).join("|") !== owed.join("|")) failures.push(`${where} lists its steps as ${row.steps.join(" | ")}`);
                 if (row.cancel !== say("onboarding.install.cancel") || row.start) failures.push(`${where} holds «${row.cancel || row.start}» where Cancel is owed`);
+                if (new Set(row.bars.map((bar) => bar.split("/")[0])).size !== 3) failures.push(`${where}: done, current and pending look alike in the bar: ${row.bars.join(" | ")}`);
+                if (row.labelGap !== null && row.labelGap < 8) failures.push(`${where}: a step's label ends ${row.labelGap}px from the next step`);
+                if (phone && row.cancelBeside !== true) failures.push(`${where}: on a phone Cancel is not beside the state line`);
                 if (row.stepsOutside.length) failures.push(`${where}: the labels of ${row.stepsOutside.join(", ")} do not stand inside their own part of the bar`);
                 if (row.details !== 1) failures.push(`${where} holds ${row.details} Details controls`);
               } else if (spec.token === "accounts-install-unsupported") {
@@ -48201,7 +48227,9 @@ describe("first-run guide: variant 1 on the real components", () => {
                       const walker = document.createTreeWalker(holder, NodeFilter.SHOW_TEXT);
                       while (walker.nextNode()) {
                         const text = walker.currentNode as Text;
-                        for (const found of text.data.matchAll(/\S+/g)) {
+                        /* A value breaks only after a slash, so each piece between slashes is measured on its own: a file
+                           name that splits across lines though it fits one line is a split word too. */
+                        for (const found of text.data.matchAll(holder.tagName === "DD" ? /[^\s/]+\/*|\/+/g : /\S+/g)) {
                           const range = document.createRange();
                           range.setStart(text, found.index!);
                           range.setEnd(text, found.index! + found[0].length);

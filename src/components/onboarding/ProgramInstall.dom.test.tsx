@@ -170,6 +170,8 @@ test("a press starts one install by the program's name alone, and the row follow
   const details = claude().querySelector("[data-onboarding-install-details]")!;
   expect(toggle.getAttribute("aria-controls")).toBe(details.id);
   expect(Array.from(details.querySelectorAll("dt, dd")).map(said)).toEqual(["From", "https://claude.ai/install.sh", "Into", "~/.local/bin"]);
+  /* From and Into break only after a slash: a file name is one piece. */
+  expect(Array.from(details.querySelectorAll("dd")).map((value) => Array.from(value.querySelectorAll("[data-path-piece]")).map((piece) => piece.textContent))).toEqual([["https://", "claude.ai/", "install.sh"], ["~/", ".local/", "bin"]]);
   expect(said(details.querySelector("pre"))).toBe("Downloading Claude Code 2.1.332\nInstalling into ~/.local/bin");
 
   /* It ends well: the same reads "Check again" makes follow once, and until they answer the row stays on its last step with nothing to cancel. */
