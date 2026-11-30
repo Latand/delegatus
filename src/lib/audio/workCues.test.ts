@@ -102,7 +102,7 @@ describe("S6 and S7 read the needs-you queue (§4.1)", () => {
 
   test("a lane that parks a second time earns a new identity, and S6 sounds again after the obligation memory", () => {
     const events: EventStartRequest[] = [];
-    const transport: CueTransport = { startTyping: () => null, startEvent: (request) => (events.push(request), { cut: () => undefined }) };
+    const transport: CueTransport = { startTyping: () => null, startEvent: (request) => (events.push(request), { cut: () => undefined }), startTones: () => true };
     const timers = createFakeTimers(NOW);
     const cues = createCuePlayer({
       transport,

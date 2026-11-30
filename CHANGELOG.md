@@ -182,17 +182,20 @@ list them and this section does.
   conversation-host API as the other engines ([#4400]). Board cards, scanner
   discovery, the feed and transcript reader, the timeline and search understand
   its sessions ([#4403]). A "quota reached" answer becomes a five-hour limit
-  window that shows in the limits footer and in the `account_limits` tool. Before
-  the message is stored, email addresses, Google access tokens and API keys
-  (`ya29.…`, `AIza…`), the word "Bearer" and home paths (`/home/…`, `/Users/…`,
-  `C:\Users\…`) are replaced in two steps. The ACP host first replaces an
-  email, a `ya29.…` or `AIza…` token and "Bearer" followed by whitespace and a
-  value, and cuts the error to 500 characters. The quota parser then replaces
-  any email, token pattern or home path still present and the bare word
-  "Bearer", and caps the stored message. A bearer value that does not directly
-  follow "Bearer" and whitespace (after a colon, for instance), the tail of a
-  value past its first character outside letters, digits, `.`, `_` and `-`, and
-  other credential formats can survive ([#4407]). The engine has
+  window that shows in the limits footer and in the `account_limits` tool. The
+  persisted quota record passes through two redaction steps before it is stored,
+  covering email addresses, Google access tokens and API keys (`ya29.…`,
+  `AIza…`), the word "Bearer" and home paths (`/home/…`, `/Users/…`,
+  `C:\Users\…`). The ACP host first replaces an email, a `ya29.…` or `AIza…`
+  token and "Bearer" followed by whitespace and a value, and cuts the error to
+  500 characters. The quota parser then replaces any email, token pattern or home
+  path still present and the bare word "Bearer", and caps the stored message.
+  An explicit quota rejection received before the prompt was accepted also
+  writes an `antigravity.delivery_failed` item whose reason carries only the
+  host's first-pass message, without the second pass. A bearer value that does
+  not directly follow "Bearer" and whitespace (after a colon, for instance), the
+  tail of a value past its first character outside letters, digits, `.`, `_` and
+  `-`, and other credential formats can survive in either place ([#4407]). The engine has
   its own periodic-table "Ne" mark with a glow while it works ([#4420]). In the
   agent mapping table the three engines fit one row as icon segments, and every
   engine that is not ready offers a sign-in or install card; for Antigravity,
@@ -228,9 +231,11 @@ list them and this section does.
   `.docx`) under the existing safety checks ([#3585]). `telegram_bot_reactions`
   lists the reactions a chat allows and `telegram_bot_set_reaction` sets one on
   a message, under the seat grant and the chat allowlist ([#4429]).
-- **The quota burndown chart opens for every Claude and Codex account listed
+- **The quota burndown chart opens for the Claude and Codex accounts listed
   in the limits footer.** Inactive lines in the footer get the same chart button
-  as the active line. The chart has a weekly and a session tab: observed
+  as the active line. While an account handoff is in progress, a newly active
+  account whose limits reading has not yet been matched to its identity shows no
+  chart trigger until the match arrives. The chart has a weekly and a session tab: observed
   stretches are solid, and gaps, a late first sample, a stale last reading and an
   unobserved window are dashed, with a readout that says the share is estimated.
   When the plan reports no weekly or no session limit, the panel explains that
@@ -241,9 +246,11 @@ list them and this section does.
   transcripts.
   Copilot and Antigravity have no burndown chart. On the phone, the Accounts
   panel opens the chart from the row of a Claude or Codex account, including a
-  non-active one, through its window lines, or through its "no data yet" or
-  "checked" line when the account is signed in and has no reading. A signed-out
-  account has no quota to chart and its row offers no chart press ([#4469]).
+  non-active one, by pressing its window lines. A signed-out row that still
+  keeps a quota window offers the same press. A row with no window has no press
+  until it is expanded; an expanded row of a signed-in account then shows a
+  "No data yet" button that opens the chart. A signed-out row with no window
+  offers no chart press ([#4469]).
 - **Disk pressure starts a cleanup pass.** On a disk warning or critical
   reading, or below `LLV_CLEANER_FREE_GB` (150 GB by default), the serving
   Viewer starts a guarded cleanup pass. A lease serializes passes across
@@ -309,9 +316,11 @@ list them and this section does.
 - **The board header's Timeline button joins its neighbours** as the last segment
   of the panel group instead of a separate box ([#4374]).
 - **Seat messages and the seat tick.** The selector `here` always selects
-  this installation, even when a linked machine is also labelled Here, and a
-  linked machine is addressed by its install ID. Any other label that matches
-  both this machine and a linked one, or several linked ones, is refused with
+  this installation, even when a linked machine is also labelled Here; such a
+  peer is addressed by its full install ID. A linked machine is otherwise
+  addressed by its label or an install-ID prefix whenever that name is
+  unambiguous, or by its full install ID. Any other label that matches both
+  this machine and a linked one, or several linked ones, is refused with
   `machine_ambiguous` and the candidate install IDs. Local delivery also takes
   "this machine", this machine's own label or its install ID when no linked
   machine answers to the same name ([#4178]).

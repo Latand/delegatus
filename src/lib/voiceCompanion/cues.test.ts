@@ -1,119 +1,98 @@
 import { expect, test } from "bun:test";
-import { configureAudioPrefsStorage, CUES_ENABLED_KEY } from "@/lib/audio/prefs";
-import { createBrowserCues, CUE_CLOSE_MS, CUE_PEAK_GAIN, CUE_TONES, TIMER_CUE_TONES } from "./cues";
+import type { CallTonesRequest } from "@/lib/audio/cuePlayer";
+import { createWebAudioTransports, synthCueEngine, type AudioContextLike } from "@/lib/audio/webAudioTransport";
+import { callTones, createBrowserCues, CUE_ATTACK_SECONDS, CUE_GAP_SECONDS, CUE_PEAK_GAIN, CUE_TONE_SECONDS, CUE_TONES, GIVE_UP_CUE_TONES, TICK_CUE_TONES, TICK_PEAK_GAIN, TIMER_CUE_TONES } from "./cues";
+
+/** What the cues asked the shared transport to play, in order. */
+function recorded() {
+  const played: CallTonesRequest[] = [];
+  let prepared = 0;
+  const cues = createBrowserCues((request) => { played.push(request); }, () => { prepared += 1; });
+  return { cues, played, prepared: () => prepared };
+}
+
+test("the connect, disconnect, timer, tick and give-up tones keep the frequencies, peak gain and envelope they have always had", () => {
+  const { cues, played } = recorded();
+  cues.connect();
+  cues.disconnect();
+  cues.timer();
+  cues.tick?.();
+  cues.giveUp?.();
+  /* Literal values: moving the cues onto the shared transport changes none of them. */
+  const envelope = { toneSeconds: 0.07, gapSeconds: 0.02, attackSeconds: 0.008 };
+  expect(played).toEqual([
+    { frequencies: [660, 990], peak: 0.05, ...envelope },
+    { frequencies: [990, 660], peak: 0.05, ...envelope },
+    { frequencies: [880, 1108, 1319], peak: 0.05, ...envelope },
+    { frequencies: [660], peak: 0.012, ...envelope },
+    { frequencies: [990, 825, 660], peak: 0.05, ...envelope },
+  ]);
+  expect([CUE_TONES.low, CUE_TONES.high, ...TIMER_CUE_TONES, ...TICK_CUE_TONES, ...GIVE_UP_CUE_TONES]).toEqual([660, 990, 880, 1108, 1319, 660, 990, 825, 660]);
+  expect([CUE_PEAK_GAIN, TICK_PEAK_GAIN, CUE_TONE_SECONDS, CUE_GAP_SECONDS, CUE_ATTACK_SECONDS]).toEqual([0.05, 0.012, 0.07, 0.02, 0.008]);
+});
+
+test("the connect and disconnect tones are two quiet notes under 250 ms, the timer three rising under 300 ms, the tick softer than every other cue", () => {
+  const span = (request: CallTonesRequest) => request.frequencies.length * (request.toneSeconds + request.gapSeconds) - request.gapSeconds;
+  expect(span(callTones([CUE_TONES.low, CUE_TONES.high]))).toBeLessThan(0.25);
+  expect(span(callTones(TIMER_CUE_TONES))).toBeLessThan(0.3);
+  expect(span(callTones(GIVE_UP_CUE_TONES))).toBeLessThan(0.3);
+  expect([...TIMER_CUE_TONES].sort((a, b) => a - b)).toEqual([...TIMER_CUE_TONES]);
+  expect(TICK_PEAK_GAIN).toBeLessThan(CUE_PEAK_GAIN);
+  expect(CUE_PEAK_GAIN).toBeLessThanOrEqual(0.05);
+});
+
+test("preparing on the Talk tap wakes the shared graph, and disposing owns and closes nothing", () => {
+  const { cues, prepared } = recorded();
+  cues.prepare();
+  expect(prepared()).toBe(1);
+  expect(() => { cues.dispose(); cues.connect(); }).not.toThrow();
+});
+
+test("a cue is best effort: a transport that refuses or throws is silence, never an error", () => {
+  const refusing = createBrowserCues(() => { throw new Error("NotAllowedError"); }, () => { throw new Error("locked"); });
+  expect(() => { refusing.prepare(); refusing.connect(); refusing.disconnect(); refusing.timer(); refusing.tick?.(); refusing.giveUp?.(); refusing.dispose(); }).not.toThrow();
+});
 
 /** A recording AudioContext: every oscillator, its frequency and schedule, and every gain value ever set. */
-function fakeAudio() {
-  const log = { contexts: 0, closed: 0, resumed: 0, oscillators: [] as Array<{ type: string; hz: number; start: number | null; stop: number | null }>, gains: [] as number[], gainNodes: 0, connections: 0 };
-  class Param { setValueAtTime(value: number) { log.gains.push(value); } linearRampToValueAtTime(value: number) { log.gains.push(value); } exponentialRampToValueAtTime(value: number) { log.gains.push(value); } }
-  class Context {
-    currentTime = 10; state = "running"; destination = {};
-    constructor() { log.contexts += 1; }
-    async resume() { log.resumed += 1; }
-    async close() { log.closed += 1; this.state = "closed"; }
-    createGain() { log.gainNodes += 1; return { gain: new Param(), connect() { log.connections += 1; } }; }
+function fakeGraph() {
+  const log = { oscillators: [] as Array<{ type: string; hz: number; start: number | null; stop: number | null }>, gains: [] as number[], destinationConnections: 0 };
+  const context = {
+    state: "running", currentTime: 10, destination: { id: "out" },
+    resume: async () => undefined,
+    createGain() {
+      const param = {
+        setValueAtTime(value: number) { log.gains.push(value); },
+        linearRampToValueAtTime(value: number) { log.gains.push(value); },
+        exponentialRampToValueAtTime(value: number) { log.gains.push(value); },
+      };
+      return { gain: param, connect(target: unknown) { if (target === context.destination) log.destinationConnections += 1; } };
+    },
     createOscillator() {
       const row = { type: "", hz: 0, start: null as number | null, stop: null as number | null };
       log.oscillators.push(row);
       return {
-        set type(value: string) { row.type = value; }, frequency: { set value(hz: number) { row.hz = hz; }, setValueAtTime(hz: number) { row.hz = hz; } },
-        connect() { log.connections += 1; }, start(at: number) { row.start = at; }, stop(at: number) { row.stop = at; },
+        set type(value: string) { row.type = value; },
+        frequency: { set value(hz: number) { row.hz = hz; } },
+        connect() { /* into the tone gain */ }, start(at: number) { row.start = at; }, stop(at: number) { row.stop = at; },
       };
-    }
-  }
-  return { log, factory: () => new Context() as unknown as AudioContext };
+    },
+  };
+  return { log, context: context as unknown as AudioContextLike };
 }
 
-test("the connect cue is two quiet rising tones and the disconnect cue the same two falling, each under 250 ms, with nothing fetched or decoded", async () => {
+test("on the shared transport a cue is sine oscillators through one gain to the destination, scheduled from now, with no fetch", () => {
   const fetches: unknown[] = [];
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: unknown) => { fetches.push(input); return new Response(""); }) as typeof fetch;
-  try {
-    const audio = fakeAudio();
-    const cues = createBrowserCues(audio.factory);
-    cues.prepare();
-    cues.connect();
-    expect(audio.log.oscillators.map((row) => [row.type, row.hz])).toEqual([["sine", CUE_TONES.low], ["sine", CUE_TONES.high]]);
-    cues.disconnect();
-    expect(audio.log.oscillators.slice(2).map((row) => row.hz)).toEqual([CUE_TONES.high, CUE_TONES.low]);
-    for (const first of [0, 2]) {
-      const [a, b] = audio.log.oscillators.slice(first, first + 2);
-      expect(a!.start).not.toBeNull();
-      expect(b!.stop! - a!.start!).toBeLessThan(0.25);
-    }
-    expect(Math.max(...audio.log.gains)).toBeLessThanOrEqual(CUE_PEAK_GAIN);
-    expect(CUE_PEAK_GAIN).toBeLessThanOrEqual(0.05);
-    expect(fetches).toEqual([]);
-    /* One context for the whole session, created on prepare and closed on dispose. */
-    expect(audio.log.contexts).toBe(1);
-    cues.dispose();
-    /* A cue that sounds as the page leaves is not cut off. */
-    expect(audio.log.closed).toBe(0);
-    await new Promise((resolve) => setTimeout(resolve, CUE_CLOSE_MS + 50));
-    expect(audio.log.closed).toBe(1);
-  } finally { globalThis.fetch = realFetch; }
-});
-
-test("the timer cue is three quiet rising tones, unlike connect and disconnect, and the sound switch governs it", () => {
-  let enabled = false;
-  const audio = fakeAudio();
-  const cues = createBrowserCues(audio.factory, () => enabled);
-  cues.timer();
-  expect(audio.log.oscillators).toEqual([]);
-  enabled = true;
-  cues.timer();
-  expect(audio.log.oscillators.map((row) => row.hz)).toEqual([...TIMER_CUE_TONES]);
-  expect([...TIMER_CUE_TONES].sort((a, b) => a - b)).toEqual([...TIMER_CUE_TONES]);
-  expect(Math.max(...audio.log.gains)).toBeLessThanOrEqual(CUE_PEAK_GAIN);
-  expect(audio.log.oscillators.at(-1)!.stop! - audio.log.oscillators[0]!.start!).toBeLessThan(0.3);
-});
-
-test("the header sound switch governs the cues: muted plays nothing, and unmuting mid-session brings them back", () => {
-  let enabled = false;
-  const audio = fakeAudio();
-  const cues = createBrowserCues(audio.factory, () => enabled);
-  cues.prepare();
+  const graph = fakeGraph();
+  const transports = createWebAudioTransports(() => graph.context, (async (input: unknown) => { fetches.push(input); return new Response(""); }) as typeof fetch, undefined, synthCueEngine());
+  const cues = createBrowserCues((request) => transports.cues.startTones(request));
   cues.connect();
-  cues.disconnect();
-  expect(audio.log.oscillators).toEqual([]);
-  enabled = true;
-  cues.connect();
-  expect(audio.log.oscillators.map((row) => row.hz)).toEqual([CUE_TONES.low, CUE_TONES.high]);
-});
-
-test("retry ticks are softer than the call cues; give-up falls in three tones under 300ms, under the same switch", () => {
-  let enabled = false; const audio = fakeAudio(); const cues = createBrowserCues(audio.factory, () => enabled);
-  cues.tick?.(); cues.giveUp?.(); expect(audio.log.oscillators).toEqual([]);
-  enabled = true; cues.tick?.(); expect(audio.log.oscillators).toHaveLength(1);
-  expect(Math.max(...audio.log.gains)).toBeLessThan(CUE_PEAK_GAIN);
-  cues.giveUp?.(); const notes = audio.log.oscillators.slice(1);
-  expect(notes.map(row => row.hz)).toEqual([990, 825, 660]); expect(notes.at(-1)!.stop! - notes[0].start!).toBeLessThan(0.3);
-  expect(audio.log.contexts).toBe(1);
-});
-
-test("with no switch handed over, the cues read the device's own sound preference", () => {
-  const stored = new Map<string, string>([[CUES_ENABLED_KEY, "off"]]);
-  configureAudioPrefsStorage({ getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => { stored.set(key, value); } });
-  try {
-    const audio = fakeAudio();
-    const cues = createBrowserCues(audio.factory);
-    cues.connect();
-    expect(audio.log.oscillators).toEqual([]);
-    stored.set(CUES_ENABLED_KEY, "on");
-    cues.connect();
-    expect(audio.log.oscillators).toHaveLength(2);
-  } finally { configureAudioPrefsStorage(undefined); }
-});
-
-test("a cue is best effort: a browser with no audio, or one that refuses, plays nothing and throws nothing", () => {
-  const refusing = createBrowserCues(() => { throw new Error("NotAllowedError"); });
-  expect(() => { refusing.prepare(); refusing.connect(); refusing.disconnect(); refusing.dispose(); }).not.toThrow();
-  const audio = fakeAudio();
-  const cues = createBrowserCues(audio.factory);
-  /* A cue without a prepare (the context closed since) opens its own. */
-  cues.connect();
-  expect(audio.log.oscillators).toHaveLength(2);
-  cues.dispose();
-  cues.disconnect();
-  expect(audio.log.contexts).toBe(2);
+  expect(graph.log.oscillators.map((row) => [row.type, row.hz])).toEqual([["sine", 660], ["sine", 990]]);
+  expect(graph.log.destinationConnections).toBe(1);
+  expect(graph.log.oscillators.map((row) => row.start)).toEqual([10, 10.09]);
+  expect(Math.max(...graph.log.gains)).toBe(CUE_PEAK_GAIN);
+  graph.log.oscillators.length = 0;
+  graph.log.gains.length = 0;
+  cues.tick?.();
+  expect(Math.max(...graph.log.gains)).toBe(TICK_PEAK_GAIN);
+  expect(fetches).toEqual([]);
 });

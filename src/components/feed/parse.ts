@@ -3618,7 +3618,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     }
     finalizePendingCodexUsers();
     if (obj.type === "session_meta") {
-      return addNote(`${tr("render.codexSessionCreated")} · ${textPart(p.model)} · ${textPart(p.cwd)}`);
+      return addNote([tr("render.codexSessionCreated"), textPart(p.model), textPart(p.cwd)].filter(Boolean).join(" · "));
     }
     if (obj.type === "compacted") {
       ledger.contaminate();
