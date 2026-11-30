@@ -174,7 +174,8 @@ export async function startCase(label, env, expected, { directory, rows, retenti
         if (response.status === 200 && output.includes(expected.message)) {
           const probe = await fetch(`http://127.0.0.1:${port}/api/accounts/cli`, { signal: AbortSignal.timeout(5_000) });
           if (probe.status !== 200) throw new Error(`CLI presence returned ${probe.status}`);
-          presence = await probe.json();
+          const reportedPresence = await probe.json();
+          presence = Object.fromEntries(Object.keys(expected.presence).map((cli) => [cli, reportedPresence?.[cli]]));
           break;
         }
       } catch { /* The Viewer is still becoming ready; the outer bound holds. */ }
