@@ -443,6 +443,10 @@ Only edit 6 overlaps.
 | This lane merges before PR #4631 | PR #4631 | The seat hands that lane the same change before its next review. |
 | PR #4631 closes unmerged | Neither | Nothing. |
 
+PR #4631 merged first. This lane takes the hover change and records the
+slowest placement alongside the 50 ms target in the browser test output and
+`hover-readings.json`.
+
 ## 8. Deferred — not currently justified
 
 - **The seat mandate brief bullet (§4.5).**
