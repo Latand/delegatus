@@ -664,6 +664,24 @@ describe("resource observation", () => {
     expect(parsePersistedResourceObservation(serialize({ ...preAntigravityMetrics, stuckByEngine: { codex: null } }))).toBeNull();
   });
 
+  test("a durable observation carries the load average, and a half-written pair is rejected", () => {
+    const message = JSON.parse(EMPTY_WORKER_MESSAGE);
+    const base = { ramTotal: 10, ramAvailable: 5, swapTotal: 0, swapUsed: 0, capturedAt: "2100-01-02T12:00:00.000Z" };
+    const serialize = (system: unknown) => JSON.stringify({ version: 1, observation: {
+      generation: 1, startedAt: 1, completedAt: 2, collectorId: "worker:fixture",
+      value: { payload: { ...message.payload, system }, diagnostic: message.diagnostic, hostCount: 0, treeCount: 0, targets: [] },
+    } });
+    const system = (raw: unknown) => parsePersistedResourceObservation(serialize(raw))?.value.payload.system;
+    expect(system({ ...base, loadAverage: 5.8, cpuCores: 24 })).toEqual({ ...base, loadAverage: 5.8, cpuCores: 24 });
+    /* Payloads written before the load average existed still load. */
+    expect(system(base)).toEqual(base);
+    expect(parsePersistedResourceObservation(serialize({ ...base, loadAverage: 5.8 }))).toBeNull();
+    expect(parsePersistedResourceObservation(serialize({ ...base, cpuCores: 24 }))).toBeNull();
+    expect(parsePersistedResourceObservation(serialize({ ...base, loadAverage: -1, cpuCores: 24 }))).toBeNull();
+    expect(parsePersistedResourceObservation(serialize({ ...base, loadAverage: 1, cpuCores: 0 }))).toBeNull();
+    expect(parsePersistedResourceObservation(serialize({ ...base, loadAverage: 1, cpuCores: 2.5 }))).toBeNull();
+  });
+
   test("resource observation writes retain the rollback-compatible metrics shape", () => {
     const metrics = { ...emptyAgentStateMetrics(), stuckByEngine: { codex: 1, claude: 0, copilot: 0, antigravity: 4 } };
     const diagnostic = { fresh: true, status: "complete" as const, durationMs: 0, phases: {
@@ -891,6 +909,9 @@ describe("resource observation", () => {
     expect(scans).toBe(1);
     expect(processTableReads).toBe(1);
     expect(hostFresh).toBeTrue();
+    /* The load average rides on the memory stamp of the same poll. */
+    if (process.platform === "win32") expect(payload.system).not.toHaveProperty("loadAverage");
+    else expect(payload.system).toMatchObject({ loadAverage: expect.any(Number), cpuCores: expect.any(Number) });
     expect(payload.sessions).toMatchObject([{
       target: STRUCTURED_TARGET,
       panePid: 100,
@@ -934,6 +955,10 @@ describe("resource observation", () => {
     };
 
     expect(parseResourcesFixture(JSON.stringify(fixture))).toEqual(fixture);
+    const withLoad = { ...fixture, system: { ...fixture.system, loadAverage: 5.8, cpuCores: 24 } };
+    expect(parseResourcesFixture(JSON.stringify(withLoad))).toEqual(withLoad);
+    expect(() => parseResourcesFixture(JSON.stringify({ ...fixture, system: { ...fixture.system, loadAverage: 5.8 } }))).toThrow("invalid resources fixture");
+    expect(() => parseResourcesFixture(JSON.stringify({ ...fixture, system: { ...fixture.system, loadAverage: -1, cpuCores: 24 } }))).toThrow("invalid resources fixture");
     expect(() => parseResourcesFixture('{"system":{"ramTotal":-1},"sessions":[]}')).toThrow("invalid resources fixture");
   });
 

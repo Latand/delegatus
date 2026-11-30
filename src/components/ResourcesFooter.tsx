@@ -34,6 +34,13 @@ function swapColor(usedPercent: number): string {
   return "var(--color-muted)";
 }
 
+/** Load average against the core count: amber from 70% of the cores busy, red once the run queue exceeds them. */
+function cpuColor(loadPercent: number): string {
+  if (loadPercent >= 100) return "var(--color-danger)";
+  if (loadPercent >= 70) return "var(--color-warning)";
+  return "var(--color-muted)";
+}
+
 function MemoryRow({ label, usedPercent, color, note }: { label: string; usedPercent: number; color: string; note: string }) {
   const width = Math.max(1.5, Math.min(100, usedPercent));
   return (
@@ -111,7 +118,7 @@ export function stickySnap(prev: ResourcesSnap | null, next: ResourcesPayload, a
   };
 }
 
-/** Rail block above LimitsFooter: RAM/swap pressure bars; clicking it opens
+/** Rail block above LimitsFooter: RAM, CPU load and swap pressure bars; clicking it opens
     the per-session cleanup list. */
 export function ResourcesFooter({ density = "full" }: { density?: RailFooterDensity } = {}) {
   const { t } = useLocale();
@@ -192,6 +199,9 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
   const ramUsedPct = system ? (100 * ramUsed) / system.ramTotal : 0;
   const ramAvailPct = system ? (100 * system.ramAvailable) / system.ramTotal : 100;
   const swapUsedPct = system && system.swapTotal > 0 ? (100 * system.swapUsed) / system.swapTotal : 0;
+  const hasLoad = system?.loadAverage !== undefined && system.cpuCores !== undefined && system.cpuCores > 0;
+  const loadPct = hasLoad ? (100 * system.loadAverage!) / system.cpuCores! : 0;
+  const loadValues = hasLoad ? { load: system.loadAverage!.toFixed(1), cores: system.cpuCores! } : null;
   /* RAM and swap are each stated once, here: used of the total, with a bar of that share. */
   const usedOf = (used: number, total: number) => t("resources.usedOfTotal", { used: fmtBytes(used), total: fmtBytes(total) });
   const usedOfInWords = (used: number, total: number) => t("resources.usedOfTotalInWords", { used: fmtBytes(used), total: fmtBytes(total) });
@@ -206,6 +216,7 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
       : null;
   const reading = [
     system ? `${t("resources.ram")} ${usedOfInWords(ramUsed, system.ramTotal)}` : t("resources.title"),
+    loadValues ? `${t("resources.cpu")} ${t("resources.cpuLoad", loadValues)}` : null,
     system && system.swapTotal > 0 ? `${t("resources.swap")} ${usedOfInWords(system.swapUsed, system.swapTotal)}` : null,
     system && viewer ? `${t("resources.viewer")} ${viewerAmount(viewer, t)}` : null,
     system ? t("resources.captured", { age: fmtAge(Date.parse(system.capturedAt) / 1000) }) : null,
@@ -240,6 +251,7 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
           {system ? (
             <>
               <MeterLine label={<>{t("resources.ram")}{staleDot}</>} value={usedOf(ramUsed, system.ramTotal)} percent={ramUsedPct} color={ramColor(ramAvailPct)} />
+              {loadValues ? <MeterLine label={t("resources.cpu")} value={t("resources.cpuLoad", loadValues)} percent={loadPct} color={cpuColor(loadPct)} /> : null}
               {system.swapTotal > 0 ? <MeterLine label={t("resources.swap")} value={usedOf(system.swapUsed, system.swapTotal)} percent={swapUsedPct} color={swapColor(swapUsedPct)} /> : null}
               {/* Behind "All windows": what Delegatus itself holds, and how old the reading is. */}
               {density === "detail" && viewer ? <span className="block" data-testid="resources-viewer-line" title={t("resources.viewerHint")}><MeterLine label={t("resources.viewer")} value={viewerAmount(viewer, t)} percent={null} color="var(--color-muted)" bar={false} /></span> : null}
@@ -285,6 +297,14 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
               color={ramColor(ramAvailPct)}
               note={usedOfInWords(ramUsed, system.ramTotal)}
             />
+            {loadValues ? (
+              <MemoryRow
+                label={t("resources.cpu")}
+                usedPercent={loadPct}
+                color={cpuColor(loadPct)}
+                note={t("resources.cpuLoad", loadValues)}
+              />
+            ) : null}
             {system.swapTotal > 0 ? (
               <MemoryRow
                 label={t("resources.swap")}
