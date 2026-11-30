@@ -323,7 +323,7 @@ for (const scenario of [
       answer: { max_chars: 1000, progress: "none" },
       input: { ...contextRequest.input, respond_to: "owner-message", request_text: scenario.text,
         requester: { ...contextRequest.input.requester, is_owner: true },
-        tools: [], documents: [], short_term_memory: "Unrelated retained material",
+        documents: [], short_term_memory: "Unrelated retained material",
         tools: contextRequest.input.tools.filter(tool => tool.mode === "handoff"),
         conversation: [
           { ...original, id: "unrelated", text: "Unrelated guest message", reply_to: null },

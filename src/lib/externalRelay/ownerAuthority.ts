@@ -104,7 +104,8 @@ export function ownerRelayHandoffOutcome(relayId: string, targetId: string, requ
 }
 
 /** Persist the actual Viewer handoff result on the live owner request. */
-export async function recordOwnerRelayHandoffOutcome(conversationId: string, outcome: NonNullable<RunRecord["ownerTurn"]>["handoffOutcome"]): Promise<boolean> {
+export async function recordOwnerRelayHandoffOutcome(conversationId: string,
+  outcome: NonNullable<NonNullable<RunRecord["ownerTurn"]>["handoffOutcome"]>): Promise<boolean> {
   const live = liveOwnerRelayRun(conversationId);
   if (!live?.ownerTurn || live.ownerTurn.entry?.tier !== "owner" || !live.ownerIdentity) return false;
   let recorded = false;
