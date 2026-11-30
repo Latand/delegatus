@@ -439,6 +439,9 @@ function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstr
     case "idempotency_conflict":
       return reply("Запит не передано: ключ передачі вже прив'язаний до іншого повідомлення. Надішліть запит повторно з новим ключем.",
         "Handoff failed because its delivery key is already bound to a different message. Retry the request with a new delivery key.");
+    case "orchestrator_relay_refused":
+      return reply("Запит не передано: передавати його може лише призначений оркестратор цього проєкту. Відкрийте чат оркестратора проєкту й надішліть запит туди.",
+        "Handoff failed: only the project's designated orchestrator can relay this request. Open that project's orchestrator chat and send the request there.");
     default:
       return reply("Delegatus відхилив передачу запиту оркестратору.", "Delegatus refused the handoff to the project seat.");
   }
@@ -1624,6 +1627,11 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
           try { if (await retryContinuation(reason)) continue; }
           catch { /* Preserve the primary send failure when proof, deadline or retry fails. */ }
           diagnose("observation", reason);
+          if (guestSeatHandoff) {
+            const receipt = custody && ownerRelayHandoffOutcome(custody.relayId, custody.targetId, input.request.request_id);
+            finish("done", guestSeatHandoffAnswer(input.request, input.owner, receipt ?? null));
+            break;
+          }
           cancel("failed"); break;
         }
         if (observed.firstMessagePending === false || observed.state === "ended") {

@@ -117,7 +117,8 @@ export async function recordOwnerRelayHandoffOutcome(conversationId: string,
       || !ownerRelayAuthorized(current.relayId, current.targetId, current.requestId)) return current;
     recorded = true;
     const previous = current.ownerTurn.handoffOutcome;
-    const handoffOutcome = previous?.status === "accepted" && outcome.status !== "accepted" ? previous : outcome;
+    const handoffOutcome = previous?.status === "accepted" && outcome.status !== "accepted"
+      || previous?.status === "uncertain" && outcome.status === "refused" ? previous : outcome;
     return { ...current, ownerTurn: { ...current.ownerTurn, handoffOutcome } };
   }, ownerRelayStoreDeadline());
   return recorded;

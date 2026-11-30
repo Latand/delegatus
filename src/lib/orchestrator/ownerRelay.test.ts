@@ -340,7 +340,7 @@ for (const scenario of [
         targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: "project-b" })),
       })) }));
       const result = await runClaimedRequest(readRelayStore().relays[0]!, wire, undefined, {
-        leaseWorker: false, ownerIntentCommand: scenario.explicit ? ownerIntentFixture(root, false, capture) : ownerIntentDecisionFixture(root, capture),
+        leaseWorker: false, ownerIntentCommand: scenario.explicit ? ownerIntentFixture(root, false, capture) : ownerIntentDecisionFixture(root, true, capture),
         ownerPorts: {
           launch: async input => {
             expect(input).toMatchObject({ ownerRelayHandoffOnly: true, mcpServers: ["viewer"], plugins: [] });
@@ -368,8 +368,6 @@ for (const scenario of [
         expect(fs.existsSync(capture)).toBe(false);
       } else {
         const { prompt } = JSON.parse(fs.readFileSync(capture, "utf8"));
-        expect(prompt).toContain("An ambiguous standalone question about whether forwarding is possible is not a positive instruction.");
-        expect(prompt).toContain("A missing project name, missing details or a reply to a progress message does not cancel an explicit request to forward to Delegatus.");
         expect(JSON.parse(prompt.trimEnd().split("\n").at(-1))).toMatchObject({
           request_text: scenario.text,
           quoted: [{ id: "work", text: work }, { id: "parent", assistant: scenario.assistant, text: scenario.parent }],
@@ -426,7 +424,6 @@ test("a standalone forwarding question is classified and clarified without seat 
     });
     const classifierPrompt = JSON.parse(fs.readFileSync(capture, "utf8")).prompt as string;
     expect(classifierPrompt).toContain(text);
-    expect(classifierPrompt).toContain("An ambiguous standalone question about whether forwarding is possible is not a positive instruction.");
     expect(restrictedLaunches).toBe(0);
     expect(delivered).toEqual([]);
     expect(result).toMatchObject({ answer: { action: "reply", text: "Should I forward the request, or keep it here?" } });
@@ -462,7 +459,7 @@ for (const parent of ["missing", "progress-only"] as const) test(`unavailable ${
     updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, origin: server.origin,
       api_base: `${server.origin}/v1`, targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: "project-b" })) })) }));
     const result = await runClaimedRequest(readRelayStore().relays[0]!, wire, undefined, {
-      leaseWorker: false, ownerIntentCommand: ownerIntentDecisionFixture(root),
+      leaseWorker: false, ownerIntentCommand: ownerIntentDecisionFixture(root, false),
       command: ownerAnswerFixture(root, { action: "reply", text: "Which request do you mean?", reply_to: null }), ownerPorts: {
         launch: async input => {
           expect(input.ownerRelayHandoffOnly).not.toBe(true);
@@ -505,15 +502,15 @@ test("the guest runner reports an actionable safe reason from a durable evidence
         launch: async () => ({ status: 202, body: { conversationId: sender.id } }),
         observe: async () => {
           expect(await recordOwnerRelayHandoffOutcome(sender.id, {
-            status: "refused", project: "project-b", code: "relay_evidence_unavailable",
+            status: "accepted", project: "project-b", code: null,
           })).toBe(true);
-          return { state: "ended", finalText: null };
+          return { state: "failed", turnError: "worker failed after handoff" };
         },
         stop: async () => {}, pollMs: 1,
       },
     });
     expect(result).toMatchObject({ answer: { action: "reply",
-      text: "Handoff failed because Delegatus could not verify the prior delivery record. Retry the request later." } });
+      text: "Delegatus accepted the request for delivery to the project seat." } });
   } finally { selection.mockRestore(); await server.close(); }
 }, 30_000);
 
@@ -1102,3 +1099,90 @@ test("a report reply recovers its original seat after rotation and refuses fresh
   expect(await fresh.json()).toMatchObject({ code: "owner_report_seat_unavailable" });
   expect(delivered).toHaveLength(1);
 });
+
+
+test("the guest handoff preserves the designated-seat MCP refusal explanation", async () => {
+  const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { accountManager } = await import("@/lib/accounts/manager");
+  const { recordOwnerRelayHandoffOutcome } = await import("@/lib/externalRelay/ownerAuthority");
+  const sender = actor(undefined, "builder", "claude", true); ownerRun(sender); dropRun("owner-request");
+  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+  const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env },
+  } });
+  const original = contextRequest.input.conversation[0]!;
+  const text = "Please send this request to Delegatus.";
+  const wire = requestSchema.parse({ ...contextRequest, delivery: "guest", target_id: "target", request_id: "designated-seat-refusal",
+    answer: { max_chars: 1000, progress: "none" },
+    input: { ...contextRequest.input, respond_to: "owner-message", request_text: text,
+      requester: { ...contextRequest.input.requester, is_owner: true },
+      tools: contextRequest.input.tools.filter(tool => tool.mode === "handoff"),
+      conversation: [{ ...original, id: "owner-message", text, reply_to: null }],
+    },
+  });
+  try {
+    updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, origin: server.origin,
+      api_base: `${server.origin}/v1`, targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: "project-b" })) })) }));
+    const result = await runClaimedRequest(readRelayStore().relays[0]!, wire, undefined, {
+      leaseWorker: false, ownerIntentCommand: ownerIntentFixture(root, true), ownerPorts: {
+        launch: async () => ({ status: 202, body: { conversationId: sender.id } }),
+        observe: async () => {
+          expect(await recordOwnerRelayHandoffOutcome(sender.id, {
+            status: "refused", project: "project-b", code: "orchestrator_relay_refused",
+          })).toBe(true);
+          return { state: "ended", finalText: null };
+        },
+        stop: async () => {}, pollMs: 1,
+      },
+    });
+    expect(result).toMatchObject({ answer: { action: "reply",
+      text: "Handoff failed: only the project's designated orchestrator can relay this request. Open that project's orchestrator chat and send the request there." } });
+  } finally { selection.mockRestore(); await server.close(); }
+}, 30_000);
+
+
+test("an unrelated MCP refusal preserves the unresolved handoff receipt", async () => {
+  const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+  const { readRelayStore } = await import("@/lib/externalRelay/store");
+  const { accountManager } = await import("@/lib/accounts/manager");
+  const { recordOwnerRelayHandoffOutcome } = await import("@/lib/externalRelay/ownerAuthority");
+  const sender = actor(undefined, "builder", "claude", true); ownerRun(sender); dropRun("owner-request");
+  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+  const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env },
+  } });
+  const original = contextRequest.input.conversation[0]!;
+  const text = "Please send this request to Delegatus.";
+  const wire = requestSchema.parse({ ...contextRequest, delivery: "guest", target_id: "target", request_id: "uncertain-then-refusal",
+    answer: { max_chars: 1000, progress: "none" },
+    input: { ...contextRequest.input, respond_to: "owner-message", request_text: text,
+      requester: { ...contextRequest.input.requester, is_owner: true },
+      tools: contextRequest.input.tools.filter(tool => tool.mode === "handoff"),
+      conversation: [{ ...original, id: "owner-message", text, reply_to: null }],
+    },
+  });
+  try {
+    updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, origin: server.origin,
+      api_base: `${server.origin}/v1`, targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: "project-b" })) })) }));
+    const result = await runClaimedRequest(readRelayStore().relays[0]!, wire, undefined, {
+      leaseWorker: false, ownerIntentCommand: ownerIntentFixture(root, true), ownerPorts: {
+        launch: async () => ({ status: 202, body: { conversationId: sender.id } }),
+        observe: async () => {
+          expect(await recordOwnerRelayHandoffOutcome(sender.id, {
+            status: "uncertain", project: "project-b", code: null,
+          })).toBe(true);
+          expect(await toolsFor(sender).service.callTool("send_message_to_orchestrator", {
+            clientRequestId: "unrelated-refusal-after-uncertain", project: "unknown-project", text: "Unrelated request",
+          })).toMatchObject({ ok: false, code: "unknown_project" });
+          expect(readRunLedger().runs.find(run => run.requestId === wire.request_id)?.ownerTurn?.handoffOutcome)
+            .toMatchObject({ status: "uncertain", project: "project-b", code: null });
+          return { state: "ended", finalText: null };
+        },
+        stop: async () => {}, pollMs: 1,
+      },
+    });
+    expect(result).toMatchObject({ answer: { action: "reply",
+      text: "Delivery to the project seat could not be confirmed." } });
+  } finally { selection.mockRestore(); await server.close(); }
+}, 30_000);

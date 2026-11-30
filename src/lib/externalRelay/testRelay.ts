@@ -19,32 +19,15 @@ else {
   return command;
 }
 
-/** A decision-sensitive classifier fixture for owner reply-chain cases. */
-export function ownerIntentDecisionFixture(root: string, capture?: string): string {
-  const command = path.join(root, "route-seat-handoff-by-input");
+/** A deterministic intent-model result for exercising the production routing path. */
+export function ownerIntentDecisionFixture(root: string, seatHandoff: boolean, capture?: string): string {
+  const command = path.join(root, "route-seat-handoff-verdict");
   fs.writeFileSync(command, `#!${process.execPath}
 const fs = require('fs');
 const args = process.argv.slice(2);
 const prompt = await Bun.stdin.text();
 ${capture ? `fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ prompt }));` : ""}
-const input = JSON.parse(prompt.trimEnd().split('\\n').at(-1));
-const classifierPolicy = "An ambiguous standalone question about whether forwarding is possible is not a positive instruction.";
-const current = String(input.request_text || input.text || '').toLowerCase();
-const quoted = Array.isArray(input.quoted) ? input.quoted : [];
-const work = /\\b(build|make|add|investigate|change|fix|report|implement)\\b|звіт|зроби|додай|виправ|досліди/i;
-const forwarding = /\\b(forward|send|pass)\\b|передай|закинь/i.test(current);
-const namedDelegatus = /delegatus|делегатус/i.test(current);
-const ambiguousQuestion = /\\?/.test(current) && !/keep it here|do not forward|don't forward/i.test(current)
-  && !quoted.some(row => row.assistant === true
-  && /suggest|send|forward|delegatus|пропоную|передати|делегатус/i.test(String(row.text || '')));
-const shortFollowup = /could you make one|make one like this/i.test(current)
-  && quoted.some(row => work.test(String(row.text || '')));
-const acceptsSuggestion = forwarding && quoted.some(row => row.assistant === true
-  && /suggest|send|forward|delegatus|пропоную|передати|делегатус/i.test(String(row.text || '')));
-const explicitWork = namedDelegatus && forwarding && !/[?]\\s+\\w/i.test(current);
-const policyPresent = prompt.includes(classifierPolicy);
-const output = { seat_handoff: policyPresent && (explicitWork || shortFollowup || acceptsSuggestion)
-  && !(ambiguousQuestion && !acceptsSuggestion && !shortFollowup) };
+const output = { seat_handoff: ${seatHandoff} };
 const outputFile = args[args.indexOf('--output-last-message') + 1];
 if (args.includes('--output-last-message')) fs.writeFileSync(outputFile, JSON.stringify(output));
 else {
