@@ -155,7 +155,7 @@ test("the legacy Host list works on a keyed Viewer and the canonical setting tak
   expect(rejectCrossOrigin(request)?.status).toBe(403);
 });
 
-test("a write involving an operator-allowed Host requires an exact browser origin", () => {
+test("Proxy rejects writes involving an operator-allowed Host with a nonmatching browser origin", () => {
   process.env.LLV_TOKEN = ACCESS_KEY;
   process.env.DELEGATUS_ALLOWED_HOSTS = "board-pc,board-phone,[fd00::7]";
   for (const [host, origin] of [
@@ -179,12 +179,13 @@ test("a write involving an operator-allowed Host requires an exact browser origi
     ["board-pc:8898", "null"],
   ]) {
     const request = allowedHostRequest(host, { origin, "x-forwarded-host": "board-phone:8898" }, "POST");
-    expect(proxy(request).headers.get("x-middleware-next"), origin).toBe("1");
+    expect(proxy(request).status, `${origin} → ${host}`).toBe(403);
     expect(rejectCrossOrigin(request)?.status, `${origin} → ${host}`).toBe(403);
   }
   const crossSite = allowedHostRequest("board-pc:8898", {
     origin: "http://board-pc:8898", "sec-fetch-site": "cross-site",
   }, "POST");
+  expect(proxy(crossSite).status).toBe(403);
   expect(rejectCrossOrigin(crossSite)?.status).toBe(403);
 });
 
