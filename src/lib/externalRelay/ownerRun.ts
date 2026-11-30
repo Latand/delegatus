@@ -436,6 +436,9 @@ function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstr
     case "relay_evidence_unavailable":
       return reply("Запит не передано: Delegatus не зміг перевірити попередню доставку. Повторіть запит пізніше.",
         "Handoff failed because Delegatus could not verify the prior delivery record. Retry the request later.");
+    case "idempotency_conflict":
+      return reply("Запит не передано: ключ передачі вже прив'язаний до іншого повідомлення. Надішліть запит повторно з новим ключем.",
+        "Handoff failed because its delivery key is already bound to a different message. Retry the request with a new delivery key.");
     default:
       return reply("Delegatus відхилив передачу запиту оркестратору.", "Delegatus refused the handoff to the project seat.");
   }

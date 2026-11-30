@@ -301,7 +301,7 @@ function promptSection<T>(prompt: string, name: string): T {
 for (const scenario of [
   { id: "nested-work", text: "Could you make one like this?", parent: "Add the daily totals to the report.", assistant: false, explicit: false },
   { id: "forward-suggestion", text: "Закинь це, будь ласка", parent: "I suggest sending the report request to Delegatus.", assistant: true, explicit: false },
-  { id: "explicit-forward", text: "Передай делегатусу, останнє попередження", parent: "Working on the report…", assistant: true, explicit: false },
+  { id: "explicit-forward", text: "Передай запит до Delegatus, коли звіт буде готовий", parent: "Working on the report…", assistant: true, explicit: false },
 ]) {
   test(`guest owner ${scenario.id} reaches the designated seat with operator authority`, async () => {
     const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
@@ -368,6 +368,8 @@ for (const scenario of [
         expect(fs.existsSync(capture)).toBe(false);
       } else {
         const { prompt } = JSON.parse(fs.readFileSync(capture, "utf8"));
+        expect(prompt).toContain("An ambiguous standalone question about whether forwarding is possible is not a positive instruction.");
+        expect(prompt).toContain("A missing project name, missing details or a reply to a progress message does not cancel an explicit request to forward to Delegatus.");
         expect(JSON.parse(prompt.trimEnd().split("\n").at(-1))).toMatchObject({
           request_text: scenario.text,
           quoted: [{ id: "work", text: work }, { id: "parent", assistant: scenario.assistant, text: scenario.parent }],
@@ -384,7 +386,7 @@ for (const scenario of [
   }, 30_000);
 }
 
-test("a question followed by refusal cannot take the direct owner handoff route", async () => {
+test("a standalone forwarding question is classified and clarified without seat delivery", async () => {
   const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
   const { readRelayStore } = await import("@/lib/externalRelay/store");
   const { accountManager } = await import("@/lib/accounts/manager");
@@ -396,16 +398,13 @@ test("a question followed by refusal cannot take the direct owner handoff route"
   } });
   const capture = path.join(root, "classifier-refusal.json");
   const original = contextRequest.input.conversation[0]!;
-  const text = "Forward this to Delegatus? Please keep it here.";
+  const text = "Could you forward this to Delegatus?";
   const wire = requestSchema.parse({ ...contextRequest, delivery: "guest", target_id: "target", request_id: "question-refusal",
     answer: { max_chars: 1000, progress: "none" },
     input: { ...contextRequest.input, respond_to: "owner-message", request_text: text,
       requester: { ...contextRequest.input.requester, is_owner: true },
       tools: contextRequest.input.tools.filter(tool => tool.mode === "handoff"),
-      conversation: [
-        { ...original, id: "suggestion", text: "I can forward the work to Delegatus.", reply_to: null, author: { ...original.author, self: true } },
-        { ...original, id: "owner-message", text, reply_to: "suggestion" },
-      ],
+      conversation: [{ ...original, id: "owner-message", text, reply_to: null }],
     },
   });
   let restrictedLaunches = 0;
@@ -425,7 +424,9 @@ test("a question followed by refusal cannot take the direct owner handoff route"
         stop: async () => {}, pollMs: 1,
       },
     });
-    expect(JSON.parse(fs.readFileSync(capture, "utf8")).prompt).toContain(text);
+    const classifierPrompt = JSON.parse(fs.readFileSync(capture, "utf8")).prompt as string;
+    expect(classifierPrompt).toContain(text);
+    expect(classifierPrompt).toContain("An ambiguous standalone question about whether forwarding is possible is not a positive instruction.");
     expect(restrictedLaunches).toBe(0);
     expect(delivered).toEqual([]);
     expect(result).toMatchObject({ answer: { action: "reply", text: "Should I forward the request, or keep it here?" } });
@@ -513,6 +514,54 @@ test("the guest runner reports an actionable safe reason from a durable evidence
     });
     expect(result).toMatchObject({ answer: { action: "reply",
       text: "Handoff failed because Delegatus could not verify the prior delivery record. Retry the request later." } });
+  } finally { selection.mockRestore(); await server.close(); }
+}, 30_000);
+
+test("the guest answer explains an idempotency conflict from the MCP handoff receipt", async () => {
+  const { runClaimedRequest } = await import("@/lib/externalRelay/runner");
+  const { readRelayStore, dropRun } = await import("@/lib/externalRelay/store");
+  const { accountManager } = await import("@/lib/accounts/manager");
+  const { McpDispatchVerdictError } = await import("@/lib/mcp/server");
+  const sender = actor(undefined, "builder", "claude", true);
+  actor("project-b");
+  ownerRun(sender);
+  dropRun("owner-request");
+  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
+  const selection = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "claude", accountId: "fixture", kind: "managed", home: root, transcriptRoot: root, env: { ...process.env },
+  } });
+  const service = toolsFor(sender, { post: async () => {
+    throw new McpDispatchVerdictError("the relay key is bound to a different message", { status: 409, code: "idempotency_conflict" });
+  } }).service;
+  const original = contextRequest.input.conversation[0]!;
+  const text = "Please send this request to Delegatus.";
+  const wire = requestSchema.parse({ ...contextRequest, delivery: "guest", target_id: "target", request_id: "mcp-idempotency-refusal",
+    answer: { max_chars: 1000, progress: "none" },
+    input: { ...contextRequest.input, respond_to: "owner-message", request_text: text,
+      requester: { ...contextRequest.input.requester, is_owner: true },
+      tools: contextRequest.input.tools.filter(tool => tool.mode === "handoff"),
+      conversation: [{ ...original, id: "owner-message", text, reply_to: null }],
+    },
+  });
+  try {
+    updateRelayStore(store => ({ ...store, relays: store.relays.map(relay => ({ ...relay, origin: server.origin,
+      api_base: `${server.origin}/v1`, targets: relay.targets.map(target => ({ ...target, engine: "claude", model: "fixture", project: "project-b" })) })) }));
+    const result = await runClaimedRequest(readRelayStore().relays[0]!, wire, undefined, {
+      leaseWorker: false, ownerIntentCommand: ownerIntentFixture(root, true), ownerPorts: {
+        launch: async () => ({ status: 202, body: { conversationId: sender.id } }),
+        observe: async () => {
+          expect(await service.callTool("send_message_to_orchestrator", {
+            clientRequestId: "shared-delivery-key", project: "project-b", text,
+          })).toMatchObject({ ok: false, details: { code: "idempotency_conflict" } });
+          expect(readRunLedger().runs.find(run => run.requestId === "mcp-idempotency-refusal")?.ownerTurn?.handoffOutcome)
+            .toMatchObject({ status: "refused", project: "project-b", code: "idempotency_conflict" });
+          return { state: "ended", finalText: null };
+        },
+        stop: async () => {}, pollMs: 1,
+      },
+    });
+    expect(result).toMatchObject({ outcome: "answered", answer: { action: "reply",
+      text: "Handoff failed because its delivery key is already bound to a different message. Retry the request with a new delivery key." } });
   } finally { selection.mockRestore(); await server.close(); }
 }, 30_000);
 
