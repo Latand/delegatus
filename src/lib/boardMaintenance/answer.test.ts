@@ -12,7 +12,7 @@ test("wakes off pauses maintenance estimates while preserving the last result an
   expect(boardMaintenanceAnswer(PROJECT, settings, ports)).toMatchObject({ enabled: true, waitingOn: "wakes-off", pauseReason: "paused while wakes are off", nextRunAt: null, nextEligibleAt: null, lastRun: { runId: run.runId } });
   expect(boardMaintenanceAnswer(PROJECT, input().settings, ports).waitingOn).toBe("interval");
 });
-test("off by default, enabled first run and estimated next check", () => {
+test("turned off, then on: first run and estimated next check", () => {
   held = sandbox(); const off = boardMaintenanceAnswer(PROJECT, input(false).settings, ports); expect(off).toMatchObject({ enabled: false, intervalHours: 3, nextRunAt: null, waitingOn: "off" });
   const on = boardMaintenanceAnswer(PROJECT, input().settings, ports); expect(on.nextRunAt).toBe(new Date(NOW + 300000).toISOString());
 });

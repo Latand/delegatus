@@ -29,7 +29,7 @@ results nobody delivered, and promises lost across seat rotations.
 | D1 | `create_task` refuses a new task without `dueAt`. The operator is never refused: an operator create without a date gets a default (72 h later, rounded up to the hour), and the composer shows that default before the click. System cards stay undated. Old tasks are never overdue. |
 | D2 | Only the task carries a date. A promise inside an existing outcome is an open step, and its task is due no later than that promise. |
 | D3 | A new wake reason `overdue-task`, fed by one indexed query per check (partial index + `INDEXED BY`, at most 51 rows decoded). One line per task, most urgent first, with overdue age, open age, priority and moves. |
-| D4 | Rescheduling is `update_task` with `dueAt` and a `dueReason`. A move of a date that has already passed is a slip; the task records its first date, the slip count and the latest slip. From three slips on, the wake asks for a structural action. The server records slips and refuses nothing for the count. |
+| D4 | Rescheduling is `update_task` with `dueAt` and a `dueReason`. A move of a date that has already passed is a slip; the task records its first date, the slip count and the latest slip. From the third move an agent's later date needs a concrete step, and from the fifth it is refused (§6, bounds on moving a date). |
 | D5 | One mandate bullet is reworded (+17 bytes) and the tool descriptions carry the date rules. |
 | D6 | No card change. The existing due chip already shows the date and «overdue». |
 
@@ -175,9 +175,10 @@ write bumps it (`commands.ts:475,720`), and the guard fingerprint carries it
 
 ## 6. Rescheduling and its record (item 4)
 
-**Action.** `update_task { taskId, dueAt, dueTz?, dueReason }`. A **slip** is a
-move of a `dueAt` that has already passed to a later instant. Earlier moves,
-and moves made before the date passes, are planning and count nothing.
+**Action.** `update_task { taskId, dueAt, dueTz?, dueReason, dueStep? }`. A
+**slip** is a move of a `dueAt` that has already passed to a later instant.
+Earlier moves, and moves made before the date passes, are planning and count
+nothing (see the bounds below for a task that has already slipped twice).
 
 | Write | Rule |
 |---|---|
@@ -193,7 +194,7 @@ malformed, cleared with the date:
 ```ts
 dueHistory?: {
   firstAt: string; // the task's first dueAt; every move keeps it
-  slips: number;   // moves of a date that had already passed
+  slips: number;   // moves of a passed date, plus an agent's earlier moves held to the bounds below
   last?: { at: string; from: string; to: string; by: "operator" | "agent"; reason?: string; conversationId?: string };
 };
 ```
@@ -211,11 +212,23 @@ low: +7 days); a task open more than 7 days takes the next shorter horizon and
 its priority is raised one level. The seat tells the operator nothing about
 dates.
 
-**After three slips** the item reads «moved 3×: move again only with a lane
-running on it or a hold with an until; otherwise split or close it». This is
-wake policy; the server keeps counting and refuses nothing. Check set before
-slice 2 ships: one week after it, count open tasks with `slips >= 3`; any task
-at 5 reopens the deferred server refusal (§10).
+**Bounds on moving a date** (`src/lib/tasks/dueStep.ts`). A task that has
+slipped twice cannot be given any later date by an agent without a `dueStep`,
+including before the date passes, so the next move is the third. From there
+such a move counts as a slip whenever it is written, so the fifth is reached by
+early moves as well:
+
+| Move | Agent's later date |
+|---|---|
+| 3rd and 4th | needs `dueStep`: `launch` with the `pipelineId` launched, `merge` with the `pr` or the `pipelineId` that will merge, or `close`; else `TASK_DUE_STEP_REQUIRED` |
+| 5th and later | refused with `TASK_DUE_LIMIT`, naming the two ways out: finish the task or close it with a note (status `done`) |
+
+A named lane must belong to the task's project or be linked to the task, must
+not be closed, and a launch step cannot name a completed one. The step is kept
+in `dueHistory.last.step`; a stored value is never validated on read, so tasks
+with many slips load as they are. The operator is not bound. Moves to an earlier
+instant, and moves ahead of the date on a task that slipped less than twice,
+still count nothing. The overdue wake item states the same bounds.
 
 ## 7. A promise becomes a dated task (item 5)
 
@@ -293,7 +306,7 @@ tested against the layer that enforces them, through the binding and through
 - **Slip count on the card:** nobody asked to see it; the seat acts on it.
 - **Dating the 516 old open tasks in one sweep:** the requirement keeps old
   tasks working undated; agents date them as they touch them.
-- **Server refusal after N slips:** reopened by the §6 check.
+- ~~Server refusal after N slips~~: shipped as the bounds on moving a date (§6).
 - **Telling the operator about overdue or slipped work:** the requirement
   asks for the opposite.
 - **Dates on system cards** (§3), **GitHub due dates or milestones**, **a
