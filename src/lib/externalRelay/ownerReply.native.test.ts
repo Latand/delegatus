@@ -2,8 +2,9 @@ import { afterAll, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { prepareOwnerPrompt, ownerContinuationPrompt, ownerAnswer } from "./ownerRun";
+import { prepareOwnerPrompt, ownerContinuationPrompt, ownerAnswer, ownerTranscriptReply } from "./ownerRun";
 import { openOwnerAnswer, relayAnswerOp, sealOwnerAnswer } from "./ownerAnswer";
+import { relayReply } from "./request.fixture";
 import { richRequest } from "./rich.fixture";
 import { reserveRun, updateRelayStore } from "./store";
 import { procBackend } from "@/lib/proc";
@@ -16,13 +17,15 @@ afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
 let replays = 0;
 // What the owner turn posts: the recorded relay_answer calls replace the parts
-// through the production operation, in order, and the sealed text wins over
-// the last message exactly as in ownerRun.
+// through the production operation, in order, and the sealed text takes
+// precedence over an explicit transcript reply.
 async function postedReply(base: ExternalRelayRequest, calls: unknown[], lastMessage: string) {
   const id = `${++replays}`;
   const request: ExternalRelayRequest = { ...base, request_id: `rq_reply_probe_${id}` };
   const conversationId = `conversation_reply_probe_${id}`;
-  const relay = { id: `relay_reply_probe_${id}`, paused: false, targets: [{ id: request.target_id, enabled: true, ownerTier: true }] };
+  const relay = { id: `relay_reply_probe_${id}`, name: "Fixture relay", pairedAt: "2026-11-12T00:00:00.000Z", paused: false,
+    owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null },
+    targets: [{ id: request.target_id, project: null, enabled: true, ownerTier: true }] };
   updateRelayStore(store => ({ ...store, relays: [...store.relays, relay as never] }));
   reserveRun({ requestId: request.request_id, leaseId: request.lease_id, relayId: relay.id, targetId: request.target_id, childPid: null, childIdentity: null,
     ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid)!, runDir: root, startedAt: "2026-11-12T00:00:00.000Z", conversationId,
@@ -31,7 +34,7 @@ async function postedReply(base: ExternalRelayRequest, calls: unknown[], lastMes
   try {
     for (const call of calls) expect(await relayAnswerOp(conversationId, call)).not.toBeNull();
     const text = sealOwnerAnswer(request.request_id)?.text;
-    return { composed: text, reply: text ?? lastMessage };
+    return { composed: text, reply: text ?? ownerTranscriptReply(lastMessage) };
   } finally { await entry.dispose(); }
 }
 
@@ -64,15 +67,16 @@ test("inline citation structure accepts ordinary linked prose", () => {
   expect(hasInlineCitations("Сторінка IANA пише так: [IANA: Example domains](https://www.iana.org/help/example-domains), а правила закріплені в [RFC 2606](https://www.rfc-editor.org/rfc/rfc2606).")).toBe(true);
 });
 
-test("the probe posts the text of the last relay_answer call, falling back to the last message when it cleared text", async () => {
+test("the probe posts the text of the last relay_answer call, requiring an explicit block after the tool clears text", async () => {
   const inline = "Домен example.com зарезервовано для прикладів ([IANA](https://www.iana.org/help/example-domains)).";
   const footer = "Відповіла в чат.\n\nSources:\n- [IANA](https://www.iana.org/help/example-domains)";
   const cleared = await postedReply(richRequest(), [{ text: inline }, { format: "rich_markdown" }], footer);
-  expect(cleared).toEqual({ composed: undefined, reply: footer });
-  expect(hasInlineCitations(cleared.reply)).toBe(false);
+  expect(cleared).toEqual({ composed: undefined, reply: null });
+  const framed = await postedReply(richRequest(), [{ format: "rich_markdown" }], footer + "\n" + relayReply(inline));
+  expect(framed).toEqual({ composed: undefined, reply: inline });
   const rewritten = await postedReply(richRequest(), [{ format: "rich_markdown" }, { text: inline }], footer);
   expect(rewritten).toEqual({ composed: inline, reply: inline });
-  expect(hasInlineCitations(rewritten.reply)).toBe(true);
+  expect(hasInlineCitations(rewritten.reply!)).toBe(true);
 });
 
 probe("native chat reply and continuation post the relay_answer text with inline web citations", async () => {
@@ -111,11 +115,11 @@ probe("native chat reply and continuation post the relay_answer text with inline
     const { composed, reply } = await postedReply(request, answers, String(response.result));
     console.log(JSON.stringify({ turn: index + 1, turns: response.num_turns, calls: answers.length, reply, lastMessage: response.result }));
     expect(composed).toBeDefined();
-    expect(ownerAnswer(reply, request, owner)).toMatchObject({ action: "reply", format: "rich_markdown", text: reply.trim() });
+    expect(ownerAnswer(reply, request, owner)).toMatchObject({ action: "reply", format: "rich_markdown", text: reply?.trim() });
     if (index === 0) expect(response.num_turns).toBeGreaterThan(1);
     expect(reply).toMatch(/[іїєґ]/iu);
-    expect(hasInlineCitations(reply)).toBe(true);
+    expect(hasInlineCitations(reply!)).toBe(true);
     expect(reply).not.toMatch(/^\s*(?:Sources:|Відповіла в чат|Розповіла .+ про)/mi);
-    expect(reply.split(/\n\s*\n/)).toHaveLength(1);
+    expect(reply?.split(/\n\s*\n/)).toHaveLength(1);
   }
 }, 240_000);

@@ -18,11 +18,11 @@ const config = {
 const cwd = "/workspace/repository";
 const runRootLine = /^root="\$git_common\/delegatus-cloud-checks\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}"$/m;
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-const receipt = (code = 0) => `DELEGATUS_GATE ${job.head} ${job.tree} ${job.base} ${cloudInputDigest(job.inputs)} ${code}\n`;
+const receipt = (code = 0, selectedJob = job) => `DELEGATUS_GATE ${selectedJob.head} ${selectedJob.tree} ${selectedJob.base} ${cloudInputDigest(selectedJob.inputs, selectedJob.testFiles)} ${code}\n`;
 type Capture = typeof captures[number];
 type RecordChange = { command?: (command: string, submitted: string) => string; output?: string; code?: number; status?: string; turnId?: string };
 
-function replay(capture: Capture, change: RecordChange = {}) {
+function replay(capture: Capture, change: RecordChange = {}, selectedJob: CloudJob = job) {
   const taskId = "00000000-0000-0000-0000-000000000001";
   const taskUrl = `codex://threads/${taskId}?hostId=durable`;
   let command = "", submittedCommand = "", now = 0, connects = 0;
@@ -38,7 +38,7 @@ function replay(capture: Capture, change: RecordChange = {}) {
         const submitted = input.slice(input.indexOf("\n") + 1);
         submittedCommand = submitted;
         const upload = submitted.match(/\nupload='([^']+)'\n/)![1]!;
-        const expected = cloudCommand(job, { directory: upload, source: cwd });
+        const expected = cloudCommand(selectedJob, { directory: upload, source: cwd });
         // Each render allocates its own run directory. The provider replay
         // still wraps the exact command it received.
         expect(submitted).toMatch(runRootLine);
@@ -149,4 +149,25 @@ for (const code of [undefined, 0, -1, 256, 1.5, NaN, Infinity]) test(`invalid ev
   let local = 0;
   expect(await runCloudChecks(job, { run: async () => ({ kind: "invalid", code }) }, async () => { local++; return 0; }, undefined, () => {})).toBe(1);
   expect(local).toBe(0);
+});
+
+test("Cloud preserves selected incomplete test paths beside a later timeout", async () => {
+  const selectedJob = { ...job, testFiles: ["scripts/fixture.test.ts"] };
+  const warning = "touched-tests: warning: scripts/fixture.test.ts remained incomplete after the longer whole-file retry; any unjudged tests were omitted\n";
+  const fake = replay(captures[0]!, { output: warning + `pre-push: no verdict within the push budget of 15 s: touched tests\n${receipt(75, selectedJob)}`, code: 75 }, selectedJob);
+  const reports: string[] = [];
+  const result = await fake.transport.run(selectedJob);
+  expect(result).toMatchObject({ kind: "invalid", code: 75 });
+  expect(await runCloudChecks(selectedJob, { run: async () => result }, async () => 0, undefined, line => reports.push(line))).toBe(75);
+  expect(reports).toContain("pre-push: Cloud checks warning: scripts/fixture.test.ts remained incomplete after whole-file retry");
+  expect(reports.some(line => line.includes("[timeout]"))).toBe(true);
+});
+
+test("Cloud receipts bind the requested test selection", async () => {
+  const selectedJob = { ...job, testFiles: ["scripts/fixture.test.ts"] };
+  const fake = replay(captures[0]!, { output: receipt(0, selectedJob), code: 0 }, selectedJob);
+  expect(await fake.transport.run(selectedJob)).toMatchObject({
+    kind: "verdict", head: selectedJob.head, tree: selectedJob.tree, base: selectedJob.base,
+    inputs: cloudInputDigest(selectedJob.inputs, selectedJob.testFiles), code: 0,
+  });
 });

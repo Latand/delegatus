@@ -2013,7 +2013,7 @@ export async function capturePrototypeQuestions(page: Page, phone: boolean) {
     });
     /* A button is as tall as its words need (44 at least): the recommended pill adds nothing. */
     const heightExcess = Math.max(...options.map(button => {
-      const style = getComputedStyle(button); const words = button.querySelector<HTMLElement>("span:not([data-prototype-mark])")!.getBoundingClientRect().height;
+      const style = getComputedStyle(button); const words = button.querySelector<HTMLElement>("[data-prototype-label]")!.getBoundingClientRect().height;
       const need = words + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
       return button.getBoundingClientRect().height - Math.max(44, need);
     }));
@@ -2030,7 +2030,28 @@ export async function capturePrototypeQuestions(page: Page, phone: boolean) {
       actionsWidth: frame.querySelector<HTMLElement>("[data-prototype-actions]")?.getBoundingClientRect().width ?? null,
       readonly: options.every(o => (o as HTMLButtonElement).disabled), skipped: Boolean(frame.querySelector("[data-prototype-skipped]")) };
   }, phone);
-  return { ...reading, skipRows };
+  const alignment = await capturePrototypeAlignment(page, phone ? "[data-mobile2-sheet=prototype-review]" : "[data-prototype-review] [role=dialog]");
+  return { ...reading, skipRows, alignment };
+}
+
+/** Where each option, «Інше» and skip row puts its first line of words, measured from the text range: a one-line row is centred, a wrapped one starts at the top. The mark and the pill are read against the first line. */
+export async function capturePrototypeAlignment(page: Page, scope: string) {
+  return page.locator(scope).evaluate(frame => [...frame.querySelectorAll<HTMLElement>("[data-prototype-option], [data-prototype-other], [data-prototype-question-skip]")].map(button => {
+    const label = button.querySelector<HTMLElement>("[data-prototype-label]")!;
+    const range = document.createRange(); range.selectNodeContents(label.firstChild!);
+    const textLines = new Set([...range.getClientRects()].map(rect => Math.round(rect.top)));
+    const first = range.getClientRects()[0]!; const row = button.getBoundingClientRect(); const style = getComputedStyle(button);
+    const mark = button.querySelector<HTMLElement>("[data-prototype-mark], [data-prototype-skip-mark]")!.getBoundingClientRect();
+    const pill = button.querySelector<HTMLElement>("[data-prototype-recommended]")?.getBoundingClientRect();
+    const centre = (box: { top: number; height: number }) => box.top + box.height / 2;
+    /* An inline pill that wraps under a one-line text makes the row two lines tall: it counts as a line and is not read against the first one. */
+    const pillWrapped = Boolean(pill) && centre(pill!) > first.bottom;
+    const lines = [...textLines, ...(pillWrapped ? [Infinity] : [])];
+    const inner = { top: row.top + parseFloat(style.borderTopWidth), bottom: row.bottom - parseFloat(style.borderBottomWidth) };
+    return { option: button.getAttribute("data-prototype-option") ?? button.getAttribute("data-prototype-other") ?? `skip:${button.getAttribute("data-prototype-question-skip")}`, lines: lines.length,
+      padding: parseFloat(style.paddingTop), above: first.top - inner.top, below: inner.bottom - first.bottom,
+      textOffset: centre(first) - (inner.top + inner.bottom) / 2, markOffset: centre(mark) - centre(first), pillOffset: pill && !pillWrapped ? centre(pill) - centre(first) : null };
+  }));
 }
 
 

@@ -23,6 +23,25 @@ test("prepared checks are consumed once by a fresh native hook, with fresh priva
   expect(f.run(false).status).not.toBe(0);
 }, 60_000);
 
+test("prepared transport replays the selected incomplete test file warning", () => {
+  const f = fixture();
+  const testFile = f.writablePath("scripts/fixture.test.ts");
+  fs.mkdirSync(path.dirname(testFile), { recursive: true });
+  fs.writeFileSync(testFile, "// selected test fixture\n");
+  fs.writeFileSync(f.writablePath("scripts/test-warning-comparator.ts"),
+    "// Comparator selected by this fixture's publication plan.\n");
+  fs.appendFileSync(f.writablePath("record.ts"), `\nif (process.argv[2] === "scripts/test-warning-comparator.ts") console.error("touched-tests: warning: scripts/fixture.test.ts remained incomplete after the longer whole-file retry; any unjudged tests were omitted\\ntouched-tests: warning: 1 file still incomplete after whole-file retry");\n`);
+  f.env.LLV_GATE_CANONICAL_COMPARATOR = "scripts/test-warning-comparator.ts";
+  commitFixtureInputs(f);
+  const prepared = f.run(true);
+  expect(prepared.status, prepared.stderr).toBe(0);
+  const receipt = JSON.parse(fs.readFileSync(f.receipt, "utf8"));
+  expect(receipt.incompleteTestFiles).toEqual(["scripts/fixture.test.ts"]);
+  const hook = f.run(false);
+  expect(hook.status, hook.stderr).toBe(0);
+  expect(hook.stderr).toContain("touched-tests: warning: scripts/fixture.test.ts remained incomplete after the longer whole-file retry");
+}, 60_000);
+
 test("prepared checks reach native transport when the caller already has Git's exec path", () => {
   const f = fixture();
   const execPath = f.git("--exec-path").toString().trim();

@@ -63,7 +63,7 @@ test("a new failure blocks by file and full test identity", async () => {
   expect(cli.status).toBe(1); expect(cli.stdout).toContain("NEW example.test.ts");
 });
 
-test("JUnit assertion matching retains failure type, message, and origin", () => {
+test("complete JUnit assertions match by registration while retaining failure diagnostics", () => {
   const report = (type: string, message: string, line: number) => `<testsuites tests="1" failures="1"><testsuite><testcase classname="suite" name="same test" file="example.test.ts"><failure type="${type}" message="${message}">Error: ${message}\n    at fault (/checkout/example.test.ts:${line}:2)</failure></testcase></testsuite></testsuites>`;
   const failures = (type: string, message: string, line: number) =>
     parseReport(report(type, message, line), "", "example.test.ts", "/checkout").failures;
@@ -71,7 +71,10 @@ test("JUnit assertion matching retains failure type, message, and origin", () =>
   const different = failures("RangeError", "candidate invariant", 12);
   const matching = failures("Error", "inherited invariant", 8);
   const run = (failures: TestSite[]): TestRun => ({ failures, passed: [], elapsedMs: 0, completed: ["example.test.ts"] });
-  expect(compareTests(run(base), run(different)).introduced).toHaveLength(1);
+  expect(compareTests(run(base), run(different)).preexisting).toEqual(different);
+  expect(different[0]?.provenance).toContain("RangeError");
+  expect(different[0]?.provenance).toContain("candidate invariant");
+  expect(different[0]?.provenance).toContain("example.test.ts:12:2");
   expect(compareTests(run(base), run(matching)).preexisting).toHaveLength(1);
   expect(observedJUnitFailures(report("Error", "timed assertion", 9), "example.test.ts", "/checkout", "full")[0]?.provenance).toContain("timed assertion");
   expect(observedJUnitFailures(report("Error", "before timeout", 9).replace("</testsuites>", ""), "example.test.ts", "/checkout", "full")).toHaveLength(1);
@@ -178,7 +181,7 @@ test("a broken baseline cannot block a green head", async () => {
   expect(f.logs.join("\n")).not.toContain("baseline run");
 });
 test("a head crash is named and blocks without hiding results from other files", async () => {
-  const f = fixture(source(true)); writeFileSync(path.join(f.dir, "example.test.ts"), "process.exit(0);");
+  const f = fixture(source(true)); writeFileSync(path.join(f.dir, "example.test.ts"), "process.exit(2);");
   writeFileSync(path.join(f.dir, "z.test.ts"), source(false));
   const result = await f.run(["./example.test.ts", "./z.test.ts"]);
   expect(result.introduced).toHaveLength(2);
@@ -385,7 +388,7 @@ test("distinct scope identities and unrelated hook failures remain blocking", as
   const empty: TestRun = { failures: [], passed: [], completed: [file], elapsedMs: 0 };
   expect(compareTests(empty, { ...empty, failures }).introduced).toHaveLength(3);
 });
-test("swapped outcomes for duplicate names block on ambiguous JUnit identity", async () => {
+test("swapped outcomes for duplicate names remain a blocking regression", () => {
   const f = fixture(source(true));
   const duplicateSource = (firstFails: boolean, secondFails: boolean) => `import { test, expect } from "bun:test";
 test("same name", () => expect(${!firstFails}).toBe(true));
@@ -395,8 +398,8 @@ test("same name", () => expect(${!secondFails}).toBe(true));`;
   const base = f.git("rev-parse", "HEAD");
   writeFileSync(path.join(f.dir, "example.test.ts"), duplicateSource(false, true));
   const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
-  expect(cli.status).toBe(1);
-  expect(cli.stdout).toContain("ambiguous duplicate JUnit testcase identity");
+  expect(cli.status, cli.stdout + cli.stderr).toBe(1);
+  expect(cli.stdout).toContain("NEW example.test.ts: same name");
   expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: same name");
 });
 test("report errors are retained; incomplete reports and unidentifiable errors are refused", async () => {
@@ -473,11 +476,7 @@ test("detached worker", async () => {
   const child = Bun.spawn([process.execPath, "-e", 'require("node:child_process").spawn("sleep", ["300"], { detached: true, stdio: "ignore" }).unref(); process.exit(0);'], { stdout: "ignore", stderr: "ignore" });
   await child.exited;
 });`);
-  const result = await f.run();
-  expect(result.introduced).toHaveLength(1);
-  expect(result.introduced[0]!.kind).toBe("error");
-  expect(result.introduced[0]!.name).toContain("owned runner: surviving owned processes:");
-  expect(result.introduced[0]!.name).toMatch(/\d+ \(\d+:\d+\)/);
+  await expect(f.run()).rejects.toThrow(/owned runner: surviving owned processes: \d+ \(\d+:\d+\)/);
 });
 test.skipIf(process.platform !== "linux")("a green head skips an old surviving-helper baseline", async () => {
   const f = fixture(source(true) + `\nimport { spawn } from "node:child_process";
@@ -509,8 +508,8 @@ test("helper", async () => {
   }
   throw new Error("owned helper did not start");
 });`);
-  expect((await f.run()).preexisting.length, f.logs.join("\n")).toBeGreaterThan(0);
-  if (process.platform === "linux") expect(f.logs.join("\n")).toMatch(/PRE-EXISTING .+surviving owned processes: \d+ \(\d+:\d+\)/);
+  await expect(f.run()).rejects.toThrow("owned cleanup refused");
+  if (process.platform === "linux") expect(f.logs.join("\n")).toMatch(/surviving owned processes: \d+ \(\d+:\d+\)/);
   for (const pid of readFileSync(marker, "utf8").trim().split("\n").map(Number)) {
     const probe = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
     expect(probe.status !== 0 || probe.stdout.trim().startsWith("Z")).toBeTrue();
