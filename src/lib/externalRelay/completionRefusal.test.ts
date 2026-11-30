@@ -23,6 +23,23 @@ test("refusal diagnostics keep only approved service vocabulary", () => {
   expect(answerTooLongNotice(1)).toBeNull();
 });
 
+test("a requester_unavailable completion refusal keeps the service code", async () => {
+  const service = await startTestRelay(() => ({
+    status: 409, body: { error: { code: "requester_unavailable", message: "private input" } },
+  }));
+  const refusals: unknown[] = [];
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  const relay = { api_base: `${service.origin}/v1`, credential: "fixture", limits: { max_response_bytes: 65536 } } as PairedRelay;
+  try {
+    const result = await completeRelayRequest(relay, "requester_fixture", {
+      lease_id: "fixture", outcome: "answered", duration_ms: 1,
+      answer: { action: "reply", text: "An answer", reply_to: null },
+    }, () => Date.now() + 5000, undefined, undefined, 4000, refusal => refusals.push(refusal));
+    expect(result.delivery).toBe("refused");
+    expect(refusals).toEqual([{ status: 409, code: "requester_unavailable", reason: "requester_unavailable" }]);
+  } finally { log.mockRestore(); await service.close(); }
+});
+
 for (const [status, code] of [[422, "invalid_format"], [400, "malformed"], [415, "invalid_format"], [413, "too_large"]] as const) {
   for (const rejectNotice of [false, true]) test(`length refusal ${status}, notice refused=${rejectNotice}`, async () => {
     const sent: ExternalRelayCompletion[] = [];
