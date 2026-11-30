@@ -17,8 +17,9 @@ export async function driveProvisioning(ports: Parameters<typeof tickPipelinesCo
   }
 }
 
-export function startFixtureController(input: Omit<ProvisionControllerFixture, "state">, cwd = process.cwd(), env = {}) {
-  const child = Bun.spawn([process.execPath, "--no-env-file", "src/lib/pipelines/fixtures/provisionControllerProcess.ts"], {
+export function startFixtureController(input: Omit<ProvisionControllerFixture, "state">, cwd = process.cwd(), env = {}, preload?: string) {
+  const child = Bun.spawn([process.execPath, "--no-env-file", ...(preload ? ["--preload", preload] : []),
+    "src/lib/pipelines/fixtures/provisionControllerProcess.ts"], {
     cwd, env: { ...process.env, ...env,
       LLV_PROVISION_PROCESS_FIXTURE: JSON.stringify({ ...input, state: process.env.LLV_STATE_DIR }) },
     stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: (input.timeoutMs ?? 28_000) + 2_000,

@@ -772,20 +772,30 @@ test.skipIf(process.platform !== "linux").each(["recovers", "parks at the origin
     const now = Date.now();
     setWall(now);
     try {
-      // Use the release worker entry with a fault only at its OS enumeration read.
+      // Exercise the real census in the worker and at checkout consumption.
+      // Its process list is supplied by the fixture so external process exits
+      // cannot introduce a second, unrelated incomplete census at the cutoff.
       const release = path.join(root, "release");
+      const census = path.join(release, "census.mjs");
       const bundle = path.join(release, ".next", "server", "provision-toolchain-worker.js");
       fs.mkdirSync(path.dirname(bundle), { recursive: true });
       for (const item of ["src", "bin", "tsconfig.json", "node_modules"]) {
         fs.symlinkSync(path.join(process.cwd(), item), path.join(release, item));
       }
       const worker = path.join(process.cwd(), "src/lib/pipelines/provisionToolchain.worker.ts");
-      fs.writeFileSync(bundle, `
+      fs.writeFileSync(census, `
         import { existsSync, promises as fs } from "node:fs";
         const readdir = fs.readdir;
-        fs.readdir = (dir, ...options) => dir === "/proc" && existsSync(${JSON.stringify(enumerationFault)})
-          ? Promise.reject(Object.assign(new Error("fixture enumeration refused"), { code: "EACCES" }))
-          : readdir(dir, ...options);
+        fs.readdir = async (dir, ...options) => {
+          if (dir !== "/proc") return readdir(dir, ...options);
+          if (existsSync(${JSON.stringify(enumerationFault)})) {
+            throw Object.assign(new Error("fixture enumeration refused"), { code: "EACCES" });
+          }
+          return [];
+        };
+      `);
+      fs.writeFileSync(bundle, `
+        await import(${JSON.stringify(census)});
         await import(${JSON.stringify(worker)});
       `);
       supplier = await seedProvisioningPackage(repo, root, process.env, process.execPath, undefined, "fixture-private");
@@ -796,7 +806,7 @@ test.skipIf(process.platform !== "linux").each(["recovers", "parks at the origin
         repoDir: repo, publication: "internal", stages: BUILD_ONLY as never }, h.ports)).pipeline!;
       fs.writeFileSync(enumerationFault, "");
       const input = { lane: lane.id, launches, end, wallFile };
-      const first = startFixtureController(input, release);
+      const first = startFixtureController(input, release, {}, census);
       controllers.push(first);
       const read = () => findControllerPipeline(lane.id);
       await waitForFixture(async () => (await read())?.provisioningJob?.step === "waitingForLegacyInstaller", "incomplete enumeration wait");
@@ -814,17 +824,22 @@ test.skipIf(process.platform !== "linux").each(["recovers", "parks at the origin
       assertNoInstall();
       await first.stop("SIGKILL");
       setWall(waiting.since + 179_999);
-      const second = startFixtureController(input, release);
+      const second = startFixtureController(input, release, {}, census);
       controllers.push(second);
       await waitForFixture(async () => {
         const current = (await read())?.provisioningJob;
-        return current?.status === "waiting" && current.token !== waiting.token;
+        return current?.step === "waitingForLegacyInstaller" && current.status === "waiting" && current.token !== waiting.token;
       }, "re-observation after restart");
       expect((await read())?.provisioningJob).toMatchObject({ since: waiting.since, deadlineAt: waiting.deadlineAt });
       assertNoInstall();
       if (outcome === "recovers") fs.unlinkSync(enumerationFault);
       setWall(waiting.deadlineAt);
       if (outcome === "recovers") {
+        await waitForFixture(async () => {
+          const row = await read();
+          expect(row?.state).not.toBe("needs_decision");
+          return row?.runs[0]?.attempts[0]?.state === "running";
+        }, "recovery at the original cutoff");
         expect(await second.child.exited, await second.output).toBe(0);
         expect(fixtureLaunchCount(launches, lane.worktreeDir)).toBe(1);
         expect((await read())?.runs[0]?.attempts).toHaveLength(1);
@@ -971,16 +986,12 @@ test.skipIf(process.platform !== "linux").each(["release before cutoff", "busy a
         }) }, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 18_000,
       });
       output = Promise.all([new Response(successor.stdout).text(), new Response(successor.stderr).text()]);
-      const stop = performance.now() + 7_000;
-      for (;;) {
+      await waitForFixture(async () => {
         const current = (await findControllerPipeline(lane.id))?.provisioningJob;
-        if (current?.step === "waitingForCache" && current.retryAt === halfway + 5_000) {
-          expect(current).toMatchObject({ since: before.since, deadlineAt: before.deadlineAt, cacheWaitIdentity: before.cacheWaitIdentity });
-          break;
-        }
-        if (performance.now() >= stop) throw new Error("successor did not persist a new probe with the old cache cutoff");
-        await Bun.sleep(15);
-      }
+        if (current?.step !== "waitingForCache" || current.retryAt !== halfway + 5_000) return false;
+        expect(current).toMatchObject({ since: before.since, deadlineAt: before.deadlineAt, cacheWaitIdentity: before.cacheWaitIdentity });
+        return true;
+      }, "successor persisted a new probe with the old cache cutoff", 7_000);
       expect(probe()).toBe(1);
       expect(fs.existsSync(launches)).toBe(false);
       fs.writeFileSync(end, "");
