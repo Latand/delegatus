@@ -216,11 +216,18 @@ test("a failed first retention case remains in the report while the other cases 
       const presence = label === "neither-cli" ? expected.presence
         : label === "path-claude" ? { claude: "found", codex: "missing", antigravity: "missing" }
           : { claude: "missing", codex: "found", antigravity: "missing" };
+      const missing = { path: null, version: null };
+      const cliInstalls = {
+        claude: presence.claude === "found" ? { path: join(caseHome, "bin/claude"), version: "fixture" } : missing,
+        codex: presence.codex === "found" ? { path: join(caseHome, "bin/codex"), version: "fixture" } : missing,
+        antigravity: missing,
+        copilot: missing,
+      };
       const message = label === "neither-cli" ? expected.message : `Agent CLI: ${label === "path-claude" ? "claude" : "codex"}. Sign in`;
       writeFileSync(launcher, `#!/usr/bin/env node
 const { createServer } = require("node:http"); const { writeFileSync, renameSync } = require("node:fs");
 const file = ${JSON.stringify(receipt)}; const runId = process.env.LLV_RETENTION_RUN_ID;
-const server = createServer((req, res) => { if (req.url === "/") return res.end("ready"); res.end(${JSON.stringify(JSON.stringify(presence))});
+const server = createServer((req, res) => { if (req.url === "/") return res.end("ready"); res.end(${JSON.stringify(JSON.stringify({ cliInstalls, ...presence }))});
 if (runId) setTimeout(() => { const report = { at: ${JSON.stringify(at)}, removed: [], kept: [], reclaimedCacheBytes: 0, errors: ${index === 0 ? "[\"fsync failed after rename\"]" : "[]"}, runId };
 writeFileSync(file + ".tmp", JSON.stringify(report)); renameSync(file + ".tmp", file); console.error("[self-update] retention pass " + runId + " complete; " + report.errors.length + " error(s)"); }, 50); });
 server.listen(Number(process.argv[4]), "127.0.0.1", () => console.log(${JSON.stringify(message)}));
@@ -239,6 +246,7 @@ process.on("SIGTERM", () => process.exit(0));
     expect(artifact.passed).toBe(false);
     expect(artifact.rows).toHaveLength(4);
     expect(artifact.rows[0]).toMatchObject({ case: "neither-cli", passed: false, retention: { status: "completed", errorCount: 1 } });
+    expect(artifact.rows[1].cli).toEqual({ ...expected.presence, claude: "found" });
     expect(artifact.rows.slice(1).every((row: { passed: boolean }) => row.passed)).toBe(true);
     expect(artifact.stubCommands).toEqual(["--version", "mcp add viewer viewer"]);
   } finally { rmSync(fixture, { recursive: true, force: true }); }
@@ -246,8 +254,8 @@ process.on("SIGTERM", () => process.exit(0));
 
 test.each([
   ["a found Antigravity", { ...expected.presence, antigravity: "found" }],
-  ["an unknown engine", { ...expected.presence, unknown: "missing" }],
-])("CLI presence with %s fails the exact comparison", async (_name, presence) => {
+  ["an omitted Antigravity status", { claude: "missing", codex: "missing" }],
+])("CLI presence with %s fails the expected status comparison", async (_name, presence) => {
   const fixture = mkdtempSync(join(tmpdir(), "newcomer-presence-"));
   try {
     const home = join(fixture, "home"); const launcher = join(home, ".bun/bin/delegatus");
