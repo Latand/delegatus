@@ -5399,9 +5399,10 @@ describe("memory profile window: levels on the left, rules on the right", () => 
 describe("memory profiles prototype", () => {
   type Reading = { defining: string[]; hidden: string[]; cut: string[]; overlaps: string[]; targets: string[]; contrast: string[]; overflow: string[]; primaries: number; popover: string[]; scrolls: boolean; dialog: boolean };
 
-  /* Runs in the page. Only what a person can reach counts: nothing under an inert window. */
+  /* Runs in the page. Only what a person can reach counts: nothing under an inert window, and nothing a closed
+     <details> keeps hidden, whose text still reports boxes. */
   const measure = (touch: boolean): Reading => {
-    const reachable = (element: Element) => !element.closest("[inert]") && element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden";
+    const reachable = (element: Element) => !element.closest("[inert]") && element.checkVisibility() && element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden";
     const name = (element: Element) => `${element.tagName.toLowerCase()}.${element.getAttribute("class") ?? ""} «${(element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60)}»`;
     const rangesOf = (node: Node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0.5 && rect.height > 0.5); };
     const clipsOf = (element: Element) => {
