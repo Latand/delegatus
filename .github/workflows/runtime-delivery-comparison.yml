@@ -78,6 +78,7 @@ jobs:
           base=$(git merge-base HEAD "$BASE")
           git worktree add --detach "$RUNNER_TEMP/base" "$base"
           cp scripts/runtime-delivery-benchmark.ts scripts/runtime-delivery-fixture.ts "$RUNNER_TEMP/base/scripts/"
+          cp src/lib/runtime/structuredHostRetirement.paging.fixture.ts "$RUNNER_TEMP/base/src/lib/runtime/"
           patch="$GITHUB_WORKSPACE/.github/benchmarks/delivery-counters.patch"
           if ! grep -Fq 'measure?.("wakeCallbacks")' "$RUNNER_TEMP/base/src/lib/runtime/structuredDeliveryController.ts"; then
             git -C "$RUNNER_TEMP/base" apply "$patch"

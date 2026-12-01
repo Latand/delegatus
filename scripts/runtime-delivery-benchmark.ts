@@ -295,8 +295,10 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
     }
     const retirementRoot = path.join(root, "retirement");
     fs.mkdirSync(retirementRoot);
-    const { report } = await readChildJson<{ report: StructuredHostRetirementReport }>(
-      [path.join(import.meta.dir, "../src/lib/runtime/structuredHostRetirement.paging.fixture.ts"), "paging"], retirementRoot);
+    const { report, fixtureHash } = await readChildJson<{ report: StructuredHostRetirementReport; fixtureHash: string }>(
+      [path.join(import.meta.dir, "../src/lib/runtime/structuredHostRetirement.paging.fixture.ts"), "paging", "--paired-inputs"], retirementRoot);
+    if (!/^[a-f0-9]{64}$/.test(fixtureHash)) throw new Error("missing retirement workload fingerprint");
+    script.push(["retirement", fixtureHash]);
     const refusals: Record<string, number> = {};
     for (const refusal of report.refused) refusals[refusal.clause] = (refusals[refusal.clause] ?? 0) + 1;
     const errors = [];

@@ -10,6 +10,14 @@ export function deliveryFixtureHash(registry: unknown, journal: unknown, script:
   return createHash("sha256").update(canonical).digest("hex");
 }
 
+/** Paths in the paging seed are rooted in the child process's private directory. */
+export function retirementFixtureHash(seed: unknown, directory: string, driver: string, scenario: string) {
+  const normalized = JSON.parse(JSON.stringify(seed, (_key, value: unknown) =>
+    typeof value === "string" && (value === directory || value.startsWith(directory + "/"))
+      ? "fixture-root" + value.slice(directory.length) : value));
+  return deliveryFixtureHash(normalized, null, [scenario, driver]);
+}
+
 export function requirePairedFixture(base: string, head: string) {
   if (!/^[a-f0-9]{64}$/.test(base) || base !== head) throw new Error("paired delivery workloads differ");
 }
