@@ -239,7 +239,9 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string): Pipelin
     return {
       ...rest,
       journal: [],
-      ...(operation ? { operation: { phase: operation.phase, state: operation.state, kind: operation.kind } as typeof operation } : {}),
+      /* The stored record has no phase or kind: its identity and state are
+         what a board row can show; the result and executor load with the lane. */
+      ...(operation ? { operation: { id: operation.id, epoch: operation.epoch, sha: operation.sha, state: operation.state } } : {}),
     } as typeof delivery;
   })() : delivery;
   return {

@@ -57,7 +57,6 @@ import { POST as preflightPOST } from "@/app/api/pipelines/preflight/route";
 import * as scanCache from "@/lib/scanner/scanCache";
 import { GET as conversationsGET } from "@/app/api/conversations/route";
 import { GET as filesGET } from "@/app/api/files/route";
-import { GET as tasksGET } from "@/app/api/tasks/route";
 import { createFilesProjectionQueue, type FilesProjectionQueue } from "@/app/api/files/projectionQueue";
 import { setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";

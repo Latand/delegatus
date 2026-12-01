@@ -60,7 +60,8 @@ const files = [
   file(1),
   file(2),
   /* Asked for a decision an hour ago: after the expiry of task «asked». */
-  file(3, { pendingQuestion: { askedAt: iso(NOW_MS - 60 * 60 * 1000), question: "Which one?" } as FileEntry["pendingQuestion"] }),
+  file(3, { pendingQuestion: { kind: "question", toolUseId: "tool-ask", transcriptPath: "/fixture/conversation-3.jsonl", pid: 4103,
+    askedAt: iso(NOW_MS - 60 * 60 * 1000), questions: [{ question: "Which one?", header: "Pick", multiSelect: false, options: [] }] } }),
   file(4),
 ];
 const seat: SeatRefs = { conversationIds: ["conversation_seat"], paths: [], previous: { conversationIds: [], paths: [] } };
@@ -112,7 +113,7 @@ function lane(id: string, state: Pipeline["state"], taskIds: string[], extra: Pa
     ],
     stageReports: [1, 2, 3].map(seq => ({ seq, at: iso(NOW_MS - DAY), actor: { kind: "operator" }, stageId: "build", attempt: seq, status: "fail", findings: 1, replaces: null, summary: LONG })),
     decisionAnswers: [{ clientRequestId: `answer-${id}`, expectedRevision: "r", stageId: "review", attempt: 1, nextAttempt: 2, question: LONG, answer: "Go", actor: { kind: "operator" }, at: iso(NOW_MS - 2 * DAY) }],
-    delivery: { target: { repository: "fixture/repo", branch: `pipeline/${id}`, pr: null, remote: "origin" }, disposition: "owner", publish: "enabled", ownerId: "owner", epoch: 1, active: true, journal: [{ at: iso(NOW_MS - DAY), kind: "claim", ownerId: "owner", epoch: 1, conversationId: null, reason: LONG }], operation: { phase: "push", state: "pending", kind: "publish", detail: LONG } },
+    delivery: { target: { repository: "fixture/repo", branch: `pipeline/${id}`, pr: null, remote: "origin" }, disposition: "owner", publish: "enabled", ownerId: "owner", epoch: 1, active: true, journal: [{ at: iso(NOW_MS - DAY), kind: "claim", ownerId: "owner", epoch: 1, conversationId: null, reason: LONG }], operation: { id: "publication-1", epoch: 1, sha: "a".repeat(40), state: "pending", result: { ok: false, error: LONG } } },
     createdAt: iso(NOW_MS - 20 * DAY), closedAt: state === "completed" ? iso(NOW_MS - DAY) : null,
     ...extra,
   } as unknown as Pipeline;
@@ -260,7 +261,7 @@ test("lanes keep attempt skeletons, the latest report per stage and their stored
   expect(running.stageReports!.map(entry => entry.seq)).toEqual([3]);
   expect(running.stageReports![0]!.summary!.length).toBe(BOARD_TEXT_CLIP);
   expect(running.delivery!.journal).toEqual([]);
-  expect(running.delivery!.operation).toEqual({ phase: "push", state: "pending", kind: "publish" } as never);
+  expect(running.delivery!.operation).toEqual({ id: "publication-1", epoch: 1, sha: "a".repeat(40), state: "pending" });
   expect(running.decisionAnswers![0]!.question.length).toBe(BOARD_TEXT_CLIP);
   // A question the lane asks keeps the author's whole text.
   const parked = summary.pipelines.find(row => row.id === "parked")!;
