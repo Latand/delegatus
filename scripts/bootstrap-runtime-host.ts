@@ -48,6 +48,8 @@ import {
   readRuntimeHostRelease,
   runtimeHostHandoffIntentFile,
   runtimeHostReleaseFile,
+  runtimeHostRollbackTargetFile,
+  runtimeHostRollbackIntentFile,
   writeRuntimeHostHandoffIntent,
   writeRuntimeHostRelease,
 } from "../src/runtime-host/hostRelease";
@@ -92,14 +94,14 @@ export function parseArguments(argv: string[]): { revision: string; mode: Runtim
   return { revision: requested, mode };
 }
 
-async function command(argv: string[], options: { cwd?: string; timeoutMs?: number; stdin?: Blob } = {}): Promise<string> {
+async function command(argv: string[], options: { cwd?: string; timeoutMs?: number; stdin?: Blob; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
   const command = options.timeoutMs === undefined ? argv : ["/usr/bin/setsid", "--wait", ...argv];
   const child = Bun.spawn(command, {
     cwd: options.cwd,
     stdin: options.stdin,
     stdout: "pipe",
     stderr: "pipe",
-    env: withoutUnsupportedApiCredentials(process.env),
+    env: withoutUnsupportedApiCredentials(options.env ?? process.env),
   });
   const output = Promise.all([
     new Response(child.stdout).text(),
@@ -221,7 +223,7 @@ const composeOverrides = ["DO_NOT_TRACK_OVERRIDE", "DELEGATUS_TELEMETRY_OVERRIDE
 async function bootstrapServiceEnvironment(
   predecessor: NonNullable<Awaited<ReturnType<typeof findRuntimeHostPredecessor>>>,
   shell: Readonly<Record<string, string | undefined>>,
-): Promise<string[]> {
+) {
   const previous = environmentMap(predecessor.env);
   const configDir = previous.get("LLV_CONFIG_DIR") || shell.DELEGATUS_CONFIG_DIR || shell.LLV_CONFIG_DIR || appDirIn(defaultConfigDir);
   const defaultFile = path.join(configDir, "service.env");
@@ -237,11 +239,16 @@ async function bootstrapServiceEnvironment(
     image: "scratch",
     env_file: [{ path: file.replaceAll("$", () => "$$"), required }],
   };
-  const model = JSON.stringify({ name: "bootstrap", services: { bootstrap: service } });
+  const model = JSON.stringify({ services: { bootstrap: service } });
+  const projectName = predecessor.composeProjectName || shell.COMPOSE_PROJECT_NAME || "agent-log-viewer";
+  // Keep the install's .env interpolation context while it exists. A
+  // retired checkout is only required to resolve a recorded relative path.
+  const cwd = !override && projectDir && (!path.isAbsolute(selected) || fs.existsSync(projectDir))
+    ? projectDir : undefined;
   let configured: Record<string, string | null>;
   try {
-    const raw = await command(["docker", "compose", "-f", "-", "config", "--format", "json"], {
-      cwd: override ? undefined : projectDir, stdin: new Blob([model]),
+    const raw = await command(["docker", "compose", "-p", projectName, "-f", "-", "config", "--format", "json"], {
+      cwd, stdin: new Blob([model]), env: { ...process.env, COMPOSE_PROJECT_NAME: projectName },
     });
     // Compose escapes literal dollars for re-interpolation of rendered config.
     configured = JSON.parse(raw.replaceAll("$$", () => "$")).services.bootstrap.environment ?? {};
@@ -249,29 +256,56 @@ async function bootstrapServiceEnvironment(
     throw new Error("could not resolve the runtime-host service env file with Docker Compose");
   }
   const settings = new Map<string, string>();
-  for (const key of runtimeSettings) {
-    const value = previous.get(key);
-    if (value !== undefined) settings.set(key, value);
+  for (const [key, value] of Object.entries(configured)) {
+    if (value !== null) settings.set(key, value);
+  }
+  for (const key of [...runtimeSettings, ...composeOverrides]) {
+    const alias = key.replace(/^LLV_/, "DELEGATUS_");
+    const value = previous.get(alias) ?? previous.get(key);
+    if (value !== undefined) {
+      settings.delete(alias);
+      settings.set(key, value);
+    }
   }
   const active = runtimeHostFenceIdentity(previous, runtimeSocket);
   if (!path.isAbsolute(runtimeSocket) || !path.isAbsolute(runtimeFence) || active.socket !== runtimeSocket || active.fence !== runtimeFence) {
     throw new Error("runtime-host predecessor socket or fence differs from the monitored endpoint");
   }
   // Pin the socket even on older installs that derived it from HOME or state.
-  settings.set("LLV_RUNTIME_HOST_SOCKET", runtimeSocket);
-  if (active.fence !== `${runtimeSocket}.lock`) settings.set("LLV_RUNTIME_HOST_FENCE", runtimeFence);
-  for (const [key, value] of Object.entries(configured)) {
-    if (value === null) settings.delete(key);
-    else settings.set(key, value);
-  }
-  for (const key of composeOverrides) {
-    const value = previous.get(key);
-    if (value !== undefined) settings.set(key, value);
-  }
+  if (!settings.has("LLV_RUNTIME_HOST_SOCKET")) settings.set("LLV_RUNTIME_HOST_SOCKET", runtimeSocket);
+  if (!settings.has("LLV_RUNTIME_HOST_FENCE") && active.fence !== `${runtimeSocket}.lock`) settings.set("LLV_RUNTIME_HOST_FENCE", runtimeFence);
   settings.delete("DELEGATUS_ENV_FILE");
   settings.set("LLV_ENV_FILE", file);
-  return serviceEnvironmentEntries(Array.from(settings, ([key, value]) => `${key}=${value}`));
+  return { projectName, entries: serviceEnvironmentEntries(Array.from(settings, ([key, value]) => `${key}=${value}`)) };
 }
+
+// Docker applies the selected daemon's client proxy settings above image
+// defaults and below explicit -e entries. Compare them without passing -e.
+async function clientProxyEntries(shell: Readonly<Record<string, string | undefined>>, docker: RuntimeHostDocker): Promise<string[]> {
+  const directory = shell.DOCKER_CONFIG || (shell.HOME && path.join(shell.HOME, ".docker"));
+  if (!directory) return [];
+  let proxies: Record<string, Record<string, string>> | undefined;
+  try {
+    proxies = JSON.parse(fs.readFileSync(path.join(directory, "config.json"), "utf8")).proxies;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw new Error("could not read Docker client proxy configuration");
+  }
+  if (!proxies) return [];
+  let config = proxies.default;
+  if (Object.keys(proxies).some(key => key !== "default")) {
+    const endpoint = (!shell.DOCKER_CONTEXT && shell.DOCKER_HOST)
+      || await docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]);
+    config = proxies[endpoint] ?? config;
+  }
+  return ["http", "https", "ftp", "no", "all"].flatMap(protocol => {
+    const value = config?.[`${protocol}Proxy`];
+    const key = `${protocol}_proxy`;
+    return value ? [`${key}=${value}`, `${key.toUpperCase()}=${value}`] : [];
+  });
+}
+
+type RuntimeHostDocker = Parameters<typeof findRuntimeHostPredecessor>[0]["docker"];
 
 export async function prepareRuntimeHostBootstrap(
   target: { mode: RuntimeHostBootstrapMode; revision: string; image: string; stableEndpoint: string },
@@ -279,7 +313,13 @@ export async function prepareRuntimeHostBootstrap(
   shell: Readonly<Record<string, string | undefined>> = process.env,
 ) {
   const inspected = await findRuntimeHostPredecessor(ports);
-  const serviceEnvironment = inspected ? await bootstrapServiceEnvironment(inspected, shell) : [];
+  const service = inspected ? await bootstrapServiceEnvironment(inspected, shell) : undefined;
+  const serviceEnvironment = environmentMap(service?.entries ?? []);
+  const records = {
+    release: runtimeHostReleaseFile(), handoff: runtimeHostHandoffIntentFile(),
+    rollback: runtimeHostRollbackTargetFile(), rollbackIntent: runtimeHostRollbackIntentFile(),
+  };
+  let clientProxies: string[] = [];
   let defaults: string[] | null = [];
   if (inspected) {
     try {
@@ -291,20 +331,46 @@ export async function prepareRuntimeHostBootstrap(
     if (defaults && serviceEnvironmentEntries(defaults).length !== defaults.length) {
       throw new Error("candidate runtime-host image contains reserved environment entries");
     }
-    const effective = environmentMap([...(defaults ?? []), ...serviceEnvironment]);
+    const effective = new Map([...environmentMap(defaults ?? []), ...serviceEnvironment]);
     const { socket, fence } = runtimeHostFenceIdentity(effective);
     if (socket !== runtimeSocket || fence !== runtimeFence) {
       throw new Error("runtime-host successor socket or fence differs from the serving predecessor");
     }
+    // Bootstrap and the booted adapter must address the same durable records
+    // even when the service file changes the default state directory.
+    const previous = environmentMap(inspected.env);
+    for (const [key, filename] of [
+      ["LLV_RUNTIME_HOST_RELEASE_TARGET", records.release],
+      ["LLV_RUNTIME_HOST_HANDOFF_INTENT_TARGET", records.handoff],
+      ["LLV_RUNTIME_HOST_ROLLBACK_TARGET", records.rollback],
+      ["LLV_RUNTIME_HOST_ROLLBACK_INTENT_TARGET", records.rollbackIntent],
+    ] as const) {
+      const alias = key.replace("LLV_", "DELEGATUS_");
+      const selected = effective.get(alias) ?? effective.get(key);
+      const installed = previous.get(alias) ?? previous.get(key);
+      if (!path.isAbsolute(filename) || (selected && selected !== filename) || (installed && installed !== filename)) {
+        throw new Error(`runtime-host record location differs from bootstrap for ${key}`);
+      }
+      if (!selected) {
+        // An empty alias would win again when the runtime folds prefixes.
+        serviceEnvironment.set(effective.has(alias) ? alias : key, filename);
+      }
+    }
+    if (defaults) clientProxies = await clientProxyEntries(shell, ports.docker);
   }
+  const entries = Array.from(serviceEnvironment, ([key, value]) => `${key}=${value}`);
   const plan = planRuntimeHostBootstrap({
     ...target,
     predecessor: inspected && { id: inspected.id, name: inspected.name, image: inspected.image },
     imageDefaultsPending: defaults === null,
-    changedEnvironmentKeys: inspected && defaults ? changedEnvironmentKeys(inspected.env, [...defaults, ...serviceEnvironment]) : [],
+    changedEnvironmentKeys: inspected && defaults ? changedEnvironmentKeys(inspected.env, [...defaults, ...clientProxies, ...entries]) : [],
   });
-  const bootstrapEnvironment = inspected ? { predecessorId: inspected.id, entries: serviceEnvironment, restage: target.mode === "stage" } : undefined;
-  return { plan, bootstrapEnvironment };
+  const bootstrapEnvironment = inspected && service ? {
+    predecessorId: inspected.id, composeProjectName: service.projectName,
+    clientProxies, entries,
+    restage: target.mode === "stage",
+  } : undefined;
+  return { plan, bootstrapEnvironment, records };
 }
 
 async function main(): Promise<number> {
@@ -331,7 +397,7 @@ async function main(): Promise<number> {
 async function bootstrap(revision: string, mode: RuntimeHostBootstrapMode): Promise<number> {
   const image = `${DOCKER_NAMES.imageRepository}:hostboot-${revision}`;
   const prepare = () => prepareRuntimeHostBootstrap({ mode, revision, image, stableEndpoint }, { docker, fenceOwnerPid });
-  let { plan, bootstrapEnvironment } = await prepare();
+  let { plan, bootstrapEnvironment, records } = await prepare();
   console.log(renderRuntimeHostBootstrapPlan(plan));
   const refusal = runtimeHostBootstrapRefusal(plan);
   if (refusal) {
@@ -343,7 +409,7 @@ async function bootstrap(revision: string, mode: RuntimeHostBootstrapMode): Prom
     log("re-run with --stage to create the successor, or --hand-over to also stop the predecessor");
     return 0;
   }
-  const currentRelease = readRuntimeHostRelease(runtimeHostReleaseFile());
+  const currentRelease = readRuntimeHostRelease(records.release);
   log(`the durable runtime-host release record currently names ${currentRelease?.revision ?? "no staged generation"}`);
   await buildRuntimeHostImage(revision, image);
   if (plan.imageDefaultsPending) {
@@ -351,7 +417,7 @@ async function bootstrap(revision: string, mode: RuntimeHostBootstrapMode): Prom
     if (final.plan.imageDefaultsPending || final.plan.predecessor?.id !== plan.predecessor?.id) {
       throw new Error("could not finalize the bootstrap plan for the built image and original predecessor");
     }
-    ({ plan, bootstrapEnvironment } = final);
+    ({ plan, bootstrapEnvironment, records } = final);
     console.log(renderRuntimeHostBootstrapPlan(plan));
   }
   const candidate: ViewerReleaseIdentity = {
@@ -363,11 +429,11 @@ async function bootstrap(revision: string, mode: RuntimeHostBootstrapMode): Prom
   const outcome = await executeRuntimeHostBootstrap(plan, candidate, {
     stageSuccessor: (target) => stageRuntimeHostSuccessorContainer(target, runtimeHostImageTag, {
       docker,
-      writeRelease: (record) => writeRuntimeHostRelease(record, runtimeHostReleaseFile()),
-      readRelease: () => readRuntimeHostRelease(runtimeHostReleaseFile()),
-      readHandoffIntent: () => readRuntimeHostHandoffIntent(runtimeHostHandoffIntentFile()),
-      writeHandoffIntent: (intent) => writeRuntimeHostHandoffIntent(intent, runtimeHostHandoffIntentFile()),
-      clearHandoffIntent: () => clearRuntimeHostHandoffIntent(runtimeHostHandoffIntentFile()),
+      writeRelease: (record) => writeRuntimeHostRelease(record, records.release),
+      readRelease: () => readRuntimeHostRelease(records.release),
+      readHandoffIntent: () => readRuntimeHostHandoffIntent(records.handoff),
+      writeHandoffIntent: (intent) => writeRuntimeHostHandoffIntent(intent, records.handoff),
+      clearHandoffIntent: () => clearRuntimeHostHandoffIntent(records.handoff),
       fenceOwnerPid,
       reportPhase: (phase) => log(phase),
     }, {
