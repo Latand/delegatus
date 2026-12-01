@@ -466,26 +466,26 @@ export function MemoryPressureLines({ pressure, density = "full" }: { pressure: 
 
 function compactDiskVolumes(volumes: DiskVolume[]): DiskVolume[] {
   const parents = volumes.map((_, index) => index);
-  const firstByKey = new Map<string, number>();
   const rootOf = (index: number) => {
     while (parents[index] !== index) index = parents[index]!;
     return index;
   };
-  // A filesystem can have different device IDs in different views. Exact
-  // byte readings link those views without comparing rounded display values.
+  // Views of one filesystem can have different device IDs and probe at
+  // different times. Distinct filesystems with identical capacity and close
+  // free-space readings can also match this fallback.
   for (const [index, volume] of volumes.entries()) {
-    const keys: string[] = [];
-    if (volume.volume) keys.push(`device:${volume.volume}`);
-    if (volume.totalBytes && volume.freeBytes !== null) keys.push(`bytes:${volume.totalBytes}:${volume.freeBytes}`);
-    for (const key of keys) {
-      const first = firstByKey.get(key);
-      if (first === undefined) {
-        firstByKey.set(key, index);
-        continue;
-      }
-      const firstRoot = rootOf(first);
+    const { totalBytes, freeBytes } = volume;
+    const tolerance = Math.max(1024 ** 3, (totalBytes ?? 0) * 0.005);
+    for (let earlier = 0; earlier < index; earlier++) {
+      const other = volumes[earlier]!;
+      const sameDevice = volume.volume && volume.volume === other.volume;
+      const similarReading = totalBytes && totalBytes === other.totalBytes
+        && freeBytes !== null && other.freeBytes !== null
+        && Math.abs(freeBytes - other.freeBytes) <= tolerance;
+      if (!sameDevice && !similarReading) continue;
+      const earlierRoot = rootOf(earlier);
       const currentRoot = rootOf(index);
-      parents[Math.max(firstRoot, currentRoot)] = Math.min(firstRoot, currentRoot);
+      parents[Math.max(earlierRoot, currentRoot)] = Math.min(earlierRoot, currentRoot);
     }
   }
 

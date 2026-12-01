@@ -5810,7 +5810,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         at: iso(0), episode: iso(MIN), warningBytes: 100 * GiB, criticalBytes: 2 * GiB,
         volumes: diskRows === "same-filesystem"
           ? ["state", "worktrees", "temp", "repository"].map((role, index) => ({
-            volume: String(101 + index), roles: [role], totalBytes: 1024 * GiB, freeBytes: 69 * GiB, level: "warning",
+            volume: String(101 + index), roles: [role], totalBytes: 1024 * GiB,
+            freeBytes: 69 * GiB - index * 24 * 1024 ** 2, level: "warning",
           }))
           : [
             { volume: "101", roles: ["state"], totalBytes: 1024 * GiB, freeBytes: 69 * GiB, level: "warning" },

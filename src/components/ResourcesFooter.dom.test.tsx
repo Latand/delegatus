@@ -512,8 +512,12 @@ test("compact System groups low disk rows and accessible readings by filesystem"
       const groupedRoles = en ? "State / Worktrees / Temp" : "Стан / Робочі копії / Тимчасові файли";
       const amount = (value: string) => en ? `${value} GiB free` : `${value} GiB вільно`;
       const sameDevice = [{ ...state, volume: "101" }, { ...temp, volume: "101", freeBytes: 1.5 * GiB }];
-      const sameReading = [{ ...state, volume: "101" }, { ...temp, volume: "102" }];
-      for (const [volumes, value] of [[sameDevice, "1.5"], [sameReading, "8.0"], [[state, temp], "8.0"]] as const) {
+      const smallDrift = [{ ...state, volume: "101" }, { ...temp, volume: "102", freeBytes: 8 * GiB + 1024 ** 2 }];
+      const capacityDrift = [
+        { ...state, volume: "101", totalBytes: 1024 * GiB, freeBytes: 10 * GiB },
+        { ...temp, volume: "102", totalBytes: 1024 * GiB },
+      ];
+      for (const [volumes, value] of [[sameDevice, "1.5"], [smallDrift, "8.0"], [capacityDrift, "8.0"], [[state, temp], "8.0"]] as const) {
         const { notice, lines } = render([...volumes]);
         const reading = `${groupedRoles}: ${amount(value)}`;
         expect(lines.map((line) => line.title)).toEqual([`${heading} · ${reading}`]);
@@ -529,8 +533,20 @@ test("compact System groups low disk rows and accessible readings by filesystem"
         `${heading} · ${repository} / ${en ? "Worktrees / Temp / State" : "Робочі копії / Тимчасові файли / Стан"}: ${amount("1.5")}`,
       ]);
 
+      const liveShape = render(["state", "worktrees", "temp", "repository"].map((role, index) => ({
+        volume: ["2049", "67", "84", "89"][index]!,
+        roles: [role],
+        totalBytes: 1_478_491_570_176,
+        freeBytes: index === 0 ? 91_631_087_616 : 91_657_936_896,
+        level: "warning",
+      })));
+      const liveReading = `${groupedRoles} / ${repository}: ${amount("85")}`;
+      expect(liveShape.lines.map(line => line.title)).toEqual([`${heading} · ${liveReading}`]);
+      expect(liveShape.notice.getAttribute("aria-label")).toBe(`${heading} · ${liveReading} · ${measuring}`);
+      expect(liveShape.lines[0]!.querySelector("[data-meter-value] .text-warning")?.textContent).toBe(amount("85"));
+
       // Matching rounded labels can still describe distinct filesystems.
-      const distinct = [{ ...state, volume: "101" }, { ...temp, volume: "102", freeBytes: 8 * GiB + 1024 ** 2 }];
+      const distinct = [{ ...state, volume: "101" }, { ...temp, volume: "102", totalBytes: 120 * GiB }];
       const stateRoles = en ? "State / Worktrees" : "Стан / Робочі копії";
       const tempRoles = en ? "Worktrees / Temp" : "Робочі копії / Тимчасові файли";
       const { notice, lines } = render(distinct);
@@ -538,6 +554,7 @@ test("compact System groups low disk rows and accessible readings by filesystem"
       expect(lines.map((line) => line.title)).toEqual(readings.map((reading) => `${heading} · ${reading}`));
       expect(lines.map((line) => line.dataset.diskLevel)).toEqual(["warning", "critical"]);
       expect(notice.getAttribute("aria-label")).toBe([heading, ...readings, measuring].join(" · "));
+      expect(render([{ ...state, volume: "101" }, { ...temp, volume: "102", freeBytes: 6 * GiB }]).lines).toHaveLength(2);
 
       // Windows + priority keeps its volume rows even when they have the same device.
       expect(render(sameDevice, "detail").lines).toHaveLength(2);
