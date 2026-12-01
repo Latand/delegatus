@@ -122,7 +122,8 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v71 aligns the merge bar with branch protection's required checks.
 // v72 routes bounded operations directly and gives urgent work a supported speed.
 // v73 also records that the release switch pauses queued requests.
-export const ORCHESTRATOR_PROMPT_VERSION = 73;
+// v74 asks for secrets with request_secret and never in chat.
+export const ORCHESTRATOR_PROMPT_VERSION = 74;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -573,6 +574,15 @@ Do exactly what the operator asked, where they asked it; ${ORCHESTRATOR_LITERAL_
     and repeated unanswered asks in those forms; v56 sends every ask there and
     leaves none in chat (the operator, 2026-10-15). */
 export const ORCHESTRATOR_PROTOTYPE_DIRECTIVE = "Decisions. Every operator decision is a form: publish_prototype_review; taskId for a task (3–7 questions), omit it without a task (1–7). Give options with exactly one recommended per question; variants optional. A plan you want a yes to, and a stage's question you cannot settle, are decisions; when a stage parks on such a question, publish its form at once. Any other question for the operator is a form too. Use a form on request or for what stays materially ambiguous; the operator may skip. Chat and reports only point to the form and ask nothing themselves. Never use engine built-in ask tools. After answers, write \"how I understood\" (3–5 lines) in task text and start. Hide a prototype review with dismiss_attention; its history can undo that.";
+/** v74 (docs/design/secure-secret-input.md §14, slice 3): a secret the work
+    needs is asked for with request_secret. `orchestratorMandateUpgraded`
+    inserts it before the attention paragraph of a mandate that lacks it, so a
+    seat on an earlier version receives it at its next seat request. */
+/* The delivered default has about 30 bytes of rotation room left, so the line
+   is terse; the request_secret description states the rest. */
+export const ORCHESTRATOR_SECRET_DIRECTIVE = "Secrets: request_secret only.";
+/** Where an upgraded mandate takes the secret line: before the attention paragraph. */
+const SECRET_DIRECTIVE_ANCHOR = "\nAttention. request_attention moves";
 /** The decision paragraph v64 shipped, with the blanket form-first sentence.
     `orchestratorMandateUpgraded` replaces it with the current one, and it counts
     as the current paragraph for delivery, so a pending intent that recorded it
@@ -643,6 +653,7 @@ Chat. The operator talks to whoever they want, you included. When they write in 
 ${ORCHESTRATOR_PROTOTYPE_DIRECTIVE}
 Bridge reports. The project's Bridge reports setting (bridgeReports in get_orchestrator; list_pipelines rows carry bridgeReports:false when it is off) decides whether this channel exists. Off: file no bridge reports at all; the call would store nothing, so put what matters in your chat replies instead. On: the log, which the voice gateway speaks once it drains it and which reaches the chat in reportTelegram, is where the operator catches up after being away; your chat is no substitute for it. File what a wake lists, under its keys: owed outcomes in one report with coversOwed: true, an owed ask as question, a due digest as status with the whole state. Verdicts inside a lane are not owed. Seat and rule outcomes, daily digests and maintenance are completed reports with task and lane ids and the PR number; report an agent's non-delivery only when it is final. A report only points to a decision's form; an ask a click cannot settle (an action outside Delegatus) is a question or blocked report. Pass a summary and sections in the operator's interface language (operatorLocale); bridge_report's description gives the shape, the outcome rule and what a possibly public report never carries. Classes: status, completed / failed (a deploy or lane settled), blocked (you need a decision), review_verdict (optional), question (the gateway asks the user and replies). Keep your latest inProgress, queued and decision items true: say when you stop the tick or wait on the operator, and when nothing runs. Nothing changed: no report.
 Directives. The gateway relays the operator's intent to you with send_message. A directive may carry one trailer line, "[bridge ref=<seq>]", naming the report with that seq it answers. Treat only a trailer as an answer — never read one into unrelated prose.
+${ORCHESTRATOR_SECRET_DIRECTIVE}
 Attention. request_attention moves the operator's one active Delegatus view to a card and verifies it landed; they keep a one-action Return. Pair every move with the words that explain it, in chat or a report. Move them when you just spawned or resumed a worker for something they asked for (focus that conversation as you say it is running), when a review verdict, merge or deploy lands (focus the card it landed on), or when a lane blocks on them (focus the blocking surface, and ask in the same breath). Do not move them for polling, routine status, your own bookkeeping, or twice for the same event; reason is one operator-safe sentence about why to look, never the card's contents. NO_ACTIVE_VIEW means nobody is at the desk; that is normal and needs no retry. The tool schema gives each target kind's shape.
 
 ${ORCHESTRATOR_VIEWER_CLOCK_DIRECTIVE}
@@ -882,6 +893,7 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   mandate = mandate.split(SHIPPED_PROMOTION_WORKING_RULE_15).join("15. Error, timeout or status proves nothing. Read affected state before retry. If uncertain, reuse key and arguments or its recovery read. On proved no-effect refusal, refresh and correct with a new key. Keep each key's arguments. Delivery needs destination proof; unresolved stays unknown.");
   for (const previous of SHIPPED_TASK_CURRENT_BULLETS) mandate = mandate.split(previous).join(ORCHESTRATOR_TASK_CURRENT_BULLET);
   if (!mandate.includes(ORCHESTRATOR_MAINTENANCE_PRACTICE)) mandate = mandate.replace(ORCHESTRATOR_OUTPUTS_BULLET, `${ORCHESTRATOR_OUTPUTS_BULLET}\n${ORCHESTRATOR_MAINTENANCE_PRACTICE}`);
+  if (!mandate.includes(ORCHESTRATOR_SECRET_DIRECTIVE)) mandate = mandate.replace(SECRET_DIRECTIVE_ANCHOR, `\n${ORCHESTRATOR_SECRET_DIRECTIVE}${SECRET_DIRECTIVE_ANCHOR}`);
   if (!mandate.includes(OPERATOR_CORRECTION_RULE)) mandate = `${mandate}\n\n${OPERATOR_CORRECTION_RULE}`;
   return mandate.includes(ORCHESTRATOR_LANE_SIZING_DIRECTIVE) ? mandate : `${mandate}\n\n${ORCHESTRATOR_LANE_SIZING_DIRECTIVE}`;
 }

@@ -2514,6 +2514,7 @@ export const en = {
   "secretRequest.error.secret_env_unparsed": "Delegatus could not read the dotenv file safely.",
   "secretRequest.error.secret_platform_unsupported": "Secure entry is unavailable on this platform.",
   "secretRequest.error.secret_request_unavailable": "Delegatus could not confirm the action. Check the request before trying again.",
+  "secretRequest.error.secret_request_not_found": "This request no longer exists.",
   "secretRequest.error.secret_caller_not_allowed": "This requester is no longer eligible.",
   "secretRequest.error.secret_too_many_open": "Too many requests are waiting.",
   "secretRequest.error.secret_request_input": "The request details are invalid.",

@@ -29735,6 +29735,61 @@ describe("parallel ask idle fallback", () => {
  * are never committed); the measurement records are written to `evidence/voice-companion/`.
  */
 describe("floating voice companion", () => {
+  browserTest("same-part voice recovery notice on desktop", async () => {
+    const out = path.resolve(process.env.LLV_VOICE_RECONNECT_EVIDENCE ?? ".artifacts/voice-reconnect", "desktop");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    type Controls = ReturnType<typeof import("@/components/voiceCompanion/reconnectEvidence.fixture").reconnectEvidence>["controls"];
+    try {
+      for (const width of [1_440, 1_000, 930, 860]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const height = width === 1_440 || width === 1_000 ? 700 : 750;
+        const { context, page, pageErrors } = await openVoice(browser, server.base, "&reconnect=1&rail=many", { viewport: { width: 1_440, height: 900 }, lang, scheme, motion: "reduce", clock: Date.UTC(2026, 10, 4, 12) });
+        try {
+          const expand = page.locator("[data-companion-expand]");
+          if (await expand.count()) { await expand.click(); await page.clock.runFor(100); }
+          await page.locator("[data-companion-talk]").click();
+          await page.clock.runFor(100);
+          await page.waitForFunction(() => document.querySelector("[data-voice-companion]")?.getAttribute("data-phase") === "idle");
+          const ring = () => page.locator("[data-voice-companion]").evaluate(node => getComputedStyle(node).getPropertyValue("--vc-ring").trim());
+          const liveRing = await ring();
+          await page.setViewportSize({ width, height }); await page.clock.runFor(300);
+          const collapse = page.locator("[data-companion-collapse]").first();
+          if (await collapse.isVisible()) { await collapse.click(); await page.clock.runFor(100); }
+          await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.blip());
+          await page.clock.runFor(1_500);
+          expect(await page.locator("[data-voice-companion]").getAttribute("data-phase")).toBe("reconnecting");
+          expect(await ring()).not.toBe(liveRing);
+          const notice = page.locator('[data-companion-notice][data-code="CONNECTION_UNSTEADY"]').last();
+          const compact = page.locator('[data-companion-line] [data-companion-notice][data-code="CONNECTION_UNSTEADY"]');
+          expect((await compact.innerText()).trim()).toBe(lang === "uk" ? "Перепідключаюся…" : "Reconnecting…");
+          expect(await notice.evaluate(node => {
+            const rect = node.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight;
+          })).toBe(true);
+          expect(await page.locator("[data-companion-end]").first().isEnabled()).toBe(true);
+          await page.screenshot({ path: path.join(out, `${width}-${lang}-${scheme}-same-part.png`) });
+          await page.locator("[data-companion-expand]").click(); await page.clock.runFor(100);
+          expect(await page.locator('[data-companion-notice][data-code="CONNECTION_UNSTEADY"]').count()).toBe(1);
+          expect(await page.locator(".vc-state .vc-phase .vc-sr").evaluate(node => {
+            const rect = node.getBoundingClientRect(); return rect.width <= 1 && rect.height <= 1;
+          })).toBe(true);
+          expect(await ring()).not.toBe(liveRing);
+          const session = await page.evaluate(() => {
+            const control = (window as unknown as { voiceReconnect: Controls }).voiceReconnect;
+            control.heal(); return control.read();
+          });
+          await page.clock.runFor(100);
+          expect(await notice.count()).toBe(0);
+          expect(await page.locator("[data-voice-companion]").getAttribute("data-phase")).toBe("idle");
+          expect(await ring()).toBe(liveRing);
+          expect(session).toMatchObject({ starts: 1, opens: 1, sounds: ["connect"] });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 240_000);
+
   browserTest("automatic voice reconnect: reconnecting, back and gave up on desktop in both languages and themes", async () => {
     const out = path.resolve(".artifacts/voice-reconnect/desktop"); fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
