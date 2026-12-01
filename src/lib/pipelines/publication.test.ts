@@ -39,6 +39,18 @@ test("a production admission lock deadline before checks start is retryable", as
   expect(publicationDeadlineOnly(await admissionFailureOutput())).toBe(true);
 });
 
+test("a publication held at the load limit is an admission retry", () => {
+  const output = [
+    "pre-push: CPU admission for publication checks",
+    "pre-push: CPU policy: LLV_GATE_LOAD_TARGET=0.85 (1-minute load per online CPU)",
+    "gate-slot: no verdict: waiting for load reached the 10-minute admission limit; checks did not start",
+    "pre-push: publication checks CPU wait: 600002 ms (excluded from execution budget)",
+    "admitted checks exited 75",
+  ].join("\n");
+  expect(publicationDeadlineKind(output)).toBe("admission");
+  expect(publicationDeadlineKind(`${output}\npre-push: privacy: failed (1)`)).toBeNull();
+});
+
 test("a Cloud execution deadline stays retryable unless its output includes a decisive refusal", () => {
   const timeout = "pre-push: Cloud checks refused [timeout]: Cloud check deadline expired; remote cleanup confirmed; no bound command receipt";
   expect(publicationDeadlineKind(timeout)).toBe("execution");

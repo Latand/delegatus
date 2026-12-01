@@ -153,7 +153,7 @@ test.skipIf(!hasUserManager).each(["bun", "bun-1.4.0"])("a pre-commit service an
     for (let i = 1; i <= 6; i++) {
       expect(Bun.spawnSync(["flock", "-n", path.join(f.dir, `llv-heavy-gate.slot${i}.lock`), "true"]).exitCode).toBe(0);
     }
-    f.age();
+    fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
     await until(() => fs.existsSync(hookEnv.HOOK_LOG!), 5_000, diagnostics);
     const result = await pending;
     expect(result.code, redactBounded(result.stderr, 2_000)).toBe(0);

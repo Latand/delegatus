@@ -77,7 +77,7 @@ export function registerFifoPublicationCases(modes: readonly FifoPublicationMode
         // realExec merges process.env back in. Explicitly mask the enclosing
         // publication deadline so this private publication gets its own budget.
         const env: NodeJS.ProcessEnv = { ...publication.env, LLV_GATE_LOCK_DIR: f.dir, LLV_GATE_SLOTS: "1", LLV_GATE_RUNNER: "off",
-          LLV_GATE_PSI_FILE: f.env.LLV_GATE_PSI_FILE, LLV_GATE_POLL_SECONDS: f.env.LLV_GATE_POLL_SECONDS,
+          LLV_GATE_LOADAVG_FILE: f.env.LLV_GATE_LOADAVG_FILE, LLV_GATE_PSI_FILE: f.env.LLV_GATE_PSI_FILE, LLV_GATE_POLL_SECONDS: f.env.LLV_GATE_POLL_SECONDS,
           LLV_GATE_PSI_RELEASE_SECONDS: "0", DELEGATUS_CPU_PRESSURE: "on", DELEGATUS_AGENT_CPU: "off", CPU_SLOT_STDERR: log(name),
           LLV_GATE_PUBLICATION_ID: name, CPU_SLOT_ROOT_PID: path.join(f.dir, name + ".pid"), LLV_OWNED_RUN_TIMEOUT_MS: "25000", LLV_GATE_SANDBOX_RECORD: undefined, LLV_GATE_PUSH_DEADLINE: undefined };
         // The Viewer hands the preparer it launches a secret in its exec
@@ -256,7 +256,6 @@ export function registerFifoPublicationCases(modes: readonly FifoPublicationMode
           expect(Math.round((uptime + 0.01) * ticks)).toBe(born);
           f.db.query("UPDATE legacy_gate_cutover SET uptime = ?").run(uptime);
         }
-        if (firstOpen) f.age();
         const launchRows = () => f.db.query("SELECT 1 FROM sqlite_master WHERE name = 'publication_launch_proofs'").get()
           ? f.db.query<{ identity: string; operation: string; proof: string }, []>("SELECT identity, operation, proof FROM publication_launch_proofs ORDER BY rowid").all() : [];
         const root = Number(fs.readFileSync(firstRun.env.CPU_SLOT_ROOT_PID!, "utf8").trim());
@@ -268,6 +267,7 @@ export function registerFifoPublicationCases(modes: readonly FifoPublicationMode
           expect(launchRows()).toEqual([launched]);
         }
         fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
+        if (firstOpen) f.age();
         if (forged) {
           // No record, then records that are each wrong in one respect: another
           // operation, a reused PID's older start, an exited process, the

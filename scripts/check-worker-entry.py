@@ -611,7 +611,7 @@ def main():
                 raise RuntimeError("worker entry cannot resolve the host PID")
         policy = {key: value for key, value in env.items() if key in [
             "LLV_CHECK_ADMISSION_FILE", "LLV_GATE_CHECK_ADMISSION_FILE", "DELEGATUS_GATE_CPU_HEADROOM",
-            "LLV_GATE_CPU_HEADROOM", "LLV_CPU_WAIT_ROOTS", "LLV_RECORDED_CHECK_WAIT_ROOT"]}
+            "LLV_GATE_CPU_HEADROOM", "LLV_GATE_LOAD_TARGET", "LLV_CPU_WAIT_ROOTS", "LLV_RECORDED_CHECK_WAIT_ROOT"]}
         request = dict(nonce=broker["nonce"], pid=pid, kind=kind, env=policy)
         if host_pid is not None:
             request["hostPid"] = host_pid

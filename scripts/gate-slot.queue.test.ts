@@ -1,14 +1,15 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { installedGateAdmissionEnv } from "../src/lib/runtime/agentSignalSandbox";
 import { CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_SPACING_MS, CpuAdmissionQueue, inheritedCpuSlot } from "../src/lib/runtime/cpuAdmission";
 import { cpuOwnerIdentity, cpuOwnerStatus } from "../src/lib/runtime/signalSandboxContext";
+import { onlineCpuCount } from "../src/lib/runtime/cpuPlacement";
 import { realExec } from "../src/lib/workflows/provision";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 import { fixture, legacyGateTree, pathWithoutFlock, queuedTickets, until } from "./gate-slot.queue.fixture";
-import { runSteps } from "./local-gate";
+import { runAdmittedChecks, runSteps } from "./local-gate";
 import { createHookFixture, fixtureGitEnv } from "./local-gate.fixture";
 
 for (const exitCode of [0, 23]) test.skipIf(process.platform === "win32")(`macOS identity workflow admits a loaded runner and preserves command exit ${exitCode}`, async () => {
@@ -96,7 +97,7 @@ test.each([1, 6])("%i real slot locks stay exclusive while an independent stage 
   }
 }, 90_000);
 
-test("gate-slot lifts the pressure hold at ten minutes and preserves FIFO through slot acquisition", async () => {
+test("gate-slot preserves FIFO and execution time while waiting for load to drop", async () => {
   const f = fixture();
   const pending: Promise<unknown>[] = [];
   try {
@@ -106,7 +107,7 @@ test("gate-slot lifts the pressure hold at ten minutes and preserves FIFO throug
     await until(() => f.count() === 2);
     await Bun.sleep(1200); // longer than either caller's execution budget
     expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
-    f.age();
+    fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
     const results = await Promise.all([one, two]);
     expect(results.map(r => r.code), JSON.stringify(results)).toEqual([0, 0]);
     expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("one\ntwo\n");
@@ -149,7 +150,7 @@ for (const [holderHasFlock, entrantHasFlock] of [[false, false], [false, true], 
         process.cwd(), env(entrantHasFlock, "2"), { timeoutMs: 20_000, signal: control.signal }));
       await until(() => f.count() === 2);
       expect(output()).toBe("");
-      f.age();
+      fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
       await until(() => output().includes("holder\n")).catch(() => {
         throw new Error(`holder did not start: ${fs.readFileSync(holderStderr, "utf8")}`);
       });
@@ -173,19 +174,23 @@ for (const [holderHasFlock, entrantHasFlock] of [[false, false], [false, true], 
   }, 45_000);
 }
 
-test.skipIf(process.platform !== "linux")("an older pressure-only head yields to bounded gates in FIFO order under sustained pressure", async () => {
+test.skipIf(process.platform !== "linux")("an older pressure-only head yields to ready bounded gates in FIFO order", async () => {
   const f = fixture(), control = new AbortController();
   const pending: ReturnType<typeof realExec>[] = [];
   const output = () => fs.existsSync(f.env.CPU_QUEUE_OUTPUT) ? fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8") : "";
   try {
     const legacy = legacyGateTree(f.dir);
+    const currentPressure = path.join(f.dir, "current-pressure");
+    fs.copyFileSync(f.env.LLV_GATE_PSI_FILE, currentPressure);
     for (const [index, word] of ["legacy", "first", "second"].entries()) {
       pending.push(realExec("bash", f.command(word).slice(1), index === 0 ? legacy : process.cwd(),
-        { ...f.env, LLV_GATE_SLOTS: "2" }, { signal: control.signal, timeoutMs: 15_000 }));
+        { ...f.env, LLV_GATE_SLOTS: "2", LLV_GATE_PSI_FILE: index === 0 ? f.env.LLV_GATE_PSI_FILE : currentPressure },
+        { signal: control.signal, timeoutMs: 15_000 }));
       await until(() => f.count() === index + 1);
     }
     const initial = f.db.query<{ key: string }, []>(`SELECT key ${queuedTickets} ORDER BY fifo_seq`).all();
     expect(output()).toBe("");
+    fs.writeFileSync(currentPressure, "some avg10=0.00 total=1\n");
     f.age();
     await until(() => output().includes("second\n"), 15_000);
     const current = await Promise.all(pending.slice(1));
@@ -264,12 +269,12 @@ for (const legacyHolds of [true, false]) test.skipIf(process.platform !== "linux
     if (!legacyHolds) {
       await until(() => f.count() === 1);
       launchEntrant(); await until(() => f.count() === 2);
+      fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
       f.age();
     }
     await until(() => fs.existsSync(f.env.CPU_QUEUE_OUTPUT));
     const holderAdmission = last();
     expect(holderAdmission).not.toBeNull();
-    fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, `some avg10=${legacyHolds ? "90.00" : "0.00"} total=1\n`);
     if (legacyHolds) { launchEntrant(); await until(() => f.count() === 1); f.age(); }
     // Move past shared spacing so that the active protocol fence is the only
     // reason an otherwise-ready entrant cannot take the second slot.
@@ -380,7 +385,7 @@ for (const [kind, title] of [
   }
 }, 40_000);
 
-test.skipIf(process.platform !== "linux")("an aged gate respects the strictest active cap under sustained pressure", async () => {
+test.skipIf(process.platform !== "linux")("an aged gate respects the strictest active cap after pressure drops", async () => {
   const f = fixture(), control = new AbortController();
   const pending: ReturnType<typeof realExec>[] = [];
   const release = path.join(f.dir, "release"), stderr = path.join(f.dir, "stderr");
@@ -409,6 +414,7 @@ exit "$code"
     pending.push(realExec("bash", ["scripts/gate-slot.sh", "bash", "-c", 'echo one >> "$CPU_QUEUE_OUTPUT"; while [[ ! -f "$CPU_SLOT_RELEASE" ]]; do sleep 0.02; done'],
       process.cwd(), { ...f.env, LLV_GATE_SLOTS: "1", CPU_SLOT_RELEASE: release }, { timeoutMs: 20_000, signal: control.signal }));
     await until(() => f.count() === 1);
+    fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
     f.age();
     await until(() => fs.existsSync(f.env.CPU_QUEUE_OUTPUT));
     const firstAdmission = last();
@@ -445,23 +451,68 @@ exit "$code"
   }
 }, 30_000);
 
-test("a restarted claim helper refuses high pressure before the queue bound and accepts it after", async () => {
+test("restarted helpers enforce the load limit after the queue bound and retire the ticket", async () => {
   const f = fixture();
-  const claim = async () => {
-    const child = Bun.spawn([process.execPath, "scripts/cpu-admission.ts", "--claim", "command:claim-restart", String(process.pid)], { env: f.env, stdout: "pipe", stderr: "pipe" });
+  const check = async (mode: "--claim" | "--wait") => {
+    const child = Bun.spawn([process.execPath, "scripts/cpu-admission.ts", mode, "command:claim-restart", String(process.pid)], { env: f.env, stdout: "pipe", stderr: "pipe" });
     const output = await new Response(child.stderr).text();
     return { code: await child.exited, output };
   };
   try {
-    const refused = await claim();
+    const refused = await check("--claim");
     expect(refused.code).toBe(75);
     expect(refused.output).toContain("Waiting for measured CPU pressure");
     expect(f.count()).toBe(1);
     f.age();
-    expect(await claim()).toEqual({ code: 0, output: "" });
+    expect(await check("--claim")).toEqual(refused);
+    const expired = await check("--wait");
+    expect(expired.code).toBe(75);
+    expect(expired.output).toContain("10-minute admission limit");
+    expect(f.db.query("SELECT last FROM admission").get()).toEqual({ last: null });
+    expect(f.count()).toBe(0);
+    fs.unlinkSync(f.env.LLV_GATE_PSI_FILE);
+    expect(await check("--claim")).toEqual({ code: 0, output: "" });
     expect(f.count()).toBe(0);
   } finally { f.close(); }
 });
+
+test("publication admission rechecks system load after slot readiness", async () => {
+  const f = fixture(), control = new AbortController();
+  const helper = path.join(f.dir, "gate-bun"), raised = path.join(f.dir, "load-raised"), refused = path.join(f.dir, "claim-refused");
+  fs.unlinkSync(f.env.LLV_GATE_PSI_FILE);
+  fs.writeFileSync(helper, `#!/bin/bash
+if [[ "$2" == --wait && ! -e "$CPU_SLOT_RAISED" ]]; then
+  "$CPU_SLOT_REAL_BUN" "$@" || exit $?
+  printf '%s\\n' "$CPU_SLOT_HIGH_LOAD" > "$LLV_GATE_LOADAVG_FILE"
+  touch "$CPU_SLOT_RAISED"
+  exit 0
+fi
+if [[ "$2" == --claim && ! -e "$CPU_SLOT_REFUSED" ]]; then
+  "$CPU_SLOT_REAL_BUN" "$@"
+  code=$?
+  if [[ $code == 75 ]]; then touch "$CPU_SLOT_REFUSED"; fi
+  exit "$code"
+fi
+exec "$CPU_SLOT_REAL_BUN" "$@"
+`, { mode: 0o755 });
+  const log = spyOn(console, "error");
+  const pending = runAdmittedChecks(f.command("checked"), process.cwd(), {
+    ...f.env, LLV_GATE_BUN: helper, LLV_GATE_LOAD_TARGET: "0.6",
+    CPU_SLOT_REAL_BUN: process.execPath, CPU_SLOT_HIGH_LOAD: String(onlineCpuCount() * 0.7),
+    CPU_SLOT_RAISED: raised, CPU_SLOT_REFUSED: refused,
+  }, null, control.signal);
+  const settled = Promise.allSettled([pending]);
+  try {
+    await until(() => fs.existsSync(refused));
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    expect(f.db.query("SELECT last FROM admission").get()).toEqual({ last: null });
+    expect(log).toHaveBeenCalledWith("pre-push: CPU policy: LLV_GATE_LOAD_TARGET=0.6 (1-minute load per online CPU)");
+    fs.writeFileSync(f.env.LLV_GATE_LOADAVG_FILE, "0.00\n");
+    await pending;
+    expect(fs.readFileSync(f.env.CPU_QUEUE_OUTPUT, "utf8")).toBe("checked\n");
+    expect(f.count()).toBe(0);
+  } finally { control.abort(); await settled; log.mockRestore(); f.close(); }
+}, 20_000);
 
 test("a lost slot claim keeps the shell retry pause outside the caller's execution budget", async () => {
   const f = fixture(), controller = new AbortController();
@@ -501,8 +552,8 @@ test("a shell's native owner mapping binds the queue ticket to the kernel PID", 
     await until(() => f.count() === 1);
     const row = f.db.query<{ owner: string }, []>("SELECT owner FROM tickets").get()!;
     expect(JSON.parse(row.owner).pid).toBe(process.pid);
-    f.age();
     fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
+    f.age();
     const result = await pending;
     expect(result.code, result.stderr).toBe(0);
   } finally { fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n"); f.age(); await Promise.resolve(pending).catch(() => {}); f.close(); }
@@ -536,7 +587,7 @@ test("dead and unverifiable owners at the head stop blocking real gates, each wi
   } finally { await Promise.allSettled(pending); f.close(); }
 }, 30_000);
 
-for (const lockedSlot of [1, 2]) test.skipIf(process.platform !== "linux")(`an aged gate under sustained pressure still waits for a locked slot (slot ${lockedSlot}, cap 1)`, async () => {
+for (const lockedSlot of [1, 2]) test.skipIf(process.platform !== "linux")(`an aged gate still waits for a locked slot after pressure drops (slot ${lockedSlot}, cap 1)`, async () => {
   const f = fixture(), control = new AbortController();
   const stderr = path.join(f.dir, "stderr");
   const env = { ...f.env, LLV_GATE_SLOTS: "1", CPU_SLOT_STDERR: stderr };
@@ -553,6 +604,7 @@ for (const lockedSlot of [1, 2]) test.skipIf(process.platform !== "linux")(`an a
       process.cwd(), env, { timeoutMs: 20_000, signal: control.signal });
     await until(() => log().includes("Waiting for measured CPU pressure"));
     expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+    fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
     f.age();
     try {
       await until(() => log().includes("Waiting for a heavy command slot · all 1 busy"));
@@ -854,7 +906,7 @@ test("pre-push keeps completed admission waits outside its budget across later s
     // Native helper startup can be slow on a loaded host. Keep fixture
     // readiness separate from the short execution budget exercised below.
     await until(() => f.count() === 1, 15_000);
-    await Bun.sleep(5200); f.age();
+    await Bun.sleep(5200);
     fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
     await until(() => fs.existsSync(f.env.CPU_QUEUE_OUTPUT), 15_000);
     await until(() => f.count() === 1, 15_000); f.age();
@@ -884,7 +936,7 @@ test("pre-push carries fetch admission time into the check deadline", async () =
     const script = `import { fetchMain, runSteps } from ${JSON.stringify(path.join(process.cwd(), "scripts/local-gate.ts"))}; const deadline = { startedAt: Date.now(), at: Date.now() + 2000 }; if (await fetchMain(${JSON.stringify(work)}, deadline.at, deadline) !== "fetched") throw new Error("fetch failed"); await runSteps("pre-push", [{ name: "after fetch", command: ["bash", "-c", 'echo checked > "$CPU_QUEUE_OUTPUT"'] }], { root: ${JSON.stringify(work)}, deadline, logDir: ${JSON.stringify(f.dir)}, say: () => {}, prepare: step => ({ command: step.command, env: process.env }) });`;
     pending = realExec(process.execPath, ["-e", script], process.cwd(), { ...env, CPU_FETCH_GATE: path.join(process.cwd(), "scripts/gate-slot.sh") }, { timeoutMs: 10_000 });
     await until(() => f.count() === 1);
-    await Bun.sleep(2500); f.age();
+    await Bun.sleep(2500);
     fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
     const result = await pending;
     expect(result.code, result.stderr).toBe(0);
@@ -902,7 +954,7 @@ test("the owned runner keeps a nested queue wait outside its execution deadline"
     const script = `import fs from "node:fs"; fs.writeFileSync(process.env.LLV_GATE_PSI_FILE!, "some avg10=90.00 total=1\\n"); const child = Bun.spawn(["bash", "scripts/gate-slot.sh", "bash", "-c", "echo nested > \\\"$CPU_QUEUE_OUTPUT\\\""], { stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, LLV_GATE_SLOT_LEASE: "", LLV_GATE_LOCK_DIR: ${JSON.stringify(f.dir)} } }); process.exit(await child.exited);`;
     pending = realExec("bash", ["scripts/gate-slot.sh", process.execPath, "-e", script], process.cwd(), { ...f.env, LLV_GATE_LOCK_DIR: path.join(f.dir, "parent-locks"), LLV_OWNED_RUN_TIMEOUT_MS: "1200" }, { timeoutMs: 4000 });
     await until(() => f.count() === 1);
-    await Bun.sleep(1600); f.age();
+    await Bun.sleep(1600);
     fs.writeFileSync(f.env.LLV_GATE_PSI_FILE, "some avg10=0.00 total=1\n");
     const result = await pending;
     expect(result.code, result.stderr).toBe(0);

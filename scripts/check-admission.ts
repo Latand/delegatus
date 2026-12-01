@@ -8,6 +8,7 @@ import { procBackend } from "../src/lib/proc";
 import type { ProcessIdentity } from "../src/lib/processIdentity";
 import { reportCpuWait } from "../src/lib/runtime/cpuAdmissionBudget";
 import { admissionLockWait } from "./cpu-admission-lock";
+import { gateCpuPressure, GATE_LOAD_WAIT_MS } from "../src/lib/runtime/gateCpuPressure";
 
 /** Independent of HOME, state and outer gate locks: comparator sandboxes must
  * still spend the same machine's permits, on both branch and base. */
@@ -29,6 +30,23 @@ type Observer = { status: typeof cpuOwnerStatus; exited: typeof cpuOwnerExited }
 
 export class CheckAdmissionOwnerExitedError extends Error {
   constructor() { super("check admission owner is no longer alive"); }
+}
+
+export function checkLoadAdmission(env: NodeJS.ProcessEnv, subject: string) {
+  const pressure = gateCpuPressure(env);
+  let since: number | undefined, reason: string | null = null, shown: string | null = null;
+  return {
+    allows: () => (reason = pressure.checkNow()) === null,
+    reportWait() {
+      if (!reason) return;
+      if (reason !== shown) { console.error(`gate-slot: ${reason} · ${subject}`); shown = reason; }
+      const now = performance.now();
+      since ??= now;
+      if (now - since >= GATE_LOAD_WAIT_MS) {
+        throw new Error(`waiting for load reached the 10-minute admission limit; ${subject} did not start`);
+      }
+    },
+  };
 }
 
 /** A separate connection per runner, never a process-local counter. The write
@@ -64,7 +82,7 @@ export class CheckAdmission {
     return status === "dead" || exited ? "dead" : status;
   }
 
-  claim(owner: ProcessIdentity, capacity: number, lineage: readonly ProcessIdentity[] = []): boolean {
+  claim(owner: ProcessIdentity, capacity: number, lineage: readonly ProcessIdentity[] = [], loadAllows?: () => boolean): boolean {
     if (!owner.startIdentity || !owner.bootEpoch || !Number.isSafeInteger(capacity) || capacity < 1) throw new Error("check admission needs a verified owner and positive capacity");
     const identity = JSON.stringify(owner);
     return this.db.transaction(() => {
@@ -89,20 +107,18 @@ export class CheckAdmission {
         ).get(identity, capacity, JSON.stringify(lineage))!;
         rows.push(own);
       }
-      // A stricter concurrent caller cannot be overridden by a sibling's env.
+      // An older broker can have reserved this worker's slot. A new worker
+      // still checks its own load target before it starts.
+      if (own.held) return loadAllows?.() ?? true;
+      // The strictest capacity across concurrent callers governs the pool.
       const limit = Math.min(...rows.map(row => row.capacity));
-      let free = limit - rows.filter(row => row.held).length;
-      // Reserve every available permit in FIFO order in this transaction.
-      // Peers observe their own durable grant on their next poll; an unknown
-      // waiter stays queued until its identity can be positively verified.
-      for (const row of rows) {
-        if (free <= 0) break;
-        if (row.held || !eligible.has(row.owner)) continue;
-        this.db.query("UPDATE checks SET held = 1 WHERE seq = ?").run(row.seq);
-        row.held = 1;
-        free--;
-      }
-      return own.held === 1;
+      const free = limit - rows.filter(row => row.held).length;
+      const ahead = rows.filter(row => row.seq < own.seq && !row.held && eligible.has(row.owner)).length;
+      // Any of the first K verified waiters can claim one of K free permits.
+      // Each waiter samples under its own policy before committing its grant.
+      if (ahead >= free || loadAllows?.() === false) return false;
+      this.db.query("UPDATE checks SET held = 1 WHERE seq = ?").run(own.seq);
+      return true;
     }).immediate();
   }
 
@@ -125,6 +141,7 @@ export class CheckAdmission {
 
 export async function acquireCheckSlot(env = process.env, signal?: AbortSignal) {
   const capacity = checkCapacity(env), owner = cpuOwnerIdentity(process.pid, env);
+  const load = checkLoadAdmission(env, "test/typecheck worker");
   const retry = admissionLockWait();
   const endWait = reportCpuWait(env);
   let queue: CheckAdmission | undefined;
@@ -134,12 +151,13 @@ export async function acquireCheckSlot(env = process.env, signal?: AbortSignal) 
     let shown = false;
     for (;;) {
       signal?.throwIfAborted();
-      if (await retry(() => { signal?.throwIfAborted(); return queue!.claim(owner, capacity); })) {
+      if (await retry(() => { signal?.throwIfAborted(); return queue!.claim(owner, capacity, [], load.allows); })) {
         // Cancellation can arrive at the await after the durable claim.
         signal?.throwIfAborted();
         admitted = true;
         return { queue, owner };
       }
+      load.reportWait();
       if (!shown) { console.error(`gate-slot: waiting for a machine test/typecheck permit (capacity ${capacity})`); shown = true; }
       await Bun.sleep(1_000);
     }

@@ -11,6 +11,7 @@ import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openS
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { cpuBudgetTimer, cpuInheritedWaitMs, cpuWaitBudget, reportCpuWait } from "../src/lib/runtime/cpuAdmissionBudget";
+import { gateLoadTarget } from "../src/lib/runtime/gateCpuPressure";
 import { cacheDirectory, checkEnvironment, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, shellStartupFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
 import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
@@ -752,8 +753,10 @@ class AdmittedGateFailed extends Error {
  * own ledgers; the admitted hook still credits this invocation's queue wait.
  * Cancellation remains owned by execute throughout admission and execution. */
 export async function runAdmittedChecks(command: string[], root: string, env: NodeJS.ProcessEnv, deadline: PushDeadline | null, cancel?: AbortSignal, outputLog?: string): Promise<void> {
+  const loadTarget = gateLoadTarget(env);
   const budget = cpuWaitBudget(env);
   console.error("pre-push: CPU admission for publication checks");
+  console.error(`pre-push: CPU policy: LLV_GATE_LOAD_TARGET=${loadTarget} (1-minute load per online CPU)`);
   try {
     const outcome = await execute(command, root, {
       ...budget.env, LLV_GATE_ADMISSION_WAIT_ROOTS: budget.env.LLV_CPU_WAIT_ROOTS,

@@ -548,7 +548,7 @@ export class CpuAdmissionQueue {
       }
     }).immediate();
   }
-  check(key: string, pressureAllows: boolean, owner?: ProcessIdentity, consume = true, source?: CpuPrioritySource, requireLowPressure = false,
+  check(key: string, pressureAllows: boolean | (() => boolean), owner?: ProcessIdentity, consume = true, source?: CpuPrioritySource, requireLowPressure = false,
     gate?: GateCheck, urgentStage?: UrgentStageDecision): CpuQueueWait | null {
     // Process probes and reads of the task database must not hold this
     // queue's writer. Re-read the rows under the lock and match observations
@@ -717,18 +717,19 @@ export class CpuAdmissionQueue {
       const head = this.db.query<{ since: number }, [...typeof args, number, number]>(`SELECT since FROM tickets WHERE ${counted} ORDER BY ${agedClass}, fifo_seq LIMIT 1`).get(...args, now, this.maxWaitMs)!;
       const position = ahead.n;
       const spacing = last === null ? 0 : Math.max(0, last + this.spacingMs - now);
-      // The durable wait bound lifts the pressure hold in both lanes.
-      // Readiness and claim still require the same queue position and spacing.
+      // Old clients and stage starts pass a snapshot and can age past their
+      // pressure hold. Check gates supply a fresh grant predicate even after
+      // their ticket ages. Queue position and spacing apply to both.
       const portableSlots = gate?.slot === null ? activeSlots.filter(active => active.slot === null) : [];
       const portableFull = gate?.slot === null && portableSlots.length >= Math.min(gate.cap, ...portableSlots.map(active => active.cap));
       const ready = !observationChanged && !slotObservationChanged && !portableFull && position === 1 && spacing === 0;
       const evidence = urgentStage?.evidence;
-      const canStartUrgently = ready && !pressureAllows && budget > 0 && consume && evidence?.hasCapacity === true
+      const canStartUrgently = ready && pressureAllows === false && budget > 0 && consume && evidence?.hasCapacity === true
         && ticket.owner === null && ticket.priority === 0 && !requireLowPressure && ticket.low_pressure === 0
         && key.startsWith("stage:") && evidence.key === key && evidence.lastBeforeProbe === last
         && evidence.sampledAt <= now && now - evidence.sampledAt <= CPU_STAGE_POLL_MS
         && matchesUrgentStage(urgentStage!);
-      if (ready && (pressureAllows || budget === 0 || canStartUrgently)) {
+      if (ready && (typeof pressureAllows === "function" ? pressureAllows() : pressureAllows || budget === 0 || canStartUrgently)) {
         if (consume) {
           // Commands settle at their kernel slot claim. Stages retain a
           // recoverable admission until their own start checkpoint is read.
