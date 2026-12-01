@@ -30,7 +30,7 @@ import "../src/lib/state/owner/tool";
 import fs from "node:fs";
 import path from "node:path";
 
-import { appDirIn } from "../bin/appDir.mjs";
+import { LEGACY_APP_DIR, appDirIn } from "../bin/appDir.mjs";
 import { STAGING_STATE_DIRNAME } from "../src/lib/staging";
 import type { ViewerReleaseIdentity } from "../src/lib/runtime/contracts";
 import { ensureCanonicalMirror, resolveCanonicalRevision } from "../src/runtime-host/canonicalMirror";
@@ -337,8 +337,16 @@ function predecessorStateDirectory(environment: Map<string, string>): string {
   const home = environment.get("HOME");
   const config = environment.get("XDG_CONFIG_HOME") || (home && path.join(home, ".config"));
   if (!config || !path.isAbsolute(config)) throw new Error("cannot resolve runtime-host predecessor state directory");
+  const appDir = appDirIn(config);
+  const legacy = path.join(config, LEGACY_APP_DIR);
+  // The serving process can still have the legacy directory cached from
+  // before the preferred directory appeared under the same config root.
+  if (appDir !== legacy && fs.statSync(legacy, { throwIfNoEntry: false })?.isDirectory()
+    && fs.realpathSync(legacy) !== fs.realpathSync(appDir)) {
+    throw new Error("runtime-host predecessor default state directory is ambiguous");
+  }
   const staging = environment.get("DELEGATUS_STAGING") ?? environment.get("LLV_STAGING");
-  return path.join(appDirIn(config), staging === "1" ? STAGING_STATE_DIRNAME : "state");
+  return path.join(appDir, staging === "1" ? STAGING_STATE_DIRNAME : "state");
 }
 
 export async function prepareRuntimeHostBootstrap(

@@ -9,6 +9,7 @@ import { parseArguments, prepareRuntimeHostBootstrap } from "./bootstrap-runtime
 import { executeRuntimeHostBootstrap, renderRuntimeHostBootstrapPlan, type RuntimeHostBootstrapMode } from "../src/runtime-host/hostBootstrap";
 import { environmentMap, stageRuntimeHostSuccessorContainer, type RuntimeHostSuccessorPorts } from "../src/runtime-host/hostSuccessor";
 import { foldDelegatusEnvironment } from "../bin/envAlias.mjs";
+import { appConfigDir } from "../src/lib/configDir";
 import { activateParkedHost, retireParkedHost } from "../src/runtime-host/parkedActivation";
 import {
   readRuntimeHostRelease, runtimeHostReleaseFile, writeRuntimeHostHandoffIntent, writeRuntimeHostRelease,
@@ -340,6 +341,73 @@ test("staging refuses before mutation when only the predecessor state directory 
   } finally {
     if (saved === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = saved;
+  }
+}, 30_000);
+
+test("staging refuses when a serving predecessor cached the legacy app directory before a second install appeared", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-two-installs-")));
+  fixtureRoots.push(root);
+  const legacy = path.join(root, "agent-log-viewer");
+  const preferred = path.join(root, "delegatus");
+  const socket = path.join(legacy, "state", "runtime-host.sock");
+  const candidate = "a".repeat(40);
+  const previous = {
+    image: "fixture:original", revision: "b".repeat(40), container: "fixture-predecessor",
+    endpoint: "http://127.0.0.1:1", stagedAt: "2026-01-01T00:00:00.000Z",
+  };
+  fs.mkdirSync(legacy);
+  const savedConfig = process.env.XDG_CONFIG_HOME;
+  try {
+    process.env.XDG_CONFIG_HOME = root;
+    const release = path.join(appConfigDir(), "state", "runtime-host-release.json");
+    expect(path.dirname(release)).toBe(path.dirname(socket));
+    writeRuntimeHostRelease(previous, release);
+    fs.writeFileSync(`${socket}.lock`, JSON.stringify({ pid: 42 }));
+    fs.writeFileSync(path.join(root, "inspect.json"), JSON.stringify([{
+      Name: `/${previous.container}`, State: { Pid: 42 },
+      Mounts: [{ Type: "bind", Source: root, Destination: root, RW: true }],
+      HostConfig: { Binds: [`${root}:${root}:rw`] },
+      Config: { Cmd: ["serve"], Image: previous.image, Env: [
+        `XDG_CONFIG_HOME=${root}`, `LLV_RUNTIME_HOST_SOCKET=${socket}`, `LLV_RUNTIME_HOST_IMAGE=${previous.image}`,
+        `LLV_RUNTIME_HOST_REVISION=${previous.revision}`, `LLV_RUNTIME_HOST_CONTAINER=${previous.container}`,
+      ] },
+    }]));
+    fs.writeFileSync(path.join(root, "git"), `#!/bin/sh
+case "$*" in
+  *--is-bare-repository) echo true ;;
+  *--verify*) echo ${candidate} ;;
+  *) echo "$*" >> "$HOME/mutations"; exit 1 ;;
+esac
+`, { mode: 0o700 });
+    fs.writeFileSync(path.join(root, "docker"), `#!/bin/sh
+case "$1 $2" in
+  "container ls") echo original-id ;;
+  "container inspect") cat "$HOME/inspect.json" ;;
+  "image inspect") echo "No such image" >&2; exit 1 ;;
+  "compose "*) cat >/dev/null; echo '{"services":{"bootstrap":{}}}' ;;
+  *) echo "$*" >> "$HOME/mutations"; exit 1 ;;
+esac
+`, { mode: 0o700 });
+    const run = (...args: string[]) => spawnSync(process.execPath, [bootstrap, candidate, ...args], {
+      env: { HOME: root, XDG_CONFIG_HOME: root, TMPDIR: root, PATH: `${root}:${process.env.PATH}`, LLV_RUNTIME_HOST_SOCKET: socket },
+      encoding: "utf8", timeout: 10_000,
+    });
+    fs.symlinkSync(legacy, preferred, "dir");
+    const plan = run();
+    expect(plan.status, plan.stderr).toBe(0);
+    fs.unlinkSync(preferred);
+    const bootstrapState = path.join(preferred, "state");
+    fs.mkdirSync(path.join(bootstrapState, "deployments"), { recursive: true });
+    expect(appConfigDir()).toBe(legacy);
+    const refused = run("--stage");
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain("runtime-host predecessor default state directory is ambiguous");
+    expect(fs.existsSync(path.join(root, "mutations"))).toBe(false);
+    expect(readRuntimeHostRelease(path.join(bootstrapState, "runtime-host-release.json"))).toBeNull();
+    expect(readRuntimeHostRelease(release)).toEqual(previous);
+  } finally {
+    if (savedConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = savedConfig;
   }
 }, 30_000);
 
