@@ -383,15 +383,20 @@ On Unix the sandbox lives under `/var/tmp`, including when a pipeline inherits
 a `TMPDIR` under the operator's scratch tree. Browser tests keep their rendered
 capture drivers and are not selected by the hook.
 
-Touched tests run the branch first, with up to eight file workers on the head.
+Pre-push prints and applies a cap of four concurrent Bun test runners per
+invocation. Set `LLV_GATE_TEST_RUNNERS` to an integer from 1 to 4 to supply an
+explicit cap. The touched-test, Linux and native shared-contract comparators
+each reserve the hook's test slots while they run, including both sides of
+retries and confirmations.
+
+Touched tests run the branch first.
 Gate-harness and privacy files share a limit of two workers because they launch
 nested commands. Ordinary files can use the remaining workers in the same
 selection. When Linux portable runners share their parent service, a selection
 containing gate-harness or privacy files uses one worker. Each file runs
 in its own owned process and isolated roots. A green branch skips the baseline
-entirely. For a red branch, only failing files run on the merge base, filtered
-to failing assertions; runner diagnostics need the whole file. Both kinds share
-one three-worker baseline pool, with the filter chosen per file.
+entirely. For a red branch, the comparator samples whole files on the merge
+base, using up to three of the available slots for the initial baseline sample.
 
 The publisher and direct hook share `src/lib/pipelines/gateBudget.ts`.
 Changes to `src/lib/pipelines/engine.ts` and its `engine.*.ts` siblings,

@@ -380,7 +380,9 @@ test("Cloud maps tracked file inputs and refuses unavailable host paths and exec
     expect(cloudCheckInputs(fixture.dir, { LLV_GATE_CHECK_ENV: "PROBE_FILE,ABSENT", PROBE_FILE: input, LLV_TOKEN: "private", LANG: "uk_UA.UTF-8" })).toEqual({
       ABSENT: null, LANG: "uk_UA.UTF-8", LLV_GATE_CHECK_ENV: "PROBE_FILE,ABSENT", PROBE_FILE: { file: "example.ts" },
     });
-    expect(cloudCheckInputs(fixture.dir, { LLV_GATE_CANONICAL_TOOLS: "1" })).toEqual({});
+    const portable = cloudCheckInputs(fixture.dir, { LLV_GATE_CANONICAL_TOOLS: "1", LLV_GATE_TEST_RUNNERS: "2" });
+    expect(portable).toEqual({ LLV_GATE_TEST_RUNNERS: "2" });
+    expect(cloudCommand({ ...job, inputs: portable })).toContain("LLV_GATE_TEST_RUNNERS='2'");
     for (const name of ["HOME", "PATH", "LLV_STATE_DIR", "LLV_GATE_EXECUTION", "GIT_DIR", "GIT_CONFIG_COUNT", "LLV_SKIP_HOOKS", "XDG_CONFIG_HOME", "BAD-NAME"]) {
       expect(() => cloudCheckInputs(fixture.dir, { LLV_GATE_CHECK_ENV: name, [name]: "1" })).toThrow("input name");
     }

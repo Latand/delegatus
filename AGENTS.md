@@ -117,9 +117,12 @@ The command defaults to the committed `scripts/privacy-known-value-fingerprints.
 beside the gate. `LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE` overrides that catalog;
 an empty value disables the default and still requires another known-value source.
 
-Touched tests run the branch first with up to eight file workers. Gate-harness
-and privacy files share a limit of two workers because they launch nested
-commands. Ordinary files can use the remaining workers in the same selection.
+Pre-push schedules at most four Bun test runners per invocation, including
+both sides of whole-file retries and confirmations. The hook prints its cap.
+Set `LLV_GATE_TEST_RUNNERS` to `1`, `2`, or `3` for a lower cap. Touched tests
+run the branch first. Gate-harness and privacy files share a limit of two
+workers because they launch nested commands. Ordinary files can use the
+remaining workers in the same selection.
 When Linux portable runners share their parent service, a selection containing
 gate-harness or privacy files uses one worker. Each explicit head file runs
 with fresh state, HOME and TMPDIR under the OS temp root. Only files failing on

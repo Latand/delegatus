@@ -12,6 +12,7 @@ import { decisiveRefusal } from "../src/lib/pipelines/publication";
 import { registrationFingerprints } from "./test-registration-evidence";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
 import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
+import { TEST_RUNNER_CAP_ENV, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 
 export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string }
 export interface TestRun { failures: TestSite[]; passed: TestSite[]; skipped?: TestSite[]; elapsedMs: number; completed: string[]; selections?: Record<string, string>; incomplete?: Record<string, string> }
@@ -65,10 +66,7 @@ const digest = (value: string | Buffer) => createHash("sha256").update(value).di
 const MIN_PHASE_BUDGET_MS = 15 * 60_000;
 const COMPARISON_BUDGET_MS = 40 * 60_000;
 const FILE_BUDGET_MS = 5 * 60 * 1000;
-// Engine selections took eleven minutes at six workers, leaving no room for
-// confirmations after a slow full-file baseline. Bound head work to eight owned
-// runners in the shared CPU work slice; baseline and retries retain three.
-const HEAD_FILE_WORKERS = 8;
+const BASELINE_FILE_WORKERS = 3;
 const NESTED_FILE_WORKERS = 2;
 
 /** Expand larger selections gradually. Head, baseline and confirmations
@@ -672,10 +670,11 @@ interface FileRunOptions {
   budgets: TestBudgets;
   comparisonDeadline: number;
   log: (line: string) => void;
+  slots: TestRunnerSlots;
   confirmationDeadline?: number;
   retryDeadline?: number;
   allowIncomplete?: boolean;
-  workers?: number;
+  workers: number;
   reserveFileBudget?: boolean;
   onFile?: (run: TestRun, observation: { headCheckpoint: boolean; receipt: boolean; fullFileBudget: boolean }) => void;
   rootForFile?: (file: string) => string | Promise<string>;
@@ -864,7 +863,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
     });
     options.log(singleTestLine(`touched-tests: ${label} file ${file}: ${elapsedMs.toFixed(0)}ms wall; ${failures.length} failures; ${completed.length ? "complete" : "incomplete"}${incomplete ? `; ${incomplete}` : ""}${hint}${taskPeak ? `; ${taskPeak}` : ""}`));
   };
-  const parallelism = comparisonFileWorkers(files, options.workers ?? 3, sharesPortableRunner());
+  const parallelism = comparisonFileWorkers(files, options.workers, sharesPortableRunner());
   const ordinary: number[] = [], nested: number[] = [];
   files.forEach((file, index) => (nestedComparisonFile(file) ? nested : ordinary).push(index));
   let nextOrdinary = 0, nextNested = 0, nestedRunning = 0;
@@ -877,8 +876,12 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
       const useNested = nestedIndex !== undefined && (ordinaryIndex === undefined || nestedIndex < ordinaryIndex);
       const index = useNested ? nested[nextNested++]! : ordinary[nextOrdinary++]!;
       if (useNested) nestedRunning++;
+      const release = await options.slots.acquire(1);
       try { await runFile(index); }
-      finally { if (useNested) nestedRunning--; }
+      finally {
+        if (useNested) nestedRunning--;
+        release();
+      }
     }
   }));
   // All owned runners have settled. Preserve completed evidence when the
@@ -1055,6 +1058,8 @@ export const headFileCache = (root: string) => new GateCache<TestRun>(cacheDirec
 
 export async function touchedTests(root: string, baseRef: string, selected: readonly string[], options: { env?: NodeJS.ProcessEnv; log?: (line: string) => void; budgets?: TestBudgets } = {}) {
   const started = performance.now();
+  const runnerCap = testRunnerCap((options.env ?? process.env)[TEST_RUNNER_CAP_ENV]);
+  const slots = new TestRunnerSlots(runnerCap);
   const sandbox = recordGateSandbox(mkdtempSync(path.join(gateTemporaryRoot(), "delegatus-test-comparison-")));
   const log = options.log ?? console.log;
   const budget = cpuWaitBudget(options.env ?? process.env);
@@ -1073,11 +1078,14 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     const headCommit = git("rev-parse", "--verify", "HEAD^{commit}").trim();
     log(`touched-tests: base commit ${base}`);
     log(`touched-tests: reviewed head commit ${headCommit} (head sample runs the working tree)`);
+    log(`touched-tests: test runner cap: ${runnerCap} (set ${TEST_RUNNER_CAP_ENV} to 1–4)`);
     const files = [...new Set(selected.map(file => path.relative(root, path.resolve(root, file))))].sort();
     if (!files.length) throw new Error("refusing an empty test list");
     for (const file of files) if (file.startsWith("../") || path.isAbsolute(file) || !/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes(".browser.test.") || !statSync(path.join(root, file)).isFile()) throw new Error(`missing or invalid test path: ${file}`);
     const budgets = options.budgets ?? { fileMs: FILE_BUDGET_MS, runMs: comparisonPhaseBudgetMs(files.length) };
-    const runOptions = { now, budgets, comparisonDeadline, log };
+    const runOptions = { now, budgets, comparisonDeadline, log, slots, workers: Math.min(runnerCap, BASELINE_FILE_WORKERS) };
+    // Let each side of a pair use at least one slot when the cap permits overlap.
+    const pairedOptions = { ...runOptions, workers: Math.max(1, Math.min(runnerCap - 1, BASELINE_FILE_WORKERS)) };
     // A single file already gets whole-step reuse after passing; partial
     // checkpoints cannot help it, so avoid another input traversal there.
     const cleanupIdentity = files.length > 1 ? serviceCleanupIdentity(root, env) : undefined;
@@ -1112,7 +1120,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
         throw new Error("head inputs changed during sampling; comparison refused");
       }
     };
-    const workers = comparisonFileWorkers(files, HEAD_FILE_WORKERS, sharesPortableRunner());
+    const workers = comparisonFileWorkers(files, runnerCap, sharesPortableRunner());
     // A hook deadline can kill the comparator before its finally runs. Seal
     // a green file after its runner and sandbox have been cleaned, with the
     // same inputs verified on both sides of that file's execution.
@@ -1259,7 +1267,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       // Both sides share one retry phase and the original comparison ceiling.
       // Each worker must have room for the larger allowance and owned cleanup.
       const retryDeadline = now() + budgets.runMs;
-      const retryOptions = { ...runOptions, budgets: { ...budgets, fileMs: budgets.fileMs * 2 }, retryDeadline, allowIncomplete: true };
+      const retryOptions = { ...pairedOptions, budgets: { ...budgets, fileMs: budgets.fileMs * 2 }, retryDeadline, allowIncomplete: true };
       const repeatBase = repeatFiles.filter(file => baseFiles.has(file));
       for (const file of repeatBase) cache.remove(cacheKey(file));
       const sides = await Promise.allSettled([
@@ -1282,7 +1290,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
         if ((headIncomplete || baseIncomplete) && (headIncomplete || retriedHead.completed.includes(file))
           && (!baseFiles.has(file) || baseIncomplete || retriedBase.completed.includes(file))) warned.push(file);
       }
-  head = mergeFileRetry(head, retriedHead, { preserveCompleteFailures: true });
+      head = mergeFileRetry(head, retriedHead, { preserveCompleteFailures: true });
       baseline = mergeFileRetry(baseline, retriedBase);
       // A completed head assertion needs a baseline verdict. Preserve hard
       // runner/diagnostic evidence and assertions in independently judged files.
@@ -1307,7 +1315,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       for (const file of retryFiles) cache.remove(cacheKey(file));
       try {
         return await runFiles(root, retryFiles, sandbox, inherited,
-          `${side} rerun`, { ...runOptions, confirmationDeadline: deadline,
+          `${side} rerun`, { ...pairedOptions, confirmationDeadline: deadline,
             ...(side === "base" ? { rootForFile: file => prepareBaseline(deadline, file), afterFile: verifyBaselineDependencies } : {}) });
       } finally { if (side === "head") verifySourceInputs(); }
     });
@@ -1349,6 +1357,12 @@ if (import.meta.main) {
     const args = process.argv.slice(2);
     const admitted = args[0] === "--admitted";
     if (admitted) args.shift();
+    if (args[0] === "--runner-cap") {
+      const [, cap] = args.splice(0, 2);
+      if (cap === undefined || testRunnerCap(cap) !== testRunnerCap(process.env[TEST_RUNNER_CAP_ENV])) {
+        throw new Error("canonical comparator test runner cap differs from the pre-push cap");
+      }
+    }
     const [flag, base, ...files] = args;
     if (flag !== "--base" || !base) throw new Error("usage: local-gate-tests.ts --base <merge-base> <files...>");
     // Dispatch before isolation turns remote execution off. The hook already

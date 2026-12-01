@@ -1,24 +1,25 @@
 import { cliAt, cpSync, expect, fixture, gateTemporaryRoot, mkdirSync, mkdtempSync, path, readFileSync, rmSync, root, roots, source, spawnSync, symlinkSync, test, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
 
 
-test.each(["green", "new failure", "incomplete"] as const)("eight head files rendezvous before the ninth starts and retain its verdict: %s", outcome => {
+test.each(["green", "new failure", "incomplete"] as const)("four head files rendezvous before the fifth starts and retain its verdict: %s", outcome => {
   const f = fixture(source(true));
+  delete f.env.LLV_GATE_TEST_RUNNERS;
   const markers = path.join(f.scratch, "rendezvous"); mkdirSync(markers);
-  const files = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"].map((word, index) => `${index}-${word}.test.ts`);
-  for (const [index, file] of files.slice(0, 8).entries()) writeFileSync(path.join(f.dir, file), `
+  const files = ["one", "two", "three", "four", "five"].map((word, index) => `${index}-${word}.test.ts`);
+  for (const [index, file] of files.slice(0, 4).entries()) writeFileSync(path.join(f.dir, file), `
 import { test, expect } from "bun:test";
 import { readdirSync, writeFileSync, readFileSync, renameSync } from "node:fs";
-test("eight concurrent roots", async () => {
+test("four concurrent roots", async () => {
   const markers = ${JSON.stringify(markers)}, index = ${index};
   writeFileSync(markers + "/" + index + ".next", process.env.HOME!);
   renameSync(markers + "/" + index + ".next", markers + "/" + index + ".root");
   const until = Date.now() + 8000;
-  while (readdirSync(markers).filter(f => f.endsWith(".root")).length < 8 && Date.now() < until) await Bun.sleep(20);
+  while (readdirSync(markers).filter(f => f.endsWith(".root")).length < 4 && Date.now() < until) await Bun.sleep(20);
   const roots = readdirSync(markers).filter(f => f.endsWith(".root")).map(f => readFileSync(markers + "/" + f, "utf8"));
-  expect(new Set(roots).size).toBe(8);
+  expect(new Set(roots).size).toBe(4);
   writeFileSync(markers + "/" + index + ".done", "done");
 }, 10000);`);
-  const last = files[8]!;
+  const last = files[4]!;
   writeFileSync(path.join(f.dir, last), 'import { test, expect } from "bun:test"; test("last verdict", () => expect(true).toBe(true));');
   f.git("add", ...files); f.git("commit", "-m", "parallel baseline");
   const base = f.git("rev-parse", "HEAD");
