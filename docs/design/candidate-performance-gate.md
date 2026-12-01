@@ -247,9 +247,15 @@ evidence for a commit is evidence for that commit's scenario.
 ### How an install reads and checks it
 
 `src/runtime-host/candidateArtifactEvidence.ts` reads GitHub without a token.
-Each request stays on the API host, refuses redirects, and has a 15 s timeout.
-The repository comes from the canonical remote through
-`githubRepositoryOfRemote`.
+Each read has a 15 s timeout shared across up to three 301, 307 or 308
+redirects within `https://api.github.com`.
+The runtime-host service configuration supplies the repository. Its build
+adapter reads `LLV_VIEWER_CANONICAL_REMOTE`; self-update resolves `deps.remote`
+from `LLV_SELF_UPDATE_REMOTE`, then `LLV_VIEWER_CANONICAL_REMOTE`, then its
+built-in canonical remote. The runtime-host reads these values when its
+container starts, so an installed service needs a new runtime-host generation
+after its remote configuration changes. The checkout's Git origin has no
+effect on this lookup.
 
 Evidence is **expected** for a revision when the remote is a GitHub repository
 and the revision's tree contains `.github/workflows/candidate-performance.yml`.
@@ -279,11 +285,10 @@ built candidate's digest, revision and tree. GitHub being unreachable or
 rate-limited is "artifact evidence unavailable (`<cause>`, retry after
 `<time>`)".
 
-Reads per deployment: at most three unauthenticated requests (the check
-runs, the producer run, and the pending lookup when there is no check run).
-GitHub allows 60 per hour per address without a token; the self-update's own
-green reads already back off on the reset time they report, and §7 adds at most
-two reads to each of its checks.
+The evidence lookup reads check runs, then the producer run or, when there
+is no check run, the pending workflow runs. Redirects add requests to each read.
+GitHub allows 60 per hour per address without a token. Self-update backs off
+until the reported reset time.
 
 Assumptions to confirm on the first published run, from the run itself:
 check runs created with `GITHUB_TOKEN` carry the GitHub Actions app id, and
