@@ -1,4 +1,4 @@
-import { expect, test, fs, path, spawn, realExec, harness, idleStageHostFixture, defaultPipelinePorts,
+import { expect, test, fs, path, spawn, realExec, realWorktreeLane, harness, idleStageHostFixture, attachIdleStageHost, defaultPipelinePorts,
   patchPipeline, pipelineRevision, tickPipelines, loadPipelines, savePipelines, durableStageTurnEvidence, withRuntimeSnapshot, recoveryReport, engineModule, entry } from "./engine.fixture";
 import { syntheticNoOpRecord, queueOperationRecords } from "@/lib/accounts/migration/fixtures/claudeRecoveryTail";
 import type { PipelinePorts } from "./engine";
@@ -21,9 +21,12 @@ async function saveFromPeerProcess(lane: ReturnType<typeof loadPipelines>[number
   expect(stdout).toBe("");
 }
 
-async function restoredStage(toolResultOffset = -1000) {
+async function restoredStage(toolResultOffset?: number) {
   const h = harness();
-  const f = await idleStageHostFixture(h);
+  return restoreStageTranscript(h, await idleStageHostFixture(h), toolResultOffset);
+}
+
+function restoreStageTranscript(h: ReturnType<typeof harness>, f: Awaited<ReturnType<typeof attachIdleStageHost>>, toolResultOffset = -1000) {
   let wall = Date.parse(f.attempt.startedAt!) + 60_000;
   h.ports.now = () => new Date(wall).toISOString();
   const cutAt = h.ports.now();
@@ -452,18 +455,19 @@ async function parkAtRestoreDeliveryDeadline(r: Awaited<ReturnType<typeof restor
 }
 
 test("after retry and decision refuse, the resumed conversation reports its uncommitted output on the original attempt", async () => {
-  const r = await restoredStage();
+  const output = "design.md";
+  const fixture = await realWorktreeLane("restore-design-output", [
+    { id: "design", kind: "run", role: { roleId: "architect" }, engine: "claude", access: "read-only",
+      outputs: [output], prompt: "Write the design", next: null },
+  ]);
+  const host = await attachIdleStageHost(loadPipelines()[0]!);
   try {
-    const lane = loadPipelines()[0]!;
-    lane.worktreeDir = path.join(path.dirname(r.f.transcriptPath), "checkout");
-    fs.mkdirSync(lane.worktreeDir);
-    expect((await realExec("git", ["init", "-q"], lane.worktreeDir)).code).toBe(0);
-    const output = "design.md";
-    lane.stages[0]!.outputs = [output];
-    lane.runs[0]!.attempts[0]!.definition!.outputs = [output];
-    savePipelines([lane]);
-    await parkAtRestoreDeliveryDeadline(r);
-    const guard = { expectedStageId: "build", expectedAttempt: 1 };
+    const r = restoreStageTranscript(fixture.h, host);
+    const filename = path.join(fixture.worktree, output);
+    const draft = "Draft retained after the restart.\n";
+    fs.writeFileSync(filename, draft);
+    const lane = await parkAtRestoreDeliveryDeadline(r);
+    const guard = { expectedStageId: "design", expectedAttempt: 1 };
     const retry = await patchPipeline(lane.id, { action: "retry-stage", ...guard }, r.ports);
     expect(retry).toMatchObject({ status: 409, error: expect.stringContaining("call stage_report") });
     const answer = await patchPipeline(lane.id, { action: "resolve-decision", ...guard,
@@ -475,13 +479,10 @@ test("after retry and decision refuse, the resumed conversation reports its unco
     r.records.push({ type: "user", timestamp: r.ports.now(), origin: { kind: "human" },
       message: { role: "user", content: "Finish the design and report it." } });
     r.write();
-    const filename = path.join(lane.worktreeDir, output);
-    const draft = "Draft retained after the restart.\n";
-    fs.writeFileSync(filename, draft);
-    expect((await realExec("git", ["status", "--porcelain", "--", output], lane.worktreeDir)).stdout.trim()).toBe("?? design.md");
+    expect(await fixture.git(fixture.worktree, "status", "--porcelain", "--", output)).toBe("?? design.md");
     r.advance(1_000);
     const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Design complete." },
-      { kind: "agent", role: "builder", conversationId: r.f.attempt.conversationId! }, r.ports);
+      { kind: "agent", role: "architect", conversationId: host.attempt.conversationId! }, r.ports);
     expect(report).toMatchObject({ attempt: 1, report: { verdict: { status: "pass" }, provenance: { outputs: [{ path: output }] } } });
     expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation).toBeUndefined();
     r.advance(1_000);
@@ -489,10 +490,20 @@ test("after retry and decision refuse, the resumed conversation reports its unco
       stop_reason: "end_turn", content: [{ type: "text", text: "Design complete." }] } });
     r.write();
     await tickPipelines([], r.ports);
-    expect(loadPipelines()[0]!.runs[0]!.attempts).toMatchObject([{ n: 1, verdict: { status: "pass" } }]);
+    const settled = loadPipelines()[0]!;
+    expect(settled).toMatchObject({ id: fixture.id, state: "completed", worktreeDir: fixture.worktree });
+    expect(settled.runs[0]!.attempts).toHaveLength(1);
+    expect(settled.runs[0]!.attempts).toMatchObject([
+      { n: 1, state: "passed", conversationId: host.attempt.conversationId, verdict: { status: "pass" }, error: null },
+    ]);
+    expect(await fixture.git(fixture.worktree, "rev-parse", "HEAD")).toBe(settled.lastPassedCommit);
+    expect(await realExec("git", ["show", `HEAD:${output}`], fixture.worktree)).toMatchObject({ code: 0, stdout: draft });
     expect(fs.readFileSync(filename, "utf8")).toBe(draft);
     expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
-  } finally { await r.f.end(); }
+  } finally {
+    await host.end();
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
 });
 
 test.each(["legacy timeout", "successor", "other park", "generation changed during report"] as const)(
