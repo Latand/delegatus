@@ -31,6 +31,7 @@ import type { KeyId } from "@/lib/keys/shared";
 
 import { onOpenSettings, setSettingsWindowShown, type SettingsSection, type SettingsSub } from "./openSettings";
 import { DiskCleanerRow } from "./DiskCleanerRow";
+import { LegatusRow } from "./LegatusRow";
 import { PrivacySection } from "./PrivacySection";
 import { FOCUS, LinkRow, Rows, SettingsDensity, useWholeRows, wholeRowsTop } from "./settingsRows";
 import { TelegramSection } from "./TelegramSection";
@@ -125,6 +126,7 @@ function RolesSection({ phone, project, close }: { phone: boolean; project: stri
         onOpen={() => { close(); openOnboarding("mapping"); }}
       />
       <div data-settings-unit=""><WorkerLimitSettingsRow project={project} phone={phone} /></div>
+      <LegatusRow />
     </Rows>
   );
 }
