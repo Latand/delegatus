@@ -74,7 +74,7 @@ async function restoredStage(toolResultOffset = -1000) {
   };
 }
 
-async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStage>>, cutAt = r.cutAt) {
+async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStage>>, cutAt = r.cutAt, surviving = false) {
   const probe = path.join(path.dirname(r.f.transcriptPath), "restore-probe.ts");
   const moduleUrl = (file: string) => new URL(file, import.meta.url).href;
   fs.writeFileSync(probe, `
@@ -82,7 +82,10 @@ async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStag
     import { loadPipelines } from ${JSON.stringify(moduleUrl("./store.ts"))};
     import { durableStageTurnEvidence } from ${JSON.stringify(moduleUrl("./durableEvidence.ts"))};
     import { registerPipelineTick } from ${JSON.stringify(moduleUrl("./controllerSignal.ts"))};
+    import { AgentRegistry, setAgentRegistryForTests } from ${JSON.stringify(moduleUrl("../agent/registry.ts"))};
     registerPipelineTick(async () => {});
+    const surviving = ${surviving};
+    if (surviving) setAgentRegistryForTests(new AgentRegistry(${JSON.stringify(r.f.registry.filename)}, undefined, undefined, { sqliteMode: "off" }));
     const lane = loadPipelines()[0];
     const attempt = lane.runs[0].attempts[0];
     const keys = [];
@@ -94,7 +97,7 @@ async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStag
       sourcePathAllowed: () => true,
       spawnReceipt: () => null, accountExhausted: () => false, allowedAccountIds: () => null,
       conversationOutOfMemory: async () => null,
-      conversationAgentActive: async () => null, conversationTurnInterrupted: async () => "idle",
+      conversationAgentActive: async () => surviving ? false : null, conversationTurnInterrupted: async () => surviving ? "dead" : "idle",
       conversationRestartCutHeld: () => false, conversationInterruption: () => null,
       conversationRestartCut: () => ({recordedAt: ${JSON.stringify(cutAt)}}),
       conversationOperatorStopped: async () => false, conversationDeliveryOutstanding: () => false,
@@ -489,6 +492,59 @@ test("a genuine running turn is never prompted or expired by restore recovery", 
     expect(r.sends).toHaveLength(0);
     expect(loadPipelines()[0]!.state).toBe("running");
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+  } finally { await r.f.end(); }
+});
+
+test("a surviving Claude process can report after the restart delivery deadline", async () => {
+  const r = await restoredStage();
+  try {
+    // The restart saw an open turn, then attempted delivery before the
+    // surviving process could publish another transcript record.
+    r.ports.resumeSeveredTurn = async () => false;
+    await tickPipelines([], r.ports);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation?.count).toBe(1);
+    const owner = spawn("sleep", ["300"], { stdio: "ignore" });
+    const exited = new Promise(resolve => owner.once("exit", resolve));
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    const oldOwner = captureProcessIdentity(owner.pid!);
+    owner.kill();
+    await exited;
+    r.f.registry.agentStateWrite(file => {
+      file.entries[`claude:${r.f.key.sessionId}`]!.claimOwner = `structured-host:${JSON.stringify(oldOwner)}`;
+    });
+    Object.assign(r.ports, { conversationRestartSurvivor: defaultPipelinePorts().conversationRestartSurvivor });
+    r.ports.conversationAgentActive = async () => false;
+    r.ports.conversationTurnInterrupted = async () => "dead";
+    r.advance(WAIT + 1000);
+    const restarted = await tickFromFreshController(r, r.cutAt, true);
+    expect(restarted.result).toMatchObject({ state: "running", keys: [] });
+    const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Work and checks completed" },
+      { kind: "agent", role: "builder", conversationId: r.f.attempt.conversationId! }, r.ports);
+    expect(report).toHaveProperty("report.verdict.status", "pass");
+    r.advance(1000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      stop_reason: "end_turn", content: [{ type: "text", text: "Work and checks completed." }] } });
+    r.write();
+    await tickPipelines([], r.ports);
+    const [attempt] = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempt!.verdict?.status).toBe("pass");
+    expect(r.h.spawnInputs).toHaveLength(1);
+    expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
+  } finally { await r.f.end(); }
+});
+
+test("the native Claude verdict settles across a restart with stale open scan and journal rows", async () => {
+  const r = await restoredStage();
+  try {
+    r.setActive();
+    r.advance(1000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      stop_reason: "end_turn", content: [{ type: "text", text: 'Committed.\n\n```json\n{"status":"pass"}\n```' }] } });
+    r.write();
+    await tickPipelines([{ ...entry(r.f.transcriptPath), activity: "live" }], r.ports);
+    const [attempt] = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempt!.verdict?.status).toBe("pass");
+    expect(r.sends).toHaveLength(0);
   } finally { await r.f.end(); }
 });
 
