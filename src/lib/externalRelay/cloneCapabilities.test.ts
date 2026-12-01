@@ -5,7 +5,6 @@ import os from "node:os";
 import { CloneCapabilitiesDirectory } from "./cloneCapabilities";
 import { clonePairing } from "./clone.fixture";
 import { cloneMethodDescriptor, cloneMethodRights, cloneMethodsNow } from "./cloneMethods.fixture";
-import { CLONE_PUBLICATION } from "./clonePublication";
 import { startTestRelay } from "./testRelay";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -65,7 +64,7 @@ test("a descriptor that omits file methods is recorded as verified absence", asy
 });
 test("background publication evidence leaves file capabilities alone and rejects an older descriptor after withdrawal", async () => {
   const f = await fixture();
-  const advertised = { api_base: f.relay.api_base, features: ["clone_send_methods", CLONE_PUBLICATION.feature] };
+  const advertised = { api_base: f.relay.api_base, features: ["clone_send_methods", "relay_publication_kind"] };
   const earlier = f.now();
   await f.directory.recordPublicationDescriptor(f.relay, earlier, advertised);
   expect(f.directory.supportsPublicationKind(f.relay)).toBe(true);
@@ -93,7 +92,7 @@ test("rights response loses authority if the pairing changes during the read", a
 });
 test("real process restarts preserve the six-page admission and validated rights artifact", async () => {
   const f = await fixture();
-  f.features(["clone_send_methods", CLONE_PUBLICATION.feature]);
+  f.features(["clone_send_methods", "relay_publication_kind"]);
   await f.directory.refresh(f.relay, "fixture-clone");
   const restart = async (target: string) => {
     const script = `import {CloneCapabilitiesDirectory} from './src/lib/externalRelay/cloneCapabilities';

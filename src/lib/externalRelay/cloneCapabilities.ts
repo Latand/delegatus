@@ -5,7 +5,7 @@ import { checkApiBase, readRelayJsonUrl, relayCall } from "./client";
 import { cloneSendLimitsSchema, cloneSendRightsSchema, type CloneSendLimits, type CloneSendRights } from "./cloneMethods";
 import { writeRelaySnapshot, type PairedRelay } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { CLONE_PUBLICATION } from "./clonePublication";
+import { RELAY_PUBLICATION_KIND_FEATURE } from "./clonePublication";
 
 const TTL = 60000;
 const PUBLICATION_TTL = 300_000;
@@ -83,7 +83,7 @@ export class CloneCapabilitiesDirectory {
   }
   private recordPublication(entry: Entry, relay: PairedRelay, startedAt: number, descriptor?: { api_base: string; features?: string[] }) {
     const previous = entry.publication;
-    const supported = descriptor?.api_base === relay.api_base && descriptor.features?.includes(CLONE_PUBLICATION.feature) === true;
+    const supported = descriptor?.api_base === relay.api_base && descriptor.features?.includes(RELAY_PUBLICATION_KIND_FEATURE) === true;
     if (previous) {
       // The poller and the file lookup can finish out of order. When their
       // timestamps tie, treat withdrawal or missing evidence conservatively.

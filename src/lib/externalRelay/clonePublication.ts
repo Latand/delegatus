@@ -1,3 +1,3 @@
-// Provisional names from the relay's clone /send contract.
-export const CLONE_PUBLICATION = { feature: "relay_publication_kind", field: "publication_kind" } as const;
+// Relay descriptor capability for publication_kind on clone /send.
+export const RELAY_PUBLICATION_KIND_FEATURE = "relay_publication_kind";
 export type ClonePublicationKind = "form" | "report";

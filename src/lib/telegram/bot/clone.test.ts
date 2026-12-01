@@ -5,7 +5,6 @@ import path from "node:path";
 import { clonePairing, cloneReceipt, cloneTargets } from "@/lib/externalRelay/clone.fixture";
 import { CloneDirectory, cloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { sendAsClone, type CloneSendInput } from "@/lib/externalRelay/cloneSend";
-import { CLONE_PUBLICATION } from "@/lib/externalRelay/clonePublication";
 import { cloneMethodDescriptor } from "@/lib/externalRelay/cloneMethods.fixture";
 import { recordManagerReport } from "@/lib/bridge/service";
 import * as authority from "@/lib/orchestrator/authority";
@@ -52,7 +51,7 @@ beforeEach(async () => {
       if (descriptorFeature === "unavailable") return { status: 404 };
       const descriptor = cloneMethodDescriptor(server.origin);
       return { body: { ...descriptor, api_base: descriptorFeature === "wrong-api" ? `${server.origin}/other/v1` : descriptor.api_base,
-        features: descriptorFeature ? [...descriptor.features, CLONE_PUBLICATION.feature] : descriptor.features } };
+        features: descriptorFeature ? [...descriptor.features, "relay_publication_kind"] : descriptor.features } };
     }
     if (req.url!.includes("include=chats")) { discoveries++; return { body: cloneTargets() }; }
     if (!req.url!.endsWith("/send")) throw new Error("unexpected relay route");
@@ -130,15 +129,15 @@ test.each([
     expect((await post(request)).status).toBe(200);
     expect(sends).toHaveLength(1);
     expect(sends[0]).toMatchObject({ chat_id: Number(chatId), text: html, parse_mode: "HTML", silent: true });
-    if (destination === "owner" && feature === "advertised") expect(sends[0]).toHaveProperty(CLONE_PUBLICATION.field, "report");
-    else expect(sends[0]).not.toHaveProperty(CLONE_PUBLICATION.field);
+    if (destination === "owner" && feature === "advertised") expect(sends[0]).toHaveProperty("publication_kind", "report");
+    else expect(sends[0]).not.toHaveProperty("publication_kind");
 
     const ordinary = await post({ chat: reportChat, clientRequestId: "ordinary", text: "Ordinary message",
-      [CLONE_PUBLICATION.field]: "report", publicationKind: "form" });
+      publication_kind: "report", publicationKind: "form" });
     expect(ordinary.status).toBe(200);
     expect(sends).toHaveLength(2);
     expect(sends[1]).toMatchObject({ chat_id: Number(chatId), text: "Ordinary message" });
-    expect(sends[1]).not.toHaveProperty(CLONE_PUBLICATION.field);
+    expect(sends[1]).not.toHaveProperty("publication_kind");
     expect(descriptorReads).toBe(1);
     expect(bot.callsOf("sendMessage")).toHaveLength(0);
   } finally {

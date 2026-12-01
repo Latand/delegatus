@@ -1,6 +1,6 @@
 import { cloneDirectory, isCloneOwnerChat, type CloneRoute, type CloneRouteOptions, type DiscoveredCloneChat } from "@/lib/externalRelay/cloneDirectory";
 import { cloneClientKey, clonePayloadSupported, sendAsClone, type CloneSendInput, type CloneSendOptions, type CloneSendResult } from "@/lib/externalRelay/cloneSend";
-import { CLONE_PUBLICATION, type ClonePublicationKind } from "@/lib/externalRelay/clonePublication";
+import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication";
 import type { TelegramChatBot } from "./contracts";
 import { TelegramBotError } from "./errors";
 import type { BotTransport } from "./transport";
@@ -50,7 +50,7 @@ export function cloneInput(route: CloneRoute, caller: string, key: string, param
   return { client_key: cloneClientKey(route.relay.id, caller, key, part), chat_id: Number(params.chat_id), text: String(params.text ?? ""),
     parse_mode: params.parse_mode === "HTML" ? "HTML" : null, silent: params.disable_notification === true,
     ...(reply ? { reply_to_message_id: reply } : {}), ...(params.message_thread_id ? { message_thread_id: Number(params.message_thread_id) } : {}),
-    ...(publicationKind ? { [CLONE_PUBLICATION.field]: publicationKind } : {}) };
+    ...(publicationKind ? { publication_kind: publicationKind } : {}) };
 }
 export { clonePayloadSupported };
 export function cloneSupportRefusal(route: CloneRoute, caller: string, key: string, method: string, params: Record<string, unknown>, part: number): string | null {
@@ -122,7 +122,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
         const part = (options?.partIndex ?? 0) * 10 + index;
         const itemKey = cloneClientKey(route.relay.id, caller, key, part);
         const kind = currentPublication();
-        const itemCommon = { ...common, client_key: itemKey, ...(kind ? { [CLONE_PUBLICATION.field]: kind } : {}) };
+        const itemCommon = { ...common, client_key: itemKey, ...(kind ? { publication_kind: kind } : {}) };
         const itemParams = { chat_id: params.chat_id, [item.type]: file.blob,
           ...(item.caption === undefined ? {} : { caption: item.caption }), ...(item.parse_mode === undefined ? {} : { parse_mode: item.parse_mode }),
           ...(params.reply_parameters === undefined ? {} : { reply_parameters: params.reply_parameters }),
@@ -160,7 +160,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
     await persistKey?.(common, partIndex);
     let confirmationRefusal: TelegramBotError | undefined;
     const result = await port.send(route, common, { signal: options?.signal, partIndex,
-      ...(common[CLONE_PUBLICATION.field] ? { onPublicationRefused } : {}),
+      ...(common.publication_kind ? { onPublicationRefused } : {}),
       ...(payload ? { payload } : {}),
       beforeSend: async () => {
         try { await authorize(); }

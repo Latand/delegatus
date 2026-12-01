@@ -53,6 +53,7 @@ export async function startTestRelay(
   handler: (
     req: http.IncomingMessage,
     body: unknown,
+    raw: Buffer,
   ) =>
     | {
         status?: number;
@@ -76,7 +77,8 @@ export async function startTestRelay(
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const raw = Buffer.concat(chunks);
       const text = raw.toString("utf8");
-      const answer = await handler(req, req.headers["content-type"]?.startsWith("application/json") ? text ? JSON.parse(text) : null : raw.length ? raw : null);
+      const body = req.headers["content-type"]?.startsWith("application/json") ? text ? JSON.parse(text) : null : raw.length ? raw : null;
+      const answer = await handler(req, body, raw);
       if (answer.drop) {
         res.destroy();
         return;

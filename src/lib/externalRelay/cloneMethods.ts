@@ -1,6 +1,5 @@
 import { z } from "zod";
 import type { CloneMethodInput, CloneSendInput } from "./cloneSend";
-import { CLONE_PUBLICATION } from "./clonePublication";
 
 export const cloneSendLimitsSchema = z.object({
   methods: z.array(z.string().max(64).regex(/^send[A-Za-z]+$/)).min(1).max(32),
@@ -56,7 +55,7 @@ export function cloneMethodAdmission(method: string, params: Record<string, unkn
   const kinds = new Map<string, string>();
   const input: CloneMethodInput = { client_key: common.client_key, chat_id: common.chat_id,
     silent: common.silent, ...(common.reply_to_message_id ? { reply_to_message_id: common.reply_to_message_id } : {}),
-    ...(common[CLONE_PUBLICATION.field] ? { [CLONE_PUBLICATION.field]: common[CLONE_PUBLICATION.field] } : {}),
+    ...(common.publication_kind ? { publication_kind: common.publication_kind } : {}),
     ...(common.message_thread_id ? { message_thread_id: common.message_thread_id } : {}), method };
   const attach = (value: unknown, kind: string): string => {
     const name = value instanceof Blob ? kind : typeof value === "string" && /^attach:\/\/[A-Za-z0-9_]{1,32}$/.test(value) ? value.slice(9) : "";

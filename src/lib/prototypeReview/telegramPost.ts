@@ -207,7 +207,13 @@ function renderBounded(copy: ReviewCopy, sample = false, includeLink = true): Te
 
 async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits, fitsMarked?: (message: TelegramRichMessage) => boolean): Promise<TelegramRichMessage[]> {
   const photo = limits.files.photo;
-  if (!photo || !photo.mime_types.includes("image/jpeg")) return [renderBounded(copy)];
+  const format = (["jpeg", "png", "webp"] as const).find(candidate => photo?.mime_types.includes(`image/${candidate}`));
+  if (!photo || !format || (!fitsMarked && format !== "jpeg")) return [renderBounded(copy)];
+  const encode = async (slide: PrototypeSlide, image: ReturnType<typeof sharp>, edge: number) => {
+    const bytes = await image.clone().resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true })
+      .toFormat(format, { quality: 85 }).toBuffer();
+    return { ...slide, blob: new Blob([Uint8Array.from(bytes)], { type: `image/${format}` }) };
+  };
   const slides: PrototypeSlide[] = [];
   for (const slide of copy.slides) {
     const image = sharp(Buffer.from(await slide.blob.arrayBuffer()));
@@ -218,8 +224,7 @@ async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits, fits
       continue;
     }
     const edge = photo.max_pixels ? Math.floor(Math.sqrt(photo.max_pixels)) : 4096;
-    const bytes = await image.resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 85 }).toBuffer();
-    slides.push({ ...slide, blob: new Blob([Uint8Array.from(bytes)], { type: "image/jpeg" }) });
+    slides.push(await encode(slide, image, edge));
   }
   let batches: PrototypeSlide[][] = [[]];
   let bytes = 0;
@@ -243,9 +248,29 @@ async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits, fits
       const at = batch.length === 1 ? 0 : Math.ceil(batch.length / 2);
       return [batch.slice(0, at), batch.slice(at)];
     });
-    if (split.length === batches.length) return parts;
-    // Part counts and the trailing link are in the measured Markdown.
-    batches = split;
+    if (split.length !== batches.length) {
+      // Part counts and the trailing link are in the measured Markdown.
+      batches = split;
+      continue;
+    }
+    // The part numbers are final. Re-encode an oversized single frame and
+    // measure the complete marked request at each size before any dispatch.
+    for (const [index, batch] of batches.entries()) {
+      if (index === 0 || batch.length !== 1 || fitsMarked(parts[index]!)) continue;
+      const slide = batch[0]!;
+      const image = sharp(Buffer.from(await slide.blob.arrayBuffer()));
+      const { width, height } = await image.metadata();
+      let fitted = false;
+      for (let edge = Math.max(width, height); edge >= 1; edge = Math.floor(edge / 2)) {
+        const part = renderRelaySlides(copy.round, [await encode(slide, image, edge)], index + 1, parts.length);
+        if (!fitsMarked(part)) continue;
+        parts[index] = part;
+        fitted = true;
+        break;
+      }
+      if (!fitted) throw new TelegramBotError("document_too_large", "A review frame exceeds the marked clone relay request limit.");
+    }
+    return parts;
   }
 }
 

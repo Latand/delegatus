@@ -8,7 +8,7 @@ import { recordSentRelayReference } from "./publishedReferences";
 import type { PairedRelay } from "./store";
 import { cloneMultipart, type CloneMethodPayload } from "./cloneMethods";
 import { cloneRouteId } from "./cloneDirectory";
-import { CLONE_PUBLICATION, type ClonePublicationKind } from "./clonePublication";
+import type { ClonePublicationKind } from "./clonePublication";
 
 export const cloneClientKey = (relayId: string, caller: string, request: string, part: number) =>
   "ck_" + createHash("sha256").update(JSON.stringify(["delegatus-clone-send-v1", relayId, caller, request, part])).digest("base64url").slice(0, 40);
@@ -16,7 +16,7 @@ export interface CloneMethodInput {
   [key: string]: unknown;
   client_key: string; chat_id: number; text?: string; parse_mode?: "HTML" | null; method?: string;
   reply_to_message_id?: number; message_thread_id?: number; silent: boolean;
-  [CLONE_PUBLICATION.field]?: ClonePublicationKind;
+  publication_kind?: ClonePublicationKind;
 }
 /** Legacy text producers keep their existing required fields. */
 export interface CloneSendInput extends CloneMethodInput { text: string; parse_mode: "HTML" | null }
@@ -81,9 +81,13 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
   let input = original;
   const files = options.payload?.files;
   let upload = files?.length ? cloneMultipart({ input, files }) : undefined;
-  const attemptMs = upload ? 125000 + Math.ceil(upload.byteLength / 700000) * 1000 : 20000;
-  const budget = upload ? attemptMs * 2 : 25000;
-  const now = options.now ?? Date.now, start = now(), deadline = Math.min(options.deadline ?? start + budget, start + budget);
+  const now = options.now ?? Date.now;
+  const start = now(), callerDeadline = options.deadline ?? Infinity;
+  const timing = (from: number) => {
+    const attemptMs = upload ? 125000 + Math.ceil(upload.byteLength / 700000) * 1000 : 20000;
+    return { attemptMs, deadline: Math.min(callerDeadline, from + (upload ? attemptMs * 2 : 25000)) };
+  };
+  let { attemptMs, deadline } = timing(start);
   if (!options.payload && !clonePayloadSupported(legacyInput)) return { kind: "refused", code: "text_too_long", fallback: true };
   return withViewerOperation("external-relay.clone-send", async () => {
     let outcome: CloneSendResult = { kind: "uncertain" }, status: number | null = null;
@@ -126,14 +130,16 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
           // A later unused-key response can precede ledger lookup (for
           // example multipart validation). It cannot settle an earlier
           // request whose response was lost.
-          if (!unresolvedAttempt && input[CLONE_PUBLICATION.field] && error instanceof ExternalRelayError
+          if (!unresolvedAttempt && input.publication_kind && error instanceof ExternalRelayError
             && error.status === 400 && error.code === "malformed" && relayKeyState(error) === "unused"
-            && now() < deadline && !options.signal?.aborted) {
+            && now() < callerDeadline && !options.signal?.aborted) {
             // A legacy relay can reject the field before consulting its ledger.
             // Derive a separate stable key for the changed wire body.
-            const { [CLONE_PUBLICATION.field]: _publication, ...unmarked } = input;
+            const { publication_kind: _publication, ...unmarked } = input;
             input = { ...unmarked, client_key: cloneClientKey(relay.id, "clone-publication-fallback", input.client_key, 0) };
             upload = files?.length ? cloneMultipart({ input, files }) : undefined;
+            // The proved unused key leaves the unmarked send its own retry budget.
+            ({ attemptMs, deadline } = timing(now()));
             options.onPublicationRefused?.();
             continue;
           }
