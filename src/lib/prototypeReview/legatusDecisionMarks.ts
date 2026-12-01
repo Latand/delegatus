@@ -2,6 +2,8 @@ import { existsSync } from "node:fs";
 import { statePath } from "@/lib/configDir";
 import { citedRuleForOperator, keepRuleForOperator } from "@/lib/memory/roleStore";
 import { sharedStateReadonlyDatabase, stateTransactionAsync } from "@/lib/state/sqliteStateStore";
+import { LEGATUS_LOG_MAX_AGE_MS } from "./legatusDecisionSchema";
+import type { Database } from "bun:sqlite";
 import type { PrototypeDecision } from "./types";
 
 /*
@@ -34,16 +36,41 @@ export function legatusDecisionExtras(reviewId: string, author: LegatusAuthor) {
 
 export class LegatusDecisionNotFound extends Error {}
 
+/** The oldest instant a log row may carry at `now`: the read and «It's mine» share it. */
+export const legatusLogCutoff = (now: number) => new Date(now - LEGATUS_LOG_MAX_AGE_MS).toISOString();
+
+const EXPIRED_SQL = "SELECT 1 FROM legatus_decision_log WHERE at < ? LIMIT 1";
+const ORPHAN_SQL = "SELECT 1 FROM legatus_decision_marks WHERE review_id NOT IN (SELECT review_id FROM legatus_decision_log) LIMIT 1";
+function pruneWithin(db: Database, cutoff: string): void {
+  db.query("DELETE FROM legatus_decision_log WHERE at < ?").run(cutoff);
+  db.exec("DELETE FROM legatus_decision_marks WHERE review_id NOT IN (SELECT review_id FROM legatus_decision_log)");
+}
+
+/**
+ * Drop log rows past 90 days and the marks they leave behind. A new decision
+ * trims the log in its own trigger; this covers a quiet installation, where no
+ * decision comes. It reads first (one indexed seek) and writes only when
+ * something expired. Answers whether it wrote.
+ */
+export async function pruneLegatusDecisionLog(now = Date.now()): Promise<boolean> {
+  const db = readable();
+  const cutoff = legatusLogCutoff(now);
+  if (!db?.query("SELECT 1 FROM sqlite_master WHERE name = 'legatus_decision_log'").get()) return false;
+  if (!db.query(EXPIRED_SQL).get(cutoff) && !db.query(ORPHAN_SQL).get()) return false;
+  await stateTransactionAsync(statePath("state.sqlite"), "legatus-decision-marks", write => pruneWithin(write, cutoff));
+  return true;
+}
+
 /** Mark one logged decision as the operator's. A repeated mark answers the first one unchanged. */
 export async function markLegatusDecisionMine(reviewId: string, by: LegatusMarkActor, now = new Date().toISOString()) {
   const file = statePath("state.sqlite");
   if (!existsSync(file)) throw new LegatusDecisionNotFound("no such Legatus decision");
   const marked = await stateTransactionAsync(file, "legatus-decision-marks", db => {
+    // The read's window: a row the log no longer shows cannot be adopted, and leaves now with its mark.
+    pruneWithin(db, legatusLogCutoff(Date.parse(now)));
     const row = db.query<{ author: string }, [string]>("SELECT author FROM legatus_decision_log WHERE review_id = ?").get(reviewId);
     if (!row) return null;
     db.query("INSERT INTO legatus_decision_marks(review_id, mine_at, mine_by) VALUES (?, ?, ?) ON CONFLICT(review_id) DO NOTHING").run(reviewId, now, JSON.stringify(by));
-    // The log trims itself; its marks follow it.
-    db.exec("DELETE FROM legatus_decision_marks WHERE review_id NOT IN (SELECT review_id FROM legatus_decision_log)");
     const mark = db.query<{ mine_at: string; mine_by: string }, [string]>("SELECT mine_at, mine_by FROM legatus_decision_marks WHERE review_id = ?").get(reviewId)!;
     return { author: JSON.parse(row.author) as LegatusAuthor, mine: { at: mark.mine_at, by: JSON.parse(mark.mine_by) as LegatusMarkActor } };
   });

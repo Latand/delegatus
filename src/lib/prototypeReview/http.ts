@@ -8,6 +8,7 @@ import { keysOwnerRequest } from "@/lib/keys/access";
 import { operatorSecretRequests } from "@/lib/secretRequests/operatorRead";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { refuseAnonymous, teamActor } from "@/lib/team";
+import { assertWorkspaceProject, WorkspaceRefusal } from "@/lib/team/workspaceRoute";
 import { parsePrototypeInput, PrototypeError } from "./input";
 import { prototypeCriticGate, criticRefusal } from "./criticGate";
 import { findPrototypeRound, publishPrototype, withPrototypeState, resolvePrototypeReviewId } from "./store";
@@ -286,13 +287,29 @@ export async function decisionsPOST(request: NextRequest,world: PrototypeWorld =
       taskId = taskForPrototype(task.id,caller,true).id;
     }
     if ("deadline" in body) {
-      const actor = teamActor(request);
       await operatorFormDeadline({ reviewId: body.reviewId, action: body.deadline as FormDeadlineOperatorAction,
-        by: actor.kind === "member" ? { kind: "member", memberId: actor.memberId } : { kind: "operator" } });
+        authorize: formProject => deadlineActorUnderLock(request, key, formProject) });
     } else if ("retry" in body) await retryPrototypeDecision(request,taskId,body.reviewId,{ delivery, world, now: Date.now });
     else if (decidePrototype(request,taskId,body,world)) deliverPrototypeDecision(taskId,body.reviewId,{ delivery, world, now: Date.now });
     return NextResponse.json(operatorDecisions(key),{ headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "POST /api/projects/decisions"); }
+}
+
+/** The caller of a timer action, admitted again under the round's decision
+    lock: the wait for that lock can outlast a session, a membership or a
+    project grant, and the form can have moved. Answers the actor to record. */
+function deadlineActorUnderLock(request: NextRequest, project: string, formProject: string | null): { kind: "operator" } | { kind: "member"; memberId: string } {
+  const actor = teamActor(request);
+  if (actor.kind === "anonymous") throw new PrototypeError("sign in required", 401);
+  if (actor.kind !== "operator" && actor.kind !== "member") throw new PrototypeError("only the operator may decide prototypes", 403);
+  if (!directOperatorActivityAuthority(request).ok) throw new PrototypeError("only the operator may decide prototypes", 403);
+  if (formProject === null || canonicalProject(formProject) !== project) throw new PrototypeError("review not found", 404);
+  try { assertWorkspaceProject(request, formProject); }
+  catch (error) {
+    if (error instanceof WorkspaceRefusal) throw new PrototypeError("workspace access denied", 403);
+    throw error;
+  }
+  return actor.kind === "member" ? { kind: "member", memberId: actor.memberId } : { kind: "operator" };
 }
 
 /** An explicit resend waits for its delivery verdict instead of acknowledging a

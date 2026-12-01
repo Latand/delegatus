@@ -25,9 +25,9 @@ function designate(project: string, conversationId: string) {
   if (completeOrchestratorSeatIntent({ project, conversationId, clientRequestId, path: null, now: AT }).kind !== "activated") throw new Error("seat fixture");
 }
 
-/** One Viewer start: spawn, await its output and its exit, and stop only this child if it overruns. */
-async function restart(reviewId: string) {
-  const child = Bun.spawn([process.execPath, FIXTURE, reviewId, SEAT, PROJECT], { cwd: path.resolve(import.meta.dir, "../../.."),
+/** One Viewer start at `at`: spawn, await its output and its exit, and stop only this child if it overruns. */
+async function restart(reviewId: string, at: string) {
+  const child = Bun.spawn([process.execPath, FIXTURE, reviewId, SEAT, PROJECT, at], { cwd: path.resolve(import.meta.dir, "../../.."),
     env: { ...process.env, NODE_ENV: "test" }, stdout: "pipe", stderr: "pipe" });
   const deadline = setTimeout(() => child.kill("SIGKILL"), 30_000);
   try {
@@ -54,8 +54,15 @@ test("a deadline that passed while the Viewer was down fires at the next start, 
   } finally { setSystemTime(); }
   const reviewId = (await import("./seatRounds")).loadSeatRounds(PROJECT)[0]!.id;
 
-  // The deadline (10:05 on 2026-12-01) is past on the real clock: the started process arms for now and decides.
-  const first = await restart(reviewId);
+  // A start before the deadline (10:05) arms no later than it and decides nothing.
+  const early = await restart(reviewId, "2026-12-01T10:02:00.000Z");
+  expect(early.armed).toBe(FORM_DEADLINE_IDLE_POLL_MS);
+  expect(early.results).toEqual([]);
+  expect(early.decidedBy).toBeNull();
+  expect(readFormDeadline(reviewId)?.state).toBe("running");
+
+  // A start after the deadline arms for now and decides, whatever the runner's own clock says.
+  const first = await restart(reviewId, "2026-12-01T10:06:00.000Z");
   expect(first.pid).not.toBe(process.pid);
   expect(first.armed).toBe(0);
   expect(first.results).toEqual([{ reviewId, outcome: "decided" }]);
@@ -65,8 +72,8 @@ test("a deadline that passed while the Viewer was down fires at the next start, 
   expect(readFormDeadline(reviewId)).toMatchObject({ state: "closed", closed: { reason: "decided" } });
 
   // Another start finds nothing armed and changes nothing.
-  const second = await restart(reviewId);
-  expect(second.pid).not.toBe(first.pid);
+  const second = await restart(reviewId, "2026-12-01T10:07:00.000Z");
+  expect(new Set([early.pid, first.pid, second.pid]).size).toBe(3);
   expect(second.armed).toBe(FORM_DEADLINE_IDLE_POLL_MS);
   expect(second.results).toEqual([]);
   expect({ at: second.at, key: second.key, decidedBy: second.decidedBy }).toEqual({ at: first.at, key: first.key, decidedBy: first.decidedBy });

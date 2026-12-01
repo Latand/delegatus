@@ -26,7 +26,9 @@ import { clearSeatRoundsForTests } from "./seatRounds";
 import { prototypeReviewReplica } from "./model";
 import { isPrototypeReplica } from "./replica";
 import { questions } from "./questionnaire.fixture";
-import { clearFormDeadlinesForTests, expiredFormDeadlines, FORM_DEADLINE_DUE_SQL, FORM_DEADLINE_EXTEND_MS, formTimerEligibility, readFormDeadline, writeFormDeadline, type FormDeadline } from "./formDeadlines";
+import { clearFormDeadlinesForTests, expiredFormDeadlines, FORM_DEADLINE_DUE_SQL, FORM_DEADLINE_EXTEND_MS, formTimerEligibility, operatorFormDeadline, readFormDeadline,
+  seedFormDeadlinesForTests, setFormDeadline, type FormDeadline } from "./formDeadlines";
+import { PrototypeError } from "./input";
 import { FORM_DEADLINE_IDLE_POLL_MS, fireFormDeadline, resetFormDeadlineClockForTests, runFormDeadlineClock, startFormDeadlineClock, type FormDeadlineClockPorts } from "./formDeadlineClock";
 import { operatorDecisions, withNoticeTimers } from "./read";
 import type { OperatorDecisionsRead, PrototypeDecision, PrototypeQuestion, PrototypeReviewNotice, PrototypeReviewRound } from "./types";
@@ -369,7 +371,7 @@ test("the switch turned off or Legatus gone holds an expired deadline untouched,
 test("a fire reads the expired deadlines through their index: 10,000 closed records and 3 armed read 3", async () => {
   const closed = (i: number): FormDeadline => ({ reviewId: `pr_${i.toString(16).padStart(32, "0")}`, taskId: null, project: PROJECT, state: "closed",
     at: AT, due: new Date(NOW - i).toISOString(), basis: "old", extendedMs: 0, history: [], closed: { at: AT, reason: "decided" } });
-  for (let i = 0; i < 10_000; i++) writeFormDeadline(closed(i), NOW);
+  seedFormDeadlinesForTests(Array.from({ length: 10_000 }, (_, i) => closed(i)));
   const armed = await Promise.all([1, 2, 3].map(n => seatForm(`Armed ${n}`)));
   for (const [n, form] of armed.entries()) await setDeadline(form.id, 5 + n);
   setSystemTime(new Date(NOW + 10 * MINUTE));
@@ -459,4 +461,142 @@ test("the Legatus log is operator-only, newest first, bounded, marks deadline de
   expect(db.query<{ total: number }, []>("SELECT COUNT(*) AS total FROM legatus_decision_marks WHERE review_id NOT IN (SELECT review_id FROM legatus_decision_log)").get()).toEqual({ total: 0 });
   setSystemTime(new Date(NOW + 91 * 24 * 60 * MINUTE));
   expect(await (await log()).json()).toEqual({ decisions: [], nextBefore: null });
+});
+
+test("a slow delivery holds back neither another expired form nor the next re-arm", async () => {
+  const clock = fakeClock();
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const started: string[] = [];
+  const ports: FormDeadlineClockPorts = { ...clock.ports, deliver: async (_taskId, reviewId) => { started.push(reviewId); if (started.length === 1) await blocked; } };
+  const slow = await seatForm("Slow seat");
+  const next = await seatForm("Behind the slow seat");
+  await setDeadline(slow.id, 5);
+  await setDeadline(next.id, 6);
+  startFormDeadlineClock(ports);
+  clock.advance(6 * MINUTE);
+  expect(await clock.elapse()).toEqual([{ reviewId: slow.id, outcome: "decided" }, { reviewId: next.id, outcome: "decided" }]);
+  // The first send still hangs: the second form is decided and handed over, and the clock is armed again.
+  expect(started).toEqual([slow.id, next.id]);
+  expect(findPrototypeRound(null, next.id)?.decision?.decidedBy).toEqual({ kind: "legatus", conversationId: LEGATUS, via: "deadline" });
+  expect(clock.armed()?.ms).toBe(FORM_DEADLINE_IDLE_POLL_MS);
+  release();
+});
+
+/** Another Bun process writing the switch OFF under the settings lock (legatusSwitch.writer.fixture.ts). */
+const WRITER = path.join(import.meta.dir, "legatusSwitch.writer.fixture.ts");
+const REPO = path.resolve(import.meta.dir, "../../..");
+function writerAttempt(): string {
+  const run = Bun.spawnSync([process.execPath, WRITER, "attempt"], { cwd: REPO, env: { ...process.env, NODE_ENV: "test" } });
+  if (run.exitCode !== 0) throw new Error(`writer exited ${run.exitCode}: ${run.stderr.toString().slice(-2000)}`);
+  return run.stdout.toString().trim();
+}
+async function writerHolding() {
+  const releaseFile = path.join(process.env.TMPDIR!, `release-${crypto.randomUUID()}`);
+  const child = Bun.spawn([process.execPath, WRITER, "hold", releaseFile], { cwd: REPO, env: { ...process.env, NODE_ENV: "test" }, stdout: "pipe", stderr: "pipe" });
+  const kill = setTimeout(() => child.kill("SIGKILL"), 30_000);
+  const reader = child.stdout.getReader();
+  let out = "";
+  while (!out.includes("held")) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error(`writer ended before holding the lock: ${await new Response(child.stderr).text()}`);
+    out += new TextDecoder().decode(value);
+  }
+  return {
+    async release() {
+      fs.writeFileSync(releaseFile, "");
+      try { expect(await child.exited).toBe(0); } finally { clearTimeout(kill); reader.releaseLock(); fs.rmSync(releaseFile, { force: true }); }
+    },
+  };
+}
+const refusalOf = (promise: Promise<unknown>) => promise.then(() => null, (error: unknown) => error);
+
+test("a switch write from another process lands wholly before or after the timer's check and commit: set, restore and fire", async () => {
+  const clock = fakeClock();
+  const forms = await Promise.all(["Set race", "Restore race", "Fire race", "Held race"].map(key => seatForm(key)));
+  const [setForm, restoreForm, fireForm, heldForm] = forms as [PrototypeReviewRound, PrototypeReviewRound, PrototypeReviewRound, PrototypeReviewRound];
+  const set = (reviewId: string, now: () => number = Date.now) => setFormDeadline({ reviewId, at: deadlineIn(30), basis: "race", conversationId: LEGATUS, assertCaller: () => {}, now });
+  const restore = (reviewId: string, now: () => number = Date.now) => operatorFormDeadline({ reviewId, action: "restore", authorize: () => ({ kind: "operator" }), now });
+  await set(restoreForm.id);
+  expect((await operatorPOST({ project: PROJECT, reviewId: restoreForm.id, deadline: "cancel" })).status).toBe(200);
+  await set(fireForm.id);
+  await set(heldForm.id);
+
+  // The decision first: OFF written from another process between the check and the write cannot commit; it lands after.
+  const seen: string[] = [];
+  const probe = () => { seen.push(writerAttempt()); return Date.now(); };
+  expect(await set(setForm.id, probe)).toMatchObject({ state: "running" });
+  expect(await restore(restoreForm.id, probe)).toMatchObject({ state: "running" });
+  clock.advance(31 * MINUTE);
+  expect(await fireFormDeadline(fireForm.id, { ...clock.ports, now: () => { seen.push(writerAttempt()); return clock.ports.now(); } })).toBe("decided");
+  expect(seen).toEqual(["busy", "busy", "busy"]);
+  expect(writerAttempt()).toBe("written");
+  // Once OFF has landed, nothing arms and an expired deadline is held untouched.
+  expect(await refusalOf(set(setForm.id))).toMatchObject({ status: 409, message: expect.stringContaining("switch-off") });
+  expect(await fireFormDeadline(heldForm.id, clock.ports)).toBe("held");
+  expect(findPrototypeRound(null, heldForm.id)?.decision).toBeUndefined();
+
+  // The write first: while it holds the lock each commit waits without checking or writing; after it lands, OFF stands.
+  installSwitch(true);
+  expect((await operatorPOST({ project: PROJECT, reviewId: restoreForm.id, deadline: "cancel" })).status).toBe(200);
+  const records = () => JSON.stringify([readFormDeadline(setForm.id), readFormDeadline(restoreForm.id), readFormDeadline(heldForm.id)]);
+  const before = records();
+  const writer = await writerHolding();
+  let settled = 0;
+  let waiting: Promise<[unknown, unknown, unknown]>;
+  try {
+    waiting = Promise.all([refusalOf(set(setForm.id)), refusalOf(restore(restoreForm.id)), fireFormDeadline(heldForm.id, clock.ports)].map(promise => promise.finally(() => { settled++; }))) as Promise<[unknown, unknown, unknown]>;
+    for (let i = 0; i < 20; i++) {
+      await Bun.sleep(10);
+      expect(settled).toBe(0);
+      expect(records()).toBe(before);
+    }
+  } finally { await writer.release(); }
+  const [setAfter, restoreAfter, fireAfter] = await waiting!;
+  expect(setAfter).toBeInstanceOf(PrototypeError);
+  expect(setAfter).toMatchObject({ status: 409, message: expect.stringContaining("switch-off") });
+  expect(restoreAfter).toMatchObject({ status: 409, message: expect.stringContaining("switch-off") });
+  expect(fireAfter).toBe("held");
+  expect(findPrototypeRound(null, heldForm.id)?.decision).toBeUndefined();
+  expect(records()).toBe(before);
+  // The missing setting is off too.
+  installSwitch(null);
+  expect(await refusalOf(restore(restoreForm.id))).toMatchObject({ status: 409, message: expect.stringContaining("switch-off") });
+});
+
+test("the decision log and «It's mine» share one 90-day window, and a quiet installation drops expired rows and their marks", async () => {
+  const clock = fakeClock();
+  const form = await seatForm("Retained");
+  await setDeadline(form.id, 5);
+  startFormDeadlineClock(clock.ports);
+  clock.advance(5 * MINUTE);
+  await clock.elapse();
+  const decidedAt = findPrototypeRound(null, form.id)!.decision!.at;
+  const log = async () => (await (await decisionLogGET(operatorGET("/api/legatus/decisions"))).json()).decisions.map((row: { reviewId: string }) => row.reviewId);
+  const mine = (id: string) => minePOST(operatorGET(`/api/legatus/decisions/${id}/mine`, "POST"), { params: Promise.resolve({ id }) });
+  const DAYS_90 = 90 * 24 * 60 * MINUTE;
+  using db = new Database(path.join(STATE(), "state.sqlite"));
+  const rows = () => db.query<{ log: number; marks: number }, []>("SELECT (SELECT COUNT(*) FROM legatus_decision_log) AS log, (SELECT COUNT(*) FROM legatus_decision_marks) AS marks").get();
+
+  // At the cutoff both still answer.
+  setSystemTime(new Date(Date.parse(decidedAt) + DAYS_90));
+  expect(await log()).toEqual([form.id]);
+  expect((await mine(form.id)).status).toBe(200);
+  expect(rows()).toEqual({ log: 1, marks: 1 });
+  // One millisecond later both refuse, and the adoption attempt drops the row and its mark.
+  setSystemTime(new Date(Date.parse(decidedAt) + DAYS_90 + 1));
+  expect(await log()).toEqual([]);
+  expect((await mine(form.id)).status).toBe(404);
+  expect(rows()).toEqual({ log: 0, marks: 0 });
+
+  // With no decision and no adoption after it, the clock's hourly pass drops an expired row and its mark.
+  db.query("INSERT INTO legatus_decision_log SELECT 'pr_' || printf('%032d', 1), ?, 'p', NULL, 's', '{\"kind\":\"legatus\",\"conversationId\":\"c\"}', '[]', '[]'").run(new Date(NOW).toISOString());
+  db.query("INSERT INTO legatus_decision_marks VALUES (?, ?, ?)").run(`pr_${"1".padStart(32, "0")}`, AT, JSON.stringify({ kind: "operator" }));
+  await resetFormDeadlineClockForTests();
+  installSwitch(false);
+  const quiet = fakeClock();
+  quiet.advance(DAYS_90 + MINUTE);
+  startFormDeadlineClock(quiet.ports);
+  expect(await quiet.elapse()).toEqual([]);
+  expect(rows()).toEqual({ log: 0, marks: 0 });
 });

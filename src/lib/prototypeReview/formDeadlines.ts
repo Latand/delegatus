@@ -16,7 +16,7 @@ import { recommendedAnswers } from "./questions";
 import { decisionLock, findPrototypeRound, withPrototypeState } from "./store";
 import { findSeatRound } from "./seatRounds";
 import { legatusReviewTask } from "./legatusDecisions";
-import { legatusTimerSwitchOn, localLegatusSeat } from "./legatusSwitch";
+import { legatusTimerSwitchOn, localLegatusSeat, withLegatusTimerSwitch } from "./legatusSwitch";
 import { prototypeTextLength } from "./textLength";
 import type { FormTimerView, PrototypeReviewRound } from "./types";
 import { FORM_DEADLINES_COLLECTION } from "./legatusTimerSchema";
@@ -93,6 +93,15 @@ function collection(purpose: "read" | "write"): SqliteStateCollection<FormDeadli
     busyMessage: "form deadlines are busy", key: row => row.reviewId, decode, clone: structuredClone, strictDecode: false, preserveRejectedRecords: true });
   handles.set(filename, opened);
   return opened;
+}
+
+/** Tests only: seed many records in bounded batches, as the store writes them. */
+export function seedFormDeadlinesForTests(records: readonly FormDeadline[]): void {
+  const store = collection("write")!;
+  for (let i = 0; i < records.length; i += 4000) {
+    const page = records.slice(i, i + 4000);
+    store.boundedPatch(page.length, tx => { for (const record of page) tx.put(record); });
+  }
 }
 
 /** Tests only: drop every record of the current state directory. */
@@ -222,6 +231,12 @@ async function underDecisionLock<T>(reviewId: string, work: () => T): Promise<T>
   return result;
 }
 
+/** A write that arms a deadline: its eligibility check (which reads the
+    switch) and the write run under the settings lock (`withLegatusTimerSwitch`).
+    While a switch write holds that lock the attempt is refused before anything
+    is read or written, and the prototype state admission runs it again after. */
+const underSwitch = withLegatusTimerSwitch;
+
 /**
  * Legatus sets (or moves) a form's deadline. Refused for any form without a
  * timer, outside `now + 5 min … now + 7 days`, and on a timer the operator
@@ -235,7 +250,7 @@ export async function setFormDeadline(input: { reviewId: string; at: unknown; ba
   }
   const atMs = typeof input.at === "string" && /^\d{4}-\d{2}-\d{2}T/.test(input.at) ? Date.parse(input.at) : Number.NaN;
   if (!Number.isFinite(atMs)) throw new PrototypeError("at: an ISO 8601 instant with its offset");
-  return underDecisionLock(input.reviewId, () => {
+  return underDecisionLock(input.reviewId, () => underSwitch(() => {
     const form = localTimerForm(input.reviewId);
     if (!form) throw new PrototypeError("no local waiting form with this review id", 404);
     input.assertCaller(form.task?.project ?? form.round.project);
@@ -255,41 +270,54 @@ export async function setFormDeadline(input: { reviewId: string; at: unknown; ba
     delete record.closed;
     writeFormDeadline(record, current);
     return record;
-  });
+  }));
 }
 
 /**
  * The operator's one-tap actions: «+30 min» moves a running deadline, «Cancel»
  * keeps the time left, «Restore the timer» re-arms now plus that time. Each is
  * recorded with the operator who took it. The form must still be waiting.
+ *
+ * `authorize` runs under the round's decision lock, after the wait for it,
+ * with the project the form belongs to now (null when no local form is left):
+ * it re-checks the caller's session and project reach and answers the actor
+ * to record. A refusal there writes nothing.
  */
-export async function operatorFormDeadline(input: { reviewId: string; action: FormDeadlineOperatorAction; by: Exclude<FormDeadlineActor, { kind: "legatus" }>; now?: () => number }): Promise<FormDeadline> {
+export async function operatorFormDeadline(input: { reviewId: string; action: FormDeadlineOperatorAction;
+  authorize: (project: string | null) => Exclude<FormDeadlineActor, { kind: "legatus" }>; now?: () => number }): Promise<FormDeadline> {
   const now = input.now ?? Date.now;
   return underDecisionLock(input.reviewId, () => {
     const held = readFormDeadline(input.reviewId);
-    if (!held || held.state === "closed") throw new PrototypeError("this form has no answer timer", 409);
     const form = localTimerForm(input.reviewId);
+    const by = input.authorize(form ? form.task?.project ?? form.round.project : held?.project ?? null);
+    if (!held || held.state === "closed") throw new PrototypeError("this form has no answer timer", 409);
     if (!form || form.round.decision) throw new PrototypeError("this form is no longer waiting", 409);
+    if (input.action === "restore") return underSwitch(() => restoreFormDeadline(held, form, by, now()));
     const current = now();
     const stamp = new Date(current).toISOString();
-    const history = withHistory(held, { at: stamp, by: input.by, action: input.action });
+    const history = withHistory(held, { at: stamp, by, action: input.action });
     let record: FormDeadline;
     if (input.action === "extend") {
       if (held.state !== "running") throw new PrototypeError("restore the timer before extending it", 409);
       const at = new Date(Date.parse(held.at) + FORM_DEADLINE_EXTEND_MS).toISOString();
       record = { ...held, at, due: at, extendedMs: held.extendedMs + FORM_DEADLINE_EXTEND_MS, history };
-    } else if (input.action === "cancel") {
+    } else {
       if (held.state !== "running") throw new PrototypeError("this timer is already cancelled", 409);
       record = { ...held, state: "cancelled", due: null, remainingMs: Math.max(0, Date.parse(held.at) - current), history };
-    } else {
-      if (held.state !== "cancelled") throw new PrototypeError("this timer is running", 409);
-      const eligibility = formTimerEligibility(form.round, form.task);
-      if (!eligibility.ok) throw new PrototypeError(`this form has no answer timer (${eligibility.reason})`, 409);
-      const at = new Date(current + (held.remainingMs ?? 0)).toISOString();
-      record = { ...held, state: "running", at, due: at, history };
-      delete record.remainingMs;
     }
     writeFormDeadline(record, current);
     return record;
   });
+}
+
+/** Restore re-arms a deadline, so it checks eligibility (the switch included) and writes under the settings lock. */
+function restoreFormDeadline(held: FormDeadline, form: NonNullable<ReturnType<typeof localTimerForm>>, by: Exclude<FormDeadlineActor, { kind: "legatus" }>, current: number): FormDeadline {
+  if (held.state !== "cancelled") throw new PrototypeError("this timer is running", 409);
+  const eligibility = formTimerEligibility(form.round, form.task);
+  if (!eligibility.ok) throw new PrototypeError(`this form has no answer timer (${eligibility.reason})`, 409);
+  const at = new Date(current + (held.remainingMs ?? 0)).toISOString();
+  const record: FormDeadline = { ...held, state: "running", at, due: at, history: withHistory(held, { at: new Date(current).toISOString(), by, action: "restore" }) };
+  delete record.remainingMs;
+  writeFormDeadline(record, current);
+  return record;
 }

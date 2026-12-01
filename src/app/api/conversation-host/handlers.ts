@@ -133,11 +133,16 @@ async function recordAuthorizedOperatorActivity(
   return { byOperator: true, conversationId: target.conversationId || fallbackEntry?.conversationId || "" };
 }
 
-export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor }): Promise<NextResponse<ConversationHostPostBody>>;
+/** A trusted in-process sender. An `agent` actor (a saved Legatus decision
+    sent in its author's name) is admitted only with `agentAuthority`, the
+    server-side check that this agent may still send it; it runs wherever a
+    person's membership is rechecked, and the send is a message only. */
+export type ConversationHostTrustedActor = { actor: TeamActor; agentAuthority?: () => boolean };
+export function conversationHostPOST(req: NextRequest, options?: ConversationHostTrustedActor): Promise<NextResponse<ConversationHostPostBody>>;
 // HTTP mounts expose the one-argument signature; their framework context is
 // never an actor option. The explicit overload is for trusted in-process sends.
 export function conversationHostPOST(req: NextRequest): Promise<NextResponse<ConversationHostPostBody>>;
-export async function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor }): Promise<NextResponse<ConversationHostPostBody>> {
+export async function conversationHostPOST(req: NextRequest, options?: ConversationHostTrustedActor): Promise<NextResponse<ConversationHostPostBody>> {
   const ingressAt = new Date().toISOString();
   const dependencies = conversationHostDependencies();
   const rejection = rejectCrossOrigin(req);
@@ -150,6 +155,7 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     try {
       if (trustedActor.kind === "member" && existingTeamStore()?.member(trustedActor.memberId)?.status === "active") return null;
       if (trustedActor.kind === "operator" && teamMode() === "solo") return null;
+      if (trustedActor.kind === "agent" && options?.agentAuthority?.() === true) return null;
     } catch { /* Unreadable membership cannot authorize a send. */ }
     return NextResponse.json({ code: "member_required", error: "The person who started this call is no longer a member, so nothing was sent." }, { status: 401 });
   };
@@ -158,6 +164,7 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
   // A rechecked in-process operator or member is the person's own authority;
   // the synthetic request it built carries no session cookie.
   const inProcessPerson = trustedActor?.kind === "operator" || trustedActor?.kind === "member";
+  const inProcessAgent = trustedActor?.kind === "agent";
 
   let body: { orchestratorRelayProject?: unknown; requesterRequestId?: unknown; pid?: unknown; path?: unknown; conversationId?: unknown; clientMessageId?: unknown; operationId?: unknown; text?: unknown; policy?: unknown; image?: unknown; images?: unknown; files?: unknown; action?: unknown; key?: unknown; label?: unknown; question?: unknown; decision?: unknown; requestId?: unknown; answer?: unknown; target?: unknown; model?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; accountId?: unknown };
   try {
@@ -183,6 +190,9 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     };
   } catch {
     return NextResponse.json({ error: "invalid JSON" }, { status: 400 });
+  }
+  if (inProcessAgent && (body.action !== undefined || body.orchestratorRelayProject !== undefined || body.accountId !== undefined)) {
+    return NextResponse.json({ error: "an in-process agent send is a message only" }, { status: 400 });
   }
 
   // The orchestrator endpoint already verified the original envelope before
@@ -442,7 +452,8 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
   const acceptedAt = new Date();
   let operatorAction: AuthorizedOperatorAction;
   try {
-    operatorAction = await recordAuthorizedOperatorActivity(
+    // An agent's saved message is never the operator's activity, whatever the loopback request carries.
+    operatorAction = inProcessAgent ? { byOperator: false, conversationId } : await recordAuthorizedOperatorActivity(
       dependencies,
       req,
       operatorTarget,

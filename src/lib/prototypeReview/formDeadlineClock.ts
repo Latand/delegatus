@@ -2,6 +2,7 @@ import { withFileTransaction, FileTransactionBusyError } from "@/lib/state/fileT
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { decidePrototype } from "./decision";
+import { pruneLegatusDecisionLog } from "./legatusDecisionMarks";
 import { deliverPrototypeDecision } from "./deliveryWorker";
 import { PrototypeError } from "./input";
 import { decisionLock, findPrototypeRound, withPrototypeState } from "./store";
@@ -27,6 +28,8 @@ import { prototypeWorld, type PrototypeWorld } from "./world";
 export const FORM_DEADLINE_IDLE_POLL_MS = 60_000;
 export const FORM_DEADLINE_MAX_WAIT_MS = FORM_DEADLINE_IDLE_POLL_MS;
 const FIRE_PAGE = 16;
+/** The Legatus decision log drops rows past 90 days at most this often, decisions or not. */
+export const LEGATUS_LOG_PRUNE_INTERVAL_MS = 60 * 60_000;
 
 export interface FormDeadlineClockPorts {
   now: () => number;
@@ -48,7 +51,7 @@ const productionPorts = (): FormDeadlineClockPorts => ({
   world: prototypeWorld,
 });
 
-interface ClockState { ports?: FormDeadlineClockPorts; handle?: unknown; firing?: Promise<Array<{ reviewId: string; outcome: FormDeadlineOutcome }>> }
+interface ClockState { ports?: FormDeadlineClockPorts; handle?: unknown; firing?: Promise<Array<{ reviewId: string; outcome: FormDeadlineOutcome }>>; prunedAt?: number }
 const KEY = Symbol.for("delegatus.formDeadlineClock");
 function clock(): ClockState {
   const holder = globalThis as typeof globalThis & { [KEY]?: ClockState };
@@ -90,7 +93,9 @@ export function rearmFormDeadlineClock(delay?: number): void {
   state.handle = ports.setTimer(() => { state.handle = undefined; void runFormDeadlineClock(); }, wait);
 }
 
-/** One pass: fire every expired deadline (a page at a time), then re-arm. Concurrent calls join the pass in flight. */
+/** One pass: fire every expired deadline (a page at a time), then re-arm.
+    Each fire saves its decision and hands the message to the delivery worker
+    without waiting for it. Concurrent calls join the pass in flight. */
 export function runFormDeadlineClock(): Promise<Array<{ reviewId: string; outcome: FormDeadlineOutcome }>> {
   const state = clock();
   const ports = state.ports;
@@ -104,6 +109,10 @@ export function runFormDeadlineClock(): Promise<Array<{ reviewId: string; outcom
     try {
       // A predecessor release left running beside its successor decides nothing.
       if (!ports.ownsTraffic()) { retry = FORM_DEADLINE_IDLE_POLL_MS; return results; }
+      if (state.prunedAt === undefined || ports.now() - state.prunedAt >= LEGATUS_LOG_PRUNE_INTERVAL_MS) {
+        state.prunedAt = ports.now();
+        await pruneLegatusDecisionLog(ports.now()).catch(error => console.error("[legatus log] prune failed", error instanceof Error ? error.message : String(error)));
+      }
       if (!legatusTimerSwitchOn() || !localLegatusSeat()) return results;
       for (const row of expiredFormDeadlines(ports.now(), FIRE_PAGE)) {
         try { results.push({ reviewId: row.reviewId, outcome: await fireFormDeadline(row.reviewId, ports) }); }
@@ -174,7 +183,9 @@ export async function fireFormDeadline(reviewId: string, ports: Pick<FormDeadlin
     return "decided";
   })));
   const delivery = owed as { taskId: string | null } | null;
-  if (delivery) await ports.deliver(delivery.taskId, reviewId).catch(error => {
+  // The decision is saved; its message is the delivery worker's to send. The
+  // pass never waits for it, so a slow seat holds back no other deadline.
+  if (delivery) void Promise.resolve().then(() => ports.deliver(delivery.taskId, reviewId)).catch(error => {
     console.error("[form deadline] delivery deferred to the background worker", error instanceof Error ? error.message : String(error));
   });
   return outcome;
@@ -188,5 +199,6 @@ export async function resetFormDeadlineClockForTests(): Promise<void> {
   if (state.handle !== undefined) state.ports?.clearTimer(state.handle);
   state.handle = undefined;
   state.ports = undefined;
+  state.prunedAt = undefined;
   onFormDeadlineChange(() => {});
 }

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { statePath } from "@/lib/configDir";
+import { withFileTransactionAttempt } from "@/lib/state/fileTransaction";
 import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
 
@@ -13,7 +14,8 @@ import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
  * Until that lane is on main nothing here can turn it on, so every timer stays
  * off. When it lands, `legatusTimerSwitchOn` becomes `legatusDecisionsEnabled()`
  * and `withLegatusTimerSwitch` becomes `withLegatusDecisionSetting(commit)`
- * from `@/lib/operator/settings`; nothing else changes.
+ * from `@/lib/operator/settings`; nothing else changes. Both take the same
+ * cross-process lock the settings writer (`updateOperatorSettings`) holds.
  */
 
 /** True only for an explicit `enabled: true`. Absent, unreadable or any other value is off. */
@@ -24,9 +26,15 @@ export function legatusTimerSwitchOn(): boolean {
   } catch { return false; }
 }
 
-/** The final switch check and the write it admits, serialized with switch writes once the setting lands. */
+/**
+ * The final switch check and the write it admits, under the settings file's
+ * own lock: a switch write in any process lands wholly before or wholly after
+ * the commit, so OFF can never fall between the check and the write. One
+ * nonblocking attempt (the caller already holds the round's decision lock):
+ * a held lock throws `FileTransactionAdmissionError` before `commit` runs.
+ */
 export function withLegatusTimerSwitch<T>(commit: () => T): T {
-  return commit();
+  return withFileTransactionAttempt(statePath("operator-settings.json"), "operator settings are busy", commit);
 }
 
 /** The current Legatus seat of this installation, or null. */
