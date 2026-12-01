@@ -803,7 +803,8 @@ export function retirementAlertEpisodes(report: StructuredHostRetirementReport,
     if (row.undetermined) observe(row.key, JSON.stringify([row.conversationId, row.clause]));
     else if (episodes[row.key]?.condition === JSON.stringify([row.conversationId, row.clause])) delete episodes[row.key];
   }
-  for (const row of [...report.retired, ...(report.gone ?? [])]) delete episodes[row.key];
+  const failed = new Set(report.failed.map(row => row.key));
+  for (const row of [...report.retired, ...(report.gone ?? [])]) if (!failed.has(row.key)) delete episodes[row.key];
   for (const row of report.failed) observe(row.key, JSON.stringify([row.conversationId, "failed"]));
   return episodes;
 }
