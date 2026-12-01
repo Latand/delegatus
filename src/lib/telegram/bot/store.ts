@@ -2,6 +2,7 @@ import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import fs from "node:fs";
 import path from "node:path";
+import { outboundState } from "./outbound";
 
 import { openCurrentDatabase } from "@/lib/state/currentDatabase";
 
@@ -94,6 +95,8 @@ export type ChatRow = {
 export type SendRow = {
   botId: string | null;
   botIdentity: { name: string; username: string | null } | null;
+  cloneSenderId: string | null;
+  resumePlan: string | null;
   attempts: import("./multiBot").BotAttempt[];
   state: "pending" | "sent" | "failed";
   chatId: string;
@@ -317,8 +320,8 @@ export class TelegramBotStore {
       for (const [table, column, definition] of [
         ["chats", "forum_known", "INTEGER NOT NULL DEFAULT 0"],
         ["chats", "assigned_bot", "TEXT"], ["chats", "last_delivery", "TEXT"],
-        ["sends", "bot_id", "TEXT"], ["sends", "bot_identity", "TEXT"], ["sends", "attempts", "TEXT NOT NULL DEFAULT '[]'"],
-        ["sends", "clone_keys", "TEXT NOT NULL DEFAULT '{}'"],
+        ["sends", "bot_id", "TEXT"], ["sends", "bot_identity", "TEXT"], ["sends", "clone_sender_id", "TEXT"],
+        ["sends", "resume_plan", "TEXT"], ["sends", "attempts", "TEXT NOT NULL DEFAULT '[]'"], ["sends", "clone_keys", "TEXT NOT NULL DEFAULT '{}'"],
       ]) {
         const columns = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
         if (!columns.some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
@@ -681,26 +684,67 @@ export class TelegramBotStore {
   /** Claims a send key. A new key, or one whose earlier attempt failed with
       nothing posted, comes back `claimed`; anything else answers what that
       earlier attempt left, so a partly posted send is never posted again. */
-  claimSend(callerKey: string, clientRequestId: string, chatId: string, now: Date): { claimed: true } | { claimed: false; row: SendRow } {
+  claimSend(callerKey: string, clientRequestId: string, chatId: string, now: Date, resumePlan?: string): { claimed: true; resume?: SendRow } | { claimed: false; row: SendRow } {
     return this.transaction(() => {
       const existing = this.sendRow(callerKey, clientRequestId);
-      if (existing && (existing.state !== "failed" || existing.messageIds.length > 0)) return { claimed: false as const, row: existing };
+      const resume = existing?.state === "failed" && existing.errorCode === "rate_limited"
+        && (existing.messageIds.length > 0 || existing.botId !== null) ? existing : undefined;
+      if (resume && (resume.chatId !== chatId || (resumePlan !== undefined && resume.resumePlan !== resumePlan)))
+        return { claimed: false as const, row: existing! };
+      if (existing && !resume && (existing.state !== "failed" || existing.messageIds.length > 0)) return { claimed: false as const, row: existing };
       this.db.query(`
-        INSERT INTO sends (caller_key, client_request_id, state, chat_id, created_at) VALUES (?1, ?2, 'pending', ?3, ?4)
-        ON CONFLICT(caller_key, client_request_id) DO UPDATE SET state = 'pending', chat_id = ?3, error_code = NULL, message_ids = '[]', parts = 0, bot_id = NULL, bot_identity = NULL, attempts = '[]', clone_keys = '{}'
-      `).run(callerKey, clientRequestId, chatId, now.toISOString());
-      return { claimed: true as const };
+        INSERT INTO sends (caller_key, client_request_id, state, chat_id, created_at, resume_plan) VALUES (?1, ?2, 'pending', ?3, ?4, ?5)
+        ON CONFLICT(caller_key, client_request_id) DO UPDATE SET state = 'pending', chat_id = ?3, error_code = NULL,
+          message_ids = CASE WHEN sends.error_code = 'rate_limited' THEN sends.message_ids ELSE '[]' END,
+          parts = CASE WHEN sends.error_code = 'rate_limited' THEN sends.parts ELSE 0 END,
+          bot_id = CASE WHEN sends.error_code = 'rate_limited' THEN sends.bot_id ELSE NULL END,
+          bot_identity = CASE WHEN sends.error_code = 'rate_limited' THEN sends.bot_identity ELSE NULL END,
+          clone_sender_id = CASE WHEN sends.error_code = 'rate_limited' THEN sends.clone_sender_id ELSE NULL END,
+          attempts = CASE WHEN sends.error_code = 'rate_limited' THEN sends.attempts ELSE '[]' END,
+          clone_keys = CASE WHEN sends.error_code = 'rate_limited' THEN sends.clone_keys ELSE '{}' END,
+          resume_plan = CASE WHEN sends.error_code = 'rate_limited' THEN sends.resume_plan ELSE excluded.resume_plan END
+      `).run(callerKey, clientRequestId, chatId, now.toISOString(), resumePlan ?? null);
+      return { claimed: true as const, ...(resume ? { resume } : {}) };
     });
   }
 
+  /** Poll-loop claims use the zero-wait outbound connection and its bounded
+   * asynchronous lock retry, never this store's five-second SQLite wait. */
+  async claimSendAsync(callerKey: string, clientRequestId: string, chatId: string, now: Date): Promise<boolean> {
+    const deadline = Date.now() + 1000;
+    for (;;) {
+      try {
+        return await outboundState(this.filename, true, db => {
+          const row = db.query<{ state: string; message_ids: string }, [string, string]>(
+            "SELECT state, message_ids FROM sends WHERE caller_key=? AND client_request_id=?").get(callerKey, clientRequestId);
+          let hasMessages = false;
+          try { hasMessages = row ? (parseSqliteJson(row.message_ids, db) as unknown[]).length > 0 : false; } catch { hasMessages = true; }
+          if (row && (row.state !== "failed" || hasMessages)) return false;
+          db.query(`INSERT INTO sends (caller_key, client_request_id, state, chat_id, created_at)
+            VALUES (?1, ?2, 'pending', ?3, ?4)
+            ON CONFLICT(caller_key, client_request_id) DO UPDATE SET state='pending', chat_id=?3, error_code=NULL,
+              message_ids='[]', parts=0, bot_id=NULL, bot_identity=NULL, clone_sender_id=NULL, resume_plan=NULL, attempts='[]', clone_keys='{}'`)
+            .run(callerKey, clientRequestId, chatId, now.toISOString());
+          return true;
+        });
+      } catch (error) {
+        const busy = /SQLITE_BUSY|database is locked|database table is locked/i.test(String((error as Error)?.message ?? error));
+        if (!busy || Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, Math.min(20, deadline - Date.now())));
+      }
+    }
+  }
+
   sendRow(callerKey: string, clientRequestId: string): SendRow | null {
-    const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; attempts: string }, [string, string]>(
-      "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, attempts FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
+    const row = this.db.query<{ state: string; chat_id: string; message_ids: string; parts: number; sent_at: string | null; error_code: string | null; bot_id: string | null; bot_identity: string | null; clone_sender_id: string | null; resume_plan: string | null; attempts: string }, [string, string]>(
+      "SELECT state, chat_id, message_ids, parts, sent_at, error_code, bot_id, bot_identity, clone_sender_id, resume_plan, attempts FROM sends WHERE caller_key = ?1 AND client_request_id = ?2",
     ).get(callerKey, clientRequestId);
     if (!row) return null;
     let messageIds: number[] = [];
     try { messageIds = (parseSqliteJson(row.message_ids, this.db) as unknown[]).filter((value): value is number => Number.isSafeInteger(value)); } catch { /* none */ }
-    return { botId: row.bot_id, botIdentity: row.bot_identity ? parseSqliteJson(row.bot_identity, this.db) as SendRow["botIdentity"] : null, attempts: parseSqliteJson(row.attempts, this.db) as SendRow["attempts"], state: row.state as SendRow["state"], chatId: row.chat_id, messageIds, parts: row.parts, sentAt: row.sent_at, errorCode: row.error_code };
+    return { botId: row.bot_id, botIdentity: row.bot_identity ? parseSqliteJson(row.bot_identity, this.db) as SendRow["botIdentity"] : null,
+      cloneSenderId: row.clone_sender_id, resumePlan: row.resume_plan, attempts: parseSqliteJson(row.attempts, this.db) as SendRow["attempts"],
+      state: row.state as SendRow["state"], chatId: row.chat_id, messageIds, parts: row.parts, sentAt: row.sent_at, errorCode: row.error_code };
   }
 
   /** Identifies settled legacy receipts so callers can preserve them while
@@ -718,9 +762,69 @@ export class TelegramBotStore {
     return null;
   }
 
-  failSend(callerKey: string, clientRequestId: string, errorCode: string, sentMessageIds: readonly number[]): void {
-    this.db.query("UPDATE sends SET state = 'failed', error_code = ?3, message_ids = ?4 WHERE caller_key = ?1 AND client_request_id = ?2")
-      .run(callerKey, clientRequestId, errorCode, JSON.stringify(sentMessageIds));
+  sentMessages(chatId: string, ids: readonly number[]): Array<{ messageId: number; date: number; text: string | null; replyToMessageId: number | null; topicId: number | null }> {
+    const query = this.db.query<{ message_id: number; date: number; text: string | null; reply_to_message_id: number | null; topic_id: number | null }, [string, number]>(
+      "SELECT message_id, date, text, reply_to_message_id, topic_id FROM messages WHERE chat_id=? AND message_id=? AND direction='out'");
+    return ids.flatMap(id => {
+      const row = query.get(chatId, id);
+      return row ? [{ messageId: row.message_id, date: row.date, text: row.text, replyToMessageId: row.reply_to_message_id, topicId: row.topic_id }] : [];
+    });
+  }
+
+  failSend(callerKey: string, clientRequestId: string, errorCode: string, sentMessageIds: readonly number[], parts?: number): void {
+    this.db.query("UPDATE sends SET state='failed', error_code=?3, message_ids=?4, parts=COALESCE(?5, parts) WHERE caller_key=?1 AND client_request_id=?2")
+      .run(callerKey, clientRequestId, errorCode, JSON.stringify(sentMessageIds), parts ?? null);
+  }
+
+  /** Poll-loop settlement retries SQLite contention asynchronously. */
+  async failSendAsync(callerKey: string, clientRequestId: string, errorCode: string, sentMessageIds: readonly number[], parts?: number): Promise<void> {
+    const deadline = Date.now() + 1000;
+    for (;;) {
+      try {
+        await outboundState(this.filename, true, db => {
+          db.query("UPDATE sends SET state='failed', error_code=?3, message_ids=?4, parts=COALESCE(?5, parts) WHERE caller_key=?1 AND client_request_id=?2")
+            .run(callerKey, clientRequestId, errorCode, JSON.stringify(sentMessageIds), parts ?? null);
+        });
+        return;
+      } catch (error) {
+        const busy = /SQLITE_BUSY|database is locked|database table is locked/i.test(String((error as Error)?.message ?? error));
+        if (!busy || Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, Math.min(20, deadline - Date.now())));
+      }
+    }
+  }
+
+  /** Retains confirmed album items in reply history while the overall claim stays unresolved. */
+  recordConfirmedPrefix(input: { callerKey: string; clientRequestId: string; chatId: string; conversationId: string | null;
+    sent: Array<{ messageId: number; date: number; text: string | null; replyToMessageId: number | null; topicId: number | null; kind?: "text" | "photo" | "document"; filename?: string }> }): void {
+    this.transaction(() => {
+      const insert = this.db.query(`INSERT OR REPLACE INTO messages
+        (chat_id, message_id, direction, date, kind, text, reply_to_message_id, topic_id, sent_by_conversation_id, sent_by_unidentified, file_name)
+        VALUES (?1, ?2, 'out', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`);
+      for (const message of input.sent) insert.run(input.chatId, message.messageId, message.date, message.kind ?? "text", message.text,
+        message.replyToMessageId, message.topicId, input.conversationId, input.conversationId ? 0 : 1, message.filename ?? null);
+      const existing = this.sendRow(input.callerKey, input.clientRequestId)?.messageIds ?? [];
+      const ids = [...new Set([...existing, ...input.sent.map(message => message.messageId)])];
+      this.db.query("UPDATE sends SET chat_id=?, message_ids=?, parts=? WHERE caller_key=? AND client_request_id=?")
+        .run(input.chatId, JSON.stringify(ids), ids.length, input.callerKey, input.clientRequestId);
+    });
+  }
+
+  /** Commits a confirmed prefix and its resumable refusal as one state change. */
+  completePartialSend(input: Parameters<TelegramBotStore["completeSend"]>[0] & { errorCode: string }): void {
+    const at = input.now.toISOString();
+    this.transaction(() => {
+      const insert = this.db.query(`INSERT OR REPLACE INTO messages
+        (chat_id, message_id, direction, date, kind, text, reply_to_message_id, topic_id, sent_by_conversation_id, sent_by_unidentified, file_name)
+        VALUES (?1, ?2, 'out', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`);
+      for (const message of input.sent) insert.run(input.chatId, message.messageId, message.date, message.kind ?? "text", message.text,
+        message.replyToMessageId, message.topicId, input.conversationId, input.conversationId ? 0 : 1, message.filename ?? null);
+      this.db.query("UPDATE chats SET last_post_at=?2, last_post_conversation_id=?3, last_post_unidentified=?4 WHERE chat_id=?1")
+        .run(input.chatId, at, input.conversationId, input.conversationId ? 0 : 1);
+      this.db.query(`UPDATE sends SET state='failed', error_code=?, chat_id=?, message_ids=?, parts=?, sent_at=NULL
+        WHERE caller_key=? AND client_request_id=?`).run(input.errorCode, input.chatId,
+        JSON.stringify(input.sent.map(message => message.messageId)), input.sent.length, input.callerKey, input.clientRequestId);
+    });
   }
 
   /**
