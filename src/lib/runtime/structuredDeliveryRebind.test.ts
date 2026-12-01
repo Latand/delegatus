@@ -83,11 +83,12 @@ function seedConversation(
   registry: AgentRegistry,
   directory: string,
   name: string,
+  engine: "claude" | "codex" = "codex",
 ): { conversationId: string; key: SessionKey } {
   const artifactPath = path.join(directory, `${name}.jsonl`);
   const launchProfile = emptyLaunchProfile({ cwd: directory });
   registry.reconcileConversations([{
-    engine: "codex",
+    engine,
     path: artifactPath,
     accountId: "rebind-fixture-account",
     launchProfile,
@@ -97,7 +98,7 @@ function seedConversation(
   const conversation = registry.conversationForPath(artifactPath);
   const generation = conversation?.generations.at(-1);
   if (!conversation || !generation) throw new Error("seeded conversation is missing");
-  const key: SessionKey = { engine: "codex", sessionId: generation.id };
+  const key: SessionKey = { engine, sessionId: generation.id };
   registry.upsert({
     key,
     artifactPath,
@@ -107,7 +108,7 @@ function seedConversation(
     status: "idle",
     host: null,
     structuredHost: {
-      kind: "codex-app-server",
+      kind: engine === "codex" ? "codex-app-server" : "claude-broker",
       endpoint: "fake:rebind-fixture-host",
       process: null,
       eventCursor: 0,
@@ -185,7 +186,14 @@ function fixture(name: string) {
   };
 }
 
-test.each(["same-status", "late-delta", "intervening-turn", "operator-stop"] as const)(
+function startBackgroundTask(transcript: string) {
+  fs.appendFileSync(transcript, JSON.stringify({ type: "user", timestamp: "2026-10-10T12:00:00Z", message: { role: "user", content: [{ type: "tool_result" }] },
+    toolUseResult: { backgroundTaskId: "background-work" } }) + "\n");
+  return () => fs.appendFileSync(transcript, JSON.stringify({ type: "user", timestamp: "2026-10-10T12:00:00Z", message: { role: "user",
+    content: "<task-notification><task-id>background-work</task-id><status>completed</status></task-notification>" } }) + "\n");
+}
+
+test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "background-work"] as const)(
   "the bound controller checks the admitted continuation at the native write (%s)", async change => {
     const { runtimeIdleFence } = await import("./contracts");
     const { hostControlFactsFromHealth } = await import("@/lib/agentState/control");
@@ -194,10 +202,11 @@ test.each(["same-status", "late-delta", "intervening-turn", "operator-stop"] as 
     const previous = process.env.LLV_RUNTIME_JOURNAL;
     process.env.LLV_RUNTIME_JOURNAL = path.join(directory, "runtime.sqlite");
     try {
-      const { conversationId, key } = seedConversation(registry, directory, "guarded");
+      const { conversationId, key } = seedConversation(registry, directory, "guarded", change === "background-work" ? "claude" : "codex");
       const owner = captureProcessIdentity(2_000_000_123, undefined, "fixture-process");
       const entry = registry.hostEntry(key)!;
       registry.upsert({ ...entry, claimOwner: "fixture-owner", structuredHost: { ...entry.structuredHost!, process: owner } });
+      const complete = change === "background-work" ? startBackgroundTask(entry.artifactPath) : null;
       const scope = { type: "session" as const, id: conversationId };
       const health = { ...await structuredHost().health(), sessionKey: key.sessionId, endpoint: entry.structuredHost!.endpoint,
         pid: owner.pid, processStartIdentity: owner.startIdentity };
@@ -233,6 +242,17 @@ test.each(["same-status", "late-delta", "intervening-turn", "operator-stop"] as 
       expect(journal.executeOperation({ kind: "send", conversationId, operationId: id, idempotencyKey: id,
         text: "continue", turnId: null, policy: "queue", onlyIfIdle }).receipt.status).toBe("queued");
       await kickStructuredDeliveryQueue(true, conversationId);
+      if (complete) {
+        expect(attempts).toBe(0);
+        expect(host.ledger.writes).toEqual([]);
+        complete();
+        const current = journal.readSession({ conversationId })!;
+        journal.executeOperation({ kind: "send", conversationId, operationId: "after-background", idempotencyKey: "after-background",
+          text: "continue", policy: "queue", onlyIfIdle: runtimeIdleFence(current, current.writerClaim!) });
+        await kickStructuredDeliveryQueue(true, conversationId);
+        expect(host.ledger.writes.map(row => row.id)).toEqual(["after-background"]);
+        return;
+      }
       expect(attempts).toBe(1);
       expect(host.ledger.writes.map(row => row.id)).toEqual(change === "same-status" ? [id] : []);
     } finally {
@@ -1068,10 +1088,10 @@ test.each(["health-failure", "deadline", "durable-read-loss", "claim-read-failur
    Only its own: when another stop captured the same tree in between and
    began signalling it, that stop owns the identities, and withdrawing the
    refused capture must leave them on the row while the process may run. */
-test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-recipient"] as const)(
+test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-recipient", "keyless-launch", "background-work"] as const)(
   "an idle retirement rechecks its capture and delivery reservations before signalling (%s)", async scenario => {
   const laterStop = scenario === "competing-capture";
-  const reservation = scenario === "assigned-recipient" || scenario === "reserved-recipient";
+  const reservation = scenario !== "lost-read" && !laterStop;
   const { terminateStructuredHostTree } = await import("./structuredHostControl");
   const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
   const { setAgentRegistryForTests } = await import("@/lib/agent/registry");
@@ -1097,16 +1117,18 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
   let drain: Promise<void> | null = null;
   try {
     await new Promise<void>(resolve => server.once("listening", resolve));
-    const key: SessionKey = { engine: "codex", sessionId: crypto.randomUUID() };
+    const engine = scenario === "background-work" ? "claude" : "codex";
+    const kind = engine === "claude" ? "claude-broker" : "codex-app-server";
+    const key: SessionKey = { engine, sessionId: "10000000-0000-4000-8000-000000000001" };
     const transcript = path.join(root, key.sessionId + ".jsonl");
     fs.writeFileSync(transcript, "");
-    const begun = beginLegacySpawnFixture(registry, { engine: "codex", cwd: root, transport: "structured", accountId: "account-a" });
+    const begun = beginLegacySpawnFixture(registry, { engine, cwd: root, transport: "structured", accountId: "account-a" });
     if (begun.kind !== "created") throw new Error("fixture launch refused");
     const conversationId = begun.receipt.conversationId;
     const identity = captureProcessIdentity(recordedPid);
     expect(registry.settleSpawn(begun.receipt.launchId, {
       key, artifactPath: transcript, cwd: root, accountId: "account-a", status: "idle", host: null,
-      structuredHost: { kind: "codex-app-server", endpoint: "stdio", process: identity,
+      structuredHost: { kind, endpoint: "stdio", process: identity,
         eventCursor: 1, protocolVersion: "v2", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
       claimEpoch: 1, claimOwner: "structured-host:fixture", pendingAction: null,
     }).kind).toBe("settled");
@@ -1126,7 +1148,13 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
       const captured = (registry.readOnlySnapshot().entries[`${key.engine}:${key.sessionId}`]?.structuredTerminationSurvivors?.length ?? 0) > 0;
       if (operationId === "withdraw-retire" && result?.receipt.status === "delivering" && captured) {
         if (reservation) {
-          if (!settleReservation && scenario === "assigned-recipient") {
+          if (!settleReservation && scenario === "background-work") {
+            settleReservation = startBackgroundTask(transcript);
+          } else if (!settleReservation && scenario === "keyless-launch") {
+            registry.agentStateWrite(file => { file.receipts["new-launch"] = { ...begun.receipt,
+              launchId: "new-launch", conversationId, key: null, state: "starting" }; });
+            settleReservation = () => registry.agentStateWrite(file => { file.receipts["new-launch"]!.state = "completed"; });
+          } else if (!settleReservation && scenario === "assigned-recipient") {
             const delivery = registry.holdDelivery(conversationId!, "queued work", "before-signal");
             registry.agentStateWrite(file => {
               Object.assign(file.heldDeliveries[delivery.id]!, { state: "assigned", conversationId: "conversation_origin",
@@ -1170,7 +1198,7 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
     };
     await bindStructuredDeliveryQueue([], { registry, client: lossy, recover: async () => null });
     journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
-      conversationId, sessionKey: key, hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
+      conversationId, sessionKey: key, hostKind: kind, host: "hosted", turn: "idle", activeTurnId: null,
       attentionIds: [], provenance: "structured", artifactPath: transcript, writerClaim: "structured-host:fixture:1",
       capabilities: { steer: true, structuredAttention: true },
     } });

@@ -14,7 +14,7 @@ export type HostWorkAction = { kind: "delivery" | "delivery-owner" | "launch"; s
 /** Read an individual obligation by its source key even when the bounded
  * inventory cannot establish the total. An operation transferred to another
  * generation or recipient belongs to that successor. */
-export function registryHostWork(file: RegistryFile, entry: AgentRegistryEntry, action?: HostWorkAction, now = Date.now()) {
+export function registryHostWork(file: RegistryFile, entry: AgentRegistryEntry, action?: HostWorkAction, now = Date.now(), ownSend?: string) {
   const conversations = registryConversationsForEntryKey(file, sessionKeyId(entry.key));
   const conversation = conversations.find(row => row.generations.at(-1)?.id === entry.key.sessionId) ?? conversations[0];
   const ids = conversations.map(row => row.id);
@@ -42,8 +42,10 @@ export function registryHostWork(file: RegistryFile, entry: AgentRegistryEntry, 
   const obligations = [
     ...(entry.pendingAction ? [`pending-${entry.pendingAction}`] : []),
     ...receipts.filter(row => !["completed", "failed", "conflicted"].includes(row.state)).map(row => `launch:${row.state}`),
-    ...deliveries.filter(row => row.state !== "delivered").map(row => `delivery:${row.state}`),
-    ...owners.filter(row => !row.terminalState).map(() => "delivery-owner"),
+    ...deliveries.filter(row => row.state !== "delivered" && !(ownSend && row.command.operationId === ownSend
+      && currentIds.includes(row.runtimeConversationId) && (row.generationId == null || row.generationId === entry.key.sessionId))).map(row => `delivery:${row.state}`),
+    ...owners.filter(row => !row.terminalState && !(ownSend && row.command.operationId === ownSend
+      && currentIds.includes(row.runtimeConversationId) && (row.targetGenerationId == null || row.targetGenerationId === entry.key.sessionId))).map(() => "delivery-owner"),
     ...((entry.structuredTerminationSurvivors?.length ?? 0) ? ["retained-descendants"] : []),
   ];
   let actionPresent: boolean | null = null;

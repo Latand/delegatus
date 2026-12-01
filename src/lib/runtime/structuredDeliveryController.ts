@@ -15,7 +15,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { startupHostSnapshot, startupStructuredHostKeys } from "./startupSnapshot";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { readIdleJournalSession, runtimeJournalPath } from "./deploymentLedger";
-import { verifiedBackgroundWork, type VerifiedBackgroundWorkCache, BACKGROUND_TASK_WAIT_CEILING_MS } from "@/lib/pipelines/backgroundTasks";
+import { backgroundWorkStillIdle, verifiedBackgroundWork, type VerifiedBackgroundWorkCache, BACKGROUND_TASK_WAIT_CEILING_MS } from "@/lib/pipelines/backgroundTasks";
 import { AgentTranscriptCache } from "@/lib/agentState/transcript";
 import { registryRowsMatching, registryStartupSelectionUnchanged } from "@/lib/agent/sqliteRegistryStore";
 import { seatRecipientVerdict, seatRecipientVerdictAsync, setSeatChannelNativeWithdrawal } from "@/lib/orchestrator/seatChannel";
@@ -1091,6 +1091,21 @@ export async function bindStructuredDeliveryQueue(
   });
   initializeSendFailureNotices();
   const progressStore = dependencies.progress ?? deliveryProgressStore();
+  const prepareIdleWork = async (key: SessionKey) => {
+    if (key.engine !== "claude") return true;
+    const entry = registry.hostEntry(key);
+    if (!entry?.artifactPath) return false;
+    const work = await verifiedBackgroundWork(entry.artifactPath, Date.now());
+    return work.state === "read" && work.names.length === 0;
+  };
+  const idleWorkCurrent = (entry: AgentRegistryEntry, conversationId: string, ownSend?: string, ownCapture = false) => {
+    const work = registry.agentStateRead(file => registryHostWork(file, entry, undefined, Date.now(), ownSend));
+    if (!work.conversationCurrent || work.conversationId !== conversationId || !work.artifactBound || !work.obligationsComplete
+      || work.obligations.some(reason => !(ownCapture && reason === "retained-descendants"))) return false;
+    const projection = readControlProjection(registry, entry, conversationId);
+    if (projection?.facts.turn.determined && projection.facts.turn.value.state === "open") return false;
+    return entry.key.engine !== "claude" || backgroundWorkStillIdle(entry.artifactPath, Date.now());
+  };
   /* An engine echo that arrives after its send already ended unverified
      settles that send from the evidence it left (2026-11-09). One settlement
      per operation at a time, bounded, off the event pump: the pump never waits
@@ -1239,21 +1254,21 @@ export async function bindStructuredDeliveryQueue(
         // This operation itself blocks retirement. Admission and the claim
         // checked other work; the shared actuation section now excludes sends.
         if (!session || !runtimeIdleKillMatches({ ...session, retirementBlocked: false }, session.sessionKey, fence)) return false;
-        if (!fence.subject) return true;
-        if (session.idleContinuationCurrent !== true) return false;
+        if (!await prepareIdleWork(session.sessionKey)) return false;
+        if (fence.subject && session.idleContinuationCurrent !== true) return false;
         const entry = registry.hostEntry(session.sessionKey);
         const live = hosts.get(sessionKeyId(session.sessionKey))?.agentControlState?.();
-        return !!entry && subjectId(entry) === fence.subject && !!live?.idle && !live.attentionPending
-          && matchesControlTransport(live, entry.structuredHost) && !checkpointHostHasWork(entry)
+        return !!entry && idleWorkCurrent(entry, conversationId, operationId) && !checkpointHostHasWork(entry)
+          && (!fence.subject || subjectId(entry) === fence.subject && !!live?.idle && !live.attentionPending
+            && matchesControlTransport(live, entry.structuredHost))
           && `${entry.claimOwner}:${entry.structuredHost?.writerClaimEpoch}` === fence.writerClaim;
       },
       idleContinuationBeforeWrite: (conversationId, fence, operationId) => {
         const session = readIdleJournalSession(conversationId, operationId);
         if (!session) throw new StructuredDispatchDeferredError("idle continuation journal evidence unavailable");
         if (!session.idleContinuationCurrent || !runtimeIdleKillMatches({ ...session, retirementBlocked: false }, session.sessionKey, fence)) return false;
-        if (!fence.subject) return true;
         const entry = registry.hostEntry(session.sessionKey);
-        return !!entry && subjectId(entry) === fence.subject && !checkpointHostHasWork(entry)
+        return !!entry && idleWorkCurrent(entry, conversationId, operationId) && (!fence.subject || subjectId(entry) === fence.subject) && !checkpointHostHasWork(entry)
           && `${entry.claimOwner}:${entry.structuredHost?.writerClaimEpoch}` === fence.writerClaim;
       },
       seatQuotaDispatchGuard: prepareSeatQuotaDispatch,
@@ -1535,7 +1550,7 @@ export async function bindStructuredDeliveryQueue(
         agentPath: registry.readOnlySnapshot().entries[sessionKeyId(expectedKey)]?.artifactPath ?? null });
       const durableAuthority = async (): Promise<boolean> => {
         if (!onlyIfIdle) return true;
-        if (!authority || stopped || state.activeQueue !== queue) return false;
+        if (!authority || stopped || state.activeQueue !== queue || !await prepareIdleWork(expectedKey)) return false;
         recoveryStartedAt = null;
         recoveryTurnCurrent = null;
         try { pipelineReader = await pipelineRetirementReader(); }
@@ -1574,9 +1589,8 @@ export async function bindStructuredDeliveryQueue(
         const entry = snapshot.entries[sessionKeyId(expectedKey)];
         const conversation = registry.conversation(conversationId as ViewerConversationId);
         if (!entry) return false;
-        const work = registryHostWork(snapshot, entry);
         const ownCapture = controllerCapture !== null && entry.structuredTerminationCaptureId === controllerCapture.captureId;
-        if (!work.obligationsComplete || work.obligations.some(reason => !(ownCapture && reason === "retained-descendants"))) return false;
+        if (!idleWorkCurrent(entry, conversationId, undefined, ownCapture)) return false;
         const generation = conversation?.generations.at(-1);
         try {
           if (!pipelineReader) return false;
