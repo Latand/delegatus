@@ -1,10 +1,35 @@
 import { expect, test } from "bun:test";
 import { writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { report, fileFault, INCOMPLETE_FILE, git, MAX_REQUIRED_CHECK_POLLS, commandRunner } from "./merge-batch";
-import { fixture, landingFixture, reviewedDetectorsGreen, successfulCommand, testResult, unchangedCulprit, installMergeBatchFixtures } from "./merge-batch.fixture";
+import { report, compareBatchTests, fileFault, INCOMPLETE_FILE, git, MAX_REQUIRED_CHECK_POLLS, commandRunner } from "./merge-batch";
+import { fixture, landingFixture, realTests, reviewedDetectorsGreen, successfulCommand, testResult, unchangedCulprit, installMergeBatchFixtures } from "./merge-batch.fixture";
 
 installMergeBatchFixtures();
+
+test("the real sampler reports a reordered namesake as an introduced failure", async () => {
+  const f = landingFixture("green", realTests);
+  const file = "namesakes.test.ts";
+  f.seed("order.js", "exports.reversed = false;\n");
+  f.seed(file, "import { test, expect } from 'bun:test';\nfunction first() {\n"
+    + "\n".repeat(8) + "  test('shared invariant', () => expect(require('./order.js').reversed).toBe(true));\n}\n"
+    + "function second() {\n"
+    + "\n".repeat(14) + "  test('shared invariant', () => expect(require('./order.js').reversed).toBe(false));\n}\n"
+    + "if (require('./order.js').reversed) { second(); first(); } else { first(); second(); }\n");
+  const head = f.addPr(12, "order.js", "exports.reversed = true;\n");
+  const built = await f.batch.build(`12@${head}`);
+  const base = await f.batch["testSubject"](built, [file]);
+  const corpus = { [file]: readFileSync(join(built.work, file)).toString("base64") };
+  const candidate = await f.batch["testSample"](built.work, [file], corpus);
+
+  const locations = (sites: typeof base.failures) => sites.map(site => [site.sourceLine, site.occurrence]);
+  expect(locations(base.failures)).toEqual([[11, 0]]);
+  expect(locations(base.passed)).toEqual([[28, 1]]);
+  expect(locations(candidate.failures)).toEqual([[28, 0]]);
+  expect(locations(candidate.passed)).toEqual([[11, 1]]);
+  expect(compareBatchTests(base, candidate)).toEqual({
+    preExisting: [], introduced: candidate.failures, uncompared: [],
+  });
+}, 60_000);
 
 test("one run lands healthy PRs in order and reports the unchanged culprit with test evidence", async () => {
   const f = landingFixture("green", undefined, fixture => {
