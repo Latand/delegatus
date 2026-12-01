@@ -1032,6 +1032,17 @@ if (KANBAN) {
       kanbanTask("t-owed", "assigned", "Tell the reviewer the flake is fixed", { assignments: [kanbanAssign(owed)] }),
       kanbanTask("t-cleared", "assigned", "Pick the log retention for the stage box", { assignments: [kanbanAssign(cleared)] }),
     );
+    /* The cleared card carries a lane with a PR link, and a plain working card
+       carries the same lane shape with no Dismiss or Undo: the pair that shows
+       whether the Undo takes width from the lines above it. */
+    const plain = reason("Keep the stage box logs tidy", {});
+    kanbanTasks.push(kanbanTask("t-plain", "assigned", "Keep the stage box logs tidy", { assignments: [kanbanAssign(plain)] }));
+    for (const [id, task, pr] of [["lane-cleared", "t-cleared", 4225], ["lane-plain", "t-plain", 4226]] as const) {
+      kanbanPipelines.push(kanbanLane(id, task === "t-cleared" ? "Test processes never stay orphaned" : "Keep the stage box logs tidy", [task], "running", [
+        { id: "implement", state: "passed", ago: 3_000 }, { id: "review", state: "running", ago: 420, role: "reviewer" },
+      ]));
+      kanbanLinks.pipelines[id] = prLinks(pr);
+    }
     /* At its account's limit: it keeps its words and asks nothing. */
     const walled = kanbanConversation("Summarize the week's review findings", "working", 1_200);
     Object.assign(kanbanFiles.find((entry) => entry.path === walled)!, { rateLimit: { source: "account", accountId: "main", window: "session", resetAt: now + 40 * 60 } });

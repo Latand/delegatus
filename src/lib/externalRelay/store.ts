@@ -14,6 +14,8 @@ import type { RelayGrantStatus } from "./settingsView";
 export type RelayTargetSettings = {
   id: string;
   name: string;
+  username?: string;
+  active?: boolean;
   answered_by: "install" | "service";
   answered_elsewhere?: boolean;
   fallback: "service" | "none";
@@ -31,7 +33,7 @@ export type RelayTargetSettings = {
   ownerTier?: boolean;
   requesters?: TrustedRequesterSettings;
 };
-/** The open «Створити клона» request (cloneCreate.ts), until it ends. */
+/** The open clone request, until Telegram or the owner ends it. */
 export type RelayCloneRequest = {
   request_id: string;
   create_url: string;
@@ -39,13 +41,20 @@ export type RelayCloneRequest = {
   name: string;
   username: string;
   requestedAt: string;
+  photo?: { kind: "candidate" | "file"; preview: string };
 };
-/**
- * A clone the relay reported created while its request was open here. It
- * stays until the settings card has given the new target this install's
- * engine and route and says so, so a page closed or reloaded while the
- * relay answered still finishes the setup when it opens again.
- */
+export type RelayCloneAvatarJob = {
+  id: string;
+  requestId: string;
+  startedAt: number;
+  promptTruncated?: true;
+} & (
+  | { state: "generating"; pid: number; identity: string | null }
+  | { state: "ready"; candidates: string[]; remainingToday: number }
+  | { state: "failed"; code: string; retryAfterSeconds?: number; remainingToday?: 0 }
+);
+export type RelayCloneSetupFailure = { failed: "engine" | "route" | "forget"; code: string };
+/** Durable setup work for a clone confirmed in Telegram. */
 export type RelayCloneCreated = {
   request_id: string;
   target_id: string | null;
@@ -54,7 +63,14 @@ export type RelayCloneCreated = {
   username: string;
   photo_failed: boolean;
   createdAt: string;
+  setup?: RelayCloneSetupFailure;
+  /** A routing write may have reached the service. Refresh before retrying it. */
+  routeUnconfirmed?: true;
 };
+/** The latest finished request for the card, independent of pending setup work. */
+export type RelayCloneResult =
+  | (Omit<RelayCloneCreated, "setup" | "routeUnconfirmed"> & { status: "created" })
+  | { request_id: string; status: "expired" | "failed"; reason?: string };
 export type PairedRelay = {
   id: string;
   origin: string;
@@ -74,6 +90,8 @@ export type PairedRelay = {
   targets: RelayTargetSettings[];
   cloneRequest?: RelayCloneRequest;
   cloneCreated?: RelayCloneCreated;
+  cloneResult?: RelayCloneResult;
+  avatarJob?: RelayCloneAvatarJob;
 };
 export type PendingRelay = {
   id: string;
@@ -612,18 +630,22 @@ export async function reserveRelayActionVerificationAsync(requestId: string, lea
   return result;
 }
 /** New targets use Cloud; existing settings are retained when targets refresh. */
+export const RELAY_DEFAULT_MODEL = "gpt-6.1-sol";
+
 export function newTargetSettings(
   target: ExternalRelayTarget,
 ): RelayTargetSettings {
   return {
     id: target.target_id,
     name: target.name,
+    ...(target.username !== undefined ? { username: target.username } : {}),
+    ...(target.active !== undefined ? { active: target.active } : {}),
     answered_by: target.answered_by,
     answered_elsewhere: target.answered_elsewhere,
     fallback: target.fallback,
     enabled: true,
     engine: "codex-cloud",
-    model: "gpt-6.1-sol",
+    model: RELAY_DEFAULT_MODEL,
     effort: null,
     project: null,
     concurrency: 1,
@@ -647,6 +669,8 @@ export function mergeRelayTargets(
       ? {
           ...kept,
           name: target.name,
+          ...(target.username !== undefined ? { username: target.username } : {}),
+          ...(target.active !== undefined ? { active: target.active } : {}),
           answered_by: target.answered_by,
           answered_elsewhere: target.answered_elsewhere,
           fallback: target.fallback,
@@ -655,7 +679,7 @@ export function mergeRelayTargets(
   });
 }
 export function publicRelay(relay: PairedRelay) {
-  const { credential: _credential, ...publicRecord } = relay;
+  const { credential: _credential, avatarJob: _avatarJob, ...publicRecord } = relay;
   const targets = relay.targets.map(target => {
     const entries = requesterEntries(relay, target);
     const project = canonicalRelayProject(target.project);

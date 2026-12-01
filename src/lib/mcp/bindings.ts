@@ -31,6 +31,7 @@ import { relayAnswerOp } from "@/lib/externalRelay/ownerAnswer";
 import { ExternalRelayError as RelayAnswerError } from "@/lib/externalRelay/client";
 import { DocumentRefusal as RelayDocumentRefusal } from "@/lib/telegram/bot/documents";
 import { relayServiceToolsOp } from "@/lib/externalRelay/ownerServiceTools";
+import { RELAY_CLONE_MCP_CALLER_HEADER, relayCloneCapabilityIdentity, relayCloneConversationAllowed } from "@/lib/externalRelay/routeGuard";
 import { readHistoryProjection, historyFleetLimitWaits } from "@/lib/state/historyProjection";
 import { registryReceiptsForConversation } from "@/lib/agent/registry";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
@@ -688,6 +689,12 @@ async function postViewerControl(
     if (result.code === "workspace_forbidden") throw new McpToolRefusal(message, {
       code: "workspace_forbidden", retryable: false, status: response.status, check: text(result.check) || "route-target",
     });
+    if ((pathname === "/api/secret-requests" || pathname === "/api/secret-requests/read") && text(result.code)
+      && response.status >= 400 && response.status < 500) {
+      /* The Viewer answered a definite refusal and recorded nothing for it:
+         keep its code and words; a corrected call takes a new key. */
+      throw new McpToolRefusal(text(result.error) || text(result.code), { code: text(result.code), status: response.status, retryable: false });
+    }
     if (pathname === "/api/forge/app-connect") throw new McpToolRefusal(message, {
       code: text(result.code) || "app_connection_unavailable", status: response.status, retryable: response.status >= 500,
     });
@@ -894,6 +901,7 @@ async function dispatchViewerControl(
       ...(result.admission === "refused" ? { admission: "refused" } : {}),
       ...(typeof result.expectedRevision === "number" || result.expectedRevision === null ? { expectedRevision: result.expectedRevision } : {}),
       ...(typeof result.retryAfterSeconds === "number" ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
+      ...(pathname === "/api/external-relay/clone-requests" && result.code === "clone_request_open" && objectRecord(result.open) ? { open: result.open } : {}),
       ...(Array.isArray(result.sentMessageIds) && result.sentMessageIds.every((id) => typeof id === "number") ? { sentMessageIds: result.sentMessageIds } : {}),
       ...(readFileConfirmationLink(result.confirmation) ? { confirmation: readFileConfirmationLink(result.confirmation) } : {}),
       ...(text(result.secretClass) ? { secretClass: text(result.secretClass) } : {}),
@@ -6146,6 +6154,70 @@ function accountLimitsTool(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   return redactPayload({ count: accounts.length, accounts });
 }
 
+const RELAY_CLONES_ROUTE = "/api/external-relay/clone-requests";
+
+function relayClonesIdentity(): string {
+  const capability = callerCapability();
+  if (capability) {
+    const identity = relayCloneCapabilityIdentity({ headers: new Headers({ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability }) });
+    if (identity) return identity;
+  } else if (currentMcpHttpCaller()?.nativePeer) {
+    const caller = attentionCallerAuthority(attentionCallerSources());
+    if (caller.kind !== "unidentified" && caller.conversationId && relayCloneConversationAllowed(caller.conversationId))
+      return caller.conversationId;
+  }
+  throw new McpToolRefusal("Celestia clones require the operator or a designated seat.", { code: "relay_clones_refused", status: 403, retryable: false });
+}
+
+async function relayClones(args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
+  const { clientRequestId: _clientRequestId, wait, ...operation } = args;
+  if (operation.action === "avatar" && "requestId" in operation && typeof operation.prompt === "string") {
+    const prompt = [...operation.prompt];
+    if (prompt.length > 500) {
+      operation.prompt = prompt.slice(0, 500).join("");
+      operation.promptTruncated = true;
+    }
+  }
+  const avatarRead = operation.action === "avatar" && typeof operation.jobId === "string";
+  const canWait = operation.action === "status" || avatarRead;
+  const reading = operation.action === "list" || canWait;
+  if (wait !== undefined && !canWait)
+    throw new McpToolRefusal("wait is available for status and avatar job reads.", { code: "invalid_request", retryable: false });
+  const deadline = Math.min(Date.now() + 25_000, context?.deadlineAt ?? Infinity);
+  const waiting = canWait && wait === true;
+  const budget = waiting ? AbortSignal.timeout(Math.max(1, deadline - Date.now())) : undefined;
+  const signal = budget && context?.signal ? AbortSignal.any([budget, context.signal]) : budget ?? context?.signal;
+  const send = dispatchControl(viewerControlForCall(control, waiting ? { ...context, deadlineAt: deadline, signal } : context));
+  const identity = relayClonesIdentity();
+  let pending: McpToolPayload | undefined;
+  for (;;) {
+    context?.signal?.throwIfAborted();
+    const current = relayClonesIdentity();
+    if (current !== identity) throw new McpToolRefusal("The clone caller changed.", { code: "relay_clones_refused", status: 403, retryable: false });
+    const headers = callerCapabilityHeaders();
+    if (!callerCapability()) headers[RELAY_CLONE_MCP_CALLER_HEADER] = current;
+    let response: McpToolPayload;
+    try {
+      response = await send(RELAY_CLONES_ROUTE, operation, headers);
+    } catch (error) {
+      if (pending && !context?.signal?.aborted && (budget?.aborted || Date.now() >= deadline - CONTROL_DEADLINE_RESERVE_MS)
+        && relayClonesIdentity() === identity) return pending;
+      if (error instanceof McpDispatchVerdictError && error.details.code === "photo_change_unsupported")
+        throw new McpToolRefusal("Set the photo while the clone is being created.", { ...error.details, retryable: false });
+      if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string")
+        throw new McpToolRefusal(error.message, { ...error.details, retryable: false });
+      throw error;
+    }
+    if (reading && relayClonesIdentity() !== identity)
+      throw new McpToolRefusal("The clone caller changed.", { code: "relay_clones_refused", status: 403, retryable: false });
+    const stillWorking = avatarRead ? response.state === "generating" : response.status === "pending";
+    if (!waiting || !stillWorking || Date.now() + 3_000 >= deadline)
+      return response;
+    pending = response;
+    await waitForControlRetry(3_000, context?.signal);
+  }
+}
+
 async function relayOwnerHistory(args: McpToolArgs, control: ViewerControlDependencies, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   if (ownerRelayCaller(dependencies)) throw new McpToolRefusal("Group history cannot be read while answering in Telegram.", { code: "owner_history_refused" });
   const body = { op: args.action, ...Object.fromEntries(["chat", "from", "to", "limit", "cursor", "messageId", "directory"]
@@ -9673,6 +9745,18 @@ export function viewerMcpBindings(
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
     },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("read",args,controlDependencies,context),
       replayReceiptScope: (args: McpToolArgs) => prototypeSeatReceiptScope("read", args, domainDependencies) }),
+    /* The Viewer names the caller from its capability; the binding forwards
+       the arguments and adds nothing a caller could not supply (§4.3). */
+    request_secret: (args: McpToolArgs, context?: McpToolCallContext) => {
+      const capability = callerCapability();
+      if (!capability) throw new McpToolRefusal("secret requests require an identified caller", { code: "secret_caller_not_allowed", retryable: false });
+      return viewerControlForCall(controlDependencies, context).post("/api/secret-requests", args, { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
+    },
+    read_secret_request: (args: McpToolArgs, context?: McpToolCallContext) => {
+      const capability = callerCapability();
+      if (!capability) throw new McpToolRefusal("secret requests require an identified caller", { code: "secret_caller_not_allowed", retryable: false });
+      return viewerControlForCall(controlDependencies, context).post("/api/secret-requests/read", withoutKeys(args, ["clientRequestId"]), { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
+    },
     dismiss_attention: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => dismissAttentionTool(args, domainDependencies, controlDependencies, context), {
       authorizeReceipt: (args: McpToolArgs) => prototypeDismissalAuthority(args, domainDependencies),
     }),
@@ -9785,6 +9869,16 @@ export function viewerMcpBindings(
       const send = operation.action === "list" ? control.post : dispatchControl(control);
       return send("/api/external-relay/trusted-requesters/proposal", operation, callerCapabilityHeaders(), context);
     },
+    relay_clones: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => relayClones(args, controlDependencies, context), {
+      authorizeReceipt: (_args: McpToolArgs, context?: McpToolCallContext) => {
+        const identity = relayClonesIdentity();
+        return () => {
+          context?.assertCaller?.();
+          if (relayClonesIdentity() !== identity)
+            throw new McpToolRefusal("The clone caller changed.", { code: "relay_clones_refused", status: 403, retryable: false });
+        };
+      },
+    }),
     relay_owner_history: (args, context) => relayOwnerHistory(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
     telegram_bot_messages: (args, context) => telegramBotMessages(args, viewerControlForCall(controlDependencies, context)),
     github_app_connect: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => {

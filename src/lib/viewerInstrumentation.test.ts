@@ -326,6 +326,24 @@ test("a seat-channel startup failure leaves saved-answer delivery running", asyn
   expect(started).toEqual(["pipeline", "answers"]);
 });
 
+test("the secret request sweep starts at boot, and its failure stops no other controller", async () => {
+  const started: string[] = [];
+  const controllers = { loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
+    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadPrototypeDelivery: async () => ({ startPrototypeDeliveryWorker: () => { started.push("answers"); } }) };
+  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
+    loadSecretRequestSweep: async () => ({ startSecretRequestSweep: () => { started.push("secrets"); } }) });
+  expect(started).toEqual(["pipeline", "answers", "secrets"]);
+  started.length = 0;
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
+      loadSecretRequestSweep: async () => ({ startSecretRequestSweep: () => { throw new Error("collection refused"); } }),
+      loadVoiceTimers: async () => ({ startVoiceTimers: () => { started.push("timers"); } }) });
+  } finally { errors.mockRestore(); }
+  expect(started).toEqual(["pipeline", "answers", "timers"]);
+});
+
 test("voice timers start at boot, and their failure stops no other controller", async () => {
   const started: string[] = [];
   const controllers = { loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),

@@ -99,6 +99,29 @@ const spokenTexts = (root: string) => wire(root).filter(row => row.method === "t
 const closures = (admission: CompanionAdmission, id: string) => admission.events(id, 0).filter(row => row.type === "session.closed");
 const UK_LIMIT = "Ліміт плану Codex вичерпано, тож мушу завершити розмову.";
 
+for (const [locale, line] of [
+  ["en", "The connection dropped at an unknown point. Shall I go on?"],
+  ["uk", "Зʼєднання обірвалося, і місце зупинки невідоме. Продовжити?"],
+] as const) test(`recovery 6: Codex appendSpeech receives only the localized fallback (${locale})`, async () => {
+  let clock = Date.UTC(2026, 10, 4, 12);
+  const now = () => clock;
+  const f = fixture("sdp", now);
+  fs.writeFileSync(path.join(f.root, "sdp"), "ready");
+  const { admission, service } = sessions(f.root, f.provider, undefined, { now });
+  const session = await service.start({ project: "fixture", locale, sdp: "v=0" });
+  try {
+    assistant(f.root, "done", "The build passed.");
+    await until(() => admission.transcriptRecord(session.sessionId).entries.some(row => row.kind === "reply"));
+    await service.command(session.sessionId, { type: "cut", cutId: "ice-cut", cursor: { uncertain: true } });
+    await service.events(session.sessionId, 0);
+    expect(spokenTexts(f.root)).toEqual([]);
+    clock += 1_500;
+    await service.events(session.sessionId, 0);
+    await until(() => spokenTexts(f.root).length > 0);
+    expect(spokenTexts(f.root)).toEqual([line]);
+  } finally { await service.close(session.sessionId); await f.provider.hangup("voice_thread", ""); }
+});
+
 for (const [name, reading, recordedPercent] of [
   ["a window at 100%", { planType: "pro", primary: { usedPercent: 100, resetsAt: 2000000100, windowDurationMins: 300 }, secondary: null, rateLimitReachedType: "rate_limit_reached" }, 100],
   // The windows still have room; only the marker says the account is out.

@@ -6,6 +6,7 @@ export interface MediaCallbacks {
   input(speaking: boolean): void;
   lost(code: string, cause?: import("./contract").DropCause): void;
   connection(state: "disconnected" | "connected", inputSpeaking?: boolean): void;
+  outputUnmuted?(): void;
 }
 export interface CompanionMedia {
   open(): Promise<string>;
@@ -13,7 +14,8 @@ export interface CompanionMedia {
   restart?(callbacks: MediaCallbacks): Promise<string>;
   answer(sdp: string): Promise<void>;
   mute(muted: boolean): void;
-  interrupt(): void;
+  interrupt(hold?: boolean): void;
+  releaseInterrupt?(): void;
   close(): Promise<void>;
 }
 
@@ -36,6 +38,7 @@ export class BrowserCompanionMedia implements CompanionMedia {
   private outputLast = 0;
   private outputStart = 0;
   private blocked = false;
+  private interruptHeld = false;
   private inputMuted = false;
   private quietSince: number | null = null;
   private cancelIce: (() => void) | null = null;
@@ -128,7 +131,7 @@ export class BrowserCompanionMedia implements CompanionMedia {
     const peer = this.peer; this.peer = null;
     this.channel?.close(); this.channel = null; peer?.close();
     if (this.frame !== null) cancelAnimationFrame(this.frame); this.frame = null;
-    this.outputAnalyser = null; this.outputOn = false; this.outputLast = 0; this.blocked = false; this.quietSince = null;
+    this.outputAnalyser = null; this.outputOn = false; this.outputLast = 0; this.blocked = false; this.interruptHeld = false; this.quietSince = null;
     if (this.audio) { this.audio.pause(); this.audio.srcObject = null; this.audio.muted = false; }
     return this.negotiate(true);
   }
@@ -142,12 +145,14 @@ export class BrowserCompanionMedia implements CompanionMedia {
     if (this.disposed) return;
     const now = performance.now();
     const raw = this.rms(this.outputAnalyser);
-    if (this.blocked) {
+    if (this.blocked && !this.interruptHeld) {
       if (raw >= 0.008) this.quietSince = null;
       else this.quietSince ??= now;
       if (this.quietSince !== null && now - this.quietSince >= DISPLAY_PAUSE_MS) {
         this.blocked = false; this.quietSince = null;
+        this.outputLast = 0;
         if (this.audio) this.audio.muted = false;
+        this.callbacks.outputUnmuted?.();
       }
     }
     const audible = !this.blocked && this.audio && !this.audio.paused && !this.audio.muted ? raw : 0;
@@ -162,11 +167,16 @@ export class BrowserCompanionMedia implements CompanionMedia {
     this.inputMuted = muted;
     this.microphone?.getAudioTracks().forEach(track => { track.enabled = !muted; });
   }
-  interrupt(): void {
+  interrupt(hold = false): void {
+    this.interruptHeld ||= hold;
     this.blocked = true; this.quietSince = null;
     if (this.audio) this.audio.muted = true;
     if (this.outputOn) this.callbacks.playback({ rms: 0, playedMs: performance.now() - this.outputStart, speaking: false });
     this.outputOn = false;
+  }
+  releaseInterrupt(): void {
+    this.interruptHeld = false;
+    this.quietSince = null;
   }
   async close(): Promise<void> {
     ++this.generation;
