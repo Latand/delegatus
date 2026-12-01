@@ -48,6 +48,94 @@ test("relaunch replaces launcher, web and host under the same supervisor PID", a
   expect(child.exitCode).toBeNull();
 }, 30_000);
 
+test("managed launcher replacement restores and reads back removed persistent priority", async () => {
+  const fixture = install();
+  const root = path.join(fixture.root, "priority-fixture");
+  const config = path.join(root, "config");
+  const commands = path.join(root, "commands");
+  const cgroups = path.join(root, "cgroups");
+  const manager = "/user.slice/user-501.slice/user@501.service";
+  const viewerGroup = `${manager}/delegatus.slice/delegatus.service`;
+  const agentsGroup = `${manager}/delegatus.slice/delegatus-agents.slice`;
+  const memberships = path.join(root, "memberships");
+  const managerCalls = path.join(root, "systemctl.calls");
+  const unitDir = path.join(config, "systemd/user");
+  mkdirSync(commands, { recursive: true });
+  writeFileSync(memberships, `0::${viewerGroup}\n`);
+  for (const group of [viewerGroup, agentsGroup]) {
+    mkdirSync(path.join(cgroups, group.slice(1)), { recursive: true });
+    writeFileSync(path.join(cgroups, group.slice(1), "cpu.weight"), "1\n");
+    writeFileSync(path.join(cgroups, group.slice(1), "io.bfq.weight"), "default 1\n");
+  }
+  writeFileSync(path.join(commands, "systemctl"), `#!/bin/sh
+set -eu
+[ "$1" = --user ]
+printf '%s\\n' "$*" >> ${JSON.stringify(managerCalls)}
+shift
+case "$1" in
+  show-environment) printf 'XDG_CONFIG_HOME=%s\\n' "$LLV_TEST_CPU_PLACEMENT_CONFIG" ;;
+  daemon-reload)
+    for unit in delegatus.service delegatus-agents.slice; do
+      file="$LLV_TEST_CPU_PLACEMENT_CONFIG/systemd/user/$unit.d/cpu.conf"
+      cpu=$(sed -n 's/^CPUWeight=//p' "$file")
+      io=$(sed -n 's/^IOWeight=//p' "$file")
+      if [ "$unit" = delegatus.service ]; then group="$LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT${viewerGroup}"; bfq=181; else group="$LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT${agentsGroup}"; bfq=20; fi
+      printf '%s\\n' "$cpu" > "$group/cpu.weight"
+      [ "$io" = 1000 ] || [ "$io" = 20 ]
+      printf 'default %s\\n' "$bfq" > "$group/io.bfq.weight"
+    done ;;
+  show)
+    unit="$2"
+    file="$LLV_TEST_CPU_PLACEMENT_CONFIG/systemd/user/$unit.d/cpu.conf"
+    if [ -f "$file" ]; then
+      printf 'DropInPaths=%s\\n' "$file"
+      if [ "$unit" = delegatus.service ]; then printf 'Slice=delegatus.slice\\n'; fi
+      sed -n '/^CPUWeight=/p; /^IOWeight=/p' "$file"
+    fi ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 });
+  const managedEnv: NodeJS.ProcessEnv = {
+    ...fixture.env,
+    NODE_ENV: "test",
+    INVOCATION_ID: "fixture-managed-service",
+    PATH: `${commands}:${fixture.env.PATH}`,
+    LLV_TEST_CPU_PLACEMENT_CONFIG: config,
+    LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT: cgroups,
+    LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS: memberships,
+  };
+  const managedFixture = { ...fixture, env: managedEnv };
+  const { port, child, output } = await start(managedFixture);
+  const before = await until(() => {
+    const record = readRecord(fixture.state);
+    return record.web.state === "healthy" && record.runtimeHost.state === "healthy" ? record : null;
+  });
+  const agentDropIn = path.join(unitDir, "delegatus-agents.slice.d/cpu.conf");
+  expect(existsSync(agentDropIn), output()).toBe(true);
+  const reloadsBefore = readFileSync(managerCalls, "utf8").split("\n").filter(call => call === "--user daemon-reload").length;
+  expect(readFileSync(agentDropIn, "utf8")).toContain("IOWeight=20");
+  const next = release(fixture, "managed-priority-update");
+  writeFileSync(before.releasePointer, JSON.stringify({ sha: next.sha, dir: next.dir, checkoutHead: fixture.first }));
+  rmSync(agentDropIn);
+  writeFileSync(before.requestFile, JSON.stringify({ requestId: "managed-priority-update", role: "relaunch", target: next.sha }));
+  const after = await until(() => {
+    const record = readRecord(fixture.state);
+    return record.launcher.requestId === "managed-priority-update" && record.launcher.state === "healthy"
+      && record.launcher.revision === next.sha && record.web.state === "healthy"
+      && record.web.revision === next.sha.slice(0, 7) ? record : null;
+  });
+  expect(readFileSync(agentDropIn, "utf8")).toContain("CPUWeight=20");
+  expect(readFileSync(agentDropIn, "utf8")).toContain("IOWeight=20");
+  expect(readFileSync(path.join(cgroups, viewerGroup.slice(1), "cpu.weight"), "utf8")).toBe("1000\n");
+  expect(readFileSync(path.join(cgroups, viewerGroup.slice(1), "io.bfq.weight"), "utf8")).toBe("default 181\n");
+  expect(readFileSync(path.join(cgroups, agentsGroup.slice(1), "cpu.weight"), "utf8")).toBe("20\n");
+  expect(readFileSync(path.join(cgroups, agentsGroup.slice(1), "io.bfq.weight"), "utf8")).toBe("default 20\n");
+  expect(readFileSync(managerCalls, "utf8").split("\n").filter(call => call === "--user daemon-reload").length).toBeGreaterThan(reloadsBefore);
+  expect(await served(port)).toBe(next.dir);
+  expect(after.launcher.pid).toBe(before.launcher.pid);
+  expect(child.exitCode).toBeNull();
+}, 45_000);
+
 test("a competing startup preserves the owner's in-flight relaunch trial", async () => {
   const fixture = install();
   const { port, child } = await start(fixture);

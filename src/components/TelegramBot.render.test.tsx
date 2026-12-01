@@ -95,6 +95,33 @@ test("connected with mixed chats: the bot and its state word, one row per chat, 
   expect(html).not.toContain("Remove bot");
 });
 
+test("a successful fallback keeps the clone refusal destination and reason visible", () => {
+  const fallback = chat({ alias: "team-reports", postAllowed: true, postable: true, lastDelivery: {
+    at: "2026-11-30T16:00:00.000Z", state: "sent", bot: { name: "Fallback bot", username: "fallback_fixture_bot" }, refusals: [{
+      bot: { name: "Report clone", username: null }, clone: true, code: "chat_not_allowed", reason: "team-reports: destination is not on the approved list",
+      source: "send", at: "2026-11-30T16:00:00.000Z",
+    }],
+  } });
+  const html = chatPage(connected({ chats: [fallback] }));
+  expect(html).toContain('data-telegram-delivery="clone-refused-fallback"');
+  expect(html).toContain("team-reports: destination is not on the approved list");
+  expect(html).not.toContain("Agents may not post in that chat");
+  expect(html).toContain("fallback sender delivered the message");
+});
+
+test("a timed-out fallback keeps the proved clone refusal visible and labels its outcome uncertain", () => {
+  const uncertain = chat({ alias: "team-reports", postAllowed: true, postable: true, lastDelivery: {
+    at: "2026-11-30T16:00:00.000Z", state: "uncertain", refusals: [{
+      bot: { name: "Report clone", username: null }, clone: true, code: "chat_not_allowed", reason: "team-reports: destination is not on the approved list",
+      source: "send", at: "2026-11-30T16:00:00.000Z",
+    }],
+  } });
+  const html = chatPage(connected({ chats: [uncertain] }));
+  expect(html).toContain('data-telegram-delivery="clone-refused-fallback"');
+  expect(html).toContain("team-reports: destination is not on the approved list");
+  expect(html).toContain("fallback delivery is uncertain");
+});
+
 test("the bot's page holds its token row, Refresh, Remove and the revoke hint; the token is only ever a row that opens Keys", () => {
   const html = botPage(connected());
   expect(html).toContain('data-telegram-bot-token="saved"');

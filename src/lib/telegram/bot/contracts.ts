@@ -145,6 +145,7 @@ export type TelegramPostingBot = {
 };
 export type TelegramBotRefusal = {
   bot: Pick<TelegramPostingBot, "name" | "username">;
+  clone?: true;
   code: TelegramBotErrorCode;
   reason: string;
   source: "send" | "check";
@@ -161,7 +162,7 @@ export function readTelegramBotRefusals(value: unknown): TelegramBotRefusal[] {
       || typeof r.code !== "string" || !/^[a-z_]{1,40}$/.test(r.code) || typeof r.reason !== "string"
       || (r.source !== "send" && r.source !== "check") || typeof r.at !== "string" || r.at.length > 64 || !Number.isFinite(Date.parse(r.at))) return [];
     return [{ bot: { name: scrubTelegramDiagnostic(r.bot.name).slice(0, 128), username: r.bot.username?.slice(0, 32) ?? null },
-      code: r.code, reason: scrubTelegramDiagnostic(r.reason), source: r.source, at: r.at }];
+      ...(r.clone === true ? { clone: true as const } : {}), code: r.code, reason: scrubTelegramDiagnostic(r.reason), source: r.source, at: r.at }];
   });
 }
 
