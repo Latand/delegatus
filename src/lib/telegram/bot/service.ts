@@ -1234,6 +1234,7 @@ export class TelegramBotService {
     replyToMessageId?: unknown;
     topicId?: unknown;
     silent?: unknown;
+    publicationKind?: "report";
   }): Promise<TelegramBotSendAnswer> {
     const connected = this.storedBotId() !== null;
     const store = this.store();
@@ -1278,7 +1279,7 @@ export class TelegramBotService {
       throw new TelegramBotError("send_uncertain", "an earlier send under this clientRequestId may already be posted; keep the same send key", { refusals: publicRefusals(claim.row.attempts) });
     }
 
-    const selection = this.selection(chat, sendCallerKey, clientRequestId, "canPost");
+    const selection = this.selection(chat, sendCallerKey, clientRequestId, "canPost", { publicationKind: input.publicationKind });
     const transport = selection.transport;
     let chatId = chat.chatId;
     let migrated = false;
@@ -1349,6 +1350,7 @@ export class TelegramBotService {
    * recipient. This grants no general agent posting permission to that chat. */
   async sendOwnerReview(input: {
     clientRequestId: string; message: TelegramRichMessage;
+    publicationKind?: "form";
     fallbackMarkdown?: string; fallbackPlainText?: string; limitFallback?: TelegramRichMessage;
     cloneParts?: (limits: CloneSendLimits) => Promise<TelegramRichMessage[]>;
   }, onUnavailable?: (failure: OwnerDestinationFailure) => void): Promise<TelegramBotSendAnswer | null> {
@@ -1359,7 +1361,7 @@ export class TelegramBotService {
       onUnavailable?.(selected);
       return null;
     }
-    const clone = await this.deps.clones?.route(selected.chatId, { discoverFileCapabilities: true,
+    const clone = await this.deps.clones?.route(selected.chatId, { discoverFileCapabilities: true, discoverPublicationKind: input.publicationKind !== undefined,
       preferred: { relayId: selected.relay.id, targetId: selected.targetId } });
     const route = clone?.relay.id === selected.relay.id && clone.targetId === selected.targetId
       && clone.relay.api_base === selected.relay.api_base && clone.relay.pairedAt === selected.relay.pairedAt
@@ -1387,7 +1389,7 @@ export class TelegramBotService {
       lastMessageAt: null, lastPostAt: null, lastPostConversationId: null, lastPostUnidentified: false, storedMessages: 0 };
     const limits = route?.send?.limits;
     const parts = limits?.methods.includes("sendRichMessage") ? await input.cloneParts?.(limits) : undefined;
-    return this.sendRich({ ...input, chat: selected.chatId, parts }, { authorize, chat, cloneRoute: route, beforeBot });
+    return this.sendRich({ ...input, chat: selected.chatId, parts }, { authorize, chat, cloneRoute: route, beforeBot, publicationKind: input.publicationKind });
   }
 
   /** One prototype message under a durable claim; ambiguous sends retain it. */
@@ -1439,6 +1441,7 @@ export class TelegramBotService {
       if (claim.resume.cloneSenderId) {
         const [, relayId, targetId] = claim.resume.botId.split(":");
         const route = relayId && targetId ? await this.deps.clones?.route(claim.resume.chatId, { discoverFileCapabilities: true,
+          discoverPublicationKind: owner?.publicationKind !== undefined,
           preferred: { relayId, targetId } }) : null;
         if (!route || route.id !== claim.resume.botId || route.chatId !== claim.resume.chatId
           || cloneSenderIdentity(route) !== claim.resume.cloneSenderId)

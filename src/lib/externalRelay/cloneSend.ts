@@ -8,6 +8,7 @@ import { recordSentRelayReference } from "./publishedReferences";
 import type { PairedRelay } from "./store";
 import { cloneMultipart, type CloneMethodPayload } from "./cloneMethods";
 import { cloneRouteId } from "./cloneDirectory";
+import { CLONE_PUBLICATION, type ClonePublicationKind } from "./clonePublication";
 
 export const cloneClientKey = (relayId: string, caller: string, request: string, part: number) =>
   "ck_" + createHash("sha256").update(JSON.stringify(["delegatus-clone-send-v1", relayId, caller, request, part])).digest("base64url").slice(0, 40);
@@ -15,6 +16,7 @@ export interface CloneMethodInput {
   [key: string]: unknown;
   client_key: string; chat_id: number; text?: string; parse_mode?: "HTML" | null; method?: string;
   reply_to_message_id?: number; message_thread_id?: number; silent: boolean;
+  [CLONE_PUBLICATION.field]?: ClonePublicationKind;
 }
 /** Legacy text producers keep their existing required fields. */
 export interface CloneSendInput extends CloneMethodInput { text: string; parse_mode: "HTML" | null }

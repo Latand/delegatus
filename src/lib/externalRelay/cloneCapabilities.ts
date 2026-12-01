@@ -5,6 +5,7 @@ import { checkApiBase, readRelayJsonUrl, relayCall } from "./client";
 import { cloneSendLimitsSchema, cloneSendRightsSchema, type CloneSendLimits, type CloneSendRights } from "./cloneMethods";
 import { writeRelaySnapshot, type PairedRelay } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { CLONE_PUBLICATION } from "./clonePublication";
 
 const TTL = 60000;
 const descriptor = z.object({ features: z.array(z.string()).default([]), api_base: z.string(),
@@ -13,10 +14,12 @@ const rightsPage = z.object({ chats: z.array(z.object({ chat_id: z.number().int(
   send_rights: cloneSendRightsSchema.nullish().catch(null) })).max(25), next_cursor: z.string().max(4096).nullable() });
 const entrySchema = z.object({ identity: z.string(), attemptedAt: z.number(), fetchedAt: z.number(),
   limits: cloneSendLimitsSchema.nullable(), descriptorFeature: z.boolean().nullable().optional(), admissions: z.array(z.number()).max(6),
+  publication: z.object({ checkedAt: z.number(), supported: z.boolean() }).optional(),
   targets: z.record(z.string(), z.object({ attemptedAt: z.number(),
     chats: z.record(z.string(), cloneSendRightsSchema.nullable()).refine(c => Object.keys(c).length <= 100) })).refine(t => Object.keys(t).length <= 100),
 });
 type Entry = z.infer<typeof entrySchema>;
+interface CapabilityRefresh { methods?: "descriptor" | "rights"; publication?: boolean }
 export const clonePairingIdentity = (r: PairedRelay) => createHash("sha256").update(JSON.stringify([r.id, r.origin, r.api_base, r.pairedAt, r.credential])).digest("hex");
 export interface CloneCapabilities { limits: CloneSendLimits; rights: CloneSendRights | null }
 
@@ -68,6 +71,11 @@ export class CloneCapabilitiesDirectory {
     const entry = this.#entries.get(clonePairingIdentity(relay));
     return entry?.descriptorFeature === false && this.now() - entry.fetchedAt < TTL && entry.fetchedAt <= this.now();
   }
+  supportsPublicationKind(relay: PairedRelay): boolean {
+    if (!this.active(relay)) return false;
+    const publication = this.#entries.get(clonePairingIdentity(relay))?.publication;
+    return publication?.supported === true && publication.checkedAt <= this.now() && this.now() - publication.checkedAt < TTL;
+  }
   invalidate(relay: PairedRelay, targetId: string) {
     const entry = this.#entries.get(clonePairingIdentity(relay));
     const target = entry?.targets[targetId];
@@ -75,15 +83,15 @@ export class CloneCapabilitiesDirectory {
     target.chats = {};
     void this.persist().catch(() => {});
   }
-  async refresh(relay: PairedRelay, targetId: string, { descriptorOnly = false } = {}): Promise<void> {
+  async refresh(relay: PairedRelay, targetId: string, options: CapabilityRefresh = { methods: "rights" }): Promise<void> {
     if (!this.active(relay)) return;
     const key = clonePairingIdentity(relay), held = this.#flights.get(key);
-    if (held) { await held; return this.refresh(relay, targetId, { descriptorOnly }); }
-    const work = withViewerOperation("external-relay.clone-directory", () => this.fetch(relay, targetId, key, descriptorOnly));
+    if (held) { await held; return this.refresh(relay, targetId, options); }
+    const work = withViewerOperation("external-relay.clone-directory", () => this.fetch(relay, targetId, key, options));
     this.#flights.set(key, work);
     try { await work; } finally { if (this.#flights.get(key) === work) this.#flights.delete(key); }
   }
-  private async fetch(relay: PairedRelay, targetId: string, key: string, descriptorOnly: boolean) {
+  private async fetch(relay: PairedRelay, targetId: string, key: string, options: CapabilityRefresh) {
     const now = this.now();
     let entry = this.#entries.get(key);
     if (!entry) {
@@ -96,17 +104,27 @@ export class CloneCapabilitiesDirectory {
     const authorize = () => { if (!this.active(relay) || clonePairingIdentity(relay) !== key) throw new Error("pairing changed"); };
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 25000);
     try {
-      if (now - entry.attemptedAt >= TTL) {
-        entry.attemptedAt = now; entry.limits = null; entry.descriptorFeature = null; await this.persist();
+      const readMethods = options.methods !== undefined && now - entry.attemptedAt >= TTL;
+      const readPublication = options.publication && (!entry.publication || now - entry.publication.checkedAt >= TTL);
+      if (readMethods || readPublication) {
+        entry.publication = { checkedAt: now, supported: false };
+        // A report-only lookup must leave the existing send-method selection alone.
+        if (readMethods) {
+          entry.attemptedAt = now; entry.limits = null; entry.descriptorFeature = null;
+        }
+        await this.persist();
         const raw = descriptor.parse(await readRelayJsonUrl(`${relay.origin}/.well-known/delegatus-relay.json`, { signal: controller.signal }));
         authorize(); checkApiBase(relay.origin, raw.api_base);
         if (raw.api_base !== relay.api_base) return;
-        entry.descriptorFeature = raw.features.includes("clone_send_methods");
-        entry.fetchedAt = this.now();
-        entry.limits = entry.descriptorFeature ? raw.limits?.clone_send ?? null : null;
+        entry.publication = { checkedAt: this.now(), supported: raw.features.includes(CLONE_PUBLICATION.feature) };
+        if (readMethods) {
+          entry.descriptorFeature = raw.features.includes("clone_send_methods");
+          entry.fetchedAt = this.now();
+          entry.limits = entry.descriptorFeature ? raw.limits?.clone_send ?? null : null;
+        }
         await this.persist();
       }
-      if (descriptorOnly || !entry.limits || this.now() - entry.fetchedAt >= TTL) return;
+      if (options.methods !== "rights" || !entry.limits || this.now() - entry.fetchedAt >= TTL) return;
       if (entry.targets[targetId] && this.now() - entry.targets[targetId].attemptedAt < TTL) return;
       if (!entry.targets[targetId] && Object.keys(entry.targets).length >= 100) {
         const oldest = Object.keys(entry.targets).sort((a, b) => entry!.targets[a].attemptedAt - entry!.targets[b].attemptedAt || a.localeCompare(b))[0];

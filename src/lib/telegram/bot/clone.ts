@@ -1,5 +1,6 @@
-import { cloneDirectory, type CloneRoute, type CloneRouteOptions, type DiscoveredCloneChat } from "@/lib/externalRelay/cloneDirectory";
+import { cloneDirectory, isCloneOwnerChat, type CloneRoute, type CloneRouteOptions, type DiscoveredCloneChat } from "@/lib/externalRelay/cloneDirectory";
 import { cloneClientKey, clonePayloadSupported, sendAsClone, type CloneSendInput, type CloneSendOptions, type CloneSendResult } from "@/lib/externalRelay/cloneSend";
+import { CLONE_PUBLICATION, type ClonePublicationKind } from "@/lib/externalRelay/clonePublication";
 import type { TelegramChatBot } from "./contracts";
 import { TelegramBotError } from "./errors";
 import type { BotTransport } from "./transport";
@@ -41,15 +42,19 @@ export function cloneChatView(route: CloneRoute): TelegramChatBot {
   return { name: route.name, username: null, clone: { relay: route.relay.name }, assigned: false, member: true, status: null, canPost: true,
     canSendPhotos: false, canSendDocuments: false, canManageTopics: false, reason: null, checkedAt: null };
 }
-export function cloneInput(route: CloneRoute, caller: string, key: string, params: Record<string, unknown>, part: number): CloneSendInput {
+export function cloneInput(route: CloneRoute, caller: string, key: string, params: Record<string, unknown>, part: number,
+  publicationKind?: ClonePublicationKind): CloneSendInput {
   const reply = (params.reply_parameters as { message_id?: number } | undefined)?.message_id;
   return { client_key: cloneClientKey(route.relay.id, caller, key, part), chat_id: Number(params.chat_id), text: String(params.text ?? ""),
     parse_mode: params.parse_mode === "HTML" ? "HTML" : null, silent: params.disable_notification === true,
-    ...(reply ? { reply_to_message_id: reply } : {}), ...(params.message_thread_id ? { message_thread_id: Number(params.message_thread_id) } : {}) };
+    ...(reply ? { reply_to_message_id: reply } : {}), ...(params.message_thread_id ? { message_thread_id: Number(params.message_thread_id) } : {}),
+    ...(publicationKind && route.publicationKindFeature && isCloneOwnerChat(route) && String(params.chat_id) === route.chatId
+      ? { [CLONE_PUBLICATION.field]: publicationKind } : {}) };
 }
 export { clonePayloadSupported };
-export function cloneSupportRefusal(route: CloneRoute, caller: string, key: string, method: string, params: Record<string, unknown>, part: number): string | null {
-  const input = cloneInput(route, caller, key, params, part);
+export function cloneSupportRefusal(route: CloneRoute, caller: string, key: string, method: string, params: Record<string, unknown>, part: number,
+  publicationKind?: ClonePublicationKind): string | null {
+  const input = cloneInput(route, caller, key, params, part, publicationKind);
   if (!route.methodsFeature && method === "sendMessage" && clonePayloadSupported(input)) return null;
   if (!route.methodsFeature || !route.send) return route.verifiedNoFileMethods
     ? "covers this chat but cannot send files yet" : "has no verified current relay file capabilities";
@@ -58,11 +63,11 @@ export function cloneSupportRefusal(route: CloneRoute, caller: string, key: stri
   return cloneHasFileMethod(route.send.limits) ? admission.reason : "covers this chat but cannot send files yet";
 }
 export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller: string, key: string, authorize: () => Promise<void>,
-  persistKey?: (input: CloneSendInput, part: number) => Promise<void>): BotTransport {
+  persistKey?: (input: CloneSendInput, part: number) => Promise<void>, publicationKind?: ClonePublicationKind): BotTransport {
   return { call: async <T,>(method: string, params: Record<string, unknown>, options?: Parameters<BotTransport["call"]>[2]) => {
     if (String(params.chat_id) !== route.chatId) throw new TelegramBotError("chat_not_allowed", "the clone destination changed");
     if (!route.methodsFeature && method !== "sendMessage") throw new TelegramBotError("bad_request", "this clone sends text only");
-    const common = cloneInput(route, caller, key, params, options?.partIndex ?? 0);
+    const common = cloneInput(route, caller, key, params, options?.partIndex ?? 0, publicationKind);
     const payload = route.methodsFeature && route.send ? cloneMethodPayload(method, params, common, route.send.limits, route.send.rights, route.privateChat) : null;
     if (route.methodsFeature) {
       if (!payload) throw new TelegramBotError("bad_request", "clone method, limits or rights changed");

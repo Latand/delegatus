@@ -19,9 +19,13 @@ const entrySchema = z.object({ relayId: z.string(), apiBase: z.string(), pairedA
   snapshot: snapshotSchema.nullable() });
 type Entry = z.infer<typeof entrySchema>;
 export interface CloneRoutePreference { relayId: string; targetId: string }
-export interface CloneRouteOptions { discoverFileCapabilities?: boolean; preferred?: CloneRoutePreference }
+export interface CloneRouteOptions { discoverFileCapabilities?: boolean; discoverPublicationKind?: boolean; preferred?: CloneRoutePreference }
 export interface CloneRoute { id: string; relay: PairedRelay; targetId: string; chatId: string; name: string;
-  preferred?: CloneRoutePreference; privateChat?: boolean; methodsFeature?: boolean; send?: CloneCapabilities | null; verifiedNoFileMethods?: boolean }
+  preferred?: CloneRoutePreference; privateChat?: boolean; publicationKindFeature?: boolean;
+  methodsFeature?: boolean; send?: CloneCapabilities | null; verifiedNoFileMethods?: boolean }
+export function isCloneOwnerChat({ relay, chatId, privateChat }: CloneRoute): boolean {
+  return privateChat === true && relay.owner.namespace === "telegram" && relay.owner.id === chatId;
+}
 export function cloneSenderIdentity({ relay, targetId }: Pick<CloneRoute, "relay" | "targetId">): string {
   return `clone:${targetId}:${clonePairingIdentity(relay)}`;
 }
@@ -195,10 +199,12 @@ export class CloneDirectory {
   private routeFromCoverage(covered: NonNullable<ReturnType<CloneDirectory["coveredTarget"]>>, chatId: string, preferred?: CloneRoutePreference): CloneRoute {
     const { relay, target, privateChat } = covered;
     const send = this.#capabilities.peek(relay, target.target_id, chatId);
-    return { id: cloneRouteId(relay.id, target.target_id), relay: { ...relay, owner: { ...relay.owner } }, targetId: target.target_id, chatId, name: target.name,
+    const route: CloneRoute = { id: cloneRouteId(relay.id, target.target_id), relay: { ...relay, owner: { ...relay.owner } }, targetId: target.target_id, chatId, name: target.name,
       ...(privateChat ? { privateChat } : {}), ...(send ? { methodsFeature: true, send } : {}),
       ...(preferred ? { preferred: { ...preferred } } : {}),
       ...(this.#capabilities.descriptorHasNoFileMethods(relay) ? { verifiedNoFileMethods: true } : {}) };
+    if (isCloneOwnerChat(route) && this.#capabilities.supportsPublicationKind(relay)) route.publicationKindFeature = true;
+    return route;
   }
   confirmationSender(chatId: string, preferred?: CloneRoutePreference): string | null {
     const covered = this.coveredTarget(chatId, false, preferred);
@@ -224,9 +230,12 @@ export class CloneDirectory {
     const route = this.peek(chatId, options.preferred);
     // The active pairing and its pinned API origin authorize descriptor
     // discovery; older pairing records may not store a features list.
-    if (route && (options.discoverFileCapabilities || route.relay.features?.includes("clone_send_methods"))) {
-      await this.#capabilities.refresh(route.relay, route.targetId, { descriptorOnly: route.privateChat });
-    }
+    if (!route) return null;
+    const discoverMethods = options.discoverFileCapabilities || route.relay.features?.includes("clone_send_methods");
+    const publication = options.discoverPublicationKind && isCloneOwnerChat(route);
+    if (discoverMethods || publication) await this.#capabilities.refresh(route.relay, route.targetId, {
+      ...(discoverMethods ? { methods: route.privateChat ? "descriptor" : "rights" } : {}), publication,
+    });
     return this.peek(chatId, options.preferred);
   }
   privateRefusal(): string | null {

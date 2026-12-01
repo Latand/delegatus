@@ -9,9 +9,11 @@ import type { ChatRow, TelegramBotStore } from "./store";
 import type { BotCallResult, BotTransport } from "./transport";
 import { cloneChatView, cloneSupportRefusal, cloneTransport, type ClonePostingPort } from "./clone";
 import { cloneSenderIdentity, type CloneRoute } from "@/lib/externalRelay/cloneDirectory";
+import type { ClonePublicationKind } from "@/lib/externalRelay/clonePublication";
 
 export interface PostingAuthority {
   cloneRoute?: CloneRoute | null;
+  publicationKind?: ClonePublicationKind;
   beforeBot?: (bot: PostingBot) => Promise<void>;
   file?: (bot?: PostingBot) => void;
   senderId?: string;
@@ -333,11 +335,13 @@ export class BotSelector {
       const bots = this.orderedBots(chat, connected, assigned, retryBot).filter(bot => !authority?.senderId || authority.senderId === bot.id);
       const candidates: Array<{ bot: PostingBot; checked?: boolean; membership?: Membership | null }> = bots.map(bot => ({ bot }));
       if (this.clones && (!authority?.senderId || authority.senderId.startsWith("clone:"))) {
+        const publicationKind = chat.type === "private" ? authority?.publicationKind : undefined;
         const route = authority?.cloneRoute === undefined
-          ? await this.clones.route(chat.chatId, { discoverFileCapabilities: method !== "sendMessage" }) : authority.cloneRoute;
+          ? await this.clones.route(chat.chatId, { discoverFileCapabilities: method !== "sendMessage",
+            discoverPublicationKind: publicationKind !== undefined }) : authority.cloneRoute;
         authorize(undefined, chat.chatId);
         const usable = route && (!authority?.senderId || authority.senderId === cloneSenderIdentity(route)) && this.clones.valid(route, chat.chatId);
-        const reason = usable ? cloneSupportRefusal(route, caller, key, method, params, options?.partIndex ?? 0) : null;
+        const reason = usable ? cloneSupportRefusal(route, caller, key, method, params, options?.partIndex ?? 0, publicationKind) : null;
         if (usable && reason) {
           clonePreflightRefusal = { route, reason };
           // A local capability gap is not a Relay proof of non-delivery, so
@@ -354,7 +358,7 @@ export class BotSelector {
                 keys[part] = input.client_key;
                 db.query("UPDATE sends SET clone_keys=? WHERE caller_key=? AND client_request_id=? AND state='pending'").run(JSON.stringify(keys), caller, key);
               });
-            }) };
+            }, publicationKind) };
           candidates.unshift({ bot: clone, checked: true });
         } else if (this.clones.hasPairing?.() ?? true) {
           const destination = chat.alias ?? chat.chatId;

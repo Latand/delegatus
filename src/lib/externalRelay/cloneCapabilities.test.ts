@@ -5,6 +5,7 @@ import os from "node:os";
 import { CloneCapabilitiesDirectory } from "./cloneCapabilities";
 import { clonePairing } from "./clone.fixture";
 import { cloneMethodDescriptor, cloneMethodRights, cloneMethodsNow } from "./cloneMethods.fixture";
+import { CLONE_PUBLICATION } from "./clonePublication";
 import { startTestRelay } from "./testRelay";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -62,6 +63,20 @@ test("a descriptor that omits file methods is recorded as verified absence", asy
   expect(f.directory.descriptorHasNoFileMethods(f.relay)).toBe(true);
   expect(f.descriptors()).toBe(1); expect(f.calls()).toBe(0);
 });
+test("a publication-only refresh leaves file capabilities alone and expires when the feature is withdrawn", async () => {
+  const f = await fixture();
+  f.features(["clone_send_methods", CLONE_PUBLICATION.feature]);
+  await f.directory.refresh(f.relay, "fixture-clone", { publication: true });
+  expect(f.directory.supportsPublicationKind(f.relay)).toBe(true);
+  expect(f.directory.peek(f.relay, "fixture-clone", chat)).toBeNull();
+  expect(f.descriptors()).toBe(1); expect(f.calls()).toBe(0);
+  f.advance(60_000);
+  expect(f.directory.supportsPublicationKind(f.relay)).toBe(false);
+  f.features(["clone_send_methods"]);
+  await f.directory.refresh(f.relay, "fixture-clone", { publication: true });
+  expect(f.directory.supportsPublicationKind(f.relay)).toBe(false);
+  expect(f.descriptors()).toBe(2); expect(f.calls()).toBe(0);
+});
 test("rights response loses authority if the pairing changes during the read", async () => {
   const f = await fixture(); let release!: () => void;
   f.hold(new Promise<void>(resolve => { release = resolve; }));
@@ -72,13 +87,14 @@ test("rights response loses authority if the pairing changes during the read", a
 });
 test("real process restarts preserve the six-page admission and validated rights artifact", async () => {
   const f = await fixture();
+  f.features(["clone_send_methods", CLONE_PUBLICATION.feature]);
   await f.directory.refresh(f.relay, "fixture-clone");
   const restart = async (target: string) => {
     const script = `import {CloneCapabilitiesDirectory} from './src/lib/externalRelay/cloneCapabilities';
       const relay=JSON.parse(process.env.CLONE_FIXTURE_RELAY);
       const cache=new CloneCapabilitiesDirectory(process.env.CLONE_FIXTURE_FILE,()=>[relay],()=>${f.now()});
       await cache.refresh(relay,process.env.CLONE_FIXTURE_TARGET);
-      console.log(JSON.stringify(cache.peek(relay,'fixture-clone','${chat}')));`;
+      console.log(JSON.stringify({ ...cache.peek(relay,'fixture-clone','${chat}'), publication: cache.supportsPublicationKind(relay) }));`;
     const child = Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, CLONE_FIXTURE_FILE: f.file,
       CLONE_FIXTURE_RELAY: JSON.stringify(f.relay), CLONE_FIXTURE_TARGET: target }, stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => child.kill(), 15000);
@@ -87,7 +103,8 @@ test("real process restarts preserve the six-page admission and validated rights
       expect({ exit, error }).toEqual({ exit: 0, error: "" }); return JSON.parse(output);
     } finally { clearTimeout(timer); if (child.exitCode === null) child.kill(); await child.exited; }
   };
-  expect((await restart("fixture-clone")).rights).toEqual(cloneMethodRights()); expect(f.calls()).toBe(1);
+  expect(await restart("fixture-clone")).toMatchObject({ rights: cloneMethodRights(), publication: true });
+  expect(f.calls()).toBe(1);
   for (let n = 0; n < 5; n++) await restart(`target-${n}`);
   expect(f.calls()).toBe(6);
   await restart("target-capped"); expect(f.calls()).toBe(6);

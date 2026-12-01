@@ -29,6 +29,7 @@ import { cloneMethodDescriptor, cloneMethodsNow, decodeCloneMultipart } from "@/
 import { cloneReceipt } from "@/lib/externalRelay/clone.fixture";
 import { CloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { sendAsClone } from "@/lib/externalRelay/cloneSend";
+import { CLONE_PUBLICATION } from "@/lib/externalRelay/clonePublication";
 import { requestSchema } from "@/lib/externalRelay/protocol";
 import { sampleRequest } from "@/lib/externalRelay/request.fixture";
 import { runClaimedRequest } from "@/lib/externalRelay/runner";
@@ -290,10 +291,14 @@ test.each(["complete", "uncertain", "revoked", "cooldown"] as const)("ordered ow
     frames: Array.from({ length: 23 }, (_, index) => ({ image, caption: `Frame ${index + 1}` })) }];
   saveTasks([telegramTask([round])]);
   const pairing = destinationRelay();
-  const requests: Array<{ client_key: string; chat_id: number; rich_message: { markdown: string; media: Array<{ id: string }> } }> = [];
+  const requests: Array<{ client_key: string; chat_id: number; [CLONE_PUBLICATION.field]?: unknown;
+    rich_message: { markdown: string; media: Array<{ id: string }> } }> = [];
   let now = cloneMethodsNow;
   const server = await startTestRelay(async (req, body) => {
-    if (req.url === "/.well-known/delegatus-relay.json") return { body: cloneMethodDescriptor(server.origin) };
+    if (req.url === "/.well-known/delegatus-relay.json") {
+      const descriptor = cloneMethodDescriptor(server.origin);
+      return { body: { ...descriptor, features: [...descriptor.features, CLONE_PUBLICATION.feature] } };
+    }
     if (req.url!.includes("include=chats")) return { body: { targets: [{ target_id: "first", name: "Fixture clone", active: true, chats: [] }] } };
     expect(req.url).toBe("/api/relay/v1/targets/first/send");
     const decoded = await decodeCloneMultipart(req.headers, body as Buffer);
@@ -328,6 +333,7 @@ test.each(["complete", "uncertain", "revoked", "cooldown"] as const)("ordered ow
     const delivered = mode === "cooldown" ? requests.filter((_, index) => index !== 1) : requests;
     expect(delivered.flatMap(req => req.rich_message.media.map(item => item.id))).toEqual(Array.from({ length: limit }, (_, i) => `v1f${i + 1}`));
     expect(requests.every(req => req.chat_id === Number(pairing.owner.id) && req.rich_message.markdown.includes(prototypeReference(round)))).toBe(true);
+    expect(requests.map(req => req[CLONE_PUBLICATION.field])).toEqual(requests.map(() => "form"));
     expect(requests.map(req => req.rich_message.markdown.includes("Повне рев’ю у Delegatus")))
       .toEqual(mode === "complete" || mode === "cooldown" ? requests.map((_, i) => i === requests.length - 1) : requests.map(() => false));
     for (const req of requests) expect(matchPrototypeAnswer("1a", [telegramTask([round])], undefined, [], req.rich_message.markdown)?.round.id).toBe(round.id);
@@ -366,6 +372,7 @@ test("clone carousel batches preserve variant frame order across ten image bound
       invalidate: (route, kind) => clones.invalidate(route, kind),
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options, now: () => now, sleep: async delay => { now += delay; } }) });
     expect((await postPrototypeReviewToTelegram(round))?.state).toBe("sent");
+    for (const request of requests) expect(request).not.toHaveProperty(CLONE_PUBLICATION.field);
     expect(requests.every(request => request.rich_message.media.length <= 10)).toBe(true);
     expect(requests.flatMap(request => request.rich_message.media.map(media => media.id)))
       .toEqual([...Array.from({ length: 26 }, (_, i) => `v1f${i + 1}`), ...Array.from({ length: 24 }, (_, i) => `v2f${i + 1}`)]);
