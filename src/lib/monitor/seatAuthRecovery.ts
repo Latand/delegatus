@@ -6,7 +6,7 @@ import { bridgeReportsEnabled, reportHeaderName } from "@/lib/projects/settings"
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
 import { seatTurnProgressing } from "./seatTick";
-import { openSeatAuthIncident, seatAuthAccounts, seatAuthCredentialStamp, seatAuthCredentialChangedAt, seatAuthCredentialsChanged, seatAuthIncidentRecovered, seatAuthNotice } from "./seatAuthIncident";
+import { normalizeSeatAuthTelegramNotice, openSeatAuthIncident, seatAuthAccounts, seatAuthCredentialStamp, seatAuthCredentialChangedAt, seatAuthCredentialsChanged, seatAuthIncidentRecovered, seatAuthNotice } from "./seatAuthIncident";
 import type { SeatAuthIncident } from "./seatAuthIncident";
 import type { SeatTickCheckInput, SeatTickCard } from "./types";
 import type { SeatTickSources } from "./seatTickSources";
@@ -16,20 +16,16 @@ import type { TelegramBotService } from "@/lib/telegram/bot/service";
 
 export interface SeatAuthRecoveryPorts {
   rotate?: typeof executeOrchestratorRotation;
-  telegram?: TelegramBotService["sendOwnerReview"];
+  telegram?: TelegramBotService["sendOwnerNotice"];
 }
 
 function telegramRefusedBeforeSend(error: unknown): boolean {
   return error instanceof Error && "code" in error
-    && ["bot_not_connected", "chat_not_found", "chat_not_allowed", "bot_not_in_chat", "not_enough_rights"].includes(String(error.code));
+    && ["bot_not_connected", "chat_not_found", "chat_not_allowed", "bot_not_in_chat", "not_enough_rights", "rate_limited"].includes(String(error.code));
 }
 
 export function seatAuthRotationKey(id: string): string {
   return `seat-auth-${createHash("sha256").update(id).digest("hex")}`;
-}
-
-function operatorMessage(text: string) {
-  return { markdown: text.replace(/([\\`*_{}\[\]()#+.!|<>~-])/g, "\\$1"), plainText: text, images: [] };
 }
 
 /** Owns no clock: the ordinary seat check drives detection, recovery and telling. */
@@ -90,10 +86,10 @@ export async function recoverSeatAuthentication(
       let send = ports.telegram;
       if (!send) {
         const service = (await import("@/lib/telegram/bot/service")).telegramBotService();
-        send = service.sendOwnerReview.bind(service);
+        send = service.sendOwnerNotice.bind(service);
       }
       if (activeDrain()) return false;
-      const sent = await send({ clientRequestId: pending.id, message: operatorMessage(notice.body) });
+      const sent = await send({ clientRequestId: pending.id, text: notice.body });
       telegram = sent ? "sent" : "skipped";
       if (!sent && !input.state.authTelegramOwed?.some((notice) => notice.id === pending.id)) {
         input.state = { ...input.state, authTelegramOwed: [...(input.state.authTelegramOwed ?? []), {
@@ -134,24 +130,29 @@ export async function recoverSeatAuthentication(
       persist();
     }
   }
-  const owedTelegram = input.state.authTelegramOwed?.[0];
-  if (owedTelegram && !activeDrain()) {
-    let settled = false;
-    let sent: Awaited<ReturnType<NonNullable<SeatAuthRecoveryPorts["telegram"]>>> | undefined;
-    try {
-      let send = ports.telegram;
-      if (!send) {
-        const service = (await import("@/lib/telegram/bot/service")).telegramBotService();
-        send = service.sendOwnerReview.bind(service);
+  const telegramQueue = input.state.authTelegramOwed;
+  if (telegramQueue?.length && !activeDrain()) {
+    // The SQLite state can contain notice rows from before private routing.
+    const owedTelegram = normalizeSeatAuthTelegramNotice(telegramQueue[0]);
+    let settled = owedTelegram === null;
+    if (owedTelegram) {
+      try {
+        let send = ports.telegram;
+        if (!send) {
+          const service = (await import("@/lib/telegram/bot/service")).telegramBotService();
+          send = service.sendOwnerNotice.bind(service);
+        }
+        if (!activeDrain()) {
+          const sent = await send({ clientRequestId: owedTelegram.id, text: owedTelegram.text });
+          settled = sent !== null;
+          if (sent && incident?.id === owedTelegram.id && incident.notice) incident.notice.telegram = "sent";
+        }
+      } catch (error) {
+        settled = !telegramRefusedBeforeSend(error);
       }
-      if (!activeDrain()) {
-        sent = await send({ clientRequestId: owedTelegram.id, message: operatorMessage(owedTelegram.text) });
-        settled = sent !== null;
-      }
-    } catch (error) { settled = !telegramRefusedBeforeSend(error); }
+    }
     if (settled) {
-      if (sent && incident?.id === owedTelegram.id && incident.notice) incident.notice.telegram = "sent";
-      input.state = { ...input.state, authTelegramOwed: input.state.authTelegramOwed?.filter((notice) => notice.id !== owedTelegram.id) };
+      input.state = { ...input.state, authTelegramOwed: telegramQueue.slice(1) };
       persist();
     }
   }
