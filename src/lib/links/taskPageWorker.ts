@@ -12,7 +12,10 @@ import { leasedHelperInput, spawnLeasedHelper, unrefLeasedHelper } from "@/lib/h
 import { RoleMemoryRefusal, storedLessonRevision } from "@/lib/memory/roleStore";
 import { lastScannedFiles } from "@/lib/scanner/scanCache";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { residentWorkerOverLimit } from "@/lib/residentWorkerMemory";
+import { residentWorkerOverLimit, RESIDENT_WORKER_MIN_AGE_ENV, RESIDENT_WORKER_RSS_LIMIT_ENV } from "@/lib/residentWorkerMemory";
+import { stateEvidenceVersion } from "@/lib/state/sqliteStateStore";
+import { fileRevision } from "@/lib/state/cachedJsonFile";
+import { orchestratorSeatsLegacyPath } from "@/lib/orchestrator/seatStore";
 import type { FeedFilter, FeedFiles, ScanPage, LogPage, Position } from "./taskFeed";
 import type { PageBuildResult, PageRequest } from "./taskPageBuild";
 import { sharedLinkState } from "./runtimeState";
@@ -44,6 +47,20 @@ type Resident = { child: ChildProcess; closed: Promise<void>; buffer: string; fi
 export const TASK_PAGE_WORKER_RSS_LIMIT_BYTES = 6 * 1024 * 1024 * 1024;
 const unavailable = (failure: PrivacyFailure = "worker-unavailable") => Object.assign(new PrivacyWorkError(failure), { code: "LESSON_PRIVACY_UNAVAILABLE" });
 
+function idleLogRevision(directory: string): string | null {
+  try {
+    // The dedicated read connection also observes raw commits and store
+    // replacement. Before import, aliases and seats can change outside SQLite.
+    const state = stateEvidenceVersion(path.join(directory, "state.sqlite"));
+    if (state === "missing") return null;
+    return JSON.stringify([directory, state, fileRevision(path.join(directory, "project-aliases.json")),
+      fileRevision(orchestratorSeatsLegacyPath())]);
+  } catch { return null; } // Let the worker classify an unavailable store.
+}
+
+type IdleLogSource = { revision: string; files: ReturnType<typeof lastScannedFiles> };
+const MAX_IDLE_LOGS = 16;
+
 /** One leased, serial lane shared by route bundles. A queue of 16 and a 60s
  * deadline bound work; an idle worker retires after ten minutes, releasing its LRU.
  * A worker failure never falls back to inline or unfiltered task export. */
@@ -51,8 +68,10 @@ export class TaskPageWorker {
   private resident: Resident | null = null;
   private active: Job | null = null;
   private tail: Promise<void> = Promise.resolve();
-  private closing: Promise<void> = Promise.resolve();
+  private closing: Promise<void> | null = null;
   private jobs = new Set<Job>();
+  private idleLogSource?: IdleLogSource;
+  private idleLogs = new Map<string, { at: number; until: number }>();
   private nextId = 0;
   private idle?: ReturnType<typeof setTimeout>;
   builds = 0;
@@ -64,6 +83,35 @@ export class TaskPageWorker {
 
   build(request: PageRequest, filter: FeedFilter): Promise<PageBuildResult> {
     return this.submit(request, filter) as Promise<PageBuildResult>;
+  }
+  async readLog(after: Position, filter: FeedFilter, directory: string): Promise<LogPage> {
+    const request = { kind: "log" as const, after };
+    if (filter.filePath !== undefined || after.length !== 1) return (await this.build(request, filter)).page as LogPage;
+    const revision = idleLogRevision(directory);
+    if (revision === null) return (await this.build(request, filter)).page as LogPage;
+    const key = JSON.stringify([after[0], filter.self.id, filter.self.prefix, filter.skipPrefix,
+      filter.peerTaskWireVersion, filter.includeBoard, filter.includePrototypeReview, [...filter.projects].sort()]);
+    const files = lastScannedFiles(), at = filter.now ?? Date.now();
+    if (this.idleLogSource?.revision !== revision || this.idleLogSource.files !== files) {
+      this.idleLogs.clear();
+      this.idleLogSource = { revision, files };
+    }
+    const source = this.idleLogSource;
+    const held = this.idleLogs.get(key);
+    if (held && at >= held.at && at < held.until) {
+      return { kind: "page", rows: [], cursor: [after[0]], more: false, withheld: [] };
+    }
+    this.idleLogs.delete(key);
+    const result = await this.build(request, { ...filter, now: at });
+    // Re-check the inputs after the worker ran. Its page may itself commit
+    // omission work, and the scanner or another writer can move independently.
+    if (result.idleUntil !== undefined && result.idleUntil > at && this.idleLogSource === source && stateDir() === directory
+      && idleLogRevision(directory) === revision && lastScannedFiles() === files) {
+      this.idleLogs.delete(key);
+      while (this.idleLogs.size >= MAX_IDLE_LOGS) this.idleLogs.delete(this.idleLogs.keys().next().value!);
+      this.idleLogs.set(key, { at, until: result.idleUntil });
+    }
+    return result.page as LogPage;
   }
   privacy(request: PrivacyRequest): Promise<PrivacyResult> {
     return this.submit(request) as Promise<PrivacyResult>;
@@ -142,8 +190,13 @@ export class TaskPageWorker {
             // Between two jobs: this one is answered and the next has not been
             // written to the worker. A job already queued waits for this
             // process to close and then starts a fresh one.
+            const env = this.runtime.env ? {
+              [RESIDENT_WORKER_MIN_AGE_ENV]: process.env[RESIDENT_WORKER_MIN_AGE_ENV],
+              [RESIDENT_WORKER_RSS_LIMIT_ENV]: process.env[RESIDENT_WORKER_RSS_LIMIT_ENV],
+              ...this.runtime.env,
+            } : process.env;
             if (worker.rssBytes !== undefined && residentWorkerOverLimit("task-page-worker", { defaultLimitBytes: TASK_PAGE_WORKER_RSS_LIMIT_BYTES,
-              served: worker.served, rssBytes: worker.rssBytes, pid: worker.child.pid, ageMs: performance.now() - worker.startedAt, env: { ...process.env, ...this.runtime.env } })) {
+              served: worker.served, rssBytes: worker.rssBytes, pid: worker.child.pid, ageMs: performance.now() - worker.startedAt, env })) {
               this.memoryRetirements += 1;
               this.retire(worker);
             } else {
@@ -224,18 +277,24 @@ export class TaskPageWorker {
     if (this.resident !== worker) return;
     this.resident = null; clearTimeout(this.idle);
     worker.child.stdin?.end(); // lease guardian ends the owned group, including a blocked filter
-    this.closing = worker.closed;
+    const closed = worker.closed;
+    this.closing = closed;
+    void closed.then(() => { if (this.closing === closed) this.closing = null; });
   }
-  private waitForRetirement(): Promise<void> {
+  private waitForRetirement(): Promise<void> | undefined {
+    const closing = this.closing;
+    if (!closing) return;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(unavailable("worker-retirement-timeout")), 5_000);
-      void this.closing.then(() => { clearTimeout(timer); resolve(); });
+      void closing.then(() => { clearTimeout(timer); resolve(); });
     });
   }
   async shutdown() {
     for (const job of this.jobs) job.finish(unavailable("worker-shutdown"));
     if (this.resident) this.retire(this.resident);
     await this.waitForRetirement(); await this.tail;
+    this.idleLogs.clear();
+    this.idleLogSource = undefined;
   }
 }
 const pool = sharedLinkState("taskPages.worker", () => ({ directory: "", worker: null as TaskPageWorker | null }));
@@ -253,7 +312,10 @@ async function page(request: PageRequest, filter: FeedFilter): Promise<LogPage |
   return result.page;
 }
 export async function readScanPageInWorker(after: string, filter: FeedFilter): Promise<ScanPage & { at: Position }> { return await page({ kind: "scan", after }, filter) as ScanPage & { at: Position }; }
-export async function readLogPageInWorker(after: Position, filter: FeedFilter): Promise<LogPage> { return await page({ kind: "log", after }, filter) as LogPage; }
+export async function readLogPageInWorker(after: Position, filter: FeedFilter): Promise<LogPage> {
+  const worker = await sharedWorker();
+  return worker.readLog(after, filter, stateDir());
+}
 export async function shutdownTaskPageWorker() { await pool.worker?.shutdown(); pool.worker = null; pool.directory = ""; }
 
 export function taskPageWorkerDiagnostics() { return { builds: pool.worker?.builds ?? 0, cpu: pool.worker?.lastCpu ?? null, privacy: privacyWorkerObservations() }; }

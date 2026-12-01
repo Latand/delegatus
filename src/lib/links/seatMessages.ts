@@ -6,7 +6,7 @@ import { procBackend } from "@/lib/proc";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature } from "@/lib/state/sqliteStateStore";
 import { peerSeatMessages, recordSeatMessages, wasSeatLinkRevoked } from "./boardLinks";
-import { linkedContext, type LinkedPeer } from "./linked";
+import { linkedContext, linkedPeer, type LinkedPeer } from "./linked";
 import { grantRows, peerRows } from "./protocol";
 import { readSelf } from "./self";
 import { sha, sharedProjects } from "./state";
@@ -188,8 +188,7 @@ export function seatMessageReceipt(operationId: string) {
 }
 /** Work a sync with this peer still holds: a word without an answer, or an
  * answer owed. `offered` leaves out words already carried by the sync asking. */
-export function messagesPending(id: string, offered?: ReadonlySet<string>): boolean {
-  const link = linkedContext().links.find(link => link.side === "peer" && link.id === id);
+export function messagesPending(id: string, offered?: ReadonlySet<string>, link = linkedPeer("peer", id)): boolean {
   return !!link && peerSeatMessages(link.key) && rows().some(row => row.link === link.install && row.connection === connection(link) && (
     row.dir === "in" ? row.ackPending && (row.st === "accepted" || row.st === "refused")
       : row.st !== "not-delivered" && !row.ack && !offered?.has(row.id) && link.projects.has(row.p) && Date.now() - row.at <= 30 * DAY));
@@ -280,9 +279,13 @@ export function seatMessagesPart(link: LinkedPeer | null): SeatMessagePart {
 
 /** A per-message process lease fences overlapping Viewer generations. The
  * local delivery key recovers a send admitted before an outcome was saved. */
-export async function drainSeatMessages(link: LinkedPeer): Promise<void> {
+export function drainSeatMessages(link: LinkedPeer): Promise<void> | undefined {
   const snapshot = rows();
   const pending = snapshot.filter(row => row.dir === "in" && row.link === link.install && row.connection === connection(link) && (row.st === "received" || row.st === "delivering"));
+  return pending.length ? drainPendingSeatMessages(link, pending) : pruneExpiredSeatMessages(snapshot);
+}
+
+async function drainPendingSeatMessages(link: LinkedPeer, pending: readonly Row[]): Promise<void> {
   for (const row of pending) {
     if (row.lease && procBackend.pidAlive(row.lease.pid) && !procBackend.processExited(row.lease.pid)
       && (row.lease.identity === null || procBackend.processIdentity(row.lease.pid) === row.lease.identity)) continue;
@@ -315,9 +318,16 @@ export async function drainSeatMessages(link: LinkedPeer): Promise<void> {
       throw error;
     }
   }
+  await pruneExpiredSeatMessages(rows());
+}
+
+function pruneExpiredSeatMessages(snapshot: readonly Row[]): Promise<void> | undefined {
   // A retained id outlives the replay window. Prune in bounded batches.
   // Negative fences and their admitted retries retain the key permanently:
   // an old HTTP request must never regain admission through expiry.
-  const expired = (pending.length ? rows() : snapshot).filter(row => !row.admissionFence && Date.now() - (row.receivedAt ?? row.at) > 35 * DAY).slice(0, 100);
-  if (expired.length) await linkStoreStep("seat-prune", () => collection(true)!.boundedPatch(expired.length, tx => { for (const row of expired) tx.delete(row.key); }));
+  const expired = snapshot.filter(row => !row.admissionFence && Date.now() - (row.receivedAt ?? row.at) > 35 * DAY).slice(0, 100);
+  if (expired.length) {
+    const result = linkStoreStep("seat-prune", () => collection(true)!.boundedPatch(expired.length, tx => { for (const row of expired) tx.delete(row.key); }));
+    if (result instanceof Promise) return result;
+  }
 }

@@ -8,6 +8,7 @@ import path from "node:path";
 import net from "node:net";
 
 import { statePath } from "@/lib/configDir";
+import { cachedJsonFile } from "@/lib/state/cachedJsonFile";
 import { publicEntry } from "@/lib/links/publicEntry";
 import { LOOPBACK_PROBE_HOSTS } from "@/runtime-host/deploymentProxy";
 import { pendingSelfProbes as pending } from "./selfProbe";
@@ -23,10 +24,13 @@ export type LinkSelf = { v: 1; installId: string; label: string; publicUrl: stri
 export type SaveRefusal = "needs-access-key" | "needs-remote-entry" | "http-public" | "invalid-address" | "save-conflict";
 
 export const selfFile = () => statePath("links/self.json");
+const selfSource = cachedJsonFile(raw => raw, "links/self");
 
 export function readSelf(): LinkSelf | null {
   try {
-    const data: unknown = JSON.parse(fs.readFileSync(selfFile(), "utf8"));
+    const raw = selfSource.read(selfFile());
+    if (raw === null) return null;
+    const data: unknown = JSON.parse(raw);
     if (typeof data !== "object" || data === null || Array.isArray(data)) return null;
     const value = data as Partial<LinkSelf>;
     if (value.v !== 1 || typeof value.installId !== "string" || typeof value.label !== "string" ||

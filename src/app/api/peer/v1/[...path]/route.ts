@@ -1,11 +1,11 @@
 import { exchangeTelegramPublications, telegramPublicationAvailable } from "@/lib/links/telegramPublication";
 import { NextRequest, NextResponse } from "next/server";
 
-import { authorizePeer, incomingSync, markGrantSync, pairIncoming, probePair, revokeGrant, sharedDigest } from "@/lib/links/protocol";
+import { authorizedPeerId, authorizePeer, incomingSync, markGrantSync, pairIncoming, probePair, revokeGrant } from "@/lib/links/protocol";
 import { drainSeatMessages, seatMessagesPart, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { linkedPeer } from "@/lib/links/linked";
 import { readSelf } from "@/lib/links/self";
-import { sharedProjects, usedGrant } from "@/lib/links/state";
+import { sharedProjectSelection, usedGrant } from "@/lib/links/state";
 import { unauthorizedPeer } from "@/lib/links/peerResponse";
 import { linkStoreBusy, linkStoreStep, SYNC_BODY_BYTES, SYNC_LIMIT_HEADER, syncCause, syncDetail } from "@/lib/links/syncFailure";
 import { claimLinkRequest, createLinkRequest } from "@/lib/links/linkRequests";
@@ -90,16 +90,23 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
     if (refusal) { served(current, "malformed", refusal); return refusedPage(refusal); }
     try {
       const result = await incomingSync(current, input);
-      if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
-      const link = linkedPeer("grant", current.id);
+      const currentPeer = () => authorizedPeerId(req.headers.get("x-delegatus-peer"), "board:sync") === current.id;
+      if (!currentPeer()) return unauthorized();
+      let sharing = sharedProjectSelection();
+      const link = linkedPeer("grant", current.id, sharing);
       if (result.status === 200 && link) {
-        if (result.agreed) await drainSeatMessages(link);
-        // A revocation while the delivery awaited a host never sends more data.
-        if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
-        const freshLink = linkedPeer("grant", current.id);
-        if (!freshLink || freshLink.install !== link.install) return unauthorized();
-        const local = sharedProjects();
-        const digest = sharedDigest(local);
+        const delivery = result.agreed ? drainSeatMessages(link) : undefined;
+        let freshLink = link;
+        if (delivery) {
+          await delivery;
+          // A revocation while the delivery awaited a host never sends more data.
+          if (!currentPeer()) return unauthorized();
+          const live = linkedPeer("grant", current.id);
+          if (!live || live.install !== link.install) return unauthorized();
+          freshLink = live;
+          sharing = sharedProjectSelection();
+        }
+        const { projects: local, digest } = sharing;
         const body = result.body as Record<string, unknown>;
         if (body.s !== digest || link.projects.size !== freshLink.projects.size || [...link.projects].some(project => !freshLink.projects.has(project))) {
           // Every project-bearing part was built before delivery awaited. A
@@ -110,23 +117,25 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
         }
         if (result.agreed && telegramPublicationAvailable((input as { tp?: unknown }).tp)) {
           (result.body as Record<string, unknown>).tp = await exchangeTelegramPublications(freshLink, (input as { tp?: unknown }).tp, undefined, () => {
-            if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) throw Error("Telegram publication link revoked");
+            if (!currentPeer()) throw Error("Telegram publication link revoked");
           });
-          if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
+          if (!currentPeer()) return unauthorized();
           const finalLink = linkedPeer("grant", current.id);
           if (!finalLink || finalLink.install !== freshLink.install || finalLink.projects.size !== freshLink.projects.size
             || [...freshLink.projects].some(project => !finalLink.projects.has(project))) return unauthorized();
+          freshLink = finalLink;
         }
         let waited = false;
-        (result.body as Record<string, unknown>).sm = result.agreed ? await linkStoreStep("seat-part", () => {
-          const live = linkedPeer("grant", current.id);
+        const seatStep = result.agreed ? linkStoreStep("seat-part", () => {
+          const live = waited ? linkedPeer("grant", current.id) : freshLink;
           return live && live.install === freshLink.install ? seatMessagesPart(live) : { v: 1 as const };
-        }, () => { waited = true; }) : { v: 1 };
+        }, () => { waited = true; }) : { v: 1 as const };
+        (result.body as Record<string, unknown>).sm = seatStep instanceof Promise ? await seatStep : seatStep;
         // A wait for the store yields: the answer leaves only while the grant
         // and the sharing it was built under still hold.
         if (waited) {
-          if (authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync")?.id !== current.id) return unauthorized();
-          if ((result.body as { s?: unknown }).s !== sharedDigest(sharedProjects())) { served(current, "sharing-changed"); return answer({ error: "sharing-changed" }, 409); }
+          if (!currentPeer()) return unauthorized();
+          if ((result.body as { s?: unknown }).s !== sharedProjectSelection().digest) { served(current, "sharing-changed"); return answer({ error: "sharing-changed" }, 409); }
         }
       }
       if (result.status === 200) served(current, null);

@@ -152,7 +152,7 @@ export class TaskExchange {
   /** Folds one answer in: applies B's rows, then advances what B acknowledged.
       `still` throws when the link this answer came over no longer stands; it
       is asked after every wait for the store. */
-  async accept(body: Record<string, unknown>, linked: ReadonlySet<string>, still: () => void = () => {}): Promise<void> {
+  accept(body: Record<string, unknown>, linked: ReadonlySet<string>, still: () => void = () => {}): void | Promise<void> {
     const peerVersion = body.taskWireVersion;
     const upgradeVersion = typeof peerVersion === "number" && Number.isSafeInteger(peerVersion) && peerVersion > this.peerTaskWireVersion ? peerVersion : null;
     const tasks = body.tasks as Record<string, unknown> | undefined;
@@ -196,7 +196,17 @@ export class TaskExchange {
       return;
     }
     const rows = this.decode(tasks.rows);
-    if (rows.length) await linkStoreStep("task-apply", () => { still(); this.apply(rows, linked); });
+    if (rows.length) {
+      const applied = linkStoreStep("task-apply", () => { still(); this.apply(rows, linked); });
+      if (applied instanceof Promise) return applied.then(() => {
+        still();
+        this.advancePull(tasks, true, upgradeVersion, replayPull);
+      });
+    }
+    this.advancePull(tasks, rows.length > 0, upgradeVersion, replayPull);
+  }
+
+  private advancePull(tasks: Record<string, unknown>, moved: boolean, upgradeVersion: number | null, replayPull: boolean): void {
     if (this.pullScan && tasks.scan !== undefined) {
       if (tasks.scan !== null && typeof tasks.scan !== "string") throw new TaskSyncError("malformed", "task-scan");
       if (this.pullScan.full && this.pullScan.after === "") {
@@ -217,7 +227,7 @@ export class TaskExchange {
     if (JSON.stringify(tasks.cursor) !== JSON.stringify(this.pull)) this.moved = true;
     this.pull = tasks.cursor;
     this.pullMore = tasks.more === true;
-    if (rows.length) this.dirty = true;
+    if (moved) this.dirty = true;
     if (upgradeVersion !== null) this.confirmPeerTaskWireUpgrade(upgradeVersion, replayPull);
   }
 
@@ -281,9 +291,10 @@ export class TaskExchange {
   }
 
   /** Saves the cursor after data moved, else at most every 10 minutes. */
-  save(now = Date.now()): void {
+  save(now = Date.now(), still?: () => void): void {
     const key = `${this.link.id}:${this.link.store}`;
     if (!this.dirty && !(this.moved && now - (lastSaved.get(key) ?? 0) >= IDLE_CURSOR_SAVE_MS)) return;
+    still?.();
     const cursor: TaskCursor = { pull: this.pull, pushed: this.pushed, pullCovered: [...this.pullCovered].sort(), pushCovered: [...this.pushCovered].sort(), boardReplayVersion: this.boardReplayVersion };
     writeTaskCursor(this.link.id, this.link.store, cursor, this.peerTaskWireVersion);
     lastSaved.set(key, now);
