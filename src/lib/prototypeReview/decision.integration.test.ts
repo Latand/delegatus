@@ -6,10 +6,10 @@ import { soloBrowserSession } from "@/lib/agent/operatorSession";
 import { startComposerPayloadRuntime, type ComposerPayloadRuntime } from "@/lib/runtime/fixtures/composerPayloadRuntime";
 import { resetLegacyDocumentStoresForTests } from "@/lib/state/legacyDocumentStore";
 import { saveTasks, loadTasks, TASKS_FILE } from "@/lib/tasks/store";
-import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
+import { conversationHostDependencies, setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
 import { publishPOST as gatedPublishPOST, reviewGET, reviewPOST } from "./http";
 import { decidePrototype, prototypeDecisionText, prototypeDelivery, prototypeDeliveryResponse, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
-import { prototypeCopyLine, parsePrototypeAnswer, prototypeReference } from "./telegramAnswer";
+import { matchPrototypeAnswer, prototypeCopyLine, parsePrototypeAnswer, prototypeReference } from "./telegramAnswer";
 import { ownerTelegramReply } from "./telegram.fixture";
 import { runPrototypeAnswer } from "@/lib/externalRelay/prototypeAnswer";
 import type { ExternalRelayAnswer } from "@/lib/externalRelay/protocol";
@@ -20,6 +20,14 @@ import { prototypeWorld, type PrototypeWorld } from "./world";
 import { stateDir } from "@/lib/configDir";
 import { questions } from "./questionnaire.fixture";
 import type { PrototypeReviewRead } from "./types";
+import { conversationHostPOST, sendRecordedLegatusDecision } from "@/app/api/conversation-host/handlers";
+import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { updateOperatorSettings } from "@/lib/operator/settings";
+import { publishPrototype } from "./store";
+import { findSeatRound, loadSeatRounds } from "./seatRounds";
+import { readSeatRounds } from "./read";
+import { readLegatusDecisions } from "./legatusDecisions";
 
 let runtime: ComposerPayloadRuntime;
 let world: PrototypeWorld;
@@ -200,6 +208,106 @@ test("in-process owner decisions use the web text and client key through the pro
   if (decidePrototype(context, task.id, match.input, world)) deliverPrototypeDecision(task.id, id, ports());
   await settlePrototypeDeliveriesForTests();
   expect(runtime.delivered).toHaveLength(before + 1);
+});
+
+test("the real ingress delivers and recovers a recorded Legatus author, and a matched owner reply supersedes it", async () => {
+  const project = "project-a";
+  const author = { kind: "legatus" as const, conversationId: "conversation_legatus_decision_fixture" };
+  const operator = { kind: "operator" as const };
+  const designationTime = "2026-01-01T00:00:00.000Z";
+  for (const [seatProject, conversationId] of [[project, runtime.conversationId], [ensureLegatusProject(), author.conversationId]] as const) {
+    const intent = { project: seatProject, conversationId, clientRequestId: `designate-${seatProject}`, now: designationTime };
+    beginOrchestratorSeatIntent({ ...intent, mandate: "Answer forms", mode: "existing" });
+    expect(completeOrchestratorSeatIntent({ ...intent, path: null }).kind).toBe("activated");
+  }
+  expect(updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } }, designationTime)).toBeTruthy();
+  await runtime.hostUp();
+  try {
+    const form = (clientRequestId: string) => publishPrototype({ clientRequestId, title: clientRequestId, questions }, null,
+      { conversationId: runtime.conversationId }, project);
+    const round = await form("Legatus delivery fixture");
+    const ownerRound = await form("Identical owner choice");
+    const parent = prototypeReference(round);
+    const reply = "рекомендовані";
+    const before = runtime.delivered.length;
+    const match = matchPrototypeAnswer(reply, [], undefined, loadSeatRounds(project), parent);
+    if (!match?.input) throw new Error("owner reply did not match the waiting form");
+    const takeRecommendations = { chosen: [], comment: "", skip: true as const };
+    expect((await sendRecordedLegatusDecision(round, `prototype-decision:${round.id}`)).status).toBe(409);
+    expect(decidePrototype({ ...author, authorize() {} }, null, { reviewId: round.id, ...takeRecommendations }, world)).toBe(true);
+    expect(decidePrototype({ kind: "operator-in-process", authorize() {} }, null, { reviewId: ownerRound.id, ...takeRecommendations }, world)).toBe(true);
+    const reading = readSeatRounds(project).rounds;
+    const legatusRead = reading.find(item => item.id === round.id)!.decision!;
+    const ownerRead = reading.find(item => item.id === ownerRound.id)!.decision!;
+    expect(legatusRead.answers).toEqual(ownerRead.answers);
+    expect(legatusRead.skipped).toBe(true);
+    expect(ownerRead.skipped).toBe(true);
+    expect(legatusRead.decidedBy).toEqual({ kind: "legatus" });
+    expect(ownerRead.decidedBy).toEqual(operator);
+
+    const forged = new NextRequest("http://localhost/api/conversation-host", { method: "POST", headers: { host: "localhost" },
+      body: JSON.stringify({ conversationId: runtime.conversationId, clientMessageId: "forged-fixture", text: "Forged decision" }) });
+    expect((await conversationHostPOST(forged, { actor: { ...author, kind: "agent" } })).status).toBe(401);
+    let acknowledgedOperationId: string | undefined;
+    const losingAck: PrototypeDelivery = { ...prototypeDelivery, async send(...args) {
+      acknowledgedOperationId = (await prototypeDelivery.send(...args)).operationId;
+      throw new Error("fixture lost the ingress reply");
+    } };
+    await deliverPrototypeDecision(null, round.id, { ...ports(), delivery: losingAck });
+    await until(() => runtime.delivered.length === before + 1);
+    const saved = () => findSeatRound(round.id)!.decision!;
+    const original = saved();
+    expect(original.delivery).toMatchObject({ state: "uncertain", clientMessageId: `prototype-decision:${round.id}` });
+    expect(original.delivery.operationId).toBeUndefined();
+    expect(acknowledgedOperationId).toBeString();
+    await until(() => runtime.journal.operationResult(acknowledgedOperationId!)?.receipt.status === "delivered");
+    await resetPrototypeDeliveryWorkerForTests();
+    resetLegacyDocumentStoresForTests();
+    await deliverPrototypeDecision(null, round.id, { ...ports(), delivery: prototypeDelivery });
+    const operationId = saved().delivery.operationId!;
+    expect(operationId).toBe(acknowledgedOperationId!);
+    expect(saved().delivery.state).toBe("sent");
+    expect(runtime.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+    const admitted = runtime.registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId];
+    expect(admitted).toMatchObject({ clientMessageId: original.delivery.clientMessageId,
+      command: { origin: { kind: "agent", role: "legatus", conversationId: author.conversationId } } });
+    expect(runtime.delivered).toHaveLength(before + 1);
+    expect(runtime.delivered.at(-1)!.text).toBe(original.delivery.text);
+    expect(original.delivery.text).toContain("Legatus decision");
+
+    expect(matchPrototypeAnswer(reply, [], undefined, loadSeatRounds(project), parent)).toHaveProperty("input");
+    const outcome = await runPrototypeAnswer(match, "matched-owner-reply", () => {}, { world, delivery, telegramUserId: "telegram-owner-fixture" }).done;
+    expect((outcome.answer as ExternalRelayAnswer).text).toContain("✅ Записав рішення");
+    await settlePrototypeDeliveriesForTests();
+    await until(() => runtime.delivered.length === before + 2);
+    expect(saved()).toMatchObject({ decidedBy: operator, revision: 2, originalReply: reply,
+      delivery: { clientMessageId: `prototype-decision:${round.id}:2`, text: expect.stringContaining("Operator decision (amended)") } });
+    expect(readLegatusDecisions(20).decisions.filter(row => row.reviewId === round.id)).toMatchObject([{ decidedBy: author }]);
+    expect(matchPrototypeAnswer(reply, [], undefined, loadSeatRounds(project), parent)).toBeNull();
+    expect((await sendRecordedLegatusDecision(round, original.delivery.clientMessageId)).status).toBe(409);
+
+    const racing = await form("Owner reply before admission");
+    const racingKey = `prototype-decision:${racing.id}`;
+    const racingInput = { reviewId: racing.id, ...takeRecommendations };
+    expect(decidePrototype({ ...author, authorize() {} }, null, racingInput, world)).toBe(true);
+    const deps = conversationHostDependencies();
+    let refused = false;
+    setConversationHostDependenciesForTests({ ...deps, enqueueStructuredMessage: async message => {
+      if (message.clientMessageId !== racingKey) return deps.enqueueStructuredMessage(message);
+      decidePrototype({ kind: "operator-in-process", authorize() {} }, null, racingInput, world);
+      const response = await deps.enqueueStructuredMessage(message);
+      refused = response?.ok === false && response.admission === "refused";
+      return response;
+    } });
+    try { await deliverPrototypeDecision(null, racing.id, { ...ports(), delivery: prototypeDelivery }); }
+    finally { setConversationHostDependenciesForTests(deps); }
+    expect(refused).toBe(true);
+    expect(runtime.registry.deliveryAdmissionForKey(runtime.conversationId, racingKey).outcome).toBe("not-executed");
+    expect(findSeatRound(racing.id)!.decision).toMatchObject({ decidedBy: operator, revision: 2 });
+    expect(runtime.delivered).toHaveLength(before + 2);
+  } finally {
+    updateOperatorSettings({ legatus: { enabled: false, changedBy: operator } }, designationTime);
+  }
 });
 
 test("the exact owner reservation is saved, acknowledged and delivered to the asking seat", async () => {

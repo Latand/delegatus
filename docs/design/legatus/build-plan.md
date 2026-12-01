@@ -556,7 +556,7 @@ it remains the operator's action.
   "Needs you". The per-project seat tick panel keeps its per-seat draft and
   Save, so the installation switch does not live there. A write from a page
   without the owner's session is refused and the row says that only the owner
-  can change it.
+  can change it. When a read fails, the row shows the error and offers a retry.
 
 - `GET /api/operator/settings` exposes `legatus: null` until the first
   explicit write, or `legatus: { enabled, changedAt, changedBy }`. Both
@@ -574,8 +574,12 @@ it remains the operator's action.
 - Legatus may answer waiting question-only forms routed to a project seat.
   Native associations, secret requests, explicit operator approvals, variant
   reviews, foreign rounds and settled forms stay with their existing workflows.
-  An operator answer already saved takes precedence. The existing decision
-  delivery worker sends the answer to the project's seat under Legatus's name.
+  An operator answer already saved takes precedence. A later operator answer
+  from the web or an authenticated Telegram reply can amend Legatus's choice.
+  Local reads include the author kind. The decision delivery worker presents
+  the saved Legatus author and message key when it sends or recovers the answer.
+  A successor Legatus seat receives unresolved forms even if its predecessor
+  already received them in a wake.
 - `GET /api/legatus/decisions?limit=50&before=` is an operator-only log of
   Legatus's own decisions. It returns newest entries first, with a cursor
   in `nextBefore`, each answer's selected labels and its attributed author.
@@ -589,7 +593,7 @@ entry. Both controls persist through the same API. Render them in both
 themes on phones and desktop with the existing browser drivers.
 
 The timer remains in slices 5 and 6. Legatus publishing its own forms,
-Telegram changes, and changes to existing seat autonomy are separate work.
+Telegram presentation, and changes to existing seat autonomy are separate work.
 
 ---
 

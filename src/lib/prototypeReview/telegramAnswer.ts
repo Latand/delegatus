@@ -1,6 +1,5 @@
 import { loadTasksForList } from "@/lib/tasks/store";
 import { runsElsewhere } from "@/lib/links/linked";
-import { prototypeReviewSummary } from "./model";
 import { normalizePrototypeAnswers, recommendedAnswers } from "./questions";
 import { FULL_TELEGRAM_PROTOTYPE_REFERENCE as fullReference, LEGACY_TELEGRAM_PROTOTYPE_REFERENCE as legacyReference,
   hasTelegramPrototypeReference, unescapeTelegramPrototypeReply } from "./reference";
@@ -128,7 +127,7 @@ export function parsePrototypeAnswer(round: PrototypeReviewRound, text: string, 
 }
 
 /** Match all retained rounds before filtering: a short-reference collision refuses identity.
-    Only the runner's saved request record admits replay of an already recorded decision. */
+    An owner may replace Legatus's answer. Replaying a human answer requires the runner's saved request. */
 export function matchPrototypeAnswer(text: string, tasks: readonly BoardTask[] = loadTasksForList(), replayReviewId?: string,
   seatRounds: readonly PrototypeReviewRound[] = loadSeatRounds(), replyToText?: string): PrototypeAnswerMatch | null {
   const explicit = hasTelegramPrototypeReference(normalizeTelegramAnswer(text));
@@ -158,7 +157,8 @@ export function matchPrototypeAnswer(text: string, tasks: readonly BoardTask[] =
   if (matches.length !== 1) return null;
   const { task, round } = matches[0]!;
   const replay = replayReviewId === round.id && !!round.decision;
-  if (task ? runsElsewhere(task) || (!replay && prototypeReviewSummary(task.prototypeReviews ?? [])?.waitingReviewId !== round.id)
-    : !!round.decision && !replay) return null;
+  const current = !round.decision || round.decision.decidedBy?.kind === "legatus";
+  if (task ? runsElsewhere(task) || (!replay && (!current || task.prototypeReviews?.at(-1)?.id !== round.id))
+    : !current && !replay) return null;
   return parsePrototypeAnswer(round, text, !explicit);
 }

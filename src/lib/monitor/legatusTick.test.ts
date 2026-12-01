@@ -30,6 +30,7 @@ import { settlePrototypeDeliveriesForTests } from "@/lib/prototypeReview/deliver
 import { PUT as operatorSettingsPUT } from "@/app/api/operator/settings/route";
 import { GET as decisionLogGET } from "@/app/api/legatus/decisions/route";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
+import { updateOperatorSettings } from "@/lib/operator/settings";
 
 const DESTINATION = "agenda-destination";
 const WORKER = "conversation_agenda_destination";
@@ -670,5 +671,44 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
     send.mockRestore();
     setAgentRegistryForTests(null);
     setSystemTime();
+  }
+}));
+
+test("a successor receives waiting forms acknowledged by its predecessor, with settled forms retired", () => isolated(async project => {
+  const firstSeat = designate(project, LEGATUS);
+  const form = (title: string) => publishPrototype({ clientRequestId: title, title, questions }, null, { conversationId: WORKER }, DESTINATION);
+  const waiting = await form("Waiting at succession");
+  const settled = await form("Settled before succession");
+  const operator = { kind: "operator" as const };
+  expect(updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } }, AT)).toBeTruthy();
+  try {
+    await reconcileLegatusFormAgenda();
+    const first = pendingSeatAgenda(project, 20);
+    expect(first.map(row => row.ref).sort()).toEqual([waiting.id, settled.id].sort());
+    await acknowledgeSeatAgenda(project, first.map(agendaVersionFor));
+    mutatePrototypeRound(null, settled.id, round => {
+      round.decision = { chosen: [], comment: "", at: AT, decidedBy: operator,
+        delivery: { state: "no-orchestrator", conversationId: null, clientMessageId: "settled-fixture", text: "Operator decision" } };
+    });
+    await reconcileLegatusFormAgenda();
+    expect(pendingSeatAgenda(project, 20)).toEqual([]);
+
+    const successor = designate(project, "conversation_legatus_successor_forms");
+    expect(successor.seatEpoch).toBeGreaterThan(firstSeat.seatEpoch);
+    const rig = withAgenda(harness({ seat: successor, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+      delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "fixture-successor-wake" } }));
+    rig.deps.sources!.reconcileOperatorLaunchAgenda = reconcileLegatusFormAgenda;
+    await runSeatTickCheck(project, rig.deps);
+    expect(rig.sent[0]).toMatchObject({ conversationId: successor.conversationId, text: expect.stringContaining(waiting.id) });
+    expect(rig.sent[0]!.text).not.toContain(settled.id);
+    await acknowledgeSeatAgenda(project, first.map(agendaVersionFor));
+    const next = pendingSeatAgenda(project, 20);
+    expect(next.map(row => row.ref)).toEqual([waiting.id]);
+    expect(next[0]!.id).not.toBe(first.find(row => row.ref === waiting.id)!.id);
+    await acknowledgeSeatAgenda(project, next.map(agendaVersionFor));
+    await reconcileLegatusFormAgenda();
+    expect(pendingSeatAgenda(project, 20)).toEqual([]);
+  } finally {
+    updateOperatorSettings({ legatus: { enabled: false, changedBy: operator } }, AT);
   }
 }));

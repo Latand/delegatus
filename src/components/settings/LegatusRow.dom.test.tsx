@@ -143,19 +143,32 @@ test("a lost write reply shows what is stored, and a failed one says it could no
   expect(readOperatorSettings().legatus?.enabled).toBe(true);
 });
 
-test.each(["en", "uk"] as const)("%s: an unreadable setting stays disabled and reads again on request", async locale => {
+test.each(["en", "uk"] as const)("%s: both surfaces recover the saved On state after a failed read", async locale => {
   setLocale(locale);
-  serveRoute("owner");
-  const route = globalThis.fetch;
-  let fail = true;
-  globalThis.fetch = (async (url: unknown, init?: RequestInit) => fail ? Response.json({}, { status: 500 }) : route(url as string, init)) as unknown as typeof fetch;
-  const toggle = await render("settings");
-  expect(toggle().disabled).toBe(true);
-  expect(document.querySelector('[role="alert"]')?.textContent).toBe(translate(locale, "settings.legatus.unread"));
-  fail = false;
-  const retry = [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === translate(locale, "settings.privacy.retry"))!;
-  await act(async () => { retry.click(); });
+  const writes = serveRoute("owner");
+  const initial = await render("settings");
+  await act(async () => { initial().click(); });
   await settle();
-  expect(toggle().disabled).toBe(false);
-  expect(toggle().getAttribute("aria-checked")).toBe("false");
+  await act(async () => { root!.unmount(); });
+  expect(readOperatorSettings().legatus?.enabled).toBe(true);
+
+  const route = globalThis.fetch;
+  for (const surface of ["settings", "onboarding"] as const) {
+    let fail = true;
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => fail ? Response.json({}, { status: 500 }) : route(url as string, init)) as unknown as typeof fetch;
+    const toggle = await render(surface);
+    expect(toggle()).toBeNull();
+    expect(document.body.textContent).not.toContain(translate(locale, "settings.legatus.off"));
+    expect(document.body.textContent).not.toContain(translate(locale, "settings.legatus.on"));
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe(translate(locale, "settings.legatus.unread"));
+    fail = false;
+    const retry = [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === translate(locale, "settings.privacy.retry"))!;
+    await act(async () => { retry.click(); });
+    await settle();
+    expect(toggle().disabled).toBe(false);
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+    await act(async () => { root!.unmount(); });
+    root = undefined;
+  }
+  expect(writes).toEqual([{ legatusEnabled: true }]);
 });

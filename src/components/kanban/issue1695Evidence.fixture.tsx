@@ -4728,6 +4728,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     ? new Response(JSON.stringify({ error: "initialization refused for the Delegatus state directory", code: "initialization_refused", path: "/project" }), { status: 403 })
     : json({ ok: true, repoDir: "/project", gitCommonDir: "/project/.git", worktreeParent: "/" });
   if ((WORKER_SCENE || INSTALLER_GUIDE) && url.pathname === "/api/operator/settings") {
+    if (method === "GET" && document.documentElement.hasAttribute("data-fail-legatus-reads")) {
+      return Response.json({}, { status: 503 });
+    }
     if (method === "PUT") {
       const body = JSON.parse(String(init?.body ?? "{}")) as { legatusEnabled?: unknown };
       if (typeof body.legatusEnabled === "boolean") legatusSetting = { enabled: body.legatusEnabled, changedAt: iso(0), changedBy: { kind: "operator" } };

@@ -326,6 +326,7 @@ export const en = {
   "settings.legatus.on": "On: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands.",
   "settings.legatus.failed": "Could not save the choice. Try again.",
   "settings.legatus.unread": "Could not read this setting.",
+  "settings.legatus.reading": "Reading this setting…",
   "settings.legatus.ownerOnly": "Only the owner can change this.",
   "settings.details": "Details",
   "settings.notSet": "Not set",

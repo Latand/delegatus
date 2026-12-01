@@ -3552,13 +3552,15 @@ describe("machine worker limit", () => {
   browserTest("machine worker limit: desktop setting, seat face and popover in both languages and themes", async () => {
     const out = path.resolve(".artifacts/machine-worker-limit/desktop"); fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch(LAUNCH);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
     try {
       const result = await captureWorkerLimitFrames(browser, server.base, out, false);
       fs.mkdirSync("evidence/machine-worker-limit", { recursive: true });
       fs.writeFileSync("evidence/machine-worker-limit/desktop.json", JSON.stringify(result, null, 2) + "\n");
       expect(result.failures).toEqual([]);
-    } finally { await browser.close(); server.stop(); }
+    } finally { await browser.close(); server.stop(); sockets.close(); }
   }, 180_000);
 });
 const PROTOTYPE = process.env.KANBAN_PROTOTYPE_URL?.trim().replace(/\/$/, "") || null;
@@ -47475,7 +47477,9 @@ describe("the board header fits a narrow 640–700 px window", () => {
 describe("installer guide: old state, project search, newcomer clarity", () => {
   browserTest("each new state of the setup guide is whole on screen in both languages and themes", async () => {
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "installer-guide-")));
-    const browser: Browser = await chromium.launch(LAUNCH);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser: Browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
     const out = path.resolve(process.env.INSTALLER_GUIDE_OUT ?? ".artifacts/installer-guide");
     fs.mkdirSync(out, { recursive: true });
     const failures: string[] = [];
@@ -47621,6 +47625,25 @@ describe("installer guide: old state, project search, newcomer clarity", () => {
           /* The switch's knob and track ease over; the frame shows where they settle. */
           await page.locator("[data-onboarding-legatus]").evaluate((node) => Promise.all(node.getAnimations({ subtree: true }).map((animation) => animation.finished)));
           await frame("orchestrator-legatus-on", ["[data-onboarding-legatus]"]);
+          await goStep("project");
+          await page.locator("[data-onboarding-legatus]").waitFor({ state: "detached" });
+          await page.evaluate(() => document.documentElement.setAttribute("data-fail-legatus-reads", ""));
+          await goStep("orchestrator");
+          const row = page.locator("[data-onboarding-legatus]");
+          const unread = row.getByRole("alert");
+          await unread.waitFor();
+          reading.legatusUnavailable = await row.innerText();
+          if (String(reading.legatusUnavailable).includes(translate(lang, "settings.legatus.off"))
+            || String(reading.legatusUnavailable).includes(translate(lang, "settings.legatus.on"))
+            || await legatus.count() || await unread.innerText() !== translate(lang, "settings.legatus.unread")) {
+            failures.push(`${at}: unavailable Legatus setting reads ${reading.legatusUnavailable}`);
+          }
+          const retry = row.getByRole("button", { name: translate(lang, "settings.privacy.retry"), exact: true });
+          if (width === 390 && (await retry.boundingBox())!.height < 44) failures.push(`${at}: Legatus retry target is under 44px`);
+          await frame("orchestrator-legatus-unavailable", ["[data-onboarding-legatus]"]);
+          await page.evaluate(() => document.documentElement.removeAttribute("data-fail-legatus-reads"));
+          await retry.click();
+          await row.locator('[role="switch"][aria-checked="true"]:not([disabled])').waitFor();
           if (pageErrors.length) failures.push(`${at}: page errors ${pageErrors.join(" | ")}`);
           readings.push(reading);
         } catch (error) {
@@ -47633,6 +47656,7 @@ describe("installer guide: old state, project search, newcomer clarity", () => {
     } finally {
       await browser.close();
       server.stop();
+      sockets.close();
     }
     fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
     expect(failures).toEqual([]);

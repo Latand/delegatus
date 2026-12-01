@@ -7,7 +7,7 @@ import { NATIVE_ASSOCIATION_AUTHORIZATION_ERROR } from "@/lib/attention/nativeAs
 import { NextRequest } from "next/server";
 import { legatusDecisionRule } from "@/lib/memory/legatusCitation";
 import { RoleMemoryRefusal } from "@/lib/memory/roleStore";
-import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
+import { conversationHostPOST, sendRecordedLegatusDecision } from "@/app/api/conversation-host/handlers";
 import { handleRuntimeRetry } from "@/lib/runtime/http";
 import { SEND_DISCARDED_REASON, SEND_LOST_REASON, SEND_UNVERIFIED_REASON, SEND_UNRECORDED_REASON, SEND_UNSETTLEABLE_REASON, journalVerdict, resolveOriginalSend, resolveSendReceipt } from "@/lib/runtime/sendSettlement";
 import { agentRegistry } from "@/lib/agent/registry";
@@ -40,6 +40,8 @@ import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
 import { APP_CONNECT_QUESTION } from "@/lib/forge/appConnectForm";
 import { ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
+import { legatusDecisionOrigin, recordedLegatusDelivery, type PrototypeRoundRef } from "./legatusDelivery";
+import { sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 
 /** The wake controller credits only complete bullets after recipient confirmation.
  * Its bounded item versions bind the exact saved answer and message key to a
@@ -102,8 +104,8 @@ export interface PrototypeDeliveryResult { state: PrototypeDeliveryState; operat
     the send names the person who decided as its trusted actor. */
 export interface PrototypeDelivery {
   recover(decision: PrototypeDecision): Promise<PrototypeDeliveryResult | null>;
-  send(decision: PrototypeDecision): Promise<PrototypeDeliveryResult>;
-  retry(decision: PrototypeDecision): Promise<PrototypeDeliveryResult>;
+  send(decision: PrototypeDecision, round?: PrototypeRoundRef): Promise<PrototypeDeliveryResult>;
+  retry(decision: PrototypeDecision, round?: PrototypeRoundRef): Promise<PrototypeDeliveryResult>;
   /** Fence and verify the old execution before following a replacement seat. */
   retire?(decision: PrototypeDecision): Promise<PrototypeDeliveryResult>;
 }
@@ -120,9 +122,10 @@ const viewerRequest = (pathname: string, body?: unknown) => new NextRequest(new 
 });
 const journalRequiresVerification = (reason: string | null | undefined) =>
   reason === SEND_DISCARDED_REASON || reason === SEND_UNVERIFIED_REASON || reason === SEND_UNRECORDED_REASON || reason === SEND_UNSETTLEABLE_REASON;
-function decisionDeliveryActor(decision: PrototypeDecision) {
-  const actor = decision.decidedBy ?? { kind: "operator" as const };
-  return actor.kind === "legatus" ? { kind: "agent" as const, conversationId: actor.conversationId } : actor;
+function decisionDeliveryOrigin(decision: PrototypeDecision) {
+  const author = decision.decidedBy;
+  if (author?.kind === "legatus") return legatusDecisionOrigin(author.conversationId);
+  return author?.kind === "agent" ? author : { kind: "operator" as const };
 }
 
 export const prototypeDelivery: PrototypeDelivery = {
@@ -130,15 +133,16 @@ export const prototypeDelivery: PrototypeDelivery = {
     const delivery = decision.delivery;
     let operationId = delivery.operationId;
     if (!operationId) {
-      const actor = decisionDeliveryActor(decision);
       const original = await resolveOriginalSend({ conversationId: delivery.conversationId!, clientMessageId: delivery.clientMessageId,
-        text: delivery.text, origin: actor.kind === "agent" ? actor : { kind: "operator" } });
+        text: delivery.text, origin: decisionDeliveryOrigin(decision) });
       if (original.kind === "absent") {
         // The admission ledger also remembers compacted keys. Absence in the
         // active rows alone cannot authorize another send after retention.
         const admission = await withPrototypeState(() => agentRegistry().deliveryAdmissionForKey(delivery.conversationId!,delivery.clientMessageId));
         if (admission.outcome === "not-executed") return null;
         if (admission.outcome !== "admitted") return { state: "uncertain" };
+        // A compacted key cannot prove who authored the recorded operation.
+        if (decision.decidedBy?.kind === "legatus") return { state: "uncertain" };
         operationId = admission.operationId;
       } else if (original.kind === "found") operationId = original.operationId;
       else return { state: "uncertain" };
@@ -153,7 +157,8 @@ export const prototypeDelivery: PrototypeDelivery = {
       if (journal && journal.operationId !== operationId) {
         const linked = await withPrototypeState(() => {
           const owner = agentRegistry().deliverySnapshotForOperation(journal.operationId).deliveryOperationOwners[journal.operationId];
-          return !!owner?.retryOfOperationId && owner.conversationId === delivery.conversationId && owner.clientMessageId === delivery.clientMessageId;
+          return !!owner?.retryOfOperationId && owner.conversationId === delivery.conversationId && owner.clientMessageId === delivery.clientMessageId
+            && (decision.decidedBy?.kind !== "legatus" || sameMessageOrigin(owner.command.origin, decisionDeliveryOrigin(decision)));
         });
         if (!linked) return { state: "uncertain", operationId };
         const retry = await resolveSendReceipt(journal.operationId);
@@ -186,22 +191,33 @@ export const prototypeDelivery: PrototypeDelivery = {
     if (verdict?.state === "delivered") return { state: "sent", operationId: journal!.operationId };
     return { state: verdict?.disposition === "lost" ? "failed" : "uncertain", operationId: journal?.operationId ?? operationId };
   },
-  async send(decision) {
+  async send(decision, round) {
+    if (decision.decidedBy?.kind === "legatus") {
+      if (!round) return { state: "failed" };
+      return prototypeDeliveryResponse(await sendRecordedLegatusDecision(round, decision.delivery.clientMessageId));
+    }
     return prototypeDeliveryResponse(await conversationHostPOST(viewerRequest("/api/conversation-host", { conversationId: decision.delivery.conversationId,
       clientMessageId: decision.delivery.clientMessageId, text: decision.delivery.text, policy: "steer-or-queue", images: [] }),
-    { actor: decisionDeliveryActor(decision) }));
+    { actor: decision.decidedBy ?? { kind: "operator" } }));
   },
-  async retry(decision) {
+  async retry(decision, round) {
     const operationId = decision.delivery.operationId!;
     return prototypeDeliveryResponse(await handleRuntimeRetry(viewerRequest(`/api/runtime/operations/${operationId}`), operationId, undefined, () => {
       if (!prototypeAuthorCurrent(decision)) throw new PrototypeError("decision author is no longer authorized", 403);
+      if (decision.decidedBy?.kind === "legatus") {
+        const saved = round && recordedLegatusDelivery(round, decision.delivery.clientMessageId);
+        if (!saved || saved.delivery.operationId !== operationId || saved.delivery.conversationId !== decision.delivery.conversationId
+          || saved.delivery.text !== decision.delivery.text || saved.origin.conversationId !== decision.decidedBy.conversationId) {
+          throw new PrototypeError("the recorded Legatus decision changed before retry", 409);
+        }
+      }
     }));
   },
 };
 
 function prototypeAuthorCurrent(decision: PrototypeDecision): boolean {
-  const actor = decisionDeliveryActor(decision);
-  if (actor.kind === "agent") return true;
+  const actor = decision.decidedBy ?? { kind: "operator" };
+  if (actor.kind === "agent" || actor.kind === "legatus") return true;
   if (!activeDeliveryActor(actor)) return false;
   if (!decision.telegramUserId) return true;
   const owner = telegramOwnerActor(decision.telegramUserId);
@@ -348,7 +364,11 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
       && JSON.stringify(prior.answers) === JSON.stringify(answers) && prior.skipped === skipped && prior.rejected === input.reject
       && prior.originalReply === input.originalReply && prior.recommendedWithReservation === input.recommendedWithReservation
       && prior.nativeAssociationApproval === nativeAssociationApproval) return false;
-    if (prior && inProcess(request) && !round.nativeAssociation) throw new PrototypeError("prototype round is already decided", 409);
+    if (prior && inProcess(request) && !round.nativeAssociation) {
+      const ownerReplacesLegatus = request.kind === "operator-in-process" && prior.decidedBy?.kind === "legatus"
+        && (!task || task.prototypeReviews?.at(-1)?.id === round.id);
+      if (!ownerReplacesLegatus) throw new PrototypeError("prototype round is already decided", 409);
+    }
     /* A record written before revisions existed may have been handed over
        without a mark, unless it never had anyone to go to. */
     const handedOver = prior && (prior.revision === undefined ? prior.delivery.state !== "no-orchestrator" : prior.delivery.dispatchedAt !== undefined);
@@ -493,7 +513,7 @@ export async function attemptPrototypeDelivery(taskId: string | null, reviewId: 
             if (expired()) return retireExpired();
             // Dispatch authorization is checked again by the real ingress. The
             // retry path also checks the original member immediately before use.
-            result = await (recovered === null ? ports.delivery.send(decision) : ports.delivery.retry(decision))
+            result = await (recovered === null ? ports.delivery.send(decision, round) : ports.delivery.retry(decision, round))
               .catch((): PrototypeDeliveryResult => ({ state: "uncertain" }));
           }
         }

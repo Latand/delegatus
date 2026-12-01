@@ -165,6 +165,8 @@ export interface PrototypeRoundView extends Omit<PrototypeReviewRound, "publicat
 /** A read's round. Superseded rounds name the later decided round that retired
     them; the mark is derived on read and never crosses to another installation. */
 export interface PrototypeRoundRead extends PrototypeRoundView {
+  /** Local author kind. Linked metadata and old replicas may omit it. */
+  decision?: NonNullable<PrototypeRoundView["decision"]> & { decidedBy?: { kind: NonNullable<PrototypeDecision["decidedBy"]>["kind"] } };
   supersededBy?: string;
   hidden?: { at: string; by: import("@/lib/attention/dismissalTypes").DismissedBy };
 }

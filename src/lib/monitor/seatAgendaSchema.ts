@@ -54,7 +54,7 @@ export const seatAgendaSchema = [
   )`,
   `CREATE INDEX IF NOT EXISTS seat_agenda_pending ON seat_agenda(target, urgent DESC, seq) WHERE pending = 1`,
   `CREATE INDEX IF NOT EXISTS seat_agenda_pending_form_ref ON seat_agenda(ref, kind) WHERE pending = 1`,
-  `CREATE TABLE IF NOT EXISTS legatus_agenda_enable (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), changed_at TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS legatus_agenda_reconciliation (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), generation TEXT NOT NULL)`,
   `CREATE TRIGGER IF NOT EXISTS seat_agenda_form_insert AFTER INSERT ON state_rows
     WHEN NEW.collection IN ('tasks', 'seat-decisions')
     BEGIN ${insert} END`,

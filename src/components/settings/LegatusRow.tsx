@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { OperatorSettingsResponse } from "@/app/api/operator/settings/route";
 import { useLocale } from "@/lib/i18n";
 
-import { BlockRow, BUTTON, RefusalLine, SwitchRow } from "./settingsRows";
+import { BlockRow, RefusalLine, RowButton, SwitchRow } from "./settingsRows";
 
 /*
  * The installation's one Legatus switch (docs/design/legatus/build-plan.md,
@@ -74,21 +74,21 @@ export function LegatusRow({ surface = "settings" }: { surface?: "settings" | "o
     const signal = lifetime.current?.signal;
     if (!signal || signal.aborted || busy) return;
     setBusy(true);
-    setShown(shown => ({ ...shown, failed: false }));
+    if (enabled !== undefined) setShown(shown => ({ ...shown, failed: false }));
     void exchange(signal, enabled).then(outcome => show(signal, outcome));
   };
-  const enabled = status?.legatus?.enabled === true;
+  const enabled = status === null ? null : status.legatus?.enabled === true;
   return (
     <SwitchRow
-      attrs={{ "data-legatus-setting": surface, "data-legatus-enabled": status === null ? "" : String(enabled) }}
+      attrs={{ "data-legatus-setting": surface, "data-legatus-enabled": enabled === null ? "" : String(enabled) }}
       label={t("settings.legatus.label")}
-      hint={t(enabled ? "settings.legatus.on" : "settings.legatus.off")}
+      hint={enabled === null ? busy ? t("settings.legatus.reading") : undefined : t(enabled ? "settings.legatus.on" : "settings.legatus.off")}
       enabled={enabled}
-      disabled={busy || status === null}
+      disabled={busy}
       onToggle={() => request(!enabled)}
     >
-      {failed ? <RefusalLine>{t(REFUSAL[failed])}</RefusalLine> : null}
-      {!status && failed ? <BlockRow><button type="button" className={BUTTON} disabled={busy} onClick={() => request()}>{t("settings.privacy.retry")}</button></BlockRow> : null}
+      {failed && !busy ? <RefusalLine>{t(REFUSAL[failed])}</RefusalLine> : null}
+      {!status && failed ? <BlockRow><RowButton type="button" disabled={busy} onClick={() => request()}>{t("settings.privacy.retry")}</RowButton></BlockRow> : null}
     </SwitchRow>
   );
 }

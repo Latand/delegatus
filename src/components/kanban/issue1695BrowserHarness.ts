@@ -1532,6 +1532,23 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
         await row.evaluate((node) => Promise.all(node.getAnimations({ subtree: true }).map((animation) => animation.finished)));
         await legatus("on");
         await frame(page, phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]", `${name}-settings-legatus-on`);
+        await page.locator(phone ? "[data-settings-back]" : '[data-settings-section-row="general"]').click();
+        await row.waitFor({ state: "detached" });
+        await page.evaluate(() => document.documentElement.setAttribute("data-fail-legatus-reads", ""));
+        await page.locator('[data-settings-section-row="roles"]').click();
+        const unread = row.getByRole("alert");
+        await unread.waitFor();
+        const unavailable = await row.innerText();
+        const retry = row.getByRole("button", { name: translate(lang, "settings.privacy.retry"), exact: true });
+        if (unavailable.includes(translate(lang, "settings.legatus.off")) || unavailable.includes(translate(lang, "settings.legatus.on"))
+          || await row.getByRole("switch").count() || await unread.innerText() !== translate(lang, "settings.legatus.unread")) {
+          failures.push(`${name}: unavailable Legatus setting reads ${unavailable}`);
+        }
+        if (phone && (await retry.boundingBox())!.height < 44) failures.push(`${name}: Legatus retry target is under 44px`);
+        await frame(page, '[data-legatus-setting="settings"]', `${name}-legatus-unavailable`);
+        await page.evaluate(() => document.documentElement.removeAttribute("data-fail-legatus-reads"));
+        await retry.click();
+        await row.locator('[role="switch"][aria-checked="true"]:not([disabled])').waitFor();
       }
       if (!phone && scene === "machine") {
         await page.keyboard.press("Escape");

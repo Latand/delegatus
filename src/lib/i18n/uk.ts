@@ -326,6 +326,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "settings.legatus.on": "Увімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь.",
   "settings.legatus.failed": "Не вдалося зберегти вибір. Спробуйте ще раз.",
   "settings.legatus.unread": "Не вдалося прочитати це налаштування.",
+  "settings.legatus.reading": "Читаємо це налаштування…",
   "settings.legatus.ownerOnly": "Змінити це може лише власник.",
   "settings.details": "Деталі",
   "settings.notSet": "Не задано",
