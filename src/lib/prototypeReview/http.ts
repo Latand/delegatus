@@ -17,6 +17,7 @@ import { loadTasksForList } from "@/lib/tasks/store";
 import { decidePrototype, refreshPrototypeDelivery, prototypeDelivery, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
 import { prototypeWorld, taskForPrototype, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER, type PrototypeCaller, type PrototypeWorld } from "./world";
 import { deliverPrototypeDecision } from "./deliveryWorker";
+import { operatorFormDeadline, type FormDeadlineOperatorAction } from "./formDeadlines";
 import { runsElsewhere } from "@/lib/links/linked";
 import type { DecidePrototypeInput } from "./types";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
@@ -24,6 +25,9 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { postPrototypeReviewToTelegram } from "./telegramPost";
 import { isTelegramDestinationConfigurationReason } from "./telegramPostSignals";
 import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
+
+/** The operator's answer-timer actions on the decisions route (build plan, slice 5). */
+const FORM_DEADLINE_OPERATOR_ACTIONS: readonly FormDeadlineOperatorAction[] = ["extend", "cancel", "restore"];
 
 class PrototypeSeatAuthorityError extends PrototypeError {
   constructor() { super("taskless forms require the current authorized seat", 403); }
@@ -265,8 +269,11 @@ export async function decisionsPOST(request: NextRequest,world: PrototypeWorld =
   try {
     const caller = world.caller(request);
     if (caller.conversationId) throw new PrototypeError("only the operator may decide prototypes",403);
-    const raw = await request.json() as (DecidePrototypeInput | { reviewId: string; retry: true }) & { project?: unknown };
+    const raw = await request.json() as (DecidePrototypeInput | { reviewId: string; retry: true } | { reviewId: string; deadline: unknown }) & { project?: unknown };
     if (!raw || typeof raw !== "object" || typeof raw.project !== "string" || !raw.project || typeof raw.reviewId !== "string" || ("retry" in raw && raw.retry !== true)) throw new PrototypeError("invalid decision");
+    if ("deadline" in raw && (!FORM_DEADLINE_OPERATOR_ACTIONS.includes(raw.deadline as FormDeadlineOperatorAction) || Object.keys(raw).some(field => !["project", "reviewId", "deadline"].includes(field)))) {
+      throw new PrototypeError("deadline: extend, cancel or restore, with project and reviewId only");
+    }
     const { project, ...body } = raw;
     const key = canonicalProject(project);
     const seat = findSeatRound(body.reviewId);
@@ -278,7 +285,11 @@ export async function decisionsPOST(request: NextRequest,world: PrototypeWorld =
       if (!task) throw new PrototypeError("review not found",404);
       taskId = taskForPrototype(task.id,caller,true).id;
     }
-    if ("retry" in body) await retryPrototypeDecision(request,taskId,body.reviewId,{ delivery, world, now: Date.now });
+    if ("deadline" in body) {
+      const actor = teamActor(request);
+      await operatorFormDeadline({ reviewId: body.reviewId, action: body.deadline as FormDeadlineOperatorAction,
+        by: actor.kind === "member" ? { kind: "member", memberId: actor.memberId } : { kind: "operator" } });
+    } else if ("retry" in body) await retryPrototypeDecision(request,taskId,body.reviewId,{ delivery, world, now: Date.now });
     else if (decidePrototype(request,taskId,body,world)) deliverPrototypeDecision(taskId,body.reviewId,{ delivery, world, now: Date.now });
     return NextResponse.json(operatorDecisions(key),{ headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "POST /api/projects/decisions"); }

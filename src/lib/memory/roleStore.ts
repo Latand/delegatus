@@ -469,6 +469,27 @@ export function deleteRule(ruleId: string, now = new Date().toISOString()): Role
   });
 }
 
+/** «It's mine» on a Legatus decision keeps the active rule it cited, as a
+    restored rule is kept: retention and curation leave it whole. A rule that
+    already left, a version or an unknown id stays as it is. */
+export function keepRuleForOperator(ruleId: string, now = new Date().toISOString()): RoleMemoryRule | null {
+  if (!rule(ruleId)) return null;
+  return roleMemoryCollection(true)!.boundedPatch(2, (tx) => {
+    const held = tx.get(`r:${ruleId}`);
+    if (held?.kind !== "rule" || held.versionOf || held.state !== "active") return null;
+    if (held.keptByOperatorAt) return held;
+    const kept: RoleMemoryRule = { ...held, keptByOperatorAt: now };
+    tx.put(kept);
+    return kept;
+  });
+}
+
+/** The words and date of the rule a Legatus decision cited, for the operator's own log read. */
+export function citedRuleForOperator(ruleId: string): { id: string; text: string; at: string; state: RoleMemoryRule["state"] } | null {
+  const held = rule(ruleId);
+  return held ? { id: held.id, text: held.rule, at: held.createdAt, state: held.state } : null;
+}
+
 /** Undo, and the way back for any rule that left: it returns to its scope using the same retention policy as an append. */
 export function restoreRule(ruleId: string, now = new Date().toISOString()): RoleMemoryRule {
   joinMovedScopes(now);
