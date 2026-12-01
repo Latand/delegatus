@@ -1,98 +1,95 @@
+import { createHash } from "node:crypto";
+import path from "node:path";
 import sharp from "sharp";
 import { z } from "zod";
 
-import { ExternalRelayError, readRelayBytesUrl, relayCall } from "./client";
-import { createUrlAllowed, offersCloneCreate, validCloneName, validCloneUsername } from "./cloneNames";
+import { statePath } from "@/lib/configDir";
+import { operatorLocale } from "@/lib/operator/settings";
+import { DocumentRefusal, readUnderRoots } from "@/lib/telegram/bot/documents";
+import { telegramBotService } from "@/lib/telegram/bot/service";
+import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { ExternalRelayError, relayCall } from "./client";
+import { createUrlAllowed, deriveCloneUsername, offersCloneCreate, randomCloneName, validCloneName, validCloneUsername } from "./cloneNames";
+import { knownRelay } from "./knownRelays";
 import { refreshRelayTargets } from "./poller";
+import { targetSchema } from "./protocol";
+import { answeredElsewhereResponse } from "./targetOwnership";
 import {
-  readRelayStore,
-  updateRelayStoreAsync,
-  type PairedRelay,
-  type RelayCloneRequest,
+  readRelayStore, RELAY_DEFAULT_MODEL, RelayStoreBusy, withRelayStoreLock, withFileLockAsync,
+  type PairedRelay, type RelayCloneCreated, type RelayCloneRequest, type RelayCloneSetupFailure,
 } from "./store";
 
-/**
- * «Створити клона» over a paired relay (docs/research/celestia-clone-creation.md,
- * «The flow»): the relay stores the request as the owner's draft and answers a
- * `t.me/newbot` link; Telegram creates the bot when the owner confirms there;
- * the relay provisions it and lists it as a target. This install asks for the
- * link, follows the request until it ends, and keeps the open one on the
- * paired relay so a reopened settings page picks up the wait.
- */
-
-const id = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
-const time = z.iso.datetime({ offset: true });
-const reason = z.string().max(300);
-const storageKey = z.string().min(1).max(256).regex(/^[\x21-\x7e]+$/);
+export const cloneId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 export const cloneRequestStartedSchema = z.object({
-  request_id: id,
+  request_id: cloneId,
   create_url: z.url(),
-  expires_at: time,
+  expires_at: z.iso.datetime({ offset: true }),
 });
 export const cloneRequestStatusSchema = z.object({
   status: z.enum(["pending", "created", "expired", "failed"]),
-  target_id: id.optional(),
-  username: z.string().max(32).optional(),
-  reason: reason.optional(),
+  target_id: cloneId.nullish(),
+  username: z.string().max(32).nullish(),
+  reason: z.string().max(300).nullish(),
 });
-export type CloneRequestStatus = z.infer<typeof cloneRequestStatusSchema>;
-export const cloneAvatarsSchema = z.object({
-  candidates: z
-    .array(z.object({ storage_key: storageKey, url: z.url() }).loose())
-    .min(1)
-    .max(4),
-});
+export type CloneRequestStatus = z.infer<typeof cloneRequestStatusSchema> & { setup?: RelayCloneSetupFailure };
+type AssertCaller = () => void;
 
-/** Uploads larger than this are refused before they are decoded. */
-export const CLONE_PHOTO_MAX_BYTES = 8 * 1024 * 1024;
-/** Telegram's profile photo is a static JPEG; this side sends it square. */
-const PHOTO_SIDE = 640;
-const PREVIEW_SIDE = 160;
-const CANDIDATE_MAX_BYTES = 5 * 1024 * 1024;
-
-export type ClonePhotoInput =
-  | null
-  | { kind: "upload"; data: string }
-  | { kind: "candidate"; storage_key: string };
-type ClonePhotoWire =
-  | null
-  | { kind: "jpeg"; data: string }
-  | { kind: "candidate"; storage_key: string };
-
-/**
- * An uploaded picture as the JPEG Telegram's `setMyProfilePhoto` takes:
- * decoded in full, turned upright, cropped square to 640 px. Anything sharp
- * cannot decode is `photo_unreadable`.
- */
-export async function cloneJpeg(base64: string): Promise<Buffer> {
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || (base64.length * 3) / 4 > CLONE_PHOTO_MAX_BYTES + 3)
-    throw new ExternalRelayError("photo_unreadable", 400);
-  const bytes = Buffer.from(base64, "base64");
-  try {
-    return await sharp(bytes, { failOn: "warning", limitInputPixels: 50_000_000 })
-      .rotate()
-      .resize(PHOTO_SIDE, PHOTO_SIDE, { fit: "cover" })
-      .flatten({ background: "#ffffff" })
-      .jpeg({ quality: 85 })
-      .toBuffer();
-  } catch {
-    throw new ExternalRelayError("photo_unreadable", 400);
-  }
-}
+const CLONE_PHOTO_MAX_BYTES = 8 * 1024 * 1024;
+const CLONE_CALL_MS = 5_000;
+export const CLONE_POLL_MS = 30_000;
 
 function pairedRelay(relayId: string): PairedRelay {
-  const relay = readRelayStore().relays.find((item) => item.id === relayId);
+  const relay = readRelayStore().relays.find(item => item.id === relayId);
   if (!relay) throw new ExternalRelayError("not_found", 404);
   if (!offersCloneCreate(relay)) throw new ExternalRelayError("clone_create_unsupported", 409);
   return relay;
 }
 
-/** A 429 from the relay is its per-owner daily limit, whatever code it gives. */
-async function cloneCall<T>(relay: PairedRelay, route: string, method: "GET" | "POST" | "DELETE", body?: unknown, timeoutMs?: number) {
+function samePairing(held: PairedRelay, live: PairedRelay): boolean {
+  return held.id === live.id && held.origin === live.origin && held.pairedAt === live.pairedAt
+    && held.api_base === live.api_base && held.credential === live.credential;
+}
+
+/** Each operation serializes with the other clone operations for this pairing without holding the relay store lock across HTTP. */
+async function withCloneRelay<T>(relayId: string, assertCaller: AssertCaller | undefined, run: (relay: PairedRelay) => Promise<T>): Promise<T> {
+  const key = createHash("sha256").update(relayId).digest("hex");
+  let admitted = false;
   try {
-    return await relayCall<T>(relay.api_base, route, method, body, relay.credential, {
+    return await withFileLockAsync(statePath("external-relay", "clone-operations", key), () => {
+      admitted = true;
+      assertCaller?.();
+      return run(pairedRelay(relayId));
+    }, Date.now() + CLONE_CALL_MS);
+  } catch (error) {
+    if (!admitted && error instanceof RelayStoreBusy) throw new ExternalRelayError("clone_request_busy", 409);
+    throw error;
+  }
+}
+
+function updateCloneRelay(relay: PairedRelay, change: (live: PairedRelay) => PairedRelay) {
+  return withRelayStoreLock((store, replace) => {
+    const index = store.relays.findIndex(live => samePairing(relay, live));
+    if (index < 0) throw new ExternalRelayError("clone_pairing_changed", 409);
+    const relays = store.relays.slice();
+    relays[index] = change(relays[index]!);
+    replace({ ...store, relays });
+  });
+}
+
+async function cloneCall(relay: PairedRelay, route: string, method: "GET" | "POST" | "PATCH" | "DELETE",
+  assertCaller?: AssertCaller, body?: unknown, check?: (live: PairedRelay) => void) {
+  try {
+    return await relayCall(relay.api_base, route, method, undefined, relay.credential, {
       maxBytes: relay.limits.max_response_bytes,
-      ...(timeoutMs ? { timeoutMs } : {}),
+      timeoutMs: CLONE_CALL_MS,
+      signal: AbortSignal.timeout(CLONE_CALL_MS),
+      prepareBody: () => {
+        assertCaller?.();
+        const live = pairedRelay(relay.id);
+        if (!samePairing(relay, live)) throw new ExternalRelayError("clone_pairing_changed", 409);
+        check?.(live);
+        return body;
+      },
     });
   } catch (error) {
     if (error instanceof ExternalRelayError && error.status === 429)
@@ -101,145 +98,307 @@ async function cloneCall<T>(relay: PairedRelay, route: string, method: "GET" | "
   }
 }
 
-type CloneRecords = Pick<PairedRelay, "cloneRequest" | "cloneCreated">;
-/** Rewrites the relay's open request and created record together; an absent field leaves the store. */
-function setCloneRecords(relayId: string, change: (current: CloneRecords) => CloneRecords) {
-  return updateRelayStoreAsync((store) => ({
-    ...store,
-    relays: store.relays.map((relay) => {
-      if (relay.id !== relayId) return relay;
-      const next = change({ cloneRequest: relay.cloneRequest, cloneCreated: relay.cloneCreated });
-      if (next.cloneRequest === relay.cloneRequest && next.cloneCreated === relay.cloneCreated) return relay;
-      const { cloneRequest: _request, cloneCreated: _created, ...rest } = relay;
-      return {
-        ...rest,
-        ...(next.cloneRequest ? { cloneRequest: next.cloneRequest } : {}),
-        ...(next.cloneCreated ? { cloneCreated: next.cloneCreated } : {}),
-      };
-    }),
-  }));
+function openSummary(request: RelayCloneRequest) {
+  return { requestId: request.request_id, name: request.name, username: request.username, expiresAt: request.expires_at };
 }
 
-/**
- * `POST /clone-requests`: one open request per owner on the relay's side, so a
- * new one replaces the stored one here too. A created clone whose setup the
- * card has not finished is refused as `clone_setup_pending`, so a second
- * creation never replaces the record that lets a reopened card finish it.
- */
-export async function createCloneRequest(
-  relayId: string,
-  input: { name: string; username: string; photo: ClonePhotoInput },
-): Promise<RelayCloneRequest> {
-  const relay = pairedRelay(relayId);
-  if (relay.cloneCreated?.target_id) throw new ExternalRelayError("clone_setup_pending", 409);
-  const name = input.name.trim();
-  if (!validCloneName(name) || !validCloneUsername(input.username))
-    throw new ExternalRelayError("refused_here", 400);
-  let photo: ClonePhotoWire = null;
-  if (input.photo?.kind === "upload")
-    photo = { kind: "jpeg", data: (await cloneJpeg(input.photo.data)).toString("base64") };
-  else if (input.photo?.kind === "candidate") {
-    if (!storageKey.safeParse(input.photo.storage_key).success) throw new ExternalRelayError("refused_here", 400);
-    photo = { kind: "candidate", storage_key: input.photo.storage_key };
-  }
-  const result = await cloneCall(relay, "/clone-requests", "POST", { name, username: input.username, photo }, 15_000);
-  const started = cloneRequestStartedSchema.parse(result.body);
-  if (!createUrlAllowed(started.create_url)) throw new ExternalRelayError("malformed", result.status);
-  const request: RelayCloneRequest = { ...started, name, username: input.username, requestedAt: new Date().toISOString() };
-  let displaced = false;
-  await setCloneRecords(relayId, (current) => {
-    // A clone that reached created while the relay was answering keeps its record.
-    if (current.cloneCreated?.target_id) { displaced = true; return current; }
-    return { ...current, cloneRequest: request };
+export function listRelayClones() {
+  return cloneRelays().map(relay => {
+    const reason = !offersCloneCreate(relay) ? "clone_create_unsupported"
+      : relay.cloneRequest ? "clone_request_open"
+        : relay.cloneCreated ? "clone_setup_pending" : undefined;
+    return {
+      relayId: relay.id,
+      name: relay.name,
+      create: {
+        available: reason === undefined,
+        ...(reason ? { reason } : {}),
+        ...(relay.cloneRequest ? { open: openSummary(relay.cloneRequest) } : {}),
+      },
+      clones: relay.targets.map(target => ({
+        clone: target.id, name: target.name,
+        username: target.username && validCloneUsername(target.username) ? target.username : null,
+        active: target.active ?? true, switchedOn: target.enabled, answeredBy: target.answered_by,
+        reportsFor: [],
+      })),
+    };
   });
-  if (displaced) {
-    await cloneCall(relay, `/clone-requests/${encodeURIComponent(request.request_id)}`, "DELETE").catch(() => undefined);
-    throw new ExternalRelayError("clone_setup_pending", 409);
-  }
-  return request;
+}
+function cloneRelays() {
+  return readRelayStore().relays.filter(relay =>
+    relay.origin === knownRelay("celestia")?.origin || offersCloneCreate(relay) || relay.cloneRequest || relay.cloneCreated);
 }
 
-/**
- * `GET /clone-requests/{id}`. A request that ended leaves the store. A created
- * one refreshes the relay's targets first, so the settings page's next read
- * lists the new clone, and leaves its record on the relay until the card has
- * set the clone up (`cancelCloneRequest` forgets it).
- */
-export async function checkCloneRequest(relayId: string, requestId: string): Promise<CloneRequestStatus> {
-  const relay = pairedRelay(relayId);
-  const result = await cloneCall(relay, `/clone-requests/${encodeURIComponent(requestId)}`, "GET");
-  const status = cloneRequestStatusSchema.parse(result.body);
-  if (status.status !== "pending") {
-    if (status.status === "created") await refreshRelayTargets(relayId);
-    const targets = readRelayStore().relays.find((item) => item.id === relayId)?.targets ?? [];
-    await setCloneRecords(relayId, (current) => {
-      // Only the request open here is recorded; a repeated read of one already recorded keeps it.
-      if (current.cloneRequest?.request_id !== requestId) return current;
-      if (status.status !== "created") return { ...current, cloneRequest: undefined };
-      const target = status.target_id ? targets.find((item) => item.id === status.target_id) : undefined;
-      return {
-        cloneRequest: undefined,
-        cloneCreated: {
-          request_id: requestId,
-          target_id: status.target_id ?? null,
-          name: target?.name || current.cloneRequest.name,
-          username: status.username || current.cloneRequest.username,
-          photo_failed: status.reason === "photo_failed",
-          createdAt: new Date().toISOString(),
-        },
-      };
-    });
+/** With one matching pairing, the agent can omit the relay id. */
+export function resolveCloneRelay(relayId?: string, requestId?: string): string {
+  if (relayId) return relayId;
+  const relays = cloneRelays();
+  if (requestId) {
+    const matched = relays.filter(relay =>
+      relay.cloneRequest?.request_id === requestId || relay.cloneCreated?.request_id === requestId || relay.cloneResult?.request_id === requestId);
+    if (matched.length === 1) return matched[0]!.id;
   }
-  return status;
+  if (relays.length === 1) return relays[0]!.id;
+  if (relays.length > 1) throw new ExternalRelayError("clone_relay_required", 400);
+  throw new ExternalRelayError("clone_create_unsupported", 409);
 }
 
-/**
- * `DELETE /clone-requests/{id}`: an open request is cancelled on the relay, and
- * one the relay no longer knows is gone either way. For a created clone's
- * record the card says its setup is done, so only the record is forgotten.
- */
-export async function cancelCloneRequest(relayId: string, requestId: string): Promise<void> {
-  const relay = pairedRelay(relayId);
-  if (relay.cloneCreated?.request_id === requestId && relay.cloneRequest?.request_id !== requestId) {
-    await setCloneRecords(relayId, (current) => current.cloneCreated?.request_id === requestId ? { ...current, cloneCreated: undefined } : current);
-    return;
+export function createCloneRequest(relayId: string, input: { name?: string; username?: string }, assertCaller?: AssertCaller): Promise<RelayCloneRequest> {
+  return withCloneRelay(relayId, assertCaller, async relay => {
+    if (relay.cloneRequest)
+      throw new ExternalRelayError("clone_request_open", 409, null, openSummary(relay.cloneRequest));
+    if (relay.cloneCreated) throw new ExternalRelayError("clone_setup_pending", 409);
+    const name = (input.name ?? randomCloneName(operatorLocale() ?? "en")).trim();
+    const username = input.username ?? deriveCloneUsername(name);
+    if (!validCloneName(name) || !validCloneUsername(username)) throw new ExternalRelayError("refused_here", 400);
+    const result = await cloneCall(relay, "/clone-requests", "POST", assertCaller, { name, username, photo: null });
+    const started = cloneRequestStartedSchema.parse(result.body);
+    if (!createUrlAllowed(started.create_url)) throw new ExternalRelayError("malformed", 502);
+    const request = { ...started, name, username, requestedAt: new Date().toISOString() };
+    await updateCloneRelay(relay, live => ({ ...live, cloneRequest: request, cloneResult: undefined }));
+    return request;
+  });
+}
+
+function requireOpen(relay: PairedRelay, requestId: string): RelayCloneRequest {
+  if (relay.cloneRequest?.request_id !== requestId) throw new ExternalRelayError("not_pending", 409);
+  return relay.cloneRequest;
+}
+
+function cloneRequestPath(requestId: string): string {
+  return `/clone-requests/${encodeURIComponent(requestId)}`;
+}
+
+async function clonePortrait(file: string) {
+  if (!path.isAbsolute(file)) throw new ExternalRelayError("photo_outside_roots", 400);
+  const { roots, environment } = telegramBotService().readDocumentRoots();
+  let bytes: Buffer;
+  try {
+    ({ bytes } = readUnderRoots(file, roots, environment, CLONE_PHOTO_MAX_BYTES));
+  } catch (error) {
+    const outside = error instanceof DocumentRefusal && ["document_outside_roots", "document_forbidden_path"].includes(error.code);
+    throw new ExternalRelayError(outside ? "photo_outside_roots" : "photo_unreadable", 400);
   }
   try {
-    await cloneCall(relay, `/clone-requests/${encodeURIComponent(requestId)}`, "DELETE");
-  } catch (error) {
-    if (!(error instanceof ExternalRelayError && error.status === 404)) throw error;
+    const jpeg = await sharp(bytes, { failOn: "warning", limitInputPixels: 50_000_000 })
+      .rotate().resize(640, 640, { fit: "cover" }).flatten({ background: "#ffffff" })
+      .jpeg({ quality: 85 }).toBuffer();
+    const preview = await sharp(jpeg).resize(160, 160).jpeg({ quality: 80 }).toBuffer();
+    return { jpeg, preview: `data:image/jpeg;base64,${preview.toString("base64")}`, roots };
+  } catch {
+    throw new ExternalRelayError("photo_unreadable", 400);
   }
-  await setCloneRecords(relayId, (current) => current.cloneRequest?.request_id === requestId ? { ...current, cloneRequest: undefined } : current);
 }
 
-export type CloneAvatarCandidate = { storage_key: string; preview: string };
+export function setClonePhoto(relayId: string, requestId: string, file: string | null, assertCaller?: AssertCaller) {
+  return withCloneRelay(relayId, assertCaller, async relay => {
+    const request = requireOpen(relay, requestId);
+    const portrait = file === null ? null : await clonePortrait(file);
+    const result = await cloneCall(relay, cloneRequestPath(requestId), "PATCH", assertCaller,
+      { photo: portrait ? { kind: "jpeg", data: portrait.jpeg.toString("base64") } : null },
+      live => {
+        requireOpen(live, requestId);
+        if (portrait) {
+          const current = telegramBotService().readDocumentRoots().roots;
+          if (current.length !== portrait.roots.length || current.some(root => !portrait.roots.includes(root)))
+            throw new ExternalRelayError("photo_outside_roots", 400);
+        }
+      });
+    const status = cloneRequestStatusSchema.parse(result.body);
+    if (status.status !== "pending") throw new ExternalRelayError("not_pending", 409);
+    const updated: RelayCloneRequest = { ...request, photo: portrait ? { kind: "file", preview: portrait.preview } : undefined };
+    await updateCloneRelay(relay, live => ({ ...live, cloneRequest: updated }));
+    return { requestId, status: status.status };
+  });
+}
 
-/**
- * `POST /clone-avatars`: the relay's generator draws up to four portraits.
- * This install downloads each one and hands the page a small JPEG of it, so
- * the browser never contacts the relay's image host; a candidate that cannot
- * be read is left out.
- */
-export async function generateCloneAvatars(relayId: string, prompt: string): Promise<CloneAvatarCandidate[]> {
-  const relay = pairedRelay(relayId);
-  const text = prompt.trim();
-  if (!text || [...text].length > 500) throw new ExternalRelayError("refused_here", 400);
-  const result = await cloneCall(relay, "/clone-avatars", "POST", { prompt: text }, 120_000);
-  const { candidates } = cloneAvatarsSchema.parse(result.body);
-  const previews = await Promise.all(candidates.map(async (candidate) => {
-    try {
-      const bytes = await readRelayBytesUrl(candidate.url, CANDIDATE_MAX_BYTES, { query: true });
-      const jpeg = await sharp(bytes, { failOn: "warning" })
-        .resize(PREVIEW_SIDE, PREVIEW_SIDE, { fit: "cover" })
-        .flatten({ background: "#ffffff" })
-        .jpeg({ quality: 80 })
-        .toBuffer();
-      return { storage_key: candidate.storage_key, preview: `data:image/jpeg;base64,${jpeg.toString("base64")}` };
-    } catch {
-      return null;
+function createdStatus(created: RelayCloneCreated): CloneRequestStatus {
+  return {
+    status: "created", target_id: created.target_id, username: created.username,
+    ...(created.photo_failed ? { reason: "photo_failed" } : {}),
+    ...(created.setup ? { setup: created.setup } : {}),
+  };
+}
+
+async function finishCloneSetup(relay: PairedRelay, created: RelayCloneCreated, assertCaller?: AssertCaller): Promise<CloneRequestStatus> {
+  const targetId = created.target_id;
+  let step: RelayCloneSetupFailure["failed"] = "engine";
+  try {
+    const currentTarget = (live: PairedRelay) => live.targets.find(item => item.id === targetId);
+    assertCaller?.();
+    let live = pairedRelay(relay.id);
+    if (!samePairing(relay, live)) throw new ExternalRelayError("clone_pairing_changed", 409);
+    if (targetId && (created.routeUnconfirmed || !currentTarget(live))) {
+      if (created.routeUnconfirmed) step = "route";
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const refreshed = await refreshRelayTargets(relay.id);
+        assertCaller?.();
+        if (refreshed !== "changed" && refreshed !== "unchanged")
+          throw new ExternalRelayError(refreshed === "credential_rejected" ? "unauthorized" : "unreachable");
+        live = pairedRelay(relay.id);
+        if (!samePairing(relay, live)) throw new ExternalRelayError("clone_pairing_changed", 409);
+        if (currentTarget(live) || attempt === 1) break;
+      }
     }
+    step = "engine";
+    const target = currentTarget(live);
+    if (!target || !targetId) throw new ExternalRelayError("not_found", 404);
+    const username = validCloneUsername(created.username) ? created.username : undefined;
+    if (!target.engine || !target.model || (username && !target.username)) {
+      await updateCloneRelay(relay, item => {
+        assertCaller?.();
+        return {
+          ...item,
+          targets: item.targets.map(row => row.id !== targetId ? row : {
+            ...row,
+            ...(!row.engine || !row.model ? { engine: "codex-cloud" as const, model: RELAY_DEFAULT_MODEL } : {}),
+            ...(!row.username && username ? { username } : {}),
+          }),
+        };
+      });
+    }
+    step = "route";
+    if (!target.answered_elsewhere && target.answered_by !== "install") {
+      const unconfirmed: RelayCloneCreated = { ...created, routeUnconfirmed: true };
+      await updateCloneRelay(relay, item => {
+        assertCaller?.();
+        return { ...item, cloneCreated: unconfirmed };
+      });
+      created = unconfirmed;
+      let remote;
+      try {
+        const result = await cloneCall(relay, `/targets/${encodeURIComponent(targetId)}`, "PATCH", assertCaller, { answered_by: "install" }, current => {
+          const row = currentTarget(current);
+          if (!row?.engine || !row.model || current.cloneCreated?.request_id !== created.request_id)
+            throw new ExternalRelayError("not_found", 404);
+          if (row.answered_elsewhere) throw new ExternalRelayError("answered_elsewhere", 409, null, { answered_elsewhere: true });
+        });
+        remote = targetSchema.parse(result.body);
+      } catch (error) {
+        if (!(error instanceof ExternalRelayError) || !answeredElsewhereResponse(error.status, error.payload, targetId)) throw error;
+        remote = { target_id: targetId, name: target.name, fallback: target.fallback, answered_by: "service" as const, answered_elsewhere: true };
+      }
+      if (remote.target_id !== targetId) throw new ExternalRelayError("malformed", 502);
+      if (remote.answered_by !== "install" && !remote.answered_elsewhere)
+        throw new ExternalRelayError("route_refused", 409);
+      const { routeUnconfirmed: _unconfirmed, ...routed } = created;
+      await updateCloneRelay(relay, item => ({
+        ...item,
+        cloneCreated: routed,
+        targets: item.targets.map(row => row.id === targetId ? {
+          ...row, name: remote.name, fallback: remote.fallback,
+          answered_by: remote.answered_by, answered_elsewhere: remote.answered_elsewhere,
+        } : row),
+      }));
+      created = routed;
+    }
+    step = "forget";
+    const { setup: _setup, routeUnconfirmed: _unconfirmed, ...finished } = created;
+    await updateCloneRelay(relay, item => ({ ...item, cloneCreated: undefined, cloneResult: { ...finished, status: "created" } }));
+    return createdStatus(finished);
+  } catch (error) {
+    assertCaller?.();
+    const code = error instanceof ExternalRelayError ? error.code : error instanceof z.ZodError ? "malformed" : "local_error";
+    const setup = { failed: step, code };
+    const knownRefusal = step === "route" && error instanceof ExternalRelayError && error.status >= 400 && error.status < 500;
+    const retry = { ...created, setup, ...(knownRefusal ? { routeUnconfirmed: undefined } : {}) };
+    await updateCloneRelay(relay, item => ({ ...item, cloneCreated: retry })).catch(() => undefined);
+    return createdStatus({ ...created, setup });
+  }
+}
+
+export function checkCloneRequest(relayId: string, requestId: string, assertCaller?: AssertCaller): Promise<CloneRequestStatus> {
+  return withCloneRelay(relayId, assertCaller, async relay => {
+    const setup = relay.cloneCreated?.request_id === requestId ? relay.cloneCreated : undefined;
+    if (setup?.target_id) return finishCloneSetup(relay, setup, assertCaller);
+    const ended = relay.cloneResult;
+    if (ended?.request_id === requestId)
+      return ended.status === "created" ? createdStatus(ended) : { status: ended.status, reason: ended.reason };
+
+    const result = await cloneCall(relay, cloneRequestPath(requestId), "GET", assertCaller);
+    const status = cloneRequestStatusSchema.parse(result.body);
+    if (setup) {
+      if (status.status !== "created" || !status.target_id) return finishCloneSetup(relay, setup, assertCaller);
+      const found = { ...setup, target_id: status.target_id };
+      await updateCloneRelay(relay, live => ({ ...live, cloneCreated: found }));
+      return finishCloneSetup(relay, found, assertCaller);
+    }
+    if (status.status === "pending" || relay.cloneRequest?.request_id !== requestId) return status;
+    const request = relay.cloneRequest;
+    if (status.status !== "created") {
+      const outcome = { request_id: requestId, status: status.status, reason: status.reason ?? undefined };
+      await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined, cloneResult: outcome }));
+      return status;
+    }
+    const created: RelayCloneCreated = {
+      request_id: requestId, target_id: status.target_id ?? null,
+      name: request.name, username: status.username || request.username,
+      photo_failed: status.reason === "photo_failed", createdAt: new Date().toISOString(),
+    };
+    await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined, cloneCreated: created }));
+    return finishCloneSetup(relay, created, assertCaller);
+  });
+}
+
+export type CloneCancelResult = { cancelled: true } | { cancelled: false; status: CloneRequestStatus };
+
+export function cancelCloneRequest(relayId: string, requestId: string, assertCaller?: AssertCaller): Promise<CloneCancelResult> {
+  return withCloneRelay(relayId, assertCaller, async relay => {
+    const request = requireOpen(relay, requestId);
+    let deleteAccepted = false;
+    try {
+      await cloneCall(relay, cloneRequestPath(requestId), "DELETE", assertCaller, undefined, live => requireOpen(live, requestId));
+      deleteAccepted = true;
+    } catch (error) {
+      if (!(error instanceof ExternalRelayError && error.status === 404)) throw error;
+    }
+    // DELETE can return 204 after Celestia has already applied the Telegram
+    // confirmation. Read the authoritative state before dropping local work.
+    let status: CloneRequestStatus;
+    try {
+      status = cloneRequestStatusSchema.parse((await cloneCall(relay, cloneRequestPath(requestId), "GET", assertCaller)).body);
+    } catch (error) {
+      if (!(error instanceof ExternalRelayError && error.status === 404)) throw error;
+      await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined }));
+      return { cancelled: true };
+    }
+    assertCaller?.();
+    if (status.status === "pending") {
+      await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined }));
+      return { cancelled: true };
+    }
+    if (status.status === "expired" && deleteAccepted) {
+      await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined }));
+      return { cancelled: true };
+    }
+    if (status.status === "created") {
+      const created: RelayCloneCreated = {
+        request_id: requestId, target_id: status.target_id ?? null,
+        name: request.name, username: status.username || request.username,
+        photo_failed: status.reason === "photo_failed", createdAt: new Date().toISOString(),
+      };
+      await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined, cloneCreated: created }));
+      return { cancelled: false, status: await finishCloneSetup(relay, created, assertCaller) };
+    }
+    const result = { request_id: requestId, status: status.status, reason: status.reason ?? undefined };
+    await updateCloneRelay(relay, live => ({ ...live, cloneRequest: undefined, cloneResult: result }));
+    return { cancelled: false, status };
+  });
+}
+
+/** A pass follows active work only. Claim backoff and long polls cannot delay it. */
+export async function pollCloneRequests(relays: readonly PairedRelay[], signal?: AbortSignal): Promise<void> {
+  await Promise.all(relays.map(async relay => {
+    const request = relay.cloneRequest ?? relay.cloneCreated;
+    if (!request || !offersCloneCreate(relay)) return;
+    await withViewerOperation("external-relay.clone-setup", () => checkCloneRequest(relay.id, request.request_id, () => {
+      signal?.throwIfAborted();
+      const live = pairedRelay(relay.id);
+      if (!samePairing(relay, live) || (live.cloneRequest ?? live.cloneCreated)?.request_id !== request.request_id)
+        throw new ExternalRelayError("not_pending", 409);
+    })).catch(error => {
+      if (signal?.aborted || error instanceof ExternalRelayError && error.code === "not_pending") return;
+      console.warn("Relay clone check deferred", error instanceof ExternalRelayError ? error.code : "local_error");
+    });
   }));
-  const shown = previews.filter((item): item is CloneAvatarCandidate => item !== null);
-  if (!shown.length) throw new ExternalRelayError("avatars_unreadable", 502);
-  return shown;
 }

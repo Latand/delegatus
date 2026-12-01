@@ -606,8 +606,13 @@ export class TelegramBotService {
   }
 
   /** The operator's document roots, or the default while none are set. */
-  private documentRoots(store: TelegramBotStore): { roots: string[]; custom: boolean } {
-    const stored = store.documentRoots();
+  readDocumentRoots(): { roots: string[]; environment: DocumentEnvironment } {
+    const store = this.storeCache ?? (this.storedBotId() === null ? null : this.store());
+    return { roots: this.documentRoots(store).roots, environment: this.deps.documentEnvironment() };
+  }
+
+  private documentRoots(store: TelegramBotStore | null): { roots: string[]; custom: boolean } {
+    const stored = store?.documentRoots();
     return stored && stored.length ? { roots: stored, custom: true } : { roots: defaultDocumentRoots(this.deps.documentEnvironment().home), custom: false };
   }
 

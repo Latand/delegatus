@@ -1,43 +1,28 @@
 import { NextRequest, NextResponse } from "next/server";
-import {
-  guardRelayRoute,
-  refusedHere,
-  relayRouteError,
-} from "@/lib/externalRelay/routeGuard";
-import { createCloneRequest, type ClonePhotoInput } from "@/lib/externalRelay/cloneCreate";
+import { z } from "zod";
+
+import { assertRelayCloneCaller, cloneRouteError, guardRelayRoute, refusedHere } from "@/lib/externalRelay/routeGuard";
+import { createCloneRequest } from "@/lib/externalRelay/cloneCreate";
+import { readBoundedJson } from "@/lib/keys/access";
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 type Context = { params: Promise<{ id: string }> };
-function photoInput(value: unknown): ClonePhotoInput | undefined {
-  if (value === null) return null;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const photo = value as Record<string, unknown>;
-  if (photo.kind === "upload" && typeof photo.data === "string" && Object.keys(photo).length === 2)
-    return { kind: "upload", data: photo.data };
-  if (photo.kind === "candidate" && typeof photo.storage_key === "string" && Object.keys(photo).length === 2)
-    return { kind: "candidate", storage_key: photo.storage_key };
-  return undefined;
-}
-/** «Створити в Telegram»: asks the relay for the `t.me/newbot` link (cloneCreate.ts). */
+const input = z.strictObject({
+  name: z.string().max(128).optional(),
+  username: z.string().max(32).optional(),
+  photo: z.null().optional(),
+});
+
 export async function POST(req: NextRequest, context: Context) {
-  const denied = guardRelayRoute(req);
+  const denied = guardRelayRoute(req, { seats: true });
   if (denied) return denied;
   try {
-    const body = await req.json();
-    const photo = photoInput(body?.photo);
-    if (
-      !body ||
-      typeof body !== "object" ||
-      Array.isArray(body) ||
-      Object.keys(body).some((key) => !["name", "username", "photo"].includes(key)) ||
-      typeof body.name !== "string" ||
-      typeof body.username !== "string" ||
-      photo === undefined
-    )
-      return refusedHere();
-    const request = await createCloneRequest((await context.params).id, { name: body.name, username: body.username, photo });
+    const body = input.safeParse(await readBoundedJson(req, 2048));
+    if (!body.success) return refusedHere();
+    const request = await createCloneRequest((await context.params).id, body.data, () => assertRelayCloneCaller(req));
     return NextResponse.json({ request }, { status: 201 });
   } catch (error) {
-    return relayRouteError(error);
+    return cloneRouteError(error);
   }
 }
