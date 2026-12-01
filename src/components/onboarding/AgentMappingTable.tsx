@@ -18,9 +18,12 @@ import type { RoleConfig, RoleEngine, RoleId, RoleMappingReset, RoleVariantId } 
 /**
  * The agent mapping (#1876, design §2.2 and §4): which engine, model and effort
  * each role starts on for this install, with a relative cost beside each row.
- * One component with one data source — the setup guide's step 2 and the
- * "Agent mapping" menu row both mount it. Every change saves at once through
+ * The "Agent mapping" menu row mounts it; every change saves at once through
  * `PUT /api/roles`, optimistically, and rolls back with the reason on failure.
+ * The setup guide's Roles step (`RolesStep.tsx`, docs/design/onboarding-v2.md
+ * §5) reads the same rows, groups and controls from here and writes on
+ * Continue; the rule that fits the rows to the signed-in accounts
+ * ({@link accountsMove}) is one function for both.
  */
 
 export type MappingCatalogItem = RoleCatalogItem & {
@@ -35,9 +38,16 @@ export type EngineStatus = {
   account: AccountOption | null;
 };
 
-type RowKey = { roleId: RoleId; variant?: RoleVariantId };
+export type RowKey = { roleId: RoleId; variant?: RoleVariantId };
 
-const ENGINE_NAME: Record<RoleEngine, string> = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
+export const ENGINE_NAME: Record<RoleEngine, string> = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
+
+/** Engine names as one phrase: "Claude", "Claude and Codex", "Claude, Codex and Antigravity". */
+export function engineNames(engines: readonly RoleEngine[], t: TFunction): string {
+  const names = engines.map((engine) => ENGINE_NAME[engine]);
+  if (names.length < 2) return names[0] ?? "";
+  return t("onboarding.agents.listAnd", { first: names.slice(0, -1).join(", "), last: names.at(-1)! });
+}
 
 /* One track list for the head and every row. The model column stops at 220 px
    and the role column takes what is left, so the standalone surface (no step
@@ -54,7 +64,9 @@ function blockedText(t: TFunction, engine: RoleEngine, status: EngineStatus): st
   return t(status.missing ? "onboarding.agents.blockedMissing" : "onboarding.agents.blocked", { engine: ENGINE_NAME[engine] });
 }
 
-const GROUPS: readonly { id: "build" | "review" | "design" | "coordinate" | "rare"; rows: readonly RowKey[] }[] = [
+export type MappingGroupId = "build" | "review" | "design" | "coordinate" | "rare";
+
+export const MAPPING_GROUPS: readonly { id: MappingGroupId; rows: readonly RowKey[] }[] = [
   { id: "build", rows: [
     { roleId: "builder" },
     { roleId: "builder", variant: "trivial" },
@@ -70,13 +82,14 @@ const GROUPS: readonly { id: "build" | "review" | "design" | "coordinate" | "rar
   { id: "rare", rows: [{ roleId: "cleaner" }, { roleId: "prod-auditor" }, { roleId: "deployer" }, { roleId: "maintainer" }, { roleId: "merger" }, { roleId: "issue-reporter" }] },
 ];
 
+const GROUPS = MAPPING_GROUPS;
 const ALL_ROWS = GROUPS.flatMap((group) => group.rows);
 
-function rowId(row: RowKey): string {
+export function rowId(row: RowKey): string {
   return row.variant ? `${row.roleId}:${row.variant}` : row.roleId;
 }
 
-function rowLabel(row: RowKey, t: TFunction): string {
+export function rowLabel(row: RowKey, t: TFunction): string {
   if (row.roleId === "reviewer" && row.variant === "trivial") return t("onboarding.agents.role.reviewerTrivial");
   if (row.variant === "trivial") return t("onboarding.agents.role.builderTrivial");
   if (row.variant === "frontend") return t("onboarding.agents.role.builderFrontend");
@@ -102,13 +115,13 @@ function rowLabel(row: RowKey, t: TFunction): string {
   return t(keys[row.roleId]);
 }
 
-function configOf(roles: readonly MappingCatalogItem[], row: RowKey): RoleConfig | null {
+export function configOf(roles: readonly MappingCatalogItem[], row: RowKey): RoleConfig | null {
   const role = roles.find((candidate) => candidate.id === row.roleId);
   if (!role) return null;
   return row.variant ? role.variants?.[row.variant] ?? null : role.config;
 }
 
-function shippedOf(roles: readonly MappingCatalogItem[], row: RowKey): RoleConfig | null {
+export function shippedOf(roles: readonly MappingCatalogItem[], row: RowKey): RoleConfig | null {
   const role = roles.find((candidate) => candidate.id === row.roleId);
   if (!role?.shipped) return null;
   return row.variant ? role.shipped.variants?.[row.variant] ?? null : role.shipped.config;
@@ -122,7 +135,7 @@ function customPrompt(roles: readonly MappingCatalogItem[], row: RowKey): boolea
   return !!role?.shipped?.promptScaffold && role.promptScaffold !== role.shipped.promptScaffold;
 }
 
-function same(left: RoleConfig | null, right: RoleConfig | null): boolean {
+export function sameRuntime(left: RoleConfig | null, right: RoleConfig | null): boolean {
   return !!left && !!right && left.engine === right.engine && left.model === right.model && left.effort === right.effort && left.serviceTier === right.serviceTier
     && (left.agentMemoryMaxBytes ?? null) === (right.agentMemoryMaxBytes ?? null);
 }
@@ -140,47 +153,93 @@ export function patchBody(changes: readonly { row: RowKey; config: RoleConfig | 
 
 export type RoleMove = { row: RowKey; config: RoleConfig | null };
 
+/** The engines a move may land on, in the order the rule tries them. */
+const MOVE_ORDER: readonly RoleEngine[] = ["claude", "codex", "antigravity"];
+
+/** Whether the rule may put `row` on `engine`: a locked role runs on its one engine, and the orchestrator on Claude or Codex. */
+function mayMoveTo(row: RowKey, engine: RoleEngine): boolean {
+  const locked = lockedEngine(row.roleId);
+  if (locked) return locked === engine;
+  return row.roleId !== "orchestrator" || engine !== "antigravity";
+}
+
+export type ConnectedEngines = { claude: { connected: boolean }; codex: { connected: boolean }; antigravity?: { connected: boolean } };
+
 /**
- * With exactly one of Claude and Codex connected, the rows that default to the
- * other one and can run on the connected one: what the table's banner moves and
- * what the orchestrator step moves when it creates the orchestrator. A row
- * locked to the missing engine has nowhere to move, and the orchestrator's own
- * row stays where it is (the step starts it on the connected engine itself).
- * `undo` writes back what each row was: a row that was on its shipped value
- * resets, a row the install had changed gets that change back. Null unless
- * exactly one engine is connected.
+ * Where the accounts put one row (docs/design/onboarding-v2.md §5). A row
+ * whose engine has a signed-in account stays. Otherwise it goes back to its
+ * shipped runtime when that engine is signed in, and else to the first
+ * signed-in engine it may run on, in the order Claude, Codex, Antigravity,
+ * with the model and effort `equivalentConfig` defines for the pair. A row
+ * nothing signed in may run stays where it is; `waiting` says so.
  */
-export function oneEngineMove(roles: readonly MappingCatalogItem[], statuses: { claude: { connected: boolean }; codex: { connected: boolean }; antigravity?: { connected: boolean } }): {
+export function ruledRuntime(row: RowKey, config: RoleConfig, shipped: RoleConfig | null, statuses: ConnectedEngines): { config: RoleConfig; waiting: boolean } {
+  const connected = (engine: RoleEngine) => statuses[engine]?.connected === true;
+  if (connected(config.engine)) return { config, waiting: false };
+  if (shipped && connected(shipped.engine)) return { config: shipped, waiting: false };
+  const target = MOVE_ORDER.find((engine) => connected(engine) && mayMoveTo(row, engine));
+  return target ? { config: equivalentConfig(config, target, row), waiting: false } : { config, waiting: true };
+}
+
+/** One row as a request writes it and as Undo writes it back: a runtime equal to the shipped one resets the row. */
+export function moveOf(row: RowKey, from: RoleConfig, to: RoleConfig, shipped: RoleConfig | null): { change: RoleMove; undo: RoleMove } {
+  return {
+    change: { row, config: sameRuntime(to, shipped) ? null : to },
+    undo: { row, config: sameRuntime(from, shipped) ? null : from },
+  };
+}
+
+/**
+ * The rule of section 5 over the whole mapping: the rows whose engine has no
+ * signed-in account and that a signed-in engine may run, with what each
+ * becomes. The table's banner moves them in one press and the guide's Roles
+ * step writes them on Continue. `undo` writes back what each row was: a row
+ * that was on its shipped value resets, a row the install had changed gets
+ * that change back. `waiting` are the rows that stay on an engine with no
+ * account because nothing signed in may run them (the visual critic without
+ * Claude). With nothing signed in no row moves and none waits.
+ */
+export function accountsMove(roles: readonly MappingCatalogItem[], statuses: ConnectedEngines): {
   rows: RowKey[];
   changes: RoleMove[];
   undo: RoleMove[];
   count: number;
-  from: RoleEngine;
-  to: RoleEngine;
-} | null {
-  const connectedEngines = (["claude", "codex"] as const).filter((engine) => statuses[engine].connected);
-  if (connectedEngines.length !== 1) return null;
-  const to = connectedEngines[0]!;
-  const from: RoleEngine = to === "claude" ? "codex" : "claude";
-  const rows = ALL_ROWS.filter((row) => row.roleId !== "orchestrator" && configOf(roles, row)?.engine === from && (lockedEngine(row.roleId) ?? to) === to);
-  const moves = rows.map((row) => ({ row, from: configOf(roles, row)!, shipped: shippedOf(roles, row) }));
+  /** The engines the moved rows leave and the ones they land on, each in the rule's order. */
+  from: RoleEngine[];
+  to: RoleEngine[];
+  waiting: { row: RowKey; engine: RoleEngine }[];
+} {
+  const moved: { row: RowKey; from: RoleConfig; to: RoleConfig; shipped: RoleConfig | null }[] = [];
+  const waiting: { row: RowKey; engine: RoleEngine }[] = [];
+  const any = MOVE_ORDER.some((engine) => statuses[engine]?.connected === true);
+  if (any) for (const row of ALL_ROWS) {
+    const config = configOf(roles, row);
+    if (!config) continue;
+    const shipped = shippedOf(roles, row);
+    const ruled = ruledRuntime(row, config, shipped, statuses);
+    if (ruled.waiting) waiting.push({ row, engine: config.engine });
+    else if (!sameRuntime(ruled.config, config)) moved.push({ row, from: config, to: ruled.config, shipped });
+  }
+  const written = moved.map((entry) => moveOf(entry.row, entry.from, entry.to, entry.shipped));
+  const engines = (pick: (entry: typeof moved[number]) => RoleEngine) => MOVE_ORDER.filter((engine) => moved.some((entry) => pick(entry) === engine));
   return {
-    rows,
-    changes: moves.map(({ row, from: config }) => ({ row, config: equivalentConfig(config, to, row) })),
-    undo: moves.map(({ row, from: config, shipped }) => ({ row, config: same(config, shipped) ? null : config })),
-    count: rows.length,
-    from,
-    to,
+    rows: moved.map((entry) => entry.row),
+    changes: written.map((entry) => entry.change),
+    undo: written.map((entry) => entry.undo),
+    count: moved.length,
+    from: engines((entry) => entry.from.engine),
+    to: engines((entry) => entry.to.engine),
+    waiting,
   };
 }
 
-/** What the orchestrator step moved when it created the orchestrator, for the table's receipt line (with Undo) to show the next time it opens. */
-type MoveReceipt = { count: number; engine: RoleEngine; undo: RoleMove[] };
-let movedAtCreation: MoveReceipt | null = null;
-export function handOffMoveReceipt(receipt: MoveReceipt): void { movedAtCreation = receipt; }
+/** What a move wrote, for the table's receipt line (with Undo) to show the next time it opens: the banner's own move, or the one the guide's Roles step wrote on Continue. */
+export type MoveReceipt = { count: number; engines: RoleEngine[]; undo: RoleMove[] };
+let handedOver: MoveReceipt | null = null;
+export function handOffMoveReceipt(receipt: MoveReceipt | null): void { handedOver = receipt; }
 
 /** The catalog as it will read after `changes`, for the optimistic render. */
-function applyLocally(roles: readonly MappingCatalogItem[], changes: readonly { row: RowKey; config: RoleConfig | null }[]): MappingCatalogItem[] {
+export function applyLocally(roles: readonly MappingCatalogItem[], changes: readonly { row: RowKey; config: RoleConfig | null }[]): MappingCatalogItem[] {
   return roles.map((role) => {
     let next = role;
     for (const { row, config } of changes) {
@@ -249,7 +308,7 @@ function Headroom({ config, status, compact = false, onConnect }: { config: Role
     : <span data-mapping-headroom="" className={`text-label ${tone}`}>{full}</span>;
 }
 
-function EngineSegments({ value, label, locked, statuses, compact, onChange }: { value: RoleEngine; label: string; locked: RoleEngine | null; statuses: Record<RoleEngine, EngineStatus>; compact: boolean; onChange: (engine: RoleEngine) => void }) {
+export function EngineSegments({ value, label, locked, statuses, compact, onChange }: { value: RoleEngine; label: string; locked: RoleEngine | null; statuses: Record<RoleEngine, EngineStatus>; compact: boolean; onChange: (engine: RoleEngine) => void }) {
   const { t } = useLocale();
   /* The table's engine column is 100 px: three 28 px marks fit it, three names
      (229 px) do not, so the mark carries a state dot. A phone card has the width
@@ -293,12 +352,16 @@ function EngineSegments({ value, label, locked, statuses, compact, onChange }: {
   );
 }
 
-const SELECT = "h-8 w-full min-w-0 rounded-[8px] border border-border bg-canvas px-1.5 text-ui font-semibold text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:h-11";
+export const MAPPING_SELECT = "h-8 w-full min-w-0 rounded-[8px] border border-border bg-canvas px-1.5 text-ui font-semibold text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:h-11";
+
+/** A model as its select names it ("GPT-6.1-Sol", "Claude Sonnet 5.5"): the one name a model has on these surfaces. */
+export function modelLabel(config: Pick<RoleConfig, "engine" | "model">): string {
+  return ENGINE_MODELS[config.engine].find((option) => option.id === config.model)?.label ?? config.model;
+}
 
 /** "Opus 5.5 · xhigh": a runtime as the model select names it. */
-function runtimeName(config: RoleConfig): string {
-  const model = ENGINE_MODELS[config.engine].find((option) => option.id === config.model)?.label ?? config.model;
-  return `${model} · ${config.effort}${config.serviceTier ? ` · ${config.serviceTier}` : ""}`;
+export function runtimeName(config: RoleConfig): string {
+  return `${modelLabel(config)} · ${config.effort}${config.serviceTier ? ` · ${config.serviceTier}` : ""}`;
 }
 
 /* The server refuses the light models a row may not run (docs/design/model-sizing-tiers.md
@@ -307,6 +370,57 @@ function modelOptions(row: RowKey, engine: RoleEngine, current: string) {
   const models = listedModels(engine, current);
   if (engine !== "claude") return models;
   return models.filter((option) => !mappingRowRefusal(row.roleId, { engine, model: option.id }, row.variant));
+}
+
+/**
+ * The three controls of one row: the engine segments, the model select and the
+ * effort select. The table and the guide's Roles step draw the same ones, so a
+ * row changes the same way wherever it is changed. A pick of another engine
+ * lands on the runtime `equivalentConfig` defines for the pair; a pick of
+ * another model keeps the effort where the model's scale has it.
+ */
+export function runtimeControls({ row, config, label, statuses, compact, t, onChange, selectClass = MAPPING_SELECT }: {
+  row: RowKey;
+  config: RoleConfig;
+  /** The row's name, for the controls' labels. */
+  label: string;
+  statuses: Record<RoleEngine, EngineStatus>;
+  /** Marks alone in the engine segments (the table's 100 px column), or marks with their names. */
+  compact: boolean;
+  t: TFunction;
+  onChange: (config: RoleConfig) => void;
+  selectClass?: string;
+}): { engineControl: React.ReactNode; modelSelect: React.ReactNode; effortSelect: React.ReactNode } {
+  const scale = effortScale(config.engine, config.model) ?? [];
+  const models = modelOptions(row, config.engine, config.model);
+  const modelSelect = (
+    <select
+      aria-label={t("onboarding.agents.modelAria", { role: label })}
+      value={config.model}
+      onChange={(event) => {
+        const model = event.target.value;
+        onChange({ engine: config.engine, model, effort: clampEffortToScale(config.engine, model, config.effort) ?? config.effort,
+          ...(config.agentMemoryMaxBytes != null ? { agentMemoryMaxBytes: config.agentMemoryMaxBytes } : {}) });
+      }}
+      className={selectClass}
+    >
+      {models.some((option) => option.id === config.model) ? null : <option value={config.model}>{config.model}</option>}
+      {models.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
+    </select>
+  );
+  const effortSelect = (
+    <select
+      aria-label={t("onboarding.agents.effortAria", { role: label })}
+      value={config.effort}
+      onChange={(event) => onChange({ ...config, effort: event.target.value })}
+      className={selectClass}
+    >
+      {scale.includes(config.effort) ? null : <option value={config.effort}>{config.effort}</option>}
+      {scale.map((tier) => <option key={tier} value={tier}>{tier}</option>)}
+    </select>
+  );
+  const engineControl = <EngineSegments value={config.engine} label={label} locked={lockedEngine(row.roleId)} statuses={statuses} compact={compact} onChange={(engine) => onChange(equivalentConfig(config, engine, row))} />;
+  return { engineControl, modelSelect, effortSelect };
 }
 
 function RowControls({ row, config, shipped, reset, promptCustom, statuses, layout, onChange, onResetPrompt, onConnect }: {
@@ -326,38 +440,11 @@ function RowControls({ row, config, shipped, reset, promptCustom, statuses, layo
 }) {
   const { t } = useLocale();
   const label = rowLabel(row, t);
-  const changed = shipped !== null && !same(config, shipped);
+  const changed = shipped !== null && !sameRuntime(config, shipped);
   const status = statuses[config.engine];
   const scale = effortScale(config.engine, config.model) ?? [];
-  const nudge = !same(config, shipped) && costClass(config) === "very-heavy" && effortRank(config.effort) > effortRank("high") && scale.includes("high");
-  const models = modelOptions(row, config.engine, config.model);
-  const modelSelect = (
-    <select
-      aria-label={t("onboarding.agents.modelAria", { role: label })}
-      value={config.model}
-      onChange={(event) => {
-        const model = event.target.value;
-        onChange({ engine: config.engine, model, effort: clampEffortToScale(config.engine, model, config.effort) ?? config.effort,
-          ...(config.agentMemoryMaxBytes != null ? { agentMemoryMaxBytes: config.agentMemoryMaxBytes } : {}) });
-      }}
-      className={SELECT}
-    >
-      {models.some((option) => option.id === config.model) ? null : <option value={config.model}>{config.model}</option>}
-      {models.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
-    </select>
-  );
-  const effortSelect = (
-    <select
-      aria-label={t("onboarding.agents.effortAria", { role: label })}
-      value={config.effort}
-      onChange={(event) => onChange({ ...config, effort: event.target.value })}
-      className={SELECT}
-    >
-      {scale.includes(config.effort) ? null : <option value={config.effort}>{config.effort}</option>}
-      {scale.map((tier) => <option key={tier} value={tier}>{tier}</option>)}
-    </select>
-  );
-  const engineControl = <EngineSegments value={config.engine} label={label} locked={lockedEngine(row.roleId)} statuses={statuses} compact={layout === "table"} onChange={(engine) => onChange(equivalentConfig(config, engine, row))} />;
+  const nudge = !sameRuntime(config, shipped) && costClass(config) === "very-heavy" && effortRank(config.effort) > effortRank("high") && scale.includes("high");
+  const { engineControl, modelSelect, effortSelect } = runtimeControls({ row, config, label, statuses, compact: layout === "table", t, onChange });
   /* The state sits on its own line under the name, so the longest Ukrainian
      names («Розробник, виправлення», «Аудитор продакшену») keep the whole
      column when a row is changed. */
@@ -467,9 +554,9 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
   const [resets, setResets] = useState<RoleMappingReset[]>([]);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [receipt, setReceiptState] = useState<MoveReceipt | null>(() => movedAtCreation);
+  const [receipt, setReceiptState] = useState<MoveReceipt | null>(() => handedOver);
   /* The receipt the step handed over lives until the table clears it, as it does its own. */
-  const setReceipt = useCallback((next: MoveReceipt | null) => { if (next === null) movedAtCreation = null; setReceiptState(next); }, []);
+  const setReceipt = useCallback((next: MoveReceipt | null) => { if (next === null) handedOver = null; setReceiptState(next); }, []);
   const [bannerLeft, setBannerLeft] = useState(false);
   const [rareOpen, setRareOpen] = useState(false);
 
@@ -532,37 +619,37 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
     return <div className="flex flex-col gap-2" aria-busy>{[0, 1, 2, 3].map((index) => <div key={index} className="h-11 animate-pulse rounded-[8px] bg-sunken motion-reduce:animate-none" />)}</div>;
   }
 
-  const connectedEngines = (["claude", "codex"] as const).filter((engine) => statuses[engine].connected);
-  const move = oneEngineMove(roles, statuses);
-  const missing = move?.from ?? null;
-  const connected = move?.to ?? null;
-  const blockedRows = move?.rows ?? [];
+  const anyConnected = statuses.claude.connected || statuses.codex.connected || statuses.antigravity.connected;
+  /* The rule of the guide's Roles step, offered here as one press: the rows whose engine has no account, moved to one that has. */
+  const move = accountsMove(roles, statuses);
+  const offered = move.count > 0 && !bannerLeft;
 
   const moveAll = () => {
-    if (!move) return;
-    void save(move.changes).then((ok) => { if (ok) setReceipt({ count: move.count, engine: move.to, undo: move.undo }); });
+    void save(move.changes).then((ok) => { if (ok) setReceipt({ count: move.count, engines: move.to, undo: move.undo }); });
   };
 
   return (
     <div ref={setRootNode} data-agent-mapping="" data-mapping-layout={layout} className="flex flex-col gap-3">
       {/* The legend comes before the first chip it explains. */}
       <p data-mapping-legend="" className="text-label text-muted">{t("onboarding.agents.legend")}</p>
-      {connectedEngines.length === 0 ? (
+      {!anyConnected ? (
         <p className="rounded-[8px] bg-warning-soft px-3 py-2 text-body text-warning">{t("onboarding.agents.neither")}</p>
       ) : null}
-      {missing && connected && blockedRows.length > 0 && !bannerLeft ? (
+      {offered ? (
         <div data-mapping-banner="" className="flex flex-col gap-2 rounded-[12px] bg-warning-soft p-3">
           <p className="flex items-start gap-1.5 text-body text-primary">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" aria-hidden />
-            <span>{t("onboarding.agents.banner", { count: blockedRows.length, missing: ENGINE_NAME[missing] })}</span>
+            <span>{t(move.from.length > 1 ? "onboarding.agents.bannerSeveral" : "onboarding.agents.banner", { count: move.count, missing: engineNames(move.from, t) })}</span>
           </p>
           <div className="flex flex-wrap items-center gap-2 max-sm:flex-col max-sm:items-stretch">
             <button type="button" data-mapping-move="" onClick={moveAll} className="inline-flex h-8 items-center justify-center rounded-[8px] bg-brand px-3 text-ui font-semibold text-on-brand hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:h-11">
-              {t("onboarding.agents.move", { connected: ENGINE_NAME[connected] })}
+              {t("onboarding.agents.move", { connected: engineNames(move.to, t) })}
             </button>
-            <button type="button" onClick={() => onConnect(missing)} className="inline-flex h-8 items-center justify-center rounded-[8px] border border-border bg-card px-3 text-ui font-semibold text-primary hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:h-11">
-              {t("onboarding.agents.connect", { missing: ENGINE_NAME[missing] })}
-            </button>
+            {move.from.map((engine) => (
+              <button key={engine} type="button" data-mapping-banner-connect={engine} onClick={() => onConnect(engine)} className="inline-flex h-8 items-center justify-center rounded-[8px] border border-border bg-card px-3 text-ui font-semibold text-primary hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:h-11">
+                {t("onboarding.agents.connect", { missing: ENGINE_NAME[engine] })}
+              </button>
+            ))}
             <button type="button" onClick={() => setBannerLeft(true)} className="inline-flex h-8 items-center justify-center rounded-[8px] px-2 text-ui font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:h-11">
               {t("onboarding.agents.leaveAsIs")}
             </button>
@@ -571,8 +658,8 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
       ) : null}
       {receipt ? (
         <p role="status" data-mapping-receipt="" className="flex flex-wrap items-center gap-x-2 text-ui text-secondary">
-          {t("onboarding.agents.moved", { count: receipt.count, connected: ENGINE_NAME[receipt.engine] })}
-          <button type="button" onClick={() => { const undo = receipt.undo; setReceipt(null); void save(undo); }} className="rounded-[6px] font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:min-h-11">
+          {t("onboarding.agents.moved", { count: receipt.count, connected: engineNames(receipt.engines, t) })}
+          <button type="button" data-mapping-undo="" onClick={() => { const undo = receipt.undo; setReceipt(null); void save(undo); }} className="rounded-[6px] font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:inline-flex max-sm:min-h-11 max-sm:min-w-11 max-sm:items-center max-sm:justify-center">
             {t("onboarding.agents.undo")}
           </button>
         </p>

@@ -1,12 +1,11 @@
 "use client";
 
 import { AlertTriangle } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { AgentLaunchControls, launchEngineLabel, useAgentLaunchDraft, useLaunchReadiness } from "@/components/draft/AgentLaunchControls";
 import { EngineMark } from "@/components/EngineMark";
 import type { OrchestratorDraftLaunch } from "@/components/orchestrator/draftPrefill";
-import { replaceRoleCatalog } from "@/components/DraftAgentPane";
 import { runsOnValue } from "@/components/orchestrator/RunsOnRow";
 import { useOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
 import { tokenRate } from "@/lib/activity/tokenPrices";
@@ -14,7 +13,7 @@ import { CLAUDE_ALIAS_RELEASES, CODEX_GPT61_SOL_MODEL, defaultModelFor, ENGINE_M
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { RoleConfig } from "@/lib/roles/types";
 
-import { handOffMoveReceipt, oneEngineMove, patchBody, type MappingCatalogItem } from "./AgentMappingTable";
+import type { MappingCatalogItem } from "./AgentMappingTable";
 import type { GuideProject } from "./ProjectStep";
 import { SeatSchematic } from "./TourSchematics";
 
@@ -23,7 +22,10 @@ import { SeatSchematic } from "./TourSchematics";
  * one sentence and three lines what the orchestrator does, names the project
  * and the runtime it will start on, each with Change, and owns the one filled
  * button, "Create the orchestrator". A project or an engine it lacks is said
- * in that row, with the way to its step in place of Change.
+ * in that row, with the way to its step in place of Change. It writes nothing
+ * to the agent mapping: the Roles step before it has already fitted the roles
+ * to the accounts (docs/design/onboarding-v2.md §3.5), and this step reads the
+ * orchestrator's row as that step left it.
  *
  * Create spawns nothing here. It hands the project's own create draft a
  * request with `confirm`, and the draft presses its own Confirm once it is
@@ -33,26 +35,21 @@ import { SeatSchematic } from "./TourSchematics";
 
 type Engine = OrchestratorDraftLaunch["engine"];
 
-type RoleCatalog = { roles: MappingCatalogItem[]; revision: string | null };
-
-/** The agent mapping as `/api/roles` answers it: the orchestrator role's runtime, and the whole catalog with its revision for the move at creation. */
-function useRoleCatalog(): { config: RoleConfig | null; settled: boolean; catalog: RoleCatalog | null; keep: (next: RoleCatalog) => void } {
-  const [state, setState] = useState<{ config: RoleConfig | null; settled: boolean; catalog: RoleCatalog | null }>({ config: null, settled: false, catalog: null });
+/** The orchestrator role's runtime as `/api/roles` answers it. */
+function useOrchestratorRole(): { config: RoleConfig | null; settled: boolean } {
+  const [state, setState] = useState<{ config: RoleConfig | null; settled: boolean }>({ config: null, settled: false });
   useEffect(() => {
     let cancelled = false;
     void fetch("/api/roles")
-      .then(async (response) => response.ok ? (await response.json()) as { roles?: MappingCatalogItem[]; revision?: unknown } : null)
+      .then(async (response) => response.ok ? (await response.json()) as { roles?: MappingCatalogItem[] } : null)
       .catch(() => null)
       .then((body) => {
         if (cancelled) return;
-        const role = body?.roles?.find((entry) => entry.id === "orchestrator");
-        const catalog = body?.roles ? { roles: body.roles, revision: typeof body.revision === "string" ? body.revision : null } : null;
-        setState({ config: role?.config ?? null, settled: true, catalog });
+        setState({ config: body?.roles?.find((entry) => entry.id === "orchestrator")?.config ?? null, settled: true });
       });
     return () => { cancelled = true; };
   }, []);
-  const keep = useCallback((catalog: RoleCatalog) => setState((held) => ({ ...held, catalog })), []);
-  return { ...state, keep };
+  return state;
 }
 
 /**
@@ -87,25 +84,21 @@ export function OrchestratorStep(props: {
   onOpenSeat: () => void;
   /** The step's create action for the dialog's footer, where "Create the orchestrator" stands: null in every state that has its own action in the body. */
   onCreateAction?: (action: { disabled: boolean; run: () => void } | null) => void;
-  /** Where "Roles" says Change: the table under Later. */
-  onGoAgents?: () => void;
   /** A first run: the cost estimate and the cheaper choice are offered only
       here, so an existing installation's guide reads as before. */
   newcomer?: boolean;
 }) {
-  const role = useRoleCatalog();
+  const role = useOrchestratorRole();
   const runtime = orchestratorRuntime(role.config, props.connected);
   /* The launch draft reads its defaults once, so it mounts on the runtime the
      role and the engines settle on, and again if that changes underneath. */
-  if (!role.settled || !props.enginesSettled) return <StepBody {...props} launchKey={null} runtime={runtime} roles={role.catalog} keepRoles={role.keep} />;
-  return <StepBody key={`${runtime.engine}:${runtime.model}:${runtime.effort}`} {...props} launchKey="ready" runtime={runtime} roles={role.catalog} keepRoles={role.keep} />;
+  if (!role.settled || !props.enginesSettled) return <StepBody {...props} launchKey={null} runtime={runtime} />;
+  return <StepBody key={`${runtime.engine}:${runtime.model}:${runtime.effort}`} {...props} launchKey="ready" runtime={runtime} />;
 }
 
-function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngines, onGoProject, onCreate, onReadFirst, onOpenSeat, onCreateAction, onGoAgents, newcomer = false, launchKey, runtime, roles, keepRoles }: Parameters<typeof OrchestratorStep>[0] & {
+function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngines, onGoProject, onCreate, onReadFirst, onOpenSeat, onCreateAction, newcomer = false, launchKey, runtime }: Parameters<typeof OrchestratorStep>[0] & {
   launchKey: "ready" | null;
   runtime: { engine: Engine; model: string; effort: string };
-  roles: RoleCatalog | null;
-  keepRoles: (next: RoleCatalog) => void;
 }) {
   const { t, locale } = useLocale();
   const launch = useAgentLaunchDraft({ initialEngine: runtime.engine, initialModel: runtime.model, initialEffort: runtime.effort });
@@ -136,44 +129,14 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
     ...(launch.launchAccountId ? { account: launch.launchAccountId } : {}),
   });
   const signedOut = readiness.kind === "signed-out" ? readiness : null;
-  /* With one engine connected, the roles that default to the other move to it,
-     once, when the orchestrator is created. Opening the step and the table
-     behind "Change" write nothing. */
-  const move = roles ? oneEngineMove(roles.roles, { claude: { connected: connected.claude }, codex: { connected: connected.codex }, antigravity: { connected: false } }) : null;
-  const roleMove = move && move.count > 0 ? move : null;
-  const [moving, setMoving] = useState(false);
-  const [moveError, setMoveError] = useState<string | null>(null);
-  const create = async () => {
-    if (moving) return;
-    if (!roleMove) { onCreate(request()); return; }
-    setMoving(true);
-    setMoveError(null);
-    try {
-      const response = await fetch("/api/roles", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...(roles?.revision ? { expectedRevision: roles.revision } : {}), overrides: patchBody(roleMove.changes).overrides }),
-      });
-      const body = await response.json().catch(() => null) as { roles?: MappingCatalogItem[]; revision?: unknown; error?: string } | null;
-      /* The server's own catalog answers a changed revision too: read it, so the count is the one the next press moves. */
-      if (body?.roles && (response.status === 409 || response.ok)) keepRoles({ roles: body.roles, revision: typeof body.revision === "string" ? body.revision : null });
-      if (!response.ok || !body?.roles) throw new Error(body?.error || `HTTP ${response.status}`);
-      replaceRoleCatalog(body.roles);
-      handOffMoveReceipt({ count: roleMove.count, engine: roleMove.to, undo: roleMove.undo });
-      onCreate(request());
-    } catch (error) {
-      setMoveError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setMoving(false);
-    }
-  };
+  const createVisible = Boolean(project) && !noEngine && !held && !signedOut;
+  const createDisabled = launchKey === null;
   /* The dialog's footer holds the create button; it calls the latest closure. */
+  const create = () => onCreate(request());
   const createRef = useRef(create);
   useLayoutEffect(() => { createRef.current = create; });
-  const createVisible = Boolean(project) && !noEngine && !held && !signedOut;
-  const createDisabled = launchKey === null || moving;
   useEffect(() => {
-    onCreateAction?.(createVisible ? { disabled: createDisabled, run: () => void createRef.current() } : null);
+    onCreateAction?.(createVisible ? { disabled: createDisabled, run: () => createRef.current() } : null);
     return () => onCreateAction?.(null);
   }, [onCreateAction, createVisible, createDisabled]);
   // Compare a stated workload at the existing standard API rates, not a
@@ -329,14 +292,7 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
               </div>
             ) : null}
           </div>
-          {roleMove ? fact(
-            t("onboarding.orchestrator.roles"),
-            <span data-onboarding-orchestrator-roles="">{t("onboarding.orchestrator.rolesMove", { count: roleMove.count, from: launchEngineLabel(roleMove.from), to: launchEngineLabel(roleMove.to) })}</span>,
-            () => onGoAgents?.(),
-            "roles",
-          ) : null}
         </div>
-        {moveError ? <p role="alert" data-onboarding-orchestrator-move-error="" className="text-ui text-danger">{t("onboarding.agents.saveFailed", { reason: moveError })}</p> : null}
       </div>
       <div className="flex flex-col gap-1.5 text-caption leading-[1.5] text-secondary max-[859px]:order-2">
         {noEngine ? null : <p data-onboarding-orchestrator-plan="">{t("onboarding.orchestrator.costNote", { engine: launchEngineLabel(launch.engine), check: checkMinutes })}</p>}

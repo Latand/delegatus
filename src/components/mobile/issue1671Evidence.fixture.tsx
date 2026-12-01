@@ -1281,6 +1281,10 @@ if (ROTATION && fm.confirmed) {
   kanbanFiles.push(fmTarget); fmApply();
 }
 const WALK_MARKER = new URLSearchParams(location.search).has("walk");
+/* `?roles=1` (docs/design/onboarding-v2.md §12.5): the setup guide's Roles step on the phone. `/api/roles` is the
+   driver's own server, the real route over a private state directory, so Continue writes a real mapping. The fixture's
+   accounts stand as they are: Claude signed in, Codex with no account. */
+const ROLES_SCENE = new URLSearchParams(location.search).has("roles");
 
 /* The Overview's projects: keys the way a repository resolves (opaque, read by
    nobody; assembled so no hex run sits in the source), and the names the rail
@@ -1741,6 +1745,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   /* #2166 §3.8 (`&walk=1`): an install whose onboarding marker has never run
      the interface walk. What the walk writes is kept in sessionStorage, so a
      reload reads it back as the server would. */
+  if (ROLES_SCENE && url.pathname === "/api/roles") return serverFetch(url.pathname, init);
+  /* A guide already closed once, with Accounts settled: it opens only when the driver asks, and keeps every step it is told. */
+  if (ROLES_SCENE && url.pathname === "/api/onboarding") {
+    const marker = { schemaVersion: 1, completedAt: null, dismissedAt: iso(600), reason: null, steps: { engines: "done" }, lastHealth: null, walk: "done" };
+    return json(method === "PUT" ? { marker } : { marker, legacyState: false, seatTickCheckMinutes: 5, hostPlatform: "linux" });
+  }
   if (WALK_MARKER && url.pathname === "/api/onboarding") {
     const stored = sessionStorage.getItem("evidence-walk");
     const marker = { schemaVersion: 1, completedAt: iso(120), dismissedAt: null, reason: null, steps: {}, lastHealth: null, walk: stored === "done" || stored === "skipped" ? stored : null };

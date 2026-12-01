@@ -147,7 +147,7 @@ worktree cleanup. Rests on `src/lib/pipelines/types.ts:73-91`,
 **Accounts, limits and roles (planned, `accounts-and-roles.md`).** Adding
 Claude, Codex and Copilot accounts and compatible providers, the usage
 windows, which accounts a project may use, what happens at a limit, and the
-role table (**Roles: engine and model**, the setup guide's **Agents** step)
+role table (**Roles: engine and model**, the setup guide's **Roles** step)
 that decides which engine, model and effort each role runs on. Rests on
 `src/components/onboarding/AgentMappingTable.tsx`, `src/lib/roles/defaults.ts`,
 `src/lib/mcp/server.ts` (`account_project_binding`, `role_presets`) and
@@ -296,17 +296,19 @@ Headings and what each states:
    ping notice and how to turn it off.
 5. `## The setup guide` (G11, G12, G13, G14, G15): its title is **Set up
    Delegatus**, it opens on a welcome that lists the agent programs found,
-   and its numbered steps are **Accounts**, **Project**, **Telegram
-   (optional)** and **Orchestrator**. Then, per step: one row per program
+   and its numbered steps are **Accounts**, **Roles**, **Project**,
+   **Telegram (optional)** and **Orchestrator**. Then, per step: one row per program
    with its state (**Connected**, **Installed, signed out**, **Not
    installed**), **Sign in** and **Add an account** on a row, and **Check
    again** beside the heading; a compatible provider is added on the accounts
-   screen (one sentence, link to the accounts page); the
+   screen (one sentence, link to the accounts page); the roles fitted to
+   the signed-in accounts (five group lines, **Change**, saved by
+   **Continue**, **Undo** in **Roles: engine and model**); the
    project choice (**Already on this computer**, **Open another folder**);
    the orchestrator draft (engine, model, effort and account it will run on,
    **Read its instructions first**, then **Create the orchestrator**). After
    it, the three-stop **Interface walk** (the orchestrator, the board, **Needs
-   you**). Under **Later, any time** sit **Agents**, **Phone**, **Voice**,
+   you**). Under **Later, any time** sit **Memory**, **Phone**, **Voice**,
    **Check** and **Relay service**. Reopen it from the sidebar's ⋯ menu →
    **Help and learning** → **Setup guide**.
 6. `## Check that this machine works` (G16), optional: **Check** → **Run the

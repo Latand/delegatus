@@ -1347,6 +1347,184 @@ browserTest("external relay: settings and the setup guide's step at 390 and desk
 }, 900_000);
 
 /*
+ * Onboarding v2, slice 4 (docs/design/onboarding-v2.md §5, §12.5): the setup
+ * guide's Roles step in the phone's sheet, opened by the guide's own event.
+ * The page's `/api/roles` is this driver's server running the real route over
+ * a private state directory, so the step fits a real catalogue and Continue
+ * writes a real mapping. The fixture's accounts are Claude signed in and Codex
+ * with none: the Codex rows move to Claude. Each frame checks the five lines
+ * on the first screen, one row open at a time with 44 px controls, the write
+ * on Continue as the store holds it, and the receipt with Undo in the table
+ * the menu opens. 390 and 430 px, en and uk, light and dark. Frames and
+ * readings to `$LLV_EVIDENCE_DIR/onboarding-roles-phone`.
+ */
+browserTest("onboarding v2 roles step on a phone: five lines on the first screen, one row open at a time, Continue writes the moved rows and the table's Undo gives them back", async () => {
+  const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "onboarding-roles-phone");
+  fs.rmSync(out, { recursive: true, force: true });
+  fs.mkdirSync(out, { recursive: true });
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-roles-phone-"));
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = sandbox;
+  const { NextRequest } = await import("next/server");
+  const roles = await import("@/app/api/roles/route");
+  const { MAPPING_GROUPS, rowId } = await import("@/components/onboarding/AgentMappingTable");
+  type Stored = { roles: Array<{ id: string; config: { engine: string }; variants?: Record<string, { engine: string }>; shipped: { config: { engine: string }; variants?: Record<string, { engine: string }> } }> };
+  /* Every row of the mapping as the store holds it now, with the engine it ships on. */
+  const stored = async () => {
+    const body = await (await roles.GET()).json() as Stored;
+    return MAPPING_GROUPS.flatMap((group) => group.rows).map((row) => {
+      const role = body.roles.find((entry) => entry.id === row.roleId)!;
+      return { id: rowId(row), engine: (row.variant ? role.variants![row.variant]! : role.config).engine, shipped: (row.variant ? role.shipped.variants![row.variant]! : role.shipped.config).engine };
+    });
+  };
+  const { base, stop } = await serveFixture({ "/api/roles": (request: Request) => request.method === "PUT" ? roles.PUT(new NextRequest(request)) : roles.GET() });
+  const sockets = ownedBrowserSocketEnvironment();
+  const launched = await chromium.launchServer({ env: sockets.env, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) }).catch(error => {
+    sockets.close(); stop(); throw error;
+  });
+  const readings: Record<string, unknown>[] = [];
+  const failures: string[] = [];
+  try {
+    const browser = await chromium.connect(launched.wsEndpoint());
+    for (const locale of ["en", "uk"] as const) for (const viewport of VIEWPORTS) for (const scheme of SCHEMES) {
+      const label = `roles-${viewport.width}-${locale}-${scheme}`;
+      const say = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(locale, key, params).replaceAll("\u00a0", " ");
+      const context = await browser.newContext({ viewport, colorScheme: scheme, hasTouch: true, isMobile: true });
+      await context.addInitScript((lang) => localStorage.setItem("llv_lang", lang), locale);
+      const page = await context.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      try {
+        const before = await stored();
+        const moving = before.filter((row) => row.shipped === "codex").map((row) => row.id);
+        if (before.some((row) => row.engine !== row.shipped)) failures.push(`${label}: the store does not start on the shipped mapping`);
+        await page.goto(`${base}/?roles=1`);
+        await page.evaluate(() => window.dispatchEvent(new CustomEvent("llv:open-onboarding", { detail: { mode: "guide", step: "agents" } })));
+        await page.waitForFunction(() => document.querySelectorAll("[data-roles-group]").length > 0 && (document.querySelector("[data-onboarding-primary]") as HTMLButtonElement | null)?.disabled === false, null, { timeout: 60_000 });
+        const read = () => page.evaluate(() => {
+          const flat = (node: Element | null) => (node instanceof HTMLElement ? node.innerText : "").replaceAll("\u00a0", " ").replace(/\s+/g, " ").trim();
+          const body = document.querySelector("[data-onboarding-body]")!.getBoundingClientRect();
+          const footer = document.querySelector("[data-onboarding-dialog] footer")!.getBoundingClientRect();
+          /* A block is whole on the first screen when every word of it stands inside the step's scroller and above the footer. */
+          const whole = (selector: string) => {
+            const node = document.querySelector(selector);
+            if (!node) return false;
+            const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+            while (walker.nextNode()) {
+              if (!walker.currentNode.textContent?.trim()) continue;
+              const range = document.createRange();
+              range.selectNodeContents(walker.currentNode);
+              for (const rect of range.getClientRects()) if (rect.width > 0.5 && (rect.top < body.top - 0.5 || rect.bottom > Math.min(body.bottom, footer.top) + 0.5 || rect.left < -0.5 || rect.right > innerWidth + 0.5)) return false;
+            }
+            return true;
+          };
+          const controls = [...document.querySelectorAll<HTMLElement>("[data-onboarding-body] button, [data-onboarding-body] select, [data-onboarding-dialog] footer button")].filter((control) => control.getClientRects().length > 0);
+          return {
+            current: document.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current") ?? null,
+            header: flat(document.querySelector("[data-onboarding-step-list-toggle]")),
+            heading: flat(document.querySelector("[data-onboarding-body] h2")),
+            lead: flat(document.querySelector("[data-onboarding-roles-lead]")),
+            note: flat(document.querySelector("[data-onboarding-roles-note]")),
+            layout: document.querySelector("[data-onboarding-roles]")?.getAttribute("data-roles-layout") ?? null,
+            groups: [...document.querySelectorAll("[data-roles-group]")].map((line) => ({
+              id: line.getAttribute("data-roles-group") ?? "", count: flat(line.querySelector("[data-roles-group-count]")),
+              runtimes: [...line.querySelectorAll("[data-roles-group-runtimes] [data-roles-runtime]")].map((node) => flat(node)),
+              rows: [...line.querySelectorAll("[data-roles-row]")].map((row) => ({ id: row.getAttribute("data-roles-row") ?? "", open: row.querySelectorAll("[data-roles-row-fields]").length, runtime: flat(row.querySelector("[data-roles-runtime]")), note: flat(row.querySelector("[data-roles-row-note]")) })),
+            })),
+            firstScreen: { heading: whole("[data-onboarding-body] h2"), lead: whole("[data-onboarding-roles-lead]"), lines: whole("[data-roles-groups]") },
+            shortControls: controls.filter((control) => Math.min(control.getBoundingClientRect().width, control.getBoundingClientRect().height) < 43.5).map((control) => `${(control.textContent || control.getAttribute("aria-label") || "").trim().slice(0, 30)} ${Math.round(control.getBoundingClientRect().width)}×${Math.round(control.getBoundingClientRect().height)}`),
+            selectWeights: [...document.querySelectorAll("[data-roles-row-fields] select")].map((select) => getComputedStyle(select).fontWeight),
+            selectSizes: [...document.querySelectorAll("[data-roles-row-fields] select")].map((select) => getComputedStyle(select).fontSize),
+            sideways: Math.max(document.documentElement.scrollWidth - innerWidth, ...[...document.querySelectorAll<HTMLElement>("[data-onboarding-body]")].map((node) => node.scrollWidth - node.clientWidth)),
+            filled: [...document.querySelectorAll("[data-onboarding-dialog] button")].filter((button) => /(^|\s)bg-brand(\s|$)/.test(button.className) && button.getClientRects().length > 0).map((button) => flat(button)),
+          };
+        });
+        const opened = await read();
+        await page.screenshot({ path: path.join(out, `${label}.png`) });
+        if (opened.current !== "agents" || !opened.header.startsWith(`${say("onboarding.stepCounter", { n: 2, total: 4 })} · ${say("onboarding.step.agents")}`)) failures.push(`${label}: the sheet is on ${opened.current}, headed «${opened.header}»`);
+        if (opened.heading !== say("onboarding.agents.heading")) failures.push(`${label}: the heading reads «${opened.heading}»`);
+        const leadOwed = `${say("onboarding.roles.lead.signedIn", { count: 1, engines: "Claude" })} ${say("onboarding.roles.lead.moved", { count: moving.length, engines: "Claude" })}`;
+        if (opened.lead !== leadOwed) failures.push(`${label}: the lead reads «${opened.lead}», expected «${leadOwed}»`);
+        if (opened.note !== say("onboarding.roles.noteSaves", { count: moving.length })) failures.push(`${label}: the sentence under the lines reads «${opened.note}»`);
+        if (opened.groups.map((group) => group.id).join("|") !== MAPPING_GROUPS.map((group) => group.id).join("|")) failures.push(`${label}: the lines are ${opened.groups.map((group) => group.id).join(", ")}`);
+        if (opened.groups.some((group) => group.rows.length || group.runtimes.length < 1 || group.runtimes.length > 2)) failures.push(`${label}: a line is open, or shows no runtime or more than two`);
+        if (!opened.firstScreen.heading || !opened.firstScreen.lead || !opened.firstScreen.lines) failures.push(`${label}: not whole on the first screen: ${JSON.stringify(opened.firstScreen)}`);
+        if (opened.layout !== "compact") failures.push(`${label}: the rows are ${opened.layout} on a phone`);
+        if (opened.filled.join("|") !== say("onboarding.continue")) failures.push(`${label}: the filled buttons are «${opened.filled.join(" | ")}»`);
+        if (opened.shortControls.length) failures.push(`${label}: controls under 44 px: ${opened.shortControls.join(" | ")}`);
+        if (opened.sideways > 1) failures.push(`${label}: the step scrolls sideways by ${opened.sideways}px`);
+
+        /* Build unfolds to its seven rows; a tap opens one for its controls and the next tap closes it for another. */
+        const build = MAPPING_GROUPS.find((group) => group.id === "build")!.rows.map(rowId);
+        await page.locator("[data-roles-group-toggle=build]").tap();
+        await page.locator("[data-roles-rows=build]").waitFor();
+        const openRows: string[] = [];
+        for (const id of build.slice(0, 2)) {
+          await page.locator(`[data-roles-row-toggle="${id}"]`).tap();
+          await page.locator(`[data-roles-row="${id}"] [data-roles-row-fields]`).waitFor();
+          const now = await read();
+          const rows = now.groups.find((group) => group.id === "build")!.rows;
+          openRows.push(rows.filter((row) => row.open).map((row) => row.id).join(","));
+          if (rows.map((row) => row.id).join("|") !== build.join("|")) failures.push(`${label}: Build shows ${rows.map((row) => row.id).join(", ")}`);
+          if (rows.filter((row) => row.open).length !== 1 || !rows.find((row) => row.id === id)!.open) failures.push(`${label}: after a tap on ${id}, the open rows are ${rows.filter((row) => row.open).map((row) => row.id).join(", ") || "none"}`);
+          if (now.shortControls.length) failures.push(`${label}: with ${id} open, controls under 44 px: ${now.shortControls.join(" | ")}`);
+          if (now.selectWeights.some((weight) => Number(weight) > 400) || now.selectSizes.some((size) => size !== "16px")) failures.push(`${label}: the selects of ${id} are set at ${now.selectSizes.join(", ")} weight ${now.selectWeights.join(", ")}`);
+          if (now.sideways > 1) failures.push(`${label}: with ${id} open the step scrolls sideways by ${now.sideways}px`);
+          for (const row of rows) if (row.note !== (moving.includes(row.id) ? say("onboarding.roles.movedFrom", { engine: "Codex" }) : "")) failures.push(`${label}: ${row.id} says «${row.note}»`);
+        }
+        await page.locator(`[data-roles-row="${build[1]}"]`).evaluate((node) => node.scrollIntoView({ block: "nearest" }));
+        await page.screenshot({ path: path.join(out, `${label}-build-row-open.png`) });
+        if ((await stored()).some((row) => row.engine !== row.shipped)) failures.push(`${label}: reading and unfolding the step wrote the mapping`);
+
+        /* Continue writes the moved rows; the sheet moves on to Project and the store holds every one of them on Claude. */
+        await page.locator("[data-onboarding-primary]").tap();
+        await page.waitForSelector('[data-onboarding-current="project"]', { timeout: 15_000 });
+        const written = await stored();
+        const onClaude = written.filter((row) => row.engine !== row.shipped);
+        if (onClaude.map((row) => row.id).sort().join("|") !== [...moving].sort().join("|") || onClaude.some((row) => row.engine !== "claude")) failures.push(`${label}: after Continue the store moved ${onClaude.map((row) => `${row.id}→${row.engine}`).join(", ")}`);
+        await page.screenshot({ path: path.join(out, `${label}-continued.png`) });
+
+        /* The table the menu opens holds the receipt, and its Undo gives every row back. */
+        await page.evaluate(() => window.dispatchEvent(new CustomEvent("llv:open-onboarding", { detail: { mode: "mapping", step: null } })));
+        await page.locator("[data-mapping-receipt]").waitFor({ timeout: 30_000 });
+        const receipt = (await page.locator("[data-mapping-receipt]").innerText()).replaceAll("\u00a0", " ").replace(/\s+/g, " ").trim();
+        if (receipt !== `${say("onboarding.agents.moved", { count: moving.length, connected: "Claude" })} ${say("onboarding.agents.undo")}`) failures.push(`${label}: the receipt reads «${receipt}»`);
+        const undo = await page.locator("[data-mapping-undo]").boundingBox();
+        if (!undo || undo.height < 43.5) failures.push(`${label}: Undo is ${undo ? Math.round(undo.height) : 0}px tall`);
+        await page.locator("[data-mapping-receipt]").evaluate((node) => node.scrollIntoView({ block: "center" }));
+        await page.screenshot({ path: path.join(out, `${label}-receipt.png`) });
+        await page.locator("[data-mapping-undo]").tap();
+        await page.locator("[data-mapping-receipt]").waitFor({ state: "detached", timeout: 10_000 });
+        await page.waitForFunction(() => document.querySelector("[data-mapping-banner]") !== null, null, { timeout: 10_000 });
+        const undone = await stored();
+        if (undone.some((row) => row.engine !== row.shipped)) failures.push(`${label}: after Undo ${undone.filter((row) => row.engine !== row.shipped).map((row) => row.id).join(", ")} still differ from what they ship as`);
+        readings.push({ label, opened, openRows, moved: moving, receipt });
+        if (errors.length) failures.push(`${label}: page errors ${errors.join(" | ")}`);
+      } catch (error) {
+        failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+        await page.screenshot({ path: path.join(out, `${label}-failed.png`) }).catch(() => {});
+        /* The next frame starts from the shipped mapping whatever this one left. */
+        fs.rmSync(sandbox, { recursive: true, force: true });
+        fs.mkdirSync(sandbox, { recursive: true });
+      } finally { await context.close(); }
+    }
+    await browser.close();
+  } finally {
+    try {
+      await launched.close();
+      if (launched.process().exitCode === null && launched.process().signalCode === null) await stopFixtureProcess(launched.process());
+    } finally {
+      sockets.close(); stop();
+      if (previousState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previousState;
+      fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+  }
+  fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ driver: "src/components/mobile/issue1671Evidence.browser.test.tsx", readings, failures }, null, 2)}\n`);
+  if (failures.length) throw new Error(failures.join("\n"));
+}, 900_000);
+
+/*
  * The relay's chat conversations (relay-slice3.md §4) in the conversation
  * list: the paired service is an entry of the sidebar (the phone's project
  * sheet) under its own name, its leaf lists one row per chain and authority with

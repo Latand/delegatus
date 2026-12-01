@@ -1,8 +1,8 @@
 # Onboarding v2: a welcome, accounts with install and sign-in, roles from the accounts, the ChatGPT plan
 
 Status: design decided by the operator on 2026-11-25 (section 0.1), with a
-build plan in slices (section 12). Slices 1, 2 and 3 (sections 12.2, 12.3
-and 12.4) are built; nothing else here is in the product.
+build plan in slices (section 12). Slices 1 to 4 (sections 12.2 to 12.5)
+are built; nothing else here is in the product.
 
 In this tree since 2026-11-26: this document and
 [the subscription study](onboarding-v2-subscription.md). The prototype
@@ -1397,6 +1397,86 @@ step to the list and touches none of the files that pull request rewrites.
   table against the catalogue's rows; a group's runtimes on one line on a
   desktop; at most one row open on a phone.
 - **Review.** M.
+- **Built, 2026-12-01.** `agents` is the second numbered step and reads
+  Roles; `RolesStep.tsx` draws it. The welcome's "Continue with these" now
+  opens Roles. A marker that settled Accounts and Project before the move and
+  never opened Agents lands on Roles the next time its guide opens.
+  - *The rule* is `ruledRuntime` and `accountsMove` in
+    `AgentMappingTable.tsx`, where `oneEngineMove` stood. It reads each row
+    as the install holds it: a row whose engine is signed in stays, changed
+    by a person or not. A row whose engine is not signed in goes back to its
+    shipped runtime when that engine is signed in, and otherwise to the first
+    signed-in engine it may run on, with `equivalentConfig`'s runtime for the
+    pair. On a fresh install that is section 5's rule and its table, and the
+    counts in the tests are taken from the role catalogue. The table's own
+    banner offers the same move in one press, now with Antigravity as a
+    target and with a way to connect each engine the rows leave.
+  - *What a row says.* "moved from Codex" while the row stands where the
+    accounts put it, before Continue has written it and after, so the step
+    reads the same when it is opened again. "changed", with Reset, for a row
+    that differs from what the accounts give it; Reset gives the row back to
+    the rule. "needs Claude" for a row whose engine has no signed-in account:
+    the visual critic without Claude, the orchestrator with Antigravity
+    alone, and a row a person points at a signed-out engine. A group's line
+    counts its rows, the ones moved and the ones that wait, and the first
+    paragraph names the roles that wait. A pick the person made stays theirs
+    for as long as the guide is open: Back and Continue do not move a row
+    they pointed at a signed-out engine. With nobody signed in the step
+    shows the mapping as it is under one sentence, and no row is said to
+    move or to wait.
+  - *The engine segments* are the ones lane 97ed7f10 drew, unchanged and
+    shared with the table: an engine with no account stays selectable,
+    carries the amber state dot on its mark and says "is not connected" or
+    "is not installed" in its name. Section 5 asks for lower contrast; the
+    mark is already the only thing in a 28 px segment, so the dot carries
+    the state and the mark keeps its 3:1.
+  - *The write.* Reading the step, unfolding a group and changing a row
+    write nothing. Continue sends one `PUT /api/roles` with the rows the
+    accounts moved and the rows the person changed, against the revision the
+    step read, and the guide moves on once it is kept. The footer's button
+    takes no press until the mapping and every account read have answered,
+    so a second quick press on the Accounts step cannot pass Roles unwritten,
+    and none while a write is out. A refused write keeps the step open with
+    the table's sentence. A mapping changed elsewhere in the meantime
+    answers 409 with the server's rows: the step shows them, says so, and
+    the next press writes against them. A mapping that cannot be read says
+    so with Retry, and Continue then moves on without a write, because the
+    guide gates nothing. The sentence under the lines says how many roles
+    Continue will save and that Settings → Roles and workers changes them
+    later or undoes this.
+  - *The receipt.* The table that opens from the menu shows "Moved 10 roles
+    to Claude." with Undo for everything this opening of the guide wrote,
+    across any number of presses on Continue: each row goes back to what it
+    was before the first write, a row the install had changed to that
+    change.
+  - *The orchestrator step* writes nothing to the mapping and its Roles row
+    is gone; it starts the orchestrator on the row Roles left. With Codex
+    alone that row is the approved Codex runtime for the orchestrator, where
+    the step used to start it on the engine's default model.
+  - *Widths.* A column of 600 px or more draws a group's name, its runtimes
+    and "Change" on one line; a narrower one puts the runtimes under the
+    name. Under 440 px (a phone, and a window that keeps the step list
+    beside the step) a row is its name and runtime and one row at a time
+    opens for its controls; wider, a row holds its three controls and wraps
+    them under its name where the line has no room.
+  - *Left out.* Section 5's sentence that Antigravity can take any role,
+    shown when all three are signed in: the open rows already offer it. A
+    way to sign in from a row that needs an engine: Back leads to Accounts.
+  - *Tests.* `RolesStep.dom.test.tsx` drives the step against the real
+    `/api/roles` handlers over a private state directory: the rule for the
+    five rows of section 5's table, the write, Undo read back from the
+    store, 409, refusals, a held write, the phone's one open row. In
+    `OnboardingDialog.dom.test.tsx` the four cases of the move at creation
+    are replaced by the same facts on the Roles step and one case that the
+    orchestrator step writes nothing; `AgentMappingTable.dom.test.tsx` has
+    the banner with Antigravity alone.
+  - *Frames:* the states `roles-both`, `-claude-only`, `-codex-only`,
+    `-antigravity-only`, `-nothing`, `-open` (each group unfolded in turn,
+    and on a narrow column one row opened after another), `-changed` (a row
+    pointed at a signed-out engine, Reset, a changed effort) and `-receipt`
+    (Continue, Back, the table with its receipt, Undo) of the kanban
+    driver's guide block, at 1440, 900, 860, 645 and 390; and one case of
+    the phone driver at 390 and 430, over the real route.
 
 ### 12.6 Slice 5: the ChatGPT plan step, with the key and the six switches
 

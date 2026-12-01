@@ -10,6 +10,10 @@ import { installOnboardingDom, jsonResponse, settle } from "@/test-helpers/onboa
 
 import type { EngineStatus } from "./AgentMappingTable";
 
+/* The banner's one-press move runs on the rule of the guide's Roles step
+   (docs/design/onboarding-v2.md §5); the rule itself, the write and Undo
+   against the real store are in `RolesStep.dom.test.tsx`. */
+
 /*
  * The agent mapping's engine choice: three icon-only segments that fit the
  * table's 100 px engine column (the labelled ones measured 229 px and painted
@@ -32,7 +36,8 @@ function catalog(builderEngine: RoleEngine) {
     : role);
 }
 let builderEngine: RoleEngine = "claude";
-dom.setRoute((url) => url.includes("/api/roles") ? jsonResponse({ schemaVersion: 2, roles: catalog(builderEngine) }) : undefined);
+const routeRoles = () => dom.setRoute((url) => url.includes("/api/roles") ? jsonResponse({ schemaVersion: 2, roles: catalog(builderEngine) }) : undefined);
+routeRoles();
 
 const ready: EngineStatus = { connected: true, account: null };
 let mounted: { root: Root; host: HTMLDivElement } | null = null;
@@ -170,4 +175,50 @@ test("the phone card keeps the engine names on its segments and the same action 
   const action = host.querySelector<HTMLButtonElement>("[data-mapping-row='builder'] [data-mapping-connect=antigravity]")!;
   await act(async () => { action.click(); });
   expect(asked).toEqual(["antigravity"]);
+});
+
+test("with Antigravity alone the banner offers the rule's move: every row but the visual critic and the orchestrator, off both engines, with a way to connect each", async () => {
+  routeRoles();
+  const asked: RoleEngine[] = [];
+  const out: EngineStatus = { connected: false, account: null };
+  const host = await mount({ claude: out, codex: out, antigravity: ready }, "table", (engine) => asked.push(engine));
+  const rows = Array.from(host.querySelectorAll("[data-mapping-group]:not([data-mapping-group=rare]) [data-mapping-row]")).length;
+  expect(rows).toBeGreaterThan(0);
+  /* An engine is signed in, so the table does not say to connect one first. */
+  expect(host.textContent).not.toContain("Connect an engine first.");
+  const roles = catalog("claude");
+  const all = roles.flatMap((role) => [role.id as string, ...Object.keys(role.variants ?? {}).map((variant) => `${role.id}:${variant}`)]).filter((id) => id !== "curator");
+  const moving = all.filter((id) => id !== "visual-critic" && id !== "orchestrator");
+  const banner = host.querySelector("[data-mapping-banner]")!;
+  expect(banner.querySelector("p")!.textContent).toBe(`${moving.length} roles run on Claude and Codex, which are not connected. A stage on one of them will be refused at launch.`);
+  expect(Array.from(banner.querySelectorAll("button")).map((button) => button.textContent)).toEqual(["Move them to Antigravity", "Connect Claude", "Connect Codex", "Leave as is"]);
+  await act(async () => { (banner.querySelector("[data-mapping-banner-connect=codex]") as HTMLElement).click(); });
+  expect(asked).toEqual(["codex"]);
+
+  await act(async () => { (banner.querySelector("[data-mapping-move]") as HTMLElement).click(); await settle(); });
+  const write = dom.calls.find((call) => call.method === "PUT")!.body as { overrides: Record<string, { config?: { engine: string }; variants?: Record<string, { engine: string }> }> };
+  const written = Object.entries(write.overrides).flatMap(([id, entry]) => [...("config" in entry ? [[id, entry.config!] as const] : []), ...Object.entries(entry.variants ?? {}).map(([variant, config]) => [`${id}:${variant}`, config] as const)]);
+  expect(written.map(([id]) => id).sort()).toEqual([...moving].sort());
+  expect(written.every(([, config]) => config.engine === "antigravity")).toBe(true);
+});
+
+test("with no engine signed in the table offers no move and says to connect one first", async () => {
+  routeRoles();
+  const out: EngineStatus = { connected: false, account: null };
+  const host = await mount({ claude: out, codex: out, antigravity: out });
+  expect(host.querySelector("[data-mapping-banner]")).toBeNull();
+  expect(host.textContent).toContain("Connect an engine first. The table shows the shipped defaults.");
+});
+
+test("with Claude and Codex signed in a row pointed at a signed-out Antigravity is offered back to its shipped engine, named alone", async () => {
+  builderEngine = "antigravity";
+  routeRoles();
+  const host = await mount({ claude: ready, codex: ready, antigravity: { connected: false, account: null } });
+  const banner = host.querySelector("[data-mapping-banner]")!;
+  expect(banner.querySelector("p")!.textContent).toBe("1 role runs on Antigravity, which is not connected. A stage on it will be refused at launch.");
+  const shippedEngine = catalog("claude").find((role) => role.id === "builder")!.config.engine;
+  expect(banner.querySelector("[data-mapping-move]")!.textContent).toBe(`Move them to ${shippedEngine === "codex" ? "Codex" : "Claude"}`);
+  await act(async () => { (banner.querySelector("[data-mapping-move]") as HTMLElement).click(); await settle(); });
+  /* Back on its shipped runtime is a reset of the row. */
+  expect(dom.calls.find((call) => call.method === "PUT")!.body).toEqual({ overrides: { builder: { config: null } } });
 });
