@@ -5,12 +5,9 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
 
-import type { BoardTask } from "@/lib/tasks/types";
-
 import type { RoleMemoryRule } from "@/lib/memory/roleTypes";
-
-
-
+import type { BoardTask } from "@/lib/tasks/types";
+import type { LogPage } from "../taskFeed";
 
 const original = process.env.LLV_STATE_DIR;
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "task-export-"));
@@ -327,7 +324,7 @@ test("a settled log skips worker jobs until the committed state changes", async 
   const filter = { self, projects: new Set([key]), skipPrefix: null };
   const pull = () => readLogPageInWorker(after, filter);
   const lastJob = () => taskPageWorkerDiagnostics().privacy.rows.at(-1)?.jobId;
-  const idle = { kind: "page", rows: [], cursor: after, more: false, withheld: [] };
+  const idle: LogPage = { kind: "page", rows: [], cursor: after, more: false, withheld: [] };
   // The first worker call can initialize eligibility bookkeeping.
   expect(await pull()).toEqual(idle);
   expect(await pull()).toEqual(idle);
