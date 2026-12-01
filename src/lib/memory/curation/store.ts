@@ -629,7 +629,12 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
     const source = mergeSurvivor(original, lookup);
     const replacement = mergeSurvivor(copy, lookup);
     if (!source || source.state === "archived" && source.reason !== "budget" && source.reason !== "task-specific"
-      || replacement?.state !== "active" || source.id === replacement.id) return [];
+      || !replacement || source.id === replacement.id) return [];
+    if (replacement.state === "archived") {
+      if (replacement.reason !== "budget" && replacement.reason !== "task-specific") return [];
+      const candidates = sweepCandidates[canonicalScope(replacement.scope)] ??= [];
+      if (!candidates.includes(replacement.id)) candidates.push(replacement.id);
+    }
     recoveryScopes.push(canonicalScope(source.scope), canonicalScope(replacement.scope));
     return [copy];
   }) : [];
