@@ -657,7 +657,7 @@ test("individual restore after restart reserves only the split child that inheri
   });
   const versions = children.map(id => leaveLessonForOperator({ project: formProject, conversationId: "fixture-operator" },
     { rewrite: { id, rule: "Compare the measurements before sorting.", why } }, at(9)).left[0].version!);
-  const curator = { by: "curator", at: at(6) };
+  const curator = { by: "curator" as const, at: at(6) };
   expect(versions.map(id => activeRule(id).wordingRevision)).toEqual([curator, undefined]);
   // Also exercise restore of a first snapshot saved before recovery was available.
   store.boundedPatch(1, tx => tx.put({ ...activeRule(versions[0]), wordingRevision: undefined }));
