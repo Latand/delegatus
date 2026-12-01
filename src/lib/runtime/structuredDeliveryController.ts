@@ -436,7 +436,7 @@ interface TerminalDeliveryOutcome {
  */
 function terminalDeliveryOutcome(
   registry: AgentRegistry,
-  result: { operationId: string; receipt: Pick<RuntimeOperationReceipt, "delivery" | "interruptedTurnId" | "primaryFailure"> & { status: RuntimeOperationReceipt["status"]; reason?: string | null; conversationId: string; presentationOperationId?: string } },
+  result: { operationId: string; receipt: Pick<RuntimeOperationReceipt, "delivery" | "interruptedTurnId" | "primaryFailure" | "deliveryUnverified"> & { status: RuntimeOperationReceipt["status"]; reason?: string | null; conversationId: string; presentationOperationId?: string } },
   /** The reservation this receipt is being read for. `conversationId` is the
       target it must agree with, and null where the caller came from the receipt
       rather than from a reservation — there the registry's own (conversation,
@@ -448,7 +448,7 @@ function terminalDeliveryOutcome(
      `uncertain` — the send was handed to the engine and never answered for —
      is the one whose disposition stops a later receipt from calling a resend
      safe (#1131). */
-  const verdict = journalVerdict(result.receipt.status, result.receipt.reason, result.receipt.primaryFailure);
+  const verdict = journalVerdict(result.receipt.status, result.receipt.reason, result.receipt.primaryFailure, result.receipt.deliveryUnverified);
   if (!verdict) return null;
   const receiptConversationId = result.receipt.conversationId;
   if (!receiptConversationId.startsWith("conversation_")) return null;
@@ -1481,7 +1481,7 @@ export async function bindStructuredDeliveryQueue(
             /* The journal receipt, not these details: it carries the route the
                delivering transition recorded, whichever executor began it. */
             status === "delivered" ? deliveryRouteOf(result.receipt) : null,
-            journalVerdict(result.receipt.status, result.receipt.reason, result.receipt.primaryFailure)?.primaryFailure,
+            journalVerdict(result.receipt.status, result.receipt.reason, result.receipt.primaryFailure, result.receipt.deliveryUnverified)?.primaryFailure,
           ),
         );
         if (!settled.acquired) throw new Error(REGISTRY_WRITER_BUSY);

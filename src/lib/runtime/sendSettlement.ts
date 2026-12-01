@@ -500,6 +500,7 @@ export function journalVerdict(
   status: RuntimeReceiptStatus | null,
   reason: string | null | undefined = null,
   primaryFailure?: RuntimeDeliveryFailure,
+  deliveryUnverified?: boolean,
 ): JournalVerdict | null {
   if (status === null) return null;
   if (DELIVERED_RECEIPT_STATUSES.has(status)) {
@@ -515,6 +516,9 @@ export function journalVerdict(
       || reason === SEND_UNRECORDED_REASON || reason === SEND_UNSETTLEABLE_REASON)) {
     return { state: "failed", disposition: "unverified",
       reason: reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION) ? SEND_UNVERIFIED_REASON : reason };
+  }
+  if (status === "failed" && deliveryUnverified && reason === "idle-continuation-cancelled") {
+    return { state: "failed", disposition: "unverified", reason: SEND_UNVERIFIED_REASON };
   }
   if (status === "failed" || status === "rejected") {
     const primary = normalizeRuntimeDeliveryFailure(primaryFailure)
@@ -547,7 +551,7 @@ export async function confirmJournalDelivery(client: RuntimeHostClient, operatio
   } catch {
     result = await client.operationStatus(operationId, { currentRetryLeaf: true });
   }
-  const verdict = journalVerdict(result?.receipt.status ?? null, result?.receipt.reason, result?.receipt.primaryFailure);
+  const verdict = journalVerdict(result?.receipt.status ?? null, result?.receipt.reason, result?.receipt.primaryFailure, result?.receipt.deliveryUnverified);
   return result && verdict && (verdict.state === "delivered" || result.receipt.reason === SEND_DISCARDED_REASON)
     ? { operationId: result.operationId, verdict, route: deliveryRouteOf(result.receipt) } : null;
 }
@@ -575,7 +579,7 @@ async function fenceOperation(
         await client.transitionOperation(operationId, "failed", { reason: SEND_UNVERIFIED_REASON });
       } catch (error) {
         const current = await client.operationStatus(operationId);
-        const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure);
+        const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure, current?.receipt.deliveryUnverified);
         if (verdict) return verdict;
         throw error;
       }
@@ -590,7 +594,7 @@ async function fenceOperation(
     // Acceptance can win between the read and the fence. Its actual outcome
     // must answer the operator before a stale read can call a resend safe.
     const current = await client.operationStatus(operationId, { currentRetryLeaf: true });
-    const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure);
+    const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure, current?.receipt.deliveryUnverified);
     if (verdict) return verdict;
     if (current && !pristineJournalAdmission(current.receipt)) {
       return fenceOperation(client, current.operationId, current.receipt);
@@ -1332,7 +1336,7 @@ async function settleSendReceipt(
   ports.assertActive?.();
   const receipt = journal.readable ? journal.value?.receipt ?? null : null;
   const status = receipt?.status ?? null;
-  const verdict = journalVerdict(status, receipt?.reason, receipt?.primaryFailure);
+  const verdict = journalVerdict(status, receipt?.reason, receipt?.primaryFailure, receipt?.deliveryUnverified);
   if (verdict) return settleProjection(registry, operationId, projected, verdict, "delivery-journal", deliveryRouteOf(receipt), ports.assertActive);
 
   const file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
@@ -1714,7 +1718,7 @@ async function projectCurrentSend(
   );
   if (!journal.readable) return journal;
   const receipt = journal.value?.receipt ?? null;
-  const verdict = journalVerdict(receipt?.status ?? null, receipt?.reason, receipt?.primaryFailure);
+  const verdict = journalVerdict(receipt?.status ?? null, receipt?.reason, receipt?.primaryFailure, receipt?.deliveryUnverified);
   if (!verdict) return { readable: true, value: { ...projected, evidence: "delivery-journal", ...routeFields(receipt) } };
   if (verdict.state === "delivered") {
     return { readable: true, value: { ...projected, state: "delivered", reason: null,

@@ -2390,7 +2390,7 @@ export class StructuredDeliveryQueue {
           ?? durableStatuses.get(effect.operationId)?.at);
       if (!host) {
         if (effect.kind === "send" && effect.onlyIfIdle) {
-          await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "idle-continuation-cancelled" });
+          await this.cancelIdleContinuation(effect.operationId, durable);
           continue;
         }
         if (heldForUpdate()) { updateHeld = true; this.noteWait(effect, "update-drain"); continue; }
@@ -2420,7 +2420,7 @@ export class StructuredDeliveryQueue {
       let health = state.value;
       if (health.status === "dead" || health.status === "unhosted") {
         if (effect.kind === "send" && effect.onlyIfIdle) {
-          await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "idle-continuation-cancelled" });
+          await this.cancelIdleContinuation(effect.operationId, durable);
           continue;
         }
         if (heldForUpdate()) { updateHeld = true; this.noteWait(effect, "update-drain"); continue; }
@@ -2524,7 +2524,7 @@ export class StructuredDeliveryQueue {
       const recordsRoute = host.steerFallback === "interrupt";
       const clearedRoute: RuntimeTransitionDetails = recordsRoute ? { delivery: null, interruptedTurnId: null } : {};
       if (effect.onlyIfIdle && (!health.idle)) {
-        await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "idle-continuation-cancelled" });
+        await this.cancelIdleContinuation(effect.operationId, durable);
         continue;
       }
       /* An operator's ordinary send to a host that reads input at a tool
@@ -2681,7 +2681,7 @@ export class StructuredDeliveryQueue {
           return true;
         }
         if (!current.value) {
-          await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "idle-continuation-cancelled" });
+          await this.cancelIdleContinuation(effect.operationId, claimed.value);
           continue;
         }
       }
@@ -3701,6 +3701,14 @@ export class StructuredDeliveryQueue {
    * before #862 rejects it; the operation must still settle rather than wedge
    * the conversation's queue behind a receipt no pass can ever clear.
    */
+  private async cancelIdleContinuation(operationId: string, receipt: StructuredOperationStatus | null) {
+    if (receipt?.deliveryUnverified || receipt?.reason === "delivery-auto-retry") {
+      await this.terminalizeUnverified(operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: idle-continuation-cancelled`);
+    } else {
+      await this.transitionUnlessSettled(operationId, "failed", { reason: "idle-continuation-cancelled" });
+    }
+  }
+
   private async terminalizeUnverified(operationId: string, reason: string, extra?: RuntimeTransitionDetails): Promise<void> {
     const details: RuntimeTransitionDetails = { ...extra, reason };
     try {

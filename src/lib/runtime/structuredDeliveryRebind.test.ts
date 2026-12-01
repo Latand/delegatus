@@ -193,7 +193,7 @@ function startBackgroundTask(transcript: string) {
     content: "<task-notification><task-id>background-work</task-id><status>completed</status></task-notification>" } }) + "\n");
 }
 
-test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "background-work", "background-at-write"] as const)(
+test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "background-work", "background-at-write", "lost-refusal-reply"] as const)(
   "the bound controller checks the admitted continuation at the native write (%s)", async change => {
     const { runtimeIdleFence } = await import("./contracts");
     const { hostControlFactsFromHealth } = await import("@/lib/agentState/control");
@@ -233,7 +233,9 @@ test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "ba
               turn: original.turn, writerClaim: original.writerClaim, idleBoundary: original.idleBoundary, idleSubject: original.idleSubject } });
           }
           authorize?.();
-          return write(row);
+          const receipt = await write(row);
+          if (change === "lost-refusal-reply") throw new Error("thread/read timed out");
+          return receipt;
         } });
       client.readSession = async request => journal.readSession(request);
       await bindStructuredDeliveryQueue([{ key, host: adapter }], { registry, client, recover: async () => null,
@@ -242,9 +244,41 @@ test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "ba
       const onlyIfIdle = runtimeIdleFence(original, original.writerClaim!);
       expect(onlyIfIdle.witness).toBeDefined();
       const id = "conditional-send";
+      let lostReply = false;
+      if (change === "lost-refusal-reply") {
+        const held = registry.holdDelivery(conversationId as `conversation_${string}`, "continue", id, "text", [], null,
+          { operationId: id, kind: "send", policy: "queue", onlyIfIdle });
+        registry.beginDeliveryAttempt(held.id, held.generationId!);
+        const transition = client.transitionOperation.bind(client);
+        client.transitionOperation = async (...args) => {
+          const result = await transition(...args);
+          if (result.receipt.status === "queued" && result.receipt.deliveryUnverified) {
+            Object.assign(health, { status: "active", activeTurnRef: "active-turn" });
+          }
+          if (args[0] === id && ["uncertain", "failed"].includes(result.receipt.status) && !lostReply) {
+            lostReply = true;
+            throw new Error("lost terminal reply");
+          }
+          return result;
+        };
+      }
       expect(journal.executeOperation({ kind: "send", conversationId, operationId: id, idempotencyKey: id,
         text: "continue", turnId: null, policy: "queue", onlyIfIdle }).receipt.status).toBe("queued");
       await kickStructuredDeliveryQueue(true, conversationId);
+      if (change === "lost-refusal-reply") {
+        await kickStructuredDeliveryQueue(true, conversationId);
+        const { settleEchoedSend, sendReceiptFor } = await import("./sendSettlement");
+        await settles(() => sendReceiptFor(registry.deliverySnapshotForOperation(id), id)?.state === "failed");
+        expect(lostReply).toBe(true);
+        expect(sendReceiptFor(registry.deliverySnapshotForOperation(id), id)?.duplicateRisk).toBe(true);
+        expect(journal.operationResult(id)?.receipt.status).toBe("uncertain");
+        const wire = await encodeCodexStructuredUserText("continue", undefined, null, { kind: "operator" }, deliveryDedupToken(id));
+        fs.writeFileSync(entry.artifactPath, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: wire } }) + "\n");
+        expect(await settleEchoedSend(id, { registry, client, delaysMs: [0] })).toMatchObject({ operationId: id, state: "delivered" });
+        expect(journal.operationResult(id)?.receipt.status).toBe("delivered");
+        expect(host.ledger.writes.map(row => row.id)).toEqual([id]);
+        return;
+      }
       if (complete) {
         expect(attempts).toBe(change === "background-at-write" ? 1 : 0);
         expect(host.ledger.writes).toEqual([]);

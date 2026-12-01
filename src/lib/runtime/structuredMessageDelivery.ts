@@ -2287,7 +2287,7 @@ export async function enqueueStructuredMessage(
            and the drain or the sweep projects the journal's receipt. */
         const settledId = claimedReservationId;
         const { journalVerdict } = await import("./sendSettlement");
-        const verdict = journalVerdict(receipt.status, receipt.reason, receipt.primaryFailure);
+        const verdict = journalVerdict(receipt.status, receipt.reason, receipt.primaryFailure, receipt.deliveryUnverified);
         await registry.deliveryWrite({ label: "delivery.settle", operationId: result.operationId },
           () => registry.recordDeliveryOutcome(settledId, "failed", receipt.reason ?? "structured host delivery failed",
             verdict?.disposition, null, verdict?.primaryFailure));
