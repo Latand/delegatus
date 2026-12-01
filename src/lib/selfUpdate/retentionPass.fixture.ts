@@ -9,6 +9,14 @@ if (["malformed", "invalid-report"].includes(process.argv[3]!)) {
     : JSON.stringify({ kind: "report", report: { kept: [], errors: [] } }) + "\n"));
   await new Promise(() => {});
 }
+/* The pass is admitted on the machine's memory, which the test controls: healthy
+   until `pressured` appears in the fixture directory. */
+const read = fs.readFileSync;
+(fs as { readFileSync: unknown }).readFileSync = (file: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+  if (file === "/proc/meminfo") return `MemTotal: 32768000 kB\nMemAvailable: ${fs.existsSync(path.join(directory, "pressured")) ? 1024000 : 16384000} kB\n`;
+  if (file === "/proc/pressure/memory") return "some avg10=0.00\nfull avg10=0.00\n";
+  return (read as (...input: unknown[]) => unknown)(file, ...args);
+};
 const proc = path.join(directory, "proc");
 fs.mkdirSync(path.join(proc, "self/ns"), { recursive: true });
 if (!fs.lstatSync(path.join(proc, "self/ns/mnt"), { throwIfNoEntry: false })) fs.symlinkSync("mnt:[fixture]", path.join(proc, "self/ns/mnt"));

@@ -8,7 +8,7 @@ import {
   type OperatorSettings,
 } from "@/lib/operator/settings";
 import { forgeCommitAccountStatus, resolveForgeCommitAccount, type CommitAccountStatus } from "@/lib/git/forgeCommitAccount";
-import { diskCleanerEnvironment } from "@/lib/cleaner/mode";
+import { diskCleanerEnvironment, diskCleanerMode, type DiskCleanerOverride } from "@/lib/cleaner/mode";
 import { clearBackoff } from "@/lib/maintenance/passLedger";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
@@ -21,8 +21,10 @@ const headers = { "Cache-Control": "no-store" };
 export interface OperatorSettingsResponse extends OperatorSettings {
   ok: true;
   commitAccount: CommitAccountStatus;
+  /** What the disk cleaner does now: the switch, lowered by the environment. */
+  diskCleanerMode: "on" | "dry-run" | "off";
   /** What the service environment forces on the disk cleaner, over the switch. */
-  diskCleanerEnvironment: "off" | "dry-run" | null;
+  diskCleanerEnvironment: DiskCleanerOverride | null;
 }
 
 export async function GET(request: Request): Promise<NextResponse> {
@@ -33,7 +35,8 @@ export async function GET(request: Request): Promise<NextResponse> {
 }
 
 function response(settings: OperatorSettings): OperatorSettingsResponse {
-  return { ok: true, ...settings, commitAccount: forgeCommitAccountStatus(), diskCleanerEnvironment: diskCleanerEnvironment(process.env) };
+  return { ok: true, ...settings, commitAccount: forgeCommitAccountStatus(), diskCleanerEnvironment: diskCleanerEnvironment(process.env),
+    diskCleanerMode: diskCleanerMode(process.env, settings.diskCleaner?.value !== false) ?? "off" };
 }
 
 /** The client's write: the toggle sends `{ locale, source: "chosen" }`, a

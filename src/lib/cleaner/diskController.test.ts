@@ -364,9 +364,8 @@ test("a pass that cannot read owners walks nothing and waits 1 h, then 4 h, acro
     expect(first.calls).toEqual(["owners"]);
     expect(first.pass.finished).toMatchObject({ ownersUnreadable: true, incomplete: true, errors: 1 });
     expect(first.ledger).toMatchObject({ failures: 1, notBefore: NOW + HOUR, last: { outcome: "owners-unreadable", removed: 0, errors: 1 } });
-    // The ordinary 15-minute cooldown, a new episode and growing pressure all wait.
-    for (const [at, episode] of [[NOW + 16 * 60_000, "fixture"], [NOW + 30 * 60_000, "second-episode"], [NOW + HOUR - 1, "fixture"]] as const)
-      expect((await run(failingBeat("warning", episode), at)).calls).toEqual([]);
+    // The ordinary 15-minute cooldown and unchanged pressure wait.
+    for (const at of [NOW + 16 * 60_000, NOW + HOUR - 1]) expect((await run(failingBeat(), at)).calls).toEqual([]);
     const second = await run(failingBeat(), NOW + HOUR);
     expect(second.calls).toEqual(["owners"]);
     expect(second.ledger).toMatchObject({ failures: 2, notBefore: NOW + HOUR + 4 * HOUR });
@@ -378,6 +377,109 @@ test("a pass that cannot read owners walks nothing and waits 1 h, then 4 h, acro
     expect((await run(failingBeat("critical"), NOW + 3 * HOUR)).calls).toEqual([]);
     expect((await run(failingBeat("warning"), NOW + 4 * HOUR)).calls).toEqual([]);
     expect((await run(failingBeat("critical"), NOW + 5 * HOUR)).calls).toEqual([]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+/** A failing owners check on one volume of `free` bytes, in `episode`. */
+const pressuredBeat = (free: number, level: "warning" | "critical", episode = "fixture") => `
+  const volume = { volume: "fixture", roles: ["temp"], freeBytes: ${free}, totalBytes: 100 * 1024 ** 3, level: "${level}" };
+  await reconcileAutomaticDiskCleaner({ ...pressure(), episode: "${episode}", volumes: [volume], criticalBytes: 2 * 1024 ** 3 },
+    ports({ measure: () => [{ volume: "fixture", roles: ["temp"], freeBytes: ${free} }],
+      sweep: async request => { calls.push(request.class); return { ...empty, errors: 1, ownersUnreadable: true }; } }));
+  output({});`;
+const GiB = 1024 ** 3, MINUTE = 60_000;
+
+test("a critical volume that keeps losing space ends the wait, one halving at a time, across restarts", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-deteriorating-");
+  const calls = async (free: number, at: number) => (await run(pressuredBeat(free, "critical"), at)).calls.length;
+  try {
+    expect(await calls(1.75 * GiB, NOW)).toBe(1);
+    // Stable and slowly falling space wait out the hour, restart after restart.
+    expect(await calls(1.75 * GiB, NOW + 20 * MINUTE)).toBe(0);
+    expect(await calls(1.3 * GiB, NOW + 25 * MINUTE)).toBe(0);
+    // Half of what the failed pass left, past the spacing: one more pass.
+    expect(await calls(0.8 * GiB, NOW + 30 * MINUTE)).toBe(1);
+    // The new baseline is 0.8 GiB: a further halving waits for the spacing.
+    expect(await calls(0.1 * GiB, NOW + 31 * MINUTE)).toBe(0);
+    expect(await calls(0.5 * GiB, NOW + 50 * MINUTE)).toBe(0);
+    const again = await run(pressuredBeat(0.1 * GiB, "critical"), NOW + 51 * MINUTE);
+    expect(again.calls).toEqual(["owners"]);
+    expect(again.ledger).toMatchObject({ failures: 3, disk: { volumes: [{ volume: "fixture", critical: true, freeBytes: 0.1 * GiB }] } });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("a recovery followed by a fresh pressure episode ends the wait once", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-fresh-episode-");
+  const calls = async (episode: string, at: number) => (await run(pressuredBeat(60 * GiB, "warning", episode), at)).calls.length;
+  try {
+    expect(await calls("first", NOW)).toBe(1);
+    expect(await calls("first", NOW + 30 * MINUTE)).toBe(0);
+    // The disk recovered and ran low again: a new episode, after the spacing.
+    expect(await calls("second", NOW + 40 * MINUTE)).toBe(1);
+    expect(await calls("second", NOW + 90 * MINUTE)).toBe(0);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test("evidence that stays backlogged or fails still leaves scratch its turn", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-evidence-backlog-");
+  try {
+    for (const [index, evidence] of [`return { ...empty, more: true };`, `throw new Error("evidence store busy");`].entries()) {
+      const pass = await run(`await reconcileAutomaticDiskCleaner(pressure("warning", "episode-${index}"), ports({ sweep: async request => {
+        calls.push(request.class);
+        if (request.class === "evidence") { ${evidence} }
+        return empty;
+      } })); output({});`, NOW + index * 24 * HOUR);
+      expect(pass.calls.filter((name: string) => name === "evidence")).toHaveLength(index ? 1 : 16);
+      expect(pass.calls.at(-1)).toBe("attempt-temp");
+      expect(pass.pass.finished).toMatchObject({ incomplete: true });
+    }
+    // Unreadable owners still stop the pass before any further walk.
+    const stopped = await run(`await reconcileAutomaticDiskCleaner(pressure("critical", "stopped"), ports({ sweep: async request => {
+      calls.push(request.class);
+      return request.class === "evidence" ? { ...empty, errors: 1, more: true, ownersUnreadable: true } : empty;
+    } })); output({});`, NOW + 72 * HOUR);
+    expect(stopped.calls).toEqual(["owners", "releases", "evidence"]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 60_000);
+
+test.each(["busy", "memory"])("a release phase deferred as %s resumes at releases, with no error and nothing walked past it", async reason => {
+  const { root, run } = restartedViewer("disk-cleaner-release-deferral-");
+  const beat = (releases: string) => `const { SweepWalkDeferred } = await import("./src/lib/pipelines/sweepWalkAdmission");
+    await reconcileAutomaticDiskCleaner(pressure(), ports({ releases: async () => { calls.push("releases"); ${releases} } })); output({});`;
+  try {
+    const held = await run(beat(`throw new SweepWalkDeferred("${reason}");`), NOW);
+    expect(held.calls).toEqual(["owners", "releases"]);
+    expect(held.pass).toMatchObject({ phase: "releases", errors: 0, deferredAt: NOW });
+    expect(held.pass.finished).toBeUndefined();
+    expect(held.ledger).toMatchObject({ failures: 0, notBefore: null });
+    const resumed = await run(beat("return { kept: [], errors: 0 };"), NOW + 30_001);
+    expect(resumed.calls).toEqual(["releases", "evidence", "attempt-temp"]);
+    expect(resumed.pass).toMatchObject({ id: held.pass.id, finished: { errors: 0, incomplete: false } });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("a capped pass hands its scratch page on, so a later page is evaluated", async () => {
+  const { root, run } = restartedViewer("disk-cleaner-cursor-");
+  // Three pages of retained rows spend the time cap; the fourth holds an eligible root.
+  const beat = `await reconcileAutomaticDiskCleaner(pressure(), ports({ sweep: async request => {
+    if (request.class !== "attempt-temp") return empty;
+    calls.push(request.after);
+    const page = { "": 1, "page-1": 2, "page-2": 3, "page-3": 4 }[request.after];
+    if (page === 4) return { ...empty, walkMs: 1000 };
+    return { kept: [{ path: "/fixture/retained-" + page, bytes: 1, reason: "retained" }], errors: 1, next: "page-" + page, more: true, walkMs: 7 * 60_000 };
+  } })); output({});`;
+  const pages = (calls: string[]) => calls.filter(name => name !== "releases");
+  try {
+    const first = await run(beat, NOW);
+    expect(pages(first.calls)).toEqual(["", "page-1", "page-2"]);
+    expect(first.pass.finished).toMatchObject({ incomplete: true });
+    expect(first.ledger.last).toMatchObject({ outcome: "time-cap", removed: 0 });
+    // The next pass, after its back-off, starts where the capped one stopped.
+    const second = await run(beat, NOW + HOUR);
+    expect(pages(second.calls)).toEqual(["page-3"]);
+    expect(second.pass.finished).toMatchObject({ incomplete: false });
+    // A finished walk starts the following pass from the top.
+    expect(pages((await run(beat, NOW + 25 * HOUR)).calls)[0]).toBe("");
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }, 60_000);
 

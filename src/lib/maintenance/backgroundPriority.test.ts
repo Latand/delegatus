@@ -1,46 +1,120 @@
 import { expect, test } from "bun:test";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Writable } from "node:stream";
 
-import { BACKGROUND_NICE, backgroundCommand, MAINTENANCE_SLICE, probeMaintenanceScope } from "./backgroundPriority";
+import { BACKGROUND_NICE, backgroundCommand, MAINTENANCE_SLICE, MAINTENANCE_UNIT_PREFIX } from "./backgroundPriority";
 
 const everything = () => true;
 
 test("a Linux launch is niced and put at the lowest best-effort IO level", () => {
-  expect(backgroundCommand("/runtime/bun", ["worker.ts"], { platform: "linux", exists: everything, scope: null })).toEqual({
+  expect(backgroundCommand("/runtime/bun", ["worker.ts"], { platform: "linux", exists: everything, placement: "off" })).toEqual({
     command: "/usr/bin/ionice",
     args: ["-t", "-c", "2", "-n", "7", "/usr/bin/nice", "-n", String(BACKGROUND_NICE), "/runtime/bun", "worker.ts"],
   });
-  expect(backgroundCommand("/runtime/bun", ["worker.ts"], { platform: "linux", exists: () => false, scope: null }))
+  expect(backgroundCommand("/runtime/bun", ["worker.ts"], { platform: "linux", exists: () => false, placement: "off" }))
     .toEqual({ command: "/runtime/bun", args: ["worker.ts"] });
 });
 
-test("with a user manager the launch also leaves the Viewer's cgroup for the low-weight maintenance slice", () => {
-  const { command, args } = backgroundCommand("/runtime/bun", ["worker.ts"], { platform: "linux", exists: everything, scope: { systemdVersion: 255 } });
-  expect(command).toBe("systemd-run");
-  expect(args).toEqual(expect.arrayContaining(["--user", "--scope", `--slice=${MAINTENANCE_SLICE}`, "-p", "CPUWeight=10", "IOWeight=10"]));
-  expect(args.slice(args.indexOf("--") + 1)).toEqual(
-    ["/usr/bin/ionice", "-t", "-c", "2", "-n", "7", "/usr/bin/nice", "-n", "10", "/runtime/bun", "worker.ts"]);
+test("a production Linux launch first places its own process, then runs niced under the given limit", () => {
+  const { command, args } = backgroundCommand("/runtime/bun", ["worker.ts"], { platform: "linux", exists: file => file !== "/.dockerenv",
+    env: {}, cgroup: () => "0::/system.slice/delegatus.service\n", memoryMaxBytes: 512 * 1024 ** 2 });
+  expect(command).toBe("/bin/sh");
+  expect(args[0]).toBe("-c");
+  expect(args.slice(2, 4)).toEqual(["delegatus-maintenance", "host"]);
+  expect(args[4]).toStartWith(MAINTENANCE_UNIT_PREFIX);
+  expect(args[5]).toBe(String(512 * 1024 ** 2));
+  expect(args.slice(7)).toEqual(["/usr/bin/ionice", "-t", "-c", "2", "-n", "7", "/usr/bin/nice", "-n", "10", "/runtime/bun", "worker.ts"]);
+  expect(MAINTENANCE_SLICE).not.toContain("-");
+});
+
+test("the placement follows the install: a container enters its host, and opted-out, nested and test launches stay", () => {
+  const mode = (env: Record<string, string>, container: boolean, cgroup = "0::/x\n") => {
+    const launch = backgroundCommand("bun", [], { platform: "linux", exists: file => file !== "/.dockerenv" || container, env, cgroup: () => cgroup });
+    return launch.command === "/bin/sh" ? launch.args[3] : "unplaced";
+  };
+  expect(mode({}, false)).toBe("host");
+  expect(mode({ LLV_DOCKER_NSENTER_SHIMS: "1" }, true)).toBe("container");
+  // A container without the host shims keeps its own cgroup.
+  expect(mode({}, true)).toBe("unplaced");
+  expect(mode({ DELEGATUS_AGENT_CPU: "off" }, false)).toBe("unplaced");
+  expect(mode({ NODE_ENV: "test" }, false)).toBe("unplaced");
+  // What a placed helper starts is born in its scope.
+  expect(mode({}, false, `0::/user.slice/${MAINTENANCE_UNIT_PREFIX}abc.scope\n`)).toBe("unplaced");
 });
 
 test("macOS is niced and Windows keeps its command", () => {
-  expect(backgroundCommand("bun", ["w.js"], { platform: "darwin", exists: everything, scope: { systemdVersion: 255 } }))
+  expect(backgroundCommand("bun", ["w.js"], { platform: "darwin", exists: everything }))
     .toEqual({ command: "/usr/bin/nice", args: ["-n", "10", "bun", "w.js"] });
   expect(backgroundCommand("bun.exe", ["w.js"], { platform: "win32", exists: everything })).toEqual({ command: "bun.exe", args: ["w.js"] });
 });
 
-test("the scope is offered only where the user manager starts one", async () => {
-  const calls: string[][] = [];
-  const runner = async (command: string, args: string[]) => { calls.push([command, ...args]); return "systemd 255 (255.1)\n"; };
-  expect(await probeMaintenanceScope({}, { platform: "linux", container: false, runner })).toEqual({ systemdVersion: 255 });
-  expect(calls[1]).toEqual(expect.arrayContaining(["systemd-run", `--slice=${MAINTENANCE_SLICE}`, "/bin/true"]));
-  expect(await probeMaintenanceScope({}, { platform: "linux", container: true, runner })).toBeNull();
-  expect(await probeMaintenanceScope({}, { platform: "darwin", container: false, runner })).toBeNull();
-  expect(await probeMaintenanceScope({ DELEGATUS_AGENT_CPU: "off" }, { platform: "linux", container: false, runner })).toBeNull();
-  expect(await probeMaintenanceScope({}, { platform: "linux", container: false,
-    runner: async (_command, args) => { if (args.includes("--version")) return "systemd 255"; throw new Error("no user manager"); } })).toBeNull();
+test.skipIf(process.platform !== "linux")("a placement the manager refuses still runs the command with its input and lease intact", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-placement-"));
+  const bin = path.join(root, "bin"); fs.mkdirSync(bin);
+  // A manager that answers nothing but an error.
+  fs.writeFileSync(path.join(bin, "busctl"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  try {
+    const { command, args } = backgroundCommand("/bin/sh", ["-c", "cat; cat <&3"], { placement: "host" });
+    const run = spawn(command, args, { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+    run.stdin!.end("lease;"); (run.stdio[3] as Writable).end("input");
+    let out = "", err = "";
+    run.stdout!.on("data", chunk => { out += chunk; }); run.stderr!.on("data", chunk => { err += chunk; });
+    expect(await new Promise<number | null>(resolve => run.once("close", resolve))).toBe(0);
+    expect(out).toBe("lease;input");
+    expect(err).toContain("no systemd scope for this launch");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+/* The kernel's own answer, on a machine whose user manager places processes. */
+const manager = process.platform === "linux" && (() => {
+  const probe = backgroundCommand("/bin/sh", ["-c", "cat /proc/self/cgroup"], { placement: "host" });
+  const run = spawnSync(probe.command, probe.args, { encoding: "utf8", timeout: 20_000 });
+  return run.status === 0 && run.stdout.includes(MAINTENANCE_UNIT_PREFIX);
+})();
+
+/** The cgroup files of the scope the calling process runs in. */
+const SCOPE_REPORT = `
+  const fs = require("node:fs"), os = require("node:os");
+  const group = fs.readFileSync("/proc/self/cgroup", "utf8").trim().slice(3);
+  const read = file => fs.readFileSync("/sys/fs/cgroup" + file, "utf8").trim();
+  const slice = group.slice(0, group.lastIndexOf("/"));
+  const own = process.argv[1] ?? "";
+  console.log(JSON.stringify({ group, nice: os.getPriority(), sliceWeight: read(slice + "/cpu.weight"),
+    memoryMax: read(group + "/memory.max"), swapMax: read(group + "/memory.swap.max"), own }));`;
+
+async function placed(script: string, memoryMaxBytes: number) {
+  const { command, args } = backgroundCommand(process.execPath, ["-e", script], { placement: "host", memoryMaxBytes });
+  const run = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe" });
+  const [out, err, code] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
+  return { out: out.trim(), err, code, signal: run.signalCode };
+}
+
+test.skipIf(!manager)("the kernel holds the placed process outside the caller's cgroup, at the slice's weight and the memory limit", async () => {
+  const { out, err, code } = await placed(SCOPE_REPORT, 384 * 1024 ** 2);
+  expect(code, err).toBe(0);
+  const report = JSON.parse(out);
+  expect(report.group).toContain(`/${MAINTENANCE_SLICE}/${MAINTENANCE_UNIT_PREFIX}`);
+  expect(fs.readFileSync("/proc/self/cgroup", "utf8")).not.toContain(MAINTENANCE_SLICE);
+  expect(report).toMatchObject({ sliceWeight: "10", memoryMax: String(384 * 1024 ** 2), swapMax: "0", nice: 10 });
+}, 30_000);
+
+/* Allocates far past the limit at once and frees it: nothing a sampler reads. */
+const BURST = `Buffer.alloc(600 * 1024 * 1024, 1); console.log("burst survived");`;
+
+test.skipIf(!manager)("the kernel ends a burst above the limit, in the process and in a descendant", async () => {
+  const own = await placed(BURST, 200 * 1024 ** 2);
+  expect(own.signal).toBe("SIGKILL");
+  expect(own.out).toBe("");
+  const descendant = await placed(`
+    const { spawnSync } = require("node:child_process");
+    const child = spawnSync(process.execPath, ["-e", ${JSON.stringify(BURST)}], { encoding: "utf8" });
+    console.log(JSON.stringify({ signal: child.signal, out: child.stdout }));`, 200 * 1024 ** 2);
+  expect(descendant.code, descendant.err).toBe(0);
+  expect(JSON.parse(descendant.out)).toEqual({ signal: "SIGKILL", out: "" });
+}, 60_000);
 
 test.skipIf(process.platform !== "linux" || !fs.existsSync("/usr/bin/ionice") || os.getPriority() > 9)(
   "the kernel runs the wrapped process and its child below the caller's priority", async () => {
@@ -53,7 +127,7 @@ test.skipIf(process.platform !== "linux" || !fs.existsSync("/usr/bin/ionice") ||
       console.log(JSON.stringify({ nice: os.getPriority(), child }));
     `);
     try {
-      const { command, args } = backgroundCommand(process.execPath, [script], { scope: null });
+      const { command, args } = backgroundCommand(process.execPath, [script], { placement: "off" });
       const run = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe" });
       const [out, err, code] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
       expect(code, err).toBe(0);

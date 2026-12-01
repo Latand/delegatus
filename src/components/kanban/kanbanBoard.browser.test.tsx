@@ -51846,6 +51846,8 @@ describe("background maintenance in the System panel and Settings", () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "background-maintenance");
     fs.mkdirSync(out, { recursive: true });
     let enabled = true;
+    /** What the service environment forces over the switch, as the route reports it. */
+    let override: { mode: "off" | "dry-run"; variable: "LLV_CLEANER" | "LLV_TEMP_SWEEP" } | null = null;
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "background-bundle-")), undefined, {
       "/api/resources": () => Response.json({ system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3,
         swapUsed: 1024 ** 3, loadAverage: 5.8, cpuCores: 16, capturedAt: ago(0) }, sessions: [], background: background() }),
@@ -51853,7 +51855,8 @@ describe("background maintenance in the System panel and Settings", () => {
         // The app also writes its language and time zone here.
         if (request.method === "PUT") enabled = (await request.json() as { diskCleaner?: boolean }).diskCleaner ?? enabled;
         return Response.json({ ok: true, locale: null, timeZone: null, commitAttribution: null, commitAccount: { state: "unresolved" },
-          diskCleaner: { value: enabled, changedAt: ago(0) }, diskCleanerEnvironment: null });
+          diskCleaner: { value: enabled, changedAt: ago(0) }, diskCleanerEnvironment: override,
+          diskCleanerMode: !enabled || override?.mode === "off" ? "off" : override?.mode ?? "on" });
       },
     });
     const browser = await chromium.launch(LAUNCH);
@@ -51909,6 +51912,31 @@ describe("background maintenance in the System panel and Settings", () => {
           expect(settings.pageErrors).toEqual([]);
           readings.push({ lang, theme, viewport, switchBox: target });
         } finally { await settings.context.close(); }
+        // A service environment that forces the cleaner: the row names the
+        // variable, and an "off" override locks the switch.
+        for (const forced of [{ mode: "off", variable: "LLV_TEMP_SWEEP" }, { mode: "dry-run", variable: "LLV_TEMP_SWEEP" }] as const) {
+          enabled = true; override = forced;
+          const view = await openFixture(browser, `${server.base}?scenario=memory-settings&header=1&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
+          try {
+            await view.page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
+            await view.page.locator(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]").click();
+            if (phone) await view.page.locator('[data-mobile2-menu-row="general"]').click();
+            const row = view.page.locator(`[data-disk-cleaner-setting][data-disk-cleaner-mode="${forced.mode}"]`);
+            await row.waitFor();
+            await row.scrollIntoViewIfNeeded();
+            const toggle = row.getByRole("switch", { name: translate(lang, "settings.general.cleaner"), exact: true });
+            const locked = forced.mode === "off";
+            if (await toggle.isDisabled() !== locked) failures.push(`${name}-${forced.mode}: switch disabled should be ${locked}`);
+            if (await toggle.getAttribute("aria-checked") !== String(!locked)) failures.push(`${name}-${forced.mode}: switch shows the wrong state`);
+            const hint = translate(lang, locked ? "settings.general.cleanerForced" : "settings.general.cleanerDryRun", { variable: forced.variable });
+            if (!(await row.innerText()).replace(/\s+/g, " ").includes(hint)) failures.push(`${name}-${forced.mode}: row misses "${hint}"`);
+            const rowBox = (await row.boundingBox())!;
+            if (rowBox.x < 0 || rowBox.x + rowBox.width > viewport.width) failures.push(`${name}-${forced.mode}: settings row leaves the viewport`);
+            failures.push(...(await overflowing(row)).map(item => `${name}-${forced.mode}: ${item}`));
+            await view.page.screenshot({ path: path.join(out, `${name}-settings-forced-${forced.mode}.png`) });
+            expect(view.pageErrors).toEqual([]);
+          } finally { await view.context.close(); override = null; }
+        }
       }
     } finally { await browser.close(); server.stop(); }
     fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");

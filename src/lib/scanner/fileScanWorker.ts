@@ -6,7 +6,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { deadlineSignal, systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { endLeasedHelper, leasedHelperInput, spawnLeasedHelper } from "@/lib/helperLease";
-import { backgroundCommand, lowerSpawnedPriority } from "@/lib/maintenance/backgroundPriority";
+import { endedByKernel } from "@/lib/maintenance/backgroundPriority";
 import { FILE_SCAN_RSS_CAP_BYTES } from "@/lib/maintenance/limits";
 import { recordPass, type PassOutcome } from "@/lib/maintenance/passLedger";
 import { watchProcessMemory } from "@/lib/maintenance/processUsage";
@@ -175,20 +175,18 @@ function collectFileScanAttempt(
      Next process ahead of their CPU and disk demand on a busy operator host.
      Explicit test/runtime launch seams retain their exact command. */
   const production = runtime.launch === undefined;
-  const command = production ? backgroundCommand(launch.executable, [launch.workerPath], { env: runtime.env ?? process.env })
-    : { command: launch.executable, args: [launch.workerPath] };
   /* Under a lease: the scan ends with this Viewer however it exits, and the
      deadline below ends the worker's whole group (src/lib/helperLease.ts). */
   const child = spawnLeasedHelper("file-scanner", {
-    command: command.command,
-    args: command.args,
+    command: launch.executable,
+    args: [launch.workerPath],
     cwd: runtime.cwd ?? process.cwd(),
     env: {
       ...withoutUnsupportedApiCredentials(runtime.env ?? process.env),
       LLV_FILE_SCANNER_WORKER: "1",
     },
-  }, undefined, { input: true, stdout: "pipe", stderr: "pipe", followRelease: false });
-  if (production) lowerSpawnedPriority(child);
+  }, undefined, { input: true, stdout: "pipe", stderr: "pipe", followRelease: false,
+    ...(production ? { background: { memoryCapBytes: runtime.memory?.capBytes ?? FILE_SCAN_RSS_CAP_BYTES } } : {}) });
   trackBackgroundWorker("file-scan", child).job("file-scan");
   const startedAt = Date.now();
   let overMemory = false;
@@ -318,6 +316,7 @@ function collectFileScanAttempt(
         finish(terminationError);
         return;
       }
+      overMemory ||= endedByKernel(code, signal);
       if (code !== 0 || !completed) {
         const detail = stderr.trim() || inputError?.message || "";
         // Retry only a bootstrap refusal before any resource was published.

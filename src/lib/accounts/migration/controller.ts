@@ -24,7 +24,7 @@ import { pathForPanePid, reconcileTasks } from "@/lib/tasks/reconcile";
 import { loadTasksForList, mutateTasks } from "@/lib/tasks/store";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { spawnViewerResidentWorker } from "@/lib/viewerWorkerLifecycle";
-import { backgroundCommand, lowerSpawnedPriority } from "@/lib/maintenance/backgroundPriority";
+import { backgroundCommand, endedByKernel, lowerSpawnedPriority, MAINTENANCE_SCOPE_ALLOWANCE_BYTES } from "@/lib/maintenance/backgroundPriority";
 import { MIGRATION_RSS_CAP_BYTES } from "@/lib/maintenance/limits";
 import { recordPass, type PassOutcome } from "@/lib/maintenance/passLedger";
 import { processTreeUsage, watchProcessMemory } from "@/lib/maintenance/processUsage";
@@ -509,7 +509,8 @@ function inventoryWorkerLaunch(cwd = process.cwd()): { executable: string; worke
 function startInventoryControllerWorker(): void {
   if (globalController.__llvAccountMigrationInventoryWorker) return;
   const launch = inventoryWorkerLaunch();
-  const command = backgroundCommand(launch.executable, [launch.workerPath]);
+  const command = backgroundCommand(launch.executable, [launch.workerPath],
+    { memoryMaxBytes: MIGRATION_RSS_CAP_BYTES + MAINTENANCE_SCOPE_ALLOWANCE_BYTES });
   const child = spawnViewerResidentWorker(command.command, command.args, {
     cwd: process.cwd(),
     env: {
@@ -521,10 +522,15 @@ function startInventoryControllerWorker(): void {
   trackBackgroundWorker("account-migrations", child);
   globalController.__llvAccountMigrationInventoryWorker = child;
   let restartMs = INVENTORY_WORKER_RESTART_MS;
-  const memory = child.pid === undefined ? undefined : watchProcessMemory(child.pid, MIGRATION_RSS_CAP_BYTES, rss => {
-    console.error("[account migration controller] inventory worker exceeded its memory cap", { rssMiB: Math.round(rss / 1024 ** 2) });
+  let overMemory = false;
+  const capped = (detail: Record<string, unknown>) => {
+    overMemory = true;
+    console.error("[account migration controller] inventory worker exceeded its memory cap", detail);
     restartMs = INVENTORY_MEMORY_RESTART_MS;
     recordInventoryPass("memory-cap");
+  };
+  const memory = child.pid === undefined ? undefined : watchProcessMemory(child.pid, MIGRATION_RSS_CAP_BYTES, rss => {
+    capped({ rssMiB: Math.round(rss / 1024 ** 2) });
     child.kill("SIGKILL");
   }, { sample: async pid => (await processTreeUsage(pid))?.rssBytes ?? null });
   child.once("error", (error) => {
@@ -532,6 +538,7 @@ function startInventoryControllerWorker(): void {
   });
   child.once("exit", (code, signal) => {
     memory?.stop();
+    if (!overMemory && endedByKernel(code, signal)) capped({ code, signal });
     if (globalController.__llvAccountMigrationInventoryWorker === child) {
       globalController.__llvAccountMigrationInventoryWorker = undefined;
     }

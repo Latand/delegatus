@@ -13,7 +13,14 @@ const originalFetch = globalThis.fetch;
 let root: Root | undefined;
 afterEach(async () => { if (root) await act(async () => root!.unmount()); root = undefined; document.body.innerHTML = ""; globalThis.fetch = originalFetch; setLocale("en"); });
 
-function serve(state: { value: boolean | null; environment?: "off" | "dry-run" | null }) {
+type Override = { mode: "off" | "dry-run"; variable: "LLV_CLEANER" | "LLV_TEMP_SWEEP" };
+const answer = (value: boolean | null, override: Override | null) => ({
+  diskCleaner: value === null ? null : { value, changedAt: "2026-11-30T14:00:00Z" },
+  diskCleanerEnvironment: override,
+  diskCleanerMode: override?.mode === "off" || value === false ? "off" : override?.mode ?? "on",
+});
+
+function serve(state: { value: boolean | null; environment?: Override | null }) {
   const writes: unknown[] = [];
   const server = { refuse: false, writes };
   globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
@@ -23,8 +30,7 @@ function serve(state: { value: boolean | null; environment?: "off" | "dry-run" |
       if (server.refuse) return Response.json({}, { status: 500 });
       state.value = JSON.parse(String(init.body)).diskCleaner;
     }
-    return Response.json({ diskCleaner: state.value === null ? null : { value: state.value, changedAt: "2026-11-30T14:00:00Z" },
-      diskCleanerEnvironment: state.environment ?? null });
+    return Response.json(answer(state.value, state.environment ?? null));
   }) as unknown as typeof fetch;
   return server;
 }
@@ -53,28 +59,33 @@ test.each(["en", "uk"] as const)("%s: the cleaner defaults on, switches off at o
   expect(document.querySelector('[role="alert"]')?.textContent).toBe(translate(locale, "settings.general.cleanerFailed"));
 });
 
-test("an environment that turns the cleaner off locks the switch off and says why", async () => {
-  serve({ value: true, environment: "off" });
+const mode = () => document.querySelector("[data-disk-cleaner-setting]")!.getAttribute("data-disk-cleaner-mode");
+
+test.each(["LLV_CLEANER", "LLV_TEMP_SWEEP"] as const)("%s turning the cleaner off locks the switch off and names the variable", async variable => {
+  serve({ value: true, environment: { mode: "off", variable } });
   const toggle = await render();
   expect(toggle().disabled).toBe(true);
   expect(toggle().getAttribute("aria-checked")).toBe("false");
-  expect(document.body.textContent).toContain(translate("en", "settings.general.cleanerForced"));
+  expect(mode()).toBe("off");
+  expect(document.body.textContent).toContain(translate("en", "settings.general.cleanerForced", { variable }));
 });
 
-test("a preview environment is named and the switch still turns the cleaner off", async () => {
-  const state = { value: true as boolean | null, environment: "dry-run" as const };
+test.each(["LLV_CLEANER", "LLV_TEMP_SWEEP"] as const)("a preview forced by %s is named and the switch still turns the cleaner off", async variable => {
+  const state = { value: true as boolean | null, environment: { mode: "dry-run" as const, variable } };
   const server = serve(state);
   const toggle = await render();
-  expect(document.body.textContent).toContain(translate("en", "settings.general.cleanerDryRun"));
+  expect(mode()).toBe("dry-run");
+  expect(document.body.textContent).toContain(translate("en", "settings.general.cleanerDryRun", { variable }));
   await act(async () => { toggle().click(); });
   expect(server.writes).toEqual([{ diskCleaner: false }]);
+  expect(mode()).toBe("off");
 });
 
 test.each(["en", "uk"] as const)("%s: an unreadable setting stays disabled and reads again on request", async locale => {
   setLocale(locale);
   let fail = true;
   globalThis.fetch = (async () => fail ? Response.json({}, { status: 500 })
-    : Response.json({ diskCleaner: null, diskCleanerEnvironment: null })) as unknown as typeof fetch;
+    : Response.json(answer(null, null))) as unknown as typeof fetch;
   const toggle = await render();
   expect(toggle().disabled).toBe(true);
   expect(document.querySelector('[role="alert"]')?.textContent).toBe(translate(locale, "settings.general.cleanerUnread"));

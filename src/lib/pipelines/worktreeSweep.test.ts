@@ -4136,6 +4136,36 @@ test.each(["stale-guard", "dirty", "evidence"])("a finished lane held by %s is b
   if (kind === "evidence") expect(fs.readFileSync(path.join(process.env.LLV_STATE_DIR!, "evidence/backup-lane/worktree/.artifacts/frame.png"), "utf8")).toBe("frame");
 });
 
+/* The legacy writer archived a lane whose close was still requested, and the
+   store still imports that file. Its compact row must be judged as the full one. */
+test("an archived owner with an unsettled close still requires a verified backup, as its full row does", async () => {
+  const root = repository();
+  const owner = { ...finishedLane(root, "2026-10-20T12:00:00Z"), activationCloseRequested: true };
+  const { dir, tip } = lane(root, owner.worktreeDir, owner.branch!);
+  fs.writeFileSync(path.join(process.env.LLV_STATE_DIR!, "pipelines-archive.json"), JSON.stringify({ schemaVersion: 5, pipelines: [owner] }));
+  const production = await productionWorktreeSweepPorts("dry-run");
+  await production.close?.();
+  const compact = production.pipelines.find(row => row.id === owner.id)!;
+  expect(compact.archiveFacts).toMatchObject({ activitySettled: false });
+  expect(compact.activationCloseRequested).toBeUndefined();
+  const sweep = (row: SweptPipeline, mode: "on" | "dry-run") => sweepMergedWorktrees(ports({ mode, pipelines: [row],
+    currentPipelines: () => [], prs: [merged(81, owner.branch!, tip)], now: () => Date.parse("2026-10-25T12:00:00Z") }));
+  // Settled, the same checkout leaves on its merge proof alone.
+  expect((await sweep({ ...owner, activationCloseRequested: false }, "dry-run")).removed.map(row => row.path)).toEqual([dir]);
+  // The evidence directory is a file, so no backup can be written.
+  fs.mkdirSync(path.join(process.env.LLV_STATE_DIR!, "evidence"), { recursive: true });
+  fs.writeFileSync(path.join(process.env.LLV_STATE_DIR!, "evidence", owner.id), "occupied");
+  for (const mode of ["dry-run", "on"] as const) {
+    const full = await sweep(owner, mode), archived = await sweep(compact, mode);
+    expect(archived.removed).toEqual([]);
+    expect(full.removed).toEqual([]);
+    expect(archived.kept.map(row => [row.path, row.reason, row.detail])).toEqual(full.kept.map(row => [row.path, row.reason, row.detail]));
+    expect(archived.kept.filter(row => row.path === dir)).toHaveLength(1);
+    if (mode === "dry-run") expect(archived.kept.find(row => row.path === dir)).toMatchObject({ reason: "retention", detail: "requires verified backup before removal" });
+  }
+  expect(fs.existsSync(path.join(dir, "README.md"))).toBeTrue();
+});
+
 test.each(["process", "conversation", "running", "young", "unknown-ignored"])("backup reclamation retains a %s blocker", async blocker => {
   const f = await staleBackupFixture();
   fs.writeFileSync(path.join(f.dir, "draft.txt"), "must stay");

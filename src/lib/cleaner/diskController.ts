@@ -17,7 +17,8 @@ import { readDiskCleanerPass, type CleanerSpace, type DiskCleanerPass } from "./
 import { recordDiskCleanerReport } from "./diskReport";
 import type { CleanerSweepRequest, CleanerSweepResult } from "./diskSweep";
 import { SweepMemoryCapExceeded, SweepTimeCapExceeded, SweepWalkDeferred } from "@/lib/pipelines/sweepWalkAdmission";
-import { backoffUntil, recordPass, recordWaiting, type PassOutcome, type PassWaiting } from "@/lib/maintenance/passLedger";
+import { backoffUntil, passWaitHeld, recordPass, recordWaiting, type PassOutcome, type PassWaiting } from "@/lib/maintenance/passLedger";
+import { diskBaseline } from "@/lib/maintenance/diskWorsening";
 import { diskCleanerMode } from "./mode";
 
 const DEFAULT_FREE_GB = 150;
@@ -48,11 +49,6 @@ function pressureWorsened(pressure: DiskPressure, levels: Record<string, "ok" | 
       || row.freeBytes !== null && (previousByVolume.get(key) === undefined || previousByVolume.get(key) === null
         || (previousByVolume.get(key) as number) - row.freeBytes >= 1024 ** 3);
   });
-}
-
-/** A volume critical now that the failed pass did not see critical. */
-function turnedCritical(pressure: DiskPressure, levels: Record<string, "ok" | "warning" | "critical" | "unknown"> | undefined) {
-  return pressure.volumes.some(row => row.level === "critical" && levels?.[row.volume ?? `unknown:${row.roles.join("/")}`] !== "critical");
 }
 
 /** A bounded hint for scheduling only. Descendant-only changes that cannot
@@ -163,8 +159,12 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
     if (!pass?.finished || pass.mode !== mode) return false;
     const { finished } = pass;
     // A pass that removed nothing and failed waits out its growing back-off,
-    // across pressure episodes. A newly critical volume ends the wait early.
-    if (backoffUntil("disk-cleaner", now(), `${pass.project}:${pass.mode}`) !== null) return !turnedCritical(pressure, finished.pressureLevels);
+    // across pressure episodes. Only a disk that got worse since that pass ends
+    // the wait early, judged on the free space as it reads now.
+    const scope = `${pass.project}:${pass.mode}`;
+    if (passWaitHeld("disk-cleaner", now(), scope)) {
+      return backoffUntil("disk-cleaner", now(), scope, diskBaseline(pressure, readSpace())) !== null;
+    }
     if (pass.episode !== pressure.episode) return false;
     const worsened = pressureWorsened(pressure, finished.pressureLevels, finished.after);
     if (now() < finished.at + DISK_CLEANER_COOLDOWN_MS) return !worsened;
@@ -219,7 +219,10 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       const run: DiskCleanerPass = pass && !pass.finished
         ? { ...pass, deferredAt: undefined, before, pressureLevels: Object.fromEntries(pressure.volumes.map(row => [row.volume ?? `unknown:${row.roles.join("/")}`, row.level])) }
         : { id: randomUUID(), project, mode: mode!, episode: pressure.episode, startedAt: now(), before,
-          scratchCursor: "", evidenceSlices: 0, phase: "owners", activeMs: 0, kept: [], errors: 0, incomplete: false,
+          // A pass that ended before the last scratch page hands its place on,
+          // so every page gets its turn across capped passes.
+          scratchCursor: pass?.project === project && pass.mode === mode ? pass.scratchCursor ?? "" : "",
+          evidenceSlices: 0, phase: "owners", activeMs: 0, kept: [], errors: 0, incomplete: false,
           retainedFingerprint: createHash("sha256").update("").digest("hex"),
           pressureLevels: Object.fromEntries(pressure.volumes.map(row => [row.volume ?? `unknown:${row.roles.join("/")}`, row.level])) };
       run.phase ??= "releases";
@@ -288,6 +291,13 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         }
         evidenceMore = !!slice?.more;
       }
+      // Scratch takes its turn when evidence is backlogged or refused; the pass
+      // stays incomplete for it.
+      if (run.phase === "evidence" && mayContinue()) {
+        incomplete = true;
+        run.phase = "scratch";
+        writeJsonDurably(file, run);
+      }
       while (run.phase === "scratch" && mayContinue()) {
         const cursor = run.scratchCursor!;
         const slice = await attempt(() => ports.sweep({ id: run.id, class: "attempt-temp", after: cursor }));
@@ -298,6 +308,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         writeJsonDurably(file, run);
       }
       run.activeMs = walkedMs;
+      run.errors = errors; run.incomplete = incomplete;
       if (deferred) {
         run.deferredAt = now();
         writeJsonDurably(file, run);
@@ -309,7 +320,8 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       if (active()) {
         recordPass("disk-cleaner", { at: new Date(pass.finished!.at).toISOString(), durationMs: Math.round(run.activeMs),
           outcome: ownersUnreadable ? "owners-unreadable" : failure ?? (run.activeMs >= PASS_BUDGET_MS ? "time-cap" : "done"),
-          removed: pass.finished!.removedCount ?? 0, errors: pass.finished!.errors }, { scope: `${run.project}:${run.mode}` });
+          removed: pass.finished!.removedCount ?? 0, errors: pass.finished!.errors },
+          { scope: `${run.project}:${run.mode}`, disk: diskBaseline(pressure, pass.finished!.after) });
         await recordDiskCleanerReport(pass);
         if (await ports.card(pass)) writeJsonDurably(file, { ...pass, card: true });
       }

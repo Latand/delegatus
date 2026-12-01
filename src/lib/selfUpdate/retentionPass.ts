@@ -1,7 +1,10 @@
 import { createInterface } from "node:readline";
 import type { ChildProcess } from "node:child_process";
 import { leasedHelperInput, endLeasedHelper } from "@/lib/helperLease";
-import { recordPass, type PassOutcome } from "@/lib/maintenance/passLedger";
+import { endedByKernel } from "@/lib/maintenance/backgroundPriority";
+import { recordPass, recordWaiting, type PassOutcome } from "@/lib/maintenance/passLedger";
+import { SweepWalkDeferred, withSweepWalk } from "@/lib/pipelines/sweepWalkAdmission";
+import { sweepMonotonicNow } from "@/lib/runtime/attemptTempDeadline";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { retentionWorkerLaunch, spawnRetentionHelper, type RetentionInspection } from "./retentionWorker";
 import type { LauncherRecord } from "./launcher";
@@ -18,8 +21,12 @@ const validReport = (report: RetentionReport | undefined): report is RetentionRe
   && Array.isArray(report.errors) && report.errors.every(error => typeof error === "string");
 const scheduleDeadline = (expire: () => void, ms: number) => { const timer = setTimeout(expire, ms); return () => clearTimeout(timer); };
 
+const RETENTION_PASS_MS = 120_000;
+
 /** The whole filesystem pass is off the Viewer loop, including Git status,
- * generated-tree inspection and trash snapshots. Each guard asks the owner
+ * generated-tree inspection and trash snapshots. It takes its turn like every
+ * other cleanup walk: it defers with `SweepWalkDeferred` while another walk
+ * holds the machine or memory is short. Each guard asks the owner
  * for its current safety inputs instead of replaying the initial snapshot.
  * The final read before a removal claims its release: `fence` must answer
  * true only while the owner refuses every new hold on it, and runs before
@@ -55,9 +62,13 @@ export async function runRetentionPass(launcherRecord: LauncherRecord, inputs: R
         abort = () => fail(new Error("retention owner stopped"));
         options.signal?.addEventListener("abort", abort, { once: true });
         if (options.signal?.aborted) { abort(); return; }
-        cancelDeadline = (options.schedule ?? scheduleDeadline)(() => fail(new Error("retention pass deadline")), options.timeoutMs ?? 120_000);
+        const timeoutMs = options.timeoutMs ?? RETENTION_PASS_MS;
+        cancelDeadline = (options.schedule ?? scheduleDeadline)(() => fail(new Error("retention pass deadline")), timeoutMs);
         child.once("error", fail);
-        child.once("close", (code, signal) => fail(new Error(`retention pass exited before its report (${signal ?? code})`)));
+        child.once("close", (code, signal) => {
+          overMemory ||= !settled && endedByKernel(code, signal);
+          fail(new Error(`retention pass exited before its report (${signal ?? code})`));
+        });
         const input = leasedHelperInput(child);
         input.on("error", fail);
         child.stdout!.setEncoding("utf8");
@@ -80,16 +91,20 @@ export async function runRetentionPass(launcherRecord: LauncherRecord, inputs: R
               } else if (message.kind === "report" && validReport(message.report)) {
                 settled = true; resolve(message.report);
                 record("done", message.report.removed.length, message.report.errors.length);
+              } else if (message.kind === "deferred" && (message.reason === "busy" || message.reason === "memory")) {
+                fail(new SweepWalkDeferred(message.reason));
               } else throw new Error("invalid retention pass reply");
             } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
           }
         });
         input.write(JSON.stringify({ kind: "retain", record: launcherRecord, inputs, reportFile: options.reportFile, now: options.now, cleanerId: options.cleanerId,
+          deadlineAt: Date.now() + timeoutMs,
           env: { LLV_SELF_UPDATE_KEEP_RELEASES: options.env.LLV_SELF_UPDATE_KEEP_RELEASES,
             LLV_RETENTION_RUN_ID: options.env.LLV_RETENTION_RUN_ID } }) + "\n");
       });
     } catch (error) {
-      if (!options.signal?.aborted) record(overMemory ? "memory-cap" : "failed", 0, 1);
+      if (error instanceof SweepWalkDeferred && error.reason !== "backoff") recordWaiting("release-retention", error.reason, new Date().toISOString());
+      else if (!options.signal?.aborted) record(overMemory ? "memory-cap" : "failed", 0, 1);
       throw error;
     } finally {
       cancelDeadline?.();
@@ -100,8 +115,10 @@ export async function runRetentionPass(launcherRecord: LauncherRecord, inputs: R
   });
 }
 
-/** Only the leased retention entry calls this. No root observer reaches it. */
-export async function serveRetentionPass(inspection?: RetentionInspection): Promise<void> {
+/** Only the leased retention entry calls this. No root observer reaches it.
+ * The pass runs under the install's one walk lease, admitted as every cleanup
+ * walk is. */
+export async function serveRetentionPass(inspection?: RetentionInspection, ports: { pressured?: () => boolean } = {}): Promise<void> {
   const lines = createInterface({ input: process.stdin });
   const pending = new Map<number, { resolve: (value: Current) => void; reject: (error: Error) => void }>();
   let sequence = 0; let started = false;
@@ -121,16 +138,24 @@ export async function serveRetentionPass(inspection?: RetentionInspection): Prom
             journal: cleanerJournal(message.cleanerId, "release"),
             dryRun: readDiskCleanerPass()?.mode !== "on",
           } : undefined;
-          void import("./retention").then(({ retainReleases }) => retainReleases(message.record, message.inputs, {
-            reportFile: message.reportFile, env: message.env, inspection, cleaner, now: message.now === undefined ? Date.now : () => message.now,
-            current: claim => new Promise<Current>((resolve, reject) => {
-              const id = ++sequence; pending.set(id, { resolve, reject }); send({ kind: "current", id, ...(claim === undefined ? {} : { claim }) });
-            }),
-          })).then(report => {
+          const deadline = sweepMonotonicNow() + (Number.isFinite(message.deadlineAt) ? message.deadlineAt - Date.now() : RETENTION_PASS_MS);
+          void withSweepWalk(deadline, async () => {
+            const { retainReleases } = await import("./retention");
+            return retainReleases(message.record, message.inputs, {
+              reportFile: message.reportFile, env: message.env, inspection, cleaner, now: message.now === undefined ? Date.now : () => message.now,
+              current: claim => new Promise<Current>((resolve, reject) => {
+                const id = ++sequence; pending.set(id, { resolve, reject }); send({ kind: "current", id, ...(claim === undefined ? {} : { claim }) });
+              }),
+            });
+          }, ports.pressured).then(report => {
             send({ kind: "report", report });
             if (typeof report.runId === "string") console.error(`[self-update] retention pass ${report.runId} complete; ${report.errors.length} error(s)`);
             resolve();
-          }, reject);
+          }, error => {
+            if (!(error instanceof SweepWalkDeferred)) { reject(error); return; }
+            send({ kind: "deferred", reason: error.reason });
+            resolve();
+          });
         } else {
           const request = pending.get(message.id);
           if (!request) throw new Error("unknown retention safety reply");

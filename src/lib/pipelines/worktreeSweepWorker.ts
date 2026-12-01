@@ -5,9 +5,10 @@ import path from "node:path";
 
 import { endLeasedHelper, leasedHelperInput, spawnLeasedHelper, unrefLeasedHelper } from "@/lib/helperLease";
 import { statePath } from "@/lib/configDir";
-import { backgroundCommand, lowerSpawnedPriority } from "@/lib/maintenance/backgroundPriority";
+import { endedByKernel } from "@/lib/maintenance/backgroundPriority";
+import { diskBaseline } from "@/lib/maintenance/diskWorsening";
 import { SWEEP_RSS_CAP_BYTES } from "@/lib/maintenance/limits";
-import { backoffUntil, recordPass, recordWaiting, type MaintenancePassKind, type PassResult, type PassWaiting } from "@/lib/maintenance/passLedger";
+import { backoffUntil, noteDiskObservation, recordPass, recordWaiting, type MaintenancePassKind, type PassResult, type PassWaiting } from "@/lib/maintenance/passLedger";
 import { watchProcessMemory, type MemoryWatch } from "@/lib/maintenance/processUsage";
 import { trackBackgroundWorker } from "@/lib/maintenance/workers";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -19,6 +20,7 @@ import type { WorktreeSweepMode, WorktreeSweepReport } from "./worktreeSweep";
 import type { ApprovedAttemptTempRequest, ApprovedAttemptTempReport } from "../runtime/attemptTempApproved";
 import type { CleanerSweepRequest, CleanerSweepResult } from "../cleaner/diskSweep";
 import { SweepMemoryCapExceeded, SweepTimeCapExceeded, SweepWalkDeferred } from "./sweepWalkAdmission";
+import { claimSweepWorkerSlot } from "./sweepWorkerLease";
 
 /** One worktree slice, or one whole temp sweep. */
 export const WORKTREE_SWEEP_DEADLINE_MS = 45 * 60_000;
@@ -26,6 +28,9 @@ const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 const DISK_PRESSURE_CACHE_TTL_MS = 30_000;
 /** A memory reading older than this says nothing about now. */
 const MEMORY_CACHE_TTL_MS = 60_000;
+/** How long a walk, or a reading, waits for another holder of the helper slot. */
+const SLOT_WAIT_MS = 30_000;
+const SLOT_READING_WAIT_MS = 2_000;
 const DISK_PRESSURE_REQUEST_TIMEOUT_MS = 10_000;
 const ATTEMPT_TEMP_REQUEST_TIMEOUT_MS = 60_000;
 export type SweepWorkerClock = { now: () => number; setTimeout: typeof setTimeout; clearTimeout: typeof clearTimeout };
@@ -51,7 +56,8 @@ export type SweepRequest = { kind: "worktrees"; mode: WorktreeSweepMode }
   | { kind: "memory" };
 type SweepResult = WorktreeSweepReport | TempSweepReport | DiskPressure | CleanerSweepResult | ApprovedAttemptTempReport | Awaited<ReturnType<typeof import("../runtime/attemptTempProduction").runAttemptTempSweep>> | { checked: number; removed: number } | MemoryReading | null;
 type Pending = { request: SweepRequest; resolve: (report: SweepResult) => void; reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>; startedAt: number; finishPhase?: () => void; failure?: Error; memory?: MemoryWatch };
+  timer: ReturnType<typeof setTimeout>; startedAt: number; finishPhase?: () => void; failure?: Error; memory?: MemoryWatch;
+  label: string };
 type Queued = { request: SweepRequest; start: () => void; cancel: (error: Error) => void };
 
 const observation = (request: SweepRequest) => request.kind === "disk-pressure" || request.kind === "memory";
@@ -68,13 +74,23 @@ export type SweepWorkerOptions = {
   memoryCapBytes?: number;
   memoryIntervalMs?: number;
   memorySample?: (pid: number) => Promise<number | null>;
+  /** Where the helper is placed; production launches choose for themselves. */
+  placement?: "auto" | "host" | "container" | "off";
 };
+
+function validDiskPressure(report: unknown): report is DiskPressure {
+  const value = report as Partial<DiskPressure> | null;
+  return !!value && typeof value.at === "string" && Number.isFinite(Date.parse(value.at))
+    && Array.isArray(value.volumes) && Array.isArray(value.consumers);
+}
 
 /**
  * The one sweep worker. Every filesystem walk and volume reading of this Viewer
- * goes through a single leased child, one request at a time, at background
- * priority and under a memory cap. A reading asked for while a walk runs is
- * answered from the last one; queued readings go ahead of queued walks. The
+ * goes through a single leased child, one request at a time, in a maintenance
+ * scope with a memory cap. A walk re-reads the volumes while it runs and sends
+ * each reading as it goes, so a reading asked for during one is answered from
+ * the newest; queued readings go ahead of queued walks. One helper process
+ * exists per install: the Viewer holds the slot while its child lives. The
  * child keeps directory observers between passes. No filesystem inspections,
  * registry snapshots or report writes run on the Viewer loop. The guardian
  * contains its Git/namespace children on owner loss or deadline.
@@ -100,17 +116,21 @@ export class WorktreeSweepWorker {
   lastDeferral: PassWaiting | null = null;
   /** How long the helper held the last finished request, without its queue wait. */
   lastWalkMs: number | null = null;
+
   constructor(private readonly launch = worktreeSweepWorkerLaunch(), private readonly timeoutMs = WORKTREE_SWEEP_DEADLINE_MS,
     private readonly clock: SweepWorkerClock = sweepClock, private readonly options: SweepWorkerOptions = {}) {}
 
-  private start() {
-    const command = backgroundCommand(this.launch.executable, [this.launch.entry, ...(this.launch.args ?? [])]);
+  private cap() { return this.options.memoryCapBytes ?? SWEEP_RSS_CAP_BYTES; }
+
+  /** `release` gives the helper slot back once this child has closed. */
+  private start(release: () => void) {
+    const cap = this.cap();
     const child = this.child = spawnLeasedHelper("worktree-sweep", {
-      command: command.command, args: command.args, cwd: process.cwd(),
+      command: this.launch.executable, args: [this.launch.entry, ...(this.launch.args ?? [])], cwd: process.cwd(),
       // Read state already migrated by the serving Viewer. No startup authority.
       env: { ...process.env, LLV_STATE_OWNER: "tool" },
-    }, undefined, { input: true, stdout: "pipe", stderr: "inherit" });
-    lowerSpawnedPriority(child);
+    }, undefined, { input: true, stdout: "pipe", stderr: "inherit",
+      background: { memoryCapBytes: cap, placement: this.options.placement } });
     this.tracked = trackBackgroundWorker("disk-cleanup", child);
     this.output = "";
     child.stdout!.setEncoding("utf8");
@@ -123,8 +143,16 @@ export class WorktreeSweepWorker {
         if (!this.pending) { this.fail(new Error("worktree sweep worker answered without a request")); return; }
         const newline = this.output.indexOf("\n");
         try {
-          const response = JSON.parse(this.output.slice(0, newline));
+          const line = this.output.slice(0, newline);
+          const response = JSON.parse(line);
           this.output = this.output.slice(newline + 1);
+          if (response?.observation !== undefined) {
+            if (!validDiskPressure(response.observation)) throw new Error("worktree sweep worker returned an invalid observation");
+            // A long walk's readings are consumed as they arrive.
+            this.replyBytes -= Buffer.byteLength(line) + 1;
+            this.observed(response.observation);
+            continue;
+          }
           if (response?.phase !== undefined) {
             const phase = response.phase;
             if (this.pending.request.kind !== "worktrees" || !["discovery", "candidate", "accounting"].includes(phase))
@@ -158,16 +186,12 @@ export class WorktreeSweepWorker {
           this.lastDeferral = deferred ?? null;
           const walked = this.lastWalkMs ?? 0;
           if (deferred) {
-            if (kind === "attempt-temp" || kind === "maintenance" || kind === "disk-consumers" || kind === "memory") pending.resolve(null);
-            else if (kind === "disk-pressure") void this.lastDiskPressure().then(last => last
-              ? pending.resolve(last) : pending.reject(new SweepWalkDeferred(deferred)));
-            else pending.reject(new SweepWalkDeferred(deferred, walked));
+            this.deferred(kind, deferred, walked).then(pending.resolve, pending.reject);
             continue;
           }
           if (kind === "disk-cleaner") (report as CleanerSweepResult).walkMs = walked;
-          if (kind === "disk-pressure") {
-            this.diskPressureCache = { report: response.report as DiskPressure, observedAt: Date.parse(response.report.at) };
-          } else if (kind === "memory" && report) this.memoryCache = { report: report as MemoryReading, observedAt: Date.now() };
+          if (kind === "disk-pressure") this.observed(response.report as DiskPressure);
+          else if (kind === "memory" && report) this.memoryCache = { report: report as MemoryReading, observedAt: Date.now() };
           pending.resolve(response.report);
         } catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); return; }
       }
@@ -175,14 +199,35 @@ export class WorktreeSweepWorker {
     leasedHelperInput(child).on("error", error => this.fail(error));
     child.once("error", error => this.fail(error));
     this.closed = new Promise<void>(resolve => child.once("close", (code, signal) => {
+      release();
       if (this.child === child) this.child = undefined;
       const pending = this.pending;
       if (pending) {
         this.settle(pending);
-        pending.reject(pending.failure ?? new Error(`worktree sweep worker exited with ${code ?? signal}`));
+        pending.reject(pending.failure ?? (endedByKernel(code, signal)
+          ? new SweepMemoryCapExceeded(pending.label, pending.memory?.peak() ?? cap, cap)
+          : new Error(`worktree sweep worker exited with ${code ?? signal}`)));
       }
       resolve();
     }));
+  }
+
+  /** A reading from the helper, asked for or sent during a walk. */
+  private observed(report: DiskPressure) {
+    const observedAt = Date.parse(report.at);
+    if (this.diskPressureCache && observedAt < this.diskPressureCache.observedAt) return;
+    this.diskPressureCache = { report, observedAt };
+    noteDiskObservation(diskBaseline(report));
+  }
+
+  /** What a request the helper did not run answers with. */
+  private async deferred(kind: SweepRequest["kind"], reason: "busy" | "memory", walkMs: number): Promise<SweepResult> {
+    if (kind === "attempt-temp" || kind === "maintenance" || kind === "disk-consumers" || kind === "memory") return null;
+    if (kind === "disk-pressure") {
+      const last = await this.lastDiskPressure();
+      if (last) return last;
+    }
+    throw new SweepWalkDeferred(reason, walkMs);
   }
 
   /** Releases everything a finished request holds. */
@@ -229,26 +274,39 @@ export class WorktreeSweepWorker {
       : request.kind === "worktrees" ? "worktree sweep" : request.kind === "temp" ? "temp sweep"
         : request.kind === "memory" ? "memory reading" : request.kind === "disk-consumers" ? "disk consumer measurement"
           : request.kind === "maintenance" ? "temporary data pass" : "disk pressure refresh";
-    const execute = () => {
+    const execute = async (): Promise<SweepResult> => {
       if (generation !== this.generation) throw new Error("worktree sweep worker stopped");
+      let release: (() => void) | null = null;
+      if (!this.child) {
+        const wait = observation(request) ? Math.min(SLOT_READING_WAIT_MS, queuedAt + timeoutMs - this.clock.now())
+          : Math.min(SLOT_WAIT_MS, timeoutMs - 5_000);
+        release = await claimSweepWorkerSlot(wait, () => generation !== this.generation);
+        if (generation !== this.generation) { release?.(); throw new Error("worktree sweep worker stopped"); }
+        if (!release) {
+          this.lastDeferral = "busy";
+          this.lastWalkMs = 0;
+          return this.deferred(request.kind, "busy", 0);
+        }
+      }
       // A reading's window includes its wait. A walk keeps its whole window for
       // its turn: one kind is queued once, and each walk ahead of it is capped.
       const startedAt = this.clock.now();
       const remaining = observation(request) ? queuedAt + timeoutMs - startedAt : timeoutMs;
-      if (remaining <= 0) throw new SweepTimeCapExceeded(`${deadlineLabel} exceeded ${timeoutMs} ms`);
+      if (remaining <= 0) { release?.(); throw new SweepTimeCapExceeded(`${deadlineLabel} exceeded ${timeoutMs} ms`); }
       return new Promise<SweepResult>((resolve, reject) => {
-        if (!this.child) this.start();
+        if (release) try { this.start(release); }
+        catch (error) { release(); throw error; }
         const child = this.child!;
         child.ref();
         for (const stream of child.stdio) (stream as unknown as { ref?: () => void } | null)?.ref?.();
         this.replyBytes = 0;
         this.recycleAfterReply = false;
         const timer = this.clock.setTimeout(() => this.fail(new SweepTimeCapExceeded(`${deadlineLabel} exceeded ${timeoutMs} ms`)), remaining);
-        const cap = this.options.memoryCapBytes ?? SWEEP_RSS_CAP_BYTES;
+        const cap = this.cap();
         const memory = child.pid === undefined ? undefined : watchProcessMemory(child.pid, cap,
           rss => this.fail(new SweepMemoryCapExceeded(deadlineLabel, rss, cap)),
           { intervalMs: this.options.memoryIntervalMs, sample: this.options.memorySample });
-        this.pending = { request, resolve, reject, timer, startedAt, memory };
+        this.pending = { request, resolve, reject, timer, startedAt, memory, label: deadlineLabel };
         this.tracked?.job(jobOf[request.kind] ?? null);
         // The helper's monotonic clock starts at zero: send the wall-clock deadline.
         leasedHelperInput(child).write(JSON.stringify({ ...request, deadlineAt: sweepWallClock.now() + remaining }) + "\n");

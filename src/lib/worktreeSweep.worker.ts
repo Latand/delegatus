@@ -5,7 +5,7 @@ import { runApprovedAttemptTempSweep } from "./runtime/attemptTempApproved";
 import { runTemporaryDataSweep } from "./runtime/temporaryDataProduction";
 import { pruneDockerCache } from "./dockerCacheRetention";
 import { tempSweepMode } from "./tempSweep";
-import { readDiskPressureInHelper } from "./state/diskPressure";
+import { readDiskPressureInHelper, refreshDiskPressureInHelper, type DiskPressure } from "./state/diskPressure";
 import { createInterface } from "node:readline";
 import { statePath } from "./configDir";
 import { waitForStateLock } from "./state/lockWait";
@@ -23,6 +23,10 @@ console.info = (...args) => console.error(...args);
 console.debug = (...args) => console.error(...args);
 /** A walk's claim waits this long for another holder to hand over. */
 const LEASE_WAIT_MS = 30_000;
+/** A walk asks this often whether its volume reading has gone stale, and its
+ * checkpoints, which run at every step, ask no more often than this part. */
+const WALK_OBSERVATION_BEAT_MS = 5_000;
+const WALK_OBSERVATION_CHECK_MS = 1_000;
 let cache: WorktreeSweepCache | undefined;
 let discovery: WorktreeSweepDiscovery | undefined;
 let lease: (() => void) | undefined;
@@ -32,6 +36,19 @@ const recycle = () => process.memoryUsage.rss() >= SWEEP_RECYCLE_RSS_BYTES || sw
 const reply = (report: unknown) => {
   process.stdout.write(JSON.stringify({ report, ...recycle() }) + "\n");
 };
+const observation = (report: DiskPressure | null) => {
+  if (report) process.stdout.write(JSON.stringify({ observation: report }) + "\n");
+};
+const warn = (error: unknown) => console.error("[disk pressure] reading during a walk failed", error instanceof Error ? error.message : String(error));
+/** Re-reads the volumes while a walk holds this helper. The walk's checkpoints
+ * call it across synchronous stretches and a timer across awaited ones. */
+let checkedAt = 0;
+function refresh(at = sweepMonotonicNow()) {
+  if (at - checkedAt < WALK_OBSERVATION_CHECK_MS) return;
+  checkedAt = at;
+  try { observation(refreshDiskPressureInHelper()); }
+  catch (error) { warn(error); }
+}
 for await (const line of lines) {
   try {
     if (line.length > 8192) throw new Error("worktree sweep request exceeded its bound");
@@ -59,10 +76,17 @@ for await (const line of lines) {
       continue;
     }
     if (!Number.isFinite(request.deadline)) throw new Error("invalid sweep request deadline");
-    const report = await withSweepWalk(request.deadline, () => {
+    const report = await withSweepWalk(request.deadline, async () => {
       const pause = sweepPressureCheckpoint(true);
       if (pause(sweepMonotonicNow())) throw new SweepWalkDeferred("memory");
-      return withAttemptTempDeadline(request.deadline, () => runSweep(request, () => pause(sweepMonotonicNow())), pause);
+      // The walk starts from a reading it can refresh while it runs; a fresh
+      // one reaches the shared report, and later ones are sent as taken.
+      try { await readDiskPressureInHelper({ probeOnly: true }); }
+      catch (error) { warn(error); }
+      const checkpoint = (at: number) => { refresh(at); return pause(at); };
+      const beat = setInterval(refresh, WALK_OBSERVATION_BEAT_MS);
+      try { return await withAttemptTempDeadline(request.deadline, () => runSweep(request, () => checkpoint(sweepMonotonicNow())), checkpoint); }
+      finally { clearInterval(beat); }
     });
     reply(report);
   } catch (error) {
@@ -98,9 +122,17 @@ async function runSweep(request: Exclude<SweepRequest, { kind: "disk-pressure" |
     return runAttemptTempSweep({ scan: directories => scanProcesses("/proc", directories) });
   }
   if (request.kind === "temp") {
-    return runTempSweepInHelper({ ...process.env, LLV_TEMP_SWEEP: request.env?.LLV_TEMP_SWEEP,
+    // This sweep keeps no cursor, so it pauses for the machine's memory alone:
+    // a pause is retried within a minute. Its own growth meets the memory cap,
+    // which ends it and backs it off.
+    const host = sweepPressureCheckpoint();
+    const report = await runTempSweepInHelper({ ...process.env, LLV_TEMP_SWEEP: request.env?.LLV_TEMP_SWEEP,
       LLV_TEMP_SWEEP_MAX_AGE_HOURS: request.env?.LLV_TEMP_SWEEP_MAX_AGE_HOURS,
-      LLV_TEMP_STRAY_MAX_AGE_HOURS: request.env?.LLV_TEMP_STRAY_MAX_AGE_HOURS, LLV_TEMP_STRAY_KEEP: request.env?.LLV_TEMP_STRAY_KEEP });
+      LLV_TEMP_STRAY_MAX_AGE_HOURS: request.env?.LLV_TEMP_STRAY_MAX_AGE_HOURS, LLV_TEMP_STRAY_KEEP: request.env?.LLV_TEMP_STRAY_KEEP },
+      { checkpoint: () => host(sweepMonotonicNow()) });
+    // What was removed is recorded; the rest waits for a calmer machine.
+    if (report?.paused) throw new SweepWalkDeferred("memory");
+    return report;
   }
   if (request.kind === "disk-consumers") {
     await readDiskPressureInHelper({ measureOnly: true, deadline: request.deadline });

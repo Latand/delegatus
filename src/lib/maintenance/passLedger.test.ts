@@ -3,8 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_STEPS_MS, backoffUntil, clearBackoff, passState, readPassState, recordPass, recordWaiting, resetPassLedgerForTests,
-  type PassResult } from "./passLedger";
+import { BACKOFF_STEPS_MS, backoffUntil, clearBackoff, noteDiskObservation, passState, readPassState, recordPass, recordWaiting,
+  resetPassLedgerForTests, type PassResult } from "./passLedger";
 
 const NOW = Date.UTC(2026, 10, 30, 14);
 const HOUR = 3_600_000;
@@ -48,6 +48,31 @@ test("a removal, a clean pass and every failure outcome are told apart", () => {
   expect(passState("temp")).toMatchObject({ failures: 0, notBefore: null });
   recordPass("file-scan", pass(0, { outcome: "failed" }), { backoff: false });
   expect(passState("file-scan")).toMatchObject({ failures: 0, notBefore: null, last: { outcome: "failed" } });
+});
+
+test("a disk that got worse ends any job's wait; a stable one keeps it, in this process and the next", () => {
+  const disk = (freeBytes: number, critical: boolean) => ({ episode: "first", volumes: [{ volume: "fixture", critical, freeBytes }] });
+  const MINUTE = 60_000;
+  noteDiskObservation(disk(1000, false));
+  recordPass("worktrees", pass(0));
+  noteDiskObservation(disk(900, false));
+  expect(backoffUntil("worktrees", NOW + 20 * MINUTE)).toBe(NOW + HOUR);
+  // A volume that turns critical ends the wait at once.
+  noteDiskObservation(disk(100, true));
+  expect(backoffUntil("worktrees", NOW + MINUTE)).toBeNull();
+  // A restarted process holds the wait until it has read the disk itself, then judges it by the recorded reading.
+  resetPassLedgerForTests();
+  expect(passState("worktrees").disk).toEqual(disk(1000, false));
+  expect(backoffUntil("worktrees", NOW + MINUTE)).toBe(NOW + HOUR);
+  noteDiskObservation(disk(100, true));
+  recordPass("worktrees", pass(HOUR));
+  resetPassLedgerForTests();
+  noteDiskObservation(disk(100, true));
+  expect(backoffUntil("worktrees", NOW + 3 * HOUR)).toBe(NOW + 5 * HOUR);
+  // Half of that space gone, past the spacing, ends it once more.
+  noteDiskObservation(disk(50, true));
+  expect(backoffUntil("worktrees", NOW + HOUR + 14 * MINUTE)).toBe(NOW + 5 * HOUR);
+  expect(backoffUntil("worktrees", NOW + HOUR + 15 * MINUTE)).toBeNull();
 });
 
 test("a back-off belongs to its scope and ends on an explicit clear", () => {

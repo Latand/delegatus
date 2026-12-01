@@ -27,6 +27,7 @@ import { realExec } from "@/lib/workflows/provision";
 import { cancelUntakenRequest, DIALOG_WRITER, readAuto, requestAutoRestart, restorePointer, writeAuto, type AutoState, type AutoView, type AutoWriter } from "./auto";
 import { type RetentionInputs, type RetentionReport } from "./retention";
 import { runRetentionPass } from "./retentionPass";
+import { SweepWalkDeferred } from "@/lib/pipelines/sweepWalkAdmission";
 import { activeDrain, DRAIN_NOTICE_MS, DRAIN_LEASE_MS, DRAIN_START_WINDOW_MS, releaseDrain, writeDrain } from "./drain";
 import { GreenReader, type GreenVerdict } from "./green";
 import { appendHistory, findAutoSwitchRequest, readHistory, storeAutoSwitchResponse } from "./history";
@@ -223,6 +224,8 @@ export class SelfUpdateService {
   private checking: Promise<void> | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private retaining = false;
+  /** A rollback pointer a deferred retention pass still has to protect. */
+  private heldRetentionRollback: string | null = null;
   private stopPressureSweep?: () => void;
   private stopCleanerSweep?: () => void;
   private retentionChecking = false;
@@ -899,7 +902,7 @@ export class SelfUpdateService {
       if (!owner) throw new Error("cannot read launcher record for retention");
       const intent = this.apply.current;
       const inputs: RetentionInputs = {
-        rollbackPointers: [rollback, this.auto.rollbackPointer, intent?.rollbackPointer ?? null],
+        rollbackPointers: [rollback, this.heldRetentionRollback, this.auto.rollbackPointer, intent?.rollbackPointer ?? null],
         rollbackPackage: intent?.rollbackPackage?.root,
         inFlight: [
           ...(this.runner && ["running", "failed"].includes(this.runner.state.state) && this.runner.state.releaseDir ? [this.runner.state.releaseDir] : []),
@@ -915,11 +918,21 @@ export class SelfUpdateService {
       // The owner's hold fence: while `retaining` is set, reserve() refuses
       // every build, apply, restart and pointer change, and the automatic
       // rollback capture waits on active(), so no hold lands during the pass.
-      else return await runRetentionPass(record, (await current()).inputs, { env: this.deps.env, signal: abort.signal, cleanerId,
-        reportFile: join(this.deps.dir, "retention.json"), current,
-        fence: () => this.retaining && this.retentionAbort === abort && !abort.signal.aborted && !this.stopped });
+      else {
+        const report = await runRetentionPass(record, (await current()).inputs, { env: this.deps.env, signal: abort.signal, cleanerId,
+          reportFile: join(this.deps.dir, "retention.json"), current,
+          fence: () => this.retaining && this.retentionAbort === abort && !abort.signal.aborted && !this.stopped });
+        this.heldRetentionRollback = null;
+        return report;
+      }
     } catch (error) {
       if (cleanerId) throw error;
+      if (error instanceof SweepWalkDeferred) {
+        // Another walk or short memory: the next tick runs the pass, still
+        // holding the pointer this one was asked to protect.
+        this.heldRetentionRollback = rollback ?? this.heldRetentionRollback;
+        return null;
+      }
       const message = error instanceof Error ? error.message : String(error);
       try { writeJsonDurably(join(this.deps.dir, "retention.json"), { at: new Date(this.deps.now()).toISOString(), removed: [], reclaimedCacheBytes: 0, kept: [], errors: [message] }); }
       catch (error) { console.error("[self-update] cannot write retention report", error instanceof Error ? error.message : String(error)); }

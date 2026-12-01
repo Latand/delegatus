@@ -18,11 +18,13 @@ import {
   observeDiskPressure,
   observeDiskPressureReport,
   probeDisk,
+  provisioningReads,
   readDiskPressure,
   readDiskPressureInHelper,
   worktreeDiskWait,
   type DiskProbe,
 } from "./diskPressure";
+import { buildPipeline, savePipelines } from "@/lib/pipelines/store";
 
 /* Every volume here is a fake probe answer: nothing reads a real disk. */
 const GiB = 1024 ** 3;
@@ -62,6 +64,63 @@ test("the leased pressure probe performs no consumer walk even during a disk epi
     fs.rmSync(fixture, { recursive: true, force: true });
   }
 });
+test("the idle probe reads the changed registry rows and one checkout per volume, across revisions", async () => {
+  const old = process.env.LLV_STATE_DIR;
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "disk-probe-registry-"));
+  process.env.LLV_STATE_DIR = fixture;
+  const lane = (index: number, repository: string) => {
+    const built = buildPipeline({ id: `probe-lane-${index}`, task: `Lane ${index}`, project: "fixture", repoDir: `${repository}/repo`,
+      stages: [{ id: "build", kind: "run", prompt: "Fixture", next: null,
+        effectiveRole: { roleId: null, engine: index % 7 ? "codex" : "claude", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+      srcPath: null, srcConversationId: null, now: "2026-10-01T00:00:00Z" });
+    return { ...built, state: "completed" as const, cursor: null };
+  };
+  try {
+    const lanes = Array.from({ length: 1_500 }, (_, i) => lane(i, i % 2 ? "/fixture/first" : "/fixture/second"));
+    savePipelines(lanes);
+    const probed: string[] = [];
+    const volumeOf: DiskProbe = directory => {
+      probed.push(directory);
+      return { volume: /^\/fixture\/(first|second|third)\//.exec(directory)?.[1] ?? "state", freeBytes: 500 * GiB, totalBytes: 1000 * GiB };
+    };
+    const caches = new Map();
+    let at = Date.UTC(2030, 0, 1);
+    const poll = async () => {
+      const before = { ...provisioningReads, probes: probed.length };
+      at += 31_000;
+      const pressure = await readDiskPressureInHelper({ now: () => at, probeOnly: true, probe: volumeOf, caches, tempRoots: [], dockerUsage: async () => [] });
+      return { full: provisioningReads.full - before.full, rows: provisioningReads.rows - before.rows, probes: probed.length - before.probes,
+        volumes: pressure.volumes.map(row => row.volume).sort() };
+    };
+    const first = await poll();
+    expect(first).toMatchObject({ full: 1, rows: 1_500, volumes: ["first", "second", "state"] });
+    expect(first.probes).toBeGreaterThanOrEqual(1_500);
+    // An idle registry: nothing is read from it, and a few volume inputs are.
+    const idle = await poll();
+    expect(idle).toMatchObject({ full: 0, rows: 0, volumes: first.volumes });
+    expect(idle.probes).toBeLessThanOrEqual(8);
+    // A steady writer: each revision costs its changed rows and nothing per checkout.
+    for (let revision = 1; revision <= 5; revision++) {
+      for (let i = 0; i < 3; i++) lanes[revision * 10 + i] = { ...lanes[revision * 10 + i]!, stateDetail: `revision ${revision}` };
+      savePipelines(lanes);
+      expect(await poll()).toEqual({ full: 0, rows: 3, probes: idle.probes, volumes: first.volumes });
+    }
+    // A checkout on a new volume is read once; a removed row leaves with it.
+    lanes.pop();
+    lanes.push(lane(2_000, "/fixture/third"));
+    savePipelines(lanes);
+    const grown = await poll();
+    expect(grown).toMatchObject({ full: 0, rows: 2, volumes: ["first", "second", "state", "third"] });
+    expect(grown.probes).toBeLessThanOrEqual(idle.probes + 2);
+    lanes.pop();
+    savePipelines(lanes);
+    expect(await poll()).toMatchObject({ full: 0, rows: 1, volumes: first.volumes });
+  } finally {
+    if (old === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = old;
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
+}, 60_000);
+
 test("retention category names reclaimable allocation and its deadline", () => {
   const text = attemptRetentionCategory({ periodDays: 7, dueBytes: 2 * GiB, upcomingBytes: GiB, until: Date.parse("2026-11-08T12:00:00Z") });
   expect(text).toContain("7 днів"); expect(text).toContain("2.00 GiB найближчими проходами");

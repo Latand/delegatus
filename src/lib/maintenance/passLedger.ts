@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { statePath } from "@/lib/configDir";
+import { diskWorsened, validDiskBaseline, type DiskBaseline } from "./diskWorsening";
 
 export const MAINTENANCE_PASS_KINDS = ["disk-cleaner", "attempt-temp", "worktrees", "temp", "temporary-data",
   "release-retention", "file-scan", "account-migrations"] as const;
@@ -29,6 +30,8 @@ export type PassState = {
   notBefore: number | null;
   /** What the back-off belongs to, such as a project and mode. */
   scope?: string;
+  /** The volumes as the pass that started this wait left them. */
+  disk?: DiskBaseline;
   /** Why the job's latest attempt did not run, kept by the running process. */
   waiting?: { reason: PassWaiting; at: string };
 };
@@ -42,7 +45,8 @@ export function passBacksOff(result: Pick<PassResult, "outcome" | "removed" | "e
 }
 
 const empty = (): PassState => ({ last: null, failures: 0, notBefore: null });
-const shared = globalThis as typeof globalThis & { __delegatusPassLedger?: Map<string, PassState> };
+const shared = globalThis as typeof globalThis & { __delegatusPassLedger?: Map<string, PassState>;
+  __delegatusDiskObservation?: DiskBaseline };
 const cache = () => shared.__delegatusPassLedger ??= new Map();
 const ledgerFile = (kind: MaintenancePassKind) => statePath("maintenance", `${kind}.json`);
 
@@ -58,6 +62,7 @@ function decode(raw: string): PassState {
       failures: Number.isSafeInteger(value.failures) && value.failures! >= 0 ? value.failures! : 0,
       notBefore: Number.isFinite(value.notBefore) ? value.notBefore! : null,
       ...(typeof value.scope === "string" ? { scope: value.scope } : {}),
+      ...(validDiskBaseline(value.disk) ? { disk: value.disk } : {}),
     };
   } catch { return empty(); }
 }
@@ -100,21 +105,29 @@ function store(kind: MaintenancePassKind, state: PassState): void {
   }
 }
 
+/** The newest disk reading this process has: what a failing pass is judged
+ * against, and what a held wait is compared with. */
+export function noteDiskObservation(disk: DiskBaseline): void {
+  shared.__delegatusDiskObservation = disk;
+}
+
 /** `backoff: false` records a job that has nothing to remove, such as a scan.
  * `persist: false` keeps a frequent record in memory only. A record is
  * advisory: failing to write one never fails the job it describes. */
 export function recordPass(kind: MaintenancePassKind, result: PassResult, options: {
-  scope?: string; backoff?: boolean; persist?: boolean;
+  scope?: string; backoff?: boolean; persist?: boolean; disk?: DiskBaseline;
 } = {}): void {
   try {
     const previous = passState(kind);
     const failed = options.backoff !== false && passBacksOff(result);
     const sameScope = previous.scope === options.scope;
     const failures = failed ? (sameScope ? previous.failures : 0) + 1 : 0;
+    const disk = failed ? options.disk ?? shared.__delegatusDiskObservation : undefined;
     const state: PassState = {
       last: result, failures,
       notBefore: failed ? Date.parse(result.at) + BACKOFF_STEPS_MS[Math.min(failures, BACKOFF_STEPS_MS.length) - 1]! : null,
       ...(options.scope === undefined ? {} : { scope: options.scope }),
+      ...(disk ? { disk } : {}),
     };
     if (options.persist === false) cache().set(ledgerFile(kind), state);
     else store(kind, state);
@@ -129,10 +142,20 @@ export function recordWaiting(kind: MaintenancePassKind, reason: PassWaiting, at
   catch (error) { console.error("[maintenance] deferral note refused", error instanceof Error ? error.message : String(error)); }
 }
 
-/** Epoch ms until which this job waits, or null when it may run. */
-export function backoffUntil(kind: MaintenancePassKind, now = Date.now(), scope?: string): number | null {
+/** Whether a failed pass of this job is still waiting, whatever the disk reads. */
+export function passWaitHeld(kind: MaintenancePassKind, now = Date.now(), scope?: string): boolean {
   const state = passState(kind);
-  return state.notBefore !== null && state.notBefore > now && (scope === undefined || state.scope === scope) ? state.notBefore : null;
+  return state.notBefore !== null && state.notBefore > now && (scope === undefined || state.scope === scope);
+}
+
+/** Epoch ms until which this job waits, or null when it may run. A disk that
+ * got worse since the failed pass ends the wait early (diskWorsening.ts). */
+export function backoffUntil(kind: MaintenancePassKind, now = Date.now(), scope?: string,
+  disk: DiskBaseline | undefined = shared.__delegatusDiskObservation): number | null {
+  if (!passWaitHeld(kind, now, scope)) return null;
+  const state = passState(kind);
+  if (disk && state.disk && state.last && diskWorsened(state.disk, disk, now - Date.parse(state.last.at))) return null;
+  return state.notBefore;
 }
 
 /** An explicit operator action runs the job on its next beat. */
@@ -143,4 +166,5 @@ export function clearBackoff(kind: MaintenancePassKind): void {
 
 export function resetPassLedgerForTests(): void {
   cache().clear();
+  delete shared.__delegatusDiskObservation;
 }

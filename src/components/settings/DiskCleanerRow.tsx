@@ -7,7 +7,7 @@ import { useLocale } from "@/lib/i18n";
 
 import { BlockRow, BUTTON, RefusalLine, SwitchRow } from "./settingsRows";
 
-type CleanerStatus = Pick<OperatorSettingsResponse, "diskCleaner" | "diskCleanerEnvironment">;
+type CleanerStatus = Pick<OperatorSettingsResponse, "diskCleaner" | "diskCleanerMode" | "diskCleanerEnvironment">;
 
 async function cleanerStatus(signal: AbortSignal, enabled?: boolean): Promise<CleanerStatus> {
   const response = await fetch("/api/operator/settings", {
@@ -34,7 +34,8 @@ async function exchange(signal: AbortSignal, enabled?: boolean): Promise<Outcome
 }
 
 /** The automatic disk cleaner's switch. It applies to the running Viewer; a
-    service environment that turns the cleaner off wins and locks the switch. */
+    service environment that turns the cleaner off wins and locks the switch.
+    The hint says what the cleaner does now, and names what forces it. */
 export function DiskCleanerRow() {
   const { t } = useLocale();
   const [{ status, failed }, setShown] = useState<Outcome>({ status: null, failed: false });
@@ -61,15 +62,19 @@ export function DiskCleanerRow() {
     setShown(shown => ({ ...shown, failed: false }));
     void exchange(signal, enabled).then(outcome => show(signal, outcome));
   };
-  const forced = status?.diskCleanerEnvironment ?? null;
-  const enabled = forced !== "off" && status?.diskCleaner?.value !== false;
+  const override = status?.diskCleanerEnvironment ?? null;
+  const locked = override?.mode === "off";
+  const enabled = !locked && status?.diskCleaner?.value !== false;
+  const hint = locked ? t("settings.general.cleanerForced", { variable: override.variable })
+    : override?.mode === "dry-run" ? t("settings.general.cleanerDryRun", { variable: override.variable })
+      : t("settings.general.cleanerHint");
   return (
     <SwitchRow
-      attrs={{ "data-disk-cleaner-setting": "" }}
+      attrs={{ "data-disk-cleaner-setting": "", "data-disk-cleaner-mode": status?.diskCleanerMode ?? "" }}
       label={t("settings.general.cleaner")}
-      hint={t(forced === "off" ? "settings.general.cleanerForced" : forced === "dry-run" ? "settings.general.cleanerDryRun" : "settings.general.cleanerHint")}
+      hint={hint}
       enabled={status !== null && enabled}
-      disabled={busy || status === null || forced === "off"}
+      disabled={busy || status === null || locked}
       onToggle={() => request(!enabled)}
     >
       {failed ? <RefusalLine>{t(failed === "read" ? "settings.general.cleanerUnread" : "settings.general.cleanerFailed")}</RefusalLine> : null}

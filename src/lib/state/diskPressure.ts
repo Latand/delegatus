@@ -124,35 +124,75 @@ function tempViewFor(directory: string, roots: readonly TempSweepRoot[]): TempSw
 }
 
 type ProvisioningPaths = { worktrees: string[]; usesClaude: boolean };
-let provisioningPaths: { identity: string; revision: number; paths: ProvisioningPaths } | undefined;
+type ProvisioningRow = { directory: string | null; claude: boolean };
+/** The two fields of every pipeline the probe needs, kept current from the
+ * collection's change journal. */
+type ProvisioningIndex = { identity: string; revision: number; rows: Map<string, ProvisioningRow>;
+  /** How many rows name each checkout. */
+  directories: Map<string, number>; claude: number; paths?: ProvisioningPaths };
+let provisioning: ProvisioningIndex | undefined;
+/** Rows the last probe read from the registry: a whole read, or the changed ones. */
+export const provisioningReads = { full: 0, rows: 0 };
 
-/** The probe needs two fields of a pipeline. Avoid decoding and retaining
- * run histories in the dedicated reader. Legacy stores still use their reader. */
+const PROVISIONING_COLUMNS = `CASE WHEN json_valid(r.value_json) THEN json_extract(r.value_json, '$.worktreeDir') END AS directory,
+  CASE WHEN json_valid(r.value_json) THEN EXISTS(SELECT 1 FROM json_each(r.value_json, '$.stages') stage
+    WHERE CASE WHEN stage.type = 'object' THEN json_extract(stage.value, '$.effectiveRole.engine') = 'claude' END) END AS claude`;
+type ProvisioningRead = { row_key: string; directory: string | null; claude: number | null };
+
+function placeProvisioningRow(index: ProvisioningIndex, key: string, next: ProvisioningRow | null) {
+  const prior = index.rows.get(key);
+  if (prior) {
+    if (prior.claude) index.claude--;
+    if (prior.directory) {
+      const left = index.directories.get(prior.directory)! - 1;
+      if (left) index.directories.set(prior.directory, left); else index.directories.delete(prior.directory);
+    }
+    index.rows.delete(key);
+  }
+  if (!next) return;
+  index.rows.set(key, next);
+  if (next.claude) index.claude++;
+  if (next.directory) index.directories.set(next.directory, (index.directories.get(next.directory) ?? 0) + 1);
+}
+
+/** Avoids decoding and retaining run histories in the dedicated reader. A poll
+ * after writes reads the changed rows alone; a pruned journal or another
+ * database file reads the collection once. Legacy stores still use their reader. */
 async function diskProvisioningPaths(): Promise<ProvisioningPaths> {
   const file = statePath("state.sqlite");
-  const revision = readStateCollectionRevision(file, "pipelines");
-  if (revision !== null) {
+  if (readStateCollectionRevision(file, "pipelines") !== null) {
     const stat = fs.statSync(file, { bigint: true });
     const identity = `${file}:${stat.dev}:${stat.ino}`;
-    if (provisioningPaths?.identity === identity && provisioningPaths.revision === revision) return provisioningPaths.paths;
     const db = sharedStateReadonlyDatabase(file);
-    const rows = db.query<{ directory: string | null; claude: number }, []>(`
-      SELECT json_extract(value_json, '$.worktreeDir') AS directory,
-        EXISTS(SELECT 1 FROM json_each(value_json, '$.stages') stage
-          WHERE CASE WHEN stage.type = 'object' THEN json_extract(stage.value, '$.effectiveRole.engine') = 'claude' END) AS claude
-      FROM state_rows WHERE collection = 'pipelines' AND json_valid(value_json)
-    `).iterate();
-    const worktrees: string[] = [];
-    let usesClaude = false;
-    for (const row of rows) {
-      if (typeof row.directory === "string" && row.directory) worktrees.push(row.directory);
-      usesClaude ||= !!row.claude;
-    }
-    const paths = { worktrees, usesClaude };
-    // A later poll renews the projection if a writer changed the revision
-    // between the revision read and the SELECT.
-    if (worktrees.length <= 8192) provisioningPaths = { identity, revision, paths };
-    return paths;
+    // One read transaction binds the revision to the rows read under it.
+    return db.transaction(() => {
+      const meta = db.query<{ revision: number; change_floor: number }, []>(
+        "SELECT revision, change_floor FROM state_collections WHERE collection = 'pipelines'").get()!;
+      let index = provisioning;
+      const read = (row: ProvisioningRead) => {
+        provisioningReads.rows++;
+        placeProvisioningRow(index!, row.row_key, { directory: typeof row.directory === "string" && row.directory ? row.directory : null,
+          claude: !!row.claude });
+      };
+      if (index?.identity !== identity || index.revision > meta.revision || index.revision < meta.change_floor) {
+        provisioningReads.full++;
+        index = { identity, revision: meta.revision, rows: new Map(), directories: new Map(), claude: 0 };
+        for (const row of db.query<ProvisioningRead, []>(`
+          SELECT r.row_key, ${PROVISIONING_COLUMNS} FROM state_rows r WHERE r.collection = 'pipelines'`).iterate()) read(row);
+      } else if (index.revision !== meta.revision) {
+        for (const row of db.query<ProvisioningRead & { present: number }, [number]>(`
+          SELECT c.row_key, r.row_key IS NOT NULL AS present, ${PROVISIONING_COLUMNS}
+          FROM (SELECT DISTINCT row_key FROM state_changes WHERE collection = 'pipelines' AND revision > ?) c
+          LEFT JOIN state_rows r ON r.collection = 'pipelines' AND r.row_key = c.row_key`).iterate(index.revision)) {
+          if (row.present) read(row);
+          else { provisioningReads.rows++; placeProvisioningRow(index, row.row_key, null); }
+        }
+        index.revision = meta.revision;
+        delete index.paths;
+      }
+      provisioning = index;
+      return index.paths ??= { worktrees: [...index.directories.keys()], usesClaude: index.claude > 0 };
+    })();
   }
   const { loadPipelinesForList } = await import("@/lib/pipelines/store");
   const pipelines = loadPipelinesForList();
@@ -160,6 +200,40 @@ async function diskProvisioningPaths(): Promise<ProvisioningPaths> {
     worktrees: pipelines.map(row => row.worktreeDir).filter(Boolean),
     usesClaude: pipelines.some(row => row.stages.some(stage => stage.effectiveRole.engine === "claude")),
   };
+}
+
+/** Which volume each checkout lies on, so a poll reads one checkout per volume.
+ * The mount table and the age of the placement bound its trust. */
+export type VolumePlacement = { stamp: string; at: number; volumes: Map<string, string> };
+const PLACEMENT_TTL_MS = 15 * 60_000;
+
+function mountStamp(views: readonly TempSweepRoot[], read: (file: string) => string = file => fs.readFileSync(file, "utf8")): string {
+  const hash = createHash("sha256");
+  for (const table of ["/proc/self/mountinfo", ...new Set(views.filter(view => view.anchor && view.via)
+    .map(view => `/proc/${view.anchor!.pid}/mountinfo`))]) {
+    try { hash.update(read(table)); } catch { hash.update(`unreadable:${table}`); }
+  }
+  return hash.digest("hex");
+}
+
+/** One root per distinct volume (and host view) among `roots`: the probe's work
+ * grows with the volumes. A root placed before is not read again here. */
+export function oneRootPerVolume(roots: readonly DiskRoot[], placement: VolumePlacement, probe: DiskProbe = probeDisk): DiskRoot[] {
+  const representatives = new Map<string, DiskRoot>();
+  const seen = new Set<string>();
+  for (const root of roots) {
+    seen.add(root.directory);
+    let volume = placement.volumes.get(root.directory);
+    if (volume === undefined) {
+      const observed = !root.view || tempViewAvailable(root.view) ? probe(root.directory) : null;
+      // An unreadable root stays unplaced and is asked again next poll.
+      if (observed) placement.volumes.set(root.directory, volume = observed.volume);
+    }
+    const key = `${volume ?? "unknown"}\0${root.view?.path ?? ""}\0${root.view?.via ?? ""}`;
+    if (!representatives.has(key)) representatives.set(key, root);
+  }
+  for (const directory of placement.volumes.keys()) if (!seen.has(directory)) placement.volumes.delete(directory);
+  return [...representatives.values()];
 }
 
 let keptPaths: { file: string; stamp: string; worktrees: string[] } | undefined;
@@ -288,7 +362,9 @@ export function diskPressureWakeReady(pressure: DiskPressure, now = Date.now()):
   return pressure.consumers.length > 0 || now - Date.parse(pressure.episode) >= CONSUMER_WAKE_WAIT_MS;
 }
 
-type PressureCache = { pressure: DiskPressure; observedAt: number; measuring?: Promise<void>; unwrittenAgainst?: string };
+type PressureCache = { pressure: DiskPressure; observedAt: number; measuring?: Promise<void>; unwrittenAgainst?: string;
+  /** The roots of the last volume reading, for a refresh in the middle of a walk. */
+  roots?: DiskRoot[]; probe?: DiskProbe; placement?: VolumePlacement };
 const caches = new Map<string, PressureCache>();
 
 function readReport(file: string): DiskPressure | null {
@@ -375,10 +451,18 @@ export async function readDiskPressureInHelper(ports: {
   const worktreeView = (directory: string) => tempViewFor(directory, tempRoots);
   const accessible = (directory: string) => (worktreeView(directory)?.via ?? "") + directory;
   if (!ports.measureOnly) {
-    const roots: DiskRoot[] = ports.roots ?? [{ role: "state", directory }, ...stageDiskRoots(process.env, tempRoots, inputs.usesClaude),
-      ...worktrees.map(directory => ({ role: "worktrees", directory: accessible(directory), view: worktreeView(directory) })),
-      ...tempRoots.map(root => ({ role: "temp", directory: root.via + root.path, view: root }))];
-    cached.pressure = observeDiskPressureReport(file, () => diskVolumes(roots, ports.probe), new Date(now()).toISOString(), cached);
+    let roots = ports.roots;
+    if (!roots) {
+      const stamp = mountStamp(tempRoots);
+      if (cached.placement?.stamp !== stamp || now() - cached.placement.at >= PLACEMENT_TTL_MS || now() < cached.placement.at)
+        cached.placement = { stamp, at: now(), volumes: new Map() };
+      roots = [{ role: "state", directory }, ...stageDiskRoots(process.env, tempRoots, inputs.usesClaude),
+        ...oneRootPerVolume(worktrees.map(directory => ({ role: "worktrees", directory: accessible(directory), view: worktreeView(directory) })),
+          cached.placement, ports.probe),
+        ...tempRoots.map(root => ({ role: "temp", directory: root.via + root.path, view: root }))];
+    }
+    cached.roots = roots; cached.probe = ports.probe;
+    cached.pressure = observeDiskPressureReport(file, () => diskVolumes(roots!, ports.probe), new Date(now()).toISOString(), cached);
     cached.observedAt = now();
   }
   if (!ports.probeOnly && diskConsumerMeasurementDue(cached.pressure, now()) && !cached.measuring) {
@@ -480,6 +564,20 @@ export async function readDiskPressureInHelper(ports: {
       .finally(() => { delete target.measuring; });
   }
   if (ports.measureOnly) await cached.measuring;
+  return structuredClone(cached.pressure);
+}
+
+/** Re-reads the volumes of the helper's last observation, for a walk that
+ * holds the helper: synchronous, because a walk may not yield, and cheap, one
+ * volume reading per root. Null while the last reading is still fresh or none
+ * was taken. */
+export function refreshDiskPressureInHelper(ports: { now?: () => number; caches?: Map<string, PressureCache> } = {}): DiskPressure | null {
+  const now = ports.now ?? Date.now;
+  const cached = (ports.caches ?? caches).get(stateDir());
+  if (!cached?.roots || now() - cached.observedAt < OBSERVATION_TTL_MS) return null;
+  cached.pressure = observeDiskPressureReport(statePath("disk-pressure-report.json"),
+    () => diskVolumes(cached.roots!, cached.probe), new Date(now()).toISOString(), cached);
+  cached.observedAt = now();
   return structuredClone(cached.pressure);
 }
 

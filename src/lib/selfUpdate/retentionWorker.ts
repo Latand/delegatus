@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { spawnLeasedHelper, leasedHelperInput, endLeasedHelper } from "@/lib/helperLease";
-import { backgroundCommand, lowerSpawnedPriority } from "@/lib/maintenance/backgroundPriority";
+import { endedByKernel } from "@/lib/maintenance/backgroundPriority";
 import { RETENTION_RSS_CAP_BYTES } from "@/lib/maintenance/limits";
 import { watchProcessMemory } from "@/lib/maintenance/processUsage";
 import { trackBackgroundWorker } from "@/lib/maintenance/workers";
@@ -29,12 +29,10 @@ export function retentionWorkerLaunch(cwd = process.cwd()): RetentionLaunch {
 /** A release retention helper at background priority, listed for the System
  * panel and ended above its memory cap. */
 export function spawnRetentionHelper(launch: RetentionLaunch, extra: readonly string[], onMemoryCap: () => void): ChildProcess {
-  const command = backgroundCommand(launch.executable, [launch.entry, ...(launch.args ?? []), ...extra]);
   const child = spawnLeasedHelper("self-update.retention", {
-    command: command.command, args: command.args, cwd: process.cwd(),
+    command: launch.executable, args: [launch.entry, ...(launch.args ?? []), ...extra], cwd: process.cwd(),
     env: { ...process.env, LLV_STATE_OWNER: "tool" },
-  }, undefined, { input: true, stdout: "pipe", stderr: "inherit" });
-  lowerSpawnedPriority(child);
+  }, undefined, { input: true, stdout: "pipe", stderr: "inherit", background: { memoryCapBytes: RETENTION_RSS_CAP_BYTES } });
   trackBackgroundWorker("release-retention", child).job("release-retention");
   if (child.pid !== undefined) {
     const memory = watchProcessMemory(child.pid, RETENTION_RSS_CAP_BYTES, onMemoryCap);
@@ -80,7 +78,8 @@ export class RetentionWorker implements RetentionInspection {
     leasedHelperInput(child).on("error", error => this.fail(error));
     this.closed = new Promise(resolve => child.once("close", (code, signal) => {
       this.child = undefined;
-      this.failure ??= new RetentionInspectionError(`retention helper exited with ${code ?? signal}`);
+      this.failure ??= new RetentionInspectionError(endedByKernel(code, signal) ? "retention helper exceeded its memory cap"
+        : `retention helper exited with ${code ?? signal}`);
       if (this.pending) { clearTimeout(this.pending.timer); this.pending.reject(this.failure); this.pending = undefined; }
       resolve();
     }));

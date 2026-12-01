@@ -9,6 +9,9 @@ import { runWorktreeSweep } from "./worktreeSweep";
 import { readWorktreePage } from "./worktreeDrilldown";
 import { SweepMemoryCapExceeded, sweepMemoryPressured, sweepPressureCheckpoint, SweepTimeCapExceeded, SweepWalkDeferred } from "./sweepWalkAdmission";
 import { SWEEP_YIELD_RSS_BYTES } from "../maintenance/limits";
+import { spawnSync } from "node:child_process";
+import { backgroundCommand, MAINTENANCE_UNIT_PREFIX } from "../maintenance/backgroundPriority";
+import { reconcileAutomaticDiskCleaner } from "../cleaner/diskController";
 import { passState, resetPassLedgerForTests } from "../maintenance/passLedger";
 
 const roots: string[] = [];
@@ -715,6 +718,174 @@ test.skipIf(process.platform !== "linux")("a helper whose tree passes the memory
   expect(capped.lastPeakRssBytes).toBeGreaterThan(250 * 1024 ** 2);
   expect((await capped.run("dry-run")).errors).toEqual([]);
 }, 30_000);
+
+test.skipIf(process.platform !== "linux")("a helper the kernel killed ends as a memory cap, and the next request gets a fresh one", async () => {
+  const { worker } = fixture("--kernel-kill", 20_000);
+  expect(await worker.attemptTemp().catch((error: unknown) => error)).toBeInstanceOf(SweepMemoryCapExceeded);
+  expect((await worker.run("dry-run")).errors).toEqual([]);
+}, 30_000);
+
+const placedHelper = process.platform === "linux" && (() => {
+  const probe = backgroundCommand("/bin/sh", ["-c", "cat /proc/self/cgroup"], { placement: "host" });
+  const run = spawnSync(probe.command, probe.args, { encoding: "utf8", timeout: 20_000 });
+  return run.status === 0 && run.stdout.includes(MAINTENANCE_UNIT_PREFIX);
+})();
+
+test.skipIf(!placedHelper)("the kernel ends a placed helper's burst that no memory sample sees", async () => {
+  const { root } = fixture("--burst", 20_000);
+  let samples = 0;
+  // The sampler never reports: only the scope's limit can end the burst.
+  const worker = new WorktreeSweepWorker({ executable: process.execPath, entry: path.join(import.meta.dir, "worktreeSweep.fixture.ts"), args: ["--burst"] },
+    20_000, workerClock, { placement: "host", memoryCapBytes: 200 * 1024 ** 2, memoryIntervalMs: 60_000, memorySample: async () => { samples++; return null; } });
+  workers.push(worker);
+  expect(await worker.attemptTemp().catch((error: unknown) => error)).toBeInstanceOf(SweepMemoryCapExceeded);
+  expect(samples).toBe(0);
+  expect(fs.readFileSync(path.join(root, "served-pids"), "utf8")).toContain("\n");
+  expect((await worker.run("dry-run")).errors).toEqual([]);
+}, 40_000);
+
+/** The production helper over isolated state, with the machine it reads under
+ * the test's control: healthy memory until `pressured` appears in `root`. */
+function controlledWorker(extra: (root: string) => string, timeoutMs = 60_000) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-controlled-")); roots.push(root);
+  const state = path.join(root, "state"); fs.mkdirSync(state);
+  const preload = path.join(root, "controlled.ts");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    import path from "node:path";
+    import { spyOn } from "bun:test";
+    const root = ${JSON.stringify(root)};
+    fs.appendFileSync(path.join(root, "starts"), process.pid + "\\n");
+    const read = fs.readFileSync.bind(fs);
+    spyOn(fs, "readFileSync").mockImplementation((file, ...args) => {
+      if (file === "/proc/meminfo") return "MemTotal: 32768000 kB\\nMemAvailable: " + (fs.existsSync(path.join(root, "pressured")) ? "1024000" : "16384000") + " kB\\n";
+      if (file === "/proc/pressure/memory") return "some avg10=0.00\\nfull avg10=0.00\\n";
+      return read(file, ...args);
+    });
+    ${extra(root)}
+  `);
+  const worker = new WorktreeSweepWorker({ executable: process.execPath, entry: "--preload",
+    args: [preload, path.join(import.meta.dir, "../worktreeSweep.worker.ts")] }, timeoutMs);
+  workers.push(worker);
+  return { root, state, worker };
+}
+
+async function inState<T>(state: string, scenario: () => Promise<T>): Promise<T> {
+  const prior = process.env.LLV_STATE_DIR; process.env.LLV_STATE_DIR = state;
+  try { return await scenario(); }
+  finally {
+    for (const worker of workers.splice(0)) await worker.close();
+    resetPassLedgerForTests();
+    if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior;
+  }
+}
+
+test.skipIf(process.platform !== "linux")("a volume that turns critical during a held walk reaches the cleaner before the walk ends", async () => {
+  const attempt = JSON.stringify(path.join(import.meta.dir, "../runtime/attemptTempProduction.ts"));
+  const { root, state, worker } = controlledWorker(root => `
+    spyOn(fs, "statfsSync").mockImplementation(() => {
+      let free = 5_000_000;
+      try { free = Number(read(path.join(root, "free"), "utf8")); } catch {}
+      return { type: 0, bsize: 4096, blocks: 10_000_000, bfree: free, bavail: free, files: 1, ffree: 1 };
+    });
+    const now = Date.now.bind(Date);
+    spyOn(Date, "now").mockImplementation(() => now() + (fs.existsSync(path.join(root, "later")) ? 31_000 : 0));
+    const production = await import(${attempt});
+    spyOn(production, "runAttemptTempSweep").mockImplementation(async () => {
+      fs.writeFileSync(path.join(root, "held"), "held");
+      while (!fs.existsSync(path.join(root, "release"))) await Bun.sleep(20);
+      return null;
+    });`);
+  await inState(state, async () => {
+    expect((await worker.diskPressure()).volumes.map(row => row.level)).not.toContain("critical");
+    let walked = false;
+    const walk = worker.attemptTemp().finally(() => { walked = true; });
+    try {
+      await waitForFile(path.join(root, "held"));
+      fs.writeFileSync(path.join(root, "free"), "1000");
+      fs.writeFileSync(path.join(root, "later"), "later");
+      const deadline = Date.now() + 30_000;
+      let pressure = await worker.diskPressure();
+      while (!pressure.volumes.some(row => row.level === "critical") && Date.now() < deadline) {
+        await Bun.sleep(100);
+        pressure = await worker.diskPressure();
+      }
+      expect(pressure.volumes.find(row => row.level === "critical")?.freeBytes).toBe(1000 * 4096);
+      const slices: string[] = [];
+      await reconcileAutomaticDiskCleaner(pressure, { env: {}, active: () => true, project: async () => "fixture", card: async () => true,
+        measure: reading => reading.volumes.map(row => ({ volume: row.volume!, roles: row.roles, freeBytes: row.freeBytes })),
+        releases: async () => ({ kept: [], errors: 0 }),
+        sweep: async request => { slices.push(request.class); return { kept: [], errors: 0, next: null, more: false }; } });
+      expect(slices[0]).toBe("owners");
+      expect(walked).toBeFalse();
+    } finally { fs.writeFileSync(path.join(root, "release"), "release"); }
+    expect(await walk).toBeNull();
+  });
+}, 60_000);
+
+/** The production helper over two aged temp trees; `onWalk` runs inside the
+ * helper while its walk is in the first candidate. */
+function tempTraversal(onWalk: string, extra = "") {
+  const sweep = JSON.stringify(path.join(import.meta.dir, "../tempSweep.ts"));
+  const controlled = controlledWorker(root => `
+    const temp = path.join(root, "temp");
+    const module = await import(${sweep});
+    const real = module.runTempSweepInHelper;
+    // Three days on, the fresh trees are past the age the sweep leaves alone.
+    spyOn(module, "runTempSweepInHelper").mockImplementation((env, ports = {}) => real(env,
+      { ...ports, now: () => Date.now() + 3 * 86_400_000, roots: [{ path: temp, via: "" }],
+        scan: { ownNamespace: null, processes: [] }, containerMounts: async () => [] }));
+    ${extra}
+    const list = fs.readdirSync.bind(fs);
+    spyOn(fs, "readdirSync").mockImplementation((directory, ...args) => {
+      if (String(directory).startsWith(temp + "/llv-") && !fs.existsSync(path.join(root, "entered"))) {
+        fs.writeFileSync(path.join(root, "entered"), "entered"); ${onWalk}; Bun.sleepSync(300);
+      }
+      return list(directory, ...args);
+    });`);
+  const names = ["llv-pause-a", "llv-pause-b"].map(name => path.join(controlled.root, "temp", name));
+  for (const directory of names) { fs.mkdirSync(path.join(directory, "nested"), { recursive: true }); fs.writeFileSync(path.join(directory, "nested/file"), "kept"); }
+  return { ...controlled, names };
+}
+
+test.skipIf(process.platform !== "linux")("a helper grown past its yield mark finishes its temp traversal, which keeps no cursor to resume from", async () => {
+  const { root, state, worker, names } = tempTraversal(`globalThis.__grown = true`,
+    `const rss = process.memoryUsage.rss.bind(process.memoryUsage);
+    spyOn(process.memoryUsage, "rss").mockImplementation(() => globalThis.__grown ? ${SWEEP_YIELD_RSS_BYTES} : rss());`);
+  await inState(state, async () => {
+    const report = await worker.temp({ LLV_TEMP_SWEEP: "dry-run" } as NodeJS.ProcessEnv);
+    expect(fs.existsSync(path.join(root, "entered"))).toBeTrue();
+    expect(report?.paused).toBeUndefined();
+    expect(report?.removed.map(row => row.path).sort()).toEqual(names);
+  });
+}, 60_000);
+
+test.skipIf(process.platform !== "linux")("memory pressure that starts during a temp traversal pauses it in the same request", async () => {
+  const { root, state, worker, names } = tempTraversal(`fs.writeFileSync(path.join(root, "pressured"), "pressured")`);
+  await inState(state, async () => {
+    const deferred = await worker.temp({ LLV_TEMP_SWEEP: "dry-run" } as NodeJS.ProcessEnv).catch((error: unknown) => error);
+    expect(deferred).toBeInstanceOf(SweepWalkDeferred);
+    expect((deferred as SweepWalkDeferred).reason).toBe("memory");
+    expect(fs.existsSync(path.join(root, "pressured"))).toBeTrue();
+    const report = JSON.parse(fs.readFileSync(path.join(state, "temp-sweep-report.json"), "utf8"));
+    expect(report).toMatchObject({ paused: true, removed: [], errors: [] });
+    for (const directory of names) expect(fs.readFileSync(path.join(directory, "nested/file"), "utf8")).toBe("kept");
+  });
+}, 60_000);
+
+test.skipIf(process.platform !== "linux")("a second Viewer starts no second helper process while the slot is held", async () => {
+  const first = controlledWorker(() => ""), second = controlledWorker(() => "", 12_000);
+  await inState(first.state, async () => {
+    expect(await first.worker.attemptTemp()).toMatchObject({ checked: 0 });
+    expect(await second.worker.attemptTemp()).toBeNull();
+    expect(second.worker.lastDeferral).toBe("busy");
+    expect(fs.existsSync(path.join(second.root, "starts"))).toBeFalse();
+    // The holder answers its next request, leaves for the waiting claimant, and the slot moves.
+    expect(await first.worker.attemptTemp()).toMatchObject({ checked: 0 });
+    expect(await second.worker.attemptTemp()).toMatchObject({ checked: 0 });
+    expect(fs.readFileSync(path.join(second.root, "starts"), "utf8").trim().split("\n")).toHaveLength(1);
+  });
+}, 60_000);
 
 test("a request past its time cap is ended as a time cap", async () => {
   const { worker } = fixture("--hang", 1_000);

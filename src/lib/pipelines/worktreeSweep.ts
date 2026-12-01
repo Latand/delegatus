@@ -331,9 +331,15 @@ const BUSY_REASONS: ReadonlySet<WorktreeKeptReason> = new Set(["open-pipeline", 
 /* Fails closed: a state added later holds its checkout until it is listed here. */
 const SETTLED_STATES: ReadonlySet<Pipeline["state"]> = new Set(["completed", "closed"]);
 
+/** Whether a lane's teardown, close request and delivery have settled. An
+    archived owner is a compact row without those fields, so it answers from the
+    fact recorded off its full row; every reader asks here. */
+const ownerActivitySettled = (pipeline: SweptPipeline): boolean =>
+  pipeline.archiveFacts?.activitySettled ?? pipelineActivitySettled(pipeline);
+
 /** Open, or completed and closed with a teardown or delivery still in flight. */
 function pipelineHoldsCheckout(pipeline: SweptPipeline): boolean {
-  return !SETTLED_STATES.has(pipeline.state) || !(pipeline.archiveFacts?.activitySettled ?? pipelineActivitySettled(pipeline));
+  return !SETTLED_STATES.has(pipeline.state) || !ownerActivitySettled(pipeline);
 }
 
 const sweepTerminalTime = (pipelines: readonly SweptPipeline[]) => pipelines.reduce((latest, row) =>
@@ -1433,7 +1439,7 @@ async function sweepMergedWorktreesWithRoots(ports: WorktreeSweepPorts): Promise
         const status = await ports.git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], worktree);
         if (status.code !== 0) { keep({ ...base, reason: "uncommitted", detail: `git status failed: ${status.stderr}` }, NEXT_SWEEP); return true; }
         const ignored = keptIgnored(accessible(worktree), classifyStatus(status.stdout, true).ignored);
-        if (!force && owners.every(pipelineActivitySettled)
+        if (!force && owners.every(ownerActivitySettled)
           && classifyStatus(status.stdout, true).changed.length === 0 && ignored.length === 0) return false;
         if (report.removed.length >= maxRemovals) { keep({ ...base, reason: "deferred" }); return true; }
         const bytes = await measure(worktree);

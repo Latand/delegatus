@@ -2755,14 +2755,11 @@ async function withViewerSection(read: ResourcesRead, deadline?: number): Promis
 async function readViewerBackgroundWork(): Promise<BackgroundWork | null> {
   if (stateOwner() !== "viewer") return null;
   try {
-    const [{ readBackgroundWork }, { diskCleanerEnvironment, diskCleanerMode }] = await Promise.all([
+    const [{ readBackgroundWork }, { cleanerPanelState }] = await Promise.all([
       import("@/lib/maintenance/workers"), import("@/lib/cleaner/mode"),
     ]);
     const { operatorDiskCleanerEnabled } = await import("@/lib/operator/settings");
-    const enabled = operatorDiskCleanerEnabled();
-    const mode = diskCleanerMode(process.env, enabled);
-    const cleaner = diskCleanerEnvironment(process.env) === "off" ? "forced-off" : !enabled ? "off" : mode ?? "forced-off";
-    return await readBackgroundWork({ cleaner });
+    return await readBackgroundWork({ cleaner: cleanerPanelState(process.env, operatorDiskCleanerEnabled()) });
   } catch (error) {
     console.error(`[resources] background work unavailable: ${error instanceof Error ? error.message : String(error)}`);
     return null;

@@ -13,7 +13,6 @@ import {
   activeCleanerRun, claimCleanerRun, cleanerDailyDue, cleanerPressureRun,
   pendingCleanerCard, previousCleanerRun, readCleanerRun, recordCleanerCardAttempt, updateActiveCleanerRun, CLEANER_RUN_TIMEOUT_MS, type CleanerRun,
 } from "./store";
-import { diskCleanerEnvironment } from "./mode";
 import { cleanerCardDetails, cleanerCardText, parseCleanerReport, type CleanerReport } from "./text";
 
 const REPLY_TIMEOUT_MS = 10_000;
@@ -79,7 +78,7 @@ export function createCleanerController(ports: CleanerPorts) {
   const now = ports.now ?? Date.now;
   const ownsTraffic = ports.ownsTraffic ?? viewerReleaseOwnsTraffic;
   const draining = ports.draining ?? (() => !!activeDrain(undefined, now()));
-  const enabled = ports.enabled ?? (() => diskCleanerEnvironment(process.env) !== "off" && operatorDiskCleanerEnabled());
+  const enabled = ports.enabled ?? (() => process.env.LLV_CLEANER !== "off" && operatorDiskCleanerEnabled());
   const allowed = () => ownsTraffic() && enabled() && !draining();
   const cwd = ports.cwd ?? process.cwd();
   const expired = (run: CleanerRun) => now() - Date.parse(run.launchedAt ?? run.claimedAt) >= CLEANER_RUN_TIMEOUT_MS;
