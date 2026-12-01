@@ -18,7 +18,7 @@ import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, type RuntimeSnapshot } from "./contracts
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, RuntimeImageStore, runtimeImageCapability } from "./runtimeImageStore";
 import { structuredContentDigest, type StructuredImageRef } from "./structuredContent";
 
-import { sendReceiptFor } from "./sendSettlement";
+import { resolveSendReceipt, sendReceiptFor } from "./sendSettlement";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import { deliverHeldStructuredMessage, enqueueStructuredMessage, idleContinuationDeliveryRetryable, idleContinuationDeliveryRetryEvidence } from "./structuredMessageDelivery";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
@@ -4589,7 +4589,7 @@ test.each(["unchanged", "active", "reply-during-read", "reply-before-command"] a
 });
 
 
-function idleContinuationFixture(options: { republication?: boolean; republicationCount?: number; loseAcknowledgmentAt?: number; queued?: boolean; failAtExecution?: boolean; terminalRejection?: string } = {}) {
+function idleContinuationFixture(options: { republication?: boolean; republicationCount?: number; loseAcknowledgmentAt?: number; queued?: boolean; confirmationTimeout?: boolean; failAtExecution?: boolean; terminalRejection?: string } = {}) {
   const { registry, conversation } = registryWithConversation();
   recordStructuredOwner(registry, conversation);
   const journal = new RuntimeJournal(path.join(sandbox, `continuation-${registryNumber}.sqlite`), { structuredHosts: true });
@@ -4610,7 +4610,9 @@ function idleContinuationFixture(options: { republication?: boolean; republicati
         result = journal.transitionOperation(result.operationId, "delivering");
         if (result.receipt.status === "delivering") {
           state.deliveries += 1;
-          if (options.failAtExecution) {
+          if (options.confirmationTimeout) {
+            result = journal.transitionOperation(result.operationId, "queued", { reason: "delivery-auto-retry", deliveryUnverified: true });
+          } else if (options.failAtExecution) {
             publish();
             result = journal.transitionOperation(result.operationId, options.terminalRejection ? "rejected" : "failed",
               { reason: options.terminalRejection ?? "idle-continuation-cancelled" });
@@ -4766,6 +4768,25 @@ test("the held drain preserves a replacement continuation's journal key after a 
   } finally { journal.close(); }
 });
 
+test.each(["competing-claim", "stale-queue-read"] as const)("a timed-out native write retains its operation through refusal and late acknowledgement (%s)", async cause => {
+  const { journal, conversation, send, state, registry, client } = idleContinuationFixture({ confirmationTimeout: true });
+  try {
+    const first = await send();
+    const id = first!.operationId!;
+    const competing = journal.executeOperation({ kind: "send", conversationId: conversation.id, operationId: "competing",
+      idempotencyKey: "competing", text: "reply", policy: "queue" });
+    const refusal = cause === "competing-claim" ? journal.transitionOperation(id, "delivering")
+      : journal.transitionOperation(id, "failed", { reason: "idle-continuation-cancelled" });
+    expect(refusal.receipt.status).toBe("uncertain");
+    journal.transitionOperation(competing.operationId, "failed");
+    await send();
+    expect(state.deliveries).toBe(1);
+    expect(journal.transitionOperation(id, "delivered", {}, { confirmedDelivery: true }).receipt.status).toBe("delivered");
+    expect(await resolveSendReceipt(id, { registry, client })).toMatchObject({ operationId: id, state: "delivered" });
+    expect(journal.effectBatch(100, ["runtime.send"])).toHaveLength(0);
+  } finally { journal.close(); }
+});
+
 test("a proved pre-execution continuation refusal retries after idle republication", async () => {
   const options = { queued: true };
   const { registry, conversation, journal, send, state, publish } = idleContinuationFixture(options);
@@ -4824,7 +4845,7 @@ test.each(["runtime", "session", "session-error", "journal", "journal-error", "s
       readSession: async () => {
         if (outage === "session-error") throw new Error("session unavailable");
         const current = journal.readSession({ conversationId: conversation.id })!;
-        return outage === "session" ? null : outage === "same-revision" ? { ...current, revision: captured.revision }
+        return outage === "session" ? null : outage === "same-revision" ? { ...current, revision: captured.revision ?? current.revision }
           : outage === "unhosted" ? { ...current, host: "unhosted" as const, writerClaim: null } : current;
       },
       operationStatus: async () => { if (outage === "journal-error") throw new Error("journal unavailable"); return null; },

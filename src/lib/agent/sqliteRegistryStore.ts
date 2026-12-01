@@ -121,7 +121,8 @@ function rowForStorage(collection: RowCollection, row: unknown): unknown {
 import { reboundAssembledMcpGrants, rowClaimsBeyondBaselineGrant, type McpGrantPolicy } from "./mcpAllowlist";
 import { identityMaterializationFence } from "./identityMaterialization";
 import type { AgentRegistryEntry, ConversationAuthorityFacts, McpCallerRegistryRows, RegistryFile, SeatChildrenAnchor, SeatChildrenPage, SnapshotSpawnProjection, SnapshotTitleConversationProjection } from "./registry";
-import { sessionKeyId } from "./sessionKey";
+import { sessionKeyId, type SessionKey } from "./sessionKey";
+import { collectHostEvidenceChange, hostEvidenceCollections } from "@/lib/agentState/invalidation";
 import { NativeCallerArtifacts } from "./nativeCallerArtifacts";
 import { drainRegistryEndingChanges, endingInstant, OWNER_ENDINGS_CURSOR, prepareRegistryEndingsBatch, registryEndingChangesPending, registryEndingsPrepared, RETIRED_ENDING_TRIGGERS } from "./registryEndings";
 import { archiveCandidates, archiveInactiveRegistryRows, installRegistryArchive } from "./registryArchive";
@@ -1452,6 +1453,7 @@ function applyRecordedGrantDecision(
 }
 
 interface RegistryChanges {
+  hostSubjects?: Map<string, SessionKey>;
   rows: Map<RowCollection, Map<string, string | null>>;
   meta: Set<(typeof META_FIELDS)[number]>;
   order: Set<RowCollection>;
@@ -1516,6 +1518,8 @@ export interface SqliteRegistryStoreOptions {
   onWriterWait?(durationMs: number): void;
   /** A committed change to quota, host, conversation or delivery evidence. */
   onCreditGuardChange?(): void;
+  observingHostEvidence?(): boolean;
+  onHostEvidenceChange?(key: SessionKey): void;
   onSnapshotLoad?(): void;
   onRowPayloadRead?(collection: RowCollection, count: number): void;
   /** Test observer for the exact SQL used by the bounded cwd protection read. */
@@ -1785,6 +1789,7 @@ export class SqliteAgentRegistryStore {
   /** Set while {@link withWriter} holds an open write transaction for the next {@link mutate}. */
   private writerHeld = false;
   private mutationBatch = false;
+  private batchHostSubjects = new Map<string, SessionKey>();
   private onSnapshotLoad: (() => void) | undefined;
   private onRowPayloadRead: ((collection: RowCollection, count: number) => void) | undefined;
   private readonly onWorktreeProtectionQuery: SqliteRegistryStoreOptions["onWorktreeProtectionQuery"];
@@ -6215,6 +6220,7 @@ export class SqliteAgentRegistryStore {
   withMutationBatch<T>(operation: () => T): T {
     if (this.mutationBatch) return operation();
     if (!this.writerHeld) throw new Error("registry mutation batch needs an admitted writer");
+    this.batchHostSubjects.clear();
     this.mutationBatch = true;
     try { return operation(); }
     finally {
@@ -6226,6 +6232,8 @@ export class SqliteAgentRegistryStore {
         this.onDatabaseReopened(this.db);
         throw error;
       } finally { this.writerHeld = false; }
+      for (const key of this.batchHostSubjects.values()) this.options.onHostEvidenceChange?.(key);
+      this.batchHostSubjects.clear();
       this.rememberRevision(Number(this.meta("revision") ?? 0));
     }
   }
@@ -6256,6 +6264,7 @@ export class SqliteAgentRegistryStore {
       this.db.exec("RELEASE registry_admitted_mutation");
       throw error;
     }
+    for (const [id, key] of changes.hostSubjects ?? []) this.batchHostSubjects.set(id, key);
     if (stamps.after) {
       this.secureFiles();
       this.updateCachesAfterCommit(changes, revision, stamps);
@@ -6359,6 +6368,7 @@ export class SqliteAgentRegistryStore {
         this.updateCachesAfterCommit(changes, revision, stamps);
         this.rememberRevision(revision);
       }
+      for (const key of changes.hostSubjects?.values() ?? []) this.options.onHostEvidenceChange?.(key);
       const guardChanged = changes.meta.has("quotaObservations") || [...changes.rows.keys(), ...changes.order]
         .some(collection => ["entries", "conversations", "conversationAliases", "heldDeliveries", "deliveryOperationOwners", "memberships"].includes(collection));
       if (guardChanged) this.onCreditGuardChange?.();
@@ -7206,7 +7216,16 @@ export class SqliteAgentRegistryStore {
             }
             changed.set(key, json);
           }
-          if (changed.size > 0) changes.rows.set(collection, changed);
+          if (changed.size > 0) {
+            changes.rows.set(collection, changed);
+            if (this.options.observingHostEvidence?.() && hostEvidenceCollections.some(name => name === collection)) {
+              const keys = changes.hostSubjects ??= new Map();
+              for (const [key, json] of changed) {
+                const prior = baseline.get(key);
+                collectHostEvidenceChange(keys, file, collection, key, prior ? JSON.parse(prior) : null, json ? JSON.parse(json) : null);
+              }
+            }
+          }
           if (reorderedCollections.has(collection)) {
             changes.order.add(collection);
           }

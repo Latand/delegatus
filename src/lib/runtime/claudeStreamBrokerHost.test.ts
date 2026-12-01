@@ -3778,6 +3778,28 @@ describe("ClaudeStreamBrokerHost", () => {
     }
   }
 
+  test.each([false, true])("a persistent broker releases only under its caller's tree capture (competing=%s)", async competing => {
+    const f = await streamHostOverWriterTree({});
+    const { engine, tool } = f.tree;
+    try {
+      const capture = f.registry.captureStructuredTerminationSurvivors(f.key, engine, [engine, tool], "outer")!;
+      if (competing) f.registry.captureStructuredTerminationSurvivors(f.key, engine, [engine, tool], "later");
+      const original = f.row().structuredTerminationCaptureId;
+      const releasing = withHostStopOrigin({ path: "fixture-release", operationId: "release" }, () =>
+        f.host.releaseIfOwned(engine, async () => f.row().structuredTerminationCaptureId === capture.captureId
+          ? null : { status: 409, error: "capture changed" }), capture.captureId);
+      if (competing) {
+        await expect(releasing).rejects.toThrow();
+        expect(f.tree.engineAlive()).toBe(true);
+        expect(readHostExit(engine)?.stop ?? null).toBeNull();
+      } else {
+        expect(await releasing).toBe(true);
+        expect(f.tree.engineAlive()).toBe(false);
+      }
+      expect(f.row().structuredTerminationCaptureId).toBe(original);
+    } finally { await f.stop(); }
+  }, 15_000);
+
   const waitForStatus = async (host: ClaudeStreamBrokerHost, status: HostState["status"]) => {
     for (let attempt = 0; attempt < 500 && (await host.health()).status !== status; attempt += 1) await Bun.sleep(10);
     expect((await host.health()).status).toBe(status);

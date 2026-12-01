@@ -101,7 +101,7 @@ for (const engine of ["codex", "claude"] as const) {
         signal: (pid, signal) => { signals++; process.kill(pid, signal); },
       }));
       try {
-        const report = await runStructuredHostRetirementSweep({ snapshot: () => registry.readOnlySnapshot(), requireAgentState: true,
+        const report = await runStructuredHostRetirementSweep({ journalWork: () => false, snapshot: () => registry.readOnlySnapshot(), requireAgentState: true,
           publicationState: () => "ready", now: () => sweepAt, handoffRows: () => determined([]), durableEventTail: () => determined(0),
           realtimeBound: () => determined(false), orchestratorSeatConversations: () => determined(new Set()), revokedSeatConversations: () => determined(new Set()),
           readCursor: () => null, writeCursor: () => {}, treePss: async () => {
@@ -141,7 +141,7 @@ for (const engine of ["codex", "claude"] as const) {
 
 for (const [engine, eventDebt] of [["codex", false], ["claude", false], ["codex", true], ["claude", true]] as const) {
   for (const change of ["released-owner", "capture-release", "capture-replacement", "capture-release-epoch", "capture-release-writer", "missing-identity", "already-reconciled", "live-owner", "new-generation", "reopened-turn",
-    "live-child", "empty-diagnostics-live-child", "late-retained-child", "loaded-scope", "unknown-scope", "unknown-identity", "scope-owner", "scope-turn",
+    "live-child", "empty-diagnostics-live-child", "late-retained-child", "loaded-scope", "unknown-scope", "unknown-identity", "scope-owner", "scope-turn", "scope-timestamp",
     "admission-owner", "admission-turn", "admission-boot", "reused-pids", "settled-scope", "live-status", "released-columns", "released-columns-live-work",
     ...(eventDebt ? ["unverified-owner", "locally-owned", "released-claim-epoch", "released-writer-epoch"] as const : [])] as const) {
     test(`${engine}: concurrent close after capture, ${change}${eventDebt ? ", unflushed events" : ""}`, async () => {
@@ -281,7 +281,7 @@ for (const [engine, eventDebt] of [["codex", false], ["claude", false], ["codex"
         return reported;
       });
       try {
-        const options: StructuredHostRetirementDependencies = {
+        const options: StructuredHostRetirementDependencies = { journalWork: () => false,
           snapshot: () => registry.readOnlySnapshot(), requireAgentState: true,
           publicationState: () => "ready", now: () => FIXTURE_NOW + 24 * 3_600_000,
           handoffRows: () => determined([]), durableEventTail: sessionId => durableRuntimeEventTailSeq(sessionId, path.join(root, "events")), realtimeBound: () => determined(false),
@@ -289,7 +289,8 @@ for (const [engine, eventDebt] of [["codex", false], ["claude", false], ["codex"
           scopeLoadState: async () => {
             await Promise.resolve();
             if (change === "scope-owner") registry.agentStateWrite(state => { state.entries[`${engine}:${FIXTURE_SESSION}`]!.claimOwner = "replacement-owner"; });
-            if (change === "scope-turn") registry.agentStateWrite(state => { Object.values(state.conversations)[0]!.turn.observedAt = new Date(FIXTURE_NOW + 1).toISOString(); });
+            if (change === "scope-turn") registry.agentStateWrite(state => { Object.values(state.conversations)[0]!.turn.state = "busy"; });
+            if (change === "scope-timestamp") registry.agentStateWrite(state => { Object.values(state.conversations)[0]!.turn.observedAt = new Date(FIXTURE_NOW + 1).toISOString(); });
             if (change === "unknown-scope") throw new Error("fixture scope observation unavailable");
             return change === "loaded-scope" ? "loaded" : "not-found";
           },
@@ -313,7 +314,7 @@ for (const [engine, eventDebt] of [["codex", false], ["claude", false], ["codex"
           expect(report.refused).toMatchObject([{ changed: true, clause: "process-identity",
             reason: "scope retirement target changed: claimOwner" }]);
         }
-        if (!["released-owner", "capture-release", "missing-identity", "already-reconciled", "reused-pids", "settled-scope", "live-status", "released-columns"].includes(change)) {
+        if (!["scope-timestamp", "released-owner", "capture-release", "missing-identity", "already-reconciled", "reused-pids", "settled-scope", "live-status", "released-columns"].includes(change)) {
           expect(report.gone).toEqual([]);
           expect(report.retired).toEqual([]);
           expect(retire).not.toHaveBeenCalled();
@@ -538,7 +539,7 @@ for (const [engine, scoped] of [["codex", true], ["codex", false], ["claude", tr
         try {
           const accountingCase = runtimeStop || change === "closed-event-tail"
             || boundary === "scope" && (change === "queue" || change === "late-cas");
-          const options: StructuredHostRetirementDependencies = {
+          const options: StructuredHostRetirementDependencies = { journalWork: () => false,
             snapshot: () => {
               // Planning and the post-measurement eligibility check see the
               // original turn. Reopen on the first read after that check.
@@ -617,7 +618,7 @@ for (const [engine, scoped] of [["codex", true], ["codex", false], ["claude", tr
               const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined,
                 { sqliteMode: "sqlite", sqliteFilename: path.join(root, "registry.sqlite") });
               setAgentRegistryForTests(registry);
-              const report = await runStructuredHostRetirementSweep({
+              const report = await runStructuredHostRetirementSweep({ journalWork: () => false,
                 snapshot: () => registry.readOnlySnapshot(),
                 publicationState: () => "ready",
                 now: () => Number(process.argv[2]),

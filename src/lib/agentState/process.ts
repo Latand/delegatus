@@ -1,3 +1,4 @@
+import { structuredClaimIdentity, type AgentRegistryEntry } from "@/lib/agent/registry";
 import fs from "node:fs";
 import { procBackend } from "@/lib/proc";
 import { processIdentityStatus, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
@@ -42,4 +43,14 @@ export function observeAgentProcess(identity: ProcessIdentity): "alive" | "dead"
     const status = processIdentityStatus(identity);
     return status === "alive" && procBackend.processExited(identity.pid) ? "dead" : status;
   } catch { return "unverified"; }
+}
+
+/** An unverifiable host still fences a replacement. Only a dead recorded
+ * claimant proves an orphan, including after PID reuse. */
+export function observeHostCustody(entry: Pick<AgentRegistryEntry, "claimOwner" | "structuredHost">,
+  observe = observeAgentProcess) {
+  const engine = entry.structuredHost?.process;
+  const claim = entry.claimOwner ? structuredClaimIdentity(entry.claimOwner) : null;
+  return { process: engine ? observe(engine) : "dead" as const, claim,
+    holder: claim ? observe(claim) : "unverified" as const };
 }

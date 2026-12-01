@@ -4,6 +4,13 @@ import type { SessionKey } from "@/lib/agent/sessionKey";
 
 export const TERMINAL_SPAWN_RECEIPTS = new Set(["completed", "failed", "conflicted"]);
 export const OPEN_SPAWN_RECEIPTS = ["starting", "path-pending", "pane-bound", "host-verified", "prompt-delivered"];
+export const RETIREMENT_ABANDONED_RECEIPT_MS = 24 * 3_600_000;
+
+export function receiptAbandoned(createdAt: string, nowMs: number): boolean {
+  const created = Date.parse(createdAt);
+  return Number.isFinite(created) && nowMs - created > RETIREMENT_ABANDONED_RECEIPT_MS;
+}
+
 export const OPEN_RETIREMENT_DELIVERIES = ["held", "assigned", "delivery-uncertain"];
 
 export type RetirementOperationRead = Pick<RuntimeHostClient, "operationStatus">["operationStatus"];

@@ -47,7 +47,7 @@ import {
   type RuntimeOperationResult,
   type RuntimeSendSettings,
   type RuntimeSession,
-  runtimeIdleKillMatches,
+  runtimeIdleKillMatches, runtimeIdleFence,
 } from "./contracts";
 import { republishStructuredDeliveryHost } from "./structuredDeliveryController";
 import { deadStageHostReason, recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredRecoveryHeldForUpdateError, StructuredResumeUnpublishedError } from "./structuredRecovery";
@@ -1411,7 +1411,7 @@ function continuationJournalKey(command: HeldDeliveryCommand, clientMessageId: s
 }
 
 function idleContinuationRefusedBeforeExecution(result: RuntimeOperationResult | null): boolean {
-  if (result?.receipt.kind !== "send") return false;
+  if (result?.receipt.kind !== "send" || result.receipt.deliveryUnverified === true) return false;
   return result?.receipt.status === "rejected" && result.receipt.reason === "idle-continuation-cancelled"
     || result?.receipt.status === "failed" && result.receipt.reason === "idle-continuation-pre-execution-refused";
 }
@@ -1449,8 +1449,9 @@ export async function idleContinuationDeliveryRetryEvidence(conversationId: stri
     if (previous.generationId !== session.sessionKey.sessionId) return false;
     if (!session.writerClaim) return null;
     if (captured.writerClaim !== session.writerClaim) return false;
-    if (captured.revision === session.revision || !runtimeIdleKillMatches(session, session.sessionKey,
-      { revision: session.revision, writerClaim: captured.writerClaim })) return null;
+    if (captured.subject && captured.subject !== session.idleSubject) return session.semanticIdleFence ? false : null;
+    if (!runtimeIdleKillMatches(session, session.sessionKey,
+      runtimeIdleFence(session, captured.writerClaim))) return null;
     const result = await client.operationStatus(previous.command.operationId);
     if (!result || result.operationId !== previous.command.operationId) return null;
     if (idleContinuationRefusedBeforeExecution(result)) return true;
@@ -1618,10 +1619,10 @@ export async function enqueueStructuredMessage(
     if (!session) return continuationRefused("no runtime session is registered after host recovery");
     if (!session.writerClaim) return continuationRefused(`recipient host is ${session.host} and has no writer claim`);
     if (!runtimeIdleKillMatches(session, session.sessionKey,
-      { revision: session.revision, writerClaim: session.writerClaim })) {
+      runtimeIdleFence(session, session.writerClaim))) {
       return continuationRefused(`recipient is not ready for an idle continuation (host=${session.host}, turn=${session.turn}, active turn=${session.activeTurnId !== null}, attention=${session.attentionIds.length}, retirement blocked=${session.retirementBlocked === true})`);
     }
-    let fence = { revision: session.revision, writerClaim: session.writerClaim };
+    let fence = runtimeIdleFence(session, session.writerClaim);
     const key = request.clientMessageId?.trim();
     if (key) {
       const evidence = registry.deliveryAdmissionForKey(session.conversationId, key);
@@ -1630,11 +1631,10 @@ export async function enqueueStructuredMessage(
         const previous = registry.conversationDeliverySnapshot({ conversationId: session.conversationId }).heldDeliveries[evidence.deliveryId];
         const captured = previous?.command.onlyIfIdle;
         if (!captured) return continuationRefused("earlier continuation has no idle fence");
-        if (captured.writerClaim !== session.writerClaim) return continuationRefused("earlier continuation belongs to a different host writer");
+        if (captured.writerClaim !== session.writerClaim || captured.subject !== undefined && session.semanticIdleFence && captured.subject !== session.idleSubject) return continuationRefused("earlier continuation belongs to a different host writer");
         if (previous.generationId !== session.sessionKey.sessionId) return continuationRefused("earlier continuation belongs to a different generation");
         if (previous.state === "failed") {
           if (!idleContinuationFailureProvesPreExecution(previous)) return continuationRefused(`earlier continuation failed: ${previous.error || "no failure reason recorded"}`);
-          if (captured.revision === session.revision) return continuationRefused("idle revision has not changed since the earlier refusal");
           /* The journal proves either admission rejection or refusal before
              claiming the effect. Other execution failures and missing replies
              retain their key. Stage evidence is rechecked at actuation. */
@@ -1642,7 +1642,8 @@ export async function enqueueStructuredMessage(
           try { rejected = await client.operationStatus(previous.command.operationId); }
           catch { return continuationRefused("earlier continuation journal receipt could not be read"); }
           if (rejected?.operationId !== previous.command.operationId || !idleContinuationRefusedBeforeExecution(rejected)) return continuationRefused("journal does not prove the earlier continuation was refused before execution");
-          request = { ...request, operationId: `${IDLE_CONTINUATION_RETRY_PREFIX}${crypto.randomUUID()}` };
+          const next = crypto.createHash("sha256").update(previous.command.operationId).digest("hex");
+          request = { ...request, operationId: `${IDLE_CONTINUATION_RETRY_PREFIX}${next}` };
         } else {
           fence = captured;
           request = { ...request, operationId: previous.command.operationId };
@@ -2286,7 +2287,7 @@ export async function enqueueStructuredMessage(
            and the drain or the sweep projects the journal's receipt. */
         const settledId = claimedReservationId;
         const { journalVerdict } = await import("./sendSettlement");
-        const verdict = journalVerdict(receipt.status, receipt.reason, receipt.primaryFailure);
+        const verdict = journalVerdict(receipt.status, receipt.reason, receipt.primaryFailure, receipt.deliveryUnverified);
         await registry.deliveryWrite({ label: "delivery.settle", operationId: result.operationId },
           () => registry.recordDeliveryOutcome(settledId, "failed", receipt.reason ?? "structured host delivery failed",
             verdict?.disposition, null, verdict?.primaryFailure));

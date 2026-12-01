@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { AGENT_STATE_POLICY, centralIdleEligible, evaluateAgentState, fact, unknown, validAgentFacts, type AgentFacts } from "./model";
+import { AGENT_STATE_POLICY, centralIdleEligible, cursorEvidenceMatches, evaluateAgentState, fact, unknown, validAgentFacts, type AgentFacts } from "./model";
 
 const now = 1_000_000;
 function facts(): AgentFacts {
@@ -51,4 +51,13 @@ test("persisted transcript facts accept legacy and versioned summaries while ref
     row.transcript.value.boundaryVersion = boundaryVersion;
     expect(validAgentFacts(row)).toBe(boundaryVersion === 1 || boundaryVersion === 2);
   }
+});
+
+test("event cursor refresh preserves covered facts and rejects a changed coverage boundary", () => {
+  const observed = { durable: 7, memory: 10, tail: 5, exact: false };
+  expect(cursorEvidenceMatches(observed, 9)).toBe(true);
+  expect(cursorEvidenceMatches(observed, 11)).toBe(false);
+  expect(cursorEvidenceMatches(observed, 4)).toBe(false);
+  expect(cursorEvidenceMatches({ ...observed, exact: true }, 9)).toBe(false);
+  expect(cursorEvidenceMatches({ ...observed, tail: null }, 9)).toBe(false);
 });

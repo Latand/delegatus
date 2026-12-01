@@ -1,3 +1,4 @@
+import { observeHostCustody } from "@/lib/agentState/process";
 import { withHostStopOrigin } from "./hostExit";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
@@ -25,7 +26,7 @@ import { runtimeHostClient, type RuntimeHostClient } from "./client";
 import { CHECKOUT_MERGER_OPERATION_PREFIX, checkoutMergerCustody, checkoutMergerCutForOperation, currentCheckoutMerger } from "./checkoutMergerRecovery";
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { bindCodexHostPersistence, reconcileDeadStructuredRegistryHostOffLoop, stopOrphanedStructuredHost, type StructuredOrphanStopDependencies } from "./registry";
-import { forgetOrphanedHostGrace, ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS, structuredHostOrphaned } from "./orphanedHost";
+import { forgetOrphanedHostGrace, ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS } from "./orphanedHost";
 import { restartCutEvidenceHolds } from "./restartCutHold";
 import { assertPipelineTurnAllowed } from "./accountCreditGuard";
 import { assertStageAttemptNotSettled, StageAttemptSettledError, stageGitEnvironment } from "./stageGitEnvironment";
@@ -402,9 +403,9 @@ function candidateFor(
   /* Every registered transcript reaches its host through this recovery path,
      including conversations that predate registry entries. */
   const terminal = entry?.status === "dead" || entry?.status === "unhosted";
-  const hostProcessLive = Boolean(!terminal
-    && structuredHostProcessAlive(entry?.structuredHost?.process ?? null));
-  const ownerOrphaned = hostProcessLive && structuredHostOrphaned(entry);
+  const custody = entry && observeHostCustody(entry);
+  const hostProcessLive = Boolean(!terminal && entry?.structuredHost?.process && custody?.process !== "dead");
+  const ownerOrphaned = hostProcessLive && custody?.holder === "dead";
   const hostLive = Boolean(hostProcessLive
     && entry?.claimOwner
     && entry.pendingAction === null

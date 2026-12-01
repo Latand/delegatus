@@ -137,7 +137,7 @@ interface SweepProbe {
     clause case can never reach a process. */
 async function sweep(over: StructuredHostRetirementDependencies = {}): Promise<SweepProbe> {
   const terminated: StructuredHostKillRef[] = [];
-  const report = await runStructuredHostRetirementSweep({
+  const report = await runStructuredHostRetirementSweep({ journalWork: () => false,
     /* This process holds no structured hosts, so the real reader stands the
        sweep down. Every clause case injects the answer the process that DOES
        hold them would give; the stand-down itself has its own case below. */
@@ -168,6 +168,58 @@ async function sweep(over: StructuredHostRetirementDependencies = {}): Promise<S
   });
   return { terminated, report };
 }
+
+test.each(["drained", "pending", "late", "unreadable", "successor", "running", "late-turn", "republication"] as const)(
+  "registered sweep reads generation-bound native queue evidence at admission and before termination (%s)", async scenario => {
+    const { RuntimeJournal } = await import("@/runtime-host/journal");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "retirement-native-queue-"));
+    scratchDirs.push(root);
+    const file = path.join(root, "journal.sqlite");
+    const previous = process.env.LLV_RUNTIME_JOURNAL;
+    process.env.LLV_RUNTIME_JOURNAL = scenario === "unreadable" ? path.join(root, "absent") : file;
+    const journal = new RuntimeJournal(file, { structuredHosts: true });
+    const sessionKey = { engine: "codex" as const, sessionId: SESSION };
+    try {
+      const publish = () => journal.append({ scope: { type: "session", id: CONVERSATION }, kind: "session-status", payload: {
+        idleSubject: "a".repeat(48), conversationId: CONVERSATION, sessionKey: { ...sessionKey, sessionId: scenario === "successor" ? "next" : SESSION },
+        hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null, writerClaim: "owner:1",
+        capabilities: { steer: true, nativeQueue: true, structuredAttention: true } } });
+      publish();
+      journal.append({ scope: { type: "session", id: CONVERSATION }, kind: "delta", payload: { turnId: "closed", text: "late tail" } });
+      const openTurn = () => journal.append({ scope: { type: "session", id: CONVERSATION }, kind: "turn-started", payload: { turnId: "new-turn" } });
+      if (scenario === "running") openTurn();
+      const add = () => journal.executeOperation({ kind: "native-queue", conversationId: CONVERSATION,
+        operationId: "native", idempotencyKey: "native", action: "add",
+        binding: { threadId: SESSION, accountId: null }, text: "accepted work" });
+      if (scenario === "pending" || scenario === "drained") {
+        add();
+        observeQueued();
+        if (scenario === "drained") journal.nativeQueueTransition("native", { phase: "proven", proof: {
+          threadId: SESSION, clientUserMessageId: "native", revision: 1, turnId: "next", itemId: "item", input: [{ type: "text", text: "accepted work" }] } });
+      }
+      function observeQueued() {
+        const input = [{ type: "text" as const, text: "accepted work" }];
+        journal.nativeQueueTransition("native", { phase: "prepared", input });
+        journal.nativeQueueTransition("native", { phase: "observed-queued",
+          submission: { id: "one", clientUserMessageId: "native", input } });
+      }
+      const probe = await sweep({ snapshot: () => codexSnapshot(MEASURED_CODEX_FLAGS), journalWork: undefined,
+        treePss: () => {
+          if (scenario === "late-turn") openTurn();
+          if (scenario === "republication") publish();
+          if (scenario === "late") { add(); observeQueued(); }
+          return { bytes: null, measuredProcesses: 0 };
+        } });
+      const eligible = scenario === "drained" || scenario === "republication";
+      expect(probe.terminated.length).toBe(eligible ? 1 : 0);
+      if (!eligible) expect(probe.report.refused[0]).toMatchObject({ clause: "no-open-operation",
+        ...(scenario === "late" ? { changed: true } : {}), ...(scenario === "unreadable" || scenario === "successor" ? { undetermined: true } : {}) });
+    } finally {
+      journal.close();
+      if (previous === undefined) delete process.env.LLV_RUNTIME_JOURNAL;
+      else process.env.LLV_RUNTIME_JOURNAL = previous;
+    }
+  });
 
 function finishedStage(file = snapshot()) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "stage-retirement-"));
@@ -698,6 +750,7 @@ test("an idle, settled Codex host carrying the measured advertisements retires, 
     key: `codex:${SESSION}`,
     conversationId: CONVERSATION,
     clause: "no-active-flags",
+    passed: ["seat-free", "turn-settled", "attention-settled", "host-idle-or-dead"],
     reason: "the host is flagged waitingOnApproval",
     flags: ["waitingOnApproval"],
   }]);
@@ -1027,6 +1080,7 @@ test.skipIf(process.platform !== "linux")("a host acquired locally during measur
   expect(probe.terminated).toEqual([]);
   expect(probe.report.retired).toEqual([]);
   expect(probe.report.refused).toMatchObject([{ clause: "events-flushed", changed: true }]);
+  expect(probe.report.refused[0]?.passed).toContain("turn-settled");
 });
 
 test("an unreadable event ledger blocks retirement", async () => {
@@ -1082,7 +1136,7 @@ test("an orchestrator membership establishes a seat even when the seat store can
 /** The seat store after a rotation: the predecessor still carries the
     membership row rotation leaves behind, and the durable revocation is what
     says the seat it names has ended. */
-const rotatedAway: StructuredHostRetirementDependencies = {
+const rotatedAway: StructuredHostRetirementDependencies = { journalWork: () => false,
   snapshot: () => snapshot({ memberships: { [CONVERSATION]: [{ kind: "orchestrator", project: "repo-a" }] } }),
   orchestratorSeatConversations: () => determined(new Set<string>()),
   revokedSeatConversations: () => determined(new Set([CONVERSATION])),
@@ -1322,7 +1376,7 @@ test("a retired conversation keeps everything a resume needs", async () => {
       }),
     },
   });
-  const live: StructuredHostRetirementDependencies = {
+  const live: StructuredHostRetirementDependencies = { journalWork: () => false,
     snapshot: record,
     /* The real stat, so the resume evidence read here is the file on disk. */
     transcriptStat: undefined,
