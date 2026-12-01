@@ -79,6 +79,8 @@ export const WORKSPACE_ROUTES = {
   "/api/keys/[id]/reveal": "owner",
   "/api/keys/export": "owner",
   "/api/keys/import": "owner",
+  "/api/secret-requests": "project",
+  "/api/secret-requests/read": "project",
   "/api/secret-requests/[id]/value": "owner",
   "/api/secret-requests/[id]/decline": "owner",
   "/api/lifecycle/reaper": "owner",

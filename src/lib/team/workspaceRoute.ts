@@ -271,6 +271,11 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     const seat = authorizedManagerSeats(productionManagerAuthoritySources()).find(seat => seat.conversationId === caller);
     projects.push(seat?.project ?? null);
   }
+  // An agent's secret request acts only in its own conversation's project.
+  if (["/api/secret-requests", "/api/secret-requests/read"].includes(route) && agentCapabilityClaim(request) === "valid") {
+    const caller = callerConversationId(request);
+    projects.push(caller ? await workspaceConversationProject(caller) : null);
+  }
   const params = await ctx?.params;
   if (params?.id && route.startsWith("/api/tasks/")) projects.push(await taskProject(params.id));
   if (params?.id && route.startsWith("/api/pipelines/")) projects.push(await (
@@ -319,7 +324,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
     if (!scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
     return (async () => {
       let projects: (string | null)[];
-      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
+      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/secret-requests/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
       const managerWrite = route === "/api/projects/settings" && request.method === "PUT"
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
       const permitted = (project: string | null) => read ? scope!.access(project) !== "none"
