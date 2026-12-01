@@ -116,3 +116,7 @@ export function createUrlAllowed(value: string): boolean {
     return false;
   }
 }
+
+export function cloneAvatarPrompt(name: string): string {
+  return `A friendly round profile picture for a Telegram bot named "${name.trim()}". No text, no letters.`;
+}

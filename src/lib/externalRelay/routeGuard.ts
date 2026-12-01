@@ -61,8 +61,8 @@ export function guardRelayRoute(request: NextRequest, options?: { seats: true })
   return null;
 }
 /** The same guard runs again after input decoding, lock admission and DNS. */
-export function assertRelayCloneCaller(request: NextRequest): void {
-  request.signal.throwIfAborted();
+export function assertRelayCloneCaller(request: NextRequest, signal: AbortSignal | null = request.signal): void {
+  signal?.throwIfAborted();
   const denied = guardRelayRoute(request, { seats: true });
   if (denied) throw new ExternalRelayError(denied.status === 403 ? "relay_clones_refused" : "staging", denied.status);
 }
