@@ -1,0 +1,45 @@
+/* The product's stylesheet, plus the utilities this prototype's own markup
+   uses: globals.css generates utilities from src/ only, so it names this
+   directory as a second source. */
+@import "../../../../src/app/globals.css";
+@source "./";
+
+/* The player replaces the band's picture and three lines (design §8): they
+   stay in the DOM, hidden, so the step's own code is unchanged. */
+[data-xp-band] > :not([data-xp-host]) { display: none; }
+[data-xp-band] { flex-direction: column; }
+
+/* Below 860 px the facts still come first, and the band now sits before the
+   notes, so autoplay can begin (design §8). */
+@media (max-width: 859px) {
+  [data-onboarding-orchestrator] > [data-xp-band] { order: 2; }
+  [data-onboarding-orchestrator] > :nth-child(3) { order: 3; }
+}
+
+/* Quiet parts of the map: strokes and fills recede, words keep their tone. */
+.xp-item, .xp-arrow { transition: opacity var(--motion-slow) var(--ease-standard); }
+.xp-item[data-xp-quiet] .xp-ink,
+.xp-item[data-xp-quiet] [data-role-avatar] { opacity: 0.45; }
+.xp-item[data-xp-quiet] .xp-box { border-color: var(--color-border); background-color: transparent; box-shadow: none; }
+.xp-arrow[data-xp-quiet] { opacity: 0.45; }
+.xp-item .xp-ink, .xp-item [data-role-avatar], .xp-item .xp-box { transition: opacity var(--motion-slow) var(--ease-standard), background-color var(--motion-slow) var(--ease-standard); }
+
+/* Away: the person mark as an outline; off: Legatus greyed. */
+.xp-away { background: transparent !important; color: var(--color-muted) !important; box-shadow: inset 0 0 0 1.5px var(--color-muted); }
+.xp-off { filter: grayscale(1); opacity: 0.55; }
+
+/* A running lane: the accent bar's light moves along it. */
+@media (prefers-reduced-motion: no-preference) {
+  .xp-running {
+    background-image: linear-gradient(90deg, transparent 0, color-mix(in srgb, var(--color-card) 55%, transparent) 50%, transparent 100%);
+    background-size: 40px 100%;
+    background-repeat: no-repeat;
+    animation: xp-run 1.4s linear infinite;
+  }
+}
+@keyframes xp-run { from { background-position: -40px 0; } to { background-position: calc(100% + 40px) 0; } }
+
+/* Under reduced motion nothing in the players moves, transitions included (design §7.4). */
+@media (prefers-reduced-motion: reduce) {
+  [data-xp-player], [data-xp-player] *, [data-xp-disclosure], [data-xp-disclosure] * { transition: none !important; }
+}

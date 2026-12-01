@@ -52514,3 +52514,271 @@ describe("background maintenance in the System panel and Settings", () => {
     expect(failures).toEqual([]);
   }, 600_000);
 });
+
+/*
+ * docs/design/onboarding-explainers/prototype: the orchestrator and Legatus
+ * explainers as slide-shows on the setup guide's real Orchestrator step, in
+ * three numbered variants. The fixture mounts the real Viewer and puts the
+ * player into the step through portals; this block compiles the prototype's
+ * stylesheet (the product's plus that directory as a Tailwind source) and
+ * serves it in place of globals.css.
+ *
+ * Frames: every slide's final picture under reduced motion, plus the step's
+ * first screen with each show, for variants 1–3 at 1440 and 390 (and 820,
+ * light) in uk and en, light and dark; one mid-movement frame per slide at
+ * 1440 en light; and one video per variant and show of it playing by itself
+ * at 1440 uk light and 390 en dark. Every file name carries the variant,
+ * show, width, theme and language. Output goes to
+ * LLV_ONBOARDING_EXPLAINERS_OUT, else $LLV_EVIDENCE_DIR/onboarding-explainers,
+ * never the tree. Gated by LLV_ONBOARDING_EXPLAINERS_PROTOTYPE=1 beside the
+ * driver's own gate; LLV_ONBOARDING_EXPLAINERS_VIDEOS=0 skips the videos.
+ */
+describe("onboarding explainers prototype (docs/design/onboarding-explainers)", () => {
+  const prototypeTest = browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1" && process.env.LLV_ONBOARDING_EXPLAINERS_PROTOTYPE === "1");
+  prototypeTest("three variants of both shows, every slide whole and legible at 1440, 820 and 390 in uk and en, light and dark", async () => {
+    const evidence = process.env.LLV_EVIDENCE_DIR ? path.join(process.env.LLV_EVIDENCE_DIR, "onboarding-explainers") : null;
+    const out = path.resolve(process.env.LLV_ONBOARDING_EXPLAINERS_OUT ?? evidence ?? ".artifacts/onboarding-explainers");
+    fs.mkdirSync(out, { recursive: true });
+    const dir = "docs/design/onboarding-explainers/prototype";
+    const postcss = (await import("postcss")).default;
+    const tailwind = (await import("@tailwindcss/postcss")).default;
+    const css = await postcss([tailwind()]).process(fs.readFileSync(`${dir}/prototype.css`, "utf8"), { from: path.resolve(`${dir}/prototype.css`) });
+    const bundle = fs.mkdtempSync(path.join(os.tmpdir(), "onboarding-explainers-"));
+    const served = await serveEvidenceFixture(bundle, `${dir}/explainers.fixture.tsx`, {
+      "/style.css": () => new Response(css.css, { headers: { "content-type": "text/css" } }),
+    });
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser: Browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const failures: string[] = [];
+    const readings: Record<string, unknown>[] = [];
+    const written: string[] = [];
+    const SLIDES = { A: 7, B: 5 } as const;
+    const url = (variant: number, extra = "") => `${served.base}?scenario=orchestrator-first&xv=${variant}${extra}#p=atlas`;
+    /* Every word on a stage, read from its text ranges: under 11 px, cut by the stage, crossing another
+       item's words, or wider than its own box; and the caption within its two reserved lines. */
+    const MEASURE = `(() => {
+      const issues = [];
+      for (const stage of document.querySelectorAll("[data-xp-stage]")) {
+        const box = stage.getBoundingClientRect();
+        const rects = [];
+        for (const node of stage.querySelectorAll("[data-xp-text]")) {
+          const item = node.closest("[data-xp-item]");
+          if (!item || getComputedStyle(item).opacity === "0") continue;
+          const range = document.createRange(); range.selectNodeContents(node);
+          for (const r of range.getClientRects()) if (r.width > 0.5) rects.push({ id: item.dataset.xpItem, text: node.textContent, r, size: parseFloat(getComputedStyle(node).fontSize) });
+        }
+        for (const a of rects) {
+          if (a.size < 11) issues.push("small: " + a.id + " «" + a.text + "» " + a.size + "px");
+          if (a.r.left < box.left - 0.5 || a.r.right > box.right + 0.5 || a.r.top < box.top - 0.5 || a.r.bottom > box.bottom + 0.5) issues.push("cut: " + a.id + " «" + a.text + "»");
+        }
+        for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
+          if (rects[i].id === rects[j].id) continue;
+          const a = rects[i].r, b = rects[j].r;
+          const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left), oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+          if (ox > 0.5 && oy > 0.5) issues.push("overlap: " + rects[i].id + " «" + rects[i].text + "» / " + rects[j].id + " «" + rects[j].text + "»");
+        }
+        for (const node of stage.querySelectorAll(".xp-box")) if (node.scrollWidth > node.clientWidth + 1) issues.push("overflow: " + node.closest("[data-xp-item]").dataset.xpItem);
+      }
+      for (const caption of document.querySelectorAll("[data-xp-caption]")) {
+        const range = document.createRange(); range.selectNodeContents(caption.firstChild);
+        const lines = new Set([...range.getClientRects()].filter((r) => r.width > 0.5).map((r) => Math.round(r.top))).size;
+        if (lines > 2) issues.push("caption: " + lines + " lines");
+      }
+      return issues;
+    })()`;
+    /* The fixture's paging handle: window.xp.a / window.xp.b, and openB() for the disclosure. */
+    const xp = (page: Page, show: "a" | "b", call: "go" | "play", slide = 1) =>
+      page.evaluate(`window.xp.${show}.${call}(${call === "go" ? slide : ""})`);
+    const settle = (page: Page, show: "a" | "b", slide: number) => page.waitForSelector(`[data-xp-player=${show}][data-xp-slide="${slide}"][data-xp-settled]`, { state: "attached", timeout: 60_000 });
+    const shot = async (target: Locator | Page, name: string) => {
+      const file = path.join(out, name);
+      await target.screenshot({ path: file });
+      written.push(name);
+    };
+    try {
+      /* The measurement must be able to fail: a planted 10 px label, two crossing labels and a label outside
+         the stage each report their kind before any real frame is read. */
+      {
+        const { context, page } = await openFixture(browser, url(1, "&xslide=1"), { width: 1440, height: 900 }, "light", "en", "reduce");
+        try {
+          await settle(page, "a", 1);
+          await page.evaluate(() => {
+            const layer = document.querySelector("[data-xp-player=a] [data-xp-layer=main]")!;
+            const plant = (id: string, left: number, top: number, size: number) => {
+              const item = Object.assign(document.createElement("div"), { className: "xp-item absolute" });
+              item.dataset.xpItem = id;
+              item.style.cssText = `left:${left}px;top:${top}px;font-size:${size}px;white-space:nowrap`;
+              item.innerHTML = `<span data-xp-text="">planted ${id}</span>`;
+              layer.append(item);
+            };
+            plant("tiny", 300, 120, 10);
+            plant("cross1", 300, 150, 12);
+            plant("cross2", 310, 152, 12);
+            plant("outside", 600, 300, 12);
+          });
+          const planted = await page.evaluate(MEASURE) as string[];
+          readings.push({ control: "planted defects", issues: planted });
+          for (const kind of ["small: tiny", "overlap: cross1", "cut: outside"]) if (!planted.some((issue) => issue.startsWith(kind))) failures.push(`control: the measurement missed the planted ${kind}`);
+        } finally { await context.close(); }
+      }
+
+      const combos: { width: number; theme: "light" | "dark"; lang: "uk" | "en" }[] = [];
+      for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["uk", "en"] as const) combos.push({ width, theme, lang });
+      for (const lang of ["uk", "en"] as const) combos.push({ width: 820, theme: "light", lang });
+      for (const variant of [1, 2, 3]) for (const { width, theme, lang } of combos) {
+        const phone = width === 390;
+        const at = `${width}-${theme}-${lang}`;
+        const { context, page, pageErrors } = await openFixture(browser, url(variant, "&xslide=1"), { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        try {
+          await settle(page, "a", 1);
+          await page.evaluate(() => document.fonts.ready);
+          /* The step's first screen, with Show A in place of the old picture. */
+          await page.locator("[data-onboarding-dialog] h2").first().scrollIntoViewIfNeeded();
+          await shot(page, `v${variant}-showA-step-${at}.png`);
+          const step = await page.evaluate(() => {
+            const dialog = document.querySelector("[data-onboarding-dialog]")!;
+            const scroller = [...dialog.querySelectorAll<HTMLElement>(".overflow-y-auto")].at(-1)!;
+            const player = document.querySelector("[data-xp-player=a]")!.getBoundingClientRect();
+            /* The player adds no filled control: Create stays the step's one filled button. */
+            const filled = [...document.querySelectorAll<HTMLElement>("[data-xp-player] button, [data-xp-disclosure]")].filter((button) => getComputedStyle(button).backgroundColor !== "rgba(0, 0, 0, 0)").length;
+            const oldPicture = [...document.querySelectorAll<HTMLElement>("[data-xp-band] > :not([data-xp-host])")].some((node) => getComputedStyle(node).display !== "none");
+            return { sideways: scroller.scrollWidth - scroller.clientWidth, playerTop: Math.round(player.top), playerBottom: Math.round(player.bottom), viewport: innerHeight, filled, oldPicture };
+          });
+          readings.push({ variant, at, step });
+          if (step.sideways > 1) failures.push(`v${variant} ${at}: the guide scrolls sideways by ${step.sideways}px`);
+          if (step.oldPicture) failures.push(`v${variant} ${at}: the old picture still shows beside the player`);
+          if (step.filled) failures.push(`v${variant} ${at}: the player draws ${step.filled} filled control(s)`);
+          /* Controls: 32 px on a fine pointer, 44 px on touch; dots or a counter that match the slide count. */
+          const controls = await page.evaluate((show) => {
+            const player = document.querySelector(`[data-xp-player=${show}]`)!;
+            return {
+              sizes: [...player.querySelectorAll<HTMLElement>("[data-xp-controls] > button")].map((button) => [Math.round(button.getBoundingClientRect().width), Math.round(button.getBoundingClientRect().height)]),
+              dots: player.querySelectorAll("[data-xp-dot]").length,
+              counter: player.querySelector("[data-xp-counter]")?.textContent ?? null,
+              layout: player.getAttribute("data-xp-layout"),
+            };
+          }, "a");
+          const target = phone ? 44 : 32;
+          if (controls.sizes.some(([w, h]) => w < target || h < target)) failures.push(`v${variant} ${at}: a control is under ${target}px: ${JSON.stringify(controls.sizes)}`);
+          /* A narrow step (390, 820) shows the counter, a wide one the dots. */
+          if (controls.layout === "narrow" ? controls.counter?.replace(/\s/g, "") !== `1/${SLIDES.A}` : controls.dots !== SLIDES.A) failures.push(`v${variant} ${at}: position reads ${controls.counter ?? controls.dots}`);
+          for (const show of ["a", "b"] as const) {
+            const S = show.toUpperCase() as "A" | "B";
+            if (show === "b") {
+              await page.locator("[data-xp-disclosure]").scrollIntoViewIfNeeded();
+              /* A phone taps: a click sends a mouse pointer, and hovering a player holds it. */
+              if (phone) await page.locator("[data-xp-disclosure]").tap();
+              else await page.locator("[data-xp-disclosure]").click();
+              await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
+              if (await page.locator("[data-xp-disclosure]").getAttribute("aria-expanded") !== "true") failures.push(`v${variant} ${at}: the disclosure does not say it is open`);
+              await xp(page, "b", "go", 1);
+              await settle(page, "b", 1);
+              await page.locator("[data-xp-disclosure]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+              await shot(page, `v${variant}-showB-step-${at}.png`);
+            }
+            for (let slide = 1; slide <= SLIDES[S]; slide++) {
+              await xp(page, show, "go", slide);
+              await settle(page, show, slide);
+              const player = page.locator(`[data-xp-player=${show}]`);
+              await player.scrollIntoViewIfNeeded();
+              const issues = await page.evaluate(MEASURE) as string[];
+              const still = await player.evaluate((node) => node.getAnimations({ subtree: true }).filter((animation) => animation.playState === "running").length);
+              const caption = await player.locator("[data-xp-caption]").evaluate((node) => node.firstChild?.textContent ?? "");
+              readings.push({ variant, show: S, slide, at, issues, caption, runningAnimations: still });
+              for (const issue of issues) failures.push(`v${variant} show ${S} slide ${slide} ${at}: ${issue}`);
+              if (still) failures.push(`v${variant} show ${S} slide ${slide} ${at}: ${still} animation(s) run under reduced motion`);
+              if (!caption.trim()) failures.push(`v${variant} show ${S} slide ${slide} ${at}: no caption`);
+              await shot(player, `v${variant}-show${S}-slide${slide}-${at}.png`);
+            }
+          }
+          /* Keyboard, once per variant: → pages, End and Home jump, on the wide step. */
+          if (width === 1440 && theme === "light" && lang === "en") {
+            await xp(page, "a", "go", 1);
+            await settle(page, "a", 1);
+            await page.locator("[data-xp-player=a] [data-xp-next]").focus();
+            await page.keyboard.press("ArrowRight");
+            await settle(page, "a", 2);
+            await page.keyboard.press("End");
+            await settle(page, "a", SLIDES.A);
+            await page.keyboard.press("Home");
+            await settle(page, "a", 1);
+          }
+          if (pageErrors.length) failures.push(`v${variant} ${at}: page errors ${pageErrors.join(" | ")}`);
+        } catch (error) {
+          failures.push(`v${variant} ${at}: ${String(error).split("\n")[0]}`);
+        } finally { await context.close(); }
+      }
+
+      /* One frame halfway through each slide's main movement, for the critic to judge the paths. */
+      for (const variant of [1, 2, 3]) {
+        const { context, page } = await openFixture(browser, url(variant, "&xauto=0"), { width: 1440, height: 900 }, "light", "en");
+        try {
+          await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
+          await page.evaluate("window.xp.openB()");
+          await page.waitForSelector("[data-xp-player=b]", { state: "attached" });
+          for (const show of ["a", "b"] as const) {
+            const S = show.toUpperCase() as "A" | "B";
+            for (let slide = 1; slide <= SLIDES[S]; slide++) {
+              /* From the slide before (slide 1 from slide 2), so the slide's own movement plays. */
+              const from = slide > 1 ? slide - 1 : 2;
+              await xp(page, show, "go", from);
+              await settle(page, show, from);
+              const player = page.locator(`[data-xp-player=${show}]`);
+              await player.scrollIntoViewIfNeeded();
+              await xp(page, show, "go", slide);
+              await page.waitForTimeout(slide === 1 ? 900 : 800);
+              await shot(player, `v${variant}-show${S}-slide${slide}-mid-1440-light-en.png`);
+            }
+          }
+        } finally { await context.close(); }
+      }
+
+      /* Videos: each show playing by itself from slide 1 to its end, per variant. */
+      if (process.env.LLV_ONBOARDING_EXPLAINERS_VIDEOS !== "0") {
+        const takes = [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "en" }] as const;
+        for (const variant of [1, 2, 3]) for (const take of takes) for (const show of ["a", "b"] as const) {
+          const S = show.toUpperCase() as "A" | "B";
+          const phone = take.width === 390;
+          const viewport = { width: take.width, height: phone ? 844 : 900 };
+          const videoDir = fs.mkdtempSync(path.join(os.tmpdir(), "explainer-video-"));
+          const context = await browser.newContext({ viewport, colorScheme: take.theme, reducedMotion: "no-preference", recordVideo: { dir: videoDir, size: viewport }, ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+          await context.addInitScript(`try { localStorage.setItem("llv_lang", ${JSON.stringify(take.lang)}); } catch {}`);
+          const name = `v${variant}-show${S}-${take.width}-${take.theme}-${take.lang}.webm`;
+          try {
+            const page = await context.newPage();
+            await page.goto(url(variant, "&xauto=0"));
+            await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
+            await page.evaluate(() => document.fonts.ready);
+            if (show === "a") {
+              await page.locator("[data-xp-player=a]").scrollIntoViewIfNeeded();
+              await xp(page, "a", "play");
+            } else {
+              await page.locator("[data-xp-disclosure]").scrollIntoViewIfNeeded();
+              await page.locator("[data-xp-disclosure]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+              if (phone) await page.locator("[data-xp-disclosure]").tap();
+              else await page.locator("[data-xp-disclosure]").click();
+            }
+            await page.waitForSelector(`[data-xp-player=${show}][data-xp-playing]`, { state: "attached", timeout: 30_000 });
+            await settle(page, show, SLIDES[S]);
+            await page.waitForTimeout(2500);
+            const video = page.video()!;
+            await context.close();
+            await video.saveAs(path.join(out, name));
+            written.push(name);
+          } catch (error) {
+            failures.push(`video ${name}: ${String(error).split("\n")[0]}`);
+            await context.close().catch(() => {});
+          } finally { fs.rmSync(videoDir, { recursive: true, force: true }); }
+        }
+      }
+    } finally {
+      await browser.close();
+      served.stop();
+      sockets.close();
+      fs.rmSync(bundle, { recursive: true, force: true });
+    }
+    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ files: written, readings, failures }, null, 2) + "\n");
+    expect(failures).toEqual([]);
+  }, 3_600_000);
+});

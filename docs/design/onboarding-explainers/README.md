@@ -4,6 +4,8 @@ Status: design, 2026-12-01. Design and prototype lane only; no product code
 changes here. Code read at `main` `1c134477` (2026-12-01, after #4688) and on
 the onboarding v2 branch `pipeline/v2-4-3f8ff8d2` at `f3be6657` (PR #4669).
 Every `file:line` below is from `main` unless the branch is named beside it.
+The prototype of all three variants is in `prototype/` (its README lists what
+it draws, how the driver renders it and where it differs from section 9).
 
 ## 0. Originating requirement
 
