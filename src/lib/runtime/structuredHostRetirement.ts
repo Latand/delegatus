@@ -795,9 +795,16 @@ export function structuredHostRetirementJournalRecord(
  * a machine holding live agent sessions is not narrated at once a minute.
  */
 export function retirementAlertEpisodes(report: StructuredHostRetirementReport,
-  previous: StructuredHostRetirementReport["alertEpisodes"], candidates?: ReadonlySet<string>) {
+  previous: StructuredHostRetirementReport["alertEpisodes"], candidates?: ReadonlySet<string>,
+  qualified?: ReadonlyMap<string, string | null>) {
   const episodes = { ...previous };
   if (candidates) for (const key of Object.keys(episodes)) if (!candidates.has(key)) delete episodes[key];
+  // A fully evaluated host may wait for the next batch. Its work clauses
+  // passed even though no stop was attempted; cleanup failure stays owed.
+  for (const [key, conversation] of qualified ?? []) {
+    if (episodes[key] && STRUCTURED_HOST_RETIREMENT_CLAUSES.some(clause =>
+      episodes[key]?.condition === JSON.stringify([conversation, clause]))) delete episodes[key];
+  }
   const observe = (key: string, condition: string) => {
     if (episodes[key]?.condition !== condition) episodes[key] = { condition, since: report.startedAt };
   };
@@ -812,10 +819,11 @@ export function retirementAlertEpisodes(report: StructuredHostRetirementReport,
   return episodes;
 }
 
-function recordRetirementReport(report: StructuredHostRetirementReport, candidates?: ReadonlySet<string>): void {
+function recordRetirementReport(report: StructuredHostRetirementReport, candidates?: ReadonlySet<string>,
+  qualified?: ReadonlyMap<string, string | null>): void {
   try {
     const prior = readJsonCache(REPORT_FILE()) as StructuredHostRetirementReport | undefined;
-    report.alertEpisodes = retirementAlertEpisodes(report, prior?.alertEpisodes, candidates);
+    report.alertEpisodes = retirementAlertEpisodes(report, prior?.alertEpisodes, candidates, qualified);
     atomicWrite(REPORT_FILE(), report);
   } catch (error) {
     console.error("[host retirement] report could not be written", error);
@@ -1688,6 +1696,7 @@ export async function runStructuredHostRetirementSweep(
   report.evaluated = candidates.length;
 
   const qualified: Array<{ subject: StructuredHostRetirementSubject; transcriptSignature: string | null }> = [];
+  const provedEligible = new Map<string, string | null>();
   const goneCandidates: typeof candidates = [];
   let continuationCount = candidates.length;
   for (const [index, entry] of candidates.entries()) {
@@ -1718,9 +1727,10 @@ export async function runStructuredHostRetirementSweep(
     }
     const work = journalRefusal(subject);
     if (work) {
-      refuse(report, subject, work, false, identity === "alive");
+      refuse(report, subject, { ...work, passed: verdict.passed.filter(clause => clause !== work.clause) }, false, identity === "alive");
       continue;
     }
+    provedEligible.set(subject.keyId, subject.conversationId);
     if (qualified.length >= batch) {
       report.deferred += 1;
       // These hosts qualified but were never admitted to an attempt. Keep the
@@ -2004,7 +2014,7 @@ export async function runStructuredHostRetirementSweep(
     });
   }
   report.finishedAt = new Date(now()).toISOString();
-  record(report, new Set(all.map(entry => sessionKeyId(entry.key))));
+  record(report, new Set(all.map(entry => sessionKeyId(entry.key))), provedEligible);
   return report;
 }
 

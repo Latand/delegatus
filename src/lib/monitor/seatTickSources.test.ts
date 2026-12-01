@@ -3832,6 +3832,12 @@ test("retirement refusals and failures disclose only verified project subjects a
   expect(await check(2, false, true)).toEqual([]);
   expect(await check(3, true, true)).toEqual(first);
   expect(await check(4, true, true)).toEqual([]);
+  const deferred = { ...both, refused: [], failed: [], retired: [] };
+  const candidates = new Set([refusal.key, failure.key]);
+  expect(retirementAlertEpisodes(deferred, prior, candidates)).toEqual(prior);
+  const proved = retirementAlertEpisodes(deferred, prior, candidates, new Map([[refusal.key, refusal.conversationId]]));
+  expect(proved[refusal.key]).toBeUndefined();
+  expect(proved[failure.key]).toEqual(prior?.[failure.key]);
 });
 
 

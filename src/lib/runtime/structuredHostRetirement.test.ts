@@ -750,6 +750,7 @@ test("an idle, settled Codex host carrying the measured advertisements retires, 
     key: `codex:${SESSION}`,
     conversationId: CONVERSATION,
     clause: "no-active-flags",
+    passed: ["seat-free", "turn-settled", "attention-settled", "host-idle-or-dead"],
     reason: "the host is flagged waitingOnApproval",
     flags: ["waitingOnApproval"],
   }]);
