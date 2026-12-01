@@ -5,7 +5,7 @@ import path from "node:path";
 import { spyOn } from "bun:test";
 import * as tempSweep from "../tempSweep";
 import * as filesystem from "./attemptTempFilesystem";
-import { attemptTempRemaining } from "./attemptTempDeadline";
+import { attemptTempRemaining, sweepWallClock } from "./attemptTempDeadline";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
 import { agentRegistry } from "../agent/registry";
 import * as mutation from "./attemptMutationFence";
@@ -66,6 +66,15 @@ const refreshTickClock = () => {
   const next = JSON.parse(fs.readFileSync(fixture, "utf8")) as { now: number };
   if (next.now !== config.now) { config.now = next.now; elapsed = 0; }
 };
+// Walk admission reads host memory: the operator's own pressure never decides a fixture.
+const readFile = fs.readFileSync.bind(fs);
+spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...args: unknown[]) =>
+  file === "/proc/meminfo" ? "MemTotal: 32768000 kB\nMemAvailable: 16384000 kB\n"
+    : file === "/proc/pressure/memory" ? "some avg10=0.00\nfull avg10=0.00\n"
+      : (readFile as (...input: unknown[]) => unknown)(file, ...args)) as typeof fs.readFileSync);
+// The parent's deadline crosses on the real wall clock; fixture time drives everything else.
+const wallNow = Date.now.bind(Date);
+spyOn(sweepWallClock, "now").mockImplementation(wallNow);
 spyOn(Date, "now").mockImplementation(() => { refreshTickClock(); return config.now + elapsed; });
 if (!config.realClock) {
   spyOn(process.hrtime, "bigint").mockImplementation(() => { refreshTickClock(); return BigInt(elapsed) * BigInt(1_000_000); });

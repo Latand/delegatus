@@ -18,6 +18,7 @@ import { attemptTempFailureDetail } from "@/lib/runtime/attemptTempDiagnostics";
 import type { ContainerMount } from "@/lib/runtime/attemptTempFilesystem";
 import { GATE_ALLOCATION_FILE, gateSandboxOwnerEnded, LOCAL_GATE_SANDBOX_NAME } from "@/lib/gateSandboxProof";
 import { identitiesInUse, mappedFileIdentity, treeHoldsIdentity } from "@/lib/processFileIdentity";
+import { SweepWalkDeferred } from "./pipelines/sweepWalkAdmission";
 
 /**
  * The bounded sweeper for temp directories Delegatus left behind (#1957).
@@ -691,7 +692,13 @@ export type TempSweepReport = {
   /** The prefix-independent pass over `/tmp` and `/var/tmp`; absent when it is off. */
   stray?: { maxAgeHours: number; removed: number; removedBytes: number; agentLedger: number; deferred: number };
   errors: string[];
+  /** The pass stopped at a safe boundary and left the rest for a later one. */
+  paused?: true;
 };
+
+/** The walk reached a checkpoint that asked it to stop. Thrown between
+ * candidates and inside read-only walks, never inside a removal. */
+class TempSweepPaused extends Error {}
 
 export type TempSweepOptions = {
   maxAgeMs: number;
@@ -737,6 +744,8 @@ export type TempSweepOptions = {
   /** Recovered roots keep their original journal until expired authority admits replay. */
   keepRefusedTrash?: boolean;
   measure?: (directory: string) => Promise<number>;
+  /** True once the pass should stop, such as under memory pressure. */
+  checkpoint?: () => boolean;
   /** Consider directories of any name in `/tmp` and `/var/tmp` on the stray
       proof. `provenance` is the durable agent ledger; a row whose inode
       matches orders that tree first and names it in the removal journal. */
@@ -744,7 +753,7 @@ export type TempSweepOptions = {
 };
 
 export type TreeHold = "git-checkout" | "unreadable-tree" | "entry-limit" | "mount-boundary" | "changed-during-inspection" | "evidence" | "socket";
-export type TreeInspection = { newestMs: number; entries: number; hold: TreeHold | null };
+export type TreeInspection = { newestMs: number; entries: number; hold: TreeHold | null; interrupted?: true };
 
 /** Read mount boundaries in the namespace that owns the path. Failure holds the candidate. */
 export function mountPointsUnder(directory: string, via = "", read = (file: string) => fs.readFileSync(file, "utf8")): string[] {
@@ -772,6 +781,9 @@ export function inspectTree(directory: string, options: {
   /** Hold a tree holding a Unix socket: a listener keeps its socket open as a
       descriptor that names no path, and its file's times never move. */
   sockets?: boolean;
+  /** Lets a sliced caller stop a recursive audit without treating its partial
+   * tree as evidence for retention or deletion. */
+  checkpoint?: () => boolean;
   stat?: (file: string) => fs.Stats;
 } = {}): TreeInspection {
   const result: TreeInspection = { newestMs: 0, entries: 0, hold: null };
@@ -782,6 +794,7 @@ export function inspectTree(directory: string, options: {
       || options.mounts?.length) return { ...result, hold: "mount-boundary" };
     const pending = [directory];
     while (pending.length) {
+      if (options.checkpoint?.()) return { ...result, interrupted: true };
       const current = pending.pop()!;
       const own = stat(current);
       if (++result.entries > (options.limit ?? TREE_INSPECTION_ENTRY_LIMIT)) return { ...result, hold: "entry-limit" };
@@ -805,7 +818,10 @@ export function inspectTree(directory: string, options: {
         if (options.git !== "linked" && names.includes("objects") && ["HEAD", "config", "refs"].some(name => names.includes(name)))
           return { ...result, hold: "git-checkout" };
       }
-      for (const name of names) pending.push(path.join(current, name));
+      for (let index = 0; index < names.length; index++) {
+        if (index % 256 === 0 && options.checkpoint?.()) return { ...result, interrupted: true };
+        pending.push(path.join(current, names[index]!));
+      }
     }
   } catch (error) {
     result.hold = (error as NodeJS.ErrnoException).code === "ENOENT" ? "changed-during-inspection" : "unreadable-tree";
@@ -989,7 +1005,8 @@ export function matchesSnapshot(directory: string, snapshot: TreeSnapshot): bool
 }
 
 /** Allocated bytes under a directory, without following symlinks; a lower bound past the entry limit. */
-async function measureBytes(directory: string, seen = new Set<string>(), includeRoot = false, excluded: readonly string[] = [], linkedFiles?: Set<string>): Promise<number> {
+async function measureBytes(directory: string, seen = new Set<string>(), includeRoot = false, excluded: readonly string[] = [], linkedFiles?: Set<string>,
+  checkpoint?: () => boolean): Promise<number> {
   let bytes = 0;
   const excludedDirectories = new Set<string>();
   const excludedPaths: string[] = [];
@@ -1015,6 +1032,7 @@ async function measureBytes(directory: string, seen = new Set<string>(), include
   let visited = 0;
   const pending = [directory];
   while (pending.length > 0 && visited < MEASURE_ENTRY_LIMIT) {
+    if (checkpoint?.()) throw new TempSweepPaused();
     const current = pending.pop()!;
     let entries: fs.Dir;
     try {
@@ -1026,6 +1044,7 @@ async function measureBytes(directory: string, seen = new Set<string>(), include
       for await (const entry of entries) {
         if (visited >= MEASURE_ENTRY_LIMIT) break;
         visited += 1;
+        if (visited % 256 === 0 && checkpoint?.()) throw new TempSweepPaused();
         const child = path.join(current, entry.name);
         try {
           const stat = await fs.promises.lstat(child);
@@ -1039,7 +1058,10 @@ async function measureBytes(directory: string, seen = new Set<string>(), include
           /* Gone mid-walk. */
         }
       }
-    } catch { /* Iteration can fail after opendir succeeds (Bun EACCES). Keep the measured lower bound. */ }
+    } catch (error) {
+      if (error instanceof TempSweepPaused) throw error;
+      /* Iteration can fail after opendir succeeds (Bun EACCES). Keep the measured lower bound. */
+    }
   }
   return bytes;
 }
@@ -1166,17 +1188,23 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
   };
   const maxAgeFor = (root: TempSweepRoot, candidate: string) => strayCandidate(root, path.basename(candidate))
     ? options.stray!.maxAgeMs : options.maxAgeMs;
+  const pauseHere = () => { if (options.checkpoint?.()) throw new TempSweepPaused(); };
   const inspect = (reachable: string, root: TempSweepRoot, candidate: string, afterQuarantine = false) => {
     const stray = strayCandidate(root, path.basename(candidate));
+    let inspection: TreeInspection;
     // Agents keep evidence under their evidence directory; a stray tree's
     // media files (a dependency's icons, a scratch screenshot) are not that.
-    try { return (options.inspect ?? inspectTree)(reachable, { threshold: (options.now?.() ?? Date.now()) - maxAgeFor(root, candidate),
+    try { inspection = (options.inspect ?? inspectTree)(reachable, { threshold: (options.now?.() ?? Date.now()) - maxAgeFor(root, candidate),
       mounts: (options.mountPoints ?? mountPointsUnder)(candidate, root.via), ignoreRootCtime: afterQuarantine,
-      preserveEvidence: !options.disposable && !stray, ...(stray ? { sockets: true } : {}) }); }
+      preserveEvidence: !options.disposable && !stray, ...(stray ? { sockets: true } : {}),
+      // A quarantined tree is mid-removal: its inspection runs to the end.
+      ...(afterQuarantine || !options.checkpoint ? {} : { checkpoint: options.checkpoint }) }); }
     catch (error) {
       report.errors.push(`${candidate}: inspection failed: ${String(error)}`);
       return { newestMs: 0, entries: 0, hold: "unreadable-tree" as const };
     }
+    if (inspection.interrupted) throw new TempSweepPaused();
+    return inspection;
   };
   /* Every reference check resolves each scanned path's links, and a process
      table holds tens of thousands of them (mapped libraries, environment
@@ -1369,10 +1397,11 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     : path.join(root.via + root.path, `.delegatus-sweep-${randomUUID()}.json`);
   const seenCandidates = new Set<string>();
   const seenAllocations = new Set<string>();
-  const measure: typeof measureBytes = async (...args) => {
-    try { return await rawMeasure(...args); }
+  const measure: typeof measureBytes = async (directory, seen, includeRoot, excluded, linkedFiles) => {
+    try { return await rawMeasure(directory, seen, includeRoot, excluded, linkedFiles, options.checkpoint); }
     catch (error) {
-      report.errors.push(`${args[0]}: allocation observation failed: ${String(error)}`);
+      if (error instanceof TempSweepPaused) throw error;
+      report.errors.push(`${directory}: allocation observation failed: ${String(error)}`);
       return 0;
     }
   };
@@ -1383,7 +1412,9 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
   const ledgerRow = (root: TempSweepRoot, name: string, identity: string) => options.stray?.provenance?.find(row =>
     row.root === root.path && row.name === name && row.identity === identity
     && (row.namespace ?? null) === (root.anchor?.namespace ?? scan.ownNamespace ?? null));
+  const walk = async () => {
   for (const root of roots) {
+    pauseHere();
     if (!namespaceStill(root.anchor, procRoot)) {
       report.errors.push(`${root.path} (via ${root.via}): namespace is unavailable; skipped`);
       continue;
@@ -1401,6 +1432,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     for (const name of names.filter(name => name.startsWith(".delegatus-sweep-") && name.endsWith(".json"))) {
       if (options.mode === "dry-run") continue;
       try {
+        pauseHere();
         const journal = path.join(root.via + root.path, name);
         if (options.onlyDirectories && !fs.existsSync(journal)) continue;
         const row = JSON.parse(fs.readFileSync(journal, "utf8"));
@@ -1438,7 +1470,10 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
           if (stray) { report.stray!.removed++; report.stray!.removedBytes += bytes; replayed.stray++; }
           else replayed.owned++;
         }
-      } catch (error) { report.errors.push(String(error)); }
+      } catch (error) {
+        if (error instanceof TempSweepPaused) throw error;
+        report.errors.push(String(error));
+      }
     }
     for (const name of names.sort()) {
       const stray = !isOwnedTempName(name) && !detachedOwner(root, name) && strayCandidate(root, name);
@@ -1473,6 +1508,7 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
     || Number(a.stray) - Number(b.stray) || Number(!a.ledger) - Number(!b.ledger)
     || a.modified - b.modified || a.candidate.localeCompare(b.candidate))) {
     try {
+      pauseHere();
       if (!namespaceStill(root.anchor, procRoot)) {
         report.errors.push(`${root.path} (via ${root.via}): namespace changed before inspection; skipped`);
         continue;
@@ -1640,6 +1676,8 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
           continue;
         }
         if (options.eligible && !await options.eligible(reachable)) { await keep("inUse", bytes); continue; }
+        // The last boundary: a removal that begins runs to its end.
+        pauseHere();
         if (options.mode !== "dry-run" && !await removeTreeViaTrash(reachable, {
           journal: trashJournal(root, candidate), remove: options.remove, disposable: options.disposable,
           ...(options.idleRequiredMs ? { idleRequiredMs: options.idleRequiredMs } : {}),
@@ -1666,11 +1704,19 @@ export async function sweepStaleTempDirs(options: TempSweepOptions): Promise<Tem
         report.removed.push(removal);
         report.removedBytes += bytes;
       } catch (error) {
+        if (error instanceof TempSweepPaused) throw error;
         report.errors.push(`${reachable}: ${(error as Error).message}`);
       }
     } catch (error) {
+      if (error instanceof TempSweepPaused) throw error;
       report.errors.push(`${candidate}: inspection failed: ${String(error)}`);
     }
+  }
+  };
+  try { await walk(); }
+  catch (error) {
+    if (!(error instanceof TempSweepPaused)) throw error;
+    report.paused = true;
   }
   return report;
 }
@@ -1780,7 +1826,7 @@ async function sweepFilesResponseResultFiles(mode: "on" | "dry-run", now?: () =>
   }
 }
 
-type TempSweepPorts = Pick<TempSweepOptions, "roots" | "scan" | "now" | "inspect" | "mountPoints" | "containerMounts">;
+type TempSweepPorts = Pick<TempSweepOptions, "roots" | "scan" | "now" | "inspect" | "mountPoints" | "containerMounts" | "checkpoint">;
 
 /** The production sweep: threshold from the environment, worktrees from the pipelines store. */
 export async function runTempSweepInHelper(env: NodeJS.ProcessEnv = process.env, ports: TempSweepPorts = {}): Promise<TempSweepReport | null> {
@@ -1827,7 +1873,7 @@ export async function runTempSweepInHelper(env: NodeJS.ProcessEnv = process.env,
   recordTempSweep(report);
   const { young, inUse, worktree, deferred, ledger = 0 } = report.kept;
   console.log(
-    `[temp sweep] removed ${report.removed.length} stale director${report.removed.length === 1 ? "y" : "ies"} (${megabytes(report.removedBytes)});`
+    `[temp sweep]${report.paused ? " paused;" : ""} removed ${report.removed.length} stale director${report.removed.length === 1 ? "y" : "ies"} (${megabytes(report.removedBytes)});`
     + ` kept ${young} young, ${inUse} in use, ${worktree} worktree, ${deferred} deferred, ${ledger} owned by the attempt ledger;`
     + ` ${(report.held ?? []).filter(hold => hold.reason === "attempt-owner-unlisted").length} attempt root(s) outside the ledger; ${report.errors.length} error(s)`
     + (report.stray ? `; strays: removed ${report.stray.removed} (${megabytes(report.stray.removedBytes)}, ${report.stray.agentLedger} recorded agent trees), ${report.stray.deferred} deferred` : ""),
@@ -1866,11 +1912,15 @@ export function startTempSweep(ports: {
   const arm = (delayMs: number) => {
     const timer = schedule(() => {
       running = true;
+      let deferred = false;
       void withViewerOperation("temp.sweep", sweep)
-        .catch((error) => console.error("[temp sweep] failed", error instanceof Error ? error.message : String(error)))
+        .catch((error) => {
+          if (error instanceof SweepWalkDeferred) deferred = true;
+          else console.error("[temp sweep] failed", error instanceof Error ? error.message : String(error));
+        })
         .finally(() => {
           running = false;
-          if (sweepHost.__llvTempSweepTimer === timer) arm(ports.intervalMs ?? TEMP_SWEEP_INTERVAL_MS);
+          if (sweepHost.__llvTempSweepTimer === timer) arm(deferred ? 60_000 : ports.intervalMs ?? TEMP_SWEEP_INTERVAL_MS);
         });
     }, delayMs);
     timer.unref?.();
