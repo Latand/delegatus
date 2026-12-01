@@ -484,9 +484,11 @@ export interface PipelinePorts {
       exists and its start identity matches the recorded one, whatever the
       row's status says (#2790), `gone` when the row is dead or the pid is
       absent or now somebody else's, `unknown` when nothing recorded or
-      observed can tell. Turn liveness answers a different question: a host
+      observed can tell. With requireProcessEvidence, also inspect the retained
+      exit identity and return unknown when only the row status indicates exit.
+      Turn liveness answers a different question: a host
       whose first message never landed has no turn at all. */
-  conversationHostProcess?(conversationId: string): Promise<{ state: "alive" | "gone" | "unknown"; pid: number | null }>;
+  conversationHostProcess?(conversationId: string, options?: { requireProcessEvidence: true }): Promise<{ state: "alive" | "gone" | "unknown"; pid: number | null }>;
   /** How the conversation's recorded host ended, in one clause, when the host
       recorded it (#2790). Null for a running host and for one that recorded none. */
   conversationHostEnded?(conversationId: string, launchId?: string | null): string | null;
@@ -1996,8 +1998,7 @@ export function defaultPipelinePorts(
     const evidence = receipt?.hostExit ?? readHostExit(pending?.process ?? entry?.hostExitProcess ?? entry?.structuredHost?.exitProcess ?? entry?.structuredHost?.process);
     return { evidence, ended };
   };
-  const exitStatusPending = (conversationId: string): boolean => {
-    const current = snapshot();
+  const exitStatusPending = (conversationId: string, current = snapshot()): boolean => {
     const conversation = current.conversations[conversationId as ViewerConversationId];
     const generation = conversation?.generations.at(-1);
     const entry = conversation && generation ? current.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })] : null;
@@ -2784,7 +2785,7 @@ export function defaultPipelinePorts(
       if (liveness?.state !== "severed" || liveness.since === null) return null;
       return exitStatusPending(conversationId) ? undefined : new Date(liveness.since).toISOString();
     },
-    conversationHostProcess: async (conversationId) => {
+    conversationHostProcess: async (conversationId, options) => {
       if (!conversationId.startsWith("conversation_")) return { state: "unknown", pid: null };
       const current = currentSnapshot();
       const conversation = current.conversations[conversationId as ViewerConversationId];
@@ -2793,19 +2794,19 @@ export function defaultPipelinePorts(
         ? current.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })]
         : null;
       if (!entry) return { state: "unknown", pid: null };
-      const host = readHostProcessEvidence(entry.structuredHost?.process ?? null, dependencies.liveness);
+      const identity = entry.structuredHost?.process ?? (options?.requireProcessEvidence ? entry.hostExitProcess : null);
+      const host = readHostProcessEvidence(identity ?? null, dependencies.liveness);
       const pid = host.expected?.pid ?? null;
-      const proven = Boolean(host.expected && host.present && host.observedIdentity !== null
-        && host.expected.startIdentity !== null && host.observedIdentity === host.expected.startIdentity);
+      if (options?.requireProcessEvidence && !host.expected) return { state: "unknown", pid };
       /* The process is asked before the row: a terminal row can stand over a
          live engine process (#2790). */
-      if (proven) return { state: "alive", pid };
-      if (exitStatusPending(conversationId)) return { state: "unknown", pid };
-      if (entry.status === "dead" || entry.status === "unhosted") return { state: "gone", pid };
-      if (!host.expected) return { state: "unknown", pid };
-      if (!host.present) return { state: "gone", pid };
-      if (host.observedIdentity === null || host.expected.startIdentity === null) return { state: "unknown", pid };
-      return { state: host.observedIdentity === host.expected.startIdentity ? "alive" : "gone", pid };
+      if (host.present && host.expected) {
+        if (host.observedIdentity === null || host.expected.startIdentity === null) return { state: "unknown", pid };
+        if (host.observedIdentity === host.expected.startIdentity) return { state: "alive", pid };
+      }
+      if (exitStatusPending(conversationId, current)) return { state: "unknown", pid };
+      if (host.expected || entry.status === "dead" || entry.status === "unhosted") return { state: "gone", pid };
+      return { state: "unknown", pid };
     },
     conversationHostExited: (conversationId, launchId) => Boolean(hostEndEvidence(conversationId, launchId)?.evidence?.exit),
     conversationHostEnded: (conversationId, launchId) => {
@@ -7978,6 +7979,38 @@ const RESTORE_CONTINUATION_LIMIT = 3;
 const RESTORE_CONTINUATION_TEXT = "A Delegatus restart interrupted this stage. Background commands may have died."
   + " Re-check their status and outputs, continue the stage from its current work, and report with stage_report when complete.";
 
+const RESTORE_DELIVERY_TIMEOUT = "continuation delivery did not complete before its deadline";
+const RESTORE_REPORT_HINT = "Ask the live stage conversation to finish its work and call stage_report. If its host has exited, use retry-stage";
+const RESTORE_RETRY_HINT = "inspect background command outputs and retry-stage to continue";
+
+function restoreParkDetail(stageId: string, count: number, reason: string): string {
+  return `Claude stage ${stageId} restart continuation ${count} of ${RESTORE_CONTINUATION_LIMIT} stopped: ${reason}`;
+}
+
+function restoreDeliveryTimeoutError(stageId: string, attempt: PipelineStageAttempt): string | null {
+  const restore = attempt.restoreContinuation;
+  if (!restore || attempt.state !== "needs_decision") return null;
+  const detail = restoreParkDetail(stageId, restore.count, RESTORE_DELIVERY_TIMEOUT);
+  return attempt.error === `${detail}; ${RESTORE_REPORT_HINT}` || attempt.error === `${detail}; ${RESTORE_RETRY_HINT}` ? attempt.error : null;
+}
+
+function isRestoreDeliveryTimeoutPark(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt): boolean {
+  if (pipeline.state !== "needs_decision" || !restoreDeliveryTimeoutError(stageId, attempt)) return false;
+  // Older controllers replaced the lane detail on resume and kept the attempt error.
+  return pipeline.stateDetail === attempt.error
+    || (!!pipeline.resumedAt && pipeline.stateDetail === pauseResumeDetail("resumed", OPERATOR_PAUSE_RESUME_ACTOR));
+}
+
+async function restoreRetryHostRefusal(target: StageCompletionTarget, ports: PipelinePorts): Promise<PipelinePatchResult | null> {
+  const { conversationId } = target.attempt;
+  const host = conversationId ? await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true }) : null;
+  if (host?.state === "gone") return null;
+  const detail = host?.state === "alive" ? "the failed attempt still has a live stage host; retry was cancelled"
+    : "the stage host's exit is unconfirmed; retry was cancelled";
+  const canReport = reportablePark(target, ports) === "restore";
+  return { error: canReport ? `${detail}. ${RESTORE_REPORT_HINT}` : detail, status: 409 };
+}
+
 /** Startup restores Claude without a prompt and discharges pipeline cuts to
     this controller. Keep custody of that same attempt through native no-op
     turns, missing reports and unavailable-host grace; never replace its session
@@ -8053,7 +8086,9 @@ async function continueRestoredClaudeStage(
   }
   const recovery = attempt.restoreContinuation;
   const parkRestore = async (reason: string) => {
-    await park(pipeline, `Claude stage ${stage.id} restart continuation ${recovery.count} of ${RESTORE_CONTINUATION_LIMIT} stopped: ${reason}; inspect background command outputs and retry-stage to continue`, attempt);
+    const detail = restoreParkDetail(stage.id, recovery.count, reason);
+    const hint = reason === RESTORE_DELIVERY_TIMEOUT ? RESTORE_REPORT_HINT : RESTORE_RETRY_HINT;
+    await park(pipeline, `${detail}; ${hint}`, attempt);
     await persist();
     return true;
   };
@@ -8089,7 +8124,7 @@ async function continueRestoredClaudeStage(
   if (!outstanding && active === true && !interrupted && durable?.turn === "busy") return true;
   if (durable?.turn === "busy" && (durable.lastAgentOutputAt ?? 0) > unixMs(recovery.cutAt) && !idleTurnSilent(durable, ports)) return true;
   if (unixMs(ports.now()) >= unixMs(recovery.deadline)) {
-    if (!recovery.acceptedAt || outstanding || !completed) return parkRestore(deliveryError ?? "continuation delivery did not complete before its deadline");
+    if (!recovery.acceptedAt || outstanding || !completed) return parkRestore(deliveryError ?? RESTORE_DELIVERY_TIMEOUT);
     if (recovery.count >= RESTORE_CONTINUATION_LIMIT) return parkRestore("no stage report arrived after the restart");
     recovery.count += 1;
     recovery.clientMessageId = `stage-restore-${pipeline.id}-${stage.id}-${attempt.n}-${unixMs(recovery.cutAt)}-${recovery.count}`;
@@ -18312,9 +18347,12 @@ async function applyPipelinePatch(
         delete attempt.suspension.operatorStoppedAt;
       }
       /* #1938: a resumed needs_review lane still names its unreviewed head. */
-      pipeline.stateDetail = (pipeline.state === "needs_review" || pipeline.state === "needs_decision" && currentTerminalReviewPending(pipeline)) && pipeline.reviewPending
-        ? reviewPendingDetail(pipeline.reviewPending)
-        : pauseResumeDetail("resumed", actor);
+      if ((pipeline.state === "needs_review" || pipeline.state === "needs_decision" && currentTerminalReviewPending(pipeline)) && pipeline.reviewPending) {
+        pipeline.stateDetail = reviewPendingDetail(pipeline.reviewPending);
+      } else {
+        const timeout = pipeline.state === "needs_decision" && stage && attempt ? restoreDeliveryTimeoutError(stage.id, attempt) : null;
+        pipeline.stateDetail = timeout ?? pauseResumeDetail("resumed", actor);
+      }
       if (resumedHead && passed) await parkMovedPassedPublication(pipeline, passed, resumedHead, ports);
       if (flow?.state === "paused") ports.patchFlow(flow.id, "resume", undefined, actor);
     } else if (req.action === "retry-stage") {
@@ -18366,6 +18404,14 @@ async function applyPipelinePatch(
         renewPullRequestInspection(pipeline, attempt, ports.now());
         await persist(); requestPipelineTick();
         return { pipeline };
+      }
+      // A replacement can retain restartRecovery from its predecessor. The
+      // restore deadline leaves the current conversation responsible for its report.
+      const restoreRetry = stage && attempt && isRestoreDeliveryTimeoutPark(pipeline, stage.id, attempt)
+        ? { pipeline, stageId: stage.id, attempt } : null;
+      if (restoreRetry) {
+        const refusal = await restoreRetryHostRefusal(restoreRetry, ports);
+        if (refusal) return refusal;
       }
       const switchRetry = attempt && recoverableRuntimeSwitch(attempt);
       if (stage && attempt && switchRetry && ["running", "needs_decision"].includes(pipeline.state)) {
@@ -18514,7 +18560,7 @@ async function applyPipelinePatch(
         }
         return { error: "stage launch recovery could not verify that the first message remains unanswered", status: 409 };
       }
-      if (pipeline.state === "needs_decision" && stage && attempt?.restartRecovery && !attempt.verdict) {
+      if (!restoreRetry && pipeline.state === "needs_decision" && stage && attempt?.restartRecovery && !attempt.verdict) {
         /* The retained recovery belongs to the old launch. An exit receipt
            never authorizes stopping the conversation's latest generation. */
         const hostExited = !!attempt.conversationId
@@ -18938,7 +18984,7 @@ async function applyPipelinePatch(
         const hostRefusal = await releaseParkedProviderHost(pipeline, stage, attempt, "retry-stage", ports, persist);
         if (hostRefusal) return hostRefusal;
         delete attempt.providerWait?.stageRetry;
-      } else if (!completedRetry && (attempt?.state === "failed" || attempt?.state === "needs_decision")
+      } else if (!restoreRetry && !completedRetry && (attempt?.state === "failed" || attempt?.state === "needs_decision")
         && attempt.conversationId && (await ports.conversationHostProcess?.(attempt.conversationId))?.state === "alive") {
         return { error: "the failed attempt still has a live stage host; retry was cancelled", status: 409 };
       }
@@ -18955,6 +19001,10 @@ async function applyPipelinePatch(
         }
       }
       const commitRetryReset = async (cut: StageInterruption | null): Promise<PipelinePatchResult | null> => {
+        if (restoreRetry) {
+          const refusal = await restoreRetryHostRefusal(restoreRetry, ports);
+          if (refusal) return refusal;
+        }
         assertAuthority?.();
         if (attempt && (cut && unixMs(cut.recordedAt) >= unixMs(attemptEvidenceFloor(attempt)) && deployCutHoldsAttempt(cut, ports)
           || attempt.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId))) {
@@ -19641,26 +19691,39 @@ const REPORTABLE_ATTEMPT_STATES: ReadonlySet<PipelineStageAttempt["state"]> = ne
 
 const BACKGROUND_REPORT_AFTER_PARK = "; waiting for the agent's stage_report after the background work ends; the same live generation can still report and resume this attempt";
 
-/** Only the wait bound parked this current attempt. Reconstruct the reason
- * from the persisted wait, including parks written before late reports were
- * supported. A changed cursor, verdict, generation or park keeps it closed. */
-function backgroundBoundReportable({ pipeline, stageId, attempt }: StageCompletionTarget, ports: PipelinePorts): boolean {
+type ReportablePark = "background" | "restore";
+
+/** Reconstruct the park from the controller's persisted reason, including
+ * older parks that predate the report hint. Only its current owner can resume. */
+function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, ports: PipelinePorts): ReportablePark | null {
   const wait = attempt.backgroundWait;
-  if (!wait || pipeline.state !== "needs_decision" || attempt.state !== "needs_decision"
+  const restore = attempt.restoreContinuation;
+  if ((!wait && !restore) || pipeline.state !== "needs_decision" || attempt.state !== "needs_decision"
     || attempt.completedAt || attempt.verdict || attempt.historical || openRuntimeSwitch(attempt)
     || pipeline.remoteAction?.state === "pending"
     || pipelineSurvivorRefusal(pipeline) || pipeline.cursor?.stageId !== stageId
-    || currentAttempt(pipeline, stageId) !== attempt || !attempt.conversationId || !attempt.agentPath) return false;
-  const step = stepBackgroundWait(wait, wait.tasks.map(task => ({ ...task, startedAt: 0, expiresAt: null })),
-    wait.silentSince, wait.until, "");
-  if (!step.expired || ![step.reason, step.reason + BACKGROUND_REPORT_AFTER_PARK].includes(attempt.error ?? "")
-    || pipeline.stateDetail !== attempt.error) return false;
+    || currentAttempt(pipeline, stageId) !== attempt || !attempt.conversationId || !attempt.agentPath
+    || !attempt.error) return null;
+  let kind: ReportablePark | null = null;
+  if (wait && pipeline.stateDetail === attempt.error) {
+    const step = stepBackgroundWait(wait, wait.tasks.map(task => ({ ...task, startedAt: 0, expiresAt: null })),
+      wait.silentSince, wait.until, "");
+    if (step.expired && [step.reason, step.reason + BACKGROUND_REPORT_AFTER_PARK].includes(attempt.error)) kind = "background";
+  }
+  if (restore && !pipeline.closedAt && !pipeline.hiddenAt && !attempt.report && !attempt.decisionRequested
+    && attempt.effectiveRole.engine === "claude"
+    && restore.conversationId === attempt.conversationId && restore.transcriptPath === attempt.agentPath
+    && unixMs(restore.cutAt) >= unixMs(attemptEvidenceFloor(attempt))) {
+    if (isRestoreDeliveryTimeoutPark(pipeline, stageId, attempt)) kind = "restore";
+  }
+  if (!kind) return null;
   const generation = ports.conversationGeneration?.(attempt.conversationId);
   if (!generation || generation.engine !== attempt.effectiveRole.engine
-    || generation.sessionId !== attempt.sessionId || generation.agentPath !== attempt.agentPath) return false;
+    || generation.sessionId !== attempt.sessionId || generation.agentPath !== attempt.agentPath) return null;
   const receipt = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
-  return !receipt || receipt.currentGeneration !== false && receipt.conversationId === attempt.conversationId
-    && receipt.sessionId === attempt.sessionId;
+  if (receipt && (receipt.currentGeneration === false || receipt.conversationId !== attempt.conversationId
+    || receipt.sessionId !== attempt.sessionId)) return null;
+  return kind;
 }
 
 export type StageCompletionRequest = StageCompletionInput & { stageId?: unknown };
@@ -19729,7 +19792,7 @@ async function resolveStageCompletionTarget(
   requestedStageId: string | null,
   ports: PipelinePorts,
   recoveryEvidence?: StageCompletionRecoveryEvidence | null,
-): Promise<{ target: StageCompletionTarget; recoveryPath?: string; backgroundRecovery?: boolean } | { refusal: StageCompletionResult }> {
+): Promise<{ target: StageCompletionTarget; recoveryPath?: string; parkRecovery?: ReportablePark } | { refusal: StageCompletionResult }> {
   const held = pipelines.flatMap((pipeline) => pipeline.runs.flatMap((run) => run.attempts
     .filter((attempt) => !attempt.historical && attempt.conversationId === conversationId)
     .map((attempt) => ({ pipeline, stageId: run.stageId, attempt }))));
@@ -19820,10 +19883,14 @@ async function resolveStageCompletionTarget(
       if (pathname) recoverable.set(target, pathname);
     }
   }
-  const backgroundParks = new Set(runStages.filter(target => backgroundBoundReportable(target, ports)));
+  const parks = new Map<StageCompletionTarget, ReportablePark>();
+  for (const target of runStages) {
+    const kind = reportablePark(target, ports);
+    if (kind) parks.set(target, kind);
+  }
   const live = runStages.filter((target) => !unverifiedHandoffSuccessors.has(target)
     && (REPORTABLE_ATTEMPT_STATES.has(target.attempt.state) || pendingSummaryRewrite(target.pipeline, target.attempt) || recoverable.has(target)
-      || forkSuccessors.has(target) || handoffSuccessors.has(target) || backgroundParks.has(target)));
+      || forkSuccessors.has(target) || handoffSuccessors.has(target) || parks.has(target)));
   if (live.length === 0) {
     const settled = runStages.at(-1)!;
     const providerError = settled.pipeline.cursor?.stageId === settled.stageId
@@ -19846,7 +19913,7 @@ async function resolveStageCompletionTarget(
       slots: slots(live),
     } };
   }
-  return { target: live[0]!, recoveryPath: recoverable.get(live[0]!), backgroundRecovery: backgroundParks.has(live[0]!) };
+  return { target: live[0]!, recoveryPath: recoverable.get(live[0]!), parkRecovery: parks.get(live[0]!) };
 }
 
 type StageCompletionRecoveryEvidence = {
@@ -19979,8 +20046,8 @@ export async function reportStageCompletion(
     };
     if (pipeline.id !== preview.pipeline.id || stageId !== preview.stageId || attempt.n !== preview.attempt.n
       || stageCompletionRuntimeFence(attempt) !== previewRuntimeFence
-      || resolved.backgroundRecovery !== previewed.backgroundRecovery
-      || resolved.backgroundRecovery && !backgroundBoundReportable(resolved.target, ports)) {
+      || resolved.parkRecovery !== previewed.parkRecovery
+      || resolved.parkRecovery && reportablePark(resolved.target, ports) !== resolved.parkRecovery) {
       return {
         error: `the attempt changed while its provenance was read; it is now ${pipeline.id} stage ${stageId} attempt ${attempt.n}. Report it again`,
         status: 409,
@@ -19989,9 +20056,10 @@ export async function reportStageCompletion(
       };
     }
     if (resolved.recoveryPath) reopenDeliveredAttempt(pipeline, attempt, resolved.recoveryPath);
-    if (resolved.backgroundRecovery) {
+    if (resolved.parkRecovery) {
       reopenDeliveredAttempt(pipeline, attempt, attempt.agentPath!);
-      delete attempt.backgroundWait;
+      if (resolved.parkRecovery === "background") delete attempt.backgroundWait;
+      else delete attempt.restoreContinuation;
     }
     const rewriteOwner = pendingSummaryRewrite(pipeline, attempt);
     if (rewriteOwner && (normalized.verdict.status !== "pass" || normalized.verdict.findings?.length || !normalized.summary))

@@ -591,6 +591,11 @@ function linkChain(scan: ProcessScan, file: string): string[] {
   return chain;
 }
 
+/** An unreadable process can hold any attempt root through its cwd or an open file. */
+export function attemptProcessScanComplete(scan: ProcessScan): boolean {
+  return !scan.unverified && scan.processes.every(proc => proc.uninspectable === undefined);
+}
+
 /** Idle processes can still depend on a symlink in their checkout. Resolve
  * links without descending through them, including currently dangling links.
  * Every checkout that holds a live process is read; there is no count at

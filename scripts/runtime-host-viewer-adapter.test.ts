@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import { pathToFileURL } from "node:url";
 
 import { checkEnvironment } from "./gate-cache";
 import { createGateSandbox, isolatedEnvironment } from "./local-gate";
@@ -14,6 +15,8 @@ import { UnixRuntimeHostClient } from "../src/lib/runtime/client";
 import { artifactKey, viewerComposeSnapshotName } from "../src/runtime-host/deploymentArtifacts";
 import { RuntimeHost } from "../src/runtime-host/host";
 import { RuntimeJournal } from "../src/runtime-host/journal";
+import { ViewerDeploymentCoordinator } from "../src/runtime-host/deployment";
+import { writeCollidingCommits } from "../src/lib/testing/collidingCommits.fixture";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
 import {
   createMcpHealthProbeAdmissionChannel,
@@ -55,7 +58,7 @@ afterEach(() => {
   for (const sandbox of mirrorSandboxes.splice(0)) fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-function canonicalAdapterFixture() {
+function canonicalAdapterFixture(trackedBranch = "main") {
   const sandbox = createGateSandbox();
   mirrorSandboxes.push(sandbox);
   const env = isolatedEnvironment(sandbox, checkEnvironment(process.env));
@@ -96,7 +99,7 @@ if [ "$1" = compose ]; then
 fi
 exit 0
 `, { mode: 0o700 });
-  const invoke = async (action: "resolve-revision" | "build-candidate", requested: string, allowTransport = false) => {
+  const invoke = async (action: "resolve-revision" | "build-candidate", requested: string, allowTransport = false, tracked = false) => {
     fs.writeFileSync(log, "");
     fs.rmSync(checkout, { force: true });
     const child = Bun.spawn([process.execPath, adapter, action], {
@@ -105,11 +108,12 @@ exit 0
         ...env, PATH: `${bin}:${env.PATH}`, GIT_ALLOW_PROTOCOL: allowTransport ? "file" : "",
         MIRROR_GIT_LOG: log, MIRROR_CHECKOUT: checkout,
         LLV_DEPLOYMENT_ADAPTER_PROTOCOL: "1", LLV_VIEWER_CANONICAL_REMOTE: source,
+        LLV_SELF_UPDATE_BRANCH: trackedBranch,
         LLV_VIEWER_PORT: "1", LLV_MCP_RUNTIME_ROOT: path.join(sandbox, "mcp-runtime"),
       },
       stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
-    child.stdin.write(`${JSON.stringify({ revision: requested, deploymentId: "mirror-fixture" })}\n`);
+    child.stdin.write(`${JSON.stringify({ [tracked ? "trackedRevision" : "revision"]: requested, deploymentId: "mirror-fixture" })}\n`);
     child.stdin.end();
     const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     return { code, stdout, stderr, calls: fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean),
@@ -158,11 +162,83 @@ test("canonical mirror candidate fetches an absent commit before exact checkout"
   expect(result.calls.some(call => call.includes(" fetch "))).toBe(true);
 });
 
+test("tracked admission covers a full SHA while canonical rollback can still resolve the side branch", async () => {
+  const fixture = canonicalAdapterFixture();
+  fixture.git(fixture.source, "checkout", "-b", "side");
+  fixture.commit("side only");
+  const side = fixture.git(fixture.source, "rev-parse", "HEAD");
+  for (const length of [39, 40]) {
+    const refused = await fixture.invoke("resolve-revision", side.slice(0, length), true, true);
+    expect(refused.code, refused.stderr).toBe(0);
+    expect(JSON.parse(refused.stdout)).toMatchObject({ revisionRefused: expect.stringContaining("not found on the tracked branch") });
+  }
+  const tracked = await fixture.invoke("resolve-revision", fixture.revision, true, true);
+  expect(JSON.parse(tracked.stdout)).toEqual({ revision: fixture.revision });
+  const rollback = await fixture.invoke("resolve-revision", side);
+  expect(JSON.parse(rollback.stdout)).toEqual({ revision: side });
+});
+
+test("adapter resolves prefixes only on the configured literal branch", async () => {
+  const branch = "release/canary+1";
+  const fixture = canonicalAdapterFixture(branch);
+  fixture.git(fixture.source, "branch", branch);
+  fixture.commit("main only");
+  const main = fixture.git(fixture.source, "rev-parse", "HEAD");
+  const onBranch = await fixture.invoke("resolve-revision", fixture.revision.slice(0, 9), true, true);
+  expect(onBranch.code, onBranch.stderr).toBe(0);
+  expect(JSON.parse(onBranch.stdout)).toEqual({ revision: fixture.revision });
+  const offBranch = await fixture.invoke("resolve-revision", main.slice(0, 9), true, true);
+  expect(offBranch.code, offBranch.stderr).toBe(0);
+  expect(JSON.parse(offBranch.stdout)).toEqual({ revisionRefused: "The requested revision was not found on the tracked branch" });
+});
+
+test("managed admission resolves the hidden parent and refuses its collision in a depth-one mirror", async () => {
+  const { git, source, sandbox, mirror, invoke } = canonicalAdapterFixture();
+  const { parent, tip } = await writeCollidingCommits(path.join(sandbox, "objects"), (...args) => git(source, ...args));
+  const resetMirror = () => {
+    fs.rmSync(mirror, { recursive: true });
+    git(sandbox, "clone", "--mirror", "--depth=1", pathToFileURL(source).href, mirror);
+    expect(git(mirror, "rev-list", "HEAD")).toBe(tip);
+  };
+  const commands = new HostCommandViewerDeploymentAdapter(async (action, input) => {
+    if (action !== "resolve-revision" || typeof input.trackedRevision !== "string") throw new Error(`unexpected action ${action}`);
+    const result = await invoke(action, input.trackedRevision, true, true);
+    if (result.code !== 0) throw new Error(result.stderr);
+    return JSON.parse(result.stdout);
+  });
+  resetMirror();
+  const journal = new RuntimeJournal(path.join(sandbox, "runtime.sqlite"));
+  try {
+    const coordinator = new ViewerDeploymentCoordinator(journal, commands, { pid: 10, startIdentity: "10:1" });
+    await expect(coordinator.requestViewerDeployment({ trackedRevision: parent.slice(0, 7), idempotencyKey: "mirror-collision" }))
+      .rejects.toMatchObject({ code: "deploy_revision_refused", message: expect.stringContaining("several commits") });
+    expect(journal.listViewerDeployments().deployments).toEqual([]);
+    resetMirror();
+    expect(await commands.resolveRevision(parent.slice(0, 9), true)).toBe(parent);
+  } finally { journal.close(); }
+});
+
+test("an incomplete canonical upstream causes an operational prefix lookup failure", async () => {
+  const { git, source, sandbox, mirror, revision, invoke, commit } = canonicalAdapterFixture();
+  commit("next release");
+  const complete = path.join(sandbox, "complete");
+  fs.renameSync(source, complete);
+  git(sandbox, "clone", "--depth=1", pathToFileURL(complete).href, source);
+  fs.rmSync(mirror, { recursive: true });
+  git(sandbox, "clone", "--mirror", "--depth=1", pathToFileURL(source).href, mirror);
+  const result = await invoke("resolve-revision", revision.slice(0, 9), true, true);
+  expect(result.code).toBe(1);
+  expect(result.calls.some(call => call.includes(" fetch ") && call.includes("--unshallow"))).toBe(true);
+  expect(result.stderr.trim()).not.toBe("");
+  expect(result.stdout.trim()).toBe("");
+  expect(result.calls.some(call => call.includes(" rev-list "))).toBe(false);
+});
+
 test("canonical mirror adapter refreshes stale refs, fetches absent commits and preserves object guards", async () => {
   const fixture = canonicalAdapterFixture();
   fixture.commit("next release");
   const next = fixture.git(fixture.source, "rev-parse", "HEAD");
-  for (const requested of [next, "origin/main", "refs/heads/main"]) {
+  for (const requested of [next, next.slice(0, 9), "origin/main", "refs/heads/main"]) {
     fixture.git(fixture.sandbox, "--git-dir", fixture.mirror, "update-ref", "refs/heads/main", fixture.revision);
     const result = await fixture.invoke("resolve-revision", requested, true);
     expect(result.code, result.stderr).toBe(0);
@@ -172,6 +248,9 @@ test("canonical mirror adapter refreshes stale refs, fetches absent commits and 
   fixture.git(fixture.source, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.com", "tag", "-a", "release", "-m", "release", next);
   fixture.git(fixture.sandbox, "--git-dir", fixture.mirror, "fetch", "origin", "refs/tags/release:refs/tags/release");
   const tag = fixture.git(fixture.source, "rev-parse", "refs/tags/release");
+  const unknown = await fixture.invoke("resolve-revision", "d".repeat(9), true);
+  expect(unknown.code, unknown.stderr).toBe(0);
+  expect(JSON.parse(unknown.stdout)).toEqual({ revisionRefused: "The requested revision was not found on the tracked branch" });
   const peeled = await fixture.invoke("resolve-revision", tag, true);
   expect(peeled.code, peeled.stderr).toBe(0);
   expect(JSON.parse(peeled.stdout)).toEqual({ revision: next });
@@ -181,7 +260,10 @@ test("canonical mirror adapter refreshes stale refs, fetches absent commits and 
   for (const action of ["resolve-revision", "build-candidate"] as const) {
     for (const requested of [fixture.tree, blob, absent, ...(action === "resolve-revision" ? ["HEAD", "--upload-pack=touch"] : [])]) {
       const result = await fixture.invoke(action, requested, true);
-      expect(result.code).toBe(1);
+      if (action === "resolve-revision" && [fixture.tree, blob, absent].includes(requested)) {
+        expect(result.code, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout)).toMatchObject({ revisionRefused: expect.stringContaining("not found in the canonical repository") });
+      } else expect(result.code).toBe(1);
       expect(result.checkedOut).toBeNull();
       if (action === "resolve-revision" && (requested === "HEAD" || requested.startsWith("--"))) expect(result.calls).toEqual([]);
     }
