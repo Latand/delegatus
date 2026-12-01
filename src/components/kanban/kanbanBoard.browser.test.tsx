@@ -52633,6 +52633,8 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
         try {
           await settle(page, "a", 1);
           await page.evaluate(() => document.fonts.ready);
+          /* Every read the step makes answers before its frame: the Legatus row shows its switch, not a read failure. */
+          const legatusRead = await page.waitForSelector("[data-onboarding-legatus] [role=switch]", { state: "attached", timeout: 15_000 }).then(() => true, () => false);
           /* The step's first screen, with Show A in place of the old picture. */
           await page.locator("[data-onboarding-dialog] h2").first().scrollIntoViewIfNeeded();
           await shot(page, `v${variant}-showA-step-${at}.png`);
@@ -52648,6 +52650,7 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
           readings.push({ variant, at, step });
           if (step.sideways > 1) failures.push(`v${variant} ${at}: the guide scrolls sideways by ${step.sideways}px`);
           if (step.oldPicture) failures.push(`v${variant} ${at}: the old picture still shows beside the player`);
+          if (!legatusRead) failures.push(`v${variant} ${at}: the Legatus row has no switch (${(await page.locator("[data-onboarding-legatus]").innerText()).split("\n").join(" / ")})`);
           if (step.filled) failures.push(`v${variant} ${at}: the player draws ${step.filled} filled control(s)`);
           /* Controls: 32 px on a fine pointer, 44 px on touch; dots or a counter that match the slide count. */
           const controls = await page.evaluate((show) => {
@@ -52751,13 +52754,15 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
             await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
             await page.evaluate(() => document.fonts.ready);
             if (show === "a") {
-              await page.locator("[data-xp-player=a]").scrollIntoViewIfNeeded();
+              await page.locator("[data-xp-player=a]").evaluate((node) => node.scrollIntoView({ block: "center" }));
               await xp(page, "a", "play");
             } else {
-              await page.locator("[data-xp-disclosure]").scrollIntoViewIfNeeded();
               await page.locator("[data-xp-disclosure]").evaluate((node) => node.scrollIntoView({ block: "start" }));
               if (phone) await page.locator("[data-xp-disclosure]").tap();
               else await page.locator("[data-xp-disclosure]").click();
+              /* The opened show, whole in the frame; the mouse leaves it, because a resting pointer holds a show. */
+              await page.locator("[data-xp-player=b]").evaluate((node) => node.scrollIntoView({ block: "center" }));
+              if (!phone) await page.mouse.move(4, 4);
             }
             await page.waitForSelector(`[data-xp-player=${show}][data-xp-playing]`, { state: "attached", timeout: 30_000 });
             await settle(page, show, SLIDES[S]);

@@ -32,6 +32,20 @@ import { Player, type PlayerApi } from "./player";
 import type { Variant } from "./scenes";
 import { words, type Show } from "./strings";
 
+/* The board fixture answers the Legatus switch only for its installer-guide scene; the step here reads and
+   writes it the same way, so the row shows Off and can be switched (the shape of GET/PUT /api/operator/settings). */
+let legatusSetting: { enabled: boolean; changedAt: string; changedBy: { kind: "operator" } } | null = null;
+const boardFetch = window.fetch;
+window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.href);
+  if (url.pathname !== "/api/operator/settings") return boardFetch(input, init);
+  if ((init?.method ?? "GET") === "PUT") {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { legatusEnabled?: unknown };
+    if (typeof body.legatusEnabled === "boolean") legatusSetting = { enabled: body.legatusEnabled, changedAt: new Date().toISOString(), changedBy: { kind: "operator" } };
+  }
+  return Response.json({ ok: true, locale: null, timeZone: null, legatus: legatusSetting });
+}) as typeof window.fetch;
+
 const params = new URLSearchParams(location.search);
 const VARIANT = ([1, 2, 3] as const).find((n) => String(n) === params.get("xv")) ?? 1;
 const SHOW: Show = params.get("xshow") === "b" ? "b" : "a";
