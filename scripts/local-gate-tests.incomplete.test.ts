@@ -78,13 +78,13 @@ try {
 
 test.each([[2, 0, 2], [1, 0, 1], [3, 1, 2]] as const)(
   "recorded duplicate assertion verdict with %s head failures", (failures, newFailures, preexistingFailures) => {
-    const source = (values: string[]) => `import { describe, expect, test } from "bun:test";
+    const source = `import { describe, expect, test } from "bun:test";
+import { basename } from "node:path";
+const failing = basename(process.cwd()) === "baseline" ? 2 : ${failures};
 describe("contract", () => {
-  for (const value of ${JSON.stringify(values)}) test("endpoint ready", () => expect(value).toBe("ready"));
+  for (const row of [0, 1, 2]) test("endpoint ready", () => expect(row >= failing).toBe(true));
 });`;
-    const f = fixture(source(["base primary", "base secondary"]));
-    const head = Array.from({ length: failures }, (_, index) => `head failure ${index + 1}`);
-    writeFileSync(path.join(f.dir, "example.test.ts"), source(head));
+    const f = fixture(source);
     const result = cliAt(f, f.base);
     expect(result.status, result.stdout + result.stderr).toBe(newFailures ? 1 : 0);
     expect(result.stdout).toContain(`${newFailures} new failures, ${preexistingFailures} pre-existing failures`);
@@ -96,7 +96,9 @@ test.each([2, 3])("JUnit counts %i head failures at one registration alongside p
   const run = (failures: number, message: string) => {
     const rows = Array.from({ length: 4 }, (_, index) => `<testcase name="same row name" file="${file}" line="7">${index < failures ? `<failure message="${message} ${index}" />` : ""}</testcase>`);
     const xml = `<testsuites tests="4" failures="${failures}"><testsuite>${rows.join("")}</testsuite></testsuites>`;
-    return { ...parseReport(xml, "", file, root), completed: [file], elapsedMs: 0 };
+    const report = parseReport(xml, "", file, root);
+    for (const site of [...report.failures, ...report.passed]) site.registrationFingerprint = "unchanged row registration";
+    return { ...report, completed: [file], elapsedMs: 0 };
   };
   const result = await confirmFailures(run(2, "base"), run(count, "head"), () => {
     throw new Error("duplicate assertions must not request confirmation");
@@ -114,7 +116,9 @@ test.each([{ retriedRows: [1] }, { retriedRows: [0, 1] }])(
       const rows = [0, 1, 2].map(index => row("same row", 7, failedRows.includes(index)));
       rows.push(row("unrelated", 8, unrelatedFails));
       const xml = `<testsuites tests="4" failures="${failedRows.length + Number(unrelatedFails)}"><testsuite>${rows.join("")}</testsuite></testsuites>`;
-      return { ...parseReport(xml, "", file, root), completed: [file], elapsedMs: 0 };
+      const report = parseReport(xml, "", file, root);
+      for (const site of [...report.failures, ...report.passed]) site.registrationFingerprint = "unchanged row registration";
+      return { ...report, completed: [file], elapsedMs: 0 };
     };
     const head = run([0, 1], true);
     const result = await confirmFailures(run([0], false), head, (side, sites) => {
@@ -214,11 +218,11 @@ test("same identity", () => expect(true).toBe(true));`;
 });
 
 test("duplicate failures with different diagnostics preserve their failure multiplicity", () => {
-  const failing = (a: string, b: string) => `import { test, expect } from "bun:test";
-test("endpoint ready", () => expect(${JSON.stringify(a)}).toBe("ready"));
-test("endpoint ready", () => expect(${JSON.stringify(b)}).toBe("ready"));`;
-  const f = fixture(failing("base port one", "base port two"));
-  writeFileSync(path.join(f.dir, "example.test.ts"), failing("head port one", "head port two"));
+  const f = fixture(`import { test, expect } from "bun:test";
+import { basename } from "node:path";
+const side = basename(process.cwd());
+test("endpoint ready", () => expect(side + " port one").toBe("ready"));
+test("endpoint ready", () => expect(side + " port two").toBe("ready"));`);
   const result = cliAt(f, f.base);
   expect(result.status, result.stdout + result.stderr).toBe(0);
   expect(result.stdout.match(/^PRE-EXISTING example.test.ts: endpoint ready/gm)).toHaveLength(2);

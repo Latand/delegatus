@@ -63,10 +63,10 @@ test("an established duplicate excess remains blocking when a different confirma
 });
 
 test("a complete whole-file retry replaces the earlier duplicate inventory", () => {
-  const firstFailure = { ...assertion, occurrence: 1, registration: "same", sourceFingerprint: "table", sourceLine: 9 };
-  const firstPass = { ...assertion, occurrence: 0, registration: "same", sourceFingerprint: "table", sourceLine: 9 };
-  const retryFailure = { ...assertion, occurrence: 0, registration: "same", sourceFingerprint: "table", sourceLine: 9 };
-  const retryPass = { ...assertion, occurrence: 1, registration: "same", sourceFingerprint: "table", sourceLine: 9 };
+  const firstFailure = { ...assertion, occurrence: 1, registration: "same", registrationFingerprint: "table", sourceLine: 9 };
+  const firstPass = { ...assertion, occurrence: 0, registration: "same", registrationFingerprint: "table", sourceLine: 9 };
+  const retryFailure = { ...assertion, occurrence: 0, registration: "same", registrationFingerprint: "table", sourceLine: 9 };
+  const retryPass = { ...assertion, occurrence: 1, registration: "same", registrationFingerprint: "table", sourceLine: 9 };
   const first = run([firstFailure], [firstPass]);
   const retry = run([retryFailure], [retryPass]);
   const head = retry;

@@ -1,4 +1,4 @@
-import { appendOwnershipFailure, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, observedJUnitFailures, parseReport, path, readFileSync, root, roots, runnerAbortIdentity, source, spawnSync, spyOn, symlinkSync, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
+import { appendOwnershipFailure, cliAt, compareTests, execFileSync, expect, fixture, gateTemporaryRoot, mkdirSync, observedJUnitFailures, parseReport, path, readFileSync, root, roots, runnerAbortIdentity, source, spawnSync, spyOn, symlinkSync, test, type TestRun, type TestSite, writeFileSync } from "./local-gate-tests.fixture";
 import { chmodSync, existsSync, rmSync } from "node:fs";
 import { GATE_TASKS_MAX } from "./gate-tasks";
 import { BudgetExhausted, comparatorEnding, comparisonFileWorkers, comparisonPhaseBudgetMs, confirmedFileCleanup, confirmFailures } from "./local-gate-tests";
@@ -523,6 +523,92 @@ test.each(cases)("template row", row => expect(row).toBe("// secondary"));`;
   expect(cli.stdout).toContain("NEW example.test.ts: template row");
   expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: template row");
 });
+
+const rowRegistration = (binding: string, callback = "row => expect(row).toBe('healthy')") =>
+  `import { test, expect } from "bun:test";
+${binding}
+test.each(rows)("endpoint ready", ${callback});`;
+
+function rowComparison(f: ReturnType<typeof fixture>, base: string, added: number, existing: number) {
+  const result = cliAt(f, base);
+  expect(result.status, result.stdout + result.stderr).toBe(added ? 1 : 0);
+  expect(result.stdout).toContain(`${added} new failures, ${existing} pre-existing failures`);
+  expect(result.stdout.match(/^NEW example\.test\.ts: endpoint ready/gm) ?? []).toHaveLength(added);
+  expect(result.stdout.match(/^PRE-EXISTING example\.test\.ts: endpoint ready/gm) ?? []).toHaveLength(existing);
+  expect(result.stdout).not.toContain("paired whole-file confirmation");
+}
+
+test("registration evidence: all-failing table needs stable inputs", () => {
+  const f = fixture(rowRegistration('const rows = ["broken", "offline"];'));
+  rowComparison(f, f.base, 0, 2);
+  writeFileSync(path.join(f.dir, "example.test.ts"), rowRegistration('const rows = ["replaced", "offline"];'));
+  rowComparison(f, f.base, 2, 0);
+});
+
+test("registration evidence: retargeted named row import", () => {
+  const f = fixture(rowRegistration('import { oldRows as rows } from "./rows";'));
+  writeFileSync(path.join(f.dir, "rows.ts"), 'export const oldRows = ["broken", "healthy"], nextRows = ["replaced", "healthy"];');
+  f.git("add", "rows.ts"); f.git("commit", "-m", "Add named row tables");
+  const base = f.git("rev-parse", "HEAD");
+  rowComparison(f, base, 0, 1);
+  writeFileSync(path.join(f.dir, "example.test.ts"), rowRegistration('import { nextRows as rows } from "./rows";'));
+  rowComparison(f, base, 1, 0);
+});
+
+test("registration evidence: transitive TypeScript alias", () => {
+  const f = fixture(rowRegistration('import { rows } from "./barrel";'));
+  writeFileSync(path.join(f.dir, "barrel.ts"), 'export { cases as rows } from "@/cases";');
+  writeFileSync(path.join(f.dir, "cases.ts"), 'export const cases = ["broken", "healthy"];');
+  writeFileSync(path.join(f.dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { paths: { "@/*": ["./*"] } } }));
+  f.git("add", "barrel.ts", "cases.ts", "tsconfig.json"); f.git("commit", "-m", "Add aliased row export");
+  const base = f.git("rev-parse", "HEAD");
+  rowComparison(f, base, 0, 1);
+  writeFileSync(path.join(f.dir, "cases.ts"), 'export const cases = ["replaced", "healthy"];');
+  rowComparison(f, base, 1, 0);
+});
+
+test("registration evidence: destructured local row binding", () => {
+  const f = fixture(rowRegistration('const input = { rows: ["broken", "healthy"] }; const { rows } = input;'));
+  rowComparison(f, f.base, 0, 1);
+  writeFileSync(path.join(f.dir, "example.test.ts"), rowRegistration('const input = { rows: ["replaced", "healthy"] }; const { rows } = input;'));
+  rowComparison(f, f.base, 1, 0);
+});
+
+test("registration evidence: standalone and trailing comments", () => {
+  const source = rowRegistration('const rows = ["broken", "healthy"];');
+  const f = fixture(source);
+  for (const edited of [source.replace("test.each", "// fixture note\ntest.each"), `${source} // fixture note`]) {
+    writeFileSync(path.join(f.dir, "example.test.ts"), edited);
+    rowComparison(f, f.base, 0, 1);
+  }
+});
+
+test("registration evidence: callback parameter shadows an unrelated import", () => {
+  for (const [parameter, imported] of [["value", "value"], ["row", "value"]] as const) {
+    const source = rowRegistration(`import { ${imported} } from "./unrelated";\nconst rows = ["broken", "healthy"];`,
+      `${parameter} => expect(${parameter}).toBe('healthy')`);
+    const f = fixture(source);
+    const unrelated = path.join(f.dir, "unrelated.ts");
+    writeFileSync(unrelated, "export const value = 1;");
+    f.git("add", "unrelated.ts"); f.git("commit", "-m", "Add unrelated import");
+    const base = f.git("rev-parse", "HEAD");
+    writeFileSync(unrelated, "export const value = 2;");
+    rowComparison(f, base, 0, 1);
+  }
+});
+
+test("registration evidence: selected row export excludes unused exports", () => {
+  const f = fixture(rowRegistration('import { rows } from "./rows";'));
+  const rows = path.join(f.dir, "rows.ts");
+  writeFileSync(rows, 'const first = "broken"; export const rows = [first, "healthy"], unused = 1;');
+  f.git("add", "rows.ts"); f.git("commit", "-m", "Add used and unused exports");
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(rows, 'const first = "broken"; export const rows = [first, "healthy"], unused = 2;');
+  rowComparison(f, base, 0, 1);
+  writeFileSync(rows, 'const first = "replaced"; export const rows = [first, "healthy"], unused = 2;');
+  rowComparison(f, base, 1, 0);
+});
+
 test("report errors are retained; incomplete reports and unidentifiable errors are refused", async () => {
   const xml = '<testsuites tests="1" failures="0"><testsuite><testcase file="f.test.ts" name="Ω &amp; &quot;quoted&quot;&#10;next" classname="outer &gt; inner" /></testsuite></testsuites>';
   const output = '# Unhandled error between tests\n----------------\nerror: failure in /checkout/file.ts\n----------------\n 1 error\n';

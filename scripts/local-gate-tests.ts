@@ -9,11 +9,11 @@ import { SaxesParser } from "saxes";
 import { gateInputSnapshot, gateTemporaryRoot, ISOLATED_DIRECTORY_KEYS, isolatedEnvironment, SUPERVISOR_MARGIN_MS } from "./local-gate";
 import { cacheDirectory, checkInputEnvironment, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { decisiveRefusal } from "../src/lib/pipelines/publication";
-import ts from "typescript";
+import { registrationFingerprints } from "./test-registration-evidence";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
 import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
 
-export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; sourceFingerprint?: string; registrationFingerprint?: string }
+export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string }
 export interface TestRun { failures: TestSite[]; passed: TestSite[]; skipped?: TestSite[]; elapsedMs: number; completed: string[]; selections?: Record<string, string>; incomplete?: Record<string, string> }
 const escapedTemporaryRoot = path.join(gateTemporaryRoot(), "delegatus-test-comparison-").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const privateTestRoot = new RegExp(`${escapedTemporaryRoot}[a-zA-Z0-9]{6}[/\\\\]test-[a-zA-Z0-9]{6}`, "g");
@@ -43,7 +43,11 @@ const comparisonKey = (site: TestSite) => site.kind === "test" && site.occurrenc
 const completedSiteKey = (site: TestSite) => site.kind === "test"
   ? testNameKey(site)
   : comparisonKey(site);
-const registrationKey = (site: TestSite) => JSON.stringify([site.registrationFingerprint ?? site.sourceFingerprint, site.registration, site.occurrence ?? 0]);
+const registrationKey = (site: TestSite) => JSON.stringify([
+  site.registrationFingerprint ? ["parsed", site.registrationFingerprint] : ["line", site.registration],
+  site.occurrence ?? 0,
+]);
+const duplicateRowKey = (site: TestSite) => JSON.stringify([testNameKey(site), registrationKey(site)]);
 const mergeObservedSites = (first: readonly TestSite[], retry: readonly TestSite[], identityOf = comparisonKey) => {
   const merged = [...first];
   const counts = new Map<string, number>();
@@ -58,141 +62,6 @@ const mergeObservedSites = (first: readonly TestSite[], retry: readonly TestSite
 };
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
-const registrationEvidenceCache = new Map<string, string | undefined>();
-const sourceFingerprintCache = new Map<string, string>();
-function sourceFingerprintFor(sourcePath: string, source: string): string {
-  const cacheKey = JSON.stringify([sourcePath, digest(source)]);
-  const cached = sourceFingerprintCache.get(cacheKey);
-  if (cached) return cached;
-  const value = digest(ts.createPrinter({ removeComments: true })
-    .printFile(ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true)));
-  if (sourceFingerprintCache.size >= 1024) sourceFingerprintCache.delete(sourceFingerprintCache.keys().next().value!);
-  sourceFingerprintCache.set(cacheKey, value);
-  return value;
-}
-function registrationEvidence(root: string, sourcePath: string, source: string, line: number): string | undefined {
-  const cacheKey = JSON.stringify([sourcePath, digest(source), line]);
-  if (registrationEvidenceCache.has(cacheKey)) return registrationEvidenceCache.get(cacheKey);
-  const printer = ts.createPrinter({ removeComments: true });
-  const sourceFile = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true);
-  let registration: ts.CallExpression | undefined;
-  const testCall = (node: ts.CallExpression) => {
-    let expression = node.expression;
-    if (ts.isCallExpression(expression)) expression = expression.expression;
-    const parts: string[] = [];
-    while (ts.isPropertyAccessExpression(expression)) {
-      parts.unshift(expression.name.text);
-      expression = expression.expression;
-    }
-    if (ts.isIdentifier(expression)) parts.unshift(expression.text);
-    return /^(?:test|it)(?:\.(?:each|skip|only|todo|failing))*$/.test(parts.join("."));
-  };
-  const findRegistration = (node: ts.Node) => {
-    if (ts.isCallExpression(node) && testCall(node)
-      && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
-      const startLine = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line;
-      const endLine = sourceFile.getLineAndCharacterOfPosition(node.end).line;
-      if (startLine <= line - 1 && endLine >= line - 1
-        && (!registration || node.end - node.getStart(sourceFile) < registration.end - registration.getStart(sourceFile))) registration = node;
-    }
-    ts.forEachChild(node, findRegistration);
-  };
-  findRegistration(sourceFile);
-  if (!registration) return undefined;
-
-  const rootPath = path.resolve(root);
-  const rootRealpath = realpathSync(rootPath);
-  const dependencies = new Map<string, string>();
-  const configPath = ts.findConfigFile(rootPath, ts.sys.fileExists);
-  const config = configPath ? ts.readConfigFile(configPath, ts.sys.readFile) : undefined;
-  const parsedConfig = config?.config ? ts.parseJsonConfigFileContent(config.config, ts.sys, path.dirname(configPath!)) : undefined;
-  const resolveLocal = (from: string, specifier: string) => {
-    const resolved = ts.resolveModuleName(specifier, from, parsedConfig?.options ?? {}, ts.sys).resolvedModule?.resolvedFileName;
-    const candidates = resolved ? [resolved] : (() => {
-      const base = path.resolve(path.dirname(from), specifier);
-      return path.extname(base) ? [base] : [base, ...[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json"].map(ext => `${base}${ext}`),
-        ...["index.ts", "index.tsx", "index.js", "index.jsx", "index.mjs", "index.cjs", "index.json"].map(name => path.join(base, name))];
-    })();
-    return candidates.find(candidate => {
-      if (!candidate.startsWith(`${rootPath}${path.sep}`) || !existsSync(candidate) || !statSync(candidate).isFile()) return false;
-      try { return realpathSync(candidate).startsWith(`${rootRealpath}${path.sep}`); } catch { return false; }
-    });
-  };
-  const visit = (file: string, text: string, depth: number) => {
-    if (depth > 16 || dependencies.has(file)) return;
-    if (file.endsWith(".json")) { dependencies.set(file, digest(text)); return; }
-    const parsed = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
-    dependencies.set(file, digest(printer.printFile(parsed)));
-    const imports: string[] = [];
-    const collect = (node: ts.Node) => {
-      if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-        if (node.moduleSpecifier.text.startsWith(".")) imports.push(node.moduleSpecifier.text);
-      }
-      ts.forEachChild(node, collect);
-    };
-    collect(parsed);
-    for (const specifier of imports) {
-      const resolved = resolveLocal(file, specifier);
-      if (resolved) visit(resolved, readFileSync(resolved, "utf8"), depth + 1);
-    }
-  };
-  const statement = printer.printNode(ts.EmitHint.Unspecified, registration, sourceFile);
-  const referenced = new Set<string>();
-  const collectIdentifiers = (node: ts.Node) => {
-    if (ts.isIdentifier(node)) referenced.add(node.text);
-    ts.forEachChild(node, collectIdentifiers);
-  };
-  collectIdentifiers(registration);
-  const ancestors = new Set<ts.Node>();
-  for (let node: ts.Node | undefined = registration; node; node = node.parent) ancestors.add(node);
-  const localBindings = new Map<string, { node: ts.Node; depth: number }>();
-  const collectBindings = (node: ts.Node) => {
-    const scope = ts.isVariableDeclaration(node) ? node.parent.parent.parent
-      : ts.isFunctionDeclaration(node) ? node.parent : undefined;
-    const name = ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) ? node.name.text
-      : ts.isFunctionDeclaration(node) ? node.name?.text : undefined;
-    if (scope && name && ancestors.has(scope)) {
-      let depth = 0;
-      for (let parent: ts.Node | undefined = scope; parent; parent = parent.parent) depth++;
-      const previous = localBindings.get(name);
-      if (!previous || depth > previous.depth) localBindings.set(name, { node, depth });
-    }
-    ts.forEachChild(node, collectBindings);
-  };
-  collectBindings(sourceFile);
-  const localInputs: string[] = [];
-  const referencedImports = new Set<ts.ImportDeclaration>();
-  for (const name of referenced) {
-    const binding = localBindings.get(name)?.node;
-    if (!binding) continue;
-    localInputs.push(printer.printNode(ts.EmitHint.Unspecified, binding, sourceFile));
-    if (ts.isVariableDeclaration(binding) && binding.initializer) collectIdentifiers(binding.initializer);
-    else if (ts.isFunctionDeclaration(binding)) collectIdentifiers(binding);
-  }
-  const importedNames = new Set(referenced);
-  const collectImports = (node: ts.Node) => {
-    if (ts.isImportDeclaration(node) && node.importClause) {
-      const clause = node.importClause;
-      if (clause.name && importedNames.has(clause.name.text)) referencedImports.add(node);
-      if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings) && importedNames.has(clause.namedBindings.name.text)) referencedImports.add(node);
-      if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) for (const element of clause.namedBindings.elements) {
-        if (importedNames.has(element.name.text)) referencedImports.add(node);
-      }
-    }
-    ts.forEachChild(node, collectImports);
-  };
-  collectImports(sourceFile);
-  for (const declaration of referencedImports) {
-    if (!ts.isStringLiteral(declaration.moduleSpecifier)) continue;
-    const resolved = resolveLocal(sourcePath, declaration.moduleSpecifier.text);
-    if (resolved) visit(resolved, readFileSync(resolved, "utf8"), 0);
-  }
-  const inputFiles = [...dependencies.entries()].map(([file, content]) => [path.relative(rootPath, file), content]).sort(([a], [b]) => a!.localeCompare(b!));
-  const evidence = digest(JSON.stringify([statement, localInputs.sort(), inputFiles]));
-  if (registrationEvidenceCache.size >= 4096) registrationEvidenceCache.delete(registrationEvidenceCache.keys().next().value!);
-  registrationEvidenceCache.set(cacheKey, evidence);
-  return evidence;
-}
 const MIN_PHASE_BUDGET_MS = 15 * 60_000;
 const COMPARISON_BUDGET_MS = 40 * 60_000;
 const FILE_BUDGET_MS = 5 * 60 * 1000;
@@ -335,15 +204,15 @@ export function mergeFileRetry(first: TestRun, retry: TestRun, options: { preser
   const retainedFailures = options.preserveCompleteFailures
     ? first.failures.filter(site => replaced.has(site.file) && first.completed.includes(site.file)) : [];
   const retainedFailureRows = new Set(retainedFailures.filter(site => site.kind === "test")
-    .map(site => JSON.stringify([testNameKey(site), registrationKey(site)])));
+    .map(duplicateRowKey));
   const retainRetryOutcome = (site: TestSite) => !replaced.has(site.file)
-    || !retainedFailureRows.has(JSON.stringify([testNameKey(site), registrationKey(site)]));
+    || !retainedFailureRows.has(duplicateRowKey(site));
   const failureKey = (site: TestSite) => {
     if (!site.ambiguous || site.kind !== "test") return completedSiteKey(site);
     const name = testNameKey(site);
     const before = firstGroups.get(name), after = retryGroups.get(name);
     return !before?.skipped.length && !after?.skipped.length && sharedRegistration(before) && sharedRegistration(after)
-      ? name : JSON.stringify([name, registrationKey(site)]);
+      ? name : duplicateRowKey(site);
   };
   return {
     failures: mergeObservedSites(withoutIncompleteFailures(first).filter(retain),
@@ -379,7 +248,7 @@ export async function confirmFailures(base: TestRun, head: TestRun,
     }
     for (const site of baseRun.failures) {
       if (site.kind === "test" && duplicateNames.has(testNameKey(site))) {
-        duplicateBaseRows.add(JSON.stringify([occurrenceKey(site), site.registration]));
+        duplicateBaseRows.add(duplicateRowKey(site));
       }
     }
     const pairedFiles = new Set<string>();
@@ -413,7 +282,7 @@ export async function confirmFailures(base: TestRun, head: TestRun,
     const paired = compareTests(casePairs(baseRun), casePairs(headRun), (site, baseline) => matchedBase.set(site, baseline));
     for (const site of paired.introduced) {
       if (site.kind === "test") {
-        const row = JSON.stringify([occurrenceKey(site), site.registration]);
+        const row = duplicateRowKey(site);
         if (!duplicateBaseRows.has(row) || establishedUnmatched.has(row)) establishedUnmatched.set(row, site);
       }
     }
@@ -430,12 +299,12 @@ export async function confirmFailures(base: TestRun, head: TestRun,
       const previous = duplicates.get(name);
       if (!previous) duplicates.set(name, result);
       else {
-        const rowKey = (site: TestSite) => JSON.stringify([occurrenceKey(site), site.registration]);
-        const rowSignature = (site: TestSite) => JSON.stringify([rowKey(site), site.provenance ?? ""]);
+        const rowSignature = (site: TestSite) => JSON.stringify([duplicateRowKey(site), site.provenance ?? ""]);
         const seen = new Set(previous.introduced.map(rowSignature));
         previous.introduced.push(...result.introduced.filter(site => {
           const key = rowSignature(site);
-          if (seen.has(key) || (duplicateBaseRows.has(rowKey(site)) && !establishedUnmatched.has(rowKey(site)))) return false;
+          const row = duplicateRowKey(site);
+          if (seen.has(key) || (duplicateBaseRows.has(row) && !establishedUnmatched.has(row))) return false;
           seen.add(key);
           return true;
         }));
@@ -453,9 +322,9 @@ export async function confirmFailures(base: TestRun, head: TestRun,
       // reinterpret that temporal change as a duplicate registration.
       for (const run of [observedBase, observedHead]) {
         const failedRegistrations = new Set(run.failures.filter(site => site.kind === "test")
-          .map(site => JSON.stringify([testNameKey(site), registrationKey(site)])));
-        run.passed = run.passed.filter(site => !failedRegistrations.has(JSON.stringify([testNameKey(site), registrationKey(site)])));
-        run.skipped = (run.skipped ?? []).filter(site => !failedRegistrations.has(JSON.stringify([testNameKey(site), registrationKey(site)])));
+          .map(duplicateRowKey));
+        run.passed = run.passed.filter(site => !failedRegistrations.has(duplicateRowKey(site)));
+        run.skipped = (run.skipped ?? []).filter(site => !failedRegistrations.has(duplicateRowKey(site)));
       }
     }
   };
@@ -484,7 +353,7 @@ export async function confirmFailures(base: TestRun, head: TestRun,
 
   record(base, head);
   for (const site of classify().introduced) {
-    if (site.kind === "test") establishedUnmatched.set(JSON.stringify([occurrenceKey(site), site.registration]), site);
+    if (site.kind === "test") establishedUnmatched.set(duplicateRowKey(site), site);
   }
   const originalHead = new Set(head.failures.map(completedSiteKey));
   const cleanConfirmations = new Map<string, number>();
@@ -527,8 +396,8 @@ export async function confirmFailures(base: TestRun, head: TestRun,
         || repeatedHead.has(completedSiteKey(site)) || !base.completed.includes(site.file)
         || (site.kind === "error" && (!site.name.startsWith("<between-tests error> ") || confirmedDiagnostics.has(site.file))));
       for (const site of establishedUnmatched.values()) {
-        if (isDuplicate(site) && !known.some(other => JSON.stringify([occurrenceKey(other), other.registration])
-          === JSON.stringify([occurrenceKey(site), site.registration]))) known.push(site);
+        if (isDuplicate(site) && !known.some(other => duplicateRowKey(other)
+          === duplicateRowKey(site))) known.push(site);
       }
       const causes = rejected.map(side => side.reason instanceof Error ? side.reason.message : String(side.reason));
       if (result.baseProblems.length || known.length || rejected.some(side => !(side.reason instanceof BudgetExhausted))) {
@@ -571,29 +440,13 @@ function sharedRegistration(group: TestOutcomes | undefined): boolean {
 }
 
 function duplicateMatchMode(base: TestOutcomes, head: TestOutcomes): "count" | "registration" | "unmatched" {
-  const sameCallsite = sharedRegistration(base) && sharedRegistration(head);
-  const skipped = base.skipped.length || head.skipped.length;
   const baseSites = registeredSites(base), headSites = registeredSites(head);
-  const duplicated = baseSites.length > 1 || headSites.length > 1;
-  const mixed = base.failures.length && base.passed.length || head.failures.length && head.passed.length;
-  if (!skipped && !duplicated) return "count";
-  // Bun reports each row registered at one callsite under the same name and
-  // source line. The number of failures is the evidence for such a group.
-  // Position only establishes a match for separately registered tests, or
-  // when skips make positional evidence necessary, if the source is stable.
-  // The registration line alone misses changes to data defined elsewhere in
-  // this file. Skipped rows belong to the inventory and grant no allowance.
-  const inventory = (sites: TestSite[]) => [...new Set(sites.map(registrationKey))].sort();
-  const distinct = (sites: TestSite[]) => sites.every(site => !!site.registration)
-    && new Set(sites.map(site => site.registration)).size === sites.length;
-  const sameInventory = JSON.stringify(inventory(baseSites)) === JSON.stringify(inventory(headSites));
-  if ((sameCallsite || (distinct(baseSites) && distinct(headSites))) && sameInventory) return "registration";
-  // A same-callsite mixed group whose inventory changed has no proven ordinal
-  // mapping. Refuse to grant count-based allowance; reordered inputs can move
-  // a failure to a different parameter row while preserving the total count.
-  if (!skipped && mixed && sameCallsite) return "unmatched";
-  if (!skipped && (!mixed || sameCallsite)) return "count";
-  return "unmatched";
+  if (baseSites.length <= 1 && headSites.length <= 1 && !base.skipped.length && !head.skipped.length) return "count";
+  if (baseSites.length !== headSites.length || ![...baseSites, ...headSites].every(site => site.registrationFingerprint)) return "unmatched";
+  // A complete JUnit inventory supplies the ordinals. Parsed registration
+  // evidence must agree before any of those ordinals can carry a failure.
+  const inventory = (sites: TestSite[]) => sites.map(registrationKey).sort();
+  return JSON.stringify(inventory(baseSites)) === JSON.stringify(inventory(headSites)) ? "registration" : "unmatched";
 }
 
 /** Complete reports match assertion failures as a multiset of test names. */
@@ -665,9 +518,6 @@ export function parseReport(xml: string, output: string, file: string, root: str
   const sourcePath = path.resolve(root, file);
   const source = existsSync(sourcePath) ? readFileSync(sourcePath, "utf8") : undefined;
   const sourceLines = source?.split(/\r?\n/) ?? [];
-  // TypeScript's parser preserves comment-shaped text in template literals
-  // while printer comment removal ignores actual comments.
-  const sourceFingerprint = source === undefined ? undefined : sourceFingerprintFor(sourcePath, source);
   let cleanupFailure: string | undefined;
   let tests = 0, namedFailures = 0, skipped = 0;
   let totals: Record<string, string> | undefined;
@@ -709,9 +559,8 @@ export function parseReport(xml: string, output: string, file: string, root: str
     testcaseOccurrences.set(identity, occurrence + 1);
     const line = attrs.line && /^\d+$/.test(attrs.line) ? Number(attrs.line) : 0;
     const registration = line > 0 && sourceLines[line - 1] !== undefined ? digest(sourceLines[line - 1]!.trim()) : undefined;
-    const registrationFingerprint = source === undefined || !line ? undefined : registrationEvidence(root, sourcePath, source, line);
     const site: TestSite = { file, suite: attrs.classname ?? "", suitePath, name: attrs.name, kind: "test", occurrence,
-      registration, sourceLine: line || undefined, sourceFingerprint, registrationFingerprint, ...(filtered ? { selection } : {}) };
+      registration, sourceLine: line || undefined, ...(filtered ? { selection } : {}) };
     if (diagnostic) {
       const message = diagnostic.message ?? body;
       if (!message.trim()) throw new Error("unidentified JUnit failure");
@@ -729,10 +578,14 @@ export function parseReport(xml: string, output: string, file: string, root: str
   parser.write(xml).close();
   // Complete reports establish multiplicity. Keep the ambiguous registration
   // marker for incomplete reports and named-case flake confirmations.
-  for (const site of [...failures, ...passed, ...skippedSites]) {
-    if (site.kind === "test" && (testcaseOccurrences.get(JSON.stringify([site.suitePath ?? [], site.name])) ?? 0) > 1) {
-      site.ambiguous = true;
-    }
+  const duplicates = [...failures, ...passed, ...skippedSites].filter(site =>
+    site.kind === "test" && (testcaseOccurrences.get(JSON.stringify([site.suitePath ?? [], site.name])) ?? 0) > 1);
+  const lines = new Set(duplicates.flatMap(site => site.sourceLine ? [site.sourceLine] : []));
+  const evidence = source === undefined || !lines.size ? undefined : registrationFingerprints(root, sourcePath, source, lines);
+  for (const site of duplicates) {
+    site.ambiguous = true;
+    const parsed = site.sourceLine && evidence?.get(site.sourceLine);
+    if (parsed) site.registrationFingerprint = parsed;
   }
   if (!totals || !/^\d+$/.test(totals.tests ?? "") || !/^\d+$/.test(totals.failures ?? "")
     || tests !== Number(totals.tests) || namedFailures !== Number(totals.failures)
@@ -932,7 +785,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
       cleanupFailure = parsed ? parsed.cleanupFailure : ownedTestCleanupRefusal(output);
       if (cleanupFailure) throw new Error(cleanupFailure);
       const ambiguous = parsed?.failures.find(site => site.ambiguous);
-      if (ambiguous) options.log(singleTestLine(`touched-tests: ${label}: ${file}: duplicate JUnit testcase identity: ${ambiguous.name}; comparing failure counts`));
+      if (ambiguous) options.log(singleTestLine(`touched-tests: ${label}: ${file}: duplicate JUnit testcase identity: ${ambiguous.name}; comparing registrations`));
       if (parsed && !result.signalCode && [0, 1].includes(exitCode) && (exitCode === 0) === (parsed.failures.length === 0)) {
         if (options.retryDeadline !== undefined && receipt !== cleanupToken) {
           cleanupFailure = "owned runner: missing cleanup receipt for whole-file retry";
@@ -1375,7 +1228,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
           || fingerprint(gateToolFiles(toolRoot).map(file => [file, fileFingerprint(path.join(toolRoot, file))])) !== fingerprint(tools)) return;
       } catch { return; }
       const key = cacheKey(run.completed[0]!);
-      const inventory = (sites: readonly TestSite[]) => sites.map(site => JSON.stringify([testNameKey(site), registrationKey(site)])).sort();
+      const inventory = (sites: readonly TestSite[]) => sites.map(duplicateRowKey).sort();
       const signature = fingerprint([inventory(run.failures), inventory(run.passed), inventory(run.skipped ?? []), run.completed]);
       const previous = cache.read(key);
       cache.write(key, { run, signature, confirmed: previous?.signature === signature });
