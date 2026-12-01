@@ -53,7 +53,7 @@ export class StateLeaseLostError extends FileTransactionBusyError {
   }
 }
 function classifyStateError(error: unknown, detail: string): unknown {
-  if (error instanceof IncompatibleSchemaError) return error;
+  if (error instanceof IncompatibleSchemaError || error instanceof StatePatchRowBudgetExceededError) return error;
   const failure = schemaCompileFailure(error);
   if (failure) return new IncompatibleSchemaError("state.sqlite", failure, { cause: error });
   if (!isDiskFullError(error)) return error;

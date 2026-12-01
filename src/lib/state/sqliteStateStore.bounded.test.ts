@@ -1,10 +1,12 @@
 import { expect, spyOn, test } from "bun:test";
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { Database } from "bun:sqlite";
-import { initializeStateCollections, SqliteStateCollection, StateSnapshotChangedError } from "./sqliteStateStore";
+import { initializeStateCollections, injectStateWriteFaultForTests, SqliteStateCollection, StatePatchRowBudgetExceededError, StateSnapshotChangedError } from "./sqliteStateStore";
+import { noteStateCommit, setStateFreeBytesProbeForTests, StateDiskFullError, stateWriteHealth } from "./diskFull";
 import { publishHotStateAuthority } from "./hotStateAuthority";
 import { pipelineHostHasLiveWork } from "@/lib/pipelines/hostRetirement";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -12,6 +14,42 @@ import { viewerLoopMonitor } from "@/lib/viewerLoopMonitor";
 import { assertStateChildSuccess } from "./stateChildResult.fixture";
 
 type Row = { key: string; value: number };
+
+test("a row budget refusal rolls back without marking the disk full", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "row-budget-health-"));
+  const filename = path.join(dir, "state.sqlite");
+  const options = { collection: "probe", schemaVersion: 1, busyMessage: "busy",
+    key: (row: Row) => row.key, decode: (raw: unknown) => raw as Row, clone: structuredClone };
+  let store: SqliteStateCollection<Row> | undefined;
+  setStateFreeBytesProbeForTests(() => 1024 ** 3);
+  try {
+    initializeStateCollections(filename, [{ ...options, migrationId: "row-budget-health", loadRecords: () => [] }]);
+    const collection = store = new SqliteStateCollection(filename, options);
+    const revision = collection.revision();
+    const row = { key: "uncommitted", value: 1 };
+    assert.throws(() => collection.boundedPatch(1, tx => {
+      tx.put(row);
+      tx.get("ordinary-key-ENOSPC");
+    }), (error: unknown) => error instanceof StatePatchRowBudgetExceededError
+      && error.message === 'state patch row budget exceeded (limit 1, operation 2, probe.get "ordinary-key-ENOSPC")');
+    expect(collection.snapshot()).toEqual([]);
+    expect(collection.revision()).toBe(revision);
+    expect(stateWriteHealth(dir)).toMatchObject({ state: "ok", since: null });
+
+    injectStateWriteFaultForTests({ site: "commit", collection: "probe", times: 1,
+      error: Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" }) });
+    expect(() => collection.boundedPatch(1, tx => tx.put(row))).toThrow(StateDiskFullError);
+    expect(collection.snapshot()).toEqual([]);
+    expect(collection.revision()).toBe(revision);
+    expect(stateWriteHealth(dir)).toMatchObject({ state: "disk-full", since: expect.any(String) });
+  } finally {
+    injectStateWriteFaultForTests(null);
+    setStateFreeBytesProbeForTests(null);
+    noteStateCommit();
+    store?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("warning identity lookup seeks through retained alarms and upgrades an existing store", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "warning-key-"));
