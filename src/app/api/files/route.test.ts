@@ -3651,7 +3651,7 @@ test("full and summary files representations never share ETags or cached bodies"
   expect((await fullAgain.json()).readProjection).toBeUndefined();
 });
 
-test("summary clears only attempt scaffolds while full reads retain frozen provenance", async () => {
+test("summary clears scaffolds and attempt bodies while full reads retain frozen provenance", async () => {
   const role = { roleId: "builder" as const, engine: "codex" as const, model: "model", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions" };
   const lane = buildPipeline({ id: "summary-history", task: "Task", project: "project", repoDir: "/fixture",
     srcPath: null, srcConversationId: null, now: "2026-11-03T00:00:00Z",
@@ -3672,7 +3672,10 @@ test("summary clears only attempt scaffolds while full reads retain frozen prove
     });
     const summary = await GET(request());
     const data = await summary.json();
-    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages);
+    /* The board summary (docs/design/board-cold-load-summary.md): stage
+       scaffolds have no browser reader, and an editable lane keeps its prompt. */
+    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { effectiveRole: object }) => ({ ...stage, effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
+    expect(data.pipelines[0].omitted).toEqual({ texts: true });
     expect(data.pipelines[0].runs[0].attempts[0]).toEqual({
       ...full.pipelines[0].runs[0].attempts[0], input: null, output: null,
       effectiveRole: { ...full.pipelines[0].runs[0].attempts[0].effectiveRole, promptScaffold: null },

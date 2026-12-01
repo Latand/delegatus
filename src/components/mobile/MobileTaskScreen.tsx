@@ -62,6 +62,8 @@ import { showReceipt } from "./MobileReceipt";
 import type { MobileRowActionTarget } from "./MobileRowActions";
 import { MobileSheet, MobileSheetCell, MobileSheetCells, MobileSheetDivider, MobileSheetRow } from "./MobileSheet";
 import { MobileSeatTickSheet } from "./MobileSeatTickSheet";
+import { FullRecordReader } from "@/components/kanban/FullRecordReader";
+import { useTaskRecord } from "@/hooks/useFiles";
 import { MobileShell, type MobileShellHost, type SheetRenderer } from "./MobileShell";
 import { MobileSwipeRow, type MobileRowAction } from "./MobileSwipeRow";
 import { useMobileNav, useMobileNavStore, useMobileScreenState, useMobileScrollMemory, useSheetSelection } from "./mobileNav";
@@ -636,6 +638,13 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   const description = task ? textField(task.text, "description") : "";
   const tickNotice = task ? isSeatTickNotice(task.text) : false;
   const details = task?.details ?? "";
+  /* The screen is the opened card: it reads the full task, and the details
+     stay closed to edits until that record is here
+     (docs/design/board-cold-load-summary.md, "Card open"). A restored screen
+     whose task the summary left out reads it the same way. */
+  const fullTask = useTaskRecord(taskId, task ? Boolean(task.omitted) : props.allTasks.length > 0);
+  const detailsOmitted = Boolean(task?.omitted?.details);
+  const partialLanes = ordered.flatMap((summary) => summary.pipeline.omitted ? [summary.pipeline.id] : []);
   const receiptTitle = cleanTitle(title, 48);
   const chipTitle = taskChipTitle(title);
 
@@ -648,6 +657,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   const [detailsOpen, setDetailsOpen] = useMobileScreenState({ kind: "task", id: taskId }, "details", false);
   const startEdit = (field: EditField) => {
     if (!task) return;
+    /* Until the full record is here the row opens and says it is loading. */
+    if (field === "details" && task.omitted?.details) { setDetailsOpen(true); return; }
     const base = field === "details" ? details : textField(task.text, field);
     setEditing({ field, draft: field === "title" ? (pendingTitle ? "" : title) : base, base, note: null });
     if (field === "details") setDetailsOpen(true);
@@ -1436,7 +1447,8 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
               </div>
               <div data-phone-task-group="history" className="flex shrink-0 flex-col gap-2 empty:hidden">
                 {/* 7. The agent's context and the earlier attempts, folded. */}
-                {editorFor("details") ?? (details ? (
+                {partialLanes.length ? <FullRecordReader pipelineIds={partialLanes} /> : null}
+                {editorFor("details") ?? (details || detailsOmitted ? (
                   <section data-phone-task-details="" className="shrink-0 overflow-hidden rounded-[12px] bg-card shadow-1">
                     <button
                       type="button"
@@ -1450,7 +1462,13 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                       <span className="min-w-0 flex-1 truncate">{t("kanban.details")}</span>
                       <ChevronRight className={`h-[18px] w-[18px] shrink-0 text-muted transition-transform motion-reduce:transition-none ${detailsOpen ? "rotate-90" : ""}`} aria-hidden />
                     </button>
-                    {detailsOpen ? (
+                    {detailsOpen && detailsOmitted ? (
+                      <p data-phone-task-details-read={fullTask.read === "failed" ? "failed" : "loading"} role={fullTask.read === "failed" ? "alert" : undefined}
+                        aria-busy={fullTask.read === "failed" ? undefined : true}
+                        className={`m-0 border-t border-border px-3 py-2 text-ui leading-[1.45] ${fullTask.read === "failed" ? "text-danger" : "text-secondary"}`}>
+                        {fullTask.read === "failed" ? t("kanban.detailsReadFailed") : t("common.loadingCap")}
+                      </p>
+                    ) : detailsOpen ? (
                       <button
                         type="button"
                         data-phone-task-details-text=""

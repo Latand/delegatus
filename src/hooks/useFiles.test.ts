@@ -1280,3 +1280,194 @@ test("a stalled snapshot transaction never accumulates persistence retries", asy
     expect(cache.creationCards()[0]?.id).toBe(pipeline.id);
   } finally { release(); globalThis.setTimeout = original; cache.dispose(); }
 });
+
+/* Card open on the board summary (docs/design/board-cold-load-summary.md):
+   the full record of an opened card stands in for its summary row exactly
+   while both carry the same revision. */
+function summaryTask(id: string, revision: string, extra: Record<string, unknown> = {}) {
+  return { id, project: "project-a", status: "done", text: `Task ${id}`, placement: "unplaced", assignments: [],
+    createdAt: "2030-01-01T00:00:00Z", updatedAt: "2030-01-01T00:00:00Z", revision, omitted: { details: true }, ...extra };
+}
+function summaryLane(id: string, boardRevision: string) {
+  return { ...creationPipeline(id), project: "project-a", stateDetail: "Projected detail", boardRevision, omitted: { texts: true } };
+}
+
+function summaryCache(bodies: { summary: () => unknown; tasks?: (url: string) => Response; pipeline?: (url: string) => Response }, authority?: () => { owner: string; signature: string } | null) {
+  const requests: string[] = [];
+  let etag = 0;
+  const cache = createFilesClientCache(async (url) => {
+    requests.push(url);
+    if (url.startsWith("/api/tasks")) return bodies.tasks!(url);
+    if (url.startsWith("/api/pipelines/")) return bodies.pipeline!(url);
+    return Response.json(bodies.summary(), { headers: { ETag: `"summary-${++etag}"` } });
+  }, authority ? { authority } : {});
+  return { cache, requests };
+}
+
+test("a full task record replaces its summary row only while the revisions match, and keeps the summary's derivations", async () => {
+  let rows = [summaryTask("task-1", "task-v1:r1")];
+  const full = { ...summaryTask("task-1", "task-v1:r1", { project: "stored-project", status: "assigned", details: "Agent context" }) } as Record<string, unknown>;
+  delete full.omitted;
+  const { cache, requests } = summaryCache({
+    summary: () => ({ files: [], tasks: rows, pipelines: [], flows: [], workflows: [], readProjection: "board-summary" }),
+    tasks: () => Response.json({ tasks: [full] }),
+  });
+  try {
+    await cache.revalidate();
+    expect(cache.read().tasks[0]!.details).toBeUndefined();
+    expect(await cache.readTaskRecord("task-1")).toBe(true);
+    expect(requests).toContain("/api/tasks?id=task-1");
+    const shown = cache.read().tasks[0]!;
+    expect(shown.details).toBe("Agent context");
+    expect(shown.omitted).toBeUndefined();
+    // The summary decided the project (catalog remap) and the status (finished work).
+    expect(shown.project).toBe("project-a");
+    expect(shown.status).toBe("done");
+    // A publish that changes no task keeps the composed rows, so the board does not re-derive.
+    const published: unknown[] = [];
+    const stop = cache.subscribe((data) => published.push(data.tasks));
+    cache.applySpawnedConversation({ path: "spawn:launch-one", project: "project-a" } as never);
+    cache.applySpawnedConversation({ path: "spawn:launch-two", project: "project-a" } as never);
+    stop();
+    expect(published.length).toBeGreaterThanOrEqual(2);
+    expect(published.at(-1)).toBe(published.at(-2));
+    // A newer summary row displaces the full record until it is read again.
+    rows = [summaryTask("task-1", "task-v1:r2")];
+    await cache.revalidate();
+    expect(cache.read().tasks[0]!.details).toBeUndefined();
+    expect(cache.read().tasks[0]!.omitted).toEqual({ details: true });
+  } finally { cache.dispose(); }
+});
+
+test("a full lane record replaces its summary row while its revision matches the summary's board revision", async () => {
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [], pipelines: [summaryLane("lane-1", "rev-1")], flows: [], workflows: [], readProjection: "board-summary" }),
+    pipeline: () => Response.json({ ok: true, pipeline: { ...creationPipeline("lane-1"), project: "stored-project", spec: "Full specification" }, revision: "rev-1" }),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readPipelineRecord("lane-1")).toBe(true);
+    const shown = cache.read().pipelines[0]!;
+    expect(shown.spec).toBe("Full specification");
+    expect(shown.omitted).toBeUndefined();
+    expect(shown.boardRevision).toBeUndefined();
+    expect(shown.project).toBe("project-a");
+    expect(shown.stateDetail).toBe("Projected detail");
+  } finally { cache.dispose(); }
+  const stale = summaryCache({
+    summary: () => ({ files: [], tasks: [], pipelines: [summaryLane("lane-1", "rev-2")], flows: [], workflows: [], readProjection: "board-summary" }),
+    pipeline: () => Response.json({ ok: true, pipeline: { ...creationPipeline("lane-1"), spec: "Older full record" }, revision: "rev-1" }),
+  });
+  try {
+    await stale.cache.revalidate();
+    expect(await stale.cache.readPipelineRecord("lane-1")).toBe(true);
+    expect(stale.cache.read().pipelines[0]!.spec).toBeUndefined();
+    expect(stale.cache.read().pipelines[0]!.omitted).toEqual({ texts: true });
+  } finally { stale.cache.dispose(); }
+});
+
+test("a failed or refused full read leaves the summary row and says so", async () => {
+  let answer: () => Response = () => new Response("unavailable", { status: 503 });
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("task-1", "task-v1:r1")], pipelines: [], flows: [], workflows: [] }),
+    tasks: () => answer(),
+  });
+  try {
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("task-1")).toBe(false);
+    answer = () => { throw new Error("offline"); };
+    expect(await cache.readTaskRecord("task-1")).toBe(false);
+    answer = () => Response.json({ tasks: [] });
+    expect(await cache.readTaskRecord("task-1")).toBe(false);
+    expect(cache.read().tasks[0]!.omitted).toEqual({ details: true });
+  } finally { cache.dispose(); }
+});
+
+test("a task the summary left out is carried for this document once read, and one read runs per record at a time", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let reads = 0;
+  const older = summaryTask("older", "task-v1:old", { details: "Old details" }) as Record<string, unknown>;
+  delete older.omitted;
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("task-1", "task-v1:r1")], pipelines: [], flows: [], workflows: [] }),
+    tasks: () => { reads++; return Response.json({ tasks: [older] }); },
+  });
+  try {
+    await cache.revalidate();
+    const first = cache.readTaskRecord("older");
+    const second = cache.readTaskRecord("older");
+    expect(second).toBe(first);
+    release();
+    await gate;
+    expect(await first).toBe(true);
+    expect(reads).toBe(1);
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
+    // The next summary keeps it carried for this document.
+    await cache.revalidate();
+    expect(cache.read().tasks.map(task => task.id)).toEqual(["task-1", "older"]);
+  } finally { cache.dispose(); }
+});
+
+test("the hydrated map holds 32 records of each kind and drops the least recently read", async () => {
+  const ids = Array.from({ length: 34 }, (_, index) => `task-${index}`);
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: ids.map(id => summaryTask(id, `task-v1:${id}`)), pipelines: [], flows: [], workflows: [] }),
+    tasks: (url) => {
+      const id = new URL(url, "http://localhost").searchParams.get("id")!;
+      const row = summaryTask(id, `task-v1:${id}`, { details: `Details ${id}` }) as Record<string, unknown>;
+      delete row.omitted;
+      return Response.json({ tasks: [row] });
+    },
+  });
+  try {
+    await cache.revalidate();
+    for (const id of ids) expect(await cache.readTaskRecord(id)).toBe(true);
+    const hydrated = cache.read().tasks.filter(task => task.details).map(task => task.id);
+    expect(hydrated).toEqual(ids.slice(2));
+  } finally { cache.dispose(); }
+});
+
+test("a sign-in change clears hydrated records and drops a full read answered after it", async () => {
+  let owner: { owner: string; signature: string } | null = { owner: "member-a", signature: "a" };
+  let deliver!: (response: Response) => void;
+  const full = summaryTask("task-1", "task-v1:r1", { details: "Member A's context" }) as Record<string, unknown>;
+  delete full.omitted;
+  let reads = 0;
+  const { cache } = summaryCache({
+    summary: () => ({ files: [], tasks: [summaryTask("task-1", "task-v1:r1")], pipelines: [], flows: [], workflows: [] }),
+    tasks: () => {
+      reads++;
+      if (reads === 1) return Response.json({ tasks: [full] });
+      return new Promise<Response>(resolve => { deliver = resolve; }) as never;
+    },
+  }, () => owner);
+  try {
+    cache.refreshCreationAuthority();
+    await cache.revalidate();
+    expect(await cache.readTaskRecord("task-1")).toBe(true);
+    expect(cache.read().tasks[0]?.details).toBe("Member A's context");
+    owner = { owner: "member-b", signature: "b" };
+    cache.refreshCreationAuthority();
+    expect(cache.read().tasks).toEqual([]);
+    await cache.revalidate();
+    expect(cache.read().tasks[0]!.details).toBeUndefined();
+    const late = cache.readTaskRecord("task-1");
+    owner = { owner: "member-c", signature: "c" };
+    cache.refreshCreationAuthority();
+    deliver(Response.json({ tasks: [full] }));
+    expect(await late).toBe(false);
+  } finally { cache.dispose(); }
+});
+
+test("the board window is normalized beside the summary and a malformed one omits nothing", async () => {
+  let window: unknown = { retainedAt: "2030-01-01T00:00:00.000Z", textClip: 600, omitted: { "project-a": { tasks: 3 }, broken: { tasks: -1 } } };
+  const { cache } = summaryCache({ summary: () => ({ files: [], tasks: [], pipelines: [], flows: [], workflows: [], boardWindow: window }) });
+  try {
+    await cache.revalidate();
+    expect(cache.read().boardWindow).toEqual({ retainedAt: "2030-01-01T00:00:00.000Z", textClip: 600, omitted: { "project-a": { tasks: 3 } } });
+    window = { retainedAt: "never", textClip: 600, omitted: {} };
+    await cache.revalidate();
+    expect(cache.read().boardWindow).toBeUndefined();
+  } finally { cache.dispose(); }
+});

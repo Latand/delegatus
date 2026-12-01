@@ -46,6 +46,7 @@ import { PipelineChecksPopover } from "./PipelineChecksPopover";
 import { publishingStage } from "@/components/pipelines/PipelineCheckSettings";
 import { BAR_MENU_ROW, BarCreateGroup, BarFilterMenu, BarIslandSlot, BarRecentAgents, useBarFit, useBoardPaneRef, type BarFitStep } from "@/components/ProjectBar";
 import { HiddenTray } from "./HiddenTray";
+import { useOlderFinished } from "./olderFinished";
 import { KanbanDraftContext, KanbanTaskComposer, type KanbanDraftActions } from "./KanbanDrafts";
 import type { CardEditField } from "./CardInlineText";
 import { KanbanCard, resurfaceText, statusLabel, TASK_COLOR_HEX } from "./KanbanCard";
@@ -1154,6 +1155,9 @@ export function KanbanBoard(props: KanbanBoardProps) {
   const startEdit = useCallback((card: KanbanCardModel, field: EditField) => {
     const task = card.task ? effectiveById.current.get(card.task.id) : undefined;
     if (!task) return;
+    /* A summary row left its details out: the editor seeds only from the full
+       record, or saving would replace the stored text with an empty draft. */
+    if (field === "details" && task.omitted?.details) return;
     const base = field === "details" ? (task.details ?? "") : textField(task.text, field);
     /* A draft a refused save kept is what the field reopens with. */
     const kept = failedRef.current.get(card.id);
@@ -2820,7 +2824,10 @@ export function KanbanBoard(props: KanbanBoardProps) {
     () => (props.onRestoreConversation ? (props.closedPaths ?? []).flatMap((path) => filesByPath.get(path) ?? []) : []),
     [props.onRestoreConversation, props.closedPaths, filesByPath],
   );
-  const hiddenCount = model.hiddenGroups.length + model.offBoard.length + closedFiles.length;
+  /* Finished tasks the board summary left out count as hidden, and the tray
+     pages them in (docs/design/board-cold-load-summary.md). */
+  const older = useOlderFinished(project);
+  const hiddenCount = model.hiddenGroups.length + model.offBoard.length + closedFiles.length + (older?.count ?? 0);
   const restoreConversation = useCallback((file: FileEntry) => {
     props.onRestoreConversation?.(file);
     show(t("kanban.restoredReceipt", { title: cleanTitle(file.title ?? "", 48) || t("kanban.untitledConversation") }));
@@ -3487,6 +3494,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
           groups={model.hiddenGroups}
           offBoard={model.offBoard}
           closed={closedFiles}
+          older={older}
           nowMs={props.now * 1000}
           onClose={menu.close}
           onShowGroup={(card) => card.task && showGroup(card.task.id, shortTitle(card), { focus: true })}

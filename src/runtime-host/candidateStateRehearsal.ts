@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import path from "node:path";
 import { candidateLoadSignals, startCandidateLoadSampler, type CandidateLoadSummary } from "./candidateLoadSampler";
@@ -11,6 +11,10 @@ export interface CandidateRehearsalReport {
   storage: CandidateLocalCheck;
   board: CandidateLocalCheck | null;
   rows: { registry: number; snapshot: number; board: number } | null;
+  /** The cold board summary's size and parse time (docs/design/board-cold-load-summary.md):
+      decoded bytes, the bytes `gzipBody` sends, and one `JSON.parse` of the body.
+      Absent when the board read failed. */
+  summary?: { bodyBytes: number; gzipBytes: number; parseMs: number; tasks: number; pipelines: number };
   timings: { registryOpenMs: number; stateOpenMs: number; snapshotMs: number; coldBoardMs: number; warmBoardMs: number; loopMaxMs: number };
   load: CandidateLoadSummary;
 }
@@ -35,6 +39,7 @@ async function rehearse(): Promise<CandidateRehearsalReport> {
   let storage: CandidateLocalCheck = { ok: false };
   let board: CandidateLocalCheck | null = null;
   let rows: CandidateRehearsalReport["rows"] = null;
+  let summary: CandidateRehearsalReport["summary"];
   let store = "agent registry";
   const elapsed = (start: number) => Math.round(performance.now() - start);
   delay.enable();
@@ -69,14 +74,24 @@ async function rehearse(): Promise<CandidateRehearsalReport> {
         await response.body?.cancel();
         throw new Error(`HTTP ${response.status}`);
       }
-      const body = await response.json() as { files?: unknown };
+      const text = await response.text();
+      const parseStart = performance.now();
+      const body = JSON.parse(text) as { files?: unknown; tasks?: unknown; pipelines?: unknown };
+      const parseMs = performance.now() - parseStart;
       if (!Array.isArray(body.files)) throw new Error("the answer carried no file list");
       if (snapshotRows > 0 && body.files.length === 0) throw new Error(`answered no rows while the snapshot holds ${snapshotRows} entries`);
-      return body.files.length;
+      return { rows: body.files.length, text, parseMs, tasks: Array.isArray(body.tasks) ? body.tasks.length : 0,
+        pipelines: Array.isArray(body.pipelines) ? body.pipelines.length : 0 };
     };
     start = performance.now();
-    const boardRows = await readBoard();
+    const cold = await readBoard();
     timings.coldBoardMs = elapsed(start);
+    const boardRows = cold.rows;
+    const bytes = Buffer.from(cold.text);
+    const { gzipBody } = await import("@/lib/http/gzipBody");
+    summary = { bodyBytes: bytes.length, gzipBytes: (await gzipBody(bytes)).length, parseMs: Math.round(cold.parseMs * 10) / 10,
+      tasks: cold.tasks, pipelines: cold.pipelines };
+    writeRehearsalBody(cold.text);
     start = performance.now();
     await readBoard();
     timings.warmBoardMs = elapsed(start);
@@ -89,7 +104,20 @@ async function rehearse(): Promise<CandidateRehearsalReport> {
   await Bun.sleep(20);
   delay.disable();
   timings.loopMaxMs = Math.round(delay.max / 1e6);
-  return { storage, board, rows, timings, load: finishLoad() };
+  return { storage, board, rows, ...(summary ? { summary } : {}), timings, load: finishLoad() };
+}
+
+/** The measured body holds private text, so it is written only into the
+    caller's evidence directory, and only when the caller names a file there. */
+function writeRehearsalBody(text: string): void {
+  const target = process.env.LLV_REHEARSAL_BODY_OUT;
+  const evidence = process.env.LLV_EVIDENCE_DIR;
+  if (!target) return;
+  const resolved = path.resolve(target);
+  if (!evidence || !path.isAbsolute(evidence) || path.relative(path.resolve(evidence), resolved).startsWith("..") || path.relative(path.resolve(evidence), resolved) === "") {
+    throw new Error("LLV_REHEARSAL_BODY_OUT must name a file inside LLV_EVIDENCE_DIR");
+  }
+  writeFileSync(resolved, text, { mode: 0o600 });
 }
 
 function rehearsalTimings(timings: CandidateRehearsalReport["timings"]): CandidateTiming[] {

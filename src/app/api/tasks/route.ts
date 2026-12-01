@@ -15,6 +15,7 @@ import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
 import { createTask, type CreateTaskInput, type CreateTaskResult } from "@/lib/tasks/commands";
 import { loadTasksForList, mutateTasksFile } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
+import { decodeTaskCursor, encodeTaskCursor, finishedAt, ISO_INSTANT, newerFirst, TASK_ID_LIMIT, TASK_PAGE_DEFAULT, TASK_PAGE_MAX } from "@/lib/tasks/pageCursor";
 import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
@@ -25,8 +26,11 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /** The query parameters GET reads. */
-const LIST_PARAMETERS = new Set(["project", "status"]);
+const LIST_PARAMETERS = new Set(["project", "status", "id", "doneBefore", "limit", "cursor"]);
 const TASK_STATUSES = new Set<string>(["inbox", "assigned", "blocked", "done"]);
+type ListAnswer = { tasks: TaskPipelineReadModel[]; nextCursor?: string | null };
+
+const refuse = (error: string) => NextResponse.json({ error }, { status: 400 });
 
 /**
  * With no query, every task, as it always answered: the Viewer's own callers
@@ -35,21 +39,46 @@ const TASK_STATUSES = new Set<string>(["inbox", "assigned", "blocked", "done"]);
  * every query parameter was ignored, so `?project=<a project with none>`
  * answered all 1.7 MB of every project's tasks rather than nothing. A
  * parameter this route does not read, or a status that is none, is refused.
+ *
+ * The board summary leaves older finished tasks out
+ * (docs/design/board-cold-load-summary.md), so two more reads exist: `id`
+ * (repeatable, at most {@link TASK_ID_LIMIT}) answers those tasks, full, for
+ * an opened card or a link; `doneBefore`, `limit` and `cursor` page finished
+ * tasks newest first for the hidden tray, with `nextCursor` naming the next
+ * page (null on the last). Without any of the paging parameters the answer is
+ * unlimited, exactly as before.
  */
-async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: TaskPipelineReadModel[] } | ApiError>> {
+async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer | ApiError>> {
   const params = req.nextUrl.searchParams;
   const unknown = [...new Set(params.keys())].filter((key) => !LIST_PARAMETERS.has(key));
   if (unknown.length > 0) {
-    return NextResponse.json({
-      error: `unsupported query parameter${unknown.length > 1 ? "s" : ""} ${unknown.join(", ")}; this route reads ${[...LIST_PARAMETERS].join(", ")}`,
-    }, { status: 400 });
+    return refuse(`unsupported query parameter${unknown.length > 1 ? "s" : ""} ${unknown.join(", ")}; this route reads ${[...LIST_PARAMETERS].join(", ")}`);
   }
   const projects = new Set(params.getAll("project"));
   const statuses = new Set(params.getAll("status").flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean));
   const badStatus = [...statuses].filter((status) => !TASK_STATUSES.has(status));
   if (badStatus.length > 0) {
-    return NextResponse.json({ error: `unknown task status ${badStatus.join(", ")}; a status is one of ${[...TASK_STATUSES].join(", ")}` }, { status: 400 });
+    return refuse(`unknown task status ${badStatus.join(", ")}; a status is one of ${[...TASK_STATUSES].join(", ")}`);
   }
+  const ids = new Set(params.getAll("id").map((value) => value.trim()));
+  if (ids.has("")) return refuse("an id is a task id; an empty id names no task");
+  if (ids.size > TASK_ID_LIMIT) return refuse(`at most ${TASK_ID_LIMIT} ids in one read; this one named ${ids.size}`);
+  for (const key of ["doneBefore", "limit", "cursor"]) {
+    if (params.getAll(key).length > 1) return refuse(`${key} is named once`);
+  }
+  const doneBefore = params.get("doneBefore");
+  if (doneBefore !== null && (!ISO_INSTANT.test(doneBefore) || !Number.isFinite(Date.parse(doneBefore)))) {
+    return refuse("doneBefore is an ISO instant in UTC, such as 2026-12-01T00:00:00.000Z");
+  }
+  const limitText = params.get("limit");
+  if (limitText !== null && !/^\d{1,3}$/.test(limitText)) return refuse(`limit is a whole number from 1 to ${TASK_PAGE_MAX}`);
+  const limitValue = limitText === null ? null : Number(limitText);
+  if (limitValue !== null && (limitValue < 1 || limitValue > TASK_PAGE_MAX)) return refuse(`limit is a whole number from 1 to ${TASK_PAGE_MAX}`);
+  const cursorText = params.get("cursor");
+  const cursor = cursorText === null ? null : decodeTaskCursor(cursorText);
+  if (cursorText !== null && !cursor) return refuse("cursor is not one this route issued");
+  const paged = doneBefore !== null || limitValue !== null || cursor !== null;
+  const limit = limitValue ?? (paged ? TASK_PAGE_DEFAULT : null);
   try {
     /* Deliberately no migration here. This route serves the task LIST, which
        shows every task whatever its board flag, so it has nothing to migrate
@@ -58,12 +87,26 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: Tas
        Both reads are the shared list caches, never a copy of every stored row:
        the projection below copies each task it returns and only reads the
        pipelines. */
-    const tasks = filterWorkspaceRows(requestWorkspaceScope(req), loadTasksForList()).filter((task) => (projects.size === 0 || projects.has(task.project))
-      && (statuses.size === 0 || statuses.has(task.status)));
+    const before = doneBefore === null ? null : Date.parse(doneBefore);
+    let tasks = filterWorkspaceRows(requestWorkspaceScope(req), loadTasksForList()).filter((task) => (projects.size === 0 || projects.has(task.project))
+      && (statuses.size === 0 || statuses.has(task.status))
+      && (ids.size === 0 || ids.has(task.id))
+      && (before === null || (task.status === "done" && Date.parse(finishedAt(task)) < before)));
+    let nextCursor: string | null | undefined;
+    if (paged) {
+      tasks = [...tasks].sort(newerFirst);
+      if (cursor) {
+        const anchor = { id: cursor.id, doneAt: cursor.at, updatedAt: cursor.at } as BoardTask;
+        tasks = tasks.filter((task) => newerFirst(anchor, task) < 0);
+      }
+      const page = tasks.slice(0, limit!);
+      nextCursor = tasks.length > page.length ? encodeTaskCursor(page.at(-1)!) : null;
+      tasks = page;
+    }
     const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, loadPipelinesForList()));
     // Agents read prototype contents through the project-scoped review tool.
     if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) for (const task of projected) delete task.prototypeReview;
-    return NextResponse.json({ tasks: projected });
+    return NextResponse.json({ tasks: projected, ...(nextCursor !== undefined ? { nextCursor } : {}) });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "task read model unavailable" }, { status: 500 });
   }

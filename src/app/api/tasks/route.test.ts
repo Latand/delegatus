@@ -206,3 +206,84 @@ test("operator creates without a picked date receive a fresh 72-hour default", a
     expect((await picked.json()).task).toMatchObject({ dueAt: "2026-11-04T10:00:00.000Z", dueTz: "Europe/Kyiv" });
   } finally { setSystemTime(); }
 });
+
+/* The board summary's lazy reads (docs/design/board-cold-load-summary.md):
+   full records by id, and older finished tasks paged newest first. */
+function finished(id: string, doneAt: string, project = "viewer"): BoardTask {
+  return {
+    id, project, status: "done", text: `Finished ${id}`, details: `Details of ${id}`, placement: "unplaced", assignments: [],
+    doneAt, createdAt: "2026-11-01T00:00:00.000Z", updatedAt: doneAt,
+  };
+}
+const pageRows = [
+  finished("page-a", "2026-11-20T00:00:00.000Z"),
+  finished("page-b", "2026-11-21T00:00:00.000Z"),
+  finished("page-c", "2026-11-21T00:00:00.000Z"),
+  finished("page-d", "2026-11-22T00:00:00.000Z"),
+  finished("page-e", "2026-11-29T00:00:00.000Z"),
+  finished("page-other", "2026-11-19T00:00:00.000Z", "elsewhere"),
+  { ...finished("page-open", "2026-11-01T00:00:00.000Z"), status: "inbox" as const, doneAt: undefined },
+];
+const read = async (query: string) => {
+  const response = await route.GET(new NextRequest(`http://localhost/api/tasks${query}`));
+  return { status: response.status, body: await response.json() as { tasks?: BoardTask[]; nextCursor?: string | null; error?: string } };
+};
+
+test("GET with no query still answers every task, unpaged", async () => {
+  saveTasks(pageRows);
+  savePipelines([]);
+  const { status, body } = await read("");
+  expect(status).toBe(200);
+  expect(body.tasks!.map(task => task.id).sort()).toEqual(pageRows.map(task => task.id).sort());
+  expect(body).not.toHaveProperty("nextCursor");
+});
+
+test("GET by id answers those full records, the stored revision included", async () => {
+  saveTasks(pageRows);
+  savePipelines([]);
+  const { body } = await read("?id=page-b&id=page-open&id=missing");
+  expect(body.tasks!.map(task => task.id).sort()).toEqual(["page-b", "page-open"]);
+  const stored = loadTasks().find(task => task.id === "page-b") as BoardTask & { revision: string };
+  const answered = body.tasks!.find(task => task.id === "page-b") as BoardTask & { revision: string };
+  expect(answered.details).toBe("Details of page-b");
+  expect(answered.revision).toBe(stored.revision);
+});
+
+test("GET pages finished tasks before a bound, newest first, through every page exactly once", async () => {
+  saveTasks(pageRows);
+  savePipelines([]);
+  const seen: string[] = [];
+  let cursor: string | null | undefined;
+  let pages = 0;
+  do {
+    const { status, body } = await read(`?project=viewer&status=done&doneBefore=2026-11-28T00:00:00.000Z&limit=2${cursor ? `&cursor=${cursor}` : ""}`);
+    expect(status).toBe(200);
+    seen.push(...body.tasks!.map(task => task.id));
+    cursor = body.nextCursor;
+    pages += 1;
+  } while (cursor && pages < 10);
+  // Equal finish times fall back to the id, descending.
+  expect(seen).toEqual(["page-d", "page-c", "page-b", "page-a"]);
+  expect(pages).toBe(2);
+  // A paging parameter alone pages at the default size, and its last page says so.
+  const { body } = await read("?doneBefore=2026-11-28T00:00:00.000Z");
+  expect(body.tasks!.map(task => task.id)).toEqual(["page-d", "page-c", "page-b", "page-a", "page-other"]);
+  expect(body.nextCursor).toBeNull();
+});
+
+test("GET refuses bad paging input and a cursor it did not issue", async () => {
+  saveTasks(pageRows);
+  savePipelines([]);
+  const issued = (await read("?doneBefore=2026-11-28T00:00:00.000Z&limit=1")).body.nextCursor!;
+  const tampered = Buffer.from(Buffer.from(issued, "base64url").toString("utf8").replace("page-d", "page-x|y"), "utf8").toString("base64url");
+  for (const query of [
+    "?limit=0", "?limit=101", "?limit=two", "?limit=1&limit=2", "?doneBefore=yesterday", "?doneBefore=2026-11-28",
+    "?cursor=not*base64", `?cursor=${Buffer.from("no separator").toString("base64url")}`, `?cursor=${tampered}`,
+    "?id=", `?${Array.from({ length: 51 }, (_, index) => `id=t${index}`).join("&")}`, "?pageSize=2",
+  ]) {
+    const { status, body } = await read(query);
+    expect({ query, status }).toEqual({ query, status: 400 });
+    expect(typeof body.error).toBe("string");
+  }
+  expect((await read(`?cursor=${issued}`)).status).toBe(200);
+});

@@ -254,3 +254,49 @@ test("the card shows a passive current note under its title, with time and full 
   view.render([task("note", "assigned", "Check the routes\nPreserve the description.")]);
   expect(cardEl(view.host, "note")!.querySelector("[data-task-note]")).toBeNull();
 });
+
+/* The board summary leaves `details` out (docs/design/board-cold-load-summary.md):
+   the opened card reads the full record, and the editor waits for it. */
+test("a summary row's Details row waits for the full record, takes no edit meanwhile, then edits the stored text", async () => {
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  globalThis.fetch = ((input: string) => { asked.push(String(input)); return new Promise<Response>(() => {}); }) as typeof fetch;
+  try {
+    const summaryRow = task("a", "assigned", "Fold agent context away\nThe card reads for a human first.", { omitted: { details: true } });
+    const view = mount([summaryRow]);
+    await tick();
+    expect(asked).toContain("/api/tasks?id=a");
+    click(toggle(view.host, "a"));
+    expect(cardEl(view.host, "a")?.querySelector("[data-details-read]")?.getAttribute("data-details-read")).toBe("loading");
+    // No edit control while the details are not here: a save could only erase them.
+    expect(detailsText(view.host, "a")).toBeNull();
+    expect(editor(view.host, "a")).toBeNull();
+
+    // The full record arrives with the same revision.
+    view.render([task("a", "assigned", "Fold agent context away\nThe card reads for a human first.", { details: AGENT_CONTEXT })]);
+    expect(detailsText(view.host, "a")?.textContent).toBe(AGENT_CONTEXT);
+    click(detailsText(view.host, "a"));
+    expect(editor(view.host, "a")!.value).toBe(AGENT_CONTEXT);
+    type(editor(view.host, "a")!, `${AGENT_CONTEXT}\nOne more rule.`);
+    key(editor(view.host, "a"), "Enter", { ctrlKey: true });
+    await tick();
+    expect(view.server.patches.map((patch) => patch.body)).toEqual([{ details: `${AGENT_CONTEXT}\nOne more rule.`, expectedProject: "fixture", expectedRevision: REV(1) }]);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("a failed full read leaves the card as it is and says the details could not be read", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (() => Promise.reject(new Error("offline"))) as unknown as typeof fetch;
+  try {
+    const view = mount([task("b", "assigned", "Read fails\nThe card stays.", { omitted: { details: true } })]);
+    click(toggle(view.host, "b"));
+    await tick(20);
+    view.render();
+    const line = cardEl(view.host, "b")?.querySelector("[data-details-read]");
+    expect(line?.getAttribute("data-details-read")).toBe("failed");
+    expect(line?.getAttribute("role")).toBe("alert");
+    expect(detailsText(view.host, "b")).toBeNull();
+    expect(cardEl(view.host, "b")?.querySelector(".title")?.textContent).toBe("Read fails");
+    expect(view.server.patches).toEqual([]);
+  } finally { globalThis.fetch = realFetch; }
+});

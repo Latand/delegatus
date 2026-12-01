@@ -2,7 +2,8 @@ import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { finishedWorkIndex } from "@/lib/attention/finishedWork";
 import { withFinishedAttention } from "@/lib/attention/finishedAttention";
 import { stateWriteHealth } from "@/lib/state/diskFull";
-import { filesReadSummary } from "@/lib/filesReadSummary";
+import { boardSummary } from "@/lib/boardSummary";
+import { boardSeatRefs, storedLaneRevisions } from "@/lib/boardSummaryInputs";
 import { withPrototypeReviewSummaries, withoutPrototypeReviews, prototypeReviewNotices, seatDecisionNotices } from "@/lib/prototypeReview/read";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { createHash } from "node:crypto";
@@ -1053,9 +1054,22 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     curation.crowned.map((project) => remapProject(resolveCatalogAlias(project, projectAliases.aliases))),
   )];
   const publicPipelines = pipelines.map(publicProvisioningPipeline);
-  const summary = new URL(request.url).searchParams.get("view") === "summary"
-    ? filesReadSummary(projected.flows, publicPipelines) : null;
   const agentRead = request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER);
+  const responseTasks = agentRead ? withoutPrototypeReviews(boardTasks) : summarizedTasks;
+  const noticeRows = agentRead ? [] : prototypeReviewNotices(boardTasks, seatDecisions);
+  const fullWorkLinks = workLinksForBoard(pipelines, boardTasks);
+  /* The board summary (docs/design/board-cold-load-summary.md): the tasks the
+     board can draw, the lanes they name, card fields only. The full catalog
+     (no `view`) is unchanged. */
+  const summary = new URL(request.url).searchParams.get("view") === "summary"
+    ? boardSummary({
+      now: Date.now(), files: projected.files, tasks: responseTasks, flows: projected.flows, pipelines: publicPipelines,
+      revisionOf: storedLaneRevisions(),
+      launchRoutes: launchProjection.routes, conversationAliases: registrySnapshot.conversationAliases,
+      seat: boardSeatRefs(), notices: [...noticeRows, ...seatDecisions], workLinks: fullWorkLinks,
+    }) : null;
+  if (summary) markTiming("files-board-summary");
+  const launchRoutes = summary?.launchRoutes ?? launchProjection.routes;
   const data = {
     files: projected.files,
     ...(responsePinOverlayPaths.size ? { pinOverlayPaths: [...responsePinOverlayPaths] } : {}),
@@ -1067,24 +1081,24 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     ...(Object.keys(projectCwds).length ? { projectCwds } : {}),
     flows: summary?.flows ?? projected.flows,
     pipelines: summary?.pipelines ?? publicPipelines,
-    ...(summary ? { readProjection: "board-summary" as const } : {}),
+    ...(summary ? { readProjection: "board-summary" as const, boardWindow: summary.boardWindow } : {}),
     workflows,
     /* A review's choice and comment belong to its project. This read has no
        project fence, so a caller that presents a capability gets the tasks
        without them; the route keeps that answer in a scope of its own. */
     ...(agentRead
-      ? { tasks: withoutPrototypeReviews(boardTasks) }
-      : { tasks: summarizedTasks, prototypeReviewNotices: prototypeReviewNotices(boardTasks, seatDecisions), ...(seatDecisions.length ? { seatDecisions } : {}) }),
+      ? { tasks: summary?.tasks ?? responseTasks }
+      : { tasks: summary?.tasks ?? responseTasks, prototypeReviewNotices: noticeRows, ...(seatDecisions.length ? { seatDecisions } : {}) }),
     ...(dependencies.secretRequestNotices?.length ? { secretRequestNotices: dependencies.secretRequestNotices } : {}),
     /* #2059: map lookups against the forge cache only; the sweep, not this
        request, talks to GitHub. */
-    workLinks: workLinksForBoard(pipelines, boardTasks),
+    workLinks: summary?.workLinks ?? fullWorkLinks,
     systemHealth: {
       registry: registryHealth,
       storage: { incidents: storageIncidents, writes: stateWriteHealth(stateDir()) },
     },
     conversationAliases: registrySnapshot.conversationAliases,
-    ...(Object.keys(launchProjection.routes).length ? { launchRoutes: launchProjection.routes } : {}),
+    ...(Object.keys(launchRoutes).length ? { launchRoutes } : {}),
     ...(pipelinesError ? { pipelinesError } : {}),
   } satisfies FilesResponse;
   const encoded = dependencies.encode?.(data);

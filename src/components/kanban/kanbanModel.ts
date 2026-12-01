@@ -1008,8 +1008,11 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       details: task?.details ?? "",
       members,
       mirrors,
-      conversations: identities.size,
-      notLoaded,
+      /* A board summary row left out assignment rows that resolve to nothing
+         here; it says how many conversations they add
+         (docs/design/board-cold-load-summary.md). */
+      conversations: identities.size + (task?.omitted?.recorded ?? 0),
+      notLoaded: notLoaded + (task?.omitted?.recorded ?? 0),
       notLoadedRefs,
       unstarted,
       otherSurfaces,

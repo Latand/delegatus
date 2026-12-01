@@ -16313,3 +16313,116 @@ describe("a closed conversation does not come back through Forward or a reload o
     } finally { await browser.close(); stop(); }
   }, 240_000);
 });
+
+/* The board's cold load on a phone (docs/design/board-cold-load-summary.md,
+   "Measurement before and after"). The driver serves a recorded board summary
+   from `LLV_COLD_SUMMARY_BODY`, gzip-encoded with its ETag, to the real Viewer
+   in the fixture, and reads the first screen on a throttled phone: 390×844
+   touch, uk, CPU ×4, 200,000 bytes/s each way with 150 ms latency. A cold run
+   is a new browser context; a reload is the same context, so the browser's
+   saved catalog applies. The body holds private text: it stays where the
+   caller keeps it, and only the aggregate readings leave this test. */
+describe("cold summary", () => {
+  const bodyFile = process.env.LLV_COLD_SUMMARY_BODY;
+  const coldTest = bodyFile ? browserTest : test.skip;
+  coldTest("cold summary: the first phone card over a throttled network", async () => {
+    const text = fs.readFileSync(bodyFile!, "utf8");
+    const parsed = JSON.parse(text) as { tasks?: Array<{ project: string }>; boardWindow?: { omitted?: Record<string, { tasks: number }> } };
+    const counts = new Map<string, number>();
+    for (const row of parsed.tasks ?? []) counts.set(row.project, (counts.get(row.project) ?? 0) + 1);
+    const project = process.env.LLV_COLD_SUMMARY_PROJECT ?? [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+    expect(project).toBeTruthy();
+    const gzip = Bun.gzipSync(Buffer.from(text), { level: 6 });
+    const etag = `"${new Bun.CryptoHasher("sha1").update(text).digest("hex")}"`;
+    const root = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "cold-summary");
+    fs.mkdirSync(root, { recursive: true });
+    let served = 0;
+    const server = await serveEvidenceFixture(root, "src/components/mobile/issue1671Evidence.fixture.tsx", {
+      "/api/files": (request: Request) => {
+        if (request.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { ETag: etag } });
+        served += 1;
+        return new Response(gzip, { headers: { "content-type": "application/json", "content-encoding": "gzip", ETag: etag } });
+      },
+      "/api/tasks": () => Response.json({ tasks: [], nextCursor: null }),
+    });
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"] });
+    const version = browser.version();
+    const runs = Number(process.env.LLV_COLD_SUMMARY_RUNS ?? 3);
+    const readings: Array<Record<string, unknown>> = [];
+    /* The app shell loads first, unthrottled, as a returning phone has it
+       cached; then the network is throttled and the board's held read is
+       released. Every reading is in ms from that release. */
+    const measure = async (page: Page, cdp: CDPSession, kind: "cold" | "reload", run: number) => {
+      await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 150, downloadThroughput: 200_000, uploadThroughput: 200_000 });
+      await page.evaluate(() => (window as unknown as { coldRelease: () => void }).coldRelease());
+      await page.waitForFunction(() => (window as unknown as { coldFirstCardMs?: number }).coldFirstCardMs !== undefined, undefined, { timeout: 600_000, polling: 100 });
+      await page.waitForFunction(() => performance.getEntriesByType("resource").some((entry) => entry.name.includes("/api/files")), undefined, { timeout: 600_000, polling: 100 });
+      const reading = await page.evaluate(() => {
+        const files = performance.getEntriesByType("resource").filter((entry) => entry.name.includes("/api/files")) as PerformanceResourceTiming[];
+        /* The summary read itself: a presence check shares the path. */
+        const first = files.filter((entry) => entry.name.includes("view=summary")).sort((a, b) => b.decodedBodySize - a.decodedBodySize)[0];
+        const state = window as unknown as { coldFirstCardMs: number; coldParses: number[]; coldReleasedAt: number };
+        const from = (value: number | undefined) => value === undefined ? null : Math.round(value - state.coldReleasedAt);
+        return {
+          filesRequests: files.length,
+          responseStartMs: from(first?.responseStart),
+          transferEndMs: from(first?.responseEnd),
+          transferBytes: first?.transferSize ?? null,
+          decodedBytes: first?.decodedBodySize ?? null,
+          parseMs: state.coldParses.length ? Math.round(Math.max(...state.coldParses)) : null,
+          firstCardMs: from(state.coldFirstCardMs),
+          shellMs: Math.round(state.coldReleasedAt),
+        };
+      });
+      readings.push({ kind, run, ...reading });
+      await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    };
+    try {
+      for (let run = 1; run <= runs; run += 1) {
+        const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "uk-UA" });
+        try {
+          await context.addInitScript(() => {
+            localStorage.setItem("llv_lang", "uk");
+            let release!: () => void;
+            const ready = new Promise<void>((resolve) => { release = resolve; });
+            const parses: number[] = [];
+            Object.assign(window, { coldReady: ready, coldParses: parses, coldRelease: () => { Object.assign(window, { coldReleasedAt: performance.now() }); release(); } });
+            const parse = JSON.parse;
+            JSON.parse = function (value: string, reviver?: Parameters<typeof JSON.parse>[1]) {
+              if (typeof value !== "string" || value.length < 100_000) return parse(value, reviver);
+              const started = performance.now();
+              try { return parse(value, reviver); } finally { parses.push(performance.now() - started); }
+            } as typeof JSON.parse;
+            const seen = () => [...document.querySelectorAll("[data-phone-card] [data-phone-card-title]")].some((node) => node.textContent?.trim());
+            new MutationObserver((_, observer) => {
+              if (!seen()) return;
+              Object.assign(window, { coldFirstCardMs: performance.now() });
+              observer.disconnect();
+            }).observe(document, { childList: true, subtree: true, characterData: true });
+          });
+          const page = await context.newPage();
+          const cdp = await context.newCDPSession(page);
+          await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 });
+          await cdp.send("Network.enable");
+          await page.goto(`${server.base}?scenario=cold-summary#p=${encodeURIComponent(project!)}`, { timeout: 300_000 });
+          await measure(page, cdp, "cold", run);
+          /* The saved catalog is written on idle or when the page hides. */
+          await page.waitForTimeout(5_000);
+          await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+          await page.waitForTimeout(3_000);
+          await page.reload({ timeout: 300_000 });
+          await measure(page, cdp, "reload", run);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    const summary = {
+      driver: "src/components/mobile/issue1671Evidence.browser.test.tsx",
+      conditions: { viewport: "390x844", touch: true, locale: "uk", cpuThrottling: 4, network: { bytesPerSecond: 200_000, latencyMs: 150, appliesAfter: "app shell load" }, readingsFrom: "release of the board read", browser: version },
+      body: { decodedBytes: Buffer.byteLength(text), gzipBytes: gzip.length, tasks: parsed.tasks?.length ?? 0,
+        omittedTasks: Object.values(parsed.boardWindow?.omitted ?? {}).reduce((sum, entry) => sum + entry.tasks, 0), projectTasks: counts.get(project!) ?? 0 },
+      served, readings,
+    };
+    fs.writeFileSync(path.join(root, `readings-${process.env.LLV_COLD_SUMMARY_LABEL ?? "run"}.json`), JSON.stringify(summary, null, 2) + "\n");
+    expect(readings.filter((entry) => entry.kind === "cold")).toHaveLength(runs);
+  }, 3_600_000);
+});

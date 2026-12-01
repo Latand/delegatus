@@ -35,6 +35,9 @@ export function workspaceFiles(scope: Scope, source: FilesResponse): FilesRespon
     seatDecisions: source.seatDecisions?.filter(row => allowed(row.project)),
     systemHealth: {},
     ...(source.readProjection ? { readProjection: source.readProjection } : {}),
+    /* The per-project counts of omitted tasks name activity, so a member gets
+       only their projects' counts. */
+    ...(source.boardWindow ? { boardWindow: { ...source.boardWindow, omitted: keyed(source.boardWindow.omitted) } } : {}),
   };
 }
 
