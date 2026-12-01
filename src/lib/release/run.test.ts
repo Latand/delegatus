@@ -9,6 +9,7 @@ import { productionReleaseController, releaseRequestDigest, ReleaseValidationRef
 import { releaseStages } from "./stages";
 import type { AutoMergePorts } from "@/lib/forge/autoMerge";
 import type { CreatePipelineRequest } from "@/lib/pipelines/types";
+import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { readReleaseProject, mutateReleaseProject } from "./store";
 import { defaultSeatTickSettings, effectiveSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import type { SeatTickCheckInput } from "@/lib/monitor/types";
@@ -809,6 +810,7 @@ test("a lost publish creation receipt replays the saved payload through a new co
 
 
 test("a refreshed release is blocked when product changes arrive after its cut and those changes remain changelog-eligible", async () => {
+  seedForgeCommitAccount(directory);
   const { normalizeStages } = await import("@/lib/pipelines/engine");
   const { pipelineRoleLookup } = await import("@/lib/pipelines/roles");
   const { buildPipeline, assignPipelineDelivery } = await import("@/lib/pipelines/store");
@@ -892,7 +894,7 @@ test("a refreshed release is blocked when product changes arrive after its cut a
     if (args[1]?.includes("/reviews") || args[1]?.includes("/comments")) return "";
     if (args[1]?.includes("/rules/")) return "[]";
     if (args[1]?.includes("/compare/")) return git("merge-base", main, head());
-    if (args[1]?.includes("/branches/")) return args.at(-1) === ".commit.sha" ? main : '["ci"]';
+    if (args[1]?.includes("/branches/")) return args.at(-1) === ".commit.sha" ? main : '[{"context":"ci","app_id":null}]';
     throw new Error(`unexpected forge read ${args.join(" ")}`);
   };
   const nativeExec: typeof realExec = (file, args, cwd, extra, options) => realExec(file, args, cwd, { ...env, ...extra }, options);

@@ -4,6 +4,7 @@ import type { CreatePipelineRequest, Pipeline } from "@/lib/pipelines/types";
 import type { GithubRunner } from "@/lib/monitor/githubEvidence";
 import type { ForgeAppWriter } from "./appWrite";
 import { rollupChecksWithIdentity, type ReadCheck } from "./checkRollup";
+import { matchesRequirement, publisherUnknown, type CheckRequirement } from "./branchRequirements";
 import { redactBounded } from "@/lib/monitor/redact";
 
 export const RED_MAIN_LIMIT_MS = 60 * 60_000;
@@ -16,7 +17,7 @@ export type MergeRecovery = {
   /** A lost mutation response is reconciled by marker, never blindly repeated. */
   revertSubmittedAt?: string;
 };
-type CommitChecks = { sha: string; required: string[]; checks: Array<ReadCheck & { excerpt?: string; failedAt?: string }> };
+type CommitChecks = { sha: string; required: CheckRequirement[]; checks: Array<ReadCheck & { excerpt?: string; failedAt?: string }> };
 export class PostMergeReadDeferred extends Error {
   constructor(readonly retryAt: number, message: string) { super(message); }
 }
@@ -32,10 +33,12 @@ export interface PostMergePorts {
   log?: (message: string, error?: unknown) => void;
 }
 const keyOf = (lane: Pipeline) => `red-main:${createHash("sha256").update(JSON.stringify([lane.merge!.repository, lane.merge!.mergeCommit])).digest("hex")}`;
-const green = (view: CommitChecks) => view.required.length > 0 && view.required.every(name => {
-  const checks = view.checks.filter(check => check.name === name);
-  return checks.length > 0 && checks.every(check => check.verdict === "green");
-});
+function checkSettled(view: CommitChecks, requirement: CheckRequirement, accepts: (check: ReadCheck) => boolean): boolean {
+  const checks = view.checks.filter(check => matchesRequirement(check, requirement));
+  return checks.length > 0 && checks.every(accepts) && !view.checks.some(check => publisherUnknown(check, requirement));
+}
+const isGreen = (check: ReadCheck) => check.verdict === "green";
+const green = (view: CommitChecks) => view.required.length > 0 && view.required.every(requirement => checkSettled(view, requirement, isGreen));
 
 /** Both green reads owe the same receipt reconciliation before retiring recovery. */
 async function resolveRecovery(lane: Pipeline, key: string, ports: PostMergePorts): Promise<void> {
@@ -163,17 +166,16 @@ async function recoverPostMerge(source: Pipeline, ports: PostMergePorts, claimMe
         return;
       }
       const parent = await ports.read(lane, `${merge.mergeCommit}^1`);
-      const introduced = landed.checks.filter(check => landed.required.includes(check.name) && check.verdict === "red"
-        && parent.checks.some(previous => previous.name === check.name && previous.verdict === "green")
-        && !parent.checks.some(previous => previous.name === check.name && previous.verdict !== "green"));
+      const requiredFailures = landed.checks.filter(check => check.verdict === "red"
+        && landed.required.some(requirement => matchesRequirement(check, requirement)));
+      const introduced = requiredFailures.filter(check => landed.required.some(requirement => matchesRequirement(check, requirement)
+        && checkSettled(parent, requirement, isGreen)));
       const failures = introduced.map(check => ({ name: redactBounded(check.name, 160), excerpt: redactBounded(check.excerpt ?? "Failed check; log unavailable", 2000) }));
       if (!failures.length) {
-        const settled = landed.required.length > 0 && landed.required.every(name => {
-          const checks = landed.checks.filter(check => check.name === name);
-          return checks.length > 0 && checks.every(check => check.verdict !== "pending");
-        });
-        const inherited = landed.checks.filter(check => landed.required.includes(check.name) && check.verdict === "red")
-          .every(check => parent.checks.some(previous => previous.name === check.name && previous.verdict === "red"));
+        const settled = landed.required.length > 0 && landed.required.every(requirement =>
+          checkSettled(landed, requirement, check => check.verdict !== "pending"));
+        const inherited = requiredFailures.every(check => landed.required.some(requirement => matchesRequirement(check, requirement)
+          && parent.checks.some(previous => matchesRequirement(previous, requirement) && previous.verdict === "red")));
         if (settled && inherited) await ports.mutate(lane.id, live => {
           if (!live.merge) return false;
           live.merge.postMergeWatch = false;
@@ -244,7 +246,7 @@ async function recoverPostMerge(source: Pipeline, ports: PostMergePorts, claimMe
 
 /** Read the exact commit, including legacy status contexts. Missing checks
  * and failed reads never prove green. Pagination is handled by gh. */
-export async function readPostMergeChecks(lane: Pipeline, ref: string, required: string[], run: GithubRunner): Promise<CommitChecks> {
+export async function readPostMergeChecks(lane: Pipeline, ref: string, required: CheckRequirement[], run: GithubRunner): Promise<CommitChecks> {
   const repo = lane.merge!.repository;
   const parent = ref.endsWith("^1");
   type Commit = { sha: string; parents?: Array<{ sha: string }> };

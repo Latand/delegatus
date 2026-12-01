@@ -32,7 +32,10 @@ import { type PullRequestState } from "./workLinks";
 import { readBatchLanding, readCarriedBranchLanding } from "./batchLanding";
 import { engineForgeWriteEnv, isForgeAppRepository } from "@/lib/git/agentForgeCredentials";
 import { BRANCH_PROTECTION_PLAN_REASON, githubReadBackoff, githubReadDiagnostic, githubReadFailure, isTransientMergeReadFailure } from "./githubReadFailure";
-import { branchRequirementsFile, readBranchRequirements, recordBranchRequirements } from "./branchRequirements";
+import {
+  branchRequirementsFile, combineRequirements, matchesRequirement, publisherUnknown,
+  readBranchRequirements, recordBranchRequirements, requirementLabel, requirementName, type CheckRequirement,
+} from "./branchRequirements";
 import { issueDeliverySince, sweepIssueDelivery, type IssueDeliveryPorts } from "./issueDelivery";
 import { githubRepositoryOfRemote } from "./workLinks";
 
@@ -273,7 +276,7 @@ export { lanePullRequest };
 
 export { rollupChecks } from "./checkRollup";
 export type { CheckVerdict, ReadCheck } from "./checkRollup";
-import { rollupChecks, type PullRequestView as CheckView } from "./checkRollup";
+import { rollupChecks, rollupChecksWithIdentity, type PullRequestView as CheckView } from "./checkRollup";
 
 type PullRequestReview = { reviewer: string | null; isBot: boolean; state: string };
 export type PullRequestView = CheckView & { reviews?: PullRequestReview[]; headRefName?: string; isCrossRepository?: boolean };
@@ -314,6 +317,10 @@ export function parsePullRequestView(raw: string): PullRequestView | null {
   } catch {
     return null;
   }
+  return pullRequestView(parsed);
+}
+
+function pullRequestView(parsed: unknown): PullRequestView | null {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const view = parsed as Record<string, unknown>;
   if (typeof view.state !== "string" || typeof view.headRefOid !== "string" || !view.headRefOid) return null;
@@ -344,7 +351,13 @@ export function githubMessage(error: unknown): string {
 }
 
 type MergeMethodFact = { method: PipelineMergeMethod; readAt: number };
-type BranchRules = { contexts: string[]; planRestricted: boolean; expiresAt: number };
+type BranchRules = { contexts: CheckRequirement[]; planRestricted: boolean; expiresAt: number };
+class MergePolicyEvidenceUnavailable extends Error {}
+
+function credentialReadRefused(error: unknown): boolean {
+  if (error instanceof ForgeAppWriteRefused) return true;
+  return githubReadDiagnostic(error).cause === "unauthenticated";
+}
 
 const factsHost = globalThis as typeof globalThis & {
   __llvAutoMergeFacts?: Map<string, MergeMethodFact>;
@@ -388,15 +401,56 @@ async function requiredContexts(repository: string, base: string, ports: AutoMer
   return probe;
 }
 
+function parseRequirement(row: unknown, publisher: "app_id" | "integration_id"): CheckRequirement {
+  const check = row as { context?: unknown; app_id?: unknown; integration_id?: unknown } | null;
+  if (typeof check?.context !== "string" || !check.context) throw new Error("gh returned invalid required check context");
+  const appId = check[publisher];
+  if (appId === null || (publisher === "integration_id" && appId === undefined) || (publisher === "app_id" && appId === -1)) return check.context;
+  if (typeof appId === "number" && Number.isSafeInteger(appId) && appId > 0) return { context: check.context, appId };
+  throw new MergePolicyEvidenceUnavailable("GitHub did not confirm the publisher policy for a required check");
+}
+
+function parseClassicRequirements(raw: string) {
+  const rows: unknown = JSON.parse(raw);
+  if (!Array.isArray(rows)) throw new Error("gh returned invalid classic required checks");
+  const names: string[] = [];
+  const contexts: CheckRequirement[] = [];
+  for (const row of rows) {
+    if (typeof row === "string" && row) names.push(row);
+    else contexts.push(parseRequirement(row, "app_id"));
+  }
+  const verified = new Set(contexts.map(requirementName));
+  return { contexts, unresolved: names.filter(name => !verified.has(name)) };
+}
+
+async function readClassicRequirements(repository: string, branch: string, run: GithubRunner): Promise<CheckRequirement[]> {
+  const endpoint = `repos/${repository}/branches/${branch}`;
+  const summary = parseClassicRequirements(await run(["api", endpoint, "--jq",
+    "[.protection.required_status_checks | (.contexts[]?, .checks[]?)]"]));
+  if (!summary.unresolved.length) return summary.contexts;
+  // The branch resource can expose names without the configured App IDs.
+  const detail = await run(["api", `${endpoint}/protection`, "--jq", "[.required_status_checks | (.contexts[]?, .checks[]?)]"])
+    .catch(error => {
+      if (error instanceof ForgeAppWriteRefused) throw error;
+      const { cause } = githubReadDiagnostic(error);
+      if (cause === "branch-protection-plan") {
+        throw new MergePolicyEvidenceUnavailable(`${BRANCH_PROTECTION_PLAN_REASON}: GitHub did not confirm the publishers for classic required checks`);
+      }
+      if (cause === "not-found") throw new MergePolicyEvidenceUnavailable("GitHub did not confirm the publishers for classic required checks");
+      throw error;
+    });
+  const full = parseClassicRequirements(detail);
+  const confirmed = new Set(full.contexts.map(requirementName));
+  if (full.unresolved.length || summary.unresolved.some(name => !confirmed.has(name))) {
+    throw new MergePolicyEvidenceUnavailable("GitHub did not confirm the publishers for classic required checks");
+  }
+  return combineRequirements(summary.contexts, full.contexts);
+}
+
 async function readRequiredContexts(repository: string, base: string, file: string, ports: AutoMergePorts): Promise<BranchRules> {
   const revision = (await readBranchRequirements(file))?.revision ?? 0;
   const branch = encodeURIComponent(base);
-  const raw = await ports.run(["api", `repos/${repository}/branches/${branch}`, "--jq",
-    "[.protection.required_status_checks | (.contexts[]?, .checks[]?.context)]"]);
-  const parsed: unknown = JSON.parse(raw);
-  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string" || !item)) {
-    throw new Error("gh returned invalid classic required checks");
-  }
+  const classic = await readClassicRequirements(repository, branch, ports.run);
   // This endpoint returns active rules, including inherited rulesets; do not
   // enumerate repository rulesets (which would miss inherited requirements).
   // Keep each page intact (including an empty array) on gh 2.45, which has
@@ -407,14 +461,17 @@ async function readRequiredContexts(repository: string, base: string, file: stri
   });
   if (rulesRaw === null) {
     const recorded = await readBranchRequirements(file);
+    if (recorded && recorded.version === undefined && recorded.contexts.length > 0) {
+      throw new MergePolicyEvidenceUnavailable(`${BRANCH_PROTECTION_PLAN_REASON}: GitHub must confirm the recorded required check publishers again`);
+    }
     return {
-      contexts: [...new Set([...parsed, ...(recorded?.contexts ?? [])])],
+      contexts: combineRequirements(classic, recorded?.contexts ?? []),
       planRestricted: true, expiresAt: ports.now() + BRANCH_RULES_PLAN_RETRY_MS,
     };
   }
   const pages = rulesRaw.split("\n").filter((line) => line.trim()).map((line): unknown => JSON.parse(line));
   if (pages.length === 0) throw new Error("gh returned invalid branch rules");
-  const contexts = new Set<string>(parsed);
+  const contexts = [...classic];
   for (const page of pages) {
     if (!Array.isArray(page)) throw new Error("gh returned invalid branch rules page");
     for (const rule of page) {
@@ -422,18 +479,15 @@ async function readRequiredContexts(repository: string, base: string, file: stri
       if (rule.type !== "required_status_checks") continue;
       const checks: unknown = rule.parameters?.required_status_checks;
       if (!Array.isArray(checks)) throw new Error("gh returned invalid ruleset required checks");
-      for (const check of checks) {
-        if (!check || typeof check.context !== "string" || !check.context) throw new Error("gh returned invalid ruleset context");
-        contexts.add(check.context);
-      }
+      for (const check of checks) contexts.push(parseRequirement(check, "integration_id"));
     }
   }
-  const names = [...contexts];
-  await recordBranchRequirements(file, revision, names);
-  return { contexts: names, planRestricted: false, expiresAt: ports.now() + REPOSITORY_FACTS_TTL_MS };
+  const verified = combineRequirements(contexts);
+  await recordBranchRequirements(file, revision, verified);
+  return { contexts: verified, planRestricted: false, expiresAt: ports.now() + REPOSITORY_FACTS_TTL_MS };
 }
 
-type RequiredPolicy = { contexts: string[] | null; planRestricted: boolean; baseTip: string | null; declared?: string[] | null };
+type RequiredPolicy = { contexts: CheckRequirement[] | null; planRestricted: boolean; baseTip: string | null; declared?: string[] | null };
 
 async function requiredPolicy(repository: string, base: string, ports: AutoMergePorts, expected?: RequiredPolicy): Promise<RequiredPolicy> {
   const discovery = await requiredContexts(repository, base || "main", ports, Boolean(expected));
@@ -445,7 +499,7 @@ async function requiredPolicy(repository: string, base: string, ports: AutoMerge
   // The verifier compares this commit to the PR's live base before dispatch.
   const declared = expected?.baseTip ? expected.declared ?? null : await declaredRequiredContexts(repository, baseTip, ports.run);
   return {
-    contexts: declared && [...new Set([...discovery.contexts, ...declared])],
+    contexts: declared && combineRequirements(discovery.contexts, declared),
     planRestricted: true, baseTip, declared,
   };
 }
@@ -461,7 +515,7 @@ async function declaredRequiredContexts(repository: string, tip: string, run: Gi
       && names.every(name => typeof name === "string" && name.trim() === name && name.length > 0)
       ? names : null;
   } catch (error) {
-    if (githubReadDiagnostic(error).cause === "unauthenticated") throw error;
+    if (credentialReadRefused(error)) throw error;
     return null;
   }
 }
@@ -579,11 +633,12 @@ type Step =
   | { kind: "refresh" }
   | { kind: "merge" };
 
-function blockingCheck(view: PullRequestView, required: readonly string[] | null) {
-  return view.checks.find(check => check.verdict === "red" && (required === null || required.includes(check.name)));
+function blockingCheck(view: PullRequestView, required: readonly CheckRequirement[] | null) {
+  return view.checks.find(check => check.verdict === "red" && (required === null
+    || required.some(requirement => matchesRequirement(check, requirement))));
 }
 
-function failedCheckReason(name: string, required: readonly string[] | null): string {
+function failedCheckReason(name: string, required: readonly CheckRequirement[] | null): string {
   return required === null ? `${checkFailedReason(name)}; ${MERGE_REASONS.requiredUnknown}` : checkFailedReason(name);
 }
 
@@ -592,7 +647,7 @@ function failedCheckReason(name: string, required: readonly string[] | null): st
  * record and the read alone. It updates the record's check bookkeeping in
  * place (the head clock, the names seen) and answers the next move.
  */
-export function decideMerge(merge: PipelineMerge, view: PullRequestView, required: readonly string[] | null, now: number): Step {
+export function decideMerge(merge: PipelineMerge, view: PullRequestView, required: readonly CheckRequirement[] | null, now: number): Step {
   if (view.state === "MERGED") return { kind: "merged", by: merge.state === "merging" || merge.effectUncertain ? "auto-merge" : "outside" };
   if (view.state === "CLOSED") return { kind: "block", reason: MERGE_REASONS.closed };
   if (changesRequested(view)) return { kind: "block", reason: MERGE_REASONS.changesRequested };
@@ -615,7 +670,8 @@ export function decideMerge(merge: PipelineMerge, view: PullRequestView, require
   merge.lastChecks = names;
   merge.seenChecks = [...new Set([...merge.seenChecks, ...names])].sort();
   merge.optionalFailedChecks = required === null ? [] : [...new Set(view.checks
-    .filter(check => check.verdict === "red" && !required.includes(check.name))
+    .filter(check => check.verdict === "red" && !required.some(requirement => matchesRequirement(check, requirement)
+      || publisherUnknown(check, requirement)))
     .map(check => check.name))].sort();
   if (view.mergeStateStatus === "DIRTY" || view.mergeable === "CONFLICTING") return { kind: "block", reason: MERGE_REASONS.conflict };
   const red = blockingCheck(view, required);
@@ -627,19 +683,20 @@ export function decideMerge(merge: PipelineMerge, view: PullRequestView, require
   if (red) return { kind: "block", reason: failedCheckReason(red.name, required) };
   if (required === null) return { kind: "block", reason: MERGE_REASONS.requiredUnknown };
   if (view.mergeStateStatus === "BEHIND") return { kind: "refresh" };
-  const present = new Set(names);
-  const requiredNames = new Set(required);
+  const requiredNames = new Set(required.map(requirementName));
   // Only required contexts hold the merge while checks register or run.
-  const missing = [...new Set([...required, ...merge.seenChecks])].filter((name) => requiredNames.has(name) && !present.has(name));
+  const missing = required.filter(requirement => !view.checks.some(check => matchesRequirement(check, requirement)));
+  const pending = required.filter(requirement => view.checks.some(check => publisherUnknown(check, requirement)
+    || (matchesRequirement(check, requirement) && check.verdict !== "green")));
   const grew = previous !== null && names.some((name) => requiredNames.has(name) && !previous.includes(name));
-  const pending = view.checks.some((check) => requiredNames.has(check.name) && check.verdict !== "green");
-  const settled = names.length > 0 && missing.length === 0 && age >= MERGE_SETTLE_MS && previous !== null && !grew && !pending;
+  const settled = names.length > 0 && missing.length === 0 && age >= MERGE_SETTLE_MS && previous !== null && !grew && pending.length === 0;
   if (!settled) {
     if (names.length === 0 && missing.length === 0 && age >= MERGE_SETTLE_MS) return { kind: "block", reason: MERGE_REASONS.noChecks };
-    if (age >= MERGE_WAIT_LIMIT_MS) return { kind: "block", reason: MERGE_REASONS.checksTimeout };
-    const waiting = [...new Set([...missing, ...view.checks
-      .filter(check => requiredNames.has(check.name) && check.verdict !== "green")
-      .map(check => check.name)])];
+    if (age >= MERGE_WAIT_LIMIT_MS) {
+      const publishers = [...new Set([...missing, ...pending].filter(requirement => typeof requirement !== "string").map(requirementLabel))];
+      return { kind: "block", reason: publishers.length ? `${MERGE_REASONS.checksTimeout}: waiting for ${publishers.join(", ")}` : MERGE_REASONS.checksTimeout };
+    }
+    const waiting = [...new Set([...missing, ...pending].map(requirementLabel))];
     return { kind: "wait", state: "waiting-checks", reason: waiting.length ? `waiting for ${waiting.join(", ")}` : "waiting for checks to settle" };
   }
   // UNSTABLE is mergeable once required contexts pass, including with optional failures.
@@ -656,10 +713,72 @@ export function decideMerge(merge: PipelineMerge, view: PullRequestView, require
 
 type MergePolicyRefusal = { reason: string; retry: boolean };
 
+const MERGE_READINESS_QUERY = `query MergeReadiness($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      baseRefName baseRef { target { oid } }
+      headRefOid headRefName isCrossRepository state isDraft mergeable mergeStateStatus reviewDecision
+      mergeCommit { oid } mergedAt
+      commits(last: 1) { nodes { commit {
+        oid
+        statusCheckRollup { contexts(first: 100) {
+          totalCount pageInfo { hasNextPage }
+          nodes {
+            __typename
+            ... on CheckRun { name status conclusion startedAt checkSuite { app { databaseId } } }
+            ... on StatusContext { context state startedAt: createdAt }
+          }
+        } }
+      } } }
+    }
+  }
+}`;
+
+/** Read the live target and head's checks together. A partial rollup cannot
+ * prove that a required check is green at this boundary. */
+async function readMergeReadiness(repository: string, prNumber: number, run: GithubRunner) {
+  const [owner, name] = repository.split("/");
+  const raw = await run(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${name}`,
+    "-F", `number=${prNumber}`, "-f", `query=${MERGE_READINESS_QUERY}`]);
+  const response = JSON.parse(raw) as {
+    errors?: unknown;
+    data?: { repository?: { pullRequest?: {
+      baseRef?: { target?: { oid?: unknown } };
+      commits?: { nodes?: Array<{ commit?: {
+        oid?: unknown;
+        statusCheckRollup?: { contexts?: { totalCount?: unknown; pageInfo?: { hasNextPage?: unknown }; nodes?: unknown[] } } | null;
+      } }> };
+    } } };
+  } | null;
+  const pr = response?.data?.repository?.pullRequest;
+  const view = pullRequestView(pr);
+  const baseTip = pr?.baseRef?.target?.oid;
+  if (response?.errors || !view?.baseRefName || typeof baseTip !== "string" || !/^[0-9a-f]{40}$/i.test(baseTip)) {
+    throw new MergePolicyEvidenceUnavailable("GitHub did not confirm the PR target revision and check readiness");
+  }
+  const commits = pr?.commits?.nodes;
+  const commit = Array.isArray(commits) && commits.length === 1 ? commits[0]?.commit : undefined;
+  const contexts = commit?.statusCheckRollup?.contexts;
+  const entries = commit?.statusCheckRollup === null ? [] : contexts?.nodes;
+  if (commit?.oid !== view.headRefOid || !Array.isArray(entries)
+    || (commit.statusCheckRollup !== null && (contexts?.pageInfo?.hasNextPage !== false || contexts.totalCount !== entries.length))
+    || entries.some(row => {
+      const check = row as { __typename?: unknown; name?: unknown; context?: unknown } | null;
+      return check?.__typename === "CheckRun" ? typeof check.name !== "string" || !check.name
+        : check?.__typename !== "StatusContext" || typeof check.context !== "string" || !check.context;
+    })) {
+    throw new MergePolicyEvidenceUnavailable("GitHub did not return a complete check rollup for the current PR head");
+  }
+  return { view: { ...view, checks: rollupChecksWithIdentity(entries) }, baseTip };
+}
+
 async function verifyMergePolicy(merge: PipelineMerge, expected: PullRequestView, policy: RequiredPolicy, ports: AutoMergePorts): Promise<MergePolicyRefusal | undefined> {
   const { repository, prNumber } = merge;
+  if (prNumber === null) return { reason: MERGE_REASONS.noPr, retry: false };
   const verified = await requiredPolicy(repository, expected.baseRefName, ports, policy);
-  const current = parsePullRequestView(await ports.run(["pr", "view", String(prNumber), "--repo", repository, "--json", PR_FIELDS]));
+  const snapshot = policy.baseTip || verified.contexts?.some(requirement => typeof requirement !== "string")
+    ? await readMergeReadiness(repository, prNumber, ports.run) : null;
+  const current = snapshot?.view ?? parsePullRequestView(await ports.run(["pr", "view", String(prNumber), "--repo", repository, "--json", PR_FIELDS]));
   if (!current?.baseRefName) throw new Error("gh returned no PR target branch at merge dispatch");
   const changedBase = { reason: "PR target branch changed before merge dispatch", retry: false };
   const changedHead = { reason: MERGE_REASONS.headChanged, retry: false };
@@ -668,24 +787,14 @@ async function verifyMergePolicy(merge: PipelineMerge, expected: PullRequestView
   if (current.baseRefName !== expected.baseRefName) return changedBase;
   if (current.headRefOid !== expected.headRefOid) return changedHead;
   if (verified.planRestricted !== policy.planRestricted || verified.baseTip !== policy.baseTip
-    || JSON.stringify(verified.contexts?.toSorted()) !== JSON.stringify(policy.contexts?.toSorted())) return changedPolicy;
-  if (current.state !== "OPEN" || current.reviewDecision !== expected.reviewDecision
-    || decideMerge(structuredClone(merge), { ...current, reviews: expected.reviews }, verified.contexts, ports.now()).kind !== "merge") return changedReadiness;
-  if (policy.baseTip) {
-    // The REST PR resource binds the target name and tip in one response.
-    const target = JSON.parse(await ports.run(["api", `repos/${repository}/pulls/${prNumber}`, "--jq",
-      "{base: .base.ref, baseTip: .base.sha, head: .head.sha, state}"])) as {
-      base?: unknown; baseTip?: unknown; head?: unknown; state?: unknown;
-    } | null;
-    if (!target || typeof target.base !== "string" || !target.base || typeof target.baseTip !== "string"
-      || !/^[0-9a-f]{40}$/i.test(target.baseTip) || typeof target.head !== "string" || !target.head || typeof target.state !== "string") {
-      throw new Error("gh returned no PR target revision at merge dispatch");
-    }
-    if (target.base !== expected.baseRefName) return changedBase;
-    if (target.head !== expected.headRefOid) return changedHead;
-    if (target.baseTip !== policy.baseTip) return changedPolicy;
-    if (target.state !== "open") return changedReadiness;
-  }
+    || (policy.baseTip && snapshot?.baseTip !== policy.baseTip)
+    || JSON.stringify(verified.contexts?.map(requirement => JSON.stringify(requirement)).sort())
+    !== JSON.stringify(policy.contexts?.map(requirement => JSON.stringify(requirement)).sort())) return changedPolicy;
+  if (current.state !== "OPEN" || current.reviewDecision !== expected.reviewDecision) return changedReadiness;
+  const decision = decideMerge(structuredClone(merge), { ...current, reviews: expected.reviews }, verified.contexts, ports.now());
+  if (decision.kind === "block" || decision.kind === "wait") return decision.reason
+    ? { reason: `${changedReadiness.reason}: ${decision.reason}`, retry: true } : changedReadiness;
+  if (decision.kind !== "merge") return changedReadiness;
   return undefined;
 }
 
@@ -838,7 +947,8 @@ const ownerReason = (owner: Pipeline) => `waiting for repository merge of PR #${
 /** A failed read, or a failed base update, counted on the record as read now. */
 async function failRead(ports: AutoMergePorts, read: Pipeline, error: unknown, now: number, releaseUndispatched = false): Promise<void> {
   const failures = (read.merge!.readFailures ?? 0) + 1;
-  const failure = githubReadFailure(error);
+  const failure = error instanceof MergePolicyEvidenceUnavailable
+    ? { reason: error.message, transient: false } : githubReadFailure(error);
   if (error instanceof BaseUpdateError) failure.reason = failure.reason.replace(/^GitHub read/, "Base update");
   ports.log?.(`[auto merge] ${read.id}: read failed (${failures}): ${failure.reason}`);
   await commit(ports, read, (live) => {
@@ -1186,7 +1296,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     return;
   }
   let view: PullRequestView | null = null;
-  let required: string[] | null = null;
+  let required: CheckRequirement[] | null = null;
   let policy: RequiredPolicy | undefined;
   let planRestricted = false;
   let decision: Step;
@@ -1224,9 +1334,17 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
         policy = await requiredPolicy(merge.repository, view.baseRefName, ports);
         ({ contexts: required, planRestricted } = policy);
       } catch (error) {
-        // Preserve authentication as the decisive read failure even if the
-        // PR also contains a red check.
-        if (githubReadDiagnostic(error).cause === "unauthenticated" || !blockingCheck(view, null)) throw error;
+        // Credential refusals and unavailable publisher policy remain decisive
+        // even when an unverified PR rollup already contains a red check.
+        if (credentialReadRefused(error) || error instanceof MergePolicyEvidenceUnavailable || !blockingCheck(view, null)) throw error;
+      }
+      if (required?.some(requirement => typeof requirement !== "string")) {
+        const snapshot = await readMergeReadiness(merge.repository, merge.prNumber, ports.run);
+        if (snapshot.view.baseRefName !== view.baseRefName || snapshot.view.headRefOid !== view.headRefOid
+          || (policy?.baseTip && snapshot.baseTip !== policy.baseTip)) {
+          throw new MergePolicyEvidenceUnavailable("PR target or head changed while verifying required check publishers");
+        }
+        view = { ...snapshot.view, reviews: view.reviews };
       }
     }
     decision = decideMerge(merge, view, required, now);
@@ -1248,7 +1366,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     const red = blockingCheck(view, required);
     if (planRestricted) {
       if (decision.kind === "block" && (decision.reason === MERGE_REASONS.noChecks
-        || decision.reason === MERGE_REASONS.checksTimeout || decision.reason === MERGE_REASONS.protection)) {
+        || decision.reason.startsWith(MERGE_REASONS.checksTimeout) || decision.reason === MERGE_REASONS.protection)) {
         decision = { kind: "block", reason: `${BRANCH_PROTECTION_PLAN_REASON}: ${decision.reason}` };
       } else if (decision.kind === "block" && required === null
         && (decision.reason === MERGE_REASONS.requiredUnknown || (red && decision.reason === failedCheckReason(red.name, null)))) {

@@ -17,9 +17,12 @@ put a non-empty list of required PR check names in
 that requires CI and an audit can declare `{"requiredChecks":["ci","audit"]}`.
 The queue reads the declaration at the observed target branch commit and also
 requires any contexts reported by classic protection or retained from the last
-complete rules read. The Viewer stores complete requirement sets by repository
-and base branch under `state/forge-branch-requirements/`. They survive restarts
-and stay in force until another complete rules read replaces them.
+complete rules read. If classic protection or a ruleset specifies a GitHub App,
+that App must report the green result. The Viewer stores complete requirement
+sets with their publisher policy by repository and base branch under
+`state/forge-branch-requirements/`. They survive restarts and stay in force
+until another complete rules read replaces them. Older records with check names
+alone require a complete rules read before the queue can use the fallback.
 Update the declaration on the target branch before relying on changes to the
 required checks. A lane can proceed after every required check settles green on
 its reviewed head. A missing or invalid declaration blocks with the plan
@@ -28,9 +31,13 @@ restriction. After installing or correcting the file, use `retry-merge`.
 After reserving a merge and acquiring any App credential, the queue reads the
 live target and required contexts again. A retarget blocks the merge. A policy
 change on the same target sends the lane back through readiness checks. For a
-plan-restricted merge, the live base SHA must match the commit that supplied
-the declaration. The GitHub merge command applies its head SHA condition
-when it processes the request.
+plan-restricted merge, one final GitHub response must contain the live base SHA
+and a complete check rollup for the current PR head. The live base SHA must
+match the commit that supplied the declaration. An incomplete rollup holds
+the merge, including rollups that exceed GitHub's 100-result page size.
+The GitHub merge command applies its head SHA condition when it
+processes the request. GitHub provides no merge condition for the base SHA or
+check rollup.
 
 Post-merge watches on the same repository and base share the rules lookup.
 A plan refusal schedules the next lookup five minutes later. Verification,

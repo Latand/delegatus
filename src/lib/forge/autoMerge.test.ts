@@ -22,6 +22,7 @@ const {
   MERGE_POLL_MS, MERGE_REASONS, MERGE_SETTLE_MS, MERGE_WAIT_LIMIT_MS, decideMerge, parsePullRequestView, lanePullRequest, mergeEligible, productionAutoMergePorts, resetAutoMergeForTests, rollupChecks, scheduleAutoMerge, sweepAutoMerge, sweepTaskFinishes,
 } = await import("./autoMerge");
 const { ForgeAppTokenSource, ForgeAppWriteRefused, forgeAppWriter, forgeWriter } = await import("./appWrite");
+const { branchRequirementsFile } = await import("./branchRequirements");
 const { pipelineGraphError } = await import("../pipelines/store");
 
 afterAll(() => {
@@ -73,7 +74,7 @@ function completedDelivery(record: Pipeline): NonNullable<Pipeline["delivery"]> 
     disposition: "owner", ownerId: record.id, epoch: 1, active: false, publish: "disabled", journal: [] };
 }
 
-type Check = { name: string; status?: string; conclusion?: string; startedAt?: string };
+type Check = { name: string; status?: string; conclusion?: string; startedAt?: string; appId?: number };
 type PullRequest = {
   number: number;
   state: string;
@@ -95,6 +96,26 @@ const review = (state: string, login = "reviewer-a", type = "User"): Review => (
 const green = (name: string): Check => ({ name, status: "COMPLETED", conclusion: "SUCCESS" });
 const pending = (name: string): Check => ({ name, status: "IN_PROGRESS", conclusion: "" });
 const red = (name: string): Check => ({ name, status: "COMPLETED", conclusion: "FAILURE" });
+const appCheck = (check: Check, appId: number): Check => ({ ...check, appId });
+const legacyClassicQuery = "[.protection.required_status_checks | (.contexts[]?, .checks[]?.context)]";
+const classicResponse = (args: string[], contexts: string[]) => JSON.stringify(args.at(-1) === legacyClassicQuery
+  ? contexts : contexts.map(context => ({ context, app_id: null })));
+
+function dispatchView(pr: PullRequest, baseTip = MAIN_1, hasNextPage = false): string {
+  const { state, base, head, isDraft = false, mergeable, mergeStateStatus, reviewDecision = null } = pr;
+  return JSON.stringify({ data: { repository: { pullRequest: {
+    state, baseRefName: base, baseRef: { target: { oid: baseTip } }, headRefOid: head,
+    isDraft, mergeable, mergeStateStatus, reviewDecision,
+    commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { contexts: {
+      totalCount: pr.checks.length + Number(hasNextPage),
+      pageInfo: { hasNextPage },
+      nodes: pr.checks.map(({ appId, ...check }) => ({
+        __typename: "CheckRun", ...check, startedAt: check.startedAt ?? iso(T0),
+        checkSuite: { app: appId === undefined ? null : { databaseId: appId }, workflowRun: null },
+      })),
+    } } } }] },
+  } } } });
+}
 
 /** A fake GitHub: pull requests, commits, the base's required contexts, and
     legacy update receipts; any new GitHub branch update is refused. */
@@ -115,6 +136,10 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
 
   const run = async (args: string[]): Promise<string> => {
     calls.push(args);
+    if (args[0] === "api" && args[1] === "graphql" && args.some(arg => arg.startsWith("query=query MergeReadiness"))) {
+      const number = Number(args.find(arg => arg.startsWith("number="))?.slice(7));
+      return dispatchView(prs.get(number)!);
+    }
     if (args[0] === "pr" && args[1] === "view") {
       if (failConfirmation) {
         failConfirmation = false;
@@ -168,7 +193,7 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
     // not computed mergeability yet. Protection discovery has its own reply.
     if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/branches/`) && args.at(-1) === ".commit.sha") return MAIN_1;
     if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/compare/`) && args.at(-1) === ".merge_base_commit.sha") return MAIN_1;
-    if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/branches/`)) return options.classicRead ?? JSON.stringify(options.required ?? []);
+    if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/branches/`)) return options.classicRead ?? classicResponse(args, options.required ?? []);
     if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) return "";
     if (args[0] === "repo" && args[1] === "view" && options.methodRefusal) throw fail(options.methodRefusal);
     if (args[0] === "repo" && args[1] === "view") return JSON.stringify(options.mergeMethod === "rebase"
@@ -236,7 +261,7 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
     taskStatus: (id: string) => tasks.get(id),
     setSetting: (next: Partial<MergeOnReviewSetting>) => { setting = { ...setting, ...next }; },
     refuseMerges: (message: string) => { mergeRefusal = message; },
-    afterMutation: (callback: (pipeline: Pipeline) => Promise<void>) => { afterMutation = callback; },
+    afterMutation: (callback: ((pipeline: Pipeline) => Promise<void>) | null) => { afterMutation = callback; },
     /** Every call that went through the App write seam, and how to refuse them. */
     writes,
     refuseAppWrites: (message: string | null) => { writeRefusal = message; },
@@ -742,7 +767,7 @@ test.each(["ordinary", "watched"] as const)("regression: a held %s read cannot d
       if ((heldKind === "ordinary" && args[0] === "pr" && args[1] === "view" && args[2] === "11") || args[1]?.endsWith("repos/acme/held/commits/main")) {
         entered(); await held; throw new Error("held forge read unavailable");
       }
-      if (args[1]?.startsWith("repos/acme/held/branches/")) return JSON.stringify(["ci"]);
+      if (args[1]?.startsWith("repos/acme/held/branches/")) return classicResponse(args, ["ci"]);
       if (args[1]?.startsWith("repos/acme/held/rules/")) return "[]";
       if (args[1]?.endsWith("/commits/main")) { recoveryReads++; return JSON.stringify({ sha: HEAD_B }); }
       if (args[1]?.includes("check-runs")) return JSON.stringify({ name: "ci", status: "completed", conclusion: "failure", completed_at: iso(T0) });
@@ -1538,6 +1563,122 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.writes).toEqual([]);
   });
 
+  test.each(["red", "missing", "incomplete"] as const)("fallback holds a same-head rollup that becomes %s during the final target read", async verdict => {
+    const h = harness({ rulesRefusal: planRefusal, declaredChecks: '{"requiredChecks":["ci"]}',
+      lanes: [lane("L1")], prs: [openPr(11)] });
+    const run = h.ports.run;
+    let targetReads = 0;
+    h.ports.run = async args => {
+      if (args[1] === `repos/${REPO}/pulls/11` || args[1] === "graphql") {
+        expect(h.merge("L1")?.state).toBe("merging");
+        targetReads++;
+        await Promise.resolve();
+        const pr = h.prs.get(11)!;
+        if (verdict === "incomplete" && args[1] === "graphql") return dispatchView(pr, MAIN_1, true);
+        pr.checks = verdict === "red" ? [red("ci")] : [];
+      }
+      return run(args);
+    };
+    await h.run(MERGE_SETTLE_MS);
+    expect(targetReads).toBe(1);
+    expect(h.writes).toEqual([]);
+    const reasons = { red: 'check "ci" failed', missing: "waiting for ci", incomplete: "complete check rollup" };
+    expect(h.merge("L1")?.reason).toContain(reasons[verdict]);
+    expect(h.merge("L1")?.effectUncertain).toBeUndefined();
+  });
+
+  test.each(["classic", "ruleset"])("fallback keeps the %s publisher after a complete policy read", async source => {
+    const options = { rulesRefusal: "", declaredChecks: '{"requiredChecks":["ci","audit"]}',
+      rulesRead: source === "ruleset"
+        ? '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"audit","integration_id":123}]}}]' : "[]",
+      lanes: [lane("L1")], prs: [openPr(11)] };
+    const h = harness(options);
+    let classicPinned = source === "classic";
+    const run = h.ports.run;
+    h.ports.run = args => {
+      if (classicPinned && args[1] === `repos/${REPO}/branches/main` && args.at(-1) !== ".commit.sha") return Promise.resolve('["audit"]');
+      if (classicPinned && args[1] === `repos/${REPO}/branches/main/protection`) {
+        return Promise.resolve('["audit",{"context":"audit","app_id":123}]');
+      }
+      return run(args);
+    };
+    await h.sweep();
+    expect(h.merge("L1")?.state).toBe("waiting-checks");
+    resetAutoMergeForTests();
+    classicPinned = false;
+    options.rulesRefusal = planRefusal;
+    h.prs.get(11)!.checks = [green("ci"), appCheck(green("audit"), 456)];
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.writes).toEqual([]);
+    expect(h.merge("L1")?.reason).toContain("GitHub App 123");
+
+    h.prs.get(11)!.checks = [green("ci"), appCheck(green("audit"), 456), green("audit")];
+    await h.run(MERGE_POLL_MS);
+    expect(h.writes).toEqual([]);
+    expect(h.merge("L1")?.reason).toContain("GitHub App 123");
+
+    let reservations = 0;
+    h.afterMutation(async record => {
+      if (record.merge?.state !== "merging") return;
+      reservations++;
+      h.prs.get(11)!.checks = [green("ci"), appCheck(green("audit"), 456)];
+    });
+    h.prs.get(11)!.checks = [green("ci"), appCheck(green("audit"), 123)];
+    await h.sweep();
+    expect(reservations).toBe(1);
+    expect(h.writes).toEqual([]);
+    expect(h.merge("L1")?.reason).toBe("PR readiness changed before merge dispatch: waiting for audit (GitHub App 123)");
+
+    h.afterMutation(null);
+    h.prs.get(11)!.checks = [green("ci"), appCheck(red("audit"), 456), appCheck(green("audit"), 123)];
+    await h.run(MERGE_POLL_MS * 2, () => h.merges().length > 0);
+    expect(h.merges()).toHaveLength(1);
+    expect(h.merge("L1")?.state).toBe("merged");
+  });
+
+  test("a name-only stored policy needs a complete read to reestablish publisher evidence", async () => {
+    const options = { rulesRefusal: planRefusal, declaredChecks: '{"requiredChecks":["ci"]}',
+      lanes: [lane("L1")], prs: [openPr(11)] };
+    const h = harness(options);
+    const file = branchRequirementsFile(REPO, "main");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ revision: 1, contexts: ["ci"] }));
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.writes).toEqual([]);
+    expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: expect.stringContaining("recorded required check publishers") });
+  });
+
+  test.each([
+    ["no token", false, "GitHub App read refused"],
+    ["no token", true, "GitHub App read refused"],
+    ["HTTP 401", false, "GitHub read authentication failed"],
+    ["HTTP 401", true, "GitHub read authentication failed"],
+  ] as const)("a declaration read with %s preserves its diagnostic (red check: %s)", async (refusal, hasRed, diagnostic) => {
+    const { githubRunner } = await import("../monitor/githubEvidence");
+    const h = harness({ rulesRefusal: planRefusal, lanes: [lane("L1")],
+      prs: [openPr(11, { checks: [hasRed ? red("ci") : green("ci")] })] });
+    const run = h.ports.run;
+    const isDeclaration = (args: string[]) => args[1]?.includes("/contents/.delegatus/required-checks.json");
+    const tokens = new ForgeAppTokenSource(async () => ({ token: "", expiresAt: null }));
+    const asApp = forgeAppWriter(sandbox, 1_000, { tokens, exec: async () => { throw new Error("unexpected App call"); } });
+    let cliReads = 0;
+    h.ports.run = githubRunner(sandbox, 1_000, {
+      declared: () => true,
+      asApp: async (args, repo) => {
+        if (!isDeclaration(args)) return run(args);
+        if (refusal === "no token") return asApp(args, repo);
+        throw Object.assign(new Error("Command failed: gh"), { stderr: "gh: Bad credentials (HTTP 401)" });
+      },
+      exec: async () => { cliReads++; throw new Error("unexpected CLI fallback"); },
+    });
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.merge("L1")).toMatchObject({
+      state: "blocked", reason: `${diagnostic}: details withheld for privacy`, readFailures: 3,
+    });
+    expect(cliReads).toBe(0);
+    expect(h.writes).toEqual([]);
+  });
+
   test("a previously verified ruleset check cannot disappear when the rules cache expires", async () => {
     const options = { required: ["ci"], rulesRead: '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"audit"}]}}]',
       rulesRefusal: "", declaredChecks: '{"requiredChecks":["ci"]}', lanes: [lane("L1")], prs: [openPr(11)] };
@@ -1584,7 +1725,8 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
           if (args[1].includes("/contents/")) return '{"requiredChecks":["ci"]}';
           if (args[1].includes("/pulls/")) return JSON.stringify({ base: pr.baseRefName, baseTip: ${JSON.stringify(MAIN_1)}, head: pr.headRefOid, state: "open" });
           if (args.at(-1) === ".commit.sha") return ${JSON.stringify(MAIN_1)};
-          if (args[1].includes("/branches/")) return '["ci"]';
+          if (args[1].includes("/branches/")) return args.at(-1) === ${JSON.stringify(legacyClassicQuery)}
+            ? '["ci"]' : '[{"context":"ci","app_id":null}]';
           throw new Error("Unexpected read");
         },
         write: async (_args, _repo, beforeDispatch) => {
@@ -1644,8 +1786,11 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     const h = harness({ rulesRefusal: planRefusal, declaredChecks: '{"requiredChecks":["ci"]}',
       lanes: [lane("L1")], prs: [openPr(11)] });
     const run = h.ports.run;
-    h.ports.run = async args => args[1] === `repos/${REPO}/pulls/11`
-      ? JSON.stringify({ base: "main", baseTip: MAIN_2, head: HEAD_A, state: "open" }) : run(args);
+    h.ports.run = async args => {
+      if (args[1] === "graphql") return dispatchView(h.prs.get(11)!, MAIN_2);
+      if (args[1] === `repos/${REPO}/pulls/11`) return JSON.stringify({ base: "main", baseTip: MAIN_2, head: HEAD_A, state: "open" });
+      return run(args);
+    };
     await h.run(MERGE_SETTLE_MS);
     expect(h.merge("L1")).toMatchObject({ state: "queued", reason: "Target branch check policy changed before merge dispatch" });
     expect(h.writes).toEqual([]);
@@ -1796,8 +1941,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => h.merges().length > 0);
     expect(h.merges()).toHaveLength(1);
     expect(h.calls.filter(args => args[1]?.includes("/rules/branches/"))).toHaveLength(3);
-    expect(h.calls).toContainEqual(["api", `repos/${REPO}/branches/main`, "--jq",
-      "[.protection.required_status_checks | (.contexts[]?, .checks[]?.context)]"]);
+    expect(h.calls.some(args => args[1] === `repos/${REPO}/branches/main` && args[2] === "--jq")).toBe(true);
   });
 
   test("a rollup missing a required context waits until it arrives", async () => {
