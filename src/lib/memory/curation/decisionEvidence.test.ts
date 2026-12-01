@@ -26,7 +26,7 @@ import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUND, type RoleMemoryRule } from "..
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
 import { LEGATUS_SCOPE, decisionRuleSource, selectDecisionEvidence } from "./decisionEvidence";
 import { readCuration } from "./read";
-import { claimPass, patchPass } from "./store";
+import { claimPass, curationStatus, patchPass } from "./store";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 
 const START = Date.parse("2026-10-11T08:00:00.000Z");
@@ -181,11 +181,17 @@ test.each([projectScope(formProject), LEGATUS_SCOPE])("only the operator can ame
     .toThrow("active readable rule");
   expect(roleMemoryCollection()!.revision()).toBe(beforeStage);
   leaveLessonForOperator({ project: formProject, conversationId: "fixture-operator" }, amendment, at(5));
+  const receipt = roleMemoryCollection()!.get(`s:${scope}`);
+  expect(receipt?.kind === "scope" && receipt.history.at(-1)).toMatchObject({
+    by: "operator", at: at(5), rewritten: [{ id: ref.id, version: activeRule(ref.id).versions![0] }],
+  });
+  expect(curationStatus(formProject, START + 6).newLessons).toBe(0);
   const current = activeRule(ref.id);
   expect(current).toMatchObject({ rule: amendment.rewrite.rule, source: { author: "typed" }, wordingRevision: { by: "operator" } });
   const view = projectView(formProject).scopes.find(item => item.scope === scope)!.active.find(item => item.id === ref.id)!;
   expect(view.versions).toEqual([expect.objectContaining({ decisionAuthor: "typed", rule })]);
   expect(view.revisedBy?.by).toBe("operator");
+  expect(view.awaitingCuration).toBe(false);
   expect(view).not.toHaveProperty("decisionAuthor");
 });
 
