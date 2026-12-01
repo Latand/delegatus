@@ -1,8 +1,8 @@
 /**
  * The seat links two installs through the MCP tools (docs/design/linked-installs.md
  * M.14): the SDK client, the tool policy and receipts, the exported route and a
- * second install in its own process. The operator's one press on the accepting
- * install is the only step a person takes; no code reaches the agent.
+ * second install in its own process. The operator allows the new address on the
+ * form here and presses once on the accepting install; no code reaches the agent.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -38,6 +38,8 @@ const { createWorkspace } = await import("@/lib/team/workspaces");
 const { peerRows } = await import("@/lib/links/protocol");
 const { pollLinkProposals, readProposals, stopLinkProposalPoller } = await import("@/lib/links/linkProposals");
 const { LINK_QUESTION } = await import("@/lib/links/linkProposalSeat");
+const { decisionsPOST } = await import("@/lib/prototypeReview/http");
+const { prototypeWorld } = await import("@/lib/prototypeReview/world");
 const { createLinkTestInstalls } = await import("@/lib/links/testInstalls");
 const { shutdownTaskPageWorker } = await import("@/lib/links/taskPageWorker");
 
@@ -57,7 +59,7 @@ afterAll(async () => {
 
 const CODE = /\b[0-9A-HJKMNP-TV-Z]{6}-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}\b/;
 
-test("a seat checks the address, proposes the link, the operator presses once, and the shared project links both ways", async () => {
+test("a seat checks the address, proposes the link, the operator allows it here and presses there, and the shared project links both ways", async () => {
   // The accepting machine is a second install in its own process.
   const work = await installs.install("work");
   const identity = projectIdentityFromRemote(`https://${installs.remote}`, root)!;
@@ -143,14 +145,22 @@ test("a seat checks the address, proposes the link, the operator presses once, a
   expect(await pollLinkProposals()).toBe(true);
   expect(peerRows()).toEqual([]);
 
-  // The operator's one press, on the accepting install's page.
+  // The operator's press, on the accepting install's page.
   const request = new URL(confirmUrl).searchParams.get("request")!;
   const pressed = await fetch(`${work}/api/links/authorize`, { method: "POST", headers: { cookie: "llv_auth=key", "sec-fetch-site": "same-origin", "content-type": "application/json" },
     body: JSON.stringify({ request, decision: "link", share: [project] }) });
   expect([pressed.status, (await pressed.json() as { state: string }).state]).toEqual([200, "approved"]);
+  // This install has no link record of that address, so it waits for the answer here.
+  await pollLinkProposals();
+  expect([readProposals()[0]!.status, peerRows()]).toEqual(["waiting", []]);
+  const allowed = await decisionsPOST(new NextRequest(new URL("/api/projects/decisions", listener.url), { method: "POST",
+    headers: { host: `127.0.0.1:${listener.port}`, cookie: "llv_auth=key", "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    body: JSON.stringify({ project, reviewId: proposed.proposal.reviewId, chosen: [], comment: "", answers: [{ questionId: LINK_QUESTION, options: [0] }] }) }),
+    { ...prototypeWorld, orchestrator: () => null });
+  expect(allowed.status).toBe(200);
   await pollLinkProposals();
   expect(readProposals()[0]).toMatchObject({ status: "linked" });
-  expect(findSeatRound(proposed.proposal.reviewId)!.decision).toMatchObject({ decidedBy: { kind: "agent" } });
+  expect(findSeatRound(proposed.proposal.reviewId)!.decision).toMatchObject({ decidedBy: { kind: "operator" } });
   expect(sharedProjects().map((row) => row.key)).toEqual([project]);
   const linked = await call(seat, "link_share_project", { clientRequestId: "share" }) as { machines: { machine: string; project: string }[] };
   expect(linked).toMatchObject({ ok: true, shared: true, machines: [{ machine: "work", project: "linked" }] });

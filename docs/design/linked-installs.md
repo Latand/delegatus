@@ -2605,12 +2605,31 @@ browser. The code flow of §2 stays, for an install without these routes.
 link. A seat's proposal puts the address on a decision form in front of that
 operator, and "Do not link" withdraws it. On a team install connecting is the
 owner's action, as `POST /api/links/peers` already keeps it, so A collects
-nothing until an active owner chooses the link on that form. On a solo install
-the confirmation on B is the only press. The route that connects with a code has
-no gate there that separates an agent from its operator, and a proposal adds
-none: a seat steered into proposing a stranger's address would be linked once
-that stranger confirmed, with its own project shared. The form and Linked
-installs show the address, and removing the link ends it.
+nothing until an active owner chooses the link on that form.
+
+On a solo install the answer A needs depends on its link records (added
+2026-12-01; without it a seat steered into proposing a stranger's address was
+linked once that stranger confirmed, with its own project shared). Requirement:
+for machines never linked before, a seat-proposed link needs an answer in a
+form on this machine.
+
+- **No link record names the address** (`links/peers.json`, matched on the
+  origin, any state). A collects nothing until the operator allows the link on
+  the form. Only that choice allows it: an agent's answer (autonomy included),
+  Skip, and an answer in free words do not. The form recommends "Do not link",
+  so Skip and an answer taken on recommendations withdraw the proposal.
+  Unanswered, it expires. A removed link leaves no record of its address, so
+  linking it again asks again.
+- **A record names the address.** Only a revoked one lets a proposal through,
+  since a standing link answers `already-linked`. The confirmation on B is the
+  only press, as before.
+
+The answer is read before the claim and again when the code arrives, so one
+withdrawn in between drops the code unredeemed. The route that connects with a
+code (`POST /api/links/peers`) and the dialog's own proposal
+(`POST /api/links/connect`) are unchanged: neither separates an agent from its
+operator on a solo install. The form and Linked installs show the address, and
+removing the link ends it.
 
 **What is new, and its bounds.** Anyone who can reach B's address can file a
 request, as anyone can already try a code: at most 5 open and 10 in ten
