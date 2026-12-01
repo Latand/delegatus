@@ -31,7 +31,7 @@ const put = (body: unknown, origin = ORIGIN) => PUT(new NextRequest(`${ORIGIN}/a
 }));
 
 test("nothing is set until a client writes; a detection is kept until a choice replaces it, and never after", async () => {
-  expect(await (await get()).json()).toMatchObject({ ok: true, locale: null, timeZone: null, commitAttribution: null, commitAccount: { state: "unresolved" } });
+  expect(await (await get()).json()).toMatchObject({ ok: true, locale: null, timeZone: null, commitAttribution: null, protectCommitEmail: null, commitAccount: { state: "unresolved" } });
 
   const detected = await put({ locale: "en", source: "detected", timeZone: "Europe/Kyiv" });
   expect(detected.status).toBe(200);
@@ -49,15 +49,24 @@ test("a malformed write is refused, and so is a cross-origin one", async () => {
   expect((await put({ locale: "en" }, "http://evil.invalid")).status).toBe(403);
 });
 
-test("plain settings GET serves cached account status; only an explicit refresh asks GitHub", async () => {
-  seedForgeCommitAccount(SANDBOX);
+test("the owner API persists an explicit opt-in and refreshes the account only while enabled", async () => {
   const refresh = spyOn(forgeCommitAccount, "resolveForgeCommitAccount").mockResolvedValue(fixtureForgeAccount as never);
   try {
+    expect(await (await get("?refreshCommitAccount=1")).json()).toMatchObject({ protectCommitEmail: null });
+    expect((await put({ protectCommitEmail: "true" })).status).toBe(400);
+    expect((await put({ protectCommitEmail: true }, "http://evil.invalid")).status).toBe(403);
+    expect(await (await get()).json()).toMatchObject({ protectCommitEmail: null });
+    expect(await (await put({ protectCommitEmail: true })).json()).toMatchObject({ protectCommitEmail: { value: true } });
+    seedForgeCommitAccount(SANDBOX);
+    expect(await (await get()).json()).toMatchObject({ protectCommitEmail: { value: true } });
     expect(await (await get()).json()).toMatchObject({ commitAccount: { state: "resolved", login: fixtureForgeAccount.login } });
     expect(refresh).not.toHaveBeenCalled();
     expect(await (await get("?refreshCommitAccount=1")).json()).toMatchObject({ commitAccount: { state: "resolved", login: fixtureForgeAccount.login } });
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(refresh).toHaveBeenCalledWith({ forceRefresh: true });
+    expect(await (await put({ protectCommitEmail: false })).json()).toMatchObject({ protectCommitEmail: { value: false } });
+    expect(await (await get("?refreshCommitAccount=1")).json()).toMatchObject({ protectCommitEmail: { value: false } });
+    expect(refresh).toHaveBeenCalledTimes(1);
   } finally { refresh.mockRestore(); }
 });
 

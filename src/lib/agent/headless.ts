@@ -400,7 +400,6 @@ export function reviewerCommand(
   const baseEnv = codexAccount?.home
     ? { ...withoutUnsupportedApiCredentials(process.env), CODEX_HOME: codexAccount.home } : process.env;
   args.push(...codexProcessCleanupArgs(codexAccount?.home));
-  args.push(...agentCodexPublicationArgs({}, baseEnv));
   if (codexAccount?.managed) args.push("-c", "cli_auth_credentials_store=file");
   if (role.model) args.push("-m", role.model);
   if (role.effort) args.push("-c", `model_reasoning_effort=${role.effort}`);

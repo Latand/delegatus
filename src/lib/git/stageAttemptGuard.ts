@@ -107,7 +107,7 @@ export async function prepareStageGitGuard(launchId: string, worktree: string, e
 
 /** These receipts attest cooperating stage commands, like the author guard.
  * They grant no authority to arbitrary remote commits or later review repair. */
-export function stageAttemptGuardScript(): string {
+export function stageAttemptGuardScript(checkOwnerIdentity: boolean): string {
   return `
 stage_owner_check() { :; }
 stage_release_binding_check() { :; }
@@ -344,7 +344,7 @@ if [ "$hook" = pre-push ]; then
     # comparator. Bind every commit introduced by this ref update to the
     # owner identity selected for this running stage, including a pre-upgrade
     # HEAD that has no creation receipt from the current attempt.
-    if [ -n "\${LLV_REPOSITORY_PUBLICATION_IDENTITY:-}" ]; then
+    if ${checkOwnerIdentity ? '[ -n "${LLV_REPOSITORY_PUBLICATION_IDENTITY:-}" ]' : "false"}; then
       expected_author_email=\${GIT_AUTHOR_EMAIL:-}
       expected_committer_email=\${GIT_COMMITTER_EMAIL:-}
       case "$LLV_REPOSITORY_PUBLICATION_IDENTITY" in *'"refusal"'*) stage_refuse 'installation owner identity is unavailable' ;; esac

@@ -1,4 +1,4 @@
-import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity";
+import { GIT_CONFIG_IDENTITY, REPOSITORY_IDENTITY, repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
@@ -329,7 +329,11 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       // independent commit receipts. Shared identity and reflog text add none.
       if (raw !== null) return false;
       if (!nativeCreated) {
-        const publicationIdentity = agentPublicationIdentityEnv(await repositoryPublicationSource(pipeline.worktreeDir, process.env, exec, "lane"));
+        const source = await repositoryPublicationSource(pipeline.worktreeDir, process.env, exec, "lane");
+        // A receiptless attempt predates Git-config authorship. Never treat a
+        // shared repository identity as proof that this agent wrote a commit.
+        if (source[REPOSITORY_IDENTITY] === GIT_CONFIG_IDENTITY) delete source[REPOSITORY_IDENTITY];
+        const publicationIdentity = agentPublicationIdentityEnv(source);
         const expectedName = publicationIdentity.GIT_AUTHOR_NAME;
         const expectedEmail = publicationIdentity.GIT_AUTHOR_EMAIL;
         nativeCreated = new Set();

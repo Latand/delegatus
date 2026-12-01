@@ -9,6 +9,7 @@ import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
 
 export const DELEGATUS_COAUTHOR = "Co-Authored-By: Delegatus <" + ["noreply", "delegatus.invalid"].join("@") + ">";
 export const REPOSITORY_IDENTITY = "LLV_REPOSITORY_PUBLICATION_IDENTITY";
+export const GIT_CONFIG_IDENTITY = "git-config";
 
 /** The checked-in publication configuration opts a project into the machine
  * identity policy. Neither the checkout name nor its remote chooses policy. */
@@ -25,7 +26,7 @@ export async function repositoryHasPrivacyPolicy(cwd: string): Promise<boolean> 
 }
 
 export type RepositoryCommitIdentity = {
-  policy: "repository" | "machine";
+  policy: "repository" | "machine" | typeof GIT_CONFIG_IDENTITY;
   env: Partial<NodeJS.ProcessEnv>;
   coauthor?: string;
   refusal?: typeof COMMIT_ACCOUNT_REFUSAL;
@@ -62,8 +63,8 @@ export async function verifyRepositoryCommitRange(cwd: string, range: string, em
   return null;
 }
 
-/** Git supplies the display name, including worktree and global config.
- * The email comes exclusively from the installation's GitHub account. */
+/** Controller-generated commits have a machine identity by default. In
+ * ordinary repositories agents use Git config unless protection is enabled. */
 export async function repositoryCommitIdentity(cwd: string, exec: ExecPort = realExec,
   source?: NodeJS.ProcessEnv, purpose: "launch" | "lane" = "launch"): Promise<RepositoryCommitIdentity> {
   try { await fs.stat(cwd); }
@@ -80,9 +81,12 @@ export async function repositoryCommitIdentity(cwd: string, exec: ExecPort = rea
   if (root.code !== 0) throw new Error("Repository Git identity could not be read (values withheld)");
   const reportedRoot = root.stdout.replace(/\r?\n$/, "");
   const directory = path.isAbsolute(reportedRoot) ? reportedRoot : cwd;
-  // Standalone tools such as the batch merger can retain the repository's
-  // machine policy. A pipeline stage always binds the installation's owner.
+  // Standalone tools such as the batch merger retain the repository's own
+  // machine policy when it is declared.
   if (purpose === "launch" && !source?.LLV_STAGE_GIT_RECEIPT && await repositoryHasPrivacyPolicy(directory)) return machineIdentity();
+  const { commitAttribution, protectCommitEmail } = readOperatorSettings();
+  const attribution = commitAttribution?.value !== false ? { coauthor: DELEGATUS_COAUTHOR } : {};
+  if (protectCommitEmail?.value !== true) return { policy: GIT_CONFIG_IDENTITY, env: controllerCommitIdentityEnv(), ...attribution };
   const account = await resolveForgeCommitAccount({ forceRefresh: purpose === "lane" });
   if (!account) return { policy: "repository", env: controllerCommitIdentityEnv(), refusal: COMMIT_ACCOUNT_REFUSAL };
   const configured = await exec("git", ["config", "--null", "--get", "user.name"], cwd, readEnv,
@@ -91,11 +95,10 @@ export async function repositoryCommitIdentity(cwd: string, exec: ExecPort = rea
   const candidate = configured.stdout.replace(/\0$/, "").trim();
   const name = configured.code === 0 && validRepositoryAuthorName(candidate) ? candidate : account.login;
   const email = ownerNoreplyAddress(account);
-  const { commitAttribution } = readOperatorSettings();
   return {
     policy: "repository",
     env: { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email },
-    ...(commitAttribution?.value !== false ? { coauthor: DELEGATUS_COAUTHOR } : {}),
+    ...attribution,
   };
 }
 
@@ -106,6 +109,7 @@ export async function repositoryPublicationSource(cwd: string, source: NodeJS.Pr
   const identity = await repositoryCommitIdentity(cwd, exec, source, purpose);
   const bound = { ...source };
   if (identity.policy === "repository") bound[REPOSITORY_IDENTITY] = JSON.stringify(identity);
+  else if (identity.policy === GIT_CONFIG_IDENTITY) bound[REPOSITORY_IDENTITY] = GIT_CONFIG_IDENTITY;
   else delete bound[REPOSITORY_IDENTITY];
   return bound;
 }

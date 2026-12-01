@@ -164,19 +164,17 @@ through injected platform values on the test runner.
 
 ## Repository authorship
 
-In every lane the Git author and committer use the installation owner's
-GitHub noreply address. Delegatus derives it from the authenticated GitHub CLI
+Agent commits use Git configuration by default. The owner-only
+`/api/operator/settings` endpoint accepts a boolean `protectCommitEmail`.
+When it is true, the author and committer use the installation owner's GitHub
+noreply address. Delegatus derives it from the authenticated GitHub CLI
 account's user ID and login. The effective `user.name` supplies a display name
-when valid, with the login as a fallback. This leaves Git configuration untouched.
-Older GitHub accounts can obtain the ID-based form by toggling email privacy in
-their GitHub settings. See [GitHub's email address reference](https://docs.github.com/en/account-and-profile/reference/email-addresses-reference).
+when valid, with the login as a fallback. Git configuration stays untouched.
 
-Delegatus caches the validated account locally and refreshes it in the background
-after 24 hours. With no resolved account, sign in using
-`gh auth login --hostname github.com` and retry. Git refuses new agent commits
-until the account is resolved. Pipeline publication checks new author and committer
-mailboxes before pushing. An existing lane with unpublished personal-email commits
-will need to replace those commits before publication.
+With protection enabled, Delegatus caches the validated account locally and
+refreshes it in the background after 24 hours. If it cannot resolve the account,
+sign in using `gh auth login --hostname github.com` and retry. The installation
+checks new author and committer mailboxes before publishing protected commits.
 
 Settings → Privacy controls the Delegatus co-author trailer across the
 installation. It is on by default and applies on the next launch and to
@@ -191,6 +189,7 @@ repositories.
 The selection is rebound before each structured, terminal or headless launch.
 Claude settings, Codex shell policy, the configuration sandbox and the history
 guard consume that same selection. Settlement, reconciliation, workflow merges
-and automatic base updates use the owner's noreply identity. The history guard
+and automatic base updates use a Delegatus role identity by default and the
+owner's noreply identity with protection enabled. The history guard
 adds the trailer during message preparation, preserves repository hooks, and
 keeps its existing protection against replacing another author's history.

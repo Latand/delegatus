@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +6,8 @@ import { updateOperatorSettings } from "@/lib/operator/settings";
 import { fixtureForgeAccount, fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { realExec } from "@/lib/workflows/provision";
 import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
-import { DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, repositoryCommitIdentity, repositoryPublicationSource, verifyRepositoryCommitRange } from "./repositoryCommitIdentity";
+import * as forgeCommitAccount from "./forgeCommitAccount";
+import { DELEGATUS_COAUTHOR, GIT_CONFIG_IDENTITY, REPOSITORY_IDENTITY, repositoryCommitIdentity, repositoryPublicationSource, verifyRepositoryCommitRange } from "./repositoryCommitIdentity";
 import { prepareStageGitGuard } from "./stageAttemptGuard";
 import { agentCodexPublicationPolicy, agentPublicationIdentityEnv } from "./agentPublicationIdentity";
 import { withAgentConfigSandbox } from "@/lib/runtime/agentConfigSandbox";
@@ -16,7 +17,7 @@ import { applyClaudeSpawnPolicy } from "@/lib/agent/spawnPolicy";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
 import { commitMessageFindings } from "../../../scripts/privacy-publication-gate";
 
-async function fixture(repositoryName = "renamed-project") {
+async function fixture(repositoryName = "renamed-project", protectCommitEmail = true) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "repository-identity-"));
   const repo = path.join(root, repositoryName); fs.mkdirSync(repo);
   const source: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.keys(process.env).filter(k => k.startsWith("GIT_")).map(k => [k, undefined])), PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: path.join(root, "xdg"),
@@ -30,6 +31,7 @@ async function fixture(repositoryName = "renamed-project") {
   const previousState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = source.LLV_STATE_DIR;
   seedForgeCommitAccount();
+  if (protectCommitEmail) updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:10:00Z");
   return { root, repo, source, run, close: () => {
     if (previousState === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = previousState;
@@ -37,6 +39,35 @@ async function fixture(repositoryName = "renamed-project") {
   } };
 }
 const email = ["fixture", "example.invalid"].join("@");
+
+test.each(["fresh install", "existing settings", "explicit opt-out"] as const)("Git config supplies authorship without a GitHub lookup for %s", async install => {
+  const f = await fixture("renamed-project", false);
+  const lookup = spyOn(forgeCommitAccount, "resolveForgeCommitAccount");
+  try {
+    if (install === "existing settings") updateOperatorSettings({ locale: "uk", commitAttribution: false });
+    if (install === "explicit opt-out") updateOperatorSettings({ protectCommitEmail: false });
+    await f.run(["config", "user.name", "Repository Fixture"]);
+    await f.run(["config", "user.email", email]);
+    const source = await repositoryPublicationSource(f.repo, f.source);
+    expect(source[REPOSITORY_IDENTITY]).toBe(GIT_CONFIG_IDENTITY);
+    const env = withAgentConfigSandbox({ ...f.source }, source);
+    expect(env.GIT_AUTHOR_EMAIL).toBeUndefined();
+    expect(env.GIT_COMMITTER_EMAIL).toBeUndefined();
+    const codex = agentCodexPublicationPolicy({ include_only: ["PATH", "HOME"] }, source);
+    expect(codex.set).not.toHaveProperty("GIT_AUTHOR_EMAIL");
+    expect(codex.include_only).toContain(REPOSITORY_IDENTITY);
+    await f.run(["commit", "--allow-empty", "-qm", "configured author"], env);
+    expect(await f.run(["log", "-1", "--format=%an%n%ae%n%cn%n%ce"])).toBe(
+      ["Repository Fixture", email, "Repository Fixture", email].join("\n"),
+    );
+    const committer = ["committer", "example.invalid"].join("@");
+    await f.run(["config", "committer.email", committer]);
+    await f.run(["commit", "--amend", "--allow-empty", "-qm", "amended configured author"], env);
+    expect(await f.run(["log", "-1", "--format=%ae%n%ce"])).toBe(`${email}\n${committer}`);
+    expect(await f.run(["log", "-1", "--format=%(trailers:only)"])).toBe(install === "existing settings" ? "" : DELEGATUS_COAUTHOR);
+    expect(lookup).not.toHaveBeenCalled();
+  } finally { lookup.mockRestore(); f.close(); }
+});
 
 const attributionAddress = ["noreply", "openai.com"].join("@");
 const attribution = `Co-Authored-By: Build Agent <${attributionAddress}>`;
@@ -213,8 +244,9 @@ test.each([true, false])("a stage uses owner noreply in a repository with a priv
   } finally { f.close(); }
 });
 
-test.each(["renamed-project", "renamed-project "])("standalone launch retains checked-in machine policy in %s", async repositoryName => {
-  const f = await fixture(repositoryName);
+test.each([["renamed-project", false], ["renamed-project ", true]] as const)(
+  "standalone launch retains checked-in machine policy in %s (protection=%s)", async (repositoryName, protectCommitEmail) => {
+  const f = await fixture(repositoryName, protectCommitEmail);
   try {
     await f.run(["config", "user.name", "Repository Fixture"]); await f.run(["config", "user.email", email]);
     fs.writeFileSync(path.join(f.repo, "package.json"), JSON.stringify({ scripts: { "privacy:check": "bun scripts/privacy-publication-gate.ts" } }));

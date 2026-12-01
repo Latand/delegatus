@@ -212,7 +212,7 @@ export function withSpawnCapability(spec: ResumeSpec, capability: string, source
     else source[REPOSITORY_IDENTITY] = spec.publicationIdentity;
   }
   const identity = Object.entries(agentPublicationIdentityEnv(source))
-    .map(([key, value]) => `${key}=${shellQuote(value!)}; export ${key};`).join(" ");
+    .map(([key, value]) => value === undefined ? `unset ${key};` : `${key}=${shellQuote(value)}; export ${key};`).join(" ");
   const publicationEnv = { ...source, LLV_SPAWN_CAPABILITY: capability };
   let command = spec.command;
   let mcpAccess = "";
@@ -605,7 +605,6 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
   if (options.omitSkillsInstructions) args.push("-c", "skills.include_instructions=false");
   if (engineMemoryOff(options)) args.push("-c", "features.memories=false");
   const home = options.codexHome ?? accountForSpawn().home;
-  args.push(...agentCodexPublicationArgs({}, process.env));
   if (isManagedCodexHome(home)) args.push("-c", "cli_auth_credentials_store=file");
   const mcp = codexMcpRuntimeOverrides(home, cwd, mcpServers);
   for (const override of mcp.overrides) args.push("-c", override);
@@ -618,8 +617,9 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
   args.push(...codexProcessCleanupArgs(home));
   if (options.operatorDecisionForms) args.push(...codexOperatorQuestionPolicy(home).args);
   const command = args.map(shellQuote).join(" ") + (mcp.viewerMcpArgs ? ` ${mcp.viewerMcpArgs}` : "");
+  const publicationArgs = agentCodexPublicationArgs({}, process.env).map(shellQuote).join(" ");
   return {
-    command: telegramScopedCommand(`${codexEnvPrefix(home, mcpServers)} ${command}`, mcpServers),
+    command: telegramScopedCommand(`${codexEnvPrefix(home, mcpServers)} ${command} ${publicationArgs}`, mcpServers),
     codexPublication: { home, command, mcpServers, operatorDecisionForms: options.operatorDecisionForms, viewerMcpArgs: mcp.viewerMcpArgs },
     cwd,
     windowName: "codex-new",
@@ -768,8 +768,6 @@ export function resumeSpecForSession(
   let command = shellQuote(codexBinary);
   if (options.omitSkillsInstructions) command += " -c skills.include_instructions=false";
   if (engineMemoryOff(options)) command += " -c features.memories=false";
-  const publicationArgs = agentCodexPublicationArgs({}, process.env);
-  command += ` ${publicationArgs.map(shellQuote).join(" ")}`;
   if (isManagedCodexHome(home)) command += " -c cli_auth_credentials_store=file";
   const mcp = codexMcpRuntimeOverrides(home, cwd, mcpServers);
   for (const override of mcp.overrides) command += ` -c ${shellQuote(override)}`;
@@ -788,8 +786,9 @@ export function resumeSpecForSession(
   if (options.operatorDecisionForms) command += ` ${codexOperatorQuestionPolicy(home).args.map(shellQuote).join(" ")}`;
   // Publication must stay with the other global options before resume.
   const subcommand = ` resume ${sessionId}`;
+  const publicationArgs = agentCodexPublicationArgs({}, process.env).map(shellQuote).join(" ");
   return {
-    command: telegramScopedCommand(`${codexEnvPrefix(home, mcpServers)} ${command}${subcommand}`, mcpServers),
+    command: telegramScopedCommand(`${codexEnvPrefix(home, mcpServers)} ${command} ${publicationArgs}${subcommand}`, mcpServers),
     codexPublication: { home, command, mcpServers, subcommand, operatorDecisionForms: options.operatorDecisionForms, viewerMcpArgs: mcp.viewerMcpArgs },
     cwd,
     windowName: "codex-resume",

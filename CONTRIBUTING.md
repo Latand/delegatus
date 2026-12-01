@@ -218,10 +218,10 @@ alias the operator defined with `gh alias set` is not expanded.
   `AutoMergePorts.write`: `forgeAppWriter` for a declared repository,
   the plain `gh` runner for any other. A refusal blocks the merge with the
   refusal as its reason. When a branch is only behind, the runner merges the
-  base tip with the owner's GitHub noreply identity and pushes it as a
+  base tip with the controller's commit identity and pushes it as a
   fast-forward with hooks skipped. The required checks run on the updated
   head. A conflicting branch refreshes through an owned pipeline that merges
-  the base locally with the same owner identity and publishes through the gate.
+  the base locally with the agent's repository authorship and publishes through the gate.
   The runner never calls GitHub update-branch. The push that publishes a lane's branch
   (`src/lib/pipelines/git.ts`) and the push and `gh pr create` that finish a
   workflow (`src/lib/workflows/provision.ts`) run with `engineForgeWriteEnv()`,

@@ -1,3 +1,4 @@
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import { fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
@@ -108,6 +109,7 @@ test("git am adds one repository coauthor and --no-verify refuses to publish wit
   const previousState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(f.root, "state");
   seedForgeCommitAccount();
+  updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:10:00Z");
   try {
     f.ok(["config", "user.name", userName]);
     const source = await repositoryPublicationSource(f.root, f.source);
@@ -232,6 +234,7 @@ test.each([
   process.env.LLV_STATE_DIR = path.join(f.root, "state");
   try {
     seedForgeCommitAccount();
+    updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:10:00Z");
     f.ok(["config", "user.name", "Repository Fixture"]);
     const source = await repositoryPublicationSource(f.root, f.source);
     Object.assign(f.env, agentPublicationIdentityEnv(source), {
