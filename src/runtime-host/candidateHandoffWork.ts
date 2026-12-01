@@ -8,10 +8,14 @@ import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
 import { runtimeHostKindForEngine, type RuntimeEngine, type RuntimeWriterStatus } from "@/lib/runtime/contracts";
 import { codexRequestDigest } from "@/lib/runtime/codexRequestReceipt";
+import type { RuntimeEvent as HostEvent } from "@/lib/runtime/engineHost";
+import { engineItemVoiceResponse } from "@/lib/runtime/engineHostEvents";
+import { appendVoiceResponse, type RuntimeVoiceDelivery, type RuntimeVoiceResponse } from "@/lib/runtime/voiceDelivery";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import type { HandoffRow } from "@/lib/runtime/handoffQueue";
 import { interruptionObligationDirectory, visitUnresolvedRecipientInterruptions } from "@/lib/runtime/interruptionObligations";
 import { OPEN_RETIREMENT_DELIVERIES, OPEN_SPAWN_RECEIPTS } from "@/lib/runtime/retirementOperation";
+import { recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
 import { journalHasPendingWork } from "./journalPendingWork";
 import { fencedWork, type CandidateSettlementRow, type FencedWork } from "./candidateLiveHandoff";
 
@@ -36,7 +40,7 @@ function queuedHandoffs(directory: string): HandoffRow[] {
 type NativeSession = RuntimeWriterStatus["sessionKey"];
 
 function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, CandidateSettlementRow>) {
-  const clear = new Map<string, { ids: string[]; generations: NativeSession[]; epoch: number }>();
+  const clear = new Map<string, { ids: string[]; generations: NativeSession[] }>();
   for (const [key, observed] of rows) {
     const entry = file.entries[key];
     if (!entry || entry.claimEpoch !== observed.claimEpoch || entry.claimOwner !== observed.claimOwner
@@ -69,45 +73,16 @@ function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, Candida
       const row = file.conversations[id];
       return row?.generations.map(generation => ({ engine: row.engine, sessionId: generation.id })) ?? [];
     });
-    clear.set(key, { ids, generations, epoch: entry.claimEpoch });
+    clear.set(key, { ids, generations });
   }
   return clear;
 }
 
 interface JournalSessionWork {
+  hostKey: string;
   sessionId: string;
   cursor: number;
   writerTurns: Map<string, number>;
-}
-
-/** Read the native cursor from the named writer's publication. Older or
- * unsequenced publications need a matching native end later in journal order. */
-function writerTurnCursor(db: Database, id: string, mark: RuntimeWriterStatus): number | null {
-  const scope = `session:${id}`;
-  const hostKey = `${mark.sessionKey.engine}:${mark.sessionKey.sessionId}`;
-  const kind = runtimeHostKindForEngine(mark.sessionKey.engine);
-  const publication = db.query<{ producer_key: string | null; producer_kind: string; revision: number }, [string]>(`
-    SELECT producer_key, producer_kind, revision FROM events WHERE scope=? AND kind='session-status'
-      AND json_type(payload_json, '$.writerClaim')='text' AND json_type(payload_json, '$.activeTurnId') IS NOT NULL
-      AND json_type(payload_json, '$.turn') IS NOT NULL AND json_type(payload_json, '$.host') IS NOT NULL
-    ORDER BY revision DESC LIMIT 1
-  `).get(scope);
-  const epoch = /:(\d+)$/.exec(mark.writerClaim)?.[1];
-  const prefix = `structured-host:${hostKey}:${epoch}:`;
-  const producer = publication?.producer_key;
-  const publicationKey = producer?.replace(/^structured-launch:[^:]+:/, "");
-  if (publication?.producer_kind === kind && epoch && publicationKey?.startsWith(prefix)) {
-    const cursor = /^(\d+):/.exec(publicationKey.slice(prefix.length));
-    if (cursor && Number.isSafeInteger(Number(cursor[1]))) return Number(cursor[1]);
-  }
-  const nativePrefix = `engine-host:${hostKey}:`;
-  const terminal = db.query<{ producer_key: string }, [string, number, string, string, string, string]>(`
-    SELECT producer_key FROM events WHERE scope=? AND revision>? AND kind='turn-ended'
-      AND producer_kind=? AND producer_key>=? AND producer_key<? AND json_extract(payload_json,'$.turnId')=?
-    ORDER BY revision DESC LIMIT 1
-  `).get(scope, publication?.revision ?? 0, kind, nativePrefix, `${nativePrefix}\uffff`, mark.activeTurnId!);
-  const seq = terminal && /^(\d+)$/.exec(terminal.producer_key.slice(nativePrefix.length));
-  return seq && Number.isSafeInteger(Number(seq[1])) ? Number(seq[1]) - 1 : null;
 }
 
 function nativeReceiptOwners(db: Database, ids: string[]) {
@@ -143,12 +118,12 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
   const db = new Database(filename, { readonly: true });
   try {
     db.transaction(() => {
-      const session = db.query<{ sessionId: string | null; engine: RuntimeEngine | null; current: number | null; retired: number | null; writerStatus: string | null; quiet: number | null }, [string, string]>(`
+      const session = db.query<{ sessionId: string | null; engine: RuntimeEngine | null; current: number | null; retired: number | null; writerWork: string | null; quiet: number | null }, [string, string]>(`
         SELECT json_extract(state_json, '$.sessionKey.sessionId') AS sessionId,
           json_extract(state_json, '$.sessionKey.engine') AS engine,
           (json_extract(state_json, '$.sessionKey.engine') || ':' || json_extract(state_json, '$.sessionKey.sessionId')) = ? AS current,
           json_extract(state_json, '$.host') IN ('dead','unhosted') AND json_type(state_json, '$.writerClaim') = 'null' AS retired,
-          json_extract(state_json, '$.writerStatus') AS writerStatus,
+          state_json -> '$.handoffWriterWork' AS writerWork,
           json_extract(state_json, '$.conversationId') = id
           AND (json_extract(state_json, '$.turn') = 'idle' OR
             (json_extract(state_json, '$.host') IN ('dead','unhosted') AND json_extract(state_json, '$.turn') = 'unknown'
@@ -157,9 +132,7 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           AND json_type(state_json, '$.attentionIds') = 'array' AND json_array_length(state_json, '$.attentionIds') = 0
           AND json_type(state_json, '$.nativeTurnClaims') = 'array' AND json_array_length(state_json, '$.nativeTurnClaims') = 0
           AND NOT EXISTS (SELECT 1 FROM json_each(state_json, '$.voiceDeliveries') delivery
-            WHERE json_extract(delivery.value, '$.ready') = 1
-              AND NOT EXISTS (SELECT 1 FROM json_each(state_json, '$.acknowledgedVoiceDeliveryIds') ack
-                WHERE ack.value=json_extract(delivery.value, '$.deliveryId')))
+            WHERE json_extract(delivery.value, '$.ready') = 1)
           AND json_extract(state_json, '$.pendingReconfigure') IS NULL AS quiet
         FROM entities WHERE kind='session' AND id=?
       `);
@@ -185,7 +158,7 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
               const sequence = /^(\d+)(?::tail:\d+)?$/.exec(receipt.producer_key.slice(prefix.length));
               if (sequence) cursor = Math.max(cursor, Number(sequence[1]));
             }
-            work = { sessionId, cursor, writerTurns: new Map() };
+            work = { hostKey, sessionId, cursor, writerTurns: new Map() };
             sessions.set(hostKey, work);
           }
           return work;
@@ -202,16 +175,16 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           if (typeof row.sessionId !== "string" || !row.sessionId || !row.engine
             || !["claude", "codex", "copilot", "antigravity"].includes(row.engine)) return false;
           addSession(row.engine, row.sessionId);
-          const mark: RuntimeWriterStatus | null = row.writerStatus ? JSON.parse(row.writerStatus) : null;
-          if (mark && (mark.activeTurnId || mark.turn === "running" || mark.turn === "interrupt_requested")) {
-            const markKey = `${mark.sessionKey.engine}:${mark.sessionKey.sessionId}`;
-            const epoch = /:(\d+)$/.exec(mark.writerClaim);
-            if (markKey !== key || !epoch || Number(epoch[1]) === candidate.epoch) {
-              if (!mark.activeTurnId) return false;
-              const cursor = writerTurnCursor(db, id, mark);
-              if (cursor === null) return false;
-              const turns = addSession(mark.sessionKey.engine, mark.sessionKey.sessionId).writerTurns;
-              turns.set(mark.activeTurnId, Math.max(turns.get(mark.activeTurnId) ?? 0, cursor));
+          const work: HandoffWriterWork = row.writerWork === null
+            ? recoverHandoffWriterWork(db, `session:${id}`, Number.MAX_SAFE_INTEGER) : JSON.parse(row.writerWork);
+          if (!work) return false;
+          for (const generation of work) {
+            const session = addSession(generation.engine, generation.sessionId);
+            session.cursor = Math.max(session.cursor, generation.cursor);
+            for (const turn of generation.turns) {
+              if (!turn.id || turn.needsProjection) return false;
+              const cursor = turn.projectedEnd === undefined ? turn.cursor : turn.projectedEnd - 1;
+              session.writerTurns.set(turn.id, Math.max(cursor, session.writerTurns.get(turn.id) ?? 0));
             }
           }
           return row.quiet === 1;
@@ -221,6 +194,73 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
     })();
     return clear;
   } finally { db.close(); }
+}
+
+function voiceDigest(delivery: RuntimeVoiceDelivery) {
+  return createHash("sha256").update(JSON.stringify(delivery.responses)).digest("hex");
+}
+
+type VoiceEvent = { response: RuntimeVoiceResponse } | { completed: boolean } | { deliveryId: string; digest: string };
+
+/** Native records arrive newest first. Replay the voice events in source order
+ * so edits keep their response position and an ack consumes only its own body. */
+function terminalVoiceReplay(hostKey: string, replayTurns?: ReadonlySet<string>) {
+  const released = new Set<string>();
+  const split = new Set<string>();
+  const pending = new Set<string>();
+  const byTurn = new Map<string, VoiceEvent[]>();
+  const record = (turnId: string, event: VoiceEvent) => {
+    if (replayTurns && !replayTurns.has(turnId)) return;
+    if (released.has(turnId)) split.add(turnId);
+    const events = byTurn.get(turnId);
+    if (events) events.push(event);
+    else byTurn.set(turnId, [event]);
+  };
+  function settled(turnId: string): boolean {
+    const events = byTurn.get(turnId);
+    if (!events) return true;
+    byTurn.delete(turnId);
+    let deliveries: RuntimeVoiceDelivery[] = [];
+    for (const event of events.reverse()) {
+      if ("response" in event) deliveries = appendVoiceResponse(deliveries, turnId, event.response);
+      else if ("completed" in event) {
+        if (!event.completed) deliveries = [];
+        else if (deliveries[0]) deliveries[0].ready = true;
+      } else if (deliveries[0]?.ready && deliveries[0].deliveryId === event.deliveryId
+        && voiceDigest(deliveries[0]) === event.digest) deliveries = [];
+    }
+    return deliveries.length === 0;
+  }
+  return {
+    observe(event: HostEvent): boolean {
+      if (event.kind === "turn-ended") record(event.turnId, { completed: event.status === "completed" });
+      else if (event.kind === "turn-started" && !replayTurns && byTurn.has(event.turnId)) {
+        // Most turns have a single start. Release their bodies immediately.
+        // An older fragment of this turn may reveal a restated start below.
+        released.add(event.turnId);
+        if (!settled(event.turnId)) pending.add(event.turnId);
+      }
+      else if (event.kind === "item" && event.phase === "completed") {
+        const response = engineItemVoiceResponse(hostKey, event);
+        if (response) {
+          if (!event.turnId) return false;
+          record(event.turnId, { response });
+        }
+      } else if (event.kind === "realtime-delivery-acknowledged" && event.deliveryId.startsWith("voice:[")) {
+        // Terminal delivery ids encode the turn and the ordered response ids.
+        // The full id and digest are checked again against the rebuilt delivery.
+        let parts: unknown;
+        try { parts = JSON.parse(event.deliveryId.slice("voice:".length)); } catch { return true; }
+        if (Array.isArray(parts) && typeof parts[0] === "string") record(parts[0], event);
+      }
+      return true;
+    },
+    unresolved() {
+      for (const id of byTurn.keys()) if (!settled(id)) pending.add(id);
+      return pending;
+    },
+    split,
+  };
 }
 
 /** The restart cut may close at transport loss. Settlement needs the subsequent native
@@ -250,7 +290,9 @@ function ledgerSettled(directory: string, session: JournalSessionWork, fence?: F
   const cancelledAt = new Map<string, number>();
   const completedReviews = new Set<string>();
   const interruptedReviewTurns = new Set<string>();
+  const terminalVoice = terminalVoiceReplay(session.hostKey);
   const ledger = readHostTurnRecord(session.sessionId, { directory, frames: false, visitNewestFirst(event) {
+    if (!outstanding && !terminalVoice.observe(event)) outstanding = true;
     if (event.kind === "turn-ended") {
       if (!cancelledAt.has(event.turnId)) cancelledAt.set(event.turnId, event.status === "completed" ? 0 : event.seq);
       if (event.status === "interrupted" && event.interruptionSource !== "history") interruptedReviewTurns.add(event.turnId);
@@ -276,7 +318,7 @@ function ledgerSettled(directory: string, session: JournalSessionWork, fence?: F
       const key = JSON.stringify([event.deliveryId, event.digest]);
       if (!acknowledged.has(key) && !pendingVoice.has(key)) pendingVoice.set(key, event.seq);
     } else if (event.kind === "voice-chunk") {
-      const digest = createHash("sha256").update(JSON.stringify(event.delivery.responses)).digest("hex");
+      const digest = voiceDigest(event.delivery);
       const key = JSON.stringify([event.delivery.deliveryId, digest]);
       const cancellation = cancelledAt.get(event.turnId) ?? 0;
       if (cancellation > (pendingVoice.get(key) ?? event.seq)) pendingVoice.delete(key);
@@ -300,7 +342,17 @@ function ledgerSettled(directory: string, session: JournalSessionWork, fence?: F
   if (activityCursor !== undefined && idleSeq <= activityCursor && !activityEnded) return false;
   const requiredCursor = Math.max(session.cursor, fence?.eventCursor ?? 0);
   if (ledger.state === "absent") return requiredCursor === 0;
-  return ledger.state === "read" && ledger.complete === true && (ledger.lastSeq ?? 0) >= requiredCursor;
+  if (ledger.state !== "read" || !ledger.complete || (ledger.lastSeq ?? 0) < requiredCursor) return false;
+  const unresolved = terminalVoice.unresolved();
+  if (!unresolved.size) return true;
+  for (const id of unresolved) if (!terminalVoice.split.has(id)) return false;
+  // A repeated start can split the list of response ids covered by one ack.
+  // Rejoin only those turns, from the same immutable ledger observation.
+  const replay = terminalVoiceReplay(session.hostKey, unresolved);
+  const reread = readHostTurnRecord(session.sessionId, { directory, frames: false, visitNewestFirst(event) {
+    replay.observe(event);
+  } });
+  return reread.state === "read" && reread.complete === true && reread.identity === ledger.identity && !replay.unresolved().size;
 }
 
 /** The registry's turn, reservations and operation custody come from one read

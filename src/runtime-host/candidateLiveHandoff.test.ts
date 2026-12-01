@@ -1012,6 +1012,92 @@ test.each(["off", "sqlite"] as const)("the %s gate follows the turn the named wr
   } finally { f.close(); }
 });
 
+test.each(["off", "sqlite"] as const)("the %s gate keeps the writer's native ordering after compaction", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    const turnId = "writer-turn";
+    const end = { kind: "turn-ended", seq: 1, turnId, status: "completed" } as const;
+    f.ledger.append(f.key.sessionId, end);
+    publishSession(f.journal, f.conversationId, f.key.sessionId, {
+      writerClaim: `${incumbent}:3`, turn: "running", activeTurnId: turnId,
+    }, `structured-host:${f.hostKey}:3:1:active:${turnId}:`);
+    f.journal.append(projectEngineHostEvent(f.conversationId, f.hostKey, end)!);
+    f.release();
+    expect(f.report()).toEqual({ total: 1, completed: 0 });
+    f.journal.compact(1);
+    f.journal.maintainProducerReceipts();
+    expect(f.report().completed).toBe(0);
+    f.ledger.append(f.key.sessionId, { ...end, seq: 2 });
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate recovers legacy writer evidence only from a complete scope", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    const turnId = "older-turn";
+    publishSession(f.journal, f.conversationId, f.key.sessionId, {
+      writerClaim: `${incumbent}:3`, turn: "running", activeTurnId: turnId,
+    }, `structured-host:${f.hostKey}:3:1:active:${turnId}:`);
+    publishNative(f, { kind: "turn-ended", seq: 1, turnId, status: "completed" });
+    const db = new Database(path.join(f.directory, "runtime-events.sqlite"));
+    try {
+      db.query("UPDATE entities SET state_json=json_remove(state_json,'$.handoffWriterWork') WHERE kind='session' AND id=?")
+        .run(f.conversationId);
+    } finally { db.close(); }
+    f.release();
+    expect(f.report()).toEqual({ total: 1, completed: 0 });
+    f.ledger.append(f.key.sessionId, { kind: "turn-ended", seq: 2, turnId, status: "completed" });
+    expect(f.report().completed).toBe(1);
+    f.journal.compact(1);
+    f.journal.maintainProducerReceipts();
+    expect(f.report().completed).toBe(0);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate carries an unresolved writer turn across generation replacement", async mode => {
+  const f = handoffFixture(mode);
+  const prior = { engine: "codex" as const, sessionId: "earlier-writer" };
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    const row = host(101);
+    f.registry.upsert({ ...row, key: prior, artifactPath: path.join(f.directory, "prior.jsonl"),
+      cwd: "", accountId: null, host: null, structuredHost: { ...row.structuredHost, eventCursor: 1 } });
+    const turnId = "predecessor-turn";
+    publishSession(f.journal, f.conversationId, prior.sessionId, {
+      writerClaim: `${incumbent}:3`, turn: "running", activeTurnId: turnId,
+    }, `structured-host:codex:${prior.sessionId}:3:0:active:${turnId}:`);
+    publishNative(f, { seq: 1, kind: "turn-ended", status: "completed", turnId: "unrelated" }, prior);
+    expect(f.registry.terminateStructuredHost(prior, identity(101))).toBe(true);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    f.release();
+    expect(f.report()).toEqual({ total: 1, completed: 0 });
+    f.journal.compact(1);
+    f.journal.maintainProducerReceipts();
+    publishNative(f, { seq: 1, kind: "turn-ended", status: "completed", turnId });
+    expect(f.report().completed).toBe(0);
+    f.ledger.append(prior.sessionId, { seq: 2, kind: "turn-ended", status: "completed", turnId });
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate requires ledger coverage through an idle writer's health cursor", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${incumbent}:3` },
+      `structured-launch:fixture:structured-host:${f.hostKey}:3:2:idle:idle::1`);
+    f.release();
+    const idle = { kind: "session-status", status: "idle" } as const;
+    f.ledger.append(f.key.sessionId, { ...idle, seq: 1 });
+    expect(f.report()).toEqual({ total: 1, completed: 0 });
+    f.ledger.append(f.key.sessionId, { ...idle, seq: 2 });
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
 test.each(["off", "sqlite"] as const)("the %s gate follows producer ownership through replacement of a session projection", async mode => {
   const f = handoffFixture(mode);
   const prior = { engine: "codex" as const, sessionId: "retired-producer" };
@@ -1045,16 +1131,52 @@ test.each(["off", "sqlite"] as const)("the %s gate waits for a ready terminal vo
       role: "user", text: "Read the result", final: true });
     publishNative(f, { kind: "item", seq: 2, turnId: "spoken", phase: "completed",
       item: { id: "response", type: "agentMessage", text: "The result is ready." } });
-    publishNative(f, { kind: "turn-ended", seq: 3, turnId: "spoken", status: "completed" });
-    const delivery = f.journal.readSession({ conversationId: f.conversationId })!.voiceDeliveries![0]!;
-    expect(delivery.ready).toBe(true);
+    const end = { kind: "turn-ended", seq: 3, turnId: "spoken", status: "completed" } as const;
+    f.ledger.append(f.key.sessionId, end);
     f.release();
+    const delivery = () => f.journal.readSession({ conversationId: f.conversationId })!.voiceDeliveries![0]!;
+    expect(delivery().ready).toBe(false);
     expect(f.report()).toEqual({ total: 1, completed: 0 });
-    const ack = { kind: "realtime-delivery-acknowledged" as const, deliveryId: delivery.deliveryId,
-      digest: createHash("sha256").update(JSON.stringify(delivery.responses)).digest("hex") };
+    f.journal.append(projectEngineHostEvent(f.conversationId, f.hostKey, end)!);
+    expect(delivery().ready).toBe(true);
+    expect(f.report().completed).toBe(0);
+    const ack = { kind: "realtime-delivery-acknowledged" as const, deliveryId: delivery().deliveryId,
+      digest: createHash("sha256").update(JSON.stringify(delivery().responses)).digest("hex") };
     publishNative(f, { ...ack, seq: 4, deliveryId: "other-response" });
     expect(f.report().completed).toBe(0);
     publishNative(f, { ...ack, seq: 5 });
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate binds terminal voice acknowledgement to the final response body", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    const turnId = "spoken";
+    publishNative(f, { kind: "voice-transcript", seq: 1, realtimeSessionId: "fixture-call", segmentId: "utterance",
+      role: "user", text: "Read the result", final: true });
+    const item = (seq: number, text: string) => publishNative(f, { kind: "item", seq, turnId, phase: "completed",
+      item: { id: "response", type: "agentMessage", text } });
+    const receipt = () => {
+      const delivery = f.journal.readSession({ conversationId: f.conversationId })!.voiceDeliveries![0]!;
+      return { deliveryId: delivery.deliveryId, digest: createHash("sha256").update(JSON.stringify(delivery.responses)).digest("hex") };
+    };
+    publishNative(f, { kind: "turn-started", seq: 2, turnId });
+    item(3, "First version.");
+    const old = receipt();
+    publishNative(f, { kind: "turn-started", seq: 4, turnId });
+    item(5, "Final version.");
+    const final = receipt();
+    expect(final.deliveryId).toBe(old.deliveryId);
+    expect(final.digest).not.toBe(old.digest);
+    publishNative(f, { kind: "turn-ended", seq: 6, status: "completed", turnId });
+    f.release();
+    publishNative(f, { kind: "realtime-delivery-progress", seq: 7, ...old, responseIndex: 0, offset: 4 });
+    publishNative(f, { kind: "realtime-delivery-acknowledged", seq: 8, ...old });
+    expect(f.report()).toEqual({ total: 1, completed: 0 });
+    publishNative(f, { kind: "realtime-delivery-acknowledged", seq: 9, ...final });
     expect(f.report().completed).toBe(1);
   } finally { f.close(); }
 });

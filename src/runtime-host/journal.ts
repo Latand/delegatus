@@ -13,6 +13,7 @@ import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
 import { IdleLiveTurnCompaction, installEntityWriteSchema, liveTurnStillOpen, markOwnSessionEvents } from "./journalEntityWrites";
+import { observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
 import { journalHasPendingWork } from "./journalPendingWork";
 import { NativeQueueJournal } from "./nativeQueueJournal";
 import type { NativeQueueCommand, NativeQueueCompactedProof, NativeQueueCompactedSettlement, NativeQueueRecord, NativeQueueTransition } from "@/lib/runtime/nativeQueueContracts";
@@ -191,6 +192,8 @@ type EncryptedSecret = {
   tag: string;
   ciphertext: string;
 };
+
+type JournalSession = RuntimeSession & { handoffWriterWork?: HandoffWriterWork };
 
 type EngineProducerCursor = { prefix: string; sequence: number };
 
@@ -3434,7 +3437,7 @@ export class RuntimeJournal {
   private project(event: EventRow, payload: Record<string, unknown>): void {
     const scope = parseRuntimeScope(event.scope as `${RuntimeEvent["scope"]["type"]}:${string}`);
     if (event.kind === "session-status") {
-      const previous = this.entity<RuntimeSession>("session", scope.id);
+      const previous = this.entity<JournalSession>("session", scope.id);
       const merged = baseSession(scope.id, { ...(previous ?? {}), ...payload }, event.revision);
       merged.attentionIds = strings(payload.attentionIds ?? previous?.attentionIds);
       merged.recentReceipts = receipts(previous?.recentReceipts);
@@ -3443,22 +3446,26 @@ export class RuntimeJournal {
       merged.nativeTurnClaims = previous ? previous.nativeTurnClaims : [];
       /* The status mark: what a named writer published. Any other write,
          including a payload that carries a mark of its own, keeps the record. */
-      const mark = typeof payload.writerClaim === "string" && "host" in payload && "turn" in payload && "activeTurnId" in payload
+      const publication = typeof payload.writerClaim === "string" && "host" in payload && "turn" in payload && "activeTurnId" in payload
         ? { sessionKey: merged.sessionKey, writerClaim: payload.writerClaim, host: merged.host, turn: merged.turn, activeTurnId: merged.activeTurnId }
-        : previous?.writerStatus;
+        : null;
+      const mark = publication ?? previous?.writerStatus;
+      const handoffWriterWork = previous?.handoffWriterWork === undefined
+        ? recoverHandoffWriterWork(this.db, event.scope, event.revision - 1) : previous.handoffWriterWork;
+      if (publication) observeHandoffWriter(handoffWriterWork, publication, event);
       if (mark) merged.writerStatus = mark;
       if (mark?.activeTurnId && merged.nativeTurnClaims) {
         merged.nativeTurnClaims = merged.nativeTurnClaims.map((claim) => claim.writerClaim === null && claim.turnId === mark.activeTurnId
           && claim.sessionKey.engine === mark.sessionKey.engine && claim.sessionKey.sessionId === mark.sessionKey.sessionId
           ? { ...claim, writerClaim: mark.writerClaim } : claim);
       }
-      this.upsertEntity("session", scope.id, event.revision, merged, event.seq);
+      this.upsertEntity("session", scope.id, event.revision, { ...merged, handoffWriterWork }, event.seq);
       return;
     }
     if (event.kind === "turn-started" || event.kind === "turn-ended") {
       const previous = this.entity<RuntimeSession>("session", scope.id) ?? baseSession(scope.id, {}, 0);
       const turnId = typeof payload.turnId === "string" ? payload.turnId : null;
-      const next: RuntimeSession = {
+      const next: JournalSession = {
         ...previous,
         nativeTurnSeen: true,
         revision: event.revision,
@@ -3507,6 +3514,9 @@ export class RuntimeJournal {
             && mark.sessionKey.engine === claim.sessionKey.engine && mark.sessionKey.sessionId === claim.sessionKey.sessionId
             && engineProducerCursor(event.producer_kind, producerKey)?.prefix === prefix);
         });
+      }
+      if (event.kind === "turn-ended" && next.handoffWriterWork !== undefined) {
+        observeHandoffTurnEnd(next.handoffWriterWork, turnId, event);
       }
       this.upsertEntity("session", scope.id, event.revision, next, event.seq);
       return;
