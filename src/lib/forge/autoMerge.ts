@@ -20,7 +20,7 @@ import { ForgeAppWriteRefused, ForgeAppTokenSource, mintForgeAppToken, forgeAppW
 import { failEdgeExhaustion } from "@/lib/pipelines/failEdgeBudget";
 import { loadArchivedPipelinesForOwnership, loadPipelinesForList, loadPipelinesForListAsync, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
 import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
-import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineMerge, type PipelineMergeMethod, type PipelineStage } from "@/lib/pipelines/types";
+import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineMerge, type PipelineMergeMethod, type PipelineStage, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { mergeOnReviewSetting, type MergeOnReviewSetting } from "@/lib/projects/settings";
 import { patchTask } from "@/lib/tasks/commands";
 import { loadTasksByIds, loadTasksForList, mutateTasks, taskSelectionSource } from "@/lib/tasks/store";
@@ -126,16 +126,21 @@ export type TaskFinishOutcome = "moved" | "already-done" | "missing" | "refused"
 
 /* ── Eligibility (§4.2) ─────────────────────────────────────────────────── */
 
-/** Review loops, reviewer-role runs, read-only runs, and legacy named gates. */
+/** Review loops, reviewer-role runs, read-only checks, and legacy named gates. */
 export function isReviewStage(pipeline: Pipeline, stage: PipelineStage): boolean {
   if (pipeline.proactiveTaskIds?.length) return pipeline.stages[0]?.id !== stage.id && proactiveResultReview(stage);
   const latest = pipeline.runs.find((run) => run.stageId === stage.id)?.attempts.filter((attempt) => !attempt.historical).at(-1);
-  return ordinaryReviewStage(stage, latest?.effectiveRole);
+  return ordinaryReviewStage(stage, latest);
 }
 
-function ordinaryReviewStage(stage: PipelineStage, role = stage.effectiveRole): boolean {
+function ordinaryReviewStage(stage: PipelineStage, attempt?: PipelineStageAttempt): boolean {
   if (stage.kind === "review-loop") return true;
   if (stage.kind !== "run") return false;
+  const role = attempt?.effectiveRole ?? stage.effectiveRole;
+  // An architect can produce declared files under read-only access. Its
+  // outputBaseHead identifies the input to the controller's output commit.
+  const outputs = attempt?.definition ? attempt.definition.outputs : stage.outputs;
+  if (role?.roleId === "architect" && outputs?.length && !stage.onFail && !attempt?.reviewHeadSha) return false;
   /* Older creator plans used a writable `review` run stage with a fail edge.
      Its passed verdict is still the review gate; excluding it stranded
      completed lanes before they could acquire a merge record. */

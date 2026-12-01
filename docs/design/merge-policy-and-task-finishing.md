@@ -318,6 +318,9 @@ A completed lane is **eligible** when all of these hold:
 3. if the graph declares a review gate, at least one review stage ran. An
    ordinary completed lane whose graph has no review gate can queue its PR
    under the same project setting, automatically or through `retry-merge`.
+   A read-only architect stage with declared outputs, no fail edge and no
+   captured review SHA counts as a design producer. When its revision is
+   published, the queue starts the base update from that revision.
    Refresh lanes, proactive lanes and Git-only landing retain their review
    requirements.
 

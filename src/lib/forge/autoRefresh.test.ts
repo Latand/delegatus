@@ -37,6 +37,7 @@ afterAll(() => {
 const REPO = "acme/widgets";
 const T0 = Date.parse("2026-09-25T10:00:00Z");
 const HEAD_A = "a".repeat(40);
+const HEAD_B = "b".repeat(40);
 const MAIN_1 = "1".repeat(40);
 const MAIN_2 = "2".repeat(40);
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -1262,9 +1263,10 @@ function behindQueue(count: number, options: { strict?: boolean; refreshConcurre
   return { h, plans, pushes, git };
 }
 
-test.each(["read-write", "read-only"] as const)("a completed design → critique → revise PR with %s stages waits for checks on its base update", async access => {
-  const { h, pushes, git } = behindQueue(1);
-  const design = h.pipeline("queued-0");
+function designQueue(access: "read-write" | "read-only", localOutput = false) {
+  const head = localOutput ? HEAD_A : HEAD_B;
+  const queue = behindQueue(1, { pr: { head } });
+  const design = queue.h.pipeline("queued-0");
   const work = design.stages[0]!;
   const passed = design.runs[0]!.attempts[0]!;
   const effectiveRole = { ...work.effectiveRole, roleId: "architect" as const, access };
@@ -1274,15 +1276,28 @@ test.each(["read-write", "read-only"] as const)("a completed design → critique
     ...(access === "read-only" ? { outputs: ["docs/design.md"] } : {}),
   }));
   design.runs = ids.map(stageId => ({ stageId, attempts: [{ ...passed, effectiveRole }] }));
+  design.lastPassedCommit = HEAD_B;
+  design.publishedCommit = head;
+  if (!localOutput) {
+    design.publication = "remote-branch";
+    design.delivery!.publish = "enabled";
+  }
   if (access === "read-only") {
-    // The controller committed the terminal declared output after the PR was published.
-    design.publishedCommit = HEAD_A;
-    design.lastPassedCommit = "c".repeat(40);
     Object.assign(design.runs[2]!.attempts[0]!, { outputBaseHead: HEAD_A, completedAt: design.closedAt });
   }
+  return { ...queue, design };
+}
+
+test.each([
+  { access: "read-write", localOutput: false, head: HEAD_B },
+  { access: "read-only", localOutput: false, head: HEAD_B },
+  { access: "read-only", localOutput: true, head: HEAD_A },
+] as const)("design → critique → revise with $access stages and localOutput=$localOutput waits for checks on its base update", async ({ access, localOutput, head }) => {
+  const { h, plans, pushes, git, design } = designQueue(access, localOutput);
   git.landed = pr => { pr.checks = []; };
 
   await h.sweep();
+  expect(plans).toEqual([expect.objectContaining({ head, base: MAIN_1 })]);
   expect(pushes).toHaveLength(1);
   const updated = pushes[0]!.commit;
   await h.run(MERGE_SETTLE_MS + 2 * MERGE_POLL_MS);
@@ -1293,6 +1308,39 @@ test.each(["read-write", "read-only"] as const)("a completed design → critique
   await h.run(3 * MERGE_POLL_MS, () => h.merges().length > 0);
   expect(h.merge(design.id)).toMatchObject({ state: "merged", mergedHead: updated });
   expect(h.merges().map(args => args.at(-1))).toEqual([updated]);
+});
+
+test("a genuine review of the earlier design head blocks the published revision", async () => {
+  const { h, design, plans } = designQueue("read-only");
+  const critique = design.stages[1]!;
+  critique.effectiveRole = { ...critique.effectiveRole, roleId: "reviewer" };
+  Object.assign(design.runs[1]!.attempts[0]!, { effectiveRole: critique.effectiveRole, reviewHeadSha: HEAD_A });
+
+  await h.sweep();
+  expect(h.merge(design.id)).toBeUndefined();
+  expect(h.logs.some(line => line.includes("review evidence does not bind the published commit"))).toBe(true);
+  expect(plans).toEqual([]);
+  expect(h.writes).toEqual([]);
+});
+
+test("a conflict on a design PR passes its admitted head to a refresh that requires its own review", async () => {
+  const { h, git, design } = designQueue("read-write");
+  git.conflict = true;
+  await h.sweep();
+  expect(h.merge(design.id)).toMatchObject({ state: "refreshing", refresh: { head: HEAD_B, base: MAIN_1, pipelineId: "refresh-1" } });
+  const child = h.pipeline("refresh-1");
+  expect(child.stages[0]!.role?.params).toMatchObject({ prs: `11@${HEAD_B}` });
+  child.state = "completed";
+  child.delivery!.active = false;
+  child.runs[0]!.attempts[0]!.state = "passed";
+  child.runs[1]!.attempts[0]!.state = "skipped";
+  child.lastPassedCommit = "c".repeat(40);
+  Object.assign(h.prs.get(11)!, { head: child.lastPassedCommit, mergeStateStatus: "CLEAN" });
+
+  await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS);
+  expect(h.merge(child.id)).toBeUndefined();
+  expect(h.merge(design.id)?.state).toBe("blocked");
+  expect(h.merges()).toEqual([]);
 });
 
 test("an unresolved GitHub account blocks a base update without reserving or pushing a commit", async () => {
