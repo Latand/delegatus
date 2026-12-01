@@ -193,7 +193,7 @@ function startBackgroundTask(transcript: string) {
     content: "<task-notification><task-id>background-work</task-id><status>completed</status></task-notification>" } }) + "\n");
 }
 
-test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "background-work"] as const)(
+test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "background-work", "background-at-write"] as const)(
   "the bound controller checks the admitted continuation at the native write (%s)", async change => {
     const { runtimeIdleFence } = await import("./contracts");
     const { hostControlFactsFromHealth } = await import("@/lib/agentState/control");
@@ -202,11 +202,13 @@ test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "ba
     const previous = process.env.LLV_RUNTIME_JOURNAL;
     process.env.LLV_RUNTIME_JOURNAL = path.join(directory, "runtime.sqlite");
     try {
-      const { conversationId, key } = seedConversation(registry, directory, "guarded", change === "background-work" ? "claude" : "codex");
+      const background = change === "background-work" || change === "background-at-write";
+      const { conversationId, key } = seedConversation(registry, directory, "guarded", background ? "claude" : "codex");
       const owner = captureProcessIdentity(2_000_000_123, undefined, "fixture-process");
       const entry = registry.hostEntry(key)!;
       registry.upsert({ ...entry, claimOwner: "fixture-owner", structuredHost: { ...entry.structuredHost!, process: owner } });
-      const complete = change === "background-work" ? startBackgroundTask(entry.artifactPath) : null;
+      if (background) fs.writeFileSync(entry.artifactPath, "");
+      let complete: (() => void) | null = change === "background-work" ? startBackgroundTask(entry.artifactPath) : null;
       const scope = { type: "session" as const, id: conversationId };
       const health = { ...await structuredHost().health(), sessionKey: key.sessionId, endpoint: entry.structuredHost!.endpoint,
         pid: owner.pid, processStartIdentity: owner.startIdentity };
@@ -217,6 +219,7 @@ test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "ba
         send: async (row: import("./engineHost").QueueEntry, _first: unknown, authorize?: () => void) => {
           attempts++;
           await Promise.resolve();
+          if (change === "background-at-write" && attempts === 1) complete = startBackgroundTask(entry.artifactPath);
           if (change === "late-delta") journal.append({ scope, kind: "delta", payload: { turnId: "previous", text: "tail" } });
           if (change === "intervening-turn") {
             journal.append({ scope, kind: "turn-started", payload: { turnId: "intervening" } });
@@ -243,7 +246,7 @@ test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "ba
         text: "continue", turnId: null, policy: "queue", onlyIfIdle }).receipt.status).toBe("queued");
       await kickStructuredDeliveryQueue(true, conversationId);
       if (complete) {
-        expect(attempts).toBe(0);
+        expect(attempts).toBe(change === "background-at-write" ? 1 : 0);
         expect(host.ledger.writes).toEqual([]);
         complete();
         expect(journal.operationResult(id)?.receipt.status).toBe("queued");
