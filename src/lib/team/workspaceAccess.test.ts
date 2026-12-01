@@ -57,6 +57,7 @@ import { POST as preflightPOST } from "@/app/api/pipelines/preflight/route";
 import * as scanCache from "@/lib/scanner/scanCache";
 import { GET as conversationsGET } from "@/app/api/conversations/route";
 import { GET as filesGET } from "@/app/api/files/route";
+import { GET as tasksGET } from "@/app/api/tasks/route";
 import { createFilesProjectionQueue, type FilesProjectionQueue } from "@/app/api/files/projectionQueue";
 import { setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
@@ -1150,4 +1151,26 @@ describe("a cold pinned board scope the projection queue refuses", () => {
     expect(response.status).toBe(401);
     expect(queue.diagnostics()).toEqual(before);
   });
+});
+
+/* The board summary's lazy reads (docs/design/board-cold-load-summary.md):
+   a member pages older finished tasks and reads full records only inside
+   their own projects. */
+test("a member pages older finished tasks of their projects only, and an id read never crosses", async () => {
+  const finished = (name: string, day: number) => ({
+    id: `done-${name}-${day}`, project: `repo-${name}`, text: `${name} ${day}`, status: "done" as const, placement: "unplaced" as const, assignments: [],
+    doneAt: `2026-11-0${day}T00:00:00.000Z`, createdAt: "2026-11-01T00:00:00.000Z", updatedAt: `2026-11-0${day}T00:00:00.000Z`,
+  });
+  saveTasks(["alpha", "beta"].flatMap(name => [1, 2, 3].map(day => finished(name, day))));
+  const read = async (query: string) => (await tasksGET(request(`/api/tasks${query}`, member))).json() as Promise<{ tasks: Array<{ id: string }>; nextCursor?: string | null }>;
+  const first = await read("?doneBefore=2026-11-28T00:00:00.000Z&limit=2");
+  expect(first.tasks.map(task => task.id)).toEqual(["done-alpha-3", "done-alpha-2"]);
+  const second = await read(`?doneBefore=2026-11-28T00:00:00.000Z&limit=2&cursor=${first.nextCursor}`);
+  expect(second.tasks.map(task => task.id)).toEqual(["done-alpha-1"]);
+  expect(second.nextCursor).toBeNull();
+  // A foreign project's id answers nothing, as if it were not stored.
+  expect((await read("?id=done-beta-1&id=done-alpha-1")).tasks.map(task => task.id)).toEqual(["done-alpha-1"]);
+  // The owner pages every project.
+  const all = await (await tasksGET(request("/api/tasks?doneBefore=2026-11-28T00:00:00.000Z", owner))).json() as { tasks: Array<{ id: string }> };
+  expect(all.tasks.map(task => task.id)).toEqual(["done-beta-3", "done-alpha-3", "done-beta-2", "done-alpha-2", "done-beta-1", "done-alpha-1"]);
 });
