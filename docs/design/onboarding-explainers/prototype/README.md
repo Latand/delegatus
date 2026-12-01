@@ -9,8 +9,8 @@ boxes, and on a phone its connectors shrank to bare arrowheads.
 
 | Variant | Name | How the slides change |
 |---|---|---|
-| 1 | the map («схема, що складається») | One diagram gains a part per slide; earlier parts go quiet (strokes and fills recede, words keep their tone); the task card or the form travels it. The first slide draws You and the orchestrator in the middle; they glide to their corner as the board arrives. The last slide of Show A is the whole map. |
-| 2 | scene by scene («сцена за сценою») | Each slide is its own small scene with 40 px actors, arriving from 24 px to the right. The task card (A, except on the two board scenes, where the board's card is the token) or the Legatus switch with its label (B) stays in the top-left corner across scenes. |
+| 1 | the map («схема, що складається») | One diagram gains a part per slide; earlier parts go quiet (strokes and fills recede, words keep their tone); the task card or the form travels it, and tokens travel the drawn paths. The first slide draws You and the orchestrator, asleep until the message reaches it, in the middle; they glide to their corner as the board arrives. A6 draws the request You → orchestrator → deployer; nothing joins `main` to the deployer. The last slide of Show A is the whole map. |
+| 2 | scene by scene («сцена за сценою») | Each slide is its own small scene with 40 px actors, arriving from 24 px to the right. The task card (A, except on the two board scenes, where the board's card is the token) or a small drawn switch with Legatus's disc and its state (B) stays in the top-left corner across scenes. |
 
 Each frame prints its variant's number and name on the band's top border
 («Варіант 1 · схема, що складається»), where it adds no height to the step.
@@ -24,7 +24,8 @@ The product draws no such line.
   players into the step through portals. Show A takes the place of the
   accent band's picture and three lines; Show B sits behind a closed «Як
   працює Легат» / "How Legatus works" disclosure inside the Legatus switch's
-  frame. Below 860 px the band moves ahead of the notes (`prototype.css`).
+  frame. The dialog at 640–859 px keeps the desktop order, the band before
+  the facts; on the phone the band moves ahead of the notes (`prototype.css`).
 - `player.tsx`: the player (design §7): caption and controls over the stage
   on a wide step, caption, stage and controls stacked on a narrow one; Back,
   Next, dots or a "3 / 7" counter, Pause while it plays by itself, Play again
@@ -33,7 +34,9 @@ The product draws no such line.
   is in view (Show B: when its disclosure opens), stops at the last slide or
   the first press, and holds while hovered, focused or hidden.
 - `engine.tsx`: the stage. A slide is a list of items and arrows at stage
-  pixels; movement is the Web Animations API over transforms and opacity.
+  pixels; movement is the Web Animations API over transforms and opacity. A
+  token can follow a drawn path point by point; an arrow can end in a bar
+  (a reach that stops).
   Under `prefers-reduced-motion: reduce` nothing animates and each slide
   shows its final picture at once. A picked form option shows who picked it
   (You or Legatus) in place of its radio; a log row shows its time, project
@@ -100,12 +103,15 @@ the variant, show, width, theme and language:
    crossing another item's words, wider than its box, or under 4.5:1 against
    what lies under it at its drawn opacity; every box inside the stage;
    every arrow, single-colour mark and filled disc at 3:1 on the stage; no
-   avatar under 0.7 opacity; the caption keeps to two lines.
+   avatar under 0.7 opacity; the caption keeps to two lines; 4 px between a
+   card's longest word and its right edge; no drawn switch repeats the
+   product switch's label.
 3. No animation runs under reduced motion once a slide is drawn.
 4. The old picture and its three lines are hidden; the guide does not scroll
    sideways; the player adds no filled control; on the step's first screen
    every line of the Legatus row is whole above the dialog footer or wholly
-   below it.
+   below it; on a desktop dialog (1440, 820) Show A's first-slide actors and
+   their labels are whole on that screen.
 5. Controls are at least 32 px on a fine pointer and 44 px on a phone; the
    dots or the counter match the slide count.
 6. The disclosure says it is open; →, End and Home page Show A.
@@ -130,10 +136,12 @@ the variant, show, width, theme and language:
 - On the 334 px stage, variant 1 draws the agent's question to the
   orchestrator along the board's column line between Inbox and In progress,
   the one path from the lane to the orchestrator that crosses no word.
-- The first beat of B5 (a new form you answer before Legatus would) is drawn
-  in variant 1 as a form mark travelling to the Needs you tab, whose count
-  rises to 2 and falls back to 1; the full form would cover the tab and the
-  log on that slide. Variant 2 draws the whole form.
+- The first beat of B5 (a new form you answer before Legatus would) stays in
+  the final picture in both variants: the form, signed by you, with
+  Legatus's dashed reach to it ending in a bar. The reach stays drawn after
+  Legatus is switched off, as the record of that beat.
+- Marks (icons without words) may pass over a label for a moment while they
+  travel; no word ever crosses another word.
 - The Legatus slides draw the state after build plan slices 4, 6 and 8
   (design table 5.6): «Відповіли за вас» with «Змінити» and the switch that
   starts a running Legatus. The timer ring of slice 6 is not drawn.

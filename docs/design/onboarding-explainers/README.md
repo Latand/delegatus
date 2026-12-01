@@ -295,8 +295,10 @@ caption, and the line a screen reader hears.
   orchestrator (0.5 s); the orchestrator hands it to the deployer (0.4 s);
   the deployer carries a package from `main` to the server (0.6 s); the
   server shows ✓.
-- **Into it:** the merge path recedes; the deploy path enters to its right
-  (below it on a phone).
+- **Into it:** the merge path recedes; the deploy path enters from the
+  orchestrator: on a desktop to the right of `main` through the gap between
+  the board and the lane, on a phone in the top row beside the orchestrator.
+  No line joins `main` to the deployer, so a merge never reads as a deploy.
 - **Caption:** en "The orchestrator deploys only when you ask." · uk
   «Оркестратор розгортає лише тоді, коли ви попросите.»
 - **Screen reader:** en "When you ask for a deploy, the orchestrator sends a
@@ -472,24 +474,30 @@ The task card (Show A) or the form (Show B) is the token that travels it.
 
 ```
  You ───message──▶ Orchestrator ──task──▶ ┌ Inbox ┬ In progress ┬ Waiting ┬ Done ┐
-  │                    ▲   │                └───────┴─────────────┴─────────┴──────┘
- [Needs you]◀──form────┘   │ questions                │ lane
- [Reports]                 └──────────── Builder ⇄ Reviewer ──PR──▶ main ──▶ Deployer ▶ server
+  │                 ▲  │ │                └───────┴─────────────┴─────────┴──────┘
+ [Needs you]◀─form──┘  │ └─────── deploy ─────────────────────────────┐
+ [Reports]             └─ questions ─ Builder ⇄ Reviewer ──PR──▶ main    Deployer ▶ server
 ```
 
   The left column is the person's side and mirrors the product: the
   orchestrator's chat with its **Needs you** and **Reports** tabs. The right
-  side is the board above and the lane below.
-- **Show A, narrow:** three bands, top to bottom: You and the orchestrator
-  with the Needs you and Reports tabs; the board's four columns (83 px each);
-  the lane (builder, reviewer, `main`, deployer). The token moves down the
-  bands. Nothing pans.
-- **Show B, wide:** You with the sun or moon, Needs you and the log on the
-  left; Legatus and its switch above the "This install" frame in the middle;
-  atlas's card and lane on the right. The form is the token: orchestrator →
-  Needs you → Legatus → orchestrator.
-- **Show B, narrow:** Legatus and the switch on top, the install frame under
-  them, then Needs you and the log, then atlas's card.
+  side is the board above and the lane below. The deploy path runs from the
+  orchestrator to the deployer through the gap between the board and the
+  lane; nothing joins `main` to the deployer, so a merge never reads as a
+  deploy.
+- **Show A, narrow:** three bands, top to bottom: You, the orchestrator and
+  (from A6) the deployer and the server in one row, with the Needs you and
+  Reports tabs under them; the board's four columns (the Waiting column
+  narrower, so the card's longest word keeps its padding); the lane in one
+  row (builder, reviewer, merge, `main`). Nothing pans.
+- **Show B, wide:** You with the sun or moon and Needs you with its forms
+  on the left; Legatus with a small drawn switch and its state word above
+  the "This install" frame in the middle; atlas's card and lane, then the
+  log, on the right. The form is the token: orchestrator → Needs you →
+  Legatus → orchestrator. Needs you keeps one count per form drawn under it.
+- **Show B, narrow:** Legatus and the drawn switch on top, the install frame
+  under them, then atlas's card beside Needs you and its forms, then the
+  log.
 - **Strength:** the operator asked for diagrams; this is one, and at the end
   the person has seen the whole logic as one picture. **Risk:** density in
   the narrow layout; the critic measures it (section 9).

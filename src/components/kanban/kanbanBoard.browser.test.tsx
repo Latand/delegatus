@@ -52607,6 +52607,18 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
       if (ox > 0.5 && oy > 0.5) issues.push("overlap: " + rects[i].id + " «" + rects[i].text + "» / " + rects[j].id + " «" + rects[j].text + "»");
     }
     for (const node of stage.querySelectorAll(".xp-box")) if (node.scrollWidth > node.clientWidth + 1) issues.push("overflow: " + node.closest("[data-xp-item]").dataset.xpItem);
+    /* A card keeps 4 px between its longest word and its right edge. */
+    for (const card of stage.querySelectorAll("[data-xp-kind=card] > .xp-box")) {
+      const edge = card.getBoundingClientRect().right;
+      for (const node of card.querySelectorAll("[data-xp-text]")) {
+        const range = document.createRange(); range.selectNodeContents(node);
+        for (const r of range.getClientRects()) if (r.width > 0.5 && edge - r.right < 4) issues.push("tight card: " + card.closest("[data-xp-item]").dataset.xpItem + " «" + node.textContent + "» " + (edge - r.right).toFixed(1) + "px");
+      }
+    }
+    /* A drawn switch never repeats the product switch's label: it must not be taken for the control. */
+    const product = document.querySelector("[data-onboarding-legatus] [data-legatus-setting]");
+    const productLines = new Set((product ? product.innerText : "").split("\\n").map((t) => t.trim()).filter(Boolean));
+    for (const node of stage.querySelectorAll("[data-xp-kind=switch] [data-xp-text]")) if (productLines.has(node.textContent.trim())) issues.push("copy of the product switch: " + node.closest("[data-xp-item]").dataset.xpItem);
     /* Every box stays inside the stage. */
     for (const node of stage.querySelectorAll("[data-xp-item] > *")) {
       const item = node.closest("[data-xp-item]");
@@ -52720,12 +52732,22 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
               const range = document.createRange(); range.selectNodeContents(text);
               for (const r of range.getClientRects()) if (r.width > 0.5 && r.top < fold - 0.5 && r.bottom > fold + 0.5) cut.push(text.textContent.trim().slice(0, 40));
             }
-            return { sideways: scroller.scrollWidth - scroller.clientWidth, playerTop: Math.round(player.top), playerBottom: Math.round(player.bottom), viewport: innerHeight, fold: Math.round(fold), filled, oldPicture, cut };
+            /* Show A's first slide: both actors and their labels whole between the scroller's top and its fold. */
+            const top = scroller.getBoundingClientRect().top;
+            const actors = [...document.querySelectorAll<HTMLElement>("[data-xp-player=a] [data-xp-kind=actor]")].map((item) => {
+              const box = item.firstElementChild!.getBoundingClientRect();
+              const label = item.querySelector("[data-xp-text]")?.getBoundingClientRect();
+              return { id: item.dataset.xpItem, top: Math.round(box.top), bottom: Math.round(Math.max(box.bottom, label?.bottom ?? 0)) };
+            });
+            const actorsHidden = actors.filter((a) => a.top < top - 0.5 || a.bottom > fold + 0.5).map((a) => a.id);
+            return { sideways: scroller.scrollWidth - scroller.clientWidth, playerTop: Math.round(player.top), playerBottom: Math.round(player.bottom), viewport: innerHeight, fold: Math.round(fold), filled, oldPicture, cut, actors, actorsHidden };
           });
           readings.push({ variant, at, step });
           if (step.sideways > 1) failures.push(`v${variant} ${at}: the guide scrolls sideways by ${step.sideways}px`);
           if (step.oldPicture) failures.push(`v${variant} ${at}: the old picture still shows beside the player`);
           for (const line of step.cut) failures.push(`v${variant} ${at}: the step's first screen cuts the Legatus row's line «${line}»`);
+          /* On a desktop dialog (820, 1440) the first slide's actors are whole on the first screen; the phone puts the facts first. */
+          if (!phone && step.actorsHidden.length) failures.push(`v${variant} ${at}: Show A's first slide is not whole on the step's first screen (${step.actorsHidden.join(", ")})`);
           if (!legatusRead) failures.push(`v${variant} ${at}: the Legatus row has no switch (${(await page.locator("[data-onboarding-legatus]").innerText()).split("\n").join(" / ")})`);
           if (step.filled) failures.push(`v${variant} ${at}: the player draws ${step.filled} filled control(s)`);
           /* Controls: 32 px on a fine pointer, 44 px on touch; dots or a counter that match the slide count. */

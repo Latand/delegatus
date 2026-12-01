@@ -9,9 +9,14 @@
 [data-xp-band] > :not([data-xp-host]) { display: none; }
 [data-xp-band] { flex-direction: column; }
 
-/* Below 860 px the facts still come first, and the band now sits before the
-   notes, so autoplay can begin (design §8). */
-@media (max-width: 859px) {
+/* The dialog below 860 px (768, 820) keeps the desktop order, the band
+   before the facts, so the show is whole on the step's first screen. On the
+   phone the facts still come first, and the band sits before the notes, so
+   autoplay can begin (design §8). */
+@media (min-width: 640px) and (max-width: 859px) {
+  [data-onboarding-orchestrator] > [data-xp-band] { order: 0; }
+}
+@media (max-width: 639px) {
   [data-onboarding-orchestrator] > [data-xp-band] { order: 2; }
   [data-onboarding-orchestrator] > :nth-child(3) { order: 3; }
 }
@@ -33,6 +38,10 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .xp-legatus { background: var(--rf-neutral-2); color: var(--color-sunken); }
 }
+
+/* Asleep (the orchestrator before your first message): the avatar dimmed and
+   grey, its z beside it, its label at full tone. */
+.xp-asleep > .xp-ring { opacity: 0.55; filter: grayscale(1); }
 
 /* Away (the person) and off (Legatus): the disc as an outline in the muted
    tone, which keeps 3:1 where a faded fill did not. */

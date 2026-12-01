@@ -10,7 +10,8 @@
  *   - an item that was on the previous slide at another place glides there
  *     (600 ms, the product's standard easing);
  *   - a transient item (`until`) exists only while the slide plays: it shows
- *     at `at`, may travel from `from` (through `via`), and fades at `until`.
+ *     at `at`, may travel from `from` (through `via`) or along a drawn `path`,
+ *     and fades at `until`.
  *
  * Under reduced motion nothing animates and transients are never drawn, so
  * every slide shows its final picture at once (design §7.4). Labels are never
@@ -42,11 +43,15 @@ type Base = {
   anchor?: "left" | "center";
   /** ms after the slide starts at which the item enters (or a transient shows). */
   at?: number;
+  /** ms before an item that stood on the previous slide glides to its new place; `at` when absent. */
+  moveAt?: number;
   /** A transient: gone from the final picture, faded out at this ms. */
   until?: number;
   /** Travel start (centre, stage px). */
   from?: [number, number];
   via?: [number, number];
+  /** A travel along several points (stage px), in place of from/via: the token follows a drawn path. */
+  path?: [number, number][];
   travel?: number;
   enter?: "rise" | "pop" | "none";
   /** Drawn quiet: strokes and fills recede, words keep their tone (variant 1). */
@@ -58,10 +63,10 @@ export type Item = Base & (
   | { kind: "chip"; icon?: IconName; text: string; count?: number }
   | { kind: "card"; text: string; w: number; dot?: boolean; done?: boolean; tag?: string; column?: string; compact?: boolean }
   | { kind: "bubble"; text: string; icon?: IconName }
-  | { kind: "board"; w: number; h: number; columns: string[] }
+  | { kind: "board"; w: number; h: number; columns: string[]; weights?: number[] }
   | { kind: "mark"; icon: IconName; tone: Tone; size?: number }
   | { kind: "label"; text: string; tone?: "secondary" | "muted" | Tone; mono?: boolean; icon?: IconName; strong?: boolean; w?: number }
-  | { kind: "switch"; on: boolean; label?: string; labelW?: number }
+  | { kind: "switch"; on: boolean; label?: string; labelW?: number; mini?: boolean; disc?: boolean }
   | { kind: "frame"; w: number; h: number; text: string }
   | { kind: "form"; w: number; title: string; options?: { text: string; recommended?: string }[]; picked?: number; locked?: string; signer?: "legatus" | "you" }
   | { kind: "row"; w: number; time: string; project: string; signerRole: "legatus" | "you"; choice: string; change?: string; pressed?: boolean }
@@ -79,6 +84,8 @@ export type Arrow = {
   tone?: Tone;
   dashed?: boolean;
   head?: boolean;
+  /** Ends in a bar across the line: the reach stops here. */
+  stop?: boolean;
   at?: number;
   until?: number;
   quiet?: boolean;
@@ -119,7 +126,15 @@ export function Avatar({ role, size, grey }: { role: Role; size: number; grey?: 
   return <span className={`xp-ink block ${grey ? "xp-off" : ""}`}><RoleAvatar role={role} size={size} /></span>;
 }
 
-function Switch({ on }: { on: boolean }) {
+function Switch({ on, mini }: { on: boolean; mini?: boolean }) {
+  /* A small drawn switch: part of the picture, smaller than the product's control and never beside its label. */
+  if (mini) {
+    return (
+      <span className={`xp-ink block h-3.5 w-6 shrink-0 rounded-full border ${on ? "border-accent bg-accent" : "border-strong bg-well"}`}>
+        <span className={`mt-[1px] block h-2.5 w-2.5 rounded-full ${on ? "translate-x-[11px] bg-card" : "translate-x-[1px] bg-muted"}`} />
+      </span>
+    );
+  }
   /* The product's SettingSwitch track and knob (ProjectSettingRow.tsx), drawn, not pressable. */
   return (
     <span className={`xp-ink block h-5 w-9 shrink-0 rounded-full border ${on ? "border-accent bg-accent" : "border-strong bg-well"}`}>
@@ -142,11 +157,11 @@ function body(item: Item): ReactNode {
   switch (item.kind) {
     case "actor":
       return (
-        <span className="relative block" style={{ width: item.size, height: item.size }}>
+        <span className={`relative block ${item.asleep ? "xp-asleep" : ""}`} style={{ width: item.size, height: item.size }}>
           <span className="xp-ring block rounded-full" style={{ ["--xp-ring" as string]: ROLE_RING[item.role], boxShadow: item.ring ? `0 0 0 2px var(--color-card), 0 0 0 4px ${ROLE_RING[item.role]}` : undefined }}>
             <Avatar role={item.role} size={item.size} grey={item.grey} />
           </span>
-          {item.asleep ? <span className="absolute -right-2 -top-2 text-label font-semibold text-muted">z</span> : null}
+          {item.asleep ? <span className="absolute -right-2.5 -top-2.5 text-label font-semibold leading-none text-secondary">z</span> : null}
           {item.badge ? <Badge kind={item.badge} /> : null}
           {item.label ? (
             <span data-xp-text="" className={`absolute left-1/2 top-full mt-[3px] -translate-x-1/2 whitespace-nowrap leading-[14px] text-secondary ${item.labelSize === "body" ? "text-body" : "text-ui"}`}>{item.label}</span>
@@ -187,7 +202,7 @@ function body(item: Item): ReactNode {
       );
     case "board":
       return (
-        <span className="xp-box grid rounded-[8px] border border-border bg-card/70" style={{ width: item.w, height: item.h, gridTemplateColumns: `repeat(${item.columns.length}, 1fr)` }}>
+        <span className="xp-box grid rounded-[8px] border border-border bg-card/70" style={{ width: item.w, height: item.h, gridTemplateColumns: item.weights ? item.weights.map((w) => `${w}fr`).join(" ") : `repeat(${item.columns.length}, 1fr)` }}>
           {item.columns.map((column, index) => (
             <span key={column} className={`flex justify-center pt-[5px] ${index ? "border-l border-border" : ""}`}>
               <span data-xp-text="" className="whitespace-nowrap text-label font-semibold leading-[14px] text-muted">{column}</span>
@@ -209,6 +224,15 @@ function body(item: Item): ReactNode {
         </span>
       );
     case "switch":
+      if (item.mini) {
+        return (
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+            {item.disc ? <Avatar role="legatus" size={16} /> : null}
+            <Switch on={item.on} mini />
+            {item.label ? <span data-xp-text="" className="text-label leading-[14px] text-secondary">{item.label}</span> : null}
+          </span>
+        );
+      }
       return (
         <span className="inline-flex items-center gap-2">
           <Switch on={item.on} />
@@ -295,6 +319,14 @@ function arrowPath(arrow: Arrow): { d: string; end: [number, number]; dir: [numb
   return { d: `M${pts.map(([x, y]) => `${x},${y}`).join(" L")}`, end: [lx, ly], dir: [lx - px, ly - py] };
 }
 
+/** A bar across the line's end: the reach stops there. */
+function bar(end: [number, number], dir: [number, number]) {
+  const len = Math.hypot(...dir) || 1;
+  const ux = dir[0] / len, uy = dir[1] / len;
+  const size = 6;
+  return `M${end[0] - uy * size},${end[1] + ux * size} L${end[0] + uy * size},${end[1] - ux * size}`;
+}
+
 function head(end: [number, number], dir: [number, number]) {
   const len = Math.hypot(...dir) || 1;
   const ux = dir[0] / len, uy = dir[1] / len;
@@ -324,7 +356,8 @@ export function Layer({ scene, width, motion, name }: { scene: Scene; width: num
           return (
             <g key={arrow.id} data-xp-arrow={arrow.id} data-xp-quiet={arrow.quiet ? "" : undefined} className="xp-arrow" style={{ color: stroke }}>
               <path d={d} fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={arrow.dashed ? "4 4" : undefined} />
-              {arrow.head === false ? null : <path data-xp-head="" d={head(end, dir)} fill="currentColor" />}
+              {arrow.stop ? <path data-xp-head="" d={bar(end, dir)} fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" />
+                : arrow.head === false ? null : <path data-xp-head="" d={head(end, dir)} fill="currentColor" />}
             </g>
           );
         })}
@@ -336,6 +369,23 @@ export function Layer({ scene, width, motion, name }: { scene: Scene; width: num
 
 const EASE = "cubic-bezier(0.2, 0, 0, 1)";
 
+/** Keyframes that carry an item from its first point to its own place, either straight (from, via) or along a path. */
+function travelFrames(item: Item): Keyframe[] | null {
+  const at = (p: [number, number]) => `translate(${p[0] - item.x}px, ${p[1] - item.y}px)`;
+  if (item.path && item.path.length > 1) {
+    const pts = item.path;
+    const lengths = pts.slice(1).map((p, i) => Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1]));
+    const total = lengths.reduce((a, b) => a + b, 0) || 1;
+    let run = 0;
+    return pts.map((p, i) => {
+      if (i) run += lengths[i - 1];
+      return { transform: at(p), offset: run / total };
+    });
+  }
+  if (!item.from) return null;
+  return item.via ? [{ transform: at(item.from) }, { transform: at(item.via) }, { transform: "none" }] : [{ transform: at(item.from) }, { transform: "none" }];
+}
+
 /** Starts every movement of a layer; resolves when all of them end. */
 export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | null, mode: { enter: "rise" | "none" }): Promise<unknown> {
   const before = new Map(previous?.items.map((item) => [item.id, item]) ?? []);
@@ -346,17 +396,18 @@ export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | 
     if (!node) continue;
     const at = item.at ?? 0;
     const travel = item.travel ?? 600;
-    const fromTransform = item.from ? `translate(${item.from[0] - item.x}px, ${item.from[1] - item.y}px)` : null;
-    const viaTransform = item.via ? `translate(${item.via[0] - item.x}px, ${item.via[1] - item.y}px)` : null;
+    const frames = travelFrames(item);
+    /* A path ends at its last point: the item's own place is where it stops. */
     if (item.until !== undefined) {
       const total = item.until + 160;
+      /* A transient that stands from the first frame (enter "none" at 0) shows at once: no fade from nothing. */
+      const atOnce = at === 0 && item.enter === "none";
       running.push(node.animate([
-        { opacity: 0, offset: 0 }, { opacity: 0, offset: at / total }, { opacity: 1, offset: Math.min(1, (at + 120) / total) },
+        ...(atOnce ? [{ opacity: 1, offset: 0 }] : [{ opacity: 0, offset: 0 }, { opacity: 0, offset: at / total }, { opacity: 1, offset: Math.min(1, (at + 120) / total) }]),
         { opacity: 1, offset: item.until / total }, { opacity: 0, offset: 1 },
       ], { duration: total, fill: "both" }));
-      if (fromTransform) {
-        const frames: Keyframe[] = viaTransform ? [{ transform: fromTransform }, { transform: viaTransform }, { transform: "none" }] : [{ transform: fromTransform }, { transform: "none" }];
-        running.push(node.animate(frames, { delay: at, duration: travel, easing: EASE, fill: "both" }));
+      if (frames) {
+        running.push(node.animate(frames, { delay: at, duration: travel, easing: item.path ? "linear" : EASE, fill: "both" }));
       } else if (item.enter === "pop") {
         running.push(node.animate([{ transform: "scale(0.6)" }, { transform: "none" }], { delay: at, duration: 160, easing: EASE, fill: "backwards" }));
       } else if (item.enter === "rise") {
@@ -367,8 +418,7 @@ export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | 
     const was = before.get(item.id);
     if (!was) {
       const enter = item.enter ?? mode.enter;
-      if (fromTransform) {
-        const frames: Keyframe[] = viaTransform ? [{ transform: fromTransform }, { transform: viaTransform }, { transform: "none" }] : [{ transform: fromTransform }, { transform: "none" }];
+      if (frames) {
         running.push(node.animate([{ opacity: 0 }, { opacity: 1 }], { delay: at, duration: 120, fill: "backwards" }));
         running.push(node.animate(frames, { delay: at, duration: travel, easing: EASE, fill: "backwards" }));
       } else if (enter === "rise") {
@@ -379,7 +429,7 @@ export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | 
         running.push(node.animate([{ opacity: 0 }, { opacity: 1 }], { delay: at, duration: 120, fill: "backwards" }));
       }
     } else if (was.x !== item.x || was.y !== item.y) {
-      running.push(node.animate([{ transform: `translate(${was.x - item.x}px, ${was.y - item.y}px)` }, { transform: "none" }], { delay: at, duration: travel, easing: EASE, fill: "backwards" }));
+      running.push(node.animate([{ transform: `translate(${was.x - item.x}px, ${was.y - item.y}px)` }, { transform: "none" }], { delay: item.moveAt ?? at, duration: travel, easing: EASE, fill: "backwards" }));
     } else if (item.at !== undefined && item.enter === "pop") {
       /* The same item changed state at `at` (a count, a tick): a short pop marks it. */
       running.push(node.animate([{ opacity: 0.2, transform: "scale(0.85)" }, { opacity: 1, transform: "none" }], { delay: at, duration: 200, easing: EASE, fill: "backwards" }));

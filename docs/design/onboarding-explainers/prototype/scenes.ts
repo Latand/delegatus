@@ -19,6 +19,15 @@ const arrow = (id: string, pts: [number, number][], more: Partial<Arrow> = {}): 
 
 /* ───────────────────────── Variant 1: the map ───────────────────────── */
 
+/** Column centres of a board with weighted columns. */
+const columnsAt = (left: number, width: number, weights: number[]) => {
+  const total = weights.reduce((a, b) => a + b, 0);
+  let run = left;
+  return weights.map((w) => { const size = (width * w) / total; const centre = run + size / 2; run += size; return { centre, size, right: run }; });
+};
+/* The narrow board gives the Waiting column less room, so the card's longest word keeps its padding (uk). */
+const NARROW_WEIGHTS = [1.06, 1.06, 0.82, 1.06];
+
 function mapA(n: number, { L, layout, W }: Ctx): Scene {
   const wide = layout === "wide";
   const s = wide ? W / 646 : 1;
@@ -33,63 +42,81 @@ function mapA(n: number, { L, layout, W }: Ctx): Scene {
     3: ["card", "lane", "builder", "reviewer", "fix", "fixlabel", "link", "pass"],
     4: ["orch", "builder", "needs", "form", "ask", "back"],
     5: ["reviewer", "merge", "auto", "main", "pr1", "pr2", "prtag"],
-    6: ["you", "orch", "deploybubble", "deployer", "server", "ship1", "ship2"],
+    6: ["you", "orch", "msg", "deploybubble", "handoff", "deployer", "server", "ship"],
     7: [],
   }[n]);
   const quiet = (id: string) => !last && !focus.has(id);
   const add = (item: Item) => items.push({ ...item, quiet: item.until === undefined ? quiet(item.id) : false });
   const line = (a: Arrow) => arrows.push({ ...a, quiet: a.until === undefined ? quiet(a.id) : false, tone: a.tone ?? (quiet(a.id) ? "muted" : "accent") });
 
-  /* Geometry. */
+  /* Geometry. Wide: the board top right, the lane under it, a corridor between them for the deploy hand-off.
+     Narrow: You, the orchestrator and (from A6) the deployer and the server in the top row, so the request
+     runs along one line; Needs you and Reports under them; the board; the lane in one row. */
   const g = wide ? {
     you: pt(34, 40), orch: pt(150, 40),
-    needs: pt(8, 96), reports: pt(8, 122), reportLines: [146, 162, 178], formAt: pt(8, 142), formW: 172,
-    boardL: 246, boardT: 4, boardW: W - 254, boardH: 80,
-    lane: { l: 190, t: 110, w: W - 196, h: 74 }, rowA: 140,
-    builder: X(236), reviewer: X(314), merge: X(396), main: X(470), deployer: X(548), server: X(616), rowB: 140,
+    needs: pt(8, 96), reports: pt(8, 122), reportLines: [146, 162, 178], reportX: 12, formAt: pt(8, 142), formW: 172,
+    boardL: 246, boardT: 4, boardW: W - 254, boardH: 82, weights: [1, 1, 1, 1],
+    lane: { l: 190, t: 119, w: W - 196, h: 65 }, rowA: 149,
+    builder: X(236), reviewer: X(314), merge: X(396), main: X(470),
+    deployer: pt(X(548), 149), server: pt(X(616), 149),
   } : {
-    you: pt(30, 44), orch: pt(128, 44),
-    needs: pt(204, 38), reports: pt(204, 66), reportLines: [90, 105, 120], formAt: pt(170, 107), formW: 156,
-    boardL: 8, boardT: 146, boardW: 318, boardH: 80,
-    lane: { l: 8, t: 236, w: 318, h: 132 }, rowA: 280,
-    builder: 48, reviewer: 128, merge: 236, main: 48, deployer: 160, server: 270, rowB: 334,
+    you: pt(40, 40), orch: pt(140, 40),
+    needs: pt(170, 96), reports: pt(170, 124), reportLines: [148, 164, 180], reportX: 174, formAt: pt(170, 148), formW: 156,
+    boardL: 8, boardT: 196, boardW: 318, boardH: 86, weights: NARROW_WEIGHTS,
+    lane: { l: 8, t: 292, w: 318, h: 86 }, rowA: 338,
+    builder: 48, reviewer: 126, merge: 216, main: 298,
+    deployer: pt(236, 40), server: pt(306, 40),
   };
-  const H = wide ? 190 : 372;
-  const colW = g.boardW / 4;
-  const col = (i: number) => Math.round(g.boardL + colW * (i + 0.5));
-  const cardW = Math.round(colW - 8);
-  const rowB = g.rowB;
+  const H = wide ? 190 : 384;
+  const cols = columnsAt(g.boardL, g.boardW, g.weights);
+  const col = (i: number) => Math.round(cols[i].centre);
+  const cardW = Math.round(cols[0].size - (wide ? 10 : 6));
+  const doneW = Math.round(cols[3].size - (wide ? 10 : 6));
+  const rowA = g.rowA;
   const mainX = g.main;
+  const boardBottom = g.boardT + g.boardH;
+  const colLine = Math.round(cols[0].right);
 
-  /* A1 — you ask. The first slide draws its two actors in the middle of the stage; from A2 they glide to
-     their corner of the map as the board arrives. */
+  /* The standing paths, shared by the arrows and the tokens that travel them. */
+  const msgPts = wide ? [pt(52, 34), pt(132, 34)] : [pt(58, 36), pt(122, 36)];
+  const askPts = wide
+    ? [pt(222, rowA - 4), pt(208, rowA - 4), pt(208, 52), pt(167, 52)]
+    : [pt(g.builder, rowA - 16), pt(g.builder, boardBottom + 5), pt(colLine, boardBottom + 5), pt(colLine, 48), pt(125, 48)];
+  const handoffPts = wide
+    ? [pt(167, 42), pt(226, 42), pt(226, boardBottom + 8), pt(g.deployer[0], boardBottom + 8), pt(g.deployer[0], g.deployer[1] - 17)]
+    : [pt(158, 36), pt(g.deployer[0] - 18, 36)];
+  const back = <T,>(pts: T[]) => [...pts].reverse();
+
+  /* A1 — you ask. The first slide draws its two actors in the middle of the stage, the orchestrator asleep until
+     the message reaches it; from A2 they glide to their corner of the map as the board arrives. */
   const centre = n === 1;
-  const youAt = centre ? (wide ? pt(X(213), 112) : pt(80, 176)) : g.you;
-  const orchAt = centre ? (wide ? pt(X(433), 112) : pt(254, 176)) : g.orch;
-  const bubbleAt = wide ? pt(X(323), 76) : pt(167, 140);
-  add({ id: "you", kind: "actor", role: "you", size: 28, x: youAt[0], y: youAt[1], label: L.w("you") });
-  add({ id: "orch", kind: "actor", role: "orchestrator", size: 28, x: orchAt[0], y: orchAt[1], label: L.role("orchestrator"), ring: n === 1, ...(n === 1 ? { at: 1500, enter: "pop" as const } : {}) });
+  const youAt = centre ? (wide ? pt(X(213), 112) : pt(80, 192)) : g.you;
+  const orchAt = centre ? (wide ? pt(X(433), 112) : pt(254, 192)) : g.orch;
+  const bubbleAt = wide ? pt(X(323), 76) : pt(167, 156);
+  const glide = n === 2 ? { at: 250 } : {};
+  add({ id: "you", kind: "actor", role: "you", size: 28, x: youAt[0], y: youAt[1], label: L.w("you"), ...(n === 1 ? { enter: "none" as const } : glide) });
+  add({ id: "orch", kind: "actor", role: "orchestrator", size: 28, x: orchAt[0], y: orchAt[1], label: L.role("orchestrator"), ring: n === 1, ...(n === 1 ? { at: 1500, moveAt: 0, enter: "none" as const } : glide) });
   if (n === 1) {
-    add({ id: "sleep", kind: "label", text: "z", tone: "muted", strong: true, x: orchAt[0] + 16, y: orchAt[1] - 16, until: 1400 });
+    add({ id: "orchsleep", kind: "actor", role: "orchestrator", size: 28, asleep: true, x: orchAt[0], y: orchAt[1], label: L.role("orchestrator"), enter: "none", at: 0, until: 1500 });
     add({ id: "bubble", kind: "bubble", text: L.w("request"), x: bubbleAt[0], y: bubbleAt[1], from: [youAt[0] + 60, youAt[1] - 30], at: 200, travel: 800 });
     line(arrow("msg1", [pt(youAt[0] + 18, youAt[1] - 4), pt(orchAt[0] - 20, orchAt[1] - 4)], { at: 700 }));
   } else {
-    line(arrow("msg", wide ? [pt(52, 34), pt(132, 34)] : [pt(48, 38), pt(110, 38)], { at: n === 2 ? 600 : 0 }));
+    line(arrow("msg", msgPts, { at: n === 2 ? 900 : 0 }));
   }
 
-  /* A2 — a task on the board. */
+  /* A2 — a task on the board. The request bubble folds before the actors glide, so it never covers a label. */
   if (n >= 2) {
-    add({ id: "board", kind: "board", w: g.boardW, h: g.boardH, columns: [L.column("inbox"), L.column("assigned"), L.column("blocked"), L.column("done")], x: g.boardL + g.boardW / 2, y: g.boardT + g.boardH / 2 });
-    line(arrow("task", wide ? [pt(168, 30), pt(244, 30)] : [pt(128, 78), pt(128, 144)], { at: n === 2 ? 700 : 0 }));
+    add({ id: "board", kind: "board", w: g.boardW, h: g.boardH, weights: wide ? undefined : g.weights, columns: [L.column("inbox"), L.column("assigned"), L.column("blocked"), L.column("done")], x: g.boardL + g.boardW / 2, y: g.boardT + g.boardH / 2, ...(n === 2 ? { at: 600 } : {}) });
+    line(arrow("task", wide ? [pt(168, 30), pt(244, 30)] : [pt(140, 76), pt(140, g.boardT - 2)], { at: n === 2 ? 900 : 0 }));
     const column = n >= 7 ? 3 : n >= 3 ? 1 : 0;
     add({
-      id: "card", kind: "card", text: L.w("card"), w: cardW, x: col(column), y: g.boardT + (n >= 7 && !wide ? 49 : 54), compact: !wide,
+      id: "card", kind: "card", text: L.w("card"), w: n >= 7 ? doneW : cardW, x: col(column), y: g.boardT + (n >= 7 ? (wide ? 48 : 49) : 54), compact: !wide,
       ...(n === 7 ? { done: true, tag: "#12" } : {}),
-      ...(n === 2 ? { from: [g.orch[0], g.orch[1]] as [number, number], at: 800, travel: 600 } : {}),
+      ...(n === 2 ? (wide ? { from: [g.orch[0], g.orch[1]] as [number, number], at: 1200, travel: 600 } : { at: 1300, enter: "rise" as const }) : {}),
       ...(n === 3 ? { at: 0, travel: 500 } : {}),
       ...(n === 7 ? { at: 0, travel: 500 } : {}),
     });
-    if (n === 2) add({ id: "fold", kind: "bubble", text: L.w("request"), x: bubbleAt[0], y: bubbleAt[1], until: 350 });
+    if (n === 2) add({ id: "fold", kind: "bubble", text: L.w("request"), x: bubbleAt[0], y: bubbleAt[1], until: 120 });
   }
 
   /* A3 — build, review, fix. */
@@ -97,80 +124,88 @@ function mapA(n: number, { L, layout, W }: Ctx): Scene {
     const lane = g.lane;
     add({ id: "lane", kind: "lanebox", w: lane.w, h: lane.h, x: lane.l + lane.w / 2, y: lane.t + lane.h / 2, at: n === 3 ? 200 : 0 });
     const linkX = col(n >= 7 ? 3 : 1);
-    line(arrow(n >= 7 ? "link7" : "link", [pt(linkX, g.boardT + g.boardH + 1), pt(linkX, lane.t - 1)], { dashed: true, head: false, at: n === 3 ? 300 : n === 7 ? 500 : 0 }));
-    add({ id: "builder", kind: "actor", role: "builder", size: 28, x: g.builder, y: g.rowA, label: L.role("builder"), at: n === 3 ? 300 : 0 });
-    add({ id: "reviewer", kind: "actor", role: "reviewer", size: 28, x: g.reviewer, y: g.rowA, label: L.role("reviewer"), badge: "check", ...(n === 3 ? { at: 1350, enter: "pop" as const } : {}) });
-    const top = g.rowA - 15;
+    line(arrow(n >= 7 ? "link7" : "link", [pt(linkX, boardBottom + 1), pt(linkX, lane.t - 1)], { dashed: true, head: false, at: n === 3 ? 300 : n === 7 ? 500 : 0 }));
+    add({ id: "builder", kind: "actor", role: "builder", size: 28, x: g.builder, y: rowA, label: L.role("builder"), at: n === 3 ? 300 : 0 });
+    add({ id: "reviewer", kind: "actor", role: "reviewer", size: 28, x: g.reviewer, y: rowA, label: L.role("reviewer"), badge: "check", ...(n === 3 ? { at: 1350, enter: "pop" as const } : {}) });
+    const top = rowA - 15;
     line(arrow("fix", [pt(g.reviewer - 10, top), pt(g.builder + 10, top)], { bend: wide ? 18 : 10, tone: "warning", at: n === 3 ? 900 : 0 }));
-    add({ id: "fixlabel", kind: "label", text: L.w("fix"), tone: "warning", strong: true, x: Math.round((g.builder + g.reviewer) / 2), y: wide ? 100 : 248, at: n === 3 ? 900 : 0 });
-    line(arrow("pass", [pt(g.builder + 17, g.rowA + 4), pt(g.reviewer - 17, g.rowA + 4)], { at: n === 3 ? 500 : 0 }));
+    add({ id: "fixlabel", kind: "label", text: L.w("fix"), tone: "warning", strong: true, x: Math.round((g.builder + g.reviewer) / 2), y: wide ? rowA - 40 : lane.t + 14, at: n === 3 ? 900 : 0 });
+    line(arrow("pass", [pt(g.builder + 17, rowA + 4), pt(g.reviewer - 17, rowA + 4)], { at: n === 3 ? 500 : 0 }));
     if (n === 3) {
-      add({ id: "oldreviewer", kind: "actor", role: "reviewer", size: 28, x: g.reviewer, y: g.rowA, badge: "cross", at: 300, until: 1250 });
-      add({ id: "sheet1", kind: "mark", icon: "report", tone: "accent", x: g.reviewer, y: g.rowA - 22, from: [g.builder, g.rowA - 22], at: 500, travel: 450, until: 950 });
-      add({ id: "sheet2", kind: "mark", icon: "report", tone: "warning", x: g.builder, y: g.rowA - 22, from: [g.reviewer, g.rowA - 22], via: [(g.builder + g.reviewer) / 2, g.rowA - 36], at: 950, travel: 450, until: 1400 });
-      add({ id: "sheet3", kind: "mark", icon: "report", tone: "success", x: g.reviewer, y: g.rowA - 22, from: [g.builder, g.rowA - 22], at: 1450, travel: 450, until: 1950 });
+      add({ id: "oldreviewer", kind: "actor", role: "reviewer", size: 28, x: g.reviewer, y: rowA, badge: "cross", at: 300, until: 1250 });
+      add({ id: "sheet1", kind: "mark", icon: "report", tone: "accent", x: g.reviewer, y: rowA - 22, from: [g.builder, rowA - 22], at: 500, travel: 450, until: 950 });
+      add({ id: "sheet2", kind: "mark", icon: "report", tone: "warning", x: g.builder, y: rowA - 22, from: [g.reviewer, rowA - 22], via: [(g.builder + g.reviewer) / 2, rowA - 30], at: 950, travel: 450, until: 1400 });
+      add({ id: "sheet3", kind: "mark", icon: "report", tone: "success", x: g.reviewer, y: rowA - 22, from: [g.builder, rowA - 22], at: 1450, travel: 450, until: 1950 });
     }
   }
 
-  /* A4 — questions and forms. Agents ask the orchestrator (the standing arrow, on both stages: on the phone it
-     runs along the board's column line, clear of every word); the orchestrator sends you a form; you tap the
-     recommended answer and the form, answered, stays in Needs you with your mark on the choice. The count shows
-     only while the form waits. */
+  /* A4 — questions and forms. Agents ask the orchestrator along the standing arrow, and its answers come back the
+     same way; the orchestrator sends you a form; you tap the recommended answer and the form, answered, stays in
+     Needs you with your mark on the choice. The count shows only while the form waits. */
+  const travelQ = wide ? 550 : 700;
+  const t0 = 3 * travelQ + 300;
   if (n >= 4) {
     add({ id: "needs", kind: "chip", icon: "form", text: L.needsYou, anchor: "left", x: g.needs[0], y: g.needs[1] });
-    line(arrow("back", wide ? [pt(132, 48), pt(66, 48), pt(66, 83)] : [pt(146, 36), pt(200, 36)], { at: n === 4 ? 1500 : 0 }));
-    line(arrow("ask", wide ? [pt(222, g.rowA - 4), pt(208, g.rowA - 4), pt(208, 52), pt(167, 52)] : [pt(48, 265), pt(48, 231), pt(87, 231), pt(87, 52), pt(112, 52)], { at: 0 }));
+    line(arrow("back", wide ? [pt(132, 48), pt(66, 48), pt(66, 83)] : [pt(157, 48), pt(194, 48), pt(194, 84)], { at: n === 4 ? t0 - 400 : 0 }));
+    line(arrow("ask", askPts, { at: 0 }));
   }
   if (n === 4) {
-    const up = [g.builder, g.rowA - 20] as [number, number];
-    const orchIn = [g.orch[0] + 18, g.orch[1] + 8] as [number, number];
+    const end = askPts.at(-1)!;
     const options = [{ text: L.w("yes"), recommended: L.recommended }, { text: L.w("no") }];
     const form = { kind: "form" as const, w: g.formW, title: L.w("question"), anchor: "left" as const, x: g.formAt[0], y: g.formAt[1], options };
     /* The first option's radio, where the tap lands (two title lines over it). */
     const choice = [g.formAt[0] + 14, g.formAt[1] - (wide ? 5 : 6)] as [number, number];
-    add({ id: "q1", kind: "mark", icon: "help", tone: "accent", x: orchIn[0], y: orchIn[1], from: up, at: 0, travel: 500, until: 600 });
-    add({ id: "a1", kind: "mark", icon: "check", tone: "success", x: up[0], y: up[1], from: orchIn, at: 600, travel: 450, until: 1100 });
-    add({ id: "q2", kind: "mark", icon: "help", tone: "warning", x: orchIn[0], y: orchIn[1], from: up, at: 1050, travel: 450, until: 1600 });
+    const travel = travelQ;
+    add({ id: "q1", kind: "mark", icon: "help", tone: "accent", x: end[0], y: end[1], path: askPts, at: 0, travel, until: travel + 80 });
+    add({ id: "a1", kind: "mark", icon: "check", tone: "success", x: askPts[0][0], y: askPts[0][1], path: back(askPts), at: travel + 100, travel, until: 2 * travel + 180 });
+    add({ id: "q2", kind: "mark", icon: "help", tone: "warning", x: end[0], y: end[1], path: askPts, at: 2 * travel + 200, travel, until: 3 * travel + 280 });
     /* The form rises in place under the tab (the arrow from the orchestrator says where it came from): a flight
        from the orchestrator would cross the tab's words. */
-    add({ id: "formopen", ...form, enter: "rise", at: 1550, until: 2750 });
-    add({ id: "needs1", kind: "chip", icon: "form", text: L.needsYou, count: 1, anchor: "left", x: g.needs[0], y: g.needs[1], at: 2050, enter: "pop", until: 2750 });
-    add({ id: "carddot", kind: "card", text: L.w("card"), w: cardW, dot: true, compact: !wide, x: col(1), y: g.boardT + 54, at: 2050, until: 2750 });
-    add({ id: "tap", kind: "mark", icon: "user", tone: "accent", x: choice[0], y: choice[1], from: [g.you[0], g.you[1]], at: 2150, travel: 550, until: 2800 });
-    add({ id: "form", ...form, picked: 0, signer: "you", at: 2700, enter: "pop" });
-    add({ id: "a2", kind: "mark", icon: "check", tone: "success", x: up[0], y: up[1], from: choice, via: orchIn, at: 2850, travel: 700, until: 3650 });
+    add({ id: "formopen", ...form, enter: "rise", at: t0, until: t0 + 1200 });
+    add({ id: "needs1", kind: "chip", icon: "form", text: L.needsYou, count: 1, anchor: "left", x: g.needs[0], y: g.needs[1], at: t0 + 500, enter: "pop", until: t0 + 1200 });
+    add({ id: "carddot", kind: "card", text: L.w("card"), w: cardW, dot: true, compact: !wide, x: col(1), y: g.boardT + 54, at: t0 + 500, until: t0 + 1200 });
+    add({ id: "tap", kind: "mark", icon: "user", tone: "accent", x: choice[0], y: choice[1], from: [g.you[0], g.you[1]], at: t0 + 600, travel: 550, until: t0 + 1250 });
+    add({ id: "form", ...form, picked: 0, signer: "you", at: t0 + 1150, enter: "pop" });
+    add({ id: "a2", kind: "mark", icon: "check", tone: "success", x: askPts[0][0], y: askPts[0][1], path: back(askPts), at: t0 + 1350, travel, until: t0 + 1350 + travel + 80 });
   }
 
-  /* A5 — the merge. The switch carries its product label, and shows on this slide only: from A6 on the deployer
-     stands where its label was. */
+  /* A5 — the merge. The switch carries its product label, and shows on this slide only. #12 travels into main and
+     stands over it; the next one, merged by itself, slides under that tag into the branch. */
+  const prAt = pt(mainX - 8, rowA - 28);
   if (n >= 5) {
-    add({ id: "merge", kind: "button", text: L.w("merge"), pressed: true, x: g.merge, y: g.rowA });
-    add({ id: "main", kind: "node", icon: "branch", text: "main", mono: true, x: mainX, y: rowB, badge: "check", at: n === 5 ? 1200 : 0 });
-    if (n <= 6) add({ id: "prtag", kind: "label", text: "#12", mono: true, strong: true, tone: "accent", ...(wide ? { x: mainX - 12, y: rowB - 22 } : { x: 170, y: g.rowA - 14 }), at: n === 5 ? 1200 : 0 });
+    add({ id: "merge", kind: "button", text: L.w("merge"), pressed: true, x: g.merge, y: rowA });
+    add({ id: "main", kind: "node", icon: "branch", text: "main", mono: true, x: mainX, y: rowA, badge: "check", at: n === 5 ? 1200 : 0 });
+    if (n <= 6) add({ id: "prtag", kind: "label", text: "#12", mono: true, strong: true, tone: "accent", x: prAt[0], y: prAt[1], at: n === 5 ? 1200 : 0, enter: "none" });
     const mergeL = g.merge - 40, mergeR = g.merge + 40;
-    line(arrow("pr1", [pt(g.reviewer + 17, g.rowA), pt(mergeL - 2, g.rowA)], { at: 0 }));
-    line(arrow("pr2", wide ? [pt(mergeR + 2, g.rowA), pt(mainX - 16, rowB)] : [pt(g.merge, g.rowA + 13), pt(g.merge, 314), pt(mainX, 314), pt(mainX, rowB - 16)], { at: n === 5 ? 700 : 0 }));
+    line(arrow("pr1", [pt(g.reviewer + 17, rowA), pt(mergeL - 2, rowA)], { at: 0 }));
+    line(arrow("pr2", [pt(mergeR + 2, rowA), pt(mainX - 16, rowA)], { at: n === 5 ? 700 : 0 }));
     if (n === 5) {
-      const auto = { kind: "switch" as const, label: L.t("projectSettings.mergeOnReview" as never), anchor: "left" as const, ...(wide ? { x: X(400), y: 97 } : { x: 96, y: 340, labelW: 150 }) };
+      const auto = { kind: "switch" as const, label: L.t("projectSettings.mergeOnReview" as never), anchor: "left" as const, ...(wide ? { x: X(400), y: rowA - 43 } : { x: 170, y: 152, labelW: 112 }) };
       add({ id: "auto", ...auto, on: true, at: 1600, enter: "pop" });
-      add({ id: "autooff", ...auto, on: false, until: 1600 });
-      add({ id: "mergeoff", kind: "button", text: L.w("merge"), x: g.merge, y: g.rowA, until: 600 });
-      add({ id: "pr", kind: "label", text: "#12", mono: true, strong: true, tone: "accent", x: mergeL - 4, y: g.rowA - 16, from: [g.reviewer, g.rowA - 16], at: 0, travel: 400, until: 650 });
-      add({ id: "prmerged", kind: "label", text: "#12", mono: true, strong: true, tone: "accent", x: mainX, y: rowB - 22, from: [mergeR, g.rowA - 16], at: 650, travel: 550, until: 1200 });
-      add({ id: "pr13", kind: "label", text: "#13", mono: true, strong: true, tone: "success", x: mainX, y: rowB - 22, from: [g.reviewer, g.rowA - 16], via: [g.merge, g.rowA - 16], at: 1750, travel: 900, until: 2700 });
+      add({ id: "autooff", ...auto, on: false, at: 0, enter: "none", until: 1600 });
+      add({ id: "mergeoff", kind: "button", text: L.w("merge"), x: g.merge, y: rowA, until: 600 });
+      const over = rowA - 24;
+      add({ id: "pr", kind: "label", text: "#12", mono: true, strong: true, tone: "accent", x: mergeL - 6, y: over, from: [g.reviewer + 20, over], at: 0, travel: 400, until: 650 });
+      add({ id: "prmerged", kind: "label", text: "#12", mono: true, strong: true, tone: "accent", x: prAt[0], y: prAt[1], from: [mergeL - 6, over], via: [g.merge, over - 4], at: 650, travel: 550, until: 1200 });
+      /* The next pull request, merged by itself: a merge mark, so no word ever crosses the standing #12. */
+      add({ id: "pr13", kind: "mark", icon: "merge", tone: "success", x: mainX, y: rowA, path: [pt(g.reviewer + 20, over), pt(g.merge, over - 4), pt(mainX, rowA)], at: 1750, travel: 900, until: 2650 });
     }
   }
 
-  /* A6 — the deploy. */
+  /* A6 — the deploy. You ask; the request runs You → orchestrator → deployer along drawn paths; only then the
+     deployer releases main to the server. Nothing joins main to the deployer: a merge alone deploys nothing. */
   if (n >= 6) {
-    add({ id: "deployer", kind: "actor", role: "deployer", size: 28, x: g.deployer, y: rowB, label: L.role("deployer"), at: n === 6 ? 400 : 0 });
-    add({ id: "server", kind: "node", icon: "server", text: L.w("server"), x: g.server, y: rowB, badge: "check", ...(n === 6 ? { at: 1500 } : {}) });
-    line(arrow("ship1", [pt(mainX + 16, rowB), pt(g.deployer - 17, rowB)], { at: n === 6 ? 700 : 0 }));
-    line(arrow("ship2", [pt(g.deployer + 17, rowB), pt(g.server - 16, rowB)], { at: n === 6 ? 1000 : 0 }));
+    add({ id: "deployer", kind: "actor", role: "deployer", size: 28, x: g.deployer[0], y: g.deployer[1], label: L.role("deployer"), at: n === 6 ? 700 : 0 });
+    add({ id: "server", kind: "node", icon: "server", text: L.w("server"), x: g.server[0], y: g.server[1], badge: "check", ...(n === 6 ? { at: 2300 } : {}) });
+    line(arrow("handoff", handoffPts, { at: n === 6 ? 700 : 0 }));
+    line(arrow("ship", [pt(g.deployer[0] + 17, g.deployer[1]), pt(g.server[0] - 17, g.server[1])], { at: n === 6 ? 1800 : 0 }));
     if (n === 6) {
-      add({ id: "deploybubble", kind: "bubble", text: L.w("deploy"), x: wide ? 82 : 80, y: 15, from: [g.you[0] + 30, g.you[1] - 10], at: 0, travel: 500 });
-      add({ id: "handoff", kind: "mark", icon: "message", tone: "accent", x: g.deployer, y: rowB - 22, from: [g.orch[0] + 18, g.orch[1]], at: 500, travel: 500, until: 1000 });
-      add({ id: "package", kind: "mark", icon: "package", tone: "accent", x: g.server, y: rowB - 22, from: [mainX, rowB - 22], via: [g.deployer, rowB - 22], at: 900, travel: 600, until: 1550 });
+      add({ id: "deploybubble", kind: "bubble", text: L.w("deploy"), x: wide ? 82 : 90, y: wide ? 15 : 13, at: 0, enter: "rise" });
+      add({ id: "ask1", kind: "mark", icon: "message", tone: "accent", x: msgPts[1][0], y: msgPts[1][1], path: msgPts, at: 200, travel: 450, until: 700 });
+      add({ id: "ask2", kind: "mark", icon: "message", tone: "accent", x: handoffPts.at(-1)![0], y: handoffPts.at(-1)![1], path: handoffPts, at: 750, travel: wide ? 900 : 450, until: wide ? 1700 : 1250 });
+      add({ id: "package", kind: "mark", icon: "package", tone: "accent", x: g.server[0], y: g.server[1] - 22,
+        ...(wide ? { path: [pt(mainX, rowA - 22), pt(g.deployer[0], rowA - 22), pt(g.server[0], rowA - 22)] } : { from: [g.deployer[0], g.deployer[1] - 22] as [number, number] }),
+        at: 1750, travel: 550, until: 2350 });
     }
   }
 
@@ -178,16 +213,18 @@ function mapA(n: number, { L, layout, W }: Ctx): Scene {
   if (n >= 7) {
     add({ id: "reports", kind: "chip", icon: "report", text: L.reports, anchor: "left", x: g.reports[0], y: g.reports[1], at: 300 });
     (["report.1", "report.2", "report.3"] as const).forEach((key, i) =>
-      add({ id: `line${i}`, kind: "label", text: L.w(key), icon: i === 0 ? "task" : i === 1 ? "merge" : "server", anchor: "left", x: g.reports[0] + 4, y: g.reportLines[i], at: 600 + i * 300 }));
+      add({ id: `line${i}`, kind: "label", text: L.w(key), icon: i === 0 ? "task" : i === 1 ? "merge" : "server", anchor: "left", x: g.reportX, y: g.reportLines[i], at: 600 + i * 300 }));
   }
   return { items, arrows, h: H };
 }
 
 /*
- * Show B on the map. The form is the token. atlas, the orchestrator that asks, stands nearest the person's side,
- * so its form travels a short, clear path: atlas → Needs you (B1), Legatus → the form and the answer → atlas (B3).
- * The clock runs forward through the show: 22:00 → 02:40 in B1, 03:12 when Legatus answers, 08:00 when you wake,
- * 09:30 in B5. The card names its project, so it needs no line back to atlas.
+ * Show B on the map. The form is the token. atlas, the orchestrator that asks, stands nearest the person's side.
+ * Needs you keeps one count per form drawn under it: the form only you can answer waits there from B3 to the end.
+ * Legatus's answers become rows in its log, each introduced by the form it answered: atlas's at 03:12 (B3), notes's
+ * at 05:40 (B4). In B5 a form you answer first stays, signed by you, with Legatus's reach to it stopped by a bar.
+ * The clock runs forward: 22:00 → 02:40 (B1), 03:12 (B3), 05:40 → 08:00 (B4), 09:30 (B5). The drawn switch is small
+ * and stands beside Legatus with a state word, so it is never taken for the product's switch over the show.
  */
 function mapB(n: number, { L, layout, W }: Ctx): Scene {
   const wide = layout === "wide";
@@ -196,58 +233,65 @@ function mapB(n: number, { L, layout, W }: Ctx): Scene {
   const items: Item[] = [];
   const arrows: Arrow[] = [];
   const focus = new Set<string>({
-    1: ["you", "clock", "needs", "formwait", "card", "lanebar", "o-atlas", "sent"],
-    2: ["legatus", "switch", "frame", "o-harbor", "o-notes", "o-atlas", "reach-harbor", "reach-notes", "reach-atlas"],
-    3: ["switch", "legatus", "needs", "form1", "form2", "card", "lanebar", "o-atlas", "pick", "answered"],
-    4: ["log", "row1", "row2", "you", "clock"],
-    5: ["you", "clock", "needs", "row1", "switch", "legatus", "log"],
+    1: ["you", "clock1", "needs", "formwait", "card", "lanebar", "o-atlas", "sent"],
+    2: ["legatus", "switch-off", "frame", "o-harbor", "o-notes", "o-atlas", "reach-harbor", "reach-notes", "reach-atlas"],
+    3: ["switch-on", "legatus", "needs", "form1", "form2", "card", "lanebar", "o-atlas", "pick", "answered"],
+    4: ["log", "row1", "row2", "you4", "clock4", "legatus"],
+    5: ["you", "clock", "needs", "yourform", "stopped", "row1", "switch-off", "legatus", "log"],
   }[n]);
   const quiet = (id: string) => !focus.has(id);
   const add = (item: Item) => items.push({ ...item, quiet: item.until === undefined ? quiet(item.id) : false });
   const line = (a: Arrow) => arrows.push({ ...a, quiet: a.until === undefined ? quiet(a.id) : false, tone: a.tone ?? (quiet(a.id) ? "muted" : "accent") });
 
   const g = wide ? {
-    you: pt(34, 44), clock: pt(56, 44), needs: pt(8, 96), needsEnd: pt(150, 96), form1: pt(8, 130), form2: pt(8, 168), formW: 180,
-    log: pt(8, 122), rowX: 8, rows: [148, 172], rowW: 180,
-    legatus: pt(300, 36), switch: pt(322, 36), switchW: undefined as number | undefined,
-    frame: { l: 196, t: 82, w: X(296), h: 100 }, orchY: 136,
+    /* The left column is wide enough for each form's title on one line, so the two slots never meet. */
+    you: pt(34, 44), clock: pt(56, 44), needs: pt(8, 96), slot1: pt(8, 128), slot2: pt(8, 172), formW: 196,
+    log: pt(458, 150), rowX: 458, rows: [176, 200], rowW: 180,
+    legatus: pt(300, 36), switch: pt(322, 36),
+    frame: { l: 234, t: 82, w: X(212), h: 100 }, orchY: 136,
     /* atlas, notes, harbor-docs */
-    orchs: [X(250), X(344), X(438)],
+    orchs: [X(272), X(340), X(408)],
     card: pt(W - 78, 100), cardW: 140, laneY: 128, reachFrom: pt(300, 70),
-    sent: [pt(236, 134), pt(192, 132)] as [number, number][],
-    pick: { pts: [pt(284, 44), pt(192, 120)] as [number, number][], bend: 20 },
+    sent: [pt(X(272) - 16, 134), pt(208, 130)] as [number, number][],
+    pick: { pts: [pt(284, 44), pt(208, 118)] as [number, number][], bend: 20 },
+    /* Legatus's reach to the second slot, between the forms and the install frame: it stops at the form's edge. */
+    reach2: [pt(284, 40), pt(220, 40), pt(220, 172), pt(210, 172)] as [number, number][],
   } : {
-    you: pt(30, 40), clock: pt(52, 40), needs: pt(148, 184), needsEnd: pt(272, 184), form1: pt(148, 228), form2: pt(148, 284), formW: 178,
-    log: pt(8, 254), rowX: 8, rows: [282, 308], rowW: 318,
-    legatus: pt(124, 40), switch: pt(150, 40), switchW: 128 as number | undefined,
+    you: pt(30, 40), clock: pt(52, 40), needs: pt(148, 184), slot1: pt(148, 228), slot2: pt(148, 284), formW: 178,
+    log: pt(8, 330), rowX: 8, rows: [356, 382], rowW: 318,
+    legatus: pt(124, 40), switch: pt(150, 40),
     frame: { l: 8, t: 84, w: 318, h: 76 }, orchY: 112,
     orchs: [272, 167, 62],
     card: pt(60, 198), cardW: 100, laneY: 234, reachFrom: pt(124, 76),
     sent: [pt(286, 112), pt(300, 112), pt(300, 198)] as [number, number][],
     pick: { pts: [pt(124, 78), pt(124, 226), pt(144, 226)] as [number, number][], bend: 0 },
+    reach2: [pt(124, 78), pt(124, 284), pt(140, 284)] as [number, number][],
   };
-  const H = wide ? 190 : 324;
+  const H = wide ? 218 : 400;
   const awake = n >= 4;
   const atlas = g.orchs[0];
   const names = ["atlas", "notes", "harbor-docs"];
   const ids = ["o-atlas", "o-notes", "o-harbor"];
   const reach = ["reach-atlas", "reach-notes", "reach-harbor"];
+  const form = (title: string, more: Partial<Extract<Item, { kind: "form" }>> = {}) =>
+    ({ kind: "form" as const, w: g.formW, title, anchor: "left" as const, options: [{ text: L.w("yes"), recommended: L.recommended }], ...more });
 
   /* B1 — while you are away. */
-  add({ id: "you", kind: "actor", role: "you", size: 28, x: g.you[0], y: g.you[1], label: L.w("you"), grey: !awake, badge: awake ? "sun" : "moon", ...(n === 1 ? { at: 0, enter: "pop" as const } : n === 4 ? { at: 1300, enter: "pop" as const } : {}) });
-  if (n === 4) add({ id: "youmoon", kind: "actor", role: "you", size: 28, x: g.you[0], y: g.you[1], label: L.w("you"), grey: true, badge: "moon", until: 1300 });
+  const wake = 2050;
+  /* An item that changes what it says or shows mid-slide takes a slide's own id, so it enters at that moment
+     instead of standing under the transient that covers it (B4's waking person and clock). */
+  add({ id: n === 4 ? "you4" : "you", kind: "actor", role: "you", size: 28, x: g.you[0], y: g.you[1], label: L.w("you"), grey: !awake, badge: awake ? "sun" : "moon", ...(n === 1 ? { at: 0, enter: "pop" as const } : n === 4 ? { at: wake, enter: "pop" as const } : {}) });
+  if (n === 4) add({ id: "youmoon", kind: "actor", role: "you", size: 28, x: g.you[0], y: g.you[1], label: L.w("you"), grey: true, badge: "moon", at: 0, enter: "none", until: wake });
   const time = ["", "02:40", "02:40", "03:12", "08:00", "09:30"][n];
-  add({ id: "clock", kind: "label", icon: "clock", text: time, mono: true, tone: "secondary", anchor: "left", x: g.clock[0], y: g.clock[1], ...(n === 1 ? { at: 1900 } : n === 4 ? { at: 1300 } : {}) });
+  add({ id: n === 1 ? "clock1" : n === 4 ? "clock4" : "clock", kind: "label", icon: "clock", text: time, mono: true, tone: "secondary", anchor: "left", x: g.clock[0], y: g.clock[1], ...(n === 1 ? { at: 1900 } : n === 4 ? { at: wake } : {}) });
   const clockWas = (id: string, text: string, at: number, until: number) =>
-    add({ id, kind: "label", icon: "clock", text, mono: true, tone: "secondary", anchor: "left", x: g.clock[0], y: g.clock[1], at, until });
+    add({ id, kind: "label", icon: "clock", text, mono: true, tone: "secondary", anchor: "left", x: g.clock[0], y: g.clock[1], at, until, ...(at === 0 ? { enter: "none" as const } : {}) });
   if (n === 1) { clockWas("c22", "22:00", 0, 900); clockWas("c23", "23:30", 950, 1400); clockWas("c01", "01:00", 1450, 1850); }
-  if (n === 4) clockWas("c03", "03:12", 0, 1300);
-  /* Needs you: one form waits all night; after B3 the one only you can answer still does. */
-  add({ id: "needs", kind: "chip", icon: "form", text: L.needsYou, count: 1, anchor: "left", x: g.needs[0], y: g.needs[1], ...(n === 1 ? { at: 700, enter: "pop" as const } : {}) });
+  if (n === 4) { clockWas("c03", "03:12", 0, 650); clockWas("c05", "05:40", 700, wake); }
+  /* Needs you: one count per form under it. */
+  add({ id: "needs", kind: "chip", icon: "form", text: L.needsYou, count: 1, anchor: "left", x: g.needs[0], y: g.needs[1], ...(n === 1 ? { at: 700, enter: "pop" as const } : n === 5 ? { at: 1300, enter: "pop" as const } : {}) });
   if (n <= 2) {
-    add({ id: "formwait", kind: "form", w: g.formW, title: L.w("question"), anchor: "left", x: g.form1[0], y: g.form1[1],
-      options: [{ text: L.w("yes"), recommended: L.recommended }],
-      ...(n === 1 ? { from: [atlas, g.orchY] as [number, number], at: 300, travel: 500 } : {}) });
+    add({ id: "formwait", ...form(L.w("question")), x: g.slot1[0], y: g.slot1[1], ...(n === 1 ? { at: 600, enter: "rise" as const } : {}) });
     line(arrow("sent", g.sent, { at: n === 1 ? 200 : 0 }));
   }
   add({ id: "card", kind: "card", text: L.w("card"), tag: "atlas", w: g.cardW, dot: n <= 2, x: g.card[0], y: g.card[1], ...(n === 1 ? { at: 900, enter: "pop" as const } : {}) });
@@ -261,50 +305,63 @@ function mapB(n: number, { L, layout, W }: Ctx): Scene {
     const off = n === 2 || n === 5;
     add({ id: "legatus", kind: "actor", role: "legatus", size: 28, x: g.legatus[0], y: g.legatus[1], label: L.role("legatus"), grey: off, ...(n === 2 ? { at: 0 } : n === 5 ? { at: 2300, enter: "pop" as const } : {}) });
     if (n === 5) add({ id: "legatuson", kind: "actor", role: "legatus", size: 28, x: g.legatus[0], y: g.legatus[1], label: L.role("legatus"), until: 2300 });
-    const sw = { kind: "switch" as const, label: L.legatusSwitch, labelW: g.switchW, anchor: "left" as const, x: g.switch[0], y: g.switch[1] };
-    add({ id: "switch", ...sw, on: !off, ...(n === 2 ? { at: 900, enter: "pop" as const } : n === 3 ? { at: 200, enter: "pop" as const } : n === 5 ? { at: 2300, enter: "pop" as const } : {}) });
-    if (n === 3) add({ id: "switchoff", ...sw, on: false, until: 200 });
-    if (n === 5) add({ id: "switchon", ...sw, on: true, until: 2300 });
+    /* One id per state: the new state enters as the old one leaves, so their words never stand together. */
+    const sw = (on: boolean) => ({ id: on ? "switch-on" : "switch-off", kind: "switch" as const, mini: true, on, label: L.w(on ? "on" : "off"), anchor: "left" as const, x: g.switch[0], y: g.switch[1] });
+    add({ ...sw(!off), ...(n === 2 ? { at: 900, enter: "pop" as const } : n === 3 ? { at: 200, enter: "pop" as const } : n === 5 ? { at: 2300, enter: "pop" as const } : {}) });
+    if (n === 3) add({ ...sw(false), at: 0, enter: "none", until: 200 });
+    if (n === 5) add({ ...sw(true), at: 0, enter: "none", until: 2300 });
     if (n <= 4) g.orchs.forEach((x, i) => line(arrow(reach[i], [g.reachFrom, pt(x, g.orchY - 15)], { dashed: true, head: false, at: n === 2 ? 400 + i * 100 : 0, tone: "muted" })));
     if (n === 5) g.orchs.forEach((x, i) => line(arrow(`reachoff-${i}`, [g.reachFrom, pt(x, g.orchY - 15)], { dashed: true, head: false, tone: "muted", until: 2400 })));
   }
 
   /* B3 — switched on, it answers: Legatus → the waiting form (the recommended option ticked) → the answer to
-     atlas, whose lane runs again. The form only you can answer stays. */
+     atlas, whose lane runs again. The form only you can answer arrives and stays. */
   if (n === 3) {
-    const question = { kind: "form" as const, w: g.formW, title: L.w("question"), anchor: "left" as const, x: g.form1[0], y: g.form1[1], options: [{ text: L.w("yes"), recommended: L.recommended }] };
+    const question = { ...form(L.w("question")), x: g.slot1[0], y: g.slot1[1] };
     add({ id: "form1open", ...question, until: 1800 });
     add({ id: "form1", ...question, picked: 0, signer: "legatus", at: 1800, enter: "pop" });
-    add({ id: "form2", kind: "form", w: g.formW, title: L.w("review"), locked: L.w("onlyYou"), anchor: "left", x: g.form2[0], y: g.form2[1], from: [g.orchs[1], g.orchY], at: 300, travel: 500 });
     add({ id: "needs2", kind: "chip", icon: "form", text: L.needsYou, count: 2, anchor: "left", x: g.needs[0], y: g.needs[1], at: 800, enter: "pop", until: 1800 });
     line(arrow("pick", g.pick.pts, { bend: g.pick.bend || undefined, at: 1100 }));
     line(arrow("answered", [...g.sent].reverse(), { tone: "success", at: 1900 }));
-    const mid = [g.form1[0] + 14, g.form1[1] + 6] as [number, number];
+    const mid = [g.slot1[0] + 14, g.slot1[1] + 6] as [number, number];
     add({ id: "tick", kind: "mark", icon: "check", tone: "success", x: mid[0], y: mid[1], from: [g.legatus[0], g.legatus[1]], at: 1300, travel: 500, until: 1850 });
     add({ id: "answer", kind: "mark", icon: "check", tone: "success", x: atlas, y: g.orchY - 20, from: mid, at: 1900, travel: 500, until: 2450 });
   }
-
-  /* B4 — every answer is logged, with its time, project and choice. */
-  if (n >= 4) {
-    add({ id: "log", kind: "chip", icon: "log", text: L.w("log"), anchor: "left", x: g.log[0], y: g.log[1], at: n === 4 ? 0 : undefined });
-    const row = { kind: "row" as const, w: g.rowW, anchor: "left" as const, x: g.rowX };
-    add({ id: "row1", ...row, time: "03:12", project: "atlas", signerRole: n === 5 ? "you" : "legatus", choice: n === 5 ? L.w("no") : L.w("yes"), change: n === 5 ? L.w("change") : undefined, pressed: n === 5,
-      y: g.rows[0], ...(n === 4 ? { at: 500 } : n === 5 ? { at: 1800, enter: "pop" as const } : {}) });
-    add({ id: "row2", ...row, time: "05:40", project: "notes", signerRole: "legatus", choice: L.w("yes"), y: g.rows[1], ...(n === 4 ? { from: [g.orchs[1], g.orchY] as [number, number], at: 900, travel: 500 } : {}) });
-    if (n === 4) add({ id: "fold", kind: "form", w: g.formW, title: L.w("question"), anchor: "left", x: g.rowX, y: g.rows[0], from: [g.form1[0] + g.formW / 2 - g.rowX, g.form1[1]], options: [{ text: L.w("yes"), recommended: L.recommended }], picked: 0, signer: "legatus", at: 0, travel: 450, until: 500 });
-    if (n === 5) add({ id: "row1l", ...row, time: "03:12", project: "atlas", signerRole: "legatus", choice: L.w("yes"), change: L.w("change"), y: g.rows[0], until: 1800 });
+  /* The form only you can answer: under the answered one in B3, first under the tab from B4 on. */
+  if (n >= 3) {
+    const at = n >= 4 ? g.slot1 : g.slot2;
+    add({ id: "form2", kind: "form", w: g.formW, title: L.w("review"), locked: L.w("onlyYou"), anchor: "left", x: at[0], y: at[1], ...(n === 3 ? { at: 500, enter: "rise" as const } : n === 4 ? { at: 400 } : {}) });
   }
 
-  /* B5 — your word is final. First a new form from notes, which you answer before Legatus would (its reach to
-     the form fades); then you change Legatus's answer; then you switch Legatus off. The new form travels to the
-     end of the Needs you chip as a mark, clear of every word. */
+  /* B4 — every answer is logged, with its time, project and choice. atlas's answered form leaves Needs you and
+     its row rises in the log; at 05:40 a form from notes arrives, Legatus answers it, and it becomes the second row. */
+  if (n >= 4) {
+    add({ id: "log", kind: "chip", icon: "log", text: L.w("log"), anchor: "left", x: g.log[0], y: g.log[1], ...(n === 4 ? { at: 200 } : {}) });
+    const row = { kind: "row" as const, w: g.rowW, anchor: "left" as const, x: g.rowX };
+    add({ id: "row1", ...row, time: "03:12", project: "atlas", signerRole: n === 5 ? "you" : "legatus", choice: n === 5 ? L.w("no") : L.w("yes"), change: n === 5 ? L.w("change") : undefined, pressed: n === 5,
+      y: g.rows[0], ...(n === 4 ? { at: 400, enter: "rise" as const } : n === 5 ? { at: 1800, enter: "pop" as const } : {}) });
+    add({ id: "row2", ...row, time: "05:40", project: "notes", signerRole: "legatus", choice: L.w("yes"), y: g.rows[1], ...(n === 4 ? { at: 1800, enter: "rise" as const } : {}) });
+    if (n === 5) add({ id: "row1l", ...row, time: "03:12", project: "atlas", signerRole: "legatus", choice: L.w("yes"), change: L.w("change"), y: g.rows[0], until: 1800 });
+  }
+  if (n === 4) {
+    add({ id: "form1was", ...form(L.w("question"), { picked: 0, signer: "legatus" }), x: g.slot1[0], y: g.slot1[1], until: 250 });
+    const notes = { ...form(L.w("question3")), x: g.slot2[0], y: g.slot2[1] };
+    add({ id: "notesform", ...notes, at: 750, enter: "rise", until: 1350 });
+    add({ id: "notesanswered", ...notes, picked: 0, signer: "legatus", at: 1350, until: 1750 });
+    add({ id: "needs2", kind: "chip", icon: "form", text: L.needsYou, count: 2, anchor: "left", x: g.needs[0], y: g.needs[1], at: 750, enter: "pop", until: 1750 });
+    add({ id: "tick2", kind: "mark", icon: "check", tone: "success", x: g.reach2.at(-1)![0], y: g.reach2.at(-1)![1], path: g.reach2, at: 900, travel: 450, until: 1400 });
+  }
+
+  /* B5 — your word is final. First a new form, which you answer before Legatus would: Legatus's reach to it stops
+     at a bar and stays so; then you change Legatus's answer; then you switch Legatus off. */
   if (n === 5) {
-    const notes = [g.orchs[1], g.orchY - 14] as [number, number];
-    add({ id: "newform", kind: "mark", icon: "form", tone: "accent", x: g.needsEnd[0] + 14, y: g.needsEnd[1], from: notes, at: 0, travel: 500, until: 1300 });
-    add({ id: "needs2", kind: "chip", icon: "form", text: L.needsYou, count: 2, anchor: "left", x: g.needs[0], y: g.needs[1], at: 500, enter: "pop", until: 1250 });
-    line(arrow("toform", [g.reachFrom, pt(g.needsEnd[0] + 14, g.needsEnd[1] - 12)], { dashed: true, head: false, tone: "muted", at: 200, until: 800 }));
-    add({ id: "tapB", kind: "mark", icon: "user", tone: "accent", x: g.needsEnd[0] + 14, y: g.needsEnd[1], from: [g.you[0], g.you[1]], at: 700, travel: 450, until: 1250 });
-    add({ id: "yours", kind: "mark", icon: "check", tone: "success", x: notes[0], y: notes[1], from: [g.needsEnd[0] + 14, g.needsEnd[1]], at: 1200, travel: 450, until: 1700 });
+    const yours = { ...form(L.w("question2")), x: g.slot2[0], y: g.slot2[1] };
+    add({ id: "yourform", ...yours, picked: 0, signer: "you", at: 1100, enter: "pop" });
+    add({ id: "yourformopen", ...yours, at: 0, enter: "rise", until: 1100 });
+    add({ id: "needs2", kind: "chip", icon: "form", text: L.needsYou, count: 2, anchor: "left", x: g.needs[0], y: g.needs[1], at: 150, enter: "pop", until: 1300 });
+    line(arrow("stopped", g.reach2, { dashed: true, stop: true, tone: "muted", at: 400 }));
+    const choice = [g.slot2[0] + 14, g.slot2[1] + 7] as [number, number];
+    add({ id: "tapB", kind: "mark", icon: "user", tone: "accent", x: choice[0], y: choice[1], from: [g.you[0], g.you[1]], at: 600, travel: 450, until: 1150 });
   }
   return { items, arrows, h: H };
 }
@@ -328,9 +385,10 @@ function scenesA(n: number, { L, layout, W }: Ctx): Scene {
   if (n === 1) {
     const y = wide ? 118 : 160;
     const [a, b] = wide ? [f(0.24), f(0.74)] : [70, 264];
-    actor("you", "you", a, y);
-    actor("orch", "orchestrator", b, y, { ring: true, at: 1500, enter: "pop" });
-    items.push({ id: "sleep", kind: "label", text: "z", tone: "muted", strong: true, x: b + 22, y: y - 22, until: 1400 });
+    /* Both actors stand from the first frame: the orchestrator asleep, woken when the message arrives. */
+    actor("you", "you", a, y, { enter: "none" });
+    actor("orch", "orchestrator", b, y, { ring: true, at: 1500, enter: "none" });
+    actor("orchsleep", "orchestrator", b, y, { asleep: true, at: 0, enter: "none", until: 1500 });
     items.push({ id: "bubble", kind: "bubble", text: L.w("request"), x: Math.round((a + b) / 2), y: y - 40, from: [a + 40, y - 40], at: 200, travel: 800 });
     link("msg", [a + 26, y], [b - 26, y], { at: 700 });
   }
@@ -339,9 +397,13 @@ function scenesA(n: number, { L, layout, W }: Ctx): Scene {
     const boardL = wide ? W - boardW - 16 : 8;
     const [ox, oy] = wide ? [f(0.17), 112] : [167, 84];
     const by = wide ? 112 : 206;
+    const weights = wide ? [1, 1, 1, 1] : NARROW_WEIGHTS;
+    const cols = columnsAt(boardL, boardW, weights);
     actor("orch", "orchestrator", ox, oy);
-    items.push({ id: "board", kind: "board", w: boardW, h: wide ? 100 : 100, columns: [L.column("inbox"), L.column("assigned"), L.column("blocked"), L.column("done")], x: boardL + boardW / 2, y: by });
-    items.push({ id: "card", kind: "card", text: L.w("card"), w: Math.round(boardW / 4 - 10), x: Math.round(boardL + boardW / 8), y: by + 8, from: [ox, oy], at: 400, travel: 600 });
+    items.push({ id: "board", kind: "board", w: boardW, h: 100, weights: wide ? undefined : weights, columns: [L.column("inbox"), L.column("assigned"), L.column("blocked"), L.column("done")], x: boardL + boardW / 2, y: by });
+    /* On the phone the card rises in its column: a flight from the orchestrator would cross the column names. */
+    items.push({ id: "card", kind: "card", text: L.w("card"), w: Math.round(cols[0].size - (wide ? 10 : 6)), compact: !wide, x: Math.round(cols[0].centre), y: by + 8,
+      ...(wide ? { from: [ox, oy] as [number, number], at: 400, travel: 600 } : { at: 600, enter: "rise" as const }) });
     if (wide) link("task", [ox + 30, oy], [boardL - 4, oy], { at: 200 });
     else link("task", [ox, oy + 40], [ox, by - 54], { at: 200 });
   }
@@ -441,8 +503,10 @@ function scenesA(n: number, { L, layout, W }: Ctx): Scene {
     const boardW = wide ? Math.round(W * 0.56) : 318;
     const boardL = wide ? 16 : 8;
     const by = wide ? 100 : 120;
-    items.push({ id: "board", kind: "board", w: boardW, h: 100, columns: [L.column("inbox"), L.column("assigned"), L.column("blocked"), L.column("done")], x: boardL + boardW / 2, y: by });
-    items.push({ id: "card", kind: "card", text: L.w("card"), w: Math.round(boardW / 4 - 10), done: true, tag: "#12", x: Math.round(boardL + (boardW * 7) / 8), y: by + 10, from: [Math.round(boardL + (boardW * 3) / 8), by + 10], at: 0, travel: 500 });
+    const weights = wide ? [1, 1, 1, 1] : NARROW_WEIGHTS;
+    const cols = columnsAt(boardL, boardW, weights);
+    items.push({ id: "board", kind: "board", w: boardW, h: 100, weights: wide ? undefined : weights, columns: [L.column("inbox"), L.column("assigned"), L.column("blocked"), L.column("done")], x: boardL + boardW / 2, y: by });
+    items.push({ id: "card", kind: "card", text: L.w("card"), w: Math.round(cols[3].size - (wide ? 10 : 6)), compact: !wide, done: true, tag: "#12", x: Math.round(cols[3].centre), y: by + 10, from: [Math.round(cols[1].centre), by + 10], at: 0, travel: 500 });
     const rx = wide ? boardL + boardW + 24 : 8;
     const ry = wide ? 52 : 196;
     items.push({ id: "reports", kind: "chip", icon: "report", text: L.reports, anchor: "left", x: rx, y: ry, at: 300 });
@@ -460,13 +524,14 @@ function scenesB(n: number, { L, layout, W }: Ctx): Scene {
   const arrows: Arrow[] = [];
   const A = 40;
   const link = (id: string, a: [number, number], b: [number, number], more: Partial<Arrow> = {}) => arrows.push({ id, pts: [a, b], tone: "accent", ...more });
-  /* One switch, pinned in the corner with the product's label: off in B2, on in B3–B4, off again in B5. A state
-     change is a new item over the old one, which leaves at that moment. */
-  const corner = { kind: "switch" as const, label: L.legatusSwitch, anchor: "left" as const, x: 10, y: 22 };
-  const dock: Item[] = n === 2 ? [{ id: "dock-off", ...corner, on: false, at: 900, enter: "pop" }]
-    : n === 3 ? [{ id: "dock-on", ...corner, on: true, at: 200, enter: "pop" }, { id: "dock-was", ...corner, on: false, until: 200 }]
-    : n === 4 ? [{ id: "dock-on", ...corner, on: true }]
-    : n === 5 ? [{ id: "dock-off", ...corner, on: false, at: 2300, enter: "pop" }, { id: "dock-was", ...corner, on: true, until: 2300 }]
+  /* One drawn switch, pinned in the corner: Legatus's disc, a small switch and its state, so it is never taken for
+     the product's switch above the show. Off in B2, on in B3–B4, off again in B5. A state change is a new item over
+     the old one, which leaves at that moment. */
+  const corner = (on: boolean) => ({ kind: "switch" as const, mini: true, disc: true, on, label: `${L.role("legatus")}: ${L.w(on ? "on" : "off")}`, anchor: "left" as const, x: 10, y: 18 });
+  const dock: Item[] = n === 2 ? [{ id: "dock-off", ...corner(false), at: 900, enter: "pop" }]
+    : n === 3 ? [{ id: "dock-on", ...corner(true), at: 200, enter: "pop" }, { id: "dock-was", ...corner(false), at: 0, enter: "none", until: 200 }]
+    : n === 4 ? [{ id: "dock-on", ...corner(true) }]
+    : n === 5 ? [{ id: "dock-off", ...corner(false), at: 2300, enter: "pop" }, { id: "dock-was", ...corner(true), at: 0, enter: "none", until: 2300 }]
     : [];
   const you = (x: number, y: number, awake: boolean, more: Partial<Extract<Item, { kind: "actor" }>> = {}) =>
     items.push({ id: "you", kind: "actor", role: "you", size: A, x, y, label: L.w("you"), labelSize: "body", grey: !awake, badge: awake ? "sun" : "moon", ...more });
@@ -513,8 +578,14 @@ function scenesB(n: number, { L, layout, W }: Ctx): Scene {
     items.push({ id: "card", kind: "card", text: L.w("card"), w: cw, x: cx, y: cy });
     items.push({ id: "carddot", kind: "card", text: L.w("card"), w: cw, dot: true, x: cx, y: cy, until: 2400 });
     items.push({ id: "lanebar", kind: "lane", w: cw, running: true, x: cx, y: cy + (wide ? 26 : 34), at: 2400 });
-    link("pick", wide ? [lx - 26, ly - 6] : [lx - 26, ly + 20], wide ? [nx + 190, f1] : [nx + 150, f1 - 22], { at: 1300 });
-    link("answer", wide ? [lx + 26, ly - 6] : [lx + 20, ly + 30], wide ? [cx - 74, cy] : [cx - 20, cy - 22], { at: 1900, tone: "success" });
+    /* Both paths leave the disc's sides, clear of its label. */
+    if (wide) {
+      link("pick", [lx - 26, ly - 6], [nx + 190, f1], { at: 1300 });
+      link("answer", [lx + 26, ly - 6], [cx - 74, cy], { at: 1900, tone: "success" });
+    } else {
+      arrows.push({ id: "pick", pts: [[lx - 24, ly], [150, ly], [150, f1 - 30]], tone: "accent", at: 1300 });
+      arrows.push({ id: "answer", pts: [[lx + 24, ly], [cx, ly], [cx, cy - 22]], tone: "success", at: 1900 });
+    }
     items.push({ id: "tick", kind: "mark", icon: "check", tone: "success", x: nx + 150, y: f1, from: [lx, ly], at: 1300, travel: 500, until: 1850, size: 22 });
   }
   if (n === 4) {
@@ -534,14 +605,20 @@ function scenesB(n: number, { L, layout, W }: Ctx): Scene {
     const [ux, uy] = wide ? [f(0.1), 96] : [40, 70];
     you(ux, uy, true);
     const lx = wide ? f(0.3) : 8;
-    const ry = wide ? 70 : 150;
-    items.push({ id: "row1", kind: "row", w: 210, time: "03:12", project: "atlas", signerRole: "you", choice: L.w("no"), change: L.w("change"), pressed: true, anchor: "left", x: lx, y: ry, at: 1800, enter: "pop" });
-    items.push({ id: "row1l", kind: "row", w: 210, time: "03:12", project: "atlas", signerRole: "legatus", choice: L.w("yes"), change: L.w("change"), anchor: "left", x: lx, y: ry, until: 1800 });
+    const [r1, r2, fy] = wide ? [62, 90, 144] : [140, 166, 228];
+    items.push({ id: "row1", kind: "row", w: 210, time: "03:12", project: "atlas", signerRole: "you", choice: L.w("no"), change: L.w("change"), pressed: true, anchor: "left", x: lx, y: r1, at: 1800, enter: "pop" });
+    items.push({ id: "row1l", kind: "row", w: 210, time: "03:12", project: "atlas", signerRole: "legatus", choice: L.w("yes"), change: L.w("change"), anchor: "left", x: lx, y: r1, until: 1800 });
+    items.push({ id: "row2", kind: "row", w: 210, time: "05:40", project: "notes", signerRole: "legatus", choice: L.w("yes"), anchor: "left", x: lx, y: r2 });
     const [gx, gy] = wide ? [W - 70, 96] : [270, 70];
     items.push({ id: "legatus", kind: "actor", role: "legatus", size: A, x: gx, y: gy, label: L.role("legatus"), labelSize: "body", grey: true, at: 2500, enter: "pop" });
     items.push({ id: "legatuson", kind: "actor", role: "legatus", size: A, x: gx, y: gy, label: L.role("legatus"), labelSize: "body", until: 2500 });
-    question("newform", lx, wide ? 140 : 214, { title: L.w("question2"), picked: 0, signer: "you", from: [lx + 93, (wide ? 140 : 214) + 40], at: 0, travel: 400, until: 1250 } as never);
-    link("press", [ux + 26, uy], [lx - 4, ry], { at: 1300, until: 2000 });
+    /* First beat, kept in the picture: a form you answered first, signed by you; Legatus's reach to it stops at a bar. */
+    question("yourform", lx, fy, { title: L.w("question2"), picked: 0, signer: "you", at: 1000, enter: "pop" } as never);
+    question("yourformopen", lx, fy, { title: L.w("question2"), at: 0, enter: "rise", until: 1000 } as never);
+    const reach: [number, number][] = wide ? [[gx - 24, gy + 6], [lx + 200, fy]] : [[gx, gy + 42], [gx, fy], [lx + 196, fy]];
+    arrows.push({ id: "stopped", pts: reach, dashed: true, stop: true, tone: "muted", at: 300 });
+    items.push({ id: "tapB", kind: "mark", icon: "user", tone: "accent", x: lx + 14, y: fy + 7, from: [ux, uy], at: 500, travel: 450, until: 1050, size: 22 });
+    link("press", [ux + 26, uy], [lx - 4, r1], { at: 1300, until: 2000 });
   }
   return { items, arrows, h: H, dock };
 }
