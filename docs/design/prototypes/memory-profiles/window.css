@@ -232,7 +232,7 @@ textarea.field::placeholder { font-family: var(--font-sans); word-break: normal;
 .opt[aria-checked="true"]::before { content: "✓"; color: var(--color-accent); }
 .choices { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 8px; }
 /* A level choice says who will read the rule; the ✓ keeps its own column. */
-.opt.tall { display: grid; flex: 1 1 240px; grid-template-columns: 12px 1fr; align-content: start; justify-content: stretch; column-gap: 6px; text-align: left; }
+.opt.tall { display: grid; flex: 1 1 240px; grid-template-columns: 12px 1fr; align-content: start; align-items: start; justify-content: stretch; column-gap: 6px; text-align: left; }
 .opt.tall::before { content: ""; grid-row: 1 / span 3; }
 .opt.tall[aria-checked="true"]::before { content: "✓"; }
 .opt.tall > span { display: block; grid-column: 2; }
