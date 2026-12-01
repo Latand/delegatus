@@ -25,6 +25,7 @@ import path from "node:path";
 
 import type { Database as BunDatabase } from "bun:sqlite";
 
+import memoryProfileFormat from "../../../bin/memory-profile-format.json";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
@@ -5682,6 +5683,9 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
     } },
     capabilities: { experimental: { [MCP_TOOL_CATALOG_CAPABILITY]: { version: 1, tools: [...MCP_TOOL_NAMES] } } },
   });
+  server.registerResource("memory-profile-format", "delegatus://memory-profile/format", {
+    mimeType: "application/json", description: "File layout and bounds for a private Delegatus memory profile.",
+  }, uri => ({ contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(memoryProfileFormat) }] }));
   // Codex code mode can forward the whole envelope to its model. Claude
   // forwards content and retains structuredContent as metadata. Keep their
   // JSON text once; internal clients still consume the structured object.
