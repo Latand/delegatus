@@ -45,6 +45,7 @@ import {
   type ConversationHostDependencies,
 } from "./dependencies";
 import { recordDeliveryIngress } from "@/lib/runtime/deliveryProgress";
+import { noteConversationImages } from "@/lib/runtime/imageProjects";
 import { admitConversationMember } from "@/lib/team/authorship";
 
 interface SendResponse {
@@ -520,6 +521,7 @@ export async function conversationHostPOST(req: NextRequest, options?: { actor: 
     await releaseAttachments("refused");
     return NextResponse.json({ error: "conversation authority could not be recorded" }, { status: 503 });
   }
+  await noteConversationImages(authoredConversation || filePath, images);
   // The failed condition behind the stable relay refusal code, when the
   // guard is what refused; other refusals keep their own code untouched.
   const relayRefusalReason = (code: unknown) => {

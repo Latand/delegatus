@@ -190,6 +190,9 @@ export type SeatTickWakeReasonKind =
   | "unmerged-pr"
   /** A parked or non-progressing lane that persisted across two checks. */
   | "stalled"
+  /** A lane has stood stopped (parked, needing a decision, or paused) past the
+      stuck bound: raised again once, then daily, with its age and reason. */
+  | "stopped-lane"
   /** An active episode has free capacity to find work. */
   | "autonomy-idle"
   /** An ended episode owes its report. */
@@ -235,6 +238,7 @@ export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "lane-event",
   "unmerged-pr",
   "stalled",
+  "stopped-lane",
   "autonomy-idle",
   "autonomy-ended",
   "unstarted-task",
@@ -263,7 +267,7 @@ export interface SeatTickWakeReason {
 
 /** One line of the wake's body. Bounded and structural — never transcript text. */
 export interface SeatTickItem {
-  reminderKind?: "task" | "pause" | "overdue" | "waiting";
+  reminderKind?: "task" | "pause" | "overdue" | "waiting" | "stopped";
   occurredAt?: string | null;
   /** Journal identity of a merge this visible line announces on delivery. */
   mergeEventSeq?: number;
@@ -373,6 +377,8 @@ export type SeatTickVerdict =
     /** Every lane the board routes to the seat, independent of detail credit. */
     seatOwnedLanes?: SeatTickSeatOwnedLane[];
     taskPage?: SeatTickTaskPage;
+    /** Stopped lanes due for their daily re-raise, with age and reason. */
+    lanePage?: SeatTickLanePage;
     formPage?: SeatTickFormPage;
     /** Current stall episodes let a landed wake retire stale episode history
         without evicting an unchanged conversation behind unrelated wakes. */
@@ -557,6 +563,10 @@ export interface SeatTickPipelineInput {
    * `other` includes predecessor seats; their pauses use the same reminder bound.
    */
   pausedBy?: "seat" | "operator" | "other";
+  /** Present while the lane stands parked, awaiting a decision or paused.
+      An operator's pause is included: it is reported to the seat, and only the
+      operator's resume starts it again. */
+  stopped?: SeatTickStoppedLane;
 }
 
 /**
@@ -640,6 +650,18 @@ export interface SeatTickTaskPage {
   lines: string[];
   rows: { item: SeatTickItem; line: string }[];
   due: number;
+}
+
+/** The same bounded page, for stopped lanes. */
+export type SeatTickLanePage = SeatTickTaskPage;
+
+/** A lane that stands stopped, as the gather read it. */
+export interface SeatTickStoppedLane {
+  state: "needs_decision" | "needs_review" | "paused";
+  /** When it stopped (`laneStoppedSinceMs`). */
+  since: string;
+  /** Why, in one bounded and redacted clause. */
+  reason: string;
 }
 
 export interface SeatTickTaskInput {

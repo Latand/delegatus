@@ -1,18 +1,28 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
+import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { MEMORY_RESPONSE_BYTES } from "@/lib/memory/index";
 import { memoryIndex } from "@/lib/memory/service";
 import { GET, POST } from "./route";
+import { NextRequest } from "next/server";
+
+const postRequest = (url: string, body: unknown) => new Request(url, {
+  method: "POST", headers: { host: new URL(url).host }, body: JSON.stringify(body),
+});
 
 // The explicit-path gate gives each file a private TMPDIR but may leave its
 // directory creation to the test. The OS temp root itself must exist first.
 fs.mkdirSync(os.tmpdir(), { recursive: true });
+
+// Each case owns and deletes its state directory. The process-wide registry must
+// not carry a connection to a deleted directory into the next case.
+afterEach(() => closeAgentRegistryForTests());
 
 test("the real MCP binding searches both engines via the Viewer route, filters scope, opens bounded hits and records outcomes", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "memory-route-"));
@@ -27,7 +37,7 @@ test("the real MCP binding searches both engines via the Viewer route, filters s
     await index.refresh([{ path: claude, engine: "claude", sourceKind: "claude_memory", project: "project-a" }, { path: codex, engine: "codex", sourceKind: "codex_memory" }]);
     const bindings = viewerMcpBindings(undefined, {
       get: async pathname => (await GET(new Request(`http://localhost${pathname}`))).json(),
-      post: async (pathname, body) => (await POST(new Request(`http://localhost${pathname}`, { method: "POST", body: JSON.stringify(body) }))).json(),
+      post: async (pathname, body) => (await POST(postRequest(`http://localhost${pathname}`, body))).json(),
     });
     const cross = await bindings.search_memory({ clientRequestId: "cross-search", query: "widget" });
     expect((cross.items as Array<{ engine: string }>).map(item => item.engine).sort()).toEqual(["claude", "codex"]);
@@ -41,18 +51,18 @@ test("the real MCP binding searches both engines via the Viewer route, filters s
     expect(shortId).toMatch(/^m_[a-f0-9]{8}$/i);
     const compactOpen = await service.callTool("search_memory", { clientRequestId: "short-open", id: shortId, project: "project-a" });
     expect(compactOpen).toMatchObject({ ok: true, item: { body: "Keep widget reports brief.\n" } });
-    const upperShort = await POST(new Request("http://localhost/api/search/memory", { method: "POST", body: JSON.stringify({ id: shortId.toUpperCase(), requestId: "short-open-upper", project: "project-a" }) }));
+    const upperShort = await POST(postRequest("http://localhost/api/search/memory", { id: shortId.toUpperCase(), requestId: "short-open-upper", project: "project-a" }));
     expect(upperShort.status).toBe(200);
     expect((await bindings.search_memory({ clientRequestId: "other-project", query: "widget", project: "project-b" })).items).toEqual([]);
     expect((await bindings.search_memory({ clientRequestId: "open-hit", id, project: "project-a" })).item).toMatchObject({ body: "Keep widget reports brief.\n" });
     await bindings.search_memory({ clientRequestId: "open-hit", id, project: "project-a" });
     expect(index.offers(id)).toHaveLength(3);
-    expect((await POST(new Request("http://localhost/api/search/memory", { method: "POST", body: JSON.stringify({ id, requestId: "wrong-scope", project: "project-b" }) }))).status).toBe(404);
-    expect((await POST(new Request("http://localhost/api/search/memory", { method: "POST", body: JSON.stringify({ id: "m_ffffffff", requestId: "stale-short-id" }) }))).status).toBe(404);
+    expect((await POST(postRequest("http://localhost/api/search/memory", { id, requestId: "wrong-scope", project: "project-b" }))).status).toBe(404);
+    expect((await POST(postRequest("http://localhost/api/search/memory", { id: "m_ffffffff", requestId: "stale-short-id" }))).status).toBe(404);
     const db = (index as unknown as { database(): { query(sql: string): { run(...values: unknown[]): unknown } } }).database();
     const insert = db.query("INSERT INTO memory_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     for (const suffix of ["a", "b"]) insert.run(`m_12345678${suffix.repeat(16)}`, "claude", "preference", "global", null, claude, "claude_memory", "Collision", "Collision summary", "Collision body", "2026-10-01T00:00:00.000Z", "[]");
-    const collision = await POST(new Request("http://localhost/api/search/memory", { method: "POST", body: JSON.stringify({ id: "m_12345678", requestId: "colliding-short-id" }) }));
+    const collision = await POST(postRequest("http://localhost/api/search/memory", { id: "m_12345678", requestId: "colliding-short-id" }));
     expect(collision.status).toBe(409);
     expect(await collision.json()).toMatchObject({ code: "short_id_ambiguous" });
     expect((await GET(new Request("http://localhost/api/search/memory?q=widget&kind=typo"))).status).toBe(400);
@@ -109,7 +119,7 @@ test("an unavailable memory index returns one bounded failure through MCP and ca
     const result = await service.callTool("search_memory", { clientRequestId: "unavailable-search", query: "widget" }, { deadlineAt: Date.now() + 30_000 });
     expect(result).toMatchObject({ ok: false, error: "Memory search is unavailable; retry later or check index diagnostics." });
     expect(requests).toBe(1);
-    const opened = await POST(new Request("http://localhost/api/search/memory", { method: "POST", body: JSON.stringify({ id: "m_12345678", requestId: "unavailable-open" }) }));
+    const opened = await POST(postRequest("http://localhost/api/search/memory", { id: "m_12345678", requestId: "unavailable-open" }));
     expect(opened.status).toBe(503);
     expect(await opened.json()).toEqual({ code: "MEMORY_SEARCH_UNAVAILABLE", error: "Memory search is unavailable; retry later or check index diagnostics." });
     memoryIndex().close();
@@ -165,7 +175,7 @@ test("search_memory finds and opens every rendered role rule by exact id, near i
   };
   const control = {
     get: async (url: string) => decode(await GET(new Request(`http://localhost${url}`))),
-    post: async (_url: string, body: unknown) => decode(await POST(new Request("http://localhost/api/search/memory", { method: "POST", body: JSON.stringify(body) }))),
+    post: async (_url: string, body: unknown) => decode(await POST(postRequest("http://localhost/api/search/memory", body))),
   };
   const { createMcpToolService, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
   const service = createMcpToolService(viewerMcpBindings(undefined, control, { callerAttribution: () => ({ kind: "unidentified", conversationId: null, role: null }) } as never), new MemoryMcpReceiptStore());
@@ -202,7 +212,7 @@ test("search_memory finds and opens every rendered role rule by exact id, near i
     for (const query of ["foreign", "archived", "version", "unlisted"]) expect(await call({ query, project: "project-a" })).toMatchObject({ ok: true, items: [] });
     for (const id of ["r_1000000000000001", "r_2000000000000001", "r_3000000000000001", "r_4000000000000001"]) {
       expect(await call({ id, project: "project-a" })).toMatchObject({ ok: false, error: "memory entry not found" });
-      const refused = await POST(new Request("http://localhost/api/search/memory", { method: "POST", body: JSON.stringify({ id, project: "project-a", requestId: `refused-${id}` }) }));
+      const refused = await POST(postRequest("http://localhost/api/search/memory", { id, project: "project-a", requestId: `refused-${id}` }));
       expect(refused.status).toBe(404);
     }
     expect(await call({ query: "receipt", project: "project-a", kind: "preference" })).toMatchObject({ ok: true, items: [] });
@@ -242,7 +252,7 @@ test("the registered MCP search opens returned rule ids and matches Cyrillic tex
       return response.json();
     },
     post: async (_url: string, body: unknown) => {
-      const response = await POST(new Request("http://localhost/api/search/memory", { method: "POST", body: JSON.stringify(body) }));
+      const response = await POST(postRequest("http://localhost/api/search/memory", body));
       return response.json();
     },
   };
@@ -305,5 +315,22 @@ test("the registered search_memory schema accepts full rule ids and refuses malf
     expect(calls).toHaveLength(count);
   } finally {
     await Promise.all([client.close(), server.close()]);
+  }
+});
+
+test("memory open rejects a mismatched configured-host Origin before parsing and accepts matching or headerless callers", async () => {
+  const prior = { token: process.env.LLV_TOKEN, hosts: process.env.DELEGATUS_ALLOWED_HOSTS };
+  process.env.LLV_TOKEN = "fixture";
+  process.env.DELEGATUS_ALLOWED_HOSTS = "memory-a.example.test memory-b.example.test";
+  const make = (origin?: string) => new NextRequest("https://memory-b.example.test/api/search/memory", {
+    method: "POST", headers: { host: "memory-b.example.test", ...(origin ? { origin } : {}) }, body: "not-json",
+  });
+  try {
+    expect((await POST(make("https://memory-a.example.test"))).status).toBe(403);
+    expect((await POST(make("https://memory-b.example.test"))).status).toBe(400);
+    expect((await POST(make())).status).toBe(400);
+  } finally {
+    if (prior.token === undefined) delete process.env.LLV_TOKEN; else process.env.LLV_TOKEN = prior.token;
+    if (prior.hosts === undefined) delete process.env.DELEGATUS_ALLOWED_HOSTS; else process.env.DELEGATUS_ALLOWED_HOSTS = prior.hosts;
   }
 });

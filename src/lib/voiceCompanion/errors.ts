@@ -11,6 +11,7 @@ export const COMPANION_MESSAGES = {
   CONNECTION_LOST: ["The connection dropped. What was said is kept.", "Зʼєднання обірвалося. Сказане збережено."],
   CONNECTION_RESTORED: ["Connection restored.", "Зʼєднання відновлено."],
   RECONNECTING: ["Connection lost. Reconnecting…", "Зʼєднання втрачено. Перепідключаюся…"],
+  CONNECTION_UNSTEADY: ["Reconnecting…", "Перепідключаюся…"],
   RECONNECT_PHASE: ["Reconnecting", "Перепідключаюся"],
   RECONNECT_GAVE_UP: ["Couldn't reconnect. What was said is kept; Reconnect continues the call.", "Не вдалося перепідключитися. Сказане збережено; „Відновити розмову“ продовжить її."],
   RECONNECT_GAVE_UP_LINE: ["Couldn't reconnect.", "Не вдалося підключитися."],

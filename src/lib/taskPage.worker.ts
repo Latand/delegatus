@@ -1,6 +1,7 @@
 import { PrivacyWorkError, privacyFailureOf } from "./memory/privacyFailure";
 import readline from "node:readline";
 import { TaskPageBuilder, type PageBuildRequest } from "./links/taskPageBuild";
+import { linkStoreStep } from "./links/syncFailure";
 
 import { RoleMemoryRefusal, refreshLessonKnownValues, observeLessonPrivacyPhase, storedLessonPatternsIn, storedLessonRevision, withoutStoredLessonsIn } from "./memory/roleStore";
 import { renderReport } from "./bridge/reportRender";
@@ -78,7 +79,10 @@ for await (const line of lines) {
       process.stdout.write(`${JSON.stringify({ id, correlation, rssBytes: residentWorkerRssBytes(), result: { privacyRevision, value } })}\n`);
       continue;
     }
-    const result = builder.build(frame.request as PageBuildRequest);
+    // A page writes a little bookkeeping. A busy writer is waited for here,
+    // where only this lane waits; the whole build repeats without effect.
+    const request = frame.request as PageBuildRequest;
+    const result = await linkStoreStep("task-page", () => builder.build(request));
     const cpuUsed = process.cpuUsage(cpu);
     process.stdout.write(`{"id":${JSON.stringify(id)},${correlation ? `"correlation":${JSON.stringify(correlation)},` : ""}"rssBytes":${residentWorkerRssBytes()},"result":{"page":${result.pageJson},"builds":${result.builds},"startRevision":${result.startRevision},"cpu":${JSON.stringify(cpuUsed)}}}\n`);
   } catch (error) {

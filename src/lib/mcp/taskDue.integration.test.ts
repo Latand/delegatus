@@ -23,7 +23,7 @@ afterAll(() => {
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-const { viewerMcpBindings } = await import("./bindings");
+const { viewerMcpBindings, productionDomainDependencies } = await import("./bindings");
 const { createMcpToolService, createViewerMcpServer, SqliteMcpReceiptStore } = await import("./server");
 const { saveTasks, loadTasks, taskSelectionSource } = await import("@/lib/tasks/store");
 const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
@@ -255,6 +255,47 @@ test.each(["claim-writer", "locked-writer", "clock-slip", "clock-past"])("date r
     await writerFinished;
     writer?.close();
     receipts.claim = claim;
+    setSystemTime();
+    await client.close(); await server.close(); receipts.close();
+  }
+});
+
+test("MCP refuses a third move without a step and a fifth move with one, spending no receipt, and reads lanes for a named step", async () => {
+  const now = "2026-10-23T12:00:00.000Z";
+  const past = "2026-10-22T12:00:00.000Z";
+  const future = "2026-10-24T12:00:00.000Z";
+  const row = (slips: number): BoardTask => ({ id: `due-bound-${slips}`, project: PROJECT, text: "Finish the due work", status: "inbox",
+    placement: "unplaced", assignments: [], createdAt: past, updatedAt: past, dueAt: past, dueTz: "UTC", dueHistory: { firstAt: past, slips } });
+  const lane = { id: "pipeline_launched", project: PROJECT, state: "running", taskIds: [] } as unknown as import("@/lib/pipelines/types").Pipeline;
+  const receiptsFile = path.join(sandbox, "receipts-bounds.sqlite");
+  const receipts = new SqliteMcpReceiptStore(receiptsFile);
+  const bindings = viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies, listPipelineRecords: () => [lane] });
+  const server = createViewerMcpServer(createMcpToolService(bindings, receipts));
+  const client = new Client({ name: "task-due-bound-test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  try {
+    setSystemTime(new Date(now));
+    saveTasks([row(2), row(4)]);
+    const before = loadTasks();
+    await Promise.all([client.connect(a), server.connect(b)]);
+    let sequence = 0;
+    const call = async (args: Record<string, unknown>) => (await client.callTool({ name: "update_task",
+      arguments: { clientRequestId: `due-bound-${++sequence}`, full: true, dueAt: future, dueReason: "Waiting on the work", ...args } })).structuredContent as { ok: boolean; code?: string; task: BoardTask };
+    for (const [args, code] of [
+      [{ taskId: "due-bound-2" }, "TASK_DUE_STEP_REQUIRED"],
+      [{ taskId: "due-bound-2", dueStep: { action: "launch", pipelineId: "pipeline_invented" } }, "TASK_DUE_STEP_REQUIRED"],
+      [{ taskId: "due-bound-4", dueStep: { action: "close" } }, "TASK_DUE_LIMIT"],
+    ] as const) {
+      expect(await call(args)).toMatchObject({ ok: false, code });
+      expect(loadTasks()).toEqual(before);
+    }
+    const db = new Database(receiptsFile, { readonly: true });
+    try { expect(db.query<{ count: number }, []>("SELECT count(*) AS count FROM mcp_receipts").get()!.count).toBe(0); }
+    finally { db.close(); }
+    const moved = await call({ taskId: "due-bound-2", dueStep: { action: "launch", pipelineId: lane.id } });
+    expect(moved.ok).toBe(true);
+    expect(moved.task.dueHistory).toMatchObject({ slips: 3, last: { step: { action: "launch", pipelineId: lane.id } } });
+  } finally {
     setSystemTime();
     await client.close(); await server.close(); receipts.close();
   }

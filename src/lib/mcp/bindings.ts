@@ -19,7 +19,7 @@ import { AsyncResource } from "node:async_hooks";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { assertWorkspaceMcpCall, workspaceGuardedBindings } from "./workspaceFence";
-import { hasWorkspaceExecution } from "@/lib/team/workspaceExecution";
+import { hasWorkspaceExecution, workspaceExecutionImages } from "@/lib/team/workspaceExecution";
 import { conversationWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { previewAgentMemoryCap, PIPELINE_MEMORY_DEFAULT_ROLE } from "@/lib/runtime/agentMemorySettings";
 import { readSelf } from "@/lib/links/self";
@@ -34,6 +34,7 @@ import { relayAnswerOp } from "@/lib/externalRelay/ownerAnswer";
 import { ExternalRelayError as RelayAnswerError } from "@/lib/externalRelay/client";
 import { DocumentRefusal as RelayDocumentRefusal } from "@/lib/telegram/bot/documents";
 import { relayServiceToolsOp } from "@/lib/externalRelay/ownerServiceTools";
+import { RELAY_CLONE_MCP_CALLER_HEADER, relayCloneCapabilityIdentity, relayCloneConversationAllowed } from "@/lib/externalRelay/routeGuard";
 import { readHistoryProjection, historyFleetLimitWaits } from "@/lib/state/historyProjection";
 import { registryReceiptsForConversation } from "@/lib/agent/registry";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
@@ -280,7 +281,7 @@ import {
 import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import { overlaySessionTitles } from "@/lib/session/titleProjection";
 import { linkedContext, withOwnership } from "@/lib/links/linked";
-import { applyAssignmentPatches, createTask, patchTask, taskDuePatch, type CreateTaskInput, type PatchTaskInput } from "@/lib/tasks/commands";
+import { applyAssignmentPatches, createTask, patchTask, taskDuePatch, type CreateTaskInput, type PatchTaskInput, type PatchTaskOptions } from "@/lib/tasks/commands";
 import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
 import { agentBrowserAccess, hasConversationMessageAuthors, TeamError, recordAuthors, type AgentBrowserSeat, type RecordAuthor } from "@/lib/team";
 import { pipelineWorkLinks, pullRequestSummary, taskWorkLinkContext, taskWorkLinks } from "@/lib/forge/resolve";
@@ -288,6 +289,7 @@ import { normalizedBoardQuery, pullRequestQuery, titleHasPullRequest } from "./p
 import { bridgeReportsEnabled, effectiveReportTelegram, mergeOnReviewEnabled, reportHeaderName, pipelineStageRuntimeSetting, setPipelineStageRuntime, validPipelineStageRuntime, type EffectiveReportTelegram } from "@/lib/projects/settings";
 import { refineTask } from "@/lib/tasks/membership";
 import { isoNow } from "@/lib/tasks/helpers";
+import { attachmentPath, attachmentWithinReach } from "@/lib/tasks/attachments";
 import { refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { loadTasks, loadTasksForList, taskSelectionSource, mutateTasks, mutateTasksAsync, mutateTasksFile, withTaskPreparation } from "@/lib/tasks/store";
 import { readMutationTask } from "@/lib/tasks/mutationView";
@@ -692,6 +694,12 @@ async function postViewerControl(
     if (result.code === "workspace_forbidden") throw new McpToolRefusal(message, {
       code: "workspace_forbidden", retryable: false, status: response.status, check: text(result.check) || "route-target",
     });
+    if ((pathname === "/api/secret-requests" || pathname === "/api/secret-requests/read") && text(result.code)
+      && response.status >= 400 && response.status < 500) {
+      /* The Viewer answered a definite refusal and recorded nothing for it:
+         keep its code and words; a corrected call takes a new key. */
+      throw new McpToolRefusal(text(result.error) || text(result.code), { code: text(result.code), status: response.status, retryable: false });
+    }
     if (pathname === "/api/forge/app-connect") throw new McpToolRefusal(message, {
       code: text(result.code) || "app_connection_unavailable", status: response.status, retryable: response.status >= 500,
     });
@@ -898,6 +906,7 @@ async function dispatchViewerControl(
       ...(result.admission === "refused" ? { admission: "refused" } : {}),
       ...(typeof result.expectedRevision === "number" || result.expectedRevision === null ? { expectedRevision: result.expectedRevision } : {}),
       ...(typeof result.retryAfterSeconds === "number" ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
+      ...(pathname === "/api/external-relay/clone-requests" && result.code === "clone_request_open" && objectRecord(result.open) ? { open: result.open } : {}),
       ...(Array.isArray(result.sentMessageIds) && result.sentMessageIds.every((id) => typeof id === "number") ? { sentMessageIds: result.sentMessageIds } : {}),
       ...(readFileConfirmationLink(result.confirmation) ? { confirmation: readFileConfirmationLink(result.confirmation) } : {}),
       ...(text(result.secretClass) ? { secretClass: text(result.secretClass) } : {}),
@@ -2447,9 +2456,14 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
   };
   let prior: BoardTask | undefined;
   let matchedFields: string[] | undefined;
+  const reach = workspaceExecutionImages();
   const result = await withTaskPreparation(() => waitForStateLock("mcp.tasks.create", () => mutateTasksFile((state) => {
     assertWorkspaceMcpCall(typeof input.project === "string" ? input.project : undefined);
-    let outcome = createTask(state.tasks, input, state.recentCreates, { requireDue: true, dueTimeZone: operatorTimeZone() ?? undefined, explicit: true, actor: "agent", noteAuthor: caller?.kind === "manager" ? { kind: "orchestrator", conversationId: caller.conversationId } : { kind: "agent", conversationId: caller?.conversationId ?? null }, conversationId: caller?.conversationId ?? undefined, seatHolding: taskSeatHoldingSnapshot(), ...(dependencies ? { statusActor: pauseResumeActorOf(dependencies) } : {}) });
+    /* A task owns its images' bytes for every later send, so a restricted call
+       attaches only stored images within its reach. */
+    const attachmentExists = reach === null ? undefined
+      : (att: Parameters<typeof attachmentPath>[0]) => fs.existsSync(attachmentPath(att)) && attachmentWithinReach(att, reach, state.tasks);
+    let outcome = createTask(state.tasks, input, state.recentCreates, { attachmentExists, requireDue: true, dueTimeZone: operatorTimeZone() ?? undefined, explicit: true, actor: "agent", noteAuthor: caller?.kind === "manager" ? { kind: "orchestrator", conversationId: caller.conversationId } : { kind: "agent", conversationId: caller?.conversationId ?? null }, conversationId: caller?.conversationId ?? undefined, seatHolding: taskSeatHoldingSnapshot(), ...(dependencies ? { statusActor: pauseResumeActorOf(dependencies) } : {}) });
     // Publish the new owner task and its seat-tick eligibility atomically.
     // Replays and matched findings retain the task's existing status.
     if (outcome.ok && !outcome.replay && !outcome.matched && !outcome.task.hold && dependencies
@@ -2512,18 +2526,24 @@ async function refineBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   }), omittedRecordCount: fullAnswer(args) ? 0 : result.refined.length, ...answerHint(args, "get_task(taskId) or update_task with full:true returns the full task.") };
 }
 
+/** The lane a `dueStep` names, read only when a step names one. */
+function dueStepLaneOf(dependencies: ViewerMcpDomainDependencies): NonNullable<PatchTaskOptions["dueStepLane"]> {
+  return pipelineId => (dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? [])
+    .find(lane => lane.id === pipelineId) ?? null;
+}
+
 /** Reads only: deterministic date refusals must precede the MCP receipt claim. */
-function admitTaskDuePatch(args: McpToolArgs): void {
+function admitTaskDuePatch(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): void {
   if (args.refine !== undefined || !Object.hasOwn(args, "dueAt") && !Object.hasOwn(args, "dueTz")) return;
   const taskId = required(args, "taskId");
   const task = taskSelectionSource()?.read(taskId);
   if (!task) return; // The ordinary command owns the missing-task refusal.
-  const result = taskDuePatch(task, args as PatchTaskInput, new Date().toISOString(), { actor: "agent" });
+  const result = taskDuePatch(task, args as PatchTaskInput, new Date().toISOString(), { actor: "agent", dueStepLane: dueStepLaneOf(dependencies) });
   if (!result.ok) throw new McpUnadmittedRefusal(result.error, { code: result.code ?? "TASK_INVALID_FIELD", field: result.field, status: result.status });
 }
 
 async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
-  admitTaskDuePatch(args);
+  admitTaskDuePatch(args, dependencies);
   const maintainer = maintenanceCaller(dependencies);
   const caller = attributionOf(dependencies);
   if (args.refine !== undefined) {
@@ -2572,7 +2592,8 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
       ? { kind: "orchestrator" as const, conversationId: caller.conversationId }
       : { kind: "agent" as const, conversationId: caller.conversationId };
     const outcome = patchTask(tasks, taskId, patch as PatchTaskInput, undefined, { requirePlacementGuards: true, actor: "agent", conversationId: caller.conversationId ?? undefined, noteAuthor, statusActor: pauseResumeActorOf(dependencies), seatHolding: taskSeatHoldingSnapshot(), explicit: true,
-      workLinks: taskWorkLinkContext(() => dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? []) });
+      workLinks: taskWorkLinkContext(() => dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? []),
+      dueStepLane: dueStepLaneOf(dependencies) });
     if (outcome.ok) changedFields = changedFieldNames(before, outcome.task);
     return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
   });
@@ -5038,6 +5059,16 @@ function callerCapabilityHeaders(): Record<string, string> {
   };
 }
 
+/** The seat's linked-install tools: the route resolves the caller's seat from
+    the capability and rechecks it around every wait. */
+function linkedInstallsTool(action: "check" | "propose" | "share", args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext) {
+  context?.signal?.throwIfAborted();
+  context?.assertCaller?.();
+  if (!callerCapability()) throw new McpToolRefusal("Only a project's designated seat or the operator's own session manages linked installs.", { code: "not_permitted", status: 403, retryable: false });
+  const send = action === "check" ? control.post : dispatchControl(control);
+  return send("/api/links/agent", { ...args, action }, callerCapabilityHeaders(), context);
+}
+
 /** Explicitly allowlisted fields for the designation routes. The seat route
     authorizes existing-conversation adoption before it writes an intent;
     mandate provenance stays server-owned. */
@@ -6139,6 +6170,70 @@ function accountLimitsTool(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   });
   if (accountId && accounts.length === 0) throw new Error(`no ${engine || "claude, codex, copilot or antigravity"} account has the id ${accountId}`);
   return redactPayload({ count: accounts.length, accounts });
+}
+
+const RELAY_CLONES_ROUTE = "/api/external-relay/clone-requests";
+
+function relayClonesIdentity(): string {
+  const capability = callerCapability();
+  if (capability) {
+    const identity = relayCloneCapabilityIdentity({ headers: new Headers({ [VIEWER_SPAWN_CAPABILITY_HEADER]: capability }) });
+    if (identity) return identity;
+  } else if (currentMcpHttpCaller()?.nativePeer) {
+    const caller = attentionCallerAuthority(attentionCallerSources());
+    if (caller.kind !== "unidentified" && caller.conversationId && relayCloneConversationAllowed(caller.conversationId))
+      return caller.conversationId;
+  }
+  throw new McpToolRefusal("Celestia clones require the operator or a designated seat.", { code: "relay_clones_refused", status: 403, retryable: false });
+}
+
+async function relayClones(args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
+  const { clientRequestId: _clientRequestId, wait, ...operation } = args;
+  if (operation.action === "avatar" && "requestId" in operation && typeof operation.prompt === "string") {
+    const prompt = [...operation.prompt];
+    if (prompt.length > 500) {
+      operation.prompt = prompt.slice(0, 500).join("");
+      operation.promptTruncated = true;
+    }
+  }
+  const avatarRead = operation.action === "avatar" && typeof operation.jobId === "string";
+  const canWait = operation.action === "status" || avatarRead;
+  const reading = operation.action === "list" || canWait;
+  if (wait !== undefined && !canWait)
+    throw new McpToolRefusal("wait is available for status and avatar job reads.", { code: "invalid_request", retryable: false });
+  const deadline = Math.min(Date.now() + 25_000, context?.deadlineAt ?? Infinity);
+  const waiting = canWait && wait === true;
+  const budget = waiting ? AbortSignal.timeout(Math.max(1, deadline - Date.now())) : undefined;
+  const signal = budget && context?.signal ? AbortSignal.any([budget, context.signal]) : budget ?? context?.signal;
+  const send = dispatchControl(viewerControlForCall(control, waiting ? { ...context, deadlineAt: deadline, signal } : context));
+  const identity = relayClonesIdentity();
+  let pending: McpToolPayload | undefined;
+  for (;;) {
+    context?.signal?.throwIfAborted();
+    const current = relayClonesIdentity();
+    if (current !== identity) throw new McpToolRefusal("The clone caller changed.", { code: "relay_clones_refused", status: 403, retryable: false });
+    const headers = callerCapabilityHeaders();
+    if (!callerCapability()) headers[RELAY_CLONE_MCP_CALLER_HEADER] = current;
+    let response: McpToolPayload;
+    try {
+      response = await send(RELAY_CLONES_ROUTE, operation, headers);
+    } catch (error) {
+      if (pending && !context?.signal?.aborted && (budget?.aborted || Date.now() >= deadline - CONTROL_DEADLINE_RESERVE_MS)
+        && relayClonesIdentity() === identity) return pending;
+      if (error instanceof McpDispatchVerdictError && error.details.code === "photo_change_unsupported")
+        throw new McpToolRefusal("Set the photo while the clone is being created.", { ...error.details, retryable: false });
+      if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string")
+        throw new McpToolRefusal(error.message, { ...error.details, retryable: false });
+      throw error;
+    }
+    if (reading && relayClonesIdentity() !== identity)
+      throw new McpToolRefusal("The clone caller changed.", { code: "relay_clones_refused", status: 403, retryable: false });
+    const stillWorking = avatarRead ? response.state === "generating" : response.status === "pending";
+    if (!waiting || !stillWorking || Date.now() + 3_000 >= deadline)
+      return response;
+    pending = response;
+    await waitForControlRetry(3_000, context?.signal);
+  }
 }
 
 async function relayOwnerHistory(args: McpToolArgs, control: ViewerControlDependencies, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
@@ -9515,7 +9610,7 @@ export function viewerMcpBindings(
     send_message: (args, context) => sendMessage(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
     message_receipt: (args) => messageReceipt(args),
     create_task: requireTaskCreateDue(orchestratorProjectBinding(domainDependencies, (args, context) => withTaskCallLease(context, () => createBoardTask(args, domainDependencies)), true, true, true)),
-    update_task: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => withTaskCallLease(context, () => updateBoardTask(args, domainDependencies)), { prepareAdmission: admitTaskDuePatch }),
+    update_task: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => withTaskCallLease(context, () => updateBoardTask(args, domainDependencies)), { prepareAdmission: (args: McpToolArgs) => admitTaskDuePatch(args, domainDependencies) }),
     create_pipeline: Object.assign(
       (args: McpToolArgs, context?: McpToolCallContext) => unadmittedBeforeMutation(async () => (await createPipeline(args, context, domainDependencies))),
       { prepareAdmission: (args: McpToolArgs) => assertExplicitPipelineSource(args, domainDependencies) },
@@ -9717,6 +9812,18 @@ export function viewerMcpBindings(
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
     },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("read",args,controlDependencies,context),
       replayReceiptScope: (args: McpToolArgs) => prototypeSeatReceiptScope("read", args, domainDependencies) }),
+    /* The Viewer names the caller from its capability; the binding forwards
+       the arguments and adds nothing a caller could not supply (§4.3). */
+    request_secret: (args: McpToolArgs, context?: McpToolCallContext) => {
+      const capability = callerCapability();
+      if (!capability) throw new McpToolRefusal("secret requests require an identified caller", { code: "secret_caller_not_allowed", retryable: false });
+      return viewerControlForCall(controlDependencies, context).post("/api/secret-requests", args, { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
+    },
+    read_secret_request: (args: McpToolArgs, context?: McpToolCallContext) => {
+      const capability = callerCapability();
+      if (!capability) throw new McpToolRefusal("secret requests require an identified caller", { code: "secret_caller_not_allowed", retryable: false });
+      return viewerControlForCall(controlDependencies, context).post("/api/secret-requests/read", withoutKeys(args, ["clientRequestId"]), { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
+    },
     dismiss_attention: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => dismissAttentionTool(args, domainDependencies, controlDependencies, context), {
       authorizeReceipt: (args: McpToolArgs) => prototypeDismissalAuthority(args, domainDependencies),
     }),
@@ -9829,6 +9936,16 @@ export function viewerMcpBindings(
       const send = operation.action === "list" ? control.post : dispatchControl(control);
       return send("/api/external-relay/trusted-requesters/proposal", operation, callerCapabilityHeaders(), context);
     },
+    relay_clones: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => relayClones(args, controlDependencies, context), {
+      authorizeReceipt: (_args: McpToolArgs, context?: McpToolCallContext) => {
+        const identity = relayClonesIdentity();
+        return () => {
+          context?.assertCaller?.();
+          if (relayClonesIdentity() !== identity)
+            throw new McpToolRefusal("The clone caller changed.", { code: "relay_clones_refused", status: 403, retryable: false });
+        };
+      },
+    }),
     relay_owner_history: (args, context) => relayOwnerHistory(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
     telegram_bot_messages: (args, context) => telegramBotMessages(args, viewerControlForCall(controlDependencies, context)),
     github_app_connect: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => {
@@ -9840,6 +9957,9 @@ export function viewerMcpBindings(
       if (!caller.conversationId || caller.via || !["manager", "gateway"].includes(caller.kind)) throw new McpToolRefusal("Only a project's designated seat or the operator's own session asks to connect a repository.", { code: "not_permitted", status: 403, retryable: false });
     }, receiptScope: async () => `forge-connect:${attributionOf(domainDependencies).conversationId}` }),
     issue_report: (args, context) => issueReportTool(args, viewerControlForCall(controlDependencies, context), domainDependencies),
+    link_check_address: (args, context) => linkedInstallsTool("check", args, viewerControlForCall(controlDependencies, context), context),
+    link_propose: (args, context) => linkedInstallsTool("propose", args, viewerControlForCall(controlDependencies, context), context),
+    link_share_project: (args, context) => linkedInstallsTool("share", args, viewerControlForCall(controlDependencies, context), context),
   }, () => viewerReceiptIdentity(domainDependencies));
 }
 

@@ -11,7 +11,7 @@ Add as many Claude, Codex and Copilot accounts as you like, each with its own
 login.
 
 - **Where you see limits.** The sidebar's system block shows each account
-  with what is left of its weekly limit. **All windows** lists every window:
+  with what is left of its weekly limit. **Windows + priority** lists every window:
   five-hour and weekly for Claude and Codex, the monthly allowance for
   Copilot, each with the share left and when it resets. Where you pick an
   account for a launch, each account is a chip with its weekly percent left.

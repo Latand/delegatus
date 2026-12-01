@@ -3669,8 +3669,8 @@ for (const backend of ["api", "codex"] as const) test(`slice 3: ${backend} asks 
   expect(f.sends()).toBe(1); await f.service.close(n2.sessionId);
 });
 
-for (const backend of ["api", "codex"] as const) for (const fault of ["handoff", "queue", "reply", "send", "confirmation"] as const)
-  test(`slice 3: ${backend} real process restart reconciles ${fault} without duplicate speech or effects`, async () => {
+for (const backend of ["api", "codex"] as const) for (const fault of ["handoff", "queue", "reply", "send", "confirmation", "cut"] as const)
+  test(`slice ${fault === "cut" ? 4 : 3}: ${backend} real process restart reconciles ${fault} without duplicate speech or effects`, async () => {
     const directory = path.join(root, `restart-${backend}-${fault}`);
     const run = async (fault: string, resume = "") => {
       const child = Bun.spawn([process.execPath, "src/lib/voiceCompanion/reconnectRecovery.fixture.ts"], { cwd: process.cwd(), env: { ...process.env,
@@ -3681,7 +3681,8 @@ for (const backend of ["api", "codex"] as const) for (const fault of ["handoff",
     };
     const p = await run(fault);
     const n = await run("none", p.id);
-    expect(n.lines.filter(line => line.includes("RESTART_FACT"))).toHaveLength(fault === "reply" || fault === "send" || fault === "confirmation" ? 0 : 1);
+    expect(n.lines.filter(line => line.includes("RESTART_FACT"))).toHaveLength(["reply", "send", "confirmation", "cut"].includes(fault) ? 0 : 1);
+    if (fault === "cut") { expect(p.lines).toEqual([]); expect(n.lines).toHaveLength(1); expect(n.lines[0]).toContain("Checking."); }
     if (fault === "confirmation") { expect(n.lines).toHaveLength(1); expect(n.lines[0]).toContain("Review the plan"); expect(n.ledger.messages).toEqual([]); }
     if (fault === "send") {
       expect(n.ledger.attempts).toHaveLength(2); expect(new Set(n.ledger.attempts).size).toBe(1); expect(n.ledger.messages).toHaveLength(1);

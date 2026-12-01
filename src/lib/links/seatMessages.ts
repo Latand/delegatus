@@ -11,6 +11,7 @@ import { grantRows, peerRows } from "./protocol";
 import { readSelf } from "./self";
 import { sha, sharedProjects } from "./state";
 import { deliverLinkedSeatMessage, linkedSeatMessageAuthor } from "./seatMessageDelivery";
+import { linkStoreStep } from "./syncFailure";
 
 type Ack = { id: string; st: "accepted" | "refused"; code?: string };
 export type SeatMessage = { id: string; p: string; at: number; k: string; t: string };
@@ -185,11 +186,13 @@ export function seatMessageReceipt(operationId: string) {
   return { operationId, state: row.ack?.st ?? (!linked || expired ? row.sentAt ? "unknown" : "not-delivered" : "queued"),
     ...(row.ack?.code ? { code: row.ack.code } : {}) };
 }
-export function messagesPending(id: string): boolean {
+/** Work a sync with this peer still holds: a word without an answer, or an
+ * answer owed. `offered` leaves out words already carried by the sync asking. */
+export function messagesPending(id: string, offered?: ReadonlySet<string>): boolean {
   const link = linkedContext().links.find(link => link.side === "peer" && link.id === id);
   return !!link && peerSeatMessages(link.key) && rows().some(row => row.link === link.install && row.connection === connection(link) && (
     row.dir === "in" ? row.ackPending && (row.st === "accepted" || row.st === "refused")
-      : row.st !== "not-delivered" && !row.ack && link.projects.has(row.p) && Date.now() - row.at <= 30 * DAY));
+      : row.st !== "not-delivered" && !row.ack && !offered?.has(row.id) && link.projects.has(row.p) && Date.now() - row.at <= 30 * DAY));
 }
 
 /** The envelope is strict. Invalid individual rows with a valid id get a refusal. */
@@ -260,12 +263,17 @@ export function seatMessagesPart(link: LinkedPeer | null): SeatMessagePart {
   const ack = all.filter(row => row.dir === "in" && row.link === link.install && row.connection === connection(link) && row.ackPending && (row.st === "accepted" || row.st === "refused"))
     .sort((a, b) => (b.receivedAt ?? 0) - (a.receivedAt ?? 0)).slice(0, 10)
     .map(row => ({ id: row.id, st: row.st as Ack["st"], ...(row.code ? { code: row.code } : {}) }));
-  for (const item of ack) {
-    const key = `in:${link.install}:${item.id}`;
-    collection(true)!.boundedPatch(2, tx => { const row = tx.get(key); if (row?.ackPending) { row.ackPending = false; tx.put(row); } });
-  }
-  for (const row of pending) if (!row.sentAt) collection(true)!.boundedPatch(2, tx => {
-    const held = tx.get(row.key); if (held && !held.sentAt) { held.sentAt = Date.now(); tx.put(held); }
+  const unsent = pending.filter(row => !row.sentAt);
+  // One commit: a refused write leaves every answer still owed.
+  if (ack.length || unsent.length) collection(true)!.boundedPatch((ack.length + unsent.length) * 2, tx => {
+    for (const item of ack) {
+      const row = tx.get(`in:${link.install}:${item.id}`);
+      if (row?.ackPending) { row.ackPending = false; tx.put(row); }
+    }
+    for (const row of unsent) {
+      const held = tx.get(row.key);
+      if (held && !held.sentAt) { held.sentAt = Date.now(); tx.put(held); }
+    }
   });
   return { v: 1, ...(out.length ? { out } : {}), ...(ack.length ? { ack } : {}) };
 }
@@ -279,11 +287,11 @@ export async function drainSeatMessages(link: LinkedPeer): Promise<void> {
     if (row.lease && procBackend.pidAlive(row.lease.pid) && !procBackend.processExited(row.lease.pid)
       && (row.lease.identity === null || procBackend.processIdentity(row.lease.pid) === row.lease.identity)) continue;
     const lease = { pid: process.pid, identity: procBackend.processIdentity(process.pid), token: randomUUID() };
-    const held = collection(true)!.boundedPatch(2, tx => {
+    const held = await linkStoreStep("seat-lease", () => collection(true)!.boundedPatch(2, tx => {
       const current = tx.get(row.key);
       if (!current || current.st !== row.st || current.lease?.token !== row.lease?.token) return null;
       current.st = "delivering"; current.lease = lease; tx.put(current); return current;
-    });
+    }));
     if (!held) continue;
     try {
       const admissionGuard = () => {
@@ -292,18 +300,18 @@ export async function drainSeatMessages(link: LinkedPeer): Promise<void> {
         if (!live.projects.has(held.p)) throw new DeliveryAdmissionRefusedError("project_not_linked");
       };
       const outcome = await deliverLinkedSeatMessage(held.p, held.t!, held.prelude!, `peer:${link.prefix}:${held.id}`, admissionGuard);
-      collection(true)!.boundedPatch(2, tx => {
+      await linkStoreStep("seat-outcome", () => collection(true)!.boundedPatch(2, tx => {
         const current = tx.get(held.key); if (current?.lease?.token !== lease.token) return;
         delete current.lease;
         if (outcome.st === "retry") { current.st = "received"; }
         else { current.st = outcome.st; current.ackPending = true; current.code = outcome.code; current.operationId = outcome.operationId; delete current.t; }
         tx.put(current);
-      });
+      }));
     } catch (error) {
-      collection(true)!.boundedPatch(2, tx => {
+      await linkStoreStep("seat-release", () => collection(true)!.boundedPatch(2, tx => {
         const current = tx.get(held.key); if (current?.lease?.token !== lease.token) return;
         current.st = "received"; delete current.lease; tx.put(current);
-      });
+      }));
       throw error;
     }
   }
@@ -311,5 +319,5 @@ export async function drainSeatMessages(link: LinkedPeer): Promise<void> {
   // Negative fences and their admitted retries retain the key permanently:
   // an old HTTP request must never regain admission through expiry.
   const expired = (pending.length ? rows() : snapshot).filter(row => !row.admissionFence && Date.now() - (row.receivedAt ?? row.at) > 35 * DAY).slice(0, 100);
-  if (expired.length) collection(true)!.boundedPatch(expired.length, tx => { for (const row of expired) tx.delete(row.key); });
+  if (expired.length) await linkStoreStep("seat-prune", () => collection(true)!.boundedPatch(expired.length, tx => { for (const row of expired) tx.delete(row.key); }));
 }

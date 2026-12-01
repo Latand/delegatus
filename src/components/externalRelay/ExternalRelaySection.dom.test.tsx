@@ -1049,15 +1049,16 @@ test("pairing still adopts a service-only Cloud clone", async () => {
   expect(harness.calls.filter(c => c.method === "PATCH").map(c => [c.url, c.body])).toEqual([["/api/external-relay/relays/relay-1/targets/bot-1", { answered_by: "install" }]]);
 });
 
-test("reopening a created clone now answered elsewhere finishes local setup without taking it back", async () => {
+test("reopening a created clone answered elsewhere shows the result without sending a write", async () => {
   accounts({});
   const paired = relay({ origin: CELESTIA, features: ["clone_create"], targets: [target({ engine: "codex-cloud", model: "gpt-6.1-sol", answered_elsewhere: true })],
-    cloneCreated: { request_id: "created-elsewhere", target_id: "bot-1", name: "Support bot", username: "support_bot", photo_failed: false, createdAt: "2026-11-17T12:00:00Z" } });
+    cloneResult: { status: "created", request_id: "created-elsewhere", target_id: "bot-1", name: "Support bot", username: "support_bot", photo_failed: false, createdAt: "2026-11-17T12:00:00Z" } });
   answers.relay = { relays: [paired], pending: [], status: [] };
-  route((url, init) => url.endsWith("/clone-requests/created-elsewhere") && init?.method === "DELETE" ? new Response(null, { status: 204 }) : undefined);
-  await mount(<ExternalRelaySection />);
-  expect(harness.calls.filter(c => c.method === "PATCH")).toEqual([]);
-  expect(harness.calls.filter(c => c.method === "DELETE").map(c => c.url)).toEqual(["/api/external-relay/relays/relay-1/clone-requests/created-elsewhere"]);
+  route();
+  const host = await mount(<ExternalRelaySection />);
+  expect(host.querySelector("[data-clone-created]")?.textContent).toContain("Clone “Support bot” created: @support_bot.");
+  expect(host.querySelector("[data-clone-setup-failed]")).toBeNull();
+  expect(harness.calls.filter(c => c.method !== "GET")).toEqual([]);
 });
 
 for (const surface of ["settings", "onboarding"] as const) {

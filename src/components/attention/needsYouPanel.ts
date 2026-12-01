@@ -1,7 +1,7 @@
 import { stagePosition } from "@/components/mobile/mobileChatState";
 import type { DismissalSubjectRequest, DismissalTarget } from "@/lib/attention/dismissalTypes";
 import type { TFunction } from "@/lib/i18n";
-import { drawnLaneMovement } from "@/lib/pipelines/laneMovement";
+import { drawnLaneMovement, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import { conversationFrameRole, type FrameRole } from "@/lib/roleFrames";
@@ -65,7 +65,11 @@ export function needsYouEntrySince(entry: MobileAttentionEntry): number | null {
   if (entry.kind === "prototype") return Date.parse(entry.notice.createdAt) / 1000;
   if (entry.kind === "secret-request") return entry.notice.createdAt / 1000;
   if (entry.kind === "conversation") return entry.item.since;
-  return laneNeed(entry.row.pipeline)?.need.since ?? null;
+  const since = laneNeed(entry.row.pipeline)?.need.since ?? null;
+  if (since === null) return null;
+  /* The row says how long the lane has been stopped; a stopped merge keeps its own instant. */
+  const stopped = laneStoppedSinceMs(entry.row.pipeline);
+  return stopped === null ? since : stopped / 1000;
 }
 
 /* Oldest wait first; an entry without a start keeps its place after them. */

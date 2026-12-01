@@ -97,15 +97,18 @@ export const prototypePublicationId = (publicationKey: string) => `pr_${crypto.c
     A null task is the seat asking without one: the round goes to the seat's
     collection under `seatProject`. beforeWrite rechecks server authority
     inside the metadata commit, after publication preparation and admission. */
-export async function publishPrototype(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void): Promise<PrototypeReviewRound> {
-  return withViewerOperation("prototype.publish", () => publishRound(input, taskId, source, seatProject, critic, beforeWrite));
+/** `serverLinks` are the exact action links the calling service built beside
+    GitHub's; the agent publication schema admits no links at all. */
+export async function publishPrototype(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void, serverLinks?: ReadonlySet<string>): Promise<PrototypeReviewRound> {
+  return withViewerOperation("prototype.publish", () => publishRound(input, taskId, source, seatProject, critic, beforeWrite, serverLinks));
 }
-async function publishRound(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void): Promise<PrototypeReviewRound> {
+async function publishRound(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void, serverLinks?: ReadonlySet<string>): Promise<PrototypeReviewRound> {
   for (const question of input.questions ?? []) {
     if (question.links && (question.links.length > 2 || question.links.some(link => {
       try {
         const url = new URL(link.href);
-        return !link.label.trim() || link.label.length > 2000 || /[\s<>]/u.test(link.href) || [...link.href].some(char => char.charCodeAt(0) < 32) || url.protocol !== "https:" || url.hostname !== "github.com" || !!url.username || !!url.password || !!url.port;
+        return !link.label.trim() || link.label.length > 2000 || /[\s<>]/u.test(link.href) || [...link.href].some(char => char.charCodeAt(0) < 32) || !!url.username || !!url.password
+          || (!serverLinks?.has(link.href) && (url.protocol !== "https:" || url.hostname !== "github.com" || !!url.port));
       } catch { return true; }
     }))) throw new PrototypeError("invalid server question links");
   }

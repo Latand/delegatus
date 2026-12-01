@@ -716,9 +716,44 @@ test("a reason write cannot supply attribution and a refused write preserves the
   expect(seatTickSettingsAfterLapse(PROJECT, effective).instructionLines).toEqual(written.instructionLines!);
 });
 
+test("board maintenance is on until someone turns it off, and an off stays off through later edits, expiry and a restart", () => {
+  const on = (settings: SeatTickSettings) => effectiveSeatTickSettings(settings, NOW, HOUR_MS).maintenance.enabled;
+  const untouched = defaultSeatTickSettings(PROJECT);
+  expect(on(untouched)).toBe(true);
+  /* An existing row that never mentioned maintenance, and an interval edit, stay on. */
+  const file = settingsFile();
+  writeSeatTickSettings(PROJECT, { ...untouched, wakeIntervalMinutes: 30, updatedAt: AT, setBy: SEAT }, file);
+  expect(on(readSeatTickSettings(PROJECT, file))).toBe(true);
+  const hourly = settingsOf(change(untouched, { maintenance: { intervalHours: 12 } }));
+  expect(hourly.maintenance).toMatchObject({ enabled: true, intervalHours: 12 });
+
+  const off = settingsOf(change(untouched, { maintenance: { enabled: false } }));
+  expect(on(off)).toBe(false);
+  expect(on(settingsOf(change(off, { maintenance: { intervalHours: 12 } })))).toBe(false);
+  expect(on(settingsOf(change(off, { wakeIntervalMinutes: 15, reason: "busy day" })))).toBe(false);
+  writeSeatTickSettings(PROJECT, off, file);
+  expect(on(readSeatTickSettings(PROJECT, file))).toBe(false);
+  const lapsed = effectiveSeatTickSettings({ ...off, enabled: false, reason: "pause", until: AT }, NOW + 1, HOUR_MS);
+  expect(on(seatTickSettingsAfterLapse(PROJECT, lapsed))).toBe(false);
+  expect(on(settingsOf(change(off, { maintenance: { enabled: true } })))).toBe(true);
+});
+
+test("a maintenance record that cannot be read stays off, also after an unrelated edit and an expiry", () => {
+  const file = settingsFile();
+  const broken = { ...defaultSeatTickSettings(PROJECT), maintenance: { enabled: true, intervalHours: 3, updatedAt: AT, setBy: SEAT, window: { timeZone: "Invalid/Zone", weekdays: [1], startHour: 9, endHour: 17 } } } as SeatTickSettings;
+  writeSeatTickSettings(PROJECT, broken, file);
+  const read = readSeatTickSettings(PROJECT, file);
+  expect(effectiveSeatTickSettings(read, NOW, HOUR_MS).maintenance.enabled).toBe(false);
+  const edited = settingsOf(change(read, { wakeIntervalMinutes: 20, reason: "busy day", until: NEXT_AT }));
+  writeSeatTickSettings(PROJECT, edited, file);
+  const lapsed = effectiveSeatTickSettings(readSeatTickSettings(PROJECT, file), NOW + 120_000, HOUR_MS);
+  expect(lapsed.maintenance.enabled).toBe(false);
+  expect(effectiveSeatTickSettings(seatTickSettingsAfterLapse(PROJECT, lapsed), NOW + 120_000, HOUR_MS).maintenance.enabled).toBe(false);
+});
+
 test("maintenance window is optional, validated, preserved on partial edits and explicitly removable", () => {
   const initial = defaultSeatTickSettings(PROJECT);
-  expect(effectiveSeatTickSettings(initial, NOW, HOUR_MS).maintenance).toMatchObject({ enabled: false, window: null });
+  expect(effectiveSeatTickSettings(initial, NOW, HOUR_MS).maintenance).toMatchObject({ enabled: true, window: null });
   const window = { timeZone: "Europe/Paris", weekdays: [1, 3, 5], startHour: 9, endHour: 17 };
   const enabled = change(initial, { maintenance: { enabled: true, window } });
   expect(enabled.ok).toBe(true);

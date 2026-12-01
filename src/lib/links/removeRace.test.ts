@@ -95,7 +95,8 @@ test("a grant revoked while the sync body is still arriving answers 401 and writ
       push: { rows: [row(id)], through: [through] } });
     const context = { params: Promise.resolve({ path: ["boards", "sync"] }) };
     const sync = (stream: ReadableStream<Uint8Array> | string) => peerRoute.POST(new NextRequest("http://127.0.0.1/api/peer/v1/boards/sync", {
-      method: "POST", headers: { "content-type": "application/json", "x-delegatus-peer": `${grant.id}.${token}` }, body: stream,
+      // A linked install sends the Host of the address it calls; the route's write fence needs an admitted one.
+      method: "POST", headers: { host: "127.0.0.1", "content-type": "application/json", "x-delegatus-peer": `${grant.id}.${token}` }, body: stream,
       ...(typeof stream === "string" ? {} : { duplex: "half" }),
     } as ConstructorParameters<typeof NextRequest>[1]), context);
 
