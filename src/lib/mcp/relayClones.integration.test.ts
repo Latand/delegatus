@@ -365,14 +365,17 @@ test("SDK callers join an active portrait job while a scheduled status poll hold
   const generation = Promise.withResolvers<number>();
   const pollStarted = Promise.withResolvers<void>();
   const releasePoll = Promise.withResolvers<void>();
+  let poll: Promise<void> | undefined;
+  let jobId: string | undefined;
   f.generator(() => generation.promise);
   try {
     const first = await f.client(f.seat.capability);
     const second = await f.client(f.seat.capability);
     await first({ action: "create", name: "Night Owl", clientRequestId: "poll-join-draft" });
     const initial = newJob.parse(await first({ action: "avatar", requestId: REQUEST, clientRequestId: "poll-join-start" }));
+    jobId = initial.jobId;
     f.holdStatus(async () => { pollStarted.resolve(); await releasePoll.promise; });
-    const poll = pollCloneRequests([readRelayStore().relays[0]!]);
+    poll = pollCloneRequests([readRelayStore().relays[0]!]);
     // The real status request acquires the per-relay operation lock before it waits at the relay.
     await pollStarted.promise;
     const joined = await second({ action: "avatar", requestId: REQUEST, clientRequestId: "poll-join-second" });
@@ -381,34 +384,79 @@ test("SDK callers join an active portrait job while a scheduled status poll hold
     releasePoll.resolve();
     generation.resolve(200);
     await poll;
+    let terminal: ReturnType<typeof readRelayStore>["relays"][number]["avatarJob"];
+    for (let attempt = 0; attempt < 200; attempt++) {
+      terminal = readRelayStore().relays[0]?.avatarJob;
+      if (terminal?.id === jobId && terminal.state !== "generating") break;
+      await Bun.sleep(10);
+    }
+    expect(terminal).toMatchObject({ id: jobId, state: "ready" });
+    expect(readRelayStore().relays[0]?.avatarJob).toMatchObject({ id: jobId, state: "ready" });
   } finally {
     releasePoll.resolve();
     generation.resolve(200);
+    if (poll) await Promise.allSettled([poll]);
+    if (jobId) {
+      let terminal: ReturnType<typeof readRelayStore>["relays"][number]["avatarJob"];
+      for (let attempt = 0; attempt < 200; attempt++) {
+        terminal = readRelayStore().relays[0]?.avatarJob;
+        if (terminal?.id === jobId && terminal.state !== "generating") break;
+        await Bun.sleep(10);
+      }
+      expect(terminal).toMatchObject({ id: jobId, state: "ready" });
+    }
     await f.close();
   }
 });
 
 test("SDK retains a 429 avatar outcome through relay-store contention", async () => {
   const f = await fixture("http");
+  const viewers: Bun.Subprocess[] = [];
   const releaseLock = Promise.withResolvers<void>();
   const generation = Promise.withResolvers<number>();
   let lockHeld!: () => void;
   const held = new Promise<void>(resolve => { lockHeld = resolve; });
   let lockRun!: Promise<void>;
+  async function startViewer() {
+    const child = Bun.spawn([process.execPath, "src/lib/mcp/relayClonesViewer.fixture.ts"], { stdout: "pipe", stderr: "inherit" });
+    viewers.push(child);
+    const reader = child.stdout.getReader();
+    let output = "";
+    const decoder = new TextDecoder();
+    try {
+      while (!output.includes("\n")) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error("Viewer exited before announcing its port");
+        output += decoder.decode(value, { stream: true });
+      }
+      return new URL(output.split("\n")[0]!).origin;
+    } finally { reader.releaseLock(); }
+  }
   try {
-    const seat = await f.client(f.seat.capability);
-    await seat({ action: "create", name: "Night Owl", clientRequestId: "store-contention-draft" });
+    const owner = await f.client(f.seat.capability, await startViewer());
+    const observer = await f.client(f.seat.capability);
+    await owner({ action: "create", name: "Night Owl", clientRequestId: "store-contention-draft" });
     f.generator(() => generation.promise);
-    const started = newJob.parse(await seat({ action: "avatar", requestId: REQUEST, clientRequestId: "store-contention-avatar" }));
+    const started = newJob.parse(await owner({ action: "avatar", requestId: REQUEST, clientRequestId: "store-contention-avatar" }));
+    updateRelayStore(store => ({
+      ...store,
+      relays: store.relays.map(relay => relay.id === "celestia" && relay.avatarJob?.id === started.jobId
+        ? { ...relay, avatarJob: { ...relay.avatarJob, startedAt: Date.now() - 131_000 } }
+        : relay),
+    }));
     lockRun = withRelayStoreLock(async () => { lockHeld(); await releaseLock.promise; }, Date.now() + 20_000);
     await held;
     generation.resolve(429);
-    await Bun.sleep(5_200);
+    await Bun.sleep(250);
+    expect(await observer({ action: "avatar", jobId: started.jobId, clientRequestId: "store-contention-read-live" }))
+      .toMatchObject({ ok: true, state: "generating", jobId: started.jobId });
+    expect(await observer({ action: "avatar", requestId: REQUEST, clientRequestId: "store-contention-join-live" }))
+      .toMatchObject({ ok: true, state: "generating", jobId: started.jobId });
     releaseLock.resolve();
     await lockRun;
     let result: unknown;
     for (let attempt = 0; attempt < 100; attempt++) {
-      result = await seat({ action: "avatar", jobId: started.jobId, wait: true, clientRequestId: `store-contention-read-${attempt}` });
+      result = await observer({ action: "avatar", jobId: started.jobId, wait: true, clientRequestId: `store-contention-read-${attempt}` });
       if ((result as { state?: string }).state === "failed") break;
       await Bun.sleep(25);
     }
@@ -418,6 +466,10 @@ test("SDK retains a 429 avatar outcome through relay-store contention", async ()
   } finally {
     releaseLock.resolve();
     await lockRun;
+    for (const child of viewers) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await child.exited;
+    }
     await f.close();
   }
 });
@@ -428,14 +480,14 @@ test.each(["http", "stdio"] as const)("SDK %s reports portrait limits and genera
     const seat = await f.client(f.seat.capability);
     await seat({ action: "create", name: "Night Owl", clientRequestId: "errors-draft" });
     f.generator(() => Promise.resolve(429));
-    const prompt = "🌙".repeat(501) + "x".repeat(8_000);
+    const prompt = "x".repeat(25_000);
     const start = { action: "avatar", requestId: REQUEST, prompt, clientRequestId: "limited-avatar" };
     const limited = await seat(start);
     expect(limited).toMatchObject({ ok: true, state: "generating", promptTruncated: true });
     expect(await seat({ action: "avatar", jobId: newJob.parse(limited).jobId, wait: true })).toMatchObject({
       ok: true, state: "failed", code: "avatar_daily_limit", remainingToday: 0, retryAfterSeconds: 240,
     });
-    expect(f.wire[1]?.body).toEqual({ prompt: "🌙".repeat(500) });
+    expect(f.wire[1]?.body).toEqual({ prompt: "x".repeat(500) });
     f.generator(() => Promise.resolve(502));
     const failed = newJob.parse(await seat({ ...start, clientRequestId: "failed-avatar" }));
     expect(await seat({ action: "avatar", jobId: failed.jobId, wait: true })).toMatchObject({

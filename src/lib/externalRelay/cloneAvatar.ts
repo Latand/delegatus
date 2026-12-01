@@ -13,6 +13,7 @@ type Ready = Extract<RelayCloneAvatarJob, { state: "ready" }>;
 
 const GENERATION_MS = 120_000;
 const PREVIEW_MS = 10_000;
+export const CLONE_AVATAR_OUTCOME_WRITE_MS = 60_000;
 const PREVIEW_TTL_MS = 24 * 60 * 60_000;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const host = globalThis as typeof globalThis & { __delegatusCloneAvatars?: Set<string> };
@@ -42,9 +43,9 @@ export function newCloneAvatarJob(requestId: string, promptTruncated: boolean): 
 export const cloneAvatarExpired = (job: RelayCloneAvatarJob) => Date.now() >= job.startedAt + PREVIEW_TTL_MS;
 
 export function cloneAvatarRunning(job: Generating): boolean {
-  if (Date.now() >= job.startedAt + GENERATION_MS + PREVIEW_MS) return false;
-  if (job.pid === process.pid) return activeJobs.has(job.id);
-  return job.identity !== null && procBackend.processIdentity(job.pid) === job.identity;
+  if (job.pid === process.pid && activeJobs.has(job.id)) return true;
+  return Date.now() < job.startedAt + GENERATION_MS + PREVIEW_MS + CLONE_AVATAR_OUTCOME_WRITE_MS
+    && job.identity !== null && procBackend.processIdentity(job.pid) === job.identity;
 }
 
 export async function trackCloneAvatar(id: string, run: () => Promise<void>): Promise<void> {

@@ -6165,6 +6165,13 @@ function relayClonesIdentity(): string {
 
 async function relayClones(args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   const { clientRequestId: _clientRequestId, wait, ...operation } = args;
+  if (operation.action === "avatar" && "requestId" in operation && typeof operation.prompt === "string") {
+    const prompt = [...operation.prompt];
+    if (prompt.length > 500) {
+      operation.prompt = prompt.slice(0, 500).join("");
+      operation.promptTruncated = true;
+    }
+  }
   const avatarRead = operation.action === "avatar" && typeof operation.jobId === "string";
   const canWait = operation.action === "status" || avatarRead;
   const reading = operation.action === "list" || canWait;

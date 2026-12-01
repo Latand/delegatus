@@ -10,7 +10,7 @@ import { telegramBotService } from "@/lib/telegram/bot/service";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { ExternalRelayError, relayCall } from "./client";
 import {
-  cloneAvatarAnswer, cloneAvatarExpired, cloneAvatarRunning, clonePreviewDataUrl, generateCloneAvatars,
+  CLONE_AVATAR_OUTCOME_WRITE_MS, cloneAvatarAnswer, cloneAvatarExpired, cloneAvatarRunning, clonePreviewDataUrl, generateCloneAvatars,
   makeClonePreview, newCloneAvatarJob, readCloneCandidate, removeClonePreviews, trackCloneAvatar,
 } from "./cloneAvatar";
 import { cloneAvatarPrompt, createUrlAllowed, deriveCloneUsername, offersCloneCreate, randomCloneName, validCloneName, validCloneUsername } from "./cloneNames";
@@ -40,7 +40,6 @@ type AssertCaller = () => void;
 
 const CLONE_PHOTO_MAX_BYTES = 8 * 1024 * 1024;
 const CLONE_CALL_MS = 5_000;
-const AVATAR_OUTCOME_WRITE_MS = 60_000;
 export const CLONE_POLL_MS = 30_000;
 
 function pairedRelay(relayId: string): PairedRelay {
@@ -209,6 +208,7 @@ function avatarFailure(job: RelayCloneAvatarJob, error: unknown): RelayCloneAvat
 
 export async function startCloneAvatar(
   relayId: string, requestId: string, inputPrompt: string | undefined, assertCaller: AssertCaller, assertDispatch: AssertCaller,
+  inputPromptTruncated = false,
 ) {
   const until = Date.now() + 600;
   // An active job is joinable without the operation lock: scheduled polling
@@ -228,7 +228,7 @@ export async function startCloneAvatar(
       return cloneAvatarAnswer(previous);
     }
     const prompt = [...(inputPrompt?.trim() ? inputPrompt : cloneAvatarPrompt(request.name))];
-    const job = newCloneAvatarJob(requestId, prompt.length > 500);
+    const job = newCloneAvatarJob(requestId, inputPromptTruncated || prompt.length > 500);
     try {
       await updateCloneRelay(relay, live => {
         assertCaller();
@@ -262,7 +262,7 @@ export async function startCloneAvatar(
           }
           keepPreviews = outcome.state === "ready";
           return { ...live, avatarJob: outcome };
-        }, Date.now() + AVATAR_OUTCOME_WRITE_MS);
+        }, Date.now() + CLONE_AVATAR_OUTCOME_WRITE_MS);
       } catch (error) {
         keepPreviews = false;
         throw error;

@@ -17,7 +17,7 @@ const input = z.union([
   z.strictObject({ action: z.literal("list") }),
   z.strictObject({ action: z.literal("create"), relay, name: z.string().max(128).optional(), username: z.string().max(32).optional() }),
   z.strictObject({ action: z.enum(["status", "cancel"]), relay, requestId: cloneId }),
-  z.strictObject({ action: z.literal("avatar"), relay, requestId: cloneId, prompt }),
+  z.strictObject({ action: z.literal("avatar"), relay, requestId: cloneId, prompt, promptTruncated: z.literal(true).optional() }),
   z.strictObject({ action: z.literal("avatar"), relay, jobId: cloneAvatarJobId }),
   z.strictObject({ action: z.literal("avatar"), relay, clone: cloneId, prompt }),
   z.strictObject({ action: z.literal("set_photo"), relay, clone: cloneId, file }),
@@ -59,7 +59,7 @@ export async function POST(req: NextRequest) {
         if ("jobId" in args) return NextResponse.json(readCloneAvatar(id, args.jobId));
         // Dispatch still checks the same caller after DNS. The accepted job owns its own deadline.
         return NextResponse.json(await startCloneAvatar(id, args.requestId, args.prompt, assertCaller,
-          () => assertRelayCloneCaller(req, null)), { status: 202 });
+          () => assertRelayCloneCaller(req, null), args.promptTruncated === true), { status: 202 });
       case "set_photo":
         return NextResponse.json(await setClonePhoto(id, args.requestId, args, assertCaller));
     }
