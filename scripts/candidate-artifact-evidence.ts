@@ -1,0 +1,351 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { arch, cpus, release, totalmem } from "node:os";
+import path from "node:path";
+import {
+  CANDIDATE_ARTIFACT_CHECK,
+  CANDIDATE_ARTIFACT_WORKFLOW,
+  candidateArtifactAttemptBreaches,
+  candidateArtifactExternalId,
+  candidateArtifactGitHub,
+  candidateArtifactVerdict,
+  candidateLoadSummaryValid,
+  parseCandidateArtifactEvidence,
+  readCandidateArtifactEvidence,
+  type CandidateArtifactAttempt,
+  type CandidateArtifactBase,
+  type CandidateArtifactBinding,
+  type CandidateArtifactConditions,
+  type CandidateArtifactConfirmation,
+  type CandidateArtifactEvidence,
+  type CandidateArtifactProducer,
+  type CandidateArtifactRunnerClass,
+  type CandidateArtifactVerdict,
+} from "../src/runtime-host/candidateArtifactEvidence";
+import {
+  CANDIDATE_LOAD_LIMITS, awaitCandidateLoadPreflight, candidateHostCpu, candidateLoadSignals,
+} from "../src/runtime-host/candidateLoadSampler";
+import {
+  CANDIDATE_GATE_TARGET, CANDIDATE_PERFORMANCE_SCENARIO, candidatePerformanceDockerArgs,
+  candidatePerformanceTimings, parseCandidatePerformanceReport, type CandidatePerformanceEvidence,
+} from "../src/runtime-host/candidatePerformance";
+import { candidateTimingComparison, candidateTimingVector, type CandidateBreach } from "../src/runtime-host/candidatePerformanceMetrics";
+
+const QUOTA = { cpus: 4, memoryGiB: 12, network: "none" } as const;
+const MEASUREMENT_TIMEOUT_MS = 600_000;
+const PREFLIGHT_TIMEOUT_MS = 600_000;
+const BUILD_TIMEOUT_MS = 1_500_000;
+const REVISION = /^[a-f0-9]{40}$/;
+const HARNESS_PATHS = [
+  "Dockerfile", "src/lib/agent/registryPerformanceDataset.ts", "src/runtime-host/candidateLoadSampler.ts",
+  "src/runtime-host/candidatePerformance.ts", "src/runtime-host/candidatePerformanceRun.ts",
+  "src/runtime-host/candidatePerformanceMetrics.ts", "src/runtime-host/candidateDeliveryEvidence.ts",
+  "src/runtime-host/candidateStateDataset.ts", "src/runtime-host/candidateBrowser.ts",
+  "src/runtime-host/candidateBrowserRun.ts", "src/runtime-host/candidateRuntimeHost.ts",
+];
+
+export async function nearestCandidateArtifactBase(
+  ancestors: readonly CandidateArtifactBinding[],
+  conditions: CandidateArtifactRunnerClass,
+  version: number,
+  read: (binding: CandidateArtifactBinding) => Promise<CandidateArtifactVerdict>,
+): Promise<CandidateArtifactBase | null> {
+  for (const ancestor of ancestors.slice(0, 20)) {
+    const verdict = await read(ancestor);
+    if (verdict.state === "unavailable") throw new Error(`could not establish the artifact baseline: ${verdict.detail}`);
+    if (verdict.state !== "pass") continue;
+    const { evidence } = verdict;
+    if (evidence.scenario.version !== version
+      || evidence.conditions.arch !== conditions.arch
+      || evidence.conditions.cpus !== conditions.cpus
+      || evidence.conditions.memoryGiB !== conditions.memoryGiB
+      || !evidence.final?.report.measurements) continue;
+    return {
+      revision: ancestor.revision, runId: evidence.producer.runId, scenarioVersion: version,
+      timings: candidateTimingVector(candidatePerformanceTimings(evidence.final.report.measurements)),
+    };
+  }
+  return null;
+}
+
+export interface Measurement {
+  startedAt: string;
+  durationMs: number;
+  report: CandidatePerformanceEvidence | null;
+  /** Host control observed its own deadline or an independent execution error. */
+  failure?: CandidateBreach;
+  preflightTimedOut?: boolean;
+}
+
+export function classifyArtifactMeasurement(measurement: Measurement): CandidateArtifactAttempt {
+  const { report, startedAt, durationMs } = measurement;
+  const load = candidateLoadSummaryValid(report?.load) ? report.load : null;
+  const breaches = report ? candidateArtifactAttemptBreaches(report) : [];
+  if (measurement.failure) breaches.push(measurement.failure);
+  const signals = measurement.preflightTimedOut ? ["CPU pressure did not clear before measurement"] : candidateLoadSignals(load, "ci");
+  const spoiled = signals.length > 0 && !breaches.some(({ kind }) => kind === "scenario" || kind === "state");
+  return { startedAt, durationMs, load, spoiled, signals, breaches, cpu: load?.containerCpuSeconds ?? null };
+}
+
+type GateImage = CandidateArtifactEvidence["artifact"]["image"];
+type MeasurementPorts = {
+  run(image: GateImage, confirm: boolean): Promise<Measurement>;
+  base(version: number): Promise<CandidateArtifactBase | null>;
+  buildBase(revision: string): Promise<GateImage>;
+};
+type Measurements = Pick<CandidateArtifactEvidence, "attempts" | "final" | "base" | "confirmation" | "comparison" | "verdict" | "detail">;
+
+export async function measureCandidateArtifact(image: GateImage, ports: MeasurementPorts): Promise<Measurements> {
+  const result: Measurements = {
+    attempts: [], final: null, base: null, confirmation: null, comparison: { notes: [], regressions: [] },
+    verdict: "spoiled", detail: "artifact measurement inconclusive: no clean attempt",
+  };
+  const retain = ({ report, ...measurement }: Measurement, expectedVersion?: number) => {
+    const reading = report && (report.scenario?.id !== CANDIDATE_PERFORMANCE_SCENARIO.id
+      || !Number.isSafeInteger(report.scenario.version) || report.scenario.version < 1
+      || (expectedVersion !== undefined && report.scenario.version !== expectedVersion))
+      ? { ...measurement, report, failure: { kind: "scenario" as const, text: "the image reported an unexpected scenario version" } }
+      : { ...measurement, report };
+    const attempt = classifyArtifactMeasurement(reading);
+    result.attempts.push({ ...attempt, breaches: attempt.breaches.slice(0, 20) });
+    return attempt;
+  };
+  for (let index = 0; index < 3; index++) {
+    const measurement = await ports.run(image, false);
+    const attempt = retain(measurement);
+    if (attempt.spoiled) {
+      result.detail = `artifact measurement inconclusive: spoiled by outside load (${attempt.signals.join(", ")})`;
+      continue;
+    }
+    if (attempt.breaches.length || !measurement.report?.measurements || !attempt.load) {
+      return { ...result, verdict: "failed", detail: attempt.breaches[0]?.text ?? "the artifact supplied no usable measurements" };
+    }
+    const { log: _log, ...report } = measurement.report;
+    result.final = { report, load: attempt.load };
+    break;
+  }
+  if (!result.final?.report.measurements || !result.final.report.scenario) return result;
+  const version = result.final.report.scenario.version;
+  result.base = await ports.base(version);
+  const metrics = candidatePerformanceTimings(result.final.report.measurements);
+  const initial = candidateTimingComparison(metrics, result.base?.timings ?? null);
+  result.comparison.notes = initial.notes;
+  if (initial.flags.length && result.base) {
+    const baseImage = await ports.buildBase(result.base.revision);
+    const pair = [];
+    for (const member of [baseImage, image]) {
+      const measurement = await ports.run(member, true);
+      const attempt = retain(measurement, version);
+      if (attempt.spoiled) {
+        return { ...result, verdict: "spoiled", detail: `artifact confirmation inconclusive: ${attempt.signals.join(", ")}` };
+      }
+      if (attempt.breaches.length || !measurement.report?.measurements || !attempt.load) {
+        return { ...result, verdict: "failed", detail: `artifact confirmation failed: ${attempt.breaches[0]?.text ?? "no usable measurements"}` };
+      }
+      pair.push({ timings: candidateTimingVector(candidatePerformanceTimings(measurement.report.measurements)), load: attempt.load });
+    }
+    const [base, candidate] = pair;
+    if (!base || !candidate) throw new Error("artifact confirmation pair is incomplete");
+    result.confirmation = { base, candidate } satisfies CandidateArtifactConfirmation;
+    const { notes, regressions } = candidateTimingComparison(metrics, result.base.timings, { base: base.timings, candidate: candidate.timings });
+    result.comparison = { notes, regressions };
+    if (regressions.length) {
+      return {
+        ...result, verdict: "regression",
+        detail: `confirmed artifact regression: ${regressions.map(({ metric, base, candidate }) => `${metric} ${candidate}ms against ${base}ms`).join(", ")}`,
+      };
+    }
+  }
+  return { ...result, verdict: "pass", detail: "candidate artifact performance passed" };
+}
+
+function childEnvironment(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.GITHUB_TOKEN;
+  delete env.GH_TOKEN;
+  return env;
+}
+
+async function command(argv: string[], timeoutMs = 30_000, options: { output?: string; live?: boolean } = {}): Promise<string> {
+  const output = options.output === undefined ? undefined : Bun.file(options.output);
+  const child = Bun.spawn(argv, {
+    stdout: output ?? (options.live ? "inherit" : "pipe"), stderr: "inherit", env: childEnvironment(),
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
+  try {
+    const [code, text] = await Promise.all([child.exited, child.stdout instanceof ReadableStream ? new Response(child.stdout).text() : ""]);
+    if (timedOut) throw new ArtifactCommandTimeout();
+    if (code !== 0) throw new Error(`${argv[0]} ${argv[1]} exited ${code}`);
+    return text.trim();
+  } finally { clearTimeout(timer); }
+}
+class ArtifactCommandTimeout extends Error {
+  constructor() { super("artifact command reached its deadline"); }
+}
+
+async function git(...args: string[]): Promise<string> {
+  return command(["git", "--no-replace-objects", ...args]);
+}
+
+async function candidateBinding(revision: string): Promise<CandidateArtifactBinding> {
+  if (!REVISION.test(revision)) throw new Error("artifact revision must be a full commit SHA");
+  return { revision, tree: await git("rev-parse", "--verify", `${revision}^{tree}`) };
+}
+
+async function harnessDigest(revision: string): Promise<string> {
+  const tree = await git("ls-tree", revision, "--", ...HARNESS_PATHS);
+  return `sha256:${createHash("sha256").update(tree).digest("hex")}`;
+}
+
+async function buildImage(binding: CandidateArtifactBinding, scratch: string, saveCache = true): Promise<GateImage> {
+  const context = mkdtempSync(path.join(scratch, "context-"));
+  const archive = `${context}.tar`;
+  const tag = `candidate-evidence:${binding.revision}`;
+  try {
+    await git("archive", "--format=tar", `--output=${archive}`, binding.revision);
+    await command(["tar", "-xf", archive, "-C", context]);
+    await command([
+      "docker", "buildx", "build", "--load", "--target", CANDIDATE_GATE_TARGET,
+      "--label", `dev.live-log-viewer.revision=${binding.revision}`,
+      "--label", `dev.live-log-viewer.tree=${binding.tree}`,
+      ...(process.env.ACTIONS_RUNTIME_TOKEN ? ["--cache-from", "type=gha,scope=candidate-performance"] : []),
+      ...(process.env.ACTIONS_RUNTIME_TOKEN && saveCache ? ["--cache-to", "type=gha,scope=candidate-performance,mode=max,ignore-error=true"] : []),
+      "-t", tag, context,
+    ], BUILD_TIMEOUT_MS, { live: true });
+    const inspected = await command(["docker", "image", "inspect", "--format",
+      '{{.Id}} {{index .Config.Labels "dev.live-log-viewer.revision"}} {{index .Config.Labels "dev.live-log-viewer.tree"}}', tag]);
+    const [id, revisionLabel, treeLabel] = inspected.split(/\s+/);
+    if (!id || !/^sha256:[a-f0-9]{64}$/.test(id) || revisionLabel !== binding.revision || treeLabel !== binding.tree) {
+      throw new Error("the measured image has a mismatched build identity");
+    }
+    return { id, revisionLabel };
+  } finally {
+    rmSync(archive, { force: true });
+    rmSync(context, { recursive: true, force: true });
+  }
+}
+
+async function runImage(image: GateImage, confirm: boolean, output: string): Promise<Measurement> {
+  const startedAt = new Date().toISOString();
+  const started = performance.now();
+  const duration = () => Math.max(0, Math.round(performance.now() - started));
+  if (!await awaitCandidateLoadPreflight(confirm ? 0 : PREFLIGHT_TIMEOUT_MS)) {
+    return { startedAt, durationMs: duration(), preflightTimedOut: true, report: null };
+  }
+  const name = `candidate-evidence-${randomUUID()}`;
+  let launchError: unknown;
+  try {
+    await command(candidatePerformanceDockerArgs(image.id, [
+      "--name", name, "--cpus", String(QUOTA.cpus), "--memory", `${QUOTA.memoryGiB}g`, "--memory-swap", `${QUOTA.memoryGiB}g`,
+    ]), MEASUREMENT_TIMEOUT_MS, { output });
+  } catch (error) {
+    launchError = error;
+    if (error instanceof ArtifactCommandTimeout) {
+      await command(["docker", "container", "rm", "--force", name]).catch(() => undefined);
+    }
+  }
+  try {
+    const report = parseCandidatePerformanceReport(readFileSync(output, "utf8"));
+    if (launchError && report.ok) throw launchError;
+    return { startedAt, durationMs: duration(), report };
+  } catch {
+    const timedOut = launchError instanceof ArtifactCommandTimeout;
+    return {
+      startedAt, durationMs: duration(), report: null,
+      failure: timedOut ? { kind: "deadline", text: "the artifact scenario reached its deadline" }
+        : { kind: "state", text: "the artifact scenario exited without a readable report" },
+    };
+  }
+}
+
+function producerFromEnvironment(): CandidateArtifactProducer {
+  const { GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_EVENT_NAME, GITHUB_REF } = process.env;
+  if (!GITHUB_REF || !["push", "workflow_dispatch", "pull_request"].includes(GITHUB_EVENT_NAME ?? "")
+    || !Number.isSafeInteger(Number(GITHUB_RUN_ID)) || !Number.isSafeInteger(Number(GITHUB_RUN_ATTEMPT))
+    || Number(GITHUB_RUN_ID) < 1 || Number(GITHUB_RUN_ATTEMPT) < 1) throw new Error("invalid artifact producer environment");
+  return {
+    path: CANDIDATE_ARTIFACT_WORKFLOW, runId: Number(GITHUB_RUN_ID), runAttempt: Number(GITHUB_RUN_ATTEMPT),
+    event: GITHUB_EVENT_NAME as CandidateArtifactProducer["event"], ref: GITHUB_REF,
+  };
+}
+
+async function publish(repository: string, token: string, evidence: CandidateArtifactEvidence, text: string): Promise<void> {
+  const conclusion = evidence.verdict === "pass" ? "success" : "failure";
+  await candidateArtifactGitHub(fetch, repository, "/check-runs", token, {
+    name: CANDIDATE_ARTIFACT_CHECK,
+    head_sha: evidence.artifact.revision,
+    external_id: candidateArtifactExternalId(evidence.producer),
+    details_url: `https://github.com/${repository}/actions/runs/${evidence.producer.runId}/attempts/${evidence.producer.runAttempt}`,
+    status: "completed", conclusion, output: { title: "Candidate artifact performance", summary: evidence.detail, text },
+  });
+}
+
+async function main(): Promise<void> {
+  const producer = producerFromEnvironment();
+  const { GITHUB_REPOSITORY: repository, GITHUB_TOKEN: token, RUNNER_TEMP: scratch } = process.env;
+  if (!repository || !scratch || (producer.event !== "pull_request" && !token)) throw new Error("missing CI artifact environment");
+  const requested = process.env.CANDIDATE_MEASUREMENT_REVISION || await git("rev-parse", "HEAD");
+  const binding = await candidateBinding(requested);
+  if (producer.event !== "pull_request") {
+    if (producer.ref !== "refs/heads/main" && (producer.event !== "push" || !producer.ref.startsWith("refs/tags/v"))) {
+      throw new Error("artifact evidence must be produced from main or a release tag on main");
+    }
+    await git("merge-base", "--is-ancestor", binding.revision, "refs/remotes/origin/main");
+    if (producer.event === "push" && requested !== await git("rev-parse", "HEAD")) throw new Error("push artifact must match the checked-out commit");
+  }
+  const read = (target: CandidateArtifactBinding) => readCandidateArtifactEvidence(repository, target, fetch, { token, pendingLookup: false });
+  if (producer.event !== "pull_request" && (await read(binding)).state === "pass") {
+    console.log("Passing evidence already exists for this artifact.");
+    return;
+  }
+  const output = path.join(scratch, "candidate-evidence");
+  mkdirSync(output, { recursive: true });
+  const cpuStart = candidateHostCpu(readFileSync(path.join(scratch, "candidate-job-cpu.start"), "utf8"));
+  if (!cpuStart) throw new Error("the artifact job's starting CPU measurement is missing");
+  const image = await buildImage(binding, scratch);
+  const conditions: CandidateArtifactConditions = {
+    arch: arch(), cpus: cpus().length, memoryGiB: Math.round(totalmem() / 2 ** 30),
+    runnerImage: process.env.ImageVersion ?? "unknown", cpuModel: cpus()[0]?.model ?? "unknown",
+    kernel: release(), docker: await command(["docker", "--version"]),
+    bun: await command(["docker", "run", "--rm", "--network", "none", "--entrypoint", "/usr/local/bin/bun-container", image.id, "--version"]),
+    chromium: await command(["docker", "run", "--rm", "--network", "none", "--entrypoint", "/usr/bin/chromium", image.id, "--version"]),
+    quota: QUOTA,
+  };
+  let sequence = 0;
+  const measured = await measureCandidateArtifact(image, {
+    run: (built, confirm) => runImage(built, confirm, path.join(output, `attempt-${++sequence}.log`)),
+    async base(version) {
+      const history = (await git("log", "--first-parent", "--max-count=21", "--format=%H %T", binding.revision)).split("\n").slice(1);
+      const ancestors = history.map(line => {
+        const [revision, tree] = line.split(" ");
+        if (!revision || !tree || !REVISION.test(revision) || !REVISION.test(tree)) throw new Error("first-parent history is unreadable");
+        return { revision, tree };
+      });
+      return nearestCandidateArtifactBase(ancestors, conditions, version, read);
+    },
+    async buildBase(revision) { return buildImage(await candidateBinding(revision), scratch, false); },
+  });
+  const cpuEnd = candidateHostCpu(readFileSync("/proc/stat", "utf8"));
+  const ticksPerSecond = Number(await command(["getconf", "CLK_TCK"]));
+  if (!cpuEnd || cpuEnd.busy < cpuStart.busy || !Number.isFinite(ticksPerSecond) || ticksPerSecond <= 0) {
+    throw new Error("the artifact job's CPU measurement is incomplete");
+  }
+  const scenario = measured.final?.report.scenario ?? CANDIDATE_PERFORMANCE_SCENARIO;
+  const evidence: CandidateArtifactEvidence = {
+    schema: 1, artifact: { ...binding, image, arch: conditions.arch },
+    scenario: { ...scenario, harnessDigest: await harnessDigest(binding.revision) },
+    producer, conditions, loadLimits: CANDIDATE_LOAD_LIMITS,
+    ...measured, detail: measured.detail.replace(/[\r\n]+/g, " ").slice(0, 2_000),
+    cpu: { runnerSeconds: (cpuEnd.busy - cpuStart.busy) / ticksPerSecond, containerSeconds: measured.attempts.map(item => item.cpu) },
+  };
+  const text = JSON.stringify(evidence);
+  const roundtrip = candidateArtifactVerdict(parseCandidateArtifactEvidence(text), binding);
+  if (evidence.verdict === "pass" && roundtrip.state !== "pass") throw new Error(roundtrip.detail);
+  writeFileSync(path.join(output, "evidence.json"), text + "\n");
+  if (producer.event !== "pull_request" && token) await publish(repository, token, evidence, text);
+  console.log(`${evidence.detail}\nRunner CPU-seconds: ${evidence.cpu.runnerSeconds.toFixed(2)}`);
+  if (evidence.verdict !== "pass") process.exitCode = 1;
+}
+
+if (import.meta.main) await main();

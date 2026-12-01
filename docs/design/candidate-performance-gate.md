@@ -140,7 +140,7 @@ Workflow `.github/workflows/candidate-performance.yml`:
 | Setting | Value | Why |
 | --- | --- | --- |
 | Triggers | `push` to `main`; `push` of `v*` tags; `workflow_dispatch` with a `revision` input (a full SHA reachable from `main`); `pull_request` into `main` limited to the workflow, its driver and the harness files | Every deployable tip, every release tag, a way to measure a tip that was skipped, and a dry run for changes to the harness itself |
-| Concurrency | main pushes share one group with `cancel-in-progress: false`; tags and dispatches group by SHA; pull requests group by ref and cancel | GitHub keeps one run and at most one pending run per group and replaces the pending one with the newest, so a burst of merges measures the newest tip and never cancels a running measurement |
+| Concurrency | main pushes, tags and dispatches share a group keyed by the full commit SHA, with `queue: max` and `cancel-in-progress: false`; pull requests group by ref and cancel | Every distinct main tip is eligible for measurement. A tag or dispatch waits for a measurement of the same commit and reuses its passing evidence |
 | Runner | `ubuntu-24.04` (GitHub publishes the standard public-repository runner as 4 vCPUs and 16 GB; the job records what it got) | A fixed, small, ephemeral machine with no other tenant job; small machines are where degradations show |
 | Container | `candidatePerformanceDockerArgs` plus `--cpus 4 --memory 12g --memory-swap 12g`, `--network none`, `--init`, no mounts; the report comes back on standard output as it does today | The quota fixes the reference even if GitHub enlarges the runner; no swap means the container's own memory overrun fails the run and every swap-in on the host is outside load |
 | Image | `docker buildx build --target candidate-gate` from that commit's tree, default `LLV_RUNTIME_HOME`, GitHub Actions cache; the measured image's ID and its `dev.live-log-viewer.revision` label go into the envelope | The scenario runs the candidate's own code, as it does today |
@@ -163,7 +163,8 @@ The driver, `scripts/candidate-artifact-evidence.ts`, does this in order:
    on `main` whose evidence verdict is `pass`, with the same scenario version
    and the same runner class (CPU count, memory rounded to GiB,
    architecture). Apply the rule in §5. With no such ancestor the comparison
-   is empty and every timing is a note.
+   is empty and every timing is a note. A GitHub read failure leaves the
+   comparison unresolved and fails the job for retry.
 5. **Confirm.** When §5 flags a metric, build the base commit's gate image
    and run base and candidate once more, back to back. The regression stands
    only if this paired run flags the same metric.
