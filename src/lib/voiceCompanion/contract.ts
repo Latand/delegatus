@@ -106,8 +106,9 @@ export type Payload =
   | { type: "input.speech.stopped"; itemId: Id }
   | { type: "transcript.delta"; speaker: "operator" | "companion"; itemId: Id; responseId?: Id; delta: string }
   | { type: "transcript.final"; speaker: "operator" | "companion"; itemId: Id; responseId?: Id; text: string }
-  /** Whole display segment; final marks a display boundary, never consent. */
-  | { type: "transcript.snapshot"; speaker: "operator" | "companion"; itemId: Id; text: string; final: boolean; startMs?: number; endMs?: number; audioMs?: number }
+  /** Whole display segment; final marks a display boundary, never consent.
+   * A companion snapshot after a fallback can no longer correct that cut. */
+  | { type: "transcript.snapshot"; speaker: "operator" | "companion"; itemId: Id; text: string; final: boolean; startMs?: number; endMs?: number; audioMs?: number; fallbackFor?: Id }
   | { type: "response.started"; responseId: Id; itemId: Id }
   | { type: "response.generated"; responseId: Id; status: "completed" | "cancelled" | "failed" }
   /** A started playback names the line it plays. The same response again names

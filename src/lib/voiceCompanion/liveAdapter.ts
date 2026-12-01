@@ -132,7 +132,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   private unsteady = false;
   private cut: PendingCut | null = null;
   private pendingCutReceipt: { sessionId: string; command: Extract<CompanionCommand, { type: "cut" }> } | null = null;
-  private uncertainPlayback: { sessionId: string; responseId: string; playedMs: number; cursor: ResumeCursor } | null = null;
+  private uncertainPlayback: { cut: PendingCut; playedMs: number; correction?: Extract<CompanionCommand, { type: "cut" }> } | null = null;
   private unboundCutTimer: ReturnType<typeof setTimeout> | null = null;
   private diagnostics: RecoveryDiagnostic[] = [];
   private recoveryWork: Promise<void> | null = null;
@@ -324,6 +324,12 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
         if (value.type === "timer.fired") this.cues.timer();
         if (value.type === "transcript.snapshot") {
           if (value.speaker === "companion") {
+            const cut = this.uncertainPlayback?.cut;
+            if (cut && value.fallbackFor === `cut-${cut.id}`) {
+              this.unbound = this.unbound.filter(row => row.responseId !== cut.responseId);
+              if (this.cut === cut) this.cut = null;
+              this.uncertainPlayback = null;
+            }
             if (typeof value.audioMs === "number") this.durations.set(value.itemId, { ms: value.audioMs, final: value.final });
             else if (typeof value.startMs === "number" && typeof value.endMs === "number") this.durations.set(value.itemId, { ms: Math.max(0, value.endMs - value.startMs), final: value.final });
             this.arrived(value.itemId);
@@ -467,7 +473,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   /** Reconcile after an answered poll. Retries reuse each command's identity and stay on this part. */
   private flushRecovery(): void {
     const sessionId = this.sessionId;
-    if (!sessionId || this.pollOutage || this.recoveryWork || (!this.cut && !this.pendingCutReceipt && !this.diagnostics.length)) return;
+    if (!sessionId || this.pollOutage || this.recoveryWork || (!this.cut && !this.pendingCutReceipt && !this.uncertainPlayback?.correction && !this.diagnostics.length)) return;
     const epoch = this.epoch;
     const current = () => epoch === this.epoch && sessionId === this.sessionId;
     const send = (command: CompanionCommand) => this.request({ action: "command", sessionId, command }, "", AbortSignal.timeout(POLL_TIMEOUT_MS));
@@ -478,6 +484,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
         await send(receipt.command);
         if (!current()) return;
         if (this.pendingCutReceipt === receipt) this.pendingCutReceipt = null;
+        if (this.cut?.sent && this.cut.id === receipt.command.cutId) this.cut = null;
       }
       if (cut && !cut.interrupted) {
         await send({ type: "interrupt", responseId: cut.responseId, cutId: cut.id });
@@ -494,15 +501,21 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
         if (cut.operatorReconcile || cut.unbound !== undefined) return;
         if (!cut.cursor.operatorOpen && this.operatorOpen) cut.cursor.operatorOpen = this.operatorOpen;
         const command = { type: "cut" as const, cutId: cut.id, cursor: cut.cursor };
+        if (command.cursor.uncertain && cut.uncertainPlayed !== undefined) {
+          this.uncertainPlayback = { cut, playedMs: cut.uncertainPlayed };
+        }
         cut.sent = true;
         const pending = this.pendingCutReceipt = { sessionId, command };
         await send(command);
         if (!current()) return;
         if (this.pendingCutReceipt === pending) this.pendingCutReceipt = null;
-        if (command.cursor.uncertain && cut?.uncertainPlayed !== undefined) {
-          this.uncertainPlayback = { sessionId, responseId: cut.responseId, playedMs: cut.uncertainPlayed, cursor: command.cursor };
-        }
         if (this.cut === cut) this.cut = null;
+      }
+      const playback = this.uncertainPlayback;
+      if (playback?.correction) {
+        await send(playback.correction);
+        if (!current()) return;
+        if (this.uncertainPlayback === playback) this.uncertainPlayback = null;
       }
       const diagnostic = this.diagnostics[0];
       if (diagnostic) {
@@ -543,16 +556,13 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
         this.flushRecovery();
       }
       const uncertain = this.uncertainPlayback;
-      if (uncertain?.sessionId === this.sessionId && uncertain.responseId === finished.responseId) {
-        this.uncertainPlayback = null;
-        this.pendingCutReceipt = { sessionId: uncertain.sessionId, command: {
-          type: "cut", cutId: crypto.randomUUID(), cursor: {
-            ...uncertain.cursor,
-            heard: { itemId, playedMs: uncertain.playedMs },
-            unplayed: uncertain.cursor.unplayed?.filter(id => id !== itemId),
-            uncertain: undefined,
-          },
-        } };
+      if (uncertain?.cut.responseId === finished.responseId && !uncertain.correction) {
+        const { cut, playedMs } = uncertain;
+        // Keep the first POST and its retries immutable. The matching line
+        // updates the drop cursor and follows that POST under the same cut ID.
+        cut.cursor = { ...cut.cursor, heard: { itemId, playedMs }, unplayed: cut.cursor.unplayed?.filter(id => id !== itemId) };
+        delete cut.cursor.uncertain;
+        uncertain.correction = { type: "cut", cutId: cut.id, cursor: cut.cursor };
         this.flushRecovery();
       }
       this.emit({ type: "playback.stopped", responseId: finished.responseId, itemId, playedMs: finished.playedMs, reason: finished.reason });
@@ -717,8 +727,11 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   }
   private takeDropCut(): void {
     if (this.sessionId) {
-      const current = this.cut?.sent && this.playing && this.playing.responseId !== this.cut.responseId ? this.captureCursor() : this.cut?.cursor ?? this.captureCursor();
-      this.resumeCut = { sessionId: this.sessionId, cursor: current };
+      const cut = this.cut ?? this.uncertainPlayback?.cut;
+      const newerPlayback = cut?.sent && this.playing && this.playing.responseId !== cut.responseId;
+      const cursor = !cut || newerPlayback ? this.captureCursor() : cut.cursor;
+      const operatorOpen = cut?.operatorReconcile ? cursor.operatorOpen ?? this.operatorOpen : cursor.operatorOpen;
+      this.resumeCut = { sessionId: this.sessionId, cursor: { ...cursor, ...(operatorOpen ? { operatorOpen } : {}) } };
     }
   }
   /** A failed peer, expired grace or closed channel drops the part. */

@@ -95,7 +95,7 @@ export function resumeNotices(segments: readonly CallSegment[]): ResumePoint[] {
   });
 }
 /** A cursor is checked against its original part even when a lease followed a newer, unheard part. */
-export function resolveResume(segments: readonly CallSegment[], part: string, supplied: ResumeCursor | undefined, backend: "api" | "codex"):
+export function resolveResume(segments: readonly CallSegment[], part: string, supplied: ResumeCursor | undefined, backend: "api" | "codex", unknownItem?: string):
   { cursor?: ResumeCursor; adjusted: boolean; point?: ResumePoint } {
   const segment = segments.find(row => row.id === part);
   if (!segment) return { adjusted: !!supplied };
@@ -129,9 +129,12 @@ export function resolveResume(segments: readonly CallSegment[], part: string, su
       return { cursor, adjusted, point: { kind: "operator", resumeOf: { part, item: openOperator.id }, offset: textOf(openOperator).length,
         heard: textOf(openOperator), remaining: "", cut: true } };
   }
-  let reply = cursor?.heard ? replies.find(row => row.id === cursor.heard!.itemId) : cursor?.uncertain ? replies.at(-1) : undefined;
-  if (cursor?.uncertain && reply) return { cursor, adjusted, point: { kind: "reply", resumeOf: { part, item: reply.id }, offset: 0,
-    heard: "", remaining: "", status: "unknown" } };
+  let reply = cursor?.heard ? replies.find(row => row.id === cursor.heard!.itemId) : undefined;
+  if (cursor?.uncertain) {
+    const item = unknownItem ?? (cursor.heard ? reply?.id : replies.at(-1)?.id);
+    if (item) return { cursor, adjusted, point: { kind: "reply", resumeOf: { part, item }, offset: 0,
+      heard: "", remaining: "", status: "unknown" } };
+  }
   let offset = 0;
   if (reply && cursor?.heard) {
     const text = textOf(reply);
