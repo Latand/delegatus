@@ -31,7 +31,7 @@ import { lanePullRequest, pipelineRepository } from "./resolve";
 import { type PullRequestState } from "./workLinks";
 import { readBatchLanding, readCarriedBranchLanding } from "./batchLanding";
 import { engineForgeWriteEnv, isForgeAppRepository } from "@/lib/git/agentForgeCredentials";
-import { githubReadBackoff, githubReadFailure, isTransientMergeReadFailure } from "./githubReadFailure";
+import { BRANCH_PROTECTION_PLAN_REASON, githubReadBackoff, githubReadDiagnostic, githubReadFailure, isTransientMergeReadFailure } from "./githubReadFailure";
 import { issueDeliverySince, sweepIssueDelivery, type IssueDeliveryPorts } from "./issueDelivery";
 import { githubRepositoryOfRemote } from "./workLinks";
 
@@ -358,10 +358,10 @@ async function mergeMethod(repository: string, ports: AutoMergePorts): Promise<P
 
 /** Required contexts from classic protection and active branch rulesets.
     Only successful, validated reads may populate the cache. */
-async function requiredContexts(repository: string, base: string, ports: AutoMergePorts): Promise<string[]> {
+async function requiredContexts(repository: string, base: string, ports: AutoMergePorts): Promise<{ contexts: string[]; planRestricted: boolean }> {
   const facts = repositoryFacts().get(repository);
   const cached = facts?.required.get(base);
-  if (cached && ports.now() - cached.readAt < REPOSITORY_FACTS_TTL_MS) return cached.contexts;
+  if (cached && ports.now() - cached.readAt < REPOSITORY_FACTS_TTL_MS) return { contexts: cached.contexts, planRestricted: false };
   const branch = encodeURIComponent(base);
   const raw = await ports.run(["api", `repos/${repository}/branches/${branch}`, "--jq",
     "[.protection.required_status_checks | (.contexts[]?, .checks[]?.context)]"]);
@@ -373,7 +373,11 @@ async function requiredContexts(repository: string, base: string, ports: AutoMer
   // enumerate repository rulesets (which would miss inherited requirements).
   // Keep each page intact (including an empty array) on gh 2.45, which has
   // --paginate and --jq but no --slurp. Validate every page before caching.
-  const rulesRaw = await ports.run(["api", `repos/${repository}/rules/branches/${branch}`, "--paginate", "--jq", "@json"]);
+  const rulesRaw = await ports.run(["api", `repos/${repository}/rules/branches/${branch}`, "--paginate", "--jq", "@json"]).catch(error => {
+    if (githubReadDiagnostic(error).cause === "branch-protection-plan") return null;
+    throw error;
+  });
+  if (rulesRaw === null) return { contexts: parsed, planRestricted: true };
   const pages = rulesRaw.split("\n").filter((line) => line.trim()).map((line): unknown => JSON.parse(line));
   if (pages.length === 0) throw new Error("gh returned invalid branch rules");
   const contexts = new Set<string>(parsed);
@@ -394,7 +398,7 @@ async function requiredContexts(repository: string, base: string, ports: AutoMer
   const entry = facts ?? { method: "squash" as const, required: new Map(), readAt: -Infinity };
   entry.required.set(base, { contexts: names, readAt: ports.now() });
   repositoryFacts().set(repository, entry);
-  return names;
+  return { contexts: names, planRestricted: false };
 }
 
 export function resetAutoMergeForTests(): void {
@@ -1078,6 +1082,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
   }
   let view: PullRequestView | null = null;
   let required: string[] | null = null;
+  let planRestricted = false;
   let decision: Step;
   try {
     view = parsePullRequestView(await ports.run(["pr", "view", String(merge.prNumber), "--repo", merge.repository, "--json", PR_FIELDS]));
@@ -1110,11 +1115,17 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     if (view.state === "OPEN") {
       view.reviews = parseReviews(await ports.run(["api", `repos/${merge.repository}/pulls/${merge.prNumber}/reviews?per_page=100`, "--paginate", "--jq", ".[] | {reviewer: .user.login, isBot: (.user.type == \"Bot\"), state} | @json"]));
       try {
-        required = await requiredContexts(merge.repository, view.baseRefName || "main", ports);
+        const discovery = await requiredContexts(merge.repository, view.baseRefName || "main", ports);
+        planRestricted = discovery.planRestricted;
+        // A partial rollup must still account for known requirements and
+        // checks already observed on this PR. Verdicts come from this head.
+        required = planRestricted
+          ? [...new Set([...discovery.contexts, ...merge.seenChecks, ...view.checks.map(check => check.name)])]
+          : discovery.contexts;
       } catch (error) {
-        // Unknown protection retains the conservative red-check stop. With
-        // no red check, preserve the existing read-failure recovery path.
-        if (!blockingCheck(view, null)) throw error;
+        // Preserve authentication as the decisive read failure even if the
+        // PR also contains a red check.
+        if (githubReadDiagnostic(error).cause === "unauthenticated" || !blockingCheck(view, null)) throw error;
       }
     }
     decision = decideMerge(merge, view, required, now);
@@ -1132,6 +1143,14 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       const ancestor = (await ports.run(["api", `repos/${merge.repository}/compare/${base}...${view.headRefOid}`, "--jq", ".merge_base_commit.sha"])).trim();
       if (!/^[0-9a-f]{40}$/i.test(ancestor)) throw new Error("gh returned no merge base");
       if (ancestor !== base) decision = { kind: "refresh" };
+    }
+    if (planRestricted) {
+      if (decision.kind === "block" && (decision.reason === MERGE_REASONS.noChecks
+        || decision.reason === MERGE_REASONS.checksTimeout || decision.reason === MERGE_REASONS.protection)) {
+        decision = { kind: "block", reason: `${BRANCH_PROTECTION_PLAN_REASON}: ${decision.reason}` };
+      } else if (decision.kind === "wait" && decision.state === "checking" && mergeWaitExpired(merge, now)) {
+        decision = { kind: "block", reason: `${BRANCH_PROTECTION_PLAN_REASON}: GitHub did not confirm PR mergeability` };
+      }
     }
     if (read.refreshOf && merge.state === "merging" && decision.kind !== "merged" && !mergeEligible(read)) {
       await commit(ports, read, (currentMerge, current) => {
@@ -1253,7 +1272,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       bookkeeping(live);
       live.state = "merged";
       live.by = step.by;
-      if (step.by === "auto-merge") live.postMergeWatch = true;
+      if (step.by === "auto-merge") live.postMergeWatch ??= true;
       live.mergedHead = view!.headRefOid;
       live.mergeCommit = view!.mergeCommit;
       live.mergedAt = view!.mergedAt ?? iso(now);
@@ -1316,6 +1335,8 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     }
     reserved = true;
     live.state = "merging";
+    // Keep recovery enrollment with the dispatch reservation through read-back.
+    live.postMergeWatch = !planRestricted;
     if (read.proactiveTaskIds?.length) live.effectUncertain = true;
     live.method = method;
     live.reason = null;
@@ -1394,7 +1415,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       delete live.effectUncertain;
       live.state = "merged";
       live.by = "auto-merge";
-      live.postMergeWatch = true;
+      live.postMergeWatch ??= true;
       live.mergedHead = after?.headRefOid ?? view!.headRefOid;
       live.mergeCommit = after?.mergeCommit ?? null;
       live.mergedAt = after?.mergedAt ?? iso(ports.now());
@@ -2061,7 +2082,7 @@ async function reconcileBatchLanding(read: Pipeline, pr: { repository: string; n
     live.prNumber = pr.number;
     live.state = "merged";
     live.by = read.merge!.state === "merging" ? "auto-merge" : "outside";
-    if (live.by === "auto-merge") live.postMergeWatch = true;
+    if (live.by === "auto-merge") live.postMergeWatch ??= true;
     live.mergedHead = view.headRefOid;
     live.mergeCommit = view.mergeCommit;
     live.mergedAt = view.mergedAt ?? iso(now);
@@ -2307,7 +2328,12 @@ export function scheduleAutoMerge(overrides: Partial<AutoMergePorts> & Pick<Auto
   // it on every tick, even while ordinary merge reads or task finishes wait.
   const recovery = sweepPostMerge({
     ...ports,
-    read: async (lane, ref) => readPostMergeChecks(lane, ref, await requiredContexts(lane.merge!.repository, "main", ports), ports.run),
+    read: async (lane, ref) => {
+      const discovery = await requiredContexts(lane.merge!.repository, "main", ports);
+      // Post-merge repair and revert require the full branch rule lookup.
+      if (discovery.planRestricted) throw new Error(BRANCH_PROTECTION_PLAN_REASON);
+      return readPostMergeChecks(lane, ref, discovery.contexts, ports.run);
+    },
     create: async (request, creationRequest, lineage, source) => {
       // An original receipt owns its membership, including later manual corrections.
       const replay = () => {

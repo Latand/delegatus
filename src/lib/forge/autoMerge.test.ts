@@ -97,7 +97,7 @@ const red = (name: string): Check => ({ name, status: "COMPLETED", conclusion: "
 
 /** A fake GitHub: pull requests, commits, the base's required contexts, and
     legacy update receipts; any new GitHub branch update is refused. */
-function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: string[]; classicRead?: string; rulesRead?: string; rulesRefusal?: boolean; queuedMerge?: "unreadable" | "open" | "malformed"; mergeMethod?: "squash" | "merge" | "rebase"; lanes: Pipeline[]; prs: PullRequest[]; tasks?: string[] }) {
+function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: string[]; classicRead?: string; rulesRead?: string; rulesRefusal?: boolean | string; queuedMerge?: "unreadable" | "open" | "malformed"; mergeMethod?: "squash" | "merge" | "rebase"; lanes: Pipeline[]; prs: PullRequest[]; tasks?: string[] }) {
   let clock = T0;
   const calls: string[][] = [];
   const logs: string[] = [];
@@ -151,7 +151,7 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
     }
     if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/rules/branches/`)) {
       expect(args.slice(2)).toEqual(["--paginate", "--jq", "@json"]);
-      if (options.rulesRefusal) throw fail("branch rules unavailable");
+      if (options.rulesRefusal) throw fail(typeof options.rulesRefusal === "string" ? options.rulesRefusal : "branch rules unavailable");
       return options.rulesRead ?? "[]";
     }
     // The default fixture is current with main, including when GitHub has
@@ -1478,6 +1478,56 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await h.run(MERGE_POLL_MS * 2, () => h.merges().length > 0);
     expect(h.merges()).toHaveLength(1);
     expect(h.merge("L1")?.state).toBe("merged");
+  });
+
+  const planRefusal = "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)";
+
+  test("a plan-gated rules read allows the reviewed head to merge after its checks settle green", async () => {
+    const h = harness({ rulesRefusal: planRefusal, required: ["build"], queuedMerge: "open", lanes: [lane("L1")], prs: [openPr(11)] });
+    await h.sweep();
+    expect(h.calls).toContainEqual(["api", `repos/${REPO}/rules/branches/main`, "--paginate", "--jq", "@json"]);
+    expect(h.merge("L1")).toMatchObject({ state: "waiting-checks", reason: "waiting for build", readFailures: 0 });
+
+    h.prs.get(11)!.checks = [green("build")];
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.merge("L1")).toMatchObject({ state: "waiting-checks", reason: "waiting for ci" });
+    expect(h.writes).toEqual([]);
+
+    h.prs.get(11)!.checks = [green("build"), green("ci")];
+    await h.run(MERGE_POLL_MS * 2, () => h.merges().length > 0);
+    expect(h.merge("L1")).toMatchObject({ state: "merging", postMergeWatch: false });
+    expect(h.merges()).toHaveLength(1);
+    expect(h.merges()[0]!.slice(-2)).toEqual(["--match-head-commit", HEAD_A]);
+
+    resetAutoMergeForTests();
+    h.prs.get(11)!.state = "MERGED";
+    await h.run(MERGE_POLL_MS * 2, () => h.merge("L1")?.state === "merged");
+    expect(h.merge("L1")).toMatchObject({ state: "merged", mergedHead: HEAD_A, readFailures: 0, postMergeWatch: false });
+    expect(h.writes).toHaveLength(1);
+  });
+
+  test("a plan-gated rules read blocks a red check and reports the restriction when no checks arrive", async () => {
+    const h = harness({ rulesRefusal: planRefusal, lanes: [lane("L1"), lane("L2")], prs: [
+      openPr(11, { checks: [green("ci"), red("audit")], mergeStateStatus: "UNSTABLE" }),
+      openPr(22, { checks: [] }),
+    ] });
+    await h.run(MERGE_SETTLE_MS * 2);
+    expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: 'check "audit" failed', readFailures: 0 });
+    expect(h.merge("L2")).toMatchObject({
+      state: "blocked", reason: "GitHub branch protection unreadable on this plan: no checks reported on this head", readFailures: 0,
+    });
+    expect(h.writes).toEqual([]);
+  });
+
+  test("a 401 from the branch rules read blocks as authentication even when a check is red", async () => {
+    const h = harness({ rulesRefusal: "gh: Bad credentials (HTTP 401)", lanes: [lane("L1")], prs: [
+      openPr(11, { checks: [red("ci")] }),
+    ] });
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.merge("L1")).toMatchObject({
+      state: "blocked", reason: "GitHub read authentication failed: details withheld for privacy", readFailures: 3,
+    });
+    expect(h.writes).toEqual([]);
   });
 
   for (const invalid of [
