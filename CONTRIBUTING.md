@@ -574,14 +574,23 @@ under the native user's cache, independent of sandbox HOME, state and outer
 gate locks. `LLV_CHECK_ADMISSION_FILE` selects a private pool for admission
 regression fixtures; normal gates leave it unset.
 
+New test, compiler and heavy-command permits require the 1-minute system load
+average to stay below `LLV_GATE_LOAD_TARGET` times the online CPU count. The
+default is `0.85`, or 20.4 on a 24-CPU machine. The pre-push hook prints the
+effective target. Linux CPU PSI can also hold admission when available.
+`DELEGATUS_CPU_PRESSURE=off` disables the PSI hold. Sustained load can defer a
+check for up to ten minutes, after which it exits without starting. Load
+waits use the admission clock and leave execution time available.
+
 Outer gates have six slots by default,
 `LLV_GATE_SLOTS` to change the count, `LLV_GATE_MEM` for the systemd memory cap
 (default `14G`), and a default Node heap of 11264 MiB (11 GiB). The pipeline
 publisher passes both defaults to hooks on older branches; explicit caller
 settings take precedence. The slot locks live in
 `/var/tmp`, the files the installed `/var/tmp/llv-gate` uses, so both gates
-share one set of slots; `LLV_GATE_LOCK_DIR` overrides the directory. Stage starts and gates share a durable FIFO CPU queue. After ten minutes,
-the head can start under sustained pressure, with two seconds between admissions.
+share one set of slots; `LLV_GATE_LOCK_DIR` overrides the directory. Stage
+starts and gates share a durable FIFO CPU queue with two seconds between
+admissions. A stage start can age past its own pressure hold after ten minutes.
 A prepared push gives its pre-push hook 180 seconds because the remote closes
 an idle SSH push after about 360 seconds.
 

@@ -5,16 +5,13 @@ import { createHash } from "node:crypto";
 import { dlopen, read, type Pointer } from "bun:ffi";
 import fs from "node:fs";
 import path from "node:path";
-import { cpuPressurePolicy } from "../src/lib/runtime/cpuPressure";
-import { GateCpuPressure } from "../src/lib/runtime/gateCpuPressure";
+import { gateCpuPressure, GATE_LOAD_WAIT_MS } from "../src/lib/runtime/gateCpuPressure";
 import { ACTIVE_GATE_PREFIX, cgroupScopeContainsUnit, inheritedCpuSlot, cpuAdmissionFile, CpuAdmissionQueue, CPU_QUEUE_SPACING_MS, CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_STALE_GRACE_MS, CPU_QUEUE_UNPOLLED_MS, PUBLICATION_LAUNCH_PROOF_ENV, publicationLaunchDigest } from "../src/lib/runtime/cpuAdmission";
 import { reportCpuWait } from "../src/lib/runtime/cpuAdmissionBudget";
 import { cpuQueueDetail, ordinal } from "../src/lib/runtime/cpuQueueText";
 import { cpuOwnerIdentity, cpuOwnerStatus, cpuOwnerExited, signalSandboxContext } from "../src/lib/runtime/signalSandboxContext";
 import type { ProcessIdentity } from "../src/lib/processIdentity";
 
-const policy = cpuPressurePolicy();
-const pressure = new GateCpuPressure(policy ? { ...policy, releaseAfterMs: Number(process.env.LLV_GATE_PSI_RELEASE_SECONDS ?? 10) * 1000 } : null);
 const [mode, key, pid, extra] = process.argv.slice(2);
 // Only a claim names a slot. Wrappers from #3353 up to #4174 pass their queue
 // start (epoch seconds) after `--wait key pid`; managed callers route those
@@ -585,17 +582,22 @@ async function serveQueue(queue: CpuAdmissionQueue) {
     await lockWait(() => queue.releaseGateSlot(`${ACTIVE_GATE_PREFIX}${key}`, JSON.stringify(owner)));
     return;
   }
+  const pressure = gateCpuPressure(process.env);
   const check = async () => {
     checkOwner();
-    const reason = await pressure.check();
+    let reason = await pressure.check();
     // Sampling yields: the command must still own its ticket before a write.
     checkOwner();
+    const loadAllows = () => {
+      if (mode === "--claim") reason = pressure.checkNow();
+      return reason === null;
+    };
     if (mode === "--claim" && !claimSlot) {
-      const wait = queue.check(key!, !reason, owner, true, priority, true);
+      const wait = queue.check(key!, loadAllows, owner, true, priority, true);
       return { reason, wait, slotBlocked: false };
     }
-    // Mark this as a gate ticket in both modes. The queue applies its durable
-    // pressure bound, and the shell takes a slot before calling --claim.
+    // Both modes use the gate ticket to preserve order and age. The shell
+    // takes a provisional slot lock before the final load sample in --claim.
     const lastBeforeProbe = queue.lastAdmission();
     const capacity = probeSlots(queue, claimSlot);
     const blockedByReservation = firstSlotOnly && capacity.firstSlotBusy;
@@ -608,7 +610,7 @@ async function serveQueue(queue: CpuAdmissionQueue) {
       firstSlotOnly, firstSlotBusy: capacity.firstSlotBusy,
       slot: claimSlot ? (portable ? null : Number(claimSlot)) : undefined,
     };
-    const wait = queue.check(key!, !reason, owner, mode === "--claim", priority, true, gate);
+    const wait = queue.check(key!, loadAllows, owner, mode === "--claim", priority, true, gate);
     if (mode === "--wait" && process.env.LLV_GATE_RECORD_WAIT_ONLY &&
       queue.waitingGateTickets().some(ticket => ticket.key === key)) {
       try {
@@ -648,7 +650,13 @@ async function serveQueue(queue: CpuAdmissionQueue) {
       const { reason, wait, cap } = await lockWait(check);
       let text;
       if (wait) {
-        text = wait.heldBy === "pressure" && reason && !wait.stalledMs
+        if (reason && wait.waitedMs >= GATE_LOAD_WAIT_MS) {
+          await lockWait(() => queue.cancel(key!));
+          console.error("gate-slot: no verdict: waiting for load reached the 10-minute admission limit; checks did not start");
+          process.exitCode = 75;
+          return;
+        }
+        text = reason
           ? `${reason} · ${ordinal(wait.position)} in CPU queue · waited ${Math.floor(wait.waitedMs / 60_000)} min`
           : cpuQueueDetail(wait.position, wait.waitedMs, wait.stalledMs, wait.priority, wait.heldBy);
       } else {

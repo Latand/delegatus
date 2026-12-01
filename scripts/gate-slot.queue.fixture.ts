@@ -34,12 +34,13 @@ export async function until(check: () => boolean, timeoutMs = 5_000, failure = (
 export const queuedTickets = "FROM tickets WHERE key NOT GLOB 'command:gate-active:*'";
 export function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gate-queue-"));
-  const env = { ...process.env, LLV_GATE_LOCK_DIR: dir, LLV_GATE_PSI_FILE: path.join(dir, "pressure"), LLV_GATE_POLL_SECONDS: "0.02", DELEGATUS_AGENT_CPU: "off", DELEGATUS_CPU_PRESSURE: "on", LLV_GATE_PSI_RELEASE_SECONDS: "0" };
+  const env = { ...process.env, LLV_GATE_LOCK_DIR: dir, LLV_GATE_LOADAVG_FILE: path.join(dir, "loadavg"), LLV_GATE_PSI_FILE: path.join(dir, "pressure"), LLV_GATE_POLL_SECONDS: "0.02", DELEGATUS_AGENT_CPU: "off", DELEGATUS_CPU_PRESSURE: "on", LLV_GATE_PSI_RELEASE_SECONDS: "0" };
   // The fixture's gates queue for slots of their own, never the run's gate. A
   // signal-sandboxed stage keeps its marker: these gates use the real user
   // manager and really start in the stage's namespaces.
   withoutInheritedGate(env, { keepSandbox: true });
   fs.writeFileSync(env.LLV_GATE_PSI_FILE, "some avg10=90.00 avg60=90.00 avg300=90.00 total=1\n");
+  fs.writeFileSync(env.LLV_GATE_LOADAVG_FILE, "0.00\n");
   const file = path.join(dir, path.basename(cpuAdmissionFile()));
   new CpuAdmissionQueue(file).close();
   const db = new Database(file);

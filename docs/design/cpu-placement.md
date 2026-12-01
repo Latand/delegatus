@@ -163,17 +163,17 @@ After gate admission, the test preload drops that binding before fixtures run,
 so their priority reads stay inside their own state roots.
 Per-stage urgency remains a follow-up.
 
-Stages, workflows and local heavy checks have a ten-minute pressure bound. A
-heavy check uses that same bound at readiness and when claiming a free slot,
-including after a helper restart. Its ticket is marked `low_pressure` so a
-publication install past its own bound can pass checks waiting for a slot.
-Stages and checks have independent lanes. Checks keep FIFO within their
-effective class.
-The gate samples PSI asynchronously; if PSI is unreadable or malformed, it
-requires the one-minute load divided by online CPUs to be below 0.75. If both
-metrics are unavailable, it waits until the pressure bound. `DELEGATUS_CPU_PRESSURE=off` explicitly
-disables sampling. A stable reason is logged once per hold; polling yields
-the event loop. Nested commands retain their validated parent's slot.
+Stages, workflows and local heavy checks have a ten-minute pressure bound.
+A check that reaches it under load exits without starting. Its ticket is
+marked `low_pressure` so a publication install past its own bound can pass
+checks waiting for a slot. Stages and checks have independent lanes. Checks
+keep FIFO within their effective class.
+Readiness samples PSI asynchronously. Every new gate slot, test and compiler
+permit checks load at the grant. The 1-minute load average divided by online
+CPUs must be below `LLV_GATE_LOAD_TARGET` (default 0.85). Readable PSI can
+also hold admission until it recovers. `DELEGATUS_CPU_PRESSURE=off` disables
+the PSI hold. A stable reason is logged while waiting. Nested commands retain
+their validated parent's slot.
 Admissions remain separated by two seconds.
 
 Every local `delegatus-gate-*.service` starts with `CPUWeight=10` and
@@ -385,8 +385,7 @@ and L's own admission conditions hold that many times:
 - Start lane: the CPU-pressure gate allows a start, or the head is past its own
   10-minute bound (the existing stage rule, unchanged), plus spacing.
 - Heavy checks in the command lane: a slot is free, spacing has elapsed, and
-  measured pressure allows admission or the ticket has reached its own
-  ten-minute bound. Readiness and claim apply the same pressure rule.
+  measured load allows admission. Readiness and claim apply the same rule.
 
 The ten-minute bound caps the pressure hold. Occupied slots, FIFO position and
 spacing can extend the total wait. The waiting text names the cause (§3).
@@ -436,9 +435,9 @@ for polls, pass-overs and `stage_admissions`.
   lane or any release are closer than 2 s, so a stage start and a check claim
   still never land together. Stall detection keeps reading that same row; the
   stalled text reads "nothing started" for the machine.
-- Pressure is checked per caller. A stage start uses the stage sensor and a
-  gate check uses the measured policy at readiness and claim. Both lift the
-  pressure hold at the ticket's ten-minute bound.
+- Pressure is checked per caller. A stage start uses the stage sensor and
+  its hold can lift at ten minutes. A gate checks measured load at readiness
+  and claim. A gate still held by load at ten minutes exits without starting.
 - Slots stay kernel locks. A gate command runs only after `flock -n` on a slot
   descriptor and a committed `--claim`. The queue never grants a slot, so the
   6-slot limit holds whatever order any version computes.

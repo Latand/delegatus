@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
-import { CheckAdmission, CheckAdmissionOwnerExitedError, checkCapacity, openCheckAdmission } from "./check-admission";
+import { CheckAdmission, CheckAdmissionOwnerExitedError, checkCapacity, checkLoadAdmission, openCheckAdmission } from "./check-admission";
 import { admissionLockWait } from "./cpu-admission-lock";
 import { procBackend } from "../src/lib/proc";
 import { captureProcessIdentity, processIdentityStatus } from "../src/lib/processIdentity";
@@ -99,6 +99,7 @@ async function supervise(socket: net.Socket, workerPid: number, hostPid: number 
   if (kind !== "test" && kind !== "compiler") throw new Error("invalid admitted worker kind");
   const { context, pid, localOwner, owner } = verifyWorker(workerPid, hostPid);
   const capacity = checkCapacity(env), retry = admissionLockWait();
+  const load = checkLoadAdmission({ ...process.env, LLV_GATE_LOAD_TARGET: env.LLV_GATE_LOAD_TARGET ?? process.env.LLV_GATE_LOAD_TARGET }, `${kind} worker`);
   const root = context?.hostProc ?? "/proc";
   // The service's authenticated launch owner retains the causal ancestry
   // that reparenting to systemd removed from the worker's kernel PPid chain.
@@ -210,9 +211,14 @@ async function supervise(socket: net.Socket, workerPid: number, hostPid: number 
   try {
     while (alive()) {
       if (!held) {
-        held = await retry(() => alive() && queue.claim(owner, capacity, lineage));
+        // A lent permit resumes a worker that already passed admission.
+        held = await retry(() => alive() && queue.claim(owner, capacity, lineage, started ? undefined : load.allows));
         if (!alive()) break;
-        if (!held) { await Bun.sleep(100); continue; }
+        if (!held) {
+          load.reportWait();
+          await Bun.sleep(100);
+          continue;
+        }
         waiting(); waiting = () => {};
         if (!started) { socket.write(JSON.stringify({ admitted: true }) + "\n"); started = true; }
         else signal("SIGCONT");

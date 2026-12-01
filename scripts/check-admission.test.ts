@@ -96,7 +96,7 @@ for (const status of ["alive", "unverified"] as const) test(`strictest concurren
   } finally { queue.close(); f.close(); }
 });
 
-test("one claim reserves K free slots for the first K verified FIFO waiters", () => {
+test("the first K verified FIFO waiters can claim only their own free permits", () => {
   const f = fixture(), state = new Map<number, ProcessIdentityStatus>(), exited = new Set<number>();
   const queue = new CheckAdmission(f.file, { status: owner => state.get(owner.pid) ?? "alive", exited: owner => exited.has(owner.pid) });
   const rows = () => queue.db.query<{ owner: string; held: number }, []>("SELECT owner, held FROM checks ORDER BY seq").all()
@@ -106,19 +106,24 @@ test("one claim reserves K free slots for the first K verified FIFO waiters", ()
     for (let pid = 101; pid <= 107; pid++) expect(queue.claim(identity(pid), 3)).toBe(false);
     state.set(101, "unverified"); state.set(102, "dead"); exited.add(103);
     queue.cancel(identity(100));
-    // The tail caller fills every free slot even though it cannot enter yet.
+    // The tail cannot admit itself or the three earlier eligible waiters.
     expect(queue.claim(identity(107), 3)).toBe(false);
-    expect(rows()).toEqual([[101, 0], [104, 1], [105, 1], [106, 1], [107, 0]]);
+    expect(rows()).toEqual([[101, 0], [104, 0], [105, 0], [106, 0], [107, 0]]);
     expect(queue.claim(identity(106), 3)).toBe(true);
+    expect(queue.claim(identity(104), 3, [], () => false)).toBe(false);
+    expect(queue.claim(identity(105), 3, [], () => true)).toBe(true);
+    expect(rows()).toEqual([[101, 0], [104, 0], [105, 1], [106, 1], [107, 0]]);
+    expect(queue.claim(identity(104), 3, [], () => true)).toBe(true);
     expect(rows()).toEqual([[101, 0], [104, 1], [105, 1], [106, 1], [107, 0]]);
     // Restored proof preserves the original FIFO position.
     state.set(101, "alive"); queue.cancel(identity(104));
     expect(queue.claim(identity(107), 3)).toBe(false);
+    expect(queue.claim(identity(101), 3)).toBe(true);
     expect(rows()).toEqual([[101, 1], [105, 1], [106, 1], [107, 0]]);
   } finally { queue.close(); f.close(); }
 });
 
-test("two real claimers racing reserve one FIFO batch without duplicate or lost tickets", async () => {
+test("two real claimers racing cannot take their peers' FIFO turns", async () => {
   const f = fixture(), observer = { status: () => "alive" as const, exited: () => false };
   const queue = new CheckAdmission(f.file, observer), children: ReturnType<typeof spawn>[] = [];
   try {
@@ -148,12 +153,12 @@ test("two real claimers racing reserve one FIFO batch without duplicate or lost 
       const result = JSON.parse(run.output());
       expect(result.admitted).toBe(false);
       expect(result.rows.map((row: { owner: string; held: number }) => [JSON.parse(row.owner).pid, row.held]))
-        .toEqual([[101, 1], [102, 1], [103, 1], [104, 0], [105, 0]]);
+        .toEqual([[101, 0], [102, 0], [103, 0], [104, 0], [105, 0]]);
       expect(new Set(result.rows.map((row: { seq: number }) => row.seq)).size).toBe(5);
     }
     queue.cancel(identity(101)); queue.cancel(identity(102));
     expect(queue.claim(identity(105), 3)).toBe(true);
-    expect(queue.db.query("SELECT held FROM checks ORDER BY seq").all()).toEqual([{ held: 1 }, { held: 1 }, { held: 1 }]);
+    expect(queue.db.query("SELECT held FROM checks ORDER BY seq").all()).toEqual([{ held: 0 }, { held: 0 }, { held: 1 }]);
   } finally { await Promise.all(children.map(child => stopFixtureProcess(child))); queue.close(); f.close(); }
 }, 30_000);
 
@@ -441,6 +446,9 @@ function processFixture() {
   env.LLV_OWNED_RUN_TIMEOUT_MS = "30000";
   env.LLV_TEST_STARTUP_HOME = env.HOME;
   env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
+  env.LLV_GATE_LOADAVG_FILE = path.join(f.root, "loadavg");
+  env.LLV_GATE_PSI_FILE = path.join(f.root, "pressure");
+  fs.writeFileSync(env.LLV_GATE_LOADAVG_FILE, "0.00\n");
   // A baseline-style checkout with no admission preload of its own.
   fs.writeFileSync(path.join(f.root, "bunfig.toml"), "[test]\n");
   const source = `fs.writeFileSync(process.env.START, String(process.pid));
@@ -477,6 +485,53 @@ function processFixture() {
       db.close(); f.close();
     } };
 }
+
+test.skipIf(process.platform !== "linux")("measured load holds Bun and a real TypeScript compiler before they execute", async () => {
+  const f = processFixture();
+  const target = 0.6;
+  f.env.LLV_GATE_LOAD_TARGET = String(target);
+  f.env.DELEGATUS_CPU_PRESSURE = "on";
+  f.env.LLV_GATE_PSI_RELEASE_SECONDS = "0";
+  fs.writeFileSync(f.env.LLV_GATE_LOADAVG_FILE!, String(onlineCpuCount() * 0.7));
+  fs.writeFileSync(f.env.LLV_GATE_PSI_FILE!, "some avg10=90.00 total=1\n");
+  const output = path.join(f.root, "output.js");
+  fs.writeFileSync(path.join(f.root, "source.ts"), "const value: number = 42;\n");
+  fs.writeFileSync(path.join(f.root, "tsconfig.json"), JSON.stringify({
+    compilerOptions: { types: [], skipLibCheck: true, outFile: output }, files: ["source.ts"],
+  }));
+  const compiler = path.resolve(import.meta.dir, "../node_modules/typescript/bin/tsc");
+  // Open the real compiler implementation under the entry supervisor. It
+  // must wait before it can create the first emitted file.
+  try {
+    f.start("test");
+    const child = spawn(process.execPath, [
+      path.join(import.meta.dir, "owned-runner.ts"), "--portable", process.execPath, compiler,
+    ], { cwd: f.root, env: f.env, stdio: ["ignore", "pipe", "pipe"] });
+    let diagnostics = "";
+    child.stdout!.on("data", data => { diagnostics += String(data); });
+    child.stderr!.on("data", data => { diagnostics += String(data); });
+    const closed = new Promise(resolve => child.once("close", resolve));
+    try {
+      await until(() => child.exitCode !== null || f.rows().length === 2 && diagnostics.includes("Waiting for load below 0.6"))
+        .catch(() => { throw new Error(`compiler admission barrier did not settle. Rows: ${JSON.stringify(f.rows())}\n${diagnostics}\n${f.records[0]!.stderr()}`); });
+      expect(child.exitCode, diagnostics).toBeNull();
+      expect(f.rows().map(row => row.held)).toEqual([0, 0]);
+      expect(f.started("test")).toBe(false);
+      expect(fs.existsSync(output)).toBe(false);
+      fs.writeFileSync(f.env.LLV_GATE_LOADAVG_FILE!, "0.00\n");
+      await until(() => diagnostics.includes("Waiting for measured CPU pressure"));
+      expect(f.rows().map(row => row.held)).toEqual([0, 0]);
+      fs.unlinkSync(f.env.LLV_GATE_PSI_FILE!);
+      expect(await closed, diagnostics).toBe(0);
+      expect(fs.existsSync(output)).toBe(true);
+      await f.waitStarted("test");
+      fs.writeFileSync(f.env.LLV_GATE_LOADAVG_FILE!, String(onlineCpuCount()));
+      f.release("test");
+      expect(await f.records[0]!.code, f.records[0]!.stderr()).toBe(0);
+      await until(() => f.rows().length === 0);
+    } finally { await stopRunner(child); }
+  } finally { await f.close(); }
+}, 60_000);
 
 test.skipIf(process.platform === "win32")("separate gates count branch, baseline and compiler workers together in FIFO order", async () => {
   const f = processFixture();
@@ -611,8 +666,8 @@ test("cancellation after a durable enqueue removes its FIFO ticket", async () =>
 test("cancellation at the grant await removes the just-admitted holder", async () => {
   const f = fixture(), controller = new AbortController();
   const original = CheckAdmission.prototype.claim;
-  CheckAdmission.prototype.claim = function (owner, capacity) {
-    const admitted = original.call(this, owner, capacity);
+  CheckAdmission.prototype.claim = function (...args) {
+    const admitted = original.apply(this, args);
     if (admitted) controller.abort();
     return admitted;
   };
