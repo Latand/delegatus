@@ -6,8 +6,13 @@ import path from "node:path";
 import { appendOwnershipFailure, compareTests, confirmFailures, FLAKY_RERUNS, FLAKY_BUDGET_MS, observedJUnitFailures, parseReport, runnerAbortIdentity, touchedTests, type TestSite, type TestRun } from "./local-gate-tests";
 import { gateTemporaryRoot, isolatedEnvironment } from "./local-gate";
 import { fixtureCheckAdmissionEnv } from "./local-gate.fixture";
+import { effectiveTestRunnerCap } from "./gate-test-slots";
 
 setDefaultTimeout(60_000);
+// Direct fixture checks and the nightly suite run the real processes. Inside
+// a comparison the parent test already occupies one of the invocation's slots.
+const canRunProcessFixtures = effectiveTestRunnerCap(process.env) > 0;
+const processTest = test.skipIf(!canRunProcessFixtures);
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const root = path.resolve(import.meta.dir, "..");
@@ -63,4 +68,4 @@ ${message === null ? "" : `describe("broken", () => { test("inner", () => {}); t
 const cliAt = (f: ReturnType<typeof fixture>, base: string, files = ["./example.test.ts"]) => spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, ...files], { cwd: f.dir, env: f.env, encoding: "utf8" });
 const SAME_WAY = "(the base run of this file is broken the same way)";
 
-export { appendOwnershipFailure, betweenTests, cliAt, compareTests, confirmFailures, cpSync, createServer, execFileSync, expect, fixture, FLAKY_BUDGET_MS, FLAKY_RERUNS, gateTemporaryRoot, mkdirSync, mkdtempSync, observedJUnitFailures, parseReport, path, readFileSync, rmSync, root, roots, runnerAbortIdentity, SAME_WAY, scheduledFixture, scheduledSource, source, spawn, spawnSync, spyOn, symlinkSync, test, type TestRun, type TestSite, touchedTests, writeFileSync };
+export { appendOwnershipFailure, betweenTests, canRunProcessFixtures, cliAt, compareTests, confirmFailures, cpSync, createServer, execFileSync, expect, fixture, FLAKY_BUDGET_MS, FLAKY_RERUNS, gateTemporaryRoot, mkdirSync, mkdtempSync, observedJUnitFailures, parseReport, path, processTest, readFileSync, rmSync, root, roots, runnerAbortIdentity, SAME_WAY, scheduledFixture, scheduledSource, source, spawn, spawnSync, spyOn, symlinkSync, test, type TestRun, type TestSite, touchedTests, writeFileSync };

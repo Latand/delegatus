@@ -390,13 +390,23 @@ each reserve the hook's test slots while they run, including both sides of
 retries and confirmations.
 
 Touched tests run the branch first.
-Gate-harness and privacy files share a limit of two workers because they launch
-nested commands. Ordinary files can use the remaining workers in the same
-selection. When Linux portable runners share their parent service, a selection
+Gate-harness and privacy files reserve up to three slots. A file's Bun test
+runner occupies one of those slots. Its nested comparator shares the rest
+across all comparison phases. Ordinary files can use unreserved slots.
+Live nested process fixtures run in direct checks and nightly CI. A one-slot
+hook uses report-based or in-process fixtures for those contracts when
+available. When Linux portable runners share their parent service, a selection
 containing gate-harness or privacy files uses one worker. Each file runs
 in its own owned process and isolated roots. A green branch skips the baseline
 entirely. For a red branch, the comparator samples whole files on the merge
 base, using up to three of the available slots for the initial baseline sample.
+When a gate fixture needs a baseline sample, the baseline comparator must
+support descendant reservations before that fixture can start.
+
+For Cloud runs, the setup checkout's trusted comparator must support the
+requested runner cap. The Cloud command checks compatibility before starting
+admitted checks. Update the setup checkout and rerun environment setup if
+the compatibility check fails.
 
 The publisher and direct hook share `src/lib/pipelines/gateBudget.ts`.
 Changes to `src/lib/pipelines/engine.ts` and its `engine.*.ts` siblings,

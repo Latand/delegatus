@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import path from "node:path";
 import { isolatedEnvironment } from "./local-gate";
 import { createHookFixture } from "./local-gate.fixture";
+import { effectiveTestRunnerCap } from "./gate-test-slots";
 
 const roots: string[] = [];
 let activeHook: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
@@ -17,7 +18,7 @@ afterEach(async () => {
   }
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }, 20_000);
-const serviceTest = test.skipIf(process.platform !== "linux"
+const serviceTest = test.skipIf(effectiveTestRunnerCap(process.env) < 2 || process.platform !== "linux"
   || spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore" }).status !== 0);
 
 serviceTest("native pre-push resumes only equivalent green files after its deadline", async () => {

@@ -120,9 +120,11 @@ an empty value disables the default and still requires another known-value sourc
 Pre-push schedules at most four Bun test runners per invocation, including
 both sides of whole-file retries and confirmations. The hook prints its cap.
 Set `LLV_GATE_TEST_RUNNERS` to `1`, `2`, or `3` for a lower cap. Touched tests
-run the branch first. Gate-harness and privacy files share a limit of two
-workers because they launch nested commands. Ordinary files can use the
-remaining workers in the same selection.
+run the branch first. A gate-harness or privacy file reserves up to three
+slots for its own runner and nested comparisons. Ordinary files can use
+unreserved slots. Process integration fixtures that need an additional
+runner run in direct file checks and nightly CI. Within a one-slot hook they
+require an in-process or report-based fixture to exercise the same logic.
 When Linux portable runners share their parent service, a selection containing
 gate-harness or privacy files uses one worker. Each explicit head file runs
 with fresh state, HOME and TMPDIR under the OS temp root. Only files failing on

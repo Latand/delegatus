@@ -3,12 +3,13 @@ import { spawnSync } from "node:child_process";
 import { rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { checkpointFixtures, serviceTest } from "./local-gate.checkpoints.fixture";
+import { descendantTestSlots, testRunnerCap } from "./gate-test-slots";
 
 const fixture = checkpointFixtures();
 
 serviceTest.each(["phase", "comparison", "remaining"])("an expanded retry retains green files after the %s budget runs short", limit => {
   const f = fixture();
-  const firstWave = 4;
+  const firstWave = Math.min(3, descendantTestSlots(process.env), testRunnerCap(f.env.LLV_GATE_TEST_RUNNERS));
   f.env.LLV_GATE_TEST_RUNNERS = String(firstWave);
   rmSync(path.join(f.repo, "a.test.ts")); rmSync(path.join(f.repo, "b.test.ts"));
   const files = Array.from({ length: 12 }, (_, index) => `sample-${String(index).padStart(2, "0")}.test.ts`);

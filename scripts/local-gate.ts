@@ -19,7 +19,7 @@ import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteT
 import { readSafeRegularFile } from "./privacy-safe-path";
 import { gatePlan, isTest, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
-import { TEST_RUNNER_CAP_ENV, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
+import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 
 export { discover, pinnedBunVersion, plan, NATIVE_GROUP, type Mode, type PlanEnvironment, type Step } from "./gate-plan";
 
@@ -989,7 +989,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       // A Cloud setup checkout may predate the cap. Require the canonical
       // comparator to accept the cap before it starts running any files.
       if (workerEnv.LLV_GATE_CANONICAL_COMPARATOR && ["touched tests", "Linux tests"].includes(step.name)) {
-        command.splice(2, 0, "--runner-cap", String(runnerCap));
+        command.splice(2, 0, "--runner-cap", String(runnerCap), "--runner-protocol", TEST_RUNNER_PROTOCOL);
       }
       const env: NodeJS.ProcessEnv = { ...(step.isolated || mode === "pre-push" && !["privacy", "frozen install", "supply chain"].includes(step.name)
         ? isolated : admitted ? workerEnv : process.env), LLV_CPU_WAIT_ROOTS: waitEnv.LLV_CPU_WAIT_ROOTS };
@@ -1154,6 +1154,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         let cloudRefusal: string | undefined;
         const cloudDeadline = deadline?.at ?? Date.now() + 15 * 60_000;
         const code = await runCloudChecks({ head, tree, base, inputs, bundle, deadlineAt: cloudDeadline, testFiles: files.filter(file => isTest(file)).map(file => file.split(path.sep).join("/")),
+          cappedComparator: workerSteps.some(name => name === "touched tests" || name === "Linux tests"),
           timeoutMs: Math.max(1, cloudDeadline - Date.now()) },
           new AppServerCloudTransport(config, undefined, () => {}), async () => {
             console.error("pre-push: Cloud unavailable after confirmation; running the same checks locally once");

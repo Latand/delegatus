@@ -3,9 +3,10 @@ import { spawnSync } from "node:child_process";
 import { rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { checkpointFixtures, serviceTest } from "./local-gate.checkpoints.fixture";
+import { descendantTestSlots, testRunnerCap } from "./gate-test-slots";
 
 const fixture = checkpointFixtures();
-const firstWave = 4;
+const firstWave = Math.min(3, descendantTestSlots(process.env), testRunnerCap(process.env.LLV_GATE_TEST_RUNNERS));
 
 serviceTest.each(["shared", "introduced"] as const)("a remaining-budget cutoff compares a %s failure before deciding", kind => {
   const f = fixture();
