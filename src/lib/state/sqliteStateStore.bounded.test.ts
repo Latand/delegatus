@@ -289,10 +289,12 @@ test("bounded task project evidence seeks only selected projects and shares the 
       tx.put({ key: "admitted", project: "current", value: 3 });
     });
     expect(decoded).toBe(2);
+    expect(() => store!.boundedPatch(4, tx => tx.taskProjectRows(["current", "old"])))
+      .toThrow('state patch row budget exceeded (limit 4, operation 5, tasks.taskProjectRows "one")');
     expect(() => store!.boundedPatch(5, tx => {
       tx.taskProjectRows(["current", "old"]);
       tx.put({ key: "refused", project: "current", value: 4 });
-    })).toThrow("budget");
+    })).toThrow('state patch row budget exceeded (limit 5, operation 6, tasks.put "refused")');
     expect(store.get("refused")).toBeNull();
     const db = new Database(filename);
     try {
@@ -324,7 +326,7 @@ test("bounded companion writes commit together, rollback together and share a fi
     expect(() => put(2, true)).toThrow("crash after task write");
     expect(first.get("task")).toBeNull();
     expect(second.get("allowance")).toBeNull();
-    expect(() => put(1)).toThrow("budget");
+    expect(() => put(1)).toThrow('state patch row budget exceeded (limit 1, operation 2, second.put "allowance")');
     expect(first.get("task")).toBeNull();
     expect(second.get("allowance")).toBeNull();
     put(2);

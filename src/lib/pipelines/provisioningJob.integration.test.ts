@@ -2,12 +2,102 @@ import { FlowPipelineController } from "./controller";
 import { settlePipelineControllerJobs, startPipelineControllerJob } from "./controllerJobs";
 import { tickPipelinesController } from "./controllerPass";
 import { settlePipelineStopReadLanes } from "./controllerStopRead";
-import { BUILD_ONLY, createPipelineFromRequest, expect, fs, path, realWorktreeLane, spyOn, test } from "./engine.fixture";
+import { BUILD_ONLY, create, createPipelineFromRequest, expect, fs, harness, path, realWorktreeLane, spyOn, test } from "./engine.fixture";
 import { latch, until, withControllerAuditState } from "./fixtures/ownedStageControl";
-import { findControllerPipeline, savePipelines, withPipelineMutation } from "./store";
-import { settleProvisioningJobsForTests } from "./provisioningJob";
+import { findControllerPipeline, savePipelines, withPipelineMutation, withProvisioningCheckpoint } from "./store";
+import { advanceProvisioningJob, settleProvisioningJobsForTests } from "./provisioningJob";
+import { provisioningStripe, tryProvisioningLock } from "./provisionCheckoutCustody";
 import { driveProvisioning, fixtureLaunchCount, incompleteInstallerCensusRetryAt, replaceFixtureFile, startFixtureController, waitForFixture } from "./fixtures/provisioningJob.fixture";
 import { removeProvisioningFixture, seedProvisioningPackage } from "../../../scripts/verify-provisioning-release.mjs";
+
+test("concurrent provisions defer to a queued repository owner and all start their first stage", () => withControllerAuditState(async () => {
+  const { h, repo, root, base } = await realWorktreeLane("provision-queue-budget", BUILD_ONLY as never);
+  const commonDir = path.join(repo, ".git");
+  const stripe = provisioningStripe(commonDir);
+  const gates = Array.from({ length: 3 }, () => ({ reached: latch(), release: latch() }));
+  let wall = Date.parse("2026-11-24T10:00:00Z");
+  h.ports.now = () => new Date(wall).toISOString();
+  h.ports.provisionClock = { wallMs: () => wall, monotonicMs: () => 0, arm: () => () => {} };
+  const lock = await tryProvisioningLock(process.env.LLV_STATE_DIR!, "repo", stripe, false, new AbortController().signal, () => {});
+  try {
+    expect(lock).not.toBeNull();
+    const lanes = await Promise.all(gates.map(async (_, i) => {
+      const { pipeline, error } = await createPipelineFromRequest({ task: `Provision queued lane ${i + 1}`,
+        repoDir: repo, baseRef: base, publication: "internal", stages: BUILD_ONLY as never }, h.ports);
+      if (!pipeline) throw new Error(error);
+      return pipeline;
+    }));
+    const byId = new Map(lanes.map((lane, i) => [lane.id, gates[i]!]));
+    h.ports.observeProvisioningCheckpoint = async (id, step) => {
+      const gate = byId.get(id);
+      if (gate && step?.step === "resolvingRepository") {
+        gate.reached.resolve();
+        await gate.release.promise;
+      }
+    };
+    const jobs = lanes.map(row => advanceProvisioningJob(row, h.ports, { parked: () => {} }));
+    await until(Promise.all(gates.map(gate => gate.reached.promise)));
+    const waiting = async (i: number) => {
+      gates[i]!.release.resolve();
+      await jobs[i];
+      const row = await findControllerPipeline(lanes[i]!.id);
+      expect(row?.stateDetail).toContain("waiting-for-provisioning-turn");
+      expect(row?.runs[0]?.attempts).toHaveLength(0);
+      expect(row?.provisioningJob).toMatchObject({ status: "waiting", step: "waitingForTurn", resource: `repo:${stripe}` });
+      return row!.provisioningJob!;
+    };
+    const head = await waiting(0);
+    const second = await waiting(1);
+    expect(second.blockingOwnerToken).toBe(head.token);
+    lock!.close();
+    // Both resource locks are free, but the persisted repository queue still
+    // belongs to the first lane. The last lane must defer to that same owner.
+    const third = await waiting(2);
+    expect(third.blockingOwnerToken).toBe(head.token);
+    const countBefore = h.spawnInputs.length;
+    for (const [i, slot] of [head, second, third].entries()) {
+      wall = Math.max(wall, slot.retryAt!);
+      const current = (await findControllerPipeline(lanes[i]!.id))!;
+      expect(await advanceProvisioningJob(current, h.ports, { parked: () => {} })).toBe(true);
+      expect((await findControllerPipeline(current.id))?.state).toBe("running");
+    }
+    await driveProvisioning(h.ports, async () => {
+      const rows = await Promise.all(lanes.map(lane => findControllerPipeline(lane.id)));
+      return rows.every(row => row?.runs[0]?.attempts[0]?.state === "running");
+    });
+    for (const lane of lanes) {
+      const row = await findControllerPipeline(lane.id);
+      expect(row?.provisioningJob).toBeUndefined();
+      expect(row?.runs[0]?.attempts).toHaveLength(1);
+      expect(h.spawnInputs.slice(countBefore).filter(input => input.cwd === lane.worktreeDir)).toHaveLength(1);
+    }
+  } finally {
+    lock?.close();
+    for (const gate of gates) gate.release.resolve();
+    await settleProvisioningJobsForTests();
+    await settlePipelineControllerJobs();
+    await settlePipelineStopReadLanes();
+    await removeProvisioningFixture(root);
+  }
+}));
+
+test.each([[5, true], [9, false]] as const)("a %i-row provisioning checkpoint retries at most once (commits=%s)", (rows, commits) =>
+  withControllerAuditState(async () => {
+    const h = harness();
+    const lane = await create(h.ports, BUILD_ONLY as never);
+    let attempts = 0;
+    const checkpoint = withProvisioningCheckpoint(tx => {
+      attempts++;
+      const current = tx.get(lane.id)!;
+      expect(current.stateDetail).toBe(lane.stateDetail);
+      tx.put({ ...current, stateDetail: "checkpoint saved" });
+      for (let i = 3; i <= rows; i++) tx.get(`checkpoint-row-${i}`);
+    }, 500);
+    if (commits) await checkpoint;
+    else await expect(checkpoint).rejects.toThrow('state patch row budget exceeded (limit 8, operation 9, pipelines.get "checkpoint-row-9")');
+    expect(attempts).toBe(2);
+    expect((await findControllerPipeline(lane.id))?.stateDetail).toBe(commits ? "checkpoint saved" : lane.stateDetail);
+  }));
 
 test.each(["before dispatch", "after dispatch"] as const)("superseding a provisioning lane around fetch preserves only the admitted-first ordering (%s)", async order => withControllerAuditState(async () => {
   const fixture = await realWorktreeLane(`provision-fetch-${order.replaceAll(" ", "-")}`, BUILD_ONLY as never);
