@@ -3855,6 +3855,18 @@ except BlockingIOError:
             with self.assertRaises(RuntimeError):
                 deploy.Checkout(self.plan)
 
+    def test_plan_accepts_custom_service_names_and_refuses_unsafe_spellings(self):
+        plan = json.loads(self.plan.read_text())
+        for unit in ["viewer:blue.service", r"viewer@blue\x20team.service", "../viewer.service", r"viewer\bad.service", "--help.service"]:
+            with self.subTest(unit=unit):
+                deploy.write_json(self.plan, dict(plan, unit=unit))
+                if unit.startswith(("viewer:", "viewer@")):
+                    adapter = deploy.Checkout(self.plan, mcp_factory=lambda *args: self.adapter.mcp)
+                    self.assertEqual(adapter.unit, unit)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "one named service required"):
+                        deploy.Checkout(self.plan)
+
     def test_live_serving_identity_is_independent_of_a_new_pointer(self):
         self.adapter.preflight()
         self.adapter.publish()

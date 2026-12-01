@@ -884,7 +884,7 @@ System reads the kernel values, so a missing controller or wrong weight raises
 a warning even if the manager accepted the settings. With BFQ, systemd v255
 maps `IOWeight=1000` to `io.bfq.weight=181` and `IOWeight=20` to
 `io.bfq.weight=20`; deploy, launcher and System apply that same mapping when
-reading the kernel. The administrator must
+checking the policy. System labels the observed BFQ weight in its native units, including when the value differs. The administrator must
 delegate `io` to the per-user systemd manager and allow it through ancestor
 slices for I/O weights to take effect. The kernel and backing device scheduler
 also determine whether I/O weights control the workload. After the approved
@@ -916,7 +916,7 @@ I/O weights. The Compose testing container requests lower CPU and I/O weights.
 The Docker engine and cgroup driver translate those values into host controls.
 The weights compare containers in the same parent. Entering the host namespaces leaves cgroup
 membership in place. The image starts agent CLIs with a nice increment of 10
-and best-effort I/O priority 7 before entering the host. Their descendants
+and best-effort I/O priority 7 before entering the host. Managed launches through Bun apply the same policy to the provider relay and engine. Their descendants
 inherit those priorities, including when the signal sandbox falls back. Gates
 started by the user manager take their own service weights. System reports the
 Viewer container's kernel readings and flags missing or unexpected weights.

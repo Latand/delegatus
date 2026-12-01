@@ -36880,7 +36880,7 @@ describe("compact System disk rows", () => {
 });
 
 describe("service priority on the System panel", () => {
-  browserTest("both weights and the warning fit in English and Ukrainian", async () => {
+  for (const installation of ["systemd", "container"] as const) browserTest(`${installation} weights and warning fit in English and Ukrainian`, async () => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "service-priority-"));
     const server = await serveEvidenceFixture(scratch);
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
@@ -36893,7 +36893,8 @@ describe("service priority on the System panel", () => {
         for (const lang of ["en", "uk"] as const)
           for (const scheme of ["light", "dark"] as const)
             for (const warning of [false, true]) {
-              const mode = warning ? "warning" : "ready";
+              const container = installation === "container";
+              const mode = (container ? "container-" : "") + (warning ? "warning" : "ready");
               const { context, page, pageErrors } = await openFixture(browser,
                 `${server.base}?disk-density=${density}&service-priority=${mode}`,
                 { width, height: 700 }, scheme, lang, "reduce", density === "full");
@@ -36901,14 +36902,15 @@ describe("service priority on the System panel", () => {
                 const weights = page.locator("[data-service-priority]");
                 await weights.waitFor();
                 const values = await weights.innerText();
-                for (const [name, cpu, io] of [
-                  ["Viewer", 1000, warning ? translate(lang, "resources.priorityMissing") : 1000],
-                  ["Agents", warning ? 100 : 20, warning ? translate(lang, "resources.priorityMissing") : 20],
-                ] as const) {
-                  const label = translate(lang, name === "Viewer" ? "resources.priorityViewer" : "resources.priorityAgents");
-                  expect(values).toContain(`${label} · ${translate(lang, "resources.priorityWeights", { cpu, io })}`);
-                }
-                expect(await weights.getByRole("status").count()).toBe(warning ? 1 : 0);
+                const missing = translate(lang, "resources.priorityMissing");
+                const label = translate(lang, container ? "resources.priorityContainer" : "resources.priorityViewer");
+                expect(values).toContain(`${label} · ${translate(lang, "resources.priorityWeights", { cpu: container ? 51200 : 1000, io: warning ? missing : 1000 })}`);
+                const agents = translate(lang, "resources.priorityAgents");
+                if (container) expect(values).not.toContain(agents);
+                else expect(values).toContain(`${agents} · ${translate(lang, "resources.priorityWeights", { cpu: warning ? 100 : 20, io: warning ? missing : 20 })}`);
+                const status = weights.getByRole("status");
+                expect(await status.count()).toBe(warning ? 1 : 0);
+                if (warning) expect(await status.innerText()).toBe(translate(lang, container ? "resources.priorityContainerWarning" : "resources.priorityWarning"));
                 const cut = await weights.evaluate(element => {
                   const clipped: string[] = [];
                   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
@@ -36933,6 +36935,7 @@ describe("service priority on the System panel", () => {
             }
     } finally {
       await browser.close();
+      sockets.close();
       server.stop();
       fs.rmSync(scratch, { recursive: true, force: true });
     }

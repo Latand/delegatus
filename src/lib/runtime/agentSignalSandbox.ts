@@ -296,16 +296,21 @@ export function signalAgentDomain(child: SignalDomainHandle, signal: NodeJS.Sign
   catch (error) { withdraw?.(); return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 }
 
+function managedLaunchOptions(options: SpawnOptions) {
+  const source = options.env ?? process.env;
+  const bridged = process.env.LLV_DOCKER_NSENTER_SHIMS === "1" || source.LLV_DOCKER_NSENTER_SHIMS === "1";
+  const env = { ...source, ...installedGateAdmissionEnv(source), ...(bridged ? { LLV_MANAGED_AGENT_LAUNCH: "1" } : {}) };
+  return { bridged, routedOptions: { ...options, env } };
+}
+
 /** File-backed headless callers retain their synchronous handle API. The
  * trusted launcher verifies the kernel and identities before exec and before
  * the native process can read the buffered prompt. Its receipt remains beside
  * the independent monitor for the run's entire lifetime. */
 export function spawnHeadlessSignalSandbox(command: string, args: string[], options: SpawnOptions,
   start: typeof spawn = spawn, scope?: string | null): ChildProcess {
-  const sourceEnv = options.env ?? process.env;
-  const routedOptions = { ...options, env: { ...sourceEnv, ...installedGateAdmissionEnv(sourceEnv) } };
-  const bridged = process.env.LLV_DOCKER_NSENTER_SHIMS === "1" || routedOptions.env?.LLV_DOCKER_NSENTER_SHIMS === "1";
-  const prepared = prepareLaunch(routedOptions.env!, routedOptions.env!, bridged);
+  const { bridged, routedOptions } = managedLaunchOptions(options);
+  const prepared = prepareLaunch(routedOptions.env, routedOptions.env, bridged);
   if ("off" in prepared) {
     // No launcher runs to print the fallback, so a run's own stderr file gets
     // the line here, before the engine's first byte.
@@ -320,7 +325,7 @@ export function spawnHeadlessSignalSandbox(command: string, args: string[], opti
   }
   const { launcher, directory } = prepared;
   const receipt = path.join(directory, "ready.json");
-  const env: NodeJS.ProcessEnv = { ...launcherEnv(routedOptions.env!), LLV_SIGNAL_LAUNCHER: launcher, LLV_SIGNAL_RECEIPT: receipt, LLV_SIGNAL_AUTOMATIC: "1" };
+  const env: NodeJS.ProcessEnv = { ...launcherEnv(routedOptions.env), LLV_SIGNAL_LAUNCHER: launcher, LLV_SIGNAL_RECEIPT: receipt, LLV_SIGNAL_AUTOMATIC: "1" };
   const child = bridged ? start(command, args, { ...routedOptions, env })
     : start("python3", [launcher, "--automatic", "--receipt", receipt, ...(scope ? ["--scope", scope] : []), "--", command, ...args], { ...routedOptions, env });
   pendingReceipts.set(child, receipt);
@@ -463,10 +468,8 @@ function cacheSignalTooling(parent: string, files: ReadonlyMap<string, Buffer>):
 export async function spawnSignalSandbox(command: string, args: string[], options: SpawnOptions,
   start: typeof spawn = spawn, scope?: string | null, capabilityEnv = options.env ?? process.env, assertCurrent?: () => void): Promise<ChildProcess> {
   assertCurrent?.();
-  const sourceEnv = options.env ?? process.env;
-  const routedOptions = { ...options, env: { ...sourceEnv, ...installedGateAdmissionEnv(sourceEnv) } };
-  const bridged = process.env.LLV_DOCKER_NSENTER_SHIMS === "1" || routedOptions.env?.LLV_DOCKER_NSENTER_SHIMS === "1";
-  const prepared = prepareLaunch(capabilityEnv, routedOptions.env!, bridged);
+  const { bridged, routedOptions } = managedLaunchOptions(options);
+  const prepared = prepareLaunch(capabilityEnv, routedOptions.env, bridged);
   if ("off" in prepared) {
     // Main's launch path: the engine under its memory and CPU wrapper only.
     const child = start(command, args, routedOptions);
@@ -478,7 +481,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
   const { launcher, directory } = prepared;
   const receipt = path.join(directory, "ready.json");
   const diagnosticFile = options.env?.LLV_SIGNAL_IGNORE_NATIVE_STDIO === "1" ? `${directory}.stderr` : undefined;
-  const env: NodeJS.ProcessEnv = { ...launcherEnv(routedOptions.env!), LLV_SIGNAL_LAUNCHER: launcher, LLV_SIGNAL_RECEIPT: receipt,
+  const env: NodeJS.ProcessEnv = { ...launcherEnv(routedOptions.env), LLV_SIGNAL_LAUNCHER: launcher, LLV_SIGNAL_RECEIPT: receipt,
     LLV_SIGNAL_EXEC_ACK: assertCurrent ? "1" : undefined,
     ...(diagnosticFile ? { LLV_SIGNAL_DIAGNOSTIC: diagnosticFile } : {}) };
   const child = bridged ? start(command, args, { ...routedOptions, env })

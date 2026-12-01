@@ -25,7 +25,8 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AGENT_SLICE, AGENT_WEIGHT, SERVICE_SLICE, VIEWER_WEIGHT, effectiveWeights, userServiceCgroup } from "./service-priority.mjs";
+import { AGENT_SLICE, AGENT_WEIGHT, SERVICE_SLICE, VIEWER_WEIGHT, readCgroupWeights, weightsMatch, userServiceCgroup } from "./service-priority.mjs";
+import { SERVICE_UNIT, unitRunsLauncher } from "./launcher-service-proof.mjs";
 import { managerConfigHome, SERVICE_NAME, serviceCommand } from "./service-manager.mjs";
 
 const serviceDropIn = (weight = VIEWER_WEIGHT) =>
@@ -133,7 +134,8 @@ export async function applyCpuPlacement({ unit, dir, run = systemctl, forceReloa
   const loadedDropIns = () => loaded.every((output, index) => {
     const names = /^DropInPaths=(.*)$/m.exec(output)?.[1];
     const file = results[index].path;
-    return names !== undefined && (` ${names} `.includes(` ${file} `) || ` ${names} `.includes(` ${file.replaceAll(" ", "\\x20")} `));
+    const escaped = file.replaceAll("\\", "\\\\").replaceAll(" ", "\\x20");
+    return names !== undefined && [file, file.replaceAll(" ", "\\x20"), escaped].some(spelling => ` ${names} `.includes(` ${spelling} `));
   });
   if (forceReload || results.some(result => result.outcome === "written" || result.outcome === "replaced")
       || !loadedDropIns() || loaded.some(output => output.includes("NeedDaemonReload=yes"))) {
@@ -155,24 +157,27 @@ export async function refreshLauncherCpuPlacement(installRoot) {
   if (groups.unit !== SERVICE_NAME) {
     // A terminal or transient agent service can also launch the CLI. Only
     // install drop-ins for a persistent service that actually owns it.
-    const shown = await systemctl(["show", groups.unit, "-p", "Transient", "-p", "ExecStart", "-p", "WorkingDirectory", "-p", "MainPID"]).catch(() => "");
+    const shown = await systemctl(["show", groups.unit, "-p", "Transient", "-p", "ExecStart", "-p", "WorkingDirectory", "-p", "MainPID"]).catch(error => {
+      // System can still read this process's cgroup while the manager is offline.
+      process.env.LLV_PRIORITY_SERVICE_UNIT = groups.unit;
+      throw error;
+    });
     if (!shown.split("\n").includes("Transient=no")) return;
-    const { unitRunsLauncher } = await import("./launcher-service-proof.mjs");
     if (!unitRunsLauncher(groups.unit, installRoot, process.pid, { show: () => shown })) return;
   }
   process.env.LLV_PRIORITY_SERVICE_UNIT = groups.unit;
   await applyCpuPlacement({ unit: groups.unit, dir: await managerUnitDirectory() });
   const agentDirectory = path.join(cgroupRoot, groups.agents);
   const [viewer, agents, activeAgents] = await Promise.all([
-    effectiveWeights(path.join(cgroupRoot, groups.viewer), VIEWER_WEIGHT),
-    effectiveWeights(agentDirectory, AGENT_WEIGHT),
+    readCgroupWeights(path.join(cgroupRoot, groups.viewer)),
+    readCgroupWeights(agentDirectory),
     stat(agentDirectory).then(() => true, error => {
       if (error.code === "ENOENT") return false;
       throw error;
     }),
   ]);
-  if (!groups.siblings || viewer.cpu !== VIEWER_WEIGHT || viewer.io !== VIEWER_WEIGHT
-      || (activeAgents && (agents.cpu !== AGENT_WEIGHT || agents.io !== AGENT_WEIGHT))) {
+  if (!groups.siblings || !weightsMatch(viewer, VIEWER_WEIGHT)
+      || (activeAgents && !weightsMatch(agents, AGENT_WEIGHT))) {
     throw new Error("the kernel has not applied the required service priority");
   }
 }
@@ -192,7 +197,7 @@ async function main(argv) {
   }
   if (process.platform !== "linux") { process.stderr.write("CPU placement files are for a Linux systemd user manager.\n"); return 2; }
   const unit = option("--unit") ?? "delegatus.service";
-  if (!/^[\w:@.-]+\.service$/.test(unit)) { process.stderr.write(`not a service unit name: ${unit}\n`); return 2; }
+  if (!SERVICE_UNIT.test(unit)) { process.stderr.write(`not a service unit name: ${unit}\n`); return 2; }
   const apply = argv.includes("--apply");
   if (apply) {
     if (argv.includes("--force") || argv.includes("--memory-high")) return 2;

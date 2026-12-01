@@ -22,7 +22,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-export const SERVICE_UNIT = /^[A-Za-z0-9_.@\\x-]+\.service$/;
+export const SERVICE_UNIT = /^(?!-)(?:[A-Za-z0-9_.:@-]|\\x[0-9A-Fa-f]{2})+\.service$/;
 
 /** What the service manager shows for a unit, or null when it does not answer. */
 export function shownUnit(unit) {

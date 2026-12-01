@@ -1557,7 +1557,7 @@ class Checkout:
         if not re.fullmatch(r"[0-9a-f]{40}", self.target) or not re.fullmatch(r"[0-9a-f]{16}", self.install):
             raise RuntimeError("full target SHA and install id required")
         self.unit = self.plan["unit"]
-        if not re.fullmatch(r"[a-zA-Z0-9_.@-]+\.service", self.unit):
+        if not re.fullmatch(r"(?!-)(?:[A-Za-z0-9_.:@-]|\\x[0-9A-Fa-f]{2})+\.service", self.unit):
             raise RuntimeError("one named service required")
         self.checkout = pathlib.Path(self.plan["checkout"]).resolve()
         self.release = pathlib.Path(self.plan["releaseDir"]).resolve()

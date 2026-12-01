@@ -5796,7 +5796,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const diskRole = resourceParams.get("disk-role");
     const diskRows = resourceParams.get("disk-rows");
     const GiB = 1024 ** 3;
-    const priority = new URLSearchParams(location.search).get("service-priority");
+    const priority = resourceParams.get("service-priority");
+    const containerPriority = priority?.startsWith("container-");
+    const priorityWarning = priority?.endsWith("warning") ?? false;
     const diskWarning = new URLSearchParams(location.search).get("disk-level") === "warning";
     /* `memory=calm|swap|tmp`: RAM, swap and a tmpfs /tmp, quiet or over one warning line. */
     const memory = new URLSearchParams(location.search).get("memory");
@@ -5809,9 +5811,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     });
     return json({
       ...(priority ? { servicePriority: {
-        viewer: { cpu: 1000, io: priority === "warning" ? null : 1000 },
-        agents: { cpu: priority === "warning" ? 100 : 20, io: priority === "warning" ? null : 20 },
-        warning: priority === "warning",
+        viewer: { cpu: containerPriority ? 51200 : 1000, io: priorityWarning ? null : 1000 },
+        agents: containerPriority ? null : { cpu: priorityWarning ? 100 : 20, io: priorityWarning ? null : 20 },
+        warning: priorityWarning,
       } } : {}),
       ...(new URLSearchParams(location.search).has("worktree-state") ? { worktreeSweep: {
         at: "2026-10-23T10:00:00.000Z", mode: "on", summary: "", removed: 0, removedBytes: 0, trimmedBytes: 0,
