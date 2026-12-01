@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { Database } from "bun:sqlite";
+import { deliveryFixtureHash } from "./runtime-delivery-fixture";
 import { DeliveryProgressStore } from "../src/lib/runtime/deliveryProgress";
 import { journalVerdict, sendReceiptFor } from "../src/lib/runtime/sendSettlement";
 import { StructuredSendRefusedError } from "../src/lib/runtime/engineHost";
@@ -40,7 +41,7 @@ async function readChildJson<T>(args: string[], directory: string): Promise<T> {
 }
 
 async function actuate(client: UnixRuntimeHostClient, fleet: number) {
-  const [{ AgentRegistry }, { bindStructuredDeliveryQueue }, { captureProcessIdentity },
+  const [{ AgentRegistry, normalizeRegistry }, { bindStructuredDeliveryQueue }, { captureProcessIdentity },
     { hostControlFactsFromHealth }, { handleRuntimeCommand }, { NextRequest }, { enqueueStructuredMessage },
     { kickStructuredDeliveryQueue }] = await Promise.all([
     import("../src/lib/agent/registry"), import("../src/lib/runtime/structuredDeliveryController"),
@@ -54,6 +55,8 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
   const recipients: string[] = [];
   const entries: Record<string, unknown> = {}, conversations: Record<string, unknown> = {};
   const initial = await new FakeEngineHost().health();
+  const timing = Object.freeze({ slowRecipient: 250, idle: 60_000, sample: 50, normal: 30_000, lostNative: 10_000, missing: 2_000 });
+  const script: unknown[] = [["timing", timing], ["initial-health", initial]];
   const destination = path.join(root, "destination.ndjson");
   const calls = new Map<string, number>();
   const admitted = new Map<string, number>();
@@ -110,7 +113,7 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
         calls.set(entry.id, (calls.get(entry.id) ?? 0) + 1);
         if (entry.id === "terminal-unsent") throw new StructuredSendRefusedError("fixture refused before destination");
         if (entry.id === "missing-destination") throw new Error("fixture native outcome unavailable");
-        if (entry.id === "slow-recipient") await Bun.sleep(250);
+        if (entry.id === "slow-recipient") await Bun.sleep(timing.slowRecipient);
         const seen = host.ledger.receipts.has(entry.id);
         const receipt = await send(entry);
         if (!seen) {
@@ -125,20 +128,45 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
       } }) });
   }
   const filename = path.join(root, "registry.json");
-  fs.writeFileSync(filename, JSON.stringify({ version: 2, entries, conversations, receipts: {} }));
+  const seed = normalizeRegistry({ version: 2, entries, conversations, receipts: {} });
+  fs.writeFileSync(filename, JSON.stringify(seed));
+  const normalizedSeed = JSON.parse(JSON.stringify(seed, (key, value) => {
+    if (key === "process" && value?.pid === identity.pid && value.startIdentity === identity.startIdentity
+      && value.bootEpoch === identity.bootEpoch) return { ...value, pid: 1, startIdentity: "fixture-process", bootEpoch: "fixture-boot" };
+    if (value === `structured-host:${JSON.stringify(identity)}`) return "structured-host:fixture-process";
+    if (typeof value === "string" && (value === root || value.startsWith(root + path.sep))) return "fixture-root" + value.slice(root.length);
+    return value;
+  }));
+  const db = new Database(path.join(root, "journal.sqlite"), { readonly: true });
+  const journalSeed = (() => {
+    try {
+      return db.transaction(() => ({
+        sessions: db.query("SELECT kind, id, state_json FROM entities ORDER BY kind, id").all(),
+        receipts: db.query("SELECT request_json, receipt_json FROM operations ORDER BY event_seq, operation_id").all(),
+        events: db.query("SELECT scope, revision, kind, payload_json FROM events ORDER BY seq").all(),
+        effects: db.query("SELECT id, kind, payload_json, state FROM outbox ORDER BY event_seq, id").all(),
+        nativeQueue: db.query("SELECT entry_id, state_json FROM native_queue_entries ORDER BY entry_id").all(),
+      }))();
+    } finally { db.close(); }
+  })();
   const registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite", sqliteFilename: path.join(root, "registry.sqlite") });
   let counts = measurementCounters();
   const measure = (key: keyof typeof counts) => { counts[key]++; };
   const stats = () => client.append({ scope: "system:benchmark", kind: "item", payload: {} }) as Promise<{ effectReads: number }>;
-  const bind = () => bindStructuredDeliveryQueue(hosts, { registry, client, measure, progress, recover: async () => null });
+  const bind = () => {
+    script.push(["bind"]);
+    return bindStructuredDeliveryQueue(hosts, { registry, client, measure, progress, recover: async () => null });
+  };
   const admit = (operationId: string, conversationId: string) => {
     if (!admitted.has(operationId)) {
       admitted.set(operationId, performance.now());
       targets.set(operationId, conversationId);
     }
+    const body = { operationId, conversationId, text: "Benchmark message", policy: "queue", idempotencyKey: operationId };
+    script.push(["admit", body]);
     return handleRuntimeCommand(new NextRequest("http://localhost/api/runtime/send", { method: "POST",
       headers: { host: "localhost", "content-type": "application/json", "sec-fetch-site": "same-origin" },
-      body: JSON.stringify({ operationId, conversationId, text: "Benchmark message", policy: "queue", idempotencyKey: operationId }) }),
+      body: JSON.stringify(body) }),
       "send", { enabled: () => true, structuredEnabled: () => true, registry: () => registry, client: () => client,
         enqueue: (request, dependencies) => enqueueStructuredMessage(request, { ...dependencies, recover: async () => null }), kick: kickStructuredDeliveryQueue });
   };
@@ -173,10 +201,11 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
       return pairs.map(([id]) => byId.get(id)!);
     };
     const wait = async (pairs: Pair[], budgetMs: number) => {
+      script.push(["wait", pairs, budgetMs]);
       const until = performance.now() + budgetMs;
       let rows = await sample(pairs);
       while (rows.some(row => row.outstanding) && performance.now() < until) {
-        await Bun.sleep(50);
+        await Bun.sleep(timing.sample);
         rows = await sample(pairs);
       }
       return rows;
@@ -198,7 +227,8 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
     const before = await stats();
     counts = measurementCounters();
     const emptyStart = performance.now();
-    await Bun.sleep(60_000);
+    script.push(["idle", timing.idle]);
+    await Bun.sleep(timing.idle);
     const empty = { ...counts, elapsedMs: performance.now() - emptyStart, effectRpc: (await stats()).effectReads - before.effectReads };
     counts = measurementCounters();
     const sparseStart = performance.now();
@@ -214,7 +244,7 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
       await observed.sample([pair]);
       const response = await admission;
       if (!response.ok) throw new Error(`admission ${operationId} returned ${response.status}`);
-      await observed.wait([pair], 30_000);
+      await observed.wait([pair], timing.normal);
     }
     const writes: Pair[] = fs.existsSync(destination) ? fs.readFileSync(destination, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
     const distinct = new Set(writes.map(([id]) => id));
@@ -232,6 +262,7 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
       const pairs: [string, string][] = [[scenario, recipients[scenario === "lost-native" ? 2 : 0]!]];
       if (scenario === "same-recipient") pairs.push(["second-action", recipients[0]!]);
       if (scenario === "slow-recipient") pairs.push(["fast-recipient", recipients[1]!]);
+      script.push(["scenario", scenario, pairs]);
       counts = measurementCounters();
       const start = performance.now();
       const before = await stats();
@@ -239,9 +270,12 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
       const lock = scenario === "writer-refusal" ? new Database(progressFile) : null;
       let refused = false;
       try {
-        lock?.exec("BEGIN IMMEDIATE");
+        if (lock) { script.push(["lock-progress"]); lock.exec("BEGIN IMMEDIATE"); }
         const submitting = Promise.all(pairs.map(([id, recipient]) => admit(id, recipient)));
-        if (scenario === "double-wake") await Promise.all([kickStructuredDeliveryQueue(true, recipients[0]), kickStructuredDeliveryQueue(true, recipients[0])]);
+        if (scenario === "double-wake") await Promise.all([0, 1].map(() => {
+          script.push(["wake", recipients[0]]);
+          return kickStructuredDeliveryQueue(true, recipients[0]);
+        }));
         await observed.sample(pairs);
         const responses = await submitting;
         if (responses.some(response => !response.ok) && scenario !== "lost-acceptance") throw new Error(`admission refused in ${scenario}`);
@@ -249,11 +283,11 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
           progress.note(scenario, recipients[0]!, { waitReason: "dispatching" });
           refused = !progress.flush();
         }
-      } finally { if (lock) { lock.exec("ROLLBACK"); lock.close(); } }
+      } finally { if (lock) { script.push(["unlock-progress"]); lock.exec("ROLLBACK"); lock.close(); } }
       if (scenario === "writer-refusal" && (!refused || !progress.flush())) throw new Error("progress refusal or recovery missing");
       if (scenario === "handover") await bind();
       if (scenario === "lost-acceptance" || scenario === "handover") await admit(scenario, recipients[0]!);
-      const rows = await observed.wait(pairs, scenario === "lost-native" ? 10_000 : scenario === "missing-destination" ? 2_000 : 30_000);
+      const rows = await observed.wait(pairs, scenario === "lost-native" ? timing.lostNative : scenario === "missing-destination" ? timing.missing : timing.normal);
       const resends = pairs.reduce((total, [id]) => total + Math.max(0, (calls.get(id) ?? 0) - 1), 0);
       scenarios.push({ scenario, ...counts, effectRpc: (await stats()).effectReads - before.effectReads,
         resends, progressRefused: refused, lostAcceptance, elapsedMs: performance.now() - start,
@@ -278,7 +312,7 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
       if (!valid) errors.push(row.scenario + " disposition");
     }
     const finalRows = await observed.sample([...targets]);
-    return { fleet, empty, sparse, scenarios, final: { ...summarize(finalRows), rows: finalRows }, errors, sampleIntervalMs: 50, clockOriginMs: performance.timeOrigin, fixtureHash: createHash("sha256").update(JSON.stringify([engines, recipients, [...admitted.keys()]])).digest("hex"),
+    return { fleet, empty, sparse, scenarios, final: { ...summarize(finalRows), rows: finalRows }, errors, sampleIntervalMs: timing.sample, clockOriginMs: performance.timeOrigin, fixtureHash: deliveryFixtureHash(normalizedSeed, journalSeed, script),
       retirement: { examined: report.evaluated, refusals, unknown: report.refused.filter(row => row.undetermined).length,
         changed: report.refused.filter(row => row.changed).length, confirmedStops: report.retired.length,
         naturalExits: report.gone?.length ?? 0, pendingCleanup: report.failed.length } };

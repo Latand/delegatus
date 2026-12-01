@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - scripts/runtime-delivery-benchmark.ts
+      - scripts/runtime-delivery-fixture*.ts
       - .github/benchmarks/delivery-counters.patch
       - .github/workflows/runtime-delivery-comparison.yml
 
@@ -51,7 +52,13 @@ jobs:
               LLV_VIEWER_CONTROL_URL=http://127.0.0.1:1 bash scripts/gate-slot.sh bun scripts/ci-test.ts "$1" -- -t "$2"
             rm -rf "$run"
           }
-          check src/lib/runtime/structuredHostControl.test.ts 'resource idle stop requires'
+          check scripts/runtime-delivery-fixture.test.ts 'paired trials require'
+          check src/runtime-host/journal.test.ts 'late terminal from'
+          check src/lib/runtime/structuredMessageDelivery.test.ts 'timed-out native write'
+          check src/lib/monitor/seatTickController.delivery.test.ts 'grace-turn|grace-delivery'
+          check src/lib/pipelines/engine.routing.test.ts 'writer taking the same process'
+          check src/lib/monitor/seatTickSources.test.ts 'retirement refusals and failures disclose'
+          check src/lib/runtime/structuredHostControl.test.ts 'resource idle stop requires|conversation-bound launch'
           check src/lib/runtime/structuredHostRetirement.test.ts 'registered sweep reads generation-bound'
           check src/lib/runtime/structuredDeliveryRebind.test.ts 'bound controller checks|delayed publication|idle retirement rechecks'
           check src/lib/runtime/claudeStreamBrokerHost.test.ts 'persistent broker releases'
@@ -59,7 +66,7 @@ jobs:
           check src/lib/runtime/copilotAcpHost.test.ts 'changed writer after ACP'
           check src/lib/runtime/antigravityAcpHost.test.ts 'handshakes, sets model'
           check src/lib/runtime/unregisteredAgentProcesses.lifecycle.test.ts 'late-before-|ignores-sigterm'
-          check src/lib/agentState/service.test.ts 'unreported Claude background'
+          check src/lib/agentState/service.test.ts 'unreported Claude background|idle.*conflict'
       - name: Measure both revisions with the same driver
         if: '${{ !cancelled() }}'
         env:
@@ -70,7 +77,7 @@ jobs:
           set -eu
           base=$(git merge-base HEAD "$BASE")
           git worktree add --detach "$RUNNER_TEMP/base" "$base"
-          cp scripts/runtime-delivery-benchmark.ts "$RUNNER_TEMP/base/scripts/"
+          cp scripts/runtime-delivery-benchmark.ts scripts/runtime-delivery-fixture.ts "$RUNNER_TEMP/base/scripts/"
           patch="$GITHUB_WORKSPACE/.github/benchmarks/delivery-counters.patch"
           if ! grep -Fq 'measure?.("wakeCallbacks")' "$RUNNER_TEMP/base/src/lib/runtime/structuredDeliveryController.ts"; then
             git -C "$RUNNER_TEMP/base" apply "$patch"
@@ -100,15 +107,13 @@ jobs:
               tail -1 "$out/$revision-$trial.log" | jq -c . > "$out/$revision-$trial.json"
               rm -rf "$run"
             done
+            bun scripts/runtime-delivery-fixture.ts "$out/base-$trial.json" "$out/head-$trial.json"
           done
           jq -s 'group_by(.fleet) | map({
             fleet: .[0].fleet, repetitions: length,
             peakAgeMs: (map(.sparse.maxUndeliveredAgeMs) | sort | {min:first, median:.[2], max:last})
           })' "$out"/head-*.json > "$out/head-summary.json"
           jq -s 'map(.sparse.maxUndeliveredAgeMs) | sort | {min:first, median:.[2], max:last}' "$out"/base-*.json > "$out/base-summary.json"
-          for trial in 1 2 3 4 5; do
-            jq -es '.[0].fixtureHash == .[1].fixtureHash and all(.[]; (.errors | length) == 0)' "$out/base-$trial.json" "$out/head-$trial.json"
-          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
