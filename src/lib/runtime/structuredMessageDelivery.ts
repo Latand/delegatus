@@ -1413,7 +1413,8 @@ function continuationJournalKey(command: HeldDeliveryCommand, clientMessageId: s
 function idleContinuationRefusedBeforeExecution(result: RuntimeOperationResult | null): boolean {
   if (result?.receipt.kind !== "send" || result.receipt.deliveryUnverified === true) return false;
   return result?.receipt.status === "rejected" && result.receipt.reason === "idle-continuation-cancelled"
-    || result?.receipt.status === "failed" && result.receipt.reason === "idle-continuation-pre-execution-refused";
+    || result.receipt.status === "failed" && result.receipt.deliveryUnverified === false
+      && result.receipt.reason === "idle-continuation-pre-execution-refused";
 }
 
 function idleContinuationFailureProvesPreExecution(delivery: HeldDelivery): boolean {
@@ -1641,7 +1642,14 @@ export async function enqueueStructuredMessage(
           let rejected: RuntimeOperationResult | null;
           try { rejected = await client.operationStatus(previous.command.operationId); }
           catch { return continuationRefused("earlier continuation journal receipt could not be read"); }
-          if (rejected?.operationId !== previous.command.operationId || !idleContinuationRefusedBeforeExecution(rejected)) return continuationRefused("journal does not prove the earlier continuation was refused before execution");
+          if (rejected?.operationId !== previous.command.operationId || !idleContinuationRefusedBeforeExecution(rejected)) {
+            const reason = "journal does not prove the earlier continuation was refused before execution";
+            if (rejected?.operationId === previous.command.operationId && rejected.receipt.status === "failed"
+              && rejected.receipt.reason === "idle-continuation-pre-execution-refused" && rejected.receipt.deliveryUnverified !== false) {
+              return { ok: false, structured: true, outcome: "failed", status: 409, operationId: rejected.operationId, error: reason };
+            }
+            return continuationRefused(reason);
+          }
           const next = crypto.createHash("sha256").update(previous.command.operationId).digest("hex");
           request = { ...request, operationId: `${IDLE_CONTINUATION_RETRY_PREFIX}${next}` };
         } else {

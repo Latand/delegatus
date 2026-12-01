@@ -1917,11 +1917,11 @@ async function idleStageHostFixture(h: ReturnType<typeof harness>) {
   await create(h.ports, [{ id: "build", kind: "run", engine: "claude", model: "fable", prompt: "Build", next: null }] as never);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
-  return attachIdleStageHost(loadPipelines()[0]!);
+  return attachIdleStageHost(loadPipelines()[0]!, h.ports.now);
 }
 
 /** Bind the running stage to a launch receipt and a live process owned by the test. */
-export async function attachIdleStageHost(lane: Pipeline) {
+export async function attachIdleStageHost(lane: Pipeline, now: PipelinePorts["now"]) {
   const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
   const { captureProcessIdentity } = await import("@/lib/processIdentity");
   const { bindClaudeHostPersistence } = await import("@/lib/runtime/registry");
@@ -2005,7 +2005,7 @@ export async function attachIdleStageHost(lane: Pipeline) {
   runtime.append({ scope, kind: "session-status", payload: { sessionKey: key, hostKind: "claude-broker",
     host: "hosted", turn: "idle", activeTurnId: null, writerClaim: `${claimOwner}:1` } });
   registry.agentStateWrite(file => {
-    file.conversations[scope.id]!.turn = { state: "idle", source: "assistant", terminalAt: null, observedAt: h.ports.now() };
+    file.conversations[scope.id]!.turn = { state: "idle", source: "assistant", terminalAt: null, observedAt: now() };
   });
   const service = new AgentStateService({ registry, now: Date.now, owns: () => true, process: () => "alive",
     memory: () => ({ activeTurnRef: state.activeTurnRef, pendingAttention: [], eventCursor: state.eventCursor }),

@@ -4788,6 +4788,33 @@ test.each(["competing-claim", "stale-queue-read"] as const)("a timed-out native 
   } finally { journal.close(); }
 });
 
+test("a failed legacy claim keeps its original admission after competing work ends", async () => {
+  const { registry, conversation, journal, send, state, client } = idleContinuationFixture({ confirmationTimeout: true });
+  try {
+    const original = (await send())!.operationId!;
+    const competing = journal.executeOperation({ kind: "send", conversationId: conversation.id, operationId: "competing",
+      idempotencyKey: "competing", text: "reply", policy: "queue" });
+    const reason = "idle-continuation-pre-execution-refused";
+    journal.transitionOperation(original, "failed", { reason });
+    const { Database } = await import("bun:sqlite");
+    const db = new Database(path.join(sandbox, `continuation-${registryNumber}.sqlite`));
+    try {
+      expect(db.query("UPDATE operations SET receipt_json = json_remove(receipt_json, '$.deliveryUnverified') WHERE operation_id = ?")
+        .run(original).changes).toBe(1);
+    } finally { db.close(); }
+    registry.recordDeliveryOutcomeForOperation(conversation.id, original, "failed", reason, "lost");
+    journal.transitionOperation(competing.operationId, "failed");
+    expect(await idleContinuationDeliveryRetryEvidence(conversation.id, "provider-stable-cut", { registry: () => registry, client: () => client })).toBe(false);
+    expect(await send()).toMatchObject({ ok: false, operationId: original });
+    expect(state.commands).toBe(1);
+    expect(state.deliveries).toBe(1);
+    expect(await resolveSendReceipt(original, { registry, client })).toMatchObject({ operationId: original, resend: "verify-first" });
+    expect(journal.transitionOperation(original, "delivered", {}, { confirmedDelivery: true }).receipt)
+      .toMatchObject({ operationId: original, status: "delivered" });
+    expect(journal.effectBatch(100, ["runtime.send"])).toEqual([]);
+  } finally { journal.close(); }
+});
+
 test("a proved pre-execution continuation refusal retries after idle republication", async () => {
   const options = { queued: true };
   const { registry, conversation, journal, send, state, publish } = idleContinuationFixture(options);

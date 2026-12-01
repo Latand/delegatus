@@ -200,6 +200,35 @@ function restoreNativeClaims(filename: string, session: import("./contracts").Ru
   } finally { db.close(); }
 }
 
+async function observeFixtureTurn(registry: AgentRegistry, key: SessionKey, conflict = false) {
+  const { AgentStateService } = await import("@/lib/agentState/service");
+  const { FIXTURE_NOW, currentClaudeRecords, fixtureRecords } = await import("@/lib/agentState/testFixture");
+  const entry = registry.hostEntry(key)!;
+  const conversationId = registry.conversationForPath(entry.artifactPath)!.id;
+  registry.agentStateWrite(file => {
+    file.conversations[conversationId]!.turn = { state: "idle", source: "assistant", terminalAt: null,
+      observedAt: new Date(FIXTURE_NOW).toISOString() };
+  });
+  const records = key.engine === "claude" ? currentClaudeRecords() : fixtureRecords("codex");
+  const append = (rows: readonly unknown[]) => {
+    fs.appendFileSync(entry.artifactPath, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+    fs.utimesSync(entry.artifactPath, new Date(FIXTURE_NOW), new Date(FIXTURE_NOW));
+  };
+  append(records.open);
+  if (!conflict) append(records.close);
+  const service = new AgentStateService({ registry, now: () => FIXTURE_NOW + 2000, owns: () => true, process: () => "alive",
+    memory: () => ({ activeTurnRef: null, pendingAttention: [], eventCursor: entry.structuredHost!.eventCursor }),
+    publish: async () => false, release: "fixture" });
+  const project = () => service.reconcile(registry.hostEntry(key)!);
+  const closed = { determined: true, value: { state: "closed" } };
+  expect((await project())?.facts.turn).toMatchObject(conflict
+    ? { determined: false, why: "host-memory-idle-conflicts-with-native-open-turn" } : closed);
+  return async () => {
+    append(records.close);
+    expect((await project())?.facts.turn).toMatchObject(closed);
+  };
+}
+
 function startBackgroundTask(transcript: string) {
   fs.appendFileSync(transcript, JSON.stringify({ type: "user", timestamp: "2026-10-10T12:00:00Z", message: { role: "user", content: [{ type: "tool_result" }] },
     toolUseResult: { backgroundTaskId: "background-work" } }) + "\n");
@@ -207,7 +236,7 @@ function startBackgroundTask(transcript: string) {
     content: "<task-notification><task-id>background-work</task-id><status>completed</status></task-notification>" } }) + "\n");
 }
 
-test.each(["same-status", "native-claims", "late-delta", "intervening-turn", "operator-stop", "background-work", "background-at-write", "lost-refusal-reply"] as const)(
+test.each(["same-status", "native-claims", "late-delta", "intervening-turn", "operator-stop", "background-work", "background-at-write", "turn-conflict", "lost-refusal-reply"] as const)(
   "the bound controller checks the admitted continuation at the native write (%s)", async change => {
     const { runtimeIdleFence } = await import("./contracts");
     const { hostControlFactsFromHealth } = await import("@/lib/agentState/control");
@@ -217,11 +246,11 @@ test.each(["same-status", "native-claims", "late-delta", "intervening-turn", "op
     process.env.LLV_RUNTIME_JOURNAL = path.join(directory, "runtime.sqlite");
     try {
       const background = change === "background-work" || change === "background-at-write";
-      const { conversationId, key } = seedConversation(registry, directory, "guarded", background ? "claude" : "codex");
+      const { conversationId, key } = seedConversation(registry, directory, "guarded", background || change === "turn-conflict" ? "claude" : "codex");
       const owner = captureProcessIdentity(2_000_000_123, undefined, "fixture-process");
       const entry = registry.hostEntry(key)!;
-      registry.upsert({ ...entry, claimOwner: "fixture-owner", structuredHost: { ...entry.structuredHost!, process: owner } });
-      if (background) fs.writeFileSync(entry.artifactPath, "");
+      registry.upsert({ ...entry, claimOwner: `structured-host:${JSON.stringify(captureProcessIdentity(process.pid))}`, structuredHost: { ...entry.structuredHost!, process: owner } });
+      const finishTurn = await observeFixtureTurn(registry, key, change === "turn-conflict");
       let complete: (() => void) | null = change === "background-work" ? startBackgroundTask(entry.artifactPath) : null;
       const scope = { type: "session" as const, id: conversationId };
       const health = { ...await structuredHost().health(), sessionKey: key.sessionId, endpoint: entry.structuredHost!.endpoint,
@@ -291,6 +320,15 @@ test.each(["same-status", "native-claims", "late-delta", "intervening-turn", "op
         fs.writeFileSync(entry.artifactPath, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: wire } }) + "\n");
         expect(await settleEchoedSend(id, { registry, client, delaysMs: [0] })).toMatchObject({ operationId: id, state: "delivered" });
         expect(journal.operationResult(id)?.receipt.status).toBe("delivered");
+        expect(host.ledger.writes.map(row => row.id)).toEqual([id]);
+        return;
+      }
+      if (change === "turn-conflict") {
+        expect(attempts).toBe(0);
+        expect(host.ledger.writes).toEqual([]);
+        expect(journal.operationResult(id)?.receipt.status).toBe("queued");
+        await finishTurn();
+        await kickStructuredDeliveryQueue(true, conversationId);
         expect(host.ledger.writes.map(row => row.id)).toEqual([id]);
         return;
       }
@@ -1046,17 +1084,19 @@ test.each(["health-failure", "deadline", "durable-read-loss", "claim-read-failur
     if (begun.kind !== "created") throw new Error("fixture launch refused");
     const conversationId = begun.receipt.conversationId;
     const identity = captureProcessIdentity(recordedPid);
+    const claimOwner = `structured-host:${JSON.stringify(captureProcessIdentity(process.pid))}`;
     expect(registry.settleSpawn(begun.receipt.launchId, {
       key, artifactPath: transcript, cwd: root, accountId: "account-a", status: "idle", host: null,
       structuredHost: { kind: "codex-app-server", endpoint: "stdio", process: identity,
         eventCursor: 1, protocolVersion: "v2", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
-      claimEpoch: 1, claimOwner: "structured-host:fixture", pendingAction: null,
+      claimEpoch: 1, claimOwner, pendingAction: null,
     }).kind).toBe("settled");
     setAgentRegistryForTests(registry);
     process.env.LLV_RUNTIME_HOST_SOCKET = socket;
     process.env.LLV_STRUCTURED_HOSTS = "1";
     const client = runtimeHostClient()!;
     const firstClient = Object.create(client) as RuntimeHostClient;
+    await observeFixtureTurn(registry, key);
     firstClient.operationStatus = async (operationId: string) => {
       if (scenario === "claim-read-failure" && journal.operationResult(operationId)?.receipt.status === "delivering") readLost = true;
       return readLost ? null : client.operationStatus(operationId);
@@ -1070,7 +1110,7 @@ test.each(["health-failure", "deadline", "durable-read-loss", "claim-read-failur
     await bindStructuredDeliveryQueue([], { registry, client: firstClient, recover: async () => null });
     journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
       conversationId, sessionKey: key, hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
-      attentionIds: [], provenance: "structured", artifactPath: transcript, writerClaim: "structured-host:fixture:1",
+      attentionIds: [], provenance: "structured", artifactPath: transcript, writerClaim: `${claimOwner}:1`,
       capabilities: { steer: true, structuredAttention: true },
     } });
     const session = journal.readSession({ conversationId })!;
@@ -1177,7 +1217,7 @@ test.each(["health-failure", "deadline", "durable-read-loss", "claim-read-failur
    Only its own: when another stop captured the same tree in between and
    began signalling it, that stop owns the identities, and withdrawing the
    refused capture must leave them on the row while the process may run. */
-test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-recipient", "keyless-launch", "background-work", "native-claims"] as const)(
+test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-recipient", "keyless-launch", "background-work", "native-claims", "turn-conflict"] as const)(
   "an idle retirement rechecks its capture and delivery reservations before signalling (%s)", async scenario => {
   const laterStop = scenario === "competing-capture";
   const reservation = scenario !== "lost-read" && !laterStop;
@@ -1206,7 +1246,7 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
   let drain: Promise<void> | null = null;
   try {
     await new Promise<void>(resolve => server.once("listening", resolve));
-    const engine = scenario === "background-work" ? "claude" : "codex";
+    const engine = scenario === "background-work" || scenario === "turn-conflict" ? "claude" : "codex";
     const kind = engine === "claude" ? "claude-broker" : "codex-app-server";
     const key: SessionKey = { engine, sessionId: ["10000000", "0000", "4000", "8000", "000000000001"].join("-") };
     const transcript = path.join(root, key.sessionId + ".jsonl");
@@ -1215,11 +1255,12 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
     if (begun.kind !== "created") throw new Error("fixture launch refused");
     const conversationId = begun.receipt.conversationId;
     const identity = captureProcessIdentity(recordedPid);
+    const claimOwner = `structured-host:${JSON.stringify(captureProcessIdentity(process.pid))}`;
     expect(registry.settleSpawn(begun.receipt.launchId, {
       key, artifactPath: transcript, cwd: root, accountId: "account-a", status: "idle", host: null,
       structuredHost: { kind, endpoint: "stdio", process: identity,
         eventCursor: 1, protocolVersion: "v2", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
-      claimEpoch: 1, claimOwner: "structured-host:fixture", pendingAction: null,
+      claimEpoch: 1, claimOwner, pendingAction: null,
     }).kind).toBe("settled");
     setAgentRegistryForTests(registry);
     process.env.LLV_RUNTIME_HOST_SOCKET = socket;
@@ -1228,6 +1269,7 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
     /* Once the tree is captured, every read of the claimed operation is
        lost: the durable authority the ladder asks again after the capture and
        before its first signal. */
+    const finishTurn = await observeFixtureTurn(registry, key, scenario === "turn-conflict");
     let lostReads = 0;
     let settleReservation: (() => void) | undefined;
     let laterOutcome: Awaited<ReturnType<typeof terminateStructuredHostTree>> | null = null;
@@ -1235,7 +1277,7 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
     lossy.operationStatus = async (operationId: string) => {
       const result = await client.operationStatus(operationId);
       const captured = (registry.readOnlySnapshot().entries[`${key.engine}:${key.sessionId}`]?.structuredTerminationSurvivors?.length ?? 0) > 0;
-      if (operationId === "withdraw-retire" && result?.receipt.status === "delivering" && captured) {
+      if (operationId === "withdraw-retire" && result?.receipt.status === "delivering" && captured && scenario !== "turn-conflict") {
         if (reservation) {
           if (!settleReservation && scenario === "native-claims") {
             restoreNativeClaims(path.join(root, "journal.sqlite"), journal.readSession({ conversationId })!);
@@ -1297,7 +1339,7 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
     await bindStructuredDeliveryQueue([], { registry, client: lossy, recover: async () => null });
     journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
       conversationId, sessionKey: key, hostKind: kind, host: "hosted", turn: "idle", activeTurnId: null,
-      attentionIds: [], provenance: "structured", artifactPath: transcript, writerClaim: "structured-host:fixture:1",
+      attentionIds: [], provenance: "structured", artifactPath: transcript, writerClaim: `${claimOwner}:1`,
       capabilities: { steer: true, structuredAttention: true },
     } });
     const session = journal.readSession({ conversationId })!;
@@ -1310,12 +1352,26 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
     const queue = (process as typeof process & { __llvStructuredDeliveryController: { activeQueue: Queue } }).__llvStructuredDeliveryController.activeQueue;
     drain = queue.drain();
     await drain.catch(() => {});
+    if (scenario === "turn-conflict") {
+      expect(signals).toEqual([]);
+      expect(processIdentityStatus(identity)).toBe("alive");
+      expect(journal.operationResult("withdraw-retire")?.receipt).toMatchObject({ status: "failed", reason: "idle-retirement-deferred" });
+      await finishTurn();
+      const latest = journal.readSession({ conversationId })!;
+      const id = "stop-after-native-terminal";
+      await client.command({ kind: "kill", operationId: id, idempotencyKey: id, conversationId, sessionKey: key,
+        onlyIfIdle: { revision: latest.revision, writerClaim: latest.writerClaim! } });
+      await queue.drain();
+      expect(signals.length).toBeGreaterThan(0);
+      expect(journal.operationResult(id)?.receipt.status).toBe("delivered");
+      return;
+    }
     if (reservation) expect(settleReservation).toBeDefined();
     else expect(lostReads).toBeGreaterThan(0);
     expect(signals).toEqual([]);
     expect(processIdentityStatus(identity)).toBe("alive");
     const row = registry.readOnlySnapshot().entries[`${key.engine}:${key.sessionId}`]!;
-    expect(row).toMatchObject({ status: "idle", claimOwner: "structured-host:fixture", structuredHost: { process: identity } });
+    expect(row).toMatchObject({ status: "idle", claimOwner, structuredHost: { process: identity } });
     const journalLines = fs.readFileSync(path.join(root, "host-termination-journal.ndjson"), "utf8").trim().split("\n")
       .map(line => JSON.parse(line) as { event: string; key: string; source: string });
     const events = journalLines.filter(line => line.key === `${key.engine}:${key.sessionId}`).map(line => [line.event, line.source]);

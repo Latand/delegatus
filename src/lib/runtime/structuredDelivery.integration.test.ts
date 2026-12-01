@@ -3864,6 +3864,9 @@ test(`a published Codex successor receives its migration-held ${policy} message 
   const order: string[] = [];
   const commitSuccessor = registry.commitSuccessor.bind(registry);
   registry.commitSuccessor = ((...args: Parameters<AgentRegistry["commitSuccessor"]>) => {
+    expect(journal.readSession({ conversationId: conversation.id })).toMatchObject({
+      sessionKey: { engine: "codex", sessionId: successorId }, artifactPath: successorPath, accountId: "target",
+    });
     order.push("commit");
     return commitSuccessor(...args);
   }) as AgentRegistry["commitSuccessor"];
@@ -3881,9 +3884,10 @@ test(`a published Codex successor receives its migration-held ${policy} message 
       };
     },
     async verify() { order.push("verify"); },
-    async publishHost() {
+    async publishHost(receipt, { migration }) {
       order.push("publish");
       registry.upsert({
+        structuredHostOperationId: receipt.operationId,
         key: { engine: "codex", sessionId: successorId },
         artifactPath: successorPath,
         cwd: directory,
@@ -3918,7 +3922,7 @@ test(`a published Codex successor receives its migration-held ${policy} message 
         });
       }
       await publishStructuredDeliveryHost({
-        key: { engine: "codex", sessionId: successorId }, host: successor,
+        key: { engine: "codex", sessionId: successorId }, host: successor, migration,
       });
     },
   };
@@ -4096,9 +4100,10 @@ test("a published Claude successor receives its migration-held message once, und
     startCodex: async () => { throw new Error("unexpected Codex client"); },
     claudeStatus: async () => ({ loggedIn: true }),
     verifyClaudeHost: async () => true,
-    publishClaudeHost: async () => {
+    publishClaudeHost: async ({ receipt, migration }) => {
       publications += 1;
       registry.upsert({
+        structuredHostOperationId: receipt.operationId,
         key: { engine: "claude", sessionId: successorId },
         artifactPath: successorPath,
         cwd: sandbox,
@@ -4123,7 +4128,7 @@ test("a published Claude successor receives its migration-held message once, und
       });
       const unregister = await publishStructuredDeliveryHost({
         key: { engine: "claude", sessionId: successorId },
-        host: observableFakeHost(new FakeEngineHost(successorLedger)),
+        host: observableFakeHost(new FakeEngineHost(successorLedger)), migration,
       });
       return async () => { await unregister(); };
     },
@@ -4161,6 +4166,17 @@ test("a published Claude successor receives its migration-held message once, und
   await bindStructuredDeliveryQueue([], { registry, client: null });
   journal.close();
 });
+
+function verifyCodexSuccessor(registry: AgentRegistry, conversationId: `conversation_${string}`, nativeId: string, pathname: string) {
+  const { revision, operationId, targetId } = registry.conversation(conversationId)!.migration!;
+  const receipt: ProviderReceipt = { operationId, nativeId, path: pathname, continuityPaths: [pathname],
+    historyHash: "successor-history",
+    host: { kind: "codex-app-server", identity: nativeId, epoch: 1, verifiedAt: "2026-07-13T12:01:00.000Z" } };
+  registry.transitionConversationMigration(conversationId, revision, ["requested"], { phase: "preparing" });
+  registry.transitionConversationMigration(conversationId, revision, ["preparing"], { phase: "successor-starting" });
+  registry.persistMigrationProviderReceipt(conversationId, revision, operationId, receipt);
+  return { conversationId, revision, targetId, receipt };
+}
 
 test("successor cleanup drains a delayed publication before restoring path-only rollback delivery", async () => {
   const sourceId = "55555555-5555-\x34555-8555-555555555555";
@@ -4212,15 +4228,15 @@ test("successor cleanup drains a delayed publication before restoring path-only 
   const delayedPublicationFinished = new Promise<void>((resolve) => { markDelayedPublicationFinished = resolve; });
   const client = {
     ...journalClient,
-    append: async (event: Parameters<RuntimeHostClient["append"]>[0]) => {
+    appendSessionFenced: async (event: Parameters<NonNullable<RuntimeHostClient["appendSessionFenced"]>>[0]) => {
       if (event.kind === "session-status" && event.payload.activeTurnId === "turn:late-successor") {
         markDelayedPublicationStarted();
         await delayedPublicationGate;
-        const result = await journalClient.append(event);
+        const result = await journal.append(event);
         markDelayedPublicationFinished();
         return result;
       }
-      return journalClient.append(event);
+      return journal.append(event);
     },
   } as RuntimeHostClient;
   const sourceLedger = createFakeDeliveryLedger();
@@ -4236,11 +4252,11 @@ test("successor cleanup drains a delayed publication before restoring path-only 
     requestId: "rollback-successor-projection",
     expectedRevision: registry.engineRouting("codex").revision,
   });
-  const revision = registry.conversation(conversation.id)!.migration!.revision;
-  registry.recordConversationContinuityPath(conversation.id, successorPath);
+  const migration = verifyCodexSuccessor(registry, conversation.id, successorId, successorPath);
   registry.upsert({
     key: { engine: "codex", sessionId: successorId },
     artifactPath: successorPath,
+    structuredHostOperationId: migration.receipt.operationId,
     cwd: sandbox,
     accountId: "target",
     launchProfile: profile,
@@ -4263,7 +4279,7 @@ test("successor cleanup drains a delayed publication before restoring path-only 
   });
   await publishStructuredDeliveryHost({
     key: { engine: "codex", sessionId: successorId },
-    host: successorHost,
+    host: successorHost, migration,
   });
   expect(journal.snapshot().sessions.find((session) => session.conversationId === conversation.id)?.artifactPath)
     .toBe(successorPath);
@@ -4276,15 +4292,8 @@ test("successor cleanup drains a delayed publication before restoring path-only 
   });
   await delayedPublicationStarted;
 
-  registry.rollbackConversationMigration(conversation.id, revision);
-  const cleanup = cleanupOnlyProvider().cleanup({
-    operationId: "discarded-rollback-successor",
-    nativeId: successorId,
-    path: successorPath,
-    continuityPaths: [successorPath],
-    historyHash: "discarded-history",
-    host: { kind: "codex-app-server", identity: successorId, epoch: 1, verifiedAt: "2026-07-13T12:01:00.000Z" },
-  });
+  registry.rollbackConversationMigration(conversation.id, migration.revision);
+  const cleanup = cleanupOnlyProvider().cleanup(migration.receipt);
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   releaseDelayedPublication();
   await cleanup;
@@ -4373,8 +4382,9 @@ test("ownership loss inside successor projection republishes the current source 
     requestId: "publication-ownership-loss",
     expectedRevision: registry.engineRouting("codex").revision,
   });
-  registry.recordConversationContinuityPath(conversation.id, successorPath);
-  upsertHost(successorId, successorPath, "target", "fake:publication-successor");
+  const migration = verifyCodexSuccessor(registry, conversation.id, successorId, successorPath);
+  const successor = upsertHost(successorId, successorPath, "target", "fake:publication-successor");
+  registry.upsert({ ...successor, structuredHostOperationId: migration.receipt.operationId });
 
   const journal = new RuntimeJournal(path.join(sandbox, "publication-ownership-projection-runtime.sqlite"), { structuredHosts: true });
   const journalClient = runtimeJournalClient(journal);
@@ -4386,8 +4396,8 @@ test("ownership loss inside successor projection republishes the current source 
   const successorProjected = new Promise<void>((resolve) => { markSuccessorProjected = resolve; });
   const client = {
     ...journalClient,
-    append: async (event: Parameters<RuntimeHostClient["append"]>[0]) => {
-      const result = await journalClient.append(event);
+    appendSessionFenced: async (event: Parameters<NonNullable<RuntimeHostClient["appendSessionFenced"]>>[0]) => {
+      const result = await journal.append(event);
       if (event.kind === "session-status" && event.payload.artifactPath === successorPath) {
         successorProjections += 1;
         ownsPublication = false;
@@ -4403,11 +4413,16 @@ test("ownership loss inside successor projection republishes the current source 
     host: observableFakeHost(new FakeEngineHost()),
   }], { registry, client });
   try {
-    const publication = publishStructuredDeliveryHost({
-      key: { engine: "codex", sessionId: successorId },
-      host: observableFakeHost(new FakeEngineHost()),
-    }, async () => ownsPublication);
+    const item = { key: { engine: "codex" as const, sessionId: successorId }, host: observableFakeHost(new FakeEngineHost()) };
+    for (const stale of [{ ...migration, revision: migration.revision - 1 }, { ...migration, targetId: "discarded" },
+      { ...migration, receipt: { ...migration.receipt, operationId: "earlier-operation" } }]) {
+      await expect(publishStructuredDeliveryHost({ ...item, migration: stale })).rejects.toThrow("verified successor could not publish");
+      expect(hasStructuredDeliveryHost(item.key)).toBe(false);
+      expect(journal.readSession({ conversationId: conversation.id })?.artifactPath).toBe(sourcePath);
+    }
+    const publication = publishStructuredDeliveryHost({ ...item, migration }, async () => ownsPublication);
     await successorProjected;
+    expect(await republishStructuredDeliveryHost({ engine: "codex", sessionId: sourceId })).toBe(false);
     expect(journal.snapshot().sessions.find((session) => session.conversationId === conversation.id)?.artifactPath)
       .toBe(successorPath);
     releaseSuccessorAppend();
@@ -4476,61 +4491,27 @@ test("late discarded-successor cleanup republishes the committed retarget host",
     host: observableFakeHost(new FakeEngineHost()),
   }], { registry, client });
 
-  registry.commitMigrationIntent({
-    engine: "codex",
-    targetId: "committed",
-    origin: "manual",
-    requestId: "retarget-projection",
-    expectedRevision: registry.engineRouting("codex").revision,
-  });
-  let migrating = registry.conversation(conversation.id)!;
-  const revision = migrating.migration!.revision;
-  migrating = registry.transitionConversationMigration(migrating.id, revision, ["requested"], { phase: "preparing" });
-  migrating = registry.transitionConversationMigration(migrating.id, revision, ["preparing"], { phase: "successor-starting" });
-  registry.recordConversationContinuityPath(conversation.id, discardedPath);
-  registry.recordConversationContinuityPath(conversation.id, committedPath);
-  upsertHost(discardedId, discardedPath, "discarded", "fake:retarget-discarded");
-  upsertHost(committedId, committedPath, "committed", "fake:retarget-committed");
-  const committedLedger = createFakeDeliveryLedger();
-  const unregisterCommitted = await publishStructuredDeliveryHost({
-    key: { engine: "codex", sessionId: committedId },
-    host: observableFakeHost(new FakeEngineHost(committedLedger)),
-  });
-  await publishStructuredDeliveryHost({
-    key: { engine: "codex", sessionId: discardedId },
-    host: observableFakeHost(new FakeEngineHost()),
-  });
-  expect(journal.snapshot().sessions.find((session) => session.conversationId === conversation.id)?.artifactPath)
-    .toBe(discardedPath);
-
-  const receipt: ProviderReceipt = {
-    operationId: migrating.migration!.operationId,
-    nativeId: committedId,
-    path: committedPath,
-    continuityPaths: [committedPath],
-    historyHash: "retarget-history",
-    host: { kind: "codex-app-server", identity: committedId, epoch: 1, verifiedAt: "2026-07-13T12:02:00.000Z" },
+  const startPublication = async (id: string, pathname: string, account: string, ledger = createFakeDeliveryLedger()) => {
+    registry.commitMigrationIntent({ engine: "codex", targetId: account, origin: "manual",
+      requestId: `retarget-${account}`, expectedRevision: registry.engineRouting("codex").revision });
+    const migration = verifyCodexSuccessor(registry, conversation.id, id, pathname);
+    const entry = upsertHost(id, pathname, account, `fake:retarget-${account}`);
+    registry.upsert({ ...entry, structuredHostOperationId: migration.receipt.operationId });
+    const unregister = await publishStructuredDeliveryHost({
+      key: entry.key, host: observableFakeHost(new FakeEngineHost(ledger)), migration,
+    });
+    expect(journal.readSession({ conversationId: conversation.id })?.artifactPath).toBe(pathname);
+    return { migration, unregister };
   };
-  registry.transitionConversationMigration(conversation.id, revision, ["successor-starting"], {
-    phase: "verifying",
-    providerReceipt: receipt,
-  });
+  const discarded = await startPublication(discardedId, discardedPath, "discarded");
+  const committedLedger = createFakeDeliveryLedger();
+  const { migration, unregister: unregisterCommitted } = await startPublication(committedId, committedPath, "committed", committedLedger);
+  const receipt = migration.receipt;
   registry.commitSuccessor(conversation.id, {
-    id: committedId,
-    path: committedPath,
-    accountId: "committed",
-    launchProfile: profile,
-    historyHash: receipt.historyHash,
-    host: receipt.host,
-  }, revision, receipt.operationId, receipt);
-  await cleanupOnlyProvider().cleanup({
-    operationId: "discarded-retarget-successor",
-    nativeId: discardedId,
-    path: discardedPath,
-    continuityPaths: [discardedPath],
-    historyHash: "discarded-retarget-history",
-    host: { kind: "codex-app-server", identity: discardedId, epoch: 1, verifiedAt: "2026-07-13T12:01:00.000Z" },
-  });
+    id: committedId, path: committedPath, accountId: "committed", launchProfile: profile,
+    historyHash: receipt.historyHash, host: receipt.host,
+  }, migration.revision, receipt.operationId, receipt);
+  await cleanupOnlyProvider().cleanup(discarded.migration.receipt);
   expect(journal.snapshot().sessions.find((session) => session.conversationId === conversation.id)).toMatchObject({
     sessionKey: { engine: "codex", sessionId: committedId },
     artifactPath: committedPath,

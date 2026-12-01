@@ -31,17 +31,18 @@ import { ClaudeStreamBrokerHost } from "@/lib/runtime/claudeStreamBrokerHost";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { CodexAppServerHost } from "@/lib/runtime/codexAppServerHost";
 import { StructuredHostAdoptionCleanupError } from "@/lib/runtime/engineHost";
-import { hasStructuredDeliveryHost, publishStructuredDeliveryHost, releaseStructuredDeliveryHost, requireStructuredDeliveryControllerPublication } from "@/lib/runtime/structuredDeliveryController";
+import { hasStructuredDeliveryHost, publishStructuredDeliveryHost, republishStructuredDeliveryHost, releaseStructuredDeliveryHost, requireStructuredDeliveryControllerPublication } from "@/lib/runtime/structuredDeliveryController";
 import { bindClaudeHostPersistence, bindCodexHostPersistence, structuredHostsEnabled } from "@/lib/runtime/registry";
 import { claudeHostLaunchPaths, materializeStructuredHostAccess, materializeOwnedStructuredHostAccess, tempOwnerForConversation, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost } from "@/lib/runtime/structuredSpawn";
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH } from "@/lib/runtime/telegramConnectorEnv";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 
-import { launchProfileCodexSandbox, launchProfileEngineReadOnly, type LaunchProfile, type ProviderReceipt, type SuccessorProviderPort, type ViewerConversationId } from "./contracts";
+import { launchProfileCodexSandbox, launchProfileEngineReadOnly, type LaunchProfile, type ProviderReceipt, type SuccessorProviderPort, type VerifiedMigrationPublication, type ViewerConversationId } from "./contracts";
 import { forkClaudeHistoryAsync, hashValidatedHistoryAsync, HistorySecurityError, MissingSourceAncestorError, MigrationTargetUnavailableError, safeCopyHistoryAsync, validateHistorySource } from "./safeHistoryCopy";
 import { validateMigrationTargetRoot } from "./targetRoot";
 
 interface StructuredHostPublicationInput {
+  migration?: VerifiedMigrationPublication;
   receipt: ProviderReceipt;
   target: AccountContext;
   profile: LaunchProfile;
@@ -427,7 +428,10 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
   if (!structuredHostsEnabled()) return async () => {};
   const key = sessionKey("codex", input.receipt.nativeId);
   if (!key) throw new Error("successor Codex thread identity is invalid");
-  if (hasStructuredDeliveryHost(key)) return async () => { await releaseStructuredDeliveryHost(key); };
+  if (hasStructuredDeliveryHost(key)) {
+    if (input.migration && !await republishStructuredDeliveryHost(key, input.migration)) throw new Error("successor session publication failed");
+    return async () => { await releaseStructuredDeliveryHost(key); };
+  }
 
   /* M.4 seam 5 (docs/design/linked-installs.md): a successor is a new
      process for every task the conversation holds. Refused before the claim,
@@ -576,7 +580,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
     assertAdoptionCurrent();
     await confirmMemoryDelivery(memoryDelivery);
     assertAdoptionCurrent();
-    unregister = await publishStructuredDeliveryHost({ key, host }, input.ownsOperation);
+    unregister = await publishStructuredDeliveryHost({ key, host, migration: input.migration }, input.ownsOperation);
     assertAdoptionCurrent();
   } catch (error) {
     if (!host && error instanceof StructuredHostAdoptionCleanupError
@@ -621,7 +625,10 @@ async function publishClaudeSuccessorHost(
   if (!structuredHostsEnabled()) return async () => {};
   const key = sessionKey("claude", input.receipt.nativeId);
   if (!key) throw new Error("successor Claude session identity is invalid");
-  if (hasStructuredDeliveryHost(key)) return async () => { await releaseStructuredDeliveryHost(key); };
+  if (hasStructuredDeliveryHost(key)) {
+    if (input.migration && !await republishStructuredDeliveryHost(key, input.migration)) throw new Error("successor session publication failed");
+    return async () => { await releaseStructuredDeliveryHost(key); };
+  }
   requireStructuredDeliveryControllerPublication();
 
   /* M.4 seam 5 (docs/design/linked-installs.md): a successor is a new
@@ -749,7 +756,7 @@ async function publishClaudeSuccessorHost(
     if (input.ownsOperation && !await input.ownsOperation()
       || !input.registry.ownsStructuredHostClaim(key, claimed.claimOwner, claimed.claimEpoch)) throw Error("successor ownership changed during host adoption");
     await confirmMemoryDelivery(memoryDelivery);
-    unregister = await publishStructuredDeliveryHost({ key, host }, input.ownsOperation);
+    unregister = await publishStructuredDeliveryHost({ key, host, migration: input.migration }, input.ownsOperation);
   } catch (error) {
     if (!host && error instanceof StructuredHostAdoptionCleanupError
       && error.host instanceof ClaudeStreamBrokerHost) {
@@ -1710,6 +1717,9 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
         throw new Error("successor host publication conflicts");
       }
       if (!existing.admitted) throw new Error("successor host publication cleanup is pending");
+      if (!injectedPublisher && input.migration && !await republishStructuredDeliveryHost(
+        { engine: input.engine, sessionId: receipt.nativeId }, input.migration,
+      )) throw new Error("successor session publication failed");
       return;
     }
     const publication = (async () => {
@@ -1734,6 +1744,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
         storedOperatorRoot(conversation, conversation ? registry.readOnlySnapshot().memberships[conversation.id] : undefined),
       ) ?? input.launchProfile;
       const publicationInput = {
+        migration: input.migration,
         receipt,
         target,
         profile,

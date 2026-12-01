@@ -518,7 +518,7 @@ export function journalVerdict(
     return { state: "failed", disposition: "unverified",
       reason: reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION) ? SEND_UNVERIFIED_REASON : reason };
   }
-  if (status === "failed" && deliveryUnverified && idleRefusalReason(reason)) {
+  if (status === "failed" && deliveryUnverified !== false && idleRefusalReason(reason)) {
     return { state: "failed", disposition: "unverified", reason: SEND_UNVERIFIED_REASON };
   }
   if (status === "failed" || status === "rejected") {

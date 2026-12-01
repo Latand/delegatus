@@ -482,7 +482,7 @@ test.each(["original", "replacement", "paused replacement", "pre-upgrade resume"
         n: 2, restartRecovery: { replacedAttempt: 1 }, restartContext: { previousAttempt: 1 },
       });
     }
-    host = await attachIdleStageHost(loadPipelines()[0]!);
+    host = await attachIdleStageHost(loadPipelines()[0]!, fixture.h.ports.now);
     const r = restoreStageTranscript(fixture.h, host);
     const filename = path.join(fixture.worktree, output);
     const draft = "Draft retained after the restart.\n";

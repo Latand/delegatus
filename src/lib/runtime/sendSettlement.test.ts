@@ -470,11 +470,12 @@ test("a stale continuation executor cannot cancel the first native write awaitin
   }
 }, 15_000);
 
-test.each(["unprojected", "startup", "compacted"] as const)("a pre-upgrade idle refusal keeps a timed-out write verifiable until its original echo (%s)", async recovery => {
+for (const marker of ["recorded", "missing"] as const)
+test.each(["unprojected", "startup", "compacted"] as const)(`a pre-upgrade idle refusal with ${marker} evidence keeps a timed-out write verifiable until its original echo (%s)`, async recovery => {
   setSystemTime(new Date("2026-11-01T08:50:00Z"));
   const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
   let clock = Date.now();
-  const active = fixture(`legacy-idle-refusal-${recovery}`, { engine: "claude", now: () => clock });
+  const active = fixture(`legacy-idle-refusal-${recovery}-${marker}`, { engine: "claude", now: () => clock });
   const key = `legacy-continuation-${recovery}`;
   const { operationId, deliveryId } = acceptIdleContinuation(active, key);
   const reason = "idle-continuation-pre-execution-refused";
@@ -515,11 +516,21 @@ test.each(["unprojected", "startup", "compacted"] as const)("a pre-upgrade idle 
       }
     } finally { queue.retire(); active.registry.close(); active.close(); }
 
-    reopened = new RuntimeJournal(path.join(path.dirname(active.registryPath), "runtime.sqlite"), { structuredHosts: true });
+    const filename = path.join(path.dirname(active.registryPath), "runtime.sqlite");
+    if (marker === "missing") {
+      const { Database } = await import("bun:sqlite");
+      const db = new Database(filename);
+      try {
+        expect(db.query("UPDATE operations SET receipt_json = json_remove(receipt_json, '$.deliveryUnverified') WHERE operation_id = ?")
+          .run(operationId).changes).toBe(1);
+      } finally { db.close(); }
+    }
+    reopened = new RuntimeJournal(filename, { structuredHosts: true });
     registry = new AgentRegistry(active.registryPath);
     const ports = { registry, client: runtimeClient(reopened), progress: null };
-    expect(reopened.operationResult(operationId)?.receipt).toMatchObject({ status: "failed",
-      reason: "idle-continuation-pre-execution-refused", deliveryUnverified: true });
+    const refused = reopened.operationResult(operationId)?.receipt;
+    expect(refused).toMatchObject({ status: "failed", reason });
+    expect(refused?.deliveryUnverified).toBe(marker === "missing" ? undefined : true);
     if (recovery !== "compacted") {
       await bindStructuredDeliveryQueue([], { registry, client: ports.client, watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
       expect(registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.terminalDisposition).toBe("unverified");
@@ -566,7 +577,7 @@ test("a matching journal confirms safe resend for an idle refusal before the fir
       payload: { ...session, writerClaim: "successor-writer" } });
     const result = active.journal.transitionOperation(operationId, "delivering");
     expect(result.receipt).toMatchObject({ status: "failed", reason });
-    expect(result.receipt.deliveryUnverified).not.toBe(true);
+    expect(result.receipt.deliveryUnverified).toBe(false);
     active.registry.recordDeliveryOutcomeForOperation(active.conversationId, operationId, "failed", reason, "lost", null, { status: "failed", reason });
     const ports = { registry: active.registry, client: active.client, progress: null };
     expect(await resolveSendReceipt(operationId, ports)).toMatchObject({ operationId, duplicateRisk: false, resend: "safe" });
