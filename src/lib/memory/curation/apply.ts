@@ -303,7 +303,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       }
       const active = ids.map(id => work.get(id)!);
       if (scopeChars(active) > ROLE_MEMORY_BOUND) {
-        const protectedOverflow = active.every(rule => before.has(rule.id) && (operatorAccepted(rule) || rule.keptByOperatorAt));
+        const protectedOverflow = active.every(rule => operatorAccepted(rule) || rule.keptByOperatorAt);
         if (!protectedOverflow) refuse("CURATE_BOUND", "the resulting scope exceeds its character bound");
       }
       orders.set(item.scope, ids.slice().reverse());

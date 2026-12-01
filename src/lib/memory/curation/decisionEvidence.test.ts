@@ -22,7 +22,7 @@ import { alwaysOn } from "../roleSelect";
 import { chooseSource } from "../fixtures/source";
 import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
 import { deleteRule, leaveLessons, recordLessonRequest, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
-import { CURATION_INTERVAL_MS, type RoleMemoryRule } from "../roleTypes";
+import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUND, type RoleMemoryRule } from "../roleTypes";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
 import { LEGATUS_SCOPE, decisionRuleSource, selectDecisionEvidence } from "./decisionEvidence";
 import { readCuration } from "./read";
@@ -279,6 +279,42 @@ test.each([false, true])("merge retains both authors with a previously adopted t
     expect({ exit, error }).toEqual({ exit: 0, error: "" });
     expect(JSON.parse(output)).toMatchObject({ kept: [target.id], audit: { by: "operator" },
       view: { rule: adopted, decisionAuthor: "typed", versions: [expect.objectContaining({ rule: merged, revisedBy: { by: "curator", at: at(mergeTime) } })] } });
+  }
+});
+
+test.each([false, true])("a full protected scope admits a verified form decision with recovery %s", recover => {
+  const own = lesson();
+  const seed = activeRule(own.id);
+  const scope = projectScope(formProject);
+  const kept = "r_fixture_kept", archived = "r_fixture_archived", ordinary = "r_fixture_ordinary";
+  roleMemoryCollection(true)!.boundedPatch(4, tx => {
+    tx.put({ ...seed, id: kept, scope, keptByOperatorAt: at(), rule: "Count every sample. ".repeat(Math.ceil(ROLE_MEMORY_BOUND / 20)) });
+    tx.put({ ...seed, id: ordinary, scope });
+    if (recover) tx.put({ ...seed, id: archived, scope, state: "archived", reason: "budget",
+      source: { origin: "decision", author: "typed", reviewId: "fixture-earlier-review", project: formProject, roleId: null, fixRound: false } });
+    tx.put({ kind: "scope", scope, revision: 1, active: [kept, ordinary], history: [] });
+  });
+  const round = form(313);
+  answer(round, 0, words, 1);
+  const pass = claimPass({ project: serviceProject, now: START + 2, repoDir: null })!;
+  const ref = pass.decisionEvidence![0]!;
+  const adoptDecision = [{ evidence: ref.id, quote: words, to: scope, rule, why, note: why }];
+  const edits: CurationApply = { scopes: [{ scope, revision: 1, order: [kept, ref.id] }], adoptDecision,
+    archive: [{ id: ordinary, reason: "budget", note: why }],
+    ...(recover ? { restore: [archived], merge: [{ into: ref.id, from: [archived], rule, note: why }] } : {}) };
+  // An ordinary new split part still has to fit in the final order.
+  const before = roleMemoryCollection()!.revision();
+  expect(() => applyCuration(pass, { ...edits, archive: [], merge: [],
+    scopes: [{ scope, revision: 1, order: [kept, ref.id, ordinary, `split:${ordinary}:1`, ...(recover ? [archived] : [])] }],
+    split: [{ id: ordinary, parts: [{ to: scope, rule }, { to: scope, rule: "Count all samples before grouping the observations." }], note: why }],
+  }, at(3))).toThrow("character bound");
+  expect(roleMemoryCollection()!.revision()).toBe(before);
+  applyCuration(pass, edits, at(4));
+  expect(activeRule(ref.id)).toMatchObject({ state: "active", source: { reviewId: round.id } });
+  expect(activeRule(kept).state).toBe("active");
+  if (recover) {
+    expect(activeRule(archived)).toMatchObject({ state: "merged", mergedInto: ref.id });
+    expect(activeRule(ref.id).acceptedDecisionIds).toContain(archived);
   }
 });
 
