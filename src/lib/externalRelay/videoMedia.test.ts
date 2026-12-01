@@ -88,8 +88,9 @@ test("an oversized or non-video descriptor is kept with its refusal on the ancho
   const oversized = { ...video(MAX_INPUT_MEDIA_FILE_BYTES + 1), ref: refs.large };
   const notVideo = { ...video(64), ref: refs.large, mime_type: "application/zip" };
   for (const [descriptor, availability] of [[oversized, "too_large"], [notVideo, "unsupported_type"]] as const) {
-    const withoutSize: Partial<typeof descriptor> = { ...descriptor }; delete withoutSize.byte_size;
-    const expected = availability === "too_large" ? { ...withoutSize, availability } : { ...descriptor, availability };
+    // A too_large refusal drops the oversized byte_size; other refusals keep it.
+    const expected = { ref: descriptor.ref, kind: descriptor.kind, availability, filename: descriptor.filename, mime_type: descriptor.mime_type,
+      ...(availability === "too_large" ? {} : { byte_size: descriptor.byte_size }), expires_at: descriptor.expires_at };
     const anchor = requestSchema.parse(recordedClaim({ videoMedia: [descriptor], secondVideoMedia: [] }));
     expect(mediaOf(anchor, ids.video)).toEqual([expected]);
     const history = requestSchema.parse(recordedClaim({ secondVideoMedia: [descriptor] }));
@@ -108,7 +109,7 @@ test("without the negotiated video feature the claim keeps its existing rules", 
     // A video kind on an anchor is not part of the unnegotiated contract.
     expect(requestSchema.safeParse(recordedClaim({ features, secondVideoMedia: [] })).success).toBe(false);
     // A video sent as a document stays unreadable without the feature.
-    const document = { ...video(64), kind: "document" };
+    const document = { ...video(64), kind: "document" as const };
     expect(mediaOf(requestSchema.parse(recordedClaim({ features, videoMedia: [document], secondVideoMedia: [] })), ids.video))
       .toEqual([{ ...document, availability: "unsupported_type" }]);
     expect(mediaOf(requestSchema.parse(recordedClaim({ videoMedia: [document], secondVideoMedia: [] })), ids.video)).toEqual([document]);
