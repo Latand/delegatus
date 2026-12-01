@@ -58,7 +58,7 @@ export function cloneSupportRefusal(route: CloneRoute, caller: string, key: stri
   return cloneHasFileMethod(route.send.limits) ? admission.reason : "covers this chat but cannot send files yet";
 }
 export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller: string, key: string, authorize: () => Promise<void>,
-  persistKey?: (input: CloneSendInput, part: number) => Promise<void>): BotTransport {
+  persistKey?: (input: CloneSendInput, part: number) => Promise<void>, beforeDispatch?: () => Promise<void>): BotTransport {
   return { call: async <T,>(method: string, params: Record<string, unknown>, options?: Parameters<BotTransport["call"]>[2]) => {
     if (String(params.chat_id) !== route.chatId) throw new TelegramBotError("chat_not_allowed", "the clone destination changed");
     if (!route.methodsFeature && method !== "sendMessage") throw new TelegramBotError("bad_request", "this clone sends text only");
@@ -118,6 +118,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
             await port.refreshAuthority?.();
             await authorize();
             if (!port.valid(route, String(params.chat_id))) throw new TelegramBotError("chat_not_allowed", "clone coverage changed");
+            await beforeDispatch?.();
           } });
         if (receipt.kind !== "sent") {
           if (messages.length) return { ok: false as const, kind: "network_failed" as const, status: null,
@@ -151,6 +152,7 @@ export function cloneTransport(port: ClonePostingPort, route: CloneRoute, caller
           throw error;
         }
         if (!port.valid(route, String(params.chat_id))) throw new TelegramBotError("chat_not_allowed", "clone coverage changed");
+        await beforeDispatch?.();
       } });
     if (result.kind === "sent") {
       const messages = (result.messageIds ?? [result.messageId]).map(message_id => ({ message_id, date: result.sentAt,
