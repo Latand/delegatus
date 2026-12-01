@@ -1262,6 +1262,39 @@ function behindQueue(count: number, options: { strict?: boolean; refreshConcurre
   return { h, plans, pushes, git };
 }
 
+test.each(["read-write", "read-only"] as const)("a completed design → critique → revise PR with %s stages waits for checks on its base update", async access => {
+  const { h, pushes, git } = behindQueue(1);
+  const design = h.pipeline("queued-0");
+  const work = design.stages[0]!;
+  const passed = design.runs[0]!.attempts[0]!;
+  const effectiveRole = { ...work.effectiveRole, roleId: "architect" as const, access };
+  const ids = ["design", "critique", "revise"];
+  design.stages = ids.map((id, i) => ({
+    ...work, id, next: ids[i + 1] ?? null, effectiveRole,
+    ...(access === "read-only" ? { outputs: ["docs/design.md"] } : {}),
+  }));
+  design.runs = ids.map(stageId => ({ stageId, attempts: [{ ...passed, effectiveRole }] }));
+  if (access === "read-only") {
+    // The controller committed the terminal declared output after the PR was published.
+    design.publishedCommit = HEAD_A;
+    design.lastPassedCommit = "c".repeat(40);
+    Object.assign(design.runs[2]!.attempts[0]!, { outputBaseHead: HEAD_A, completedAt: design.closedAt });
+  }
+  git.landed = pr => { pr.checks = []; };
+
+  await h.sweep();
+  expect(pushes).toHaveLength(1);
+  const updated = pushes[0]!.commit;
+  await h.run(MERGE_SETTLE_MS + 2 * MERGE_POLL_MS);
+  expect(h.merge(design.id)).toMatchObject({ state: "waiting-checks", head: updated });
+  expect(h.merges()).toEqual([]);
+
+  h.prs.get(11)!.checks = [green("ci")];
+  await h.run(3 * MERGE_POLL_MS, () => h.merges().length > 0);
+  expect(h.merge(design.id)).toMatchObject({ state: "merged", mergedHead: updated });
+  expect(h.merges().map(args => args.at(-1))).toEqual([updated]);
+});
+
 test("an unresolved GitHub account blocks a base update without reserving or pushing a commit", async () => {
   const { h, git, plans, pushes } = behindQueue(1);
   git.identityResolved = false;

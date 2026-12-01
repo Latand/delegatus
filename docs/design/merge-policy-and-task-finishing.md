@@ -315,8 +315,11 @@ A completed lane is **eligible** when all of these hold:
    - the operator **accepted** it (`skip-stage` on it, or `accept-head`).
      `accept-head` arrives in S2, and S3 is built after S2 (§8), so the
      runner reads a record that already exists;
-3. at least one review stage exists. A lane with no review (a design stage
-   alone, a one-shot build) never merges on its own.
+3. if the graph declares a review gate, at least one review stage ran. An
+   ordinary completed lane whose graph has no review gate can queue its PR
+   under the same project setting, automatically or through `retry-merge`.
+   Refresh lanes, proactive lanes and Git-only landing retain their review
+   requirements.
 
 Then the PR must be green (§4.3). A lane in `needs_review` or `needs_decision`
 has not completed, so it is never eligible.
@@ -750,7 +753,7 @@ starts. S2 needs S1's engine; S3 edits the same components as S2 and reads the
   orchestrator needs to pause merges during an incident.
 - **A per-pipeline merge override** ("never merge this one"). `stop-after-fix`
   and `accept-head` already give the operator a look before merge where they
-  asked for one, and a lane with no review stage never merges.
+  asked for one.
 - **A "Fix these findings" button on a parked card.** With the default changed,
   the lanes that still park are the ones whose creator chose it, and the issue
   names only the two buttons.
