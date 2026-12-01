@@ -141,6 +141,8 @@ export interface AgentProjection {
   pendingPublication: boolean;
   /** Highest native sequence observed for this physical subject across reconciliations. */
   observedEventCursor?: number;
+  /** Independent transcript boundary at the observed artifact version. */
+  nativeTurnQuiet?: boolean;
   /** A prior held observation lost its native position before the upgrade. */
   handoffCoverageUnknown?: true;
   /** Superseded memory observations still owed a later native end. Null means overflow. */
@@ -160,10 +162,20 @@ export interface AgentProjection {
   rssCapturedAt?: number;
   terminalAt?: number;
 }
+/** A refreshed observation can invalidate a release even before the next gate poll. */
+export function observationAllowsSettlement(row: AgentProjection): boolean {
+  const { turn, attention, activity, obligations, transcript } = row.facts;
+  return row.nativeTurnQuiet === true && turn.determined && turn.value.state !== "open"
+    && transcript.determined && attention.determined && attention.value.length === 0
+    && obligations.determined && obligations.value.length === 0 && activity.determined
+    && activity.value.flags.length === 0 && !activity.value.tools && !activity.value.providerRetry;
+}
+
 export function validHandoffObservation(row: AgentProjection): boolean {
   const names = (value: unknown) => value == null || (Array.isArray(value)
     && value.every(name => typeof name === "string" && name.length > 0 && name.length <= 256));
   return (row.observedEventCursor === undefined || (Number.isSafeInteger(row.observedEventCursor) && row.observedEventCursor >= 0))
+    && (row.nativeTurnQuiet === undefined || typeof row.nativeTurnQuiet === "boolean")
     && (row.handoffCoverageUnknown === undefined || row.handoffCoverageUnknown === true)
     && (row.turnPublished === undefined || row.turnPublished === true)
     && names(row.retainedBackground) && names(row.nativeConflicts)

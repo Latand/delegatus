@@ -2147,6 +2147,16 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     });
   }
 
+  releaseWorkState(): HostState | null {
+    if (this.dead || this.reaped || this.released || this.releasing || this.ledgerFailed
+      || this.activeTurnId !== null || this.attentions.size || this.turnQueue.length || this.nativeOutstanding.size
+      || this.nativeWorkCount || this.nativeBoundaryPending || this.nativeControlPending || this.nativeObservationUncertain.size
+      || this.nativeUncertain || this.nativePersistenceUncertain || this.nativeProtocolUncertain || this.stdoutBuffer
+      || this.pendingControls.size || this.pendingAnswers.size || this.pendingDeliveries.size || this.manualCompaction
+      || this.deliveries.some(row => !row.delivered || row.confirmation === "unverified" || row.nativeUnverified)) return null;
+    return this.currentState();
+  }
+
   async health(): Promise<HostState> { return this.currentState(); }
 
   /** The canonical phrase of the terminal CLI exit this child reported, when

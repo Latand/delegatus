@@ -1,27 +1,28 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { Database } from "bun:sqlite";
-import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, type AgentRegistryEntry, type RegistryFile } from "@/lib/agent/registry";
-import { agentTurnNativeCursor, validAgentFacts, validHandoffObservation } from "@/lib/agentState/model";
+import type { Database } from "bun:sqlite";
+import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type RegistryFile } from "@/lib/agent/registry";
+import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
+import { agentTurnNativeCursor, observationAllowsSettlement, validAgentFacts, validHandoffObservation } from "@/lib/agentState/model";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { fileSignature, transcriptArtifactId } from "@/lib/agentState/transcript";
-import { subjectId } from "@/lib/agentState/store";
+import { entryRevision, subjectId } from "@/lib/agentState/store";
 import { registryAgentProjection, registryConversationsForEntryKey, registryKeysMatchingBounded, registryRowsMatching, SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
 import type { RuntimeEngine, RuntimeWriterStatus } from "@/lib/runtime/contracts";
 import { codexRequestDigest } from "@/lib/runtime/codexRequestReceipt";
-import type { RuntimeEvent as HostEvent } from "@/lib/runtime/engineHost";
+import type { HostState, RuntimeEvent as HostEvent } from "@/lib/runtime/engineHost";
 import { engineItemVoiceResponse } from "@/lib/runtime/engineHostEvents";
 import { appendVoiceResponse, type RuntimeVoiceDelivery, type RuntimeVoiceResponse } from "@/lib/runtime/voiceDelivery";
-import { readHostTurnRecord } from "@/lib/runtime/eventStore";
+import { hostTurnRecordIdentity, readHostTurnRecord } from "@/lib/runtime/eventStore";
 import type { HandoffRow } from "@/lib/runtime/handoffQueue";
 import { interruptionObligationDirectory, visitUnresolvedRecipientInterruptions } from "@/lib/runtime/interruptionObligations";
 import { OPEN_RETIREMENT_DELIVERIES, OPEN_SPAWN_RECEIPTS } from "@/lib/runtime/retirementOperation";
-import { nativeReceiptKinds, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
+import { nativeReceiptKinds, type HandoffWriterWork } from "./handoffWriterWork";
 import { journalHasPendingWork } from "./journalPendingWork";
-import { fencedWork, type CandidateSettlementRow, type FencedWork } from "./candidateLiveHandoff";
+import { fencedWork, openHandoffDatabase, type CandidateSettlementRow, type FencedWork } from "./candidateLiveHandoff";
 
 function queuedHandoffs(directory: string): HandoffRow[] {
   const filename = path.join(directory, "handoff-queue.sqlite");
@@ -30,7 +31,7 @@ function queuedHandoffs(directory: string): HandoffRow[] {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
-  const db = new Database(filename, { readonly: true });
+  const db = openHandoffDatabase(filename);
   try {
     return db.query<{ value_json: string }, []>("SELECT value_json FROM handoff_rows").all()
       .map(row => JSON.parse(row.value_json) as HandoffRow)
@@ -52,7 +53,8 @@ function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, Candida
   const clear = new Map<string, CandidateGenerations>();
   for (const [key, observed] of rows) {
     const entry = file.entries[key];
-    if (!entry || entry.claimEpoch !== observed.claimEpoch || entry.claimOwner !== observed.claimOwner
+    if (!entry || entry.structuredHost?.releasedWriter?.settlement !== observed.structuredHost?.releasedWriter?.settlement
+      || entry.claimEpoch !== observed.claimEpoch || entry.claimOwner !== observed.claimOwner
       || entry.updatedAt !== observed.updatedAt || entry.pendingAction !== null) continue;
     const conversations = registryConversationsForEntryKey(file, key);
     const canonicals = new Set(conversations.map(row => resolveConversationAlias(file, row.id)));
@@ -125,7 +127,7 @@ function nativeReceiptOwners(db: Database, ids: string[]) {
 function journalClearedKeys(filename: string, candidates: ReturnType<typeof clearRegistryWork>) {
   const clear = new Map<string, Map<string, JournalSessionWork>>();
   if (!fs.statSync(filename, { throwIfNoEntry: false })) return clear;
-  const db = new Database(filename, { readonly: true });
+  const db = openHandoffDatabase(filename);
   try {
     db.transaction(() => {
       const session = db.query<{ sessionId: string | null; engine: RuntimeEngine | null; current: number | null; retired: number | null; writerWork: string | null; quiet: number | null }, [string, string]>(`
@@ -204,8 +206,7 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           if (typeof row.sessionId !== "string" || !row.sessionId || !row.engine
             || !["claude", "codex", "copilot", "antigravity"].includes(row.engine)) return false;
           addSession(row.engine, row.sessionId);
-          const work: HandoffWriterWork = row.writerWork === null
-            ? recoverHandoffWriterWork(db, `session:${id}`, Number.MAX_SAFE_INTEGER) : JSON.parse(row.writerWork);
+          const work: HandoffWriterWork = row.writerWork === null ? null : JSON.parse(row.writerWork);
           if (!work) return false;
           for (const generation of work) {
             const session = addSession(generation.engine, generation.sessionId);
@@ -385,92 +386,138 @@ function ledgerSettled(directory: string, session: JournalSessionWork, fence?: F
   return reread.state === "read" && reread.complete === true && reread.identity === ledger.identity && !replay.unresolved().size;
 }
 
-/** Settlement uses the evidence committed by the observer, even if publication
- * failed or exit maintenance has since acknowledged the projection. Only a
- * positioned open turn can be discharged separately by a later native end. */
-function generationSettled(events: string, file: RegistryFile, entry: AgentRegistryEntry, session: JournalSessionWork,
-  candidate: CandidateGenerations, work?: FencedWork): boolean {
+/** Bind every checked native generation to the artifact and ledger the releasing
+ * writer verified. Later reads may veto that immutable evidence. */
+function generationEvidence(events: string, file: RegistryFile, entry: AgentRegistryEntry, session: JournalSessionWork,
+  candidate: CandidateGenerations, checkLedger: boolean, work?: FencedWork): string | null {
   const subject = subjectId(entry);
   const observation = registryAgentProjection(file, subject);
   if (!observation || observation.subject !== subject || observation.entryKey !== session.hostKey
     || !validAgentFacts(observation.facts) || observation.facts.subject !== subject || observation.facts.engine !== entry.key.engine
-    || !validHandoffObservation(observation)) return false;
-  const { process, owner, turn, transcript, activity, attention, obligations } = observation.facts;
+    || !validHandoffObservation(observation)) return null;
+  if (!observationAllowsSettlement(observation) || observation.pendingPublication) return null;
+  const { process, owner, turn, transcript, obligations } = observation.facts;
   const identity = entry.structuredHost?.process ?? entry.structuredHost?.exitProcess ?? entry.hostExitProcess;
   if (!identity || !process.determined || !sameRecordedProcessIdentity(process.value.identity, identity)
-    || !owner.determined || owner.value === "other" || !turn.determined || !transcript.determined
-    || !activity.determined || activity.value.flags.length || activity.value.tools || activity.value.providerRetry
-    || !attention.determined || attention.value.length || !obligations.determined || obligations.value.length) return false;
+    || !owner.determined || owner.value === "other" || !turn.determined || !transcript.determined) return null;
 
   // An append can introduce a new turn or background task before the next
   // reconciliation. Check the version without reading the transcript body.
   if (!entry.artifactPath || !observation.conversationId || !candidate.ids.includes(observation.conversationId)
     || session.artifactPath !== entry.artifactPath
-    || transcript.value.artifact !== transcriptArtifactId(entry.artifactPath)) return false;
+    || transcript.value.artifact !== transcriptArtifactId(entry.artifactPath)) return null;
   try {
-    if (fileSignature(fs.statSync(entry.artifactPath, { bigint: true })) !== transcript.value.signature) return false;
-  } catch { return false; }
-  if (entry.key.engine === "claude" && obligations.evidence.ref !== `background-ledger:${transcript.value.signature}`) return false;
+    if (fileSignature(fs.statSync(entry.artifactPath, { bigint: true })) !== transcript.value.signature) return null;
+  } catch { return null; }
+  if (entry.key.engine === "claude" && obligations.evidence.ref !== `background-ledger:${transcript.value.signature}`) return null;
 
   if (observation.handoffCoverageUnknown || observation.handoffTurns === null
     || observation.nativeConflicts === null || observation.nativeConflicts?.length
-    || observation.retainedBackground === null || observation.retainedBackground?.length) return false;
+    || observation.retainedBackground === null || observation.retainedBackground?.length) return null;
   for (const boundary of observation.handoffTurns ?? []) {
     session.writerTurns.set(boundary.id, Math.max(boundary.cursor, session.writerTurns.get(boundary.id) ?? 0));
   }
   const cursor = agentTurnNativeCursor(turn);
   if (cursor === undefined && (turn.evidence.source === "host-memory"
-    || (owner.value === "held" && observation.observedEventCursor === undefined))) return false;
+    || (owner.value === "held" && observation.observedEventCursor === undefined))) return null;
   session.cursor = Math.max(session.cursor, observation.observedEventCursor ?? 0, cursor ?? 0);
-  if (turn.value.state === "open") {
-    const id = turn.value.localRef;
-    if (!id || cursor === undefined) return false;
-    session.writerTurns.set(id, Math.max(cursor, session.writerTurns.get(id) ?? 0));
-  }
-  return ledgerSettled(events, session, work);
+  const identityBefore = hostTurnRecordIdentity(session.sessionId, events);
+  if (identityBefore === "unreadable") return null;
+  if (checkLedger && (!ledgerSettled(events, session, work)
+    || hostTurnRecordIdentity(session.sessionId, events) !== identityBefore)) return null;
+  return JSON.stringify([session.hostKey, transcript.value.artifact, transcript.value.signature, identityBefore,
+    entry.claimEpoch, identity.pid, identity.startIdentity, identity.bootEpoch, work, session.cursor, [...session.writerTurns].sort()]);
 }
 
-/** The registry's turn, reservations and operation custody come from one read
- * transaction. The queue and interruption readers also have to establish that
- * they have no owed work for the exact host or any of its conversation aliases. */
+function checkedWork(directory: string, file: RegistryFile, rows: ReadonlyMap<string, CandidateSettlementRow>,
+  journalFile: string, checkLedger: boolean) {
+  const filename = path.join(directory, "agent-registry.json");
+  const candidates = clearRegistryWork(file, rows);
+  if (candidates.size === 0) return new Map<string, string>();
+  const queued = queuedHandoffs(directory);
+  const owedKeys = new Set(queued.map(row => `${row.engine}:${row.engineSessionId}`));
+  const owedIds = new Set(queued.map(row => row.conversationId));
+  const cutDirectory = interruptionObligationDirectory(filename);
+  visitUnresolvedRecipientInterruptions(cutDirectory, [...candidates.values()].flatMap(row => row.ids), record => {
+    owedKeys.add(record.hostKey);
+    owedIds.add(record.conversationId);
+  });
+  const journalClear = journalClearedKeys(journalFile, candidates);
+  const events = path.join(directory, "structured-host-events");
+  const clear = new Map<string, string>();
+  for (const [key, candidate] of candidates) {
+    const sessions = journalClear.get(key);
+    if (!sessions || candidate.ids.some(id => owedIds.has(id))) continue;
+    const versions: string[] = [];
+    const settled = [...sessions].every(([hostKey, session]) => {
+      const entry = file.entries[hostKey];
+      if (!entry || owedKeys.has(hostKey)) return false;
+      let work: FencedWork | undefined;
+      if (hostKey === key) {
+        work = rows.get(key)!.work;
+      } else {
+        if (entry.hostExitCheckpoint) work = fencedWork(entry.hostExitCheckpoint);
+        const host = entry.structuredHost;
+        if (!work && (host?.signalDomain?.retired || (!host && entry.hostExitProcess))) return false;
+        if (host) work = fencedWork(hostWorkCheckpoint(host), work);
+      }
+      const version = generationEvidence(events, file, entry, session, candidate, checkLedger, work);
+      if (!version) return false;
+      versions.push(version);
+      return true;
+    });
+    if (!settled) continue;
+    const signature = createHash("sha256").update(JSON.stringify([candidate.ids.slice().sort(), versions.sort()])).digest("hex");
+    clear.set(key, signature);
+  }
+  return clear;
+}
+
+/** Read native history before acquiring the release write lock. The callback
+ * runs inside that write, resamples the transport, and rechecks all inputs
+ * against the versions whose history we verified while the writer was held. */
+export function prepareReleaseAttestation(registry: AgentRegistry, key: SessionKey, sample: () => HostState | null,
+  journalFile = process.env.LLV_RUNTIME_JOURNAL || path.join(path.dirname(registry.filename), "runtime-events.sqlite")) {
+  const directory = path.dirname(registry.filename);
+  const id = sessionKeyId(key);
+  const inspect = (file: RegistryFile, entry: AgentRegistryEntry, checkLedger: boolean): string | null => {
+    const state = sample();
+    const host = entry.structuredHost;
+    if (!host?.process || entry.status !== "idle" || state?.status !== "idle" || state.sessionKey !== entry.key.sessionId
+      || state.pid !== host.process.pid || state.processStartIdentity !== host.process.startIdentity
+      || state.endpoint !== host.endpoint || state.eventCursor !== host.eventCursor
+      || state.activeTurnRef !== null || state.pendingAttention.length || state.agentStateAttention?.unverified !== false
+      || state.agentStateAttention.pending.length || state.pendingQuestions?.length || state.pendingPermissions?.length
+      || state.pendingToolUses?.length || state.providerRetry || blockingHostActivityFlags(state.activeFlags).length
+      || entry.pendingAction || entry.pendingHostExits?.length || entry.structuredWriterRetired
+      || entry.structuredTerminationSurvivors?.length) return null;
+    const observation = registryAgentProjection(file, subjectId(entry));
+    if (!observation || observation.facts.revision !== entryRevision(entry)
+      || !observation.facts.owner.determined || observation.facts.owner.value !== "held") return null;
+    const work = fencedWork(hostWorkCheckpoint(host));
+    if (!work.quiet) return null;
+    return checkedWork(directory, file, new Map([[id, { ...entry, work }]]), journalFile, checkLedger).get(id) ?? null;
+  };
+  let prepared: string | null;
+  try {
+    prepared = registry.agentStateRead(file => {
+      const entry = file.entries[id];
+      return entry?.claimOwner ? inspect(file, entry, true) : null;
+    });
+  } catch { prepared = null; }
+  return (file: RegistryFile, entry: AgentRegistryEntry) =>
+    prepared && inspect(file, entry, false) === prepared ? prepared : null;
+}
+
 export function readCandidateHandoffWork(
   directory: string, sqlite: boolean, rows: ReadonlyMap<string, CandidateSettlementRow>,
   journalFile = path.join(directory, "runtime-events.sqlite"),
 ): ReadonlySet<string> {
   const filename = path.join(directory, sqlite ? "agent-registry.sqlite" : "agent-registry.json");
   const read = (file: RegistryFile) => {
-    const candidates = clearRegistryWork(file, rows);
-    if (candidates.size === 0) return new Set<string>();
-    const queued = queuedHandoffs(directory);
-    const owedKeys = new Set(queued.map(row => `${row.engine}:${row.engineSessionId}`));
-    const owedIds = new Set(queued.map(row => row.conversationId));
-    const cutDirectory = interruptionObligationDirectory(filename);
-    visitUnresolvedRecipientInterruptions(cutDirectory, [...candidates.values()].flatMap(row => row.ids), record => {
-      owedKeys.add(record.hostKey);
-      owedIds.add(record.conversationId);
-    });
-    const journalClear = journalClearedKeys(journalFile, candidates);
-    const events = path.join(directory, "structured-host-events");
     const clear = new Set<string>();
-    for (const [key, candidate] of candidates) {
-      const sessions = journalClear.get(key);
-      if (!sessions || candidate.ids.some(id => owedIds.has(id))) continue;
-      const settled = [...sessions].every(([hostKey, session]) => {
-        const entry = file.entries[hostKey];
-        if (!entry || owedKeys.has(hostKey)) return false;
-        let work: FencedWork | undefined;
-        if (hostKey === key) {
-          work = rows.get(key)!.work;
-        } else {
-          if (entry.hostExitCheckpoint) work = fencedWork(entry.hostExitCheckpoint);
-          const host = entry.structuredHost;
-          if (!work && (host?.signalDomain?.retired || (!host && entry.hostExitProcess))) return false;
-          if (host) work = fencedWork(hostWorkCheckpoint(host), work);
-        }
-        return generationSettled(events, file, entry, session, candidate, work);
-      });
-      if (!settled) continue;
-      clear.add(key);
+    for (const [key, signature] of checkedWork(directory, file, rows, journalFile, false)) {
+      if (rows.get(key)?.structuredHost?.releasedWriter?.settlement === signature) clear.add(key);
     }
     return clear;
   };

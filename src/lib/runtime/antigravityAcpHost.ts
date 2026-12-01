@@ -1967,6 +1967,14 @@ export class AntigravityAcpHost implements EngineHost {
     this.emit({ kind: "attention-resolved", id: attentionRef, resolution: "answered" });
   }
 
+  releaseWorkState(): HostState | null {
+    if (this.dead || this.reaped || this.released || this.releasing || this.ledgerFailed
+      || this.running || this.pending.size || this.attentions.size || this.failedInterrupts.size
+      || this.replaying || this.stdoutBuffer || this.ledgerReconciliationPending || this.deliveryAcceptanceEvicted
+      || [...this.deliveryAcceptance.values()].some(row => row.state === "pending" || row.state === "unavailable")) return null;
+    return this.currentState();
+  }
+
   async health(): Promise<HostState> { return this.currentState(); }
 
   onStateChange(listener: (state: HostState) => void): () => void {

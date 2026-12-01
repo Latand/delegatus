@@ -100,6 +100,10 @@ export class NativeCodexQueue {
     }
   }
 
+  verifiedEmpty(): boolean {
+    return !this.disposed && !this.stale && this.mutations === 0 && this.items?.length === 0;
+  }
+
   read(): NativeQueueSnapshot {
     return { threadId: this.threadId, items: structuredClone(this.items), stale: this.stale };
   }

@@ -10,7 +10,7 @@ import {
   type AntigravityAgentStatesView,
 } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { AGENT_STATE_POLICY, agentTurnNativeCursor, memoryEvidenceCursor, emptyAgentStateMetrics, evaluateAgentState, fact, validAgentFacts, validAgentEvidence, validHandoffObservation, type AgentFacts, type AgentProjection, type AgentStateJournal, type AgentStateMetrics, type AgentStateMetricsRow } from "./model";
+import { AGENT_STATE_POLICY, agentTurnNativeCursor, memoryEvidenceCursor, emptyAgentStateMetrics, evaluateAgentState, fact, observationAllowsSettlement, validAgentFacts, validAgentEvidence, validHandoffObservation, type AgentFacts, type AgentProjection, type AgentStateJournal, type AgentStateMetrics, type AgentStateMetricsRow } from "./model";
 
 export function copyAgentStateRow<T>(row: T): T {
   if (row === null || typeof row !== "object") return row;
@@ -191,7 +191,7 @@ function semantic(row: AgentProjection): string {
         : undefined;
       return [key, factMeaning(value, semanticValue)];
     }));
-  return JSON.stringify([row.subject, row.entryKey, row.conversationId, facts, row.observedEventCursor, row.handoffCoverageUnknown, row.handoffTurns, row.nativeConflicts, row.retainedBackground, row.verdict.state, row.verdict.reason,
+  return JSON.stringify([row.subject, row.entryKey, row.conversationId, facts, row.nativeTurnQuiet, row.observedEventCursor, row.handoffCoverageUnknown, row.handoffTurns, row.nativeConflicts, row.retainedBackground, row.verdict.state, row.verdict.reason,
     row.verdict.stuck, row.verdict.missing, row.divergence, row.divergenceKey, row.rssBytes, row.publishable]);
 }
 /** Inputs exposed by the board that can change even while the session stays idle. */
@@ -252,6 +252,11 @@ export function commitAgentObservation(registry: AgentRegistry, observation: Sta
     if (old?.revision !== observation.previousRevision) return null;
     const next = copyAgentStateRow(observation.projection);
     if (old) retainHandoffEvidence(file, old, next);
+    const released = current.structuredHost?.releasedWriter;
+    if (current.claimOwner === null && released?.settlement && !observationAllowsSettlement(next)) {
+      released.settlement = null;
+      next.facts.revision = entryRevision(current);
+    }
     const open = next.facts.turn.determined && next.facts.turn.value.state === "open";
     if (observation.repair) {
       current.structuredHost!.activeTurnRef = null;

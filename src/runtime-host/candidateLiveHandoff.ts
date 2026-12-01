@@ -1,6 +1,7 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
+import { writeJsonDurably } from "@/lib/state/durableJson";
 import path from "node:path";
-import { Database } from "bun:sqlite";
 import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
 import type { AgentRegistryEntry } from "@/lib/agent/registry";
@@ -32,7 +33,18 @@ type ProcessStatus = (process: ProcessIdentity) => ProcessIdentityStatus;
 type ClaimInFence = (claimOwner: string) => boolean;
 interface SettlementEvidence {
   processStatus: ProcessStatus;
+  veto: { has(key: string): boolean; record(key: string): void };
   withoutOutstandingWork: (rows: ReadonlyMap<string, CandidateSettlementRow>) => ReadonlySet<string>;
+}
+
+/** Each fence has one durable veto per census row. Concurrent verifiers only
+ * add files, so a restart or another row's refusal cannot erase a decision. */
+export function handoffSettlementVeto(directory: string, fence: string) {
+  const filename = (key: string) => path.join(directory, createHash("sha256").update(JSON.stringify([fence, key])).digest("hex"));
+  return {
+    has: (key: string) => fs.statSync(filename(key), { throwIfNoEntry: false }) !== undefined,
+    record: (key: string) => writeJsonDurably(filename(key), false),
+  };
 }
 
 function validEpoch(epoch: unknown): epoch is number {
@@ -65,6 +77,12 @@ function validRef(value: unknown, cursor: unknown): boolean {
     && validEpoch(ref.cursor) && validEpoch(cursor) && ref.cursor <= cursor;
 }
 
+export function openHandoffDatabase(filename: string) {
+  const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
+  if (!sqlite) throw new Error("SQLite handoff evidence is unavailable");
+  return new sqlite.Database(filename, { readonly: true });
+}
+
 export function readCandidateHandoffRows(directory: string, sqlite: boolean, selection?: readonly string[] | { include: readonly string[] }): Map<string, HostRow> {
   const only = selection && !("include" in selection) ? selection : undefined;
   if (!sqlite) {
@@ -81,7 +99,7 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, sel
     if (fs.statSync(path.join(directory, "agent-registry.json"), { throwIfNoEntry: false })) throw new Error("the SQLite registry is missing");
     return new Map();
   }
-  const db = new Database(file, { readonly: true });
+  const db = openHandoffDatabase(file);
   try {
     return db.transaction(() => {
       const hot = db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_hot_rows'").get() ? "registry_hot_rows" : "registry_rows";
@@ -234,21 +252,19 @@ export function candidateHandoffAtFence(
 }
 
 function settlementWork(row: HostRow, subject: CensusHost, status: ProcessStatus) {
-  if (row.claimEpoch !== subject.epoch || (row.claimOwner !== null && row.claimOwner !== subject.claimOwner)
-    || row.pendingAction !== null || row.structuredWriterRetired || row.structuredTerminationSurvivors?.length
-    || row.pendingHostExits?.length) return;
   const host = row.structuredHost;
-  const process = host?.process ?? host?.exitProcess ?? row.hostExitProcess;
-  if (!process || !sameRecordedProcessIdentity(process, subject.process)
-    || (host && host.writerClaimEpoch !== subject.epoch)) return;
-  const disposition = status(subject.process);
-  const released = host?.process && subject.claimOwner !== null && row.claimOwner === null;
-  if (disposition !== "dead" && !(disposition === "alive" && released)) return;
-
-  const exit = exitCheckpoint(row, subject);
-  if ((!host || host.signalDomain?.retired) && !exit) return;
-  const work = exit ? fencedWork(exit, subject) : subject;
-  return host ? fencedWork(hostWorkCheckpoint(host), work) : work;
+  const release = host?.releasedWriter;
+  if (!host || !release || typeof release.settlement !== "string"
+    || !/^[a-f0-9]{64}$/.test(release.settlement) || release.owner !== subject.claimOwner
+    || release.epoch !== subject.epoch || row.claimEpoch !== subject.epoch || host.writerClaimEpoch !== subject.epoch
+    || !recordedProcess(release.process) || !sameRecordedProcessIdentity(release.process, subject.process)
+    || !host.process || !sameRecordedProcessIdentity(host.process, subject.process)
+    || row.claimOwner !== null || row.status !== "idle" || row.pendingAction !== null || row.structuredWriterRetired
+    || row.structuredTerminationSurvivors?.length || row.pendingHostExits?.length
+    || host.signalDomain?.retired || status(subject.process) === "unverified") return;
+  const current = fencedWork(hostWorkCheckpoint(host));
+  if (current.quiet && !subject.unidentifiedWork && validEpoch(subject.eventCursor)
+    && current.eventCursor! >= subject.eventCursor) return current;
 }
 
 export function candidateHandoffAdopted(
@@ -260,21 +276,33 @@ export function candidateHandoffAdopted(
   const awaitingWorkCheck = new Map<string, CandidateSettlementRow>();
   let completed = entries.filter(([key, subject]) => {
     const row = rows.get(key);
-    if (!row) return false;
+    if (!row) {
+      if (settlement && typeof subject !== "number" && !settlement.veto.has(key)) settlement.veto.record(key);
+      return false;
+    }
     const host = row.structuredHost;
     const epoch = typeof subject === "number" ? subject : subject.epoch;
     if (row.claimOwner && (row.status === "live" || row.status === "idle")
       && row.pendingAction !== "handoff" && Number.isSafeInteger(row.claimEpoch) && row.claimEpoch > epoch
       && host?.writerClaimEpoch === row.claimEpoch && host.process && owns(row.claimOwner, host.process)) return true;
-    if (settlement && typeof subject !== "number") {
+    if (settlement && typeof subject !== "number" && row.claimOwner === null && !settlement.veto.has(key)) {
       const work = settlementWork(row, subject, settlement.processStatus);
-      if (work && !work.unidentifiedWork && validEpoch(work.eventCursor)) awaitingWorkCheck.set(key, { ...row, work });
+      if (work) awaitingWorkCheck.set(key, { ...row, work });
+      else if (host?.releasedWriter?.settlement) settlement.veto.record(key);
     }
     return false;
   }).length;
   if (settlement && awaitingWorkCheck.size > 0) {
-    const clear = settlement.withoutOutstandingWork(awaitingWorkCheck);
-    for (const key of awaitingWorkCheck.keys()) if (clear.has(key)) completed++;
+    let clear: ReadonlySet<string>;
+    try { clear = settlement.withoutOutstandingWork(awaitingWorkCheck); }
+    catch (error) {
+      for (const key of awaitingWorkCheck.keys()) settlement.veto.record(key);
+      throw error;
+    }
+    for (const key of awaitingWorkCheck.keys()) {
+      if (clear.has(key) && !settlement.veto.has(key)) completed++;
+      else settlement.veto.record(key);
+    }
   }
   return { total: entries.length, completed };
 }

@@ -231,8 +231,9 @@ export interface StructuredHostColumns {
   /** Writer epoch that announced a release hand-off. Incumbent state writes at
       this epoch retain the marker; only a later claimant can complete it. */
   releaseHandoffClaimEpoch?: number;
-  /** Exact custody relinquished by a detached listener, retained for the deployment fence. */
-  releasedWriter?: { owner: string; epoch: number; process: ProcessIdentity };
+  /** Only the fenced release writes a settlement digest. Null records an
+   * unsettled release and older writers omit the field. */
+  releasedWriter?: { owner: string; epoch: number; process: ProcessIdentity; settlement?: string | null };
 }
 
 const STRUCTURED_CLAIM_PREFIX = "structured-host:";
@@ -3211,7 +3212,7 @@ function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
     ...(normalizeProviderRetry(host.providerRetry) ? { providerRetry: normalizeProviderRetry(host.providerRetry) } : {}),
     ...(host.releasedWriter && typeof host.releasedWriter.owner === "string" && host.releasedWriter.owner.length > 0
       && host.releasedWriter.epoch === host.writerClaimEpoch && hasCompleteProcessIdentity(host.releasedWriter.process ?? null)
-      && processIdentity && sameRecordedProcessIdentity(processIdentity, host.releasedWriter.process)
+      && (processIdentity ?? host.exitProcess) && sameRecordedProcessIdentity((processIdentity ?? host.exitProcess)!, host.releasedWriter.process)
       ? { releasedWriter: host.releasedWriter } : {}),
     ...(Number.isSafeInteger(host.releaseHandoffClaimEpoch) && (host.releaseHandoffClaimEpoch ?? -1) >= 0
       ? { releaseHandoffClaimEpoch: host.releaseHandoffClaimEpoch }
@@ -10422,6 +10423,9 @@ export class AgentRegistry {
       const replacement = { ...entry, ...(requestedHost !== undefined ? { structuredHost: requestedHost } : {}) };
       const changedHostPaths = activeHostPathsChangedByEntry(file, keyId, replacement);
       const readinessBefore = migrationReadinessSignature(file, entry.key.engine, changedHostPaths);
+      if (entry.structuredHost !== undefined && replacement.structuredHost?.releasedWriter) {
+        replacement.structuredHost = { ...replacement.structuredHost, releasedWriter: undefined };
+      }
       const full = { ...replacement,
         hostExitCheckpoint: terminalWorkCheckpoint(existing ?? entry, requestedHost),
         ...(requestedHost?.exitProcess ?? requestedHost?.process ?? existing?.hostExitProcess
@@ -10438,6 +10442,7 @@ export class AgentRegistry {
     structuredHost: StructuredHostColumns | null,
     status?: AgentHostStatus,
   ): AgentRegistryEntry {
+    if (structuredHost?.releasedWriter) structuredHost = { ...structuredHost, releasedWriter: undefined };
     invalidateAgentState(this.filename, key);
     return this.mutateHostExit(key, (file) => {
       const keyId = sessionKeyId(key);
@@ -10800,6 +10805,7 @@ export class AgentRegistry {
     claimEpoch: number,
     releaseClaim = false,
   ): AgentRegistryEntry | null {
+    if (structuredHost?.releasedWriter) structuredHost = { ...structuredHost, releasedWriter: undefined };
     invalidateAgentState(this.filename, key);
     return this.mutateHostExit(key, (file) => {
       const keyId = sessionKeyId(key);
@@ -10839,6 +10845,8 @@ export class AgentRegistry {
         const process = normalizedHost.process ?? normalizedHost.exitProcess ?? entry.structuredHost.process
           ?? entry.structuredHost.exitProcess ?? normalizedHost.signalDomain?.native;
         if (process) {
+          // Terminal transport state has already discarded the writer's live work.
+          normalizedHost.releasedWriter = { owner: claimOwner, epoch: claimEpoch, process, settlement: null };
           const beforeTerminal = prior && prior.writerClaimEpoch === normalizedHost.writerClaimEpoch
             && sameRecordedProcessIdentity(prior.process, process) ? {
               eventCursor: prior.eventCursor, activeTurnRef: prior.activeTurnRef, activeFlags: prior.activeFlags,
@@ -11044,7 +11052,8 @@ export class AgentRegistry {
   }
 
   /** Releases a structured writer only while both ownership fences still match. */
-  releaseStructuredHostClaim(key: SessionKey, owner: string, claimEpoch: number): boolean {
+  releaseStructuredHostClaim(key: SessionKey, owner: string, claimEpoch: number,
+    attest?: (file: RegistryFile, entry: AgentRegistryEntry) => string | null): boolean {
     invalidateAgentState(this.filename, key);
     return this.mutate((file) => {
       const entry = file.entries[sessionKeyId(key)];
@@ -11054,7 +11063,10 @@ export class AgentRegistry {
         || entry.structuredHost.writerClaimEpoch !== claimEpoch) return false;
       const native = entry.structuredHost.process;
       if (hasCompleteProcessIdentity(native)) {
-        entry.structuredHost = { ...entry.structuredHost, releasedWriter: { owner, epoch: claimEpoch, process: native } };
+        let settlement: string | null = null;
+        try { settlement = attest?.(file, entry) ?? null; }
+        catch { /* Unreadable evidence leaves this writer unsettled. Release still proceeds. */ }
+        entry.structuredHost = { ...entry.structuredHost, releasedWriter: { owner, epoch: claimEpoch, process: native, settlement } };
       }
       entry.claimOwner = null;
       entry.updatedAt = now();

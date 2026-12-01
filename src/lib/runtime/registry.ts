@@ -1,5 +1,6 @@
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
+import { prepareReleaseAttestation } from "@/runtime-host/candidateHandoffWork";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
 import { recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
@@ -266,6 +267,7 @@ export interface StructuredHostPersistenceOptions {
 }
 
 interface ObservableStructuredHost {
+  releaseWorkState?(): HostState | null;
   health(): Promise<HostState>;
   release(): Promise<void>;
   setWriterFence(check: () => boolean): void;
@@ -465,9 +467,12 @@ async function bindStructuredHostPersistence(
     clearTimeout(cursorTimer);
     cursorTimer = null;
   };
-  const releaseClaim = async () => {
+  const releaseClaim = async (attest = false) => {
     if (claimReleased) return;
-    await registry.deliveryWriteOrBusy({ label: "registry.host-release" }, () => registry.releaseStructuredHostClaim(key, claimOwner, writerClaimEpoch));
+    const evidence = attest && host.releaseWorkState
+      ? prepareReleaseAttestation(registry, key, host.releaseWorkState.bind(host)) : undefined;
+    await registry.deliveryWriteOrBusy({ label: "registry.host-release" }, () =>
+      registry.releaseStructuredHostClaim(key, claimOwner, writerClaimEpoch, evidence));
     claimReleased = true;
   };
   const fail = async () => {
@@ -618,7 +623,7 @@ async function bindStructuredHostPersistence(
     pendingState = null;
     clearCursorTimer();
     unsubscribe();
-    await releaseClaim();
+    await releaseClaim(true);
     stopped = true;
   }));
 
@@ -1812,9 +1817,9 @@ export async function detachCodexHostForViewerRestart(registry: AgentRegistry, k
     || state.pid !== entry.structuredHost.process.pid
     || state.processStartIdentity !== entry.structuredHost.process.startIdentity
     || state.endpoint !== entry.structuredHost.endpoint) return false;
-  if (!host.detachForViewerRestart()) return false;
-  (await registry.deliveryWriteOrBusy({ label: "registry.releaseStructuredHostClaim" }, registry.releaseStructuredHostClaim.bind(registry, key, entry.claimOwner, entry.claimEpoch)));
-  return true;
+  const evidence = prepareReleaseAttestation(registry, key, () => host.releaseWorkState());
+  return registry.deliveryWriteOrBusy({ label: "registry.releaseStructuredHostClaim" }, () =>
+    host.detachForViewerRestart(() => registry.releaseStructuredHostClaim(key, entry.claimOwner!, entry.claimEpoch, evidence)));
 }
 
 export async function reconcileDeadStructuredRegistryHostOffLoop(

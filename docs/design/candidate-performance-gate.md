@@ -304,7 +304,7 @@ constant changes to what the run shows; nothing else does.
 | Small-machine-only degradation | The rehearsal's timings against the serving release's own rehearsal on an identical copy, on this machine, in the same minute, under §5 | `verify-candidate` | new | refused: "small-machine degradation: `<metric>` `<c>` ms against `<b>` ms for the serving release on this machine"; spoiled: retryable |
 | Candidate readiness | Viewer and MCP probes, runtime-host rehearsal, provisioning rehearsal | `verify-candidate` | existing, unchanged | as today |
 | Broken rollback | Rollback preflight: the serving release's identity is readable, its image is present, its container passes `inspectRollbackIncumbent` or its compose snapshot can re-create it, and the state volume has room for the rollback mirrors (`priorRollbackMirrorSizes`) | `verify-candidate` | the functions exist (`scripts/runtime-host-viewer-adapter.ts:470`, `:1024`, `:1331`); running them before promotion is new | refused: "rollback unavailable: `<which part>`" |
-| Loss of a live session | Live-work handoff counts incumbent hosts alive entering the release fence and live hosts that joined during demotion. Each must have a live successor claim at a newer writer epoch, or proof that the exact writer released the host or the exact native process exited at the same epoch, with its turn and all attention, delivery and recovery work settled. The check runs after structured-host startup reaches `ready`. | `verify-promoted` | `src/runtime-host/candidateLiveHandoff.ts` | rollback with "live-work handoff incomplete: adopted or settled `<a>` of `<t>` live hosts" |
+| Loss of a live session | Live-work handoff counts incumbent hosts alive entering the release fence and live hosts that joined during demotion. Each must have a live successor claim at a newer writer epoch, or a settlement attestation recorded by the fenced writer in its release transaction, with no subsequent veto. The check runs after structured-host startup reaches `ready`. | `verify-promoted` | `src/runtime-host/candidateLiveHandoff.ts` | rollback with "live-work handoff incomplete: adopted or settled `<a>` of `<t>` live hosts" |
 
 ### The real-state rehearsal
 
@@ -676,20 +676,15 @@ measured by slice A's workflow.
     and the promoted registry's writer claims. At both fence observations, native
     process identity establishes liveness across stream states. A detached
     listener records the releasing writer, epoch and process. Older ownerless
-    rows with a live listener remain in the census. Settlement checks the
-    current generation in the runtime journal, outstanding requests in its
-    host ledger, queued deliveries and unresolved recipient interruptions.
-    Each registered host also needs readable agent-state evidence for its exact
-    process and transcript version, including the disposition of background
-    tasks. An unpublished observation still counts. The native ledger must
-    cover the highest observed cursor, and a positioned open turn needs a
-    matching end strictly after its observation. The observer retains unpublished
-    turn identities across refreshes and recovers a predecessor's memory cursor
-    from its matching observation journal entry. A transcript replacement must
-    still account for previously observed background tasks. Each checked
-    transcript must match the path registered for that conversation generation.
-    The check runs when the
-    promoted release reports readiness.
+    rows with a live listener remain in the census. A writer can attest settlement
+    in the transaction that releases its claim. It checks its own transport,
+    turn, requests and deliveries, and binds its verdict to the verified native
+    generations, transcript versions and event ledgers. Queued deliveries,
+    recovery obligations, background tasks, scheduled wakeups and incomplete
+    evidence prevent settlement. A terminal writer whose transport has already
+    discarded its live state cannot attest. Older releases require verified
+    successor adoption. After startup readiness, new evidence can veto an
+    attestation. The veto persists for this fence across verifier restarts.
   - The bootstrap path (`runBootstrapRelease`) runs the same `verify`; the
     rollback preflight reports "not applicable" there because the legacy
     Viewer keeps the listener until publication, and the rehearsal runs the
