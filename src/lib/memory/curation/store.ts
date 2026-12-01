@@ -636,9 +636,12 @@ function outstandingDecisionPairs(machine: Row | null | undefined) {
 export function claimedDecisionCopy(pass: CuratorPass, copy: string, source?: RoleMemoryRule, replacement?: RoleMemoryRule): boolean {
   if (source?.reason === "deleted" || replacement?.reason === "deleted") return false;
   if (pass.decisionRecoveryCopies?.includes(copy)) return true;
-  if (!pass.decisionArchiveSweep || !recoverableEndpoint(source) || !replacement) return false;
-  return Object.values(pass.budgetSweepCandidates ?? {}).some(ids => ids.includes(replacement.id))
-    || recoverableEndpoint(replacement);
+  if (!recoverableEndpoint(source) || !replacement) return false;
+  const listed = Object.values(pass.budgetSweepCandidates ?? {}).some(ids => ids.includes(replacement.id));
+  if (pass.decisionArchiveSweep) return listed || recoverableEndpoint(replacement);
+  // A budget-only claim could restore a listed copy and archive it again as a
+  // duplicate. The next archive scan cannot rediscover that disposition.
+  return listed && replacement.state === "archived" && replacement.reason === "duplicate";
 }
 
 export function claimPass(input: { project: string; repoDir: string | null; now: number; setting?: ReturnType<typeof effectiveCurationSetting>; importOnly?: boolean }): CuratorPass | null {
