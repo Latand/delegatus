@@ -41,6 +41,9 @@ services:
   # lifecycle after the listener migration.
   runtime-host:
     <<: *viewer-common
+    cpu_shares: 51200
+    blkio_config:
+      weight: 1000
     restart: unless-stopped
     profiles:
       - runtime-host
@@ -115,6 +118,9 @@ services:
 
   viewer-test:
     <<: *viewer-common
+    cpu_shares: 1024
+    blkio_config:
+      weight: 20
     profiles:
       - test
     environment:

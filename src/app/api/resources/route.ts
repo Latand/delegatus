@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { readResourcesWithDiagnostic, resourceDiagnosticHeader } from "@/lib/resources";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
+import { readServicePriority } from "@/lib/runtime/servicePriority";
 import type { ApiError, ResourcesPayload } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -15,9 +16,12 @@ export async function GET(req: NextRequest): Promise<NextResponse<ResourcesPaylo
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
   const fresh = req.nextUrl.searchParams.get("fresh") === "1";
-  const { payload, diagnostic } = await readResourcesWithDiagnostic(fresh);
+  const [{ payload, diagnostic }, servicePriority] = await Promise.all([
+    readResourcesWithDiagnostic(fresh),
+    process.env.LLV_RESOURCES_FIXTURE ? undefined : readServicePriority(),
+  ]);
   const serializationStartedAt = performance.now();
-  const response = NextResponse.json(payload);
+  const response = NextResponse.json(servicePriority ? { ...payload, servicePriority } : payload);
   const servedDiagnostic = {
     ...diagnostic,
     phases: { ...diagnostic.phases, serialization: performance.now() - serializationStartedAt },

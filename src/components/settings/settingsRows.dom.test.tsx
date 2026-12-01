@@ -3,6 +3,8 @@ import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { installActEnv } from "@/test-helpers/actEnv";
+import type { TelegramBotChatView } from "@/lib/telegram/bot/contracts";
+import type { TFunction } from "@/lib/i18n";
 
 /* The status dot and its popover (the operator's rule of 2026-10-12: a small dot and a short popover, never a text
    pill), a literal value that stays whole, and a row's two controls standing beside each other. */
@@ -13,6 +15,7 @@ const matchMedia = (query: string) => ({ matches: false, media: query, onchange:
 (dom as unknown as { matchMedia: typeof matchMedia }).matchMedia = matchMedia;
 Object.assign(globalThis, { window: dom, document: dom.document, navigator: dom.navigator, Node: dom.Node, HTMLElement: dom.HTMLElement, Event: dom.Event, MouseEvent: dom.MouseEvent, KeyboardEvent: dom.KeyboardEvent, PointerEvent: dom.Event, localStorage: dom.localStorage, matchMedia, innerWidth: 1440, innerHeight: 900 });
 const { ChoiceRow, ConfirmAction, LinkRow, Literal, markLiterals, Prose, SectionHead, SettingsDensity } = await import("./settingsRows");
+const { chatDot } = await import("./TelegramSection");
 const { LAYER } = await import("@/components/layers");
 
 let root: Root | undefined;
@@ -41,6 +44,17 @@ test("a tap on the dot toggles a short popover in a portal over the window, and 
   await act(async () => { dot.click(); });
   expect(popover()).toBeNull();
   expect(opened).toBe(0);
+});
+
+test("settings keeps a definite clone refusal visible when fallback delivery is uncertain", () => {
+  const translate: TFunction = key => key;
+  const partialFixture: Partial<TelegramBotChatView> = { chatId: "-1000000000101", type: "group", title: "Fixture reports", member: true,
+    postAllowed: true, alias: "reports", lastDelivery: { at: "2026-11-30T16:00:00.000Z", state: "uncertain",
+      refusals: [{ bot: { name: "Fixture clone", username: null }, clone: true, code: "chat_not_allowed",
+        reason: "reports: destination refused", source: "send", at: "2026-11-30T16:00:00.000Z" }] } };
+  const view = partialFixture as TelegramBotChatView;
+  expect(chatDot(translate, view, null)).toMatchObject({ tone: "warn",
+    word: "settings.telegram.chat.cloneFallbackUncertain", note: "Fixture clone: reports: destination refused" });
 });
 
 test("Escape closes the popover alone: a listener behind it, as the window's own, hears nothing", async () => {

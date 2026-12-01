@@ -5,7 +5,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { tokensMatch } from "@/lib/authToken";
 import { currentSelf, readSelf, checkSavedAddress, markOpenToInternet, type CheckCode } from "@/lib/links/self";
 import { publicEntry } from "@/lib/links/publicEntry";
-import { forgetGrantCount, grantView, isSharedProject, readGrants, readPeers, safeEqual, sha, sharedProjects, usedGrant, writeGrants, writePeers, type Grant, type Link, type PairCode, type SharedProject } from "./state";
+import { forgetGrantCount, grantView, isSharedProject, patchShared, readGrants, readPeers, safeEqual, sha, sharedProjects, usedGrant, writeGrants, writePeers, type Grant, type Link, type PairCode, type SharedProject } from "./state";
 export { remoteProjects, updateRemoteProjects } from "./boardLinks";
 import { dropRemoteProjects, rememberRevokedSeatLink, ownBoardStoreId, remoteProjects, remoteStore, updateRemoteProjects } from "./boardLinks";
 import { serveTasks } from "./taskServe";
@@ -14,6 +14,7 @@ import { acceptAgents, agentPart, decodeCursor, dropAgents, touchAgents } from "
 import { acceptSeatMessages, validSeatMessagePart } from "./seatMessages";
 import { recordSeatMessages } from "./boardLinks";
 import { linkedPeer } from "./linked";
+import { linkStoreStep } from "./syncFailure";
 
 const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const encode = (bytes: Uint8Array, count: number) => [...bytes].slice(0, count).map((value) => alphabet[value & 31]).join("");
@@ -33,11 +34,19 @@ const pairable = (code: CheckCode | null | undefined) => code === "ok" || (code 
 /** Every reason mintCode refuses: the saved address's standing state or a fresh check. */
 export type MintRefusal = "invalid-address" | Exclude<CheckCode, "ok">;
 
-export async function mintCode(): Promise<{ code?: string; expiresAt?: number; error?: MintRefusal }> {
+/** What the saved state already refuses a code for, without probing. */
+export function standingRefusal(): MintRefusal | null {
   const state = currentSelf();
-  if (!process.env.LLV_TOKEN) return { error: "needs-access-key" };
-  if (!state.self?.publicUrl) return { error: "invalid-address" };
-  if (state.state === "needs-remote-entry" || state.state === "http-public" || state.state === "open-to-internet") return { error: state.state };
+  if (!process.env.LLV_TOKEN) return "needs-access-key";
+  if (!state.self?.publicUrl) return "invalid-address";
+  return state.state === "needs-remote-entry" || state.state === "http-public" || state.state === "open-to-internet" ? state.state : null;
+}
+
+/** `binding` ties a code to the one install that asked for it, with the
+    projects its confirmation shares once that install redeems it. */
+export async function mintCode(binding?: { install: string; share: string[] }): Promise<{ code?: string; expiresAt?: number; error?: MintRefusal }> {
+  const refused = standingRefusal();
+  if (refused) return { error: refused };
   const check = await checkSavedAddress();
   if (check.code !== "ok" && !pairable(check.code)) return { error: check.code };
   const file = readGrants();
@@ -48,7 +57,8 @@ export async function mintCode(): Promise<{ code?: string; expiresAt?: number; e
   const tail = encode(randomBytes(10), 10);
   const code = `${id}-${tail.slice(0, 5)}-${tail.slice(5)}`;
   const expiresAt = Date.now() + 600_000;
-  file.codes.push({ id, hash: sha(tail), expires: expiresAt, attempts: 20, failures: [], scopes: ["board:sync"], used: false });
+  file.codes.push({ id, hash: sha(tail), expires: expiresAt, attempts: 20, failures: [], scopes: ["board:sync"], used: false,
+    ...(binding ? { install: binding.install, share: binding.share } : {}) });
   writeGrants(file);
   return { code, expiresAt };
 }
@@ -94,7 +104,8 @@ export function pairIncoming(value: unknown): { status: number; body: object } {
   if (code.used || code.expires <= Date.now()) return { status: 401, body: { error: "unauthorized" } };
   const recent = code.failures.filter((at) => at > Date.now() - 60_000);
   if (recent.length >= 5) return { status: 429, body: { error: "rate-limited" } };
-  if (!matches || typeof input.install !== "string" || !/^[0-9a-f-]{36}$/.test(input.install) || typeof input.label !== "string") {
+  if (!matches || typeof input.install !== "string" || !/^[0-9a-f-]{36}$/.test(input.install) || typeof input.label !== "string"
+    || (code.install !== undefined && code.install !== input.install)) {
     code.attempts--;
     code.failures = [...recent, Date.now()];
     if (code.attempts <= 0) { code.used = true; code.burned = true; }
@@ -111,6 +122,11 @@ export function pairIncoming(value: unknown): { status: number; body: object } {
   code.used = true;
   file.grants.push(grant);
   writeGrants(file);
+  // What the confirmation said it would share, now that the install it named holds the grant.
+  for (const project of code.share ?? []) {
+    try { patchShared({ project, enabled: true }); }
+    catch { console.warn("[linked boards] a confirmed project can no longer be shared from here"); }
+  }
   return { status: 200, body: { grant: { id: grant.id, token, scopes: grant.scopes }, install: { id: self.installId, label: self.label }, storeId, feeds: ["boards"] } };
 }
 
@@ -140,24 +156,25 @@ export function revokeGrant(id: string): boolean {
   return true;
 }
 
-const grantSync = sharedLinkState("protocol.grantSync", () => new Map<string, { lastCall: number | null; state: "active" | "failing"; error: string | null }>());
-export function markGrantSync(grant: Grant, error: string | null): void {
+const grantSync = sharedLinkState("protocol.grantSync", () => new Map<string, { lastCall: number | null; state: "active" | "failing"; error: string | null; detail: string | null }>());
+export function markGrantSync(grant: Grant, error: string | null, detail: string | null = null): void {
   const id = grant.id;
   const held = grantSync.get(id);
   const lastCall = error ? held?.lastCall ?? grant.lastCall ?? null : Date.now();
-  grantSync.set(id, { lastCall, state: error ? "failing" : "active", error });
+  grantSync.set(id, { lastCall, state: error ? "failing" : "active", error, detail });
   // Persist the first success and state transitions. Quiet successful calls
   // update memory only, matching the outgoing peer's cheap freshness path.
-  if ((grant.syncError ?? null) !== error || (!error && grant.lastCall == null)) {
+  if ((grant.syncError ?? null) !== error || (grant.syncDetail ?? null) !== detail || (!error && grant.lastCall == null)) {
     const file = readGrants();
     const current = file.grants.find((row) => row.id === id);
     if (!current) return;
     current.lastCall = lastCall;
     current.syncError = error;
+    if (detail) current.syncDetail = detail; else delete current.syncDetail;
     writeGrants(file);
   }
 }
-export function grantRows() { return readGrants().grants.map((grant) => ({ ...grantView(grant), ...grantSync.get(grant.id) ?? { lastCall: grant.lastCall ?? null, state: grant.syncError ? "failing" : "active", error: grant.syncError ?? null } })); }
+export function grantRows() { return readGrants().grants.map((grant) => ({ ...grantView(grant), ...grantSync.get(grant.id) ?? { lastCall: grant.lastCall ?? null, state: grant.syncError ? "failing" : "active", error: grant.syncError ?? null, detail: grant.syncDetail ?? null } })); }
 const peerCalls = sharedLinkState("protocol.peerCalls", () => new Map<string, number>());
 export function markPeerCall(id: string, at: number): void { peerCalls.set(id, at); }
 export function peerRows() { return readPeers().peers.map(({ token: _token, ...peer }) => ({ ...peer, lastCall: peerCalls.get(peer.id) ?? peer.lastCall })); }
@@ -178,30 +195,38 @@ export function removePeer(id: string): Link | undefined {
 export const sharedDigest = (projects: SharedProject[]) => sha(JSON.stringify(projects)).slice(0, 8);
 const partialShared = sharedLinkState("protocol.partialShared", () => new Map<string, { hash: string; total: number; rows: SharedProject[]; at: number }>());
 
-export async function incomingSync(grant: Grant, input: unknown): Promise<{ status: number; body: object; agreed?: boolean }> {
+export async function incomingSync(grant: Grant, input: unknown): Promise<{ status: number; body: object; agreed?: boolean; limit?: string }> {
+  // Every refusal names the limit or field it failed, for the caller's message.
+  const malformed = (limit: string) => ({ status: 400, body: { error: "malformed" }, limit });
+  const changed = { status: 409, body: { error: "sharing-changed" } };
   if (partialShared.size) for (const [id, pending] of partialShared) if (Date.now() - pending.at > 600_000) partialShared.delete(id);
-  if (!input || typeof input !== "object" || (input as Record<string, unknown>).v !== 1) return { status: 400, body: { error: "malformed" } };
+  if (!input || typeof input !== "object" || (input as Record<string, unknown>).v !== 1) return malformed("version");
   const wire = input as Record<string, unknown>;
-  if (wire.tp !== undefined && !validTelegramPublicationPart(wire.tp)) return { status: 400, body: { error: "malformed" } };
-  if (wire.sm !== undefined && !validSeatMessagePart(wire.sm)) return { status: 400, body: { error: "malformed" } };
-  if (typeof wire.store !== "string" || !/^[0-9a-f-]{36}$/.test(wire.store) || typeof wire.now !== "number" || !Number.isSafeInteger(wire.now)) return { status: 400, body: { error: "malformed" } };
+  if (wire.tp !== undefined && !validTelegramPublicationPart(wire.tp)) return malformed("tp");
+  if (wire.sm !== undefined && !validSeatMessagePart(wire.sm)) return malformed("sm");
+  if (typeof wire.store !== "string" || !/^[0-9a-f-]{36}$/.test(wire.store)) return malformed("store");
+  if (typeof wire.now !== "number" || !Number.isSafeInteger(wire.now)) return malformed("now");
+  const store = wire.store;
   // A recreated store on A is rebuilt by A's own resync (M.8); B only records it.
   const heldStore = remoteStore(grant.id);
-  if (heldStore && heldStore !== wire.store) updateRemoteProjects(grant.id, remoteProjects(grant.id), wire.store);
-  if (typeof wire.s !== "string" || !/^[0-9a-f]{8}$/.test(wire.s) || typeof wire.have !== "string" || !/^[0-9a-f]{8}$/.test(wire.have)) return { status: 400, body: { error: "malformed" } };
+  if (heldStore && heldStore !== store) await linkStoreStep("remote-store", () => updateRemoteProjects(grant.id, remoteProjects(grant.id), store));
+  if (typeof wire.s !== "string" || !/^[0-9a-f]{8}$/.test(wire.s) || typeof wire.have !== "string" || !/^[0-9a-f]{8}$/.test(wire.have)) return malformed("digest");
   const list = wire.shared;
   if (list !== undefined) {
-    if (!Array.isArray(list) || list.length > 100 || !list.every(isSharedProject)) return { status: 400, body: { error: "malformed" } };
+    if (!Array.isArray(list) || list.length > 100 || !list.every(isSharedProject)) return malformed("shared");
     const index = wire.index ?? 0, total = wire.total ?? list.length;
-    if (!Number.isInteger(index) || !Number.isInteger(total) || (index as number) < 0 || (total as number) > 10_000 || (index as number) + list.length > (total as number)) return { status: 400, body: { error: "malformed" } };
+    if (!Number.isInteger(index) || !Number.isInteger(total) || (index as number) < 0 || (total as number) > 10_000 || (index as number) + list.length > (total as number)) return malformed("shared");
     if (index === 0) partialShared.set(grant.id, { hash: wire.s, total: total as number, rows: [], at: Date.now() });
     const pending = partialShared.get(grant.id);
-    if (!pending || pending.hash !== wire.s || pending.total !== total || pending.rows.length !== index || Date.now() - pending.at > 600_000) return { status: 400, body: { error: "malformed" } };
+    if (!pending || pending.hash !== wire.s || pending.total !== total || pending.rows.length < (index as number) || Date.now() - pending.at > 600_000) return malformed("shared-order");
+    // A page sent again, after an answer that never arrived, replaces its first copy.
+    pending.rows.length = index as number;
     pending.rows.push(...list as SharedProject[]);
     if (pending.rows.length === pending.total) {
-      if (new Set(pending.rows.map((row) => row.key)).size !== pending.rows.length) return { status: 400, body: { error: "malformed" } };
-      if (sharedDigest(pending.rows) !== wire.s) return { status: 400, body: { error: "malformed" } };
-      updateRemoteProjects(grant.id, pending.rows, wire.store);
+      if (new Set(pending.rows.map((row) => row.key)).size !== pending.rows.length) return malformed("shared-duplicate");
+      if (sharedDigest(pending.rows) !== wire.s) return malformed("shared-digest");
+      const rows = [...pending.rows];
+      await linkStoreStep("remote-projects", () => updateRemoteProjects(grant.id, rows, store));
       partialShared.delete(grant.id);
     }
   }
@@ -212,35 +237,40 @@ export async function incomingSync(grant: Grant, input: unknown): Promise<{ stat
   const remoteHash = sharedDigest(remoteProjects(grant.id));
   const agreed = wire.s === remoteHash && !sendLocal;
   const agentAfter = wire.agents === undefined ? undefined : decodeCursor(wire.agents);
-  if (wire.agents !== undefined && agentAfter === undefined) return { status: 400, body: { error: "malformed" } };
+  if (wire.agents !== undefined && agentAfter === undefined) return malformed("agents");
   const agentPage = wire.agentPage === undefined ? 0 : wire.agentPage;
-  if (!Number.isInteger(agentPage) || (agentPage as number) < 0 || (agentPage as number) > 400) return { status: 400, body: { error: "malformed" } };
+  if (!Number.isInteger(agentPage) || (agentPage as number) < 0 || (agentPage as number) > 400) return malformed("agent-page");
   const push = wire.push && typeof wire.push === "object" && !Array.isArray(wire.push) ? wire.push as Record<string, unknown> : null;
   const pushAgents = push?.agents;
   const served = await serveTasks(grant, { ...wire, ...(push && push.rows === undefined ? { push: undefined } : {}) }, agreed);
   if ("error" in served) {
     usedGrant(grant, false);
-    return { status: served.error === "quota" ? 429 : served.error === "clock" ? 409 : 400, body: { error: served.error } };
+    if (served.error === "sharing-changed") return changed;
+    return served.error === "malformed" ? malformed(served.limit ?? "tasks")
+      : { status: served.error === "quota" ? 429 : 409, body: { error: served.error } };
   }
-  if (!readGrants().grants.some(row => row.id === grant.id && row.hash === grant.hash && row.install === grant.install && row.scopes.includes("board:sync")) || sharedDigest(sharedProjects()) !== localHash
-    || sharedDigest(remoteProjects(grant.id)) !== remoteHash) return { status: 400, body: { error: "malformed" } };
+  const stillGranted = () => readGrants().grants.some(row => row.id === grant.id && row.hash === grant.hash && row.install === grant.install && row.scopes.includes("board:sync"))
+    && sharedDigest(sharedProjects()) === localHash && sharedDigest(remoteProjects(grant.id)) === remoteHash;
+  if (!stillGranted()) return changed;
   const projects = linkedPeer("grant", grant.id)?.projects ?? new Set<string>();
-  const messageLink = linkedPeer("grant", grant.id);
-  recordSeatMessages(`grant:${grant.id}`, wire.sm !== undefined);
-  const messageMoved = agreed && messageLink && wire.sm !== undefined ? acceptSeatMessages(messageLink, wire.sm as import("./seatMessages").SeatMessagePart) : 0;
+  await linkStoreStep("seat-capability", () => recordSeatMessages(`grant:${grant.id}`, wire.sm !== undefined));
+  const messageMoved = agreed && wire.sm !== undefined ? await linkStoreStep("seat-messages", () => {
+    const messageLink = linkedPeer("grant", grant.id);
+    return messageLink ? acceptSeatMessages(messageLink, wire.sm as import("./seatMessages").SeatMessagePart) : 0;
+  }) : 0;
   let agentAck: string | null | undefined;
   if (agreed && pushAgents !== undefined) {
-    if (!acceptAgents(`grant:${grant.id}`, pushAgents, projects)) return { status: 400, body: { error: "malformed" } };
+    if (!acceptAgents(`grant:${grant.id}`, pushAgents, projects)) return malformed("agent-rows");
     agentAck = (pushAgents as { cursor: string }).cursor;
   }
   if (agreed) touchAgents(`grant:${grant.id}`);
   const agents = agreed && agentAfter !== undefined && projects.size ? await agentPart(`grant:${grant.id}`, agentAfter, projects, agentPage as number) : undefined;
+  const ownStore = await linkStoreStep("own-store", ownBoardStoreId);
   // Filtering yields: revoke a changed grant or sharing scope before serialization.
-  if (!readGrants().grants.some(row => row.id === grant.id && row.hash === grant.hash && row.install === grant.install && row.scopes.includes("board:sync")) || sharedDigest(sharedProjects()) !== localHash
-    || sharedDigest(remoteProjects(grant.id)) !== remoteHash) return { status: 400, body: { error: "malformed" } };
+  if (!stillGranted()) return changed;
   // M.10: an idle call writes no grant file; a page with rows counts as movement.
   usedGrant(grant, !!messageMoved || served.moved || Boolean((pushAgents as { rows?: unknown[] } | undefined)?.rows?.length) || Boolean(agents && "rows" in agents));
-  return { status: 200, agreed, body: { v: 1, sm: { v: 1 }, now: Date.now(), store: ownBoardStoreId(), s: localHash, taskWireVersion: TASK_WIRE_VERSION,
+  return { status: 200, agreed, body: { v: 1, sm: { v: 1 }, now: Date.now(), store: ownStore, s: localHash, taskWireVersion: TASK_WIRE_VERSION,
     ...(wire.s !== remoteHash ? { need: true } : {}),
     ...(sendLocal ? { shared: local.slice(want, want + 100), index: want, total: local.length } : {}), ...served.parts,
     ...(agents ? { agents } : {}), ...(agentAck !== undefined ? { agentAck } : {}) } };

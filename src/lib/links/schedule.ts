@@ -7,6 +7,7 @@
  * at a time per link; B never calls.
  */
 import { messagesPending } from "./seatMessages";
+import { startLinkProposalPoller } from "./linkProposals";
 import { lastSyncMoved, syncPeer } from "./client";
 import { boardOpen } from "./boardPresence";
 import { linkedContext } from "./linked";
@@ -125,6 +126,8 @@ export function startLinkedBoardSync(ports: SchedulePorts = productionSchedulePo
   return viewerReleaseOwnsTraffic();
 }): void {
   if (host.__llvLinkedBoardTimer) return;
+  // A link proposal still waiting for its confirmation survives the restart.
+  startLinkProposalPoller();
   const schedule = new LinkedBoardSchedule(ports);
   const arm = (delay: number) => {
     const timer = setTimeout(() => {

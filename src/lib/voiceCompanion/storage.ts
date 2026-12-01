@@ -80,6 +80,8 @@ export interface ReportSpeech { reportId: string; project: string; status: strin
   kind?: "message" | "resume" | "notice";
   resumeOf?: { part: string; item: string };
   resumePoint?: import("./callResume").ResumePoint;
+  /** An uncertain playback cursor can be corrected by a transcript arriving just after the cut. */
+  resumeAfter?: number;
   at?: string | null;
   /** The operator asked to hear a report this call already relayed once more. */
   reread?: boolean }

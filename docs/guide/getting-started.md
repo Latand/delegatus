@@ -324,8 +324,14 @@ first step. The numbered steps are **Accounts**, **Project**, **Telegram
    installed**; the dot before each state says more when pressed. **Sign in**
    on a Claude Code or Codex row starts the sign-in under that row, and **Add
    an account** adds another one. Antigravity and Copilot sign in from their
-   own terminal, and the row says how. A program that is not installed shows
-   the command to copy; after installing it, press **Check again** beside the
+   own terminal, and the row says how. On Linux a Claude Code, Codex or
+   Antigravity row that reads **Not installed** holds **Install**, with one
+   line saying where the program comes from and where it goes; it runs under
+   your user, without administrator rights. The row then shows the step it is
+   on and the seconds, with **Cancel**, and after a failure the reason,
+   **Try again** and the command to run yourself. On macOS and Windows and
+   in Docker the row shows the command to copy, and Copilot's row says to
+   install it yourself; after installing, press **Check again** beside the
    step's heading. One signed-in account is enough to continue. A service
    that speaks the Anthropic Messages API is added on the accounts screen;
    [Compatible providers](accounts-and-roles.md#compatible-providers) has the

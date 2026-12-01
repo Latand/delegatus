@@ -7,6 +7,7 @@ import { ExternalRelayError, relayCall } from "./client";
 import { recordSentRelayReference } from "./publishedReferences";
 import type { PairedRelay } from "./store";
 import { cloneMultipart, type CloneMethodPayload } from "./cloneMethods";
+import { cloneRouteId } from "./cloneDirectory";
 
 export const cloneClientKey = (relayId: string, caller: string, request: string, part: number) =>
   "ck_" + createHash("sha256").update(JSON.stringify(["delegatus-clone-send-v1", relayId, caller, request, part])).digest("base64url").slice(0, 40);
@@ -18,7 +19,7 @@ export interface CloneMethodInput {
 /** Legacy text producers keep their existing required fields. */
 export interface CloneSendInput extends CloneMethodInput { text: string; parse_mode: "HTML" | null }
 export type CloneSendResult = { kind: "sent"; messageId: number; messageIds?: number[]; messageKey: string; sentAt: number; replayed: boolean }
-  | { kind: "refused"; code: TelegramBotErrorCode; fallback: boolean; retryAfterSeconds?: number; invalidate?: "stale" | "unsupported" }
+  | { kind: "refused"; code: TelegramBotErrorCode; fallback: boolean; destinationRefused?: true; retryAfterSeconds?: number; invalidate?: "stale" | "unsupported" }
   | { kind: "uncertain"; cause?: "send_uncertain" | "idempotency_conflict" };
 const receipt = z.object({ message_id: z.number().int().positive(), message_key: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   message_ids: z.array(z.number().int().positive()).min(1).max(10).optional(),
@@ -34,9 +35,10 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
   if (error instanceof ExternalRelayError) {
     const payload = error.payload as { error?: { key_state?: unknown } } | undefined;
     const state = payload?.error?.key_state;
+    if (error.status === 409 && error.code === "send_uncertain") return { kind: "uncertain", cause: "send_uncertain" };
+    if (error.status === 409 && error.code === "idempotency_conflict") return { kind: "uncertain", cause: "idempotency_conflict" };
     if (state === "uncertain" || state === "taken") return { kind: "uncertain", cause: state === "taken" ? "idempotency_conflict" : "send_uncertain" };
     if (state === "pending") return { kind: "uncertain" };
-    if (state !== undefined && state !== "unused" || methods && state !== "unused") return null;
     if (state === "unused") {
       const code: TelegramBotErrorCode = error.code === "not_enough_rights" ? "not_enough_rights"
         : error.code === "unsupported_media_type" ? "document_type" : error.code === "too_large" ? "document_too_large"
@@ -44,25 +46,26 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
         : ["format_invalid", "text_too_long"].includes(error.code) ? error.code as TelegramBotErrorCode
         : error.code === "clone_inactive" || error.code === "clone_not_in_chat" ? "bot_not_in_chat" : unused[error.status] ?? "telegram_failed";
       return { kind: "refused", code, fallback: code !== "rate_limited",
+        ...(error.status === 403 && error.code === "chat_not_allowed" ? { destinationRefused: true as const } : {}),
         ...(code === "rate_limited" ? { retryAfterSeconds: Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)) } : {}),
         ...(["clone_inactive", "clone_not_in_chat", "not_enough_rights"].includes(error.code) ? { invalidate: "stale" as const } : {}) };
     }
+    if (state !== undefined) return null;
+    // These exact Relay errors are documented no-write outcomes. A bare HTTP
+    // status or an unknown key state does not establish non-delivery.
+    if (error.status === 429 && error.code === "rate_limited") return { kind: "refused", code: "rate_limited", fallback: false,
+      retryAfterSeconds: Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)) };
+    if (error.status === 409 && ["clone_inactive", "clone_not_in_chat"].includes(error.code))
+      return { kind: "refused", code: "bot_not_in_chat", fallback: true, invalidate: "stale" };
+    if (error.status === 409 && error.code === "not_enough_rights")
+      return { kind: "refused", code: "not_enough_rights", fallback: true, invalidate: "stale" };
   }
   if (methods) return null;
   if (!(error instanceof ExternalRelayError)) {
     return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ConnectionRefused"].includes(String((error as NodeJS.ErrnoException)?.code))
-      ? { kind: "refused", code: "network_failed", fallback: true } : null;
+      ? { kind: "uncertain" } : null;
   }
-  if (error.status === 429) return { kind: "refused", code: "rate_limited", fallback: false,
-    retryAfterSeconds: Math.max(1, Math.ceil(error.retryAfterSeconds ?? 1)) };
-  if (error.status === 409 && ["send_uncertain", "idempotency_conflict"].includes(error.code)) return { kind: "uncertain", cause: error.code as "send_uncertain" | "idempotency_conflict" };
-  const code = error.status === 409 && ["clone_inactive", "clone_not_in_chat"].includes(error.code) ? "bot_not_in_chat"
-    : unused[error.status];
-  if (!code) return error.code === "dns_error" ? { kind: "refused", code: "network_failed", fallback: true } : null;
-  return { kind: "refused", code: error.status === 400 && ["format_invalid", "text_too_long"].includes(error.code)
-    ? error.code as TelegramBotErrorCode : code, fallback: true,
-    ...([401, 403, 404].includes(error.status) || error.status === 409 ? { invalidate: "stale" as const } : {}),
-    ...(error.status === 426 ? { invalidate: "unsupported" as const } : {}) };
+  return null;
 }
 export interface CloneSendOptions {
   deadline?: number; signal?: AbortSignal; beforeSend?: () => void | Promise<void>;
@@ -100,20 +103,25 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
           if (input.method === "sendMediaGroup" && (!data.message_ids || !Array.isArray(input.media) || data.message_ids.length !== input.media.length)) break;
           if (input.method && input.method !== "sendMediaGroup" && data.message_ids && data.message_ids.length !== 1) break;
           await waitForStateLock("relay.clone-send-reference", () => recordSentRelayReference(relay.api_base, targetId,
-            { messageKey: data.message_key, chatId: String(input.chat_id), messageId: data.message_id, topicId: input.message_thread_id ?? null }),
+            { messageKey: data.message_key, chatId: String(input.chat_id), messageId: data.message_id, topicId: input.message_thread_id ?? null,
+              senderId: cloneRouteId(relay.id, targetId) }),
           { waitMs: Math.max(0, Math.min(5000, deadline - now())) });
           outcome = { kind: "sent", messageId: data.message_id, ...(data.message_ids ? { messageIds: data.message_ids } : {}), messageKey: data.message_key,
             sentAt: Math.floor(Date.parse(data.sent_at) / 1000), replayed: data.replayed };
           break;
         } catch (error) {
           if (authorityRefused) {
-            outcome = unresolvedAttempt ? { kind: "uncertain" } : { kind: "refused", code: "chat_not_allowed", fallback: true };
+            // Local authority checks say nothing about whether Relay admitted
+            // the destination. They can stop dispatch, never authorize fallback.
+            outcome = unresolvedAttempt ? { kind: "uncertain" } : { kind: "refused", code: "chat_not_allowed", fallback: false };
             break;
           }
           // No exception text, body or arbitrary relay code leaves this boundary.
           const classified = classifyCloneFailure(error, !!options.payload);
-          const provenUnused = error instanceof ExternalRelayError && (error.payload as { error?: { key_state?: unknown } } | undefined)?.error?.key_state === "unused";
-          if (classified) { outcome = unresolvedAttempt && !provenUnused && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified; break; }
+          // A later unused-key response can precede ledger lookup (for
+          // example multipart validation). It cannot settle an earlier
+          // request whose response was lost.
+          if (classified) { outcome = unresolvedAttempt && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified; break; }
           unresolvedAttempt = true;
           if (error instanceof ExternalRelayError && error.status === 409 && error.code === "send_in_progress")
             delay = Math.max(100, Math.ceil((error.retryAfterSeconds ?? 1) * 1000));

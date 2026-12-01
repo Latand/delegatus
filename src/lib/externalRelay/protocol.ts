@@ -25,6 +25,8 @@ export const ownerSchema = z.object({
 export const targetSchema = z.object({
   target_id: id,
   name: label,
+  username: boundedString(32).optional(),
+  active: z.boolean().optional(),
   answered_by: z.enum(["install", "service"]),
   // Relative to this pairing: service routing may belong to another install (§B.2 rule 10).
   answered_elsewhere: z.boolean().optional(),

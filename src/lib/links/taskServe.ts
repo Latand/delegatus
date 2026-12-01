@@ -9,12 +9,15 @@ import { isPosition, PAGE_ROWS, type Position } from "./taskFeed";
 import { readLogPageInWorker as readLogPage, readScanPageInWorker as readScanPage } from "./taskPageWorker";
 import { decodeWireRow, MalformedRow, TASK_BOARD_WIRE_VERSION, TASK_PROTOTYPE_WIRE_VERSION } from "./taskWire";
 import type { Grant } from "./state";
+import { linkStoreStep } from "./syncFailure";
 
 const SCAN_CURSOR = /^(t:[0-9a-f-]{36}|g:([0-9a-f-]{36})?)?$/;
 const PROJECT = /^repo-[0-9a-f]{32}$/;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
-export type ServeOutcome = { error: "malformed" | "clock" | "quota" } | { parts: Record<string, unknown>; moved: boolean };
+/** `limit` names the check a malformed request failed. */
+export type ServeOutcome = { error: "malformed" | "clock" | "quota" | "sharing-changed"; limit?: string } | { parts: Record<string, unknown>; moved: boolean };
+const refused = (limit: string) => ({ error: "malformed" as const, limit });
 
 /**
  * `agreed` says both sides hold each other's current shared list; until they
@@ -24,12 +27,13 @@ export async function serveTasks(grant: Grant, wire: Record<string, unknown>, ag
   if (wire.tasks === undefined && wire.push === undefined) return { parts: {}, moved: false };
   const pull = wire.tasks;
   const push = wire.push;
-  if (pull !== undefined && !(object(pull) && (pull.after === null || isPosition(pull.after)))) return { error: "malformed" };
+  if (pull !== undefined && !(object(pull) && (pull.after === null || isPosition(pull.after)))) return refused("tasks");
   const scan = object(pull) ? pull.scan : undefined;
   if (scan !== undefined && !(object(scan) && Array.isArray(scan.p) && scan.p.length > 0 && scan.p.length <= 200
-    && scan.p.every((key) => typeof key === "string" && PROJECT.test(key)) && typeof scan.after === "string" && SCAN_CURSOR.test(scan.after))) return { error: "malformed" };
-  if (push !== undefined && !(object(push) && Array.isArray(push.rows) && push.rows.length <= PAGE_ROWS
-    && (isPosition(push.through) !== (push.scan !== undefined)) && (push.scan === undefined || push.scan === null || (typeof push.scan === "string" && SCAN_CURSOR.test(push.scan))))) return { error: "malformed" };
+    && scan.p.every((key) => typeof key === "string" && PROJECT.test(key)) && typeof scan.after === "string" && SCAN_CURSOR.test(scan.after))) return refused("task-scan");
+  if (object(push) && Array.isArray(push.rows) && push.rows.length > PAGE_ROWS) return refused("task-rows");
+  if (push !== undefined && !(object(push) && Array.isArray(push.rows)
+    && (isPosition(push.through) !== (push.scan !== undefined)) && (push.scan === undefined || push.scan === null || (typeof push.scan === "string" && SCAN_CURSOR.test(push.scan))))) return refused("push");
   if (!agreed) return { parts: { tasks: { wait: true } }, moved: false };
   const context = linkedContext();
   const link = linkedPeer("grant", grant.id);
@@ -39,15 +43,23 @@ export async function serveTasks(grant: Grant, wire: Record<string, unknown>, ag
   if (object(push)) {
     let rows;
     try { rows = (push.rows as unknown[]).map(decodeWireRow); } catch (error) {
-      if (error instanceof MalformedRow) return { error: "malformed" };
+      if (error instanceof MalformedRow) return refused(`task-row.${error.field}`);
       throw error;
     }
     let outcome;
-    try { outcome = applyTaskRows(rows, { key: `grant:${grant.id}`, install: grant.install, prefix: link.prefix, projects: link.projects }); }
+    try {
+      outcome = await linkStoreStep("task-apply", () => {
+        // The grant or its sharing can change while another writer is waited for.
+        const current = linkedPeer("grant", grant.id);
+        return current && current.install === grant.install
+          ? applyTaskRows(rows, { key: `grant:${grant.id}`, install: grant.install, prefix: current.prefix, projects: current.projects }) : null;
+      });
+    }
     catch (error) {
-      if (error instanceof MalformedRow) return { error: "malformed" };
+      if (error instanceof MalformedRow) return refused(`task-row.${error.field}`);
       throw error;
     }
+    if (!outcome) return { error: "sharing-changed" };
     if (outcome.refused) return { error: outcome.refused };
     // The commit above is durable before A reads this acknowledgement.
     parts.ack = { push: isPosition(push.through) ? push.through : push.scan };

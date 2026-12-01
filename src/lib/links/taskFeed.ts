@@ -280,11 +280,23 @@ function resumeOmittedTasks(source: NonNullable<ReturnType<typeof taskFeedSource
   return resumed.length ? source.revision() : context.taskRevision;
 }
 
-function trackOmission(task: BoardTask, database: string, eligible: (task: BoardTask) => boolean): boolean {
-  if (eligible(task)) return true;
-  const omissions = omittedTasks(database, true)!;
-  if (omissions.get(task.id)?.project !== task.project) omissions.boundedPatch(1, (tx) => tx.put({ id: task.id, project: task.project }));
-  return false;
+/** The rows one page passes over as not eligible, remembered together before
+ * the page leaves: one store admission a page. A write for each row made the
+ * first scan of a long board take hundreds of them, and each one could meet a
+ * busy writer and fail the whole page. */
+class OmittedRows {
+  private readonly rows: OmittedTask[] = [];
+  constructor(private readonly database: string, private readonly eligible: (task: BoardTask) => boolean) {}
+  /** Whether the task crosses; one that does not is noted for `commit`. */
+  admits(task: BoardTask): boolean {
+    if (this.eligible(task)) return true;
+    if (omittedTasks(this.database)?.get(task.id)?.project !== task.project) this.rows.push({ id: task.id, project: task.project });
+    return false;
+  }
+  commit(): void {
+    if (!this.rows.length) return;
+    omittedTasks(this.database, true)!.boundedPatch(this.rows.length, (tx) => { for (const row of this.rows) tx.put(row); });
+  }
 }
 
 /** Only the owner can age a task out of export: replicas retain their rows and
@@ -321,6 +333,14 @@ export function readLogPage(after: Position, filter: FeedFilter): LogPage {
   const source = taskFeedSource(filter.filePath ?? TASKS_FILE);
   if (!source) return { kind: "page", rows: [], cursor: after, more: false, withheld: [] };
   const exportable = exportableTasks(filter);
+  const omitted = new OmittedRows(source.database, exportable);
+  const page = logPage(after, filter, source, exportable, omitted);
+  omitted.commit();
+  return page;
+}
+
+type FeedSource = NonNullable<ReturnType<typeof taskFeedSource>>;
+function logPage(after: Position, filter: FeedFilter, source: FeedSource, exportable: (task: BoardTask) => boolean, omitted: OmittedRows): LogPage {
   const current = resumeOmittedTasks(source, filter, exportable);
   const [revision, wireKey = ""] = after;
   const checkpointed = wireKey.startsWith("x:") ? resolvePageCursor(source.database, wireKey.slice(2), "log") : null;
@@ -349,7 +369,7 @@ export function readLogPage(after: Position, filter: FeedFilter): LogPage {
           // A key changed again later reappears at its later pair.
           if (entry.valueJson !== null && entry.rowRevision === entry.revision) {
             const task = source.parse(entry.valueJson);
-            if (task && filter.projects.has(task.project) && task.sync?.o !== filter.skipPrefix && trackOmission(task, source.database, exportable)) row = { ...encoded(task, filter), id };
+            if (task && filter.projects.has(task.project) && task.sync?.o !== filter.skipPrefix && omitted.admits(task)) row = { ...encoded(task, filter), id };
           }
         } else {
           const tomb = tombstones?.get(tombstoneKey(id));
@@ -396,8 +416,14 @@ export type ScanPage = { rows: WireRow[]; next: string | null; withheld: string[
 export function readScanPage(after: string, filter: FeedFilter): ScanPage {
   const source = taskFeedSource(filter.filePath ?? TASKS_FILE);
   if (!source) return { rows: [], next: null, withheld: [] };
+  const omitted = new OmittedRows(source.database, exportableTasks(filter));
+  const page = scanPage(after, filter, source, omitted);
+  omitted.commit();
+  return page;
+}
+
+function scanPage(after: string, filter: FeedFilter, source: FeedSource, omitted: OmittedRows): ScanPage {
   const page = new Page(source.database);
-  const exportable = exportableTasks(filter);
   const token = after.startsWith("t:") || after.startsWith("g:") ? after.slice(2) : "";
   const taskCheckpoint = after.startsWith("t:") ? resolvePageCursor(source.database, token, "scan-task") : null;
   let tombstones = after.startsWith("g:") ? tombstoneCollection(source.database, false) : null;
@@ -417,7 +443,7 @@ export function readScanPage(after: string, filter: FeedFilter): ScanPage {
       const batch = source.keyRange(from, "t:\uffff", SCAN_BATCH);
       for (const task of batch) {
         read++;
-        if (filter.projects.has(task.project) && trackOmission(task, source.database, exportable)) {
+        if (filter.projects.has(task.project) && omitted.admits(task)) {
           const row = encoded(task, filter);
           if (!page.add(row.row, row.bytes, task.id, row.stub)) return { rows: page.rows, next: continuation, withheld: page.withheld };
         }

@@ -23,6 +23,9 @@ import { pruneAnswerRecords, recordAnswerCompletionRefusal, relayAnswersRoot, se
 import { recordCompletionRefusal } from "./completionRefusal";
 import { DmTaskDeliveryRecovery } from "./dmTask";
 import { discoverRelay, ExternalRelayError, fetchRelayTargets, isUnknownFeatureRefusal, relayCall } from "./client";
+import { CLONE_POLL_MS, pollCloneRequests } from "./cloneCreate";
+import { sweepCloneAvatarPreviews } from "./cloneAvatar";
+import { offersCloneCreate } from "./cloneNames";
 import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_OWNER_TOOLS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
 import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT } from "./mediaInputValidation";
 import {
@@ -64,6 +67,11 @@ type TargetRefresh = {
 type PollerController = {
   loops: Map<string, PollLoop>;
   sweepTimer: ReturnType<typeof setInterval> | null;
+  cloneTimer?: ReturnType<typeof setInterval>;
+  cloneSignal?: AbortController;
+  clonePass?: Promise<void>;
+  cloneIdleRevision?: string;
+  clonePreviewsSweptAt?: number;
   dmTaskRecovery?: DmTaskDeliveryRecovery;
   armed: boolean;
   targetRefreshes?: Map<string, TargetRefresh>;
@@ -446,6 +454,8 @@ async function refreshTargetsNow(id: string): Promise<TargetRefreshOutcome> {
       ...store,
       relays: store.relays.map((item) => {
         if (item.id !== id) return item;
+        if (item.origin !== relay.origin || item.api_base !== relay.api_base
+          || item.pairedAt !== relay.pairedAt || item.credential !== relay.credential) return item;
         const targets = mergeRelayTargets(item.targets, remote);
         if (JSON.stringify(targets) === JSON.stringify(item.targets))
           return item;
@@ -649,9 +659,33 @@ export function ensureExternalRelayPollers(): void {
     tick();
     controller.sweepTimer = setInterval(tick, 60_000);
     controller.sweepTimer.unref();
+    const cloneSignal = controller.cloneSignal = new AbortController();
+    const checkClones = () => void runExternalRelayClonePass(cloneSignal.signal).catch(() => console.warn("Relay clone poll pass deferred"));
+    checkClones();
+    controller.cloneTimer = setInterval(checkClones, CLONE_POLL_MS);
+    controller.cloneTimer.unref();
     return;
   }
   refreshExternalRelayPollers();
+}
+
+export function runExternalRelayClonePass(signal?: AbortSignal): Promise<void> {
+  return controller.clonePass ??= withViewerOperation("external-relay.clone-poll", async () => {
+    const now = Date.now();
+    if (now - (controller.clonePreviewsSweptAt ?? 0) >= 60_000) {
+      controller.clonePreviewsSweptAt = now;
+      await sweepCloneAvatarPreviews(now).catch(() => console.warn("Relay clone preview sweep deferred"));
+    }
+    // The store is replaced atomically. Idle passes can skip decoding it until its revision changes.
+    const filename = externalRelayFile("relays");
+    const file = fs.statSync(filename, { throwIfNoEntry: false });
+    const revision = file ? `${filename}:${file.ino}:${file.mtimeMs}` : "absent";
+    if (revision === controller.cloneIdleRevision) return;
+    const relays = readRelayStore().relays.filter(relay =>
+      offersCloneCreate(relay) && (relay.cloneRequest || relay.cloneCreated));
+    if (relays.length) await pollCloneRequests(relays, signal);
+    else controller.cloneIdleRevision = revision;
+  }).finally(() => { delete controller.clonePass; });
 }
 export async function waitForExternalRelayRuns(): Promise<void> {
   while (activeRelayRequests.size) await Promise.allSettled([...activeRelayRequests]);
@@ -717,6 +751,11 @@ export function stopExternalRelayPollers(): void {
   controller.armed = false;
   if (controller.sweepTimer) clearInterval(controller.sweepTimer);
   controller.sweepTimer = null;
+  if (controller.cloneTimer) clearInterval(controller.cloneTimer);
+  controller.cloneSignal?.abort();
+  delete controller.cloneTimer;
+  delete controller.cloneSignal;
+  delete controller.cloneIdleRevision;
   const recovery = controller.dmTaskRecovery;
   delete controller.dmTaskRecovery;
   if (recovery) void recovery.close()

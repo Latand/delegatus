@@ -7,9 +7,8 @@ const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "llv-telegram-sources-"));
 const OLD_STATE = process.env.LLV_STATE_DIR;
 const OLD_PORT = process.env.LLV_TELEGRAM_MCP_PORT;
 process.env.LLV_STATE_DIR = path.join(SANDBOX, "state");
-/* A port nothing listens on. The production port's refusals are asserted by
-   the sentence they throw, and this is what guarantees a REGRESSION in one of
-   them cannot reach the connector actually serving this machine. */
+/* Every case here injects its connector reads. This backstop keeps a case that
+   forgets to from reaching the connector actually serving this machine. */
 process.env.LLV_TELEGRAM_MCP_PORT = "1";
 
 const {
@@ -446,9 +445,22 @@ test("one read port answers for exactly one credential generation (#1091)", asyn
      a pass the FIRST account's id check authorized — one plan, two people's
      correspondents. The pinned generation refuses instead, before the call
      leaves this process. */
-  const { saveTelegramSession } = await import("./sessionStore");
+  const { readTelegramSession, saveTelegramSession } = await import("./sessionStore");
   const first = saveTelegramSession("1ApWapzMBu4placeholder-not-a-real-session");
-  const port = connectorReadPort(first.credentialRef);
+  /* The credential is the real stored one; the connector itself is injected and
+     rejects every read, so nothing leaves this process. */
+  let connectorReads = 0;
+  const ports: TelegramConnectorReadPorts = {
+    readSession: readTelegramSession,
+    callTool: async () => {
+      connectorReads += 1;
+      throw new Error("fixture connector read refused");
+    },
+    ensureConnector: async () => ({ ok: false, code: "start_failed" }),
+    sleep: async () => {},
+    now: () => 0,
+  };
+  const port = connectorReadPort(first.credentialRef, ports);
 
   const second = saveTelegramSession("1BpWapzMBu4placeholder-also-not-a-session");
   expect(second.credentialRef).not.toBe(first.credentialRef);
@@ -456,14 +468,17 @@ test("one read port answers for exactly one credential generation (#1091)", asyn
   await expect(port.listChats({ kind: "user", limit: 10 })).rejects.toThrow(/generation changed/);
   await expect(port.getMe()).rejects.toThrow(/generation changed/);
   await expect(port.lastMessageAt("101")).rejects.toThrow(/generation changed/);
+  expect(connectorReads).toBe(0);
   /* A port that pins nothing — the operator's own group picker, one action —
      binds itself to the generation of its FIRST read, so a swap inside that
-     one pass ends the same way. (The first call here fails on the dead port
-     this file points at; the pin is taken before it is attempted.) */
-  const unpinned = connectorReadPort();
-  await expect(unpinned.listChats({ kind: "user", limit: 10 })).rejects.toThrow();
+     one pass ends the same way. (The first read here is refused by the injected
+     connector; the pin is taken before it is attempted.) */
+  const unpinned = connectorReadPort(null, ports);
+  await expect(unpinned.listChats({ kind: "user", limit: 10 })).rejects.toThrow("Telegram connector is unavailable");
+  expect(connectorReads).toBe(1);
   saveTelegramSession("1CpWapzMBu4placeholder-a-third-session");
   await expect(unpinned.listChats({ kind: "user", limit: 10 })).rejects.toThrow(/generation changed/);
+  expect(connectorReads).toBe(1);
 });
 
 test("a read pass reports a connector respawn instead of accepting a different feed generation", async () => {

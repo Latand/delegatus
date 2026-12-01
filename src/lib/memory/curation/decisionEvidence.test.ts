@@ -56,6 +56,12 @@ afterEach(() => {
   fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
+// A memory open with the headers the MCP control client puts on the wire. The
+// route's write fence refuses a request whose Host it cannot admit.
+const memoryOpenRequest = (body: unknown, headers: Record<string, string> = {}) => new Request("http://localhost/api/search/memory", {
+  method: "POST", headers: { host: "localhost", origin: "http://localhost", "sec-fetch-site": "same-origin", ...headers }, body: JSON.stringify(body),
+});
+
 function startSeat() {
   fs.mkdirSync(path.dirname(selfFile()), { recursive: true });
   fs.writeFileSync(selfFile(), JSON.stringify({ v: 1, installId: "fixture-install", label: "Fixture", publicUrl: null }));
@@ -470,12 +476,14 @@ test("Legatus lessons use their own scope and a decision cites one delivered or 
   expect(await matches(formProject)).toEqual([ref.id]);
   expect(await matches(serviceProject)).toEqual(expect.arrayContaining([ref.id, own.id]));
 
-  const open = (caller?: string, reader = "legatus") => openMemory(new Request("http://localhost/api/search/memory", {
-    method: "POST", headers: caller ? { [VIEWER_SPAWN_CAPABILITY_HEADER]: "k".repeat(43) } : {},
-    body: JSON.stringify({ id: ref.id, requestId: "open-decision", project: formProject, reader, conversationId: conversation }),
-  }));
+  const open = (caller?: string, reader = "legatus") => openMemory(memoryOpenRequest(
+    { id: ref.id, requestId: "open-decision", project: formProject, reader, conversationId: conversation },
+    caller ? { [VIEWER_SPAWN_CAPABILITY_HEADER]: "k".repeat(43) } : {},
+  ));
   setCallerConversationResolverForTests(() => "conversation_other");
-  expect((await open("other")).status).toBe(403);
+  const foreignCaller = await open("other");
+  expect(foreignCaller.status).toBe(403);
+  expect(await foreignCaller.json()).toEqual({ error: "the Legatus conversation must open the rule itself" });
   expect((await open(undefined, "ordinary")).status).toBe(200);
   expect(() => legatusDecisionRule(formProject, conversation, ref.id)).toThrow("received or opened");
   setCallerConversationResolverForTests(() => conversation);
@@ -510,10 +518,10 @@ test("a partial Legatus rule open cannot authorize a citation, while a complete 
   ] }, at(3));
 
   setCallerConversationResolverForTests(() => conversation);
-  const open = (requestId: string, maxBytes: number) => openMemory(new Request("http://localhost/api/search/memory", {
-    method: "POST", headers: { [VIEWER_SPAWN_CAPABILITY_HEADER]: "k".repeat(43) },
-    body: JSON.stringify({ id: ref.id, requestId, project: formProject, reader: "legatus", conversationId: conversation, maxBytes }),
-  }));
+  const open = (requestId: string, maxBytes: number) => openMemory(memoryOpenRequest(
+    { id: ref.id, requestId, project: formProject, reader: "legatus", conversationId: conversation, maxBytes },
+    { [VIEWER_SPAWN_CAPABILITY_HEADER]: "k".repeat(43) },
+  ));
   const partial = await (await open("partial", 320)).json() as { item: { body: string; summary: string } };
   expect(partial.item.body.length).toBeLessThan(longRule.length);
   expect(() => legatusDecisionRule(formProject, conversation, ref.id)).toThrow("received or opened");

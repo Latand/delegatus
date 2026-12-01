@@ -71,7 +71,9 @@ async function reserveUpload(): Promise<{ id: string; directory: string }> {
 export async function receiveComposerUpload(
   body: ReadableStream<Uint8Array>,
   owner: string,
-  options: { expectedBytes?: number; signal?: AbortSignal; authorize?: () => void } = {},
+  options: { expectedBytes?: number; signal?: AbortSignal; authorize?: () => void;
+    /** Asked on both sides of the manifest write, which makes the upload usable. */
+    authorizePublication?: () => void } = {},
 ): Promise<ComposerUploadRef> {
   const signal = AbortSignal.any([AbortSignal.timeout(DEADLINE_MS), ...(options.signal ? [options.signal] : [])]);
   const reader = body.getReader();
@@ -124,9 +126,9 @@ export async function receiveComposerUpload(
     signal.throwIfAborted(); options.authorize?.();
     const ref = { id, bytes, sha256: digest.digest("hex") };
     await fs.rename(partial, path.join(directory, "body"));
-    signal.throwIfAborted(); options.authorize?.();
+    signal.throwIfAborted(); options.authorize?.(); options.authorizePublication?.();
     await fs.writeFile(path.join(directory, "manifest.json"), JSON.stringify({ ...ref, owner, createdAt: Date.now() }), { flag: "wx", mode: 0o600 });
-    signal.throwIfAborted(); options.authorize?.();
+    signal.throwIfAborted(); options.authorize?.(); options.authorizePublication?.();
     return ref;
   } catch (error) {
     await reader.cancel(error).catch(() => {});

@@ -2,10 +2,13 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { tokensMatch } from "@/lib/authToken";
 import { agentCapabilityClaim, internalServiceClaim } from "@/lib/agent/callerClaims";
+import { composerUploadOwner } from "@/lib/composerUploads";
+import { teamActor } from "./actor";
 import { MEMBER_REQUIRED_CODE } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
 import { workspaceScope } from "./workspaceAccess";
+import type { ImageReach } from "./workspaceExecution";
 import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
@@ -137,6 +140,11 @@ async function pidProjectIndex(): Promise<(value: string | number) => (string | 
   };
 }
 
+/* An upload's body is the file itself and names no resource. The gate leaves it
+   unread, so the composer upload still streams to disk, and the query names the
+   project the file is attached for. */
+const UPLOAD_ROUTES = new Set(["/api/composer-upload", "/api/task-attachments"]);
+
 /** Every supplied resource is checked, including copied parents and nested targets. */
 async function targetProjects(route: string, request: Request, ctx?: Context): Promise<(string | null)[]> {
   const url = new URL(request.url);
@@ -215,7 +223,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (["conversationId", "sourceConversationId", "seatConversationId", "parentConversationId", "parent", "supersedes", "reviews", "launcherConversationId", "path", "paths", "src", "srcPath", "transcriptPath", "voiceFor"].includes(key)) projects.push(await workspaceConversationProject(value));
   };
   for (const [key, value] of url.searchParams) await check(key, value);
-  if (!["GET", "HEAD"].includes(request.method)) {
+  if (!["GET", "HEAD"].includes(request.method) && !UPLOAD_ROUTES.has(route)) {
     // Clone keeps the exact body and headers for the production parser.
     if (!(request.headers.get("content-type") ?? "").includes("application/json")) return [null];
     let body: unknown;
@@ -249,6 +257,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
   if ((route === "/api/spawn" || route === "/api/spawn/validate") && request.method === "POST" && !supplied("cwd")) return [null];
   if (route === "/api/pipelines" && request.method === "POST" && (!supplied("project") || !supplied("repoDir"))) return [null];
   if (route === "/api/pipelines/preflight" && !supplied("repoDir")) return [null];
+  if (UPLOAD_ROUTES.has(route) && !supplied("project")) return [null];
   if ((route.startsWith("/api/runtime/") && !["/api/runtime/snapshot", "/api/runtime/stream", "/api/runtime/delivery-progress"].includes(route)) && !supplied("conversationId")) return [null];
   if ((route === "/api/conversation-host" || route === "/api/tmux" || route.startsWith("/api/session")) && !supplied("path") && !supplied("conversationId")) return [null];
   // Taskless forms address the authenticated seat's project. The route has no
@@ -261,6 +270,11 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     ]);
     const seat = authorizedManagerSeats(productionManagerAuthoritySources()).find(seat => seat.conversationId === caller);
     projects.push(seat?.project ?? null);
+  }
+  // An agent's secret request acts only in its own conversation's project.
+  if (["/api/secret-requests", "/api/secret-requests/read"].includes(route) && agentCapabilityClaim(request) === "valid") {
+    const caller = callerConversationId(request);
+    projects.push(caller ? await workspaceConversationProject(caller) : null);
   }
   const params = await ctx?.params;
   if (params?.id && route.startsWith("/api/tasks/")) projects.push(await taskProject(params.id));
@@ -310,7 +324,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
     if (!scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
     return (async () => {
       let projects: (string | null)[];
-      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
+      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/secret-requests/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
       const managerWrite = route === "/api/projects/settings" && request.method === "PUT"
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
       const permitted = (project: string | null) => read ? scope!.access(project) !== "none"
@@ -345,6 +359,29 @@ function unavailable(): NextResponse {
 }
 
 export class WorkspaceRefusal extends Error {}
+
+/** The stored images this caller may read or attach: those of the projects they
+ * reach, as the gate reads them for this method, and their own uploads. null is
+ * no limit, which is what the owner and an install without a team have. */
+export function limitedImageReach(request: NextRequest): ImageReach | null {
+  const scope = requestWorkspaceScope(request);
+  if (!scope || scope.owner) return null;
+  const read = ["GET", "HEAD"].includes(request.method);
+  return {
+    uploader: composerUploadOwner(teamActor(request)),
+    allows: project => read ? scope.access(project) !== "none" : scope.canAct(project),
+  };
+}
+
+/** Whether the caller may still act in the project an upload names. The gate
+ * admits an upload before its body arrives, which takes as long as the network
+ * does, so the handler asks again before it publishes anything. */
+export function uploadProjectAllowed(request: NextRequest): boolean {
+  const scope = requestWorkspaceScope(request);
+  if (!scope || scope.owner) return true;
+  const named = new URL(request.url).searchParams.getAll("project");
+  return named.length > 0 && named.every(project => scope.canAct(project));
+}
 
 export function assertWorkspaceReadProject(request: Request, project: string): void {
   const scope = requestWorkspaceScope(request);
