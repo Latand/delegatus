@@ -23,7 +23,7 @@ import { requestWorkspaceScope } from "@/lib/team/workspaceRoute";
 
 import { LinkError, projectLinkStates, syncPeer } from "./client";
 import { cancelProposal, listProposals, proposalView, startLinkProposal, type ProposalView } from "./linkProposals";
-import { publishLinkProposalForm } from "./linkProposalSeat";
+import { answerOwedHere, publishLinkProposalForm } from "./linkProposalSeat";
 import { grantRows, peerRows, standingRefusal } from "./protocol";
 import { proxyAdvice } from "./proxySnippet";
 import { checkSavedAddress, currentSelf } from "./self";
@@ -151,8 +151,11 @@ export async function agentLinksPOST(request: NextRequest, source: AgentLinksWor
     }
     // The confirmation address stays on the form: the operator opens it, no agent does.
     const { confirmUrl: _confirmUrl, ...view } = proposalView({ ...proposal, reviewId });
+    const owed = answerOwedHere(proposal.url);
+    const here = owed === "owner" ? " and an owner's answer on the form (this is a team install)"
+      : owed === "operator" ? " and the operator allowing it on the form (this install has no link record for that address)" : "";
     return respond({ proposal: view,
-      nextStep: `One decision form is in front of the operator. Its link opens the confirmation on the other install; after that press${teamMode() === "team" ? " and an owner's answer on the form (this is a team install)" : ""}, this install collects the code and links by itself, and you get the outcome as a message. Do not open the link or ask for a code.` });
+      nextStep: `One decision form is in front of the operator. Its link opens the confirmation on the other install; after that press${here}, this install collects the code and links by itself, and you get the outcome as a message. Do not open the link or ask for a code.` });
   } catch (error) {
     if (error instanceof PrototypeError && error.status === 403) error = new Refusal("not_permitted", 403);
     const code = error instanceof Refusal || error instanceof LinkError ? error.code : "links_unavailable";
