@@ -18,7 +18,7 @@ import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, type RuntimeSnapshot } from "./contracts
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, RuntimeImageStore, runtimeImageCapability } from "./runtimeImageStore";
 import { structuredContentDigest, type StructuredImageRef } from "./structuredContent";
 
-import { sendReceiptFor } from "./sendSettlement";
+import { resolveSendReceipt, sendReceiptFor } from "./sendSettlement";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import { deliverHeldStructuredMessage, enqueueStructuredMessage, idleContinuationDeliveryRetryable, idleContinuationDeliveryRetryEvidence } from "./structuredMessageDelivery";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
@@ -4769,7 +4769,7 @@ test("the held drain preserves a replacement continuation's journal key after a 
 });
 
 test("a timed-out native write retains its operation through refusal and late acknowledgement", async () => {
-  const { journal, conversation, send, state } = idleContinuationFixture({ confirmationTimeout: true });
+  const { journal, conversation, send, state, registry, client } = idleContinuationFixture({ confirmationTimeout: true });
   try {
     const first = await send();
     const id = first!.operationId!;
@@ -4780,6 +4780,7 @@ test("a timed-out native write retains its operation through refusal and late ac
     await send();
     expect(state.deliveries).toBe(1);
     expect(journal.transitionOperation(id, "delivered", {}, { confirmedDelivery: true }).receipt.status).toBe("delivered");
+    expect(await resolveSendReceipt(id, { registry, client })).toMatchObject({ operationId: id, state: "delivered" });
     expect(journal.effectBatch(100, ["runtime.send"])).toHaveLength(0);
   } finally { journal.close(); }
 });
