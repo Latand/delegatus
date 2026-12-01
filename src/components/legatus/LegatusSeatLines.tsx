@@ -12,14 +12,14 @@ import type { ResourcesSystem } from "@/lib/types";
 
 /*
  * The lines under the Legatus seat's header (docs/design/legatus/build-plan.md,
- * slice 4; prototype README «What Legatus adds» 2): the tick's state and next
- * wake, a CPU and RAM gauge against the 75–80 % band Legatus keeps the
+ * slice 4, with the operator's changes of 2026-12-01): the tick's state and
+ * next wake, CPU and RAM meters against the 75–85 % band Legatus keeps the
  * machines in, and «How far Legatus decides alone», closed. The question
  * count is not repeated here: the column's «Needs you N» says it once.
  */
 
-/** The machines' target load (the operator's design, «keeps the machines loaded near 75–80 %»). */
-export const LOAD_BAND = { from: 75, to: 80 } as const;
+/** The machines' target load: the operator's band of 2026-12-01, 75–85 %. */
+export const LOAD_BAND = { from: 75, to: 85 } as const;
 const RESOURCES_POLL_MS = 15_000;
 
 export type LoadPlace = "below" | "in" | "above";
@@ -51,67 +51,114 @@ function useMachineLoad(active: boolean): ResourcesSystem | null {
 }
 
 const PLACE: Record<LoadPlace, MessageKey> = { below: "legatus.load.below", in: "legatus.load.in", above: "legatus.load.above" };
-const FILL: Record<LoadPlace, string> = { below: "bg-accent", in: "bg-success", above: "bg-danger" };
+/* The band: a shaded segment of the track, drawn over the fill so it stays readable there too. */
+const BAND = { backgroundColor: "color-mix(in oklab, var(--color-strong) 70%, transparent)" } as const;
 
-/** One meter: its label, the bar with the band as a tinted box the fill never hides, and where it stands. */
+/**
+ * One meter in the System panel's style: a 4 px track, the fill in the
+ * muted ink and red only above the band, the number at the right. Its row
+ * is three cells of the parent's grid, so CPU and RAM line up label to label
+ * and number to number. It has no handle: nothing here is set by dragging.
+ */
 function LoadMeter({ label, percent }: { label: string; percent: number | null }) {
   const { t } = useLocale();
   const place = percent === null ? null : loadPlace(percent);
-  const words = percent === null ? t("legatus.load.unknown") : `${t("legatus.load.value", { percent: String(percent) })} · ${t(PLACE[place!])}`;
+  const value = percent === null ? t("legatus.load.unknown") : t("legatus.load.value", { percent: String(percent) });
   return (
-    <div data-legatus-meter={label} data-load-place={place ?? "unknown"} className="flex min-w-0 flex-1 items-center gap-2">
-      <span className="w-9 shrink-0 text-label font-semibold text-secondary">{label}</span>
+    <>
+      <span data-legatus-meter-label={label} className="text-label font-semibold text-secondary">{label}</span>
       <span
         role="meter"
         aria-label={label}
         aria-valuemin={0}
         aria-valuemax={100}
         {...(percent === null ? {} : { "aria-valuenow": Math.min(100, percent) })}
-        aria-valuetext={words}
-        className="relative h-2 min-w-[64px] flex-1 overflow-hidden rounded-full bg-sunken"
+        aria-valuetext={place ? `${value} · ${t(PLACE[place])}` : value}
+        data-legatus-meter={label}
+        data-load-place={place ?? "unknown"}
+        className="relative block h-[4px] min-w-0 overflow-hidden rounded-full bg-sunken"
       >
-        {percent === null ? null : <span className={`absolute inset-y-0 left-0 rounded-full ${FILL[place!]}`} style={{ width: `${Math.min(100, percent)}%` }} />}
-        <span aria-hidden data-load-band="" className="absolute inset-y-0 border-x border-success/70 bg-success/20" style={{ left: `${LOAD_BAND.from}%`, width: `${LOAD_BAND.to - LOAD_BAND.from}%` }} />
+        {percent === null ? null : (
+          <span aria-hidden data-load-fill="" className="absolute inset-y-0 left-0 rounded-full"
+            style={{ width: `${Math.min(100, percent)}%`, backgroundColor: place === "above" ? "var(--color-danger)" : "var(--color-muted)" }} />
+        )}
+        <span aria-hidden data-load-band="" className="absolute inset-y-0" style={{ ...BAND, left: `${LOAD_BAND.from}%`, width: `${LOAD_BAND.to - LOAD_BAND.from}%` }} />
       </span>
-      <span className="shrink-0 text-label tabular-nums text-muted">{words}</span>
+      <span data-legatus-meter-value={label} className={`text-right text-label tabular-nums ${place === "above" ? "font-semibold text-danger" : "text-muted"}`}>{value}</span>
+    </>
+  );
+}
+
+/** CPU and RAM as two identical rows on one grid, under the band's legend. */
+export function LegatusLoad({ system }: { system: ResourcesSystem | null }) {
+  const { t } = useLocale();
+  const load = loadPercents(system);
+  return (
+    <div data-legatus-load="" className="flex min-w-0 flex-col gap-1.5">
+      <span className="flex items-center gap-1.5 text-label text-muted">
+        <span aria-hidden className="inline-block h-[4px] w-3 rounded-full" style={BAND} />
+        {t("legatus.load.band")}
+      </span>
+      <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5">
+        <LoadMeter label={t("legatus.load.cpu")} percent={load.cpu} />
+        <LoadMeter label={t("legatus.load.ram")} percent={load.ram} />
+      </div>
     </div>
   );
 }
 
-export function LegatusSeatLines({ project, now, initialSystem }: {
+/** «How far Legatus decides alone», closed. */
+export function LegatusAutonomy() {
+  const { t } = useLocale();
+  return (
+    <details data-legatus-autonomy="" className="group min-w-0">
+      <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1 text-ui font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11 [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="h-4 w-4 shrink-0 transition-transform group-open:rotate-90" aria-hidden />
+        {t("legatus.autonomy.summary")}
+      </summary>
+      <p className="m-0 pb-1 pl-5 text-ui text-muted">{t("legatus.autonomy.body")}</p>
+    </details>
+  );
+}
+
+/**
+ * The section under the Legatus seat's head, one inset and one gap: on the
+ * desktop, whose head already carries the state, engine, workers and tick
+ * switch, it opens with the tick's last and next wake; then the machine's
+ * load and the closed autonomy disclosure. An incident (slice 12a) takes its
+ * own section above it when one exists.
+ */
+export function LegatusSeatLines({ project, now, initialSystem, tick = true, framed = true }: {
   project: string;
   /** Epoch ms, the page's clock. */
   now: number;
   /** A known reading, drawn without a request (the evidence drivers pass one). */
   initialSystem?: ResourcesSystem | null;
+  /** The tick's wake line; the phone card says the tick in its facts row instead. */
+  tick?: boolean;
+  /** Under the desktop seat's head it brings its own inset; inside the phone card it takes the card's. */
+  framed?: boolean;
 }) {
+  const measured = useMachineLoad(initialSystem === undefined);
+  return (
+    <div data-legatus-lines="" className={`flex shrink-0 flex-col gap-2 border-t border-border ${framed ? "px-3 py-2.5" : "pt-2"}`}>
+      {tick ? <LegatusTickLine project={project} now={now} /> : null}
+      <LegatusLoad system={initialSystem === undefined ? measured : initialSystem} />
+      <LegatusAutonomy />
+    </div>
+  );
+}
+
+/** The tick's state with its last and next wake, in the switch's own words. */
+function LegatusTickLine({ project, now }: { project: string; now: number }) {
   const { t } = useLocale();
   const tick = useSeatTickSettings(project, true, "summary");
   const reading = seatTickReading({ answer: tick.answer, failed: tick.failed }, now, t);
-  const measured = useMachineLoad(initialSystem === undefined);
-  const load = loadPercents(initialSystem === undefined ? measured : initialSystem);
   return (
-    <div data-legatus-lines="" className="flex shrink-0 flex-col gap-2 border-b border-border px-3 py-2">
-      <p data-legatus-tick={reading.state} className="m-0 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-ui text-primary">
-        <SeatTickDot tone={reading.tone} />
-        <span className="font-semibold">{reading.status.headline}</span>
-        {reading.status.detail ? <span className="min-w-0 text-muted">{reading.status.detail}</span> : null}
-      </p>
-      <div data-legatus-load="" className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5">
-        <span className="flex shrink-0 items-center gap-1.5 text-label text-muted">
-          <span aria-hidden className="inline-block h-2 w-3 rounded-sm border border-success/70 bg-success/20" />
-          {t("legatus.load.band")}
-        </span>
-        <LoadMeter label={t("legatus.load.cpu")} percent={load.cpu} />
-        <LoadMeter label={t("legatus.load.ram")} percent={load.ram} />
-      </div>
-      <details data-legatus-autonomy="" className="group min-w-0">
-        <summary className="flex min-h-8 cursor-pointer list-none items-center gap-1 text-ui font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11 [&::-webkit-details-marker]:hidden">
-          <ChevronRight className="h-4 w-4 shrink-0 transition-transform group-open:rotate-90" aria-hidden />
-          {t("legatus.autonomy.summary")}
-        </summary>
-        <p className="m-0 pb-1 pl-5 text-ui text-muted">{t("legatus.autonomy.body")}</p>
-      </details>
-    </div>
+    <p data-legatus-tick={reading.state} className="m-0 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-ui text-primary">
+      <SeatTickDot tone={reading.tone} />
+      <span className="font-semibold">{reading.status.headline}</span>
+      {reading.status.detail ? <span className="min-w-0 text-muted">{reading.status.detail}</span> : null}
+    </p>
   );
 }

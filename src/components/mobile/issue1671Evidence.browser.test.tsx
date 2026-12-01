@@ -8213,7 +8213,7 @@ describe("Legatus screen on the phone", () => {
     const browser = await launchChromium();
     const readings: Record<string, unknown> = {};
     const failures: string[] = [];
-    const states = [["not-started", 3], ["empty", 0], ["normal", 2], ["busy", 6]] as const;
+    const states = [["not-started", 3], ["empty", 0], ["normal", 2], ["busy", 6], ["incident", 2]] as const;
     try {
       for (const [state, forms] of states) for (const width of [390, 560] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
         const base = `${width}-${lang}-${theme}-${state}`;
@@ -8255,9 +8255,23 @@ describe("Legatus screen on the phone", () => {
               startHeight: start ? start.getBoundingClientRect().height : null,
               cards: document.querySelectorAll("[data-legatus-card]").length,
               done: /«?(Done|Готово)»?/.test(column?.textContent ?? ""),
+              /* The card's hierarchy (operator, 2026-12-01): facts, the action, the section, on one left edge. */
+              body: [...(document.querySelector("[data-mobile2-legatus-body]")?.children ?? [])].map((child) => child.hasAttribute("data-legatus-facts") ? "facts"
+                : child.hasAttribute("data-legatus-needs-action") ? "action" : child.hasAttribute("data-legatus-lines") ? "section" : child.tagName),
+              lefts: [...(document.querySelector("[data-mobile2-legatus-body]")?.children ?? [])].map((child) => Math.round(child.getBoundingClientRect().left)),
+              /* The meters: 4 px tracks whose labels and numbers line up, nothing taller inside a track. */
+              meters: [...document.querySelectorAll("[data-legatus-meter]")].map((meter) => {
+                const box = meter.getBoundingClientRect();
+                const value = document.querySelector(`[data-legatus-meter-value="${meter.getAttribute("data-legatus-meter")}"]`)!.getBoundingClientRect();
+                return { height: Math.round(box.height), right: Math.round(value.right), tallest: Math.max(...[...meter.querySelectorAll("span")].map((part) => part.getBoundingClientRect().height)) };
+              }),
             };
           });
           readings[`${base}-screen`] = screen;
+          if (state !== "not-started" && screen.body.join(",") !== "facts,action,section") fail("screen", `the card's rows read ${screen.body.join(",")}`);
+          if (new Set(screen.lefts).size > 1) fail("screen", `the card's rows start at ${screen.lefts.join(", ")}`);
+          if (screen.meters.some((meter) => meter.height !== 4 || meter.tallest > 4)) fail("screen", `a meter is not a 4 px track ${JSON.stringify(screen.meters)}`);
+          if (new Set(screen.meters.map((meter) => meter.right)).size > 1) fail("screen", `the meters' numbers do not line up ${JSON.stringify(screen.meters)}`);
           if (screen.tab !== await badge() || screen.rows !== screen.tab) fail("screen", `counters differ ${JSON.stringify(screen)} against ⚠ ${await badge()}`);
           if (screen.startHeight !== null && screen.startHeight < 44) fail("screen", `«Start Legatus» is ${screen.startHeight} px`);
           if (screen.done) fail("screen", "«Done» is drawn in the column");

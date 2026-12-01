@@ -38,6 +38,7 @@ function sources(over: Partial<LegatusScreenSources> = {}): LegatusScreenSources
       ? [peerRow("repo-shared", "install-pc", "PC"), peerRow("repo-shared", "install-staging", "staging", { st: "waiting", stale: true })]
       : [peerRow("repo-private", "install-pc", "PC")],
     peerUrls: () => new Map([["install-pc", "https://pc.example.test/"]]),
+    machineWorkers: () => ({ running: 14, limit: 30 }),
     ...over,
   };
 }
@@ -47,6 +48,7 @@ test("the owner reads the Legatus seat and every orchestrator here and on linked
   expect(read.project).toBe(LEGATUS);
   expect(read.seat).toMatchObject({ conversationId: `conversation_${LEGATUS}`, engine: "codex" });
   expect(read.pending).toBe(false);
+  expect(read.workers).toEqual({ running: 14, limit: 30 });
   expect(read.orchestrators.map((card) => [card.project, card.remote, card.machine])).toEqual([
     ["repo-ledger", false, null],
     ["repo-private", false, null],
@@ -65,6 +67,8 @@ test("a member reads only the projects in reach, local and remote, without the p
   const read = legatusScreenRead(reach, false, sources());
   expect(read.orchestrators.map((card) => `${card.project}@${card.machine ?? "here"}`)).toEqual(["repo-ledger@here", "repo-shared@PC", "repo-shared@staging"]);
   expect(read.orchestrators.every((card) => !("url" in card))).toBe(true);
+  /* The machine's worker count is the owner's. */
+  expect(read.workers).toBeNull();
   /* The service project is not in the member's reach. */
   expect(read.seat).toBeNull();
 });
@@ -74,6 +78,8 @@ test("not started: no seat, no designation under way; a pending designation read
   expect(none).toMatchObject({ project: LEGATUS, seat: null, pending: false });
   const starting = legatusScreenRead(() => true, true, sources({ seatFor: () => ({ active: null, pending: seat(LEGATUS) }) }));
   expect(starting).toMatchObject({ seat: null, pending: true });
+  /* A worker count that cannot be read leaves the fact out; the screen still answers. */
+  expect(legatusScreenRead(() => true, true, sources({ machineWorkers: () => { throw new Error("registry busy"); } })).workers).toBeNull();
 });
 
 test("an installation with no identity yet has no Legatus project, and still lists its orchestrators", () => {

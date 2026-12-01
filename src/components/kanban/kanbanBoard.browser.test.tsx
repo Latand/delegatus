@@ -22547,7 +22547,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
    * docs/design/legatus/build-plan.md, slice 4, over
    * `src/components/attention/needsYouPanel.fixture.tsx?legatus=<state>`: the
    * Legatus screen as «Needs you» opens it from a project's board, in the
-   * not-started, empty, normal and busy states, at 1440, 1200, 1000, 880 and
+   * not-started, empty, normal, busy and incident states, at 1440, 1200, 1000, 880 and
    * 768 px, in uk and en, light and dark. Each frame is read before it is
    * shot: the island, the column's tab, the rail's Legatus row and the rows
    * of the list say one number; no «Done» is drawn in the column; the column
@@ -22562,7 +22562,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
    * its comma-separated terms.
    */
   const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-screen");
-  const STATES = [["not-started", 3], ["empty", 0], ["normal", 2], ["busy", 6]] as const;
+  const STATES = [["not-started", 3], ["empty", 0], ["normal", 2], ["busy", 6], ["incident", 2]] as const;
   const WIDTHS = [1440, 1200, 1000, 880, 768] as const;
   const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
 
@@ -22601,6 +22601,12 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
               done: /«?(Done|Готово)»?/.test(column?.textContent ?? ""),
               cards: document.querySelectorAll("[data-legatus-card]").length,
               start: Boolean(document.querySelector("[data-legatus-start]")),
+              /* The meters (operator, 2026-12-01): 4 px tracks, nothing taller inside, numbers on one right edge. */
+              meters: [...document.querySelectorAll("[data-legatus-meter]")].map((meter) => ({
+                height: Math.round(meter.getBoundingClientRect().height),
+                tallest: Math.max(...[...meter.querySelectorAll("span")].map((part) => part.getBoundingClientRect().height)),
+                right: Math.round(document.querySelector(`[data-legatus-meter-value="${meter.getAttribute("data-legatus-meter")}"]`)!.getBoundingClientRect().right),
+              })),
             };
           });
           readings[name] = reading;
@@ -22609,6 +22615,8 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
           if (reading.done) fail("«Done» is drawn in the column");
           if (reading.tabSelected !== "true") fail("the column is not on «Needs you»");
           if ((state === "not-started") !== reading.start) fail(`«Start Legatus» ${reading.start ? "shown" : "missing"} in ${state}`);
+          if (reading.meters.some((meter) => meter.height !== 4 || meter.tallest > 4)) fail(`a meter is not a 4 px track ${JSON.stringify(reading.meters)}`);
+          if (new Set(reading.meters.map((meter) => meter.right)).size > 1) fail(`the meters' numbers do not line up ${JSON.stringify(reading.meters)}`);
           await page.screenshot({ path: path.join(OUT, `${name}.png`) });
         } finally { await opened.context.close(); }
       }

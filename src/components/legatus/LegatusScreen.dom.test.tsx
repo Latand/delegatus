@@ -23,7 +23,7 @@ Object.assign(globalThis, {
   matchMedia: (query: string) => ({ matches: false, media: query, onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; } }),
 });
 
-const { loadPercents, loadPlace } = await import("./LegatusSeatLines");
+const { LegatusLoad, loadPercents, loadPlace } = await import("./LegatusSeatLines");
 const { OrchestratorGrid, orchestratorCardState, remoteBoardUrl, sortGridCards } = await import("./OrchestratorGrid");
 const { LegatusScreen } = await import("./LegatusScreen");
 const { requestLegatusNeeds, resetDecisionSurfacesForTests } = await import("@/components/decisions/decisionSurface");
@@ -83,8 +83,8 @@ const card = (project: string, over: Partial<LegatusOrchestratorCard> = {}): Leg
 });
 const file = (path: string, activity: FileEntry["activity"], proc: FileEntry["proc"] = "running") => ({ path, activity, proc }) as FileEntry;
 
-test("the gauge places a reading against the 75–80 % band, and a missing reading stays unmeasured", () => {
-  expect([74, 75, 80, 81].map(loadPlace)).toEqual(["below", "in", "in", "above"]);
+test("the gauge places a reading against the 75–85 % band, and a missing reading stays unmeasured", () => {
+  expect([74, 75, 85, 86].map(loadPlace)).toEqual(["below", "in", "in", "above"]);
   expect(loadPercents(null)).toEqual({ cpu: null, ram: null });
   expect(loadPercents({ ramTotal: 100, ramAvailable: 22, swapTotal: 0, swapUsed: 0, loadAverage: 6, cpuCores: 8, capturedAt: "" })).toEqual({ cpu: 75, ram: 78 });
   /* A host with no load average (Windows) measures RAM only. */
@@ -211,4 +211,93 @@ test("«Answered for you» carries no count and says nobody answered yet; «Need
   expect(host.querySelector("[data-legatus-reports-none]")).not.toBeNull();
   await act(async () => { requestLegatusNeeds(); });
   await until(() => host.querySelector('[data-decision-tab="decisions"]')!.getAttribute("aria-selected") === "true");
+});
+
+test("CPU and RAM are two calm meters on one grid: a thin track, the band as a shaded segment, no handle, the number at the right, red only above the band", async () => {
+  const host = await render(<LegatusLoad system={{ ramTotal: 100, ramAvailable: 6, swapTotal: 0, swapUsed: 0, loadAverage: 6.4, cpuCores: 8, capturedAt: "" }} />);
+  const grid = host.querySelector("[data-legatus-load] .grid")!;
+  /* Label, track, number for each row, in one three-column grid: the labels and the numbers line up. */
+  expect([...grid.children].map((cell) => cell.getAttribute("data-legatus-meter-label") ?? cell.getAttribute("data-legatus-meter") ?? cell.getAttribute("data-legatus-meter-value")))
+    .toEqual(["CPU", "CPU", "CPU", "RAM", "RAM", "RAM"]);
+  const meter = (label: string) => host.querySelector(`[data-legatus-meter="${label}"]`) as HTMLElement;
+  for (const label of ["CPU", "RAM"]) {
+    expect(meter(label).className).toContain("h-[4px]");
+    /* The band is a segment of the track with no edge of its own: nothing reads as a handle. */
+    const band = meter(label).querySelector("[data-load-band]") as HTMLElement;
+    expect(band.className).not.toMatch(/border|rounded-full|shadow/);
+    expect(band.style.left).toBe("75%");
+    expect(band.style.width).toBe("10%");
+    expect(meter(label).querySelectorAll("span").length).toBe(2);
+  }
+  /* 80 % sits in the band: the muted fill. 94 % is above it: red, in the fill and the number. */
+  expect(meter("CPU").getAttribute("data-load-place")).toBe("in");
+  expect((meter("CPU").querySelector("[data-load-fill]") as HTMLElement).style.backgroundColor).toBe("var(--color-muted)");
+  expect(host.querySelector('[data-legatus-meter-value="CPU"]')!.className).not.toContain("text-danger");
+  expect(meter("RAM").getAttribute("data-load-place")).toBe("above");
+  expect((meter("RAM").querySelector("[data-load-fill]") as HTMLElement).style.backgroundColor).toBe("var(--color-danger)");
+  expect(host.querySelector('[data-legatus-meter-value="RAM"]')!.textContent).toBe("94 %");
+  expect(host.querySelector('[data-legatus-meter-value="RAM"]')!.className).toContain("text-danger");
+  expect(meter("RAM").getAttribute("aria-valuetext")).toBe("94 % · above the target");
+  expect(host.querySelector("[data-legatus-load]")!.textContent).toContain("Target 75–85 %");
+});
+
+test("phone: the Legatus card reads head, facts, «Needs you», then its section, on one left edge", async () => {
+  const path = "/sessions/legatus.jsonl";
+  screenRead = { project: "legatus:install-1", seat: { conversationId: "conversation_legatus", path, engine: "codex", model: "gpt-6.2-sol", designatedAt: "2026-12-01T10:00:00Z" },
+    pending: false, orchestrators: [], workers: { running: 14, limit: 30 } };
+  const seatFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).startsWith("/api/orchestrator/seat")) return Response.json({
+      seat: { project: "legatus:install-1", seatEpoch: 1, conversationId: "conversation_legatus", path, designatedAt: "2026-12-01T10:00:00Z", state: "active", mandate: "Coordinate the seats.",
+        intent: { clientRequestId: "legatus-start-1", mode: "spawn", launchId: null, error: null } },
+      pending: null, exists: true, viewerMcpRegistered: true });
+    return seatFetch(input, init);
+  }) as typeof fetch;
+  const seatFile = { path, conversationId: "conversation_legatus", project: "legatus:install-1", title: "Legatus", engine: "codex", model: "gpt-6.2-sol",
+    activity: "live", proc: "running", pid: 1, mtime: 1_764_583_000, kind: "session", fmt: "codex", root: "codex-sessions", parent: null, size: 1,
+    lastTurn: { startedAt: 1_764_583_000_000, endedAt: null }, ctx: { pct: 40 } } as unknown as FileEntry;
+  const host = await render(<LegatusScreen {...screenProps} files={[seatFile]} waitingCount={2} phone initial={screenRead} initialSystem={null} />);
+  await until(() => Boolean(host.querySelector("[data-mobile2-legatus-body]")));
+  const card = host.querySelector("[data-mobile2-seat-card]")!;
+  /* The head: the mark, «Legatus», the state as a dot and its word, the settings. No pill, no context bar. */
+  expect(card.querySelector("[data-legatus-mark]")).not.toBeNull();
+  expect(card.textContent).toContain("Legatus");
+  const state = card.querySelector("[data-mobile2-seat-state-word]") as HTMLElement;
+  expect(state).not.toBeNull();
+  expect(state.className).not.toContain("rounded-full");
+  expect(card.querySelector("[data-mobile2-seat-controls]")).not.toBeNull();
+  expect(card.querySelector('[role="meter"][aria-label*="ontext"], [data-mobile2-meter]')).toBeNull();
+  /* Under it, in this order: the facts row, the action, the section. */
+  const body = card.querySelector("[data-mobile2-legatus-body]")!;
+  expect([...body.children].map((child) => child.hasAttribute("data-legatus-facts") ? "facts" : child.hasAttribute("data-legatus-needs-action") ? "action" : child.hasAttribute("data-legatus-lines") ? "section" : "?"))
+    .toEqual(["facts", "action", "section"]);
+  const facts = body.querySelector("[data-legatus-facts]")!;
+  expect(facts.querySelector('[data-legatus-fact="tick"]')!.textContent).toMatch(/^Tick /);
+  expect(facts.textContent).toContain("Codex");
+  expect(facts.querySelector('[data-legatus-fact="workers"]')!.textContent).toBe("workers 14 / 30");
+  /* The action is on the left edge, named with its count; the tick's wake line is the facts row's, not repeated in the section. */
+  const action = body.querySelector("[data-legatus-needs-action]") as HTMLElement;
+  expect(action.className).toContain("self-start");
+  expect(action.getAttribute("aria-label")).toBe("Needs you · 2");
+  expect(body.querySelector("[data-legatus-lines] [data-legatus-tick]")).toBeNull();
+  expect(body.querySelector("[data-legatus-lines] [data-legatus-load]")).not.toBeNull();
+});
+
+test("phone: a seat read that names no seat never turns the Legatus card into a project's create invitation", async () => {
+  screenRead = { project: "legatus:install-1", seat: { conversationId: "conversation_legatus", path: "/sessions/legatus.jsonl", engine: "codex", model: null, designatedAt: null },
+    pending: false, orchestrators: [], workers: null };
+  const seatFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => String(input).startsWith("/api/orchestrator/seat")
+    ? Response.json({ seat: null, pending: null, exists: true, viewerMcpRegistered: true })
+    : seatFetch(input, init)) as typeof fetch;
+  const host = await render(<LegatusScreen {...screenProps} phone initial={screenRead} initialSystem={null} />);
+  await until(() => host.querySelector("[data-mobile2-seat-card]")?.getAttribute("data-mobile2-seat-state") === "draft");
+  const card = host.querySelector("[data-mobile2-seat-card]")!;
+  expect(card.getAttribute("data-mobile2-seat-shape")).toBe("seat");
+  expect(card.textContent).toContain("Legatus");
+  expect(card.querySelector("[data-mobile2-seat-invitation]")).toBeNull();
+  expect(card.querySelector('[data-mobile2-open="rotate"]')).toBeNull();
+  /* Its facts, action and section still stand; no workers fact without a reading. */
+  expect(card.querySelector("[data-legatus-facts] [data-legatus-fact='workers']")).toBeNull();
+  expect(card.querySelector("[data-legatus-needs-action]")!.getAttribute("aria-label")).toBe("Needs you");
 });

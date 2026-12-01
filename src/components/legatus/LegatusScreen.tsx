@@ -1,6 +1,6 @@
 "use client";
 
-import { Landmark, LoaderCircle } from "lucide-react";
+import { Landmark, LoaderCircle, MessageCircleQuestionMark } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react";
 
 import type { MobileAttentionEntry } from "@/components/attention/attentionQueue";
@@ -14,6 +14,11 @@ import { MobileSeatCard } from "@/components/mobile/MobileSeatCard";
 import { ReportLog } from "@/components/orchestrator/reportLog/ReportLog";
 import type { LegatusSeatSlots } from "@/components/orchestrator/OrchestratorPanel";
 import { DashboardBar } from "@/components/ProjectBar";
+import { EngineBadge } from "@/components/EngineMark";
+import { ChevronRight } from "@/components/icons";
+import { SeatTickDot } from "@/components/orchestrator/SeatTickBody";
+import { seatTickReading } from "@/components/orchestrator/seatTickView";
+import { useSeatTickSettings } from "@/components/orchestrator/useSeatTickSettings";
 import { projectTitle } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import type { LegatusScreenRead } from "@/lib/orchestrator/legatusScreen";
@@ -112,6 +117,42 @@ function NotStarted({ starting, onStart, error }: { starting: boolean; onStart: 
       </button>
       {error ? <p role="alert" data-legatus-start-error="" className="m-0 text-ui text-danger">{error}</p> : null}
     </div>
+  );
+}
+
+/** The phone card's one facts row: the tick's schedule, the engine, the machine's workers. */
+function LegatusFacts({ project, now, engine, workers }: { project: string; now: number; engine: string | null; workers: { running: number; limit: number } | null }) {
+  const { t } = useLocale();
+  const tick = useSeatTickSettings(project, true, "summary");
+  const reading = seatTickReading({ answer: tick.answer, failed: tick.failed }, now, t);
+  return (
+    <p data-legatus-facts="" className="m-0 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-label tabular-nums text-secondary">
+      <span data-legatus-fact="tick" className="inline-flex items-center gap-1.5" title={reading.status.detail ?? reading.status.headline}>
+        <SeatTickDot tone={reading.tone} />
+        {t("legatus.facts.tick", { schedule: reading.chip })}
+      </span>
+      {engine ? <EngineBadge engine={engine} className="h-5 px-1.5 text-caption font-semibold" /> : null}
+      {workers ? <span data-legatus-fact="workers" className={workers.running > workers.limit ? "text-warning" : undefined}>{t("workers.face", { running: workers.running, limit: workers.limit })}</span> : null}
+    </p>
+  );
+}
+
+/** «Needs you N», the Legatus card's action, on the card's left edge; muted with no number at zero, as the header's button is. */
+function NeedsYouAction({ count, onOpen }: { count: number; onOpen: () => void }) {
+  const { t } = useLocale();
+  return (
+    <button
+      type="button"
+      data-legatus-needs-action={count}
+      aria-label={count ? t("attention.badge", { count }) : t("attention.chip")}
+      onClick={onOpen}
+      className={`inline-flex min-h-11 items-center gap-2 self-start rounded-control px-3 text-ui font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${count ? "bg-accent-soft text-accent" : "bg-sunken text-muted"}`}
+    >
+      <MessageCircleQuestionMark className="h-4 w-4 shrink-0" aria-hidden />
+      {t("decisions.tab")}
+      {count ? <span className="rounded-full bg-accent px-1.5 text-caption font-bold leading-4 tabular-nums text-white">{count}</span> : null}
+      <ChevronRight className="h-4 w-4 shrink-0" aria-hidden />
+    </button>
   );
 }
 
@@ -222,11 +263,18 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
           <div data-legatus-screen={state} className="kb flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 pb-6 pt-3">
             {failedLine}
             {read?.seat && read.project ? (
-              <div className="flex flex-col overflow-hidden rounded-surface border border-border bg-card">
-                <MobileSeatCard project={read.project} projectName={t("legatus.title")} files={files} now={Math.floor(now / 1000)}
-                  onOpenConversation={(file) => onOpenConversation?.(file)} />
-                <LegatusSeatLines project={read.project} now={now} {...(initialSystem !== undefined ? { initialSystem } : {})} />
-              </div>
+              <MobileSeatCard project={read.project} projectName={t("legatus.title")} files={files} now={Math.floor(now / 1000)}
+                onOpenConversation={(file) => onOpenConversation?.(file)}
+                legatus={{
+                  title: t("legatus.title"),
+                  mark: <LegatusMark />,
+                  facts: <LegatusFacts project={read.project} now={now} engine={read.seat.engine} workers={read.workers ?? null} />,
+                  action: <NeedsYouAction count={waitingCount} onOpen={() => {
+                    setTab("decisions");
+                    document.querySelector("[data-legatus-column]")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+                  }} />,
+                  section: <LegatusSeatLines project={read.project} now={now} tick={false} framed={false} {...(initialSystem !== undefined ? { initialSystem } : {})} />,
+                }} />
             ) : (
               <section aria-label={t("legatus.title")} className="flex items-start gap-2 rounded-surface border border-border bg-card px-1 py-1">
                 <span className="pl-2 pt-3"><LegatusMark /></span>

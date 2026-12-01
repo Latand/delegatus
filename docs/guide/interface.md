@@ -67,7 +67,7 @@ machine and on the machines you linked. The sidebar shows it after
 **Overview**, with **New agent** under it.
 
 - **Its screen.** Legatus's seat with its chat, its state and next wake, the
-  machine's CPU and RAM against a 75–80 % target, and **How far Legatus decides
+  machine's CPU and RAM against a 75–85 % target, and **How far Legatus decides
   alone**, closed. Beside the chat its column holds **Needs you N**,
   **Reports** and **Answered for you**. Under the seat, one card per
   orchestrator on every machine; a card on another machine opens that

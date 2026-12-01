@@ -470,11 +470,12 @@ if (FORMS !== null) {
       decision: { chosen: [{ number: 1, name: say("Коротка", "Short") }], comment: "", at: stuckAt, delivery: "failed", phase: "attention" } } });
 }
 
-/* ── ?legatus=not-started|empty|normal|busy (docs/design/legatus/build-plan.md, slice 4) ──
+/* ── ?legatus=not-started|empty|normal|busy|incident (docs/design/legatus/build-plan.md, slice 4) ──
    The Legatus screen over the same board: its seat (none before it is
    started), its own forms beside the projects' (`scenario=forms&forms=N` adds
    theirs), every orchestrator on this machine and on two linked ones, and the
-   machine's load. Every route below answers only in this mode, so the other
+   machine's load (above the 75–85 % band in `incident`, whose incident line
+   itself comes with slice 12a). Every route below answers only in this mode, so the other
    frames of this fixture stay as they were. */
 const LEGATUS_STATE = params.get("legatus");
 const LEGATUS_KEY = "legatus:fixture-install";
@@ -484,7 +485,7 @@ const legatusSeat = LEGATUS_STATE && LEGATUS_STATE !== "not-started"
   : null;
 if (legatusSeat) seats[LEGATUS_KEY] = legatusSeat;
 if (legatusSeat && LEGATUS_STATE !== "empty") {
-  const own = LEGATUS_STATE === "busy"
+  const own = LEGATUS_STATE === "busy" || LEGATUS_STATE === "incident"
     ? [{ ago: 3 * MIN, uk: "Відкотити реліз на 1.41.3?", en: "Roll the release back to 1.41.3?" }, { ago: 48 * MIN, uk: "Перевести shop-web на запасний акаунт до ночі?", en: "Move shop-web to the backup account until tonight?" }]
     : [{ ago: 8 * MIN, uk: "Дозволити оркестратору delegatus злити два лейни підряд?", en: "Let the delegatus orchestrator merge two lanes in a row?" }];
   own.forEach((form, index) => {
@@ -501,12 +502,13 @@ const remoteCard = (project: string, machine: keyof typeof REMOTE_MACHINES, stat
 function legatusRead() {
   const local = Object.entries(seats).filter(([project]) => project !== LEGATUS_KEY).map(([project, path]) => ({
     project, conversationId: idOf(path), path, engine: "claude", model: "claude-opus-5-5", remote: false, machine: null, install: null }));
-  const remote = LEGATUS_STATE === "busy"
+  const remote = LEGATUS_STATE === "busy" || LEGATUS_STATE === "incident"
     ? [remoteCard(D, "work", "working"), remoteCard(S, "work", "waiting"), remoteCard(B, "work", "working", "claude"), remoteCard(D, "staging", "done"),
       remoteCard(S, "staging", "working"), remoteCard(B, "staging", "waiting", "claude"), remoteCard("repo-notes", "work", "working")]
     : LEGATUS_STATE === "normal" ? [remoteCard(B, "work", "working", "claude")] : [];
   const seat = legatusSeat ? { conversationId: idOf(legatusSeat), path: legatusSeat, engine: "codex", model: "gpt-6.2-sol", designatedAt: iso(86_400) } : null;
-  return { project: LEGATUS_KEY, seat, pending: false, orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote] };
+  return { project: LEGATUS_KEY, seat, pending: false, workers: { running: LEGATUS_STATE === "empty" ? 0 : LEGATUS_STATE === "normal" ? 9 : 14, limit: 30 },
+    orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote] };
 }
 /* The forms `/api/projects/decisions` answers: the seats' own and the tasks' waiting rounds. */
 function legatusDecisions(project: string | null) {
@@ -520,8 +522,8 @@ function legatusDecisions(project: string | null) {
   });
   return [...fromTasks, ...fromSeats].filter((row) => project === null || row.project === project).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
-const legatusSystem = { ramTotal: 64e9, ramAvailable: LEGATUS_STATE === "busy" ? 11e9 : 22e9, swapTotal: 8e9, swapUsed: 0,
-  loadAverage: LEGATUS_STATE === "busy" ? 13.6 : LEGATUS_STATE === "empty" ? 2.1 : 9.4, cpuCores: 16, capturedAt: new Date(now * 1000).toISOString() };
+const legatusSystem = { ramTotal: 64e9, ramAvailable: LEGATUS_STATE === "incident" ? 7.7e9 : LEGATUS_STATE === "busy" ? 11e9 : 22e9, swapTotal: 8e9, swapUsed: 0,
+  loadAverage: LEGATUS_STATE === "incident" ? 15 : LEGATUS_STATE === "busy" ? 13.6 : LEGATUS_STATE === "empty" ? 2.1 : 9.4, cpuCores: 16, capturedAt: new Date(now * 1000).toISOString() };
 
 // A lane parked before any attempt: the same record the engine and MCP read.
 if (params.get("scenario") === "hidden-lane") {

@@ -3,6 +3,7 @@ import { linkedContext, type LinkedContext } from "@/lib/links/linked";
 import { readPeers } from "@/lib/links/state";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { workerReading } from "@/lib/operator/workerLimitView";
 
 import { localLegatusProject } from "./legatusSeat";
 import { activeOrchestratorSeats, orchestratorSeatFor } from "./seats";
@@ -53,6 +54,8 @@ export interface LegatusScreenRead {
   seat: LegatusSeatView | null;
   /** A designation is under way. */
   pending: boolean;
+  /** The machine's workers against its default limit: what Legatus keeps loaded. Null when unread. */
+  workers: { running: number; limit: number } | null;
   orchestrators: LegatusOrchestratorCard[];
 }
 
@@ -63,6 +66,7 @@ export interface LegatusScreenSources {
   linked: () => LinkedContext;
   remoteSeats: (project: string) => ReturnType<typeof remoteAgents>;
   peerUrls: () => ReadonlyMap<string, string>;
+  machineWorkers: () => { running: number; limit: number } | null;
 }
 
 export const productionLegatusScreenSources: LegatusScreenSources = {
@@ -72,6 +76,10 @@ export const productionLegatusScreenSources: LegatusScreenSources = {
   linked: linkedContext,
   remoteSeats: (project) => remoteAgents(project).filter((row) => row.seat === 1),
   peerUrls: () => new Map(readPeers().peers.filter((peer) => peer.state !== "revoked").map((peer) => [peer.install, peer.url])),
+  machineWorkers: () => {
+    const reading = workerReading("");
+    return { running: reading.runningMachine, limit: reading.machine };
+  },
 };
 
 function seatView(seat: OrchestratorSeat): LegatusSeatView {
@@ -127,6 +135,12 @@ export function legatusScreenRead(
     project,
     seat: held?.active ? seatView(held.active) : null,
     pending: Boolean(held?.pending),
+    /* The machine's count is the owner's; a member reads only their projects' cards. */
+    workers: owner ? safely(sources.machineWorkers) : null,
     orchestrators: [...local, ...remote],
   };
+}
+
+function safely<T>(read: () => T | null): T | null {
+  try { return read(); } catch { return null; }
 }
