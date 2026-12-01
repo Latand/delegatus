@@ -1,3 +1,4 @@
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 import * as pipelineStore from "@/lib/pipelines/store";
 import * as admissionSources from "@/lib/monitor/seatTickAdmissionSources";
@@ -2165,7 +2166,7 @@ test("the one-time sweep includes old archives across projects and keeps per-sco
   expect(page.rules.some(row => row.id === unexplained && row.kind === "left")).toBe(true);
   const child = Bun.spawn([process.execPath, "--eval", `import { readPassAuthority } from ${JSON.stringify(path.join(import.meta.dir, "store.ts"))}; console.log(JSON.stringify(readPassAuthority(${JSON.stringify(p.id)})?.budgetSweepCandidates));`], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  assertStateChildSuccess(exit, error);
   expect(JSON.parse(output)).toEqual(p.budgetSweepCandidates);
   applyCuration(p, input({ [scope]: [active] }, { restore: [budget], merge: [{ into: active, from: [budget], rule: "Check ownership and the revision before writing shared state.", note: "Integrate both shared-write preconditions." }] }), at(100));
   applyCuration(p, input({ [foreign]: [unexplained] }, { restore: [unexplained] }), at(200));
@@ -2176,7 +2177,7 @@ test("the one-time sweep includes old archives across projects and keeps per-sco
   expect(readPass(p.id)?.budgetSweep).toEqual(expected);
   const restarted = Bun.spawn([process.execPath, "--eval", `import { claimPass, readPass } from ${JSON.stringify(path.join(import.meta.dir, "store.ts"))}; const next = claimPass({ project: ${JSON.stringify(PROJECT)}, repoDir: null, now: ${NOW + CURATION_INTERVAL_MS + 3000} }); console.log(JSON.stringify({ sweep: next?.budgetSweepCandidates ?? null, prior: readPass(${JSON.stringify(p.id)})?.budgetSweep }));`], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const [nextOutput, nextError, nextExit] = await Promise.all([new Response(restarted.stdout).text(), new Response(restarted.stderr).text(), restarted.exited]);
-  expect({ exit: nextExit, error: nextError }).toEqual({ exit: 0, error: "" });
+  assertStateChildSuccess(nextExit, nextError);
   expect(JSON.parse(nextOutput)).toEqual({ sweep: null, prior: expected });
 });
 
@@ -2207,7 +2208,7 @@ test("deep legacy decision ancestry survives lesson append and curator apply acr
     console.log(JSON.stringify(applyCuration(readPassAuthority(${JSON.stringify(p.id)}), ${JSON.stringify(edit)}, ${JSON.stringify(at(30))}).counts));
   `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  assertStateChildSuccess(exit, error);
   expect(JSON.parse(output)).toMatchObject({ calls: 1 });
   expect(row(survivor)).toMatchObject({ state: "active", curatedAt: at(30), acceptedDecisionIds: [id(0)] });
 }, 30_000);
@@ -2239,7 +2240,8 @@ test("a known replacement with 4097 forward edges can be ordered and merged afte
     console.log(patchPass(p.id, { state: "succeeded", endedAt: ${JSON.stringify(at(40))} }).state);
   `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect({ exit, error, state: output.trim() }).toEqual({ exit: 0, error: "", state: "succeeded" });
+  assertStateChildSuccess(exit, error);
+  expect(output.trim()).toBe("succeeded");
   expect(row(survivor)).toMatchObject({ state: "merged", mergedInto: original });
 }, 30_000);
 
@@ -2324,7 +2326,7 @@ test.each(["succeeded", "timed-out"] as const)("an older sweep retains its pair 
     console.log(JSON.stringify(claimPass({ project: ${JSON.stringify(PROJECT)}, repoDir: null, now: ${NOW + CURATION_INTERVAL_MS + 2000} })));`],
     { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const [out, diagnostic, status] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect(status, diagnostic).toBe(0);
+  assertStateChildSuccess(status, diagnostic);
   const retry: CuratorPass = JSON.parse(out);
   expect(retry.decisionRecoveryCopies).toEqual([copy]);
   applyCuration(retry, input({ [scope]: [original] }, { restore: [copy],
@@ -2395,7 +2397,7 @@ test("a completed legacy sweep recovers accepted archives and merges replacement
     console.log(JSON.stringify({ claimed: !!pass, recovery: !!pass?.decisionArchiveSweep }));`],
   { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  assertStateChildSuccess(exit, error);
   expect(JSON.parse(output)).toEqual({ claimed: true, recovery: false });
 });
 
@@ -2462,7 +2464,7 @@ test("a partial decision reconciliation retries the copy merges after the archiv
     });
     console.log(JSON.stringify({ skipped, rules }));`], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  assertStateChildSuccess(exit, error);
   expect(JSON.parse(output)).toEqual({ skipped: [], rules: initial });
 });
 
@@ -2514,7 +2516,7 @@ test("restoring protected guidance may exceed the bound once only protected rule
     console.log(JSON.stringify({ claim: claimPass(args), later: curationStatus(args.project, args.now + ${CURATION_INTERVAL_MS}).due }));`],
   { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  assertStateChildSuccess(exit, error);
   expect(JSON.parse(output)).toEqual({ claim: null, later: true });
   fixture(scope, { id: "r_new_sample" });
   expect(curationStatus(PROJECT, NOW + 1002)).toMatchObject({ due: true, urgent: true });
@@ -2529,7 +2531,7 @@ test("an archive-only machine requests recovery and an incomplete pass retries w
   expect(readPassAuthority(first.id)).toMatchObject({ state: "failed", failure: "budget-sweep-incomplete: 1 scopes" });
   const child = Bun.spawn([process.execPath, "--eval", `import { claimPass } from ${JSON.stringify(path.join(import.meta.dir, "store.ts"))}; console.log(JSON.stringify(claimPass({ project: ${JSON.stringify(PROJECT)}, repoDir: null, now: ${NOW + CURATION_INTERVAL_MS + 2000} })));`], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  assertStateChildSuccess(exit, error);
   expect(JSON.parse(output)).toBeNull();
   const next = pass(NOW + 2 * CURATION_INTERVAL_MS + 2000);
   expect(next.budgetSweepCandidates).toEqual({ [scope]: [archived] });

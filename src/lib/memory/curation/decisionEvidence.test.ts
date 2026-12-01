@@ -1,3 +1,4 @@
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -391,7 +392,7 @@ test.each(["same-call", "pass-undo", "version-restore"])("merge retains both aut
       console.log(JSON.stringify({ before, after, version, skipped: undo.skipped }));
     `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
     const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    expect({ exit, error }).toEqual({ exit: 0, error: "" });
+    assertStateChildSuccess(exit, error);
     expect(JSON.parse(output)).toMatchObject({ before: { rule: merged, state: "active" },
       after: { rule: merged, state: "archived", reason: "undone" },
       version: { id: `r_${versionHex}`, versionOf: target.id, rule: adopted }, skipped: [] });
@@ -417,7 +418,7 @@ test.each(["same-call", "pass-undo", "version-restore"])("merge retains both aut
       console.log(JSON.stringify({ kept: [...alwaysOn([stored])], view: scope.active.find(r => r.id === stored.id), audit: stored.revisedBy }));
     `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
     const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    expect({ exit, error }).toEqual({ exit: 0, error: "" });
+    assertStateChildSuccess(exit, error);
     expect(JSON.parse(output)).toMatchObject({ kept: [target.id], audit: { by: "operator", revertedTo: target.versions![0] },
       view: { rule: adopted, decisionAuthor: "typed", versions: [expect.objectContaining({ rule: merged, revisedBy: { by: "curator", at: at(mergeTime) } })] } });
   }
