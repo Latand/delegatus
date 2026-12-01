@@ -4,6 +4,33 @@ import { ROLE_MEMORY_BOUND, type RoleMemoryRule, type RuleLeftReason } from "./r
    curator to integrate their conditions. Emergency budget archives are reversible
    and use evidence, never curation status, to choose what leaves. */
 
+// These confirmed form decisions predate server-attributed decision sources.
+export const legacyAcceptedRules = ["r_49b5c14e3dac4629", "r_967b1c9920d22cca", "r_6414ea0bb6ed60b4"] as const;
+export const legacySeatCopies = ["r_8b209055ce36b451", "r_914b57ebb286c3ff", "r_af4c99a52b16921e"] as const;
+
+export function includesLegacyDecision(rule: RoleMemoryRule): boolean {
+  return legacyAcceptedRules.some(id => id === rule.id || rule.acceptedDecisionIds?.includes(id));
+}
+
+function acceptedAtSource(rule: RoleMemoryRule): boolean {
+  return (rule.source.origin === "decision" && rule.source.reviewId !== undefined) || legacyAcceptedRules.some(id => id === rule.id);
+}
+
+export function operatorAccepted(rule: RoleMemoryRule): boolean {
+  return acceptedAtSource(rule) || !!rule.acceptedDecisionIds?.length;
+}
+
+/** Keep the survivor's own author. Each retained id points to the original
+ * row, which keeps the evidence even after subsequent merges. */
+export function mergedDecisionProvenance(into: RoleMemoryRule, from: readonly RoleMemoryRule[]): Pick<RoleMemoryRule, "acceptedDecisionIds"> {
+  const ids = new Set(into.acceptedDecisionIds);
+  for (const row of from) {
+    if (acceptedAtSource(row)) ids.add(row.id);
+    for (const id of row.acceptedDecisionIds ?? []) ids.add(id);
+  }
+  return ids.size ? { acceptedDecisionIds: [...ids] } : {};
+}
+
 export function codePoints(text: string): number {
   return [...text].length;
 }
@@ -75,7 +102,7 @@ export function retainRules(rules: readonly RoleMemoryRule[], at: string, protec
   const evidence = policy?.evidence(active);
   const newest = active.reduce((latest, rule) => rule.createdAt > latest.createdAt
     || rule.createdAt === latest.createdAt && rule.id > latest.id ? rule : latest, active[0]);
-  const candidates = active.filter(rule => rule.id !== newest?.id && !protectedIds.has(rule.id) && !rule.keptByOperatorAt && !pendingCorrection(rule)).sort((a, b) => {
+  const candidates = active.filter(rule => rule.id !== newest?.id && !protectedIds.has(rule.id) && !rule.keptByOperatorAt && !operatorAccepted(rule) && !pendingCorrection(rule)).sort((a, b) => {
     const left = evidence?.get(a.id), right = evidence?.get(b.id);
     return (left?.tasks ?? 0) - (right?.tasks ?? 0)
       || (left?.applied ?? 0) - (right?.applied ?? 0)
@@ -100,9 +127,9 @@ export function appendRule(active: readonly RoleMemoryRule[], incoming: RoleMemo
   if (duplicate) {
     changed.push({ ...incoming, state: "merged", reason: "duplicate", mergedInto: duplicate.id, mergedAt: at, changedAt: at });
     merged.push({ from: incoming.id, into: duplicate.id });
-    if (incoming.operatorCorrection || (!duplicate.curatedAt && !duplicate.keptByOperatorAt)) {
+    if (operatorAccepted(incoming) || incoming.operatorCorrection || (!duplicate.curatedAt && !duplicate.keptByOperatorAt)) {
       next.splice(next.indexOf(duplicate), 1);
-      const refreshed = { ...duplicate, changedAt: at, ...(incoming.operatorCorrection ? { operatorCorrection: true as const } : {}) };
+      const refreshed = { ...duplicate, ...mergedDecisionProvenance(duplicate, [incoming]), changedAt: at, ...(incoming.operatorCorrection ? { operatorCorrection: true as const } : {}) };
       next.push(refreshed);
       changed.push(refreshed);
     }

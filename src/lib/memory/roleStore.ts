@@ -14,7 +14,7 @@ import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { effectiveCurationSetting, readSeatTickSettings, seatTickSettingsPath } from "@/lib/monitor/seatTickSettings";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 
-import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
+import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, operatorAccepted, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
@@ -203,15 +203,16 @@ export function joinMovedScopes(now = new Date().toISOString(), scopeKeys: () =>
         if (!earlier) { joined.push(rule); continue; }
         // A duplicate carries the strongest retention decision across a rename,
         // and an unreviewed correction on either side stays unreviewed.
+        const provenance = mergedDecisionProvenance(earlier, [rule]);
         const lineage = [...new Set([...(earlier.mergedFrom ?? []), rule.id])];
         if (rule.curatedAt || rule.keptByOperatorAt || rule.operatorCorrection) {
-          const kept = { ...earlier, mergedFrom: lineage, ...(rule.operatorCorrection ? { operatorCorrection: true as const } : {}), curatedAt: rule.curatedAt ?? earlier.curatedAt, keptByOperatorAt: rule.keptByOperatorAt ?? earlier.keptByOperatorAt,
+          const kept = { ...earlier, ...provenance, mergedFrom: lineage, ...(rule.operatorCorrection ? { operatorCorrection: true as const } : {}), curatedAt: rule.curatedAt ?? earlier.curatedAt, keptByOperatorAt: rule.keptByOperatorAt ?? earlier.keptByOperatorAt,
             ...(pendingCorrection(rule) || pendingCorrection(earlier) ? { changedAt: now } : {}) };
           joined.splice(joined.indexOf(earlier), 1);
           joined.push(kept);
           tx.put(kept);
         } else {
-          const kept = { ...earlier, mergedFrom: lineage };
+          const kept = { ...earlier, ...provenance, mergedFrom: lineage };
           joined[joined.indexOf(earlier)] = kept;
           tx.put(kept);
         }
@@ -638,6 +639,7 @@ function view(row: RoleMemoryRule, now: number, byId: ReadonlyMap<string, RoleMe
   });
   return {
     id: row.id, rule: row.rule, why: row.why, state: row.state, hints: row.hints, tasks,
+    ...(operatorAccepted(row) ? { operatorAccepted: true } : {}),
     ...(row.operatorCorrection ? { operatorCorrection: true as const } : {}),
     ...(row.reason ? { reason: row.reason } : {}), ...(row.mergedInto ? { mergedInto: row.mergedInto } : {}),
     roleId: row.source.roleId, fixRound: row.source.fixRound, stageId: row.source.origin === "seat" ? "seat" : row.source.origin === "operator" ? "operator" : row.source.origin === "import" ? "import" : row.source.origin === "conversation" ? "conversation" : row.source.origin === "decision" ? "decision" : row.source.stageId,

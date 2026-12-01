@@ -7,7 +7,7 @@ import { canonicalScope, roleMemoryCollection } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
 import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
 import { yieldToRuntime } from "@/lib/cooperative";
-import { scopeChars } from "./roleConsolidate";
+import { legacyAcceptedRules, scopeChars } from "./roleConsolidate";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { historyEntries, historyEntryIdentity, historyEntryKey, historyUndoKey, scopeWithEntries, type StoredHistoryEntry, type StoredHistoryUndo } from "./roleHistoryRows";
 
@@ -260,7 +260,7 @@ export function projectViewUnaffectedByChanges(project: string, from: number | u
     `).all(from, through);
     if (changed.length > 256 || through > from && !changed.length) return false;
     const sweepComplete = db.query<{ completed: string | null }, []>(`
-      SELECT json_extract(value_json, '$.budgetSweepCompletedAt') AS completed
+      SELECT json_extract(value_json, '$.decisionArchiveSweepCompletedAt') AS completed
       FROM state_rows WHERE collection='role_memory_curation' AND row_key='machine'
     `).get()?.completed;
     for (const row of changed) {
@@ -354,17 +354,22 @@ function revisionToken(rowKeys: readonly string[], slot: "__llvRoleViewReader" |
 
 /** Cold, one-time recovery inventory. Read only archive identities, never texts
  * or request histories. Versions and explicit operator removals stay excluded. */
-export function budgetArchiveCandidates(limit?: number): { id: string; scope: string }[] {
+export function budgetArchiveCandidates(limit?: number, decisionsOnly = false): { id: string; scope: string }[] {
   if (!roleMemoryCollection()) return [];
-  return reader("__llvCurationVersionReader").query<{ id: string; scope: string }, [number]>(`
+  return reader("__llvCurationVersionReader").query<{ id: string; scope: string }, [number, string, number]>(`
     SELECT json_extract(value_json, '$.id') AS id, json_extract(value_json, '$.scope') AS scope
     FROM state_rows WHERE collection = 'role_memory' AND row_key > 'r:' AND row_key < 'r;'
       AND json_extract(value_json, '$.state') = 'archived'
       AND json_extract(value_json, '$.versionOf') IS NULL
-      AND (json_extract(value_json, '$.reason') = 'budget'
-        OR COALESCE(trim(json_extract(value_json, '$.reason')), '') = '')
+      AND ((? = 0 AND (json_extract(value_json, '$.reason') = 'budget'
+            OR COALESCE(trim(json_extract(value_json, '$.reason')), '') = ''))
+        OR (json_extract(value_json, '$.reason') IN ('budget', 'task-specific')
+          AND ((json_extract(value_json, '$.source.origin') = 'decision' AND json_extract(value_json, '$.source.reviewId') IS NOT NULL)
+            OR json_extract(value_json, '$.keptByOperatorAt') IS NOT NULL
+            OR json_array_length(value_json, '$.acceptedDecisionIds') > 0
+            OR json_extract(value_json, '$.id') IN (SELECT value FROM json_each(?)))))
     ORDER BY row_key LIMIT ?
-  `).all(limit ?? -1).map(row => ({ ...row, scope: canonicalScope(row.scope) }));
+  `).all(Number(decisionsOnly), JSON.stringify(legacyAcceptedRules), limit ?? -1).map(row => ({ ...row, scope: canonicalScope(row.scope) }));
 }
 
 /** A foreign recovery scope needs an accurate inventory without loading its project. */

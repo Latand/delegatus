@@ -15,6 +15,7 @@ import { ROLE_MEMORY_BOUND, type RoleMemoryScopeRow, CURATION_NEW_LESSONS, type 
 
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
 import { roleMemoryEnabled } from "../settings";
+import { includesLegacyDecision, legacyAcceptedRules, legacySeatCopies } from "../roleConsolidate";
 import { activeLegatusProject, evidenceScopes, LEGATUS_SCOPE, selectDecisionEvidence, type DecisionEvidenceRef } from "./decisionEvidence";
 
 export interface CuratorPass extends CuratorPassView {
@@ -37,6 +38,8 @@ export interface CuratorPass extends CuratorPassView {
   decisionEvidence?: DecisionEvidenceRef[];
   decisionEvidenceHasMore?: boolean;
   decisionReadIds?: string[];
+  decisionArchiveSweep?: true;
+  decisionRecoveryCopies?: string[];
   budgetSweepCandidates?: Record<string, string[]>;
   budgetSweep?: { scope: string; candidates: number; restored: number; integrated: number; remaining: number }[];
 }
@@ -83,7 +86,12 @@ export function validCurationOperation(value: unknown): value is CurationOperati
     && !!row.counts && countFields.every(field => integer(row.counts[field])) && row.counts.calls === 1
     && !!row.maintenance && [row.maintenance.counts, row.maintenance.knownValues, row.maintenance.cleanup].every(value => value === "pending" || value === "complete");
 }
-type Row = CurationOperation | CuratorPass | ProjectRow | NoAccountWarning | { kind: "machine"; current: string | null; decisionsThrough?: string; decisionReviewedIds?: string[]; decisionsScannedAt?: string; budgetSweepAttemptedAt?: string; budgetSweepEndedAt?: string; budgetSweepCompletedAt?: string } | { kind: "conversation"; conversationId: string; pass: string };
+type Row = CurationOperation | CuratorPass | ProjectRow | NoAccountWarning | { kind: "machine"; current: string | null; decisionsThrough?: string; decisionReviewedIds?: string[]; decisionsScannedAt?: string; budgetSweepAttemptedAt?: string; budgetSweepEndedAt?: string; budgetSweepCompletedAt?: string; decisionArchiveSweepCompletedAt?: string } | { kind: "conversation"; conversationId: string; pass: string };
+function archiveSweepMode(machine: Row | null | undefined) {
+  if (machine?.kind !== "machine" || !machine.budgetSweepCompletedAt) return "all";
+  return machine.decisionArchiveSweepCompletedAt ? "complete" : "decisions";
+}
+
 const key = (row: Row) => row.kind === "operation" ? `o:${row.id}` : row.kind === "pass" ? `r:${row.id}` : row.kind === "project" ? `p:${row.project}` : row.kind === "no-account-warning" ? `w:${row.project}` : row.kind === "machine" ? "machine" : `c:${row.conversationId}`;
 const seed = { collection: "role_memory_curation", schemaVersion: 1, migrationId: "role-memory-curation-v1", key, loadRecords: (): Row[] => [] };
 const cache = new Map<string, SqliteStateCollection<Row>>();
@@ -424,13 +432,14 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   fence?.value("machine", () => curationCollection()?.get("machine") ?? null, machine ?? null);
   // Sweep eligibility is machine-wide and has a separate, scalar memo.
   // Its global revision must not invalidate this project's history summary.
+  const sweepMode = archiveSweepMode(machine);
   const sweepStamp = `${databaseIdentity()}:${collection?.revision()}:${curationRevision()}`;
   if (shared.__llvCurationSweep?.stamp !== sweepStamp) shared.__llvCurationSweep = {
-    stamp: sweepStamp, pending: !(machine?.kind === "machine" && machine.budgetSweepCompletedAt) && budgetArchiveCandidates(1).length > 0,
+    stamp: sweepStamp, pending: sweepMode !== "complete" && budgetArchiveCandidates(1, sweepMode === "decisions").length > 0,
   };
   const sweepPending = shared.__llvCurationSweep.pending;
-  if (!(machine?.kind === "machine" && machine.budgetSweepCompletedAt)) {
-    fence?.value("sweep-pending", () => budgetArchiveCandidates(1).length > 0, sweepPending);
+  if (sweepMode !== "complete") {
+    fence?.value("sweep-pending", () => budgetArchiveCandidates(1, sweepMode === "decisions").length > 0, sweepPending);
   }
   const sweepAnchor = machine?.kind === "machine" ? [machine.budgetSweepAttemptedAt, machine.budgetSweepEndedAt].filter((at): at is string => !!at).sort().at(-1) : undefined;
   const sweepDue = sweepPending && !(sweepAnchor && now < Date.parse(sweepAnchor) + setting.intervalMs);
@@ -607,10 +616,23 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
     : withViewerOperation("memory.curation-admission", () => selectDecisionEvidence(after, claimedAt,
       machine?.kind === "machine" ? machine.decisionReviewedIds ?? [] : []));
   const decisionEvidence = decisionSelection?.refs;
-  const sweepRevision = roleMemoryCollection()?.revision();
-  const sweepCandidates: Record<string, string[]> | undefined = !input.importOnly && !(machine?.kind === "machine" && machine.budgetSweepCompletedAt) ? {} : undefined;
-  if (sweepCandidates) for (const { id, scope } of budgetArchiveCandidates()) (sweepCandidates[scope] ??= []).push(id);
-  const scopes = [...new Set([...passScopes(project), ...Object.keys(sweepCandidates ?? {}), ...(importBatch ? importBatchScopes(importBatch) : []),
+  const memory = roleMemoryCollection();
+  const sweepRevision = memory?.revision();
+  const sweepMode = archiveSweepMode(machine);
+  const sweepCandidates: Record<string, string[]> | undefined = !input.importOnly && sweepMode !== "complete" ? {} : undefined;
+  if (sweepCandidates) for (const { id, scope } of budgetArchiveCandidates(undefined, sweepMode === "decisions")) (sweepCandidates[scope] ??= []).push(id);
+  // The older form has known replacement rows. Let the curator compare their
+  // actual conditions across scopes and merge each into the matching guidance.
+  const originals = sweepCandidates ? legacyAcceptedRules.flatMap(id => {
+    const row = memory?.get(`r:${id}`);
+    return row?.kind === "rule" && (row.state !== "archived" || row.reason === "budget" || row.reason === "task-specific") ? [row] : [];
+  }) : [];
+  const decisionCopies = originals.length === legacyAcceptedRules.length ? legacySeatCopies.flatMap(id => {
+    const row = memory?.get(`r:${id}`);
+    return row?.kind === "rule" && row.state === "active" && !includesLegacyDecision(row) ? [row] : [];
+  }) : [];
+  const recoveryScopes = decisionCopies.length ? [...originals, ...decisionCopies].map(row => canonicalScope(row.scope)) : [];
+  const scopes = [...new Set([...passScopes(project), ...Object.keys(sweepCandidates ?? {}), ...recoveryScopes, ...(importBatch ? importBatchScopes(importBatch) : []),
     ...(decisionEvidence?.length ? [LEGATUS_SCOPE, ...evidenceScopes(decisionEvidence)] : [])])];
   const claimRevisions: Record<string, number> = Object.fromEntries(scopes.map(scope => [scope, 0]));
   for (const row of curationScopes(project)) {
@@ -620,7 +642,7 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
   return curationCollection(true)!.boundedPatch(12, tx => {
     const machine = tx.get("machine");
     if (machine?.kind === "machine" && machine.current) { const pass = tx.get(`r:${machine.current}`); if (pass?.kind === "pass" && passIsLive(pass)) return null; }
-    if (sweepCandidates && (machine?.kind === "machine" && machine.budgetSweepCompletedAt
+    if (sweepCandidates && (archiveSweepMode(machine) !== sweepMode
       || roleMemoryCollection()?.revision() !== sweepRevision)) return null;
     const stored = tx.get(`p:${project}`);
     const held = combineProjectRows(project, [...(prior ? [prior] : []), ...(stored?.kind === "project" ? [stored] : [])]);
@@ -636,7 +658,8 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
       ...(importBatch ? { importBatch } : {}),
       ...(decisionEvidence ? { decisionEvidence } : {}),
       ...(decisionSelection ? { decisionEvidenceHasMore: decisionSelection.hasMore } : {}),
-      ...(sweepCandidates ? { budgetSweepCandidates: sweepCandidates } : {}),
+      ...(sweepCandidates ? { budgetSweepCandidates: sweepCandidates, decisionArchiveSweep: true } : {}),
+      ...(decisionCopies.length ? { decisionRecoveryCopies: decisionCopies.map(row => row.id) } : {}),
       counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } };
     tx.put(pass); tx.put({ ...(machine?.kind === "machine" ? machine : {}), kind: "machine", current: id,
       ...(decisionSelection && decisionsThrough === undefined ? { decisionsThrough: firstWindow } : {}),
@@ -667,7 +690,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
     const held = tx.get(`r:${id}`); if (held?.kind !== "pass") return null;
     if (!passIsLive(held) && patch.state && ["claimed", "launching", "running"].includes(patch.state)) return held;
     const next = { ...held, ...patch, id, kind: "pass" as const, project: held.project, scopes: held.scopes, admittedHost: held.admittedHost ?? patch.admittedHost, launchBody: held.launchBody ?? patch.launchBody };
-    if (next.state === "succeeded" && held.budgetSweepCandidates) {
+    if (patch.state === "succeeded" && held.budgetSweepCandidates) {
       const missing = Object.entries(held.budgetSweepCandidates).filter(([scope, ids]) => {
         const row = roleRowWithHistory(`s:${canonicalScope(scope)}`);
         return ids.some(candidate => {
@@ -676,6 +699,12 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
             && row.history.some(change => change.pass === id && !change.revertedAt && change.restored?.includes(candidate)));
         });
       });
+      const remainingCopies = held.decisionRecoveryCopies?.filter(copy => {
+        const row = roleMemoryCollection()?.get(`r:${copy}`);
+        return row?.kind !== "rule" || row.state === "active" && !includesLegacyDecision(row)
+          || row.state === "archived" && row.reason !== "deleted";
+      });
+      if (remainingCopies?.length) { next.state = "failed"; next.failure = `decision-copy-merge-incomplete: ${remainingCopies.length} copies`; }
       if (missing.length) { next.state = "failed"; next.failure = `budget-sweep-incomplete: ${missing.length} scopes`; }
     }
     if (!passIsLive(next)) Object.assign(next, sweepCounts(next));
@@ -701,6 +730,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
           : next.state === "succeeded" && reviewed.size
             ? { decisionReviewedIds: [...new Set([...(machine.decisionReviewedIds ?? []), ...reviewed])] } : {}),
         ...(held.budgetSweepCandidates ? { budgetSweepEndedAt: next.endedAt ?? held.claimedAt } : {}),
+        ...(next.state === "succeeded" && held.decisionArchiveSweep ? { decisionArchiveSweepCompletedAt: next.endedAt ?? held.claimedAt } : {}),
         ...(next.state === "succeeded" && held.budgetSweepCandidates ? { budgetSweepCompletedAt: next.endedAt ?? held.claimedAt } : {}) });
       const projectKey = canonicalProject(held.project), stored = tx.get(`p:${projectKey}`);
       const project = combineProjectRows(projectKey, [...projectRowsBefore, ...(stored?.kind === "project" ? [stored] : [])]);

@@ -152,7 +152,7 @@ test("curation ranks operator answers, attributes literal quotes, runs privacy h
   expect(later.decisionEvidence).toEqual([]);
 });
 
-test("Legatus rewrites keep version authorship and curator moves preserve current wording provenance", () => {
+test("Legatus rewrites keep version authorship and the curator cannot relocate the accepted decision", () => {
   lesson();
   const round = form(30);
   answer(round, 0, words, 1);
@@ -194,7 +194,8 @@ test("Legatus rewrites keep version authorship and curator moves preserve curren
     order(destination, ref.id)[0]!,
   ],
     move: [{ id: ref.id, to: destination, note: "Keep the decision at its source project." }] };
-  applyCuration(pass, moveInput, at(6));
+  expect(() => applyCuration(pass, moveInput, at(6))).toThrow("keep the operator decision active");
+  expect(activeRule(ref.id).scope).toBe(LEGATUS_SCOPE);
   expect(activeRule(ref.id).revisedBy).toMatchObject({ by: "agent" });
   expect(alwaysOn([activeRule(ref.id)])).not.toContain(ref.id);
 });
@@ -211,7 +212,7 @@ test("a failed first curator pass retries from the original decision scan bounda
   expect(retry.decisionEvidence?.map(ref => "reviewId" in ref && ref.reviewId)).toEqual([round.id]);
 });
 
-test("a changed split child credits the curator while the original keeps typed priority", () => {
+test("a curator cannot split, rewrite or archive an adopted form decision", () => {
   startSeat();
   const round = form(310);
   answer(round, 0, words, 1);
@@ -221,18 +222,20 @@ test("a changed split child credits the curator while the original keeps typed p
     { evidence: ref.id, quote: words, to: LEGATUS_SCOPE, rule, why, note: why },
   ] }, at(3));
   const replacement = "Check the latest form answer before retaining an earlier preference.";
-  const result = applyCuration(pass, {
-    scopes: order(LEGATUS_SCOPE, `split:${ref.id}:1`),
-    split: [{ id: ref.id, note: why, parts: [{ to: LEGATUS_SCOPE, rule }, { to: LEGATUS_SCOPE, rule: replacement }] }],
-  }, at(4));
-  const original = activeRule(ref.id);
-  const child = activeRule(result.placeholders[`split:${ref.id}:1`]!);
-  expect(original).toMatchObject({ rule, source: { author: "typed", reviewId: round.id } });
-  expect(child).toMatchObject({ rule: replacement, wordingRevision: { by: "curator" }, splitFrom: ref.id });
-  expect([...alwaysOn([child, original])]).toEqual([original.id]);
-  const view = projectView(formProject).scopes.find(scope => scope.scope === LEGATUS_SCOPE)?.active.find(row => row.id === child.id);
-  expect(view).toMatchObject({ revisedBy: { by: "curator" } });
-  expect(view).not.toHaveProperty("decisionAuthor");
+  const edits: CurationApply[] = [
+    { scopes: order(LEGATUS_SCOPE, `split:${ref.id}:1`), split: [{ id: ref.id, note: why, parts: [{ to: LEGATUS_SCOPE, rule }, { to: LEGATUS_SCOPE, rule: replacement }] }] },
+    { scopes: order(LEGATUS_SCOPE), rewrite: [{ id: ref.id, rule: replacement, note: why }] },
+    ...(["task-specific", "budget", "stale"] as const).map(reason => ({
+      scopes: order(LEGATUS_SCOPE), archive: [{ id: ref.id, reason, note: why }],
+    })),
+    { scopes: order(LEGATUS_SCOPE), problem: [{ id: ref.id, statement: replacement, evidence: why, note: why }] },
+  ];
+  const revision = roleMemoryCollection()!.revision();
+  for (const edit of edits) {
+    expect(() => applyCuration(pass, edit, at(4))).toThrow("keep the operator decision active");
+    expect(roleMemoryCollection()!.revision()).toBe(revision);
+  }
+  expect(activeRule(ref.id)).toMatchObject({ rule, state: "active", source: { author: "typed", reviewId: round.id } });
 });
 
 test("adoption and merge in one apply save final wording, provenance and the merged source", () => {
@@ -256,7 +259,7 @@ test("adoption and merge in one apply save final wording, provenance and the mer
     merge: [{ into: newer!.id, from: [older!.id], rule: merged, note: why }],
   }, at(5));
   const target = activeRule(newer!.id);
-  expect(target).toMatchObject({ state: "active", rule: merged, mergedFrom: [older!.id], wordingRevision: { by: "curator" } });
+  expect(target).toMatchObject({ state: "active", rule: merged, mergedFrom: [older!.id], acceptedDecisionIds: [older!.id], wordingRevision: { by: "curator" } });
   expect(activeRule(older!.id)).toMatchObject({ state: "merged", mergedInto: newer!.id });
   expect(activeRule(target.versions![0]!)).toMatchObject({ rule: adopted, source: { author: "typed" }, versionOf: target.id });
   expect(alwaysOn([target])).not.toContain(target.id);
