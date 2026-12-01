@@ -199,6 +199,37 @@ test.each([projectScope(formProject), LEGATUS_SCOPE])("only the operator can ame
   expect(view).not.toHaveProperty("decisionAuthor");
 });
 
+test("amending a reviewed form keeps its correction off the agenda until another correction arrives", async () => {
+  chooseSource("active");
+  const scope = projectScope(formProject);
+  const seat = { project: formProject, conversationId: "fixture-seat" };
+  const correction = leaveLessonForSeat(seat, { correction: true, lesson: {
+    scope: "project", rule: "Compare the saved preferences before opening another review.", why,
+  } }, at()).left[0]!;
+  const round = form(315);
+  answer(round, 0, words, 1);
+  const pass = claimPass({ project: formProject, now: START + 2, repoDir: null })!;
+  const ref = pass.decisionEvidence![0]!;
+  applyCuration(pass, { scopes: [{ scope, revision: order(scope)[0]!.revision, order: [ref.id] }],
+    adoptDecision: [{ evidence: ref.id, quote: words, to: scope, rule, why, note: why }],
+    merge: [{ into: ref.id, from: [correction.id], rule, note: why }] }, at(3));
+  patchPass(pass.id, { state: "succeeded", endedAt: at(4) });
+  const operator = { project: formProject, conversationId: "fixture-operator" };
+  const rewrite = { id: ref.id, rule: "Confirm the current preference before opening another review.", why };
+  leaveLessonForOperator(operator, { rewrite }, at(5));
+  expect(activeRule(ref.id)).toMatchObject({ operatorCorrection: true, rule: rewrite.rule });
+  expect(curationStatus(formProject, START + 6).newLessons).toBe(0);
+  const next = claimPass({ project: formProject, now: START + CURATION_INTERVAL_MS + 10, repoDir: null })!;
+  const agenda = async () => (await readCuration(next)).scopes.find(s => s.scope === scope)?.corrections;
+  expect(await agenda()).toBe(0);
+
+  // A fresh correction of the same wording merges into the existing decision.
+  const duplicate = leaveLessonForSeat(seat, { correction: true, lesson: { scope: "project", rule: rewrite.rule, why } }, at(CURATION_INTERVAL_MS + 20));
+  expect(duplicate.left[0]?.mergedInto).toBe(ref.id);
+  leaveLessonForOperator(operator, { rewrite: { ...rewrite, rule } }, at(CURATION_INTERVAL_MS + 30));
+  expect(await agenda()).toBe(1);
+});
+
 test("the form project can amend inherited Legatus guidance while its source remains merged", () => {
   const ordinary = lesson();
   chooseSource("active");

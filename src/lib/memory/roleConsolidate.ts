@@ -120,7 +120,7 @@ export function leavingOrder(rules: readonly RoleMemoryRule[]): RoleMemoryRule[]
 /** A correction changed after its last curation still waits for the curator,
     so the budget cannot archive it before that review. */
 export function pendingCorrection(rule: RoleMemoryRule): boolean {
-  return !!rule.operatorCorrection && (!rule.curatedAt || rule.changedAt > rule.curatedAt);
+  return !!rule.operatorCorrection && (!rule.curatedAt || (rule.correctionAt ?? rule.changedAt) > rule.curatedAt);
 }
 
 export interface RetentionPolicy {
@@ -166,7 +166,7 @@ export function appendRule(active: readonly RoleMemoryRule[], incoming: RoleMemo
     merged.push({ from: incoming.id, into: duplicate.id });
     if (operatorAccepted(incoming) || incoming.operatorCorrection || (!duplicate.curatedAt && !duplicate.keptByOperatorAt)) {
       next.splice(next.indexOf(duplicate), 1);
-      const refreshed = { ...duplicate, ...mergedDecisionProvenance(duplicate, [incoming]), changedAt: at, ...(incoming.operatorCorrection ? { operatorCorrection: true as const } : {}) };
+      const refreshed = { ...duplicate, ...mergedDecisionProvenance(duplicate, [incoming]), changedAt: at, ...(incoming.operatorCorrection ? { operatorCorrection: true as const, correctionAt: at } : {}) };
       next.push(refreshed);
       changed.push(refreshed);
     }

@@ -132,6 +132,8 @@ export interface RoleMemoryRule {
   decisionAncestrySize?: number;
   /** This rule includes a lesson prompted by an operator correction. */
   operatorCorrection?: true;
+  /** Latest correction requiring review. Older rows used changedAt. */
+  correctionAt?: string;
   kind: "rule";
   id: string;
   scope: string;

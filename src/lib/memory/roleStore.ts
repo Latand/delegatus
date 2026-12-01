@@ -207,7 +207,7 @@ export function joinMovedScopes(now = new Date().toISOString(), scopeKeys: () =>
         const lineage = [...new Set([...(earlier.mergedFrom ?? []), rule.id])];
         if (rule.curatedAt || rule.keptByOperatorAt || rule.operatorCorrection) {
           const kept = { ...earlier, ...provenance, mergedFrom: lineage, ...(rule.operatorCorrection ? { operatorCorrection: true as const } : {}), curatedAt: rule.curatedAt ?? earlier.curatedAt, keptByOperatorAt: rule.keptByOperatorAt ?? earlier.keptByOperatorAt,
-            ...(pendingCorrection(rule) || pendingCorrection(earlier) ? { changedAt: now } : {}) };
+            ...(pendingCorrection(rule) || pendingCorrection(earlier) ? { changedAt: now, correctionAt: now } : {}) };
           joined.splice(joined.indexOf(earlier), 1);
           joined.push(kept);
           tx.put(kept);
@@ -333,6 +333,7 @@ export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text
     ? text.wordingRevision ?? (text.revisedBy?.by === "agent" ? text.revisedBy : undefined)
     : revisedBy;
   const updated = { ...current, rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
+    ...(current.operatorCorrection ? { correctionAt: current.correctionAt ?? current.changedAt } : {}),
     revisedBy, wordingRevision, versions: [...(current.versions ?? []), version] };
   tx.put(updated);
   return { updated, version };
@@ -466,7 +467,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       const incoming: RoleMemoryRule = {
         kind: "rule", id: newRuleId(tx), scope, rule: lesson.rule, why: lesson.why,
         state: "active", hints, source: { ...input.source, project }, createdAt: now, changedAt: now,
-        ...(input.correction ? { operatorCorrection: true as const } : {}),
+        ...(input.correction ? { operatorCorrection: true as const, correctionAt: now } : {}),
       };
       const outcome = appendWithPolicy(active, incoming, now, ROLE_MEMORY_BOUND, policyFor(scope));
       for (const changed of outcome.changed) tx.put(changed);
