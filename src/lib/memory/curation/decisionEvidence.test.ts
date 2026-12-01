@@ -153,20 +153,19 @@ test("curation ranks operator answers, attributes literal quotes, runs privacy h
   expect(later.decisionEvidence).toEqual([]);
 });
 
-test("only the operator can amend adopted guidance through the lesson writer", () => {
+test.each([projectScope(formProject), LEGATUS_SCOPE])("only the operator can amend adopted guidance in %s", scope => {
   lesson();
   chooseSource("active");
   const round = form(30);
   answer(round, 0, words, 1);
   const pass = claimPass({ project: serviceProject, now: START + 2, repoDir: null })!;
   const ref = pass.decisionEvidence![0]!;
-  const scope = projectScope(formProject);
   applyCuration(pass, { scopes: order(scope, `decision:${ref.id}`), adoptDecision: [
     { evidence: ref.id, quote: words, to: scope, rule, why, note: why },
   ] }, at(3));
   const revision = roleMemoryCollection()!.revision();
   const amendment = { rewrite: { id: ref.id, rule: "Check the current review surface before applying the saved preference.", why } };
-  expect(() => leaveLessonForSeat({ project: formProject, conversationId: conversation },
+  expect(() => leaveLessonForSeat({ project: formProject, roleId: "legatus", conversationId: conversation },
     amendment, at(4))).toThrow("only the operator can amend");
   expect(activeRule(ref.id)).toMatchObject({ state: "active", rule, changedAt: at(3) });
   expect(alwaysOn([activeRule(ref.id)])).toContain(ref.id);
@@ -175,9 +174,12 @@ test("only the operator can amend adopted guidance through the lesson writer", (
   const stage = { project: formProject, roleId: "builder", fixRound: false, pipelineId: "sample", stageId: "build", attempt: 1, conversationId: "fixture-stage" };
   recordLessonRequest({ ...stage, at: at(4) });
   const beforeStage = roleMemoryCollection()!.revision();
-  expect(() => leaveLessons({ source: stage, request: stage, ...amendment, lessons: [], none: null, now: at(4) })).toThrow("only the operator can amend");
+  expect(() => leaveLessons({ source: stage, request: stage, ...amendment, lessons: [], none: null, now: at(4) })).toThrow(scope === LEGATUS_SCOPE ? "active readable rule" : "only the operator can amend");
   expect(roleMemoryCollection()!.revision()).toBe(beforeStage);
 
+  expect(() => leaveLessonForOperator({ project: "unrelated-project", conversationId: "fixture-operator" }, amendment, at(5)))
+    .toThrow("active readable rule");
+  expect(roleMemoryCollection()!.revision()).toBe(beforeStage);
   leaveLessonForOperator({ project: formProject, conversationId: "fixture-operator" }, amendment, at(5));
   const current = activeRule(ref.id);
   expect(current).toMatchObject({ rule: amendment.rewrite.rule, source: { author: "typed" }, wordingRevision: { by: "operator" } });

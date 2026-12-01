@@ -376,7 +376,10 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
   const lessonScope = (lesson: LessonInput) => lesson.scope === "machine" ? MACHINE_SCOPE
     : lesson.scope === "project" ? projectScope(project)
     : roleScope(project, lesson.role ?? input.source.roleId!);
-  const basePolicy = retentionPolicy(project, input.rewrite ? readableScopes(project, input.source.roleId) : input.lessons.map(lessonScope));
+  const rewriteScopes = readableScopes(project, input.source.roleId);
+  const legatusScope = crossProjectRoleScope("legatus");
+  const policyScopes = input.source.origin === "operator" ? [...rewriteScopes, legatusScope] : rewriteScopes;
+  const basePolicy = retentionPolicy(project, input.rewrite ? policyScopes : input.lessons.map(lessonScope));
   const result = roleMemoryCollection(true)!.boundedPatch(4096, (tx) => {
     const requested = input.request ? tx.get(requestKey(input.request.pipelineId, input.request.stageId, input.request.attempt)) : null;
     const request = requested?.kind === "request" ? requested : null;
@@ -404,11 +407,14 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       const target = readRuleForWrite(tx, input.rewrite.id);
       const scope = target?.kind === "rule" ? canonicalScope(target.scope) : "";
       const held = tx.get(`s:${scope}`);
+      const operatorForm = input.source.origin === "operator" && scope === legatusScope
+        && target?.source.origin === "decision" && target.source.reviewId !== undefined
+        && canonicalProject(target.source.project) === project;
       if (target?.kind !== "rule" || target.versionOf || target.state !== "active" || held?.kind !== "scope"
-        || !held.active.includes(target.id) || !readableScopes(project, input.source.roleId).includes(scope)) {
+        || !held.active.includes(target.id) || (!rewriteScopes.includes(scope) && !operatorForm)) {
         // Suggestions use the very same active-scope authority as the write.
         // A miss never resolves implicitly or consumes the lesson request.
-        const candidates = readableScopes(project, input.source.roleId).flatMap(scope => {
+        const candidates = rewriteScopes.flatMap(scope => {
           const held = tx.get(`s:${scope}`);
           return held?.kind === "scope" ? held.active.flatMap(id => {
             const row = tx.get(`r:${id}`);
