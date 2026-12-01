@@ -1,7 +1,13 @@
 import type { HoldReason, ProfileLanguage } from "./contract";
+import { createHash } from "node:crypto";
+import type { RoleMemoryRule } from "../roleTypes";
+import { projectCurationSnapshot } from "@/lib/projects/curation";
+import { projectStoreSignature } from "@/lib/projects/persistence";
+import { WORKTREE_RECOVERY_COLLECTION } from "@/lib/projects/worktreeRecoveryStore";
+import { fileToken } from "@/lib/state/cachedJsonFile";
 import { statePath } from "@/lib/configDir";
-import { projectAliasResolver, projectAliasSnapshot } from "@/lib/projects/aliases";
-import { readStateCollectionSelection } from "@/lib/state/sqliteStateStore";
+import { projectAliasResolver, projectAliasSnapshot, recordedProjectRemotes } from "@/lib/projects/aliases";
+import { readStateCollectionRevision, readStateCollectionSelection } from "@/lib/state/sqliteStateStore";
 import { presentationName, projectPresentationSnapshot } from "@/lib/projects/presentation";
 import { scopeProject } from "../roleScopes";
 import { roleMemoryCollection, rulePrivacyHints } from "../roleStore";
@@ -56,7 +62,41 @@ function dirtyRows(prior: Projection, revision: number, extraIds: string[]) {
   return { scopes, ids };
 }
 
-export async function projectChanges(prior: Projection, name: string, language: ProfileLanguage, excluded: Set<string>, extraIds: string[]) {
+export function privacyReview(row: RoleMemoryRule) {
+  const hints = [...new Set([...(row.hints ?? []), ...rulePrivacyHints(row.rule + "\n" + row.why)])].sort();
+  return hints.length ? createHash("sha256").update(JSON.stringify([row.id, row.scope, row.rule, row.why, hints, row.changedAt])).digest("hex") : null;
+}
+
+// The panel polls the same manifest inputs that Record uses. Retain one
+// serialized manifest and invalidate it on a name, alias or referenced-key change.
+let cachedManifest: { signature: string; text: string } | undefined;
+export function manifestText(name: string, language: ProfileLanguage, projectCounts: Record<string, number>) {
+  const keys = Object.keys(projectCounts).sort();
+  const serialize = (projects: ProjectNames) => JSON.stringify(manifest(name, language, projects), null, 2) + "\n";
+  if (!keys.length) return serialize({});
+  const signature = JSON.stringify([name, language, keys, projectStoreSignature("project-aliases.json"),
+    projectStoreSignature("project-curation.json"), projectStoreSignature("project-remotes.json"),
+    readStateCollectionRevision(file(), WORKTREE_RECOVERY_COLLECTION), fileToken(statePath("project-presentation.json"))]);
+  if (cachedManifest?.signature === signature) return cachedManifest.text;
+  const aliases = projectAliasSnapshot();
+  const resolve = projectAliasResolver(aliases);
+  const manual = new Map(projectCurationSnapshot().manualProjects.map(p => [resolve(p.project), p.displayName]));
+  const presentation = projectPresentationSnapshot();
+  const remotes = recordedProjectRemotes();
+  const projects: ProjectNames = {};
+  for (const key of keys) {
+    const target = resolve(key);
+    const remote = remotes[target] ?? remotes[key];
+    const remoteName = key.startsWith("repo-") && remote && !remote.startsWith("local:") ? remote.split("/").filter(Boolean).at(-1) : null;
+    const label = aliases.displayNames[target] ?? aliases.displayNames[key] ?? remoteName ?? manual.get(target);
+    projects[key] = { name: presentationName(presentation[target], label?.trim() || "Unnamed project"), kind: key.startsWith("repo-") ? "repo" : "dir" };
+  }
+  const text = serialize(projects);
+  cachedManifest = { signature, text };
+  return text;
+}
+
+export async function projectChanges(prior: Projection, name: string, language: ProfileLanguage, excluded: Set<string>, extraIds: string[], acknowledgements: Record<string, string>) {
   const revision = memoryRevision();
   const { scopes, ids } = dirtyRows(prior, revision, extraIds);
   const memberships = new Map<string, string | null>();
@@ -100,6 +140,7 @@ export async function projectChanges(prior: Projection, name: string, language: 
   const deletes = new Set<string>();
   const counts = { added: 0, changed: 0, removed: 0 };
   const holds = { ...prior.holds }, projectCounts = { ...prior.projectCounts };
+  const reviewed = { ...acknowledgements };
   let processed = 0;
   for (const id of ids) {
     if (++processed % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve));
@@ -111,8 +152,10 @@ export async function projectChanges(prior: Projection, name: string, language: 
       if (!ruleId.test(id)) throw new ProfileError("invalid_rule_id", 422);
       after = { kind: "entry", id, scope };
       const pathScope = scopeDirectory(row.scope) ? row.scope : localScope(row.scope);
+      const review = privacyReview(row);
+      if (reviewed[id] !== review) delete reviewed[id];
       if (!scopeDirectory(pathScope)) after.held = "unsupported_scope";
-      else if (row.hints?.length || rulePrivacyHints(row.rule + "\n" + row.why).length) after.held = "privacy_hint";
+      else if (review && reviewed[id] !== review) after.held = "privacy_hint";
       else if (!excluded.has(id)) {
         const { path, text } = writeRule(pathScope, row);
         after.file = path;
@@ -122,6 +165,7 @@ export async function projectChanges(prior: Projection, name: string, language: 
         if (after.blob !== before?.blob || path !== before?.file) writes.set(path, text);
       }
     }
+    if (!after) delete reviewed[id];
     if (after?.held) holds[id] = after.held;
     else delete holds[id];
     if (before?.file && before.file !== after?.file) deletes.add(before.file);
@@ -136,16 +180,10 @@ export async function projectChanges(prior: Projection, name: string, language: 
     else if (before) deleteKeys.push("r:" + id);
   }
   if (memoryRevision() !== revision) throw stale();
-  const projects: ProjectNames = {};
-  const presentation = projectPresentationSnapshot();
-  for (const key of Object.keys(projectCounts).sort()) {
-    const label = aliases.displayNames[resolve(key)] ?? aliases.displayNames[key];
-    projects[key] = { name: presentationName(presentation[resolve(key)], label?.trim() || "Unnamed project"), kind: key.startsWith("repo-") ? "repo" : "dir" };
-  }
-  const text = JSON.stringify(manifest(name, language, projects), null, 2) + "\n";
+  const text = manifestText(name, language, projectCounts);
   parseManifest(text);
   const manifestBlob = blobId(text);
   if (manifestBlob !== prior.manifestBlob) writes.set("profile.json", text);
   const projection = { revision, projectCounts, ruleCount: prior.ruleCount + counts.added - counts.removed, holds, manifestBlob };
-  return { projection, records, deleteKeys, writes, deletes, counts };
+  return { projection, records, deleteKeys, writes, deletes, counts, reviewed };
 }

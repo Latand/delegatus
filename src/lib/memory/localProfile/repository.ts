@@ -2,7 +2,8 @@ import type { HistoryPage, CommitCounts } from "./contract";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
@@ -26,15 +27,15 @@ export class ProfileRepository {
   }
 
   /** Git sees no ambient repository, templates, identities, signing settings or hooks. */
-  private git(args: string[], input = "", index?: string): Promise<string> {
+  private git(args: string[], input: string | Buffer = "", directory = this.directory): Promise<string> {
     const remaining = this.deadline - Date.now();
     if (remaining <= 0) throw new ProfileError("git_deadline", 503);
     return new Promise((resolve, reject) => {
-      const child = execFile("git", ["--git-dir", this.directory, "-c", "core.hooksPath=/dev/null", ...args], {
-        cwd: this.directory, timeout: remaining, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
+      const child = execFile("git", ["--git-dir", directory, "-c", "core.hooksPath=/dev/null", ...args], {
+        cwd: directory, timeout: remaining, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
         env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1",
           GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_ATTR_NOSYSTEM: "1",
-          ...controllerCommitIdentityEnv(), ...(index ? { GIT_INDEX_FILE: index } : {}) },
+          ...controllerCommitIdentityEnv() },
       }, (error, stdout) => {
         if (!error) resolve(stdout.trimEnd());
         else reject(new ProfileError(error.killed ? "git_deadline" : "git_" + args[0].replaceAll("-", "_"), 503));
@@ -44,30 +45,35 @@ export class ProfileRepository {
     });
   }
 
-  async initialize() {
-    await mkdir(this.directory, { recursive: true, mode: 0o700 });
-    await this.git(["init", "--bare", "--initial-branch=main", "--object-format=sha1", "--template="]);
+  async initialize(directory = this.directory) {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await this.git(["init", "--bare", "--initial-branch=main", "--object-format=sha1", "--template="], "", directory);
   }
 
   /** SQLite records the commit and its parent before moving the ref. A later
       reader can finish this exact move after a process exit. A stale reader
       cannot move a newer head backwards. */
-  async settle(base: string, parent: string | null) {
+  async settle(base: string, parent: string | null, acceptedPack: () => Buffer | null) {
     if (!objectId.test(base) || (parent !== null && !objectId.test(parent))) throw new ProfileError("invalid_binding", 500);
     const current = () => this.git(["for-each-ref", "--format=%(objectname)", PROFILE_REF]);
     const head = await current();
     if (head === base) return;
     if (head !== (parent ?? "")) throw new ProfileError("profile_changed", 409);
-    try { await this.git(["update-ref", PROFILE_REF, base, parent ?? ZERO]); }
-    catch (error) { if (await current() !== base) throw error; }
+    try {
+      const pack = acceptedPack();
+      if (pack) await this.git(["unpack-objects"], pack);
+      await this.git(["update-ref", PROFILE_REF, base, parent ?? ZERO]);
+    } catch (error) { if (await current() !== base) throw error; }
   }
 
   async commit(base: string | null, writes: Map<string, string>, deletes: Set<string>, info: CommitInfo) {
-    if (!writes.size && !deletes.size && base) return base;
-    const temp = await mkdtemp(path.join(this.directory, "index-"));
+    if (!writes.size && !deletes.size && base) return { base, pack: null };
+    const temp = await mkdtemp(path.join(os.tmpdir(), "memory-profile-"));
     try {
-      const index = path.join(temp, "index");
-      if (base) await this.git(["read-tree", base], "", index);
+      await this.initialize(temp);
+      await writeFile(path.join(temp, "objects/info/alternates"), path.join(this.directory, "objects") + "\n");
+      const git = (args: string[], input = "") => this.git(args, input, temp);
+      if (base) await git(["read-tree", base]);
       const blobs = new Map<string, string>();
       const entries: string[] = [];
       for (const file of deletes) entries.push(`0 ${ZERO}\t${file}\0`);
@@ -77,13 +83,17 @@ export class ProfileRepository {
         entries.push(`100644 ${hash}\t${file}\0`);
       }
       // Feed all new blobs through one child. No worktree or rule files.
-      if (blobs.size) await this.git(["fast-import", "--quiet", "--done"], [...blobs.values()]
+      if (blobs.size) await git(["fast-import", "--quiet", "--done"], [...blobs.values()]
         .map(text => `blob\ndata ${Buffer.byteLength(text)}\n${text}\n`).join("") + "done\n");
-      await this.git(["update-index", "-z", "--index-info"], entries.join(""), index);
-      const tree = await this.git(["write-tree"], "", index);
-      if (base && tree === await this.git(["rev-parse", base + "^{tree}"])) return base;
-      return await this.git(["commit-tree", tree, ...(base ? ["-p", base] : [])],
+      await git(["update-index", "-z", "--index-info"], entries.join(""));
+      const tree = await git(["write-tree"]);
+      if (base && tree === await git(["rev-parse", base + "^{tree}"])) return { base, pack: null };
+      const commit = await git(["commit-tree", tree, ...(base ? ["-p", base] : [])],
         `Record learned rules on ${info.machine}\n\n${JSON.stringify(info)}\n`);
+      // The SQLite transaction retains only the accepted delta for replay.
+      const prefix = path.join(temp, "accepted");
+      const hash = await git(["pack-objects", "--revs", prefix], [commit, ...(base ? ["^" + base] : [])].join("\n") + "\n");
+      return { base: commit, pack: (await readFile(prefix + "-" + hash + ".pack")).toString("base64") };
     } finally { await rm(temp, { recursive: true, force: true }); }
   }
 

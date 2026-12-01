@@ -5,6 +5,7 @@ export type HoldReason = "privacy_hint" | "unsupported_scope";
 export type ProfileAction =
   | { action: "create"; name: string; language: ProfileLanguage; excluded?: string[] }
   | { action: "record" }
+  | { action: "acknowledge"; id: string; review: string }
   | { action: "exclude"; id: string; excluded: boolean };
 
 export interface SyncOutcome { at: string; outcome: "synced" | "failed"; detail?: string }
@@ -16,7 +17,8 @@ export interface LocalProfile {
   storage: { kind: "local" };
   base: string | null;
   commitCount: number;
-  ruleCount: number;
+  ruleCount: number | null;
+  heldBackCount: number | null;
   excluded: string[];
   heldBack: { id: string; reason: HoldReason }[];
   lastSync: SyncOutcome | null;
@@ -32,6 +34,6 @@ export interface HistoryPage {
   nextCursor: string | null;
 }
 export interface RuleListPage {
-  items: { id: string; reason: HoldReason | "excluded"; rule: string | null; why: string | null; scope: string | null }[];
+  items: { id: string; review?: string; acknowledged?: boolean; reason: HoldReason | "excluded"; rule: string | null; why: string | null; scope: string | null }[];
   nextCursor: string | null;
 }
