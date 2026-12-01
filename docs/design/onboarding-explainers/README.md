@@ -4,8 +4,9 @@ Status: design, 2026-12-01. Design and prototype lane only; no product code
 changes here. Code read at `main` `1c134477` (2026-12-01, after #4688) and on
 the onboarding v2 branch `pipeline/v2-4-3f8ff8d2` at `f3be6657` (PR #4669).
 Every `file:line` below is from `main` unless the branch is named beside it.
-The prototype of all three variants is in `prototype/` (its README lists what
-it draws, how the driver renders it and where it differs from section 9).
+The prototype of variants 1 and 2 is in `prototype/` (its README lists what
+it draws, how the driver renders it and where it differs from section 9);
+variant 3 was dropped after the first visual critique (section 6).
 
 ## 0. Originating requirement
 
@@ -57,8 +58,9 @@ The lane's brief, as the seat wrote it the same evening:
   differ only in staging: **1, the map** (one diagram that gains a step per
   slide while the task card travels it), **2, scene by scene** (one small
   scene per slide, sliding sideways), **3, the timeline** (lanes for each
-  actor, a playhead moving through time). The recommendation is **variant 1**
-  for both shows (section 6).
+  actor, a playhead moving through time; dropped after the first visual
+  critique, because its logic rode on words in boxes). The recommendation is
+  **variant 1** for both shows (section 6).
 - **Paging and access.** Back, Next, dots on a desktop and a counter on a
   phone, swipe on touch, arrow keys, a Pause button whenever it plays by
   itself, and under reduced motion each slide's final picture with no
@@ -251,7 +253,10 @@ caption, and the line a screen reader hears.
   with the «recommended» («рекомендовано») pill (0.4 s). The form flies to
   Needs you, which counts 1, and the card gains its needs-you dot (0.5 s).
   You tap the recommended option; the answer returns through the
-  orchestrator to the builder; the dot clears and the count goes to 0.
+  orchestrator to the builder; the dot clears and the count leaves the tab.
+  The answered form stays with your mark on the chosen option, so the final
+  picture shows a tab with no count beside a form you answered, never a 0
+  beside a form that still looks open.
 - **Into it:** the lane stays; Needs you enters beside You.
 - **Caption:** en "Agents ask the orchestrator; it asks you only when it
   must." · uk «Агенти питають оркестратора; він вас — лише коли мусить.»
@@ -265,7 +270,9 @@ caption, and the line a screen reader hears.
 
 - **On stage:** the reviewer's ✓; a pull request chip ("#12"); a gate before
   the `main` line; You; the project switch **Merge when the review passes**
-  drawn as a small switch beside the gate.
+  drawn as a small switch beside the gate, always with that label. Variant 1
+  draws the switch on this slide only: from A6 on the deployer stands where
+  its label was.
 - **Moves:** the ✓ turns the work into the PR chip, which stops at the gate
   (0.4 s); You press Merge («Змерджити») and the chip joins `main` (0.6 s).
   Second beat: the switch slides on, checks show ✓, and the next chip passes
@@ -335,14 +342,16 @@ with `settings.legatus.label` ("Legatus answers forms", «Легат відпо�
 - **Moves:** the sun sets and You turn to an outline under a moon (0.6 s);
   the orchestrator sends a form to Needs you, which counts 1 (0.5 s); the
   card gains its needs-you dot and its lane stops (0.3 s); the clock sweeps
-  from 22:00 to 08:00 (1.2 s) while nothing else moves.
+  from 22:00 to 02:40 (1.2 s) while nothing else moves. The clock only runs
+  forward through the show: 03:12 when Legatus answers (B3), 08:00 when You
+  wake (B4), 09:30 in B5.
 - **Into it:** the stage fades in; first slide.
 - **Caption:** en "While you're away, a form waits and the work stops." · uk
   «Поки вас немає, форма чекає, і робота стоїть.»
 - **Screen reader:** en "At night an orchestrator asks you something. The
-  form waits in Needs you until morning, and that task stands still." · uk
-  «Уночі оркестратор вас про щось питає. Форма чекає в «Потрібні ви» до
-  ранку, і задача стоїть.»
+  form waits in Needs you for hours, and that task stands still." · uk
+  «Уночі оркестратор вас про щось питає. Форма годинами чекає в «Потрібні
+  ви», і задача стоїть.»
 
 ### B2. One switch for the whole install
 
@@ -407,18 +416,19 @@ exceptions.
 
 - **On stage:** You in daylight; Legatus; a new form; a log row with «Change»
   («Змінити»); the switch.
-- **Moves:** three beats. First (1.2 s): a form arrives, You answer it
-  first, and Legatus's reach line to it fades. Second (1.0 s): You press
+- **Moves:** three beats. First (1.2 s): a new form, with a question Legatus
+  has not answered, arrives in Needs you; You answer it first, and Legatus's
+  reach line to it fades. Second (1.0 s): You press
   «Change» on a Legatus row and the row's badge turns from Legatus to You.
   Third (0.8 s): You slide the switch to Off; Legatus greys out and its
   reach lines vanish.
 - **Into it:** the list stays; the switch returns to the foreground.
 - **Caption:** en "Your word is final: change an answer or switch Legatus
   off." · uk «Останнє слово за вами: змініть відповідь чи вимкніть Легата.»
-- **Screen reader:** en "An answer you give first stands. You can change any
-  answer Legatus gave and switch it off at any time." · uk «Ваша відповідь,
-  дана першою, діє. Будь-яку відповідь Легата можна змінити, а його —
-  вимкнути будь-коли.»
+- **Screen reader:** en "A form you answer first is yours: Legatus leaves
+  it. You can change any answer Legatus gave, and switch Legatus off at any
+  time." · uk «Форму, на яку ви відповіли першим, Легат не чіпає. Будь-яку
+  відповідь Легата можна змінити, а Легата — вимкнути будь-коли.»
 
 ### 5.6 Which picture ships, by what `main` holds
 
@@ -498,6 +508,13 @@ larger (40 px avatars on a desktop, 36 px on a phone, labels 13 px).
   **Risk:** the whole logic is never on screen at once.
 
 ### Variant 3: the timeline («часова шкала»)
+
+Dropped after the first visual critique, 2026-12-01: its blocks carried the
+logic in words (Request, Task, Form, Merge…), its actors shrank to 14 px
+avatars inside cells, and on a phone the lanes stood 8 px apart, so every
+connector shrank to a bare arrowhead. Giving it the actors and objects of
+variants 1 and 2 would have made it a third copy of them. The description
+stays as the record.
 
 A sequence chart: one lane per actor, time running left to right on a
 desktop and top to bottom on a phone, one time column per slide.
@@ -628,7 +645,7 @@ begin.
 ### 9.1 Files and driver
 
 - `docs/design/onboarding-explainers/prototype/explainers.fixture.tsx`: the
-  player and both shows in all three variants, chosen by query
+  player and both shows in variants 1 and 2, chosen by query
   (`?variant=1&show=a&slide=3`, plus `motion=reduce`). It imports the
   product's `RoleAvatar`, tokens, lucide icons and the existing i18n keys;
   the new strings live in a local table in uk and en.

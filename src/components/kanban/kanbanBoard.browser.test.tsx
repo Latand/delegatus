@@ -52518,24 +52518,26 @@ describe("background maintenance in the System panel and Settings", () => {
 /*
  * docs/design/onboarding-explainers/prototype: the orchestrator and Legatus
  * explainers as slide-shows on the setup guide's real Orchestrator step, in
- * three numbered variants. The fixture mounts the real Viewer and puts the
- * player into the step through portals; this block compiles the prototype's
- * stylesheet (the product's plus that directory as a Tailwind source) and
- * serves it in place of globals.css.
+ * two numbered variants (the third, a timeline, was dropped after the visual
+ * critique). The fixture mounts the real Viewer and puts the player into the
+ * step through portals; this block compiles the prototype's stylesheet (the
+ * product's plus that directory as a Tailwind source) and serves it in place
+ * of globals.css.
  *
  * Frames: every slide's final picture under reduced motion, plus the step's
- * first screen with each show, for variants 1–3 at 1440 and 390 (and 820,
+ * first screen with each show, for variants 1 and 2 at 1440 and 390 (and 820,
  * light) in uk and en, light and dark; one mid-movement frame per slide at
  * 1440 en light; and one video per variant and show of it playing by itself
  * at 1440 uk light and 390 en dark. Every file name carries the variant,
  * show, width, theme and language. Output goes to
  * LLV_ONBOARDING_EXPLAINERS_OUT, else $LLV_EVIDENCE_DIR/onboarding-explainers,
  * never the tree. Gated by LLV_ONBOARDING_EXPLAINERS_PROTOTYPE=1 beside the
- * driver's own gate; LLV_ONBOARDING_EXPLAINERS_VIDEOS=0 skips the videos.
+ * driver's own gate; LLV_ONBOARDING_EXPLAINERS_VIDEOS=0 skips the videos and
+ * LLV_ONBOARDING_EXPLAINERS_VARIANTS=1 (comma-separated) renders a subset.
  */
 describe("onboarding explainers prototype (docs/design/onboarding-explainers)", () => {
   const prototypeTest = browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1" && process.env.LLV_ONBOARDING_EXPLAINERS_PROTOTYPE === "1");
-  prototypeTest("three variants of both shows, every slide whole and legible at 1440, 820 and 390 in uk and en, light and dark", async () => {
+  prototypeTest("both variants of both shows, every slide whole, legible and in contrast at 1440, 820 and 390 in uk and en, light and dark", async () => {
     const evidence = process.env.LLV_EVIDENCE_DIR ? path.join(process.env.LLV_EVIDENCE_DIR, "onboarding-explainers") : null;
     const out = path.resolve(process.env.LLV_ONBOARDING_EXPLAINERS_OUT ?? evidence ?? ".artifacts/onboarding-explainers");
     fs.mkdirSync(out, { recursive: true });
@@ -52554,39 +52556,100 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
     const readings: Record<string, unknown>[] = [];
     const written: string[] = [];
     const SLIDES = { A: 7, B: 5 } as const;
+    const VARIANTS = (process.env.LLV_ONBOARDING_EXPLAINERS_VARIANTS ?? "1,2").split(",").map(Number).filter((n) => n === 1 || n === 2);
     const url = (variant: number, extra = "") => `${served.base}?scenario=orchestrator-first&xv=${variant}${extra}#p=atlas`;
     /* Every word on a stage, read from its text ranges: under 11 px, cut by the stage, crossing another
-       item's words, or wider than its own box; and the caption within its two reserved lines. */
+       item's words, wider than its own box, or under 4.5:1 against what lies under it at its drawn opacity;
+       every box inside the stage; every arrow, single-colour mark and filled disc at 3:1 on the stage; no
+       avatar drawn under 0.7 opacity; and the caption within its two reserved lines. */
     const MEASURE = `(() => {
-      const issues = [];
-      for (const stage of document.querySelectorAll("[data-xp-stage]")) {
-        const box = stage.getBoundingClientRect();
-        const rects = [];
-        for (const node of stage.querySelectorAll("[data-xp-text]")) {
-          const item = node.closest("[data-xp-item]");
-          if (!item || getComputedStyle(item).opacity === "0") continue;
-          const range = document.createRange(); range.selectNodeContents(node);
-          for (const r of range.getClientRects()) if (r.width > 0.5) rects.push({ id: item.dataset.xpItem, text: node.textContent, r, size: parseFloat(getComputedStyle(node).fontSize) });
-        }
-        for (const a of rects) {
-          if (a.size < 11) issues.push("small: " + a.id + " «" + a.text + "» " + a.size + "px");
-          if (a.r.left < box.left - 0.5 || a.r.right > box.right + 0.5 || a.r.top < box.top - 0.5 || a.r.bottom > box.bottom + 0.5) issues.push("cut: " + a.id + " «" + a.text + "»");
-        }
-        for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
-          if (rects[i].id === rects[j].id) continue;
-          const a = rects[i].r, b = rects[j].r;
-          const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left), oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
-          if (ox > 0.5 && oy > 0.5) issues.push("overlap: " + rects[i].id + " «" + rects[i].text + "» / " + rects[j].id + " «" + rects[j].text + "»");
-        }
-        for (const node of stage.querySelectorAll(".xp-box")) if (node.scrollWidth > node.clientWidth + 1) issues.push("overflow: " + node.closest("[data-xp-item]").dataset.xpItem);
-      }
-      for (const caption of document.querySelectorAll("[data-xp-caption]")) {
-        const range = document.createRange(); range.selectNodeContents(caption.firstChild);
-        const lines = new Set([...range.getClientRects()].filter((r) => r.width > 0.5).map((r) => Math.round(r.top))).size;
-        if (lines > 2) issues.push("caption: " + lines + " lines");
-      }
-      return issues;
-    })()`;
+  const issues = [];
+  /* Any CSS colour to [r, g, b, a] through a 1×1 canvas (computed styles can be oklab or color-mix). */
+  const ctx = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+  const rgba = (css) => { ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = "#000"; ctx.fillStyle = css; ctx.fillRect(0, 0, 1, 1); const d = ctx.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; };
+  const over = (top, a, base) => top.slice(0, 3).map((c, i) => c * a + base[i] * (1 - a));
+  const lum = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+  const opacity = (el, stage) => { let o = 1; for (let n = el; n && n !== stage.parentElement; n = n.parentElement) o *= parseFloat(getComputedStyle(n).opacity); return o; };
+  /* What lies under an element: the stage, then every filled box between them, each at its own opacity. */
+  const ground = (el, stage) => {
+    const chain = [];
+    for (let n = el; n && n !== stage; n = n.parentElement) chain.push(n);
+    let base = rgba(getComputedStyle(stage).backgroundColor).slice(0, 3);
+    for (const n of chain.reverse()) {
+      const c = rgba(getComputedStyle(n).backgroundColor);
+      if (c[3] > 0.01) base = over(c, c[3] * opacity(n, stage), base);
+    }
+    return base;
+  };
+  for (const stage of document.querySelectorAll("[data-xp-stage]")) {
+    const box = stage.getBoundingClientRect();
+    const rects = [];
+    for (const node of stage.querySelectorAll("[data-xp-text]")) {
+      const item = node.closest("[data-xp-item]");
+      if (!item || getComputedStyle(item).opacity === "0") continue;
+      const range = document.createRange(); range.selectNodeContents(node);
+      for (const r of range.getClientRects()) if (r.width > 0.5) rects.push({ id: item.dataset.xpItem, text: node.textContent, r, size: parseFloat(getComputedStyle(node).fontSize) });
+      /* Words: 4.5:1 against what lies under them, at their drawn opacity. */
+      const c = rgba(getComputedStyle(node).color);
+      const under = ground(node, stage);
+      const words = ratio(over(c, c[3] * opacity(node, stage), under), under);
+      if (words < 4.5) issues.push("contrast: " + item.dataset.xpItem + " «" + node.textContent + "» " + words.toFixed(2) + ":1");
+    }
+    for (const a of rects) {
+      if (a.size < 11) issues.push("small: " + a.id + " «" + a.text + "» " + a.size + "px");
+      if (a.r.left < box.left - 0.5 || a.r.right > box.right + 0.5 || a.r.top < box.top - 0.5 || a.r.bottom > box.bottom + 0.5) issues.push("cut: " + a.id + " «" + a.text + "»");
+    }
+    for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
+      if (rects[i].id === rects[j].id) continue;
+      const a = rects[i].r, b = rects[j].r;
+      const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left), oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+      if (ox > 0.5 && oy > 0.5) issues.push("overlap: " + rects[i].id + " «" + rects[i].text + "» / " + rects[j].id + " «" + rects[j].text + "»");
+    }
+    for (const node of stage.querySelectorAll(".xp-box")) if (node.scrollWidth > node.clientWidth + 1) issues.push("overflow: " + node.closest("[data-xp-item]").dataset.xpItem);
+    /* Every box stays inside the stage. */
+    for (const node of stage.querySelectorAll("[data-xp-item] > *")) {
+      const item = node.closest("[data-xp-item]");
+      if (getComputedStyle(item).opacity === "0") continue;
+      const r = node.getBoundingClientRect();
+      if (r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.top < box.top - 0.5 || r.bottom > box.bottom + 0.5) issues.push("outside: " + item.dataset.xpItem);
+    }
+    /* Strokes and single-colour marks: 3:1 against what lies under them. */
+    const stageBg = rgba(getComputedStyle(stage).backgroundColor).slice(0, 3);
+    for (const group of stage.querySelectorAll("[data-xp-arrow]")) {
+      const c = rgba(getComputedStyle(group).color);
+      const k = ratio(over(c, c[3] * opacity(group, stage), stageBg), stageBg);
+      if (k < 3) issues.push("faint arrow: " + group.dataset.xpArrow + " " + k.toFixed(2) + ":1");
+    }
+    for (const svg of stage.querySelectorAll("[data-xp-item] svg.lucide")) {
+      const item = svg.closest("[data-xp-item]");
+      if (getComputedStyle(item).opacity === "0") continue;
+      const c = rgba(getComputedStyle(svg).color);
+      const under = ground(svg, stage);
+      const k = ratio(over(c, c[3] * opacity(svg, stage), under), under);
+      if (k < 3) issues.push("faint mark: " + item.dataset.xpItem + " " + k.toFixed(2) + ":1");
+    }
+    /* A filled disc (Legatus, You) against the stage. */
+    for (const disc of stage.querySelectorAll("[data-xp-disc]")) {
+      const item = disc.closest("[data-xp-item]");
+      const cs = getComputedStyle(disc);
+      const fill = rgba(cs.backgroundColor);
+      const edge = fill[3] > 0.01 ? fill : rgba(cs.color);
+      const k = ratio(over(edge, edge[3] * opacity(disc, stage), stageBg), stageBg);
+      if (k < 3) issues.push("faint disc: " + item.dataset.xpItem + " " + k.toFixed(2) + ":1");
+    }
+    for (const avatar of stage.querySelectorAll("[data-xp-item] [data-role-avatar]")) {
+      const o = opacity(avatar, stage);
+      if (o < 0.7) issues.push("faint avatar: " + avatar.closest("[data-xp-item]").dataset.xpItem + " opacity " + o.toFixed(2));
+    }
+  }
+  for (const caption of document.querySelectorAll("[data-xp-caption]")) {
+    const range = document.createRange(); range.selectNodeContents(caption.firstChild);
+    const lines = new Set([...range.getClientRects()].filter((r) => r.width > 0.5).map((r) => Math.round(r.top))).size;
+    if (lines > 2) issues.push("caption: " + lines + " lines");
+  }
+  return issues;
+})()`;
     /* The fixture's paging handle: window.xp.a / window.xp.b, and openB() for the disclosure. */
     const xp = (page: Page, show: "a" | "b", call: "go" | "play", slide = 1) =>
       page.evaluate(`window.xp.${show}.${call}(${call === "go" ? slide : ""})`);
@@ -52616,17 +52679,19 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
             plant("cross1", 300, 150, 12);
             plant("cross2", 310, 152, 12);
             plant("outside", 600, 300, 12);
+            plant("faint", 420, 120, 12);
+            (layer.querySelector("[data-xp-item=faint]") as HTMLElement).style.opacity = "0.25";
           });
           const planted = await page.evaluate(MEASURE) as string[];
           readings.push({ control: "planted defects", issues: planted });
-          for (const kind of ["small: tiny", "overlap: cross1", "cut: outside"]) if (!planted.some((issue) => issue.startsWith(kind))) failures.push(`control: the measurement missed the planted ${kind}`);
+          for (const kind of ["small: tiny", "overlap: cross1", "cut: outside", "contrast: faint"]) if (!planted.some((issue) => issue.startsWith(kind))) failures.push(`control: the measurement missed the planted ${kind}`);
         } finally { await context.close(); }
       }
 
       const combos: { width: number; theme: "light" | "dark"; lang: "uk" | "en" }[] = [];
       for (const width of [1440, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["uk", "en"] as const) combos.push({ width, theme, lang });
       for (const lang of ["uk", "en"] as const) combos.push({ width: 820, theme: "light", lang });
-      for (const variant of [1, 2, 3]) for (const { width, theme, lang } of combos) {
+      for (const variant of VARIANTS) for (const { width, theme, lang } of combos) {
         const phone = width === 390;
         const at = `${width}-${theme}-${lang}`;
         const { context, page, pageErrors } = await openFixture(browser, url(variant, "&xslide=1"), { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
@@ -52645,11 +52710,22 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
             /* The player adds no filled control: Create stays the step's one filled button. */
             const filled = [...document.querySelectorAll<HTMLElement>("[data-xp-player] button, [data-xp-disclosure]")].filter((button) => getComputedStyle(button).backgroundColor !== "rgba(0, 0, 0, 0)").length;
             const oldPicture = [...document.querySelectorAll<HTMLElement>("[data-xp-band] > :not([data-xp-host])")].some((node) => getComputedStyle(node).display !== "none");
-            return { sideways: scroller.scrollWidth - scroller.clientWidth, playerTop: Math.round(player.top), playerBottom: Math.round(player.bottom), viewport: innerHeight, filled, oldPicture };
+            /* The Legatus row under the show: each of its text lines is whole above the scroller's bottom edge or
+               wholly below it, never cut mid-line by the dialog footer. */
+            const fold = scroller.getBoundingClientRect().bottom;
+            const cut: string[] = [];
+            const walker = document.createTreeWalker(document.querySelector("[data-onboarding-legatus]")!, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+              if (!text.textContent?.trim()) continue;
+              const range = document.createRange(); range.selectNodeContents(text);
+              for (const r of range.getClientRects()) if (r.width > 0.5 && r.top < fold - 0.5 && r.bottom > fold + 0.5) cut.push(text.textContent.trim().slice(0, 40));
+            }
+            return { sideways: scroller.scrollWidth - scroller.clientWidth, playerTop: Math.round(player.top), playerBottom: Math.round(player.bottom), viewport: innerHeight, fold: Math.round(fold), filled, oldPicture, cut };
           });
           readings.push({ variant, at, step });
           if (step.sideways > 1) failures.push(`v${variant} ${at}: the guide scrolls sideways by ${step.sideways}px`);
           if (step.oldPicture) failures.push(`v${variant} ${at}: the old picture still shows beside the player`);
+          for (const line of step.cut) failures.push(`v${variant} ${at}: the step's first screen cuts the Legatus row's line «${line}»`);
           if (!legatusRead) failures.push(`v${variant} ${at}: the Legatus row has no switch (${(await page.locator("[data-onboarding-legatus]").innerText()).split("\n").join(" / ")})`);
           if (step.filled) failures.push(`v${variant} ${at}: the player draws ${step.filled} filled control(s)`);
           /* Controls: 32 px on a fine pointer, 44 px on touch; dots or a counter that match the slide count. */
@@ -52714,7 +52790,7 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
       }
 
       /* One frame halfway through each slide's main movement, for the critic to judge the paths. */
-      for (const variant of [1, 2, 3]) {
+      for (const variant of VARIANTS) {
         const { context, page } = await openFixture(browser, url(variant, "&xauto=0"), { width: 1440, height: 900 }, "light", "en");
         try {
           await page.waitForSelector("body[data-xp-ready]", { state: "attached", timeout: 180_000 });
@@ -52740,7 +52816,7 @@ describe("onboarding explainers prototype (docs/design/onboarding-explainers)", 
       /* Videos: each show playing by itself from slide 1 to its end, per variant. */
       if (process.env.LLV_ONBOARDING_EXPLAINERS_VIDEOS !== "0") {
         const takes = [{ width: 1440, theme: "light", lang: "uk" }, { width: 390, theme: "dark", lang: "en" }] as const;
-        for (const variant of [1, 2, 3]) for (const take of takes) for (const show of ["a", "b"] as const) {
+        for (const variant of VARIANTS) for (const take of takes) for (const show of ["a", "b"] as const) {
           const S = show.toUpperCase() as "A" | "B";
           const phone = take.width === 390;
           const viewport = { width: take.width, height: phone ? 844 : 900 };

@@ -20,7 +20,7 @@
 import { type CSSProperties, type ReactNode, useLayoutEffect, useRef } from "react";
 import {
   Check, CircleHelp, ClipboardList, Clock, FileText, GitBranch, GitMerge, Landmark, ListTodo, Lock, MessageSquare,
-  Monitor, Moon, Package, Pause, Play, ScrollText, Server, Sun, User, X,
+  Monitor, Moon, Package, ScrollText, Server, Sun, User, X,
 } from "lucide-react";
 
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
@@ -28,7 +28,7 @@ import { RoleAvatar } from "@/components/brand/RoleAvatar";
 export const ICONS = {
   check: Check, help: CircleHelp, form: ClipboardList, clock: Clock, report: FileText, branch: GitBranch, merge: GitMerge,
   legatus: Landmark, task: ListTodo, lock: Lock, message: MessageSquare, install: Monitor, moon: Moon, package: Package,
-  pause: Pause, play: Play, log: ScrollText, server: Server, sun: Sun, user: User, cross: X,
+  log: ScrollText, server: Server, sun: Sun, user: User, cross: X,
 } as const;
 export type IconName = keyof typeof ICONS;
 export type Tone = "accent" | "success" | "warning" | "muted";
@@ -48,7 +48,7 @@ type Base = {
   from?: [number, number];
   via?: [number, number];
   travel?: number;
-  enter?: "rise" | "clip" | "pop" | "none";
+  enter?: "rise" | "pop" | "none";
   /** Drawn quiet: strokes and fills recede, words keep their tone (variant 1). */
   quiet?: boolean;
 };
@@ -64,12 +64,9 @@ export type Item = Base & (
   | { kind: "switch"; on: boolean; label?: string; labelW?: number }
   | { kind: "frame"; w: number; h: number; text: string }
   | { kind: "form"; w: number; title: string; options?: { text: string; recommended?: string }[]; picked?: number; locked?: string; signer?: "legatus" | "you" }
-  | { kind: "row"; w: number; time: string; project: string; signer: string; signerRole: "legatus" | "you"; change?: string; pressed?: boolean }
+  | { kind: "row"; w: number; time: string; project: string; signerRole: "legatus" | "you"; choice: string; change?: string; pressed?: boolean }
   | { kind: "lane"; w: number; running: boolean }
   | { kind: "node"; icon: IconName; text: string; mono?: boolean; badge?: "check" }
-  | { kind: "block"; w: number; h: number; icon?: IconName; roles?: Role[]; text?: string; tone?: Tone; tail?: IconName; switchOn?: boolean }
-  | { kind: "band"; w: number; h: number }
-  | { kind: "playhead"; w: number; h: number }
   | { kind: "button"; text: string; pressed?: boolean }
   | { kind: "lanebox"; w: number; h: number }
 );
@@ -107,14 +104,14 @@ function Icon({ name, size = 12, className = "" }: { name: IconName; size?: numb
 export function Avatar({ role, size, grey }: { role: Role; size: number; grey?: boolean }) {
   if (role === "you") {
     return (
-      <span className={`xp-ink flex items-center justify-center rounded-full bg-brand text-on-brand ${grey ? "xp-away" : ""}`} style={{ width: size, height: size }}>
+      <span data-xp-disc="" className={`xp-ink flex items-center justify-center rounded-full bg-brand text-on-brand ${grey ? "xp-away" : ""}`} style={{ width: size, height: size }}>
         <Icon name="user" size={Math.round(size * 0.58)} />
       </span>
     );
   }
   if (role === "legatus") {
     return (
-      <span className={`xp-ink flex items-center justify-center rounded-full text-white ${grey ? "xp-off" : ""}`} style={{ width: size, height: size, background: "var(--rf-neutral-fill)" }}>
+      <span data-xp-disc="" className={`xp-ink xp-legatus flex items-center justify-center rounded-full ${grey ? "xp-off" : ""}`} style={{ width: size, height: size }}>
         <Icon name="legatus" size={Math.round(size * 0.55)} />
       </span>
     );
@@ -237,12 +234,14 @@ function body(item: Item): ReactNode {
           </span>
           {(item.options ?? []).map((option, index) => (
             <span key={option.text} className="flex items-center gap-1.5 pl-[1px]">
-              <span className={`xp-ink flex h-[10px] w-[10px] shrink-0 items-center justify-center rounded-full border ${item.picked === index ? "border-accent bg-accent" : "border-strong"}`}>
-                {item.picked === index ? <span className="h-1 w-1 rounded-full bg-card" /> : null}
-              </span>
-              {option.text ? <span data-xp-text="" className="text-label leading-[14px] text-secondary">{option.text}</span> : null}
+              {/* The picked option shows who picked it, in place of its radio. */}
+              {item.picked === index && item.signer ? <span data-xp-signer={item.signer} className="-ml-[2px] shrink-0"><Avatar role={item.signer} size={14} /></span> : (
+                <span className={`xp-ink flex h-[10px] w-[10px] shrink-0 items-center justify-center rounded-full border ${item.picked === index ? "border-accent bg-accent" : "border-strong"}`}>
+                  {item.picked === index ? <span className="h-1 w-1 rounded-full bg-card" /> : null}
+                </span>
+              )}
+              {option.text ? <span data-xp-text="" className={`text-label leading-[14px] ${item.picked === index ? "font-semibold text-primary" : "text-secondary"}`}>{option.text}</span> : null}
               {option.recommended ? <span data-xp-text="" className="whitespace-nowrap rounded-full bg-accent-soft px-1.5 text-label leading-4 text-accent">{option.recommended}</span> : null}
-              {item.picked === index && item.signer ? <span className="ml-auto"><Avatar role={item.signer} size={14} /></span> : null}
             </span>
           ))}
         </span>
@@ -251,8 +250,8 @@ function body(item: Item): ReactNode {
       return (
         <span className="xp-box flex h-[22px] items-center gap-1.5 whitespace-nowrap rounded-[6px] border border-border bg-card px-1.5 text-label leading-[14px]" style={{ width: item.w }}>
           <Avatar role={item.signerRole} size={14} />
-          <span data-xp-text="" className="font-semibold text-primary">{item.signer}</span>
-          <span data-xp-text="" className="tabular-nums text-muted">{item.time} · {item.project}</span>
+          <span data-xp-text="" className="tabular-nums text-secondary">{item.time} · {item.project}</span>
+          <span data-xp-text="" className="font-semibold text-primary">{item.choice}</span>
           {item.change ? <span data-xp-text="" className={`ml-auto rounded-[4px] px-1 font-semibold text-accent ${item.pressed ? "bg-accent-soft" : ""}`}>{item.change}</span> : null}
         </span>
       );
@@ -268,20 +267,6 @@ function body(item: Item): ReactNode {
           <span data-xp-text="" className={`absolute left-1/2 top-full mt-[3px] -translate-x-1/2 whitespace-nowrap text-ui leading-[14px] text-secondary ${item.mono ? "font-mono" : ""}`}>{item.text}</span>
         </span>
       );
-    case "block":
-      return (
-        <span className={`xp-box flex items-center justify-center gap-1 overflow-hidden rounded-[6px] border bg-card px-1 ${item.tone ? "" : "border-border"}`} style={{ width: item.w, height: item.h, borderColor: item.tone ? TONE_STROKE[item.tone] : undefined }}>
-          {item.roles?.map((role) => <Avatar key={role} role={role} size={16} />)}
-          {item.icon ? <Icon name={item.icon} size={12} className={`xp-ink ${item.tone ? TONE_TEXT[item.tone] : "text-secondary"}`} /> : null}
-          {item.switchOn !== undefined ? <span className="scale-[0.7]"><Switch on={item.switchOn} /></span> : null}
-          {item.text ? <span data-xp-text="" className="whitespace-nowrap text-label font-semibold leading-[14px] text-primary">{item.text}</span> : null}
-          {item.tail ? <Icon name={item.tail} size={12} className={`xp-ink ${item.tail === "check" ? "text-success" : item.tail === "cross" ? "text-warning" : "text-secondary"}`} /> : null}
-        </span>
-      );
-    case "band":
-      return <span className="xp-ink block rounded-[6px] bg-accent-soft/60" style={{ width: item.w, height: item.h }} />;
-    case "playhead":
-      return <span className="xp-ink block rounded-full bg-accent" style={{ width: item.w, height: item.h }} />;
     case "button":
       return (
         <span className={`xp-box inline-flex h-6 items-center whitespace-nowrap rounded-[6px] border px-2 text-label font-semibold ${item.pressed ? "border-accent bg-accent-soft text-accent" : "border-border bg-card text-primary"}`}>
@@ -322,8 +307,8 @@ function head(end: [number, number], dir: [number, number]) {
 export function Layer({ scene, width, motion, name }: { scene: Scene; width: number; motion: boolean; name: string }) {
   const items = motion ? scene.items : scene.items.filter((item) => item.until === undefined);
   const arrows = motion ? scene.arrows : scene.arrows.filter((arrow) => arrow.until === undefined);
-  /* Regions (the board, the lane, the install frame, the night) lie under the arrows; everything else over them. */
-  const ground = (item: Item) => item.kind === "band" || item.kind === "lanebox" || item.kind === "frame" || item.kind === "board";
+  /* Regions (the board, the lane, the install frame) lie under the arrows; everything else over them. */
+  const ground = (item: Item) => item.kind === "lanebox" || item.kind === "frame" || item.kind === "board";
   const draw = (item: Item) => (
     <div key={item.id} data-xp-item={item.id} data-xp-kind={item.kind} data-xp-quiet={item.quiet ? "" : undefined} className="xp-item absolute" style={itemStyle(item)}>
       {body(item)}
@@ -352,7 +337,7 @@ export function Layer({ scene, width, motion, name }: { scene: Scene; width: num
 const EASE = "cubic-bezier(0.2, 0, 0, 1)";
 
 /** Starts every movement of a layer; resolves when all of them end. */
-export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | null, mode: { enter: "rise" | "clip" | "none" }): Promise<unknown> {
+export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | null, mode: { enter: "rise" | "none" }): Promise<unknown> {
   const before = new Map(previous?.items.map((item) => [item.id, item]) ?? []);
   const beforeArrows = new Set(previous?.arrows.map((arrow) => arrow.id) ?? []);
   const running: Animation[] = [];
@@ -374,6 +359,8 @@ export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | 
         running.push(node.animate(frames, { delay: at, duration: travel, easing: EASE, fill: "both" }));
       } else if (item.enter === "pop") {
         running.push(node.animate([{ transform: "scale(0.6)" }, { transform: "none" }], { delay: at, duration: 160, easing: EASE, fill: "backwards" }));
+      } else if (item.enter === "rise") {
+        running.push(node.animate([{ transform: "translateY(8px)" }, { transform: "none" }], { delay: at, duration: 200, easing: EASE, fill: "backwards" }));
       }
       continue;
     }
@@ -386,8 +373,6 @@ export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | 
         running.push(node.animate(frames, { delay: at, duration: travel, easing: EASE, fill: "backwards" }));
       } else if (enter === "rise") {
         running.push(node.animate([{ opacity: 0, transform: "translateY(8px)" }, { opacity: 1, transform: "none" }], { delay: at, duration: 200, easing: EASE, fill: "backwards" }));
-      } else if (enter === "clip") {
-        running.push(node.animate([{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0 0 0 0)" }], { delay: at, duration: 320, easing: EASE, fill: "backwards" }));
       } else if (enter === "pop") {
         running.push(node.animate([{ opacity: 0, transform: "scale(0.6)" }, { opacity: 1, transform: "none" }], { delay: at, duration: 160, easing: EASE, fill: "backwards" }));
       } else if (at > 0) {
@@ -425,7 +410,7 @@ export function animateLayer(root: HTMLElement, scene: Scene, previous: Scene | 
 
 /** The stage: draws the scene, and on each change plays the movement into it. */
 export function Stage({ scene, width, motion, variant, slideKey, restart, onSettled }: {
-  scene: Scene; width: number; motion: boolean; variant: 1 | 2 | 3; slideKey: string; restart: number; onSettled: (key: string) => void;
+  scene: Scene; width: number; motion: boolean; variant: 1 | 2; slideKey: string; restart: number; onSettled: (key: string) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const previous = useRef<{ scene: Scene; key: string; restart: number } | null>(null);
@@ -443,7 +428,7 @@ export function Stage({ scene, width, motion, variant, slideKey, restart, onSett
       movement.push(layer.animate([{ opacity: 0, transform: "translateX(24px)" }, { opacity: 1, transform: "none" }], { duration: 320, easing: EASE, fill: "backwards" }).finished.catch(() => null));
       movement.push(animateLayer(layer, scene, null, { enter: "none" }));
     } else {
-      movement.push(animateLayer(layer, scene, before?.scene ?? null, { enter: variant === 3 ? "clip" : "rise" }));
+      movement.push(animateLayer(layer, scene, before?.scene ?? null, { enter: "rise" }));
     }
     const dock = node.querySelector<HTMLElement>("[data-xp-layer=dock]");
     if (dock && scene.dock) {

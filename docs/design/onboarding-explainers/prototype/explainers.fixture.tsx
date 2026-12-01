@@ -12,11 +12,11 @@
  *   - Show B sits behind a closed «How Legatus works» disclosure inside the
  *     Legatus switch's frame.
  *
- * Query: ?scenario=orchestrator-first&guide=installer&xv=1|2|3
+ * Query: ?scenario=orchestrator-first&xv=1|2
  *        [&xshow=a|b] [&xslide=n] [&xauto=0]
  * `xshow=b` opens the disclosure; `xslide` shows that slide paused;
  * `xauto=0` keeps Show A from playing by itself. Each frame prints its
- * variant's number and name above the player (prototype only).
+ * variant's number and name on the band's top border (prototype only).
  */
 
 import "@/components/kanban/issue1695Evidence.fixture";
@@ -47,7 +47,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 }) as typeof window.fetch;
 
 const params = new URLSearchParams(location.search);
-const VARIANT = ([1, 2, 3] as const).find((n) => String(n) === params.get("xv")) ?? 1;
+const VARIANT = ([1, 2] as const).find((n) => String(n) === params.get("xv")) ?? 1;
 const SHOW: Show = params.get("xshow") === "b" ? "b" : "a";
 const SLIDE = Number(params.get("xslide") ?? "0") || 0;
 const AUTO = params.get("xauto") !== "0" && !SLIDE;
