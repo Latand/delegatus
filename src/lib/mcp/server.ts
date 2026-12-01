@@ -166,6 +166,9 @@ export const MCP_TOOL_NAMES = [
   "relay_service_tools",
   "issue_report",
   "github_app_connect",
+  "link_check_address",
+  "link_propose",
+  "link_share_project",
 ] as const;
 
 export type McpToolName = typeof MCP_TOOL_NAMES[number];
@@ -258,6 +261,10 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
      must answer with the issue the first call filed, never file a second. */
   "issue_report",
   "github_app_connect",
+  /* Files a link request with another install and a decision form, or shares a
+     project; both are held under the caller's key (docs/design/linked-installs.md M.14). */
+  "link_propose",
+  "link_share_project",
 ]);
 
 /** Private request data is never receipted. Service actions use the relay call id for idempotency. */
@@ -274,6 +281,7 @@ export const OPTIONAL_READ_KEY_TOOLS = new Set<McpToolName>([
   "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot",
   "list_pipelines", "list_tasks", "get_task",
   "deployment_status", "resources", "get_orchestrator", "account_limits", "agent_fleet",
+  "link_check_address",
 ]);
 
 export const isMutatingMcpTool = (tool: McpToolName): boolean => MUTATING_MCP_TOOL_NAMES.has(tool);
@@ -323,6 +331,10 @@ const INTERRUPTED_RECOVERABLE_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolN
   // The downstream service persists caller/key receipts and one request row
   // per repository before publishing its idempotent form.
   "github_app_connect",
+  // A repeated proposal answers with the one still waiting and its form;
+  // sharing a shared project changes nothing.
+  "link_propose",
+  "link_share_project",
 ]);
 
 /**
@@ -3977,7 +3989,7 @@ export function createMcpToolService(
           /* Named issue, workspace, cross-project and orchestrator refusals preserve the
              server's cause and whether the same call can succeed later. */
           const namedRefusal = error instanceof McpToolRefusal && typeof error.details.code === "string" && typeof error.details.retryable === "boolean"
-            && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "message_receipt" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
+            && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
               || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha"].includes(typedTool)
               || error.details.code === "CONVERSATION_NOT_FOUND" && error.details.retryable === false)
             ? { code: error.details.code, retryable: error.details.retryable } : null;
@@ -4156,6 +4168,9 @@ export const RECOVERY_CONTRACT_DESCRIPTION = [
 ].join(" ");
 
 const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
+  link_check_address: "Check this install's public address, the one another Delegatus install links to. Only the designated seat itself or the operator's own session may ask. Runs the same check as Linked installs and answers the saved address, the result, whether this install can accept a link now, the corrected Caddy and nginx configuration when a proxy fails the check, the linked machines with this project's sharing state, and link proposals. It saves no address and changes no setting; the operator saves an address in Linked installs.",
+  link_propose: "Propose linking this install to another one at its https address. Only the designated seat itself or the operator's own session may ask. Pass address, optionally name for the other machine, and project (this project) to share it on both machines with the same confirmation. Delegatus asks the other install for a request and publishes one decision form whose link opens the confirmation there; after the operator presses Link on that page (and, on a team install, an owner chooses the link on the form here), this install collects the code and links by itself and tells the project's seat. No code is ever shown, typed or returned, and you do not open the link. The same address while a proposal waits answers with that proposal and its form. A proposal expires after 10 minutes. No wait parameter.",
+  link_share_project: "Share a project with the linked machines. Only the designated seat itself or the operator's own session may ask; a seat shares only its own project. Pass project as a repository key or name, default this project, and machine to report one linked machine. Sharing is per project and reaches every linked machine; the other side shares it too before boards and seat messages cross. On a team install sharing is the owner's and this tool refuses. Answers each machine's state: linked, only-here or only-there.",
   github_app_connect: "Ask once to connect a GitHub repository or grant missing App permissions. Only the designated seat itself or the operator's own session may ask. Pass repository as owner/name or a GitHub URL, optionally owner for a bare name, and permissions as a map of GitHub permission keys to read or write (default contents/write, pull_requests/write, metadata/read). Delegatus sends one decision form with the required GitHub links, then checks for up to 24 hours, proves the credential and declares the repository. It never changes App settings or installs the App itself. When the repository belongs to the calling project, follow the GitHub steps; Delegatus verifies the grant and completes without another answer. For a different project's repository, follow the links and choose Connect in the form. The same clientRequestId replays its first answer; a fresh id reads an open request's current state without a second form. Completion goes to the project's current seat. Running agents retain their launch environment. No wait parameter.",
   pipeline_checks: "Choose Cloud or local checks for a pipeline stage, lane or its project default. Stage scope requires stageId. Cloud is the default. A null execution restores inheritance. The voice companion can ask its project orchestrator to change this setting.",
   spawn_agent: [
@@ -4597,6 +4612,12 @@ const taskSummaryInputSchema = z.object({
 });
 
 export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
+  link_check_address: z.object({ clientRequestId: clientRequestIdSchema.optional() }).strict(),
+  link_propose: z.object({ clientRequestId: clientRequestIdSchema, address: z.string().min(1).max(2048).describe("The other install's https address, with no path."),
+    name: z.string().min(1).max(100).optional().describe("What to call the other machine here."),
+    project: z.string().min(1).max(512).optional().describe("A repository key or name to share on both machines with this link; a seat names its own project.") }).strict(),
+  link_share_project: z.object({ clientRequestId: clientRequestIdSchema, project: z.string().min(1).max(512).optional(),
+    machine: z.string().min(1).max(100).optional().describe("A linked machine's name or install id.") }).strict(),
   github_app_connect: z.object({ clientRequestId: clientRequestIdSchema, repository: z.string().min(1).max(1024), owner: z.string().min(1).max(39).optional(),
     permissions: z.record(z.string().regex(/^[a-z][a-z_]{0,63}$/), z.enum(["read", "write"])).optional() }).strict(),
   pipeline_checks: z.object({ clientRequestId: clientRequestIdSchema, pipelineId: entityIdSchema, stageId: entityIdSchema.optional(), scope: z.enum(["stage", "lane", "project"]), execution: z.enum(["cloud", "local"]).nullable() }),

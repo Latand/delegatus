@@ -5047,6 +5047,16 @@ function callerCapabilityHeaders(): Record<string, string> {
   };
 }
 
+/** The seat's linked-install tools: the route resolves the caller's seat from
+    the capability and rechecks it around every wait. */
+function linkedInstallsTool(action: "check" | "propose" | "share", args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext) {
+  context?.signal?.throwIfAborted();
+  context?.assertCaller?.();
+  if (!callerCapability()) throw new McpToolRefusal("Only a project's designated seat or the operator's own session manages linked installs.", { code: "not_permitted", status: 403, retryable: false });
+  const send = action === "check" ? control.post : dispatchControl(control);
+  return send("/api/links/agent", { ...args, action }, callerCapabilityHeaders(), context);
+}
+
 /** Explicitly allowlisted fields for the designation routes. The seat route
     authorizes existing-conversation adoption before it writes an intent;
     mandate provenance stays server-owned. */
@@ -9850,6 +9860,9 @@ export function viewerMcpBindings(
       if (!caller.conversationId || caller.via || !["manager", "gateway"].includes(caller.kind)) throw new McpToolRefusal("Only a project's designated seat or the operator's own session asks to connect a repository.", { code: "not_permitted", status: 403, retryable: false });
     }, receiptScope: async () => `forge-connect:${attributionOf(domainDependencies).conversationId}` }),
     issue_report: (args, context) => issueReportTool(args, viewerControlForCall(controlDependencies, context), domainDependencies),
+    link_check_address: (args, context) => linkedInstallsTool("check", args, viewerControlForCall(controlDependencies, context), context),
+    link_propose: (args, context) => linkedInstallsTool("propose", args, viewerControlForCall(controlDependencies, context), context),
+    link_share_project: (args, context) => linkedInstallsTool("share", args, viewerControlForCall(controlDependencies, context), context),
   }, () => viewerReceiptIdentity(domainDependencies));
 }
 

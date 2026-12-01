@@ -103,7 +103,7 @@ afterEach(async () => {
   setSystemTime();
 });
 
-/* The sidebar mounts this block as `line`, and as `detail` behind "All windows":
+/* The sidebar mounts this block as `line`, and as `detail` behind "Windows + priority":
    the same lines, and under each account every window with its reset. */
 type Density = "line" | "detail";
 const DENSITIES: Density[] = ["line", "detail"];
@@ -142,7 +142,7 @@ for (const density of DENSITIES) test(`the Copilot ${density} renders its monthl
   const block = engineBlock(await render(density), "copilot");
   expect(meterLine(block)).toMatchObject({ name: "Copilot", value: "left 100%" });
   expect(block.querySelector("button")?.getAttribute("title")).toContain("Month left 100%");
-  // The window by its own name, with its reset, stands behind "All windows" only.
+  // The window by its own name, with its reset, stands behind "Windows + priority" only.
   const windows = block.querySelector("[data-limits-windows]");
   expect(Boolean(windows)).toBe(density === "detail");
   if (density === "detail") {
@@ -295,7 +295,7 @@ for (const density of DENSITIES) test(`provider exhaustion reconciles the ${dens
   const line = meterLine(engineBlock(host, "codex"));
   expect(line.value).toBe("week 0%");
   expect(line.windows).toBe("Week left 0%");
-  // Behind "All windows" the weekly window says the same zero under the line.
+  // Behind "Windows + priority" the weekly window says the same zero under the line.
   expect(text.match(/0%/g)?.length ?? 0).toBe(density === "detail" ? 2 : 1);
 
   const trigger = [...host.querySelectorAll("button")].find((button) => button.getAttribute("aria-label")?.includes("Codex"));
@@ -706,7 +706,7 @@ test("a single account keeps the one line it always had", async () => {
   expect(block.querySelectorAll("[data-meter-name]").length).toBe(1);
 });
 
-test("All windows stays one account per engine with every window", async () => {
+test("Windows + priority stays one account per engine with every window", async () => {
   seedRoster();
   const host = await render("detail");
   for (const engine of ["claude", "codex"] as const) {
@@ -750,7 +750,7 @@ for (const density of DENSITIES) test(`a Claude account with both windows names 
   expect(rowReading(rows[0]!)).toMatchObject({ id: "claude-a", value: "week 77%", active: true });
   expect(rows[0]!.querySelector("[data-meter-bar]")?.getAttribute("data-meter-bar")).toBe("77");
   expect(lineText(rows[0]!)).not.toContain("36%");
-  // The 5h figure stays where it is named: the tooltip, and the labelled row behind "All windows".
+  // The 5h figure stays where it is named: the tooltip, and the labelled row behind "Windows + priority".
   expect(meterLine(block).windows).toBe("5h left 36% · Week left 77%");
   if (density === "line") {
     expect(rowReading(rows[1]!)).toMatchObject({ id: "claude-b", value: "week 55%", active: false });
