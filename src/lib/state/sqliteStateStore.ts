@@ -2970,7 +2970,7 @@ export class SqliteStateCollection<T> {
   /** A complete bounded cut view, including records with no immediate work.
    * No payload outside the selected recipients (or the one invalidity witness)
    * is decoded. A replaced/missing index cannot certify absence. */
-  interruptionRecipients(recipients: readonly string[], limit: number): T[] {
+  interruptionRecipients(recipients: readonly string[], limit: number, visitUnresolved?: (row: T) => void): T[] {
     if (!this.options.collection.startsWith("interruption_obligations:")
       || !Number.isSafeInteger(limit) || limit < 1 || limit > 256) throw new Error("invalid interruption recipient lookup");
     const context = this.refreshReadCache();
@@ -2988,16 +2988,27 @@ export class SqliteStateCollection<T> {
       if (invalid) throw new Error("interruption source contains unknown authority");
       const records: T[] = [];
       for (const recipient of new Set(recipients)) {
-        const rows = this.readDb.query<{ value_json: string }, [string, string, number]>(`
-          SELECT value_json FROM state_rows INDEXED BY state_rows_interruption_recipient_v3
+        // Settlement consumes every outstanding row in the same read transaction.
+        // The ordinary recipient view retains its aggregate payload limit.
+        const query = this.readDb.query<{ row_key: string; value_json: string }, [string, string, string, number]>(`
+          SELECT row_key, value_json FROM state_rows INDEXED BY state_rows_interruption_recipient_v3
           WHERE collection=? AND collection GLOB 'interruption_obligations:*'
-            AND ${interruptionRecipientExpression}=? ORDER BY row_key LIMIT ?
-        `).all(this.options.collection, recipient, limit + 1 - records.length);
-        if (rows.length + records.length > limit) throw new Error("interruption recipient evidence exceeds its bound");
-        for (const row of rows) {
-          const record = this.decodeRow(row.value_json);
-          if (!record) throw new Error("invalid interruption source record");
-          records.push(this.options.clone(record));
+            AND ${interruptionRecipientExpression}=? AND row_key>?
+            ${visitUnresolved ? "AND json_extract(value_json,'$.state') IN ('owed','submitted')" : ""}
+          ORDER BY row_key LIMIT ?
+        `);
+        let after = "";
+        for (;;) {
+          const page = query.all(this.options.collection, recipient, after, visitUnresolved ? limit : limit + 1 - records.length);
+          if (!visitUnresolved && page.length + records.length > limit) throw new Error("interruption recipient evidence exceeds its bound");
+          for (const row of page) {
+            const record = this.decodeRow(row.value_json);
+            if (!record) throw new Error("invalid interruption source record");
+            if (visitUnresolved) visitUnresolved(record);
+            else records.push(this.options.clone(record));
+          }
+          if (!visitUnresolved || page.length < limit) break;
+          after = page[page.length - 1]!.row_key;
         }
       }
       this.assertReadContext(context);

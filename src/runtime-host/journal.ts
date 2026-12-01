@@ -13,6 +13,7 @@ import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
 import { IdleLiveTurnCompaction, installEntityWriteSchema, liveTurnStillOpen, markOwnSessionEvents } from "./journalEntityWrites";
+import { journalHasPendingWork } from "./journalPendingWork";
 import { NativeQueueJournal } from "./nativeQueueJournal";
 import type { NativeQueueCommand, NativeQueueCompactedProof, NativeQueueCompactedSettlement, NativeQueueRecord, NativeQueueTransition } from "@/lib/runtime/nativeQueueContracts";
 import { parseRuntimeCommand } from "@/lib/runtime/commands";
@@ -3167,21 +3168,8 @@ export class RuntimeJournal {
     `).get(...ids, conversationId, revision, admission);
   }
 
-  /** Keyed, durable work evidence; the eight displayed receipts cannot prove
-      an empty queue. Unknown outcomes also retain their work obligation. */
   private retirementBlocked(conversationId: string, excludeOperationId: string | null = null): boolean {
-    const operation = this.db.query<{ present: number }, [string, string | null, string | null]>(`
-      SELECT 1 AS present FROM operations WHERE conversation_id = ?
-        AND (? IS NULL OR operation_id <> ?)
-        AND json_extract(request_json, '$.kind') <> 'kill'
-        AND json_extract(receipt_json, '$.status') IN ('pending', 'queued', 'delivering', 'applying', 'uncertain')
-      LIMIT 1
-    `).get(conversationId, excludeOperationId, excludeOperationId);
-    if (operation) return true;
-    return !!this.db.query<{ present: number }, [string]>(`
-      SELECT 1 AS present FROM native_queue_entries WHERE conversation_id = ?
-        AND json_extract(state_json, '$.state') NOT IN ('delivered', 'removed', 'refused') LIMIT 1
-    `).get(conversationId);
+    return journalHasPendingWork(this.db, conversationId, { excludeKills: true, excludeOperationId });
   }
 
   private queuedSendCount(conversationId: string): number {

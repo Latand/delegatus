@@ -230,6 +230,8 @@ export interface StructuredHostColumns {
   /** Writer epoch that announced a release hand-off. Incumbent state writes at
       this epoch retain the marker; only a later claimant can complete it. */
   releaseHandoffClaimEpoch?: number;
+  /** Exact custody relinquished by a detached listener, retained for the deployment fence. */
+  releasedWriter?: { owner: string; epoch: number; process: ProcessIdentity };
 }
 
 const STRUCTURED_CLAIM_PREFIX = "structured-host:";
@@ -3185,6 +3187,10 @@ function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
     ...(memory ? { memory } : {}),
     ...(normalizeHostEndCause(host.ended) ? { ended: normalizeHostEndCause(host.ended)! } : {}),
     ...(normalizeProviderRetry(host.providerRetry) ? { providerRetry: normalizeProviderRetry(host.providerRetry) } : {}),
+    ...(host.releasedWriter && typeof host.releasedWriter.owner === "string" && host.releasedWriter.owner.length > 0
+      && host.releasedWriter.epoch === host.writerClaimEpoch && hasCompleteProcessIdentity(host.releasedWriter.process ?? null)
+      && processIdentity && sameRecordedProcessIdentity(processIdentity, host.releasedWriter.process)
+      ? { releasedWriter: host.releasedWriter } : {}),
     ...(Number.isSafeInteger(host.releaseHandoffClaimEpoch) && (host.releaseHandoffClaimEpoch ?? -1) >= 0
       ? { releaseHandoffClaimEpoch: host.releaseHandoffClaimEpoch }
       : {}),
@@ -11005,6 +11011,10 @@ export class AgentRegistry {
         || entry.claimOwner !== owner
         || entry.claimEpoch !== claimEpoch
         || entry.structuredHost.writerClaimEpoch !== claimEpoch) return false;
+      const native = entry.structuredHost.process;
+      if (hasCompleteProcessIdentity(native)) {
+        entry.structuredHost = { ...entry.structuredHost, releasedWriter: { owner, epoch: claimEpoch, process: native } };
+      }
       entry.claimOwner = null;
       entry.updatedAt = now();
       return true;

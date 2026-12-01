@@ -673,8 +673,13 @@ measured by slice A's workflow.
     not, keep `measureCandidatePerformance`, now with the load rule and up to
     three spoiled attempts.
   - `verify-promoted`: return `localChecks.handoff` from the fenced host census
-    and the promoted registry's writer claims. The check runs when the
-    promoted release reports readiness.
+    and the promoted registry's writer claims. At both fence observations, native
+    process identity establishes liveness across stream states. A detached
+    listener records the releasing writer, epoch and process. Older ownerless
+    rows with a live listener remain in the census. Settlement checks the
+    current generation in the runtime journal, outstanding requests in its
+    host ledger, queued deliveries and unresolved recipient interruptions.
+    The check runs when the promoted release reports readiness.
   - The bootstrap path (`runBootstrapRelease`) runs the same `verify`; the
     rollback preflight reports "not applicable" there because the legacy
     Viewer keeps the listener until publication, and the rehearsal runs the

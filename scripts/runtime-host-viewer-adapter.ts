@@ -923,7 +923,7 @@ async function verifyCandidateHandoff(candidate: ViewerReleaseIdentity): Promise
         && processIdentityStatus(owner) === "alive" && processIdentityStatus(process) === "alive";
     }, {
       processStatus: handoffProcessStatus,
-      withoutOutstandingWork: rows => readCandidateHandoffWork(stateDir, sqlite, rows),
+      withoutOutstandingWork: rows => readCandidateHandoffWork(stateDir, sqlite, rows, process.env.LLV_RUNTIME_JOURNAL || undefined),
     });
     const ok = report.completed === report.total;
     return { ...report, ok, ...(ok ? {} : { detail: `live-work handoff incomplete: adopted or settled ${report.completed} of ${report.total} live hosts` }) };
@@ -1844,13 +1844,12 @@ async function promoteTarget(
     if (current && releasesEqual(current, candidate)) throw new Error("live-work handoff census is missing after publication");
     const authority = readHotStateAuthority(stateDir);
     const claim = await incumbentHandoffClaim(authority?.releaseRevision === current?.revision ? authority?.activationOwner : undefined);
-    const startedAt = new Date().toISOString();
     const census = current ? candidateHandoffCensus(readCandidateHandoffRows(stateDir, sqliteHandoffRegistry(current)), process => {
       const status = handoffProcessStatus(process);
       if (status === "unverified") throw new Error("an incumbent host's process identity could not be verified at the fence");
       return status === "alive";
     }, claim) : {};
-    handoff = { revision: candidate.revision, census, fenced: false, startedAt };
+    handoff = { revision: candidate.revision, census, fenced: false };
     writeDurableJson(handoffFile(candidate.container), handoff);
   }
   phase("fencing the current SQLite release");
@@ -1860,7 +1859,7 @@ async function promoteTarget(
   if (handoff && !handoff.fenced) {
     const claim = await incumbentHandoffClaim(fence?.activationOwner);
     const census = current ? candidateHandoffAtFence(
-      handoff.census, readCandidateHandoffRows(stateDir, sqliteHandoffRegistry(current)), handoffProcessStatus, claim, handoff.startedAt,
+      handoff.census, readCandidateHandoffRows(stateDir, sqliteHandoffRegistry(current)), handoffProcessStatus, claim,
     ) : handoff.census;
     writeDurableJson(handoffFile(candidate.container), { ...handoff, census, fenced: true });
   }

@@ -5,8 +5,9 @@ import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias
 import { registryConversationsForEntryKey, registryKeysMatchingBounded, registryRowsMatching, SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import type { HandoffRow } from "@/lib/runtime/handoffQueue";
-import { interruptionObligationDirectory, interruptionObligationUnresolved, recipientInterruptionEvidence } from "@/lib/runtime/interruptionObligations";
+import { interruptionObligationDirectory, visitUnresolvedRecipientInterruptions } from "@/lib/runtime/interruptionObligations";
 import { OPEN_RETIREMENT_DELIVERIES, OPEN_SPAWN_RECEIPTS } from "@/lib/runtime/retirementOperation";
+import { journalHasPendingWork } from "./journalPendingWork";
 import type { CandidateHandoffRow } from "./candidateLiveHandoff";
 
 function queuedHandoffs(directory: string): HandoffRow[] {
@@ -62,11 +63,54 @@ function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, Candida
   return clear;
 }
 
+/** A released writer may have stopped before its last turn or delivery reached
+ * the registry. Read the host's journal directly while it awaits this probe. */
+function journalClearedKeys(filename: string, candidates: ReturnType<typeof clearRegistryWork>): Set<string> {
+  const clear = new Set<string>();
+  if (!fs.statSync(filename, { throwIfNoEntry: false })) return clear;
+  const db = new Database(filename, { readonly: true });
+  try {
+    db.transaction(() => {
+      const session = db.query<{ quiet: number | null }, [string, string]>(`
+        SELECT json_extract(state_json, '$.conversationId') = id
+          AND json_extract(state_json, '$.sessionKey.engine') || ':' || json_extract(state_json, '$.sessionKey.sessionId') = ?
+          AND (json_extract(state_json, '$.turn') = 'idle' OR
+            (json_extract(state_json, '$.host') IN ('dead','unhosted') AND json_extract(state_json, '$.turn') = 'unknown'
+             AND json_type(state_json, '$.writerClaim') = 'null'))
+          AND json_type(state_json, '$.activeTurnId') = 'null'
+          AND json_type(state_json, '$.attentionIds') = 'array' AND json_array_length(state_json, '$.attentionIds') = 0
+          AND json_type(state_json, '$.nativeTurnClaims') = 'array' AND json_array_length(state_json, '$.nativeTurnClaims') = 0
+          AND json_extract(state_json, '$.pendingReconfigure') IS NULL AS quiet
+        FROM entities WHERE kind='session' AND id=?
+      `);
+      const ids = [...candidates.values()].flatMap(candidate => candidate.ids);
+      const openAttention = new Set(db.query<{ id: string }, [string]>(`
+        SELECT DISTINCT json_extract(state_json,'$.conversationId') AS id FROM entities
+        WHERE kind='attention' AND json_extract(state_json,'$.conversationId') IN (SELECT value FROM json_each(?))
+          AND COALESCE(json_extract(state_json,'$.state'), '') NOT IN ('resolved','expired-confirmed','cancelled')
+      `).all(JSON.stringify(ids)).map(row => row.id));
+      for (const [key, candidate] of candidates) {
+        let matched = false;
+        const quiet = candidate.ids.every(id => {
+          if (openAttention.has(id) || journalHasPendingWork(db, id)) return false;
+          const row = session.get(key, id);
+          if (!row) return true; // An alias need never have published a session.
+          matched = true;
+          return row.quiet === 1;
+        });
+        if (quiet && matched) clear.add(key);
+      }
+    })();
+    return clear;
+  } finally { db.close(); }
+}
+
 /** The registry's turn, reservations and operation custody come from one read
  * transaction. The queue and interruption readers also have to establish that
  * they have no owed work for the exact host or any of its conversation aliases. */
 export function readCandidateHandoffWork(
   directory: string, sqlite: boolean, rows: ReadonlyMap<string, CandidateHandoffRow>,
+  journalFile = path.join(directory, "runtime-events.sqlite"),
 ): ReadonlySet<string> {
   const filename = path.join(directory, sqlite ? "agent-registry.sqlite" : "agent-registry.json");
   const read = (file: RegistryFile) => {
@@ -76,18 +120,20 @@ export function readCandidateHandoffWork(
     const owedKeys = new Set(queued.map(row => `${row.engine}:${row.engineSessionId}`));
     const owedIds = new Set(queued.map(row => row.conversationId));
     const cutDirectory = interruptionObligationDirectory(filename);
-    const { records } = recipientInterruptionEvidence(cutDirectory, [...candidates.values()].flatMap(row => row.ids));
-    for (const record of records.filter(interruptionObligationUnresolved)) {
+    visitUnresolvedRecipientInterruptions(cutDirectory, [...candidates.values()].flatMap(row => row.ids), record => {
       owedKeys.add(record.hostKey);
       owedIds.add(record.conversationId);
-    }
+    });
+    const journalClear = journalClearedKeys(journalFile, candidates);
     const events = path.join(directory, "structured-host-events");
     const clear = new Set<string>();
     for (const [key, { ids, sessionId }] of candidates) {
-      if (owedKeys.has(key) || ids.some(id => owedIds.has(id))) continue;
-      const ledger = readHostTurnRecord(sessionId, { directory: events, frames: false });
-      if (ledger.state === "unreadable" || (ledger.state === "read"
-        && (ledger.complete === false || (ledger.turn && ledger.turn.closed?.by !== "turn-ended")))) continue;
+      if (!journalClear.has(key) || owedKeys.has(key) || ids.some(id => owedIds.has(id))) continue;
+      const ledger = readHostTurnRecord(sessionId, { directory: events, frames: false, attention: true });
+      const cursor = rows.get(key)?.structuredHost?.eventCursor ?? 0;
+      if (ledger.state === "unreadable" || (ledger.state === "absent" && cursor > 0)) continue;
+      if (ledger.state === "read" && ((ledger.lastSeq ?? 0) < cursor || ledger.blockingAttention
+        || ledger.complete === false || (ledger.turn && ledger.turn.closed?.by !== "turn-ended"))) continue;
       clear.add(key);
     }
     return clear;

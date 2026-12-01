@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
+import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
 import type { AgentRegistryEntry } from "@/lib/agent/registry";
 import { sameRecordedProcessIdentity, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
 
@@ -67,9 +68,7 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, key
     const rows = db.query<{ row_key: string; value_json: string }, []>(`
       SELECT row_key, value_json FROM ${table}
       WHERE collection='entries'
-        AND json_type(value_json, '$.structuredHost')='object'
-        AND (json_extract(value_json, '$.status') IN ('live', 'idle', 'starting', 'handoff')
-          OR json_extract(value_json, '$.pendingAction')='handoff')
+        AND json_type(value_json, '$.structuredHost.process')='object'
     `).all();
     return new Map(rows.map(row => [row.row_key, JSON.parse(row.value_json) as HostRow]));
   } finally { db.close(); }
@@ -77,51 +76,48 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, key
 
 function hostQuiet(host: HostRow["structuredHost"]): boolean {
   return !!host && host.activeTurnRef === null && Array.isArray(host.pendingAttention)
-    && host.pendingAttention.length === 0 && Array.isArray(host.activeFlags) && host.activeFlags.length === 0
+    && host.pendingAttention.length === 0 && Array.isArray(host.activeFlags) && blockingHostActivityFlags(host.activeFlags).length === 0
     && host.attentionVerified !== false && !host.agentStateAttention?.unverified && !host.agentStateAttention?.pending?.length
     && !host.pendingPermissions?.length && !host.pendingQuestions?.length && !host.pendingToolUses?.length
     && !host.providerRetry;
 }
 
-function recordLiveHost(row: HostRow, status: ProcessStatus): CensusHost | null {
+function recordLiveHost(row: HostRow, status: ProcessStatus, claimOwner: string | null): CensusHost | null {
   const process = row.structuredHost?.process;
-  if (!process || !validEpoch(row.claimEpoch)) return null;
+  if (!process) return null;
   const disposition = status(process);
   if (disposition === "dead") return null;
   if (disposition !== "alive" || !recordedProcess(process)) throw new Error("an incumbent host's process identity could not be verified at the fence");
-  return { epoch: row.claimEpoch, claimOwner: row.claimOwner, process, quiet: hostQuiet(row.structuredHost) };
+  if (!validEpoch(row.claimEpoch)) throw new Error("an incumbent host has no verifiable writer epoch");
+  return { epoch: row.claimEpoch, claimOwner, process, quiet: hostQuiet(row.structuredHost) };
 }
 
 export function candidateHandoffCensus(
   rows: ReadonlyMap<string, HostRow>, live: (process: ProcessIdentity) => boolean, claimInFence: ClaimInFence = () => true,
 ): CandidateHandoffCensus {
-  return Object.fromEntries([...rows].flatMap(([key, row]) => {
-    const host = row.claimOwner && claimInFence(row.claimOwner) && ["live", "idle", "starting", "handoff"].includes(row.status)
-      ? recordLiveHost(row, process => live(process) ? "alive" : "dead") : null;
-    return host ? [[key, host] as const] : [];
-  }));
+  return candidateHandoffAtFence({}, rows, process => live(process) ? "alive" : "dead", claimInFence);
 }
 
-/** Retain hosts alive entering the fence, including those released or exited
- * during demotion. Late hosts must still belong to the incumbent or have a
- * same-epoch release marker written since this census began. */
+/** Both observations include ownerless listeners. Exact writer release during
+ * demotion leaves the native process and writer epoch, even on incumbents
+ * that never wrote a handoff marker. Only known foreign claims can be skipped. */
 export function candidateHandoffAtFence(
   before: CandidateHandoffCensus, rows: ReadonlyMap<string, HostRow>,
-  status: ProcessStatus, claimInFence: ClaimInFence = () => true, startedAt?: string,
+  status: ProcessStatus, claimInFence: ClaimInFence = () => true,
 ): CandidateHandoffCensus {
   const census: CandidateHandoffCensus = Object.assign(Object.create(null), before);
   for (const [key, row] of rows) {
     const previous = census[key];
     if (previous !== undefined && row.claimEpoch <= (typeof previous === "number" ? previous : previous.epoch)) continue;
-    const claimed = row.claimOwner && claimInFence(row.claimOwner);
     const host = row.structuredHost;
-    // Old, interrupted promotions have no start time. Retain a possible live
-    // transfer when that record cannot establish when its marker was written.
-    const releasedHere = row.claimOwner === null && row.pendingAction === "handoff"
-      && host && host.releaseHandoffClaimEpoch === row.claimEpoch && host.writerClaimEpoch === row.claimEpoch
-      && (startedAt === undefined || (row.updatedAt !== undefined && row.updatedAt >= startedAt));
-    if ((!claimed && !releasedHere) || !["live", "idle", "starting", "handoff"].includes(row.status)) continue;
-    const captured = recordLiveHost(row, status);
+    const release = host?.releasedWriter;
+    const releasedOwner = release && typeof release.owner === "string" && release.owner.length > 0
+      && release.epoch === row.claimEpoch && host?.writerClaimEpoch === release.epoch
+      && recordedProcess(release.process) && host.process && sameRecordedProcessIdentity(host.process, release.process)
+      ? release.owner : null;
+    const owner = row.claimOwner ?? releasedOwner;
+    if (owner !== null && !claimInFence(owner)) continue;
+    const captured = recordLiveHost(row, status, owner);
     if (captured) census[key] = captured;
   }
   return census;
@@ -135,9 +131,10 @@ function settled(row: HostRow, subject: CensusHost, status: ProcessStatus): bool
   const process = host?.process ?? host?.exitProcess ?? row.hostExitProcess;
   if (!process || !sameRecordedProcessIdentity(process, subject.process)
     || (host && host.writerClaimEpoch !== subject.epoch)) return false;
-  if (host?.process && hostQuiet(host) && row.claimOwner === null && (row.status === "idle" || row.status === "live")) return true;
-  return status(subject.process) === "dead" && (host ? hostQuiet(host) : subject.quiet)
-    && (row.status === "idle" || row.status === "live" || row.status === "dead" || row.status === "unhosted");
+  const disposition = status(subject.process);
+  if (disposition === "unverified") return false;
+  if (!(host ? hostQuiet(host) : subject.quiet)) return false;
+  return disposition === "dead" || (!!host?.process && subject.claimOwner !== null && row.claimOwner === null);
 }
 
 export function candidateHandoffAdopted(

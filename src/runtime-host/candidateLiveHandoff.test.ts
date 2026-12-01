@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
+import { codexRequestDigest, codexRequestIdentity } from "@/lib/runtime/codexRequestReceipt";
 import { FileRuntimeEventStore } from "@/lib/runtime/eventStore";
 import { HandoffQueue, InMemoryHandoffQueueStore } from "@/lib/runtime/handoffQueue";
-import { initializeRecipientInterruptionIndex, interruptionObligationDirectory, interruptionObligationStore } from "@/lib/runtime/interruptionObligations";
+import { initializeRecipientInterruptionIndex, interruptionObligationDirectory, interruptionObligationId, interruptionObligationStore } from "@/lib/runtime/interruptionObligations";
+import { RuntimeJournal } from "./journal";
 import { readCandidateHandoffWork } from "./candidateHandoffWork";
 import { candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, isCandidateHandoffCensus, readCandidateHandoffRows, type CandidateHandoffRow } from "./candidateLiveHandoff";
 
@@ -51,7 +53,7 @@ const host = (pid: number, claimEpoch = 3) => ({
   structuredHost: {
     kind: "codex-app-server" as const, endpoint: "stdio:fixture", process: identity(pid),
     writerClaimEpoch: claimEpoch, activeTurnRef: null as string | null, pendingAttention: [] as string[],
-    activeFlags: [] as string[], eventCursor: 0, protocolVersion: null,
+    activeFlags: ["structured-image-v1", "native-queue"], eventCursor: 0, protocolVersion: null,
   },
 });
 
@@ -97,7 +99,7 @@ test.each([
 });
 
 const fenceStartedAt = "2026-01-02T00:00:00.000Z";
-test("the fence adds a fresh release while excluding historic markers and a foreign writer", () => {
+test("the fence probes older markers and excludes proven death and foreign custody", () => {
   const started = host(100);
   const before = candidateHandoffCensus(new Map([["initial", started]]), () => true);
   const marked = (pid: number, updatedAt: string): CandidateHandoffRow => ({
@@ -111,8 +113,15 @@ test("the fence adds a fresh release while excluding historic markers and a fore
     ["foreign", { ...host(104), claimOwner: "unrelated" }],
   ]);
   const census = candidateHandoffAtFence(before, rows, process => process.pid === 103 ? "dead" : "alive",
-    owner => owner === incumbent, fenceStartedAt);
-  expect(Object.keys(census).sort()).toEqual(["fresh", "initial"]);
+    owner => owner === incumbent);
+  expect(Object.keys(census).sort()).toEqual(["fresh", "historic-live", "initial"]);
+  expect(() => candidateHandoffAtFence(before, rows, process => process.pid === 102 ? "unverified" : "alive",
+    owner => owner === incumbent)).toThrow("could not be verified");
+  const legacy = new Map([["host", { ...host(105), claimOwner: null }]]);
+  const ambiguous = candidateHandoffAtFence({}, legacy, () => "alive");
+  expect(candidateHandoffAdopted(ambiguous, legacy, owns, {
+    processStatus: () => "alive", withoutOutstandingWork: rows => new Set(rows.keys()),
+  })).toEqual({ total: 1, completed: 0 });
   expect(isCandidateHandoffCensus(JSON.parse(JSON.stringify(census)))).toBe(true);
   expect(isCandidateHandoffCensus({ fresh: 3 })).toBe(true);
   expect(isCandidateHandoffCensus({ fresh: { epoch: 3, process: { pid: 101 } } })).toBe(false);
@@ -133,6 +142,7 @@ test("settlement cannot use an exit or release from a different process or write
     { ...settled, structuredHost: { ...settled.structuredHost, writerClaimEpoch: 4 } },
     { ...settled, structuredHost: { ...settled.structuredHost, process: { ...identity(100), bootEpoch: "new-boot" } } },
     { ...settled, structuredHost: { ...settled.structuredHost, pendingAttention: ["permission-1"] } },
+    ...["waitingOnApproval", "unrecognized"].map(flag => ({ ...settled, structuredHost: { ...settled.structuredHost, activeFlags: [flag] } })),
     { ...settled, pendingAction: "resume" as const },
   ]) {
     expect(candidateHandoffAdopted(census, new Map([["host", replacement]]), owns, evidence).completed).toBe(0);
@@ -165,6 +175,38 @@ test("an exact process that exits inside the fence can settle without a writer r
   }
 });
 
+function publishSession(journal: RuntimeJournal, conversationId: string, sessionId: string, fields: Record<string, unknown> = {}) {
+  journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+    conversationId, sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+    activeTurnId: null, writerClaim: incumbent, attentionIds: [], capabilities: { nativeQueue: true }, ...fields,
+  } });
+}
+
+test.each(["off", "sqlite"] as const)("the %s census retains terminal streams and a late detached listener", mode => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-census-"));
+  const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), () => true, undefined, { sqliteMode: mode });
+  const read = () => readCandidateHandoffRows(directory, mode === "sqlite");
+  const key = { engine: "codex" as const, sessionId: "late-listener" };
+  const hostKey = "codex:late-listener";
+  try {
+    const initial = candidateHandoffCensus(read(), () => true);
+    const row = host(100);
+    registry.upsert({ ...row, key, status: "dead", structuredHost: { ...row.structuredHost, activeTurnRef: "active-turn" },
+      host: null, cwd: "", accountId: null, artifactPath: path.join(directory, "late.jsonl") });
+    expect(Object.keys(candidateHandoffCensus(read(), () => true))).toEqual([hostKey]);
+    expect(registry.releaseStructuredHostClaim(key, incumbent, 3)).toBe(true);
+    const census = candidateHandoffAtFence(initial, read(), () => "alive", owner => owner === incumbent);
+    expect(census[hostKey]).toMatchObject({ claimOwner: incumbent, epoch: 3, process: identity(100) });
+    expect(candidateHandoffAtFence(initial, read(), () => "alive", owner => owner === successor)).toEqual({});
+    expect(candidateHandoffAdopted(census, read(), owns, {
+      processStatus: () => "alive", withoutOutstandingWork: rows => new Set(rows.keys()),
+    })).toEqual({ total: 1, completed: 0 });
+    registry.upsert({ ...registry.readOnlySnapshot().entries[hostKey]!, status: "live", claimOwner: successor, claimEpoch: 4,
+      structuredHost: { ...row.structuredHost, writerClaimEpoch: 4, activeTurnRef: "active-turn" } });
+    expect(candidateHandoffAdopted(census, read(), owns)).toEqual({ total: 1, completed: 1 });
+  } finally { registry.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 test.each(["off", "sqlite"] as const)("the %s registry gate checks persisted queue and recovery work after exact writer release", async mode => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-work-"));
   const filename = path.join(directory, "agent-registry.json");
@@ -185,6 +227,7 @@ test.each(["off", "sqlite"] as const)("the %s registry gate checks persisted que
     conversationAliases: { [alias]: conversationId },
   }));
   const registry = new AgentRegistry(filename, () => true, undefined, { sqliteMode: mode });
+  const journal = new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { structuredHosts: true });
   try {
     registry.upsert({ ...host(100), key, artifactPath, cwd: "", accountId: null, host: null });
     const census = candidateHandoffCensus(readCandidateHandoffRows(directory, sqlite), () => true);
@@ -197,12 +240,49 @@ test.each(["off", "sqlite"] as const)("the %s registry gate checks persisted que
     const cutDirectory = interruptionObligationDirectory(filename);
     expect(() => report()).toThrow("recipient interruption evidence is unavailable");
     await initializeRecipientInterruptionIndex(cutDirectory);
+    expect(report()).toEqual({ total: 1, completed: 0 });
+    publishSession(journal, conversationId, "other-generation");
+    expect(report()).toEqual({ total: 1, completed: 0 });
+    publishSession(journal, conversationId, key.sessionId);
+    const scope = { type: "session" as const, id: conversationId };
+    journal.append({ scope, kind: "turn-started", payload: { turnId: "journal-turn" } });
+    expect(report()).toEqual({ total: 1, completed: 0 });
+    journal.append({ scope, kind: "turn-ended", payload: { turnId: "journal-turn" } });
+    expect(report()).toEqual({ total: 1, completed: 1 });
+    publishSession(journal, conversationId, key.sessionId, { capabilities: { nativeQueue: false } });
+    const nativeSend = journal.executeOperation({ kind: "send", conversationId, operationId: "native-send", idempotencyKey: "native-send",
+      policy: "queue", text: "start turn" });
+    journal.transitionOperation(nativeSend.operationId, "turn-started", { turnId: "native-turn" });
+    publishSession(journal, conversationId, key.sessionId);
+    expect(journal.readSession({ conversationId })?.nativeTurnClaims).toHaveLength(1);
+    expect(report()).toEqual({ total: 1, completed: 0 });
+    journal.append({ scope, kind: "turn-ended", producer: { kind: "codex-app-server", eventKey: `engine-host:codex:${key.sessionId}:2` },
+      payload: { conversationId, turnId: "native-turn" } });
+    expect(report()).toEqual({ total: 1, completed: 1 });
+    journal.append({ scope, kind: "attention", payload: { id: "permission", conversationId, kind: "permission" } });
+    publishSession(journal, conversationId, key.sessionId); // A heartbeat can clear the projected attention ids.
+    expect(report()).toEqual({ total: 1, completed: 0 });
+    journal.append({ scope, kind: "attention-resolved", payload: { id: "permission", conversationId } });
     expect(report()).toEqual({ total: 1, completed: 1 });
 
     const ledger = new FileRuntimeEventStore(path.join(directory, "structured-host-events"));
     ledger.append(key.sessionId, { kind: "turn-started", seq: 1, turnId: "fixture-turn" });
     expect(report()).toEqual({ total: 1, completed: 0 });
     ledger.append(key.sessionId, { kind: "turn-ended", seq: 2, turnId: "fixture-turn", status: "completed" });
+    expect(report()).toEqual({ total: 1, completed: 1 });
+    const method = "item/commandExecution/requestApproval";
+    const approval = { threadId: key.sessionId, turnId: "fixture-turn" };
+    const receipt = { identity: codexRequestIdentity("first-generation", method, 1, approval),
+      receivedAt: fenceStartedAt, requestDigest: codexRequestDigest(approval) };
+    ledger.append(key.sessionId, { kind: "attention", seq: 3, id: "approval", method, attention: approval, codexReceipt: receipt });
+    expect(report()).toEqual({ total: 1, completed: 0 });
+    ledger.append(key.sessionId, { kind: "turn-started", seq: 4, turnId: "later" });
+    ledger.append(key.sessionId, { kind: "turn-ended", seq: 5, turnId: "later", status: "completed" });
+    ledger.append(key.sessionId, { kind: "attention-resolved", seq: 6, id: "approval", resolution: "server-resolved",
+      codexReceipt: { ...receipt, identity: { ...receipt.identity, generation: "different-generation" } } });
+    expect(report()).toEqual({ total: 1, completed: 0 });
+    ledger.append(key.sessionId, { kind: "attention-resolved", seq: 7, id: "approval", resolution: "server-resolved",
+      codexReceipt: { ...receipt, serverResolution: { at: fenceStartedAt, outcome: "server-resolved" } } });
     expect(report()).toEqual({ total: 1, completed: 1 });
     const delivery = registry.holdDelivery(conversationId, "fixture delivery", null, "text", [], null, { operationId: "fixture-delivery" });
     expect(report()).toEqual({ total: 1, completed: 0 });
@@ -239,11 +319,78 @@ test.each(["off", "sqlite"] as const)("the %s registry gate checks persisted que
     expect(report()).toEqual({ total: 1, completed: 0 });
     interruptions.update(obligation.id, { state: "discharged", resolvedAt: fenceStartedAt, resolution: "settled in fixture" });
     expect(report()).toEqual({ total: 1, completed: 1 });
+    const command = { kind: "native-queue" as const, conversationId, operationId: "native-add", idempotencyKey: "native-add",
+      action: "add" as const, binding: { threadId: key.sessionId, accountId: null }, text: "queued input" };
+    expect(journal.executeOperation(command).receipt.status).toBe("queued");
+    expect(report()).toEqual({ total: 1, completed: 0 });
+    journal.nativeQueueTransition(command.operationId, { phase: "refused", reason: "fixture refusal" });
+    expect(report()).toEqual({ total: 1, completed: 1 });
     expect(registry.terminateStructuredHost(key, identity(100))).toBe(true);
     expect(report()).toEqual({ total: 1, completed: 0 });
     expect(report("dead")).toEqual({ total: 1, completed: 1 });
+    publishSession(journal, conversationId, key.sessionId, { capabilities: { nativeQueue: false } });
+    const send = journal.executeOperation({ kind: "send", conversationId, operationId: "journal-send", idempotencyKey: "journal-send",
+      policy: "queue", text: "pending input" });
+    journal.transitionOperation(send.operationId, "uncertain");
+    expect(report("dead")).toEqual({ total: 1, completed: 0 });
+    journal.transitionOperation(send.operationId, "delivered", {}, { confirmedDelivery: true });
+    expect(report("dead")).toEqual({ total: 1, completed: 1 });
+    publishSession(journal, conversationId, key.sessionId);
+    const queued = journal.executeOperation({ ...command, operationId: "second-add", idempotencyKey: "second-add" });
+    const input = [{ type: "text" as const, text: command.text }];
+    journal.nativeQueueTransition(queued.operationId, { phase: "prepared", input });
+    expect(journal.nativeQueueTransition(queued.operationId, { phase: "observed-queued", submission: {
+      id: "native-entry", clientUserMessageId: queued.operationId, input,
+    } }).receipt.status).toBe("applied");
+    expect(report("dead")).toEqual({ total: 1, completed: 0 });
   } finally {
+    journal.close();
     registry.close();
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("two settled recipients with 257 discharged interruptions can transfer together", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-recovery-"));
+  const filename = path.join(directory, "agent-registry.json");
+  const journal = new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { now: () => Date.parse(fenceStartedAt) });
+  const recipients = ["first", "second"].map(sessionId => ({
+    key: { engine: "codex" as const, sessionId }, conversationId: `conversation_${sessionId}` as const,
+    hostKey: `codex:${sessionId}`, artifactPath: path.join(directory, `${sessionId}.jsonl`),
+  }));
+  fs.writeFileSync(filename, JSON.stringify({ version: 2, entries: {}, receipts: {},
+    conversations: Object.fromEntries(recipients.map(({ key, conversationId, artifactPath }) => [conversationId, {
+      id: conversationId, engine: key.engine, generations: [{ id: key.sessionId, path: artifactPath, accountId: null }],
+      turn: { state: "terminal", source: "lifecycle", terminalAt: fenceStartedAt },
+    }])),
+  }));
+  const registry = new AgentRegistry(filename, () => true, undefined, { sqliteMode: "off" });
+  try {
+    const cutDirectory = interruptionObligationDirectory(filename);
+    fs.mkdirSync(cutDirectory, { recursive: true });
+    for (const [i, { key, hostKey, conversationId, artifactPath }] of recipients.entries()) {
+      publishSession(journal, conversationId, key.sessionId);
+      registry.upsert({ ...host(100 + i), key, artifactPath, cwd: "", accountId: null, host: null });
+      for (let n = 0; n < 129 - i; n++) {
+        const cut = { version: 1, engine: key.engine, hostKey, conversationId, path: artifactPath,
+          claimEpoch: 3, boundary: `cut-${n}`, turnRef: null, owner: null, reason: "viewer-release",
+          recordedAt: fenceStartedAt, seat: null, checkpoint: { lastEventKind: null, lastEventAt: null },
+          state: "discharged", operationId: null, attempts: 0, resolvedAt: fenceStartedAt, resolution: "settled" };
+        const id = interruptionObligationId(cut);
+        fs.writeFileSync(path.join(cutDirectory, `${id}.json`), JSON.stringify({ ...cut, id }));
+      }
+    }
+    await initializeRecipientInterruptionIndex(cutDirectory);
+    const census = candidateHandoffCensus(readCandidateHandoffRows(directory, false), () => true);
+    for (const { key } of recipients) expect(registry.releaseStructuredHostClaim(key, incumbent, 3)).toBe(true);
+    const report = () => candidateHandoffAdopted(census, readCandidateHandoffRows(directory, false), owns, {
+      processStatus: () => "alive", withoutOutstandingWork: rows => readCandidateHandoffWork(directory, false, rows),
+    });
+    expect(report()).toEqual({ total: 2, completed: 2 });
+    const second = recipients[1]!;
+    interruptionObligationStore(cutDirectory).record({ conversationId: second.conversationId, hostKey: second.hostKey,
+      engine: second.key.engine, path: second.artifactPath, owner: null, claimEpoch: 3, turnRef: null, boundary: "still-owed",
+      reason: "viewer-release", recordedAt: fenceStartedAt, checkpoint: { lastEventKind: null, lastEventAt: null }, seat: null });
+    expect(report()).toEqual({ total: 2, completed: 1 });
+  } finally { registry.close(); journal.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
