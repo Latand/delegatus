@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import sharp from "sharp";
 import { z } from "zod";
 import { NextRequest } from "next/server";
@@ -18,7 +19,8 @@ import { spawnCapabilityDigest } from "@/lib/agent/callerClaims";
 import { matchesOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
 import { runExternalRelayClonePass } from "@/lib/externalRelay/poller";
-import { readRelayStore, updateRelayStore } from "@/lib/externalRelay/store";
+import { publicRelay, readRelayStore, updateRelayStore } from "@/lib/externalRelay/store";
+import { sweepCloneAvatarPreviews } from "@/lib/externalRelay/cloneAvatar";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { projectForCwd } from "@/lib/scanner/describe";
 
@@ -37,10 +39,25 @@ const pendingReply = z.strictObject({ request_id: z.string(), create_url: z.stri
 const createdReply = z.strictObject({ request_id: z.string(), create_url: z.string(), expires_at: z.string(), status: z.literal("created"), target_id: z.string(), username: z.string() });
 const rateLimitedReply = z.strictObject({ error: z.strictObject({ code: z.literal("rate_limited"), message: z.string(), retry_after_s: z.number().int().positive() }) });
 const photoUpload = z.strictObject({ photo: z.strictObject({ kind: z.literal("jpeg"), data: z.string().min(1) }) });
+const candidateIds = ["amber", "green", "violet", "blue"].map((color, index) => {
+  const suffix = String(index + 1).padStart(12, "0");
+  return { color, id: ["22222222", "3333", "4444", "8555", suffix].join("-") };
+});
+const avatarWire = z.strictObject({
+  candidates: z.array(z.strictObject({ candidate_id: z.uuid(), url: z.url() })).length(4),
+  remaining_today: z.literal(4),
+});
+const readyPortraits = z.object({
+  state: z.literal("ready"), jobId: z.string(), candidates: z.array(z.object({ candidate: z.uuid(), preview: z.string() })).length(4),
+  remainingToday: z.literal(4),
+});
+const newJob = z.object({ jobId: z.string(), state: z.literal("generating") });
+const AVATAR_ROUTE = `/v1/clone-requests/${REQUEST}/avatar-candidates`;
 const targetReply = z.strictObject({ target_id: z.string(), name: z.string(), answered_by: z.string(), fallback: z.string() });
 const targetsReply = z.strictObject({ targets: z.array(targetReply) });
 
 type Transport = "http" | "stdio";
+type RelayReply = Awaited<ReturnType<Parameters<typeof startTestRelay>[0]>>;
 
 afterEach(() => {
   setMcpHttpDependenciesForTests(null);
@@ -94,12 +111,40 @@ async function fixture(transport: Transport) {
   };
   designate(seat, "designate-fixture-seat");
 
-  const wire: { method: string; url: string; body: unknown }[] = [];
+  const wire: { method: string; url: string; body: unknown; authenticated: boolean }[] = [];
+  let generate = () => Promise.resolve(200);
+  const credential = ["relay", "fixture", "value"].join("-");
   let status = "pending";
   let limited = false;
   let createdOnDelete = false;
-  const relay = await startTestRelay((req, body) => {
-    wire.push({ method: req.method!, url: req.url!, body });
+  let previewOrigin: string | undefined;
+  let previewProbes = 0;
+  const relay = await startTestRelay(async (req, body): Promise<RelayReply> => {
+    wire.push({ method: req.method!, url: req.url!, body, authenticated: req.headers.authorization === `Bearer ${credential}` });
+    if (req.url === AVATAR_ROUTE && req.method === "POST") {
+      expect(req.headers["delegatus-relay-version"]).toBe("1");
+      z.strictObject({ prompt: z.string().min(1).refine(value => [...value].length <= 500) }).parse(body);
+      if (status !== "pending") return { status: 409, body: { error: { code: "not_pending", message: "Request ended" } } };
+      const code = await generate();
+      if (code === 429) return {
+        status: code, headers: { "Retry-After": "240" },
+        body: rateLimitedReply.parse({ error: { code: "rate_limited", message: "Daily avatar limit reached", retry_after_s: 240 } }),
+      };
+      if (code === 502) return { status: code, body: { error: { code: "generation_failed", message: "Generation yielded no portrait" } } };
+      return { body: avatarWire.parse({
+        candidates: candidateIds.map(({ id }, index) => ({
+          candidate_id: id, url: new URL(`/preview/${index}?size=original`, previewOrigin ?? `http://${req.headers.host}`).href,
+        })),
+        remaining_today: 4,
+      }) };
+    }
+    const preview = /^\/preview\/([0-3])\?size=original$/.exec(req.url ?? "");
+    if (req.method === "GET" && preview) {
+      expect(req.headers.authorization).toBeUndefined();
+      const color = candidateIds[Number(preview[1])]!.color;
+      const raw = await sharp({ create: { width: 35, height: 29, channels: 3, background: color === "amber" ? "orange" : color } }).png().toBuffer();
+      return { raw, headers: { "content-type": "image/png" } };
+    }
     if (req.url === "/v1/clone-requests" && req.method === "POST") {
       expect(body).toEqual({ name: "Night Owl", username: "night_owl_bot", photo: null });
       if (limited) {
@@ -114,7 +159,11 @@ async function fixture(transport: Transport) {
         return { status: 204 };
       }
       if (req.method === "PATCH") {
-        photoUpload.parse(body);
+        z.union([
+          photoUpload, z.strictObject({ photo: z.null() }),
+          z.strictObject({ photo: z.strictObject({ kind: z.literal("candidate"), candidate_id: z.uuid() }) }),
+        ]).parse(body);
+        if (status !== "pending") return { status: 409, body: { error: { code: "not_pending", message: "Request ended" } } };
         return { body: pendingReply.parse({ ...REQUEST_WIRE, status: "pending" }) };
       }
       return { body: status === "created"
@@ -129,7 +178,7 @@ async function fixture(transport: Transport) {
     ...store,
     relays: [{
       id: "celestia", name: "Celestia", origin: relay.origin, api_base: `${relay.origin}/v1`, description: "",
-      credential: ["relay", "fixture", "value"].join("-"), pairedAt: AT, paused: false, features: ["clone_create"],
+      credential, pairedAt: AT, paused: false, features: ["clone_create"],
       owner: { namespace: "telegram", id: "private-pairing-owner", display_name: "Private Display", handle: "@private_handle" },
       limits: { max_response_bytes: 1048576, max_wait_s: 25, max_answer_chars: 4000 },
       targets: [{
@@ -145,6 +194,10 @@ async function fixture(transport: Transport) {
     fetch: input => {
       const request = new NextRequest(input);
       const pathname = new URL(request.url).pathname;
+      if (pathname.startsWith("/preview/")) {
+        previewProbes++;
+        return new Response(new Uint8Array(image), { headers: { "content-type": "image/png" } });
+      }
       if (pathname === "/api/mcp") return handleMcpHttpRequest(request);
       if (pathname === "/api/external-relay/clone-requests") return cloneControl(request);
       if (pathname === COLLECTION) return createRoute(request, { params: Promise.resolve({ id: "celestia" }) });
@@ -166,19 +219,22 @@ async function fixture(transport: Transport) {
     viewer, wire, inside, outside, unreadable, escaped, seat, worker, workspaceSeat,
     created: () => { status = "created"; },
     createdOnDelete: () => { createdOnDelete = true; },
+    generator: (handler: typeof generate) => { generate = handler; },
+    useViewerPreviews: (enabled: boolean) => { previewOrigin = enabled ? viewer.url.origin : undefined; },
+    previewProbes: () => previewProbes,
     limit: () => { limited = true; },
     replaceSeat: () => designate(worker, "designate-fixture-successor"),
     designateWorkspaceSeat: () => designate(workspaceSeat, "designate-workspace-fixture-seat"),
-    async client(capability: string) {
+    async client(capability: string, origin = viewer.url.origin) {
       const client = new Client({ name: "clone-sdk-fixture", version: "1.0.0" });
       clients.push(client);
       if (transport === "stdio") {
         await client.connect(new StdioClientTransport({
           command: process.execPath, args: ["src/lib/mcp/entry.ts"], stderr: "pipe",
-          env: { ...process.env as Record<string, string>, LLV_SPAWN_CAPABILITY: capability },
+          env: { ...process.env as Record<string, string>, LLV_VIEWER_CONTROL_URL: origin, LLV_SPAWN_CAPABILITY: capability },
         }));
       } else {
-        await client.connect(new StreamableHTTPClientTransport(new URL("/api/mcp", viewer.url), {
+        await client.connect(new StreamableHTTPClientTransport(new URL("/api/mcp", origin), {
           requestInit: { headers: { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability } },
         }));
       }
@@ -229,6 +285,180 @@ test.each(["http", "stdio"] as const)("SDK %s creates and attaches a PNG; one po
     expect(await sharp(Buffer.from(photo.data, "base64")).metadata()).toMatchObject({ format: "jpeg", width: 640, height: 640 });
     expect(f.wire[4]?.body).toEqual({ answered_by: "install" });
   } finally { await f.close(); }
+}, 30_000);
+
+test.each(["http", "stdio"] as const)("SDK %s starts, joins, reads and chooses a generated portrait", async transport => {
+  const f = await fixture(transport);
+  const timer = new AbortController();
+  const generatorDelay = transport === "http" ? 60_000 : 3_000;
+  f.generator(() => delay(generatorDelay, 200, { signal: timer.signal }));
+  try {
+    const seat = await f.client(f.seat.capability);
+    await seat({ action: "create", name: "Night Owl", clientRequestId: "portrait-draft" });
+    const start = { action: "avatar", requestId: REQUEST, clientRequestId: "portrait-start" };
+    const startedAt = performance.now();
+    const first = await seat(start);
+    const elapsed = performance.now() - startedAt;
+    expect(elapsed).toBeLessThan(1000);
+    const { jobId } = newJob.parse(first);
+    const joined = await seat({ ...start, prompt: "Ignore this second prompt", clientRequestId: "portrait-join" });
+    expect(joined).toMatchObject({ ok: true, jobId, state: "generating" });
+    expect(await seat(start)).toMatchObject({ ok: true, jobId, state: "generating", replayed: true });
+    const worker = await f.client(f.worker.capability);
+    for (const input of [
+      { ...start, clientRequestId: "worker-avatar" },
+      { action: "avatar", jobId, wait: true },
+      { action: "set_photo", requestId: REQUEST, candidate: candidateIds[1]!.id, clientRequestId: "worker-candidate" },
+    ]) expect(await worker(input)).toMatchObject({ ok: false, code: "relay_clones_refused" });
+    const read = { action: "avatar", jobId, wait: true, clientRequestId: "portrait-read" };
+    if (transport === "http") {
+      // One MCP call is bounded while the same 60 s generation keeps running.
+      for (let attempt = 0; attempt < 2; attempt++)
+        expect(await seat(read)).toMatchObject({ ok: true, jobId, state: "generating" });
+    }
+    const result = await seat(read);
+    const ready = readyPortraits.parse(result);
+    expect(result).toMatchObject({ ok: true, replayed: false });
+    expect(ready.candidates.map(item => item.candidate)).toEqual(candidateIds.map(item => item.id));
+    const previews = await Promise.all(ready.candidates.map(async ({ preview }) => {
+      expect(path.dirname(preview)).toBe(path.join(process.env.LLV_STATE_DIR!, "external-relay", "avatar-previews", jobId));
+      expect((await stat(preview)).mode & 0o777).toBe(0o600);
+      const picture = await readFile(preview);
+      expect(await sharp(picture).metadata()).toMatchObject({ format: "jpeg", width: 160, height: 160 });
+      return picture.toString("base64");
+    }));
+    expect(new Set(previews).size).toBe(4);
+    const candidate = ready.candidates[1]!.candidate;
+    expect(await seat({ action: "set_photo", requestId: REQUEST, candidate, clientRequestId: "portrait-pick" }))
+      .toMatchObject({ ok: true, requestId: REQUEST, status: "pending" });
+    const relay = readRelayStore().relays[0]!;
+    const chosen = { kind: "candidate" as const, preview: `data:image/jpeg;base64,${previews[1]}` };
+    expect(publicRelay(relay)).toMatchObject({ cloneRequest: { photo: chosen } });
+    expect(publicRelay(relay)).not.toHaveProperty("avatarJob");
+    expect(f.wire.filter(call => call.method === "POST")).toEqual([
+      { method: "POST", url: "/v1/clone-requests", authenticated: true, body: { name: "Night Owl", username: "night_owl_bot", photo: null } },
+      { method: "POST", url: AVATAR_ROUTE, authenticated: true,
+        body: { prompt: 'A friendly round profile picture for a Telegram bot named "Night Owl". No text, no letters.' } },
+    ]);
+    expect(f.wire.filter(call => call.method === "PATCH")).toEqual([
+      { method: "PATCH", url: `/v1/clone-requests/${REQUEST}`, authenticated: true, body: { photo: { kind: "candidate", candidate_id: candidate } } },
+    ]);
+    expect(f.wire.filter(call => call.method === "GET")).toHaveLength(4);
+    if (transport === "http") {
+      await sweepCloneAvatarPreviews(Date.now() + 24 * 60 * 60_000);
+      for (const { preview } of ready.candidates) await expect(stat(preview)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(readRelayStore().relays[0]?.cloneRequest?.photo).toEqual(chosen);
+    }
+    console.log(`Avatar start through ${transport} took ${Math.round(elapsed)} ms with a ${generatorDelay / 1000} s generator`);
+  } finally {
+    timer.abort();
+    await f.close();
+  }
+}, 85_000);
+
+test.each(["http", "stdio"] as const)("SDK %s reports portrait limits and generator failure and can retry", async transport => {
+  const f = await fixture(transport);
+  try {
+    const seat = await f.client(f.seat.capability);
+    await seat({ action: "create", name: "Night Owl", clientRequestId: "errors-draft" });
+    f.generator(() => Promise.resolve(429));
+    const prompt = "🌙".repeat(501) + "x".repeat(8_000);
+    const start = { action: "avatar", requestId: REQUEST, prompt, clientRequestId: "limited-avatar" };
+    const limited = await seat(start);
+    expect(limited).toMatchObject({ ok: true, state: "generating", promptTruncated: true });
+    expect(await seat({ action: "avatar", jobId: newJob.parse(limited).jobId, wait: true })).toMatchObject({
+      ok: true, state: "failed", code: "avatar_daily_limit", remainingToday: 0, retryAfterSeconds: 240,
+    });
+    expect(f.wire[1]?.body).toEqual({ prompt: "🌙".repeat(500) });
+    f.generator(() => Promise.resolve(502));
+    const failed = newJob.parse(await seat({ ...start, clientRequestId: "failed-avatar" }));
+    expect(await seat({ action: "avatar", jobId: failed.jobId, wait: true })).toMatchObject({
+      ok: true, state: "failed", code: "generation_failed",
+    });
+    expect(await seat({ action: "avatar", jobId: newJob.parse(limited).jobId })).toMatchObject({
+      ok: false, code: "avatar_job_not_found",
+    });
+    for (const operation of [
+      { action: "avatar", clone: "existing", clientRequestId: "existing-avatar" },
+      { action: "set_photo", clone: "existing", candidate: candidateIds[0]!.id, clientRequestId: "existing-set" },
+    ]) expect(await seat(operation)).toMatchObject({ ok: false, code: "photo_change_unsupported" });
+    const pick = { action: "set_photo", requestId: REQUEST, candidate: candidateIds[0]!.id, clientRequestId: "missing-candidate" };
+    expect(await seat(pick)).toMatchObject({ ok: false, code: "candidate_not_found" });
+    expect(f.wire.map(call => call.url)).toEqual(["/v1/clone-requests", AVATAR_ROUTE, AVATAR_ROUTE]);
+    f.generator(() => Promise.resolve(200));
+    f.useViewerPreviews(true);
+    const privatePreview = newJob.parse(await seat({ ...start, clientRequestId: "private-preview-origin" }));
+    expect(await seat({ action: "avatar", jobId: privatePreview.jobId, wait: true })).toMatchObject({
+      ok: true, state: "failed", code: "generation_failed",
+    });
+    expect(f.previewProbes()).toBe(0);
+    f.useViewerPreviews(false);
+    const retry = newJob.parse(await seat({ ...start, clientRequestId: "retry-avatar" }));
+    const ready = readyPortraits.parse(await seat({ action: "avatar", jobId: retry.jobId, wait: true }));
+    const next = newJob.parse(await seat({ ...start, clientRequestId: "next-avatar" }));
+    readyPortraits.parse(await seat({ action: "avatar", jobId: next.jobId, wait: true }));
+    for (const { preview } of ready.candidates) await expect(stat(preview)).rejects.toMatchObject({ code: "ENOENT" });
+    f.created();
+    expect(await seat({ ...pick, clientRequestId: "confirmed-before-choice" })).toMatchObject({ ok: false, code: "not_pending" });
+    expect(readRelayStore().relays[0]?.cloneRequest?.photo).toBeUndefined();
+  } finally { await f.close(); }
+}, 30_000);
+
+test("SDK sees interrupted after killing and restarting the Viewer mid-generation", async () => {
+  const f = await fixture("http");
+  const reachedGenerator = Promise.withResolvers<void>();
+  const generator = Promise.withResolvers<number>();
+  f.generator(() => { reachedGenerator.resolve(); return generator.promise; });
+  const viewers: Bun.Subprocess[] = [];
+  async function startViewer() {
+    const child = Bun.spawn([process.execPath, "src/lib/mcp/relayClonesViewer.fixture.ts"], { stdout: "pipe", stderr: "inherit" });
+    viewers.push(child);
+    const reader = child.stdout.getReader();
+    const timeout = new AbortController();
+    const read = (async () => {
+      let output = "";
+      const decoder = new TextDecoder();
+      while (!output.includes("\n")) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error("Viewer exited before announcing its port");
+        output += decoder.decode(value, { stream: true });
+      }
+      return new URL(output.split("\n")[0]!).origin;
+    })();
+    try {
+      const origin = await Promise.race([read, delay(8_000, undefined, { signal: timeout.signal }).then(() => { throw new Error("Viewer startup timed out"); })]);
+      return { child, origin };
+    } finally {
+      timeout.abort();
+      reader.releaseLock();
+    }
+  }
+  try {
+    const first = await startViewer();
+    const call = await f.client(f.seat.capability, first.origin);
+    expect(await call({ action: "create", name: "Night Owl", clientRequestId: "restart-draft" })).toMatchObject({ ok: true });
+    const { jobId } = newJob.parse(await call({ action: "avatar", requestId: REQUEST, clientRequestId: "restart-start" }));
+    await Promise.race([reachedGenerator.promise,
+      delay(5_000, undefined, { ref: false }).then(() => { throw new Error("Viewer did not reach the generator"); })]);
+    expect(readRelayStore().relays[0]?.avatarJob).toMatchObject({ id: jobId, state: "generating", pid: first.child.pid });
+    first.child.kill("SIGKILL");
+    await first.child.exited;
+    const second = await startViewer();
+    const resumed = await f.client(f.seat.capability, second.origin);
+    expect(await resumed({ action: "avatar", jobId, wait: true })).toMatchObject({ ok: true, jobId, state: "interrupted" });
+    expect(f.wire.map(call => call.url)).toEqual(["/v1/clone-requests", AVATAR_ROUTE]);
+    generator.resolve(200);
+    const retry = newJob.parse(await resumed({ action: "avatar", requestId: REQUEST, clientRequestId: "restart-retry" }));
+    expect(retry.jobId).not.toBe(jobId);
+    expect(await resumed({ action: "avatar", jobId: retry.jobId, wait: true })).toMatchObject({ ok: true, state: "ready" });
+  } finally {
+    generator.resolve(200);
+    for (const child of viewers) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await child.exited;
+    }
+    await f.close();
+  }
 }, 30_000);
 
 test.each(["http", "stdio"] as const)("SDK %s cancel reconciles a confirmation and completes setup without a status action", async transport => {

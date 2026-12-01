@@ -6165,11 +6165,13 @@ function relayClonesIdentity(): string {
 
 async function relayClones(args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   const { clientRequestId: _clientRequestId, wait, ...operation } = args;
-  const reading = operation.action === "list" || operation.action === "status";
-  if (wait !== undefined && operation.action !== "status")
-    throw new McpToolRefusal("wait is only available for status.", { code: "invalid_request", retryable: false });
+  const avatarRead = operation.action === "avatar" && typeof operation.jobId === "string";
+  const canWait = operation.action === "status" || avatarRead;
+  const reading = operation.action === "list" || canWait;
+  if (wait !== undefined && !canWait)
+    throw new McpToolRefusal("wait is available for status and avatar job reads.", { code: "invalid_request", retryable: false });
   const deadline = Math.min(Date.now() + 25_000, context?.deadlineAt ?? Infinity);
-  const waiting = operation.action === "status" && wait === true;
+  const waiting = canWait && wait === true;
   const budget = waiting ? AbortSignal.timeout(Math.max(1, deadline - Date.now())) : undefined;
   const signal = budget && context?.signal ? AbortSignal.any([budget, context.signal]) : budget ?? context?.signal;
   const send = dispatchControl(viewerControlForCall(control, waiting ? { ...context, deadlineAt: deadline, signal } : context));
@@ -6187,13 +6189,16 @@ async function relayClones(args: McpToolArgs, control: ViewerControlDependencies
     } catch (error) {
       if (pending && !context?.signal?.aborted && (budget?.aborted || Date.now() >= deadline - CONTROL_DEADLINE_RESERVE_MS)
         && relayClonesIdentity() === identity) return pending;
+      if (error instanceof McpDispatchVerdictError && error.details.code === "photo_change_unsupported")
+        throw new McpToolRefusal("Set the photo while the clone is being created.", { ...error.details, retryable: false });
       if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string")
         throw new McpToolRefusal(error.message, { ...error.details, retryable: false });
       throw error;
     }
     if (reading && relayClonesIdentity() !== identity)
       throw new McpToolRefusal("The clone caller changed.", { code: "relay_clones_refused", status: 403, retryable: false });
-    if (!waiting || response.status !== "pending" || Date.now() + 3_000 >= deadline)
+    const stillWorking = avatarRead ? response.state === "generating" : response.status === "pending";
+    if (!waiting || !stillWorking || Date.now() + 3_000 >= deadline)
       return response;
     pending = response;
     await waitForControlRetry(3_000, context?.signal);

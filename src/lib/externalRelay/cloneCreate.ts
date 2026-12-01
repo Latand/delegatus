@@ -9,14 +9,18 @@ import { DocumentRefusal, readUnderRoots } from "@/lib/telegram/bot/documents";
 import { telegramBotService } from "@/lib/telegram/bot/service";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { ExternalRelayError, relayCall } from "./client";
-import { createUrlAllowed, deriveCloneUsername, offersCloneCreate, randomCloneName, validCloneName, validCloneUsername } from "./cloneNames";
+import {
+  cloneAvatarAnswer, cloneAvatarExpired, cloneAvatarRunning, clonePreviewDataUrl, generateCloneAvatars,
+  makeClonePreview, newCloneAvatarJob, readCloneCandidate, removeClonePreviews, trackCloneAvatar,
+} from "./cloneAvatar";
+import { cloneAvatarPrompt, createUrlAllowed, deriveCloneUsername, offersCloneCreate, randomCloneName, validCloneName, validCloneUsername } from "./cloneNames";
 import { knownRelay } from "./knownRelays";
 import { refreshRelayTargets } from "./poller";
 import { targetSchema } from "./protocol";
 import { answeredElsewhereResponse } from "./targetOwnership";
 import {
   readRelayStore, RELAY_DEFAULT_MODEL, RelayStoreBusy, withRelayStoreLock, withFileLockAsync,
-  type PairedRelay, type RelayCloneCreated, type RelayCloneRequest, type RelayCloneSetupFailure,
+  type PairedRelay, type RelayCloneAvatarJob, type RelayCloneCreated, type RelayCloneRequest, type RelayCloneSetupFailure,
 } from "./store";
 
 export const cloneId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
@@ -51,7 +55,8 @@ function samePairing(held: PairedRelay, live: PairedRelay): boolean {
 }
 
 /** Each operation serializes with the other clone operations for this pairing without holding the relay store lock across HTTP. */
-async function withCloneRelay<T>(relayId: string, assertCaller: AssertCaller | undefined, run: (relay: PairedRelay) => Promise<T>): Promise<T> {
+async function withCloneRelay<T>(relayId: string, assertCaller: AssertCaller | undefined, run: (relay: PairedRelay) => Promise<T>,
+  until = Date.now() + CLONE_CALL_MS): Promise<T> {
   const key = createHash("sha256").update(relayId).digest("hex");
   let admitted = false;
   try {
@@ -59,21 +64,24 @@ async function withCloneRelay<T>(relayId: string, assertCaller: AssertCaller | u
       admitted = true;
       assertCaller?.();
       return run(pairedRelay(relayId));
-    }, Date.now() + CLONE_CALL_MS);
+    }, until);
   } catch (error) {
     if (!admitted && error instanceof RelayStoreBusy) throw new ExternalRelayError("clone_request_busy", 409);
     throw error;
   }
 }
 
-function updateCloneRelay(relay: PairedRelay, change: (live: PairedRelay) => PairedRelay) {
+function updateCloneRelay(relay: PairedRelay, change: (live: PairedRelay) => PairedRelay, until?: number) {
   return withRelayStoreLock((store, replace) => {
     const index = store.relays.findIndex(live => samePairing(relay, live));
     if (index < 0) throw new ExternalRelayError("clone_pairing_changed", 409);
+    const live = store.relays[index]!;
+    const updated = change(live);
+    if (updated === live) return;
     const relays = store.relays.slice();
-    relays[index] = change(relays[index]!);
+    relays[index] = updated;
     replace({ ...store, relays });
-  });
+  }, until);
 }
 
 async function cloneCall(relay: PairedRelay, route: string, method: "GET" | "POST" | "PATCH" | "DELETE",
@@ -130,9 +138,14 @@ function cloneRelays() {
 }
 
 /** With one matching pairing, the agent can omit the relay id. */
-export function resolveCloneRelay(relayId?: string, requestId?: string): string {
+export function resolveCloneRelay(relayId?: string, requestId?: string, jobId?: string): string {
   if (relayId) return relayId;
   const relays = cloneRelays();
+  if (jobId) {
+    const matched = relays.find(relay => relay.avatarJob?.id === jobId);
+    if (!matched) throw new ExternalRelayError("avatar_job_not_found", 404);
+    return matched.id;
+  }
   if (requestId) {
     const matched = relays.filter(relay =>
       relay.cloneRequest?.request_id === requestId || relay.cloneCreated?.request_id === requestId || relay.cloneResult?.request_id === requestId);
@@ -169,6 +182,96 @@ function cloneRequestPath(requestId: string): string {
   return `/clone-requests/${encodeURIComponent(requestId)}`;
 }
 
+function requireAvatarDraft(relay: PairedRelay, requestId: string) {
+  const request = requireOpen(relay, requestId);
+  if (Date.parse(request.expires_at) <= Date.now()) throw new ExternalRelayError("not_pending", 409);
+  return request;
+}
+
+function cleanClonePreviews(id: string) {
+  return removeClonePreviews(id).catch(() => console.warn("Relay clone preview cleanup deferred"));
+}
+
+function avatarFailure(job: RelayCloneAvatarJob, error: unknown): RelayCloneAvatarJob {
+  const { id, requestId, startedAt, promptTruncated } = job;
+  const failed = { id, requestId, startedAt, promptTruncated, state: "failed" as const };
+  if (error instanceof ExternalRelayError) {
+    if (error.status === 429) return {
+      ...failed, code: "avatar_daily_limit", remainingToday: 0,
+      retryAfterSeconds: error.retryAfterSeconds ?? undefined,
+    };
+    if (["not_pending", "relay_clones_refused", "staging", "clone_pairing_changed", "clone_create_unsupported", "unauthorized"].includes(error.code))
+      return { ...failed, code: error.code };
+  }
+  return { ...failed, code: "generation_failed" };
+}
+
+export async function startCloneAvatar(
+  relayId: string, requestId: string, inputPrompt: string | undefined, assertCaller: AssertCaller, assertDispatch: AssertCaller,
+) {
+  const until = Date.now() + 600;
+  return withCloneRelay(relayId, assertCaller, async relay => {
+    const request = requireAvatarDraft(relay, requestId);
+    const previous = relay.avatarJob;
+    if (previous?.state === "generating" && cloneAvatarRunning(previous)) {
+      if (previous.requestId !== requestId) throw new ExternalRelayError("avatar_busy", 409);
+      return cloneAvatarAnswer(previous);
+    }
+    const prompt = [...(inputPrompt?.trim() ? inputPrompt : cloneAvatarPrompt(request.name))];
+    const job = newCloneAvatarJob(requestId, prompt.length > 500);
+    try {
+      await updateCloneRelay(relay, live => {
+        assertCaller();
+        requireAvatarDraft(live, requestId);
+        return { ...live, avatarJob: job };
+      }, until);
+    } catch (error) {
+      if (error instanceof RelayStoreBusy) throw new ExternalRelayError("clone_request_busy", 409);
+      throw error;
+    }
+    if (previous) void cleanClonePreviews(previous.id);
+    void trackCloneAvatar(job.id, () => withViewerOperation("external-relay.clone-avatar", async () => {
+      const assertOpen = (live = pairedRelay(relayId)) => {
+        if (!samePairing(relay, live)) throw new ExternalRelayError("clone_pairing_changed", 409);
+        if (live.avatarJob?.id !== job.id) throw new ExternalRelayError("avatar_job_not_found", 404);
+        requireAvatarDraft(live, requestId);
+      };
+      let outcome: RelayCloneAvatarJob;
+      try {
+        outcome = await generateCloneAvatars(relay, job, prompt.slice(0, 500).join(""), assertDispatch, assertOpen);
+      } catch (error) {
+        outcome = avatarFailure(job, error);
+      }
+      let keepPreviews = false;
+      try {
+        await updateCloneRelay(relay, live => {
+          if (live.avatarJob?.id !== job.id || live.avatarJob.state !== "generating") return live;
+          if (outcome.state === "ready") {
+            try { assertOpen(live); }
+            catch (error) { outcome = avatarFailure(job, error); }
+          }
+          keepPreviews = outcome.state === "ready";
+          return { ...live, avatarJob: outcome };
+        });
+      } catch (error) {
+        keepPreviews = false;
+        throw error;
+      } finally {
+        if (!keepPreviews) await cleanClonePreviews(job.id);
+      }
+    })).catch(() => console.warn("Relay clone avatar outcome could not be saved"));
+    return cloneAvatarAnswer(job);
+  }, until);
+}
+
+export function readCloneAvatar(relayId: string, jobId: string) {
+  const job = pairedRelay(relayId).avatarJob;
+  if (job?.id !== jobId || cloneAvatarExpired(job)) throw new ExternalRelayError("avatar_job_not_found", 404);
+  if (job.state === "generating" && !cloneAvatarRunning(job))
+    return { jobId, state: "interrupted" as const };
+  return cloneAvatarAnswer(job);
+}
+
 async function clonePortrait(file: string) {
   if (!path.isAbsolute(file)) throw new ExternalRelayError("photo_outside_roots", 400);
   const { roots, environment } = telegramBotService().readDocumentRoots();
@@ -183,19 +286,29 @@ async function clonePortrait(file: string) {
     const jpeg = await sharp(bytes, { failOn: "warning", limitInputPixels: 50_000_000 })
       .rotate().resize(640, 640, { fit: "cover" }).flatten({ background: "#ffffff" })
       .jpeg({ quality: 85 }).toBuffer();
-    const preview = await sharp(jpeg).resize(160, 160).jpeg({ quality: 80 }).toBuffer();
-    return { jpeg, preview: `data:image/jpeg;base64,${preview.toString("base64")}`, roots };
+    return { jpeg, preview: clonePreviewDataUrl(await makeClonePreview(jpeg)), roots };
   } catch {
     throw new ExternalRelayError("photo_unreadable", 400);
   }
 }
 
-export function setClonePhoto(relayId: string, requestId: string, file: string | null, assertCaller?: AssertCaller) {
+export function setClonePhoto(relayId: string, requestId: string, input: { file: string } | { candidate: string } | { none: true }, assertCaller?: AssertCaller) {
   return withCloneRelay(relayId, assertCaller, async relay => {
     const request = requireOpen(relay, requestId);
-    const portrait = file === null ? null : await clonePortrait(file);
+    const portrait = "file" in input ? await clonePortrait(input.file) : null;
+    const job = relay.avatarJob;
+    let photo: RelayCloneRequest["photo"];
+    let wirePhoto: { kind: "candidate"; candidate_id: string } | { kind: "jpeg"; data: string } | null = null;
+    if ("candidate" in input) {
+      if (job?.state !== "ready" || job.requestId !== requestId) throw new ExternalRelayError("candidate_not_found", 404);
+      photo = { kind: "candidate", preview: await readCloneCandidate(job, input.candidate) };
+      wirePhoto = { kind: "candidate", candidate_id: input.candidate };
+    } else if (portrait) {
+      photo = { kind: "file", preview: portrait.preview };
+      wirePhoto = { kind: "jpeg", data: portrait.jpeg.toString("base64") };
+    }
     const result = await cloneCall(relay, cloneRequestPath(requestId), "PATCH", assertCaller,
-      { photo: portrait ? { kind: "jpeg", data: portrait.jpeg.toString("base64") } : null },
+      { photo: wirePhoto },
       live => {
         requireOpen(live, requestId);
         if (portrait) {
@@ -206,7 +319,7 @@ export function setClonePhoto(relayId: string, requestId: string, file: string |
       });
     const status = cloneRequestStatusSchema.parse(result.body);
     if (status.status !== "pending") throw new ExternalRelayError("not_pending", 409);
-    const updated: RelayCloneRequest = { ...request, photo: portrait ? { kind: "file", preview: portrait.preview } : undefined };
+    const updated: RelayCloneRequest = { ...request, photo };
     await updateCloneRelay(relay, live => ({ ...live, cloneRequest: updated }));
     return { requestId, status: status.status };
   });
