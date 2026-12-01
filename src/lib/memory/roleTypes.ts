@@ -191,7 +191,8 @@ export interface ScopeHistoryEntry {
   revertedAt?: string;
   undoSkipped?: string[];
   added: string[];
-  merged: { from: string; into: string }[];
+  /** Agent merges record whether the incoming lesson carried a correction. */
+  merged: { from: string; into: string; operatorCorrection?: boolean }[];
   archived: string[];
   restored?: string[];
   rewritten?: { id: string; version: string }[];
