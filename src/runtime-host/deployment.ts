@@ -1,5 +1,7 @@
 import { procBackend } from "@/lib/proc";
 import {
+  assertApprovedRevision,
+  DeploymentRevisionRefused,
   isCanonicalBranchRef,
   isExactRevision,
   isRevisionPrefix,
@@ -50,7 +52,7 @@ export interface ViewerDeploymentAdapter {
       durable startup phases plus a matching framed-protocol response. */
   verifyRuntimeHostSuccessor(candidate: ViewerReleaseIdentity): Promise<ViewerRuntimeHostHandoffEvidence>;
   reconcile(): Promise<void>;
-  resolveRevision(revision: string): Promise<string>;
+  resolveRevision(revision: string, trackedBranch?: boolean): Promise<string>;
   buildCandidate(deploymentId: string, revision: string): Promise<ViewerReleaseIdentity>;
   startCandidate(candidate: ViewerReleaseIdentity): Promise<void>;
   currentRelease(): Promise<ViewerReleaseIdentity | null>;
@@ -154,11 +156,22 @@ export class ViewerDeploymentCoordinator {
 
   async requestViewerDeployment(request: ViewerDeploymentRequest): Promise<ViewerDeploymentReceipt> {
     if (request.reconcileOnly !== undefined && typeof request.reconcileOnly !== "boolean") throw new Error("invalid reconciliation flag");
-    const requested = request.ref?.trim() || request.revision?.trim() || this.defaultRevision;
+    const requested = request.trackedRevision?.toLowerCase() ?? (request.ref?.trim() || request.revision?.trim() || this.defaultRevision);
     if (!request.idempotencyKey || request.idempotencyKey.length > 200 || /[\r\n]/.test(request.idempotencyKey)) throw new Error("deployment idempotencyKey is invalid");
+    if (request.trackedRevision !== undefined && (request.ref !== undefined || request.revision !== undefined
+      || !/^[0-9a-f]{7,40}$/.test(requested))) throw new Error(REQUESTED_REVISION_REFUSAL);
+    if (request.approvedRevision !== undefined && (request.trackedRevision === undefined || !isExactRevision(request.approvedRevision))) {
+      throw new Error("a grant requires a tracked target and a full approved SHA");
+    }
     if (!validRequestedRevision(requested)) throw new Error(REQUESTED_REVISION_REFUSAL);
     if (request.reconcileOnly) return this.journal.reconcileViewerDeployment(request.idempotencyKey, requested);
-    return this.runAdmissionExclusive(() => this.admit(request));
+    return this.runAdmissionExclusive(async () => {
+      try { return await this.admit(request, requested); }
+      catch (error) {
+        if (!(error instanceof DeploymentRevisionRefused)) throw error;
+        return this.journal.reconcileViewerDeployment(request.idempotencyKey, requested, error);
+      }
+    });
   }
 
   async findViewerDeploymentByIdempotencyKey(idempotencyKey: string): Promise<ViewerDeploymentStatus | null> {
@@ -182,21 +195,14 @@ export class ViewerDeploymentCoordinator {
     return cancelled;
   }
 
-  private async admit(request: ViewerDeploymentRequest): Promise<ViewerDeploymentReceipt> {
-    if (!request.idempotencyKey || request.idempotencyKey.length > 200 || /[\r\n]/.test(request.idempotencyKey)) {
-      throw new Error("deployment idempotencyKey is invalid");
-    }
-    /* #1033: a caller may name a canonical branch instead of carrying a SHA.
-       Either way the adapter resolves it, and the journal below records the
-       exact commit that was resolved. */
-    const requestedRevision = request.ref?.trim() || request.revision?.trim() || this.defaultRevision;
-    if (!validRequestedRevision(requestedRevision)) throw new Error(REQUESTED_REVISION_REFUSAL);
+  private async admit(request: ViewerDeploymentRequest, requestedRevision: string): Promise<ViewerDeploymentReceipt> {
     /* Replay first: a retry after a lost response presents the same idempotency
        key, and the original receipt is the record that this key was admitted
        once. */
     const existing = this.journal.viewerDeploymentByIdempotencyKey(request.idempotencyKey);
     if (existing) {
       if (existing.requestedRevision !== requestedRevision) throw new RuntimeIdempotencyConflictError("idempotency key already belongs to another deployment");
+      if (request.approvedRevision !== undefined && request.approvedRevision !== existing.revision) throw new RuntimeIdempotencyConflictError("idempotency key already belongs to another deployment");
       if (!existing.terminal
         && existing.owner.pid === this.owner.pid
         && existing.owner.startIdentity === this.owner.startIdentity) {
@@ -205,10 +211,12 @@ export class ViewerDeploymentCoordinator {
       return { state: "accepted", deploymentId: existing.deploymentId, revision: existing.revision, replayed: true };
     }
     this.journal.assertViewerDeploymentOpen(request.idempotencyKey, requestedRevision);
-    const prefixTarget = isRevisionPrefix(requestedRevision) ? await this.adapter.resolveRevision(requestedRevision) : null;
+    const tracked = request.trackedRevision !== undefined || isRevisionPrefix(requestedRevision);
+    const prefixTarget = tracked ? await this.adapter.resolveRevision(requestedRevision, true) : null;
     if (prefixTarget !== null && (!isExactRevision(prefixTarget) || !prefixTarget.startsWith(requestedRevision.toLowerCase()))) {
       throw new Error("canonical repository did not resolve the requested commit prefix");
     }
+    if (prefixTarget !== null) assertApprovedRevision(request.approvedRevision, prefixTarget);
     const active = this.journal.activeViewerDeployment();
     if (active) {
       if (active.revision === (prefixTarget ?? requestedRevision)) {

@@ -2,7 +2,7 @@ import { registerCleanerReleaseSweep, registerDiskPressureSweep } from "@/lib/st
 import type { CleanerSlice } from "@/lib/cleaner/diskJournal";
 import { diskCleanerAllowed } from "@/lib/cleaner/diskState";
 import { checkoutAdmission } from "./deploymentAdmission";
-import { DeploymentRevisionRefused, isRevisionPrefix } from "@/lib/runtime/canonicalRevision";
+import { assertApprovedRevision, DeploymentRevisionRefused, isRevisionPrefix } from "@/lib/runtime/canonicalRevision";
 import { resolveTrackedRevision } from "./git";
 import { prepareLauncherCredentials, releaseLauncherCredentials } from "../../../bin/launcher-credentials.mjs";
 import { cliRuntimeHostConfig } from "../../../bin/server-runtime.mjs";
@@ -59,8 +59,8 @@ import {
   writeManagedRecord,
   type ManagedRecord,
 } from "./managed";
-import { checkoutDeployments, saveCheckoutDeployment } from "./deployments";
-import { runGit } from "./git";
+import { checkoutDeploymentByIdempotencyKey, checkoutDeployments, saveCheckoutDeployment } from "./deployments";
+import { firstError, runGit } from "./git";
 import { comparePackageVersions, manualInstallRoot, PackageRunner, packageRoot, packageVersion, registryRevision } from "./package";
 import { installAction, launcherService, runInstallAction, type ServiceRecovery } from "./actions";
 import { ApplyController, writeAtomic } from "./apply";
@@ -2052,6 +2052,7 @@ export class SelfUpdateService {
   }
 
   async deployRevision(request: ViewerDeploymentRequest, authorize?: () => void): Promise<CheckoutDeployResult> {
+    const requestedRevision = request.trackedRevision ?? request.ref ?? request.revision;
     const deadlineAt = Date.now() + DEPLOY_ADMISSION_WAIT_MS;
     let attempt = 0;
     const settled = await checkoutAdmission(this.deps.dir, request, authorize, generation => { attempt = generation; return null; });
@@ -2079,17 +2080,10 @@ export class SelfUpdateService {
       if (preceding) await preceding.catch(() => {});
       authorize?.();
       if (!/^[A-Za-z0-9_.:-]{1,200}$/.test(request.idempotencyKey)) throw new Error("Invalid deployment idempotency key");
-      const rows = checkoutDeployments(this.deps.dir);
-      const previous = rows.find(row => row.idempotencyKey === request.idempotencyKey
-        || row.idempotencyKeys?.includes(request.idempotencyKey));
+      const previous = checkoutDeploymentByIdempotencyKey(this.deps.dir, request.idempotencyKey);
       if (previous) {
-        const isJoinedKey = previous.idempotencyKey !== request.idempotencyKey;
-        const sameJoinedRevision = isJoinedKey && Boolean(request.revision)
-          && /^[0-9a-f]{7,40}$/i.test(request.revision!)
-          && previous.revision.toLowerCase().startsWith(request.revision!.toLowerCase());
-        if (isJoinedKey ? !sameJoinedRevision
-          : (request.revision && previous.requestedRevision !== request.revision)
-            || (request.ref && previous.requestedRevision !== request.ref)) throw new Error("idempotency-conflict");
+        if (previous.requestedRevision !== requestedRevision
+          || (request.approvedRevision !== undefined && previous.revision !== request.approvedRevision)) throw new Error("idempotency-conflict");
         return { state: "accepted" as const, deploymentId: previous.deploymentId, revision: previous.revision, replayed: true };
       }
       const decision = await this.decide();
@@ -2102,14 +2096,16 @@ export class SelfUpdateService {
       const joinDeployment = (current: ViewerDeploymentStatus) => {
         const idempotencyKeys = [...new Set([...(current.idempotencyKeys ?? []), request.idempotencyKey])];
         const idempotencyRequests = [...(current.idempotencyRequests ?? []).filter(row => row.idempotencyKey !== request.idempotencyKey),
-          { idempotencyKey: request.idempotencyKey, requestedRevision: request.ref ?? request.revision! }];
+          { idempotencyKey: request.idempotencyKey, requestedRevision: requestedRevision! }];
         saveCheckoutDeployment(this.deps.dir, { ...current, idempotencyKeys, idempotencyRequests });
         return { state: "accepted" as const, deploymentId: current.deploymentId, revision: current.revision, replayed: false };
       };
-      let target = request.revision?.toLowerCase() ?? "";
-      if (isRevisionPrefix(target)) {
+      let target = (request.trackedRevision ?? request.revision)?.toLowerCase() ?? "";
+      const tracked = request.trackedRevision !== undefined || isRevisionPrefix(target);
+      if (tracked) {
         const repo = record.checkout ?? await this.deps.prepareCheckRepo();
         target = await resolveTrackedRevision(repo, this.deps.remote, this.deps.branch, target);
+        assertApprovedRevision(request.approvedRevision, target);
         authorize?.();
       }
       const active = checkoutDeployments(this.deps.dir).find(row => !row.terminal);
@@ -2137,12 +2133,16 @@ export class SelfUpdateService {
       }
       if (request.ref) {
         const resolved = await runGit(["ls-remote", this.deps.remote, request.ref], record.checkout ?? this.deps.dir);
-        target = resolved.stdout.trim().split(/\s/)[0] ?? "";
+        if (resolved.code !== 0) throw new Error(firstError(resolved.stderr) || `git ls-remote exited with ${resolved.code}`);
+        const advertised = resolved.stdout.trim();
+        if (!advertised) throw new DeploymentRevisionRefused("The requested revision was not found on the tracked branch");
+        target = advertised.split(/\s/)[0]!;
+        if (!/^[a-f0-9]{40}$/.test(target)) throw new Error("git ls-remote returned an invalid commit SHA");
       }
       if (!/^[a-f0-9]{40}$/.test(target)) throw new DeploymentRevisionRefused("The requested revision was not found on the tracked branch");
       let revision: Revision;
       if (record.checkout) {
-        if (!await targetOnCurrentBranch(record.checkout, this.deps.remote, this.deps.branch, target)) throw new DeploymentRevisionRefused("The requested revision was not found on the tracked branch");
+        if (!tracked && !await targetOnCurrentBranch(record.checkout, this.deps.remote, this.deps.branch, target)) throw new DeploymentRevisionRefused("The requested revision was not found on the tracked branch");
         revision = await this.deps.describe(record.checkout, target);
       } else {
         revision = await registryRevision();
@@ -2185,7 +2185,7 @@ export class SelfUpdateService {
           && runtimeHostMatches(serving.runtimeHost, health, this.deps.processAlive, this.deps.processIdentity);
         const deploymentId = `checkout-${randomUUID()}`;
         const at = new Date(this.deps.now()).toISOString();
-        saveCheckoutDeployment(this.deps.dir, { deploymentId, idempotencyKey: request.idempotencyKey, requestedRevision: request.ref ?? request.revision ?? target, revision: target,
+        saveCheckoutDeployment(this.deps.dir, { deploymentId, idempotencyKey: request.idempotencyKey, requestedRevision: requestedRevision ?? target, revision: target,
           phase: alreadyServing ? "succeeded" : "admitted", terminal: alreadyServing, candidate: null, previous: null, mcpRuntime: { candidate: null, previous: null, publications: [], health: [] },
           health: [], error: null, ...(alreadyServing ? { servingProgress: "Already serving the requested revision; nothing was restarted." } : {}),
           owner: { pid: record.launcher.pid, startIdentity: record.launcher.startIdentity }, createdAt: at, updatedAt: at, revisionNumber: 1 });
@@ -2213,7 +2213,13 @@ export class SelfUpdateService {
         }
       }
     };
-    const running = run();
+    const running = run().catch(async error => {
+      if (!(error instanceof DeploymentRevisionRefused)) throw error;
+      // A peer can admit while Git reads the branch. Replay its receipt, or
+      // close this key under the admission lock before reporting a refusal.
+      return checkoutAdmission(this.deps.dir, { ...request, reconcileOnly: true }, authorize,
+        (): never => { throw new Error("Reconciliation cannot admit a deployment"); }, { attempt, closeError: error });
+    });
     const bounded = Promise.race([running, timeout]);
     this.deploying = bounded;
     try { return await bounded; } finally {

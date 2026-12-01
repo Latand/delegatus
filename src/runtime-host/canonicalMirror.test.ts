@@ -182,8 +182,12 @@ test("canonical resolution fetches new commits and branch tips, preserves tag pe
   for (const length of [7, 9, 39]) {
     await expect(resolveCanonicalRevision(fixture.head.slice(0, length).toUpperCase(), options, dependencies)).resolves.toBe(fixture.head);
   }
-  await expect(resolveCanonicalRevision(next.slice(0, 9), { ...options, trackedRef: "refs/heads/release" }, dependencies))
-    .rejects.toMatchObject({ code: "deploy_revision_refused", message: expect.stringContaining("not found on the tracked branch") });
+  const tracked = { ...options, trackedRef: "refs/heads/release" };
+  for (const length of [9, 39, 40]) {
+    await expect(resolveCanonicalRevision(next.slice(0, length), tracked, dependencies))
+      .rejects.toMatchObject({ code: "deploy_revision_refused", message: expect.stringContaining("not found on the tracked branch") });
+  }
+  await expect(resolveCanonicalRevision(fixture.head, tracked, dependencies)).resolves.toBe(fixture.head);
   const tree = fixture.git(fixture.source, "rev-parse", "HEAD^{tree}");
   const blobFile = path.join(fixture.root, "blob");
   fs.writeFileSync(blobFile, "fixture");

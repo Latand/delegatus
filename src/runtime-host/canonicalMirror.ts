@@ -118,7 +118,7 @@ export async function resolveCanonicalRevision(
   options: Pick<CanonicalMirrorOptions, "mirrorDir" | "remote"> & { trackedRef?: string },
   dependencies: CanonicalMirrorDependencies & { ensureMirror(): Promise<void> },
 ): Promise<string> {
-  if (isRevisionPrefix(requested)) {
+  if (isRevisionPrefix(requested) || (options.trackedRef !== undefined && isExactRevision(requested.toLowerCase()))) {
     const ref = options.trackedRef ?? CANONICAL_MAIN_REF;
     if (!isCanonicalBranchRef(ref)) throw new Error("Invalid tracked deployment branch");
     await dependencies.ensureMirror();

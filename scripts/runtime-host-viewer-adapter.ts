@@ -49,7 +49,7 @@ import {
   viewerRegistryBackendMode,
 } from "../src/runtime-host/candidateContainer";
 import { ensureCanonicalMirror, resolveCanonicalRevision } from "../src/runtime-host/canonicalMirror";
-import { DeploymentRevisionRefused, isExactRevision } from "../src/lib/runtime/canonicalRevision";
+import { DeploymentRevisionRefused, isExactRevision, isRevisionPrefix } from "../src/lib/runtime/canonicalRevision";
 import { connectionFailure, retryTransientNetwork } from "../src/lib/git/transientFailure";
 import { allocateBuiltCandidatePort, candidatePortsFromEnvironmentLists, isCandidatePortAvailable } from "../src/runtime-host/candidatePort";
 import { withBootstrapMcpHealthProbeAdmission } from "../src/runtime-host/bootstrapMcpHealthProbeAdmission";
@@ -286,9 +286,9 @@ function retryBuildNetwork(argv: string[], options: { cwd?: string } = {}): Prom
   });
 }
 
-async function resolveRevision(requested: string): Promise<string> {
+async function resolveRevision(requested: string, trackedBranch = false): Promise<string> {
   return resolveCanonicalRevision(requested, { mirrorDir, remote: canonicalRemote,
-    trackedRef: `refs/heads/${process.env.LLV_SELF_UPDATE_BRANCH?.trim() || "main"}` }, { run: command, ensureMirror });
+    trackedRef: trackedBranch || isRevisionPrefix(requested) ? `refs/heads/${process.env.LLV_SELF_UPDATE_BRANCH?.trim() || "main"}` : undefined }, { run: command, ensureMirror });
 }
 
 async function mirrorEntry(revision: string, filename: string): Promise<boolean> {
@@ -1993,14 +1993,16 @@ async function main(): Promise<unknown> {
   adapterAction = String(action ?? "unknown");
   adapterActionStarted = performance.now();
   const input = JSON.parse(await Bun.stdin.text()) as Record<string, unknown>;
-  reportAdapterPhase(String(action ?? "unknown"), "recovering an interrupted Viewer release switch");
-  recoverInterruptedReleaseSwitch();
+  if (action !== "resolve-revision") {
+    reportAdapterPhase(String(action ?? "unknown"), "recovering an interrupted Viewer release switch");
+    recoverInterruptedReleaseSwitch();
+  }
   if (action === "bootstrap-release") return runBootstrapRelease(input);
   const healthProbeCapability = typeof input.healthProbeCapability === "string"
     ? input.healthProbeCapability
     : undefined;
   if (action === "resolve-revision") {
-    try { return { revision: await resolveRevision(String(input.revision ?? "")) }; }
+    try { return { revision: await resolveRevision(String(input.trackedRevision ?? input.revision ?? ""), input.trackedRevision !== undefined) }; }
     catch (error) {
       if (error instanceof DeploymentRevisionRefused) return { revisionRefused: error.message };
       throw error;

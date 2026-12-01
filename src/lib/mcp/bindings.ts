@@ -4182,11 +4182,12 @@ async function deployExactSha(
   const requestedRevision = required(args, "revision");
   if (!/^[0-9a-f]{7,40}$/i.test(requestedRevision)) throw new Error("revision must be a commit SHA or prefix of at least 7 characters");
   const actor = deployAuthority(dependencies, requestedRevision);
-  // Send the approved full SHA even when the caller supplied an accepted prefix.
-  const revision = actor.launchId ? actor.approvedRevision : requestedRevision;
+  const revision = requestedRevision.toLowerCase();
+  const target = { trackedRevision: revision, ...(actor.launchId ? { approvedRevision: actor.approvedRevision } : {}) };
   const assertActor = () => {
     const current = deployAuthority(dependencies, requestedRevision);
-    if (current.conversationId !== actor.conversationId || current.project !== actor.project || current.launchId !== actor.launchId) {
+    if (current.conversationId !== actor.conversationId || current.project !== actor.project || current.launchId !== actor.launchId
+      || (current.launchId && actor.launchId && current.approvedRevision !== actor.approvedRevision)) {
       if (actor.launchId) refuseDeployerGrant("retired");
       throw new McpToolRefusal("the designated deploy seat changed", { code: "deploy_caller_not_designated", retryable: false });
     }
@@ -4195,9 +4196,11 @@ async function deployExactSha(
   const idempotencyKey = requestId(args);
   const pending = { conversationId: actor.conversationId, project: actor.project,
     ...(actor.launchId ? { launchId: actor.launchId, grantedBy: actor.grantedBy } : {}),
-    revision: revision.toLowerCase(), requestedAt: new Date().toISOString(), idempotencyKey };
+    revision: actor.launchId ? actor.approvedRevision : revision, requestedAt: new Date().toISOString(), idempotencyKey };
+  const matchesRequest = (resolved: string) => resolved.toLowerCase().startsWith(revision)
+    && (!actor.launchId || resolved.toLowerCase() === actor.approvedRevision);
   const knownAccepted = callContext.priorAcceptedDeployment
-    && callContext.priorAcceptedDeployment.revision.toLowerCase().startsWith(revision.toLowerCase())
+    && matchesRequest(callContext.priorAcceptedDeployment.revision)
     ? { state: "accepted", ...callContext.priorAcceptedDeployment, replayed: true } : null;
   try {
     await (dependencies.beginSeatDeployment ?? beginSeatDeployment)(pending, assertActor);
@@ -4246,8 +4249,9 @@ async function deployExactSha(
         const found = await Promise.race([lookup, timeout]);
         if (Date.now() < lookupDeadlineAt && found && found.idempotencyKey === idempotencyKey
           && typeof found.deploymentId === "string" && found.deploymentId
-          && typeof found.revision === "string" && found.revision.toLowerCase().startsWith(revision.toLowerCase())
-          && typeof found.requestedRevision === "string" && found.requestedRevision.toLowerCase() === revision.toLowerCase()) {
+          && typeof found.revision === "string" && matchesRequest(found.revision)
+          && typeof found.requestedRevision === "string" && (found.requestedRevision.toLowerCase() === revision
+            || (actor.launchId && found.requestedRevision === actor.approvedRevision))) {
           recoveredReceipt = { state: "accepted", deploymentId: found.deploymentId,
             revision: found.revision, replayed: true };
         }
@@ -4281,7 +4285,7 @@ async function deployExactSha(
     if (!priorAdmission) return null;
     assertSettlementActor();
     if (priorAdmission.conversationId !== actor.conversationId || priorAdmission.project !== actor.project || priorAdmission.launchId !== actor.launchId
-      || !priorAdmission.revision.toLowerCase().startsWith(revision.toLowerCase())) {
+      || !matchesRequest(priorAdmission.revision)) {
       throw new McpToolRefusal("the deployment request key is attributed to a different caller or revision", {
         code: "deploy_request_key_conflict", retryable: false,
       });
@@ -4323,7 +4327,7 @@ async function deployExactSha(
       }
       dispatchStarted = true;
     } } : undefined;
-    receipt = await control.post("/api/runtime/deployments", { revision, idempotencyKey }, undefined, dispatchContext);
+    receipt = await control.post("/api/runtime/deployments", { ...target, idempotencyKey }, undefined, dispatchContext);
   } catch (error) {
     if (error instanceof McpToolRefusal || error instanceof ProactiveExecutionFenced) {
       await forgetSeatDeploymentRequest(idempotencyKey, actor.conversationId);
@@ -4344,6 +4348,9 @@ async function deployExactSha(
         throw new McpDeploymentPendingError(`deployment reconciliation is unavailable: ${settlementError instanceof Error ? settlementError.message : String(settlementError)}`);
       }
     }
+  }
+  if (actor.launchId && receipt.state === "accepted" && (typeof receipt.revision !== "string" || !matchesRequest(receipt.revision))) {
+    refuseDeployerGrant("revision");
   }
   const matchingBusy = receipt.state === "busy" && typeof receipt.revision === "string"
     && /^[0-9a-f]{40}$/i.test(receipt.revision) && receipt.revision.toLowerCase() === revision.toLowerCase();

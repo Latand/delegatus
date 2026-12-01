@@ -386,10 +386,14 @@ export class RuntimeHost {
         }
         result = await withViewerOperation("runtime.rpc", () =>
           this.journal.acknowledgeTerminalProjectionAsync(operationIds as string[], options.signal));
-      } else if (request.method === "viewer-deployment-request" || request.method === "viewer-deployment-reconcile") {
+      } else if (request.method === "viewer-deployment-request" || request.method === "viewer-deployment-tracked" || request.method === "viewer-deployment-reconcile") {
         if (!this.deployments) throw new Error("viewer deployments are disabled");
         if (request.params?.reconcileOnly !== undefined && typeof request.params.reconcileOnly !== "boolean") throw new Error("invalid reconciliation flag");
+        if (request.params?.approvedRevision !== undefined && typeof request.params.approvedRevision !== "string") throw new Error("invalid approved revision");
+        if (request.method === "viewer-deployment-tracked" && typeof request.params?.trackedRevision !== "string") throw new Error("tracked revision required");
         result = await this.deployments.requestViewerDeployment({
+          trackedRevision: typeof request.params?.trackedRevision === "string" ? request.params.trackedRevision : undefined,
+          approvedRevision: typeof request.params?.approvedRevision === "string" ? request.params.approvedRevision : undefined,
           reconcileOnly: request.method === "viewer-deployment-reconcile" || request.params?.reconcileOnly === true,
           revision: typeof request.params?.revision === "string" ? request.params.revision : undefined,
           ref: typeof request.params?.ref === "string" ? request.params.ref : undefined,

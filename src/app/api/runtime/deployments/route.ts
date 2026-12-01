@@ -141,19 +141,22 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
       { status: 503 },
     );
   }
-  let body: { revision?: unknown; ref?: unknown; idempotencyKey?: unknown; reconcileOnly?: unknown };
+  let body: { trackedRevision?: unknown; approvedRevision?: unknown; revision?: unknown; ref?: unknown; idempotencyKey?: unknown; reconcileOnly?: unknown };
   try { body = await request.json() as typeof body; }
   catch { return NextResponse.json({ error: "invalid JSON" }, { status: 400 }); }
   if (typeof body.idempotencyKey !== "string") return NextResponse.json({ error: "idempotencyKey is required" }, { status: 400 });
   if (reconcileOnly) body.reconcileOnly = true;
   if (body.reconcileOnly !== undefined && typeof body.reconcileOnly !== "boolean") return NextResponse.json({ error: "invalid reconciliation flag" }, { status: 400 });
-  if (body.ref !== undefined && body.revision !== undefined) {
+  if ([body.ref, body.revision, body.trackedRevision].filter(value => value !== undefined).length > 1) {
     return NextResponse.json(
       { error: "a deployment names either revision or ref, not both", reason: "target_ambiguous" },
       { status: 400 },
     );
   }
-  let target: { revision: string } | { ref: string };
+  let target: { revision: string } | { ref: string } | { trackedRevision: string; approvedRevision?: string };
+  if (body.approvedRevision !== undefined && (body.trackedRevision === undefined || typeof body.approvedRevision !== "string" || !/^[0-9a-f]{40}$/.test(body.approvedRevision))) {
+    return NextResponse.json({ error: "a grant requires a tracked target and a full approved SHA" }, { status: 400 });
+  }
   if (body.ref !== undefined) {
     if (typeof body.ref !== "string" || !isCanonicalBranchRef(body.ref)) {
       return NextResponse.json(
@@ -163,13 +166,15 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
     }
     target = { ref: body.ref };
   } else {
-    if (typeof body.revision !== "string" || !/^[0-9a-f]{7,40}$/i.test(body.revision)) {
+    const requested = body.trackedRevision ?? body.revision;
+    if (typeof requested !== "string" || !/^[0-9a-f]{7,40}$/i.test(requested)) {
       return NextResponse.json(
         { error: "revision must be a commit SHA or prefix of at least 7 characters", reason: "revision_invalid" },
         { status: 400 },
       );
     }
-    target = { revision: body.revision.toLowerCase() };
+    target = body.trackedRevision === undefined ? { revision: requested.toLowerCase() }
+      : { trackedRevision: requested.toLowerCase(), ...(typeof body.approvedRevision === "string" ? { approvedRevision: body.approvedRevision } : {}) };
   }
 
   try {

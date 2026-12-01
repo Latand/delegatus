@@ -34,6 +34,12 @@ export class DeploymentRevisionRefused extends Error {
   readonly code = "deploy_revision_refused";
 }
 
+export function assertApprovedRevision(approved: string | undefined, resolved: string): void {
+  if (approved !== undefined && approved !== resolved) {
+    throw new DeploymentRevisionRefused("The resolved revision differs from the SHA approved for this deployer launch");
+  }
+}
+
 /** The caller supplies the commit IDs from rev-list of the fetched tracked branch. */
 export function resolveTrackedCommitPrefix(history: string, prefix: string): string {
   const result = resolveShortId(history.trim().split(/\s+/).filter(isExactRevision), prefix);

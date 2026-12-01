@@ -96,7 +96,7 @@ if [ "$1" = compose ]; then
 fi
 exit 0
 `, { mode: 0o700 });
-  const invoke = async (action: "resolve-revision" | "build-candidate", requested: string, allowTransport = false) => {
+  const invoke = async (action: "resolve-revision" | "build-candidate", requested: string, allowTransport = false, tracked = false) => {
     fs.writeFileSync(log, "");
     fs.rmSync(checkout, { force: true });
     const child = Bun.spawn([process.execPath, adapter, action], {
@@ -109,7 +109,7 @@ exit 0
       },
       stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
-    child.stdin.write(`${JSON.stringify({ revision: requested, deploymentId: "mirror-fixture" })}\n`);
+    child.stdin.write(`${JSON.stringify({ [tracked ? "trackedRevision" : "revision"]: requested, deploymentId: "mirror-fixture" })}\n`);
     child.stdin.end();
     const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     return { code, stdout, stderr, calls: fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean),
@@ -156,6 +156,22 @@ test("canonical mirror candidate fetches an absent commit before exact checkout"
   expect(result.code).toBe(1);
   expect(result.checkedOut).toEqual([next, fixture.tree]);
   expect(result.calls.some(call => call.includes(" fetch "))).toBe(true);
+});
+
+test("tracked admission covers a full SHA while canonical rollback can still resolve the side branch", async () => {
+  const fixture = canonicalAdapterFixture();
+  fixture.git(fixture.source, "checkout", "-b", "side");
+  fixture.commit("side only");
+  const side = fixture.git(fixture.source, "rev-parse", "HEAD");
+  for (const length of [39, 40]) {
+    const refused = await fixture.invoke("resolve-revision", side.slice(0, length), true, true);
+    expect(refused.code, refused.stderr).toBe(0);
+    expect(JSON.parse(refused.stdout)).toMatchObject({ revisionRefused: expect.stringContaining("not found on the tracked branch") });
+  }
+  const tracked = await fixture.invoke("resolve-revision", fixture.revision, true, true);
+  expect(JSON.parse(tracked.stdout)).toEqual({ revision: fixture.revision });
+  const rollback = await fixture.invoke("resolve-revision", side);
+  expect(JSON.parse(rollback.stdout)).toEqual({ revision: side });
 });
 
 test("canonical mirror adapter refreshes stale refs, fetches absent commits and preserves object guards", async () => {
