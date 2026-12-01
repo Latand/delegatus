@@ -354,6 +354,12 @@ export class BotSelector {
                 keys[part] = input.client_key;
                 db.query("UPDATE sends SET clone_keys=? WHERE caller_key=? AND client_request_id=? AND state='pending'").run(JSON.stringify(keys), caller, key);
               });
+            }, async () => {
+              if (!authority || !("notice" in authority) || !authority.notice) return;
+              await outboundState(this.store.filename, true, db => {
+                const result = db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=? AND client_request_id=? AND state='pending'").run(caller, key);
+                if (result.changes !== 1) throw new TelegramBotError("send_uncertain", "the clone send claim is unavailable");
+              });
             }) };
           candidates.unshift({ bot: clone, checked: true });
         } else if (this.clones.hasPairing?.() ?? true) {

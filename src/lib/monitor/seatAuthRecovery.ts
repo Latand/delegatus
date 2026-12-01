@@ -19,11 +19,6 @@ export interface SeatAuthRecoveryPorts {
   telegram?: TelegramBotService["sendOwnerNotice"];
 }
 
-function telegramRefusedBeforeSend(error: unknown): boolean {
-  return error instanceof Error && "code" in error
-    && ["bot_not_connected", "chat_not_found", "chat_not_allowed", "bot_not_in_chat", "not_enough_rights", "rate_limited"].includes(String(error.code));
-}
-
 export function seatAuthRotationKey(id: string): string {
   return `seat-auth-${createHash("sha256").update(id).digest("hex")}`;
 }
@@ -82,6 +77,12 @@ export async function recoverSeatAuthentication(
         body: renderPlain(rendered.cut) })
         ?? findBridgeReport(scopedReportId(input.project, pending.id)) : null;
     let telegram: "sent" | "failed" | "skipped" = "skipped";
+    if (!input.state.authTelegramOwed?.some((notice) => notice.id === pending.id)) {
+      input.state = { ...input.state, authTelegramOwed: [...(input.state.authTelegramOwed ?? []), {
+        id: pending.id, audience: "operator", text: notice.body,
+      }] };
+      persist();
+    }
     try {
       let send = ports.telegram;
       if (!send) {
@@ -89,22 +90,14 @@ export async function recoverSeatAuthentication(
         send = service.sendOwnerNotice.bind(service);
       }
       if (activeDrain()) return false;
-      const sent = await send({ clientRequestId: pending.id, text: notice.body });
+      const sent = await send({ project: input.project, clientRequestId: pending.id, text: notice.body });
       telegram = sent ? "sent" : "skipped";
-      if (!sent && !input.state.authTelegramOwed?.some((notice) => notice.id === pending.id)) {
-        input.state = { ...input.state, authTelegramOwed: [...(input.state.authTelegramOwed ?? []), {
-          id: pending.id, audience: "operator", text: notice.body,
-        }] };
+      if (sent) {
+        input.state = { ...input.state, authTelegramOwed: (input.state.authTelegramOwed ?? []).filter(notice => notice.id !== pending.id) };
         persist();
       }
     } catch (error) {
       telegram = "failed";
-      if (telegramRefusedBeforeSend(error) && !input.state.authTelegramOwed?.some((notice) => notice.id === pending.id)) {
-        input.state = { ...input.state, authTelegramOwed: [...(input.state.authTelegramOwed ?? []), {
-          id: pending.id, audience: "operator", text: notice.body,
-        }] };
-        persist();
-      }
     }
     // Create then resolve a recovered notice: a resolved write alone creates no
     // card, and would erase the board's only evidence that this happened.
@@ -143,13 +136,11 @@ export async function recoverSeatAuthentication(
           send = service.sendOwnerNotice.bind(service);
         }
         if (!activeDrain()) {
-          const sent = await send({ clientRequestId: owedTelegram.id, text: owedTelegram.text });
+          const sent = await send({ project: input.project, clientRequestId: owedTelegram.id, text: owedTelegram.text });
           settled = sent !== null;
           if (sent && incident?.id === owedTelegram.id && incident.notice) incident.notice.telegram = "sent";
         }
-      } catch (error) {
-        settled = !telegramRefusedBeforeSend(error);
-      }
+      } catch { settled = false; }
     }
     if (settled) {
       input.state = { ...input.state, authTelegramOwed: telegramQueue.slice(1) };
