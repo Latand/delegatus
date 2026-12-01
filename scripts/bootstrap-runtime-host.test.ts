@@ -9,6 +9,7 @@ import { parseArguments, prepareRuntimeHostBootstrap } from "./bootstrap-runtime
 import { executeRuntimeHostBootstrap, renderRuntimeHostBootstrapPlan, type RuntimeHostBootstrapMode } from "../src/runtime-host/hostBootstrap";
 import { environmentMap, stageRuntimeHostSuccessorContainer, type RuntimeHostSuccessorPorts } from "../src/runtime-host/hostSuccessor";
 import { foldDelegatusEnvironment } from "../bin/envAlias.mjs";
+import { appDirIn } from "../bin/appDir.mjs";
 import { appConfigDir } from "../src/lib/configDir";
 import { activateParkedHost, retireParkedHost } from "../src/runtime-host/parkedActivation";
 import {
@@ -344,23 +345,27 @@ test("staging refuses before mutation when only the predecessor state directory 
   }
 }, 30_000);
 
-test("staging refuses when a serving predecessor cached the legacy app directory before a second install appeared", () => {
+test.each(["agent-log-viewer", "delegatus"])("bootstrap protects the predecessor that cached %s before a second install appeared", cachedName => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-two-installs-")));
   fixtureRoots.push(root);
   const legacy = path.join(root, "agent-log-viewer");
   const preferred = path.join(root, "delegatus");
-  const socket = path.join(legacy, "state", "runtime-host.sock");
+  const cached = path.join(root, cachedName);
+  const installed = cached === legacy ? legacy : path.join(root, "original-install");
+  const second = cached === legacy ? preferred : legacy;
+  const socket = path.join(installed, "state", "runtime-host.sock");
   const candidate = "a".repeat(40);
   const previous = {
     image: "fixture:original", revision: "b".repeat(40), container: "fixture-predecessor",
     endpoint: "http://127.0.0.1:1", stagedAt: "2026-01-01T00:00:00.000Z",
   };
-  fs.mkdirSync(legacy);
+  fs.mkdirSync(installed);
+  if (cached === preferred) fs.symlinkSync(installed, preferred, "dir");
   const savedConfig = process.env.XDG_CONFIG_HOME;
   try {
     process.env.XDG_CONFIG_HOME = root;
+    expect(appConfigDir()).toBe(cached);
     const release = path.join(appConfigDir(), "state", "runtime-host-release.json");
-    expect(path.dirname(release)).toBe(path.dirname(socket));
     writeRuntimeHostRelease(previous, release);
     fs.writeFileSync(`${socket}.lock`, JSON.stringify({ pid: 42 }));
     fs.writeFileSync(path.join(root, "inspect.json"), JSON.stringify([{
@@ -375,7 +380,8 @@ test("staging refuses when a serving predecessor cached the legacy app directory
     fs.writeFileSync(path.join(root, "git"), `#!/bin/sh
 case "$*" in
   *--is-bare-repository) echo true ;;
-  *--verify*) echo ${candidate} ;;
+  *--disambiguate=${candidate}|*--verify*) echo ${candidate} ;;
+  *"cat-file -t "*) echo commit ;;
   *) echo "$*" >> "$HOME/mutations"; exit 1 ;;
 esac
 `, { mode: 0o700 });
@@ -392,19 +398,24 @@ esac
       env: { HOME: root, XDG_CONFIG_HOME: root, TMPDIR: root, PATH: `${root}:${process.env.PATH}`, LLV_RUNTIME_HOST_SOCKET: socket },
       encoding: "utf8", timeout: 10_000,
     });
-    fs.symlinkSync(legacy, preferred, "dir");
+    if (cached === legacy) fs.symlinkSync(legacy, preferred, "dir");
     const plan = run();
     expect(plan.status, plan.stderr).toBe(0);
-    fs.unlinkSync(preferred);
-    const bootstrapState = path.join(preferred, "state");
+    expect(plan.stdout).toContain(`${previous.container} (original-id)`);
+    if (cached === legacy) fs.unlinkSync(preferred);
+    const bootstrapState = path.join(second, "state");
     fs.mkdirSync(path.join(bootstrapState, "deployments"), { recursive: true });
-    expect(appConfigDir()).toBe(legacy);
-    const refused = run("--stage");
-    expect(refused.status).toBe(1);
-    expect(refused.stderr).toContain("runtime-host predecessor default state directory is ambiguous");
+    expect(appConfigDir()).toBe(cached);
+    expect(appDirIn(root)).toBe(second);
+    for (const mode of ["--stage", "--hand-over"]) {
+      const refused = run(mode);
+      expect(refused.status, refused.stderr).toBe(1);
+      expect(refused.stderr).toContain("runtime-host predecessor default state directory is ambiguous");
+    }
     expect(fs.existsSync(path.join(root, "mutations"))).toBe(false);
+    expect(JSON.parse(fs.readFileSync(`${socket}.lock`, "utf8"))).toEqual({ pid: 42 });
     expect(readRuntimeHostRelease(path.join(bootstrapState, "runtime-host-release.json"))).toBeNull();
-    expect(readRuntimeHostRelease(release)).toEqual(previous);
+    expect(readRuntimeHostRelease(path.join(installed, "state", "runtime-host-release.json"))).toEqual(previous);
   } finally {
     if (savedConfig === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = savedConfig;
