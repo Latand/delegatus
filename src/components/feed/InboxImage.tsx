@@ -102,12 +102,12 @@ export function InboxImageCard({ name, path }: { name: string; path: string }) {
           alt={t("inbox.attachedAlt", { name })}
           onClick={() => setView("full")}
           onError={() => setGone("missing")}
+          title={name}
           className={`ml-auto block ${measure.image} max-w-full cursor-zoom-in rounded-[14px] border border-border object-contain`}
         />
         <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5 text-[11px]">
-          <span className="min-w-0 truncate font-mono text-muted" title={path}>
-            {name}
-          </span>
+          {/* The stored name is the inbox's, not the one the operator attached;
+              it stays in the picture's tooltip and the full-size viewer. */}
           <button type="button" onClick={() => setView("chip")} className="shrink-0 text-muted hover:text-primary">
             {t("common.collapse")}
           </button>
@@ -143,7 +143,7 @@ export function InboxImageCard({ name, path }: { name: string; path: string }) {
           {error ? <span className="shrink-0 font-semibold text-danger">{error}</span> : null}
         </div>
       </div>
-      {view === "full" ? <Lightbox src={src} alt={t("inbox.attachedAlt", { name })} caption={path} onClose={() => setView("thumb")} /> : null}
+      {view === "full" ? <Lightbox src={src} alt={t("inbox.attachedAlt", { name })} caption={name} onClose={() => setView("thumb")} /> : null}
     </div>
   );
 }

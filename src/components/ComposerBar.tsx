@@ -850,7 +850,7 @@ export function ComposerBar({
           ref={accessoriesRef}
           data-testid="composer-accessories"
           hidden={!regionShown}
-          className={`grid min-h-0 auto-rows-[minmax(auto,max-content)] gap-1.5 overflow-y-auto overscroll-contain [&>*]:min-h-0 [&>[data-testid=attachment-tray]]:min-h-14 ${
+          className={`grid min-h-0 auto-rows-[minmax(auto,max-content)] gap-1.5 overflow-y-auto overscroll-contain [&>*]:min-h-0 [&>[data-testid=attachment-tray]]:min-h-16 ${
             /* The staged strip never yields below its row of tiles: a tile
                squeezed to a sliver is an attachment the operator cannot see or
                remove, so what the region cannot hold beside it is scrolled to.
@@ -1019,8 +1019,12 @@ export function ComposerBar({
             data-mobile2-field={isMobile ? true : undefined}
             className={
               isMobile
-                /* 16 px so iOS never zooms the page to reach the field (§5). */
-                ? "block w-full min-w-0 resize-none overflow-y-auto bg-transparent px-1 py-1 text-[16px] leading-[22px] text-primary placeholder:text-muted focus-visible:outline-none disabled:opacity-60"
+                /* 16 px so iOS never zooms the page to reach the field (§5).
+                   A scrolled draft draws the line above its window into the
+                   4 px top padding, a sliver of cut glyphs over the first whole
+                   line; the clip keeps the padding blank, so the field, whose
+                   height stops at whole lines, shows only whole lines at rest. */
+                ? "block w-full min-w-0 resize-none overflow-y-auto bg-transparent px-1 py-1 [clip-path:inset(4px_0)] text-[16px] leading-[22px] text-primary placeholder:text-muted focus-visible:outline-none disabled:opacity-60"
                 : `min-w-0 resize-none overflow-y-auto bg-transparent py-1 text-ui leading-[18px] text-primary placeholder:text-muted focus-visible:outline-none disabled:opacity-60 ${
                     dictationRecording ? "w-full" : "flex-1 self-center"
                   }`

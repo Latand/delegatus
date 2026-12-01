@@ -8300,9 +8300,17 @@ describe("attached pictures on the phone", () => {
   const SHOTS = [0, 1, 2].map(screenshotPng);
 
   interface ComposerReading {
-    tiles: { width: number; height: number; visibleHeight: number; visibleWidth: number; removeHit: boolean }[];
+    tiles: { width: number; height: number; visibleHeight: number; visibleWidth: number; removeHit: boolean; removeTarget: { width: number; height: number; corners: number; whollyAcross: boolean; misses: string[] } | null }[];
     tray: { clientWidth: number; scrollWidth: number; overflowX: string } | null;
     fieldVisibleHeight: number;
+    /** How much of the field an ancestor's edge cuts away, and how far its
+        text window is from a whole number of lines: either cuts a line. */
+    fieldCut: number;
+    fieldLineRemainder: number;
+    /** The part of a scrolled draft's line that shows above its first whole
+        line, in the field's top padding: a cut line at the field's top edge. */
+    fieldTopSliver: number;
+    fieldScroll: { top: number; height: number; client: number; lineHeight: number; padTop: number; clipTop: number };
     sendHit: boolean;
     trayAboveField: boolean;
     overflowX: number;
@@ -8344,15 +8352,59 @@ describe("attached pictures on the phone", () => {
     const tray = document.querySelector<HTMLElement>('[data-testid="attachment-tray"]');
     const field = document.querySelector("textarea")!;
     const send = phone ? document.querySelector("[data-mobile2-send]") : document.querySelector('button[type="submit"]');
+    /* The remove's whole target, its button grown by the `::before` it draws,
+       probed 1 px inside each corner: four corners that reach the button are
+       a target the strip clips nowhere and no neighbour covers. */
+    const target = (button: HTMLElement | null) => {
+      if (!button) return null;
+      const rect = button.getBoundingClientRect();
+      /* Its insets count from the button's padding box, inside its border. */
+      const before = getComputedStyle(button, "::before");
+      const own = getComputedStyle(button);
+      const px = (value: string) => (value.endsWith("px") ? parseFloat(value) : 0);
+      const box = {
+        left: rect.left + px(own.borderLeftWidth) + px(before.left),
+        top: rect.top + px(own.borderTopWidth) + px(before.top),
+        right: rect.right - px(own.borderRightWidth) - px(before.right),
+        bottom: rect.bottom - px(own.borderBottomWidth) - px(before.bottom),
+      };
+      /* What answers at each corner the button does not: the reason a probe fails. */
+      const misses: string[] = [];
+      const corners = [[box.left + 1, box.top + 1], [box.right - 1, box.top + 1], [box.left + 1, box.bottom - 1], [box.right - 1, box.bottom - 1]]
+        .filter(([x, y]) => {
+          const found = document.elementFromPoint(x!, y!);
+          const reached = Boolean(found && (found === button || button.contains(found)));
+          if (!reached) misses.push(`${Math.round(x! - rect.left)},${Math.round(y! - rect.top)}:${found ? `${found.tagName.toLowerCase()}${found.getAttribute("data-testid") ? `[${found.getAttribute("data-testid")}]` : ""}` : "none"}`);
+          return reached;
+        }).length;
+      /* A target the strip has scrolled partly out of view sideways is judged once scrolled to. */
+      const strip = button.closest('[data-testid="attachment-tray"]')?.getBoundingClientRect();
+      const whollyAcross = !strip || (box.left >= strip.left - 0.5 && box.right <= strip.right + 0.5);
+      return { width: box.right - box.left, height: box.bottom - box.top, corners, whollyAcross, misses };
+    };
     const tiles = [...document.querySelectorAll('[data-testid="attachment-tile"]')].map((tile) => {
       const rect = tile.getBoundingClientRect();
       const seen = visible(tile);
-      return { width: rect.width, height: rect.height, visibleHeight: seen.height, visibleWidth: seen.width, removeHit: hit(tile.querySelector("button")) };
+      const button = tile.querySelector<HTMLElement>("button");
+      return { width: rect.width, height: rect.height, visibleHeight: seen.height, visibleWidth: seen.width, removeHit: hit(button), removeTarget: coarse ? target(button) : null };
     });
+    const fieldStyle = getComputedStyle(field);
+    const lineHeight = parseFloat(fieldStyle.lineHeight);
+    const textWindow = field.clientHeight - parseFloat(fieldStyle.paddingTop) - parseFloat(fieldStyle.paddingBottom);
+    const lines = textWindow / lineHeight;
+    const padTop = parseFloat(fieldStyle.paddingTop);
+    const clipTop = Number(/^inset\(([\d.]+)px/.exec(fieldStyle.clipPath)?.[1] ?? 0);
+    const straddle = field.scrollTop > padTop + 0.5 && lineHeight > 0 ? (field.scrollTop - padTop) % lineHeight : 0;
+    const fieldTopSliver = straddle > 0.5 && lineHeight - straddle > 0.5 ? Math.max(0, lineHeight - straddle - clipTop) : 0;
     return {
       tiles,
       tray: tray ? { clientWidth: tray.clientWidth, scrollWidth: tray.scrollWidth, overflowX: getComputedStyle(tray).overflowX } : null,
       fieldVisibleHeight: visible(field).height,
+      fieldCut: Math.max(0, field.getBoundingClientRect().height - visible(field).height),
+      /* Only a field that scrolls can cut a line inside it. */
+      fieldLineRemainder: field.scrollHeight > field.clientHeight + 0.5 && lineHeight > 0 ? Math.abs(lines - Math.round(lines)) * lineHeight : 0,
+      fieldTopSliver,
+      fieldScroll: { top: field.scrollTop, height: field.scrollHeight, client: field.clientHeight, lineHeight, padTop, clipTop },
       sendHit: hit(send),
       trayAboveField: tray ? tray.getBoundingClientRect().bottom <= field.getBoundingClientRect().top + 0.5 : false,
       overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
@@ -8397,6 +8449,9 @@ describe("attached pictures on the phone", () => {
             host.inlineImage(image);
           }, [engine === "claude" ? "claude-canonical" : "success", SHOTS[1]!.toString("base64")] as const);
           await page.fill("textarea", DRAFT[lang]);
+          /* The same draft with nothing staged: the height the field keeps once pictures are. */
+          await page.waitForTimeout(150);
+          readings[`${tag}-composer-0`] = await readComposer(page, mobile, viewport.touch);
           const stage = async (files: number[]) => {
             await page.setInputFiles('input[type="file"]', files.map((index) => ({
               name: `screenshot-${index + 1}.png`, mimeType: "image/png", buffer: SHOTS[index % 3]!,
@@ -8479,7 +8534,13 @@ describe("attached pictures on the phone", () => {
     const failures: string[] = [];
     for (const [key, reading] of Object.entries(readings)) {
       if ("tiles" in reading) {
-        const staged = key.endsWith("composer-6") ? 6 : key.endsWith("composer-3") ? 3 : 1;
+        const staged = key.endsWith("composer-6") ? 6 : key.endsWith("composer-3") ? 3 : key.endsWith("composer-0") ? 0 : 1;
+        /* The draft keeps the room it had without pictures, and no line of it is cut. */
+        const alone = readings[key.replace(/composer-\d$/, "composer-0")] as ComposerReading | undefined;
+        if (staged && alone && /phone-/.test(key) && reading.fieldVisibleHeight < alone.fieldVisibleHeight - 0.5) failures.push(`${key}: field ${reading.fieldVisibleHeight}px, ${alone.fieldVisibleHeight}px without pictures`);
+        if (/phone-/.test(key) && reading.fieldCut > 0.5) failures.push(`${key}: ${reading.fieldCut}px of the field cut by its box`);
+        if (/phone-/.test(key) && reading.fieldLineRemainder > 1) failures.push(`${key}: the field's window cuts a line by ${reading.fieldLineRemainder}px`);
+        if (/phone-/.test(key) && reading.fieldTopSliver > 0.5) failures.push(`${key}: ${reading.fieldTopSliver}px of a cut line above the field's first whole line`);
         if (reading.tiles.length !== staged) failures.push(`${key}: ${reading.tiles.length} tiles`);
         /* A touch tile is a 48 px thumbnail with a remove that is always
            there; the desktop's 40 px tile shows its remove under the pointer. */
@@ -8489,6 +8550,11 @@ describe("attached pictures on the phone", () => {
           if (tile.width < floor || tile.height < floor) failures.push(`${key}: tile ${index + 1} squeezed to ${tile.width}x${tile.height}`);
           if (tile.visibleHeight < tile.height - 0.5) failures.push(`${key}: tile ${index + 1} shows ${tile.visibleHeight}px of ${tile.height}px`);
           if (reading.touch && tile.visibleWidth >= tile.width - 0.5 && !tile.removeHit) failures.push(`${key}: tile ${index + 1} remove is covered`);
+          /* A whole tile's remove is a 44 px target reachable at every corner. */
+          if (tile.removeTarget?.whollyAcross) {
+            if (tile.removeTarget.width < 44 - 0.5 || tile.removeTarget.height < 44 - 0.5) failures.push(`${key}: tile ${index + 1} remove target ${tile.removeTarget.width}x${tile.removeTarget.height}`);
+            if (tile.removeTarget.corners < 4) failures.push(`${key}: tile ${index + 1} remove target reached at ${tile.removeTarget.corners} of 4 corners (${tile.removeTarget.misses.join(" ")})`);
+          }
         });
         if (reading.hoverRemoveHit === false) failures.push(`${key}: remove under the pointer is covered`);
         if (reading.tray && reading.tray.scrollWidth > reading.tray.clientWidth + 0.5 && !/auto|scroll/.test(reading.tray.overflowX)) failures.push(`${key}: strip squeezes instead of scrolling`);

@@ -139,7 +139,9 @@ export function ImageCard({ inset = false, quietOutsideRoots = false, own = fals
         className={`block ${measure ? measure.image : "max-h-[240px]"} max-w-full cursor-zoom-in rounded-[14px] border border-border object-contain`}
       />
       <div className={`mt-1 flex min-w-0 flex-wrap items-center gap-x-2 text-[12px] text-muted${own ? " justify-end" : ""}`}>
-        {caption ? <span data-image-caption className="tabular-nums">{caption}</span> : null}
+        {/* The operator knows their own picture: its pixel size and bytes are
+            the agent's business, and the full-size viewer still names them. */}
+        {caption && !own ? <span data-image-caption className="tabular-nums">{caption}</span> : null}
         <button type="button" onClick={() => setView("chip")} className="hover:text-primary [@media(pointer:coarse)]:min-h-11">
           {tr("common.collapse")}
         </button>

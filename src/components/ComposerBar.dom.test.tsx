@@ -574,7 +574,7 @@ test("on the phone the open list's room is paid for by the queue panel down to a
   flushSync(() => root.render(<ReceiptsHarness minHeight={142} />));
   /* The queue panel keeps its header line, the strip its row of tiles. */
   expect(region()).toContain("[&>[data-testid=native-queue-panel]]:min-h-[1.625rem]");
-  expect(region()).toContain("[&>[data-testid=attachment-tray]]:min-h-14");
+  expect(region()).toContain("[&>[data-testid=attachment-tray]]:min-h-16");
   /* The list's own floor keeps the first row's controls whole and 4 px of the
      card's closing under them (the desktop keeps the full 11), so the three
      floors in a 390 x 844 region leave its closing frame inside it. */
@@ -584,7 +584,7 @@ test("on the phone the open list's room is paid for by the queue panel down to a
   expect(region()).not.toContain("native-queue-panel");
   /* A strip squeezed below its row of tiles shows a sliver of each picture
      and no remove control, so its floor does not depend on the list. */
-  expect(region()).toContain("[&>[data-testid=attachment-tray]]:min-h-14");
+  expect(region()).toContain("[&>[data-testid=attachment-tray]]:min-h-16");
   expect(wrapper().style.minHeight).toBe("");
   flushSync(() => root.render(<ReceiptsHarness minHeight={142} hidden />));
   expect(region()).not.toContain("native-queue-panel");

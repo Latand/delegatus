@@ -491,6 +491,8 @@ test("phone and desktop: the operator's own picture sits on their side, readable
     const picture = card.querySelector("img")!;
     expect(classOf(picture)).toContain(bound);
     expect(classOf(picture)).not.toContain("max-h-[240px]");
+    /* No pixel size or byte count under the operator's own picture. */
+    expect(card.querySelector("[data-image-caption]")).toBeNull();
     expect(dom.document.querySelector('[role="dialog"]')).toBeNull();
     flushSync(() => (picture as unknown as HTMLElement).click());
     expect(dom.document.querySelector('[role="dialog"][aria-modal="true"] img')).toBeTruthy();
@@ -508,6 +510,14 @@ test("phone: a picture sent through the inbox takes the operator's measure too",
   expect(classOf(card.firstElementChild)).toContain("max-w-[86%]");
   expect(classOf(card.querySelector("img"))).toContain("max-h-[min(50dvh,420px)]");
   expect(classOf(card.querySelector("img"))).toContain("max-w-full");
+  /* The inbox's stored name is in the tooltip, not a monospace caption, and
+     the full-size viewer names it without the absolute path. */
+  expect(card.querySelector(".font-mono")).toBeNull();
+  expect(card.querySelector("img")!.getAttribute("title")).toBe("screenshot.png");
+  flushSync(() => (card.querySelector("img") as unknown as HTMLElement).click());
+  const caption = dom.document.querySelector('[role="dialog"][aria-modal="true"] [data-lightbox-caption]');
+  expect(caption?.textContent).toContain("screenshot.png");
+  expect(caption?.textContent).not.toContain("/inbox/");
 });
 
 test("an agent's picture keeps its compact card; the phone drops only the avatar indent", () => {
@@ -517,6 +527,7 @@ test("an agent's picture keeps its compact card; the phone drops only the avatar
     expect(host.querySelector("[data-own-picture]")).toBeNull();
     const picture = host.querySelector("img")!;
     expect(classOf(picture)).toContain("max-h-[240px]");
+    expect(host.querySelector("[data-image-caption]")).not.toBeNull();
     expect(classOf(picture.parentElement).includes("ml-9")).toBe(indent);
     flushSync(() => root!.unmount());
     root = null;

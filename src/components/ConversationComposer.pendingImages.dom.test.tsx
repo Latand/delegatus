@@ -48,7 +48,7 @@ function publishReceipts(next: RuntimeReceipt[]): void {
 }
 import { appendComposerDraft, ConversationComposer } from "./ConversationComposer";
 import { readOutbox, retryOutbox, resetOutboxForTests } from "./conversation/outbox";
-import { accessoryReserve, mobileComposerCeiling, mobileComposerUnitMax } from "@/lib/composerScroll";
+import { MOBILE_STAGED_STRIP_PX, mobileComposerCeiling } from "@/lib/composerScroll";
 import { translate } from "@/lib/i18n";
 
 /* Attachment submissions are kept in IndexedDB before they reach the wire. */
@@ -214,13 +214,15 @@ test("queue-first: a lost image send keeps its own immutable snapshot while retr
   }
 });
 
-test("staged pictures take their room off the phone field's grow ceiling, and give it back when removed", async () => {
+test("staged pictures on the phone grow the composer box by their row and leave the draft its height, until removed", async () => {
   /* The operator's phone, 2026-12-01: three screenshots staged under a
      several-line draft, and the composer showed the draft, the chip, the
      paperclip, the mic and Send — the strip of thumbnails had been squeezed to a
-     sliver, because the field's ceiling reserved no room for it. happy-dom
-     measures nothing, so the field is given a content height taller than any
-     ceiling and the ceiling is read off the height the hook writes. */
+     sliver. Reserving the strip's room from the field then cut a five-line
+     draft to two lines above an empty transcript, so the box grows by the row
+     instead. happy-dom measures nothing, so the field is given a content
+     height taller than any ceiling and the ceiling is read off the height the
+     hook writes. */
   const proto = Object.getPrototypeOf(document.createElement("textarea")) as object;
   const original = Object.getOwnPropertyDescriptor(proto, "scrollHeight");
   Object.defineProperty(proto, "scrollHeight", { configurable: true, get: () => 4000 });
@@ -243,24 +245,29 @@ test("staged pictures take their room off the phone field's grow ceiling, and gi
     };
     const alone = mobileComposerCeiling(dom.innerHeight, dom.innerHeight);
     expect(height()).toBe(alone);
+    const form = host.querySelector("form") as HTMLFormElement;
+    expect(form.style.maxHeight).toBe("");
 
     const propsKey = Object.keys(textarea).find((key) => key.startsWith("__reactProps$"))!;
     const textareaProps = (textarea as unknown as Record<string, { onPaste(event: unknown): void }>)[propsKey]!;
     const picture = (tag: string) => ({ kind: "file", type: "image/png", getAsFile: () => new dom.File([new TextEncoder().encode(tag)], `${tag}.png`, { type: "image/png" }) });
     flushSync(() => textareaProps.onPaste({ clipboardData: { items: [picture("one"), picture("two"), picture("three")] }, preventDefault() {} }));
-    await until(() => tiles() === 3 && height() < alone);
+    await until(() => tiles() === 3 && form.style.maxHeight !== "");
     expect(tiles()).toBe(3);
-    /* One surface, however many pictures: the strip scrolls sideways. */
-    expect(height()).toBe(alone - accessoryReserve(1, mobileComposerUnitMax(dom.innerHeight)));
+    /* One row, however many pictures: the strip scrolls sideways, the box
+       grows by exactly that row, and the draft keeps its whole height. */
+    expect(form.style.maxHeight).toBe(`calc(min(38dvh, 20rem) + ${MOBILE_STAGED_STRIP_PX}px)`);
+    expect(height()).toBe(alone);
     expect(host.querySelector('[data-testid="composer-accessories"] > [data-testid="attachment-tray"]')).not.toBeNull();
 
-    /* Removing the last picture hands the room straight back to the draft. */
+    /* Removing the last picture hands the row straight back to the transcript. */
     for (let n = 3; n >= 1; n -= 1) {
       const remove = host.querySelector<HTMLButtonElement>(`button[aria-label="${translate("en", "img.removeAria", { n })}"]`)!;
       flushSync(() => remove.click());
     }
-    await until(() => tiles() === 0 && height() === alone);
+    await until(() => tiles() === 0 && form.style.maxHeight === "");
     expect(tiles()).toBe(0);
+    expect(form.style.maxHeight).toBe("");
     expect(height()).toBe(alone);
   } finally {
     flushSync(() => root.unmount());

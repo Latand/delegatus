@@ -629,7 +629,10 @@ export function ImagePreviewStrip({
         <div
           data-testid="attachment-tray"
           aria-label={countLabel}
-          className="no-scrollbar flex max-h-16 min-w-0 max-w-full items-center gap-2 overflow-x-auto overscroll-x-contain px-2 pb-1 pt-2"
+          /* 12 px above the tiles and beside each one is the band each
+             tile's corner badge and its 44 px target reach into, so the
+             scrollport clips neither (`MOBILE_STAGED_STRIP_PX`). */
+          className="no-scrollbar flex max-h-16 min-w-0 max-w-full items-center gap-3 overflow-x-auto overscroll-x-contain pb-1 pl-2 pr-3 pt-3"
         >
           {attachments.map((attachment, idx) => (
             <MobileAttachmentTile key={attachment.id} attachment={attachment} index={idx} onRemove={onRemove} onRetry={onRetry} />
@@ -704,12 +707,14 @@ function Thumb({ attachment, index }: { attachment: PendingAttachment; index: nu
     );
   }
   if (attachment.status === "ready" && attachment.preview) {
+    /* Anchored at the top: a tall screenshot's middle is rows of text that
+       look alike in every one of them; its top is what tells them apart. */
     /* eslint-disable-next-line @next/next/no-img-element */
-    return <img src={attachment.preview} alt={t("img.previewAlt", { n: index + 1 })} className="h-full w-full rounded border border-border object-cover" />;
+    return <img src={attachment.preview} alt={t("img.previewAlt", { n: index + 1 })} className="h-full w-full rounded border border-border object-cover object-top" />;
   }
   if (attachment.preview) {
     /* eslint-disable-next-line @next/next/no-img-element */
-    return <img src={attachment.preview} alt={t("img.previewAlt", { n: index + 1 })} className="h-full w-full rounded border border-border object-cover opacity-60" />;
+    return <img src={attachment.preview} alt={t("img.previewAlt", { n: index + 1 })} className="h-full w-full rounded border border-border object-cover object-top opacity-60" />;
   }
   return <span className="flex h-full w-full items-center justify-center rounded border border-border bg-sunken text-muted" aria-hidden><ImageIcon className="h-4 w-4" /></span>;
 }
@@ -733,13 +738,17 @@ function MobileAttachmentTile({ attachment, index, onRemove, onRetry }: { attach
           <span className="min-w-0 truncate text-[11px] font-semibold text-secondary" title={attachment.name}>{attachment.name}</span>
         ) : null}
       </span>
-      {/* Persistent 44px remove target (touch has no hover): a 24px visual chip
-          with an inset-inflated hit area. */}
+      {/* Persistent 44px remove target (touch has no hover): a 20px badge on
+          the tile's corner, so it covers a corner of the picture rather than a
+          quarter of it. Its hit area reaches the strip's top and the gap
+          beside the tile and takes the rest downward and leftward, so the
+          scrollport clips none of it and no neighbour's target overlaps. The
+          insets count from inside the badge's 1 px border: 18 + 20 + 6 = 44. */}
       <button
         type="button"
         onClick={() => onRemove(attachment.id)}
         aria-label={labels.remove}
-        className="absolute right-0.5 top-0.5 flex h-6 w-6 items-center justify-center rounded-full border border-border bg-card text-muted shadow-1 before:absolute before:-inset-2.5 before:content-[''] hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+        className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-border bg-card text-muted shadow-1 before:absolute before:-bottom-[19px] before:-left-[19px] before:-right-[7px] before:-top-[7px] before:content-[''] hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
       >
         <X className="h-3 w-3" aria-hidden />
       </button>
