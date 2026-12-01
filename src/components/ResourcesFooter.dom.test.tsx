@@ -471,8 +471,8 @@ for (const density of ["line", "detail"] as const) {
     expect(lines.map((line) => line.querySelector("[data-meter-value]")!.textContent)).toEqual(["1.5 GiB free", "8.0 GiB free", "6.0 GiB free"]);
     const rest = density === "line" ? "" : " · Most space: Worktrees 90 GiB, State 2.0 GiB · New checkouts wait for space and retry automatically.";
     expect(lines.map((line) => line.title)).toEqual(["Disk space low · State / Worktrees: 1.5 GiB free", "Disk space low · Temp: 8.0 GiB free", "Disk space low · Temp: 6.0 GiB free"].map((title) => title + rest));
-    /* The bar is the free share of a volume whose size is known; a critical volume is red and a warning amber, the reading and the bar alike. */
-    expect(lines.map((line) => line.querySelector("[data-meter-bar]")?.getAttribute("data-meter-bar") ?? null)).toEqual(["2", "13", null]);
+    /* The bar is the used share of a volume whose size is known, as RAM's is (1.5 of 100 GiB free draws 99, 8 of 64 GiB free draws 88); a critical volume is red and a warning amber, the reading and the bar alike. */
+    expect(lines.map((line) => line.querySelector("[data-meter-bar]")?.getAttribute("data-meter-bar") ?? null)).toEqual(["99", "88", null]);
     expect(lines.map((line) => line.querySelector("[data-meter-value] span")!.className)).toEqual(["text-danger", "text-warning", "text-warning"]);
     expect(lines.slice(0, 2).map((line) => (line.querySelector("[data-meter-bar] span") as HTMLElement).style.backgroundColor)).toEqual(["var(--color-danger)", "var(--color-warning)"]);
     const notes = [...notice.querySelectorAll<HTMLElement>("[data-meter-note]")];
@@ -490,6 +490,61 @@ for (const density of ["line", "detail"] as const) {
     expect(element.querySelector<HTMLElement>("[data-disk-level]")!.title).toBe("Disk space low · Temp: 8.0 GiB free" + (density === "line" ? "" : " · Measuring Delegatus disk use…"));
     flushSync(() => { root.render(<DiskPressureNotice pressure={{ ...pressure, volumes: [pressure.volumes[3]!] }} density={density} />); });
     expect(element.querySelector("[data-disk-pressure]")).toBeNull();
+  });
+}
+
+/* The compact Disk bar fills by used share like RAM and swap: a nearly full disk draws an almost full bar,
+   while the reading, the title and the aria-label keep naming the free space. */
+for (const density of ["line", "detail"] as const) {
+  test(`the ${density} Disk bar fills by used share, the free-space texts unchanged`, () => {
+    const GiB = 1024 ** 3;
+    const element = document.createElement("div");
+    document.body.append(element);
+    const root: Root = createRoot(element);
+    mounted.push(() => {
+      flushSync(() => { root.unmount(); });
+      element.remove();
+    });
+    const total = 460 * GiB;
+    const pressure: DiskPressure = {
+      at: "2026-12-01T10:05:00.000Z", episode: "2026-12-01T10:00:00.000Z",
+      warningBytes: 100 * GiB, criticalBytes: 2 * GiB, volumes: [], consumers: [],
+    };
+    const draw = (volume: DiskVolume) => {
+      flushSync(() => { root.render(<DiskPressureNotice pressure={{ ...pressure, volumes: [volume] }} density={density} />); });
+      const notice = element.querySelector<HTMLElement>("[data-disk-pressure]")!;
+      const line = notice.querySelector<HTMLElement>("[data-disk-level]")!;
+      const fill = line.querySelector<HTMLElement>("[data-meter-bar] span");
+      return {
+        notice,
+        line,
+        width: fill ? Number.parseFloat(fill.style.width) : null,
+        color: fill?.style.backgroundColor ?? null,
+        value: line.querySelector("[data-meter-value]")!.textContent,
+      };
+    };
+
+    const nearlyFull = draw({ roles: ["state"], totalBytes: total, freeBytes: 1.5 * GiB, level: "critical" });
+    expect(nearlyFull.width).toBeCloseTo(99.7, 1);
+    expect(nearlyFull.color).toBe("var(--color-danger)");
+    expect(nearlyFull.value).toBe("1.5 GiB free");
+    expect(nearlyFull.line.title).toContain("State: 1.5 GiB free");
+    expect(nearlyFull.notice.getAttribute("aria-label")).toContain("State: 1.5 GiB free");
+
+    const warning = draw({ roles: ["state"], totalBytes: total, freeBytes: 69 * GiB, level: "warning" });
+    expect(warning.width).toBeCloseTo(85, 0);
+    expect(warning.color).toBe("var(--color-warning)");
+    expect(warning.value).toBe("69 GiB free");
+    expect(warning.line.title).toContain("State: 69 GiB free");
+    expect(warning.notice.getAttribute("aria-label")).toContain("State: 69 GiB free");
+
+    /* A fuller disk draws a longer bar. */
+    expect(nearlyFull.width!).toBeGreaterThan(warning.width!);
+
+    /* A volume of unknown size draws no bar. */
+    const unsized = draw({ roles: ["state"], freeBytes: 1.5 * GiB, level: "critical" });
+    expect(unsized.line.querySelector("[data-meter-bar]")).toBeNull();
+    expect(unsized.value).toBe("1.5 GiB free");
   });
 }
 

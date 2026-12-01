@@ -4457,27 +4457,34 @@ if (COLD_LINK) (window as unknown as { __coldLink: typeof coldLink }).__coldLink
    programs' installs with every failure the job reports; `accounts-installed` runs a pressed install through its steps
    until the program is found; `accounts-install-command` is a Viewer in a container, which shows the command for the
    host; `accounts-install-unsupported` is a system the vendors publish no build for. Every other state with a missing
-   program is a Linux host that offers Install. */
+   program is a Linux host that offers Install.
+   `roles-*` are the Roles step (§12.5) by who is signed in: `roles-both` (Claude, Codex and Antigravity),
+   `roles-claude-only`, `roles-codex-only`, `roles-antigravity-only` and `roles-nothing`; `roles-open`, `roles-changed`
+   and `roles-receipt` are Claude alone, for the driver to unfold a group, change a row and press Continue. Their
+   `/api/roles` keeps what is written, as the server does. */
 const FIRST_RUN = params.get("firstrun") ?? "";
 const FIRST_RUN_FORM = FIRST_RUN.startsWith("form-");
 const FIRST_VISIT = FIRST_RUN.startsWith("first-visit");
 /* What `/api/telemetry` answers on a first visit; a write is kept. */
 const firstVisitTelemetry = { enabled: true, locked: false, noticeDismissed: false, swarmRules: false };
+/* The Roles step's states: Claude alone unless the state names who else is signed in. */
+const FIRST_RUN_ROLES = FIRST_RUN.startsWith("roles-");
+const FR_ROLES_CLAUDE_ONLY = FIRST_RUN_ROLES && !["roles-both", "roles-codex-only", "roles-antigravity-only", "roles-nothing"].includes(FIRST_RUN);
 const FIRST_RUN_ENGINES: "both" | "claude-only" | "codex-only" | "signed-out" | "no-cli" | "signing-in" | "several" =
-  FIRST_RUN === "engines-claude-only" || FIRST_RUN === "orchestrator-claude-only" || FIRST_RUN === "welcome-found" ? "claude-only"
-  : FIRST_RUN === "engines-codex-only" || FIRST_RUN === "orchestrator-codex-only" ? "codex-only"
-  : FIRST_RUN === "engines-signed-out" || FIRST_RUN === "orchestrator-no-engine" || FIRST_RUN === "welcome-signed-out" ? "signed-out"
+  FIRST_RUN === "engines-claude-only" || FIRST_RUN === "orchestrator-claude-only" || FIRST_RUN === "welcome-found" || FR_ROLES_CLAUDE_ONLY ? "claude-only"
+  : FIRST_RUN === "engines-codex-only" || FIRST_RUN === "orchestrator-codex-only" || FIRST_RUN === "roles-codex-only" ? "codex-only"
+  : FIRST_RUN === "engines-signed-out" || FIRST_RUN === "orchestrator-no-engine" || FIRST_RUN === "welcome-signed-out" || FIRST_RUN === "roles-antigravity-only" || FIRST_RUN === "roles-nothing" ? "signed-out"
   : FIRST_RUN === "engines-no-cli" || FIRST_VISIT || FIRST_RUN === "welcome-nothing" || FIRST_RUN === "accounts-windows" || FIRST_RUN.startsWith("accounts-install") ? "no-cli"
   : FIRST_RUN === "accounts-signing-in" ? "signing-in" : FIRST_RUN === "accounts-several" ? "several" : "both";
 /* The states that are about the agent programs themselves: the welcome, the Accounts rows, and a first visit. */
 const FIRST_RUN_WELCOME = FIRST_RUN.startsWith("welcome-");
-const FIRST_RUN_PROGRAMS = FIRST_VISIT || FIRST_RUN_WELCOME || FIRST_RUN.startsWith("engines-") || FIRST_RUN.startsWith("accounts-") || FIRST_RUN === "orchestrator-no-engine";
+const FIRST_RUN_PROGRAMS = FIRST_VISIT || FIRST_RUN_WELCOME || FIRST_RUN_ROLES || FIRST_RUN.startsWith("engines-") || FIRST_RUN.startsWith("accounts-") || FIRST_RUN === "orchestrator-no-engine";
 /* Antigravity beside them: not installed where nothing is, signed out where the state is about its terminal or about
    sign-ins under way, and signed in elsewhere. */
 const FIRST_RUN_AGY: { cli: "found" | "missing"; accounts: { auth: string; plan: string | null }[] } =
   FIRST_RUN_ENGINES === "no-cli" ? { cli: "missing", accounts: [] }
-  : ["orchestrator-no-engine", "welcome-signed-out", "accounts-terminal", "engines-signed-out", "accounts-signing-in"].includes(FIRST_RUN) ? { cli: "found", accounts: [{ auth: "signed_out", plan: null }] }
-  : FIRST_RUN === "welcome-found" || FIRST_RUN === "engines-claude-only" ? { cli: "missing", accounts: [] }
+  : ["orchestrator-no-engine", "welcome-signed-out", "accounts-terminal", "engines-signed-out", "accounts-signing-in", "roles-codex-only", "roles-nothing"].includes(FIRST_RUN) ? { cli: "found", accounts: [{ auth: "signed_out", plan: null }] }
+  : FIRST_RUN === "welcome-found" || FIRST_RUN === "engines-claude-only" || FR_ROLES_CLAUDE_ONLY ? { cli: "missing", accounts: [] }
   : { cli: "found", accounts: [{ auth: "signed_in", plan: "Google AI Pro" }] };
 /* Copilot: installed and signed out where the state is about its terminal sentence, signed in beside several accounts,
    not installed elsewhere. */
@@ -4606,14 +4613,34 @@ function frAccountsNow() {
   };
   return { claude: engine("claude", FIRST_RUN_ACCOUNTS.claude), codex: engine("codex", FIRST_RUN_ACCOUNTS.codex), antigravity: found("antigravity") ? "found" : FIRST_RUN_AGY.cli, installs };
 }
-/* The factory catalog as `GET /api/roles` answers it, so the Roles row counts what a fresh install would move. */
+/* The factory catalog as `GET /api/roles` answers it, so the Roles step fits what a fresh install holds. A write is
+   kept the way the server keeps it: each named row takes its runtime, `null` gives a row its shipped one back, and the
+   answer is the whole catalog under a new revision. */
+type FrRuntime = { engine: string; model: string; effort: string };
+const frRoleWrites: Record<string, FrRuntime> = {};
+let frRolesRevision = 0;
 const frRoles = () => ({
-  schemaVersion: 2, revision: "rev-evidence",
+  schemaVersion: 2, revision: `rev-evidence-${frRolesRevision}`,
   roles: ROLE_DEFAULTS.map(role => {
-    const variants = ROLE_VARIANT_DEFAULTS[role.id as keyof typeof ROLE_VARIANT_DEFAULTS];
-    return { ...role, ...(variants ? { variants } : {}), promptPreview: role.promptScaffold, shipped: { config: role.config, promptScaffold: role.promptScaffold, ...(variants ? { variants } : {}) } };
+    const shippedVariants = ROLE_VARIANT_DEFAULTS[role.id as keyof typeof ROLE_VARIANT_DEFAULTS] as Record<string, FrRuntime> | undefined;
+    const variants = shippedVariants ? Object.fromEntries(Object.entries(shippedVariants).map(([variant, config]) => [variant, frRoleWrites[`${role.id}:${variant}`] ?? config])) : undefined;
+    return {
+      ...role, config: frRoleWrites[role.id] ?? role.config, ...(variants ? { variants } : {}), promptPreview: role.promptScaffold,
+      shipped: { config: role.config, promptScaffold: role.promptScaffold, ...(shippedVariants ? { variants: shippedVariants } : {}) },
+    };
   }),
 });
+function frWriteRoles(body: string): Response {
+  const patch = JSON.parse(body || "{}") as { expectedRevision?: string; overrides?: Record<string, { config?: FrRuntime | null; variants?: Record<string, FrRuntime | null> }> };
+  if (patch.expectedRevision !== undefined && patch.expectedRevision !== `rev-evidence-${frRolesRevision}`) return json(frRoles(), 409);
+  const keep = (row: string, config: FrRuntime | null) => { if (config) frRoleWrites[row] = config; else delete frRoleWrites[row]; };
+  for (const [role, entry] of Object.entries(patch.overrides ?? {})) {
+    if ("config" in entry) keep(role, entry.config ?? null);
+    for (const [variant, config] of Object.entries(entry.variants ?? {})) keep(`${role}:${variant}`, config);
+  }
+  frRolesRevision += 1;
+  return json(frRoles());
+}
 const FIRST_RUN_REVIEW_ID = `pr_${"f".repeat(32)}`;
 const FIRST_RUN_TITLE = L("What should I do first?", `Що зробити спершу?`);
 const frUk = (text: string) => text.replace(/(^|[\s(«])([вузіайоясВУЗІАЙОЯ])\s/g, `$1$2${frNB}`);
@@ -4651,8 +4678,8 @@ if (FIRST_RUN_FORM) seatRounds.push({ id: FIRST_RUN_REVIEW_ID, taskId: null, pro
 function firstRunAnswer(url: URL, method: string, init?: RequestInit): Response | null {
   const path = url.pathname;
   if (path === "/api/onboarding" && !FIRST_RUN_FORM) {
-    /* Once an orchestrator exists, the guide's first three steps are settled: the numbers turn into ticks. */
-    const steps = FIRST_RUN_SEATED ? { engines: "done", project: "done", orchestrator: "done" } : {};
+    /* Once an orchestrator exists, the guide's four steps are settled: the numbers turn into ticks. */
+    const steps = FIRST_RUN_SEATED ? { engines: "done", agents: "done", project: "done", orchestrator: "done" } : {};
     const marker = { schemaVersion: 1, completedAt: null, dismissedAt: null, reason: null, steps, lastHealth: null, walk: "done" };
     return json(method === "PUT" ? { marker } : { marker, legacyState: false, seatTickCheckMinutes: 5, hostPlatform: FIRST_RUN === "accounts-windows" ? "win32" : "linux" });
   }
@@ -4669,7 +4696,7 @@ function firstRunAnswer(url: URL, method: string, init?: RequestInit): Response 
   if (path === "/api/accounts" && method === "GET") { const now = frAccountsNow(); return json({ claude: now.claude, codex: now.codex, cliInstalls: now.installs }); }
   if (path === "/api/accounts/cli") { const now = frAccountsNow(); return json({ claude: now.claude.cli, codex: now.codex.cli, ...(FIRST_RUN_PROGRAMS ? { antigravity: now.antigravity } : {}), cliInstalls: now.installs }); }
   if (path === "/api/accounts/copilot" && method === "GET") return json(FIRST_RUN_COPILOT);
-  if (path === "/api/roles") return json(frRoles());
+  if (path === "/api/roles") return method === "PUT" ? frWriteRoles(String(init?.body ?? "")) : json(frRoles());
   if (path === "/api/telegram/bot") return json({ bot: TELEGRAM_BOT_STATUS });
   if (path === "/api/memory/source") return json({ choice: null, phase: null, orchestrator: FIRST_RUN_SEATED });
   /* Shared memory on the same Settings page: a fresh install with it off. */

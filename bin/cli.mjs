@@ -75,6 +75,7 @@ const MESSAGES = {
     usage: () => `Usage: delegatus [options]
 
   delegatus doctor [--json] [--port <n>]  Read-only onboarding diagnostics
+  delegatus memory-profile format         Show the private profile file format
 
 Options:
   -p, --port <n>       Port for the local server (default ${DEFAULT_PORT})
@@ -135,6 +136,7 @@ Commands:
     usage: () => `Використання: delegatus [опції]
 
   delegatus doctor [--json] [--port <n>]  Діагностика онбордингу лише для читання
+  delegatus memory-profile format         Показати формат файлів приватного профілю
 
 Опції:
   -p, --port <n>       Порт для локального сервера (типово ${DEFAULT_PORT})
@@ -1939,6 +1941,13 @@ async function checkoutLauncher() {
 if (process.argv[2] === "service") {
   const { runServiceCommand } = await import("./login-service.mjs");
   process.exitCode = await runServiceCommand(process.argv.slice(3), { root: findPackageRoot(cliDir), lang: LANG });
+} else if (process.argv[2] === "memory-profile") {
+  if (process.argv.length === 4 && process.argv[3] === "format") {
+    process.stdout.write(readFileSync(join(cliDir, "memory-profile-format.json")));
+  } else {
+    console.error(LANG === "uk" ? "Використання: delegatus memory-profile format" : "Usage: delegatus memory-profile format");
+    process.exitCode = 2;
+  }
 } else if (process.argv[2] === "doctor") {
   // Stay outside launcher custody, release selection and startup side effects.
   try {

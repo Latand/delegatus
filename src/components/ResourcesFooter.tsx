@@ -534,15 +534,16 @@ export function DiskPressureNotice({ pressure, density = "full" }: { pressure: D
       >
         {volumes.map((volume, index) => {
           const critical = volume.level === "critical";
-          const share = volume.totalBytes ? (100 * (volume.freeBytes ?? 0)) / volume.totalBytes : null;
+          /* The bar fills by the share used, as RAM and swap do, so a fuller disk draws a longer bar; the reading beside it still names what is free. */
+          const usedShare = volume.totalBytes ? 100 - (100 * (volume.freeBytes ?? 0)) / volume.totalBytes : null;
           return (
             <span key={`${index}:${volume.roles.join("/")}`} className="block" data-disk-level={volume.level} title={[t("resources.diskLow"), volumeText(volume), ...(notes ? [] : [rest])].join(" · ")}>
               <MeterLine
                 label={t("resources.disk")}
                 value={<span className={critical ? "text-danger" : "text-warning"}>{t("resources.free", { amount: fmtBytes(volume.freeBytes ?? 0) })}</span>}
-                percent={share}
+                percent={usedShare}
                 color={critical ? "var(--color-danger)" : "var(--color-warning)"}
-                bar={share !== null}
+                bar={usedShare !== null}
               />
             </span>
           );
