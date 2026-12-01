@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ExternalRelayError } from "./client";
 import { prepareInboundMedia, previewImageContent, type InboundFile } from "./mediaInput";
-import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, MAX_INPUT_MEDIA_TOTAL_BYTES, validateMediaInput, type MediaRequest } from "./mediaInputValidation";
+import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, maxInputMediaTotalBytes, validateMediaInput, type MediaRequest } from "./mediaInputValidation";
 import type { PairedRelay } from "./store";
 import { canonical, type ToolProjection } from "./toolLoop";
 
@@ -11,7 +11,7 @@ const descriptor = z.object({
   mime_type: z.string().max(100).optional(), byte_size: z.number().optional(),
   filename: z.string().max(256).optional(), expires_at: z.string().max(64).optional(),
 });
-const safeCauses = new Set(["not_found", "protected", "too_large", "unsupported_media_type", "malformed", "media_unavailable", "download_deadline", "unauthorized", "rate_limited"]);
+const safeCauses = new Set(["not_found", "protected", "too_large", "unsupported_media_type", "malformed", "media_unavailable", "download_deadline", "unauthorized", "rate_limited", "insufficient_space"]);
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
 /** Request-local files, shared admission with inbound originals, and no URL path.
@@ -122,7 +122,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
               notes.push(outcomes.get(media.ref)!);
               continue;
             }
-            if (count >= MAX_INPUT_MEDIA_REFS || bytes + media.byte_size! > MAX_INPUT_MEDIA_TOTAL_BYTES)
+            if (count >= MAX_INPUT_MEDIA_REFS || bytes + media.byte_size! > maxInputMediaTotalBytes(request.features))
               throw new ExternalRelayError("too_large", 413);
             // Charge attempts too: failed downloads cannot reset the request budget.
             seen.set(media.ref, identity); expiry.set(media.ref, Date.parse(media.expires_at!)); count++; bytes += media.byte_size!;

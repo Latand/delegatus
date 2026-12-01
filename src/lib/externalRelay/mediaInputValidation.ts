@@ -16,6 +16,13 @@ export const RELAY_MEDIA_ANY_DOCUMENT = "relay_media_any_document";
 /** Video originals (kind "video", or a document with a video/* type) are
  * admitted, downloaded and listed with a local path, like photos. */
 export const RELAY_MEDIA_VIDEO = "relay_media_video";
+/** Large media: with video input negotiated, a video original may be up to the
+ * paired service's large-media ceiling. The lease-bound route then answers with
+ * the large-media transfer contract of the owner media fetch (TDLib above the
+ * Bot API's 20 MB, `202 preparing` while the file is prepared). */
+export const RELAY_MEDIA_LARGE = "relay_media_large";
+/** One ceiling for every large-media transfer: the owner media fetch and relay request media. */
+export const MAX_LARGE_MEDIA_FILE_BYTES = 2 * 1024 * MiB;
 export const inputMediaExtensions: Record<string, string> = { "image/jpeg": ".jpg", "image/png": ".png", "application/pdf": ".pdf", "text/plain": ".txt", "text/markdown": ".md", "text/csv": ".csv", "application/json": ".json" };
 export const isInboundImage = (mime: string | undefined) => mime === "image/jpeg" || mime === "image/png";
 const baseMime = (mime: string | undefined) => mime?.split(";")[0]?.trim().toLowerCase();
@@ -27,6 +34,15 @@ export const hasInboundMedia = (request: Pick<MediaRequest, "features">) => requ
 export const hasHistoryMedia = (request: Pick<MediaRequest, "features" | "delivery">) =>
   hasInboundMedia(request) && (request.delivery === "guest" || request.features?.includes(RELAY_HISTORY_MEDIA) === true);
 export const hasVideoMedia = (request: Pick<MediaRequest, "features">) => hasInboundMedia(request) && request.features?.includes(RELAY_MEDIA_VIDEO) === true;
+export const hasLargeMedia = (request: Pick<MediaRequest, "features">) => hasVideoMedia(request) && request.features?.includes(RELAY_MEDIA_LARGE) === true;
+export const isVideoMedia = (media: Pick<InputMedia, "kind" | "mime_type">) => media.kind === "video" || media.kind === "document" && isInboundVideo(media.mime_type);
+/** Per-file ceiling: large media lifts it for video originals only. Every other
+ * item, and every video without large media, keeps the Bot API's 20 MiB. */
+export const maxInputMediaFileBytes = (media: Pick<InputMedia, "kind" | "mime_type">, features?: string[]) =>
+  hasLargeMedia({ features }) && isVideoMedia(media) ? MAX_LARGE_MEDIA_FILE_BYTES : MAX_INPUT_MEDIA_FILE_BYTES;
+/** Request budget: large media adds one large-media ceiling to the ordinary 200 MiB. */
+export const maxInputMediaTotalBytes = (features?: string[]) =>
+  MAX_INPUT_MEDIA_TOTAL_BYTES + (hasLargeMedia({ features }) ? MAX_LARGE_MEDIA_FILE_BYTES : 0);
 /** History admits photos, and videos once video input is negotiated. */
 export const historyMediaKind = (kind: string, features?: string[]) => kind === "photo" || kind === "video" && features?.includes(RELAY_MEDIA_VIDEO) === true;
 /** Descriptor checks shared by history normalization and final admission. */
@@ -38,7 +54,7 @@ export function validateInputMediaDescriptor(media: InputMedia, features?: strin
   if (media.availability === "ready") {
     if (!media.byte_size || !media.mime_type || !media.expires_at || !Number.isFinite(Date.parse(media.expires_at))) return fail("malformed", 400);
   }
-  if ((media.byte_size ?? 0) > MAX_INPUT_MEDIA_FILE_BYTES) fail("too_large", 413);
+  if ((media.byte_size ?? 0) > maxInputMediaFileBytes(media, features)) fail("too_large", 413);
   if (media.availability === "ready") {
     if (media.kind === "photo" ? !isInboundImage(media.mime_type)
       : media.kind === "video" ? !isInboundVideo(media.mime_type)
@@ -83,7 +99,7 @@ export function validateMediaInput(request: MediaRequest): InputMedia[] {
     if (previous && JSON.stringify(previous) !== JSON.stringify(media)) fail("malformed", 400);
     if (!previous) { refs.set(media.ref, media); bytes += media.byte_size ?? 0; }
   }
-  if (bytes > MAX_INPUT_MEDIA_TOTAL_BYTES) fail("too_large", 413);
+  if (bytes > maxInputMediaTotalBytes(request.features)) fail("too_large", 413);
   let extracted = 0;
   for (const doc of request.input.documents) {
     if (!doc.message_id || !allowed.has(doc.message_id) || !doc.media_ref || !refs.has(doc.media_ref)

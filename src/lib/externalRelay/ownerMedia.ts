@@ -16,8 +16,9 @@ import { ownerMediaPreparingSchema, ownerMediaRefusalSchema } from "./protocol";
 import { assertOwnerHistoryCooldown, ownerHistoryDestination, ownerHistoryProduction, ownerHistoryReason,
   OWNER_HISTORY_PRIVACY, setOwnerHistoryCooldown, type OwnerHistoryPorts } from "./ownerHistory";
 import type { PairedRelay } from "./store";
+import { MAX_LARGE_MEDIA_FILE_BYTES } from "./mediaInputValidation";
 
-export const OWNER_MEDIA_LIMIT = 2 * 1024 ** 3;
+export const OWNER_MEDIA_LIMIT = MAX_LARGE_MEDIA_FILE_BYTES;
 const RESERVE = 2 * 1024 ** 3, DEADLINE_MS = 15 * 60_000;
 export const ownerMediaInputSchema = z.object({ action: z.literal("media"), chat: z.string().regex(/^-[1-9][0-9]{0,18}$/),
   messageId: z.number().int().min(1).max(2147483647), directory: z.string().max(4096).optional() }).strict();

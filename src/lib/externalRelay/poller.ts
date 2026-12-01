@@ -27,7 +27,7 @@ import { CLONE_POLL_MS, pollCloneRequests } from "./cloneCreate";
 import { sweepCloneAvatarPreviews } from "./cloneAvatar";
 import { offersCloneCreate } from "./cloneNames";
 import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_OWNER_TOOLS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
-import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_VIDEO } from "./mediaInputValidation";
+import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO } from "./mediaInputValidation";
 import {
   advertisedSlots,
   externalRelayTempRoot,
@@ -494,6 +494,7 @@ export function relayClaimCapabilities(relay?: Pick<PairedRelay, "features">) {
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_HISTORY_MEDIA) ? [RELAY_HISTORY_MEDIA] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_ANY_DOCUMENT) ? [RELAY_MEDIA_ANY_DOCUMENT] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) ? [RELAY_MEDIA_VIDEO] : []),
+    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) && relay.features.includes(RELAY_MEDIA_LARGE) ? [RELAY_MEDIA_LARGE] : []),
     ...(rich ? ["relay_rich_messages", ...(relay?.features?.includes("relay_media_out") ? ["relay_media_out"] : [])] : [])];
   return { kinds: switches.compact ? ["answer", "compact"] : ["answer"],
     features: switches.owner_tools && relay?.features?.includes(RELAY_OWNER_TOOLS)

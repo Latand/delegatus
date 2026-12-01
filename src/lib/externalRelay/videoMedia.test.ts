@@ -7,7 +7,9 @@ import path from "node:path";
 import { accountManager } from "@/lib/accounts/manager";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { requestSchema, type ExternalRelayRequest } from "./protocol";
-import { MAX_INPUT_MEDIA_FILE_BYTES, RELAY_MEDIA_VIDEO, validateMediaInput, type MediaRequest } from "./mediaInputValidation";
+import { prepareInboundMedia } from "./mediaInput";
+import { MAX_INPUT_MEDIA_FILE_BYTES, MAX_LARGE_MEDIA_FILE_BYTES, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO, validateMediaInput, type MediaRequest } from "./mediaInputValidation";
+import { OWNER_MEDIA_LIMIT } from "./ownerMedia";
 import { relayClaimCapabilities } from "./poller";
 import { runClaimedRequest } from "./runner";
 import type { OwnerRunPorts } from "./ownerRun";
@@ -123,30 +125,34 @@ test("the install claims video input only when the service offers it with media 
   expect(relayClaimCapabilities(relay(["relay_media_in"])).features).not.toContain(RELAY_MEDIA_VIDEO);
 });
 
-function paired(origin: string): PairedRelay {
+function paired(origin: string, extra: string[] = []): PairedRelay {
   return { id: "video_fixture", origin, api_base: `${origin}/api/relay/v1`, name: "Fixture", description: "", credential: "x".repeat(43),
     owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null }, pairedAt: "2026-12-01T12:00:00Z", paused: false,
-    features: ["relay_media_in", "relay_history_media", "relay_media_any_document", RELAY_MEDIA_VIDEO],
+    features: ["relay_media_in", "relay_history_media", "relay_media_any_document", RELAY_MEDIA_VIDEO, ...extra],
     limits: { max_wait_s: 25, max_response_bytes: 1048576, max_answer_chars: 4000 },
     targets: [{ ...newTargetSettings({ target_id: "target", name: "Fixture", answered_by: "install", fallback: "service" }),
       engine: "claude", model: "fixture", ownerTier: true, memberLimitPerHour: null }] } as PairedRelay;
 }
 
-async function ownerRun(videoType = "video/mp4") {
+async function ownerRun(videoType = "video/mp4", options: { large?: boolean; clipBytes?: number; preparing?: number } = {}) {
   const jpeg = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).jpeg().toBuffer();
-  const clip = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(52, 7)]);
-  const raw = recordedClaim({ photoBytes: jpeg.length, videoBytes: clip.length });
+  const clip = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc((options.clipBytes ?? 64) - 12, 7)]);
+  const extra = options.large ? [RELAY_MEDIA_LARGE] : [];
+  const raw = recordedClaim({ photoBytes: jpeg.length, videoBytes: clip.length, features: [...RECORDED_MEDIA_FEATURES, RELAY_MEDIA_VIDEO, ...extra] });
   const downloads: string[] = [];
+  let preparing = options.preparing ?? 0;
   const server = await startTestRelay(req => {
     if (req.url?.includes("/media/")) {
       expect(req.headers["delegatus-relay-lease"]).toBe(raw.lease_id);
       const ref = req.url.split("/").at(-1)!; downloads.push(ref);
+      // The large-media transfer contract: the service may still be preparing the file.
+      if (ref === refs.video && preparing > 0) { preparing--; return { status: 202, body: { status: "preparing", retry_after_s: 1 } }; }
       const body = ref === refs.photo ? jpeg : clip;
       return { raw: body, headers: { "content-type": ref === refs.photo ? "image/jpeg" : videoType, "content-length": String(body.length) } };
     }
     return { body: { status: "ok" } };
   });
-  updateRelayStore(store => ({ ...store, relays: [paired(server.origin)] }));
+  updateRelayStore(store => ({ ...store, relays: [paired(server.origin, extra)] }));
   let inbound: { ref: string; kind: string; availability: string; local_path?: string; readable?: boolean; reason?: string }[] = [];
   const contents = new Map<string, Buffer>();
   const ports: OwnerRunPorts = {
@@ -159,7 +165,7 @@ async function ownerRun(videoType = "video/mp4") {
     observe: async () => ({ state: "ended", finalText: relayReply("Done.") }), stop: async () => {}, pollMs: 1,
   };
   try {
-    const result = await runClaimedRequest(paired(server.origin), raw, undefined, { leaseWorker: false, ownerPorts: ports });
+    const result = await runClaimedRequest(paired(server.origin, extra), raw, undefined, { leaseWorker: false, ownerPorts: ports });
     return { result, inbound, contents, downloads, jpeg, clip };
   } finally { await server.close(); }
 }
@@ -224,4 +230,97 @@ test("a get_media video original downloads to a local path; refusals name their 
       }
     } finally { await media.dispose(); await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
   }
+});
+
+// Large media (relay_media_large): video originals use the large-media ceiling
+// of the owner media fetch, through the lease-bound route.
+const LARGE_VIDEO_BYTES = 55 * 1024 * 1024; // above both the Bot API's 20 MB download and 50 MB upload limits
+const LARGE_FEATURES = [...RECORDED_MEDIA_FEATURES, RELAY_MEDIA_VIDEO, RELAY_MEDIA_LARGE];
+
+test("with large media a >50 MB video stays ready on the anchor and in history; photos and >2 GiB keep their refusals", () => {
+  expect(MAX_LARGE_MEDIA_FILE_BYTES).toBe(OWNER_MEDIA_LIMIT);
+  const big = video(LARGE_VIDEO_BYTES);
+  const anchor = requestSchema.parse(recordedClaim({ features: LARGE_FEATURES, videoMedia: [big], secondVideoMedia: [] }));
+  expect(mediaOf(anchor, ids.video)).toEqual([big]);
+  const history = requestSchema.parse(recordedClaim({ features: LARGE_FEATURES, secondVideoMedia: [{ ...big, ref: refs.large }] }));
+  expect(mediaOf(history, ids.secondVideo)).toEqual([{ ...big, ref: refs.large }]);
+  expect(validateMediaInput(history).find(media => media.ref === refs.large)).toMatchObject({ availability: "ready", byte_size: LARGE_VIDEO_BYTES });
+  // A video sent as a document is a video too.
+  const document = { ...big, kind: "document" as const };
+  expect(mediaOf(requestSchema.parse(recordedClaim({ features: LARGE_FEATURES, videoMedia: [document], secondVideoMedia: [] })), ids.video)).toEqual([document]);
+  // Without large media the same descriptor is refused as too large, as before.
+  expect(mediaOf(requestSchema.parse(recordedClaim({ videoMedia: [big], secondVideoMedia: [] })), ids.video))
+    .toEqual([{ ref: big.ref, kind: "video", availability: "too_large", filename: big.filename, mime_type: big.mime_type, expires_at: EXPIRES }]);
+  // Photos keep the Bot API ceiling, and nothing passes the large-media ceiling.
+  const anchorPhoto = requestSchema.parse(recordedClaim({ features: LARGE_FEATURES, videoMedia: [{ ...photo(LARGE_VIDEO_BYTES), ref: refs.video }], secondVideoMedia: [] }));
+  expect(mediaOf(anchorPhoto, ids.video)![0]).toMatchObject({ availability: "too_large" });
+  const huge = requestSchema.parse(recordedClaim({ features: LARGE_FEATURES, videoMedia: [video(MAX_LARGE_MEDIA_FILE_BYTES + 1)], secondVideoMedia: [] }));
+  expect(mediaOf(huge, ids.video)![0]).toMatchObject({ availability: "too_large" });
+  expect(mediaOf(huge, ids.video)![0]).not.toHaveProperty("byte_size");
+});
+
+test("the install claims large media only with media input and video input", () => {
+  const relay = (features: string[]) => ({ features }) as Pick<PairedRelay, "features">;
+  expect(relayClaimCapabilities(relay(["relay_media_in", RELAY_MEDIA_VIDEO, RELAY_MEDIA_LARGE])).features).toContain(RELAY_MEDIA_LARGE);
+  expect(relayClaimCapabilities(relay(["relay_media_in", RELAY_MEDIA_LARGE])).features).not.toContain(RELAY_MEDIA_LARGE);
+  expect(relayClaimCapabilities(relay([RELAY_MEDIA_VIDEO, RELAY_MEDIA_LARGE])).features).not.toContain(RELAY_MEDIA_LARGE);
+});
+
+test("the owner agent receives a >50 MB video through the large-media path, after the service prepares it", async () => {
+  const f = await ownerRun("video/mp4", { large: true, clipBytes: LARGE_VIDEO_BYTES, preparing: 1 });
+  expect(f.result).toMatchObject({ outcome: "answered" });
+  // One `202 preparing`, then the original; the photo is unaffected.
+  expect(f.downloads).toEqual([refs.video, refs.video, refs.photo]);
+  const item = f.inbound.find(entry => entry.ref === refs.video)!;
+  expect(item).toMatchObject({ ref: refs.video, kind: "video", availability: "ready" });
+  expect(path.extname(item.local_path!)).toBe(".mp4");
+  expect(f.contents.get(refs.video)!.length).toBe(LARGE_VIDEO_BYTES);
+  expect(f.contents.get(refs.video)!.equals(f.clip)).toBe(true);
+  expect(fs.existsSync(item.local_path!)).toBe(false);
+}, 60_000);
+
+test("large-media refusals name their reason and never end the request", async () => {
+  const now = Date.parse("2026-12-01T15:40:00Z");
+  const request = (features: string[]): MediaRequest => ({ request_id: "request_large", lease_id: "lease_large_000000000000", features,
+    input: { respond_to: "trigger", conversation: [{ id: "trigger", reply_to: null, media: [video(LARGE_VIDEO_BYTES)] }], documents: [] } });
+  const cases = [
+    // Not enough free space for the file and the reserve: nothing is requested.
+    { name: "space", deadlineAt: now + 600_000, freeBytes: LARGE_VIDEO_BYTES, reason: "insufficient_space", requests: 0 },
+    // Less time left than the answer reserve: nothing is requested.
+    { name: "deadline", deadlineAt: now + 30_000, freeBytes: Number.MAX_SAFE_INTEGER, reason: "download_deadline", requests: 0 },
+  ];
+  for (const item of cases) {
+    const directory = await fsp.mkdtemp(path.join(root, `large-${item.name}-`));
+    let requests = 0;
+    const server = await startTestRelay(() => { requests++; return { status: 503, body: { error: { code: "temporarily_unavailable" } } }; });
+    try {
+      const prepared = await prepareInboundMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" }, request(LARGE_FEATURES), directory,
+        { signal: new AbortController().signal, deadlineAt: item.deadlineAt, now: () => now, authorize: () => {}, skipRejected: true, freeBytes: async () => item.freeBytes });
+      expect(prepared.files).toEqual([]);
+      expect(prepared.skipped).toEqual([{ ref: refs.video, reason: item.reason }]);
+      expect(JSON.parse(prepared.prompt.split("<inbound_media>")[1]!.split("</inbound_media>")[0]!)[0]).toMatchObject({ ref: refs.video, readable: false, reason: item.reason });
+      expect(requests).toBe(item.requests);
+      await prepared.dispose();
+    } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
+  }
+});
+
+test("without large media a `202 preparing` answer is malformed and a >20 MiB video is never fetched", async () => {
+  const now = Date.parse("2026-12-01T15:40:00Z");
+  const directory = await fsp.mkdtemp(path.join(root, "no-large-"));
+  let requests = 0;
+  const server = await startTestRelay(() => { requests++; return { status: 202, body: { status: "preparing", retry_after_s: 1 } }; });
+  const features = [...RECORDED_MEDIA_FEATURES, RELAY_MEDIA_VIDEO];
+  const request = (media: ReturnType<typeof video>): MediaRequest => ({ request_id: "request_small", lease_id: "lease_small_000000000000", features,
+    input: { respond_to: "trigger", conversation: [{ id: "trigger", reply_to: null, media: [media] }], documents: [] } });
+  const options = { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {}, skipRejected: true };
+  try {
+    await expect(prepareInboundMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" }, request(video(64)), directory, options))
+      .rejects.toMatchObject({ code: "malformed" });
+    expect(requests).toBe(1);
+    // validateMediaInput refuses a ready >20 MiB video without large media.
+    await expect(prepareInboundMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" }, request(video(LARGE_VIDEO_BYTES)), directory, options))
+      .rejects.toMatchObject({ code: "too_large" });
+    expect(requests).toBe(1);
+  } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
 });

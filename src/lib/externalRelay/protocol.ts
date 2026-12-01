@@ -1,5 +1,5 @@
 import { hasTelegramPrototypeReference, unescapeTelegramPrototypeReply } from "@/lib/prototypeReview/reference";
-import { hasHistoryMedia, hasInboundMedia, historyMediaKind, MAX_INPUT_MEDIA_REFS, normalizeInputMediaDescriptor, validateInputMediaDescriptor, validateMediaInput, type InputMedia } from "./mediaInputValidation";
+import { hasHistoryMedia, hasInboundMedia, historyMediaKind, MAX_INPUT_MEDIA_REFS, MAX_LARGE_MEDIA_FILE_BYTES, normalizeInputMediaDescriptor, validateInputMediaDescriptor, validateMediaInput, type InputMedia } from "./mediaInputValidation";
 import { z } from "zod";
 
 // JSON Schema maxLength counts Unicode code points, including astral characters.
@@ -100,7 +100,9 @@ export const pairingConfirmedSchema = z.object({
 const inputMediaSchema = z.object({
   ref: id, kind: z.enum(["photo", "document", "video"]), availability: z.enum(["ready", "too_large", "unsupported_type", "missing", "protected"]),
   mime_type: boundedString(100).optional(), filename: boundedString(128).optional(),
-  byte_size: z.number().int().positive().max(20971520).optional(), expires_at: time.optional(),
+  // Per-kind ceilings live in validateInputMediaDescriptor: 20 MiB, or the
+  // large-media ceiling for a video once relay_media_large is negotiated.
+  byte_size: z.number().int().positive().max(MAX_LARGE_MEDIA_FILE_BYTES).optional(), expires_at: time.optional(),
 }).strict();
 const claimMediaSchema = inputMediaSchema.extend({ byte_size: z.number().int().positive().safe().optional() });
 const mentionSchema = z.object({ author_key: id, offset: z.number().int().min(0).max(31999), length: z.number().int().min(1).max(128) }).strict();

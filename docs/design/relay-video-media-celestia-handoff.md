@@ -1,9 +1,11 @@
 # Relay video media: handoff to the Celestia seat
 
 Status: open on the Celestia side. Delegatus accepts video originals once the
-service offers `relay_media_video` (`src/lib/externalRelay/mediaInput.md`,
-"Negotiated video originals"). Celestia paths and lines below are read at
-Celestia `main` 66033c9f4e.
+service offers `relay_media_video`, and video originals up to 2 GiB once it
+also offers `relay_media_large` (`src/lib/externalRelay/mediaInput.md`,
+"Negotiated video originals" and "Large media"). Celestia paths and lines
+below are read at Celestia `main` 66033c9f4e, except where the branch
+`pipeline/task-4943a905` (head 2fdac31595, not yet in main) is named.
 
 ## What the records show
 
@@ -74,26 +76,70 @@ so look at the `media_processor.py` lines for the `get_media` call on
 `m_8679a571f8063353607bf591` between 15:39:49 and 15:41:14 UTC (17:39 to 17:41
 Kyiv). The 20 MiB Bot API download ceiling is suspected: a downloader bot's
 YouTube video is often larger, and that case gives exactly the second branch.
-Celestia's history-media lane for files up to 2 GB (their lane 4943a905) is
-the related work. A video above 20 MiB still reaches Delegatus as
-`availability: too_large` with no file, which the agent now sees named.
+The relay request media route has the same ceiling
+(`apps/backend/infrastructure/tgbot/relay_media_input.py:41` and `:55`, the
+20 MiB checks in `TelegramRelayInputSource`), so even with a video descriptor such a file could
+only arrive as `too_large`. Large media below removes that limit for video.
 
-## Expected contract (`relay_media_video`)
+## Large media through TDLib
+
+Celestia already serves large files for the owner media fetch (H4,
+`docs/design/relay-media-fetch.md` §4 and §6.1 in this repository). On
+the branch `pipeline/task-4943a905`, its lane 4943a905 (agreed up to 2 GB)
+implements it in
+`apps/backend/infrastructure/services/owner_media_source.py`: the Bot API up
+to 20,000,000 bytes (`bot_api`, :94), TDLib above it (`tdlib`, :130), and
+`202 {"status":"preparing","retry_after_s":n}` while TDLib prepares the file
+(`apps/backend/api/controllers/relay_owner_history.py:316-320`).
+
+Please serve relay request media for video with the same source and transfer
+contract, on the lease-bound route Delegatus already uses:
+
+- Emit video descriptors (anchor, its parent and history) through the same
+  large-media contract as H4's documents and photos, with the real
+  `byte_size` up to the agreed 2 GiB, whenever the request negotiates
+  `relay_media_large`. Do not mark a video between 20 MiB and 2 GiB
+  `too_large` on such a request.
+- `GET /requests/{id}/media/{ref}` with the request lease reads that file
+  from `TelegramOwnerMediaSource`: the Bot API up to 20 MB and TDLib above it,
+  plus TDLib after a Bot API "file is too big" answer, as
+  `docs/design/relay-media-fetch.md` §4 asks. Answer `202` with H4's exact
+  `preparing` body (`retry_after_s` 1 to 30, no other keys) until the file is
+  ready; then `200` with `Content-Length` equal to `byte_size` and
+  `Content-Type` equal to the descriptor's bare `mime_type`. Set `expires_at`
+  so the ref outlives the preparation.
+- Above 2 GiB, or above `TDLIB_MAX_MEDIA_SIZE_BYTES` if that is lower, keep
+  `availability: "too_large"` without `byte_size`.
+
+Delegatus addresses request media by ref under the lease and not through H4,
+because H4 takes a group chat id and a stored Telegram message id under
+owner-tools authority, and a relay request can also come from a private
+chat.
+
+## Expected contract (`relay_media_video`, `relay_media_large`)
 
 - Pairing: the service lists `relay_media_video` in its descriptor `features`
   beside `relay_media_in`. Delegatus claims it only when both are offered
   (`src/lib/externalRelay/poller.ts`, `relayClaimCapabilities`), and the
   request's negotiated `features` must contain it.
+- Large media: the service lists `relay_media_large` beside both. Delegatus
+  claims it only with `relay_media_in` and `relay_media_video`.
 - Descriptor: `$defs/InputMedia` gains `kind: "video"`. A ready video carries
-  `ref`, `availability: "ready"`, a `video/*` `mime_type`, `byte_size` up to
-  20 971 520 and `expires_at`. A document with a `video/*` type is accepted too.
+  `ref`, `availability: "ready"`, a `video/*` `mime_type`, `byte_size` and
+  `expires_at`. `byte_size` is at most 20,971,520 bytes, or 2,147,483,648
+  with `relay_media_large`. A document with a `video/*` type is accepted too.
+  Photos and other documents keep the 20,971,520-byte limit.
 - Placement: the `media` array of the trigger and its direct parent, and of
-  history messages when `relay_history_media` is also negotiated. The existing
-  limits hold: ten descriptors and 200 MiB per request.
+  history messages when `relay_history_media` is also negotiated. Ten
+  descriptors and 200 MiB per request; `relay_media_large` adds 2 GiB to the
+  byte budget.
 - Refusals stay on the message: `too_large`, `unsupported_type`, `missing` or
   `protected` with no `expires_at`. Delegatus shows that reason to the agent.
 - Download: `GET /requests/{id}/media/{ref}` under the request lease, answered
-  with the descriptor's `mime_type` and exact byte length, as for photos.
+  with the descriptor's `mime_type` and exact byte length, as for photos. With
+  `relay_media_large`, the `202 preparing` answer above is allowed, and
+  Delegatus waits as told within the request deadline less one minute. Without
+  `relay_media_large`, Delegatus treats a `202` as malformed.
 - `get_media`: for a video message the tool output's `media` array carries the
   same video descriptor, so Delegatus downloads it and tells the agent its
   local path. Frames, when extracted, keep their current form.

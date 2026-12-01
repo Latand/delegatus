@@ -150,7 +150,7 @@ it together with `relay_media_in`. On a request that negotiates it, a
 `kind: "video"` descriptor (or a document with a `video/*` type) is admitted on
 the trigger, its direct parent and, with `relay_history_media`, on history
 messages. A ready video downloads through the same lease-bound
-`GET /requests/{id}/media/{ref}` path, file limit (20 MiB), request budget
+`GET /requests/{id}/media/{ref}` path, file limit (20 MiB; see Large media below), request budget
 (ten descriptors, 200 MiB) and deadlines as a photo, and `<inbound_media>` lists
 it with its `local_path` (`.mp4`, `.mov`, `.webm` and similar by type). Nothing
 decodes or previews a video: Claude and Codex receive no image block for it,
@@ -168,3 +168,32 @@ contract violation, and a `video/*` document stays `unsupported_type`.
 The service side of this contract, with the recorded claims that showed Celestia
 sending no video descriptor, is in
 `docs/design/relay-video-media-celestia-handoff.md`.
+
+### Large media
+
+`relay_media_large` is claimed only when the service offers it together with
+`relay_media_in` and `relay_media_video`. It lifts the ceiling for video
+originals, anchors, parents and history alike, from the Bot API's 20 MiB to the
+large-media ceiling of the owner media fetch (`MAX_LARGE_MEDIA_FILE_BYTES`,
+2 GiB, the same constant as `OWNER_MEDIA_LIMIT` in `ownerMedia.ts`; see
+`docs/design/relay-media-fetch.md` §4). Photos and documents keep 20 MiB. The
+request budget grows by one large-media ceiling. The file still comes from the
+lease-bound `GET /requests/{id}/media/{ref}`, which then answers with the
+owner media fetch's transfer contract: the service reads files above 20 MB
+through TDLib, and while it prepares one it answers
+`202 {"status":"preparing","retry_after_s":n}` (n from 1 to 30). Delegatus
+waits as told and asks again under the same lease and descriptor expiry.
+
+A large transfer may use the request's own deadline less a 60-second answer
+reserve, where every other download has 30 seconds. Before a file above
+20 MiB, Delegatus requires free space for the file plus a 2 GiB reserve, as
+the owner media fetch does. A large video that runs out of time
+(`download_deadline`) or space (`insufficient_space`) stays on its message,
+and `<inbound_media>` names that reason; the request continues. Without
+`relay_media_large`, a `202` answer is malformed and a ready video above
+20 MiB is refused as before.
+
+The owner media fetch (`relay_owner_history` `action: "media"`) is not used for
+request media: it addresses a group by its chat id and a stored Telegram
+message id under owner-tools authority, while request media is addressed by
+opaque refs under the claim's lease and also covers private chats.

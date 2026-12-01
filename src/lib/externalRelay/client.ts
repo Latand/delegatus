@@ -236,7 +236,7 @@ export async function relayCall<T = unknown>(
  * as a stream; redirects and arbitrary ref paths never reach a second host. */
 export async function relayDownloadMedia<T>(apiBase: string, requestId: string, leaseId: string, mediaRef: string,
   credential: string, consume: (response: http.IncomingMessage) => Promise<T>,
-  options: { signal: AbortSignal; beforeSend: () => void }) {
+  options: { signal: AbortSignal; beforeSend: () => void; preparing?: boolean }) {
   if (![requestId, mediaRef].every(id => /^[A-Za-z0-9_-]{1,64}$/.test(id)) || !credential || !/^[A-Za-z0-9_-]{22,64}$/.test(leaseId))
     throw new ExternalRelayError("malformed", 400);
   const { url, address } = await targetWithSignal(apiBase, options.signal);
@@ -260,8 +260,16 @@ export async function relayDownloadMedia<T>(apiBase: string, requestId: string, 
             if (size > 65536) throw new ExternalRelayError("malformed", status);
             chunks.push(Buffer.from(chunk));
           }
-          let body: { error?: { code?: unknown; retry_after_s?: unknown } };
+          let body: { error?: { code?: unknown; retry_after_s?: unknown }; status?: unknown; retry_after_s?: unknown };
           try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { throw new ExternalRelayError("malformed", status); }
+          // Large media: the service is still preparing the file (TDLib). Only a
+          // caller that negotiated it may wait; the shape is the owner media fetch's.
+          if (status === 202) {
+            const wait = body.retry_after_s;
+            if (options.preparing && body.status === "preparing" && Object.keys(body).length === 2
+              && typeof wait === "number" && Number.isInteger(wait) && wait >= 1 && wait <= 30) throw new ExternalRelayError("preparing", 202, wait);
+            throw new ExternalRelayError("malformed", status);
+          }
           const code = body.error?.code;
           const retry = body.error?.retry_after_s;
           throw new ExternalRelayError(typeof code === "string" && /^[a-z_]{1,64}$/.test(code) ? code : "malformed", status,
