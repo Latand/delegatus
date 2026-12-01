@@ -165,3 +165,6 @@ Without the feature nothing changes: a history video is dropped with the
 index-only diagnostic, a video kind on an anchor refuses the claim as a
 contract violation, and a `video/*` document stays `unsupported_type`.
 `videoMedia.test.ts` builds these cases from the shape of recorded owner claims.
+The service side of this contract, with the recorded claims that showed Celestia
+sending no video descriptor, is in
+`docs/design/relay-video-media-celestia-handoff.md`.
