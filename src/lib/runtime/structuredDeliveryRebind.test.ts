@@ -297,6 +297,42 @@ test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "ba
     }
   });
 
+test("a delayed publication's replay keeps the attached writer's current turn", async () => {
+  const { registry, client, directory, journal, close } = fixture("reattach-running");
+  try {
+    const { conversationId, key } = seedConversation(registry, directory, "replayed");
+    const entry = registry.hostEntry(key)!;
+    registry.upsert({ ...entry, claimOwner: "fixture-owner" });
+    const health = { ...await structuredHost().health(), status: "active" as const, sessionKey: key.sessionId,
+      activeTurnRef: "current", eventCursor: 3 };
+    const host = Object.assign(structuredHost(), { health: async () => health,
+      async *attach() {
+        yield { kind: "turn-started", seq: 1, turnId: "earlier" } as const;
+        yield { kind: "turn-ended", seq: 2, turnId: "earlier", status: "completed" } as const;
+        yield { kind: "turn-started", seq: 3, turnId: "current" } as const;
+      } });
+    const observations: unknown[] = [];
+    const append = client.append.bind(client);
+    client.append = async event => {
+      const result = await append(event);
+      if (event.kind === "turn-started" || event.kind === "turn-ended") {
+        const session = journal.readSession({ conversationId })!;
+        const operationId = `idle-stop-${observations.length}`;
+        const stop = journal.executeOperation({ kind: "kill", conversationId, sessionKey: key, operationId, idempotencyKey: operationId,
+          onlyIfIdle: { revision: session.revision, writerClaim: session.writerClaim! } });
+        observations.push([event.payload.turnId, session.activeTurnId, session.turn, stop.receipt.status]);
+      }
+      return result;
+    };
+    await bindStructuredDeliveryQueue([{ key, host }], { registry, client, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+    await settles(() => observations.length === 3);
+    expect(observations).toEqual([
+      ["earlier", "current", "running", "rejected"], ["earlier", "current", "running", "rejected"],
+      ["current", "current", "running", "rejected"],
+    ]);
+  } finally { await close(); }
+});
+
 test("a delayed publication cannot replace the current generation's running turn", async () => {
   const { registry, client, directory, journal, close } = fixture("late-generation");
   const { key, conversationId } = seedConversation(registry, directory, "original");
