@@ -53,8 +53,9 @@ jobs:
             rm -rf "$run"
           }
           check scripts/runtime-delivery-fixture.test.ts 'paired trials require'
-          check src/runtime-host/journal.test.ts 'late terminal from'
+          check src/runtime-host/journal.test.ts 'late terminal from|native custody survives|pre-upgrade idle .* cannot claim'
           check src/lib/runtime/structuredMessageDelivery.test.ts 'timed-out native write'
+          check src/lib/runtime/sendSettlement.test.ts 'stale continuation executor|pre-upgrade idle refusal|idle refusal before the first write'
           check src/lib/monitor/seatTickController.delivery.test.ts 'grace-turn|grace-delivery'
           check src/lib/pipelines/engine.routing.test.ts 'writer taking the same process'
           check src/lib/monitor/seatTickSources.test.ts 'retirement refusals and failures disclose'
@@ -66,7 +67,7 @@ jobs:
           check src/lib/runtime/copilotAcpHost.test.ts 'changed writer after ACP'
           check src/lib/runtime/antigravityAcpHost.test.ts 'handshakes, sets model'
           check src/lib/runtime/unregisteredAgentProcesses.lifecycle.test.ts 'late-before-|ignores-sigterm'
-          check src/lib/agentState/service.test.ts 'unreported Claude background|idle.*conflict'
+          check src/lib/agentState/service.test.ts 'unreported Claude background|idle.*conflict|reconciliation publication keeps'
       - name: Measure both revisions with the same driver
         if: '${{ !cancelled() }}'
         env:

@@ -143,6 +143,7 @@ import {
 import { structuredTerminationDecision } from "./structuredTerminationDecision";
 import { identityMaterializationFence } from "./identityMaterialization";
 import type { ResumePaneRecord } from "@/lib/resumePanesFile";
+import { projectedIdleLoss } from "@/lib/runtime/unverifiedDeliveryReasons";
 import { normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type RuntimeDeliveryMode } from "@/lib/runtime/contracts";
 import { parseMessageOrigin, sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 import { normalizePendingPermissions, normalizePendingQuestions, normalizePendingToolUses, type PendingPermissionRequest, type PendingQuestionRequest, type PendingToolUse } from "@/lib/runtime/permissionRequests";
@@ -14102,6 +14103,8 @@ export class AgentRegistry {
       disposition?: DeliveryTerminalDisposition;
       route?: DeliveryRoute | null;
       primaryFailure?: RuntimeDeliveryFailure;
+      /** The original journal operation was checked against this projected loss. */
+      reconcileIdleLoss?: string;
     }[],
   ): (HeldDelivery | null)[] {
     return this.mutate((file) => {
@@ -14124,8 +14127,19 @@ export class AgentRegistry {
         const canonicalId = resolveConversationAlias(file, outcome.conversationId);
         const delivery = deliveries.get(keyFor(canonicalId, outcome.operationId));
         const discarded = outcome.state === "failed" && outcome.error === OPERATOR_DISCARDED_DELIVERY_REASON;
+        const owner = file.deliveryOperationOwners[outcome.operationId];
+        const correctIdleLoss = outcome.reconcileIdleLoss !== undefined;
+        if (correctIdleLoss && (!owner || owner.command.operationId !== outcome.operationId
+          || resolveConversationAlias(file, owner.conversationId) !== canonicalId
+          || projectedIdleLoss(owner) !== outcome.reconcileIdleLoss
+          || (delivery && (delivery.id !== owner.deliveryId || delivery.state !== "failed" || terminalDeliveryFailureIsAbsorbing(delivery))))) return null;
         if (!delivery) {
-          const owner = file.deliveryOperationOwners[outcome.operationId];
+          if (correctIdleLoss && outcome.state === "failed" && outcome.disposition === "unverified") {
+            owner.terminalDisposition = "unverified";
+            owner.terminalReason = outcome.error ?? null;
+            delete owner.primaryFailure;
+            recordIncomingDeliveryOwner(file, owner);
+          }
           if (discarded && owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
             && owner.terminalState === "failed"
             && discardableDeliveryFailure(owner.terminalReason, owner.terminalDisposition)) {
@@ -14135,7 +14149,7 @@ export class AgentRegistry {
           }
           if (owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
             && outcome.state === "delivered" && outcome.disposition === "delivered"
-            && owner.terminalState === "failed" && owner.terminalDisposition === "unverified"
+            && owner.terminalState === "failed" && (owner.terminalDisposition === "unverified" || correctIdleLoss)
             && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON
             && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) {
             owner.terminalState = "delivered";
@@ -14154,7 +14168,8 @@ export class AgentRegistry {
         const discardRecovered = discarded && (delivery.state === "held" || delivery.state === "assigned"
           || (delivery.state === "failed" && discardableDeliveryFailure(delivery.error,
             file.deliveryOperationOwners[outcome.operationId]?.terminalDisposition ?? null)));
-        if (delivery.state !== "delivery-uncertain" && !retryRecovered && !discardRecovered) return null;
+        if (delivery.state !== "delivery-uncertain" && !retryRecovered && !discardRecovered
+          && !(correctIdleLoss && outcome.disposition === "unverified")) return null;
         const conversation = file.conversations[canonicalId];
         const paths = new Set([conversation?.generations.at(-1)?.path].filter((pathname): pathname is string => Boolean(pathname)));
         const signature = conversation ? migrationReadinessSignature(file, conversation.engine, paths) : "";

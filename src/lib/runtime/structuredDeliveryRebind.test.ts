@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
+import { Database } from "bun:sqlite";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, expect, test } from "bun:test";
@@ -186,6 +187,19 @@ function fixture(name: string) {
   };
 }
 
+// Recreate a journal written by a host that admitted idle effects despite
+// outstanding native claims. Keep the very same witness at the effect boundary.
+function restoreNativeClaims(filename: string, session: import("./contracts").RuntimeSession) {
+  const claims = ["native-first", "native-second"].map(turnId => ({
+    sessionKey: session.sessionKey, writerClaim: session.writerClaim, revision: session.revision, turnId,
+  }));
+  const db = new Database(filename);
+  try {
+    expect(db.query("UPDATE entities SET state_json = json_set(state_json, '$.nativeTurnClaims', json(?)) WHERE kind = 'session' AND id = ?")
+      .run(JSON.stringify(claims), session.conversationId).changes).toBe(1);
+  } finally { db.close(); }
+}
+
 function startBackgroundTask(transcript: string) {
   fs.appendFileSync(transcript, JSON.stringify({ type: "user", timestamp: "2026-10-10T12:00:00Z", message: { role: "user", content: [{ type: "tool_result" }] },
     toolUseResult: { backgroundTaskId: "background-work" } }) + "\n");
@@ -193,7 +207,7 @@ function startBackgroundTask(transcript: string) {
     content: "<task-notification><task-id>background-work</task-id><status>completed</status></task-notification>" } }) + "\n");
 }
 
-test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "background-work", "background-at-write", "lost-refusal-reply"] as const)(
+test.each(["same-status", "native-claims", "late-delta", "intervening-turn", "operator-stop", "background-work", "background-at-write", "lost-refusal-reply"] as const)(
   "the bound controller checks the admitted continuation at the native write (%s)", async change => {
     const { runtimeIdleFence } = await import("./contracts");
     const { hostControlFactsFromHealth } = await import("@/lib/agentState/control");
@@ -220,6 +234,7 @@ test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "ba
           attempts++;
           await Promise.resolve();
           if (change === "background-at-write" && attempts === 1) complete = startBackgroundTask(entry.artifactPath);
+          if (change === "native-claims") restoreNativeClaims(path.join(directory, "runtime.sqlite"), journal.readSession({ conversationId })!);
           if (change === "late-delta") journal.append({ scope, kind: "delta", payload: { turnId: "previous", text: "tail" } });
           if (change === "intervening-turn") {
             journal.append({ scope, kind: "turn-started", payload: { turnId: "intervening" } });
@@ -1162,7 +1177,7 @@ test.each(["health-failure", "deadline", "durable-read-loss", "claim-read-failur
    Only its own: when another stop captured the same tree in between and
    began signalling it, that stop owns the identities, and withdrawing the
    refused capture must leave them on the row while the process may run. */
-test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-recipient", "keyless-launch", "background-work"] as const)(
+test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-recipient", "keyless-launch", "background-work", "native-claims"] as const)(
   "an idle retirement rechecks its capture and delivery reservations before signalling (%s)", async scenario => {
   const laterStop = scenario === "competing-capture";
   const reservation = scenario !== "lost-read" && !laterStop;
@@ -1222,7 +1237,16 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
       const captured = (registry.readOnlySnapshot().entries[`${key.engine}:${key.sessionId}`]?.structuredTerminationSurvivors?.length ?? 0) > 0;
       if (operationId === "withdraw-retire" && result?.receipt.status === "delivering" && captured) {
         if (reservation) {
-          if (!settleReservation && scenario === "background-work") {
+          if (!settleReservation && scenario === "native-claims") {
+            restoreNativeClaims(path.join(root, "journal.sqlite"), journal.readSession({ conversationId })!);
+            settleReservation = () => {
+              for (const [index, turnId] of ["native-first", "native-second"].entries()) {
+                journal.append({ scope: { type: "session", id: conversationId }, kind: "turn-ended", payload: { turnId },
+                  producer: { kind, eventKey: `engine-host:${engine}:${key.sessionId}:${index + 1}` } });
+              }
+              expect(journal.readSession({ conversationId })!.nativeTurnClaims).toEqual([]);
+            };
+          } else if (!settleReservation && scenario === "background-work") {
             settleReservation = startBackgroundTask(transcript);
           } else if (!settleReservation && scenario === "keyless-launch") {
             registry.agentStateWrite(file => { file.receipts["new-launch"] = { ...begun.receipt,

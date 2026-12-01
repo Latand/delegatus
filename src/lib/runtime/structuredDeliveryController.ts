@@ -70,6 +70,7 @@ import { canonicalOrchestratorProject, isCurrentOrchestratorSeat, readOrchestrat
 
 import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeEventInput, type RuntimeOperationReceipt, type RuntimeSession } from "./contracts";
+import { projectedIdleLoss } from "./unverifiedDeliveryReasons";
 import { readConfirmedSendEvidence } from "./confirmedSend";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostReleaseGuard, type HostState } from "./engineHost";
@@ -615,13 +616,21 @@ async function reconcileTerminalDeliveries(
             route: confirmed.route,
           };
         }
-        const result = await client.operationStatus(delivery.command.operationId, { currentRetryLeaf: true });
+        const id = delivery.command.operationId;
+        const refusal = delivery.state === "failed" ? projectedIdleLoss(snapshot.deliveryOperationOwners[id]) : null;
+        const result = await client.operationStatus(id, { currentRetryLeaf: !refusal });
         if (!result) return null;
         const outcome = terminalDeliveryOutcome(registry, result, {
           conversationId: delivery.conversationId,
           operationId: delivery.command.operationId,
         });
         if (!outcome) return null;
+        if (refusal) {
+          if (result.operationId !== id || result.receipt.operationId !== id || outcome.operationId !== id || result.receipt.kind !== "send") return null;
+          if (outcome.state === "failed" && outcome.error !== SEND_DISCARDED_REASON
+            && !(result.receipt.status === "failed" && result.receipt.reason === refusal && result.receipt.deliveryUnverified === true)) return null;
+          return { ...outcome, reconcileIdleLoss: refusal };
+        }
         if (delivery.state === "failed" && outcome.state === "failed" && outcome.error !== SEND_DISCARDED_REASON) return null;
         return outcome;
       } catch (error) {

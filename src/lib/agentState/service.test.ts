@@ -39,6 +39,50 @@ function fixture(engine: FixtureEngine = "codex", backgroundWork?: (transcriptPa
   return { root, registry, service, transcript, entry: () => registry.hostEntry({ engine, sessionId: FIXTURE_SESSION })!,
     demote: () => { owns = false; }, advance: (ms: number) => { clock += ms; }, publications: () => publications };
 }
+test.each(["same-process", "new-process"] as const)("a reconciliation publication keeps the running writer ahead of predecessor replay (%s)", async boundary => {
+  const { publishAgentProjection } = await import("./publication");
+  const { projectEngineHostEvent } = await import("@/lib/runtime/engineHostEvents");
+  const f = fixture();
+  const entry = f.entry(), key = entry.key;
+  const claimOwner = `structured-host:${JSON.stringify(captureProcessIdentity(process.pid))}`;
+  await f.registry.deliveryWriteOrBusy({ label: "fixture.reconciliation-owner" }, () => f.registry.agentStateWrite(file => {
+    file.entries[`codex:${key.sessionId}`]!.claimOwner = claimOwner;
+  }));
+  f.service.ports.memory = () => ({ activeTurnRef: "current-turn", eventCursor: 3, pendingAttention: [] });
+  const journal = new RuntimeJournal(path.join(f.root, "reconciliation.sqlite"), { structuredHosts: true, now: f.service.ports.now });
+  const client = {
+    readSession: async request => journal.readSession(request),
+    filesRevision: async () => journal.snapshot().filesRevision,
+    append: async event => journal.append(event),
+  } as import("@/lib/runtime/client").RuntimeHostClient;
+  // Older pending projections carry no cursor evidence. A replacement process
+  // supplies its own observed cursor even if the preceding row was further ahead.
+  f.service.ports.publish = (row, current) => publishAgentProjection(f.registry, client,
+    boundary === "same-process" ? { ...row, cursorEvidence: undefined } : row, current);
+  const writerClaim = `${claimOwner}:${entry.structuredHost!.writerClaimEpoch}`;
+  const conversationId = FIXTURE_CONVERSATION;
+  try {
+    const first = journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      sessionKey: key, hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "current-turn",
+      idleSubject: boundary === "same-process" ? subjectId(entry) : "b".repeat(48), writerClaim,
+      writerEventCursor: boundary === "same-process" ? 3 : 9 } });
+    await f.service.reconcile(f.entry());
+    expect(journal.readSession({ conversationId })!.revision).toBeGreaterThan(first.revision);
+    for (const event of [{ kind: "turn-started", turnId: "prior-turn", seq: 1 },
+      { kind: "turn-ended", turnId: "prior-turn", seq: 2, status: "completed" }] as const) {
+      journal.append(projectEngineHostEvent(conversationId, `codex:${key.sessionId}`, event)!);
+      const session = journal.readSession({ conversationId })!;
+      expect(session).toMatchObject({ turn: "running", activeTurnId: "current-turn", writerStatus: { eventCursor: 3 } });
+      const operationId = `retire-after-${event.seq}`;
+      expect(journal.executeOperation({ kind: "kill", conversationId, sessionKey: key, operationId, idempotencyKey: operationId,
+        onlyIfIdle: { revision: session.revision, writerClaim } }).receipt.status).toBe("rejected");
+    }
+    journal.append(projectEngineHostEvent(conversationId, `codex:${key.sessionId}`,
+      { kind: "turn-ended", turnId: "current-turn", seq: 4, status: "completed" })!);
+    expect(journal.readSession({ conversationId })?.turn).toBe("idle");
+  } finally { f.service.stop(); journal.close(); }
+});
+
 test("cycle discovery reuses verified processless archive versions and observes peer changes", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "central-discovery-"));
   roots.push(root);

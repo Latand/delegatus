@@ -83,6 +83,7 @@ function snapshot(ownedConversationId = conversationId, engine: "codex" | "claud
     filesRevision: 0,
     sessions: [{
       conversationId: ownedConversationId,
+      nativeTurnClaims: [],
       sessionKey: { engine, sessionId: "11111111-1111-\x34111-8111-111111111111" },
       hostKind: engine === "codex" ? "codex-app-server" : "claude-broker",
       host: "hosted",

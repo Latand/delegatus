@@ -470,11 +470,14 @@ test("a stale continuation executor cannot cancel the first native write awaitin
   }
 }, 15_000);
 
-test("a reopened pre-upgrade idle refusal keeps a timed-out write verifiable until its original echo", async () => {
+test.each(["unprojected", "startup", "compacted"] as const)("a pre-upgrade idle refusal keeps a timed-out write verifiable until its original echo (%s)", async recovery => {
   setSystemTime(new Date("2026-11-01T08:50:00Z"));
   const { bindStructuredDeliveryQueue } = await import("./structuredDeliveryController");
-  const active = fixture("legacy-idle-refusal", { engine: "claude" });
-  const { operationId } = acceptIdleContinuation(active, "legacy-continuation");
+  let clock = Date.now();
+  const active = fixture(`legacy-idle-refusal-${recovery}`, { engine: "claude", now: () => clock });
+  const key = `legacy-continuation-${recovery}`;
+  const { operationId, deliveryId } = acceptIdleContinuation(active, key);
+  const reason = "idle-continuation-pre-execution-refused";
   const ledger = new FileClaudeDeliveryLedger();
   const { FakeEngineHost } = await import("./fixtures/fakeEngineHost");
   const host = new FakeEngineHost(undefined, idleState(active.generationId));
@@ -493,8 +496,23 @@ test("a reopened pre-upgrade idle refusal keeps a timed-out write verifiable unt
       expect(host.ledger.writes.map(entry => entry.id)).toEqual([operationId]);
       expect(active.journal.operationResult(operationId)?.receipt).toMatchObject({ status: "queued", deliveryUnverified: true });
       // Persist the failed receipt emitted by the earlier journal on a refused second claim.
-      active.journal.transitionOperation(operationId, "failed", { reason: "idle-continuation-pre-execution-refused" },
-        { awaitProjection: true, fromStatuses: ["queued"] });
+      active.journal.transitionOperation(operationId, "failed", { reason }, { awaitProjection: true, fromStatuses: ["queued"] });
+      // The old startup projector kept the raw refusal. Receipt queries kept
+      // the canonical loss reason and the same primary failure.
+      if (recovery !== "unprojected") {
+        active.registry.recordDeliveryOutcomeForOperation(active.conversationId, operationId, "failed",
+          recovery === "startup" ? reason : SEND_LOST_REASON, "lost", null, { status: "failed", reason });
+        expect(active.journal.acknowledgeTerminalProjection([operationId])).toBe(1);
+        expect(active.registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId])
+          .toMatchObject({ terminalState: "failed", terminalDisposition: "lost" });
+      }
+      if (recovery === "compacted") {
+        clock += 8 * 24 * 60 * 60_000;
+        const later = acceptSend(active, { clientMessageId: "force-reservation-compaction" });
+        active.journal.transitionOperation(later.operationId, "failed");
+        active.registry.recordDeliveryOutcome(later.deliveryId, "failed");
+        expect(active.registry.readOnlySnapshot().heldDeliveries[deliveryId]).toBeUndefined();
+      }
     } finally { queue.retire(); active.registry.close(); active.close(); }
 
     reopened = new RuntimeJournal(path.join(path.dirname(active.registryPath), "runtime.sqlite"), { structuredHosts: true });
@@ -502,7 +520,20 @@ test("a reopened pre-upgrade idle refusal keeps a timed-out write verifiable unt
     const ports = { registry, client: runtimeClient(reopened), progress: null };
     expect(reopened.operationResult(operationId)?.receipt).toMatchObject({ status: "failed",
       reason: "idle-continuation-pre-execution-refused", deliveryUnverified: true });
-    await bindStructuredDeliveryQueue([], { registry, client: ports.client, watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+    if (recovery !== "compacted") {
+      await bindStructuredDeliveryQueue([], { registry, client: ports.client, watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+      expect(registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.terminalDisposition).toBe("unverified");
+    } else {
+      expect(await resolveSendReceipt(operationId, { ...ports, client: null })).toMatchObject({ resend: "verify-first" });
+      const mismatched = { ...ports.client, operationStatus: async () => {
+        const original = reopened!.operationResult(operationId)!;
+        return { ...original, receipt: { ...original.receipt, conversationId: "conversation_elsewhere" } };
+      } };
+      expect(await resolveSendReceipt(operationId, { ...ports, client: mismatched })).toMatchObject({ resend: "verify-first" });
+      expect(registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.terminalDisposition).toBe("lost");
+    }
+    expect(await resolveSendReceipt(operationId, ports)).toMatchObject({ operationId, state: "failed", resend: "verify-first" });
+    expect(registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.terminalDisposition).toBe("unverified");
     expect(sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId))
       .toMatchObject({ operationId, state: "failed", duplicateRisk: true, resend: "verify-first" });
     expect(ledger.confirmDelivered(active.generationId, operationId, "late-destination-echo")).toBe("accepted");
@@ -510,13 +541,41 @@ test("a reopened pre-upgrade idle refusal keeps a timed-out write verifiable unt
     expect(await settleEchoedSend(operationId, { ...ports, delaysMs: [0] }))
       .toMatchObject({ operationId, state: "delivered", resend: "not-needed" });
     expect(reopened.operationResult(operationId)?.receipt.status).toBe("delivered");
+    // A startup page that read the old loss before the echo cannot undo it.
+    registry.recordDeliveryOutcomesForOperations([{ conversationId: active.conversationId, operationId, state: "failed",
+      error: SEND_UNVERIFIED_REASON, disposition: "unverified", reconcileIdleLoss: reason }]);
+    expect(sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId))
+      .toMatchObject({ operationId, state: "delivered", resend: "not-needed" });
     expect(reopened.effectBatch(100, ["runtime.send"])).toEqual([]);
     expect(ledger.load(active.generationId).map(row => row.entry.id)).toEqual([operationId]);
     expect(host.ledger.writes.map(entry => entry.id)).toEqual([operationId]);
   } finally {
-    if (registry) await bindStructuredDeliveryQueue([], { registry, client: null });
+    if (registry && recovery !== "compacted") await bindStructuredDeliveryQueue([], { registry, client: null });
     registry?.close(); reopened?.close(); setSystemTime();
   }
+});
+
+test("a matching journal confirms safe resend for an idle refusal before the first write", async () => {
+  const active = fixture("pristine-idle-refusal");
+  try {
+    const key = "never-written-continuation";
+    const { operationId } = acceptIdleContinuation(active, key);
+    const reason = "idle-continuation-pre-execution-refused";
+    const session = active.journal.readSession({ conversationId: active.conversationId })!;
+    active.journal.append({ scope: { type: "session", id: active.conversationId }, kind: "session-status",
+      payload: { ...session, writerClaim: "successor-writer" } });
+    const result = active.journal.transitionOperation(operationId, "delivering");
+    expect(result.receipt).toMatchObject({ status: "failed", reason });
+    expect(result.receipt.deliveryUnverified).not.toBe(true);
+    active.registry.recordDeliveryOutcomeForOperation(active.conversationId, operationId, "failed", reason, "lost", null, { status: "failed", reason });
+    const ports = { registry: active.registry, client: active.client, progress: null };
+    expect(await resolveSendReceipt(operationId, ports)).toMatchObject({ operationId, duplicateRisk: false, resend: "safe" });
+    const { resolveOriginalSend } = await import("./sendSettlement");
+    expect(await resolveOriginalSend({ conversationId: active.conversationId, clientMessageId: key }, ports))
+      .toMatchObject({ kind: "found", current: { readable: true, value: { operationId, resend: "safe" } } });
+    expect(active.registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.terminalDisposition).toBe("lost");
+    expect(active.journal.effectBatch(100, ["runtime.send"])).toEqual([]);
+  } finally { active.registry.close(); active.close(); }
 });
 
 for (const [echo, discard] of [[true, false], [false, false], [true, true]] as const)

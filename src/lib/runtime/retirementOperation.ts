@@ -1,5 +1,5 @@
 import type { RuntimeHostClient } from "./client";
-import type { RuntimeReceiptStatus, RuntimeSession } from "./contracts";
+import { generationNativeTurnsClear, type RuntimeReceiptStatus, type RuntimeSession } from "./contracts";
 import type { SessionKey } from "@/lib/agent/sessionKey";
 
 export const TERMINAL_SPAWN_RECEIPTS = new Set(["completed", "failed", "conflicted"]);
@@ -32,7 +32,7 @@ export function idleRetirementSession(session: RuntimeSession, conversationId: s
   return session.conversationId === conversationId && session.sessionKey.engine === key.engine
     && session.sessionKey.sessionId === key.sessionId && session.artifactPath === artifactPath
     && (idle || released) && session.activeTurnId === null && session.attentionIds.length === 0
-    && session.retirementBlocked === false && session.nativeTurnClaims?.length === 0 && !session.pendingReconfigure;
+    && session.retirementBlocked === false && generationNativeTurnsClear(session) && !session.pendingReconfigure;
 }
 
 export async function retirementJournalEvidence(

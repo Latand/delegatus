@@ -83,9 +83,7 @@ export function journalHostWorkReader() {
     const released = session.writerClaim === null;
     const fence = fences.get(conversationId) ?? runtimeIdleFence(session,
       session.writerClaim ?? "released-session", released);
-    if (session.pendingReconfigure || session.nativeTurnClaims.some(claim =>
-      claim.sessionKey.engine === key.engine && claim.sessionKey.sessionId === key.sessionId)
-      || !runtimeIdleKillMatches(session, key, fence)) return true;
+    if (session.pendingReconfigure || !runtimeIdleKillMatches(session, key, fence)) return true;
     fences.set(conversationId, fence);
     return false;
   };

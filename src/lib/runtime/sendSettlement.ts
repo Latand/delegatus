@@ -44,7 +44,7 @@ import {
 } from "./contracts";
 import { readDeliveryProgress, deliveryProgressPath, ownedDeliveryProgressStore, type DeliveryProgressRecord, type DeliveryProgressSink } from "./deliveryProgress";
 import { readEvidence, readEvidenceSync, readEvidenceWithin, unreadableEvidence, type Evidence } from "./evidence";
-import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
+import { DELIVERY_UNVERIFIED_AFTER_ACTUATION, idleRefusalReason, projectedIdleLoss, SEND_LOST_REASON } from "./unverifiedDeliveryReasons";
 
 /**
  * Settlement of accepted sends (#1131).
@@ -121,8 +121,8 @@ import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons
 /** The failure reasons this module writes. The durable record also carries a
     structured disposition beside them, so the receipt never has to read prose
     to know whether a resend can duplicate. */
-export const SEND_LOST_REASON =
-  "accepted for delivery but never executed; the delivery journal has fenced it, so it cannot arrive and may be sent again";
+export { SEND_LOST_REASON } from "./unverifiedDeliveryReasons";
+const VERIFY_IDLE_REFUSAL_REASON = "idle continuation was refused; verify its original journal receipt before resending";
 export const SEND_UNVERIFIED_REASON =
   "delivery was started and never settled; whether it reached the recipient is unknown, so sending it again may deliver it twice";
 /** Operator-authored terminal state. The journal and registry both retain this
@@ -380,6 +380,7 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
     // Keep the journal's original refusal on the held delivery for internal
     // recovery predicates, while the durable caller receipt exposes the
     // classifier's canonical loss reason beside that primary failure.
+    const ambiguousLoss = projectedIdleLoss(settledOwner);
     const reason = settledOwner?.terminalDisposition === "lost" && settledOwner.primaryFailure
       ? SEND_LOST_REASON : storedReason;
     return {
@@ -388,11 +389,11 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
       conversationId,
       clientMessageId,
       state: "failed",
-      reason,
+      reason: ambiguousLoss ? VERIFY_IDLE_REFUSAL_REASON : reason,
       ...(settledOwner?.primaryFailure ? { primaryFailure: settledOwner.primaryFailure } : {}),
       acceptedAt,
       settledAt: owner?.settledAt ?? null,
-      ...resendGuidance(settledOwner?.terminalDisposition ?? null, reason),
+      ...resendGuidance(ambiguousLoss ? "unverified" : settledOwner?.terminalDisposition ?? null, reason),
       evidence: "delivery-record",
     };
   }
@@ -517,8 +518,7 @@ export function journalVerdict(
     return { state: "failed", disposition: "unverified",
       reason: reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION) ? SEND_UNVERIFIED_REASON : reason };
   }
-  if (status === "failed" && deliveryUnverified
-    && (reason === "idle-continuation-cancelled" || reason === "idle-continuation-pre-execution-refused")) {
+  if (status === "failed" && deliveryUnverified && idleRefusalReason(reason)) {
     return { state: "failed", disposition: "unverified", reason: SEND_UNVERIFIED_REASON };
   }
   if (status === "failed" || status === "rejected") {
@@ -1280,6 +1280,52 @@ export async function mirrorSettledReceiptsAsync(
   assertActive();
 }
 
+/** Registry-only readers hold an ambiguous pre-upgrade loss for verification.
+    Ask about the original operation, even if a retry leaf now exists. */
+async function checkProjectedIdleLoss(
+  projected: SendReceipt, refusal: string, ports: SendSettlementPorts, persist: boolean,
+): Promise<Evidence<SendReceipt>> {
+  const registry = ports.registry ?? agentRegistry();
+  const client = ports.client === undefined ? runtimeHostClient() : ports.client;
+  if (!client) return unreadableEvidence("runtime host socket is unavailable");
+  const read = await readEvidenceWithin(() => client.operationStatus(projected.operationId),
+    ports.readMs ?? SEND_SETTLEMENT_READ_MS, "runtime host is unavailable");
+  ports.assertActive?.();
+  const file = registry.deliverySnapshotForOperation(projected.operationId);
+  const current = sendReceiptFor(file, projected.operationId) ?? projected;
+  const owner = file.deliveryOperationOwners[projected.operationId];
+  if (!owner || projectedIdleLoss(owner) !== refusal) return { readable: true, value: current };
+  if (!read.readable) return read;
+  const result = read.value;
+  if (!result || result.operationId !== projected.operationId || result.receipt.operationId !== projected.operationId
+    || result.receipt.kind !== "send" || !result.receipt.conversationId.startsWith("conversation_")
+    || registry.canonicalConversationId(owner.conversationId) !== registry.canonicalConversationId(result.receipt.conversationId as ViewerConversationId)) {
+    return unreadableEvidence("matching idle continuation receipt is unavailable");
+  }
+  const { receipt, operationId } = result;
+  const verdict = journalVerdict(receipt.status, receipt.reason, receipt.primaryFailure, receipt.deliveryUnverified);
+  if (!verdict || (verdict.state === "failed" && verdict.reason !== SEND_DISCARDED_REASON
+    && (receipt.status !== "failed" || receipt.reason !== refusal))) return unreadableEvidence("idle continuation refusal could not be verified");
+  if (verdict.disposition === "lost" && receipt.reason !== "idle-continuation-pre-execution-refused") {
+    return unreadableEvidence("idle cancellation does not prove refusal before execution");
+  }
+  if (verdict.disposition === "lost" || !persist) {
+    const guidance = verdict.state === "delivered" ? { duplicateRisk: false, resend: "not-needed" as const, ...routeFields(receipt) }
+      : resendGuidance(verdict.disposition, verdict.reason);
+    return { readable: true, value: { ...current, state: verdict.state, reason: verdict.reason,
+      primaryFailure: verdict.primaryFailure, evidence: "delivery-journal", ...guidance } };
+  }
+  await registry.deliveryWrite({ label: "delivery.outcome", operationId }, () => {
+    ports.assertActive?.();
+    registry.recordDeliveryOutcomesForOperations([{ conversationId: owner.conversationId, operationId,
+      state: verdict.state, error: verdict.reason, disposition: verdict.disposition, route: deliveryRouteOf(receipt),
+      reconcileIdleLoss: refusal }]);
+  });
+  const written = registry.deliverySnapshotForOperation(operationId);
+  if (projectedIdleLoss(written.deliveryOperationOwners[operationId])) return unreadableEvidence("idle continuation projection is pending");
+  return { readable: true, value: sendReceiptFor(written, operationId) ?? current };
+}
+
 async function settleSendReceipt(
   operationId: string,
   ports: SendSettlementPorts,
@@ -1287,8 +1333,16 @@ async function settleSendReceipt(
 ): Promise<SendReceipt | null> {
   const registry = ports.registry ?? agentRegistry();
   const snapshot = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
-  const projected = sendReceiptFor(snapshot, operationId);
-  if (!projected || projected.state === "delivered") return projected;
+  const initial = sendReceiptFor(snapshot, operationId);
+  if (!initial || initial.state === "delivered") return initial;
+  let projected: SendReceipt = initial;
+  const refusal = projectedIdleLoss(snapshot.deliveryOperationOwners[operationId]);
+  if (refusal) {
+    const checked = await checkProjectedIdleLoss(initial, refusal, ports, true);
+    if (!checked.readable) return initial;
+    projected = checked.value;
+    if (projected.state !== "failed" || projected.reason !== SEND_UNVERIFIED_REASON) return projected;
+  }
   const client = ports.client === undefined ? runtimeHostClient() : ports.client;
   // A terminal unknown is a fence against replay, not a denial of a later
   // canonical acknowledgement. Keep explicit cancellation and proven loss.
@@ -1680,6 +1734,14 @@ async function projectCurrentSend(
   ports: SendSettlementPorts,
 ): Promise<Evidence<SendReceipt>> {
   const registry = ports.registry ?? agentRegistry();
+  if (projected.state === "failed" && projected.reason === VERIFY_IDLE_REFUSAL_REASON) {
+    const refusal = projectedIdleLoss(registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]);
+    if (refusal) {
+      const checked = await checkProjectedIdleLoss(projected, refusal, ports, false);
+      if (!checked.readable || checked.value.state !== "failed" || checked.value.reason !== SEND_UNVERIFIED_REASON) return checked;
+      projected = checked.value;
+    }
+  }
   const confirmed = projected.state !== "delivered" && projected.reason !== SEND_DISCARDED_REASON
     && (projected.state === "in-flight" || projected.duplicateRisk)
     ? await readConfirmedSendEvidence(registry.readOnlySnapshot(), operationId) : null;

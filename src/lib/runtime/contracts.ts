@@ -504,13 +504,20 @@ export interface RuntimeProviderRecoveryRef {
   controlGeneration: string | null;
 }
 
+/** An idle sample can precede the native terminal for an accepted send.
+ * A legacy row without a custody checkpoint cannot prove the generation clear. */
+export function generationNativeTurnsClear(session: RuntimeSession): boolean {
+  return Array.isArray(session.nativeTurnClaims) && !session.nativeTurnClaims.some(claim =>
+    claim.sessionKey.engine === session.sessionKey.engine && claim.sessionKey.sessionId === session.sessionKey.sessionId);
+}
+
 export function runtimeIdleKillMatches(
   session: RuntimeSession | null | undefined,
   key: RuntimeKillCommand["sessionKey"],
   fence: RuntimeIdleKillFence,
 ): boolean {
   if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId
-    || session.retirementBlocked === true
+    || session.retirementBlocked === true || !generationNativeTurnsClear(session)
     || (fence.witness === undefined ? session.revision !== fence.revision
       : session.idleSubject !== fence.subject || (session.idleWitnessHead === session.revision ? session.idleWitness : session.revision) !== fence.witness)) return false;
   const control = runtimeControlFacts(session);

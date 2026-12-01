@@ -3442,7 +3442,7 @@ export class RuntimeJournal {
       }
       // Publishers cannot replace durable native custody. Preserve an absent
       // legacy checkpoint too: an idle sample cannot reconstruct lost starts.
-      merged.nativeTurnClaims = previous ? previous.nativeTurnClaims : [];
+      merged.nativeTurnClaims = previous ? previous.nativeTurnClaims ?? null : [];
       /* The status mark: what a named writer published. Any other write,
          including a payload that carries a mark of its own, keeps the record. */
       const mark = typeof payload.writerClaim === "string" && "host" in payload && "turn" in payload && "activeTurnId" in payload
@@ -3516,12 +3516,19 @@ export class RuntimeJournal {
         }];
       } else if (event.kind === "turn-ended" && turnId && previous.nativeTurnClaims) {
         const mark = previous.writerStatus;
+        const separator = producerKey.lastIndexOf(":");
+        const prefix = producerKey.slice(0, separator);
+        const sequence = producerKey.slice(separator + 1);
         next.nativeTurnClaims = previous.nativeTurnClaims.filter((claim) => {
-          const prefix = `engine-host:${claim.sessionKey.engine}:${claim.sessionKey.sessionId}:`;
+          const engine = claim.sessionKey.engine;
+          // Older Antigravity projections use the Claude producer namespace.
+          const fromEngine = event.producer_kind === runtimeHostKindForEngine(engine)
+            || engine === "antigravity" && event.producer_kind === "claude-broker";
           return !(claim.turnId === turnId && event.revision > claim.revision
             && claim.writerClaim !== null && mark?.writerClaim === claim.writerClaim
             && mark.sessionKey.engine === claim.sessionKey.engine && mark.sessionKey.sessionId === claim.sessionKey.sessionId
-            && engineProducerCursor(event.producer_kind, producerKey)?.prefix === prefix);
+            && fromEngine && prefix === `engine-host:${engine}:${claim.sessionKey.sessionId}`
+            && /^\d+$/.test(sequence) && Number.isSafeInteger(Number(sequence)));
         });
       }
       this.upsertEntity("session", scope.id, event.revision, next, event.seq);

@@ -1,4 +1,4 @@
-import { runtimeIdleFence } from "@/lib/runtime/contracts";
+import { runtimeHostKindForEngine, runtimeIdleFence } from "@/lib/runtime/contracts";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -60,15 +60,31 @@ test("unverified send evidence survives requeues, attempted clearing, compaction
   } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("native custody survives receipt and event retention, reopen, and older or foreign terminals", () => {
+test.each(["codex", "claude", "copilot", "antigravity"] as const)("native custody survives retention, reopen and foreign terminals (%s)", engine => {
   const dir = sandbox("native-custody"), filename = path.join(dir, "events.sqlite");
   let journal = new RuntimeJournal(filename, { structuredHosts: true });
-  const id = "native-custody", key = { engine: "codex" as const, sessionId: "native-thread" };
+  const id = "native-custody", key = { engine, sessionId: "native-thread" };
   const status = (writerClaim = "fixture:1") => journal.append({ scope: { type: "session", id }, kind: "session-status",
-    payload: { sessionKey: key, writerClaim, hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
-      nativeTurnClaims: [] } });
-  const terminal = (turnId: string, sequence: number) => journal.append(projectEngineHostEvent(id, "codex:native-thread",
-    { kind: "turn-ended", turnId, seq: sequence, status: "completed" } as never)!);
+    payload: { sessionKey: key, writerClaim, hostKind: runtimeHostKindForEngine(engine), host: "hosted", turn: "idle", activeTurnId: null,
+      idleSubject: "a".repeat(48), nativeTurnClaims: [] } });
+  const terminal = (turnId: string, seq: number) => journal.append(projectEngineHostEvent(id, `${engine}:native-thread`,
+    { kind: "turn-ended", turnId, seq, status: "completed" })!);
+  const checkIdleCommands = (label: string, expected: "queued" | "rejected", writer = "fixture:1") => {
+    status(writer);
+    const onlyIfIdle = runtimeIdleFence(journal.readSession({ conversationId: id })!, writer);
+    expect(onlyIfIdle.witness).toBeDefined();
+    status(writer);
+    expect(runtimeIdleFence(journal.readSession({ conversationId: id })!, writer)).toEqual(onlyIfIdle);
+    for (const kind of ["kill", "send"] as const) {
+      const operationId = `${kind}-${label}`;
+      const common = { operationId, idempotencyKey: operationId, conversationId: id, onlyIfIdle };
+      const result = journal.executeOperation(kind === "kill" ? { ...common, kind, sessionKey: key }
+        : { ...common, kind, policy: "queue", turnId: null, text: "continue" });
+      expect(result.receipt.status).toBe(expected);
+      if (expected === "rejected") expect(journal.effectBatch(100, [`runtime.${kind}`]).some(effect =>
+        effect.payload.operationId === operationId)).toBe(false);
+    }
+  };
   try {
     status();
     for (const turnId of ["native-a", "native-b"]) {
@@ -85,24 +101,63 @@ test("native custody survives receipt and event retention, reopen, and older or 
     expect(journal.readSession({ conversationId: id })!.recentReceipts.some((receipt) => receipt.status === "turn-started")).toBe(false);
     terminal("older-turn", 20);
     journal.append({ scope: { type: "session", id }, kind: "turn-ended", payload: { turnId: "native-a" },
-      producer: { kind: "registry-fallback", eventKey: "engine-host:codex:native-thread:25" } });
+      producer: { kind: "registry-fallback", eventKey: `engine-host:${engine}:native-thread:25` } });
     status(); // A publisher cannot replace the journal's custody.
     expect(journal.readSession({ conversationId: id })).toMatchObject({ nativeTurnClaims: [
       { turnId: "native-a", sessionKey: key, writerClaim: "fixture:1" },
       { turnId: "native-b", sessionKey: key, writerClaim: "fixture:1" },
     ] });
-    status("fixture:2");
+    checkIdleCommands("two-claims", "rejected");
+    checkIdleCommands("successor-writer", "rejected", "fixture:2");
     terminal("native-a", 30); // A successor cannot settle the prior writer.
     expect(journal.readSession({ conversationId: id })!.nativeTurnClaims).toHaveLength(2);
     status();
     terminal("native-a", 40);
     expect(journal.readSession({ conversationId: id })!.nativeTurnClaims).toHaveLength(1);
+    checkIdleCommands("one-claim", "rejected");
     terminal("native-b", 50);
     expect(journal.readSession({ conversationId: id })!.nativeTurnClaims).toEqual([]);
     journal.compact(1);
     journal.close();
     journal = new RuntimeJournal(filename, { structuredHosts: true });
     expect(journal.readSession({ conversationId: id })!.nativeTurnClaims).toEqual([]);
+    checkIdleCommands("both-ended", "queued");
+  } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.each(["send", "kill"] as const)("a pre-upgrade idle %s cannot claim a generation with native work", kind => {
+  const dir = sandbox("native-claim"), filename = path.join(dir, "events.sqlite");
+  const conversationId = "native-claim", sessionKey = { engine: "codex" as const, sessionId: "native-thread" };
+  const scope = { type: "session" as const, id: conversationId }, writerClaim = "fixture:1";
+  const status = { scope, kind: "session-status", payload: { sessionKey, hostKind: "codex-app-server", host: "hosted",
+    turn: "idle", activeTurnId: null, idleSubject: "a".repeat(48), writerClaim } };
+  let journal = new RuntimeJournal(filename, { structuredHosts: true });
+  try {
+    journal.append(status);
+    journal.executeOperation({ kind: "send", operationId: "original", idempotencyKey: "original", conversationId, text: "work", policy: "queue" });
+    journal.completeOperation("original", "turn-started", { turnId: "active" });
+    journal.append(status);
+    const session = journal.readSession({ conversationId })!;
+    const onlyIfIdle = runtimeIdleFence(session, writerClaim);
+    expect(session.nativeTurnClaims).toHaveLength(1);
+    journal.append(status);
+    const operationId = `older-${kind}`, common = { operationId, conversationId, idempotencyKey: operationId, onlyIfIdle };
+    // Recreate the older admission while keeping the authentic request, hash
+    // and effect. Restore its original custody checkpoint before reopening.
+    const db = new Database(filename);
+    try {
+      const custody = db.query("UPDATE entities SET state_json = json_set(state_json, '$.nativeTurnClaims', json(?)) WHERE kind = 'session' AND id = ?");
+      custody.run("[]", conversationId);
+      const result = journal.executeOperation(kind === "send" ? { ...common, kind, policy: "queue", turnId: null, text: "continue" }
+        : { ...common, kind, sessionKey });
+      expect(result.receipt.status).toBe("queued");
+      custody.run(JSON.stringify(session.nativeTurnClaims), conversationId);
+    } finally { db.close(); }
+    journal.close();
+    journal = new RuntimeJournal(filename, { structuredHosts: true });
+    expect(journal.transitionOperation(operationId, "delivering").receipt).toMatchObject({ status: "failed",
+      reason: kind === "send" ? "idle-continuation-pre-execution-refused" : "idle-retirement-deferred" });
+    expect(journal.effectBatch(100, [`runtime.${kind}`])).toEqual([]);
   } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
