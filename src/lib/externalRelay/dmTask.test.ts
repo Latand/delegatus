@@ -133,7 +133,7 @@ beforeEach(async () => {
         completionRefusal = null;
         return { status, body: { error: { code: status === 422 ? "invalid_format" : "unsupported_media_type" } } };
       }
-      return { body: { status: "accepted" } };
+      return { body: { status: "accepted", duplicate: false } };
     }
     return { status: 404 };
   });
@@ -208,30 +208,39 @@ async function claimThroughRelay<T extends { chat: unknown }>(request: T) {
   return result.body!.request;
 }
 
-for (const author of [owner, trusted]) test(`choice-only claims offer and consume the wire keyboard for ${author.key}`, async () => {
-  paired = { ...paired, features: [feature] };
+const choiceLeases = [[owner, false], [trusted, false], [owner, true], [trusted, true]] as const;
+for (const [author, rich] of choiceLeases) test(`${rich ? "Rich and choice" : "Choice-only"} claims round-trip for ${author.key}`, async () => {
+  const richFeature = "relay_rich_messages";
+  paired = { ...paired, features: rich ? [feature, richFeature] : [feature] };
   updateRelayStore(store => ({ ...store, relays: [paired] }));
   checkChoiceWire = true;
   const original = claim(author, "Fix the build output", "original-dm");
-  original.features = [contextFeature, feature];
-  original.answer.progress = "notes";
-  const { format: _format, ...input } = original.input;
-  const dm = { ...original, input: { ...input, conversation: [{ ...input.conversation[0]!, sent_at: stamp }] } };
+  const { format, ...input } = original.input;
+  const richPrompt = rich && author.is_owner;
+  const dm = { ...original, features: richPrompt ? [contextFeature, feature, richFeature] : [contextFeature, feature],
+    answer: { max_chars: richPrompt ? 32000 : 4000, progress: "notes" },
+    input: { ...input, ...(richPrompt ? { format } : {}), conversation: [{ ...input.conversation[0]!, sent_at: stamp }] } };
   const offered = await reply(await claimThroughRelay(dm));
+  expect((claimBody as { features: string[] }).features.includes(richFeature)).toBe(rich);
   expect(offered.choice_buttons?.rows.flat().map(item => item.text)).toEqual(author.is_owner ? ["Atlas", "Beacon"] : ["Atlas"]);
-  expect(offered.format).toBeUndefined();
+  expect(offered.format).toBe(richPrompt ? "plain" : undefined);
   expect(newTasks()).toEqual([]);
   expect(send).toHaveBeenCalledTimes(0);
 
   const event = button(offered, "Atlas", author);
-  const press = { ...dm, request_id: "press", input: { ...dm.input, owner_instructions: null, documents: [], request_text: null },
-    button_choice: event };
-  const confirmation = await reply(await claimThroughRelay(press), !author.is_owner);
+  const press = { ...dm, request_id: "press", button_choice: event,
+    features: rich ? [contextFeature, feature, richFeature] : dm.features,
+    answer: { ...dm.answer, max_chars: rich ? 32000 : 4000 },
+    input: { ...dm.input, ...(rich ? { format } : {}), owner_instructions: null, documents: [], request_text: null } };
+  await reply(await claimThroughRelay(press), !author.is_owner);
   const [task] = newTasks();
   const url = `${publicAddress}/#task=${task!.id}`;
   expect(task).toMatchObject({ project: atlas, status: "assigned" });
-  expect(confirmation).toMatchObject({ reply_to: null, buttons: [[{ text: "Open board card", url }]] });
-  expect(confirmation.text).toContain(url);
+  expect(completions.at(-1)).toEqual({
+    lease_id: press.lease_id, outcome: "answered", duration_ms: 0,
+    answer: { action: "reply", reply_to: null, text: `Task created and submitted to the orchestrator.\n${url}`,
+      ...(rich ? { format: "plain" } : {}), buttons: [[{ text: "Open board card", url }]] },
+  });
   expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
   expect(directives[0]?.text).toContain(task!.id);
 
@@ -240,7 +249,7 @@ for (const author of [owner, trusted]) test(`choice-only claims offer and consum
   expect(completions).toHaveLength(done);
   const replay = await reply(await claimThroughRelay({ ...press, request_id: "second-press" }));
   expect(replay.text).toBe("This project choice was already used.");
-  expect(replay.buttons).toBeUndefined();
+  expect(replay.buttons).toEqual(rich ? [] : undefined);
   expect(newTasks()).toEqual([task!]);
   expect(send).toHaveBeenCalledTimes(1);
 });
