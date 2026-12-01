@@ -1,0 +1,39 @@
+/** Browser-safe wire types for the owner page. Rule lists and commit history
+    are paged separately so polling the panel never fetches rule text. */
+export type ProfileLanguage = "en" | "uk";
+export type HoldReason = "privacy_hint" | "unsupported_scope";
+export type ProfileAction =
+  | { action: "create"; name: string; language: ProfileLanguage; excluded?: string[] }
+  | { action: "record" }
+  | { action: "acknowledge"; id: string; review: string }
+  | { action: "exclude"; id: string; excluded: boolean };
+
+export interface SyncOutcome { at: string; outcome: "synced" | "failed"; detail?: string }
+export interface LocalProfile {
+  profileId: string;
+  name: string;
+  language: ProfileLanguage;
+  visibility: "private";
+  storage: { kind: "local" };
+  base: string | null;
+  commitCount: number;
+  ruleCount: number | null;
+  heldBackCount: number | null;
+  excluded: string[];
+  heldBack: { id: string; reason: HoldReason }[];
+  lastSync: SyncOutcome | null;
+  dirty: boolean;
+}
+export type ProfilePanel = { pausedBy: "memorySource" | "killSwitch" | null } & (
+  | { state: "none"; profile: null }
+  | { state: "creating" | "retryable" | "local"; profile: LocalProfile }
+);
+export interface CommitCounts { added: number; changed: number; removed: number }
+export interface HistoryPage {
+  commits: (CommitCounts & { commit: string; at: string; machine: string })[];
+  nextCursor: string | null;
+}
+export interface RuleListPage {
+  items: { id: string; review?: string; acknowledged?: boolean; reason: HoldReason | "excluded"; rule: string | null; why: string | null; scope: string | null }[];
+  nextCursor: string | null;
+}

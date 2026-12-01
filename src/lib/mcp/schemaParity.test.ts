@@ -1210,3 +1210,21 @@ test("stage_report and update_task expose bounded summary fields through MCP", a
     expect(received.length).toBe(count);
   });
 });
+
+test("the memory profile format resource and standalone CLI describe the same portable files", async () => {
+  const { inProfileInstall } = await import("@/lib/memory/localProfile/install.fixture");
+  const { execFileSync } = await import("node:child_process");
+  await inProfileInstall(async () => {
+    const args = ["bin/cli.mjs", "memory-profile", "format"];
+    const format = JSON.parse(execFileSync(process.execPath, args, { encoding: "utf8" }));
+    expect(format).toMatchObject({ format: "delegatus.memory-profile", version: 2, download: "git-bundle" });
+    expect(() => execFileSync(process.execPath, [...args.slice(0, -1), "export"], { stdio: "pipe" })).toThrow();
+    await withProtocolClient(inertBindings(), async client => {
+      const uri = "delegatus://memory-profile/format";
+      expect((await client.listResources()).resources.some(resource => resource.uri === uri)).toBe(true);
+      const result = await client.readResource({ uri });
+      const content = result.contents[0];
+      expect(JSON.parse("text" in content ? String(content.text) : "{}")).toEqual(format);
+    });
+  });
+});

@@ -1,8 +1,8 @@
 # Onboarding v2: a welcome, accounts with install and sign-in, roles from the accounts, the ChatGPT plan
 
 Status: design decided by the operator on 2026-11-25 (section 0.1), with a
-build plan in slices (section 12). Slices 1, 2 and 3 (sections 12.2, 12.3
-and 12.4) are built; nothing else here is in the product.
+build plan in slices (section 12). Slices 1 to 4 (sections 12.2 to 12.5)
+are built; nothing else here is in the product.
 
 In this tree since 2026-11-26: this document and
 [the subscription study](onboarding-v2-subscription.md). The prototype
@@ -58,7 +58,7 @@ the same day, with eight variants and six questions in front of them.
 |---|---|
 | Welcome | **2**, welcome with what was found |
 | Accounts | **1**, rows (this settles Q7) |
-| Roles | **1**, summary by group |
+| Roles | **1**, summary by group; replaced by the compact table on 2026-12-01 (section 8.3) |
 | ChatGPT plan | **2**, the feature list with a switch per feature |
 
 Q1 to Q6 were all answered as recommended (section 9). One comment came with
@@ -829,6 +829,22 @@ menu.
 
 **Chosen: 1.**
 
+**Replaced on 2026-12-01.** The operator saw variant 1 built and asked for a
+compact step in its place; a neutral paraphrase of the request: the screen
+where roles, engines and models are set is too big, the choice in the
+prototype was a mistake, make it compact. The step is now the table of
+variant 2 with the rows a newcomer needs first:
+
+3. **Compact table.** One dense row per role (name, engine, model, effort),
+   already fitted to the signed-in accounts and changed in the row. The six
+   roles a person meets first stand in the list: Builder, Reviewer, Verifier,
+   Architect, Visual critic, Orchestrator. One line under them, "More",
+   unfolds the other thirteen: the variants of a role and the rarely used
+   roles. On a phone a row is its name and runtime, one open at a time
+   (section 5).
+
+Section 12.5 has what was built.
+
 ### 8.4 ChatGPT plan
 
 1. **One button.** The plan sign-in, the features it runs as plain lines, then
@@ -1397,6 +1413,141 @@ step to the list and touches none of the files that pull request rewrites.
   table against the catalogue's rows; a group's runtimes on one line on a
   desktop; at most one row open on a phone.
 - **Review.** M.
+- **Built, 2026-12-01.** `agents` is the second numbered step and reads
+  Roles; `RolesStep.tsx` draws it. The welcome's "Continue with these" now
+  opens Roles. A marker that settled Accounts and Project before the move and
+  never opened Agents lands on Roles the next time its guide opens.
+  - *The rule* is `ruledRuntime` and `accountsMove` in
+    `AgentMappingTable.tsx`, where `oneEngineMove` stood. It reads each row
+    as the install holds it: a row whose engine is signed in stays, changed
+    by a person or not. A row whose engine is not signed in goes back to its
+    shipped runtime when that engine is signed in, and otherwise to the first
+    signed-in engine it may run on, with `equivalentConfig`'s runtime for the
+    pair. On a fresh install that is section 5's rule and its table, and the
+    counts in the tests are taken from the role catalogue. The table's own
+    banner offers the same move in one press, now with Antigravity as a
+    target and with a way to connect each engine the rows leave.
+  - *What a row says.* "moved from Codex" while the row stands where the
+    accounts put it, before Continue has written it and after, so the step
+    reads the same when it is opened again. "changed", with Reset, for a row
+    that differs from what the accounts give it; Reset gives the row back to
+    the rule. "needs Claude" for a row whose engine has no signed-in account:
+    the visual critic without Claude, the orchestrator with Antigravity
+    alone, and a row a person points at a signed-out engine. A group's line
+    counts its rows, the ones moved and the ones that wait, and the first
+    paragraph names the roles that wait. A pick the person made stays theirs
+    for as long as the guide is open: Back and Continue do not move a row
+    they pointed at a signed-out engine. With nobody signed in the step
+    shows the mapping as it is under one sentence, and no row is said to
+    move or to wait.
+  - *The engine segments* are the ones lane 97ed7f10 drew, unchanged and
+    shared with the table: an engine with no account stays selectable,
+    carries the amber state dot on its mark and says "is not connected" or
+    "is not installed" in its name. Section 5 asks for lower contrast; the
+    mark is already the only thing in a 28 px segment, so the dot carries
+    the state and the mark keeps its 3:1.
+  - *The write.* Reading the step, unfolding a group and changing a row
+    write nothing. Continue sends one `PUT /api/roles` with the rows the
+    accounts moved and the rows the person changed, against the revision the
+    step read, and the guide moves on once it is kept. The footer's button
+    takes no press until the mapping and every account read have answered,
+    so a second quick press on the Accounts step cannot pass Roles unwritten,
+    and none while a write is out. A refused write keeps the step open with
+    the table's sentence. A mapping changed elsewhere in the meantime
+    answers 409 with the server's rows: the step shows them, says so, and
+    the next press writes against them. A mapping that cannot be read says
+    so with Retry, and Continue then moves on without a write, because the
+    guide gates nothing. The sentence under the lines says how many roles
+    Continue will save and that Settings → Roles and workers changes them
+    later or undoes this.
+  - *The receipt.* The table that opens from the menu shows "Moved 10 roles
+    to Claude." with Undo for everything this opening of the guide wrote,
+    across any number of presses on Continue: each row goes back to what it
+    was before the first write, a row the install had changed to that
+    change.
+  - *The orchestrator step* writes nothing to the mapping and its Roles row
+    is gone; it starts the orchestrator on the row Roles left. With Codex
+    alone that row is the approved Codex runtime for the orchestrator, where
+    the step used to start it on the engine's default model.
+  - *Widths.* A column of 500 px or more draws a group's name, its runtimes
+    and "Change" side by side, on columns the five lines share, so every
+    runtime starts at one edge; at 1440 the runtimes keep one line, and at
+    860 a second runtime takes the next line with "and N more", which never
+    stands on a line alone. A narrower column puts the runtimes under the
+    name. Under 440 px (a phone, and a window that keeps the step list
+    beside the step) a row is its name and runtime and one row at a time
+    opens for its controls; wider, a row holds its three controls, which
+    take the line under its name together where the name leaves them no
+    room. The heading, the first paragraph, the five lines and Continue are
+    on the first screen at 1440, 900, 860 and 390, with the sentence under
+    the lines from 860 up. In a window of 640 to 767 px the guide keeps its
+    step list beside a 300 px column, which the five lines outgrow: there
+    the list scrolls.
+  - *Reworked on 2026-12-01 into the compact table* (section 8.3, variant
+    3), before this slice merged. The rule, the write, the receipt and what
+    a row says are as above; the group lines, their counts and "Change" are
+    gone. The step lists one row per role: the role's own row of every group
+    but the rarely used one, six in all. A row is one line of the table:
+    name, engine segments, model select, effort select, under the heads
+    Role, Engine, Model and Effort; "moved from Codex", "changed" with Reset
+    or "needs Claude" stands beside the name where the column has room and
+    under it where it has not. Under the six stands one line, "More", with
+    the count of the other thirteen rows, how many of them the accounts
+    moved and how many wait; a press unfolds them in the mapping's order
+    with the same controls, and a second press puts them away. The table is
+    drawn from a column of 496 px, so in every window from 860 px; the
+    model column gives up to 34 px of its 184 where the window is narrow. In
+    a narrower column (a phone, a window of 640 to 767 px) a row is its name
+    and runtime, and one row at a time opens for its controls, in the list
+    and under More alike. In the drivers the state `roles-open` now presses
+    More and reads every row of the catalogue once, and the phone case opens
+    a row of the list and two under More.
+  - *The orchestrator step is left as it was.* Its picture, its three
+    lines and the Legatus switch under the facts keep their content: a
+    separate design lane reworks how the orchestrator and Legatus are
+    explained.
+  - *Left out.* Section 5's sentence that Antigravity can take any role,
+    shown when all three are signed in: the open rows already offer it. A
+    way to sign in from a row that needs an engine: Back leads to Accounts.
+  - *Tests.* `RolesStep.dom.test.tsx` drives the step against the real
+    `/api/roles` handlers over a private state directory: the rule for the
+    five rows of section 5's table, the write, Undo read back from the
+    store, 409, refusals, a held write, the phone's one open row. In
+    `OnboardingDialog.dom.test.tsx` the four cases of the move at creation
+    are replaced by the same facts on the Roles step and one case that the
+    orchestrator step writes nothing; `AgentMappingTable.dom.test.tsx` has
+    the banner with Antigravity alone. A row sent back to its shipped
+    engine keeps its memory cap, in both files.
+  - *Cases past Accounts with one engine signed in*, in
+    `OnboardingDialog.dom.test.tsx`. The file's default catalog
+    (`rolesBody = { roles: [] }`) leaves Roles nothing to write, so a case
+    that keeps it stubs the write by giving it nothing to do.
+    - "one engine: Continue on Roles writes the rows the accounts moved…"
+      (Claude alone, from Accounts): asserts the one write, its revision
+      and its rows.
+    - "Continue on Roles is held until the mapping has been read…" (Claude
+      alone, from Accounts): asserts exactly one write after the read.
+    - "Continue with these settles Accounts, opens Roles…" (Claude alone,
+      from the welcome): stubs; it stops on Roles and goes Back without
+      pressing Continue there.
+    - "the Accounts footer says what continuing means…" (Claude alone, and
+      Antigravity alone, from Accounts): stubs; the Claude part never
+      leaves Accounts, the Antigravity part stops on Roles.
+    - Cases that open on Roles itself with one engine signed in and assert
+      the write: "Undo after the guide…", "a refused write keeps the guide
+      on Roles…", "a person who leaves Roles while its write is out…",
+      "only Codex: Roles moves every Claude row…".
+    - Cases that pass Accounts with no engine signed in assert that nothing
+      is written ("the orchestrator step with no engine claims no
+      runtime…") or stub ("linked earlier state is disclosed…", which
+      stops on Roles).
+  - *Frames:* the states `roles-both`, `-claude-only`, `-codex-only`,
+    `-antigravity-only`, `-nothing`, `-open` (each group unfolded in turn,
+    and on a narrow column one row opened after another), `-changed` (a row
+    pointed at a signed-out engine, Reset, a changed effort) and `-receipt`
+    (Continue, Back, the table with its receipt, Undo) of the kanban
+    driver's guide block, at 1440, 900, 860, 645 and 390; and one case of
+    the phone driver at 390 and 430, over the real route.
 
 ### 12.6 Slice 5: the ChatGPT plan step, with the key and the six switches
 

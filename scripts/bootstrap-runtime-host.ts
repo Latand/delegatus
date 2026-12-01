@@ -428,7 +428,8 @@ async function main(): Promise<number> {
     { mirrorDir, remote: canonicalRemote },
     {
       run: (argv, options) => command(argv, options),
-      ensureMirror: () => ensureCanonicalMirror({ deploymentDir, mirrorDir, remote: canonicalRemote }, { run: (argv, options) => command(argv, options) }),
+      ensureMirror: requireCompleteHistory => ensureCanonicalMirror({ deploymentDir, mirrorDir, remote: canonicalRemote },
+        { run: (argv, options) => command(argv, options) }, requireCompleteHistory),
     },
   );
   // Stage and hand-over must not race a replacement of the parked container.

@@ -8,7 +8,7 @@ import path from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { procBackend } from "@/lib/proc";
 import { mappedFileIdentity } from "@/lib/processFileIdentity";
-import { AgentRegistry, agentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { AgentRegistry, agentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { plantKeepMarker, removeKeepMarkers } from "./runtime/keepMarker.testSupport";
 
 import {
@@ -42,7 +42,9 @@ import {
   type TempProvenanceRow,
 } from "./tempSweep";
 import { removeTreeWithinAttemptBudget } from "./runtime/attemptTempRemoval";
-import { attemptProcessReferencesClear, RepositoryLinkInventory, warmCheckoutInventory } from "./runtime/attemptTempFilesystem";
+import { attemptProcessReferencesClear, attemptReferencesClear, RepositoryLinkInventory, warmCheckoutInventory } from "./runtime/attemptTempFilesystem";
+import { runAttemptTempSweep } from "./runtime/attemptTempProduction";
+import { seedWorkScratchFixture, WORK_TICK } from "./runtime/attemptTempProduction.testSupport";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -1742,6 +1744,67 @@ refusalTests("a live process that refuses inspection keeps the stray it works in
   await exited(holder);
   expect((await sweepStaleTempDirs({ ...strayOptions(root), scan: undefined, procRoot: fixtureProcRoot([]) })).removed.map(row => row.path)).toEqual([directory]);
 });
+
+async function descriptorHolder(file: string) {
+  const child = spawn("sh", ["-c", 'IFS= read -r file && exec 3<"$file" && echo ready && read -r done'], {
+    cwd: tempRoot(), stdio: ["pipe", "pipe", "ignore"],
+  });
+  children.push(child);
+  const ready = once(child.stdout, "data");
+  child.stdin.write(file + "\n");
+  await ready;
+  return child;
+}
+
+async function checkProductionExpiry(refusal: "namespace" | "fd") {
+  const root = tempRoot(), previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  const clock = spyOn(Date, "now").mockReturnValue(WORK_TICK);
+  try {
+    const { store, directories } = seedWorkScratchFixture(root, 1, 1);
+    try {
+      const directory = directories[0]!;
+      const payload = path.join(directory, "payload");
+      const holder = refusal === "fd" ? await descriptorHolder(payload) : await refusingHolder(directory, "ssh-agent");
+      const proc = fixtureProcRoot([holder])!;
+      const fdDir = path.join(proc, String(holder.pid), "fd");
+      if (refusal === "fd") {
+        expect(scanProcesses(proc).processes[0]?.paths).toContain(payload);
+        expect(fs.readlinkSync(path.join(proc, String(holder.pid), "ns", "mnt"))).toStartWith("mnt:[");
+      }
+      const scan = () => {
+        if (refusal === "namespace") return scanProcesses(proc);
+        const readdir = fs.readdirSync;
+        const spy = spyOn(fs, "readdirSync").mockImplementation(((...args: Parameters<typeof fs.readdirSync>) => {
+          if (args[0] === fdDir) throw Object.assign(new Error("descriptor listing refused"), { code: "EACCES" });
+          return readdir(...args);
+        }) as typeof fs.readdirSync);
+        try { return scanProcesses(proc); } finally { spy.mockRestore(); }
+      };
+      const observed = scan().processes;
+      expect(observed).toMatchObject([{ pid: holder.pid, uninspectable: refusal === "namespace" ? "ssh-agent" : expect.any(String) }]);
+      expect(observed[0]!.paths).not.toContain(payload);
+      expect(observed[0]!.references?.some(arg => arg.includes(directory))).toBeFalse();
+      const tick = () => runAttemptTempSweep({ scan, availableBytes: () => 412e9,
+        references: (original, current, snapshot) => attemptReferencesClear(original, current, snapshot, async () => true),
+      }, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" });
+      expect(await tick()).toMatchObject({ checked: 1, removed: 0, removedBytes: 0,
+        outcomes: [expect.objectContaining({ reasonCode: "process_scan_unverified" })] });
+      expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("fixture");
+      await exited(holder);
+      clock.mockReturnValue(store.owner(directory)!.checkedAt);
+      expect(await tick()).toMatchObject({ checked: 1, removed: 1 });
+      expect(fs.existsSync(directory)).toBeFalse();
+    } finally { store.close(); }
+  } finally {
+    clock.mockRestore();
+    closeAgentRegistryForTests();
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+  }
+}
+refusalTests("production expiry retains a daemon's unreadable cwd until the holder exits", () => checkProductionExpiry("namespace"));
+test.skipIf(process.platform !== "linux")("production expiry retains an open payload when the fd listing is refused until the holder exits",
+  () => checkProductionExpiry("fd"));
 
 refusalTests("while a refusing daemon names a path inside the stray root, every stray stays", async () => {
   const root = tempRoot();
