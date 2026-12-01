@@ -11,7 +11,7 @@ import { canonicalScope, projectScope, roleMemoryCollection, RoleMemoryRefusal, 
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeProject } from "../roleScopes";
 import { budgetArchiveCandidates, curationReadVersion, curationScopeInputs, curationScopeInputSteps, curationRuleInputs, roleRowWithHistory, roleScopeRowKeys, curationRowRevisionSteps } from "../roleViewSource";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { ROLE_MEMORY_BOUND, type RoleMemoryScopeRow, CURATION_NEW_LESSONS, type CuratorPassView } from "../roleTypes";
+import { ROLE_MEMORY_BOUND, type RoleMemoryScopeRow, type RoleMemoryRule, CURATION_NEW_LESSONS, type CuratorPassView } from "../roleTypes";
 
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
 import { roleMemoryEnabled } from "../settings";
@@ -594,6 +594,10 @@ async function curationReadCooperatively<T>(create: (fence: CurationReadFence) =
   }
   throw Error("memory changed while reading curation status");
 }
+function recoverableEndpoint(rule: RoleMemoryRule | undefined): rule is RoleMemoryRule {
+  return !!rule && (rule.state === "active" || rule.state === "archived" && (rule.reason === "budget" || rule.reason === "task-specific"));
+}
+
 export function claimPass(input: { project: string; repoDir: string | null; now: number; setting?: ReturnType<typeof effectiveCurationSetting>; importOnly?: boolean }): CuratorPass | null {
   const project = canonicalProject(input.project);
   const prior = projectRow(project);
@@ -628,10 +632,8 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
   const decisionCopies = sweepCandidates ? legacyDecisionPairs.flatMap(({ original, copy }) => {
     const source = mergeSurvivor(original, lookup);
     const replacement = mergeSurvivor(copy, lookup);
-    if (!source || source.state === "archived" && source.reason !== "budget" && source.reason !== "task-specific"
-      || !replacement || source.id === replacement.id) return [];
+    if (!recoverableEndpoint(source) || !recoverableEndpoint(replacement) || source.id === replacement.id) return [];
     if (replacement.state === "archived") {
-      if (replacement.reason !== "budget" && replacement.reason !== "task-specific") return [];
       const candidates = sweepCandidates[canonicalScope(replacement.scope)] ??= [];
       if (!candidates.includes(replacement.id)) candidates.push(replacement.id);
     }
@@ -707,10 +709,12 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
       });
       const lookup = (id: string) => roleMemoryCollection()?.get(`r:${id}`);
       const remainingCopies = legacyDecisionPairs.filter(({ copy, original }) => {
-        if (!held.decisionRecoveryCopies?.includes(copy)) return false;
         const source = mergeSurvivor(original, lookup);
         const replacement = mergeSurvivor(copy, lookup);
         if (source?.reason === "deleted" || replacement?.reason === "deleted") return false;
+        // An in-flight pass from an older writer may have omitted an archived copy.
+        if (!held.decisionRecoveryCopies?.includes(copy)
+          && !(held.decisionArchiveSweep && recoverableEndpoint(source) && recoverableEndpoint(replacement))) return false;
         return replacement?.state !== "active" || source?.id !== replacement.id;
       });
       if (remainingCopies.length) { next.state = "failed"; next.failure = `decision-copy-merge-incomplete: ${remainingCopies.length} copies`; }

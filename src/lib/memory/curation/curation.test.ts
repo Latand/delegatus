@@ -2253,6 +2253,7 @@ test.each([false, true])("both archived endpoints must share a survivor after re
   expect(first.decisionRecoveryCopies).toEqual([copy]);
   expect(first.budgetSweepCandidates?.[scope]?.sort()).toEqual([original, copy].sort());
   applyCuration(first, input({ [scope]: [original, copy, unpaired] }, { restore: [original, copy] }), at(10));
+  if (completed) patchPass(first.id, { decisionRecoveryCopies: undefined });
   ended(first);
   expect(readPassAuthority(first.id)?.failure).toContain("decision-copy-merge-incomplete");
   const retry = pass(NOW + CURATION_INTERVAL_MS + 2000);
