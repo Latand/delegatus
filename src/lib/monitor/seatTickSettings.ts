@@ -1,5 +1,6 @@
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
+import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
+import { existingTeamStore } from "@/lib/team/store";
 import { canonicalOrchestratorProject, orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import { textLengthError } from "@/lib/textLimits";
 import { normalizeMaintenanceWindow, type MaintenanceWindow } from "@/lib/boardMaintenance/window";
@@ -88,9 +89,12 @@ export function legatusSettingsActor(conversationId: string | null): SeatTickSet
   return seat ? { kind: "legatus", conversationId, project: seat.project, seatEpoch: seat.seatEpoch } : null;
 }
 
-function currentLegatusActor(actor: SeatTickSettingsActor): boolean {
+export function seatTickSettingsActorCanReach(actor: SeatTickSettingsActor, project: string): boolean {
+  if (actor.kind !== "legatus") return true;
   const seat = currentLegatusSeat(actor.conversationId);
-  return !!seat && seat.project === actor.project && seat.seatEpoch === actor.seatEpoch;
+  if (!seat || seat.project !== actor.project || seat.seatEpoch !== actor.seatEpoch) return false;
+  if (project === seat.project) return !seat.workspace || existingTeamStore()?.member(seat.workspace.memberId)?.status === "active";
+  return legatusSeatProjectAccess(seat)(project);
 }
 
 export interface SeatTickSettingsActor {
@@ -589,7 +593,7 @@ export function seatTickSettingsAfterLapse(
 
 export type SeatTickSettingsChangeResult =
   | { ok: true; settings: SeatTickSettings; notes?: string[]; replacedInherited?: SeatTickInstructionLine[] }
-  | { ok: false; error: string };
+  | { ok: false; error: string; code?: "workspace_forbidden" };
 
 /**
  * Apply one change to a project's settings. Pure, so every refusal is testable
@@ -612,7 +616,7 @@ export function applySeatTickSettingsChange(
   change: SeatTickSettingsChange,
   context: SeatTickChangeContext,
 ): SeatTickSettingsChangeResult {
-  if (context.authorize && !context.authorize()) return { ok: false, error: "Legatus seat changed before the settings write" };
+  if (context.authorize && !context.authorize()) return { ok: false, code: "workspace_forbidden", error: "Legatus seat or project access changed before the settings write" };
   if (change.enabled !== undefined || change.wakeIntervalMinutes !== undefined || change.autonomy !== undefined || change.autonomyDecision !== undefined || change.turbo !== undefined) {
     const effective = effectiveSeatTickSettings(current, Date.parse(context.at), 60 * 60_000);
     if (effective.lapsed) current = seatTickSettingsAfterLapse(current.project, effective);
@@ -947,7 +951,8 @@ export function markAutonomyReported(project: string, startedAt: string, at: str
 export function changeSeatTickSettings(project: string, change: SeatTickSettingsChange, context: SeatTickChangeContext, filePath = seatTickSettingsPath()): SeatTickSettingsChangeResult {
   if (context.actor.kind === "legatus") {
     const actor = context.actor;
-    context = { ...context, authorize: () => currentLegatusActor(actor) };
+    const authorize = context.authorize;
+    context = { ...context, authorize: () => seatTickSettingsActorCanReach(actor, project) && (authorize?.() ?? true) };
   }
   return settingsStore().mutate(filePath, file => {
     const result = applySeatTickSettingsChange(file.projects[project] ?? defaultSeatTickSettings(project), change, { ...context, activeSeat: orchestratorSeatFor(project).active });

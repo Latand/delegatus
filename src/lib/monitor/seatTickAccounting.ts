@@ -790,7 +790,7 @@ export class SeatTickAccounting {
       let evicted: string | null = null;
       if (retired.length >= SEAT_TICK_RETIRED_WAKE_LIMIT) {
         const index = retired.findIndex((entry) => {
-          if (entry.wake.dispatch?.state === "active") return false;
+          if (entry.wake.dispatch?.state === "active" || entry.wake.commit.urgentLegatus) return false;
           const prepared = Date.parse(entry.wake.preparedAt ?? entry.retiredAt);
           return Number.isFinite(prepared) && evictPreparedAtOrBefore !== undefined && prepared <= evictPreparedAtOrBefore;
         });

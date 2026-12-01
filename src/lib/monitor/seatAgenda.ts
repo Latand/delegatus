@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
-import { currentLegatusSeat, legatusCanReachProject, legatusProjectAccess, legatusReachableProjects, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { currentLegatusSeat, legatusReachableProjects, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
@@ -26,6 +26,10 @@ export interface SeatAgendaEntry {
 
 const filename = () => statePath("state.sqlite");
 export const agendaVersionFor = (entry: SeatAgendaEntry) => SEAT_AGENDA_VERSION_PREFIX + entry.id;
+const agendaIds = (versions: readonly string[]) => [...new Set(versions
+  .filter(version => version.startsWith(SEAT_AGENDA_VERSION_PREFIX))
+  .map(version => version.slice(SEAT_AGENDA_VERSION_PREFIX.length)))];
+const agendaTargetKeys = (project: string) => isLegatusProject(project) ? [""] : projectAliasKeys(project);
 
 type AgendaNotification = (project: string) => void;
 const notifications = globalThis as typeof globalThis & { __delegatusSeatAgendaNotify?: AgendaNotification };
@@ -47,51 +51,72 @@ function readableAgenda() {
   return db.query("SELECT 1 FROM sqlite_master WHERE name = 'seat_agenda'").get() ? db : null;
 }
 
-export function pendingSeatAgenda(project: string, limit: number): SeatAgendaEntry[] {
+export function pendingSeatAgenda(project: string, limit: number, excluded: readonly string[] = [], holdUrgent = false): SeatAgendaEntry[] {
   const db = readableAgenda();
   if (!db) return [];
   const legatus = isLegatusProject(project);
   if (legatus && project !== localLegatusProject()) return [];
-  const select = db.query<SeatAgendaEntry, [string, number]>(
-    "SELECT * FROM seat_agenda WHERE target = ? AND pending = 1 ORDER BY urgent DESC, seq LIMIT ?");
-  const scopedSelect = db.query<SeatAgendaEntry, [string, string, number]>(
-    "SELECT * FROM seat_agenda WHERE target = ? AND pending = 1 AND source_project IN (SELECT value FROM json_each(?)) ORDER BY urgent DESC, seq LIMIT ?");
-  const reachable = legatus ? legatusReachableProjects() : null;
-  const canReach = legatus ? legatusProjectAccess() : null;
-  if (legatus && reachable && !reachable.length) return [];
-  return (legatus ? [""] : projectAliasKeys(project)).flatMap(key => legatus && reachable
-    ? scopedSelect.all(key, JSON.stringify(reachable), limit) : select.all(key, limit))
-    .filter(entry => !legatus || canReach!(entry.source_project))
+  const keys = agendaTargetKeys(project);
+  if (!legatus) {
+    const pending = db.query("SELECT 1 FROM seat_agenda WHERE target = ? AND pending = 1 LIMIT 1");
+    if (!keys.some(key => pending.get(key))) return [];
+  }
+  const service = legatus ? project : localLegatusProject();
+  const seat = service ? orchestratorSeatFor(service).active : null;
+  if (legatus && !seat?.conversationId) return [];
+  const reachable = legatus && seat ? legatusReachableProjects(seat) : null;
+  if (reachable?.length === 0) return [];
+  const sender = !legatus && seat?.conversationId && legatusSeatProjectAccess(seat)(project) ? seat.conversationId : "";
+  const select = db.query<SeatAgendaEntry, [string, string, string, number, string | null, number]>(
+    `SELECT * FROM seat_agenda WHERE target = ?1 AND pending = 1 AND id NOT IN (SELECT value FROM json_each(?2))
+      AND (kind != 'legatus-message' OR sender = ?3) AND urgent <= ?4
+      AND (?5 IS NULL OR source_project IN (SELECT value FROM json_each(?5))) ORDER BY urgent DESC, seq LIMIT ?6`);
+  const excludedIds = JSON.stringify(agendaIds(excluded));
+  const scope = reachable ? JSON.stringify(reachable) : null;
+  return keys.flatMap(key => select.all(key, excludedIds, sender, holdUrgent ? 0 : 1, scope, limit))
     .sort((a, b) => b.urgent - a.urgent || a.seq - b.seq).slice(0, limit);
+}
+
+const agendaRowsById = `SELECT id, target, source_project, kind, sender FROM seat_agenda WHERE pending = 1
+  AND target IN (SELECT value FROM json_each(?)) AND id IN (SELECT value FROM json_each(?))`;
+type AgendaAuthorityRow = Pick<SeatAgendaEntry, "id" | "target" | "source_project" | "kind" | "sender">;
+
+/** Recheck the rows carried by the frozen payload at transport admission. */
+export function seatAgendaAuthorized(project: string, recipient: string, versions: readonly string[]): boolean {
+  const ids = agendaIds(versions);
+  if (!ids.length) return true;
+  const db = readableAgenda();
+  if (!db) return false;
+  const rows = db.query<AgendaAuthorityRow, [string, string]>(agendaRowsById)
+    .all(JSON.stringify(agendaTargetKeys(project)), JSON.stringify(ids));
+  if (rows.length !== ids.length) return false;
+  if (isLegatusProject(project)) {
+    const seat = currentLegatusSeat(recipient);
+    if (!seat || seat.project !== project) return false;
+    const canReach = legatusSeatProjectAccess(seat);
+    return rows.every(row => canReach(row.source_project));
+  }
+  const messages = rows.filter(row => row.kind === "legatus-message");
+  if (!messages.length) return true;
+  const seat = currentLegatusSeat(messages[0]!.sender);
+  return !!seat && messages.every(row => row.sender === seat.conversationId) && legatusSeatProjectAccess(seat)(project);
 }
 
 /** A crash between confirming a wake and clearing the inbox is safe. The
  * next check retries the exact credits from the durable wake state first. */
 export async function acknowledgeSeatAgenda(project: string, versions: readonly string[]): Promise<void> {
-  let ids = versions.filter(version => version.startsWith(SEAT_AGENDA_VERSION_PREFIX)).map(version => version.slice(SEAT_AGENDA_VERSION_PREFIX.length));
-  if (!ids.length) return;
-  const legatus = isLegatusProject(project);
-  const keys = legatus ? [""] : projectAliasKeys(project);
+  const ids = agendaIds(versions);
+  if (!ids.length || (isLegatusProject(project) && project !== localLegatusProject())) return;
   const db = readableAgenda();
   if (!db) return;
-  const eligible = db.query<Pick<SeatAgendaEntry, "id" | "source_project">, [string, string]>(
-    "SELECT id, source_project FROM seat_agenda WHERE pending = 1 AND target = ? AND id IN (SELECT value FROM json_each(?))");
-  const candidates = eligible.all(legatus ? "" : project, JSON.stringify(ids));
-  if (legatus) {
-    const canReach = legatusProjectAccess();
-    ids = candidates.filter(entry => canReach(entry.source_project)).map(entry => entry.id);
-  }
-  else ids = candidates.map(entry => entry.id);
-  if (!ids.length) return;
+  const serializedIds = JSON.stringify(ids);
+  if (!db.query<AgendaAuthorityRow, [string, string]>(agendaRowsById)
+    .get(JSON.stringify(agendaTargetKeys(project)), serializedIds)) return;
   await stateTransactionAsync(filename(), "seat-agenda", writer => {
-    const current = writer.query<Pick<SeatAgendaEntry, "id" | "source_project">, [string, string]>(
-      "SELECT id, source_project FROM seat_agenda WHERE pending = 1 AND target = ? AND id IN (SELECT value FROM json_each(?))");
-    const rows = current.all(legatus ? "" : project, JSON.stringify(ids));
-    const canReach = legatus ? legatusProjectAccess() : null;
-    const authorizedIds = legatus ? rows.filter(entry => canReach!(entry.source_project)).map(entry => entry.id)
-      : rows.map(entry => entry.id);
+    const current = writer.query<AgendaAuthorityRow, [string, string]>(agendaRowsById);
+    const rows = current.all(JSON.stringify(agendaTargetKeys(project)), serializedIds);
     const ack = writer.query("UPDATE seat_agenda SET pending = 0, text = '' WHERE id = ? AND target = ? AND pending = 1");
-    for (const id of authorizedIds) for (const key of keys) ack.run(id, key);
+    for (const row of rows) ack.run(row.id, row.target);
   });
 }
 
@@ -146,7 +171,7 @@ export async function queueLegatusMessage(input: {
     }
     const sender = currentLegatusSeat(input.conversationId);
     if (!sender) throw new SeatAgendaRefusal("the Legatus seat changed before message admission");
-    if (sender.workspace && !legatusCanReachProject(input.project))
+    if (!legatusSeatProjectAccess(sender)(input.project))
       throw new SeatAgendaRefusal("Legatus cannot reach the destination project");
     const recipient = orchestratorSeatFor(input.project).active?.conversationId;
     if (!recipient || (input.recipient && input.recipient !== recipient)) throw new SeatAgendaRefusal("the destination seat is unavailable or changed");

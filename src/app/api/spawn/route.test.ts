@@ -165,7 +165,12 @@ test("an admitted operator launch survives an agenda write failure and wakes Leg
     return JSON.parse(stdout.trim().split("\n").at(-1)!);
   };
   try {
-    ensureLegatusProject();
+    const legatusProject = ensureLegatusProject();
+    const designation = "operator-launch-wake-seat";
+    const conversationId = "conversation_operator_launch_wake_seat";
+    beginOrchestratorSeatIntent({ project: legatusProject, clientRequestId: designation,
+      conversationId, mandate: "Review operator launches", mode: "existing" });
+    expect(completeOrchestratorSeatIntent({ project: legatusProject, clientRequestId: designation, conversationId, path: null }).kind).toBe("activated");
     const filename = path.join(state, "state.sqlite");
     await initializeStateCollectionsAsync(filename, []);
     using db = new Database(filename);

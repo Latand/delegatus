@@ -1,6 +1,6 @@
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { legatusCanReachProject } from "@/lib/orchestrator/legatusSeat";
-import { agendaVersionFor, bindSeatAgendaNotification } from "./seatAgenda";
+import { bindSeatAgendaNotification, seatAgendaAuthorized } from "./seatAgenda";
+import { SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
 import { automaticReplacementHold } from "@/lib/orchestrator/seatTurnFence";
 import { wakeResponseRecoveryKey } from "./seatWakeResponse";
 import { readSeatQuotaObligation, seatRequestControlled } from "./seatQuotaRecovery";
@@ -988,8 +988,13 @@ async function reconcileRetiredWakes(context: {
        successor a repeat, an obligation discharged on a seat that never held it
        costs the successor the instruction entirely. */
     if (observed === "landed") {
+      // The urgent item stayed excluded while this attempt was unresolved.
+      // Settle its receipt before releasing the durable exclusion.
+      if (wake.commit.urgentLegatus) await context.sources.acknowledgeAgenda?.(context.project, wake.commit.itemsShown ?? []);
       settlement = { verdict: "landed", outcome: "landed",
-        detail: entry.supersededBy
+        detail: wake.commit.urgentLegatus
+          ? "the original urgent wake was confirmed and its agenda receipt settled"
+          : entry.supersededBy
           ? "a wake retired to a superseded seat was delivered to it after all; nothing it carried is credited, because the seat that received it no longer holds this project, so every obligation it named is still owed and the successor's own wake carries it"
           /* An age retirement's landing reached the seat that still holds the
              project, and it still credits nothing: the check that retired it
@@ -999,7 +1004,7 @@ async function reconcileRetiredWakes(context: {
     } else if (observed === "dropped") {
       settlement = { verdict: "dropped", outcome: "dropped",
         detail: `the layer holding a wake ${retiredAs(entry)} settled it without delivering it; the obligations it named were never credited and remain owed` };
-    } else if (observed === "retained") {
+    } else if (observed === "retained" && (!wake.commit.urgentLegatus || entry.supersededBy)) {
       let withdrawal: Awaited<ReturnType<SeatTickSources["withdrawWake"]>>;
       try { withdrawal = await context.sources.withdrawWake(wake, entry.supersededBy ? REVOKED_WAKE_REASON : RETIRED_ON_AGE_WAKE_REASON); }
       catch { withdrawal = "unknown"; }
@@ -1037,7 +1042,9 @@ async function reconcileRetiredWakes(context: {
         const detail = `A wake prepared ${(wake.preparedAt ?? entry.retiredAt).slice(0, 16).replace("T", " ")} UTC for seat epoch ${wake.seatEpoch},`
           + `${entry.supersededBy ? ` which epoch ${entry.supersededBy.seatEpoch} has since replaced,` : " retired unresolved on its age bound,"}`
           + ` is still unresolved under its original key; the layer holding it last ${holderAnswer(observation)}.`
-          + " The attempt is never re-sent and nothing it named is credited, and it no longer holds back this project's wakes."
+          + (wake.commit.urgentLegatus
+            ? " The agenda item retains its original delivery key until the holder proves arrival or non-delivery."
+            : " The attempt is never re-sent and nothing it named is credited, and it no longer holds back this project's wakes.")
           + ` Check the delivery record under its client message id ${wake.clientMessageId}`;
         context.unresolved.push({ key: wake.clientMessageId, preparedAt: wake.preparedAt ?? entry.retiredAt, detail, fencing: false });
       }
@@ -1108,11 +1115,11 @@ async function reconcileOutstandingWake(context: {
   unresolved: UnresolvedAttempt[];
   /** The transport, for the same-key re-dispatch. Absent means this reconcile
       never re-dispatches — the one that follows a send in the same check. */
-  deliver?: typeof deliverConversationMessage;
+  deliver?: (message: Parameters<typeof deliverConversationMessage>[0], wake: SeatTickOutstandingWake) => Promise<DeliveryOutcome>;
   /** Rebuild only after a returned refusal and proven absence. */
   refreshWake?: (state: SeatTickProjectState, wake: SeatTickOutstandingWake) => Promise<Pick<SeatTickOutstandingWake, "text" | "commit"> | null>;
   /** Recheck authentication and MCP immediately before a same-key dispatch. */
-  mayDispatch?: () => boolean | Promise<boolean>;
+  mayDispatch?: (wake: SeatTickOutstandingWake) => boolean | Promise<boolean>;
   admissionReason?: () => string | null;
   attemptReason?: string | null;
   retryIntervalMs: number;
@@ -1243,7 +1250,7 @@ async function reconcileOutstandingWake(context: {
       settlement = { verdict: "revoked", outcome: "unknown", row: "keep",
         detail: `the wake raised for the replaced seat could not be revoked: no holder could account for it${reason ? ` (${reason})` : ""}; it is asked again at the next check` };
     }
-  } else if (observed === "uncertain" && wake.dispatch?.state !== "active"
+  } else if (observed === "uncertain" && !wake.commit.urgentLegatus && wake.dispatch?.state !== "active"
     && (wake.dispatch?.state === "returned" || overdue)
     && context.now >= (wake.dispatch?.deadlineAt ? Date.parse(wake.dispatch.deadlineAt) : preparedAt + recoveryBound)
     && !!wake.operationId && observation.evidence?.operationId === wake.operationId
@@ -1293,7 +1300,7 @@ async function reconcileOutstandingWake(context: {
     }
     const held = state.accounting ? tickAccounting(state.accounting.filename, context.project).readState() : state;
     if (held.outstandingWake?.clientMessageId !== wake.clientMessageId) return held;
-    const mayDispatch = !context.mayDispatch || await context.mayDispatch();
+    const mayDispatch = !context.mayDispatch || await context.mayDispatch(wake);
     if (!mayDispatch) {
       redispatched = "admission-closed";
       redispatchReason = context.admissionReason?.() ?? "recovery admission is closed";
@@ -1312,7 +1319,7 @@ async function reconcileOutstandingWake(context: {
       try {
         outcome = await dispatchCall.run({ clientMessageId: wake.clientMessageId, token }, () => context.deliver!({
           pid: null, path: authority.path ?? context.seat?.path ?? "", conversationId: wake.conversationId,
-          clientMessageId: wake.clientMessageId, text: wake.text!, images: [], ...wakeDeliveryPolicy(context.project, wake.commit) }));
+          clientMessageId: wake.clientMessageId, text: wake.text!, images: [], ...wakeDeliveryPolicy(context.project, wake.commit) }, wake));
         redispatched = deliveryOutcomeLabel(outcome);
         redispatchReason = sendRefusalDetail(outcome);
       } catch (error) {
@@ -1842,9 +1849,13 @@ async function check(
   const ensureCard = legatus ? () => false : dependencies.ensureCard ?? ensureSeatTickCard;
   const withAgenda = (input: SeatTickCheckInput): SeatTickCheckInput => {
     if (!input.seat || !sources.seatAgenda) return input;
-    const shown = new Set(input.state.itemsShown);
-    const entries = sources.seatAgenda(canonical, Math.min(input.policy.itemsPerWake + 1, 32))
-      .filter(entry => !shown.has(agendaVersionFor(entry)));
+    const retiredUrgent = input.state.retiredWakes.filter(entry => entry.wake.commit.urgentLegatus);
+    const excluded = [...(input.state.itemsShown ?? []).filter(version => version.startsWith(SEAT_AGENDA_VERSION_PREFIX)),
+      ...retiredUrgent.flatMap(entry => entry.wake.commit.itemsShown ?? [])];
+    // Reserve room to retire regular wakes even if old urgent operations have
+    // yet to prove their outcome. Retiring one never releases its agenda item.
+    const holdUrgent = retiredUrgent.length >= SEAT_TICK_RETIRED_WAKE_LIMIT - 1;
+    const entries = sources.seatAgenda(canonical, Math.min(input.policy.itemsPerWake + 1, 32), excluded, holdUrgent);
     return { ...input, seatAgenda: entries };
   };
   const mcpHealthFor = (seat: { conversationId: string | null; designatedAt?: string | null }, now: number): SeatMcpHealth & { transport?: "stdio" | "http" } => {
@@ -2168,14 +2179,21 @@ async function check(
       recoveryAuthorityGuard: () => { assertDispatch(); recoveryAuthorityGuard?.(); } };
     const activeSeat = sources.seatFor(canonical).active;
     const seat = activeSeat?.conversationId ? { ...activeSeat, conversationId: activeSeat.conversationId } : null;
-    try { message.admissionGuard?.(); }
+    try {
+      message.admissionGuard?.();
+      if (dependencies.ownsTraffic) {
+        if (!await dependencies.ownsTraffic()) throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
+        message.admissionGuard?.();
+      }
+    }
     catch (error) {
       if (!(error instanceof DeliveryAdmissionRefusedError)) throw error;
+      // The transport observer has not been called yet. Settle the dispatch
+      // token here so the next check can recover this proven no-effect refusal.
+      if (dispatchStore && caller) await seatTickMutation("dispatch.return", () =>
+        dispatchStore.returnedDispatch(caller.clientMessageId, caller.token, true, undefined, error.code));
       return { ok: false, outcome: "failed", status: 409, error: error.message, code: error.code, admission: "refused" };
     }
-    if (dependencies.ownsTraffic && !await dependencies.ownsTraffic())
-      throw new DeliveryAdmissionRefusedError("viewer-release-replaced");
-    assertSeatTickWork();
     const outcome = await deliver(message);
     if (!seat || seat.conversationId !== message.conversationId) return outcome;
     const at = new Date(sources.now()).toISOString();
@@ -2248,12 +2266,11 @@ async function check(
   let responseRecovery: (() => Promise<void>) | undefined;
   let responseHeld = false;
   let responseDetail: string | undefined;
-  const responseGuard = () => {
+  const responseGuard = (wake: SeatTickOutstandingWake) => {
     const state = readState(canonical);
-    const urgentLegatus = state.outstandingWake?.commit.urgentLegatus;
-    if (sources.wakeResponse && state.wakeResponse && !urgentLegatus)
+    if (sources.wakeResponse && state.wakeResponse && !wake.commit.urgentLegatus)
       throw new DeliveryAdmissionRefusedError("wake-response-pending");
-    if (urgentLegatus && !legatusCanReachProject(canonical))
+    if (!seatAgendaAuthorized(canonical, wake.conversationId, wake.commit.itemsShown ?? []))
       throw new DeliveryAdmissionRefusedError("legatus-project-scope-changed");
   };
   const reconcileResponse = async () => {
@@ -2493,10 +2510,14 @@ async function check(
     appendRecord,
     writeState,
     unresolved,
-    deliver: message => deliverWake({ ...message,
-      admissionGuard: reconciled => { responseGuard(); retryAdmission?.guard(reconciled); },
-      recoveryAuthorityGuard: () => { responseGuard(); retryAdmission?.authorityGuard(); } }),
+    deliver: (message, wake) => deliverWake({ ...message,
+      admissionGuard: reconciled => { responseGuard(wake); retryAdmission?.guard(reconciled); },
+      recoveryAuthorityGuard: () => { responseGuard(wake); retryAdmission?.authorityGuard(); } }),
     refreshWake: async (state, wake) => {
+      if (wake.commit.urgentLegatus) {
+        return seatAgendaAuthorized(canonical, wake.conversationId, wake.commit.itemsShown ?? [])
+          ? { text: wake.text, commit: wake.commit } : null;
+      }
       const deployment = await gatherSeatTickDeployInput(canonical, state, policy, sources);
       let input = deployment ?? await refreshSeatTickEvidence(await gatherSeatTickInput(canonical, state, policy, sources), sources);
       let issues: readonly ProposalIssue[] = [];
@@ -2511,9 +2532,11 @@ async function check(
       const { text, commit } = alarmPayload(input, verdict, issues);
       return { text, commit };
     },
-    mayDispatch: async () => {
+    mayDispatch: async wake => {
       if (quotaHeld) { admissionDetail = "seat quota recovery retains the original request"; return false; }
-      if (sources.wakeResponse && readState(canonical).wakeResponse) { admissionDetail = "delivered wake response remains owed"; return false; }
+      if (sources.wakeResponse && readState(canonical).wakeResponse && !wake.commit.urgentLegatus) {
+        admissionDetail = "delivered wake response remains owed"; return false;
+      }
       if ((opened.authIncident && opened.authIncident.recoveredThrough === undefined) || activeDrain()) {
         admissionDetail = activeDrain() ? "AUTO_UPDATE_DRAIN" : "seat-auth-failed";
         return false;
@@ -2588,16 +2611,6 @@ async function check(
   if (!legatus && !priorityInput) await sources.recordRuleReports?.(input.project, new Date(input.now).toISOString());
   const authDetail = await recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, dependencies.seatAuth ?? {});
   const autoRotateDetail = priorityInput ? null : await runSeatAutoRotation(input, sources, readState, writeState, ensureCard, deliver, dependencies.seatAutoRotation ?? {});
-  const urgentAgendaPending = !!openingSeat?.conversationId
-    && !!sources.seatAgenda?.(canonical, Math.min(policy.itemsPerWake + 1, 32)).some(entry => entry.urgent === 1 && entry.sender);
-  if (responseHeld && !urgentAgendaPending) {
-    const fresh = readState(canonical);
-    const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
-      seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
-      deferred: 0, eventsThrough: fresh.eventsThrough ?? 0, delivery: null,
-      detail: [responseDetail ?? "Delivered wake remains unanswered. Ordinary agenda sends remain fenced.", authDetail, autoRotateDetail].filter(Boolean).join("; ") };
-    appendRecord(record); return record;
-  }
   input = withAgenda(input);
   const agendaDecision = seatTickDecision(input);
   if (responseHeld && !(agendaDecision.verdict.kind === "wake" && agendaDecision.verdict.urgentLegatus)) {
@@ -2842,8 +2855,8 @@ async function check(
                or a normal wake when idle, under this one durable key. */
             const message = { pid: null, path: authority.path ?? input.seat.path ?? "", conversationId: authority.conversationId,
               clientMessageId, text, images: [], ...wakeDeliveryPolicy(input.project, commit),
-              admissionGuard: (reconciled: Parameters<DeliveryAdmissionGuard>[0]) => { responseGuard(); admission.guard(reconciled); },
-              recoveryAuthorityGuard: () => { responseGuard(); admission.authorityGuard(); } };
+              admissionGuard: (reconciled: Parameters<DeliveryAdmissionGuard>[0]) => { responseGuard(wake); admission.guard(reconciled); },
+              recoveryAuthorityGuard: () => { responseGuard(wake); admission.authorityGuard(); } };
             outcome = token ? await dispatchCall.run({ clientMessageId, token }, () => deliverWake(message)) : await deliverWake(message);
             delivery = { clientMessageId, outcome: deliveryOutcomeLabel(outcome) };
             sendDetail = sendRefusalDetail(outcome);

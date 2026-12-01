@@ -79,7 +79,7 @@ import { loadPipelines } from "@/lib/pipelines/store";
 import { listFiles } from "@/lib/scanner";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
-import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAllows, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { TeamError } from "@/lib/team/members";
 import { projectDirectoryCandidates } from "@/lib/scanner/projectDirectories";
@@ -596,6 +596,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
      validated here and admitted as the conversation's durable projectOwnership.
      Sidebar selection or worker-initiated spawns never create ownership. */
   let explicitProject: string | null = null;
+  let legatusServiceLaunch = false;
   if (body.project !== undefined && body.project !== null) {
     explicitProject = typeof body.project === "string" ? validExplicitProject(body.project) : null;
     if (!explicitProject) return NextResponse.json({ error: "project must be a valid project key" }, { status: 400 });
@@ -605,6 +606,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         || explicitProject !== localLegatusProject() || body.role !== "legatus" || body.taskId != null) {
         return NextResponse.json({ error: "the service project belongs to the Legatus seat" }, { status: 403 });
       }
+      legatusServiceLaunch = true;
     }
     if (agentInitiated && authenticatedCaller?.kind !== "operator") {
       return NextResponse.json({ error: "explicit project requires an authenticated Viewer operator spawn" }, { status: 403 });
@@ -654,9 +656,14 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   let workspacePrincipal: WorkspacePrincipal | null = null;
   let workspaceAccountId: string | null = null;
   const authorizeLaunch = (receipt: SpawnReceipt | null = existingAttempt) => {
-    if (workspacePrincipal && (!workspacePrincipalAllows(workspacePrincipal, explicitProject ?? projectForCwd(cwd))
-      || !workspacePrincipalAllows(workspacePrincipal, projectForCwd(cwd))
-      || !workspacePrincipalAllows(workspacePrincipal, projectForCwd(fs.realpathSync(cwd))))) throw new TeamError("workspace_forbidden", "workspace access denied", 403);
+    if (workspacePrincipal) {
+      const allows = workspacePrincipalAccess(workspacePrincipal);
+      const cwdProject = projectForCwd(cwd);
+      if ((!legatusServiceLaunch && !allows(explicitProject ?? cwdProject))
+        || !allows(cwdProject) || !allows(projectForCwd(fs.realpathSync(cwd)))) {
+        throw new TeamError("workspace_forbidden", "workspace access denied", 403);
+      }
+    }
     if (workspacePrincipal && engine !== "copilot" && engine !== "antigravity" && (receipt?.accountId ?? workspaceAccountId)) {
       const project = explicitProject ?? projectForCwd(cwd);
       const allowed = allowedAccountIdsForProject(project, engine);
