@@ -39,6 +39,10 @@ import { readHistoryProjection, historyFleetLimitWaits } from "@/lib/state/histo
 import { registryReceiptsForConversation } from "@/lib/agent/registry";
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { decidePrototype } from "@/lib/prototypeReview/decision";
+import { PrototypeError } from "@/lib/prototypeReview/input";
+import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
+import { findSeatRound } from "@/lib/prototypeReview/seatRounds";
+import type { DecidePrototypeInput } from "@/lib/prototypeReview/types";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
 import { acknowledgePrototypeDelivery, PrototypeAcknowledgementError } from "@/lib/prototypeReview/acknowledgement";
@@ -181,7 +185,7 @@ import { agentRecordAuthors, agentRecordPartAuthors, type AgentRecordAuthor } fr
 import { forgeCacheView } from "@/lib/forge/cache";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { languageMismatchWarning } from "@/lib/i18n/proseLanguage";
-import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
+import { legatusDecisionsEnabled, operatorLocale, operatorTimeZone, withLegatusDecisionSetting } from "@/lib/operator/settings";
 import { canonicalProject, projectAliasSnapshot, recordedProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
@@ -9043,6 +9047,56 @@ function nativeOrchestratorRelayCaller(onlyLegatus = false): (() => string) | nu
   });
 }
 
+function legatusDecisionCaller(dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext) {
+  const caller = dependencies.attentionAuthority();
+  const conversationId = caller.kind === "unidentified" ? null : caller.conversationId;
+  const seat = currentLegatusSeat(conversationId);
+  const refused = () => new McpToolRefusal("only the current local Legatus seat can decide forms", { code: "legatus_seat_required", status: 403, retryable: false });
+  if (!conversationId || !seat || caller.kind === "unidentified") throw refused();
+  const assert = (project?: string) => {
+    context?.assertCaller?.();
+    context?.signal?.throwIfAborted();
+    assertWorkspaceMcpCall(project);
+    const current = dependencies.attentionAuthority();
+    if (current.kind !== caller.kind || current.conversationId !== conversationId
+      || current.evidence !== caller.evidence || current.nativeProof !== caller.nativeProof
+      || currentLegatusSeat(conversationId)?.seatEpoch !== seat.seatEpoch) throw refused();
+  };
+  assert();
+  return { conversationId, assert };
+}
+
+function legatusDecideBinding(dependencies: ViewerMcpDomainDependencies): McpToolBinding {
+  return Object.assign(async (args: McpToolArgs, context?: McpToolCallContext) => {
+    const { conversationId, assert } = legatusDecisionCaller(dependencies, context);
+    const reviewId = text(args.reviewId);
+    const input: DecidePrototypeInput = { reviewId, chosen: [], comment: "",
+      ...(args.skip === true ? { skip: true } : { answers: args.answers as DecidePrototypeInput["answers"] }) };
+    try {
+      const taskId = await waitForStateLock("legatus.decide", () => withLegatusDecisionSetting(() => {
+        assert();
+        if (!legatusDecisionsEnabled()) throw new PrototypeError("Legatus decisions are off for this installation", 403);
+        const seatRound = findSeatRound(reviewId);
+        const taskId = seatRound ? null : legatusReviewTask(reviewId);
+        if (!seatRound && !taskId) throw new PrototypeError("no local waiting form with this review id", 404);
+        decidePrototype({ kind: "legatus", conversationId, ruleId: args.ruleId as string | undefined, authorize: assert }, taskId, input);
+        return taskId;
+      }), { signal: context?.signal });
+      void deliverPrototypeDecision(taskId, reviewId).catch(() => {
+        console.error("[prototype decision] Legatus delivery deferred to the background worker");
+      });
+      return { reviewId, state: "decided" };
+    } catch (error) {
+      if (error instanceof PrototypeError) {
+        throw new McpToolRefusal(error.message, { code: "legatus_decision_refused", status: error.status, retryable: false });
+      }
+      throw error;
+    }
+  }, {
+    authorizeReceipt: (_args: McpToolArgs, context?: McpToolCallContext) => legatusDecisionCaller(dependencies, context).assert,
+  });
+}
+
 function bindSend(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): McpRequestBindingInput {
   const conversationId = text(args.conversationId);
   const transcriptPath = text(args.transcriptPath) || text(args.path);
@@ -9812,6 +9866,7 @@ export function viewerMcpBindings(
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
     },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("read",args,controlDependencies,context),
       replayReceiptScope: (args: McpToolArgs) => prototypeSeatReceiptScope("read", args, domainDependencies) }),
+    legatus_decide: legatusDecideBinding(domainDependencies),
     /* The Viewer names the caller from its capability; the binding forwards
        the arguments and adds nothing a caller could not supply (§4.3). */
     request_secret: (args: McpToolArgs, context?: McpToolCallContext) => {

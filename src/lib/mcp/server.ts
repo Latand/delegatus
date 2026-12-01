@@ -137,6 +137,7 @@ export const MCP_TOOL_NAMES = [
   "publish_prototype_review",
   "resend_prototype_review_telegram",
   "read_prototype_review",
+  "legatus_decide",
   "request_secret",
   "read_secret_request",
   "dismiss_attention",
@@ -214,6 +215,7 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
   "request_attention",
   "publish_prototype_review",
   "resend_prototype_review_telegram",
+  "legatus_decide",
   /* Creates or withdraws a secret request the operator answers in Delegatus.
      A replayed clientRequestId answers the request the first call made. */
   "request_secret",
@@ -4002,7 +4004,7 @@ export function createMcpToolService(
              server's cause and whether the same call can succeed later. */
           const namedRefusal = error instanceof McpToolRefusal && typeof error.details.code === "string" && typeof error.details.retryable === "boolean"
             && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "request_secret" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
-              || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha"].includes(typedTool)
+              || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha", "legatus_decide"].includes(typedTool)
               || error.details.code === "CONVERSATION_NOT_FOUND" && error.details.retryable === false)
             ? { code: error.details.code, retryable: error.details.retryable } : null;
           const retiredRefusal = error instanceof McpToolRefusal
@@ -4311,7 +4313,8 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   /* Quoted: a bare key ending in "secret" before a string reads as a credential line to the privacy gate. */
   "request_secret": "Ask the operator for a secret (a password, token or key) that Delegatus writes to a file for you; you never see the value. Never ask for a secret in chat. Only this project's orchestrator and the agents it launched may ask. The operator types the value in Delegatus (Decisions, desktop and phone) and sees who asks, the purpose and the exact destination. destination: {kind:\"file\", path, replace?, trailingNewline?} writes a file holding the value (and by default one newline), or {kind:\"env\", path, key} adds or replaces one KEY=value line in a .env file. path is absolute (~/ expands) and lies inside this project's folders or an operator-allowed folder; the parent directory must exist; inside a git work tree the file must be untracked and ignored. The file ends at mode 600. format: line (default, one line of text) or token (printable ASCII, no spaces); minLength optional; expiresInMinutes 5–10080, default 1440. The answer is pending with the resolved destination; when the request is saved, declined or expires you get one message with the destination and the value's length, and read_secret_request reads its state. cancelRequestId with clientRequestId alone withdraws your own pending request. Do not print, copy or commit the written file.",
   read_secret_request: "Read secret requests: requestId reads one, otherwise your own requests newest first (state filter, limit 1–20). The project's orchestrator reads every request of its project. Answers carry the state, destination, purpose, times and, once saved, the value's length; never the value. A pending request past its expiry is recorded as expired by the read.",
-  read_prototype_review: "Rounds carry questions; decision.answers holds option indexes per question id; decision.skipped:true means the operator took the recommendations, and an answer's skipped:true (no options) means the operator set that question aside as already decided or no longer relevant: do not ask it again. Read a task's prototype reviews, newest waiting round, chosen variant numbers, exact operator comment, time and delivery state. Only the newest round can wait; an undecided round a later decision retired stays in the history with supersededBy naming that decided round. Pipeline callers may omit taskId; a seat that omits it reads its own taskless questions; other callers supply it. Only your own project is readable. Media URLs are installation-local and absent where copies are unavailable. This tool makes no choice and sends no message.",
+  read_prototype_review: "Rounds carry questions; decision.answers holds option indexes per question id. Local decisions expose decision.decidedBy.kind (operator, member, agent, or legatus). decision.skipped:true means the author took the recommendations. An answer's skipped:true (no options) means the author set that question aside as already decided or no longer relevant; do not ask it again. Read a task's prototype reviews, newest waiting round, chosen variant numbers, exact comment, time and delivery state. Only the newest round can wait; an undecided round a later decision retired stays in the history with supersededBy naming that decided round. Pipeline callers may omit taskId; a seat that omits it reads its own taskless questions; other callers supply it. Only your own project is readable. Media URLs are installation-local and absent where copies are unavailable. This tool makes no choice and sends no message.",
+  legatus_decide: "The current Legatus seat can answer a waiting local seat form when the installation's Legatus decision setting is enabled. Pass the full reviewId from the wake, with skip:true to take every recommendation, or answers with one entry per question and zero-based option indexes. Consult role memory for the project and optionally cite one ruleId you received or opened. The saved answer is authored by Legatus and delivered through the usual seat decision path. Native associations, secret requests, variant reviews and previously settled forms are ineligible.",
   dismiss_attention: [
     'For a decided round whose answer was carried out another way, pass a prototype target and acknowledge:{evidence:"What was carried out and its durable proof"}. Only its project seat or operator may acknowledge. Stores evidence (1–2000 characters), server attribution and time; settles delivery as acknowledged without sending anything. The task may then complete, its delivery attention clears and its wake signal stops. Undecided, successfully sent and pending deliveries refuse. Same evidence replays; different evidence conflicts. Cannot combine with undo, reason or escalate. Read read_prototype_review for the retained evidence. This acknowledgement is available through MCP.',
     "Omit target to read exactly this project's Waiting-for-you panel, with each row's clear target and server evidence as hints. project defaults to your seat or maintenance run; the operator names one. Compact by default: 40 rows, 24 KB, nextCursor for more; kinds selects sources before reading; counts describe matching kinds. Reads use a 3.5-second gathering budget within the caller's deadline. partial:true names omissions, and countIsLowerBound means missing sources may add rows. Full evidence is available. Use a fresh clientRequestId for each observation.",
@@ -4640,6 +4643,13 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   publish_prototype_review: prototypePublishSchema,
   resend_prototype_review_telegram: z.object({ clientRequestId: clientRequestIdSchema, reviewId: z.string().regex(/^pr_[a-f0-9]{7,32}$/i) }).strict(),
   read_prototype_review: z.object({ clientRequestId: clientRequestIdSchema.optional(), taskId: z.string().min(1).optional() }).strict(),
+  legatus_decide: z.object({
+    clientRequestId: clientRequestIdSchema,
+    reviewId: z.string().regex(/^pr_[a-f0-9]{32}$/),
+    answers: z.array(z.object({ questionId: z.string().min(1).max(40), options: z.array(z.number().int().min(0).max(5)).min(1).max(6) }).strict()).min(1).max(7).optional(),
+    skip: z.literal(true).optional(),
+    ruleId: z.string().regex(/^r_[a-f0-9]{16}$/).optional(),
+  }).strict().refine(value => (value.answers !== undefined) !== (value.skip === true), "provide either answers or skip:true"),
   request_secret: z.object({
     clientRequestId: clientRequestIdSchema,
     purpose: z.string().min(1).max(1200).optional().describe("What the secret is for, 1–300 characters, shown to the operator as your words. Required unless cancelRequestId."),

@@ -1,4 +1,5 @@
 import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
+import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
 import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskListIndexes";
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
@@ -835,6 +836,7 @@ const stateSchema = [
   )`,
 ];
 stateSchema.push(...seatAgendaSchema);
+stateSchema.push(...legatusDecisionSchema);
 
 const stateSchemaNames = ["task_time_pending", "task_time_insert", "task_time_update", "task_time_delete", ...stateSchema.map(sql => /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)/.exec(sql)![1]!)];
 

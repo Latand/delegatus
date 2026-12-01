@@ -1,4 +1,5 @@
 import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { legatusDecisionsEnabled } from "@/lib/operator/settings";
 import { bindSeatAgendaNotification, seatAgendaAuthorized } from "./seatAgenda";
 import { SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
 import { automaticReplacementHold } from "@/lib/orchestrator/seatTurnFence";
@@ -1748,6 +1749,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       turboUnchanged: !!turboShown && input.state.turboShown === turboShown,
       now: input.now,
       project: input.project,
+      legatusDecisionsEnabled: isLegatusProject(input.project) && legatusDecisionsEnabled(),
       workers: input.workers,
       ...(input.machine ? { machine: input.machine } : {}),
       snapshotAt,

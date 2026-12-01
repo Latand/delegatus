@@ -26,7 +26,7 @@ afterEach(() => {
 test("nothing is known until a client reports it", () => {
   expect(operatorLocale()).toBeNull();
   expect(operatorTimeZone()).toBeNull();
-  expect(readOperatorSettings()).toEqual({ locale: null, timeZone: null, commitAttribution: null, diskCleaner: null });
+  expect(readOperatorSettings()).toEqual({ locale: null, timeZone: null, commitAttribution: null, legatus: null, diskCleaner: null });
 });
 
 test("a chosen language and a time zone are stored and read back", () => {
@@ -64,7 +64,7 @@ test("an older settings file can carry unknown keys", () => {
     locale,
     legacyExtension: { enabled: true },
   }));
-  expect(readOperatorSettings()).toEqual({ locale, timeZone: null, commitAttribution: null, diskCleaner: null });
+  expect(readOperatorSettings()).toEqual({ locale, timeZone: null, commitAttribution: null, legatus: null, diskCleaner: null });
 });
 
 test("reads copy the outer settings while retaining the cached nested values", () => {

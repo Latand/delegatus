@@ -286,13 +286,14 @@ describe("machine worker limit", () => {
   browserTest("machine worker limit: phone setting, seat face and popover in both languages and themes", async () => {
     const out = path.resolve(".artifacts/machine-worker-limit/phone"); fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"] });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"], env: sockets.env });
     try {
       const result = await captureWorkerLimitFrames(browser, server.base, out, true);
       fs.mkdirSync("evidence/machine-worker-limit", { recursive: true });
       fs.writeFileSync("evidence/machine-worker-limit/phone.json", JSON.stringify(result, null, 2) + "\n");
       expect(result.failures).toEqual([]);
-    } finally { await browser.close(); server.stop(); }
+    } finally { await browser.close(); server.stop(); sockets.close(); }
   }, 180_000);
 });
 

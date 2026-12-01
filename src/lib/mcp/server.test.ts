@@ -1997,6 +1997,7 @@ describe("MCP tool service", () => {
         "publish_prototype_review",
         "resend_prototype_review_telegram",
         "read_prototype_review",
+        "legatus_decide",
         "request_secret",
         "read_secret_request",
         "dismiss_attention",

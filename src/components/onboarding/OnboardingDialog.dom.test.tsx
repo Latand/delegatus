@@ -56,6 +56,11 @@ Object.assign(globalThis, {
       if (onboardingRefusal) return json({ error: onboardingRefusal }, 500);
       return json({ marker: { schemaVersion: 1, completedAt: null, dismissedAt: null, reason: null, steps: {}, lastHealth: null, walk: null } });
     }
+    /* The Orchestrator step's Legatus switch: off until a write turns it on. */
+    if (url.includes("/api/operator/settings")) {
+      if (init?.method === "PUT") legatusSetting = { enabled: (JSON.parse(String(init.body)) as { legatusEnabled: boolean }).legatusEnabled, changedAt: "2026-12-01T12:00:00.000Z", changedBy: { kind: "operator" } };
+      return json({ ok: true, legatus: legatusSetting });
+    }
     if (url.includes("/api/external-relay")) return json(relayBody);
     if (url.includes("/api/roles")) return init?.method === "PUT" && rolesPut ? rolesPut(JSON.parse(String(init.body))) : json(rolesBody);
     if (url.includes("/api/transcribe/backend")) return json({ backend: "local", lockedByEnv: false, options: [] });
@@ -72,6 +77,9 @@ Object.assign(globalThis, {
 
 /* What `GET /api/onboarding` answers; the host's marker cases set it. */
 let onboardingRead: () => Promise<Response> = () => json({ marker: null });
+
+/* What `/api/operator/settings` holds for the Legatus switch. */
+let legatusSetting: { enabled: boolean; changedAt: string; changedBy: { kind: "operator" } } | null = null;
 
 /* What `/api/external-relay` answers; the relay step's cases set it. */
 let relayBody: unknown = { relays: [], pending: [], status: [] };
@@ -662,6 +670,29 @@ test("#2166: Create hands the project's draft a confirm on the chosen runtime an
   expect(takePendingSeatConfirm("repo-todo")).toMatchObject({ project: "repo-todo", launch: { account: "default" } });
   flushSync(() => root.unmount());
   host.remove();
+});
+
+test("the Orchestrator step carries the installation's Legatus switch, off until it is turned on there", async () => {
+  legatusSetting = null;
+  answerAccounts({ claude: { active: "default", cli: "found", accounts: [signedIn("default", "Main")] }, codex: { active: "", cli: "found", accounts: [] } });
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const projects = [{ project: "repo-todo", name: "todo-cli", cwd: "projects/todo-cli", conversations: 0 }];
+  flushSync(() => root.render(<OnboardingDialog mode="guide" initialStep="orchestrator" marker={null} markerStatus="read" projects={projects} onClose={() => {}} />));
+  const toggle = () => host.querySelector<HTMLButtonElement>('[data-onboarding-legatus] [data-legatus-setting="onboarding"] [role="switch"]');
+  await until(() => toggle()?.disabled === false);
+  expect(toggle()?.getAttribute("aria-label")).toBe("Legatus answers forms");
+  expect(toggle()?.getAttribute("aria-checked")).toBe("false");
+  expect(host.querySelector("[data-onboarding-legatus]")?.textContent).toContain("Off: orchestrators' forms wait for your answer.");
+  requests.length = 0;
+  flushSync(() => toggle()!.click());
+  await until(() => toggle()?.getAttribute("aria-checked") === "true");
+  expect(requests.filter((request) => request.method === "PUT")).toEqual([{ url: "/api/operator/settings", method: "PUT", body: { legatusEnabled: true } }]);
+  expect(legatusSetting).toMatchObject({ enabled: true });
+  flushSync(() => root.unmount());
+  host.remove();
+  legatusSetting = null;
 });
 
 test("#2166: step 3 says what is missing: a project, an engine, or a signed-in account", async () => {

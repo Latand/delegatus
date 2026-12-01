@@ -95,118 +95,217 @@
     {
       "name": "1440-en-light-machine-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        39
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 266,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 295.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Workers per project7 here · 19 on machine",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 39
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-en-light-machine-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        418
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 266,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 295.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Back·SettingsLanguage: EnglishENNotifications: offShared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project7 here · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsGeneralShared memoryKeysRoles and workersDictationPrivacyTelegramVoice DelegatusLinked installsChat relayRoles and workersRoles: engine and modelWorkers per project7 here · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 418
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
+      }
+    },
+    {
+      "name": "1440-en-light-machine-legatus-off",
+      "labelX": 538,
+      "siblingX": 538,
+      "switchW": 36,
+      "switchH": 24,
+      "checked": "false",
+      "text": "Legatus answers formsOff: orchestrators' forms wait for your answer."
+    },
+    {
+      "name": "1440-en-light-machine-legatus-off",
+      "rect": [
+        518,
+        219,
+        612,
+        50
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Legatus answers formsOff: orchestrators' forms wait for your answer.",
+      "overflow": false,
+      "frameRect": {
+        "x": 518,
+        "y": 219,
+        "width": 612,
+        "height": 50
+      }
+    },
+    {
+      "name": "1440-en-light-machine-legatus-on",
+      "labelX": 538,
+      "siblingX": 538,
+      "switchW": 36,
+      "switchH": 24,
+      "checked": "true",
+      "text": "Legatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands."
+    },
+    {
+      "name": "1440-en-light-machine-legatus-on",
+      "rect": [
+        518,
+        219,
+        612,
+        66.5
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Legatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands.",
+      "overflow": false,
+      "frameRect": {
+        "x": 518,
+        "y": 219,
+        "width": 612,
+        "height": 66.5
+      }
+    },
+    {
+      "name": "1440-en-light-machine-settings-legatus-on",
+      "rect": [
+        310,
+        32,
+        820,
+        832
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": 48,
+      "row": {
+        "titleSize": 13,
+        "titleWeight": 600,
+        "titleColor": "rgb(28, 28, 34)",
+        "titleX": 228,
+        "stateWeight": 400,
+        "stateColor": "rgb(108, 108, 121)",
+        "inputWeight": 400,
+        "inputAlign": "center",
+        "inputX": 1062,
+        "inputY": 180,
+        "inputH": 28,
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
+      },
+      "dot": null,
+      "text": "SettingsGeneralShared memoryKeysRoles and workersDictationPrivacyTelegramVoice DelegatusLinked installsChat relayRoles and workersRoles: engine and modelWorkers per project7 here · 19 on machineLegatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands.",
+      "overflow": false,
+      "frameRect": {
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     },
     {
       "name": "1440-en-light-machine-overview",
       "rect": [
-        12,
-        217.5,
-        222,
-        39
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 223,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 238.5,
-        "stateBottom": 252.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Workers per project19 on machine",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 217.5,
-        "width": 222,
-        "height": 39
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
@@ -261,79 +360,77 @@
     {
       "name": "1440-en-light-own-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        53
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Workers per project7 here (own limit 10) · 19 on machine",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 53
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-en-light-own-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        432
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Back·SettingsLanguage: EnglishENNotifications: offShared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project7 here (own limit 10) · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsGeneralShared memoryKeysRoles and workersDictationPrivacyTelegramVoice DelegatusLinked installsChat relayRoles and workersRoles: engine and modelWorkers per project7 here (own limit 10) · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 432
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     },
     {
@@ -388,79 +485,77 @@
     {
       "name": "1440-en-light-over-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        53
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Workers per project11 here (own limit 10) · 19 on machine",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 53
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-en-light-over-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        432
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Back·SettingsLanguage: EnglishENNotifications: offShared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project11 here (own limit 10) · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsGeneralShared memoryKeysRoles and workersDictationPrivacyTelegramVoice DelegatusLinked installsChat relayRoles and workersRoles: engine and modelWorkers per project11 here (own limit 10) · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 432
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     },
     {
@@ -558,118 +653,217 @@
     {
       "name": "1440-en-dark-machine-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        39
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 266,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 295.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Workers per project7 here · 19 on machine",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 39
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-en-dark-machine-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        418
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 266,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 295.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Back·SettingsLanguage: EnglishENNotifications: offShared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project7 here · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsGeneralShared memoryKeysRoles and workersDictationPrivacyTelegramVoice DelegatusLinked installsChat relayRoles and workersRoles: engine and modelWorkers per project7 here · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 418
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
+      }
+    },
+    {
+      "name": "1440-en-dark-machine-legatus-off",
+      "labelX": 538,
+      "siblingX": 538,
+      "switchW": 36,
+      "switchH": 24,
+      "checked": "false",
+      "text": "Legatus answers formsOff: orchestrators' forms wait for your answer."
+    },
+    {
+      "name": "1440-en-dark-machine-legatus-off",
+      "rect": [
+        518,
+        219,
+        612,
+        50
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Legatus answers formsOff: orchestrators' forms wait for your answer.",
+      "overflow": false,
+      "frameRect": {
+        "x": 518,
+        "y": 219,
+        "width": 612,
+        "height": 50
+      }
+    },
+    {
+      "name": "1440-en-dark-machine-legatus-on",
+      "labelX": 538,
+      "siblingX": 538,
+      "switchW": 36,
+      "switchH": 24,
+      "checked": "true",
+      "text": "Legatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands."
+    },
+    {
+      "name": "1440-en-dark-machine-legatus-on",
+      "rect": [
+        518,
+        219,
+        612,
+        66.5
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Legatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands.",
+      "overflow": false,
+      "frameRect": {
+        "x": 518,
+        "y": 219,
+        "width": 612,
+        "height": 66.5
+      }
+    },
+    {
+      "name": "1440-en-dark-machine-settings-legatus-on",
+      "rect": [
+        310,
+        32,
+        820,
+        832
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": 48,
+      "row": {
+        "titleSize": 13,
+        "titleWeight": 600,
+        "titleColor": "rgb(232, 232, 236)",
+        "titleX": 228,
+        "stateWeight": 400,
+        "stateColor": "rgb(139, 139, 152)",
+        "inputWeight": 400,
+        "inputAlign": "center",
+        "inputX": 1062,
+        "inputY": 180,
+        "inputH": 28,
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
+      },
+      "dot": null,
+      "text": "SettingsGeneralShared memoryKeysRoles and workersDictationPrivacyTelegramVoice DelegatusLinked installsChat relayRoles and workersRoles: engine and modelWorkers per project7 here · 19 on machineLegatus answers formsOn: when Legatus runs on this install, it answers orchestrators' waiting forms, usually with the recommended option. An answer you give first stands.",
+      "overflow": false,
+      "frameRect": {
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     },
     {
       "name": "1440-en-dark-machine-overview",
       "rect": [
-        12,
-        217.5,
-        222,
-        39
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 223,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 238.5,
-        "stateBottom": 252.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Workers per project19 on machine",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 217.5,
-        "width": 222,
-        "height": 39
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
@@ -724,79 +918,77 @@
     {
       "name": "1440-en-dark-own-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        53
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Workers per project7 here (own limit 10) · 19 on machine",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 53
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-en-dark-own-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        432
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Back·SettingsLanguage: EnglishENNotifications: offShared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project7 here (own limit 10) · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsGeneralShared memoryKeysRoles and workersDictationPrivacyTelegramVoice DelegatusLinked installsChat relayRoles and workersRoles: engine and modelWorkers per project7 here (own limit 10) · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 432
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     },
     {
@@ -851,79 +1043,77 @@
     {
       "name": "1440-en-dark-over-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        53
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Workers per project11 here (own limit 10) · 19 on machine",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 53
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-en-dark-over-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        432
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Back·SettingsLanguage: EnglishENNotifications: offShared memoryState unknownOpenRouter keyState unknownRoles: engine and modelWorkers per project11 here (own limit 10) · 19 on machineDictationVoice DelegatusLinked installsChat relayInstall ping",
+      "text": "SettingsGeneralShared memoryKeysRoles and workersDictationPrivacyTelegramVoice DelegatusLinked installsChat relayRoles and workersRoles: engine and modelWorkers per project11 here (own limit 10) · 19 on machineLegatus answers formsOff: orchestrators' forms wait for your answer.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 432
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     },
     {
@@ -1021,118 +1211,217 @@
     {
       "name": "1440-uk-light-machine-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        39
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 266,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 295.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Воркерів на проєкт7 тут · 19 на машині",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 39
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-uk-light-machine-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        418
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 266,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 295.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Назад·НалаштуванняМова: УкраїнськаUKСповіщення: вимкненіСпільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняЗагальнеСпільна пам’ятьКлючіРолі й воркериДиктуванняПриватністьTelegramГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівРолі й воркериРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 418
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
+      }
+    },
+    {
+      "name": "1440-uk-light-machine-legatus-off",
+      "labelX": 538,
+      "siblingX": 538,
+      "switchW": 36,
+      "switchH": 24,
+      "checked": "false",
+      "text": "Легат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь."
+    },
+    {
+      "name": "1440-uk-light-machine-legatus-off",
+      "rect": [
+        518,
+        219,
+        612,
+        50
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Легат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 518,
+        "y": 219,
+        "width": 612,
+        "height": 50
+      }
+    },
+    {
+      "name": "1440-uk-light-machine-legatus-on",
+      "labelX": 538,
+      "siblingX": 538,
+      "switchW": 36,
+      "switchH": 24,
+      "checked": "true",
+      "text": "Легат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь."
+    },
+    {
+      "name": "1440-uk-light-machine-legatus-on",
+      "rect": [
+        518,
+        219,
+        612,
+        83
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Легат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 518,
+        "y": 219,
+        "width": 612,
+        "height": 83
+      }
+    },
+    {
+      "name": "1440-uk-light-machine-settings-legatus-on",
+      "rect": [
+        310,
+        32,
+        820,
+        832
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": 48,
+      "row": {
+        "titleSize": 13,
+        "titleWeight": 600,
+        "titleColor": "rgb(28, 28, 34)",
+        "titleX": 228,
+        "stateWeight": 400,
+        "stateColor": "rgb(108, 108, 121)",
+        "inputWeight": 400,
+        "inputAlign": "center",
+        "inputX": 1062,
+        "inputY": 180,
+        "inputH": 28,
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
+      },
+      "dot": null,
+      "text": "НалаштуванняЗагальнеСпільна пам’ятьКлючіРолі й воркериДиктуванняПриватністьTelegramГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівРолі й воркериРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніЛегат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     },
     {
       "name": "1440-uk-light-machine-overview",
       "rect": [
-        12,
-        217.5,
-        222,
-        39
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 223,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 238.5,
-        "stateBottom": 252.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Воркерів на проєкт19 на машині",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 217.5,
-        "width": 222,
-        "height": 39
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
@@ -1187,79 +1476,77 @@
     {
       "name": "1440-uk-light-own-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        53
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Воркерів на проєкт7 тут (свій ліміт 10) · 19 на машині",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 53
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-uk-light-own-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        432
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Назад·НалаштуванняМова: УкраїнськаUKСповіщення: вимкненіСпільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт7 тут (свій ліміт 10) · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняЗагальнеСпільна пам’ятьКлючіРолі й воркериДиктуванняПриватністьTelegramГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівРолі й воркериРолі: рушій і модельВоркерів на проєкт7 тут (свій ліміт 10) · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 432
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     },
     {
@@ -1314,79 +1601,77 @@
     {
       "name": "1440-uk-light-over-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        53
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Воркерів на проєкт11 тут (свій ліміт 10) · 19 на машині",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 53
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-uk-light-over-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        432
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(28, 28, 34)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(108, 108, 121)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Назад·НалаштуванняМова: УкраїнськаUKСповіщення: вимкненіСпільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт11 тут (свій ліміт 10) · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняЗагальнеСпільна пам’ятьКлючіРолі й воркериДиктуванняПриватністьTelegramГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівРолі й воркериРолі: рушій і модельВоркерів на проєкт11 тут (свій ліміт 10) · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 432
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     },
     {
@@ -1484,118 +1769,217 @@
     {
       "name": "1440-uk-dark-machine-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        39
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 266,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 295.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Воркерів на проєкт7 тут · 19 на машині",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 39
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-uk-dark-machine-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        418
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 266,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 295.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Назад·НалаштуванняМова: УкраїнськаUKСповіщення: вимкненіСпільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняЗагальнеСпільна пам’ятьКлючіРолі й воркериДиктуванняПриватністьTelegramГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівРолі й воркериРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 418
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
+      }
+    },
+    {
+      "name": "1440-uk-dark-machine-legatus-off",
+      "labelX": 538,
+      "siblingX": 538,
+      "switchW": 36,
+      "switchH": 24,
+      "checked": "false",
+      "text": "Легат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь."
+    },
+    {
+      "name": "1440-uk-dark-machine-legatus-off",
+      "rect": [
+        518,
+        219,
+        612,
+        50
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Легат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 518,
+        "y": 219,
+        "width": 612,
+        "height": 50
+      }
+    },
+    {
+      "name": "1440-uk-dark-machine-legatus-on",
+      "labelX": 538,
+      "siblingX": 538,
+      "switchW": 36,
+      "switchH": 24,
+      "checked": "true",
+      "text": "Легат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь."
+    },
+    {
+      "name": "1440-uk-dark-machine-legatus-on",
+      "rect": [
+        518,
+        219,
+        612,
+        83
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": null,
+      "row": null,
+      "dot": null,
+      "text": "Легат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 518,
+        "y": 219,
+        "width": 612,
+        "height": 83
+      }
+    },
+    {
+      "name": "1440-uk-dark-machine-settings-legatus-on",
+      "rect": [
+        310,
+        32,
+        820,
+        832
+      ],
+      "clipped": [],
+      "clippedControl": false,
+      "overlappingText": [],
+      "inputWidth": 48,
+      "row": {
+        "titleSize": 13,
+        "titleWeight": 600,
+        "titleColor": "rgb(232, 232, 236)",
+        "titleX": 228,
+        "stateWeight": 400,
+        "stateColor": "rgb(139, 139, 152)",
+        "inputWeight": 400,
+        "inputAlign": "center",
+        "inputX": 1062,
+        "inputY": 180,
+        "inputH": 28,
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
+      },
+      "dot": null,
+      "text": "НалаштуванняЗагальнеСпільна пам’ятьКлючіРолі й воркериДиктуванняПриватністьTelegramГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівРолі й воркериРолі: рушій і модельВоркерів на проєкт7 тут · 19 на машиніЛегат відповідає на формиУвімкнено: коли Легат працює на цій інсталяції, він відповідає на форми оркестраторів, що чекають, зазвичай рекомендованим варіантом. Якщо ви відповіли першими, діє ваша відповідь.",
+      "overflow": false,
+      "frameRect": {
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     },
     {
       "name": "1440-uk-dark-machine-overview",
       "rect": [
-        12,
-        217.5,
-        222,
-        39
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 223,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 238.5,
-        "stateBottom": 252.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Воркерів на проєкт19 на машині",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 217.5,
-        "width": 222,
-        "height": 39
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
@@ -1650,79 +2034,77 @@
     {
       "name": "1440-uk-dark-own-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        53
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Воркерів на проєкт7 тут (свій ліміт 10) · 19 на машині",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 53
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-uk-dark-own-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        432
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Назад·НалаштуванняМова: УкраїнськаUKСповіщення: вимкненіСпільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт7 тут (свій ліміт 10) · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняЗагальнеСпільна пам’ятьКлючіРолі й воркериДиктуванняПриватністьTelegramГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівРолі й воркериРолі: рушій і модельВоркерів на проєкт7 тут (свій ліміт 10) · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 432
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     },
     {
@@ -1777,79 +2159,77 @@
     {
       "name": "1440-uk-dark-over-settings-row",
       "rect": [
-        12,
-        260.5,
-        222,
-        53
+        518,
+        169,
+        612,
+        50
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 32,
-        "stateWeight": 500,
+        "titleX": 20,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
       "text": "Воркерів на проєкт11 тут (свій ліміт 10) · 19 на машині",
       "overflow": false,
       "frameRect": {
-        "x": 12,
-        "y": 260.5,
-        "width": 222,
-        "height": 53
+        "x": 518,
+        "y": 169,
+        "width": 612,
+        "height": 50
       }
     },
     {
       "name": "1440-uk-dark-over-settings",
       "rect": [
-        7,
-        36.5,
-        232,
-        432
+        310,
+        32,
+        820,
+        832
       ],
       "clipped": [],
       "clippedControl": false,
       "overlappingText": [],
       "inputWidth": 48,
       "row": {
-        "icon": 16,
-        "titleSize": 12,
+        "titleSize": 13,
         "titleWeight": 600,
         "titleColor": "rgb(232, 232, 236)",
-        "titleX": 37,
-        "stateWeight": 500,
+        "titleX": 228,
+        "stateWeight": 400,
         "stateColor": "rgb(139, 139, 152)",
         "inputWeight": 400,
         "inputAlign": "center",
-        "inputX": 178,
-        "inputY": 273,
+        "inputX": 1062,
+        "inputY": 180,
         "inputH": 28,
-        "stateRight": 170,
-        "stateTop": 281.5,
-        "stateBottom": 309.5
+        "stateRight": 1050,
+        "stateTop": 196.5,
+        "stateBottom": 213
       },
       "dot": null,
-      "text": "Назад·НалаштуванняМова: УкраїнськаUKСповіщення: вимкненіСпільна пам’ятьСтан невідомийКлюч OpenRouterСтан невідомийРолі: рушій і модельВоркерів на проєкт11 тут (свій ліміт 10) · 19 на машиніДиктуванняГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівАнонімний пінг",
+      "text": "НалаштуванняЗагальнеСпільна пам’ятьКлючіРолі й воркериДиктуванняПриватністьTelegramГолосовий DelegatusПов’язані інсталяціїРетранслятор чатівРолі й воркериРолі: рушій і модельВоркерів на проєкт11 тут (свій ліміт 10) · 19 на машиніЛегат відповідає на формиВимкнено: форми оркестраторів чекають на вашу відповідь.",
       "overflow": false,
       "frameRect": {
-        "x": 7,
-        "y": 36.5,
-        "width": 232,
-        "height": 432
+        "x": 310,
+        "y": 32,
+        "width": 820,
+        "height": 832
       }
     }
   ],

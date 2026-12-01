@@ -1,4 +1,4 @@
-import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
+import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
@@ -821,7 +821,10 @@ export function defaultSeatTickSources(): SeatTickSources {
   return {
     ...admission,
     seatAgenda: pendingSeatAgenda,
-    reconcileOperatorLaunchAgenda: limit => reconcileOperatorLaunchAgenda(admission.registry(), limit),
+    reconcileOperatorLaunchAgenda: async limit => {
+      await reconcileLegatusFormAgenda();
+      await reconcileOperatorLaunchAgenda(admission.registry(), limit);
+    },
     acknowledgeAgenda: acknowledgeSeatAgenda,
     prepareMemoryProblems,
     prepareRead: () => preparing ??= withViewerOperation("seat-tick.prepare", () => performanceSpans.wait("seat-tick.prepare", async () => {

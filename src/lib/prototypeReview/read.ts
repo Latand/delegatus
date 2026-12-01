@@ -77,7 +77,7 @@ export function readPrototypeReviews(task: BoardTask, index = prototypeDismissal
 /** Rounds stored here, with the URLs their copies answer at. A seat's round
     has no task: its pictures answer by round alone, and its videos are not
     served (docs/design/operator-decision-forms.md, Deferred). */
-export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId: string | null): PrototypeRoundView[] {
+export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId: string | null): PrototypeRoundRead[] {
   // The media route's own test: a regular file at its place under the resolved root.
   let realRoot: string | null = null;
   try { realRoot = fs.realpathSync(prototypeRoot()); } catch { /* No copy was ever stored here. */ }
@@ -92,7 +92,8 @@ export function localRoundViews(stored: readonly PrototypeReviewRound[], taskId:
   return stored.map(round => {
     const metadata = prototypeRoundMetadata(round);
     const publicRound = metadata.decision && round.decision
-      ? { ...metadata, decision: { ...metadata.decision, delivery: { ...metadata.decision.delivery, phase: prototypeDeliveryPhase(round.decision.delivery, now), ...(round.decision.delivery.settlement ? { settlement: round.decision.delivery.settlement } : {}), ...(round.decision.delivery.acknowledgement ? { acknowledgement: round.decision.delivery.acknowledgement } : {}) } } } : metadata;
+      ? { ...metadata, decision: { ...metadata.decision, decidedBy: { kind: round.decision.decidedBy?.kind ?? "operator" },
+        delivery: { ...metadata.decision.delivery, phase: prototypeDeliveryPhase(round.decision.delivery, now), ...(round.decision.delivery.settlement ? { settlement: round.decision.delivery.settlement } : {}), ...(round.decision.delivery.acknowledgement ? { acknowledgement: round.decision.delivery.acknowledgement } : {}) } } } : metadata;
     const mediaView = (media: PrototypeMediaView) => {
       const image = media.mime.startsWith("image/");
       const available = !round.mediaRemovedAt && (image || taskId !== null) && held(round.id,media);

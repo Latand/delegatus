@@ -9,6 +9,9 @@ import type { OrchestratorDraftLaunch } from "@/components/orchestrator/draftPre
 import { replaceRoleCatalog } from "@/components/DraftAgentPane";
 import { runsOnValue } from "@/components/orchestrator/RunsOnRow";
 import { useOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
+import { LegatusRow } from "@/components/settings/LegatusRow";
+import { SettingsDensity } from "@/components/settings/settingsRows";
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { tokenRate } from "@/lib/activity/tokenPrices";
 import { CLAUDE_ALIAS_RELEASES, CODEX_GPT61_SOL_MODEL, defaultModelFor, ENGINE_MODELS, modelDisplayName } from "@/lib/agent/models";
 import { useLocale, type TFunction } from "@/lib/i18n";
@@ -108,6 +111,7 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
   keepRoles: (next: RoleCatalog) => void;
 }) {
   const { t, locale } = useLocale();
+  const phone = useIsMobile();
   const launch = useAgentLaunchDraft({ initialEngine: runtime.engine, initialModel: runtime.model, initialEffort: runtime.effort });
   const readiness = useLaunchReadiness(launch);
   /* The account starts as the engine's active one; when that one is signed
@@ -337,6 +341,12 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
           ) : null}
         </div>
         {moveError ? <p role="alert" data-onboarding-orchestrator-move-error="" className="text-ui text-danger">{t("onboarding.agents.saveFailed", { reason: moveError })}</p> : null}
+        {/* Settings → Roles draws the same row: who answers the forms line 3 names, off until turned on here or there. */}
+        <SettingsDensity.Provider value={phone ? "sheet" : "dialog"}>
+          <div data-onboarding-legatus="" className="rounded-[10px] border border-border [&>*>*]:px-3">
+            <LegatusRow surface="onboarding" />
+          </div>
+        </SettingsDensity.Provider>
       </div>
       <div className="flex flex-col gap-1.5 text-caption leading-[1.5] text-secondary max-[859px]:order-2">
         {noEngine ? null : <p data-onboarding-orchestrator-plan="">{t("onboarding.orchestrator.costNote", { engine: launchEngineLabel(launch.engine), check: checkMinutes })}</p>}
