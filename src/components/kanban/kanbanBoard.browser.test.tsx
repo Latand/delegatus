@@ -47597,6 +47597,28 @@ describe("installer guide: old state, project search, newcomer clarity", () => {
           reading.cheaperAfter = await page.locator("[data-onboarding-cheaper]").count();
           if (reading.cheaperAfter !== 0) failures.push(`${at}: the cheaper choice is still offered after it was taken`);
           await frame("orchestrator-chosen", ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-cost]"]);
+          /* The installation's Legatus switch (docs/design/legatus/build-plan.md, slice 9): off until turned on here,
+             its state first in words, its label on the facts' inset, a whole phone target. */
+          const legatus = page.locator('[data-onboarding-legatus] [role="switch"]');
+          await page.waitForSelector('[data-onboarding-legatus] [data-legatus-enabled="false"]');
+          reading.legatusOff = await text("[data-onboarding-legatus]");
+          if (!String(reading.legatusOff).includes(translate(lang, "settings.legatus.label")) || !String(reading.legatusOff).includes(translate(lang, "settings.legatus.off"))) failures.push(`${at}: Legatus row off reads ${reading.legatusOff}`);
+          const legatusGeometry = await page.evaluate(() => {
+            const fact = document.querySelector('[data-onboarding-orchestrator-change="project"]')!.parentElement!.firstElementChild!.getBoundingClientRect();
+            const label = document.querySelector("[data-onboarding-legatus] [data-settings-line]")!.getBoundingClientRect();
+            const control = document.querySelector('[data-onboarding-legatus] [role="switch"]')!.getBoundingClientRect();
+            return { factX: fact.left, labelX: label.left, switchW: control.width, switchH: control.height };
+          });
+          reading.legatusGeometry = legatusGeometry;
+          if (Math.abs(legatusGeometry.labelX - legatusGeometry.factX) > 0.5) failures.push(`${at}: Legatus label at x ${legatusGeometry.labelX}, the facts at ${legatusGeometry.factX}`);
+          if (width === 390 && (legatusGeometry.switchW < 44 || legatusGeometry.switchH < 44)) failures.push(`${at}: Legatus switch target ${legatusGeometry.switchW}x${legatusGeometry.switchH} under 44px`);
+          await frame("orchestrator-legatus-off", ["[data-onboarding-legatus]"]);
+          await legatus.click();
+          await page.waitForSelector('[data-onboarding-legatus] [data-legatus-enabled="true"]');
+          reading.legatusOn = await text("[data-onboarding-legatus]");
+          if (!String(reading.legatusOn).includes(translate(lang, "settings.legatus.on"))) failures.push(`${at}: Legatus row on reads ${reading.legatusOn}`);
+          if (await legatus.getAttribute("aria-checked") !== "true") failures.push(`${at}: Legatus switch did not turn on`);
+          await frame("orchestrator-legatus-on", ["[data-onboarding-legatus]"]);
           if (pageErrors.length) failures.push(`${at}: page errors ${pageErrors.join(" | ")}`);
           readings.push(reading);
         } catch (error) {

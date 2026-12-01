@@ -1505,6 +1505,33 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
       await page.locator("[data-header-menu-workers] input").waitFor();
       await frame(page, "[data-header-menu-workers]", `${name}-settings-row`);
       await frame(page, phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]", `${name}-settings`);
+      if (scene === "machine") {
+        /* The installation's Legatus switch under the worker limit (docs/design/legatus/build-plan.md, slice 9):
+           off until turned on, its state first in words, its label on the sibling rows' inset, a whole phone target. */
+        step = "Legatus switch";
+        const row = page.locator('[data-legatus-setting="settings"]');
+        await row.locator('[role="switch"]:not([disabled])').waitFor();
+        const legatus = async (state: "off" | "on") => {
+          const reading = await row.evaluate((element) => {
+            const label = element.querySelector("[data-settings-line]")!.getBoundingClientRect();
+            const sibling = document.querySelector("[data-worker-limit-title]")!.getBoundingClientRect();
+            const control = element.querySelector('[role="switch"]')!.getBoundingClientRect();
+            return { labelX: label.left, siblingX: sibling.left, switchW: control.width, switchH: control.height,
+              checked: element.querySelector('[role="switch"]')!.getAttribute("aria-checked"), text: element.textContent ?? "" };
+          });
+          readings.push({ name: `${name}-legatus-${state}`, ...reading });
+          if (reading.checked !== String(state === "on")) failures.push(`${name}: Legatus switch reads ${reading.checked}, wanted ${state}`);
+          if (!reading.text.startsWith(translate(lang, "settings.legatus.label") + translate(lang, state === "on" ? "settings.legatus.on" : "settings.legatus.off"))) failures.push(`${name}: Legatus row reads ${reading.text}`);
+          if (Math.abs(reading.labelX - reading.siblingX) > .5) failures.push(`${name}: Legatus label x ${reading.labelX}, sibling ${reading.siblingX}`);
+          if (phone && (reading.switchW < 44 || reading.switchH < 44)) failures.push(`${name}: Legatus switch target ${reading.switchW}x${reading.switchH}`);
+          await frame(page, '[data-legatus-setting="settings"]', `${name}-legatus-${state}`);
+        };
+        await legatus("off");
+        await row.locator('[role="switch"]').click();
+        await page.locator('[data-legatus-setting="settings"][data-legatus-enabled="true"] [role="switch"]:not([disabled])').waitFor();
+        await legatus("on");
+        await frame(page, phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]", `${name}-settings-legatus-on`);
+      }
       if (!phone && scene === "machine") {
         await page.keyboard.press("Escape");
         await page.locator("[data-rail-overview]").click();

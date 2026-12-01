@@ -4392,6 +4392,8 @@ const pickerAccounts = SIDEBAR_WEEKLY ? {
 const HEADER_MENU = new URLSearchParams(location.search).has("header");
 const WORKER_SCENE = new URLSearchParams(location.search).get("workers");
 let workerMachine = WORKER_SCENE ? 8 : 3;
+/* The installation's Legatus switch (docs/design/legatus/build-plan.md, slice 9): off until the page writes it. */
+let legatusSetting: { enabled: boolean; changedAt: string; changedBy: { kind: "operator" } } | null = null;
 let workerProject: number | null = WORKER_SCENE === "own" || WORKER_SCENE === "over" ? 10 : null;
 const workerRunning = WORKER_SCENE === "over" ? 11 : WORKER_SCENE ? 7 : 0;
 const workerSource = () => workerProject === null ? "machine" : "project";
@@ -4725,8 +4727,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if ((PIPELINE_INIT || SCENARIO === "retired-review") && url.pathname === "/api/pipelines/preflight") return PIPELINE_INIT === "refused"
     ? new Response(JSON.stringify({ error: "initialization refused for the Delegatus state directory", code: "initialization_refused", path: "/project" }), { status: 403 })
     : json({ ok: true, repoDir: "/project", gitCommonDir: "/project/.git", worktreeParent: "/" });
-  if (WORKER_SCENE && url.pathname === "/api/operator/settings") {
-    return json({ ok: true, locale: { value: new URLSearchParams(location.search).get("lang") ?? "en", source: "chosen", changedAt: iso(0) }, timeZone: null });
+  if ((WORKER_SCENE || INSTALLER_GUIDE) && url.pathname === "/api/operator/settings") {
+    if (method === "PUT") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { legatusEnabled?: unknown };
+      if (typeof body.legatusEnabled === "boolean") legatusSetting = { enabled: body.legatusEnabled, changedAt: iso(0), changedBy: { kind: "operator" } };
+    }
+    return json({ ok: true, locale: { value: new URLSearchParams(location.search).get("lang") ?? "en", source: "chosen", changedAt: iso(0) }, timeZone: null, legatus: legatusSetting });
   }
   if (url.pathname === "/api/operator/worker-limit") {
     let project = url.searchParams.get("project");
