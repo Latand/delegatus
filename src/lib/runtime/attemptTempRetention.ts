@@ -6,8 +6,8 @@ import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { withFileTransactionAsync, FileTransactionBusyError } from "@/lib/state/fileTransaction";
-import { attemptTempJournalPath, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, UNINSPECTABLE_DAEMONS, type ProcessScan } from "@/lib/tempSweep";
-import { allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, blockedSubtrees, inspectAttemptTree,
+import { attemptTempJournalPath, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
+import { allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
   privilegedCleanupUnavailable, snapshotAttemptProtection, closedAttemptProtection, removeAttemptTree, RepositoryLinkInventory, repositoryReferencesAttemptTemp, ledgerLinkedEvidence,
   type BlockedSubtree, type RetainedCheckoutReads, type AttemptNamespaceProtection, type AttemptProtection } from "./attemptTempFilesystem";
 import { AttemptTempBudgetDeferred, attemptTempDeferralCode, attemptTempFailureDetail } from "./attemptTempDiagnostics";
@@ -1270,8 +1270,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       const mutationDirectories = (directory: string) => [...rootWatches(directory), ...authorityWatches(),
         ...(dispatchEvidence?.mutationDirectories ?? []), ...inventory.mutationDirectories()];
       const processScanKnown = (snapshot: ProcessScan) => {
-        if (!snapshot.unverified && !snapshot.processes.some(proc =>
-          proc.uninspectable !== undefined && !UNINSPECTABLE_DAEMONS.has(proc.uninspectable))) return true;
+        if (attemptProcessScanComplete(snapshot)) return true;
         disposition = "held";
         reason = "process scan could not establish whether the root has a holder";
         reasonCode = "process_scan_unverified";

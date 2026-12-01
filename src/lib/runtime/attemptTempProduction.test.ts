@@ -1429,7 +1429,7 @@ test.skipIf(process.platform !== "linux").each(["missing scan", "unreadable proc
     const scan = (): ProcessScan => {
       if (failure === "missing scan") return { ...emptyScan(), unverified: true };
       if (!atDispatch) return emptyScan();
-      return { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, paths: [], uninspectable: "fixture-worker" }] };
+      return { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, paths: [], uninspectable: "ssh-agent" }] };
     };
     const held = await runAttemptTempSweep({ ...workPorts, scan, references }, workMode);
     expect(held).toMatchObject({ checked: 1, removed: 0, removedBytes: 0,

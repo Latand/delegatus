@@ -68,6 +68,9 @@ const allocated = (directory: string): number => {
   return stat.blocks * 512 + (stat.isDirectory() ? fs.readdirSync(directory).reduce((sum, name) => sum + allocated(path.join(directory, name)), 0) : 0);
 };
 const empty: ProcessScan = { ownNamespace: null, processes: [] };
+const unreadableHolder: ProcessScan = { ownNamespace: null, processes: [
+  { pid: 41, namespace: null, stamped: false, paths: [], uninspectable: "ssh-agent" },
+] };
 const holder = (paths: string[], references: string[] = []): ScannedProcess => ({ pid: process.pid, namespace: "fixture", stamped: false, paths, references });
 /** Real reference observer and admission; fixed container, lane and custody observations. */
 const ports = (over: Partial<UnregisteredScratchPorts> = {}): UnregisteredScratchPorts => ({
@@ -112,6 +115,24 @@ test("an expired unregistered root with no live reference is deleted and journal
   expect(rows[1]!.bytes).not.toBe(4096); expect(rows[1]!.bytes as number).toBeLessThan(sparseSupported ? 40 * MIB : Infinity);
   expect(JSON.stringify(journalRows())).not.toContain(w.root);
   expect(report.totals).toEqual({ removedRoots: 1, removedBytes: expected });
+});
+
+test.each(["admission", "dispatch"] as const)("an incomplete process scan at %s retains an expired unregistered root until a clear pass", async boundary => {
+  const w = world();
+  const directory = make(w, "llv-stage-REFUSE");
+  const payload = path.join(directory, "cache", "data"), before = fs.readFileSync(payload);
+  const bytes = allocated(directory);
+  let snapshot = boundary === "admission" ? unreadableHolder : empty;
+  let referenceChecks = 0;
+  const held = await runUnregisteredScratchPass(w.store, ports({ scan: () => snapshot,
+    references: async () => { referenceChecks++; snapshot = unreadableHolder; return true; } }));
+  expect(referenceChecks).toBe(boundary === "admission" ? 0 : 1);
+  expect(held).toMatchObject({ examined: 1, removed: 0, removedBytes: 0, kept: { process_scan_unverified: 1 } });
+  expect(fs.readFileSync(payload)).toEqual(before);
+  expect(journalRows().map(row => row.phase)).toEqual(["skipped"]);
+  const clear = await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 11 * MINUTE }));
+  expect(clear).toMatchObject({ examined: 1, removed: 1, removedBytes: bytes });
+  expect(fs.existsSync(directory)).toBeFalse();
 });
 
 test("a live process whose cwd, open file or command line is inside a root keeps it; the wait survives a restart", async () => {
@@ -629,16 +650,19 @@ test("a crash mid-delete leaves a tombstone and the next pass finishes it, journ
   expect(fs.existsSync(path.join(w.scratch, left[0]!, "cache", "data"))).toBeTrue();
   // The crashed pass journaled its intent and never an outcome.
   expect(journalRows().map(row => row.phase)).toEqual(["intent"]);
-  const next = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + MINUTE })))!;
+  const payload = path.join(w.scratch, left[0]!, "cache", "data"), before = fs.readFileSync(payload);
+  const held = await runUnregisteredScratchPass(w.store, ports({ scan: () => unreadableHolder, now: () => NOW + MINUTE }));
+  expect(held).toMatchObject({ finishedInterrupted: 0, removedBytes: 0, kept: { process_scan_unverified: 1 } });
+  expect(fs.readFileSync(payload)).toEqual(before);
+  const next = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 12 * MINUTE })))!;
   expect(next).toMatchObject({ finishedInterrupted: 1, errors: 0 });
   expect(next.totals.removedRoots).toBe(1);
   expect(names(w)).toEqual([]);
   const rows = journalRows();
-  expect(rows.map(row => row.phase)).toEqual(["intent", "intent", "removed"]);
-  expect(rows[2]).toMatchObject({ reason: "interrupted-removal-finished", class: "attempt-temp" });
-  expect(rows[2]!.identity).toBe(rows[0]!.identity);
+  expect(rows.map(row => row.phase)).toEqual(["intent", "skipped", "intent", "removed"]);
+  expect(rows[3]).toMatchObject({ reason: "interrupted-removal-finished", class: "attempt-temp", identity: rows[0]!.identity });
   // Idempotent: a further pass finds nothing to do.
-  const again = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 2 * MINUTE })))!;
+  const again = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 13 * MINUTE })))!;
   expect(again).toMatchObject({ found: 0, finishedInterrupted: 0, removed: 0 });
   // A claim tombstone this pass never recorded is the attempt ledger's, and is left alone. One it recorded
   // that is not the inode its name says is kept, never deleted.
@@ -646,7 +670,7 @@ test("a crash mid-delete leaves a tombstone and the next pass finishes it, journ
   fs.mkdirSync(path.join(w.scratch, `${UNREGISTERED_CLAIM_PREFIX}-3-4-${uuid}`));
   fs.mkdirSync(path.join(w.scratch, `${UNREGISTERED_CLAIM_PREFIX}-1-2-${uuid}`));
   remembered(w, ledger => ledger.beginRemoval("1:2", "llv-stage-GONE01", NOW));
-  const forged = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 3 * MINUTE })))!;
+  const forged = (await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 14 * MINUTE })))!;
   expect(forged.finishedInterrupted).toBe(0);
   expect(forged.kept.path_not_admitted).toBe(1);
   expect(names(w)).toHaveLength(2);
@@ -667,6 +691,26 @@ test("a failed outcome write while finishing a tombstone neither stops the pass 
   expect(next.totals.removedRoots).toBe(2);
   expect(names(w)).toEqual([]);
   expect(fs.existsSync(later)).toBeFalse();
+});
+
+test("an unknown holder during a permission retry keeps the claimed tree until a clear pass", async () => {
+  const w = world(), directory = make(w, "llv-stage-REPAIR");
+  const before = fs.readFileSync(path.join(directory, "cache", "data"));
+  let snapshot = empty;
+  const held = await runUnregisteredScratchPass(w.store, ports({ scan: () => snapshot,
+    remove: (target, started, _run, identity, cpu) => removeTreeWithinAttemptBudget(target, started,
+      (async () => {
+        snapshot = { ...empty, unverified: true };
+        throw Object.assign(new Error("permission denied"), { stderr: "DELEGATUS_RM_CODE:EACCES" });
+      }) as never, identity, cpu) }));
+  expect(held).toMatchObject({ removed: 0, removedBytes: 0, kept: { process_scan_unverified: 1 } });
+  const leftovers = names(w);
+  expect(leftovers).toHaveLength(1);
+  expect(leftovers[0]).toStartWith(UNREGISTERED_CLAIM_PREFIX);
+  expect(fs.readFileSync(path.join(w.scratch, leftovers[0]!, "cache", "data"))).toEqual(before);
+  const clear = await runUnregisteredScratchPass(w.store, ports({ now: () => NOW + 11 * MINUTE }));
+  expect(clear).toMatchObject({ finishedInterrupted: 1, errors: 0 });
+  expect(names(w)).toEqual([]);
 });
 
 test("a tree this user cannot remove is kept and counted, and finished when the block lifts", async () => {

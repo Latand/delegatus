@@ -11,7 +11,7 @@ import { stateDatabaseBusy } from "@/lib/state/lockWait";
 import { mountPointsUnder, type ProcessScan } from "@/lib/tempSweep";
 import { attemptTempRemaining, checkAttemptTempDeadline, sweepMonotonicNow, withAttemptTempDeadline, ATTEMPT_TEMP_REPLY_MARGIN_MS } from "./attemptTempDeadline";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
-import { attemptProcessReferencesClear, attemptReferencesClear, attemptTreeHold, containerMountHold, ledgerLinkedEvidence, measureAttemptAllocation,
+import { attemptProcessReferencesClear, attemptProcessScanComplete, attemptReferencesClear, attemptTreeHold, containerMountHold, ledgerLinkedEvidence, measureAttemptAllocation,
   readContainerMounts, RepositoryLinkInventory, warmCheckoutInventory, type ContainerMount, type RetainedCheckoutReads } from "./attemptTempFilesystem";
 import { removeTreeWithinAttemptBudget } from "./attemptTempRemoval";
 import { attemptTempRootWindow, type AttemptTempStore } from "./attemptTempRetention";
@@ -87,7 +87,7 @@ const MINUTE = 60_000, HOUR = 3_600_000;
 /** How long a kept root waits before the next look. Without a wait, the oldest
  * roots that cannot be removed would fill every pass. */
 function retryAfter(code: string): number {
-  if (code === "live_reference" || code.startsWith("reference_") || code === "checkout_unreadable") return 10 * MINUTE;
+  if (code === "live_reference" || code === "process_scan_unverified" || code.startsWith("reference_") || code === "checkout_unreadable") return 10 * MINUTE;
   if (code === "keep_marker" || code.startsWith("tree_") || code === "unreadable_subtree" || code === "unremovable_permissions") return 6 * HOUR;
   return HOUR;
 }
@@ -95,6 +95,7 @@ function retryAfter(code: string): number {
 function describeHold(code: string): string {
   return ({
     live_reference: "a live process references the root (cwd, open file, command line, environment or socket)",
+    process_scan_unverified: "the process scan could not establish whether the root has a holder",
     keep_marker: "a .delegatus-keep marker protects the root", open_lane: "an open lane or live conversation works inside it",
     attributable_owner: "recorded custody names the owner; the attempt ledger decides", recorded_check_hold: "recorded-check custody holds the root",
     linked_evidence: "a report picture links into the root", evidence_unreadable: "the report picture index could not be read",
@@ -347,13 +348,17 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
         catch { /* A kept root changes nothing on disk; its row in the ledger still reports it. */ }
     };
 
-    // The process scan reads every process once. Roots share one for the proof
-    // and the scan before a removal is renewed when it is older than a second,
-    // so a pass costs a scan per removal window, not two per root.
+    // Share scans during examination. Refresh after awaited proofs, before
+    // removal, so a holder that appeared during the proof is observed.
     let scanned: { at: number; scan: ProcessScan } | null = null;
-    const scanWithin = (maxAgeMs: number) => {
-      if (!scanned || monotonic() - scanned.at > maxAgeMs) scanned = { at: monotonic(), scan: ports.scan([scratch]) };
+    const refreshScan = () => {
+      scanned = { at: monotonic(), scan: ports.scan([scratch]) };
       return scanned.scan;
+    };
+    const examinationScan = () => scanned && monotonic() - scanned.at <= 10_000 ? scanned.scan : refreshScan();
+    const processHold = (original: string, current: string, scan: ProcessScan) => {
+      if (!attemptProcessScanComplete(scan)) return "process_scan_unverified";
+      return attemptProcessReferencesClear(original, current, scan) ? null : "live_reference";
     };
     // The container inventory is read once per pass and judged by the rule the
     // ledger sweep uses: a container that mounts a root or a subtree of it, or an
@@ -385,6 +390,11 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
           // The tombstone holds the tree now: grant the owner write access in it and delete again.
           current = claimed;
           await repairOwnerWriteAccess(claimed);
+          const hold = processHold(entry.directory, claimed, refreshScan());
+          if (hold) {
+            keep({ ...entry, name: path.basename(claimed), directory: claimed }, hold, describeHold(hold), bytes);
+            return false;
+          }
           await attempt(claimed);
         }
         ledger.endRemoval(identity);
@@ -421,10 +431,11 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
         || process.getuid && stat.uid !== process.getuid() || stat.dev !== parent.dev) {
         keep(entry, "path_not_admitted", "the tombstone is not the directory its name records", 0); continue;
       }
-      if (!attemptProcessReferencesClear(entry.directory, entry.directory, scanWithin(1_000))) { keep(entry, "live_reference", describeHold("live_reference"), 0); continue; }
       if (mountPointsUnder(entry.directory).length) { keep(entry, "mount_boundary", describeHold("mount_boundary"), 0); continue; }
       let bytes = 0;
       try { bytes = (await measureAttemptAllocation(entry.directory, { budgetMs: Math.min(remainingMs(), limits.rootMs) })).bytes; } catch { bytes = 0; }
+      const hold = processHold(entry.directory, entry.directory, refreshScan());
+      if (hold) { keep(entry, hold, describeHold(hold), bytes); continue; }
       const ageMs = Math.max(0, started - stat.ctimeMs);
       ledger.beginRemoval(`${stat.dev}:${stat.ino}`, entry.name, started);
       try { journal("intent", entry.directory, bytes, "tombstone of an interrupted removal; identity matches its name", { reason: "interrupted-removal-finished", ageMs, kind: "scratch", scope: "unregistered", trigger: report.trigger, identity: `${stat.dev}:${stat.ino}` }); }
@@ -460,9 +471,9 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       const dropWalk = () => { if (!dry) ledger.clearWalk(entry.name); };
       let cursor = ledger.walk(entry.name);
       if (cursor && (cursor.identity !== identity || started - cursor.startedAt > WALK_SPAN_MS || started < cursor.startedAt)) { dropWalk(); cursor = null; }
-      if (cursor && !attemptProcessReferencesClear(directory, directory, scanWithin(10_000))) {
-        dropWalk();
-        return miss("live_reference", cursor.bytes);
+      if (cursor) {
+        const holdCode = processHold(directory, directory, examinationScan());
+        if (holdCode) { dropWalk(); return miss(holdCode, cursor.bytes); }
       }
       const walkOnce = (from: WalkCursor | null) => withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS,
         () => walkTree(directory, stat, cutoff, monotonic() + window, monotonic, started, from, ports.walkEntryLimit));
@@ -489,7 +500,8 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       if (mountPointsUnder(directory).length) return miss("mount_boundary", walk.bytes);
       try { if (ledgerLinkedEvidence(directory).length) return miss("linked_evidence", walk.bytes); }
       catch (error) { return miss("evidence_unreadable", walk.bytes, `${describeHold("evidence_unreadable")}: ${attemptTempFailureDetail(error)}`); }
-      const scan = scanWithin(10_000);
+      const scan = examinationScan();
+      if (!attemptProcessScanComplete(scan)) return miss("process_scan_unverified", walk.bytes);
       let clear: boolean;
       try {
         if (!ports.references) {
@@ -540,9 +552,11 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       // the same admission, and a fresh process scan.
       const recheck = fs.lstatSync(entry.directory, { throwIfNoEntry: false });
       if (!recheck?.isDirectory() || recheck.isSymbolicLink() || `${recheck.dev}:${recheck.ino}` !== verdict.identity || !admitted(entry.directory)
-        || fs.existsSync(path.join(entry.directory, ".delegatus-keep")) || !attemptProcessReferencesClear(entry.directory, entry.directory, scanWithin(1_000))) {
+        || fs.existsSync(path.join(entry.directory, ".delegatus-keep"))) {
         keep(entry, "changed_before_removal", describeHold("changed_before_removal"), verdict.bytes); continue;
       }
+      const holdCode = processHold(entry.directory, entry.directory, refreshScan());
+      if (holdCode) { keep(entry, holdCode, describeHold(holdCode), verdict.bytes); continue; }
       ledger.beginRemoval(verdict.identity, entry.name, started);
       const proof = `unregistered root: real path equals its path under the scratch root, no tree entry modified since ${new Date(verdict.newestMs).toISOString()} (24 h or more), no live process reference, no evidence, keep, Git or mount hold`;
       try { journal("intent", entry.directory, verdict.bytes, proof, { reason: "expired-24h-unreferenced", ageMs: verdict.ageMs, kind: "scratch", scope: "unregistered", trigger: report.trigger, identity: verdict.identity }); }
