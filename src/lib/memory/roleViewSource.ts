@@ -358,7 +358,7 @@ function decisionAncestrySql(root: "?" | "archived.row_key") {
   SELECT ${root}
   UNION
   SELECT child.row_key FROM ancestry
-    JOIN state_rows parent ON parent.collection='role_memory' AND parent.row_key=ancestry.key
+    CROSS JOIN state_rows parent ON parent.collection='role_memory' AND parent.row_key=ancestry.key
     CROSS JOIN json_each(parent.value_json, '$.mergedFrom') edge
     CROSS JOIN state_rows child ON child.collection='role_memory' AND child.row_key='r:' || edge.value
   WHERE json_extract(child.value_json, '$.state')='merged'
@@ -379,7 +379,7 @@ export function recoverDecisionAncestry(rule: RoleMemoryRule): RoleMemoryRule {
   const decisions = reader("__llvCurationVersionReader").query<{ id: string }, [string, string, string]>(`
     ${decisionAncestrySql("?")}
     , sources AS (
-      SELECT src.value_json FROM ancestry JOIN state_rows src ON src.collection='role_memory' AND src.row_key=ancestry.key
+      SELECT src.value_json FROM ancestry CROSS JOIN state_rows src ON src.collection='role_memory' AND src.row_key=ancestry.key
       WHERE src.row_key <> ?
     )
     SELECT json_extract(src.value_json, '$.id') AS id FROM sources src WHERE ${acceptedSourceSql}
@@ -391,7 +391,8 @@ export function recoverDecisionAncestry(rule: RoleMemoryRule): RoleMemoryRule {
   return { ...rule, decisionAncestrySize: edges, ...(ids.size ? { acceptedDecisionIds: [...ids] } : {}) };
 }
 
-/** Follow committed forward edges by primary key. UNION terminates a cycle.
+/** Drive each keyed lookup from the recursive row. SQLite may otherwise put
+ * the entire collection on the outside of both joins. UNION terminates cycles.
  * Only the terminal identity crosses into the editorial transaction. */
 export function persistedMergeEndpoint(id: string): string | undefined {
   if (!roleMemoryCollection()) return;
@@ -400,11 +401,11 @@ export function persistedMergeEndpoint(id: string): string | undefined {
       SELECT ?
       UNION
       SELECT 'r:' || json_extract(r.value_json, '$.mergedInto')
-      FROM chain JOIN state_rows r ON r.collection='role_memory' AND r.row_key=chain.key
+      FROM chain CROSS JOIN state_rows r ON r.collection='role_memory' AND r.row_key=chain.key
       WHERE json_extract(r.value_json, '$.state')='merged' AND json_extract(r.value_json, '$.versionOf') IS NULL
     )
     SELECT json_extract(r.value_json, '$.id') AS id
-    FROM chain JOIN state_rows r ON r.collection='role_memory' AND r.row_key=chain.key
+    FROM chain CROSS JOIN state_rows r ON r.collection='role_memory' AND r.row_key=chain.key
     WHERE json_extract(r.value_json, '$.state') IN ('active','archived') AND json_extract(r.value_json, '$.versionOf') IS NULL
     LIMIT 1
   `).get(`r:${id}`)?.id;
@@ -424,7 +425,7 @@ export function budgetArchiveCandidates(limit?: number, decisionsOnly = false): 
         OR (json_extract(value_json, '$.reason') IN ('budget', 'task-specific')
           AND (json_extract(value_json, '$.keptByOperatorAt') IS NOT NULL OR EXISTS (
               ${decisionAncestrySql("archived.row_key")}
-              SELECT 1 FROM ancestry JOIN state_rows src ON src.collection='role_memory' AND src.row_key=ancestry.key
+              SELECT 1 FROM ancestry CROSS JOIN state_rows src ON src.collection='role_memory' AND src.row_key=ancestry.key
               WHERE ${acceptedSourceSql} OR json_array_length(src.value_json, '$.acceptedDecisionIds') > 0
           ))))
     ORDER BY row_key LIMIT ?

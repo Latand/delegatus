@@ -2233,8 +2233,9 @@ test("a known replacement with 4097 forward edges can be ordered and merged afte
     import { applyCuration } from ${JSON.stringify(path.join(import.meta.dir, "apply.ts"))};
     import { patchPass, readPassAuthority } from ${JSON.stringify(path.join(import.meta.dir, "store.ts"))};
     const p = readPassAuthority(${JSON.stringify(p.id)});
-    applyCuration(p, ${JSON.stringify(orderOnly)}, ${JSON.stringify(at(20))});
-    applyCuration(p, ${JSON.stringify(merge)}, ${JSON.stringify(at(30))});
+    const ordered = applyCuration(p, ${JSON.stringify(orderOnly)}, ${JSON.stringify(at(20))});
+    const merged = applyCuration(p, ${JSON.stringify(merge)}, ${JSON.stringify(at(30))});
+    if (ordered.counts.calls !== 1 || merged.counts.merged !== 1) throw Error("incomplete forward-chain edit");
     console.log(patchPass(p.id, { state: "succeeded", endedAt: ${JSON.stringify(at(40))} }).state);
   `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
