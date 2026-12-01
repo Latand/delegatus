@@ -185,6 +185,7 @@ test.each(["drained", "pending", "late", "unreadable", "successor", "running", "
         hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null, writerClaim: "owner:1",
         capabilities: { steer: true, nativeQueue: true, structuredAttention: true } } });
       publish();
+      journal.append({ scope: { type: "session", id: CONVERSATION }, kind: "delta", payload: { turnId: "closed", text: "late tail" } });
       const openTurn = () => journal.append({ scope: { type: "session", id: CONVERSATION }, kind: "turn-started", payload: { turnId: "new-turn" } });
       if (scenario === "running") openTurn();
       const add = () => journal.executeOperation({ kind: "native-queue", conversationId: CONVERSATION,

@@ -1,6 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { idleFenceRevision, runtimeIdleKillMatches, type RuntimeIdleKillFence, type RuntimeOperationCommand, type RuntimeSession } from "./contracts";
 
+/** Present the effective idle witness for a row read directly from the journal. */
+export function journalIdleWitness(session: RuntimeSession): Pick<RuntimeSession, "semanticIdleFence" | "idleWitness" | "idleWitnessHead"> {
+  return session.idleSubject ? { semanticIdleFence: true, idleWitnessHead: session.revision,
+    idleWitness: session.idleWitnessHead === session.revision ? session.idleWitness : session.revision } : {};
+}
+
 export function journalSession(db: Database, conversationId: string): RuntimeSession | null {
   const row = db.query<{ state_json: string }, [string]>("SELECT state_json FROM entities WHERE kind = 'session' AND id = ?").get(conversationId);
   return row ? JSON.parse(row.state_json) as RuntimeSession : null;

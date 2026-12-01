@@ -1074,6 +1074,7 @@ test.each(["capture", "grace", "republication"] as const)("resource idle stop re
     transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000 });
   try {
     publish();
+    journal.append({ scope, kind: "delta", payload: { turnId: "closed", text: "late tail" } });
     expect(authorize()).toBeNull();
     let alive = true;
     const signals: string[] = [];

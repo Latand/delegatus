@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { SessionKey } from "@/lib/agent/sessionKey";
 import type { Database } from "bun:sqlite";
 
-import { journalSession, idleContinuationCurrent, retirementBlocked } from "./journalIdleEvidence";
+import { journalIdleWitness, journalSession, idleContinuationCurrent, retirementBlocked } from "./journalIdleEvidence";
 import { statePath } from "@/lib/configDir";
 
 import { runtimeIdleFence, runtimeIdleKillMatches, type RuntimeIdleKillFence } from "./contracts";
@@ -65,7 +65,7 @@ export function readIdleJournalSession(conversationId: string, continuationId?: 
     return db.transaction(() => {
       const session = journalSession(db, conversationId);
       if (!session?.sessionKey || session.conversationId !== conversationId) return null;
-      return { ...session, retirementBlocked: retirementBlocked(db, conversationId),
+      return { ...session, ...journalIdleWitness(session), retirementBlocked: retirementBlocked(db, conversationId),
         idleContinuationCurrent: continuationId !== undefined && idleContinuationCurrent(db, session, continuationId) };
     })();
   } catch { return null; }
@@ -81,7 +81,7 @@ export function journalHostWorkReader() {
     if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId) return null;
     if (!Array.isArray(session.nativeTurnClaims)) return null;
     const released = session.writerClaim === null;
-    const fence = fences.get(conversationId) ?? runtimeIdleFence({ ...session, semanticIdleFence: true },
+    const fence = fences.get(conversationId) ?? runtimeIdleFence(session,
       session.writerClaim ?? "released-session", released);
     if (session.pendingReconfigure || session.nativeTurnClaims.some(claim =>
       claim.sessionKey.engine === key.engine && claim.sessionKey.sessionId === key.sessionId)

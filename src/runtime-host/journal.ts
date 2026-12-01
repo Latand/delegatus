@@ -6,7 +6,7 @@ import { RuntimeDataCorruptionError } from "@/lib/runtime/dataCorruption";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { performanceSpans } from "@/lib/performanceSpans";
-import { retirementBlocked, retirementInProgress, idleContinuationStopped, idleContinuationCurrent } from "@/lib/runtime/journalIdleEvidence";
+import { journalIdleWitness, retirementBlocked, retirementInProgress, idleContinuationStopped, idleContinuationCurrent } from "@/lib/runtime/journalIdleEvidence";
 import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
 import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIELDS, type RuntimeSnapshotMetadata } from "@/lib/runtime/snapshotReads";
 import { measureBlocking } from "@/lib/blockingWaits";
@@ -1719,11 +1719,7 @@ export class RuntimeJournal {
 
   private presentKeyedSession(session: RuntimeSession, operationId?: string): RuntimeSession {
     const presented = this.presentSession(session);
-    if (session.idleSubject) {
-      presented.semanticIdleFence = true;
-      presented.idleWitness = session.idleWitnessHead === session.revision ? session.idleWitness : session.revision;
-      presented.idleWitnessHead = session.revision;
-    }
+    Object.assign(presented, journalIdleWitness(session));
     if (operationId !== undefined) {
       presented.idleContinuationCurrent = idleContinuationCurrent(this.db, session, operationId);
     }
