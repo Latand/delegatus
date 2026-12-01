@@ -19,7 +19,7 @@ import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from 
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
 import { curationRevision, curationView, machinePassAuthority, passIsLive } from "./curation/store";
-import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, versionBeforeCuratorUndo } from "./roleViewSource";
+import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, revertedCuratorRewrites } from "./roleViewSource";
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeRole } from "./roleScopes";
 import type { ProfileRulesView } from "./profile";
 import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
@@ -333,25 +333,56 @@ export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: Rol
   while (end > 0) {
     const revision = saved.revisedBy;
     if (revision?.by !== "curator" && !(revision?.by === "operator" && !revision.revertedTo)) break;
-    const prior = tx.get(`r:${versions[end - 1]}`);
-    if (prior?.kind !== "rule" || prior.versionOf !== id) break;
+    const prior = readVersion(end - 1);
+    if (!prior) break;
     const scope = tx.get(`s:${canonicalScope(prior.scope)}`);
-    if (scope?.kind !== "scope") break;
-    if ((prior.rule !== saved.rule || prior.why !== saved.why) && hasCuratorRewrite(scope, id, prior.id, prior.changedAt)) {
+    if (scope?.kind === "scope" && (prior.rule !== saved.rule || prior.why !== saved.why)
+      && hasCuratorRewrite(scope, id, prior.id, prior.changedAt)) {
       return { ...row, wordingRevision: { by: "curator", at: prior.changedAt } };
     }
-    // A metadata-only first call overwrote the undo's version pointer. Follow
-    // the receipt back to the saved wording and its own chain of provenance.
-    const restored = versionBeforeCuratorUndo(scope, id, prior.changedAt, versions, end);
-    if (restored === undefined) break;
-    const target = tx.get(`r:${versions[restored]}`);
-    if (target?.kind !== "rule" || target.versionOf !== id || target.rule !== saved.rule || target.why !== saved.why) break;
+    const restored = beforeUndo(end - 1, prior.changedAt);
+    if (!restored) break;
+    const { target, index } = restored;
+    if (target.rule !== saved.rule || target.why !== saved.why) break;
     const wording = target.wordingRevision ?? (target.revisedBy?.by === "agent" ? target.revisedBy : undefined);
     if (wording) return { ...row, wordingRevision: wording };
     saved = target;
-    end = restored;
+    end = index;
   }
   return row;
+
+  function readVersion(index: number) {
+    const version = tx.get(`r:${versions[index]}`);
+    return version?.kind === "rule" && version.versionOf === id ? version : null;
+  }
+  // Undo appends one displaced version per forward edit, all at the undo time.
+  // Match that many forward receipts from the same reverted pass. Each edit's
+  // saved version identifies its receipt scope even when the rule moved again.
+  function beforeUndo(last: number, at: string) {
+    const receipts = new Map<string, Map<string, string>>();
+    let displaced = 1;
+    let pass: string | undefined;
+    for (let index = last - 1; index >= 0; index--) {
+      const target = readVersion(index);
+      if (!target) return;
+      const scope = canonicalScope(target.scope);
+      let edits = receipts.get(scope);
+      if (!edits) {
+        const row = tx.get(`s:${scope}`);
+        if (row?.kind !== "scope") return;
+        edits = revertedCuratorRewrites(row, id, at);
+        receipts.set(scope, edits);
+      }
+      const editedBy = edits.get(target.id);
+      if (!pass && !editedBy && target.changedAt === at) {
+        displaced++;
+        continue;
+      }
+      if (!editedBy || (pass && pass !== editedBy)) return;
+      pass = editedBy;
+      if (--displaced === 0) return { target, index };
+    }
+  }
 }
 
 export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text: Pick<RoleMemoryRule, "rule" | "why" | "hints" | "wordingRevision" | "revisedBy">, revisedBy: RuleRevision): { updated: RoleMemoryRule; version: string } {

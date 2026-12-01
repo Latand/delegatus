@@ -105,20 +105,13 @@ export function hasCuratorRewrite(scope: RoleMemoryScopeRow, id: string, version
   `).get(...historyRange(scope.historyRows), at, id, version);
 }
 
-/** A pass saves one version per wording edit, then undo appends one
- * displaced version per edit in reverse order. Match the forward versions
- * to the reverted receipts, including when two undos share a timestamp. */
-export function versionBeforeCuratorUndo(scope: RoleMemoryScopeRow, id: string, at: string, versions: readonly string[], end: number): number | undefined {
-  if (end < 2) return undefined;
-  const passes = new Map<string, Set<string>>();
-  function record(pass: string, version: string) {
-    const saved = passes.get(pass) ?? new Set<string>();
-    saved.add(version);
-    passes.set(pass, saved);
-  }
+/** Each forward edit saved its receipt in the source scope, even when it moved
+ * the rule. Index one scope's reverted edits for the version-chain walk. */
+export function revertedCuratorRewrites(scope: RoleMemoryScopeRow, id: string, at: string): Map<string, string> {
+  const passes = new Map<string, string>();
   for (const entry of scope.history) {
     if (entry.by !== "curator" || !entry.pass || entry.revertedAt !== at || entry.undoSkipped?.includes(id)) continue;
-    for (const edit of entry.rewritten ?? []) if (edit.id === id) record(entry.pass, edit.version);
+    for (const edit of entry.rewritten ?? []) if (edit.id === id) passes.set(edit.version, entry.pass);
   }
   if (scope.historyRows) {
     const rows = reader("__llvCurationVersionReader").query<{ pass: string; version: string }, [string, string, string, string, string]>(`
@@ -129,12 +122,9 @@ export function versionBeforeCuratorUndo(scope: RoleMemoryScopeRow, id: string, 
         AND json_extract(h.value_json, '$.entry.revertedAt')=? AND json_extract(edit.value, '$.id')=?
         AND NOT EXISTS (SELECT 1 FROM json_each(h.value_json, '$.entry.undoSkipped') WHERE value=?)
     `).all(...historyRange(scope.historyRows), at, id, id);
-    for (const { pass, version } of rows) record(pass, version);
+    for (const { pass, version } of rows) passes.set(version, pass);
   }
-  for (const saved of passes.values()) {
-    const start = end - 2 * saved.size;
-    if (start >= 0 && versions.slice(start, start + saved.size).every(version => saved.has(version))) return start;
-  }
+  return passes;
 }
 
 /** A stored scope row with the entries of its history rows ahead of the ones

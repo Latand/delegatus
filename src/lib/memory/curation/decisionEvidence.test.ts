@@ -24,6 +24,7 @@ import { legatusDecisionRule } from "../legatusCitation";
 import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "../deliveryLedger";
 import { learnedRulesForLaunchProfile, roleMemoryProfileForIdentity } from "../roleLaunch";
 import { alwaysOn } from "../roleSelect";
+import { scopeChars } from "../roleConsolidate";
 import { drainRoleHistory } from "../roleHistoryDrain";
 import { chooseSource } from "../fixtures/source";
 import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
@@ -545,6 +546,67 @@ test.each([
   expect(JSON.parse(output)).toMatchObject({ skipped: [], typed: [unchanged], original: rule, originalTyped: [edited],
     rows: [{ rule: merged, wordingRevision: { by: "curator", at: at(7) } }, { rule }],
     ...(discardedVersion ? { discarded, discardedTyped: [] } : {}) });
+});
+
+test("a legacy project rewrite moved to machine and undone keeps the typed decision's reserved place", async () => {
+  startSeat();
+  chooseSource("active");
+  const scope = projectScope(formProject);
+  for (const n of [1, 2, 3]) answer(form(370 + n), 0, words, n);
+  const pass = claimPass({ project: formProject, now: START + 4, repoDir: null })!;
+  const ids = pass.decisionEvidence!.map(ref => ref.id);
+  expect(ids).toHaveLength(3);
+  const [edited, genuine, mergeSource] = ids;
+  applyCuration(pass, { scopes: order(scope, ...ids),
+    adoptDecision: ids.map(evidence => ({ evidence, to: scope, rule, why, note: why, quote: words })) }, at(4));
+  const adopted = activeRule(edited);
+  const curated = "Record the sample count before sorting.";
+  applyCuration(pass, { scopes: [{ ...order(scope)[0], order: [edited, genuine] }],
+    merge: [{ into: edited, from: [mergeSource], rule: curated, note: why }] }, at(7));
+  patchPass(pass.id, { state: "succeeded", endedAt: at(8) });
+  const beforeMove = { ...activeRule(edited), wordingRevision: undefined };
+  const moved = "Compare the totals before sorting.";
+  const forward = "r_fixture_forward", displaced = "r_fixture_displaced";
+  // Main stored the forward snapshot in project and the undo snapshot in machine.
+  // Undoing the preceding order call then replaced the live rule's revision pointer.
+  const snapshot = { ...beforeMove, versions: undefined, state: "archived" as const, reason: "rewritten" as const, versionOf: edited };
+  const change = { by: "curator" as const, added: [], merged: [], archived: [] };
+  const undo = { ...change, pass: "fixture-move", revertedAt: at(10), undoSkipped: [] };
+  const rewrite = { ...undo, at: at(9) };
+  const store = roleMemoryCollection()!;
+  store.boundedPatch(8, tx => {
+    const project = tx.get(`s:${scope}`);
+    if (project?.kind !== "scope") throw Error("missing fixture project");
+    const rev = project.revision;
+    tx.put({ ...snapshot, id: forward, changedAt: at(9) });
+    tx.put({ ...snapshot, id: displaced, scope: "machine", movedFrom: scope, rule: moved,
+      changedAt: at(10), revisedBy: { by: "curator", at: at(9) } });
+    tx.put({ ...beforeMove, versions: [...beforeMove.versions!, forward, displaced],
+      changedAt: at(10), revisedBy: { by: "operator", at: at(10) } });
+    tx.put({ ...project, revision: rev + 4, history: [...project.history,
+      { ...undo, revision: rev + 1, at: at(8) },
+      { ...rewrite, revision: rev + 2, moved: [{ id: edited, from: scope, to: "machine" }], rewritten: [{ id: edited, version: forward }] }] });
+    tx.put({ kind: "scope", scope: "machine", revision: 2, active: [], history: [{ ...rewrite, revision: 1, rewritten: [] }] });
+  });
+  expect(await drainRoleHistory({ minEntries: 1, now: START + 11, newestBackupAt: () => START + 11 })).toBeGreaterThan(0);
+  const child = Bun.spawn([process.execPath, "--eval", `
+    import { leaveLessonForOperator } from ${JSON.stringify(path.join(import.meta.dir, "../roleStage.ts"))};
+    import { revertRule } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+    const amended = leaveLessonForOperator({ project: ${JSON.stringify(formProject)}, conversationId: "fixture-operator" },
+      { rewrite: { id: ${JSON.stringify(edited)}, rule: "Record the totals after sorting.", why: ${JSON.stringify(why)} } }, ${JSON.stringify(at(12))});
+    console.log(JSON.stringify(revertRule(amended.left[0].version, ${JSON.stringify(at(13))})));
+  `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [out, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  assertStateChildSuccess(exit, error);
+  const restored: RoleMemoryRule = JSON.parse(out);
+  expect(restored).toMatchObject({ scope, rule: curated, wordingRevision: { by: "curator", at: at(7) } });
+  const typed = activeRule(genuine);
+  const kept = Array.from({ length: 10 }, (_, i) => ({ ...typed, id: `r_${i.toString(16).padStart(16, "0")}`,
+    rule: `${"Count every sample. ".repeat(13)}Set ${i + 1}.`, keptByOperatorAt: at() }));
+  expect(scopeChars(kept)).toBe(2900);
+  const reserved = kept.map(row => row.id);
+  expect([...alwaysOn([...kept, adopted, typed])]).toEqual([...reserved, edited]);
+  expect([...alwaysOn([...kept, restored, typed])]).toEqual([...reserved, genuine]);
 });
 
 test.each([false, true])("a full protected scope admits a verified form decision with recovery %s", recover => {
