@@ -19,9 +19,9 @@ const entrySchema = z.object({ relayId: z.string(), apiBase: z.string(), pairedA
   snapshot: snapshotSchema.nullable() });
 type Entry = z.infer<typeof entrySchema>;
 export interface CloneRoutePreference { relayId: string; targetId: string }
-export interface CloneRouteOptions { discoverFileCapabilities?: boolean; discoverPublicationKind?: boolean; preferred?: CloneRoutePreference }
+export interface CloneRouteOptions { discoverFileCapabilities?: boolean; preferred?: CloneRoutePreference }
 export interface CloneRoute { id: string; relay: PairedRelay; targetId: string; chatId: string; name: string;
-  preferred?: CloneRoutePreference; privateChat?: boolean; publicationKindFeature?: boolean;
+  preferred?: CloneRoutePreference; privateChat?: boolean;
   methodsFeature?: boolean; send?: CloneCapabilities | null; verifiedNoFileMethods?: boolean }
 export function isCloneOwnerChat({ relay, chatId, privateChat }: CloneRoute): boolean {
   return privateChat === true && relay.owner.namespace === "telegram" && relay.owner.id === chatId;
@@ -70,6 +70,14 @@ export class CloneDirectory {
     return this.#authorityRelays.filter(relay => !relay.paused);
   }
   async refreshAuthoritySnapshot(): Promise<void> { await this.refreshAuthority(); }
+  async recordPublicationDescriptor(relay: PairedRelay, startedAt: number, descriptor?: { api_base: string; features?: string[] }): Promise<void> {
+    if (relay.origin !== this.ports.origin || relay.owner.namespace !== "telegram" || relay.paused) return;
+    await this.refreshAuthority();
+    await this.#capabilities.recordPublicationDescriptor(relay, startedAt, descriptor);
+  }
+  supportsPublicationKind(route: CloneRoute): boolean {
+    return isCloneOwnerChat(route) && this.#capabilities.supportsPublicationKind(route.relay);
+  }
   private persist() {
     const relays = this.relays();
     for (const [id, entry] of this.#entries) if (!relays.some(r => same(entry, r))) this.#entries.delete(id);
@@ -199,12 +207,10 @@ export class CloneDirectory {
   private routeFromCoverage(covered: NonNullable<ReturnType<CloneDirectory["coveredTarget"]>>, chatId: string, preferred?: CloneRoutePreference): CloneRoute {
     const { relay, target, privateChat } = covered;
     const send = this.#capabilities.peek(relay, target.target_id, chatId);
-    const route: CloneRoute = { id: cloneRouteId(relay.id, target.target_id), relay: { ...relay, owner: { ...relay.owner } }, targetId: target.target_id, chatId, name: target.name,
+    return { id: cloneRouteId(relay.id, target.target_id), relay: { ...relay, owner: { ...relay.owner } }, targetId: target.target_id, chatId, name: target.name,
       ...(privateChat ? { privateChat } : {}), ...(send ? { methodsFeature: true, send } : {}),
       ...(preferred ? { preferred: { ...preferred } } : {}),
       ...(this.#capabilities.descriptorHasNoFileMethods(relay) ? { verifiedNoFileMethods: true } : {}) };
-    if (isCloneOwnerChat(route) && this.#capabilities.supportsPublicationKind(relay)) route.publicationKindFeature = true;
-    return route;
   }
   confirmationSender(chatId: string, preferred?: CloneRoutePreference): string | null {
     const covered = this.coveredTarget(chatId, false, preferred);
@@ -230,12 +236,9 @@ export class CloneDirectory {
     const route = this.peek(chatId, options.preferred);
     // The active pairing and its pinned API origin authorize descriptor
     // discovery; older pairing records may not store a features list.
-    if (!route) return null;
-    const discoverMethods = options.discoverFileCapabilities || route.relay.features?.includes("clone_send_methods");
-    const publication = options.discoverPublicationKind && isCloneOwnerChat(route);
-    if (discoverMethods || publication) await this.#capabilities.refresh(route.relay, route.targetId, {
-      ...(discoverMethods ? { methods: route.privateChat ? "descriptor" : "rights" } : {}), publication,
-    });
+    if (route && (options.discoverFileCapabilities || route.relay.features?.includes("clone_send_methods"))) {
+      await this.#capabilities.refresh(route.relay, route.targetId, { descriptorOnly: route.privateChat });
+    }
     return this.peek(chatId, options.preferred);
   }
   privateRefusal(): string | null {

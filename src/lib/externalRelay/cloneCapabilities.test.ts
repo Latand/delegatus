@@ -63,19 +63,25 @@ test("a descriptor that omits file methods is recorded as verified absence", asy
   expect(f.directory.descriptorHasNoFileMethods(f.relay)).toBe(true);
   expect(f.descriptors()).toBe(1); expect(f.calls()).toBe(0);
 });
-test("a publication-only refresh leaves file capabilities alone and expires when the feature is withdrawn", async () => {
+test("background publication evidence leaves file capabilities alone and rejects an older descriptor after withdrawal", async () => {
   const f = await fixture();
-  f.features(["clone_send_methods", CLONE_PUBLICATION.feature]);
-  await f.directory.refresh(f.relay, "fixture-clone", { publication: true });
+  const advertised = { api_base: f.relay.api_base, features: ["clone_send_methods", CLONE_PUBLICATION.feature] };
+  const earlier = f.now();
+  await f.directory.recordPublicationDescriptor(f.relay, earlier, advertised);
   expect(f.directory.supportsPublicationKind(f.relay)).toBe(true);
   expect(f.directory.peek(f.relay, "fixture-clone", chat)).toBeNull();
-  expect(f.descriptors()).toBe(1); expect(f.calls()).toBe(0);
-  f.advance(60_000);
-  expect(f.directory.supportsPublicationKind(f.relay)).toBe(false);
+  f.advance(1);
   f.features(["clone_send_methods"]);
-  await f.directory.refresh(f.relay, "fixture-clone", { publication: true });
+  await f.directory.refresh(f.relay, "fixture-clone", { descriptorOnly: true });
+  await f.directory.recordPublicationDescriptor(f.relay, earlier, advertised);
+  await f.directory.recordPublicationDescriptor(f.relay, f.now(), advertised);
   expect(f.directory.supportsPublicationKind(f.relay)).toBe(false);
-  expect(f.descriptors()).toBe(2); expect(f.calls()).toBe(0);
+  expect(f.descriptors()).toBe(1); expect(f.calls()).toBe(0);
+  f.advance(1);
+  await f.directory.recordPublicationDescriptor(f.relay, f.now(), advertised);
+  expect(f.directory.supportsPublicationKind(f.relay)).toBe(true);
+  f.advance(300_000);
+  expect(f.directory.supportsPublicationKind(f.relay)).toBe(false);
 });
 test("rights response loses authority if the pairing changes during the read", async () => {
   const f = await fixture(); let release!: () => void;
@@ -92,7 +98,10 @@ test("real process restarts preserve the six-page admission and validated rights
   const restart = async (target: string) => {
     const script = `import {CloneCapabilitiesDirectory} from './src/lib/externalRelay/cloneCapabilities';
       const relay=JSON.parse(process.env.CLONE_FIXTURE_RELAY);
-      const cache=new CloneCapabilitiesDirectory(process.env.CLONE_FIXTURE_FILE,()=>[relay],()=>${f.now()});
+      let authority=[];
+      const cache=new CloneCapabilitiesDirectory(process.env.CLONE_FIXTURE_FILE,()=>authority,()=>${f.now()});
+      if(cache.supportsPublicationKind(relay)) throw new Error('unpaired publication');
+      authority=[relay];
       await cache.refresh(relay,process.env.CLONE_FIXTURE_TARGET);
       console.log(JSON.stringify({ ...cache.peek(relay,'fixture-clone','${chat}'), publication: cache.supportsPublicationKind(relay) }));`;
     const child = Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, CLONE_FIXTURE_FILE: f.file,

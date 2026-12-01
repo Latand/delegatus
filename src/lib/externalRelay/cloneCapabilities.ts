@@ -8,18 +8,18 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { CLONE_PUBLICATION } from "./clonePublication";
 
 const TTL = 60000;
+const PUBLICATION_TTL = 300_000;
 const descriptor = z.object({ features: z.array(z.string()).default([]), api_base: z.string(),
   limits: z.object({ clone_send: cloneSendLimitsSchema.optional() }).optional().catch(undefined) });
 const rightsPage = z.object({ chats: z.array(z.object({ chat_id: z.number().int().safe().negative(),
   send_rights: cloneSendRightsSchema.nullish().catch(null) })).max(25), next_cursor: z.string().max(4096).nullable() });
 const entrySchema = z.object({ identity: z.string(), attemptedAt: z.number(), fetchedAt: z.number(),
   limits: cloneSendLimitsSchema.nullable(), descriptorFeature: z.boolean().nullable().optional(), admissions: z.array(z.number()).max(6),
-  publication: z.object({ checkedAt: z.number(), supported: z.boolean() }).optional(),
+  publication: z.object({ startedAt: z.number().optional(), checkedAt: z.number(), supported: z.boolean() }).optional(),
   targets: z.record(z.string(), z.object({ attemptedAt: z.number(),
     chats: z.record(z.string(), cloneSendRightsSchema.nullable()).refine(c => Object.keys(c).length <= 100) })).refine(t => Object.keys(t).length <= 100),
 });
 type Entry = z.infer<typeof entrySchema>;
-interface CapabilityRefresh { methods?: "descriptor" | "rights"; publication?: boolean }
 export const clonePairingIdentity = (r: PairedRelay) => createHash("sha256").update(JSON.stringify([r.id, r.origin, r.api_base, r.pairedAt, r.credential])).digest("hex");
 export interface CloneCapabilities { limits: CloneSendLimits; rights: CloneSendRights | null }
 
@@ -33,7 +33,7 @@ export class CloneCapabilitiesDirectory {
     try {
       if (fs.statSync(file).size > 16 * 1024 * 1024) return;
       const data = z.array(entrySchema).max(100).parse(JSON.parse(fs.readFileSync(file, "utf8")));
-      for (const entry of data) if (relays().some(r => clonePairingIdentity(r) === entry.identity)) this.#entries.set(entry.identity, entry);
+      for (const entry of data) this.#entries.set(entry.identity, entry);
     } catch { /* No valid artifact means no file capability. */ }
   }
   private active(relay: PairedRelay) {
@@ -74,7 +74,24 @@ export class CloneCapabilitiesDirectory {
   supportsPublicationKind(relay: PairedRelay): boolean {
     if (!this.active(relay)) return false;
     const publication = this.#entries.get(clonePairingIdentity(relay))?.publication;
-    return publication?.supported === true && publication.checkedAt <= this.now() && this.now() - publication.checkedAt < TTL;
+    return publication?.supported === true && publication.checkedAt <= this.now() && this.now() - publication.checkedAt < PUBLICATION_TTL;
+  }
+  async recordPublicationDescriptor(relay: PairedRelay, startedAt: number, descriptor?: { api_base: string; features?: string[] }): Promise<void> {
+    if (!this.active(relay)) return;
+    const entry = this.entry(clonePairingIdentity(relay));
+    if (entry && this.recordPublication(entry, relay, startedAt, descriptor)) await this.persist();
+  }
+  private recordPublication(entry: Entry, relay: PairedRelay, startedAt: number, descriptor?: { api_base: string; features?: string[] }) {
+    const previous = entry.publication;
+    const supported = descriptor?.api_base === relay.api_base && descriptor.features?.includes(CLONE_PUBLICATION.feature) === true;
+    if (previous) {
+      // The poller and the file lookup can finish out of order. When their
+      // timestamps tie, treat withdrawal or missing evidence conservatively.
+      const priorStart = previous.startedAt ?? previous.checkedAt;
+      if (startedAt < priorStart || (startedAt === priorStart && !previous.supported && supported)) return false;
+    }
+    entry.publication = { startedAt, checkedAt: this.now(), supported };
+    return true;
   }
   invalidate(relay: PairedRelay, targetId: string) {
     const entry = this.#entries.get(clonePairingIdentity(relay));
@@ -83,16 +100,15 @@ export class CloneCapabilitiesDirectory {
     target.chats = {};
     void this.persist().catch(() => {});
   }
-  async refresh(relay: PairedRelay, targetId: string, options: CapabilityRefresh = { methods: "rights" }): Promise<void> {
+  async refresh(relay: PairedRelay, targetId: string, { descriptorOnly = false } = {}): Promise<void> {
     if (!this.active(relay)) return;
     const key = clonePairingIdentity(relay), held = this.#flights.get(key);
-    if (held) { await held; return this.refresh(relay, targetId, options); }
-    const work = withViewerOperation("external-relay.clone-directory", () => this.fetch(relay, targetId, key, options));
+    if (held) { await held; return this.refresh(relay, targetId, { descriptorOnly }); }
+    const work = withViewerOperation("external-relay.clone-directory", () => this.fetch(relay, targetId, key, descriptorOnly));
     this.#flights.set(key, work);
     try { await work; } finally { if (this.#flights.get(key) === work) this.#flights.delete(key); }
   }
-  private async fetch(relay: PairedRelay, targetId: string, key: string, options: CapabilityRefresh) {
-    const now = this.now();
+  private entry(key: string) {
     let entry = this.#entries.get(key);
     if (!entry) {
       const live = new Set(this.relays().map(clonePairingIdentity));
@@ -101,30 +117,35 @@ export class CloneCapabilitiesDirectory {
       entry = { identity: key, attemptedAt: 0, fetchedAt: 0, limits: null, descriptorFeature: null, admissions: [], targets: {} };
       this.#entries.set(key, entry);
     }
+    return entry;
+  }
+  private async fetch(relay: PairedRelay, targetId: string, key: string, descriptorOnly: boolean) {
+    const now = this.now(), entry = this.entry(key);
+    if (!entry) return;
     const authorize = () => { if (!this.active(relay) || clonePairingIdentity(relay) !== key) throw new Error("pairing changed"); };
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 25000);
     try {
-      const readMethods = options.methods !== undefined && now - entry.attemptedAt >= TTL;
-      const readPublication = options.publication && (!entry.publication || now - entry.publication.checkedAt >= TTL);
-      if (readMethods || readPublication) {
-        entry.publication = { checkedAt: now, supported: false };
-        // A report-only lookup must leave the existing send-method selection alone.
-        if (readMethods) {
-          entry.attemptedAt = now; entry.limits = null; entry.descriptorFeature = null;
-        }
+      if (now - entry.attemptedAt >= TTL) {
+        entry.attemptedAt = now; entry.limits = null; entry.descriptorFeature = null;
         await this.persist();
-        const raw = descriptor.parse(await readRelayJsonUrl(`${relay.origin}/.well-known/delegatus-relay.json`, { signal: controller.signal }));
-        authorize(); checkApiBase(relay.origin, raw.api_base);
-        if (raw.api_base !== relay.api_base) return;
-        entry.publication = { checkedAt: this.now(), supported: raw.features.includes(CLONE_PUBLICATION.feature) };
-        if (readMethods) {
+        let raw: z.infer<typeof descriptor>;
+        try {
+          raw = descriptor.parse(await readRelayJsonUrl(`${relay.origin}/.well-known/delegatus-relay.json`, { signal: controller.signal }));
+          authorize(); checkApiBase(relay.origin, raw.api_base);
+        } catch (error) {
+          if (this.active(relay) && this.recordPublication(entry, relay, now)) await this.persist();
+          throw error;
+        }
+        this.recordPublication(entry, relay, now, raw);
+        if (raw.api_base === relay.api_base) {
           entry.descriptorFeature = raw.features.includes("clone_send_methods");
           entry.fetchedAt = this.now();
           entry.limits = entry.descriptorFeature ? raw.limits?.clone_send ?? null : null;
         }
         await this.persist();
+        if (raw.api_base !== relay.api_base) return;
       }
-      if (options.methods !== "rights" || !entry.limits || this.now() - entry.fetchedAt >= TTL) return;
+      if (descriptorOnly || !entry.limits || this.now() - entry.fetchedAt >= TTL) return;
       if (entry.targets[targetId] && this.now() - entry.targets[targetId].attemptedAt < TTL) return;
       if (!entry.targets[targetId] && Object.keys(entry.targets).length >= 100) {
         const oldest = Object.keys(entry.targets).sort((a, b) => entry!.targets[a].attemptedAt - entry!.targets[b].attemptedAt || a.localeCompare(b))[0];

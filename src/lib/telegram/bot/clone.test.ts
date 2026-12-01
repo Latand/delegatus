@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { clonePairing, cloneReceipt, cloneTargets } from "@/lib/externalRelay/clone.fixture";
-import { CloneDirectory } from "@/lib/externalRelay/cloneDirectory";
+import { CloneDirectory, cloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { sendAsClone, type CloneSendInput } from "@/lib/externalRelay/cloneSend";
 import { CLONE_PUBLICATION } from "@/lib/externalRelay/clonePublication";
 import { cloneMethodDescriptor } from "@/lib/externalRelay/cloneMethods.fixture";
@@ -12,6 +12,9 @@ import * as authority from "@/lib/orchestrator/authority";
 import { setReportTelegram } from "@/lib/projects/settings";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
+import { refreshRelayDescriptorFeatures } from "@/lib/externalRelay/poller";
+import { updateRelayStore } from "@/lib/externalRelay/store";
+import * as knownRelays from "@/lib/externalRelay/knownRelays";
 import { TelegramBotService, productionTelegramBotDependencies } from "./service";
 import { FakeBotTransport, fakeBotToken, ok } from "./fakeTransport";
 import { outboundState } from "./outbound";
@@ -35,18 +38,20 @@ let directory: CloneDirectory, port: ClonePostingPort, relay: ReturnType<typeof 
 let store: ReturnType<ReturnType<typeof productionTelegramBotDependencies>["openStore"]>;
 let sends: CloneSendInput[], discoveries: number, answer: (input: CloneSendInput) => ReturnType<Parameters<typeof startTestRelay>[0]>;
 let descriptorFeature: boolean | "unavailable" | "wrong-api", descriptorReads: number;
+let beforeDescriptor: (() => Promise<void>) | undefined;
 let now: number, sequence = 0;
 beforeEach(async () => {
   now = Date.parse("2026-10-20T12:00:00Z"); sends = []; discoveries = 0;
-  descriptorFeature = "unavailable"; descriptorReads = 0;
+  descriptorFeature = "unavailable"; descriptorReads = 0; beforeDescriptor = undefined;
   process.env.LLV_STATE_DIR = path.join(root, String(++sequence));
   answer = () => ({ body: cloneReceipt(100 + sends.length) });
-  server = await startTestRelay((req, body) => {
+  server = await startTestRelay(async (req, body) => {
     if (req.url === "/.well-known/delegatus-relay.json") {
       descriptorReads++;
+      await beforeDescriptor?.();
       if (descriptorFeature === "unavailable") return { status: 404 };
       const descriptor = cloneMethodDescriptor(server.origin);
-      return { body: { ...descriptor, api_base: descriptorFeature === "wrong-api" ? `${server.origin}/other` : descriptor.api_base,
+      return { body: { ...descriptor, api_base: descriptorFeature === "wrong-api" ? `${server.origin}/other/v1` : descriptor.api_base,
         features: descriptorFeature ? [...descriptor.features, CLONE_PUBLICATION.feature] : descriptor.features } };
     }
     if (req.url!.includes("include=chats")) { discoveries++; return { body: cloneTargets() }; }
@@ -77,9 +82,10 @@ beforeEach(async () => {
 
 test.each([
   ["owner", "advertised"], ["owner", "absent"], ["owner", "unavailable"], ["owner", "wrong-api"],
+  ["owner", "held"],
   ["other private chat", "advertised"], ["group", "advertised"],
 ] as const)("stored bridge report in %s with descriptor feature %s", async (destination, feature) => {
-  descriptorFeature = feature === "advertised" ? true : feature === "absent" ? false : feature;
+  descriptorFeature = feature === "advertised" ? true : feature === "absent" ? false : feature === "held" ? "unavailable" : feature;
   const project = "repo-fixture-reports";
   const conversationId = "conversation_fixture_seat";
   const chatId = destination === "group" ? String(group.id) : destination === "owner" ? relay.owner.id : "700000102";
@@ -87,13 +93,18 @@ test.each([
     store.recordLookedUpChat({ id: Number(chatId), type: "private" }, "member", new Date(now));
     service.setChat(chatId, "private-reports", true);
   }
-  if (destination !== "owner") await directory.route(relay.owner.id, { discoverFileCapabilities: true });
   const reportChat = destination === "group" ? "reports" : "private-reports";
   const html = "<b>Stored report</b>";
   setReportTelegram(project, { chat: reportChat, name: "Fixture" }, "operator");
   const report = recordManagerReport({ key: "stored-report", project, class: "completed", at: new Date(now).toISOString(),
     body: "Stored report", origin: { kind: "manager", role: "orchestrator", conversationId }, telegram: { chat: reportChat, html } })!;
   const caller = spyOn(authority, "authorizedManagerSeats").mockReturnValue([{ project, path: null, conversationId }]);
+  const known = spyOn(knownRelays, "knownRelay").mockReturnValue({ id: "celestia", name: "Fixture relay", origin: server.origin });
+  port.supportsPublicationKind = route => cloneDirectory().supportsPublicationKind(route);
+  updateRelayStore(s => ({ ...s, relays: [relay] }));
+  const held = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  if (feature === "held") beforeDescriptor = async () => { entered.resolve(); await held.promise; };
+  const refresh = refreshRelayDescriptorFeatures(relay.id);
   setTelegramBotServiceForTests(service);
   setCallerConversationResolverForTests(() => conversationId);
   const post = (body: Record<string, unknown>) => agentPost(new NextRequest("http://127.0.0.1/api/telegram/bot/agent", {
@@ -101,8 +112,19 @@ test.each([
     body: JSON.stringify({ op: "send", ...body }),
   }));
   try {
+    if (feature === "held") await entered.promise;
+    else await refresh;
     const request = { reportId: report.id, clientRequestId: `bridge-report:${report.id}` };
-    const published = await post(request);
+    // The held descriptor stays at its barrier until the POST result is verified.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const posting = post(request);
+    const published = await (feature === "held" ? Promise.race([posting, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("report waited for the descriptor")), 2000);
+    })]).finally(() => clearTimeout(timer)) : posting).catch(async error => {
+      held.resolve();
+      await posting;
+      throw error;
+    });
     expect(published.status, await published.clone().text()).toBe(200);
     expect(await published.json()).toMatchObject({ messageIds: [101] });
     expect((await post(request)).status).toBe(200);
@@ -120,6 +142,9 @@ test.each([
     expect(descriptorReads).toBe(1);
     expect(bot.callsOf("sendMessage")).toHaveLength(0);
   } finally {
+    held.resolve();
+    await refresh;
+    known.mockRestore();
     caller.mockRestore();
     setTelegramBotServiceForTests(null);
     setCallerConversationResolverForTests(null);

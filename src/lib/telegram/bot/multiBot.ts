@@ -337,11 +337,10 @@ export class BotSelector {
       if (this.clones && (!authority?.senderId || authority.senderId.startsWith("clone:"))) {
         const publicationKind = chat.type === "private" ? authority?.publicationKind : undefined;
         const route = authority?.cloneRoute === undefined
-          ? await this.clones.route(chat.chatId, { discoverFileCapabilities: method !== "sendMessage",
-            discoverPublicationKind: publicationKind !== undefined }) : authority.cloneRoute;
+          ? await this.clones.route(chat.chatId, { discoverFileCapabilities: method !== "sendMessage" }) : authority.cloneRoute;
         authorize(undefined, chat.chatId);
         const usable = route && (!authority?.senderId || authority.senderId === cloneSenderIdentity(route)) && this.clones.valid(route, chat.chatId);
-        const reason = usable ? cloneSupportRefusal(route, caller, key, method, params, options?.partIndex ?? 0, publicationKind) : null;
+        const reason = usable ? cloneSupportRefusal(route, caller, key, method, params, options?.partIndex ?? 0) : null;
         if (usable && reason) {
           clonePreflightRefusal = { route, reason };
           // A local capability gap is not a Relay proof of non-delivery, so
@@ -357,6 +356,12 @@ export class BotSelector {
                 if (keys[part] && keys[part] !== input.client_key) throw new TelegramBotError("send_uncertain", "the clone send key changed");
                 keys[part] = input.client_key;
                 db.query("UPDATE sends SET clone_keys=? WHERE caller_key=? AND client_request_id=? AND state='pending'").run(JSON.stringify(keys), caller, key);
+              });
+            }, async () => {
+              if (!authority || !("notice" in authority) || !authority.notice) return;
+              await outboundState(this.store.filename, true, db => {
+                const result = db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=? AND client_request_id=? AND state='pending'").run(caller, key);
+                if (result.changes !== 1) throw new TelegramBotError("send_uncertain", "the clone send claim is unavailable");
               });
             }, publicationKind) };
           candidates.unshift({ bot: clone, checked: true });

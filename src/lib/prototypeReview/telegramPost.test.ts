@@ -280,7 +280,8 @@ describe("pipeline and seat Telegram destinations", () => {
   });
 });
 
-test.each(["complete", "uncertain", "revoked", "cooldown"] as const)("ordered owner carousel parts keep their review reference when %s", async mode => {
+test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback-with-replay"] as const)(
+  "ordered owner carousel parts keep their review reference when %s", async mode => {
   const round = telegramRound(`clone-carousel-${mode}`);
   const directory = roundDirectory(round.id);
   await fs.mkdir(directory, { recursive: true }); roots.push(directory);
@@ -293,11 +294,15 @@ test.each(["complete", "uncertain", "revoked", "cooldown"] as const)("ordered ow
   const pairing = destinationRelay();
   const requests: Array<{ client_key: string; chat_id: number; [CLONE_PUBLICATION.field]?: unknown;
     rich_message: { markdown: string; media: Array<{ id: string }> } }> = [];
+  const accepted = new Map<string, { bytes: Buffer; id: number }>();
+  const rollback = mode === "rollback" || mode === "rollback-with-replay";
+  let publicationSupported = true;
+  let refreshDescriptor!: () => Promise<unknown>;
   let now = cloneMethodsNow;
   const server = await startTestRelay(async (req, body) => {
     if (req.url === "/.well-known/delegatus-relay.json") {
       const descriptor = cloneMethodDescriptor(server.origin);
-      return { body: { ...descriptor, features: [...descriptor.features, CLONE_PUBLICATION.feature] } };
+      return { body: { ...descriptor, features: publicationSupported ? [...descriptor.features, CLONE_PUBLICATION.feature] : descriptor.features } };
     }
     if (req.url!.includes("include=chats")) return { body: { targets: [{ target_id: "first", name: "Fixture clone", active: true, chats: [] }] } };
     expect(req.url).toBe("/api/relay/v1/targets/first/send");
@@ -306,6 +311,25 @@ test.each(["complete", "uncertain", "revoked", "cooldown"] as const)("ordered ow
     expect([...decoded.files.keys()]).toEqual(requests.at(-1)!.rich_message.media.map(item => item.id));
     if (mode === "uncertain" && requests.length > 1) return { status: 409, body: { error: { code: "send_uncertain", key_state: "uncertain" } } };
     if (mode === "cooldown" && requests.length === 2) return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+    if (rollback) {
+      const request = requests.at(-1)!;
+      const previous = accepted.get(request.client_key);
+      if (previous) {
+        expect(body).toEqual(previous.bytes);
+        return { body: { ...cloneReceipt(previous.id), replayed: true } };
+      }
+      if (!publicationSupported && Object.hasOwn(request, CLONE_PUBLICATION.field))
+        return { status: 400, body: { error: { code: "malformed", key_state: "unused" } } };
+      const id = 101 + accepted.size;
+      accepted.set(request.client_key, { bytes: body as Buffer, id });
+      if (id === 101) {
+        publicationSupported = false;
+        now += 61_000;
+        await refreshDescriptor();
+        if (mode === "rollback-with-replay") return { drop: true };
+      }
+      return { body: cloneReceipt(id) };
+    }
     if (mode === "revoked") updateRelayStore(s => ({ ...s, relays: s.relays.map(r => ({ ...r, paused: true })) }));
     if (mode === "complete" && requests.length === 1) now += 61_000;
     return { body: cloneReceipt(100 + requests.length) };
@@ -314,11 +338,15 @@ test.each(["complete", "uncertain", "revoked", "cooldown"] as const)("ordered ow
     const relay = { ...pairing, origin: server.origin, api_base: `${server.origin}/api/relay/v1`, features: ["clone_send_methods"] };
     updateRelayStore(s => ({ ...s, relays: [{ ...pairing, api_base: relay.api_base }] }));
     const clones = new CloneDirectory({ file: path.join(directory, "clone-directory.json"), relays: () => [relay], now: () => now, origin: server.origin });
+    refreshDescriptor = () => clones.route(pairing.owner.id, { discoverFileCapabilities: true,
+      preferred: { relayId: relay.id, targetId: "first" } });
     const { store, transport } = await connected(undefined, { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat),
+      supportsPublicationKind: route => clones.supportsPublicationKind(route),
       valid: (route, chat) => clones.valid(route, chat), confirmationSender: chat => clones.confirmationSender(chat), invalidate: (route, kind) => clones.invalidate(route, kind),
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options, now: () => now, sleep: async delay => { now += delay; } }) });
     let posted = await postPrototypeReviewToTelegram(round);
-    expect(posted?.state).toBe(mode === "complete" ? "sent" : mode === "cooldown" ? "failed" : "uncertain");
+    const sent = mode === "complete" || rollback;
+    expect(posted?.state).toBe(sent ? "sent" : mode === "cooldown" ? "failed" : "uncertain");
     if (mode === "cooldown") {
       expect(posted?.reason).toBe("rate_limited");
       now += 3000;
@@ -326,19 +354,23 @@ test.each(["complete", "uncertain", "revoked", "cooldown"] as const)("ordered ow
       expect(posted?.state).toBe("sent");
       expect(requests[1]!.client_key).toBe(requests[2]!.client_key);
     }
-      if (mode !== "complete") expect(await postPrototypeReviewToTelegram(round, "fresh-key")).toMatchObject({
-        key: posted?.key, state: posted?.state,
-      });
+    if (mode !== "complete") expect(await postPrototypeReviewToTelegram(round, "fresh-key")).toMatchObject({
+      key: posted?.key, state: posted?.state,
+    });
     const limit = mode === "revoked" ? 10 : mode === "uncertain" ? 20 : 23;
-    const delivered = mode === "cooldown" ? requests.filter((_, index) => index !== 1) : requests;
+    const repeated = mode === "cooldown" || mode === "rollback-with-replay";
+    const delivered = repeated ? requests.filter((_, index) => index !== 1) : requests;
     expect(delivered.flatMap(req => req.rich_message.media.map(item => item.id))).toEqual(Array.from({ length: limit }, (_, i) => `v1f${i + 1}`));
     expect(requests.every(req => req.chat_id === Number(pairing.owner.id) && req.rich_message.markdown.includes(prototypeReference(round)))).toBe(true);
-    expect(requests.map(req => req[CLONE_PUBLICATION.field])).toEqual(requests.map(() => "form"));
+    expect(requests.map(req => req[CLONE_PUBLICATION.field])).toEqual(rollback
+      ? mode === "rollback" ? ["form", undefined, undefined] : ["form", "form", undefined, undefined]
+      : requests.map(() => "form"));
+    if (rollback) expect([...accepted.values()].map(item => item.id)).toEqual([101, 102, 103]);
     expect(requests.map(req => req.rich_message.markdown.includes("Повне рев’ю у Delegatus")))
-      .toEqual(mode === "complete" || mode === "cooldown" ? requests.map((_, i) => i === requests.length - 1) : requests.map(() => false));
+      .toEqual(sent || mode === "cooldown" ? requests.map((_, i) => i === requests.length - 1) : requests.map(() => false));
     for (const req of requests) expect(matchPrototypeAnswer("1a", [telegramTask([round])], undefined, [], req.rich_message.markdown)?.round.id).toBe(round.id);
     expect(new Set(requests.map(req => req.client_key)).size).toBe(Math.ceil(limit / 10));
-    expect(store.sendRow("prototype-review", round.id)).toMatchObject(mode === "complete" ? { state: "sent", messageIds: [101, 102, 103], parts: 3 }
+    expect(store.sendRow("prototype-review", round.id)).toMatchObject(sent ? { state: "sent", messageIds: [101, 102, 103], parts: 3 }
       : mode === "cooldown" ? { state: "sent", messageIds: [101, 103, 104], parts: 3 } : { state: "pending" });
     expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
     expect(transport.callsOf("getChat")).toHaveLength(0);
