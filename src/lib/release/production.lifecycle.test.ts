@@ -64,10 +64,16 @@ function fixture() {
   const rows = [parent, child];
   const sources = { now: () => Date.parse(at), pipelines: () => rows, archivedPipelines: () => [], settings: () => defaultSeatTickSettings(project) };
   const adapter = capture(sources);
+  adapter.ports.supersedingTag = async () => null;
   const requests: CreatePipelineRequest[] = [];
   adapter.ports.settings = () => ({ enabled: true, askBeforePublish: true, minChanges: 30, minGapHours: 12,
     updatedAt: at, setBy: { kind: "gateway", project, conversationId: null, seatEpoch: null }, why: null });
-  adapter.ports.observe = async () => ({ policy: { ...ready(), mainVersion: "1.1.0", deployments: [{ revision: brief.cut, at: 0 }] }, repoDir: process.cwd(), src: "seat" });
+  adapter.ports.observe = async () => ({
+    policy: { ...ready(), mainVersion: "1.1.0", deployments: [{ revision: brief.cut, at: 0 }] },
+    repoDir: process.cwd(), src: "seat", recoveryForPipeline: parent.id,
+    recovery: child.merge?.state === "merged" && child.merge.mergeCommit && child.merge.prNumber
+      ? { commit: child.merge.mergeCommit, pr: child.merge.prNumber, cut: brief.cut } : null,
+  });
   adapter.ports.create = async request => { requests.push(request); return "publisher"; };
   mutateReleaseProject(project, row => ({ ...row, live: { key: "release-key", cut: brief.cut, lastTag: brief.lastTag,
     trigger: "amount", startedAt: 0, taskId: "task", pipelineId: parent.id,
@@ -118,19 +124,25 @@ test.each(["open", "different-pr", "different-target", "different-project", "com
   });
 
 // Retain the reviewer's real adapter observation, with local CLI/registry fixtures.
-async function observe(rows: Pipeline[], archived: Pipeline[] = [], versionAhead = false, pullRequests: unknown[] = [], boundary: string | null = null, frozenCut?: string, releaseEnabled = false, realGit = false) {
+async function observe(rows: Pipeline[], archived: Pipeline[] = [], versionAhead = false, pullRequests: unknown[] = [], boundary: string | null = null, frozenCut?: string, releaseEnabled = false, realGit = false,
+  registry: () => { version: string; gitHead?: string } | null = () => ({ version: "1.0.0" })) {
   const bin = path.join(directory, "bin"); fs.mkdirSync(bin, { recursive: true });
   const gitLogFile = path.join(directory, "git-log.jsonl");
+  const pullRequestsFile = path.join(directory, "pull-requests.json");
+  fs.writeFileSync(pullRequestsFile, JSON.stringify(pullRequests));
   const priorPath = process.env.PATH, priorFetch = globalThis.fetch;
   let archiveReads = 0;
   const script = `#!${process.execPath}\nconst tool=process.argv[1].split('/').at(-1),a=process.argv.slice(2);let out='';
 if(tool==='git'){if(a[0]==='ls-remote')out='${"a".repeat(40)}\\trefs/tags/v1.0.0';else if(a[0]==='for-each-ref')out='1793318400';else if(a[0]==='rev-parse'&&a[1]==='refs/tags/v1.0.0')out='${"a".repeat(40)}';else if(a[0]==='rev-parse')out='${head}';else if(a[0]==='cat-file')out='object ${head}\\ntype commit\\ntag v1.0.0\\n\\nDelegatus 1.0.0${boundary ? `\\n\\nRelease-Cut: ${boundary}` : ""}';else if(a[0]==='ls-tree')out='package.json';else if(a[0]==='show')out=JSON.stringify({name:'package-example',version:'${versionAhead ? "1.1.0" : "1.0.0"}'});else if(a[0]==='log'){require('fs').appendFileSync(${JSON.stringify(gitLogFile)},JSON.stringify(a)+'\\n');out='${"f".repeat(40)} eligible change (#41)';}else if(a[0]==='diff')out='src/eligible.ts';}
-if(tool==='gh'){if(a[0]==='repo')out='example/release';else if(a[0]==='pr'&&a[1]==='list')out=${JSON.stringify(JSON.stringify(pullRequests))};else if(a[1]?.includes('/branches/'))out=JSON.stringify({protection:{required_status_checks:{contexts:[]}}});else if(a[1]?.includes('/check-runs'))out=JSON.stringify({check_runs:[]});else out=JSON.stringify({statuses:[]});}
+if(tool==='gh'){if(a[0]==='repo')out='example/release';else if(a[0]==='pr'&&a[1]==='list')out=require('fs').readFileSync(${JSON.stringify(pullRequestsFile)},'utf8');else if(a[1]?.includes('/branches/'))out=JSON.stringify({protection:{required_status_checks:{contexts:[]}}});else if(a[1]?.includes('/check-runs'))out=JSON.stringify({check_runs:[]});else out=JSON.stringify({statuses:[]});}
 if(tool==='bun')out=JSON.stringify({missing:[],chrome:'/fixture/chrome'});console.log(out);`;
   for (const name of realGit ? ["gh", "bun"] : ["git", "gh", "bun"]) fs.writeFileSync(path.join(bin, name), script, { mode: 0o700 });
   const withForge = async <T>(work: () => Promise<T>) => {
     process.env.PATH = bin + path.delimiter + priorPath;
-    globalThis.fetch = (async () => new Response(JSON.stringify({ version: "1.0.0" }), { status: 200 })) as unknown as typeof fetch;
+    globalThis.fetch = (async () => {
+      const manifest = registry();
+      return manifest ? Response.json(manifest) : new Response(null, { status: 404 });
+    }) as unknown as typeof fetch;
     try { return await work(); }
     finally { process.env.PATH = priorPath; globalThis.fetch = priorFetch; }
   };
@@ -143,7 +155,7 @@ if(tool==='bun')out=JSON.stringify({missing:[],chrome:'/fixture/chrome'});consol
     const productionObserve = adapter.ports.observe;
     const observed = await productionObserve(project, frozenCut);
     if (!observed) throw new Error("fixture release is inapplicable");
-    return { ...observed, ports: adapter.ports, controller: adapter.controller, productionObserve, withForge, archiveReads,
+    return { ...observed, ports: adapter.ports, controller: adapter.controller, productionObserve, withForge, archiveReads, pullRequestsFile,
       gitLogs: fs.existsSync(gitLogFile) ? fs.readFileSync(gitLogFile, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [] };
   });
 }
@@ -214,14 +226,15 @@ test("production observer and controller recover the closed preparation at its r
   const preparation = lane("recovered-preparation");
   const commit = "c".repeat(40);
   preparation.merge = { ...merge("merged"), prNumber: 23, mergeCommit: commit };
-  preparation.delivery = { target: { repository: project, remote: "fixture", branch: "refs/heads/release", pr: 23 },
+  preparation.delivery = { target: { repository: project, remote: "https://github.com/example/release.git", branch: "refs/heads/release", pr: 23 },
     disposition: "owner", publish: "enabled", active: false, ownerId: preparation.id, epoch: 1, journal: [] };
   const oldCut = brief.cut, newerCut = "f".repeat(40);
   mutateReleaseProject(project, row => ({ ...row, request: { at, by: { kind: "gateway", project, conversationId: null, seatEpoch: null }, why: null },
     history: [{ key: "release-key", cut: oldCut, lastTag: "v1.0.0", trigger: "amount", startedAt: Date.parse(at), taskId: "release-task",
       pipelineId: preparation.id, request: { task: preparation.task, repoDir: process.cwd(), baseRef: oldCut, stages: releaseStages(brief) } as never,
       outcome: "failed", at: Date.parse(at), reason: "release-merge-stopped: the PR was closed" }] }));
-  const pullRequest = { title: "Release 1.1.0", number: 23, baseRefName: "main", mergedAt: at, mergeCommit: { oid: commit } };
+  const pullRequest = { title: "Release 1.1.0", number: 23, baseRefName: "main", mergedAt: at, mergeCommit: { oid: commit },
+    headRefName: "release", headRefOid: head, isCrossRepository: false, body: `Release-Cut: ${oldCut}` };
   const result = await observe([preparation], [], true, [pullRequest], null, undefined, true);
   expect(result.recovery).toEqual({ commit, pr: 23, cut: oldCut });
   result.ports.settings = () => ({ enabled: true, askBeforePublish: true, minChanges: 30, minGapHours: 12,
@@ -268,8 +281,10 @@ async function forgeRecovery(scenario: string) {
   await git("config", "user.email", ["noreply", "example.invalid"].join("@"));
   await git("remote", "add", "origin", ".");
   write("package.json", '{"name":"package-example","version":"1.0.0"}\n');
-  const cut = await commit("Frozen cut");
+  const previous = await commit("Previous release");
   await git("tag", "v1.0.0");
+  write("baseline.txt", "Production change\n");
+  const cut = await commit("Frozen cut");
   let reviewed: string;
   if (scenario === "earlier-main-content") {
     await git("checkout", "-b", "reviewed-release");
@@ -312,9 +327,11 @@ async function forgeRecovery(scenario: string) {
   }
   const forgeHead = await git("rev-parse", "HEAD");
   await git("checkout", "main");
-  await git("merge", ...(["exact", "rebase-range", "rebase-range-mismatch"].includes(scenario) ? ["--ff-only"] : ["--squash"]), "release");
+  if (scenario !== "unmerged") {
+    await git("merge", ...(["exact", "rebase-range", "rebase-range-mismatch"].includes(scenario) ? ["--ff-only"] : ["--squash"]), "release");
+  }
   if (scenario === "changed-landing" || scenario === "blocked-mismatch") write("CHANGELOG.md", "Unreviewed release notes\n");
-  const integrated = ["exact", "rebase-range", "rebase-range-mismatch"].includes(scenario)
+  const integrated = ["exact", "rebase-range", "rebase-range-mismatch", "unmerged"].includes(scenario)
     ? forgeHead : await commit("Land the release patch from the batch");
 
   const preparation = lane("forge-preparation");
@@ -332,8 +349,14 @@ async function forgeRecovery(scenario: string) {
   }
   if (scenario === "moved-head-outside-receipt" || scenario === "outside-receipt") preparation.merge = { ...merge("merged"), by: "outside", prNumber: 23,
     repository: "example/release", mergeCommit: integrated };
-  if (scenario === "engine-receipt") preparation.merge = { ...merge("merged"), by: "auto-merge", prNumber: 23,
-    repository: "example/release", mergeCommit: integrated };
+  if (scenario.startsWith("engine-receipt")) preparation.merge = { ...merge("merged"), prNumber: 23,
+    mergedHead: scenario === "engine-receipt-wrong-head" ? reviewed : forgeHead, mergeCommit: integrated };
+  if (scenario === "engine-receipt-wrong-commit") {
+    preparation.delivery.target.pr = 23;
+    preparation.merge!.mergeCommit = companion;
+  }
+  if (scenario === "engine-receipt-wrong-number") preparation.merge!.prNumber = 24;
+  if (scenario === "engine-receipt-wrong-repository") preparation.merge!.repository = "example/other";
   if (scenario === "closed-reviewed") preparation.state = "closed";
   const archived = [];
   if (scenario === "successor" || scenario === "foreign-successor" || scenario === "stale-successor") {
@@ -353,14 +376,16 @@ async function forgeRecovery(scenario: string) {
     key: "forge-release", cut, lastTag: "v1.0.0", trigger: "amount", startedAt: Date.parse(at),
     taskId: "release-task", pipelineId: preparation.id, request: null, outcome: "failed", at: Date.parse(at),
   }] }));
-  const body = scenario === "wrong-cut" ? `Release-Cut: ${companion}`
+  const body = ["wrong-cut", "engine-receipt-wrong-cut"].includes(scenario) ? `Release-Cut: ${companion}`
     : scenario === "missing-cut" ? "Release notes"
     : scenario === "conflicting-cut" ? `Release-Cut: ${cut}\nRelease-Cut: ${companion}`
     : scenario === "successor" ? `Changelog up to production cut ${cut.slice(0, 10)}, with refreshed README pictures.`
     : `Release-Cut: ${cut}`;
-  const pr = { title: "Release 1.1.0", number: 23, baseRefName: "main", mergedAt: at,
-    mergeCommit: { oid: integrated }, headRefName: scenario === "wrong-branch" ? "another-release" : "release",
-    headRefOid: forgeHead, isCrossRepository: scenario === "fork", body };
+  const suffixed = ["suffixed-title", "wrong-branch", "unmerged", "wrong-base"].includes(scenario) || scenario.startsWith("engine-receipt");
+  const pr = { title: suffixed ? "Release 1.1.0 — release notes and screenshots" : "Release 1.1.0", number: 23,
+    baseRefName: scenario === "wrong-base" ? "maintenance" : "main", mergedAt: scenario === "unmerged" ? null : at,
+    mergeCommit: { oid: integrated }, headRefName: ["wrong-branch", "engine-receipt-wrong-branch"].includes(scenario) ? "another-release" : "release",
+    headRefOid: forgeHead, isCrossRepository: ["fork", "engine-receipt-fork"].includes(scenario), body };
   let unrelated = null;
   if (scenario === "same-title") {
     write("README.md", "Unrelated follow-up\n");
@@ -368,7 +393,7 @@ async function forgeRecovery(scenario: string) {
     unrelated = { ...pr, number: 24, mergeCommit: { oid: unrelatedCommit },
       headRefName: "unrelated-readme", headRefOid: unrelatedCommit, body: "An unrelated merged PR" };
   }
-  return { preparation, archived, pr, pullRequests: unrelated ? [pr, unrelated] : [pr], integrated, cut };
+  return { preparation, archived, pr, pullRequests: unrelated ? [pr, unrelated] : [pr], integrated, cut, previous, git };
 }
 
 test.each(["batch", "exact", "rebase-range", "same-title", "closed-reviewed", "successor"])("the %s forge landing recovers a release without a pipeline merge receipt", async scenario => {
@@ -386,21 +411,32 @@ test.each(["changed-landing", "blocked-mismatch", "moved-head", "moved-head-outs
     expect(result.recovery).toEqual({ commit: h.integrated, pr: 23, cut: null });
   });
 
-test.each(["batch", "outside-receipt", "engine-receipt", "changed-landing", "moved-head-outside-receipt", "proof-withdrawn"])("a live preparation hands off only proven %s content", async scenario => {
-  const h = await forgeRecovery(scenario);
+function saveLivePreparation(h: Awaited<ReturnType<typeof forgeRecovery>>) {
   mutateReleaseProject(project, row => ({
     ...row, history: [], live: { ...row.history[0], request: {
       task: h.preparation.task, repoDir: h.preparation.repoDir, src: "seat", baseBranch: "main", baseRef: h.cut,
       stages: releaseStages({ ...brief, cut: h.cut }),
     } },
   }));
+}
+
+test.each(["batch", "suffixed-title", "wrong-branch", "unmerged", "wrong-base", "outside-receipt", "engine-receipt",
+  "engine-receipt-wrong-cut", "engine-receipt-wrong-branch", "engine-receipt-fork", "engine-receipt-wrong-head",
+  "engine-receipt-wrong-commit", "engine-receipt-wrong-number", "engine-receipt-wrong-repository", "engine-receipt-forge-unavailable",
+  "changed-landing", "moved-head-outside-receipt", "proof-withdrawn"])("a live preparation hands off only proven %s content", async scenario => {
+  const h = await forgeRecovery(scenario);
+  saveLivePreparation(h);
   const result = await observe([h.preparation], [], true, [h.pr], null, undefined, true, true);
+  if (["unmerged", "wrong-base"].includes(scenario)) expect(result.recovery).toBeNull();
   let observations = 0;
   result.ports.observe = async (...args) => {
     const observed = await result.productionObserve(...args);
-    const withdrawProof = ++observations === 2 && scenario === "proof-withdrawn";
-    return observed && { ...observed, ...(withdrawProof ? { recovery: null } : {}),
-      policy: { ...observed.policy, ...(scenario === "engine-receipt" ? { minChanges: 0, minGapHours: 0,
+    if (++observations === 1) {
+      if (scenario === "proof-withdrawn") fs.writeFileSync(result.pullRequestsFile, "[]");
+      if (scenario === "engine-receipt-forge-unavailable") fs.unlinkSync(result.pullRequestsFile);
+    }
+    return observed && { ...observed,
+      policy: { ...observed.policy, ...(scenario.startsWith("engine-receipt") ? { minChanges: 0, minGapHours: 0,
         lastTag: { ...observed.policy.lastTag, at: Date.parse(at) - 24 * 3_600_000 } } : {}),
       tickEnabled: true, mergeEnabled: true,
       deployments: [{ revision: h.cut, at: Date.parse(at) - 8 * 3_600_000 }] } };
@@ -408,22 +444,249 @@ test.each(["batch", "outside-receipt", "engine-receipt", "changed-landing", "mov
   const admitted: CreatePipelineRequest[] = [];
   result.ports.create = async request => { admitted.push(request); return "forge-publisher"; };
   const reconciled = await result.withForge(() => result.controller.reconcile(project));
-  if (scenario === "batch" || scenario === "outside-receipt" || scenario === "engine-receipt") {
+  if (["batch", "suffixed-title", "outside-receipt", "engine-receipt"].includes(scenario)) {
     expect(reconciled).toBe("release: launched");
     expect(admitted).toHaveLength(1);
     expect(admitted[0]).toMatchObject({ baseRef: h.integrated });
     expect(admitted[0].stages.map(stage => stage.id)).toEqual(["review", "publish"]);
     expect(admitted[0].stages.at(-1)?.role?.params).toEqual({ sha: h.integrated, mode: "release" });
     expect(readReleaseProject(project).live).toMatchObject({ cut: h.cut, pipelineId: "forge-publisher", phase: "publish" });
+  } else if (scenario === "engine-receipt-forge-unavailable") {
+    expect(admitted).toEqual([]);
+    expect(reconciled).toBe("release: forge evidence unavailable");
+    const saved = readReleaseProject(project).live;
+    expect(saved).toMatchObject({ key: "forge-release:publish", cut: h.cut, phase: "publish", pipelineId: null,
+      releasePipelineId: h.preparation.id, request: { baseRef: h.integrated } });
+    expect(readReleaseProject(project).history).toEqual([]);
+    fs.writeFileSync(result.pullRequestsFile, JSON.stringify([h.pr]));
+    const restarted = runModule.productionReleaseController(result.ports);
+    expect(await result.withForge(() => restarted.reconcile(project))).toBe("release: launched");
+    expect(await result.withForge(() => restarted.reconcile(project))).toBe("release: pipeline unreadable");
+    expect(admitted).toEqual([saved!.request!]);
+    expect(readReleaseProject(project).live).toEqual({ ...saved!, pipelineId: "forge-publisher" });
   } else if (scenario === "proof-withdrawn") {
     expect(reconciled).toBe("release: recovery-candidate-changed");
     expect(admitted).toEqual([]);
     expect(readReleaseProject(project).live).toBeNull();
     expect(readReleaseProject(project).history.at(-1)?.reason).toBe("release-recovery-evidence-changed");
   } else {
-    expect(reconciled).toBeNull();
     expect(admitted).toEqual([]);
+    expect(reconciled).toBeNull();
+    if (scenario.startsWith("engine-receipt-")) expect(result.recovery?.cut).toBeNull();
     expect(readReleaseProject(project).live?.pipelineId).toBe(h.preparation.id);
+  }
+});
+
+test.each([["integration ancestry", 1], ["integration ancestry", 128], ["cut ancestry", 128],
+  ["abbreviated cut with receipt", 128], ["abbreviated cut without receipt", 128]] as const)(
+  "Git %s exit %i distinguishes withdrawn proof from an unavailable read", async (evidence, exitCode) => {
+  const h = await forgeRecovery(evidence === "abbreviated cut without receipt" ? "suffixed-title" : "engine-receipt");
+  const abbreviated = evidence.startsWith("abbreviated");
+  const shortCut = h.cut.slice(0, 10);
+  if (abbreviated) h.pr.body = `Changelog up to production cut ${shortCut}.`;
+  saveLivePreparation(h);
+  const result = await observe([h.preparation], [], true, [h.pr], null, undefined, true, true);
+  const gitShim = path.join(directory, "bin", "git");
+  const gitPath = (process.env.PATH ?? "").replaceAll("'", "'\\''");
+  const failure = abbreviated
+    ? `[ "$1" = rev-parse ] && [ "$2" = --verify ] && [ "$3" = "${shortCut}^{commit}" ]`
+    : `[ "$1" = merge-base ] && [ "$2" = --is-ancestor ] && [ "$3" = "${evidence === "integration ancestry" ? h.integrated : h.cut}" ]`;
+  let first = true;
+  result.ports.observe = async (...args) => {
+    const observed = await result.productionObserve(...args);
+    if (first) {
+      first = false;
+      expect(observed?.recovery).toEqual({ commit: h.integrated, pr: 23, cut: h.cut });
+      fs.writeFileSync(gitShim, `#!/bin/sh
+offset=0
+if [ "$1" = --no-replace-objects ]; then shift; offset=1; fi
+if ${failure}; then exit ${exitCode}; fi
+if [ "$offset" = 1 ]; then set -- --no-replace-objects "$@"; fi
+PATH='${gitPath}' exec git "$@"
+`, { mode: 0o700 });
+    }
+    return observed && { ...observed, policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true, minChanges: 0,
+      minGapHours: 0, lastTag: { ...observed.policy.lastTag, at: 0 }, deployments: [{ revision: h.cut, at: 0 }] } };
+  };
+  const admitted: { request: CreatePipelineRequest; key: string }[] = [];
+  result.ports.create = async (request, key) => { admitted.push({ request, key }); return "forge-publisher"; };
+  const reconciled = await result.withForge(() => result.controller.reconcile(project));
+  expect(admitted).toEqual([]);
+  const saved = readReleaseProject(project);
+  if (exitCode === 1) {
+    expect(reconciled).toBe("release: recovery-candidate-changed");
+    expect(saved).toMatchObject({ live: null, history: [{ outcome: "failed", reason: "release-recovery-evidence-changed" }] });
+    return;
+  }
+  expect(reconciled).toBe("release: forge evidence unavailable");
+  expect(saved).toMatchObject({ history: [], live: { phase: "publish", key: "forge-release:publish", pipelineId: null,
+    releasePipelineId: h.preparation.id, request: { baseRef: h.integrated } } });
+  fs.unlinkSync(gitShim);
+  const restarted = runModule.productionReleaseController(result.ports);
+  expect(await result.withForge(() => restarted.reconcile(project))).toBe("release: launched");
+  expect(await result.withForge(() => restarted.reconcile(project))).toBe("release: pipeline unreadable");
+  expect(admitted).toEqual([{ request: saved.live!.request!, key: saved.live!.key }]);
+  expect(readReleaseProject(project).live).toEqual({ ...saved.live!, pipelineId: "forge-publisher" });
+});
+
+test.each([
+  ["suffixed-title", "reconcile"], ["engine-receipt", "reconcile"],
+  ["suffixed-title", "launchIfDue"], ["engine-receipt", "launchIfDue"],
+  ["unmerged", "reconcile"], ["unmerged", "launchIfDue"],
+] as const)("the %s preparation at the tagged version is reconciled by %s", async (scenario, entryPoint) => {
+  const h = await forgeRecovery(scenario);
+  if (scenario !== "unmerged") await h.git("revert", "--no-edit", h.integrated);
+  saveLivePreparation(h);
+  const before = readReleaseProject(project).live;
+  const result = await observe([h.preparation], [], false, [h.pr], null, undefined, true, true);
+  result.ports.create = async () => { throw new Error("unexpected publisher"); };
+  const input = { project, seat: { conversationId: "seat", seatEpoch: 1 },
+    settings: effectiveSeatTickSettings(defaultSeatTickSettings(project), Date.parse(at), 60_000) } as never;
+  const detail = await result.withForge(() => entryPoint === "reconcile"
+    ? result.controller.reconcile(project) : result.controller.launchIfDue(input));
+  const saved = readReleaseProject(project);
+  if (scenario === "unmerged") {
+    expect(detail).toBeNull();
+    expect(saved).toMatchObject({ live: before, history: [] });
+  } else {
+    expect(saved).toMatchObject({ live: null, history: [{ outcome: "failed", reason: "release-version-reverted",
+      pipelineId: h.preparation.id, lastTag: "v1.0.0" }] });
+    if (entryPoint === "reconcile") expect(detail).toBe("release: release-version-reverted");
+    else expect(saved.observation?.lastTag).toBe("v1.0.0");
+    const observed = await result.withForge(() => result.productionObserve(project));
+    expect(observed?.policy.live).toBe(false);
+  }
+});
+
+test.each(["suffixed-title", "engine-receipt"])("reverting the main version during the %s handoff clears the release slot on the next tick", async scenario => {
+  const h = await forgeRecovery(scenario);
+  saveLivePreparation(h);
+  const result = await observe([h.preparation], [], true, [h.pr], null, undefined, true, true);
+  let reverted = false;
+  result.ports.observe = async (...args) => {
+    const observed = await result.productionObserve(...args);
+    if (!reverted) {
+      expect(observed?.recovery).toEqual({ commit: h.integrated, pr: 23, cut: h.cut });
+      await h.git("revert", "--no-edit", h.integrated);
+      reverted = true;
+    }
+    return observed && { ...observed, policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true } };
+  };
+  result.ports.create = async () => { throw new Error("unexpected publisher"); };
+  expect(await result.withForge(() => result.controller.reconcile(project))).toBe("release: release-version-reverted");
+  const saved = readReleaseProject(project);
+  expect(saved).toMatchObject({ live: null, history: [{ outcome: "failed", reason: "release-version-reverted",
+    releasePipelineId: h.preparation.id, pipelineId: null, lastTag: "v1.0.0" }] });
+  const input = { project, seat: { conversationId: "seat", seatEpoch: 1 },
+    settings: effectiveSeatTickSettings(defaultSeatTickSettings(project), Date.parse(at), 60_000) } as never;
+  const restarted = runModule.productionReleaseController(result.ports);
+  expect(await result.withForge(() => restarted.launchIfDue(input))).toBe("release: no-cut");
+  expect(readReleaseProject(project)).toMatchObject({ live: null, history: saved.history, observation: { lastTag: "v1.0.0" } });
+});
+
+test.each(["suffixed-title", "engine-receipt"])("the %s preparation waits for the npm revision of its covering tag", async scenario => {
+  const h = await forgeRecovery(scenario);
+  await h.git("tag", "-a", "v1.1.0", h.integrated, "-m", "Delegatus 1.1.0", "-m", `Release-Cut: ${h.cut}`);
+  saveLivePreparation(h);
+  let manifest: { version: string; gitHead?: string } | null = null;
+  const result = await observe([h.preparation], [], false, [h.pr], null, undefined, true, true, () => manifest);
+  const admitted: CreatePipelineRequest[] = [];
+  result.ports.create = async request => { admitted.push(request); return "duplicate-publisher"; };
+  for (const pending of [null, { version: "1.1.0", gitHead: h.cut }, { version: "1.1.0" }]) {
+    manifest = pending;
+    expect(await result.withForge(() => result.controller.reconcile(project))).toBeNull();
+    const saved = readReleaseProject(project);
+    expect(saved.live?.pipelineId).toBe(h.preparation.id);
+    expect(saved.history).toEqual([]);
+  }
+  manifest = { version: "1.1.0", gitHead: h.integrated };
+  expect(await result.withForge(() => result.controller.reconcile(project))).toBe("release: superseded");
+  const saved = readReleaseProject(project);
+  expect(saved.live).toBeNull();
+  expect(saved.history).toHaveLength(1);
+  expect(saved.history[0]).toMatchObject({ cut: h.cut, pipelineId: h.preparation.id, outcome: "superseded",
+    reason: "published-tag: v1.1.0", at: Date.parse(at) });
+  expect(await result.withForge(() => result.controller.reconcile(project))).toBeNull();
+  expect((await result.withForge(() => result.productionObserve(project)))?.policy.live).toBe(false);
+  expect(admitted).toEqual([]);
+});
+
+test.each(["older", "covering", "missing", "lightweight"])("a published tag with %s cut evidence settles only a covered preparation", async boundary => {
+  const h = await forgeRecovery("suffixed-title");
+  const covering = boundary === "covering";
+  const annotation = boundary === "lightweight" ? [] : ["-a", "-m", "Delegatus 1.1.0"];
+  if (boundary === "older" || covering) annotation.push("-m", `Release-Cut: ${covering ? h.cut : h.previous}`);
+  await h.git("tag", ...annotation, "v1.1.0", h.integrated);
+  saveLivePreparation(h);
+  const result = await observe([h.preparation], [], false, [h.pr], null, undefined, true, true,
+    () => ({ version: "1.1.0", gitHead: h.integrated }));
+  result.ports.create = async () => { throw new Error("unexpected publisher"); };
+  expect(await result.withForge(() => result.controller.reconcile(project))).toBe(covering ? "release: superseded" : null);
+  expect(readReleaseProject(project).live?.pipelineId).toBe(covering ? undefined : h.preparation.id);
+});
+
+test("a tag arriving during the engine handoff keeps the saved claim pending until npm agrees", async () => {
+  const h = await forgeRecovery("engine-receipt");
+  saveLivePreparation(h);
+  let manifest: { version: string; gitHead?: string } | null = { version: "1.0.0" };
+  const result = await observe([h.preparation], [], true, [h.pr], null, undefined, true, true, () => manifest);
+  result.ports.observe = async (...args) => {
+    const observed = await result.productionObserve(...args);
+    if (observed?.recovery?.cut === h.cut) {
+      await h.git("tag", "-a", "v1.1.0", h.integrated, "-m", "Delegatus 1.1.0", "-m", `Release-Cut: ${h.cut}`);
+      manifest = null;
+    }
+    return observed;
+  };
+  result.ports.create = async () => { throw new Error("unexpected publisher"); };
+  expect(await result.withForge(() => result.controller.reconcile(project))).toBe("release: release-in-flight");
+  expect(readReleaseProject(project)).toMatchObject({
+    live: { phase: "publish", releasePipelineId: h.preparation.id, pipelineId: null }, history: [],
+  });
+  manifest = { version: "1.1.0", gitHead: h.integrated };
+  expect(await result.withForge(() => runModule.productionReleaseController(result.ports).reconcile(project))).toBe("release: superseded");
+  expect(readReleaseProject(project)).toMatchObject({ live: null, history: [{ outcome: "superseded", releasePipelineId: h.preparation.id }] });
+});
+
+test("a superseded preparation stays terminal after history rolls over and the watcher restarts", async () => {
+  const h = await forgeRecovery("suffixed-title");
+  await h.git("tag", "-a", "v1.1.0", h.integrated, "-m", "Delegatus 1.1.0", "-m", `Release-Cut: ${h.cut}`);
+  saveLivePreparation(h);
+  const closed = lane("closed-publisher", true);
+  closed.state = "closed";
+  const manifest = { version: "1.1.0", gitHead: h.integrated };
+  const result = await observe([h.preparation, closed], [], false, [h.pr], null, undefined, true, true, () => manifest);
+  expect(result.policy.live).toBe(true);
+  expect(await result.withForge(() => result.controller.reconcile(project))).toBe("release: superseded");
+  const superseded = readReleaseProject(project).history[0]!;
+  for (let index = 0; index < 11; index++) {
+    mutateReleaseProject(project, row => ({ ...row, live: { ...superseded, key: `later-${index}`, pipelineId: closed.id, phase: "publish" } }));
+    expect(await result.controller.reconcile(project)).toBe("release: failed");
+  }
+  const { history } = readReleaseProject(project);
+  expect(history).toHaveLength(10);
+  expect(history.every(run => run.outcome === "failed")).toBe(true);
+
+  const script = `
+    globalThis.fetch = async () => Response.json(${JSON.stringify(manifest)});
+    const {spyOn} = await import("bun:test");
+    const run = await import(${JSON.stringify(new URL("./run.ts", import.meta.url).href)});
+    const {releaseControllerForSources} = await import(${JSON.stringify(new URL("./production.ts", import.meta.url).href)});
+    const preparation = ${JSON.stringify(h.preparation)};
+    if (process.argv[2] === "active") preparation.merge = ${JSON.stringify(merge("waiting-checks"))};
+    let ports;
+    const spy = spyOn(run, "productionReleaseController").mockImplementation(value => { ports = value; return {}; });
+    releaseControllerForSources({ now: () => Date.parse(${JSON.stringify(at)}), pipelines: () => [preparation], archivedPipelines: () => [],
+      settings: () => ({}), seatFor: () => ({ active: { conversationId: "seat" } }),
+      registry: () => ({ conversation: () => ({ generations: [{ path: "fixture-seat" }] }) }) });
+    spy.mockRestore();
+    console.log(JSON.stringify((await ports.observe(${JSON.stringify(project)})).policy.live));
+  `;
+  const scriptPath = path.join(directory, "restart-guard.ts");
+  fs.writeFileSync(scriptPath, script);
+  for (const [mode, live] of [["settled", false], ["active", true]] as const) {
+    const child = await result.withForge(() => promisify(execFile)(process.execPath, [scriptPath, mode], { timeout: 30_000 }));
+    expect(JSON.parse(child.stdout.trim().split(/\r?\n/).at(-1)!)).toBe(live);
   }
 });
 
@@ -474,7 +737,10 @@ test("a lost successor handoff receipt recovers one real publish lane across pro
     const controller = releaseControllerForSources({now:()=>Date.parse(at), settings:()=>({release:{enabled:true,askBeforePublish:true}}),
       pipelines:()=>[...rows, ...loadPipelines()], archivedPipelines:()=>[]});
     spy.mockRestore();
-    ports.observe = async()=>({policy:{...${JSON.stringify({ ...ready(), mainVersion: "1.1.0", deployments: [{ revision: brief.cut, at: 0 }] })},isAncestor:()=>true},repoDir:process.cwd(),src:"seat"});
+    ports.supersedingTag = async () => null;
+    ports.observe = async()=>({policy:{...${JSON.stringify({ ...ready(), mainVersion: "1.1.0", deployments: [{ revision: brief.cut, at: 0 }] })},isAncestor:()=>true},
+      repoDir:process.cwd(),src:"seat",recoveryForPipeline:rows[0].id,
+      recovery:{commit:${JSON.stringify(head)},pr:7,cut:${JSON.stringify(brief.cut)}}});
     const enginePorts = {roleLookup:pipelineRoleLookup,projectForCwd:()=>project,sourcePathAllowed:()=>true,conversationIdForPath:()=>"creator",now:()=>at,
       preflightRepo:async()=>({ok:true,repoDir:process.cwd(),gitCommonDir:process.cwd()+"/.git",worktreeParent:process.cwd()}),
       exec:async(_file,args)=>{
