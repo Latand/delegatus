@@ -510,7 +510,8 @@ test("compact System groups low disk rows and accessible readings by filesystem"
       const groupedRoles = en ? "State / Worktrees / Temp" : "Стан / Робочі копії / Тимчасові файли";
       const amount = (value: string) => en ? `${value} GiB free` : `${value} GiB вільно`;
       const sameDevice = [{ ...state, volume: "101" }, { ...temp, volume: "101", freeBytes: 1.5 * GiB }];
-      for (const [volumes, value] of [[sameDevice, "1.5"], [[state, temp], "8.0"]] as const) {
+      const sameReading = [{ ...state, volume: "101" }, { ...temp, volume: "102" }];
+      for (const [volumes, value] of [[sameDevice, "1.5"], [sameReading, "8.0"], [[state, temp], "8.0"]] as const) {
         const { notice, lines } = render([...volumes]);
         const reading = `${groupedRoles}: ${amount(value)}`;
         expect(lines.map((line) => line.title)).toEqual([`${heading} · ${reading}`]);
@@ -519,7 +520,15 @@ test("compact System groups low disk rows and accessible readings by filesystem"
         expect(lines[0]!.querySelector("[data-meter-value] .text-danger")?.textContent).toBe(amount(value));
       }
 
-      const distinct = [{ ...state, volume: "101" }, { ...temp, volume: "102" }];
+      const alias = { ...state, volume: "102", roles: ["repository"] };
+      const repository = en ? "Repository" : "Репозиторій";
+      const bridged = render([alias, sameDevice[1]!, sameDevice[0]!]);
+      expect(bridged.lines.map(line => line.title)).toEqual([
+        `${heading} · ${repository} / ${en ? "Worktrees / Temp / State" : "Робочі копії / Тимчасові файли / Стан"}: ${amount("1.5")}`,
+      ]);
+
+      // Matching rounded labels can still describe distinct filesystems.
+      const distinct = [{ ...state, volume: "101" }, { ...temp, volume: "102", freeBytes: 8 * GiB + 1024 ** 2 }];
       const stateRoles = en ? "State / Worktrees" : "Стан / Робочі копії";
       const tempRoles = en ? "Worktrees / Temp" : "Робочі копії / Тимчасові файли";
       const { notice, lines } = render(distinct);

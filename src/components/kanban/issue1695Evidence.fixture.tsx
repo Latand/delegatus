@@ -5805,7 +5805,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       ...(diskRows ? { diskPressure: {
         at: iso(0), episode: iso(MIN), warningBytes: 100 * GiB, criticalBytes: 2 * GiB,
         volumes: diskRows === "same-filesystem"
-          ? ["state", "worktrees", "temp", "repository"].map(role => ({ volume: "101", roles: [role], totalBytes: 1024 * GiB, freeBytes: 69 * GiB, level: "warning" }))
+          ? ["state", "worktrees", "temp", "repository"].map((role, index) => ({
+            volume: String(101 + index), roles: [role], totalBytes: 1024 * GiB, freeBytes: 69 * GiB, level: "warning",
+          }))
           : [
             { volume: "101", roles: ["state"], totalBytes: 1024 * GiB, freeBytes: 69 * GiB, level: "warning" },
             { volume: "102", roles: ["temp"], totalBytes: 128 * GiB, freeBytes: 1.5 * GiB, level: "critical", provisioning: true },
