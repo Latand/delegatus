@@ -1232,6 +1232,7 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
       expect(events).toEqual([["captured", "controller-stop"], ["withdrawn", "controller-stop"]]);
     }
     if (reservation) {
+      expect(journal.operationResult("withdraw-retire")?.receipt).toMatchObject({ status: "failed", reason: "idle-retirement-deferred" });
       settleReservation!();
       const latest = journal.readSession({ conversationId })!;
       const id = "retire-after-reservation";

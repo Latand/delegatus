@@ -1725,6 +1725,7 @@ export async function bindStructuredDeliveryQueue(
           return null;
         };
         const refusal = authorize();
+        if (onlyIfIdle && refusal?.error === "idle-retirement-deferred") return false;
         if (refusal) throw new Error(refusal.error);
         const retirementEntry = registry.hostEntry(expectedKey);
         const retirementCustody = retirementEntry ? {
@@ -1779,6 +1780,7 @@ export async function bindStructuredDeliveryQueue(
               () => registry.terminateStructuredHost(key, expected, confirmed, custody, confirmedScope)),
         });
         if (!outcome.ok) {
+          if (onlyIfIdle && !outcome.terminationStarted && outcome.error === "idle-retirement-deferred") return false;
           if (outcome.terminationStarted && outcome.survivors.length > 0) {
             (await registry.deliveryWriteOrBusy(stopWrite("registry.recordStructuredTerminationSurvivors"), registry.recordStructuredTerminationSurvivors.bind(registry, expectedKey, ref, outcome.survivors)));
           }
