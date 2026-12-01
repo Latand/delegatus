@@ -683,7 +683,12 @@ measured by slice A's workflow.
     process and transcript version, including the disposition of background
     tasks. An unpublished observation still counts. The native ledger must
     cover the highest observed cursor, and a positioned open turn needs a
-    matching end strictly after its observation. The check runs when the
+    matching end strictly after its observation. The observer retains unpublished
+    turn identities across refreshes and recovers a predecessor's memory cursor
+    from its matching observation journal entry. A transcript replacement must
+    still account for previously observed background tasks. Each checked
+    transcript must match the path registered for that conversation generation.
+    The check runs when the
     promoted release reports readiness.
   - The bootstrap path (`runBootstrapRelease`) runs the same `verify`; the
     rollback preflight reports "not applicable" there because the legacy

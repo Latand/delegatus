@@ -3,9 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, type AgentRegistryEntry, type RegistryFile } from "@/lib/agent/registry";
-import { agentTurnNativeCursor, validAgentFacts } from "@/lib/agentState/model";
+import { agentTurnNativeCursor, validAgentFacts, validHandoffObservation } from "@/lib/agentState/model";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
-import { fileSignature } from "@/lib/agentState/transcript";
+import { fileSignature, transcriptArtifactId } from "@/lib/agentState/transcript";
 import { subjectId } from "@/lib/agentState/store";
 import { registryAgentProjection, registryConversationsForEntryKey, registryKeysMatchingBounded, registryRowsMatching, SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
@@ -43,8 +43,13 @@ function queuedHandoffs(directory: string): HandoffRow[] {
 
 type NativeSession = RuntimeWriterStatus["sessionKey"];
 
+interface CandidateGenerations {
+  ids: string[];
+  generations: (NativeSession & { path: string })[];
+}
+
 function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, CandidateSettlementRow>) {
-  const clear = new Map<string, { ids: string[]; generations: NativeSession[] }>();
+  const clear = new Map<string, CandidateGenerations>();
   for (const [key, observed] of rows) {
     const entry = file.entries[key];
     if (!entry || entry.claimEpoch !== observed.claimEpoch || entry.claimOwner !== observed.claimOwner
@@ -75,7 +80,7 @@ function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, Candida
     if (pendingDelivery) continue;
     const generations = ids.flatMap(id => {
       const row = file.conversations[id];
-      return row?.generations.map(generation => ({ engine: row.engine, sessionId: generation.id })) ?? [];
+      return row?.generations.map(generation => ({ engine: row.engine, sessionId: generation.id, path: generation.path })) ?? [];
     });
     clear.set(key, { ids, generations });
   }
@@ -87,6 +92,7 @@ interface JournalSessionWork {
   sessionId: string;
   cursor: number;
   writerTurns: Map<string, number>;
+  artifactPath?: string | null;
 }
 
 function nativeReceiptOwners(db: Database, ids: string[]) {
@@ -182,7 +188,11 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           }
           return work;
         };
-        for (const generation of candidate.generations) addSession(generation.engine, generation.sessionId);
+        for (const generation of candidate.generations) {
+          const session = addSession(generation.engine, generation.sessionId);
+          if (session.artifactPath === undefined) session.artifactPath = generation.path;
+          else if (session.artifactPath !== generation.path) session.artifactPath = null;
+        }
         let matched = false;
         const quiet = candidate.ids.every(id => {
           if (openAttention.has(id) || journalHasPendingWork(db, id)) return false;
@@ -378,13 +388,13 @@ function ledgerSettled(directory: string, session: JournalSessionWork, fence?: F
 /** Settlement uses the evidence committed by the observer, even if publication
  * failed or exit maintenance has since acknowledged the projection. Only a
  * positioned open turn can be discharged separately by a later native end. */
-function generationSettled(events: string, file: RegistryFile, entry: AgentRegistryEntry, session: JournalSessionWork, work?: FencedWork): boolean {
+function generationSettled(events: string, file: RegistryFile, entry: AgentRegistryEntry, session: JournalSessionWork,
+  candidate: CandidateGenerations, work?: FencedWork): boolean {
   const subject = subjectId(entry);
   const observation = registryAgentProjection(file, subject);
   if (!observation || observation.subject !== subject || observation.entryKey !== session.hostKey
     || !validAgentFacts(observation.facts) || observation.facts.subject !== subject || observation.facts.engine !== entry.key.engine
-    || (observation.observedEventCursor !== undefined && (!Number.isSafeInteger(observation.observedEventCursor)
-      || observation.observedEventCursor < 0))) return false;
+    || !validHandoffObservation(observation)) return false;
   const { process, owner, turn, transcript, activity, attention, obligations } = observation.facts;
   const identity = entry.structuredHost?.process ?? entry.structuredHost?.exitProcess ?? entry.hostExitProcess;
   if (!identity || !process.determined || !sameRecordedProcessIdentity(process.value.identity, identity)
@@ -394,12 +404,20 @@ function generationSettled(events: string, file: RegistryFile, entry: AgentRegis
 
   // An append can introduce a new turn or background task before the next
   // reconciliation. Check the version without reading the transcript body.
-  if (!entry.artifactPath) return false;
+  if (!entry.artifactPath || !observation.conversationId || !candidate.ids.includes(observation.conversationId)
+    || session.artifactPath !== entry.artifactPath
+    || transcript.value.artifact !== transcriptArtifactId(entry.artifactPath)) return false;
   try {
     if (fileSignature(fs.statSync(entry.artifactPath, { bigint: true })) !== transcript.value.signature) return false;
   } catch { return false; }
   if (entry.key.engine === "claude" && obligations.evidence.ref !== `background-ledger:${transcript.value.signature}`) return false;
 
+  if (observation.handoffCoverageUnknown || observation.handoffTurns === null
+    || observation.nativeConflicts === null || observation.nativeConflicts?.length
+    || observation.retainedBackground === null || observation.retainedBackground?.length) return false;
+  for (const boundary of observation.handoffTurns ?? []) {
+    session.writerTurns.set(boundary.id, Math.max(boundary.cursor, session.writerTurns.get(boundary.id) ?? 0));
+  }
   const cursor = agentTurnNativeCursor(turn);
   if (cursor === undefined && (turn.evidence.source === "host-memory"
     || (owner.value === "held" && observation.observedEventCursor === undefined))) return false;
@@ -434,9 +452,9 @@ export function readCandidateHandoffWork(
     const journalClear = journalClearedKeys(journalFile, candidates);
     const events = path.join(directory, "structured-host-events");
     const clear = new Set<string>();
-    for (const [key, { ids }] of candidates) {
+    for (const [key, candidate] of candidates) {
       const sessions = journalClear.get(key);
-      if (!sessions || ids.some(id => owedIds.has(id))) continue;
+      if (!sessions || candidate.ids.some(id => owedIds.has(id))) continue;
       const settled = [...sessions].every(([hostKey, session]) => {
         const entry = file.entries[hostKey];
         if (!entry || owedKeys.has(hostKey)) return false;
@@ -449,7 +467,7 @@ export function readCandidateHandoffWork(
           if (!work && (host?.signalDomain?.retired || (!host && entry.hostExitProcess))) return false;
           if (host) work = fencedWork(hostWorkCheckpoint(host), work);
         }
-        return generationSettled(events, file, entry, session, work);
+        return generationSettled(events, file, entry, session, candidate, work);
       });
       if (!settled) continue;
       clear.add(key);
