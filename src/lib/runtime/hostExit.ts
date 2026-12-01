@@ -16,10 +16,15 @@ export interface HostExitRecord {
 }
 type HostExitSummary = Pick<HostExitRecord, "exit" | "stop" | "unavailable">;
 
-const globals = globalThis as typeof globalThis & { __delegatusHostStopOrigin?: AsyncLocalStorage<HostStopOrigin> };
-const origin = globals.__delegatusHostStopOrigin ??= new AsyncLocalStorage<HostStopOrigin>();
-export function withHostStopOrigin<T>(source: HostStopOrigin, run: () => T): T {
-  return origin.run(origin.getStore() ?? source, run);
+const globals = globalThis as typeof globalThis & { __delegatusHostStopOrigin?: AsyncLocalStorage<HostStopOrigin & { captureId?: string }> };
+const origin = globals.__delegatusHostStopOrigin ??= new AsyncLocalStorage<HostStopOrigin & { captureId?: string }>();
+export function withHostStopOrigin<T>(source: HostStopOrigin, run: () => T, captureId?: string): T {
+  const current = origin.getStore() ?? source;
+  return origin.run(captureId ? { ...current, captureId } : current, run);
+}
+
+export function currentTerminationCaptureId(): string | undefined {
+  return origin.getStore()?.captureId;
 }
 
 /** A host owns two bounded receipts and a transient waiter identity. Separate slots keep an exit

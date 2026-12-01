@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -348,6 +348,8 @@ test.each([
     const queue = new StructuredDeliveryQueue({
       effects: async () => journal.effectBatch(100, ["runtime.send"]),
       status: async id => journal.operationResult(id)?.receipt ?? null, hostClaim: async () => "fixture:1",
+      idleContinuationBeforeWrite: (conversationId, _fence, idleContinuationId) =>
+        journal.readSession({ conversationId, idleContinuationId })?.idleContinuationCurrent === true,
       idleContinuationCurrent: async (_id, fence) => {
         const current = journal.readSession({ conversationId })!;
         return runtimeIdleKillMatches({ ...current, retirementBlocked: false }, current.sessionKey, fence);
@@ -418,7 +420,7 @@ for (const scenario of retirementScenarios) test(`retirement with idle memory pr
   setAgentRegistryForTests(f.registry);
   let terminations = 0;
   try {
-    const report = await runStructuredHostRetirementSweep({ snapshot: () => f.registry.readOnlySnapshot(), publicationState: () => "ready",
+    const report = await runStructuredHostRetirementSweep({ journalWork: () => false, snapshot: () => f.registry.readOnlySnapshot(), publicationState: () => "ready",
       handoffRows: () => determined([]), durableEventTail: () => determined(0), realtimeBound: () => determined(false),
       orchestratorSeatConversations: () => determined(new Set()), revokedSeatConversations: () => determined(new Set()),
       readCursor: () => null, writeCursor: () => {}, record: () => {}, now: f.service.ports.now, owned: () => scenario.held,
@@ -453,6 +455,7 @@ test("an unreported Claude background task remains a central obligation and bloc
   fs.utimesSync(f.transcript, new Date(FIXTURE_NOW), new Date(FIXTURE_NOW));
   f.advance(7 * 3600_000);
   await f.registry.deliveryWriteOrBusy({ label: "fixture.idle-background-host" }, () => f.registry.agentStateWrite(file => {
+    file.conversations[FIXTURE_CONVERSATION]!.turn = { state: "terminal", source: "lifecycle", terminalAt: new Date(FIXTURE_NOW).toISOString(), observedAt: new Date(FIXTURE_NOW).toISOString() };
     file.entries[`claude:${FIXTURE_SESSION}`]!.structuredHost!.activeTurnRef = null;
   }));
   f.service.ports.memory = () => ({ activeTurnRef: null, pendingAttention: [], eventCursor: 1 });
@@ -464,12 +467,17 @@ test("an unreported Claude background task remains a central obligation and bloc
 
   const unexpected = () => { throw new Error("retirement must use central facts without host actuation"); };
   const idleHost: EngineHost = { agentStateMemory: () => ({ activeTurnRef: null, pendingAttention: [], eventCursor: 1 }),
+    agentControlState: () => {
+      const columns = f.entry().structuredHost!;
+      return { sessionKey: FIXTURE_SESSION, status: "idle", turnId: null, idle: true, attentionPending: false, activeFlags: [],
+        transport: { pid: columns.process!.pid, startIdentity: columns.process!.startIdentity, endpoint: columns.endpoint } };
+    },
     attach: unexpected, health: unexpected, send: unexpected, interrupt: unexpected, answer: unexpected, release: unexpected };
   const memory = spyOn(deliveryController, "structuredDeliveryHostForConversation").mockReturnValue(idleHost);
   setAgentRegistryForTests(f.registry);
   let terminations = 0;
   try {
-    const report = await runStructuredHostRetirementSweep({ snapshot: () => f.registry.readOnlySnapshot(), publicationState: () => "ready",
+    const report = await runStructuredHostRetirementSweep({ journalWork: () => false, snapshot: () => f.registry.readOnlySnapshot(), publicationState: () => "ready",
       handoffRows: () => determined([]), durableEventTail: () => determined(0), realtimeBound: () => determined(false),
       orchestratorSeatConversations: () => determined(new Set()), revokedSeatConversations: () => determined(new Set()),
       readCursor: () => null, writeCursor: () => {}, record: () => {}, now: f.service.ports.now, owned: () => false,
@@ -478,7 +486,22 @@ test("an unreported Claude background task remains a central obligation and bloc
     expect(terminations).toBe(0);
     expect(report.retired).toEqual([]);
     expect(report.refused).toContainEqual(expect.objectContaining({ clause: "turn-settled" }));
-  } finally { memory.mockRestore(); setAgentRegistryForTests(null); }
+    setSystemTime(new Date(f.service.ports.now()));
+    const owner = f.registry.recordDirectAdmission({ handOff: { conversationId: FIXTURE_CONVERSATION,
+      clientMessageId: "background-send", command: { kind: "send", policy: "queue" }, text: "continue",
+      contentDigest: null, evidenceText: "continue", evidenceImageCount: 0 } })!;
+    f.advance(500);
+    const { sendSettlementDeadline, sendSettlementDue } = await import("@/lib/runtime/sendSettlement");
+    const ports = { registry: f.registry, now: f.service.ports.now, windowMs: 100, inTurnCeilingMs: 5_000 };
+    await f.service.request();
+    expect(sendSettlementDeadline(owner.command.operationId, ports)?.policy).toBe("in-turn-ceiling");
+    expect(sendSettlementDue(owner.command.operationId, ports)).toBe(false);
+    delete result.toolUseResult;
+    fs.writeFileSync(f.transcript, [...rows.open, ...rows.close].map(row => JSON.stringify(row)).join("\n") + "\n");
+    await f.service.request();
+    expect(sendSettlementDeadline(owner.command.operationId, ports)?.policy).toBe("settlement-window");
+    expect(sendSettlementDue(owner.command.operationId, ports)).toBe(true);
+  } finally { setSystemTime(); memory.mockRestore(); setAgentRegistryForTests(null); }
 });
 
 test("the production scheduler retains background recovery progress past cache capacity", async () => {

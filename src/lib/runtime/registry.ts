@@ -3,7 +3,7 @@ import { registryHostWork } from "@/lib/agentState/work";
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { recordHostStop, withHostStopOrigin } from "./hostExit";
+import { currentTerminationCaptureId, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -421,37 +421,44 @@ async function bindStructuredHostPersistence(
      (#2790). That capture refuses a successor once the child is gone. A row
      recording another live process cannot take it; a refusal keeps the
      child running under its own fence. */
-  host.setTerminationCapture?.((rootPid, tree) => withoutOperationLease(() => registry.deliveryWriteBatchOrBusy({ label: "registry.host-stop-capture" }, () => {
-    let entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
-    let root = entry?.structuredHost?.process ?? null;
-    /* The first checkpoint may still be deferred over a pending row or the
-       dead predecessor a reclaim retained. Keep the process we bound, even
-       if newer health is terminal. Install it only under this live claim,
-       then capture the tree in the same batch before its first signal. */
-    const columns = columnsFromState(initialState, writerClaimEpoch);
-    const boundRoot = columns.process;
-    if (!boundRoot || boundRoot.pid !== rootPid || !boundRoot.startIdentity || !boundRoot.bootEpoch) return false;
-    if (entry?.structuredHost && (!root || !sameRecordedProcessIdentity(root, boundRoot)) && entry.claimOwner === claimOwner
-      && entry.claimEpoch === writerClaimEpoch && entry.structuredHost.writerClaimEpoch === writerClaimEpoch) {
-      if (root && !processIdentityProvenDead(root)) return false;
-      const bound = registry.setStructuredHostClaimed(key, columns, registryStatus(initialState), claimOwner, writerClaimEpoch);
-      if (!bound) return false;
-      entry = bound;
-      root = bound.structuredHost?.process ?? null;
-    }
-    if (!entry || !root || !sameRecordedProcessIdentity(root, boundRoot)) return false;
-    if (entry.claimOwner !== claimOwner || entry.claimEpoch !== writerClaimEpoch
-      || entry.structuredHost?.writerClaimEpoch !== writerClaimEpoch) return false;
-    if (!root.startIdentity || !root.bootEpoch) return false;
-    const prior = (entry.structuredTerminationSurvivors?.length ?? 0) > 0;
-    const capture = registry.captureStructuredTerminationSurvivors(key, root, tree, HOST_STOP_SOURCE);
-    if (!capture) return false;
-    /* Another stop's capture is that stop's to finish, unless this one named
-       a process it had not. */
-    if (!failed && entry.claimOwner === claimOwner && entry.claimEpoch === writerClaimEpoch
-      && (!prior || capture.added.length > 0)) ownCapture = true;
-    return true;
-  })));
+  host.setTerminationCapture?.((rootPid, tree) => {
+    const outerCapture = currentTerminationCaptureId();
+    return withoutOperationLease(() => registry.deliveryWriteBatchOrBusy({ label: "registry.host-stop-capture" }, () => {
+      let entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
+      let root = entry?.structuredHost?.process ?? null;
+      /* The first checkpoint may still be deferred over a pending row or the
+         dead predecessor a reclaim retained. Keep the process we bound, even
+         if newer health is terminal. Install it only under this live claim,
+         then capture the tree in the same batch before its first signal. */
+      const columns = columnsFromState(initialState, writerClaimEpoch);
+      const boundRoot = columns.process;
+      if (!boundRoot || boundRoot.pid !== rootPid || !boundRoot.startIdentity || !boundRoot.bootEpoch) return false;
+      if (entry?.structuredHost && (!root || !sameRecordedProcessIdentity(root, boundRoot)) && entry.claimOwner === claimOwner
+        && entry.claimEpoch === writerClaimEpoch && entry.structuredHost.writerClaimEpoch === writerClaimEpoch) {
+        if (root && !processIdentityProvenDead(root)) return false;
+        const bound = registry.setStructuredHostClaimed(key, columns, registryStatus(initialState), claimOwner, writerClaimEpoch);
+        if (!bound) return false;
+        entry = bound;
+        root = bound.structuredHost?.process ?? null;
+      }
+      if (!entry || !root || !sameRecordedProcessIdentity(root, boundRoot)) return false;
+      if (entry.claimOwner !== claimOwner || entry.claimEpoch !== writerClaimEpoch
+        || entry.structuredHost?.writerClaimEpoch !== writerClaimEpoch) return false;
+      if (!root.startIdentity || !root.bootEpoch) return false;
+      const prior = (entry.structuredTerminationSurvivors?.length ?? 0) > 0;
+      // An outer stop already owns this exact coverage. Keep its receipt so
+      // its guard can still distinguish a competing capture before signalling.
+      if (outerCapture) return entry.structuredTerminationCaptureId === outerCapture && tree.every(identity =>
+        entry.structuredTerminationSurvivors?.some(saved => sameRecordedProcessIdentity(identity, saved)));
+      const capture = registry.captureStructuredTerminationSurvivors(key, root, tree, HOST_STOP_SOURCE);
+      if (!capture) return false;
+      /* Another stop's capture is that stop's to finish, unless this one named
+         a process it had not. */
+      if (!failed && entry.claimOwner === claimOwner && entry.claimEpoch === writerClaimEpoch
+        && (!prior || capture.added.length > 0)) ownCapture = true;
+      return true;
+    }));
+  });
 
   let updates = Promise.resolve();
   let checkpointQueued = false;

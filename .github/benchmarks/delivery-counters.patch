@@ -1,0 +1,85 @@
+--- a/src/lib/runtime/structuredDeliveryController.ts
++++ b/src/lib/runtime/structuredDeliveryController.ts
+@@ -369,6 +369,8 @@
+   registry: AgentRegistry,
+   hosts: ReadonlyMap<string, EngineHost>,
++  keyedRead?: () => void,
+ ): (conversationId: string) => EngineHost | null {
+   return (conversationId) => {
++    keyedRead?.();
+     const conversation = registry.conversation(conversationId as `conversation_${string}`);
+     const generation = conversation?.generations.at(-1);
+@@ -895,4 +897,5 @@
+     /** The queue's bounds; tests shorten them. */
+     queueTiming?: Partial<StructuredDeliveryQueueTiming>;
++    measure?: (event: "nativeHostVisits" | "guardHostVisits" | "keyedHostReads" | "wakeCallbacks" | "recipientWakes" | "journalLists") => void;
+     /** Watchdog and background settlement cadences; 0 leaves each to a direct call. */
+     watchdogIntervalMs?: number;
+@@ -918,6 +921,7 @@
+   const permissionGuard = dependencies.permissionGuard ?? productionPermissionGuard(registry);
+   const hosts = new Map<string, EngineHost>();
+-  const nativeHostPage = new DeliveryHostPage(hosts);
+-  const guardHostPage = new DeliveryHostPage(hosts);
++  const measure = dependencies.measure;
++  const nativeHostPage = new DeliveryHostPage(hosts, 8, measure && (() => measure("nativeHostVisits")));
++  const guardHostPage = new DeliveryHostPage(hosts, 8, measure && (() => measure("guardHostVisits")));
+   // Registration events can request a drain while startup is still seating
+   // the remaining hosts. Their original queued operations must wait for those
+@@ -1179,6 +1183,13 @@
+         return false;
+       },
+-      effects: (kinds, afterEventSeq) => effectPages.read(kinds, afterEventSeq),
+-      effectsForConversation: (conversationId, kinds, afterEventSeq) => client.effectBatch(kinds, afterEventSeq, { conversationId }),
++      recipientWake: measure && (() => measure("recipientWakes")),
++      effects: (kinds, afterEventSeq) => {
++        measure?.("journalLists");
++        return effectPages.read(kinds, afterEventSeq);
++      },
++      effectsForConversation: (conversationId, kinds, afterEventSeq) => {
++        measure?.("journalLists");
++        return client.effectBatch(kinds, afterEventSeq, { conversationId });
++      },
+       takeEffectsReadFailure: () => effectPages.takeReadFailure(),
+       idleContinuationCurrent: async (conversationId, fence) => {
+@@ -1423,5 +1434,5 @@
+       },
+     },
+-    hostResolver(registry, hosts),
++    hostResolver(registry, hosts, measure && (() => measure("keyedHostReads"))),
+     async (conversationId, expectedKey, onlyIfIdle, authority, providerRecovery, explicit) => {
+       if (providerRecovery && !onlyIfIdle) return false;
+@@ -1891,4 +1902,5 @@
+   const drainWithRetry = async (afterAdmission = false, freshAdmission = false, conversationId?: string): Promise<void> => {
+     if (stopped) return;
++    measure?.("wakeCallbacks");
+     let guardFailed = false;
+     try {
+--- a/src/lib/runtime/structuredDeliveryQueue.ts
++++ b/src/lib/runtime/structuredDeliveryQueue.ts
+@@ -66,4 +66,5 @@
+
+ export interface StructuredDeliveryQueuePort {
++  recipientWake?(): void;
+   /** Restore the immutable admission cohort before a recovered kill can end. */
+   fencePendingSends?(operationIds: readonly string[]): Promise<void>;
+@@ -1240,4 +1241,5 @@
+       }
+       targets.push([conversationId, this.startLane(conversationId, async (lane) => {
++        this.port.recipientWake?.();
+         if (await this.port.deferTarget?.(conversationId)) {
+           const deferred = grouped.get(conversationId) ?? [];
+--- a/src/lib/runtime/deliveryWake.ts
++++ b/src/lib/runtime/deliveryWake.ts
+@@ -35,5 +35,5 @@
+ export class DeliveryHostPage<K, V> {
+   private iterator: MapIterator<[K, V]> | null = null;
+-  constructor(private readonly hosts: Map<K, V>, private readonly limit = 8) {}
++  constructor(private readonly hosts: Map<K, V>, private readonly limit = 8, private readonly visit?: () => void) {}
+   get pending(): boolean { return this.iterator !== null; }
+   reset(): void { this.iterator = null; }
+@@ -44,4 +44,5 @@
+       const item = this.iterator.next();
+       if (item.done) { this.iterator = null; break; }
++      this.visit?.();
+       const [key, host] = item.value;
+       if (this.hosts.get(key) === host) page.push([key, host]);

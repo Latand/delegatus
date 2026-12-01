@@ -1056,8 +1056,16 @@ test("unfinished delivery protects a quiet resource target whose native turn alr
   })?.status).toBe(409);
 });
 
+test.each([true, null, false])("resource idle stop requires a drained generation-bound journal (%s)", blocked => {
+  const refusal = structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
+    snapshot: () => gateSnapshot(), now: () => NOW_MS, transcriptSignature: () => "fixture",
+    transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000, journalWork: () => blocked,
+  });
+  expect(refusal?.status ?? 200).toBe(blocked === false ? 200 : 409);
+});
+
 test("kill idle refuses a host whose transcript moved since the list was taken", () => {
-  const dependencies = { snapshot: () => gateSnapshot(), transcriptSignature: () => "fixture", now: () => NOW_MS };
+  const dependencies = { journalWork: () => false, snapshot: () => gateSnapshot(), transcriptSignature: () => "fixture", now: () => NOW_MS };
 
   expect(structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
     ...dependencies,
@@ -1072,6 +1080,7 @@ test("kill idle refuses a host whose transcript moved since the list was taken",
 
 test("a seat taken since the list was taken survives both bulk kills until ticked", () => {
   const dependencies = {
+    journalWork: () => false,
     snapshot: () => gateSnapshot({ seat: true }),
     transcriptSignature: () => "fixture",
     transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000,
@@ -1117,7 +1126,7 @@ test("kill all takes a live host, and a row kill takes a mid-turn one", () => {
 
 test("a host no registry record covers has no idle age to prove", () => {
   const orphan = ref({ pid: 4_100, startIdentity: "4100:start", lastActiveAt: new Date(NOW_MS - 6 * 3_600_000).toISOString() });
-  const dependencies = { snapshot: () => gateSnapshot(), transcriptSignature: () => "fixture", now: () => NOW_MS };
+  const dependencies = { journalWork: () => false, snapshot: () => gateSnapshot(), transcriptSignature: () => "fixture", now: () => NOW_MS };
 
   expect(structuredHostKillRefusal(orphan, { kind: "idle", hours: 2 }, false, dependencies))
     .toMatchObject({ status: 409, error: expect.stringContaining("own row") });

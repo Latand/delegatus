@@ -1,3 +1,4 @@
+import { journalHostWork } from "./deploymentLedger";
 import { conversationBinding } from "@/lib/agentState/binding";
 import { CLAUSE_CHECKS, retirementTurnEvidence, qualifiesForPipelineWaiver, seatWasRevoked, structuredHostRetirementVerdict,
   STRUCTURED_HOST_RETIREMENT_CLAUSES, unflushedEvents, type StructuredHostRetirementClause,
@@ -572,6 +573,7 @@ type GoneHostReconciliation =
   | { status: "failed"; reason: string };
 
 export interface StructuredHostRetirementDependencies {
+  journalWork?(conversationId: string, key: SessionKey): boolean | null;
   requireAgentState?: boolean;
   publicationState?: () => "ready" | "rebinding" | "unbound";
   snapshot?: () => RegistryFile;
@@ -1151,7 +1153,7 @@ function retirementSubject(
           centralWhy = "Codex host ledger settlement changed";
         } else if (ownerValid && fileSignature(fs.statSync(entry.artifactPath!, { bigint: true })) === facts.transcript.value.signature) {
           codexTurnLedger = ledger;
-          const memory = conversationId ? structuredDeliveryHostForConversation(conversationId)?.agentStateMemory?.() : null;
+          const memory = conversationId ? structuredDeliveryHostForConversation(conversationId)?.agentStateMemory?.() ?? null : null;
           const decision = retirementTurnEvidence(facts, {
             now: inputs.nowMs, idleCheckpoint: entry.status === "idle" && columns.activeTurnRef === null, memory,
             treeIdle: () => treeHasOnlyMcpChildren(hostProcess, retainedProof ? entry.structuredTerminationSurvivors : undefined),
@@ -1325,6 +1327,13 @@ export async function runStructuredHostRetirementSweep(
     seatConversations: dependencies.orchestratorSeatConversations ?? defaultOrchestratorSeatConversations,
     revokedConversations: dependencies.revokedSeatConversations ?? defaultRevokedSeatConversations,
   };
+  const journalWork = dependencies.journalWork ?? journalHostWork;
+  const journalRefusal = (subject: StructuredHostRetirementSubject) => {
+    const work = subject.conversationId ? journalWork(subject.conversationId, subject.key) : null;
+    return work === false ? null : { retire: false as const, clause: "no-open-operation" as const,
+      reason: work ? "runtime journal records unfinished work" : "generation-bound journal evidence unavailable",
+      ...(work == null ? { undetermined: true as const } : {}) };
+  };
   const owned = dependencies.owned ?? hasStructuredDeliveryHost;
   let pipelineReader: Awaited<ReturnType<typeof pipelineRetirementReader>> | null = null;
   // Refresh after waits. The synchronous authorizers still validate the current
@@ -1384,6 +1393,8 @@ export async function runStructuredHostRetirementSweep(
       const denied = (condition: string, clause?: StructuredHostRetirementClause) =>
         ({ status: 409 as const, error: `scope retirement target changed: ${condition}`, clause });
       if (publicationState() !== "ready") return denied("publication");
+      const work = journalRefusal(originalSubject);
+      if (work) return denied(work.reason, work.clause);
       const inputs = retirementInputs(sources, now(), [`${ref.engine}:${ref.sessionId}`]);
       const entry = inputs.file.entries[`${ref.engine}:${ref.sessionId}`];
       if (!entry) return denied("entry missing");
@@ -1487,6 +1498,7 @@ export async function runStructuredHostRetirementSweep(
     };
     return terminateStructuredHostTree(ref, {
       authorize: () => captureRefusal ?? authorize(),
+      capturedTreeId: () => receipt?.captureId,
       withdrawCapturedTree: async () => {
         if (receipt) await agentRegistry().deliveryWriteOrBusy({ label: "registry.idle-stop-withdraw" },
           () => agentRegistry().withdrawStructuredTerminationSurvivors(observed.key, expectedRoot, receipt!, "idle-retirement-sweep"));
@@ -1683,6 +1695,11 @@ export async function runStructuredHostRetirementSweep(
       refuse(report, subject, verdict, false, identity === "alive");
       continue;
     }
+    const work = journalRefusal(subject);
+    if (work) {
+      refuse(report, subject, work, false, identity === "alive");
+      continue;
+    }
     if (qualified.length >= batch) {
       report.deferred += 1;
       // These hosts qualified but were never admitted to an attempt. Keep the
@@ -1797,6 +1814,11 @@ export async function runStructuredHostRetirementSweep(
       preservePipelineWaiver: plannedWithWaiver });
     if (!verdict.retire) {
       refuse(report, subject, verdict, true, processStatus(subject.process) === "alive");
+      continue;
+    }
+    const work = journalRefusal(subject);
+    if (work) {
+      refuse(report, subject, work, true, processStatus(subject.process) === "alive");
       continue;
     }
     if (entryRevision(fresh) !== entryRevision(observed)) {

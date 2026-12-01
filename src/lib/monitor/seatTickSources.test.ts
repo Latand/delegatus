@@ -3799,6 +3799,7 @@ test("retirement refusals and failures disclose only verified project subjects a
     if (own !== "failed") expect(signal.label).toContain("Lost builder (fixtureOwn) turn-settled: turn unknown (launched by you)");
     if (own !== "refused") expect(signal.label).toContain("Lane worker (fixtureLane) failed: termination failed");
     for (const excluded of ["Other agent", "fixtureForeign", "fixtureUnknown", "fixtureMissing", "unscoped", "foreign failure"]) expect(signal.label).not.toContain(excluded);
+    const { seatTickSignalVersion } = await import("./seatTick");
     const shown = seatTickSignalVersion(signal, gathered.seat);
     const repeated = await gatherSeatTickInput(PROJECT, { ...initial, itemsShown: [shown] }, DEFAULT_SEAT_TICK_POLICY, ports);
     expect(repeated.signals.some(item => item.id === signal.id)).toBe(false);

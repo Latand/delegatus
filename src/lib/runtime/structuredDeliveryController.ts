@@ -1,6 +1,6 @@
 import { entryRevision, turnBinding } from "@/lib/agentState/binding";
 import { subjectId } from "@/lib/agentState/store";
-import { checkpointHostHasWork } from "@/lib/agentState/work";
+import { checkpointHostHasWork, registryHostWork } from "@/lib/agentState/work";
 import { matchesControlTransport, hostControlFactsFromHealth } from "@/lib/agentState/control";
 import { readControlProjection } from "@/lib/agentState/controlStore";
 import { viewerMcpOwnerForEntry, type SeatTickConversation } from "@/lib/agent/registry";
@@ -14,7 +14,7 @@ import { prepareSeatQuotaDispatch } from "@/lib/monitor/seatQuotaRecovery";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { startupHostSnapshot, startupStructuredHostKeys } from "./startupSnapshot";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
-import { runtimeJournalPath } from "./deploymentLedger";
+import { readIdleJournalSession, runtimeJournalPath } from "./deploymentLedger";
 import { verifiedBackgroundWork, type VerifiedBackgroundWorkCache, BACKGROUND_TASK_WAIT_CEILING_MS } from "@/lib/pipelines/backgroundTasks";
 import { AgentTranscriptCache } from "@/lib/agentState/transcript";
 import { registryRowsMatching, registryStartupSelectionUnchanged } from "@/lib/agent/sqliteRegistryStore";
@@ -72,7 +72,7 @@ import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, R
 import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeEventInput, type RuntimeOperationReceipt, type RuntimeSession } from "./contracts";
 import { readConfirmedSendEvidence } from "./confirmedSend";
 import { readEvidence } from "./evidence";
-import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
+import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostReleaseGuard, type HostState } from "./engineHost";
 import { StructuredDeliveryQueue, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
 import { deliveryProgressStore, type DeliveryProgressSink, type DeliveryProgressStore } from "./deliveryProgress";
 import { cancelDeliveryWakeForKick, DeliveryHostPage, DeliveryWake } from "./deliveryWake";
@@ -111,7 +111,7 @@ import {
 
 type ObservableEngineHost = EngineHost & { onStateChange(listener: (state: HostState) => void): () => void };
 type IdentityBoundEngineHost = ObservableEngineHost & {
-  releaseIfOwned?(expected: Readonly<ProcessIdentity>, authorizeAsync?: () => Promise<{ status: 403 | 409 | 500; error: string } | null>): Promise<boolean>;
+  releaseIfOwned?(expected: Readonly<ProcessIdentity>, authorizeAsync?: HostReleaseGuard): Promise<boolean>;
   detachAfterStartupCustodyLoss?(): void;
 };
 type StructuredConversationRecovery = typeof import("./structuredRecovery")["recoverDeadStructuredConversation"];
@@ -733,7 +733,20 @@ async function publishHostState(
   if (!entry) return;
   const conversationId = conversationIdForEntry(registry, entry);
   if (!conversationId) return;
+  const currentGeneration = (candidate: AgentRegistryEntry) => {
+    const conversation = registry.conversation(conversationId as ViewerConversationId);
+    const generation = conversation?.generations.at(-1);
+    const released = (state?.status === "dead" || state?.status === "unhosted") && !candidate.claimOwner
+      && candidate.claimEpoch === adopted.custody?.claimEpoch;
+    return (!adopted.custody || released || matchesStructuredHostCustody(adopted.custody, candidate))
+      && conversation?.id === conversationId && conversation.engine === adopted.key.engine
+      && generation?.id === adopted.key.sessionId && generation.path === candidate.artifactPath;
+  };
   if (!state) return;
+  if (!currentGeneration(entry)) {
+    if (launch) throw new Error("staged launch no longer owns the current generation");
+    return;
+  }
   /* A successor claimed this row after the host was registered: its writer
      publishes for the row now (docs/design/update-drain-liveness.md, R5). */
   if (typeof adopted.writerEpoch === "number" && entry.structuredHost
@@ -820,7 +833,7 @@ async function publishHostState(
     for (let attempt = 0; ; attempt++) {
       const session = await client.readSession({ conversationId });
       const current = registry.hostEntry(adopted.key);
-      if (!current || entryRevision(current) !== revision || conversationIdForEntry(registry, current) !== conversationId) return;
+      if (!current || entryRevision(current) !== revision || !currentGeneration(current)) return;
       const live = adopted.host.agentControlState?.();
       if (live && (live.turnId !== turnId || live.sessionKey !== adopted.key.sessionId
         || live.status !== state.status || live.transport && !matchesControlTransport(live, current.structuredHost))) return;
@@ -835,7 +848,10 @@ async function publishHostState(
     return;
   }
   const assertWriter = () => {
-    if (!launch.ownsWriter()) throw new Error("staged launch writer changed before host projection");
+    const current = registry.hostEntry(adopted.key);
+    if (!launch.ownsWriter() || !current || !currentGeneration(current)) {
+      throw new Error("staged launch writer changed before host projection");
+    }
   };
   assertWriter();
   if (!client.readSession || !client.appendSessionFenced) {
@@ -1231,6 +1247,15 @@ export async function bindStructuredDeliveryQueue(
           && matchesControlTransport(live, entry.structuredHost) && !checkpointHostHasWork(entry)
           && `${entry.claimOwner}:${entry.structuredHost?.writerClaimEpoch}` === fence.writerClaim;
       },
+      idleContinuationBeforeWrite: (conversationId, fence, operationId) => {
+        const session = readIdleJournalSession(conversationId, operationId);
+        if (!session) throw new StructuredDispatchDeferredError("idle continuation journal evidence unavailable");
+        if (!session.idleContinuationCurrent || !runtimeIdleKillMatches({ ...session, retirementBlocked: false }, session.sessionKey, fence)) return false;
+        if (!fence.subject) return true;
+        const entry = registry.hostEntry(session.sessionKey);
+        return !!entry && subjectId(entry) === fence.subject && !checkpointHostHasWork(entry)
+          && `${entry.claimOwner}:${entry.structuredHost?.writerClaimEpoch}` === fence.writerClaim;
+      },
       seatQuotaDispatchGuard: prepareSeatQuotaDispatch,
       checkoutMergerDispatchGuard: async (operationId, conversationId) => {
         const cut = checkoutMergerCutForOperation(registry.filename, conversationId, operationId);
@@ -1530,10 +1555,6 @@ export async function bindStructuredDeliveryQueue(
         // Read the operation after preparation and native proof. Neither wait
         // may carry a superseded executor claim into the signal boundary.
         const result = await client.operationStatus(authority.operationId).catch(() => null);
-        if (onlyIfIdle.witness !== undefined) {
-          const session = await client.readSession?.({ conversationId }).catch(() => null);
-          if (!session || !runtimeIdleKillMatches(session, expectedKey, onlyIfIdle)) return false;
-        }
         // Rebind may have happened while the socket read was pending.
         return !stopped && state.activeQueue === queue && result?.receipt.status === "delivering"
           && result.receipt.retirementClaim?.executorId === authority.claim.executorId
@@ -1542,9 +1563,9 @@ export async function bindStructuredDeliveryQueue(
       const idleAuthority = (): boolean => {
         if (!onlyIfIdle) return true;
         if (stopped || state.activeQueue !== queue) return false;
+        const session = readIdleJournalSession(conversationId);
+        if (!session || !runtimeIdleKillMatches(session, expectedKey, onlyIfIdle)) return false;
         const snapshot = registry.readOnlySnapshot();
-        if (Object.values(snapshot.heldDeliveries).some(delivery => delivery.conversationId === conversationId
-          && ["held", "assigned", "delivery-uncertain"].includes(delivery.state))) return false;
         try {
           if (handoffQueue().rows().some(row => (row.conversationId === conversationId
             || (row.engine === expectedKey.engine && row.engineSessionId === expectedKey.sessionId))
@@ -1552,6 +1573,10 @@ export async function bindStructuredDeliveryQueue(
         } catch { return false; }
         const entry = snapshot.entries[sessionKeyId(expectedKey)];
         const conversation = registry.conversation(conversationId as ViewerConversationId);
+        if (!entry) return false;
+        const work = registryHostWork(snapshot, entry);
+        const ownCapture = controllerCapture !== null && entry.structuredTerminationCaptureId === controllerCapture.captureId;
+        if (!work.obligationsComplete || work.obligations.some(reason => !(ownCapture && reason === "retained-descendants"))) return false;
         const generation = conversation?.generations.at(-1);
         try {
           if (!pipelineReader) return false;
@@ -1653,7 +1678,7 @@ export async function bindStructuredDeliveryQueue(
       let terminated = retainedSurvivors.length === 0
         ? await registry.deliveryWriteOrBusy(stopWrite("registry.terminateInactiveStructuredHost"), () => {
           if (explicit && (!stillAuthorized() || !matchesAdmission(readExplicitEntry()))) return false;
-          return registry.terminateInactiveStructuredHost(killConversation, expectedKey);
+          return idleAuthority() && registry.terminateInactiveStructuredHost(killConversation, expectedKey);
         })
         : false;
       if (!terminated) {
@@ -1708,6 +1733,7 @@ export async function bindStructuredDeliveryQueue(
           // The automatic path uses the signal ladder's synchronous authority
           // recheck rather than the operator's unconditional release method.
           ...(onlyIfIdle ? { terminateOwnedHost: async () => false } : {}),
+          capturedTreeId: () => controllerCapture?.captureId,
           persistCapturedTree: identities => registry.deliveryWriteOrBusy(stopWrite("registry.controller-stop-capture"), () => {
             if (authorize()) return false;
             const current = registry.hostEntry(expectedKey);

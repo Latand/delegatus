@@ -95,6 +95,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<KillResponse 
     orphanAlarmRegistry: registry,
     retainedSurvivors: observed?.structuredTerminationSurvivors ?? [],
     authorize,
+    capturedTreeId: () => capture?.captureId,
     persistCapturedTree: identities => !key || registry.deliveryWriteOrBusy({ label: "registry.operator-stop-capture" }, () => {
       if (authorize()) return false;
       capture = registry.captureStructuredTerminationSurvivors(key, ref, identities, source);

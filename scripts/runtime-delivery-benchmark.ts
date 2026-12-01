@@ -4,6 +4,8 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { Database } from "bun:sqlite";
 import { DeliveryProgressStore } from "../src/lib/runtime/deliveryProgress";
+import { journalVerdict, sendReceiptFor } from "../src/lib/runtime/sendSettlement";
+import { StructuredSendRefusedError } from "../src/lib/runtime/engineHost";
 import type { QueueEntry } from "../src/lib/runtime/engineHost";
 import type { StructuredDeliveryHost } from "../src/lib/runtime/structuredDeliveryController";
 import type { StructuredHostRetirementReport } from "../src/lib/runtime/structuredHostRetirement";
@@ -55,8 +57,23 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
   const destination = path.join(root, "destination.ndjson");
   const calls = new Map<string, number>();
   const admitted = new Map<string, number>();
+  const targets = new Map<string, string>();
   const landed = new Map<string, string>();
   const arrivals = new Map<string, number>();
+  const settled = new Map<string, number>();
+  const confirmedAt = new Map<string, number>();
+  const transition = client.transitionOperation.bind(client);
+  client.transitionOperation = async (...args) => {
+    const result = await transition(...args);
+    const { operationId, receipt } = result;
+    if (!admitted.has(operationId)) return result;
+    const verdict = journalVerdict(receipt.status, receipt.reason);
+    const now = performance.now();
+    if (verdict?.state === "delivered" && !confirmedAt.has(operationId)) confirmedAt.set(operationId, now);
+    if (!settled.has(operationId) && (verdict?.state === "delivered" && landed.get(operationId) === targets.get(operationId)
+      || verdict?.disposition === "lost" && !landed.has(operationId))) settled.set(operationId, now);
+    return result;
+  };
   const progressFile = path.join(root, "progress.sqlite");
   const progress = new DeliveryProgressStore(progressFile);
   const originalCommand = client.command.bind(client);
@@ -69,8 +86,7 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
     }
     return result;
   };
-  let maxAgeMs = 0;
-  let oldestId: string | null = null;
+
   for (let i = 0; i < fleet; i++) {
     const engine = engines[i % 4]!;
     const id = `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`;
@@ -92,15 +108,17 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
     hosts.push({ key, host: Object.assign(host, { onStateChange: () => () => {}, agentControlState: () => hostControlFactsFromHealth(health),
       async send(entry: QueueEntry) {
         calls.set(entry.id, (calls.get(entry.id) ?? 0) + 1);
+        if (entry.id === "terminal-unsent") throw new StructuredSendRefusedError("fixture refused before destination");
+        if (entry.id === "missing-destination") throw new Error("fixture native outcome unavailable");
         if (entry.id === "slow-recipient") await Bun.sleep(250);
         const seen = host.ledger.receipts.has(entry.id);
         const receipt = await send(entry);
         if (!seen) {
           fs.appendFileSync(destination, JSON.stringify([entry.id, conversationId]) + "\n");
           landed.set(entry.id, conversationId);
-          arrivals.set(entry.id, performance.now());
-          const age = performance.now() - (admitted.get(entry.id) ?? performance.now());
-          if (age > maxAgeMs) { maxAgeMs = age; oldestId = entry.id; }
+          const at = performance.now();
+          arrivals.set(entry.id, at);
+          if (confirmedAt.has(entry.id) && targets.get(entry.id) === conversationId) settled.set(entry.id, at);
         }
         if (entry.id === "lost-native" && !seen) throw new Error("fixture lost native acknowledgement");
         return receipt;
@@ -114,17 +132,66 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
   const stats = () => client.append({ scope: "system:benchmark", kind: "item", payload: {} }) as Promise<{ effectReads: number }>;
   const bind = () => bindStructuredDeliveryQueue(hosts, { registry, client, measure, progress, recover: async () => null });
   const admit = (operationId: string, conversationId: string) => {
-    if (!admitted.has(operationId)) admitted.set(operationId, performance.now());
+    if (!admitted.has(operationId)) {
+      admitted.set(operationId, performance.now());
+      targets.set(operationId, conversationId);
+    }
     return handleRuntimeCommand(new NextRequest("http://localhost/api/runtime/send", { method: "POST",
       headers: { host: "localhost", "content-type": "application/json", "sec-fetch-site": "same-origin" },
       body: JSON.stringify({ operationId, conversationId, text: "Benchmark message", policy: "queue", idempotencyKey: operationId }) }),
       "send", { enabled: () => true, structuredEnabled: () => true, registry: () => registry, client: () => client,
         enqueue: (request, dependencies) => enqueueStructuredMessage(request, { ...dependencies, recover: async () => null }), kick: kickStructuredDeliveryQueue });
   };
-  const waitForDestination = async (id: string, recipient: string) => {
-    const deadline = performance.now() + 30_000;
-    while (!landed.has(id) && performance.now() < deadline) await Bun.sleep(10);
-    if (landed.get(id) !== recipient) throw new Error(`destination missing for ${id}`);
+  type Pair = [id: string, recipient: string];
+  const observer = () => {
+    const samples: { atMs: number; oldestId: string | null; oldestUndeliveredAt: string | null; ageMs: number }[] = [];
+    const sample = async (pairs: Pair[]) => {
+      const outstanding = new Map([...targets].filter(([id]) => !settled.has(id)));
+      for (const [id, recipient] of pairs) outstanding.set(id, recipient);
+      const rows = await Promise.all([...outstanding].map(async ([id, recipient]) => {
+        const journal = await client.operationStatus(id, { currentRetryLeaf: true }).catch(() => null);
+        const receipt = journal?.receipt;
+        const verdict = journalVerdict(receipt?.status ?? null, receipt?.reason);
+        const registryReceipt = sendReceiptFor(registry.deliverySnapshotForOperation(id), id);
+        const actual = landed.get(id);
+        const confirmed = actual === recipient && (confirmedAt.has(id) || verdict?.state === "delivered" || registryReceipt?.state === "delivered");
+        const unsent = !actual && (verdict?.disposition === "lost" || registryReceipt?.state === "failed" && !registryReceipt.duplicateRisk);
+        const disposition = confirmed ? "confirmed" : unsent ? "terminal-unsent"
+          : actual || verdict?.disposition === "unverified" || registryReceipt?.duplicateRisk ? "unverified" : "awaiting-destination";
+        const now = performance.now();
+        if ((confirmed || unsent) && !settled.has(id)) settled.set(id, now);
+        const admittedAt = admitted.get(id)!;
+        return { id, recipient, destination: actual ?? null, admittedAt, durableAdmissionAt: registryReceipt?.acceptedAt ?? receipt?.admittedAt ?? null, arrivedAt: arrivals.get(id) ?? null,
+          disposition, journalStatus: receipt?.status ?? null, registryState: registryReceipt?.state ?? null,
+          outstanding: !confirmed && !unsent, ageMs: (settled.get(id) ?? now) - admittedAt,
+          drainMs: confirmed || unsent ? settled.get(id)! - admittedAt : null, nativeWrites: calls.get(id) ?? 0 };
+      }));
+      const oldest = rows.filter(row => row.outstanding).sort((a, b) => a.admittedAt - b.admittedAt || a.id.localeCompare(b.id))[0];
+      const atMs = performance.now();
+      samples.push({ atMs, oldestId: oldest?.id ?? null, oldestUndeliveredAt: oldest ? new Date(performance.timeOrigin + oldest.admittedAt).toISOString() : null, ageMs: oldest?.ageMs ?? 0 });
+      const byId = new Map(rows.map(row => [row.id, row]));
+      return pairs.map(([id]) => byId.get(id)!);
+    };
+    const wait = async (pairs: Pair[], budgetMs: number) => {
+      const until = performance.now() + budgetMs;
+      let rows = await sample(pairs);
+      while (rows.some(row => row.outstanding) && performance.now() < until) {
+        await Bun.sleep(50);
+        rows = await sample(pairs);
+      }
+      return rows;
+    };
+    return { sample, wait, samples };
+  };
+  const summarize = (rows: Awaited<ReturnType<ReturnType<typeof observer>["sample"]>>) => {
+    const oldest = rows.filter(row => row.outstanding).sort((a, b) => a.admittedAt - b.admittedAt || a.id.localeCompare(b.id))[0];
+    const peak = rows.toSorted((a, b) => b.ageMs - a.ageMs)[0];
+    return { oldestId: oldest?.id ?? null, oldestUndeliveredAt: oldest ? new Date(performance.timeOrigin + oldest.admittedAt).toISOString() : null, oldestAgeMs: oldest?.ageMs ?? 0,
+      peakId: peak?.id ?? null, peakAdmittedAt: peak?.admittedAt ?? null, maxUndeliveredAgeMs: peak?.ageMs ?? 0,
+      outstanding: rows.filter(row => row.outstanding).length,
+      byDisposition: Object.fromEntries(["confirmed", "terminal-unsent", "unverified", "awaiting-destination"]
+        .map(kind => [kind, rows.filter(row => row.disposition === kind).length])),
+      drainMs: oldest || !rows.length ? null : Math.max(...rows.map(row => row.admittedAt + row.drainMs!)) - Math.min(...rows.map(row => row.admittedAt)) };
   };
   try {
     await bind();
@@ -136,40 +203,48 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
     counts = measurementCounters();
     const sparseStart = performance.now();
     const admissionStats = await stats();
+    const observed = observer();
+    const sparsePairs: Pair[] = [];
     for (let i = 0; i < 64; i++) {
       const operationId = `sparse-${i}`;
       const conversationId = recipients[i % fleet]!;
-      const response = await admit(operationId, conversationId);
+      const pair: Pair = [operationId, conversationId];
+      sparsePairs.push(pair);
+      const admission = admit(operationId, conversationId);
+      await observed.sample([pair]);
+      const response = await admission;
       if (!response.ok) throw new Error(`admission ${operationId} returned ${response.status}`);
-      await waitForDestination(operationId, conversationId);
+      await observed.wait([pair], 30_000);
     }
-    const writes: [string, string][] = fs.readFileSync(destination, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const writes: Pair[] = fs.existsSync(destination) ? fs.readFileSync(destination, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
     const distinct = new Set(writes.map(([id]) => id));
     const resends = [...calls.values()].reduce((sum, count) => sum + count - 1, 0);
-    if (distinct.size !== 64 || writes.length !== 64 || resends || writes.some(([id, recipient]) =>
-      !admitted.has(id) || recipient !== recipients[Number(id.slice(7)) % fleet])) throw new Error("destination or replay count mismatch");
+    const sparseRows = await observed.sample(sparsePairs);
     const sparse = { ...counts, elapsedMs: performance.now() - sparseStart, effectRpc: (await stats()).effectReads - admissionStats.effectReads,
-      destinations: distinct.size, resends, duplicateAppends: writes.length - distinct.size, maxUndeliveredAgeMs: maxAgeMs,
-      oldestId, outstanding: admitted.size - distinct.size, hostVisitsPerDelivery: (counts.nativeHostVisits + counts.guardHostVisits) / distinct.size,
+      destinations: distinct.size, resends, duplicateAppends: writes.length - distinct.size, ...summarize(sparseRows),
+      rows: sparseRows, samples: observed.samples.slice(), hostVisitsPerDelivery: (counts.nativeHostVisits + counts.guardHostVisits) / distinct.size,
       wakesPerDelivery: counts.wakeCallbacks / distinct.size };
-    if (!sparse.recipientWakes || !sparse.keyedHostReads || !sparse.journalLists || !sparse.wakeCallbacks) {
+    if (distinct.size && (!sparse.recipientWakes || !sparse.keyedHostReads || !sparse.journalLists || !sparse.wakeCallbacks)) {
       throw new Error("delivery measurements missing");
     }
     const scenarios = [];
-    for (const scenario of ["same-recipient", "slow-recipient", "handover", "writer-refusal", "lost-acceptance", "lost-native", "double-wake"]) {
+    for (const scenario of ["same-recipient", "slow-recipient", "handover", "writer-refusal", "lost-acceptance", "lost-native", "double-wake", "terminal-unsent", "missing-destination"]) {
       const pairs: [string, string][] = [[scenario, recipients[scenario === "lost-native" ? 2 : 0]!]];
       if (scenario === "same-recipient") pairs.push(["second-action", recipients[0]!]);
       if (scenario === "slow-recipient") pairs.push(["fast-recipient", recipients[1]!]);
       counts = measurementCounters();
       const start = performance.now();
       const before = await stats();
+      const sampleStart = observed.samples.length;
       const lock = scenario === "writer-refusal" ? new Database(progressFile) : null;
       let refused = false;
       try {
         lock?.exec("BEGIN IMMEDIATE");
         const submitting = Promise.all(pairs.map(([id, recipient]) => admit(id, recipient)));
         if (scenario === "double-wake") await Promise.all([kickStructuredDeliveryQueue(true, recipients[0]), kickStructuredDeliveryQueue(true, recipients[0])]);
-        await submitting;
+        await observed.sample(pairs);
+        const responses = await submitting;
+        if (responses.some(response => !response.ok) && scenario !== "lost-acceptance") throw new Error(`admission refused in ${scenario}`);
         if (lock) {
           progress.note(scenario, recipients[0]!, { waitReason: "dispatching" });
           refused = !progress.flush();
@@ -178,14 +253,11 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
       if (scenario === "writer-refusal" && (!refused || !progress.flush())) throw new Error("progress refusal or recovery missing");
       if (scenario === "handover") await bind();
       if (scenario === "lost-acceptance" || scenario === "handover") await admit(scenario, recipients[0]!);
-      await Promise.all(pairs.map(([id, recipient]) => waitForDestination(id, recipient)));
-      if (scenario === "lost-native") await Bun.sleep(10_000);
-      const resends = pairs.reduce((total, [id]) => total + (calls.get(id) ?? 0) - 1, 0);
-      if (resends !== 0 || scenario === "lost-acceptance" && !lostAcceptance) throw new Error(`delivery evidence mismatch in ${scenario}`);
+      const rows = await observed.wait(pairs, scenario === "lost-native" ? 10_000 : scenario === "missing-destination" ? 2_000 : 30_000);
+      const resends = pairs.reduce((total, [id]) => total + Math.max(0, (calls.get(id) ?? 0) - 1), 0);
       scenarios.push({ scenario, ...counts, effectRpc: (await stats()).effectReads - before.effectReads,
-        resends, progressRefused: refused, elapsedMs: performance.now() - start,
-        destinations: pairs.map(([id]) => ({ id, ageMs: arrivals.get(id)! - admitted.get(id)!,
-          nativeWrites: calls.get(id), recipient: landed.get(id), outstanding: false })) });
+        resends, progressRefused: refused, lostAcceptance, elapsedMs: performance.now() - start,
+        ...summarize(rows), destinations: rows, samples: observed.samples.slice(sampleStart) });
     }
     const retirementRoot = path.join(root, "retirement");
     fs.mkdirSync(retirementRoot);
@@ -193,16 +265,29 @@ async function actuate(client: UnixRuntimeHostClient, fleet: number) {
       [path.join(import.meta.dir, "../src/lib/runtime/structuredHostRetirement.paging.fixture.ts"), "paging"], retirementRoot);
     const refusals: Record<string, number> = {};
     for (const refusal of report.refused) refusals[refusal.clause] = (refusals[refusal.clause] ?? 0) + 1;
-    return { fleet, empty, sparse, scenarios, fixtureHash: createHash("sha256").update(JSON.stringify([engines, recipients, [...admitted.keys()]])).digest("hex"),
+    const errors = [];
+    if (distinct.size !== 64 || writes.length !== 64 || resends || sparse.outstanding || sparse.byDisposition.confirmed !== 64) errors.push("sparse delivery");
+    for (const row of scenarios) {
+      if (row.resends || row.scenario === "lost-acceptance" && !row.lostAcceptance) errors.push(row.scenario);
+      const first = row.destinations[0]!;
+      let valid = row.byDisposition.confirmed === row.destinations.length;
+      if (row.scenario === "terminal-unsent") valid = row.byDisposition["terminal-unsent"] === 1;
+      if (row.scenario === "missing-destination") valid = first.outstanding && first.destination === null && first.nativeWrites === 1;
+      if (row.scenario === "lost-native") valid = first.destination === first.recipient && first.nativeWrites === 1
+        && (first.disposition === "confirmed" || first.outstanding && first.drainMs === null);
+      if (!valid) errors.push(row.scenario + " disposition");
+    }
+    const finalRows = await observed.sample([...targets]);
+    return { fleet, empty, sparse, scenarios, final: { ...summarize(finalRows), rows: finalRows }, errors, sampleIntervalMs: 50, clockOriginMs: performance.timeOrigin, fixtureHash: createHash("sha256").update(JSON.stringify([engines, recipients, [...admitted.keys()]])).digest("hex"),
       retirement: { examined: report.evaluated, refusals, unknown: report.refused.filter(row => row.undetermined).length,
         changed: report.refused.filter(row => row.changed).length, confirmedStops: report.retired.length,
         naturalExits: report.gone?.length ?? 0, pendingCleanup: report.failed.length } };
-  } finally { await bindStructuredDeliveryQueue([], { registry, client: null }); progress.close(); registry.close(); }
+  } finally { await bindStructuredDeliveryQueue([], { registry, client: null }); client.transitionOperation = transition; progress.close(); registry.close(); }
 }
 
 if (process.argv.includes("--actuate")) {
   const sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-  const repetitions = [];
+  const repetitions: Awaited<ReturnType<typeof actuate>>[] = [];
   for (const fleet of [56, 4096]) for (let trial = 0; trial < 5; trial++) {
     const directory = fs.mkdtempSync(path.join(root, "trial-"));
     try { repetitions.push(await readChildJson<Awaited<ReturnType<typeof actuate>>>([import.meta.path, "--actuate-trial", String(fleet)], directory)); }
@@ -220,6 +305,7 @@ if (process.argv.includes("--actuate")) {
       maxUndeliveredAgeMs: distribution(rows.map(row => row.sparse.maxUndeliveredAgeMs)) };
   });
   console.log(JSON.stringify({ sha, summary, repetitions }));
+  if (repetitions.some(row => row.errors.length)) process.exitCode = 1;
 } else if (process.argv.includes("--host")) {
   const journal = new RuntimeJournal(path.join(root, "journal.sqlite"), { structuredHosts: true });
   const host = new RuntimeHost(journal, undefined, undefined, true);

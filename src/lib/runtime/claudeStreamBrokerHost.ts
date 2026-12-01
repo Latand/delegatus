@@ -1,3 +1,4 @@
+import type { HostReleaseGuard } from "./engineHost";
 import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
@@ -560,7 +561,6 @@ const DEFAULT_TERMINATION_CAPTURE_RETRY_MS = 1_000;
 
 /** Records the tree a stop read, and true only once it is durable (#2790). */
 export type TerminationCaptureListener = (root: number, tree: readonly ProcessIdentity[]) => boolean | Promise<boolean>;
-type ReleaseGuard = () => Promise<{ status: 403 | 409 | 500; error: string } | null>;
 
 export { claudeHostEndText };
 
@@ -959,7 +959,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private readonly captureProcessTree: (root: number) => ProcessTreeCapture;
   private readonly terminationCaptureRetryMs: number;
   private terminationCapture: TerminationCaptureListener | null = null;
-  private releaseGuard: ReleaseGuard | null = null;
+  private releaseGuard: HostReleaseGuard | null = null;
   private treeCaptured = false;
   private captureRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly childStartIdentity: string | null;
@@ -2202,7 +2202,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   /** Resource cleanup may release only the exact child the operator's row
       authorized. The kernel identity is checked here and again inside the
       synchronous signal boundary. */
-  async releaseIfOwned(expected: Readonly<ProcessIdentity>, authorizeAsync?: ReleaseGuard): Promise<boolean> {
+  async releaseIfOwned(expected: Readonly<ProcessIdentity>, authorizeAsync?: HostReleaseGuard): Promise<boolean> {
     const pid = nativeProcessId(this.child);
     if (this.released || this.releasing || this.releasePromise !== null
       || !pid || expected.startIdentity === null
@@ -2216,6 +2216,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       return true;
     } finally {
       this.releaseGuard = null;
+      if (!this.terminationStarted && !this.reaped) this.treeCaptured = false;
       if (this.releaseFence === expected) this.releaseFence = null;
     }
   }
@@ -2873,7 +2874,14 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.releasing = false;
       throw new Error(CLAUDE_TREE_UNCAPTURED);
     }
-    if (!await this.waitForReap(this.shutdownGraceMs * 2)) {
+    if (!await this.waitForReap(this.releaseGuard ? this.shutdownGraceMs : this.shutdownGraceMs * 2)) {
+      if (this.releaseGuard) {
+        const refusal = await this.releaseGuard();
+        if (refusal) {
+          this.releasing = false;
+          throw new Error(refusal.error);
+        }
+      }
       if (!this.signalReleaseGroup("SIGKILL") && this.releaseFence) {
         this.releasing = false;
         throw new Error("Claude child identity changed before signalling");
@@ -3084,7 +3092,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (this.terminationStarted || this.reaped) return true;
     /* Nothing is sent, stdin included, until the tree is on record. */
     if (this.releaseFenceHolds() && !await this.captureTerminationTree()) {
-      this.retryTerminationCapture();
+      if (!this.releaseGuard) this.retryTerminationCapture();
       return true;
     }
     if (this.terminationStarted || this.reaped) return true;
@@ -3098,8 +3106,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (!this.reaped && this.childStartIdentity !== null && this.processIdentity(nativeProcessId(this.child)!) === this.childStartIdentity
       && !procBackend.processExited(nativeProcessId(this.child)!)) withdrawEof = recordHostStop(this.exitProcess, "EOF", "claude-host-release");
     try { this.child.stdin.end(); } catch { withdrawEof?.(); }
+    if (this.releaseGuard && await this.releaseGuard()) return false;
     if (!this.signalReleaseGroup("SIGTERM")) return false;
     this.terminationStarted = true;
+    if (this.releaseGuard) return true;
     this.terminationTimer = setTimeout(() => {
       this.terminationTimer = null;
       if (this.reaped) return;

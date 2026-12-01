@@ -77,6 +77,7 @@ export interface StructuredDeliveryQueuePort {
   conversationRetired?(conversationId: string): string | null;
   /** Re-read the idle revision after claiming an automatic continuation. */
   idleContinuationCurrent?(conversationId: string, fence: import("./contracts").RuntimeIdleKillFence, operationId: string): Promise<boolean>;
+  idleContinuationBeforeWrite?(conversationId: string, fence: import("./contracts").RuntimeIdleKillFence, operationId: string): boolean;
   seatQuotaDispatchGuard?(operationId: string, conversationId: string, project: string): Promise<() => void>;
   checkoutMergerDispatchGuard?(operationId: string, conversationId: string): Promise<() => void>;
   /** Pause durable effects while an automatic release handoff owns admission. */
@@ -857,10 +858,12 @@ async function sendWithReadRetry(host: EngineHost, entry: QueueEntry, firstDispa
       observeTiming?.("host-send");
       return await host.send(entry, attempt === 1 ? firstDispatch : undefined, authorize, observeTiming);
     } catch (error) {
-      if (attempt > 1 && error instanceof RoleMemoryRefusal && error.message === ROLE_MEMORY_CHANGED_MESSAGE) {
+      if (attempt > 1 && (error instanceof RoleMemoryRefusal && error.message === ROLE_MEMORY_CHANGED_MESSAGE
+        || error instanceof StructuredSendRefusedError && error.message === "idle-continuation-cancelled"
+        || error instanceof StructuredDispatchDeferredError && error.message === "idle continuation journal evidence unavailable")) {
         // An earlier call may have written before its confirmation read failed.
         // This authorization refusal proves only that the retry did not write.
-        throw new Error(`${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${ROLE_MEMORY_CHANGED_MESSAGE}`);
+        throw new Error(`${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${error.message}`);
       }
       if (attempt === THREAD_READ_ATTEMPTS || !isThreadReadTimeout(error)) throw error;
     }
@@ -2795,6 +2798,9 @@ export class StructuredDeliveryQueue {
       };
       const authorize = () => {
         recoveryGuard?.();
+        if (effect.onlyIfIdle && this.port.idleContinuationBeforeWrite?.(effect.conversationId, effect.onlyIfIdle, effect.operationId) !== true) {
+          throw new StructuredSendRefusedError("idle-continuation-cancelled");
+        }
         assertCurrent();
         if (host.coalescesQueuedInput === true && (lane?.released || this.retirementExecutor.retired
           || this.port.handoffHeld?.() || this.resolveHost(effect.conversationId) !== host)) {

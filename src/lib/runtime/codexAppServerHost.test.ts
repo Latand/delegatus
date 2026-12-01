@@ -7067,6 +7067,22 @@ test("releasing the host hangs up a live call so the account's slot is freed", a
   expect(server.requests.some((request) => request.method === "thread/realtime/stop")).toBe(true);
 });
 
+test.each(["realtime", "grace"] as const)("a guarded Codex stop loses authority during %s", async boundary => {
+  const server = new FakeAppServer("voice-thread");
+  const signals: (NodeJS.Signals | number | undefined)[] = [];
+  const host = await CodexAppServerHost.start({ cwd: "/repo", shutdownGraceMs: 5, eventStore: new MemoryEventStore(),
+    spawnProcess: fakeSpawn(server), ...ownedFakeProcess, signalProcess: (_pid, signal) => { signals.push(signal); return true; } });
+  try {
+    if (boundary === "realtime") await host.startRealtimeWebRtc("v=0\r\noffer");
+    const revoked = () => boundary === "realtime" ? server.requests.some(request => request.method === "thread/realtime/stop")
+      : signals.includes("SIGTERM");
+    await expect(host.releaseIfOwned({ pid: server.pid, startIdentity: "4242:owned" },
+      async () => revoked() ? { status: 409, error: "writer changed" } : null)).rejects.toThrow("writer changed");
+    expect(server.stdin.writableEnded).toBe(boundary === "grace");
+    expect(signals).toEqual(boundary === "grace" ? ["SIGTERM"] : []);
+  } finally { server.emit("close", 0, null); await host.release(); }
+});
+
 test("a host with no live call releases without a stray hangup", async () => {
   const server = new FakeAppServer("voice-thread");
   const host = await CodexAppServerHost.start({

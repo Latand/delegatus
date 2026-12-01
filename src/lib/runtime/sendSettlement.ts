@@ -613,6 +613,7 @@ function awaitingRecipientTurn(
   registry: AgentRegistry,
   file: RegistryFile,
   conversationId: ViewerConversationId,
+  now: number,
 ): boolean {
   const conversation = registry.conversation(conversationId);
   const generation = conversation?.generations.at(-1);
@@ -620,15 +621,14 @@ function awaitingRecipientTurn(
   const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
   const host = structuredDeliveryHostForConversation(conversationId, registry);
   const live = host?.agentControlState?.();
-  if (live?.sessionKey === generation.id && matchesControlTransport(live, entry?.structuredHost)) {
-    return live.turnId !== null && (live.status === "active" || live.status === "attention");
-  }
+  const local = live?.sessionKey === generation.id && matchesControlTransport(live, entry?.structuredHost) ? live : null;
+  if (local?.turnId && (local.status === "active" || local.status === "attention")) return true;
   const projection = entry && readControlProjection(registry, entry, conversation.id);
   if (projection) {
-    const busy = hostTurnBusy(projection.facts, Date.now());
+    const busy = hostTurnBusy(projection.facts, now, local ? false : undefined);
     if (busy.determined) return busy.value;
   }
-  return checkpointControlFacts(entry?.structuredHost).turnId !== null;
+  return !local && checkpointControlFacts(entry?.structuredHost).turnId !== null;
 }
 
 /** The registry publication that a live-turn observation belongs to. Keyed
@@ -849,7 +849,7 @@ function pastSettlementDeadline(
   const restedMs = now - acceptedAt;
   if (restedMs < (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS)) return false;
   if (restedMs >= (ports.inTurnCeilingMs ?? SEND_SETTLEMENT_IN_TURN_CEILING_MS)) return true;
-  return !awaitingRecipientTurn(registry, file, subject.conversationId);
+  return !awaitingRecipientTurn(registry, file, subject.conversationId, now);
 }
 
 /** When an accepted send's settlement deadline falls, and which policy sets
@@ -875,7 +875,7 @@ function settlementDeadline(
     const deadline = failedSwitchDeadlineAt(acceptedAt, ports);
     return { deadlineAt: new Date(dead ? Math.min(deadline, now) : deadline).toISOString(), policy: "failed-switch" };
   }
-  const inTurn = awaitingRecipientTurn(registry, file, subject.conversationId);
+  const inTurn = awaitingRecipientTurn(registry, file, subject.conversationId, now);
   const span = inTurn
     ? ports.inTurnCeilingMs ?? SEND_SETTLEMENT_IN_TURN_CEILING_MS
     : ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS;
@@ -1043,7 +1043,7 @@ export function settlementDeadlineForRow(
     return { deadlineAt: new Date(failedSwitchDeadlineAt(acceptedAt, ports)).toISOString(), policy: "failed-switch" };
   }
   const recipient = registry.conversationDeliverySnapshot({ conversationId: subject.conversationId });
-  const inTurn = awaitingRecipientTurn(registry, recipient, subject.conversationId);
+  const inTurn = awaitingRecipientTurn(registry, recipient, subject.conversationId, Date.now());
   const span = inTurn
     ? ports.inTurnCeilingMs ?? SEND_SETTLEMENT_IN_TURN_CEILING_MS
     : ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS;

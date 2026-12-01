@@ -1,3 +1,4 @@
+import { journalHostWork } from "./deploymentLedger";
 import { conversationBinding } from "@/lib/agentState/binding";
 import { registryHostWork } from "@/lib/agentState/work";
 import { hostTurnBusy, centralIdleEligible, cursorEvidenceMatches, projectAgentStateDisplay } from "@/lib/agentState/model";
@@ -224,6 +225,7 @@ interface CurrentStructuredHostState {
 }
 
 export interface StructuredHostKillGateDependencies {
+  journalWork?: typeof journalHostWork;
   snapshot?: () => RegistryFile;
   transcriptMtimeMs?: (path: string) => number | null;
   transcriptSignature?: (path: string) => string;
@@ -268,7 +270,9 @@ function currentStructuredHostState(
         if (!projectionIdle || !work.obligationsComplete || liveWork || row.workRevision !== work.obligationsRevision) turnBusy = true;
         else try {
           const signature = dependencies.transcriptSignature ?? (path => fileSignature(fs.statSync(path, { bigint: true })));
-          if (signature(entry.artifactPath) === row.facts.transcript.value.signature) turnBusy = false;
+          if (signature(entry.artifactPath) === row.facts.transcript.value.signature) {
+            turnBusy = (dependencies.journalWork ?? journalHostWork)(conversation.id, key);
+          }
         } catch { /* An unavailable native boundary cannot authorize idle retirement. */ }
       }
     }
@@ -386,6 +390,8 @@ export interface StructuredHostTerminationDependencies {
   ppidMap?(): Map<number, number>;
   processGroupId?(pid: number): number | null;
   signal?(pid: number, signal: NodeJS.Signals): void;
+  /** The receipt acquired by this stop travels with its native release. */
+  capturedTreeId?(): string | undefined;
   /** Persist every verified identity in the captured tree before any runtime
       release or process signal can make a child disappear from observation. */
   persistCapturedTree?(identities: readonly ProcessIdentity[]): boolean | Promise<boolean>;
@@ -538,6 +544,7 @@ export async function retireMigratedStructuredHost(
     scope,
     retainedSurvivors: entry.structuredTerminationSurvivors,
     authorize,
+    capturedTreeId: () => capture?.captureId,
     persistCapturedTree: identities => write(source, () => {
       if (authorize()) return false;
       capture = registry.captureStructuredTerminationSurvivors(key, ref, identities, source);
@@ -831,7 +838,7 @@ async function terminateStructuredHostTreeFenced(
           () => terminateOwned(key, expected, async () => await readAuthority() ?? authorityRefusal(), () => {
             stoppedVia = "runtime";
             markStarted();
-          }))) {
+          }), dependencies.capturedTreeId?.())) {
           stoppedVia = "runtime";
           markStarted();
         }

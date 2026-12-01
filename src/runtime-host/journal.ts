@@ -6,7 +6,8 @@ import { RuntimeDataCorruptionError } from "@/lib/runtime/dataCorruption";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { performanceSpans } from "@/lib/performanceSpans";
-import { idleFenceRevision, runtimeIdleKillMatches, type RuntimeIdleKillFence } from "@/lib/runtime/contracts";
+import { retirementBlocked, retirementInProgress, idleContinuationStopped, idleContinuationCurrent } from "@/lib/runtime/journalIdleEvidence";
+import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
 import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIELDS, type RuntimeSnapshotMetadata } from "@/lib/runtime/snapshotReads";
 import { measureBlocking } from "@/lib/blockingWaits";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
@@ -896,7 +897,7 @@ export class RuntimeJournal {
       const parentReceipt = retryParent
         ? JSON.parse(retryParent.receipt_json) as RuntimeOperationReceipt
         : null;
-      const retirement = command.kind === "kill" ? null : this.retirementInProgress(command.conversationId);
+      const retirement = command.kind === "kill" ? null : retirementInProgress(this.db, command.conversationId);
       const receipt = this.operationReceipt(command, operationId, retirement, retryOfOperationId, parentReceipt);
       if (command.kind === "send" || command.kind === "steer") receipt.deliveryUnverified = false;
       const nativeCommand = retirement ? null : this.nativeCommandAtAdmission(command, operationId);
@@ -1301,8 +1302,8 @@ export class RuntimeJournal {
       if (status === "delivering" && command.kind === "kill" && command.onlyIfIdle) {
         const session = this.entity<RuntimeSession>("session", command.conversationId);
         if (!runtimeIdleKillMatches(session, command.sessionKey, command.onlyIfIdle)
-          || this.retirementBlocked(command.conversationId)
-          || (previous.status !== "delivering" && this.retirementInProgress(command.conversationId))) {
+          || retirementBlocked(this.db, command.conversationId)
+          || (previous.status !== "delivering" && retirementInProgress(this.db, command.conversationId))) {
           status = "failed";
           details = { ...details, reason: "idle-retirement-deferred" };
         }
@@ -1310,9 +1311,9 @@ export class RuntimeJournal {
       if (status === "delivering" && command.kind === "send" && command.onlyIfIdle && command.origin?.role !== "owner-relay") {
         const session = this.entity<RuntimeSession>("session", command.conversationId);
         if (!session || !runtimeIdleKillMatches(session, session.sessionKey, command.onlyIfIdle)
-          || this.retirementBlocked(command.conversationId, operationId)
-          || this.idleContinuationStopped(command.conversationId, command.onlyIfIdle, operationId)
-          || this.retirementInProgress(command.conversationId)) {
+          || retirementBlocked(this.db, command.conversationId, operationId)
+          || idleContinuationStopped(this.db, command.conversationId, command.onlyIfIdle, operationId)
+          || retirementInProgress(this.db, command.conversationId)) {
           status = "failed";
           // Only an unclaimed effect proves that host execution never began.
           const unclaimed = previous.status === "pending" || previous.status === "queued";
@@ -1582,7 +1583,7 @@ export class RuntimeJournal {
       // Re-arming an existing row admits work just like a fresh send. Hold the
       // same transaction as the retirement claim and leave retry ownership
       // untouched when teardown has already acquired it.
-      if (this.retirementInProgress(command.conversationId)) {
+      if (retirementInProgress(this.db, command.conversationId)) {
         throw new Error("idle-retirement-in-progress");
       }
       const claimed = recorded ?? this.acquireDeliveryActionInTransaction(operationId, "retry", previous);
@@ -1723,19 +1724,9 @@ export class RuntimeJournal {
       presented.idleWitnessHead = session.revision;
     }
     if (operationId !== undefined) {
-      const held = typeof operationId === "string" && operationId.length <= 1024
-        ? this.db.query<{ request_json: string }, [string, string]>(`
-          SELECT request_json FROM operations WHERE operation_id = ? AND conversation_id = ?
-            AND json_extract(receipt_json, '$.status') = 'delivering'
-        `).get(operationId, session.conversationId) : null;
-      const command = held ? JSON.parse(held.request_json) as RuntimeOperationCommand : null;
-      presented.idleContinuationCurrent = !!(command?.kind === "send" && command.onlyIfIdle
-        && runtimeIdleKillMatches(session, session.sessionKey, command.onlyIfIdle)
-        && !this.retirementBlocked(session.conversationId, operationId)
-        && !this.retirementInProgress(session.conversationId)
-        && !this.idleContinuationStopped(session.conversationId, command.onlyIfIdle, operationId));
+      presented.idleContinuationCurrent = idleContinuationCurrent(this.db, session, operationId);
     }
-    return { ...presented, retirementBlocked: this.retirementBlocked(session.conversationId) };
+    return { ...presented, retirementBlocked: retirementBlocked(this.db, session.conversationId) };
   }
 
   /** Indexed, snapshot-fenced proof for a launch's dispatch boundary. The
@@ -2949,8 +2940,8 @@ export class RuntimeJournal {
       reason = "idle-retirement-in-progress";
     } else if (command.kind === "send" && command.onlyIfIdle && !relayReply
       && (!session || !runtimeIdleKillMatches(session, session.sessionKey, command.onlyIfIdle)
-        || this.retirementBlocked(command.conversationId)
-        || this.idleContinuationStopped(command.conversationId, command.onlyIfIdle, operationId))) {
+        || retirementBlocked(this.db, command.conversationId)
+        || idleContinuationStopped(this.db, command.conversationId, command.onlyIfIdle, operationId))) {
       status = "rejected";
       reason = "idle-continuation-cancelled";
     } else if (command.kind === "native-queue") {
@@ -3113,7 +3104,7 @@ export class RuntimeJournal {
       }
     } else if (command.kind === "kill") {
       status = command.onlyIfIdle && (!runtimeIdleKillMatches(session, command.sessionKey, command.onlyIfIdle)
-        || this.retirementBlocked(command.conversationId)) ? "rejected" : "queued";
+        || retirementBlocked(this.db, command.conversationId)) ? "rejected" : "queued";
       if (status === "rejected") reason = "idle-retirement-deferred";
       turnId = null;
     } else {
@@ -3164,56 +3155,6 @@ export class RuntimeJournal {
     const session = this.entity<RuntimeSession>("session", conversationId);
     if (!session?.writerClaim) return null;
     return { threadId: session.sessionKey.sessionId, accountId: session.accountId, writerClaim: session.writerClaim };
-  }
-
-  private retirementInProgress(conversationId: string): string | null {
-    return this.db.query<{ operation_id: string }, [string]>(`
-      SELECT operation_id FROM operations WHERE conversation_id = ?
-        AND json_extract(request_json, '$.kind') = 'kill'
-        AND json_type(request_json, '$.onlyIfIdle') = 'object'
-        AND json_extract(receipt_json, '$.status') = 'delivering' LIMIT 1
-    `).get(conversationId)?.operation_id ?? null;
-  }
-
-  /** A stop admitted after the observed idle session fences automatic work
-      even when teardown fails without changing that session's revision. */
-  private idleContinuationStopped(conversationId: string, fence: RuntimeIdleKillFence, operationId: string): boolean {
-    const ids = ["stop", "interrupt", "kill"].flatMap(kind => ["operator", "unknown"].map(origin =>
-      `${kind}-boundary:${conversationId}:${origin}`));
-    ids.push(`kill-boundary:${conversationId}`);
-    const admission = this.db.query<{ event_seq: number }, [string]>("SELECT event_seq FROM outbox WHERE id = ?")
-      .get(`effect:${operationId}`)?.event_seq ?? Number(this.meta("seq"));
-    return !!this.db.query<{ present: number }, (string | number)[]>(`
-      SELECT 1 AS present FROM outbox AS boundary
-      WHERE (boundary.id IN (?, ?, ?, ?, ?, ?, ?)
-          OR boundary.kind = 'runtime.stop-boundary'
-            AND json_extract(boundary.payload_json, '$.conversationId') = ?
-            AND json_extract(boundary.payload_json, '$.origin') = 'unknown')
-        AND boundary.state = 'retained'
-        AND COALESCE(json_extract(boundary.payload_json, '$.origin'), 'unknown') != 'system'
-        AND (json_extract(boundary.payload_json, '$.sessionRevision') BETWEEN ? AND ?
-          OR json_extract(boundary.payload_json, '$.sessionRevision') IS NULL
-            AND (? = 1 OR COALESCE(json_extract(boundary.payload_json, '$.admissionEventSeq'), boundary.event_seq) > ?))
-      LIMIT 1
-    `).get(...ids, conversationId, idleFenceRevision(fence), fence.revision ??
-      this.entity<RuntimeSession>("session", conversationId, false)?.revision ?? idleFenceRevision(fence), Number(fence.witness !== undefined), admission);
-  }
-
-  /** Keyed, durable work evidence; the eight displayed receipts cannot prove
-      an empty queue. Unknown outcomes also retain their work obligation. */
-  private retirementBlocked(conversationId: string, excludeOperationId: string | null = null): boolean {
-    const operation = this.db.query<{ present: number }, [string, string | null, string | null]>(`
-      SELECT 1 AS present FROM operations WHERE conversation_id = ?
-        AND (? IS NULL OR operation_id <> ?)
-        AND json_extract(request_json, '$.kind') <> 'kill'
-        AND json_extract(receipt_json, '$.status') IN ('pending', 'queued', 'delivering', 'applying', 'uncertain')
-      LIMIT 1
-    `).get(conversationId, excludeOperationId, excludeOperationId);
-    if (operation) return true;
-    return !!this.db.query<{ present: number }, [string]>(`
-      SELECT 1 AS present FROM native_queue_entries WHERE conversation_id = ?
-        AND json_extract(state_json, '$.state') NOT IN ('delivered', 'removed', 'refused') LIMIT 1
-    `).get(conversationId);
   }
 
   private queuedSendCount(conversationId: string): number {

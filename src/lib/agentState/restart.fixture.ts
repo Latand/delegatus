@@ -104,7 +104,7 @@ if (role === "native") {
       if (line === "retire" && protectedDelivery) await registry.deliveryWriteOrBusy({ label: "fixture.settle-delivery" }, () =>
         registry.terminalizeHeldDelivery(protectedDelivery!, "fixture operation settled"));
       tick(); await service.request();
-      const report = await runStructuredHostRetirementSweep({ snapshot: () => registry.readOnlySnapshot(), publicationState: () => "ready",
+      const report = await runStructuredHostRetirementSweep({ journalWork: () => false, snapshot: () => registry.readOnlySnapshot(), publicationState: () => "ready",
         handoffRows: () => determined([]), durableEventTail: () => determined(0), realtimeBound: () => determined(false),
         orchestratorSeatConversations: () => determined(new Set()), revokedSeatConversations: () => determined(new Set()),
         readCursor: () => null, writeCursor: () => {}, record: () => {}, now: () => now, graceMs: 100, treePss: () => ({ bytes: null, measuredProcesses: 0 }) });

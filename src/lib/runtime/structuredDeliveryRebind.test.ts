@@ -185,6 +185,100 @@ function fixture(name: string) {
   };
 }
 
+test.each(["same-status", "late-delta", "intervening-turn", "operator-stop"] as const)(
+  "the bound controller checks the admitted continuation at the native write (%s)", async change => {
+    const { runtimeIdleFence } = await import("./contracts");
+    const { hostControlFactsFromHealth } = await import("@/lib/agentState/control");
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    const { registry, client, directory, journal, close } = fixture("native-write");
+    const previous = process.env.LLV_RUNTIME_JOURNAL;
+    process.env.LLV_RUNTIME_JOURNAL = path.join(directory, "runtime.sqlite");
+    try {
+      const { conversationId, key } = seedConversation(registry, directory, "guarded");
+      const owner = captureProcessIdentity(2_000_000_123, undefined, "fixture-process");
+      const entry = registry.hostEntry(key)!;
+      registry.upsert({ ...entry, claimOwner: "fixture-owner", structuredHost: { ...entry.structuredHost!, process: owner } });
+      const scope = { type: "session" as const, id: conversationId };
+      const health = { ...await structuredHost().health(), sessionKey: key.sessionId, endpoint: entry.structuredHost!.endpoint,
+        pid: owner.pid, processStartIdentity: owner.startIdentity };
+      const host = structuredHost();
+      const write = host.send.bind(host);
+      let attempts = 0;
+      const adapter = Object.assign(host, { health: async () => health, agentControlState: () => hostControlFactsFromHealth(health),
+        send: async (row: import("./engineHost").QueueEntry, _first: unknown, authorize?: () => void) => {
+          attempts++;
+          await Promise.resolve();
+          if (change === "late-delta") journal.append({ scope, kind: "delta", payload: { turnId: "previous", text: "tail" } });
+          if (change === "intervening-turn") {
+            journal.append({ scope, kind: "turn-started", payload: { turnId: "intervening" } });
+            journal.append({ scope, kind: "turn-ended", payload: { turnId: "intervening" } });
+          }
+          if (change === "operator-stop") journal.executeOperation({ kind: "kill", conversationId, sessionKey: key,
+            operationId: "operator-stop", idempotencyKey: "operator-stop", origin: { kind: "operator" } });
+          if (change === "same-status") {
+            const original = journal.readSession({ conversationId })!;
+            journal.append({ scope, kind: "session-status", payload: { conversationId, sessionKey: key, host: original.host,
+              turn: original.turn, writerClaim: original.writerClaim, idleBoundary: original.idleBoundary, idleSubject: original.idleSubject } });
+          }
+          authorize?.();
+          return write(row);
+        } });
+      client.readSession = async request => journal.readSession(request);
+      await bindStructuredDeliveryQueue([{ key, host: adapter }], { registry, client, recover: async () => null,
+        watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+      const original = journal.readSession({ conversationId })!;
+      const onlyIfIdle = runtimeIdleFence(original, original.writerClaim!);
+      expect(onlyIfIdle.witness).toBeDefined();
+      const id = "conditional-send";
+      expect(journal.executeOperation({ kind: "send", conversationId, operationId: id, idempotencyKey: id,
+        text: "continue", turnId: null, policy: "queue", onlyIfIdle }).receipt.status).toBe("queued");
+      await kickStructuredDeliveryQueue(true, conversationId);
+      expect(attempts).toBe(1);
+      expect(host.ledger.writes.map(row => row.id)).toEqual(change === "same-status" ? [id] : []);
+    } finally {
+      await close();
+      if (previous === undefined) delete process.env.LLV_RUNTIME_JOURNAL;
+      else process.env.LLV_RUNTIME_JOURNAL = previous;
+    }
+  });
+
+test("a delayed publication cannot replace the current generation's running turn", async () => {
+  const { registry, client, directory, journal, close } = fixture("late-generation");
+  const { key, conversationId } = seedConversation(registry, directory, "original");
+  const first = structuredHost();
+  const idle = await first.health();
+  let publish: ((state: typeof idle) => void) | undefined;
+  const successor = ["00000000", "0000", "4000", "8000", "000000000002"].join("-");
+  let move = false;
+  let moved!: () => void;
+  const reading = new Promise<void>(resolve => { moved = resolve; });
+  try {
+    client.readSession = async request => {
+      if (move) {
+        move = false;
+        registry.agentStateWrite(file => {
+          const row = file.conversations[conversationId]!;
+          const previous = row.generations.at(-1)!;
+          row.generations.push({ ...previous, id: successor, path: path.join(directory, "successor.jsonl") });
+        });
+        journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+          conversationId, sessionKey: { engine: key.engine, sessionId: successor }, host: "hosted", turn: "running",
+          activeTurnId: "successor-turn", writerClaim: "successor:2" } });
+        moved();
+      }
+      return journal.readSession(request);
+    };
+    const host = Object.assign(first, { onStateChange: (listener: (state: typeof idle) => void) => { publish = listener; return () => {}; } });
+    await bindStructuredDeliveryQueue([{ key, host }], { registry, client, recover: async () => null });
+    move = true;
+    publish!({ ...idle, eventCursor: 2, status: "active", activeTurnRef: "old-turn" });
+    await reading;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(journal.readSession({ conversationId })).toMatchObject({ sessionKey: { sessionId: successor },
+      activeTurnId: "successor-turn", writerClaim: "successor:2" });
+  } finally { await close(); }
+});
+
 test("a process that never bound the delivery queue reports an unbound publication (#1191)", () => {
   /* Read from a fresh process: the publication lives on `process`, so any bind
      this suite (or a sibling file sharing the run) already performed would
@@ -819,6 +913,8 @@ test.each(["health-failure", "deadline", "durable-read-loss", "claim-read-failur
     { env: { NODE_ENV: "test", LLV_STATE_DIR: root }, stdout: "ignore", stderr: "ignore" });
   const recordedPid = child.pid;
   const originalKill = process.kill;
+  const oldJournal = process.env.LLV_RUNTIME_JOURNAL;
+  process.env.LLV_RUNTIME_JOURNAL = path.join(root, "journal.sqlite");
   const oldSocket = process.env.LLV_RUNTIME_HOST_SOCKET;
   const oldStructured = process.env.LLV_STRUCTURED_HOSTS;
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -949,6 +1045,8 @@ test.each(["health-failure", "deadline", "durable-read-loss", "claim-read-failur
     process.kill = originalKill;
     await bindStructuredDeliveryQueue([], { registry, client: null });
     setAgentRegistryForTests(null);
+    if (oldJournal === undefined) delete process.env.LLV_RUNTIME_JOURNAL;
+    else process.env.LLV_RUNTIME_JOURNAL = oldJournal;
     if (oldSocket === undefined) delete process.env.LLV_RUNTIME_HOST_SOCKET;
     else process.env.LLV_RUNTIME_HOST_SOCKET = oldSocket;
     if (oldStructured === undefined) delete process.env.LLV_STRUCTURED_HOSTS;
@@ -970,10 +1068,10 @@ test.each(["health-failure", "deadline", "durable-read-loss", "claim-read-failur
    Only its own: when another stop captured the same tree in between and
    began signalling it, that stop owns the identities, and withdrawing the
    refused capture must leave them on the row while the process may run. */
-test.each([
-  ["withdraws the capture", false],
-  ["keeps a later partial stop capture", true],
-] as const)("an idle retirement refused after its tree capture and before its first signal %s", async (_name, laterStop) => {
+test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-recipient"] as const)(
+  "an idle retirement rechecks its capture and delivery reservations before signalling (%s)", async scenario => {
+  const laterStop = scenario === "competing-capture";
+  const reservation = scenario === "assigned-recipient" || scenario === "reserved-recipient";
   const { terminateStructuredHostTree } = await import("./structuredHostControl");
   const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
   const { setAgentRegistryForTests } = await import("@/lib/agent/registry");
@@ -986,6 +1084,8 @@ test.each([
   const child = Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" });
   const recordedPid = child.pid;
   const originalKill = process.kill;
+  const oldJournal = process.env.LLV_RUNTIME_JOURNAL;
+  process.env.LLV_RUNTIME_JOURNAL = path.join(root, "journal.sqlite");
   const oldSocket = process.env.LLV_RUNTIME_HOST_SOCKET;
   const oldStructured = process.env.LLV_STRUCTURED_HOSTS;
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -1018,12 +1118,30 @@ test.each([
        lost: the durable authority the ladder asks again after the capture and
        before its first signal. */
     let lostReads = 0;
+    let settleReservation: (() => void) | undefined;
     let laterOutcome: Awaited<ReturnType<typeof terminateStructuredHostTree>> | null = null;
     const lossy = Object.create(client) as RuntimeHostClient;
     lossy.operationStatus = async (operationId: string) => {
       const result = await client.operationStatus(operationId);
       const captured = (registry.readOnlySnapshot().entries[`${key.engine}:${key.sessionId}`]?.structuredTerminationSurvivors?.length ?? 0) > 0;
       if (operationId === "withdraw-retire" && result?.receipt.status === "delivering" && captured) {
+        if (reservation) {
+          if (!settleReservation && scenario === "assigned-recipient") {
+            const delivery = registry.holdDelivery(conversationId!, "queued work", "before-signal");
+            registry.agentStateWrite(file => {
+              Object.assign(file.heldDeliveries[delivery.id]!, { state: "assigned", conversationId: "conversation_origin",
+                runtimeConversationId: conversationId, generationId: key.sessionId });
+            });
+            settleReservation = () => { registry.recordDeliveryOutcome(delivery.id, "failed", "settled", "lost"); };
+          } else if (!settleReservation) {
+            const owner = registry.recordDirectAdmission({ handOff: { conversationId: conversationId!, text: "pending",
+              command: { kind: "send", policy: "queue" }, clientMessageId: "pre-journal", contentDigest: null,
+              evidenceText: "pending", evidenceImageCount: 0 } })!;
+            registry.agentStateWrite(file => { file.deliveryOperationOwners[owner.command.operationId]!.conversationId = "conversation_origin"; });
+            settleReservation = () => { registry.settleDirectAdmission(owner.command.operationId, "failed", "settled", "lost"); };
+          }
+          return result;
+        }
         if (laterStop && !laterOutcome) {
           /* A second stop of the same recorded tree captures it again and
              signals it; every signal is refused, so the process survives
@@ -1066,7 +1184,8 @@ test.each([
     const queue = (process as typeof process & { __llvStructuredDeliveryController: { activeQueue: Queue } }).__llvStructuredDeliveryController.activeQueue;
     drain = queue.drain();
     await drain.catch(() => {});
-    expect(lostReads).toBeGreaterThan(0);
+    if (reservation) expect(settleReservation).toBeDefined();
+    else expect(lostReads).toBeGreaterThan(0);
     expect(signals).toEqual([]);
     expect(processIdentityStatus(identity)).toBe("alive");
     const row = registry.readOnlySnapshot().entries[`${key.engine}:${key.sessionId}`]!;
@@ -1084,11 +1203,23 @@ test.each([
       expect(row.structuredTerminationCaptureId).toBeUndefined();
       expect(events).toEqual([["captured", "controller-stop"], ["withdrawn", "controller-stop"]]);
     }
+    if (reservation) {
+      settleReservation!();
+      const latest = journal.readSession({ conversationId })!;
+      const id = "retire-after-reservation";
+      await client.command({ kind: "kill", operationId: id, idempotencyKey: id, conversationId, sessionKey: key,
+        onlyIfIdle: { revision: latest.revision, writerClaim: latest.writerClaim! } });
+      await queue.drain();
+      expect(signals.length).toBeGreaterThan(0);
+      expect(journal.operationResult(id)?.receipt.status).toBe("delivered");
+    }
   } finally {
     await drain?.catch(() => {});
     process.kill = originalKill;
     await bindStructuredDeliveryQueue([], { registry, client: null });
     setAgentRegistryForTests(null);
+    if (oldJournal === undefined) delete process.env.LLV_RUNTIME_JOURNAL;
+    else process.env.LLV_RUNTIME_JOURNAL = oldJournal;
     if (oldSocket === undefined) delete process.env.LLV_RUNTIME_HOST_SOCKET;
     else process.env.LLV_RUNTIME_HOST_SOCKET = oldSocket;
     if (oldStructured === undefined) delete process.env.LLV_STRUCTURED_HOSTS;

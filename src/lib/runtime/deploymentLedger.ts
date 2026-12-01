@@ -1,8 +1,10 @@
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { checkoutDeployments } from "@/lib/selfUpdate/deployments";
 import { join } from "node:path";
+import type { SessionKey } from "@/lib/agent/sessionKey";
 import type { Database } from "bun:sqlite";
 
+import { journalSession, idleContinuationCurrent, retirementBlocked } from "./journalIdleEvidence";
 import { statePath } from "@/lib/configDir";
 
 import type { RuntimeOperationReceipt, RuntimeStartupOperationCursor, ViewerDeploymentStatus } from "./contracts";
@@ -51,6 +53,28 @@ function openLedger(env: NodeJS.ProcessEnv = process.env): Database | null {
        reports that as unreadable rather than as an empty ledger. */
     return null;
   }
+}
+
+/** One read transaction at the synchronous native write or signal boundary. */
+export function readIdleJournalSession(conversationId: string, continuationId?: string, env = process.env) {
+  const db = openLedger(env);
+  if (!db) return null;
+  try {
+    db.exec("PRAGMA busy_timeout=0");
+    return db.transaction(() => {
+      const session = journalSession(db, conversationId);
+      if (!session?.sessionKey || session.conversationId !== conversationId) return null;
+      return { ...session, retirementBlocked: retirementBlocked(db, conversationId),
+        idleContinuationCurrent: continuationId !== undefined && idleContinuationCurrent(db, session, continuationId) };
+    })();
+  } catch { return null; }
+  finally { db.close(); }
+}
+
+export function journalHostWork(conversationId: string, key: SessionKey): boolean | null {
+  const session = readIdleJournalSession(conversationId);
+  if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId) return null;
+  return session.retirementBlocked;
 }
 
 /** A successor Viewer can read active operations while the preceding host

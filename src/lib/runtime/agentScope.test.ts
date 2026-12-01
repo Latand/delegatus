@@ -498,7 +498,7 @@ realScopeTest.each([
         seat: false, turnBusy: false, owned: false, lastActiveAt: null });
       expect(result).toMatchObject({ ok: true });
     } else if (route === "retirement") {
-      const report = await runStructuredHostRetirementSweep({ idleMs: 1, now: () => Date.parse("2030-01-01T00:00:00Z"),
+      const report = await runStructuredHostRetirementSweep({ journalWork: () => false, idleMs: 1, now: () => Date.parse("2030-01-01T00:00:00Z"),
         snapshot: () => registry!.readOnlySnapshot(), publicationState: () => "ready", handoffRows: () => determined([]),
         orchestratorSeatConversations: () => determined(new Set()), revokedSeatConversations: () => determined(new Set()),
         durableEventTail: () => determined(0), realtimeBound: () => determined(false), record: () => {} });

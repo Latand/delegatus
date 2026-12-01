@@ -113,7 +113,7 @@ export function evaluateAgentState(facts: AgentFacts, now: number, policy = AGEN
 
 /** A closed foreground turn can still own background work. Keep other
  * obligations distinct so recovery can resume the delivery it already owns. */
-export function hostTurnBusy(facts: AgentFacts, now: number): Fact<boolean> {
+export function hostTurnBusy(facts: AgentFacts, now: number, foregroundBusy?: boolean): Fact<boolean> {
   if (!facts.turn.determined) return facts.turn;
   if (!facts.obligations.determined) return facts.obligations;
   for (const input of [facts.turn, facts.obligations]) {
@@ -121,12 +121,12 @@ export function hostTurnBusy(facts: AgentFacts, now: number): Fact<boolean> {
       return unknown("host work observation expired", input.evidence);
     }
   }
-  return fact(facts.turn.value.state === "open" || facts.obligations.value.some(value => value.startsWith("background:")),
+  return fact((foregroundBusy ?? facts.turn.value.state === "open") || facts.obligations.value.some(value => value.startsWith("background:")),
     facts.turn.evidence);
 }
 
 /** Display is allowed to retain old evidence; effect callers require every fence. */
-export function centralIdleEligible(facts: AgentFacts, now: number, idleMs = AGENT_STATE_POLICY.idleMs): boolean {
+export function centralIdleEligible(facts: AgentFacts, now: number, idleMs: number = AGENT_STATE_POLICY.idleMs): boolean {
   const verdict = evaluateAgentState(facts, now);
   return verdict.missing.length === 0 && (verdict.state === "idle" || verdict.state === "unowned")
     && facts.owner.determined && facts.owner.value !== "other"
