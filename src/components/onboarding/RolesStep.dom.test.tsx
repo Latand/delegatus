@@ -298,11 +298,47 @@ test("Continue writes the moved rows once against the revision it read, and Undo
   /* The table that opens later from the menu shows the receipt, and Undo writes every row back. */
   const table = await mountTable(accounts(true, false, false));
   expect(text(table.querySelector("[data-mapping-receipt]"))).toContain(`Moved ${moved.count} roles to Claude.`);
+  /* Under the receipt each row it counts reads the receipt's word, the two the install had changed included; the rest keep their own state. */
+  const tableRow = (id: string) => table.querySelector(`[data-mapping-row='${id}']`);
+  const shown = moved.rows.map(rowId).filter((id) => tableRow(id));
+  expect(shown).toEqual(expect.arrayContaining(["builder", "reviewer"]));
+  for (const id of shown) {
+    expect(text(tableRow(id)!.querySelector(`[data-mapping-moved='${id}']`))).toBe("moved from Codex");
+    expect(tableRow(id)!.querySelector("[data-mapping-reset]")).toBeNull();
+    expect(text(tableRow(id))).not.toContain("changed");
+  }
   await click(table.querySelector("[data-mapping-undo]"));
   expect(puts()).toHaveLength(2);
   expect(rowsOf(puts()[1]!.body)).toEqual(moved.rows.map(rowId).sort());
   expect(await storedRows()).toEqual(before);
   expect(table.querySelector("[data-mapping-receipt]")).toBeNull();
+  /* With the receipt gone, the rows the install had changed say so again, with Reset. */
+  expect(table.querySelector("[data-mapping-moved]")).toBeNull();
+  expect(table.querySelector("[data-mapping-reset='builder']")).not.toBeNull();
+  expect(table.querySelector("[data-mapping-reset='reviewer']")).not.toBeNull();
+});
+
+test("the table's own move names its rows by the receipt's word, and a row changed after it reads changed again", async () => {
+  const { roles } = await serverCatalog();
+  const moved = accountsMove(roles, accounts(true, false, false));
+  const table = await mountTable(accounts(true, false, false));
+  await click(table.querySelector("[data-mapping-banner] [data-mapping-move]"));
+  expect(text(table.querySelector("[data-mapping-receipt]"))).toContain(`Moved ${moved.count} roles to Claude.`);
+  const ids = moved.rows.map(rowId).filter((id) => table.querySelector(`[data-mapping-row='${id}']`));
+  expect(ids.length).toBeGreaterThan(0);
+  for (const id of ids) expect(text(table.querySelector(`[data-mapping-moved='${id}']`))).toBe("moved from Codex");
+  expect(table.querySelector("[data-mapping-reset]")).toBeNull();
+  /* A change by hand clears the receipt: the row is the person's now, and reads changed with Reset. */
+  const effort = table.querySelectorAll<HTMLSelectElement>(`[data-mapping-row='${ids[0]}'] select`)[1]!;
+  const other = [...effort.options].map((option) => option.value).find((value) => value !== effort.value)!;
+  await act(async () => {
+    effort.value = other;
+    effort.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+  });
+  expect(table.querySelector("[data-mapping-receipt]")).toBeNull();
+  expect(table.querySelector("[data-mapping-moved]")).toBeNull();
+  expect(table.querySelector(`[data-mapping-reset='${ids[0]}']`)).not.toBeNull();
 });
 
 test("a capped row sent back to its shipped engine keeps its memory cap on Continue, and Undo restores the row exactly", async () => {

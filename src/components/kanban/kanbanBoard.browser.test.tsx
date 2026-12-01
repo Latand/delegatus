@@ -48068,6 +48068,30 @@ describe("first-run guide: variant 1 on the real components", () => {
       }
       return lines.length;
     };
+    /* The first character of every line a paragraph takes, from each character's own box: a path's arrow never starts one. */
+    const lineHeads = (node: Element | null) => {
+      const heads: string[] = [];
+      if (!node) return heads;
+      let lastTop: number | null = null;
+      const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+      const range = document.createRange();
+      while (walker.nextNode()) {
+        const text = walker.currentNode.textContent ?? "";
+        for (let index = 0; index < text.length; index += 1) {
+          if (/\s/.test(text[index]!)) continue;
+          range.setStart(walker.currentNode, index);
+          range.setEnd(walker.currentNode, index + 1);
+          const rect = range.getClientRects()[0];
+          if (!rect || rect.height < 0.5) continue;
+          if (lastTop === null || rect.top > lastTop + rect.height / 2) heads.push(text[index]!);
+          lastTop = rect.top;
+        }
+      }
+      return heads;
+    };
+    /* From the heading's box to the first paragraph's: the other steps keep 8 px. */
+    const heading = document.querySelector("[data-onboarding-body] h2")?.getBoundingClientRect() ?? null;
+    const leadBox = document.querySelector("[data-onboarding-roles-lead]")?.getBoundingClientRect() ?? null;
     const groups = [...document.querySelectorAll<HTMLElement>("[data-roles-group]")].map((line) => {
       const runtimes = line.querySelector<HTMLElement>("[data-roles-group-runtimes]");
       const toggle = line.querySelector<HTMLElement>("[data-roles-group-toggle]");
@@ -48121,6 +48145,8 @@ describe("first-run guide: variant 1 on the real components", () => {
       layout: step?.getAttribute("data-roles-layout") ?? null,
       lead: flat(document.querySelector("[data-onboarding-roles-lead]")),
       note: flat(document.querySelector("[data-onboarding-roles-note]")),
+      leadGap: heading && leadBox ? Math.round((leadBox.top - heading.bottom) * 10) / 10 : null,
+      heads: [...lineHeads(document.querySelector("[data-onboarding-roles-lead]")), ...lineHeads(document.querySelector("[data-onboarding-roles-note]"))],
       error: flat(document.querySelector("[data-onboarding-roles-error]")),
       groups,
       counter: flat(document.querySelector("[data-onboarding-dialog] footer span, [data-onboarding-step-list-toggle]")),
@@ -48623,6 +48649,8 @@ describe("first-run guide: variant 1 on the real components", () => {
             if (read.state !== (signedInRoles.length ? "fitted" : "nothing")) failures.push(`${name}: the step reads as ${read.state}`);
             const noteOwed = movedRows.length ? sayRoles("onboarding.roles.noteSaves", { count: movedRows.length }) : sayRoles("onboarding.roles.noteLater");
             if (read.note !== noteOwed) failures.push(`${name}: the sentence under the lines reads «${read.note}»`);
+            if (read.leadGap === null || Math.abs(read.leadGap - 8) > 1) failures.push(`${name}: the first paragraph stands ${read.leadGap} px under the heading, where the other steps keep 8 px`);
+            if (read.heads.includes("→")) failures.push(`${name}: a line of the step's text starts with «→»`);
             if (read.primary !== sayRoles("onboarding.continue") || read.primaryDisabled) failures.push(`${name}: the footer's button reads «${read.primary}»${read.primaryDisabled ? " and takes no press" : ""}`);
             /* The heading, the first paragraph and the main button are whole on the first screen at every width, and so are
                the five lines, except in a window of 640 to 767 px: there the guide keeps its step list beside a 300 px
@@ -48934,8 +48962,10 @@ describe("first-run guide: variant 1 on the real components", () => {
             /* The open table against the catalogue's rows: every row of the catalogue, once. */
             if ([...seen].sort().join("|") !== catalogueRows.map((row) => row.id).sort().join("|")) failures.push(`${name}: the opened groups showed ${seen.length} rows and the catalogue has ${catalogueRows.length}`);
             /* Nothing above wrote the mapping. */
-            const sentence = (await page.evaluate(ROLES_READ)).note;
+            const unfolded = await page.evaluate(ROLES_READ);
+            const sentence = unfolded.note;
             if (sentence !== sayRoles("onboarding.roles.noteSaves", { count: movedRows.length })) failures.push(`${name}: after unfolding, the sentence under the lines reads «${sentence}»`);
+            if (unfolded.heads.includes("→")) failures.push(`${name}: after unfolding, a line of the step's text starts with «→»`);
           }
           /* Slice 4: a row is changed by hand. Antigravity has no account here: its segment stays selectable, the row
              says what it needs with Reset beside it, its group's line and the first paragraph say so too, and Reset
@@ -49004,6 +49034,17 @@ describe("first-run guide: variant 1 on the real components", () => {
             await page.locator("[data-mapping-receipt]").evaluate((node) => node.scrollIntoView({ block: "nearest" }));
             await page.waitForTimeout(150);
             await page.screenshot({ path: file("-pressed-mapping") });
+            /* Every row the receipt counts reads the receipt's word, never "changed" with Reset. */
+            const tableRows = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mapping-row]")].map((row) => ({
+              id: row.getAttribute("data-mapping-row") ?? "",
+              moved: (row.querySelector("[data-mapping-moved]")?.textContent ?? "").replaceAll("\u00a0", " ").trim(),
+              reset: row.querySelectorAll("[data-mapping-reset]").length,
+            })));
+            for (const id of movedRows.map((row) => row.id)) {
+              const row = tableRows.find((entry) => entry.id === id);
+              if (!row) continue;
+              if (row.reset || row.moved !== sayRoles("onboarding.roles.movedFrom", { engine: "Codex" })) failures.push(`${name}: under the receipt, ${id} reads «${row.moved}» with ${row.reset} Reset`);
+            }
             const inspected = await page.evaluate(INSPECT, { selector: "[data-mapping-receipt]", coarse: phone, lang, latin: LATIN.source });
             for (const [kind, found] of Object.entries({ cut: inspected.cut, covered: inspected.covered, "targets under 44 px": inspected.small, "Latin words": inspected.latin })) if (found.length) failures.push(`${name}: the receipt: ${kind}: ${[...new Set(found)].join(" | ")}`);
             await page.locator("[data-mapping-undo]").click({ timeout: 5_000 });

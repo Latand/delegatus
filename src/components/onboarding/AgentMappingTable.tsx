@@ -209,6 +209,8 @@ export function accountsMove(roles: readonly MappingCatalogItem[], statuses: Con
   from: RoleEngine[];
   to: RoleEngine[];
   waiting: { row: RowKey; engine: RoleEngine }[];
+  /** Each moved row as the receipt names it. */
+  receiptRows: MoveReceipt["rows"];
 } {
   const moved: { row: RowKey; from: RoleConfig; to: RoleConfig; shipped: RoleConfig | null }[] = [];
   const waiting: { row: RowKey; engine: RoleEngine }[] = [];
@@ -231,11 +233,19 @@ export function accountsMove(roles: readonly MappingCatalogItem[], statuses: Con
     from: engines((entry) => entry.from.engine),
     to: engines((entry) => entry.to.engine),
     waiting,
+    receiptRows: moved.map((entry) => ({ id: rowId(entry.row), from: entry.from.engine, to: entry.to })),
   };
 }
 
 /** What a move wrote, for the table's receipt line (with Undo) to show the next time it opens: the banner's own move, or the one the guide's Roles step wrote on Continue. */
-export type MoveReceipt = { count: number; engines: RoleEngine[]; undo: RoleMove[] };
+export type MoveReceipt = {
+  count: number;
+  engines: RoleEngine[];
+  undo: RoleMove[];
+  /** Each row the move wrote: the engine it left and what it became. While the receipt stands, a row still on `to`
+      reads the receipt's word ("moved from Codex") rather than "changed": the accounts moved it, nobody picked it. */
+  rows: { id: string; from: RoleEngine; to: RoleConfig }[];
+};
 let handedOver: MoveReceipt | null = null;
 export function handOffMoveReceipt(receipt: MoveReceipt | null): void { handedOver = receipt; }
 
@@ -424,10 +434,12 @@ export function runtimeControls({ row, config, label, statuses, compact, t, onCh
   return { engineControl, modelSelect, effortSelect };
 }
 
-function RowControls({ row, config, shipped, reset, promptCustom, statuses, layout, onChange, onResetPrompt, onConnect }: {
+function RowControls({ row, config, shipped, moved, reset, promptCustom, statuses, layout, onChange, onResetPrompt, onConnect }: {
   row: RowKey;
   config: RoleConfig;
   shipped: RoleConfig | null;
+  /** The standing receipt wrote this row and it still reads as written: the engine it left. */
+  moved: RoleEngine | null;
   /** A retirement set this row back to its default and nobody has touched it since. */
   reset: RoleMappingReset | null;
   /** This install replaced the role's prompt text. */
@@ -441,7 +453,7 @@ function RowControls({ row, config, shipped, reset, promptCustom, statuses, layo
 }) {
   const { t } = useLocale();
   const label = rowLabel(row, t);
-  const changed = shipped !== null && !sameRuntime(config, shipped);
+  const changed = !moved && shipped !== null && !sameRuntime(config, shipped);
   const status = statuses[config.engine];
   const scale = effortScale(config.engine, config.model) ?? [];
   const nudge = !sameRuntime(config, shipped) && costClass(config) === "very-heavy" && effortRank(config.effort) > effortRank("high") && scale.includes("high");
@@ -452,7 +464,10 @@ function RowControls({ row, config, shipped, reset, promptCustom, statuses, layo
   const roleCell = (
     <span className="flex min-w-0 flex-col">
       <span className="min-w-0 truncate text-body font-semibold text-primary" title={config.serviceTier ? `${label} · ${config.serviceTier}` : label}>{label}{config.serviceTier ? <span data-mapping-service-tier> · {config.serviceTier}</span> : null}</span>
-      {changed ? (
+      {moved ? (
+        /* The receipt's own word for the rows it counts; a row it wrote on the same engine (an effort picked in the guide) says nothing more. */
+        moved !== config.engine ? <span data-mapping-moved={rowId(row)} className="text-label text-secondary">{t("onboarding.roles.movedFrom", { engine: ENGINE_NAME[moved] })}</span> : null
+      ) : changed ? (
         <span className="flex items-center gap-1 text-label text-secondary">
           <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
           {t("onboarding.agents.stateChanged")} ·
@@ -626,7 +641,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
   const offered = move.count > 0 && !bannerLeft;
 
   const moveAll = () => {
-    void save(move.changes).then((ok) => { if (ok) setReceipt({ count: move.count, engines: move.to, undo: move.undo }); });
+    void save(move.changes).then((ok) => { if (ok) setReceipt({ count: move.count, engines: move.to, undo: move.undo, rows: move.receiptRows }); });
   };
 
   return (
@@ -696,12 +711,14 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
                 {group.rows.map((row) => {
                   const config = configOf(roles, row);
                   if (!config) return null;
+                  const written = receipt?.rows.find((entry) => entry.id === rowId(row));
                   return (
                     <RowControls
                       key={rowId(row)}
                       row={row}
                       config={config}
                       shipped={shippedOf(roles, row)}
+                      moved={written && sameRuntime(written.to, config) ? written.from : null}
                       reset={resets.find((candidate) => candidate.row === rowId(row)) ?? null}
                       promptCustom={customPrompt(roles, row)}
                       statuses={statuses}

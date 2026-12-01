@@ -480,6 +480,9 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
       {LEAD_KEY[current] ? <p className="mt-2 text-body leading-[1.45] text-secondary">{t(LEAD_KEY[current]!)}</p> : null}
     </>
   );
+  /* Under the heading a step's body keeps 16 px; the Roles step opens with its own lead, which stands 8 px under the
+     heading as every other step's lead does. */
+  const below = !heading ? "" : view === "guide" && current === "agents" ? "mt-2" : "mt-4";
   const content = cover ? (
     <WelcomeStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} cliAnswered={cliAnswered} canInstall={install.offer.mode === "button"} now={now} platform={hostPlatform} onContinue={() => leaveWelcome(true)} onAccounts={() => leaveWelcome(false)} />
   ) : view === "mapping" ? (
@@ -665,7 +668,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
         <div ref={bodyRef} data-onboarding-body="" className="min-h-0 flex-1 overflow-y-auto scroll-pb-6 px-4 pb-6 pt-4">
           {stateNotice}
           {heading}
-          <div className={heading ? "mt-4" : ""}>{content}</div>
+          <div className={below}>{content}</div>
         </div>
         <TelemetryNoticeSlot />
         {footerButtons ? (
@@ -711,7 +714,7 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
             {stateNotice}
             {heading}
             {/* The cover stands in the middle of the window's height. */}
-            <div className={cover ? "my-auto" : heading ? "mt-4" : ""}>{content}</div>
+            <div className={cover ? "my-auto" : below}>{content}</div>
           </div>
         </div>
         {/* The install notice, while it is undismissed: drawn here, it leaves the footer's buttons whole. */}

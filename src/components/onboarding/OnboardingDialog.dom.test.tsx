@@ -1893,7 +1893,7 @@ test("one engine: Continue on Roles writes the rows the accounts moved, once, ag
     flushSync(() => (host.querySelector("[data-onboarding-back]") as HTMLElement).click());
     expect(currentOf(host)).toBe("agents");
     await until(() => Boolean(host.querySelector("[data-onboarding-roles-lead]")) && !primaryOf(host).disabled);
-    expect(host.querySelector("[data-onboarding-roles-note]")!.textContent).toBe("You can change the roles later: Settings → Roles and workers.");
+    expect(host.querySelector("[data-onboarding-roles-note]")!.textContent).toBe("You can change the roles later: Settings\u00a0→ Roles and workers.");
     flushSync(() => primaryOf(host).click());
     await until(() => currentOf(host) === "project");
     expect(rolesWrites()).toHaveLength(1);

@@ -1426,6 +1426,12 @@ browserTest("onboarding v2 roles step on a phone: five lines on the first screen
             heading: flat(document.querySelector("[data-onboarding-body] h2")),
             lead: flat(document.querySelector("[data-onboarding-roles-lead]")),
             note: flat(document.querySelector("[data-onboarding-roles-note]")),
+            /* From the heading's box to the first paragraph's: the other steps keep 8 px. */
+            leadGap: (() => {
+              const heading = document.querySelector("[data-onboarding-body] h2")?.getBoundingClientRect();
+              const lead = document.querySelector("[data-onboarding-roles-lead]")?.getBoundingClientRect();
+              return heading && lead ? Math.round((lead.top - heading.bottom) * 10) / 10 : null;
+            })(),
             layout: document.querySelector("[data-onboarding-roles]")?.getAttribute("data-roles-layout") ?? null,
             groups: [...document.querySelectorAll("[data-roles-group]")].map((line) => ({
               id: line.getAttribute("data-roles-group") ?? "", count: flat(line.querySelector("[data-roles-group-count]")),
@@ -1447,6 +1453,7 @@ browserTest("onboarding v2 roles step on a phone: five lines on the first screen
         const leadOwed = `${say("onboarding.roles.lead.signedIn", { count: 1, engines: "Claude" })} ${say("onboarding.roles.lead.moved", { count: moving.length, engines: "Claude" })}`;
         if (opened.lead !== leadOwed) failures.push(`${label}: the lead reads «${opened.lead}», expected «${leadOwed}»`);
         if (opened.note !== say("onboarding.roles.noteSaves", { count: moving.length })) failures.push(`${label}: the sentence under the lines reads «${opened.note}»`);
+        if (opened.leadGap === null || Math.abs(opened.leadGap - 8) > 1) failures.push(`${label}: the first paragraph stands ${opened.leadGap} px under the heading, where the other steps keep 8 px`);
         if (opened.groups.map((group) => group.id).join("|") !== MAPPING_GROUPS.map((group) => group.id).join("|")) failures.push(`${label}: the lines are ${opened.groups.map((group) => group.id).join(", ")}`);
         if (opened.groups.some((group) => group.rows.length || group.runtimes.length < 1 || group.runtimes.length > 2)) failures.push(`${label}: a line is open, or shows no runtime or more than two`);
         if (!opened.firstScreen.heading || !opened.firstScreen.lead || !opened.firstScreen.lines) failures.push(`${label}: not whole on the first screen: ${JSON.stringify(opened.firstScreen)}`);
@@ -1492,6 +1499,13 @@ browserTest("onboarding v2 roles step on a phone: five lines on the first screen
         if (receipt !== `${say("onboarding.agents.moved", { count: moving.length, connected: "Claude" })} ${say("onboarding.agents.undo")}`) failures.push(`${label}: the receipt reads «${receipt}»`);
         const undo = await page.locator("[data-mapping-undo]").boundingBox();
         if (!undo || undo.height < 43.5) failures.push(`${label}: Undo is ${undo ? Math.round(undo.height) : 0}px tall`);
+        /* Every row the receipt counts reads the receipt's word, never "changed" with Reset. */
+        const underReceipt = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mapping-row]")].map((row) => ({
+          id: row.getAttribute("data-mapping-row") ?? "",
+          moved: (row.querySelector("[data-mapping-moved]")?.textContent ?? "").replaceAll("\u00a0", " ").trim(),
+          reset: row.querySelectorAll("[data-mapping-reset]").length,
+        })));
+        for (const row of underReceipt) if (moving.includes(row.id) && (row.reset || row.moved !== say("onboarding.roles.movedFrom", { engine: "Codex" }))) failures.push(`${label}: under the receipt, ${row.id} reads «${row.moved}» with ${row.reset} Reset`);
         await page.locator("[data-mapping-receipt]").evaluate((node) => node.scrollIntoView({ block: "center" }));
         await page.screenshot({ path: path.join(out, `${label}-receipt.png`) });
         await page.locator("[data-mapping-undo]").tap();

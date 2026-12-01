@@ -10,7 +10,7 @@ import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 
 import {
   configOf, ENGINE_NAME, engineNames, handOffMoveReceipt, MAPPING_GROUPS, MAPPING_SELECT, modelLabel, moveOf, patchBody, rowId, rowLabel, ruledRuntime, runtimeControls, sameRuntime, shippedOf,
-  type EngineStatus, type MappingCatalogItem, type MappingGroupId, type RoleMove, type RowKey,
+  type EngineStatus, type MappingCatalogItem, type MappingGroupId, type MoveReceipt, type RoleMove, type RowKey,
 } from "./AgentMappingTable";
 
 /**
@@ -111,7 +111,7 @@ export function rolesWrite(view: RolesView): { changes: RoleMove[]; undo: RoleMo
  * number of presses on Continue: the rows that now differ from what they were
  * before the first write, each with what it was. Null when nothing differs.
  */
-export function rolesReceipt(roles: readonly MappingCatalogItem[], before: Readonly<Record<string, RoleConfig>>): { count: number; engines: RoleEngine[]; undo: RoleMove[] } | null {
+export function rolesReceipt(roles: readonly MappingCatalogItem[], before: Readonly<Record<string, RoleConfig>>): MoveReceipt | null {
   const rows = MAPPING_GROUPS.flatMap((group) => group.rows).flatMap((row) => {
     const was = before[rowId(row)];
     const now = configOf(roles, row);
@@ -122,6 +122,7 @@ export function rolesReceipt(roles: readonly MappingCatalogItem[], before: Reado
     count: rows.length,
     engines: ENGINE_ORDER.filter((engine) => rows.some((entry) => entry.now.engine === engine)),
     undo: rows.map((entry) => moveOf(entry.row, entry.was, entry.now, shippedOf(roles, entry.row)).undo),
+    rows: rows.map((entry) => ({ id: rowId(entry.row), from: entry.was.engine, to: entry.now })),
   };
 }
 
