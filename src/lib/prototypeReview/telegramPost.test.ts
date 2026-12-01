@@ -25,7 +25,7 @@ import * as claude from "@/lib/accounts/claude";
 import { decodeHTML } from "entities";
 import { matchPrototypeAnswer, prototypeReference } from "./telegramAnswer";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
-import { cloneMethodDescriptor, cloneMethodsNow, decodeCloneMultipart } from "@/lib/externalRelay/cloneMethods.fixture";
+import { cloneMethodDescriptor, cloneMethodLimits, cloneMethodsNow, decodeCloneMultipart } from "@/lib/externalRelay/cloneMethods.fixture";
 import { cloneReceipt } from "@/lib/externalRelay/clone.fixture";
 import { CloneDirectory } from "@/lib/externalRelay/cloneDirectory";
 import { sendAsClone } from "@/lib/externalRelay/cloneSend";
@@ -280,7 +280,8 @@ describe("pipeline and seat Telegram destinations", () => {
   });
 });
 
-test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback-with-replay"] as const)(
+test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback-with-replay", "rollback-without-refresh", "marked-body-limit",
+  "legacy-body-limit", "body-limit-cooldown"] as const)(
   "ordered owner carousel parts keep their review reference when %s", async mode => {
   const round = telegramRound(`clone-carousel-${mode}`);
   const directory = roundDirectory(round.id);
@@ -295,23 +296,35 @@ test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback
   const requests: Array<{ client_key: string; chat_id: number; [CLONE_PUBLICATION.field]?: unknown;
     rich_message: { markdown: string; media: Array<{ id: string }> } }> = [];
   const accepted = new Map<string, { bytes: Buffer; id: number }>();
-  const rollback = mode === "rollback" || mode === "rollback-with-replay";
-  let publicationSupported = true;
+  const rollback = mode === "rollback" || mode === "rollback-with-replay" || mode === "rollback-without-refresh";
+  const bodyLimit = mode === "marked-body-limit" || mode === "legacy-body-limit" || mode === "body-limit-cooldown";
+  const cooldown = mode === "cooldown" || mode === "body-limit-cooldown";
+  const limits = cloneMethodLimits();
+  if (bodyLimit) {
+    // The full unmarked first part is exactly at the advertised boundary.
+    await setProjectPresentation(round.project, { name: "project-a" }, "operator");
+    limits.max_body_bytes = 5884;
+  }
+  let descriptorReads = 0;
+  let publicationSupported = mode !== "legacy-body-limit";
   let refreshDescriptor!: () => Promise<unknown>;
   let now = cloneMethodsNow;
   const server = await startTestRelay(async (req, body) => {
     if (req.url === "/.well-known/delegatus-relay.json") {
-      const descriptor = cloneMethodDescriptor(server.origin);
+      descriptorReads++;
+      const descriptor = cloneMethodDescriptor(server.origin, limits);
       return { body: { ...descriptor, features: publicationSupported ? [...descriptor.features, CLONE_PUBLICATION.feature] : descriptor.features } };
     }
     if (req.url!.includes("include=chats")) return { body: { targets: [{ target_id: "first", name: "Fixture clone", active: true, chats: [] }] } };
     expect(req.url).toBe("/api/relay/v1/targets/first/send");
+    if (Buffer.byteLength(body as Buffer) > limits.max_body_bytes)
+      return { status: 413, body: { error: { code: "too_large", key_state: "unused" } } };
     const decoded = await decodeCloneMultipart(req.headers, body as Buffer);
     requests.push(decoded.input as typeof requests[number]);
     expect([...decoded.files.keys()]).toEqual(requests.at(-1)!.rich_message.media.map(item => item.id));
     if (mode === "uncertain" && requests.length > 1) return { status: 409, body: { error: { code: "send_uncertain", key_state: "uncertain" } } };
-    if (mode === "cooldown" && requests.length === 2) return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
-    if (rollback) {
+    if (cooldown && requests.length === 2) return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+    if (rollback || bodyLimit) {
       const request = requests.at(-1)!;
       const previous = accepted.get(request.client_key);
       if (previous) {
@@ -322,10 +335,12 @@ test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback
         return { status: 400, body: { error: { code: "malformed", key_state: "unused" } } };
       const id = 101 + accepted.size;
       accepted.set(request.client_key, { bytes: body as Buffer, id });
-      if (id === 101) {
+      if ((rollback || mode === "body-limit-cooldown") && id === 101) {
         publicationSupported = false;
-        now += 61_000;
-        await refreshDescriptor();
+        if (mode !== "rollback-without-refresh") {
+          now += 61_000;
+          await refreshDescriptor();
+        }
         if (mode === "rollback-with-replay") return { drop: true };
       }
       return { body: cloneReceipt(id) };
@@ -345,9 +360,9 @@ test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback
       valid: (route, chat) => clones.valid(route, chat), confirmationSender: chat => clones.confirmationSender(chat), invalidate: (route, kind) => clones.invalidate(route, kind),
       send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options, now: () => now, sleep: async delay => { now += delay; } }) });
     let posted = await postPrototypeReviewToTelegram(round);
-    const sent = mode === "complete" || rollback;
-    expect(posted?.state).toBe(sent ? "sent" : mode === "cooldown" ? "failed" : "uncertain");
-    if (mode === "cooldown") {
+    const sent = mode === "complete" || rollback || bodyLimit;
+    expect(posted?.state).toBe(cooldown ? "failed" : sent ? "sent" : "uncertain");
+    if (cooldown) {
       expect(posted?.reason).toBe("rate_limited");
       now += 3000;
       posted = await postPrototypeReviewToTelegram(round);
@@ -358,19 +373,37 @@ test.each(["complete", "uncertain", "revoked", "cooldown", "rollback", "rollback
       key: posted?.key, state: posted?.state,
     });
     const limit = mode === "revoked" ? 10 : mode === "uncertain" ? 20 : 23;
-    const repeated = mode === "cooldown" || mode === "rollback-with-replay";
+    const repeated = cooldown || mode === "rollback-with-replay" || mode === "rollback-without-refresh";
     const delivered = repeated ? requests.filter((_, index) => index !== 1) : requests;
     expect(delivered.flatMap(req => req.rich_message.media.map(item => item.id))).toEqual(Array.from({ length: limit }, (_, i) => `v1f${i + 1}`));
     expect(requests.every(req => req.chat_id === Number(pairing.owner.id) && req.rich_message.markdown.includes(prototypeReference(round)))).toBe(true);
     expect(requests.map(req => req[CLONE_PUBLICATION.field])).toEqual(rollback
       ? mode === "rollback" ? ["form", undefined, undefined] : ["form", "form", undefined, undefined]
-      : requests.map(() => "form"));
+      : requests.map((_, i) => mode === "legacy-body-limit" || (mode === "body-limit-cooldown" && i > 0) ? undefined : "form"));
+    if (mode === "rollback-without-refresh") {
+      expect(descriptorReads).toBe(1);
+      const { client_key, [CLONE_PUBLICATION.field]: marker, ...refused } = requests[1]!;
+      expect(marker).toBe("form");
+      expect(requests[2]).toEqual({ ...refused, client_key: expect.any(String) });
+      expect(requests[2]!.client_key).not.toBe(client_key);
+    }
     if (rollback) expect([...accepted.values()].map(item => item.id)).toEqual([101, 102, 103]);
     expect(requests.map(req => req.rich_message.markdown.includes("Повне рев’ю у Delegatus")))
-      .toEqual(sent || mode === "cooldown" ? requests.map((_, i) => i === requests.length - 1) : requests.map(() => false));
+      .toEqual(sent || cooldown ? requests.map((_, i) => i === requests.length - 1) : requests.map(() => false));
     for (const req of requests) expect(matchPrototypeAnswer("1a", [telegramTask([round])], undefined, [], req.rich_message.markdown)?.round.id).toBe(round.id);
-    expect(new Set(requests.map(req => req.client_key)).size).toBe(Math.ceil(limit / 10));
-    expect(store.sendRow("prototype-review", round.id)).toMatchObject(sent ? { state: "sent", messageIds: [101, 102, 103], parts: 3 }
+    if (bodyLimit) {
+      expect(descriptorReads).toBe(mode === "body-limit-cooldown" ? 2 : 1);
+      expect(accepted.size).toBe(delivered.length);
+      expect([...accepted.values()].every(item => item.bytes.length <= limits.max_body_bytes)).toBe(true);
+      if (mode === "legacy-body-limit") {
+        expect(requests.map(req => req.rich_message.media.length)).toEqual([10, 10, 3]);
+        expect(accepted.get(requests[0]!.client_key)?.bytes.length).toBe(limits.max_body_bytes);
+      }
+    } else {
+      expect(new Set(requests.map(req => req.client_key)).size).toBe(Math.ceil(limit / 10) + (mode === "rollback-without-refresh" ? 1 : 0));
+    }
+    const messageIds = bodyLimit ? [...accepted.values()].map(item => item.id) : [101, 102, 103];
+    expect(store.sendRow("prototype-review", round.id)).toMatchObject(sent ? { state: "sent", messageIds, parts: messageIds.length }
       : mode === "cooldown" ? { state: "sent", messageIds: [101, 103, 104], parts: 3 } : { state: "pending" });
     expect(transport.callsOf("sendRichMessage")).toHaveLength(0);
     expect(transport.callsOf("getChat")).toHaveLength(0);

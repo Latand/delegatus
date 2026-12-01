@@ -205,7 +205,7 @@ function renderBounded(copy: ReviewCopy, sample = false, includeLink = true): Te
   return renderCompact(copy, false, sample, includeLink);
 }
 
-async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits): Promise<TelegramRichMessage[]> {
+async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits, fitsMarked?: (message: TelegramRichMessage) => boolean): Promise<TelegramRichMessage[]> {
   const photo = limits.files.photo;
   if (!photo || !photo.mime_types.includes("image/jpeg")) return [renderBounded(copy)];
   const slides: PrototypeSlide[] = [];
@@ -221,7 +221,7 @@ async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits): Pro
     const bytes = await image.resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 85 }).toBuffer();
     slides.push({ ...slide, blob: new Blob([Uint8Array.from(bytes)], { type: "image/jpeg" }) });
   }
-  const batches: PrototypeSlide[][] = [[]];
+  let batches: PrototypeSlide[][] = [[]];
   let bytes = 0;
   for (const slide of slides) {
     let batch = batches.at(-1)!;
@@ -232,8 +232,21 @@ async function renderRelayReview(copy: ReviewCopy, limits: CloneSendLimits): Pro
   }
   const main = renderBounded({ ...copy, slides: batches[0]! }, false, batches.length === 1);
   if (main.images.length !== batches[0]!.length) batches.unshift([]);
-  return batches.map((batch, index) => index === 0 ? renderBounded({ ...copy, slides: batch }, false, batches.length === 1)
-    : renderRelaySlides(copy.round, batch, index + 1, batches.length));
+  for (;;) {
+    const parts = batches.map((batch, index) => index === 0 ? renderBounded({ ...copy, slides: batch }, false, batches.length === 1)
+      : renderRelaySlides(copy.round, batch, index + 1, batches.length));
+    if (!fitsMarked) return parts;
+    const split = batches.flatMap((batch, index) => {
+      if (!batch.length || (index > 0 && batch.length === 1) || fitsMarked(parts[index]!)) return [batch];
+      // A frame that won't fit with the full form can still fit by itself on
+      // a continuation. Every split preserves the original slideshow order.
+      const at = batch.length === 1 ? 0 : Math.ceil(batch.length / 2);
+      return [batch.slice(0, at), batch.slice(at)];
+    });
+    if (split.length === batches.length) return parts;
+    // Part counts and the trailing link are in the measured Markdown.
+    batches = split;
+  }
 }
 
 function renderRelaySlides(round: PrototypeReviewRound, slides: PrototypeSlide[], part: number, parts: number): TelegramRichMessage {
@@ -338,7 +351,8 @@ async function postRound(round: PrototypeReviewRound, requestedKey: string): Pro
       let unavailable: OwnerDestinationFailure | undefined;
       const result = await telegramBotService().sendOwnerReview({ clientRequestId: key, publicationKind: "form",
         message: renderBounded(copy), fallbackMarkdown: fallback.markdown, fallbackPlainText: fallback.plainText,
-        limitFallback: renderCompact(copy, true), cloneParts: limits => renderRelayReview(copy, limits) }, failure => { unavailable = failure; });
+        limitFallback: renderCompact(copy, true), cloneParts: (limits, fitsMarked) => renderRelayReview(copy, limits, fitsMarked) },
+        failure => { unavailable = failure; });
       if (!result) return record("failed", unavailable?.reason ?? "destination_unavailable", unavailable?.detail);
       return record("sent");
     } catch (error) {

@@ -143,6 +143,10 @@ export function cloneMethodPayload(...args: Parameters<typeof cloneMethodAdmissi
   return "reason" in admission ? null : admission;
 }
 
+export function cloneMultipartFits(payload: CloneMethodPayload, limits: CloneSendLimits): boolean {
+  return !payload.files.length || cloneMultipart(payload).byteLength <= limits.max_body_bytes;
+}
+
 /** Framing is deterministic per key; retries open fresh streams over the same
  * immutable Blobs. Only headers and the small JSON part are buffered. */
 export function cloneMultipart(payload: CloneMethodPayload) {

@@ -32,11 +32,11 @@ export function clonePayloadSupported(input: CloneSendInput): boolean {
 }
 const unused: Record<number, TelegramBotErrorCode> = { 400: "bad_request", 401: "chat_not_allowed", 403: "chat_not_allowed",
   404: "bot_not_in_chat", 413: "bad_request", 422: "bad_request", 426: "telegram_failed", 503: "telegram_failed" };
+const relayKeyState = (error: ExternalRelayError) => (error.payload as { error?: { key_state?: unknown } } | undefined)?.error?.key_state;
 /** Only a documented unused-key response permits a second transport. */
 export function classifyCloneFailure(error: unknown, methods = false): CloneSendResult | null {
   if (error instanceof ExternalRelayError) {
-    const payload = error.payload as { error?: { key_state?: unknown } } | undefined;
-    const state = payload?.error?.key_state;
+    const state = relayKeyState(error);
     if (error.status === 409 && error.code === "send_uncertain") return { kind: "uncertain", cause: "send_uncertain" };
     if (error.status === 409 && error.code === "idempotency_conflict") return { kind: "uncertain", cause: "idempotency_conflict" };
     if (state === "uncertain" || state === "taken") return { kind: "uncertain", cause: state === "taken" ? "idempotency_conflict" : "send_uncertain" };
@@ -71,13 +71,16 @@ export function classifyCloneFailure(error: unknown, methods = false): CloneSend
 }
 export interface CloneSendOptions {
   deadline?: number; signal?: AbortSignal; beforeSend?: () => void | Promise<void>;
+  onPublicationRefused?: () => void;
   partIndex?: number;
   now?: () => number; sleep?: (ms: number) => Promise<void>;
   payload?: CloneMethodPayload;
 }
 export async function sendAsClone(relay: PairedRelay, targetId: string, legacyInput: CloneSendInput, options: CloneSendOptions = {}): Promise<CloneSendResult> {
-  const input = options.payload?.input ?? legacyInput;
-  const upload = options.payload?.files.length ? cloneMultipart(options.payload) : undefined;
+  const original = options.payload?.input ?? legacyInput;
+  let input = original;
+  const files = options.payload?.files;
+  let upload = files?.length ? cloneMultipart({ input, files }) : undefined;
   const attemptMs = upload ? 125000 + Math.ceil(upload.byteLength / 700000) * 1000 : 20000;
   const budget = upload ? attemptMs * 2 : 25000;
   const now = options.now ?? Date.now, start = now(), deadline = Math.min(options.deadline ?? start + budget, start + budget);
@@ -123,6 +126,17 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
           // A later unused-key response can precede ledger lookup (for
           // example multipart validation). It cannot settle an earlier
           // request whose response was lost.
+          if (!unresolvedAttempt && input[CLONE_PUBLICATION.field] && error instanceof ExternalRelayError
+            && error.status === 400 && error.code === "malformed" && relayKeyState(error) === "unused"
+            && now() < deadline && !options.signal?.aborted) {
+            // A legacy relay can reject the field before consulting its ledger.
+            // Derive a separate stable key for the changed wire body.
+            const { [CLONE_PUBLICATION.field]: _publication, ...unmarked } = input;
+            input = { ...unmarked, client_key: cloneClientKey(relay.id, "clone-publication-fallback", input.client_key, 0) };
+            upload = files?.length ? cloneMultipart({ input, files }) : undefined;
+            options.onPublicationRefused?.();
+            continue;
+          }
           if (classified) { outcome = unresolvedAttempt && classified.kind !== "uncertain" ? { kind: "uncertain" } : classified; break; }
           unresolvedAttempt = true;
           if (error instanceof ExternalRelayError && error.status === 409 && error.code === "send_in_progress")
@@ -139,7 +153,7 @@ export async function sendAsClone(relay: PairedRelay, targetId: string, legacyIn
       return outcome;
     } finally {
       console.info(`[relay clone-send] ${JSON.stringify({ outcome: outcome.kind, code: outcome.kind === "refused" ? outcome.code : null,
-        status, elapsedMs: Math.max(0, now() - start), partIndex: options.partIndex ?? 0 })}`);
+        status, elapsedMs: Math.max(0, now() - start), partIndex: options.partIndex ?? 0, ...(input !== original ? { publicationFallback: true } : {}) })}`);
     }
   });
 }
