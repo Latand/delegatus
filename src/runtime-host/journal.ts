@@ -1317,7 +1317,8 @@ export class RuntimeJournal {
           status = "failed";
           // Only an unclaimed effect proves that host execution never began.
           const unclaimed = previous.status === "pending" || previous.status === "queued";
-          details = { ...details, reason: unclaimed ? "idle-continuation-pre-execution-refused" : "idle-continuation-cancelled" };
+          if (previous.deliveryUnverified || details.deliveryUnverified || previous.reason === "delivery-auto-retry") status = "uncertain";
+          details = { ...details, reason: unclaimed && status !== "uncertain" ? "idle-continuation-pre-execution-refused" : "idle-continuation-cancelled" };
         }
       }
       const queueing = status === "queued"

@@ -1411,7 +1411,7 @@ function continuationJournalKey(command: HeldDeliveryCommand, clientMessageId: s
 }
 
 function idleContinuationRefusedBeforeExecution(result: RuntimeOperationResult | null): boolean {
-  if (result?.receipt.kind !== "send") return false;
+  if (result?.receipt.kind !== "send" || result.receipt.deliveryUnverified === true) return false;
   return result?.receipt.status === "rejected" && result.receipt.reason === "idle-continuation-cancelled"
     || result?.receipt.status === "failed" && result.receipt.reason === "idle-continuation-pre-execution-refused";
 }
