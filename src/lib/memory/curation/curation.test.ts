@@ -2366,20 +2366,23 @@ test.each([false, true])("both archived endpoints must share a survivor after re
   expect(row(deleted)).toMatchObject({ state: "archived", reason: "deleted" });
 });
 
-test.each(["succeeded", "timed-out"] as const)("an older sweep retains its pair after a duplicate archive and %s settlement", async outcome => {
+test.each([
+  ["succeeded", "archived"], ["timed-out", "archived"], ["succeeded", "active"], ["timed-out", "active"],
+] as const)("an older sweep retains its pair after %s settlement with an initially %s copy", async (outcome, initialCopyState) => {
   const scope = projectScope(PROJECT);
   const original = fixture(scope, { id: legacyAcceptedRules[0], state: "archived", reason: "budget", rule: "Count the samples before sorting the results." });
-  const copy = fixture(scope, { id: legacySeatCopies[0], state: "archived", reason: "budget", rule: "Record the sample count before sorting the results." });
+  const copy = fixture(scope, { id: legacySeatCopies[0], state: initialCopyState, ...(initialCopyState === "archived" ? { reason: "budget" as const } : {}), rule: "Record the sample count before sorting the results." });
   const initial = [row(original), row(copy)];
   fixture("machine", { id: legacyAcceptedRules[1] });
   const removed = fixture("machine", { id: legacySeatCopies[1], state: "archived", reason: "budget" });
   const first = pass();
-  expect(first.budgetSweepCandidates?.[scope]?.sort()).toEqual([copy, original].sort());
+  const listed = initialCopyState === "archived" ? [original, copy] : [original];
+  expect(first.budgetSweepCandidates?.[scope]?.sort()).toEqual([...listed].sort());
   expect(first.budgetSweepCandidates?.machine).toEqual([removed]);
   restoreRule(removed, at(1));
   deleteRule(removed, at(2));
   patchPass(first.id, { decisionRecoveryCopies: undefined });
-  const edit = input({ [scope]: [original] }, { restore: [original, copy],
+  const edit = input({ [scope]: [original] }, { restore: listed,
     archive: [{ id: copy, reason: "duplicate", against: original, note: why }] });
   refusal(first, edit, "CURATE_DECISION");
   // Replay the editorial receipt written before pair validation existed.
@@ -2402,10 +2405,14 @@ test.each(["succeeded", "timed-out"] as const)("an older sweep retains its pair 
   ended(retry, CURATION_INTERVAL_MS + 2200);
   expect(readPassAuthority(retry.id)?.state).toBe("succeeded");
   expect(row(original).state).toBe("active");
-  expect(row(copy).mergedInto).toBe(original);
+  expect(row(copy)).toMatchObject({ state: "merged", mergedInto: original });
   expect(revertCuratorPass(retry.id, at(CURATION_INTERVAL_MS + 2300)).skipped).toEqual([]);
   expect(revertCuratorPass(first.id, at(CURATION_INTERVAL_MS + 2400)).skipped).toEqual([]);
-  for (const { id, state, reason, rule } of initial) expect(row(id)).toMatchObject({ state, reason, rule });
+  for (const { id, state, reason, rule, why } of initial) {
+    expect(row(id)).toMatchObject({ state, rule, why });
+    expect(row(id).reason).toBe(reason);
+  }
+  if (outcome === "timed-out") expect(readPassAuthority(first.id)?.failure).toBe(outcome);
   expect(row(removed)).toMatchObject({ state: "archived", reason: "deleted" });
 });
 

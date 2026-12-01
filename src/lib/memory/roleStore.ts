@@ -19,7 +19,7 @@ import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from 
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
 import { curationRevision, curationView, machinePassAuthority, passIsLive } from "./curation/store";
-import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite } from "./roleViewSource";
+import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, versionBeforeCuratorUndo } from "./roleViewSource";
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeRole } from "./roleScopes";
 import type { ProfileRulesView } from "./profile";
 import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
@@ -325,20 +325,33 @@ function readRuleForWrite(tx: RuleTransaction, id: string) {
 
 /** Older curator actions stamped revisedBy on edits and metadata changes alike.
  * A wording edit saved the displaced text and appended its ID to versions.
- * Archived snapshots omit that list, so their caller supplies the preceding ID. */
-export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: RoleMemoryRule, predecessor = row.versions?.at(-1)): RoleMemoryRule {
-  if (row.source.origin !== "decision" || row.wordingRevision || !predecessor) return row;
-  const revision = row.revisedBy;
-  // Older order-only undos recorded an operator action without a version target.
-  if (revision?.by !== "curator" && !(revision?.by === "operator" && !revision.revertedTo)) return row;
-  const prior = tx.get(`r:${predecessor}`);
+ * Archived snapshots omit the chain, so restore supplies its original prefix. */
+export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: RoleMemoryRule, versions = row.versions ?? [], end = versions.length): RoleMemoryRule {
+  if (row.source.origin !== "decision" || row.wordingRevision) return row;
   const id = row.versionOf ?? row.id;
-  if (prior?.kind !== "rule" || prior.versionOf !== id || (prior.rule === row.rule && prior.why === row.why)) return row;
-  // The scope receipt identifies the writer even if another metadata action
-  // shared its timestamp or subsequently replaced revisedBy.
-  const scope = tx.get(`s:${canonicalScope(prior.scope)}`);
-  if (scope?.kind !== "scope" || !hasCuratorRewrite(scope, id, prior.id, prior.changedAt)) return row;
-  return { ...row, wordingRevision: { by: "curator", at: prior.changedAt } };
+  let saved = row;
+  while (end > 0) {
+    const revision = saved.revisedBy;
+    if (revision?.by !== "curator" && !(revision?.by === "operator" && !revision.revertedTo)) break;
+    const prior = tx.get(`r:${versions[end - 1]}`);
+    if (prior?.kind !== "rule" || prior.versionOf !== id) break;
+    const scope = tx.get(`s:${canonicalScope(prior.scope)}`);
+    if (scope?.kind !== "scope") break;
+    if ((prior.rule !== saved.rule || prior.why !== saved.why) && hasCuratorRewrite(scope, id, prior.id, prior.changedAt)) {
+      return { ...row, wordingRevision: { by: "curator", at: prior.changedAt } };
+    }
+    // A metadata-only first call overwrote the undo's version pointer. Follow
+    // the receipt back to the saved wording and its own chain of provenance.
+    const restored = versionBeforeCuratorUndo(scope, id, prior.changedAt, versions, end);
+    if (restored === undefined) break;
+    const target = tx.get(`r:${versions[restored]}`);
+    if (target?.kind !== "rule" || target.versionOf !== id || target.rule !== saved.rule || target.why !== saved.why) break;
+    const wording = target.wordingRevision ?? (target.revisedBy?.by === "agent" ? target.revisedBy : undefined);
+    if (wording) return { ...row, wordingRevision: wording };
+    saved = target;
+    end = restored;
+  }
+  return row;
 }
 
 export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text: Pick<RoleMemoryRule, "rule" | "why" | "hints" | "wordingRevision" | "revisedBy">, revisedBy: RuleRevision): { updated: RoleMemoryRule; version: string } {
@@ -561,7 +574,7 @@ export function revertRule(versionId: string, now = new Date().toISOString()): R
     const held = tx.get(`s:${scope}`);
     if (held?.kind !== "scope") throw new RoleMemoryRefusal("RULE_NOT_FOUND", "the rule's scope is missing");
     const index = current.versions.indexOf(version.id);
-    const saved = recoverCuratorWording(tx, version, index > 0 ? current.versions[index - 1] : undefined);
+    const saved = recoverCuratorWording(tx, version, current.versions, index);
     const { updated, version: replaced } = versionedRule(tx, current, saved, { by: "operator", at: now, revertedTo: versionId });
     const active = held.active.flatMap(id => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
     const retained = retainWithPolicy(active, now, new Set([current.id]), ROLE_MEMORY_BOUND, policy);

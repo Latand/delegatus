@@ -436,11 +436,13 @@ test.each(["same-call", "pass-undo", "version-restore"])("merge retains both aut
 });
 
 test.each([
-  ["version", false], ["pass", false], ["version", true], ["pass", true],
-] as const)("restart restores legacy wording attribution through %s undo (prior order-only undo %s)", async (action, priorUndo) => {
+  ["version", "none"], ["pass", "none"], ["version", "order"], ["pass", "order"],
+  ["version", "order-and-edit"], ["pass", "order-and-edit"], ["version", "order-and-two-edits"],
+] as const)("restart restores legacy wording attribution through %s undo (prior pass %s)", async (action, priorUndo) => {
   startSeat();
   chooseSource("active");
-  const count = action === "pass" ? 5 : 4;
+  const earlierEdits = priorUndo === "order-and-edit" ? 1 : priorUndo === "order-and-two-edits" ? 2 : 0;
+  const count = 4 + Math.max(action === "pass" ? 1 : 0, earlierEdits);
   for (let i = 1; i <= count; i++) answer(form(350 + i), 0, words, i);
   const pass = claimPass({ project: serviceProject, now: START + 6, repoDir: null })!;
   const ids = pass.decisionEvidence!.map(ref => ref.id);
@@ -453,7 +455,7 @@ test.each([
   applyCuration(pass, { scopes: [{ scope: LEGATUS_SCOPE, revision: order(LEGATUS_SCOPE)[0].revision, order: [...targets, ...ids.slice(4)] }],
     merge: [{ into: edited, from: [firstSource], rule: merged, note: why },
       { into: unchanged, from: [secondSource], rule, note: why }] }, at(7));
-  if (action === "pass" && !priorUndo) {
+  if (action === "pass" && priorUndo === "none") {
     applyCuration(pass, { scopes: [{ scope: LEGATUS_SCOPE, revision: order(LEGATUS_SCOPE)[0].revision, order: targets }],
       merge: [{ into: edited, from: [ids[4]], rule: merged, note: why }] }, at(8));
   }
@@ -461,12 +463,34 @@ test.each([
   const store = roleMemoryCollection()!;
   const original = activeRule(edited).versions![0];
   let later = CURATION_INTERVAL_MS + 10;
-  if (priorUndo) {
+  const discarded = "Review the sample totals before choosing the next step.";
+  const lastEdit = "Compare the latest totals before selecting the next step.";
+  let discardedVersion: string | undefined;
+  if (priorUndo !== "none") {
     const ordered = claimPass({ project: serviceProject, now: START + later, repoDir: null })!;
     applyCuration(ordered, { scopes: order(LEGATUS_SCOPE) }, at(later + 1));
-    patchPass(ordered.id, { state: "succeeded", endedAt: at(later + 2) });
-    expect(revertCuratorPass(ordered.id, at(later + 3)).skipped).toEqual([]);
-    expect(activeRule(edited).revisedBy).toEqual({ by: "operator", at: at(later + 3) });
+    for (let edit = 0; edit < earlierEdits; edit++) {
+      applyCuration(ordered, { scopes: [{ ...order(LEGATUS_SCOPE)[0], order: [...targets, ...ids.slice(5 + edit)] }],
+        merge: [{ into: edited, from: [ids[4 + edit]], rule: edit === 0 ? discarded : lastEdit, note: why }] }, at(later + 2 + edit));
+    }
+    patchPass(ordered.id, { state: "succeeded", endedAt: at(later + 4) });
+    expect(revertCuratorPass(ordered.id, at(later + 5)).skipped).toEqual([]);
+    expect(activeRule(edited)).toMatchObject({ rule: merged, revisedBy: { by: "operator", at: at(later + 5) } });
+    expect(activeRule(edited).revisedBy?.revertedTo).toBeUndefined();
+    if (earlierEdits) {
+      const chain = activeRule(edited).versions!;
+      const expected = earlierEdits === 1 ? [rule, merged, discarded] : [rule, merged, discarded, lastEdit, discarded];
+      expect(chain.map(id => activeRule(id).rule)).toEqual(expected);
+      discardedVersion = chain[2];
+      // Legacy merges omitted the stamp. A text restore inside the old undo
+      // stamped its operator action until the earlier order call restored its fields.
+      store.boundedPatch(chain.length - 1, tx => {
+        for (const id of chain.slice(1)) {
+          const snapshot = activeRule(id);
+          tx.put({ ...snapshot, wordingRevision: snapshot.revisedBy?.revertedTo ? snapshot.revisedBy : undefined });
+        }
+      });
+    }
     later += CURATION_INTERVAL_MS + 10;
   }
   // The older writer retained its version chain and receipts but omitted the wording stamp.
@@ -486,7 +510,7 @@ test.each([
   } else {
     const next = claimPass({ project: serviceProject, now: START + later, repoDir: null })!;
     passId = next.id;
-    if (priorUndo) {
+    if (priorUndo !== "none") {
       applyCuration(next, { scopes: [{ ...order(LEGATUS_SCOPE)[0], order: targets }],
         merge: [{ into: edited, from: [ids[4]], rule: "Review the sample count before choosing the next step.", note: why }] }, at(later + 1));
     } else {
@@ -511,13 +535,16 @@ test.each([
     const skipped = undo ? revertCuratorPass(undo, now).skipped : [];
     for (const version of ${JSON.stringify(versions)}) revertRule(version, now);
     const rows = ${JSON.stringify(targets)}.map(id => roleMemoryCollection().get("r:" + id));
+    const discardedId = ${JSON.stringify(discardedVersion ?? null)};
+    const discardedRow = discardedId && revertRule(discardedId, now);
     const restored = revertRule(${JSON.stringify(original)}, ${JSON.stringify(at(later + 4))});
-    console.log(JSON.stringify({ skipped, rows, typed: [...alwaysOn(rows)], original: restored.rule, originalTyped: [...alwaysOn([restored])] }));
+    console.log(JSON.stringify({ skipped, rows, typed: [...alwaysOn(rows)], discarded: discardedRow?.rule, discardedTyped: discardedRow && [...alwaysOn([discardedRow])], original: restored.rule, originalTyped: [...alwaysOn([restored])] }));
   `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
   const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   assertStateChildSuccess(exit, error);
   expect(JSON.parse(output)).toMatchObject({ skipped: [], typed: [unchanged], original: rule, originalTyped: [edited],
-    rows: [{ rule: merged, wordingRevision: { by: "curator", at: at(7) } }, { rule }] });
+    rows: [{ rule: merged, wordingRevision: { by: "curator", at: at(7) } }, { rule }],
+    ...(discardedVersion ? { discarded, discardedTyped: [] } : {}) });
 });
 
 test.each([false, true])("a full protected scope admits a verified form decision with recovery %s", recover => {

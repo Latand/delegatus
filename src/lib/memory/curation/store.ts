@@ -637,11 +637,15 @@ export function claimedDecisionCopy(pass: CuratorPass, copy: string, source?: Ro
   if (source?.reason === "deleted" || replacement?.reason === "deleted") return false;
   if (pass.decisionRecoveryCopies?.includes(copy)) return true;
   if (!recoverableEndpoint(source) || !replacement) return false;
-  const listed = Object.values(pass.budgetSweepCandidates ?? {}).some(ids => ids.includes(replacement.id));
-  if (pass.decisionArchiveSweep) return listed || recoverableEndpoint(replacement);
-  // A budget-only claim could restore a listed copy and archive it again as a
-  // duplicate. The next archive scan cannot rediscover that disposition.
-  return listed && replacement.state === "archived" && replacement.reason === "duplicate";
+  const candidates = Object.values(pass.budgetSweepCandidates ?? {});
+  const listedCopy = candidates.some(ids => ids.includes(replacement.id));
+  if (replacement.state === "archived" && replacement.reason === "duplicate") {
+    // A legacy sweep listed only archived rules. Its active copy could leave
+    // as a duplicate against the listed original in that same sweep.
+    if (replacement.against === source.id && candidates.some(ids => ids.includes(source.id))) return true;
+    return listedCopy;
+  }
+  return !!pass.decisionArchiveSweep && (listedCopy || recoverableEndpoint(replacement));
 }
 
 export function claimPass(input: { project: string; repoDir: string | null; now: number; setting?: ReturnType<typeof effectiveCurationSetting>; importOnly?: boolean }): CuratorPass | null {
