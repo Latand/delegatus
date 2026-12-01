@@ -22,7 +22,8 @@ export interface OperatorSettingsResponse extends OperatorSettings {
 }
 
 export async function GET(request: Request): Promise<NextResponse> {
-  if (new URL(request.url).searchParams.get("refreshCommitAccount") === "1") {
+  const settings = readOperatorSettings();
+  if (settings.protectCommitEmail?.value === true && new URL(request.url).searchParams.get("refreshCommitAccount") === "1") {
     await resolveForgeCommitAccount({ forceRefresh: true });
   }
   return NextResponse.json({ ok: true, ...readOperatorSettings(), commitAccount: forgeCommitAccountStatus() } satisfies OperatorSettingsResponse, { headers });
@@ -46,20 +47,23 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
   const source = record?.source;
   const timeZone = record?.timeZone;
   const commitAttribution = record?.commitAttribution;
+  const protectCommitEmail = record?.protectCommitEmail;
   const shapeOk = !!record
     && (locale === undefined || isOperatorLocale(locale))
     && (source === undefined || source === "chosen" || source === "detected")
     && (timeZone === undefined || isTimeZone(timeZone))
     && (commitAttribution === undefined || typeof commitAttribution === "boolean")
-    && (locale !== undefined || timeZone !== undefined || commitAttribution !== undefined);
+    && (protectCommitEmail === undefined || typeof protectCommitEmail === "boolean")
+    && (locale !== undefined || timeZone !== undefined || commitAttribution !== undefined || protectCommitEmail !== undefined);
   if (!shapeOk) {
-    return NextResponse.json({ error: "INVALID_REQUEST", message: "locale (en or uk) with an optional source (chosen or detected), a timeZone, or a boolean commitAttribution is required" }, { status: 400, headers });
+    return NextResponse.json({ error: "INVALID_REQUEST", message: "expected locale (en or uk) with optional source (chosen or detected), timeZone, or a boolean commitAttribution or protectCommitEmail" }, { status: 400, headers });
   }
   const updated = updateOperatorSettings({
     ...(isOperatorLocale(locale) ? { locale } : {}),
     ...(source === "chosen" || source === "detected" ? { source } : {}),
     ...(typeof timeZone === "string" ? { timeZone } : {}),
     ...(typeof commitAttribution === "boolean" ? { commitAttribution } : {}),
+    ...(typeof protectCommitEmail === "boolean" ? { protectCommitEmail } : {}),
   });
   if (!updated) {
     return NextResponse.json({ error: "INTERNAL_ERROR", message: "could not persist the setting" }, { status: 500, headers });

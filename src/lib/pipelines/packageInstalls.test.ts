@@ -1,3 +1,4 @@
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import { fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { expect, test } from "bun:test";
 import fs from "node:fs";
@@ -10,6 +11,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 
 async function fixture() {
   seedForgeCommitAccount();
+  updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:10:00Z");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "package-installs-"));
   const repo = path.join(root, "source"), lane = path.join(root, "lane");
   fs.mkdirSync(repo);

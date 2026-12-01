@@ -1,3 +1,4 @@
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import { fixtureForgeAccount, fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { cpuPriorityFromEnv } from "../runtime/cpuPriority";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
@@ -14,6 +15,7 @@ import { provisioningStripe, tryProvisioningLock, type ProvisioningGrant } from 
 import { readWorktreeProvenance } from "./worktreeProvenance";
 import { appendGitConfigOverride, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
+import * as forgeCommitAccount from "@/lib/git/forgeCommitAccount";
 import type { Pipeline } from "./types";
 import { createPipelineWithDelivery, findPipelineRecord, savePipelines, takeoverPipelineDelivery, withPipelineMutation } from "./store";
 import { realExec, type ExecPort } from "@/lib/workflows/provision";
@@ -222,6 +224,7 @@ beforeEach(() => {
   publicationState = fs.mkdtempSync(path.join(os.tmpdir(), "llv-git-state-"));
   process.env.LLV_STATE_DIR = publicationState;
   seedForgeCommitAccount();
+  updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:10:00Z");
 });
 afterEach(() => {
   closeAgentRegistryForTests();
@@ -2319,6 +2322,34 @@ async function publishSandbox(withOrigin = true): Promise<PublishSandbox> {
     },
   };
 }
+
+test.each(["ordinary repository", "repository hook"] as const)("default-off publication lets the %s decide on Git-config authorship", async policy => {
+  const box = await publishSandbox();
+  const lookup = spyOn(forgeCommitAccount, "resolveForgeCommitAccount");
+  try {
+    fs.unlinkSync(path.join(publicationState, "operator-settings.json"));
+    fs.unlinkSync(path.join(publicationState, "forge-commit-account.json"));
+    const cwd = box.subject.worktreeDir;
+    const email = ["configured", "example.invalid"].join("@");
+    await git(cwd, "config", "user.email", email);
+    const sha = await box.commit("change.txt", "a stage change\n");
+    expect(await git(cwd, "show", "-s", "--format=%ae%n%ce", sha)).toBe(`${email}\n${email}`);
+    if (policy === "repository hook") {
+      const hooks = path.join(box.repo, ".git", "hooks");
+      fs.mkdirSync(hooks, { recursive: true });
+      fs.writeFileSync(path.join(hooks, "pre-push"), "#!/bin/sh\necho 'fixture repository publication policy refused' >&2\nexit 1\n", { mode: 0o755 });
+    }
+    const result = await publishPipelineBranch(box.subject, realExec, { acceptedSha: sha });
+    if (policy === "repository hook") {
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining("fixture repository publication policy refused") });
+      expect(await box.originHead()).toBe("");
+    } else {
+      expect(result).toMatchObject({ ok: true, remote: "published", sha });
+      expect(await box.originHead()).toBe(sha);
+    }
+    expect(lookup).not.toHaveBeenCalled();
+  } finally { lookup.mockRestore(); fs.rmSync(box.root, { recursive: true, force: true }); }
+});
 
 test.each(["author", "committer", "name", "quoted mailbox", "forge single parent", "policy added by lane"] as const)(
   "publication refuses an inadmissible %s identity before a push", async kind => {

@@ -144,15 +144,18 @@ describe("export", () => {
   }, 60_000);
 });
 
-test("install transfer carries the attribution preference and keeps the forge account local", async () => {
+test("install transfer carries attribution and keeps commit email protection local", async () => {
   const from = await freshTarget("commit-attribution-source");
   const to = await freshTarget("commit-attribution-target");
-  await within(from, () => updateOperatorSettings({ commitAttribution: false }, NOW));
+  await within(from, () => updateOperatorSettings({ commitAttribution: false, protectCommitEmail: true }, NOW));
   seedForgeCommitAccount(from.state);
   const { bytes } = await exportFrom(from, { sections: ["settings.operator"] });
   const plan = await within(to, () => previewTransferImport(bytes));
   await within(to, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions }));
-  expect(await within(to, () => readOperatorSettings().commitAttribution)).toEqual({ value: false, changedAt: NOW });
+  expect(await within(to, () => readOperatorSettings())).toMatchObject({
+    commitAttribution: { value: false, changedAt: NOW },
+    protectCommitEmail: null,
+  });
   expect(fs.existsSync(path.join(to.state, "forge-commit-account.json"))).toBe(false);
 });
 

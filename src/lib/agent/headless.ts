@@ -316,7 +316,7 @@ export interface BuiltHeadlessCommand {
   outputPath: string | null;
   sessionId: string | null;
   reviewerPath: string | null;
-  codexPublication?: true;
+  codexPublication?: { baseArgs: string[] };
 }
 
 export async function prepareHeadlessPublication(built: BuiltHeadlessCommand, cwd: string): Promise<BuiltHeadlessCommand> {
@@ -336,7 +336,7 @@ export async function prepareHeadlessPublication(built: BuiltHeadlessCommand, cw
     return { ...built, args };
   }
   const policy = await readCodexShellPolicy(built.command, cwd, built.env, [], { ignoreUserConfig: true });
-  return { ...built, args: [...built.args, ...agentCodexPublicationArgs(policy, built.env)] };
+  return { ...built, args: [...built.codexPublication.baseArgs, ...agentCodexPublicationArgs(policy, built.env)] };
 }
 
 /* Every headless run is a flow's reviewer or a one-shot summarizer, and a
@@ -400,7 +400,6 @@ export function reviewerCommand(
   const baseEnv = codexAccount?.home
     ? { ...withoutUnsupportedApiCredentials(process.env), CODEX_HOME: codexAccount.home } : process.env;
   args.push(...codexProcessCleanupArgs(codexAccount?.home));
-  args.push(...agentCodexPublicationArgs({}, baseEnv));
   if (codexAccount?.managed) args.push("-c", "cli_auth_credentials_store=file");
   if (role.model) args.push("-m", role.model);
   if (role.effort) args.push("-c", `model_reasoning_effort=${role.effort}`);
@@ -409,8 +408,8 @@ export function reviewerCommand(
     command: binary,
     agentMemoryRole: "reviewer",
     agentMemoryMaxBytes: role.agentMemoryMaxBytes,
-    codexPublication: true,
-    args,
+    codexPublication: { baseArgs: args },
+    args: [...args, ...agentCodexPublicationArgs({}, baseEnv)],
     env: reviewerEnvironment(baseEnv, spawnCapability),
     stdin: fenceViewerSpawnPrompt("codex", reviewRequest),
     outputPath,

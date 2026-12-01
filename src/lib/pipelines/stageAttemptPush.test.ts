@@ -1,3 +1,4 @@
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -99,12 +100,35 @@ test.each(["commit", "push"] as const)("a superseded producer cannot %s; an expl
   }
 });
 
+test("an unprotected stage pushes a Git-config commit and still records publication custody", async () => {
+  const f = await fixture();
+  try {
+    const email = ["configured", "example.invalid"].join("@");
+    const marker = path.join(f.root, "account-queried");
+    const fakeBin = path.join(f.root, "bin");
+    await fs.mkdir(fakeBin);
+    await fs.writeFile(path.join(fakeBin, "gh"), '#!/bin/sh\ntouch "$LLV_TEST_ACCOUNT_MARKER"\nexit 1\n', { mode: 0o700 });
+    f.env.PATH = `${fakeBin}:${f.env.PATH}`;
+    f.env.LLV_TEST_ACCOUNT_MARKER = marker;
+    await f.own("config", "user.email", email);
+    const source = await repositoryPublicationSource(f.lane, f.env, realExec, "lane");
+    Object.assign(f.env, source, agentPublicationIdentityEnv(source));
+    const head = await f.commit("configured stage identity");
+    expect(await f.own("show", "-s", "--format=%ae%n%ce", head)).toBe(`${email}\n${email}`);
+    await f.push();
+    expect(await f.git(f.remote, "rev-parse", "refs/heads/pipeline/proof")).toBe(head);
+    expect(await f.settle()).toEqual({ ok: true, sha: head });
+    await expect(fs.stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+  } finally { await f.close(); }
+});
+
 test("the stage push hook admits safe owner commits and refuses private history or lost account evidence", async () => {
   const f = await fixture();
   const previousState = process.env.LLV_STATE_DIR;
   const stateDir = path.join(f.root, "state");
   process.env.LLV_STATE_DIR = stateDir;
   seedForgeCommitAccount(stateDir);
+  updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:10:00Z");
   const stateFile = path.join(stateDir, "forge-commit-account.json");
   const savedAccount = await fs.readFile(stateFile);
   try {
@@ -163,6 +187,7 @@ test("a stage merge of current foreign-identity origin history can push while ne
   const stateDir = path.join(f.root, "state");
   process.env.LLV_STATE_DIR = stateDir;
   seedForgeCommitAccount(stateDir);
+  updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:10:00Z");
   try {
     const fakeBin = path.join(f.root, "bin");
     await fs.mkdir(fakeBin);

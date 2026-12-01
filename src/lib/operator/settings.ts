@@ -39,7 +39,7 @@ export interface OperatorTimeZoneSetting {
   changedAt: string;
 }
 
-export interface CommitAttributionSetting {
+interface OperatorBooleanSetting {
   value: boolean;
   changedAt: string;
 }
@@ -47,14 +47,16 @@ export interface CommitAttributionSetting {
 export interface OperatorSettings {
   locale: OperatorLocaleSetting | null;
   timeZone: OperatorTimeZoneSetting | null;
-  commitAttribution: CommitAttributionSetting | null;
+  commitAttribution: OperatorBooleanSetting | null;
+  protectCommitEmail: OperatorBooleanSetting | null;
 }
 
 interface OperatorSettingsFile {
   schemaVersion: 1;
   locale?: OperatorLocaleSetting;
   timeZone?: OperatorTimeZoneSetting;
-  commitAttribution?: CommitAttributionSetting;
+  commitAttribution?: OperatorBooleanSetting;
+  protectCommitEmail?: OperatorBooleanSetting;
 }
 
 const cache = cachedJsonFile(decodeSettings, "operator/settings");
@@ -93,7 +95,7 @@ function timeZoneOf(value: unknown): OperatorTimeZoneSetting | null {
   return { value: record.value, changedAt: record.changedAt };
 }
 
-function commitAttributionOf(value: unknown): CommitAttributionSetting | null {
+function booleanSettingOf(value: unknown): OperatorBooleanSetting | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   if (typeof record.value !== "boolean" || typeof record.changedAt !== "string") return null;
@@ -101,18 +103,24 @@ function commitAttributionOf(value: unknown): CommitAttributionSetting | null {
 }
 
 function decodeSettings(raw: string | null): OperatorSettings {
-  let settings: OperatorSettings = { locale: null, timeZone: null, commitAttribution: null };
   try {
     const parsed = JSON.parse(raw ?? "") as Partial<OperatorSettingsFile>;
-    if (parsed.schemaVersion === 1) settings = { locale: localeOf(parsed.locale), timeZone: timeZoneOf(parsed.timeZone), commitAttribution: commitAttributionOf(parsed.commitAttribution) };
-  } catch {
-    settings = { locale: null, timeZone: null, commitAttribution: null };
-  }
-  return settings;
+    if (parsed?.schemaVersion === 1) return {
+      locale: localeOf(parsed.locale),
+      timeZone: timeZoneOf(parsed.timeZone),
+      commitAttribution: booleanSettingOf(parsed.commitAttribution),
+      protectCommitEmail: booleanSettingOf(parsed.protectCommitEmail),
+    };
+  } catch { /* An unreadable record carries no explicit settings. */ }
+  return { locale: null, timeZone: null, commitAttribution: null, protectCommitEmail: null };
 }
 
 export function readOperatorSettings(): OperatorSettings {
   return { ...cache.read(settingsFile()) };
+}
+
+export function commitEmailProtectionEnabled(): boolean {
+  return readOperatorSettings().protectCommitEmail?.value === true;
 }
 
 /** The operator's interface language, or null until a client has reported it. */
@@ -140,6 +148,7 @@ function write(settings: OperatorSettings): boolean {
     ...(settings.locale ? { locale: settings.locale } : {}),
     ...(settings.timeZone ? { timeZone: settings.timeZone } : {}),
     ...(settings.commitAttribution ? { commitAttribution: settings.commitAttribution } : {}),
+    ...(settings.protectCommitEmail ? { protectCommitEmail: settings.protectCommitEmail } : {}),
   };
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -156,6 +165,7 @@ export interface OperatorSettingsUpdate {
   source?: OperatorLocaleSource;
   timeZone?: string;
   commitAttribution?: boolean;
+  protectCommitEmail?: boolean;
 }
 
 /**
@@ -190,6 +200,10 @@ function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSett
   }
   if (typeof update.commitAttribution === "boolean" && current.commitAttribution?.value !== update.commitAttribution) {
     next.commitAttribution = { value: update.commitAttribution, changedAt: now };
+    changed = true;
+  }
+  if (typeof update.protectCommitEmail === "boolean" && current.protectCommitEmail?.value !== update.protectCommitEmail) {
+    next.protectCommitEmail = { value: update.protectCommitEmail, changedAt: now };
     changed = true;
   }
   if (!changed) return current;

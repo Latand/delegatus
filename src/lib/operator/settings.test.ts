@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { operatorLocale, operatorTimeZone, readOperatorSettings, resetOperatorSettingsForTests, updateOperatorSettings } from "./settings";
+import { commitEmailProtectionEnabled, operatorLocale, operatorTimeZone, readOperatorSettings, resetOperatorSettingsForTests, updateOperatorSettings } from "./settings";
 
 /* docs/design/orchestrator-reports.md §4.2: one server-side operator setting
    the client writes, and every agent-facing surface reads. */
@@ -26,7 +26,8 @@ afterEach(() => {
 test("nothing is known until a client reports it", () => {
   expect(operatorLocale()).toBeNull();
   expect(operatorTimeZone()).toBeNull();
-  expect(readOperatorSettings()).toEqual({ locale: null, timeZone: null, commitAttribution: null });
+  expect(readOperatorSettings()).toEqual({ locale: null, timeZone: null, commitAttribution: null, protectCommitEmail: null });
+  expect(commitEmailProtectionEnabled()).toBe(false);
 });
 
 test("a chosen language and a time zone are stored and read back", () => {
@@ -64,7 +65,23 @@ test("an older settings file can carry unknown keys", () => {
     locale,
     legacyExtension: { enabled: true },
   }));
-  expect(readOperatorSettings()).toEqual({ locale, timeZone: null, commitAttribution: null });
+  expect(readOperatorSettings()).toEqual({ locale, timeZone: null, commitAttribution: null, protectCommitEmail: null });
+  expect(commitEmailProtectionEnabled()).toBe(false);
+});
+
+test("only an explicit boolean opt-in activates commit email protection", () => {
+  const changedAt = "2026-11-26T16:10:00Z";
+  fs.writeFileSync(path.join(sandbox, "operator-settings.json"), JSON.stringify({
+    schemaVersion: 1, protectCommitEmail: { value: "true", changedAt },
+  }));
+  expect(commitEmailProtectionEnabled()).toBe(false);
+  expect(updateOperatorSettings({ protectCommitEmail: true }, changedAt)?.protectCommitEmail).toEqual({ value: true, changedAt });
+  resetOperatorSettingsForTests();
+  updateOperatorSettings({ commitAttribution: false, locale: "uk" });
+  expect(commitEmailProtectionEnabled()).toBe(true);
+  expect(readOperatorSettings().protectCommitEmail).toEqual({ value: true, changedAt });
+  updateOperatorSettings({ protectCommitEmail: false }, changedAt);
+  expect(commitEmailProtectionEnabled()).toBe(false);
 });
 
 test("reads copy the outer settings while retaining the cached nested values", () => {
