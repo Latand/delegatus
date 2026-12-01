@@ -9,6 +9,22 @@ red-check stop and names the unknown requirement set in the reason. Discovery
 still validates classic protection and all active ruleset pages before caching.
 No performance improvement is claimed.
 
+## Private repositories with plan-restricted rules
+
+When GitHub refuses the active branch rules endpoint with a plan restriction,
+put a non-empty list of required PR check names in
+`.delegatus/required-checks.json` on the target branch. For example, a project
+that requires CI and an audit can declare `{"requiredChecks":["ci","audit"]}`.
+The queue reads the target branch on GitHub and also requires any contexts
+reported by classic protection or retained from a previous complete rules read.
+Update the declaration on the target branch before relying on changes to the
+required checks. A lane can proceed after every required check settles green on
+its reviewed head. A missing or invalid declaration blocks with the plan
+restriction. After installing or correcting the file, use `retry-merge`.
+
+The post-merge watch retries the complete rules read. Verification, repair and
+revert wait for that read to succeed.
+
 ## Decision callers
 
 - `src/lib/forge/autoMerge.ts`: `stepLane` calls `decideMerge` after reading
