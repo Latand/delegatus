@@ -17,6 +17,9 @@ export type MergeRecovery = {
   revertSubmittedAt?: string;
 };
 type CommitChecks = { sha: string; required: string[]; checks: Array<ReadCheck & { excerpt?: string; failedAt?: string }> };
+export class PostMergeReadDeferred extends Error {
+  constructor(readonly retryAt: number, message: string) { super(message); }
+}
 export interface PostMergePorts {
   now: () => number;
   loadPipelines: () => readonly Pipeline[];
@@ -227,7 +230,16 @@ async function recoverPostMerge(source: Pipeline, ports: PostMergePorts, claimMe
         return true;
       });
     }
-  } catch (error) { ports.log?.(`[post merge] ${lane.id}: recovery read or action failed`, error); }
+  } catch (error) {
+    if (error instanceof PostMergeReadDeferred) {
+      await ports.mutate(lane.id, live => {
+        if (live.merge?.state !== "merged" || live.merge.mergeCommit !== merge.mergeCommit
+          || live.merge.nextReadAt !== new Date(nextRead).toISOString()) return false;
+        live.merge.nextReadAt = new Date(error.retryAt).toISOString();
+        return true;
+      });
+    } else ports.log?.(`[post merge] ${lane.id}: recovery read or action failed`, error);
+  }
 }
 
 /** Read the exact commit, including legacy status contexts. Missing checks

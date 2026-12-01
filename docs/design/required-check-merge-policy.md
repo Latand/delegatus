@@ -15,15 +15,26 @@ When GitHub refuses the active branch rules endpoint with a plan restriction,
 put a non-empty list of required PR check names in
 `.delegatus/required-checks.json` on the target branch. For example, a project
 that requires CI and an audit can declare `{"requiredChecks":["ci","audit"]}`.
-The queue reads the target branch on GitHub and also requires any contexts
-reported by classic protection or retained from a previous complete rules read.
+The queue reads the declaration at the observed target branch commit and also
+requires any contexts reported by classic protection or retained from the last
+complete rules read. The Viewer stores complete requirement sets by repository
+and base branch under `state/forge-branch-requirements/`. They survive restarts
+and stay in force until another complete rules read replaces them.
 Update the declaration on the target branch before relying on changes to the
 required checks. A lane can proceed after every required check settles green on
 its reviewed head. A missing or invalid declaration blocks with the plan
 restriction. After installing or correcting the file, use `retry-merge`.
 
-The post-merge watch retries the complete rules read. Verification, repair and
-revert wait for that read to succeed.
+After reserving a merge and acquiring any App credential, the queue reads the
+live target and required contexts again. A retarget blocks the merge. A policy
+change on the same target sends the lane back through readiness checks. For a
+plan-restricted merge, the live base SHA must match the commit that supplied
+the declaration. The GitHub merge command applies its head SHA condition
+when it processes the request.
+
+Post-merge watches on the same repository and base share the rules lookup.
+A plan refusal schedules the next lookup five minutes later. Verification,
+repair and revert wait for a complete read to succeed.
 
 ## Decision callers
 

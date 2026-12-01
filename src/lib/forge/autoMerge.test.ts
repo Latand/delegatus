@@ -12,7 +12,7 @@ import type { MergeOnReviewSetting } from "@/lib/projects/settings";
 
 /* The merge runner (#2187 §4.3-§4.4) against a fake `gh` and clock: invented
    repositories, heads and checks, no network. The stores resolve their state
-   directory at import, so a sandbox is pinned first; nothing here writes one. */
+   directory at import, so a sandbox is pinned first. */
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-auto-merge-"));
 const previousStateDir = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = sandbox;
@@ -86,6 +86,7 @@ type PullRequest = {
   reviewDecision?: string;
   reviews?: Review[];
   reviewRead?: string;
+  mergeCommit?: string;
 };
 
 type Review = { user: { login: string; type: string }; state: string };
@@ -97,7 +98,7 @@ const red = (name: string): Check => ({ name, status: "COMPLETED", conclusion: "
 
 /** A fake GitHub: pull requests, commits, the base's required contexts, and
     legacy update receipts; any new GitHub branch update is refused. */
-function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: string[]; classicRead?: string; rulesRead?: string; rulesRefusal?: boolean | string; declaredChecks?: string; queuedMerge?: "unreadable" | "open" | "malformed"; mergeMethod?: "squash" | "merge" | "rebase"; lanes: Pipeline[]; prs: PullRequest[]; tasks?: string[] }) {
+function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: string[]; classicRead?: string; rulesRead?: string; rulesRefusal?: boolean | string; declaredChecks?: string; queuedMerge?: "unreadable" | "open" | "malformed"; mergeMethod?: "squash" | "merge" | "rebase"; methodRefusal?: string; lanes: Pipeline[]; prs: PullRequest[]; tasks?: string[] }) {
   let clock = T0;
   const calls: string[][] = [];
   const logs: string[] = [];
@@ -129,7 +130,7 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
         mergeable: pr.mergeable,
         mergeStateStatus: pr.mergeStateStatus,
         reviewDecision: pr.reviewDecision ?? "",
-        mergeCommit: pr.state === "MERGED" ? { oid: "f".repeat(40) } : null,
+        mergeCommit: pr.state === "MERGED" ? { oid: pr.mergeCommit ?? "f".repeat(40) } : null,
         mergedAt: pr.state === "MERGED" ? iso(clock) : null,
         statusCheckRollup: pr.checks.map((check) => ({
           __typename: "CheckRun",
@@ -149,6 +150,10 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
       if (pr.reviewRead === "refused") throw fail("reviews unavailable");
       return pr.reviewRead ?? (pr.reviews ?? []).map((review) => JSON.stringify({ reviewer: review.user.login, isBot: review.user.type === "Bot", state: review.state })).join("\n");
     }
+    if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/pulls/`)) {
+      const pr = prs.get(Number(args[1].split("/").at(-1)))!;
+      return JSON.stringify({ base: pr.base, baseTip: MAIN_1, head: pr.head, state: pr.state.toLowerCase() });
+    }
     if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/rules/branches/`)) {
       expect(args.slice(2)).toEqual(["--paginate", "--jq", "@json"]);
       if (options.rulesRefusal) throw fail(typeof options.rulesRefusal === "string" ? options.rulesRefusal : "branch rules unavailable");
@@ -165,6 +170,7 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
     if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/compare/`) && args.at(-1) === ".merge_base_commit.sha") return MAIN_1;
     if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/branches/`)) return options.classicRead ?? JSON.stringify(options.required ?? []);
     if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) return "";
+    if (args[0] === "repo" && args[1] === "view" && options.methodRefusal) throw fail(options.methodRefusal);
     if (args[0] === "repo" && args[1] === "view") return JSON.stringify(options.mergeMethod === "rebase"
       ? { squashMergeAllowed: false, mergeCommitAllowed: false, rebaseMergeAllowed: true }
       : options.mergeMethod === "merge" ? { squashMergeAllowed: false, mergeCommitAllowed: true, rebaseMergeAllowed: true }
@@ -264,7 +270,10 @@ function retainedUpdate(h: ReturnType<typeof harness>, head: string, extra: Part
   Object.assign(h.prs.get(11)!, { head, ...extra });
 }
 
-beforeEach(() => resetAutoMergeForTests());
+beforeEach(() => {
+  resetAutoMergeForTests();
+  fs.rmSync(path.join(sandbox, "forge-branch-requirements"), { recursive: true, force: true });
+});
 
 describe("GitHub read failure recovery through production ports", () => {
   const timeout = () => Object.assign(new Error("Command failed: gh"), { killed: true, signal: "SIGTERM" });
@@ -1414,6 +1423,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "inherited-ci" }] } }],
     ];
     const requests: string[] = [];
+    let serveEmpty = true;
     const server = Bun.serve({
       hostname: "127.0.0.1", port: 0,
       fetch(request) {
@@ -1432,7 +1442,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       h.ports.run = async (args) => {
         if (!args[1]?.includes("/rules/branches/")) return run(args);
         // A fixed inert token satisfies gh's auth preflight; only our listener is used.
-        const child = Bun.spawn(["gh", "api", `${server.url}${requests.length === 0 ? "empty" : "rules"}`, ...args.slice(2)], {
+        const child = Bun.spawn(["gh", "api", `${server.url}${serveEmpty ? "empty" : "rules"}`, ...args.slice(2)], {
           env: { ...process.env, GH_TOKEN: "offline", GH_ENTERPRISE_TOKEN: "offline", GITHUB_TOKEN: "", GITHUB_ENTERPRISE_TOKEN: "", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" },
           stdout: "pipe", stderr: "pipe", timeout: 5_000,
         });
@@ -1442,14 +1452,15 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       };
       await h.run(MERGE_SETTLE_MS * 2, () => h.merge("L1")?.state === "merged");
       expect(h.merge("L1")?.state).toBe("merged");
-      expect(requests).toEqual(["/empty"]);
+      expect(requests).toEqual(["/empty", "/empty"]);
+      serveEmpty = false;
       resetAutoMergeForTests();
       const inherited = harness({ lanes: [lane("L2")], prs: [openPr(12)] });
       const original = inherited.ports.run;
       inherited.ports.run = args => args[1]?.includes("/rules/branches/") ? h.ports.run(args) : original(args);
       await inherited.sweep();
       expect(inherited.merge("L2")?.reason).toBe("waiting for ruleset-ci, inherited-ci");
-      expect(requests).toEqual(["/empty", "/rules", "/rules?page=2"]);
+      expect(requests).toEqual(["/empty", "/empty", "/rules", "/rules?page=2"]);
       inherited.prs.get(12)!.checks = [green("ci"), green("ruleset-ci"), green("inherited-ci")];
       await inherited.run(MERGE_SETTLE_MS * 2, () => inherited.merge("L2")?.state === "merged");
       expect(inherited.merge("L2")?.state).toBe("merged");
@@ -1492,7 +1503,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       queuedMerge: "open", lanes: [lane("L1")], prs: [openPr(11, { base: "release/next" })] });
     await h.sweep();
     expect(h.calls).toContainEqual(["api", `repos/${REPO}/rules/branches/release%2Fnext`, "--paginate", "--jq", "@json"]);
-    expect(h.calls).toContainEqual(["api", `repos/${REPO}/contents/.delegatus/required-checks.json?ref=refs%2Fheads%2Frelease%2Fnext`,
+    expect(h.calls).toContainEqual(["api", `repos/${REPO}/contents/.delegatus/required-checks.json?ref=${MAIN_1}`,
       "--header", "Accept: application/vnd.github.raw+json"]);
     expect(h.merge("L1")).toMatchObject({ state: "waiting-checks", reason: "waiting for build", readFailures: 0 });
 
@@ -1543,6 +1554,131 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.writes).toEqual([]);
   });
 
+  test.each(["missing", "red"])("a new process still requires a recorded audit check that is %s", async audit => {
+    const h = harness({ required: ["ci"],
+      rulesRead: '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"audit"}]}}]',
+      lanes: [lane("L1")], prs: [openPr(11)] });
+    await h.sweep();
+    expect(h.merge("L1")).toMatchObject({ state: "waiting-checks", reason: "waiting for audit" });
+
+    const child = Bun.spawn([process.execPath, "--eval", `
+      import { sweepAutoMerge } from "./src/lib/forge/autoMerge.ts";
+      const lane = ${JSON.stringify(h.pipeline("L1"))};
+      const pr = ${JSON.stringify({
+        state: "OPEN", headRefOid: HEAD_A, baseRefName: "main", mergeStateStatus: "UNSTABLE", mergeable: "MERGEABLE",
+        statusCheckRollup: [green("ci"), ...(audit === "red" ? [red("audit")] : [])].map(check => ({ __typename: "CheckRun", ...check })),
+      })};
+      let writes = 0;
+      await sweepAutoMerge({
+        now: () => ${h.now() + MERGE_SETTLE_MS},
+        setting: () => ({ enabled: true, changedAt: ${JSON.stringify(iso(T0 - 1000))} }),
+        loadPipelines: () => [structuredClone(lane)],
+        mutate: async (id, change) => id === lane.id && change(lane),
+        pullRequestOf: () => ({ repository: ${JSON.stringify(REPO)}, number: 11 }),
+        cachedState: () => null,
+        run: async args => {
+          if (args[0] === "pr") return JSON.stringify(pr);
+          if (args[0] === "repo") return "{}";
+          if (args[1].includes("/reviews")) return "";
+          if (args[1].includes("/rules/branches/")) throw Object.assign(new Error("Command failed: gh"), { stderr: ${JSON.stringify(planRefusal)} });
+          if (args[1].includes("/contents/")) return '{"requiredChecks":["ci"]}';
+          if (args[1].includes("/pulls/")) return JSON.stringify({ base: pr.baseRefName, baseTip: ${JSON.stringify(MAIN_1)}, head: pr.headRefOid, state: "open" });
+          if (args.at(-1) === ".commit.sha") return ${JSON.stringify(MAIN_1)};
+          if (args[1].includes("/branches/")) return '["ci"]';
+          throw new Error("Unexpected read");
+        },
+        write: async (_args, _repo, beforeDispatch) => {
+          beforeDispatch?.();
+          writes++;
+          pr.state = "MERGED";
+          return "";
+        },
+      });
+      console.log(JSON.stringify({ merge: lane.merge, writes }));
+    `], { stdout: "pipe", stderr: "pipe" });
+    const [exit, output, error] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(exit, error).toBe(0);
+    expect(JSON.parse(output)).toMatchObject({ writes: 0, merge: audit === "red"
+      ? { state: "blocked", reason: 'check "audit" failed' }
+      : { state: "waiting-checks", reason: "waiting for audit" } });
+  });
+
+  test("a later complete read can replace recorded requirements", async () => {
+    const options = { rulesRead: '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"audit"}]}}]',
+      rulesRefusal: "", declaredChecks: '{"requiredChecks":["ci"]}', lanes: [lane("L1")], prs: [openPr(11)] };
+    const h = harness(options);
+    await h.sweep();
+    expect(h.merge("L1")?.reason).toBe("waiting for audit");
+    resetAutoMergeForTests();
+    options.rulesRead = "[]";
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    resetAutoMergeForTests();
+    options.rulesRefusal = planRefusal;
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.writes).toHaveLength(1);
+    expect(h.merge("L1")?.state).toBe("merged");
+  });
+
+  test.each(["reservation", "app-token"])("a retarget at %s blocks a fallback merge on the same head", async seam => {
+    const h = harness({ rulesRefusal: planRefusal, declaredChecks: '{"requiredChecks":["ci"]}',
+      lanes: [lane("L1")], prs: [openPr(11)] });
+    let writes = 0;
+    const retarget = () => { h.prs.get(11)!.base = "release"; };
+    if (seam === "reservation") {
+      h.afterMutation(async record => { if (record.merge?.state === "merging") retarget(); });
+    } else {
+      h.ports.write = forgeWriter(h.ports.run, forgeAppWriter(sandbox, 1_000, {
+        tokens: new ForgeAppTokenSource(async () => { retarget(); return { token: "fixture", expiresAt: null }; }),
+        exec: async () => { writes++; return ""; },
+      }), () => true);
+    }
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: "PR target branch changed before merge dispatch" });
+    expect(h.prs.get(11)?.head).toBe(HEAD_A);
+    expect(h.writes).toEqual([]);
+    expect(writes).toBe(0);
+  });
+
+  test("the fallback declaration must still bind the live base commit at dispatch", async () => {
+    const h = harness({ rulesRefusal: planRefusal, declaredChecks: '{"requiredChecks":["ci"]}',
+      lanes: [lane("L1")], prs: [openPr(11)] });
+    const run = h.ports.run;
+    h.ports.run = async args => args[1] === `repos/${REPO}/pulls/11`
+      ? JSON.stringify({ base: "main", baseTip: MAIN_2, head: HEAD_A, state: "open" }) : run(args);
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.merge("L1")).toMatchObject({ state: "queued", reason: "Target branch check policy changed before merge dispatch" });
+    expect(h.writes).toEqual([]);
+  });
+
+  test("a newly required context between readiness and dispatch holds the merge", async () => {
+    const options = { required: ["ci"], lanes: [lane("L1")], prs: [openPr(11)] };
+    const h = harness(options);
+    h.afterMutation(async record => { if (record.merge?.state === "merging") options.required = ["ci", "audit"]; });
+    await h.run(MERGE_SETTLE_MS);
+    expect(h.merge("L1")).toMatchObject({ state: "queued", reason: "Target branch check policy changed before merge dispatch" });
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(h.merge("L1")).toMatchObject({ state: "waiting-checks", reason: "waiting for audit" });
+    expect(h.writes).toEqual([]);
+  });
+
+  test.each(["gh: Bad credentials (HTTP 401)", "gh: Resource not accessible by integration (HTTP 403)"])(
+    "a merge method read refused with %s uses authentication handling",
+    async methodRefusal => {
+      const h = harness({ rulesRefusal: planRefusal, declaredChecks: '{"requiredChecks":["ci"]}', methodRefusal,
+        lanes: [lane("L1")], prs: [openPr(11)] });
+      let reservations = 0;
+      h.afterMutation(async record => { if (record.merge?.state === "merging") reservations++; });
+      await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 3);
+      expect(h.merge("L1")).toMatchObject({
+        state: "blocked", reason: "GitHub read authentication failed: details withheld for privacy", readFailures: 3,
+      });
+      expect(reservations).toBe(0);
+      expect(h.writes).toEqual([]);
+    },
+  );
+
   test.each([undefined, '{"requiredChecks":[]}', '{"requiredChecks":["ci",42]}', "malformed"])(
     "plan-restricted rules with an inconclusive base declaration %j block even when visible checks are green",
     async declaredChecks => {
@@ -1570,16 +1706,17 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     },
   );
 
-  test("the post-merge watch retries full rules before verifying a merge made under the plan restriction", async () => {
+  test("three post-merge watches share a rules probe and resume after the plan backoff", async () => {
+    const lanes = [lane("L1"), lane("L2"), lane("L3")];
+    const landed = ["d", "e", "f"].map(letter => letter.repeat(40));
     const options = { rulesRefusal: planRefusal, rulesRead: "[]", declaredChecks: '{"requiredChecks":["ci"]}',
-      lanes: [lane("L1")], prs: [openPr(11)] };
+      lanes, prs: landed.map((mergeCommit, i) => openPr(11 + i, { mergeCommit })) };
     const h = harness(options);
-    await h.run(MERGE_SETTLE_MS);
-    expect(h.merge("L1")).toMatchObject({ state: "merged", postMergeWatch: true });
-    expect(h.writes).toHaveLength(1);
+    await h.run(4 * MERGE_SETTLE_MS, () => lanes.every(lane => h.merge(lane.id)?.state === "merged"));
+    for (const lane of lanes) expect(h.merge(lane.id)).toMatchObject({ state: "merged", postMergeWatch: true });
+    expect(h.writes).toHaveLength(3);
 
     resetAutoMergeForTests();
-    const landed = h.merge("L1")!.mergeCommit!;
     const run = h.ports.run;
     const commitReads: string[] = [];
     const ports = { ...h.ports, prepareRead: async () => {}, run: async (args: string[]) => {
@@ -1600,22 +1737,35 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       await Promise.all([host.__llvPostMergeRunning, host.__llvAutoMergeRunning, host.__llvIssueDeliveryRunning]);
     };
     const rulesReads = () => h.calls.filter(args => args[1]?.includes("/rules/branches/")).length;
+    const classicReads = () => h.calls.filter(args => args[1] === `repos/${REPO}/branches/main`).length;
     const previousReads = rulesReads();
+    const previousClassicReads = classicReads();
     await sweep();
     expect(rulesReads()).toBe(previousReads + 1);
+    expect(classicReads()).toBe(previousClassicReads + 1);
     expect(commitReads).toEqual([]);
-    expect(h.merge("L1")?.recovery).toBeUndefined();
-    expect(h.merge("L1")?.postMergeVerifiedAt).toBeUndefined();
-    expect(h.writes).toHaveLength(1);
+    for (const lane of lanes) {
+      expect(h.merge(lane.id)?.recovery).toBeUndefined();
+      expect(h.merge(lane.id)?.postMergeVerifiedAt).toBeUndefined();
+      expect(h.merge(lane.id)?.nextReadAt).toBe(iso(h.now() + 5 * MERGE_POLL_MS));
+    }
 
     options.rulesRefusal = "";
     options.rulesRead = '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"ci"}]}}]';
-    h.advance(60_000);
+    for (let tick = 0; tick < 4; tick++) {
+      h.advance(MERGE_POLL_MS);
+      await sweep();
+    }
+    expect(rulesReads()).toBe(previousReads + 1);
+    expect(classicReads()).toBe(previousClassicReads + 1);
+    expect(commitReads).toEqual([]);
+    h.advance(MERGE_POLL_MS);
     await sweep();
     expect(rulesReads()).toBe(previousReads + 2);
-    expect(commitReads).toEqual(["main", landed]);
-    expect(h.merge("L1")?.postMergeVerifiedAt).toBe(iso(h.now()));
-    expect(h.writes).toHaveLength(1);
+    expect(classicReads()).toBe(previousClassicReads + 2);
+    expect(commitReads.sort()).toEqual([...landed, "main", "main", "main"].sort());
+    for (const lane of lanes) expect(h.merge(lane.id)?.postMergeVerifiedAt).toBe(iso(h.now()));
+    expect(h.writes).toHaveLength(3);
   });
 
   for (const invalid of [
@@ -1645,7 +1795,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     options.rulesRead = "[]";
     await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => h.merges().length > 0);
     expect(h.merges()).toHaveLength(1);
-    expect(h.calls.filter(args => args[1]?.includes("/rules/branches/"))).toHaveLength(2);
+    expect(h.calls.filter(args => args[1]?.includes("/rules/branches/"))).toHaveLength(3);
     expect(h.calls).toContainEqual(["api", `repos/${REPO}/branches/main`, "--jq",
       "[.protection.required_status_checks | (.contexts[]?, .checks[]?.context)]"]);
   });
