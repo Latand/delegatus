@@ -20,7 +20,7 @@ import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
 import { runsElsewhere } from "@/lib/links/linked";
-import { prototypeReviewSummary } from "./model";
+import { prototypeReviewSummary, prototypeWaitsOnOperator } from "./model";
 import { PrototypeError, PROTOTYPE_LIMITS } from "./input";
 import { decisionLock, findPrototypeRound, mutatePrototypeRound, withPrototypeState } from "./store";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
@@ -34,6 +34,12 @@ import { telegramPostSignals } from "./telegramPostSignals";
 import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import { peekSeatTickState } from "@/lib/monitor/seatTickState";
 import { redactMonitorText } from "@/lib/monitor/redact";
+import { legatusDecisionsEnabled } from "@/lib/operator/settings";
+import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { readExistingPrototypeDismissals } from "@/lib/attention/dismissals";
+import { APP_CONNECT_QUESTION } from "@/lib/forge/appConnectForm";
+import { ISSUE_REPORT_QUESTION_ID } from "@/lib/issueReports/approvalForm";
 
 /** The wake controller credits only complete bullets after recipient confirmation.
  * Its bounded item versions bind the exact saved answer and message key to a
@@ -54,7 +60,7 @@ function wakeSeatCurrent(project: string, receipt: NonNullable<PrototypeDecision
   return seat?.conversationId === receipt.conversationId && seat.seatEpoch === receipt.seatEpoch;
 }
 
-export type PrototypeDeliveryContext = NextRequest | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void } | { kind: "legatus"; conversationId: string; ruleId?: string; authorize: () => void };
+export type PrototypeDeliveryContext = NextRequest | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void } | { kind: "legatus"; conversationId: string; ruleId?: string; authorize: (project?: string) => void };
 const inProcess = (request: PrototypeDeliveryContext): request is Extract<PrototypeDeliveryContext, { kind: string }> => "kind" in request && (request.kind === "operator-in-process" || request.kind === "autonomous-seat" || request.kind === "legatus");
 
 /** The persisted delivery text: retries use these exact bytes. A changed
@@ -259,9 +265,23 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
   return mutatePrototypeRound(taskId,reviewId,(round,task) => {
     const project = task?.project ?? round.project;
     if (inProcess(request)) {
-      request.authorize();
-      if (request.kind === "legatus" && (round.nativeAssociation || "retry" in input)) {
-        throw new PrototypeError("Legatus cannot decide this form", 403);
+      request.authorize(project);
+      if (request.kind === "legatus") {
+        const seat = currentLegatusSeat(request.conversationId);
+        if (!legatusDecisionsEnabled() || !seat || !legatusSeatProjectAccess(seat)(project)) {
+          throw new PrototypeError("Legatus decisions require the enabled setting and the current Legatus seat's project access", 403);
+        }
+        if (round.nativeAssociation || isLegatusProject(project) || !round.questions?.length || round.variants.length
+          || (taskId === null && round.questions.some(question => question.skippable === false
+            || question.id === APP_CONNECT_QUESTION || question.id === ISSUE_REPORT_QUESTION_ID))
+          || "retry" in input || input.originalReply !== undefined || input.reject || input.recommendedWithReservation) {
+          throw new PrototypeError("Legatus cannot decide this form", 403);
+        }
+        if (round.decision) throw new PrototypeError("prototype round is already decided", 409);
+        const hidden = readExistingPrototypeDismissals().get(`prototype:${reviewId}`);
+        if (hidden?.taskId === taskId || (task && !prototypeWaitsOnOperator(prototypeReviewSummary(task.prototypeReviews ?? []), task))) {
+          throw new PrototypeError("prototype round is no longer waiting", 409);
+        }
       }
       if (request.kind === "autonomous-seat" && (round.nativeAssociation || canonicalOrchestratorProject(task?.project ?? round.project ?? "") !== request.project)) throw new PrototypeError("autonomy cannot decide this form", 403);
       if (task && (runsElsewhere(task) || (!round.decision && prototypeReviewSummary(task.prototypeReviews ?? [])?.waitingReviewId !== round.id))) {

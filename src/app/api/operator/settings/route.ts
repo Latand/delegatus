@@ -9,6 +9,9 @@ import {
 } from "@/lib/operator/settings";
 import { forgeCommitAccountStatus, resolveForgeCommitAccount, type CommitAccountStatus } from "@/lib/git/forgeCommitAccount";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
+import { keysOwnerRequest } from "@/lib/keys/access";
+import { teamActor } from "@/lib/team";
+import { notifyLegatus } from "@/lib/monitor/seatAgenda";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -46,23 +49,37 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
   const source = record?.source;
   const timeZone = record?.timeZone;
   const commitAttribution = record?.commitAttribution;
+  const legatusEnabled = record?.legatusEnabled;
   const shapeOk = !!record
     && (locale === undefined || isOperatorLocale(locale))
     && (source === undefined || source === "chosen" || source === "detected")
     && (timeZone === undefined || isTimeZone(timeZone))
     && (commitAttribution === undefined || typeof commitAttribution === "boolean")
-    && (locale !== undefined || timeZone !== undefined || commitAttribution !== undefined);
+    && (legatusEnabled === undefined || typeof legatusEnabled === "boolean")
+    && (locale !== undefined || timeZone !== undefined || commitAttribution !== undefined || legatusEnabled !== undefined);
   if (!shapeOk) {
-    return NextResponse.json({ error: "INVALID_REQUEST", message: "locale (en or uk) with an optional source (chosen or detected), a timeZone, or a boolean commitAttribution is required" }, { status: 400, headers });
+    return NextResponse.json({ error: "INVALID_REQUEST", message: "provide locale, timeZone, commitAttribution or legatusEnabled with its expected type" }, { status: 400, headers });
+  }
+  let legatus: Parameters<typeof updateOperatorSettings>[0]["legatus"];
+  if (typeof legatusEnabled === "boolean") {
+    if (!keysOwnerRequest(request)) return NextResponse.json({ error: "operator_only", message: "only the operator may change Legatus decisions" }, { status: 403, headers });
+    const actor = teamActor(request);
+    if (actor.kind !== "member" && actor.kind !== "operator") return NextResponse.json({ error: "operator_only" }, { status: 403, headers });
+    legatus = { enabled: legatusEnabled, changedBy: actor };
   }
   const updated = updateOperatorSettings({
     ...(isOperatorLocale(locale) ? { locale } : {}),
     ...(source === "chosen" || source === "detected" ? { source } : {}),
     ...(typeof timeZone === "string" ? { timeZone } : {}),
     ...(typeof commitAttribution === "boolean" ? { commitAttribution } : {}),
+    ...(legatus ? { legatus } : {}),
   });
   if (!updated) {
     return NextResponse.json({ error: "INTERNAL_ERROR", message: "could not persist the setting" }, { status: 500, headers });
+  }
+  if (legatus?.enabled) {
+    try { notifyLegatus(); }
+    catch { console.error("[seat tick] Legatus settings wake deferred"); }
   }
   return NextResponse.json({ ok: true, ...updated, commitAccount: forgeCommitAccountStatus() } satisfies OperatorSettingsResponse, { headers });
 }

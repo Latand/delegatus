@@ -1,4 +1,4 @@
-import { SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
+import { requeueWaitingLegatusFormsSql, SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { AgentRegistry } from "@/lib/agent/registry";
@@ -9,6 +9,7 @@ import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { initializeStateCollectionsAsync, sharedStateReadonlyDatabase, stateTransactionAsync } from "@/lib/state/sqliteStateStore";
 import { assertSeatTickWork, seatTickMutation, seatTickWorkRemainingMs } from "./seatTickWork";
+import { readOperatorSettings } from "@/lib/operator/settings";
 
 export interface SeatAgendaEntry {
   seq: number;
@@ -136,6 +137,30 @@ export async function reconcileOperatorLaunchAgenda(registry: AgentRegistry, lim
   const remaining = seatTickWorkRemainingMs();
   await registry.recordOperatorLaunchWakes(pending.map(wake => wake.launchId),
     remaining === undefined ? undefined : Date.now() + remaining);
+}
+
+/** An enable brings back forms whose agenda event landed while decisions
+ * were off, including forms saved before the agenda existed. */
+export async function reconcileLegatusFormAgenda(): Promise<void> {
+  const setting = readOperatorSettings().legatus;
+  const db = setting?.enabled ? readableAgenda() : null;
+  if (!db || !setting) return;
+  const readEpoch = "SELECT changed_at FROM legatus_agenda_enable WHERE singleton = 1";
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE name = 'legatus_agenda_enable'").get()) return;
+  if (db.query<{ changed_at: string }, []>(readEpoch).get()?.changed_at === setting.changedAt) return;
+  await seatTickMutation("reconcileLegatusFormAgenda", () => stateTransactionAsync(filename(), "seat-agenda", writer => {
+    const current = readOperatorSettings().legatus;
+    if (!current?.enabled || writer.query<{ changed_at: string }, []>(readEpoch).get()?.changed_at === current.changedAt) return;
+    writer.query(requeueWaitingLegatusFormsSql).run(current.changedAt);
+    // A receipt for an earlier wake cannot spend the enable's new event.
+    writer.query(`UPDATE seat_agenda SET pending = 0
+      WHERE target = '' AND kind = 'legatus-question' AND pending = 1
+        AND id != 'legatus-question:' || ref || ':' || ?1
+        AND EXISTS (SELECT 1 FROM seat_agenda AS current WHERE current.id = 'legatus-question:' || seat_agenda.ref || ':' || ?1)`)
+      .run(current.changedAt);
+    writer.query(`INSERT INTO legatus_agenda_enable(singleton, changed_at) VALUES (1, ?)
+      ON CONFLICT(singleton) DO UPDATE SET changed_at = excluded.changed_at`).run(current.changedAt);
+  }));
 }
 
 function messageId(conversationId: string, clientMessageId: string): string {

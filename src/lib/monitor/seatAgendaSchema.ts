@@ -2,7 +2,7 @@ export const SEAT_AGENDA_VERSION_PREFIX = "seat-agenda:";
 
 /** The two form writers already share state_rows. Project their waiting
  * rounds in the same transaction as the form, including after a restart. */
-function waitingForm(row: "OLD" | "NEW"): string {
+function waitingForm(row: "OLD" | "NEW" | "candidate"): string {
   const latest = `json_extract(${row}.value_json, '$.prototypeReviews[#-1]')`;
   return `CASE ${row}.collection
     WHEN 'seat-decisions' THEN CASE WHEN json_extract(${row}.value_json, '$.decision') IS NULL
@@ -35,6 +35,17 @@ const insertUpdated = `INSERT INTO seat_agenda(id, kind, target, source_project,
 const retire = `UPDATE seat_agenda SET pending = 0
   WHERE ref = ${id(previous)} AND kind = 'legatus-question' AND pending = 1`;
 
+const existing = waitingForm("candidate");
+export const requeueWaitingLegatusFormsSql = `INSERT INTO seat_agenda(id, kind, target, source_project, ref, task_id, text)
+  SELECT 'legatus-question:' || ${id(existing)} || ':' || ?1, 'legatus-question', '', json_extract(candidate.value_json, '$.project'),
+    ${id(existing)}, json_extract((${existing}), '$.taskId'), ''
+  FROM state_rows AS candidate
+  WHERE candidate.collection IN ('seat-decisions', 'tasks') AND ${id(existing)} IS NOT NULL
+    AND json_array_length((${existing}), '$.questions') > 0
+    AND json_array_length((${existing}), '$.variants') = 0
+    AND json_extract((${existing}), '$.nativeAssociation') IS NULL
+  ON CONFLICT(id) DO NOTHING`;
+
 export const seatAgendaSchema = [
   `CREATE TABLE IF NOT EXISTS seat_agenda (
     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, target TEXT NOT NULL,
@@ -43,6 +54,7 @@ export const seatAgendaSchema = [
   )`,
   `CREATE INDEX IF NOT EXISTS seat_agenda_pending ON seat_agenda(target, urgent DESC, seq) WHERE pending = 1`,
   `CREATE INDEX IF NOT EXISTS seat_agenda_pending_form_ref ON seat_agenda(ref, kind) WHERE pending = 1`,
+  `CREATE TABLE IF NOT EXISTS legatus_agenda_enable (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), changed_at TEXT NOT NULL)`,
   `CREATE TRIGGER IF NOT EXISTS seat_agenda_form_insert AFTER INSERT ON state_rows
     WHEN NEW.collection IN ('tasks', 'seat-decisions')
     BEGIN ${insert} END`,

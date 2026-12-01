@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { NextRequest } from "next/server";
 import { childFixture, emptySeatTickState, fs, hostedSeat, path, NOW, MINUTE, harness, readSeatTickState, realTransport, runSeatTickCheck, setAgentRegistryForTests, writeSeatTickState } from "./seatTickController.fixture";
@@ -12,17 +12,24 @@ import { productionDomainDependencies, viewerMcpBindings } from "@/lib/mcp/bindi
 import { createMcpToolService, MemoryMcpReceiptStore } from "@/lib/mcp/server";
 import { withWorkspaceMcpFence } from "@/lib/mcp/workspaceFence";
 import { persistProjectAliases } from "@/lib/projects/aliases";
-import { publishPrototype } from "@/lib/prototypeReview/store";
+import { findPrototypeRound, mutatePrototypeRound, publishPrototype } from "@/lib/prototypeReview/store";
 import { questions } from "@/lib/prototypeReview/questionnaire.fixture";
 import { loadTasks, saveTasks } from "@/lib/tasks/store";
 import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { clearSeatRoundsForTests } from "@/lib/prototypeReview/seatRounds";
 import { readSeatTickSettings, defaultSeatTickSettings } from "./seatTickSettings";
-import { acknowledgeSeatAgenda, legatusMessageReceipt, pendingSeatAgenda, queueLegatusMessage, SeatAgendaRefusal } from "./seatAgenda";
+import { acknowledgeSeatAgenda, agendaVersionFor, legatusMessageReceipt, pendingSeatAgenda, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
 import { teamStore, resetTeamStoreForTests } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 import { memberWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { decisionsPOST } from "@/lib/prototypeReview/http";
+import { prototypeDelivery } from "@/lib/prototypeReview/decision";
+import { prototypeReviewReplica } from "@/lib/prototypeReview/model";
+import { settlePrototypeDeliveriesForTests } from "@/lib/prototypeReview/deliveryWorker";
+import { PUT as operatorSettingsPUT } from "@/app/api/operator/settings/route";
+import { GET as decisionLogGET } from "@/app/api/legatus/decisions/route";
+import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 
 const DESTINATION = "agenda-destination";
 const WORKER = "conversation_agenda_destination";
@@ -472,12 +479,13 @@ test("forms from different projects and an operator launch coalesce behind one L
   };
   const board = viewerMcpBindings(undefined, undefined, {
     ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "worker", conversationId: LEGATUS, role: "legatus" }),
     callerAttribution: () => ({ kind: "agent", conversationId: LEGATUS, role: "legatus" }),
     taskSelectionSource: () => null as never,
     listTaskRecords: () => [{ id: "installation-task", project: "another-project", status: "inbox", placement: "unplaced", text: "Installation-wide" }] as never,
     loadTasks: () => [{ id: "installation-task", project: "another-project", status: "inbox", placement: "unplaced", text: "Installation-wide" }] as never,
   }).list_tasks!;
-  await expect(board({ project: "another-project" })).resolves.toMatchObject({ tasks: [{ id: "installation-task" }] });
+  expect(await board({ project: "another-project" })).toMatchObject({ tasks: [{ id: "installation-task" }] });
   const first = await check();
   expect(first.record?.reasons).toEqual(["legatus-question", "operator-launch"]);
   expect(first.rig.sent).toHaveLength(1);
@@ -532,4 +540,135 @@ test("reopening a completed task creates one new waiting-form episode", () => is
   const reopenedAgain = loadTasks()[0]!;
   saveTasks([reopenedAgain]);
   expect(pendingSeatAgenda(project, 10).map(row => row.id).sort()).toEqual(episode.map(row => row.id).sort());
+}));
+
+test("the install opt-in activates waiting forms and Legatus writes and delivers its own decisions", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const recipient = childFixture("legatus-decision-destination");
+  const destination = recipient.project;
+  const destinationSeat = recipient.seat.conversationId;
+  designate(destination, destinationSeat);
+  setAgentRegistryForTests(recipient.registry);
+  let caller = LEGATUS;
+  const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: caller, role: null }) };
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, undefined, dependencies), new MemoryMcpReceiptStore()), dependencies);
+  const run = (reviewId: string, key: string, choice: { skip: true } | { answers: { questionId: string; options: number[] }[] } = { skip: true }) =>
+    service.callTool("legatus_decide", { reviewId, clientRequestId: key, ...choice });
+  const team = teamStore();
+  const ownerId = "workspace-owner-fixture";
+  if (!team.member(ownerId)) team.insertMember({ id: ownerId, name: "Owner", role: "owner", status: "active",
+    color: "teal", telegram: null, createdAt: AT, createdBy: "claim", revokedAt: null });
+  const browser = (pathname: string, method = "GET", body?: object, headers?: Record<string, string>) =>
+    new NextRequest(`http://localhost${pathname}`, { method, headers: { host: "localhost",
+      cookie: `${MEMBER_COOKIE}=${mintSession(team, ownerId, "passkey", { surface: "desktop", browser: "other" }).value}`, ...headers },
+      ...(body ? { body: JSON.stringify(body) } : {}) });
+  const switchTo = (enabled: boolean) => operatorSettingsPUT(browser("/api/operator/settings", "PUT", { legatusEnabled: enabled }));
+  const log = async (query = "") => (await decisionLogGET(browser(`/api/legatus/decisions${query}`))).json();
+  const form = (clientRequestId: string, taskId: string | null = null) =>
+    publishPrototype({ clientRequestId, title: clientRequestId, questions }, taskId, { conversationId: destinationSeat }, destination);
+  const send = spyOn(prototypeDelivery, "send").mockResolvedValue({ state: "sent" });
+  const task = { id: "local-form", project: destination, text: "Choose next steps", status: "inbox" as const,
+    placement: "unplaced" as const, assignments: [], createdAt: AT, updatedAt: AT };
+  try {
+    setSystemTime(new Date(AT));
+    saveTasks([task, { ...task, id: "foreign-form", machine: "remote-install" }, { ...task, id: "closed-form" }]);
+    const round = await form("Seat form");
+    const taskRound = await form("Task form", task.id);
+    const native = await form("Native association");
+    mutatePrototypeRound(null, native.id, held => { held.nativeAssociation = {} as NonNullable<typeof held.nativeAssociation>; });
+    const foreign = await form("Foreign form", "foreign-form");
+    const closed = await form("Closed form", "closed-form");
+    saveTasks(loadTasks().map(row => row.id === "closed-form" ? { ...row, status: "done", doneAt: AT } : row));
+    const ownerFirst = await form("Operator answers first");
+
+    expect(await run(round.id, "off")).toMatchObject({ ok: false, code: "legatus_decision_refused", error: expect.stringContaining("off") });
+    expect(findPrototypeRound(null, round.id)?.decision).toBeUndefined();
+    expect(await log()).toEqual({ decisions: [], nextBefore: null });
+    const oldWake = pendingSeatAgenda(project, 20).map(agendaVersionFor);
+    await acknowledgeSeatAgenda(project, oldWake);
+    expect(pendingSeatAgenda(project, 20)).toEqual([]);
+    expect((await switchTo(true)).status).toBe(200);
+    await reconcileLegatusFormAgenda();
+    await acknowledgeSeatAgenda(project, oldWake);
+    const waiting = pendingSeatAgenda(project, 20).map(row => row.ref);
+    expect(waiting).toContain(round.id);
+    expect(waiting).toContain(taskRound.id);
+    expect(waiting).not.toContain(native.id);
+    expect(waiting).not.toContain(closed.id);
+
+    const rig = withAgenda(harness({ seat, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+      stateFile: path.join(process.env.LLV_STATE_DIR!, "legatus-direct-tick.json"),
+      delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "fixture-direct-legatus" } }));
+    await runSeatTickCheck(project, rig.deps);
+    expect(rig.sent[0]?.text).toContain(round.id);
+    expect(rig.sent[0]?.text).toContain("legatus_decide");
+
+    caller = destinationSeat;
+    expect(await run(round.id, "ordinary-seat")).toMatchObject({ ok: false, code: "legatus_seat_required" });
+    caller = LEGATUS;
+    expect(await run(native.id, "native")).toMatchObject({ ok: false, code: "legatus_decision_refused" });
+    expect(await run(foreign.id, "remote")).toMatchObject({ ok: false, code: "legatus_decision_refused" });
+    expect(await run(closed.id, "closed")).toMatchObject({ ok: false, code: "legatus_decision_refused" });
+    expect(await run(`sr_${"1".repeat(32)}`, "secret")).toMatchObject({ ok: false });
+    expect(findPrototypeRound("foreign-form", foreign.id)?.decision).toBeUndefined();
+    expect(findPrototypeRound("closed-form", closed.id)?.decision).toBeUndefined();
+    expect(findPrototypeRound(null, native.id)?.decision).toBeUndefined();
+    saveTasks(loadTasks().map(row => row.id === "foreign-form"
+      ? { ...row, machine: undefined, prototypeReviews: undefined, prototypeReviewReplica: prototypeReviewReplica(row) }
+      : row));
+    expect(await run(foreign.id, "replica")).toMatchObject({ ok: false, error: expect.stringContaining("no local waiting form") });
+    expect(loadTasks().find(row => row.id === "foreign-form")?.prototypeReviewReplica?.summary.waitingReviewId).toBe(foreign.id);
+    const answer = { project: destination, chosen: [], comment: "", answers: questions.map(q => ({ questionId: q.id, options: [0] })) };
+    expect((await decisionsPOST(browser("/api/projects/decisions", "POST", { ...answer, reviewId: ownerFirst.id }))).status).toBe(200);
+    expect(await run(ownerFirst.id, "owner-first")).toMatchObject({ ok: false, error: expect.stringContaining("already decided") });
+    expect(findPrototypeRound(null, ownerFirst.id)?.decision?.decidedBy).toEqual({ kind: "member", memberId: ownerId });
+    expect(await log()).toEqual({ decisions: [], nextBefore: null });
+
+    using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+    db.exec(`CREATE TRIGGER refuse_legatus_log_fixture BEFORE INSERT ON legatus_decision_log
+      BEGIN SELECT RAISE(ABORT, 'fixture log write refused'); END`);
+    try {
+      expect(await run(round.id, "log-rollback")).toMatchObject({ ok: false });
+      expect(findPrototypeRound(null, round.id)?.decision).toBeUndefined();
+      expect(await log()).toEqual({ decisions: [], nextBefore: null });
+    } finally { db.exec("DROP TRIGGER refuse_legatus_log_fixture"); }
+
+    expect(await run(round.id, "legatus-seat-form")).toMatchObject({ ok: true });
+    expect(await run(round.id, "legatus-seat-form")).toMatchObject({ ok: true, replayed: true });
+    expect(await run(round.id, "legatus-already-decided")).toMatchObject({ ok: false, error: expect.stringContaining("already decided") });
+    setSystemTime(new Date(Date.parse(AT) + 1_000));
+    expect(await run(taskRound.id, "legatus-task-form", { answers: answer.answers })).toMatchObject({ ok: true });
+    await settlePrototypeDeliveriesForTests();
+    const author = { kind: "legatus", conversationId: LEGATUS };
+    expect(findPrototypeRound(null, round.id)?.decision).toMatchObject({ decidedBy: author, skipped: true,
+      delivery: { conversationId: destinationSeat, state: "sent", text: expect.stringContaining("Legatus decision") } });
+    expect(findPrototypeRound(task.id, taskRound.id)?.decision).toMatchObject({ decidedBy: author, answers: answer.answers,
+      delivery: { conversationId: destinationSeat, state: "sent", text: expect.stringContaining("Legatus decision") } });
+    expect(send.mock.calls.filter(([decision]) => decision.decidedBy?.kind === "legatus")).toHaveLength(2);
+    for (const headers of [{ "x-llv-spawn-capability": "unknown" }, { "x-llv-spawn-capability": "a".repeat(43) }]) {
+      expect((await decisionLogGET(browser("/api/legatus/decisions", "GET", undefined, headers))).status).toBe(403);
+    }
+    const page = await log("?limit=1");
+    expect(page.decisions).toMatchObject([{ reviewId: taskRound.id, decidedBy: author }]);
+    expect((await log(`?before=${encodeURIComponent(page.nextBefore)}`)).decisions).toMatchObject([{ reviewId: round.id, decidedBy: author }]);
+    expect((await decisionsPOST(browser("/api/projects/decisions", "POST", { ...answer, reviewId: round.id }))).status).toBe(200);
+    expect(findPrototypeRound(null, round.id)?.decision?.decidedBy).toEqual({ kind: "member", memberId: ownerId });
+    expect((await log()).decisions.map((row: { decidedBy: unknown }) => row.decidedBy)).toEqual([author, author]);
+    db.query(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+      INSERT INTO legatus_decision_log
+      SELECT 'pr_' || printf('%032d', i), ?, project, task_id, subject, author, answers, questions
+      FROM n, legatus_decision_log WHERE review_id = ?`).run(AT, round.id);
+    expect(await run((await form("Trim oldest decisions")).id, "trim-log")).toMatchObject({ ok: true });
+    expect(db.query<{ total: number }, []>("SELECT COUNT(*) AS total FROM legatus_decision_log").get()).toEqual({ total: 2000 });
+    expect((await switchTo(false)).status).toBe(200);
+    expect(await run((await form("Switch off again")).id, "after-off")).toMatchObject({ ok: false, error: expect.stringContaining("off") });
+    setSystemTime(new Date(Date.parse(AT) + 91 * 24 * 60 * 60 * 1000));
+    expect(await log()).toEqual({ decisions: [], nextBefore: null });
+  } finally {
+    await switchTo(false);
+    await settlePrototypeDeliveriesForTests();
+    send.mockRestore();
+    setAgentRegistryForTests(null);
+    setSystemTime();
+  }
 }));
