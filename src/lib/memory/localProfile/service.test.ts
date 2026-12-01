@@ -7,6 +7,7 @@ import { expect, spyOn, test } from "bun:test";
 import { BACKUP_DIRECTORY, backupDatabase, checkDatabaseAtActivation, stateDatabases } from "@/lib/state/durability";
 import { recordProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
 import { projectIdentityFromDirectory, projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
+import { recordProjectSuccessions } from "@/lib/projects/succession";
 import * as scan from "@/lib/scanner/scanCache";
 import { createManualProject } from "@/lib/projects/curation";
 import { setProjectPresentation } from "@/lib/projects/presentation";
@@ -401,6 +402,56 @@ test("manifest uses the registered repository name and the scanner's ordinary fo
       expect(reads).toHaveBeenCalledTimes(0);
     } finally { reads.mockRestore(); }
   } finally { scanned.mockRestore(); }
+}));
+
+test.each(["Create", "Record"])("%s exports the repository name under the original rule key before the next scan", action => inProfileInstall(async root => {
+  const directory = path.join(root, "Tile shelf");
+  fs.mkdirSync(directory);
+  const folder = projectIdentityFromDirectory(directory)!;
+  const rule = example(1, "project:" + folder.project);
+  seed([rule]);
+  const scanned = spyOn(scan, "lastScannedProjectCatalog").mockReturnValue([
+    { ...folder, projectRoot: directory, smt: 1, conversations: 1 },
+  ]);
+  const reads = spyOn(source, "scopeMembershipRows");
+  try {
+    if (action === "Record") {
+      const first = (await createProfile("Tiles", "en", [])).profile!;
+      const bare = new ProfileRepository(first.profileId).directory;
+      expect(parseManifest(git(bare, "show", "HEAD:profile.json")).projects[folder.project].name).toBe("Tile shelf");
+    }
+    git(directory, "init", "-q");
+    git(directory, "remote", "add", "origin", "../mosaics.git");
+    const repository = projectIdentityFromRepositoryRoot(directory)!;
+    // Create also covers a saved succession without a recorded remote.
+    if (action === "Record") recordProjectRemote(repository);
+    const moved = recordProjectSuccessions([{ source: folder.project, target: repository.project, displayName: repository.displayName }]);
+    expect(moved).toHaveLength(1);
+    expect(moved[0]).toMatchObject({ source: folder.project, displayName: "mosaics" });
+
+    reads.mockClear();
+    if (action === "Record") {
+      expect((await profilePanel()).profile?.dirty).toBe(true);
+      expect((await recordChanges()).profile?.commitCount).toBe(2);
+      expect(reads).toHaveBeenCalledTimes(0);
+    } else {
+      expect((await createProfile("Tiles", "en", [])).profile?.commitCount).toBe(1);
+      reads.mockClear();
+    }
+    const base = (await profilePanel()).profile!.base;
+    expect((await recordChanges()).profile?.base).toBe(base);
+    expect(reads).toHaveBeenCalledTimes(0);
+    fs.writeFileSync(path.join(root, "tiles.bundle"), Buffer.from(await (await exportProfile()).arrayBuffer()));
+    git(root, "clone", "--bare", "tiles.bundle", "tiles.git");
+    const copy = path.join(root, "tiles.git");
+    expect(parseManifest(git(copy, "show", "main:profile.json")).projects).toEqual({
+      [folder.project]: { kind: "dir", name: "mosaics" },
+    });
+    expect(git(copy, "show", `main:projects/${folder.project}/${rule.id}.md`)).toContain(rule.rule);
+  } finally {
+    reads.mockRestore();
+    scanned.mockRestore();
+  }
 }));
 
 test("a multiline project rename round trips through Create, Record and bundle download", () => inProfileInstall(async root => {

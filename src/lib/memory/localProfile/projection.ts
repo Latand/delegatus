@@ -97,9 +97,10 @@ export function manifestText(name: string, language: ProfileLanguage, projectCou
   const projects: ProjectNames = {};
   for (const key of keys) {
     const target = resolve(key);
-    const remote = remotes[target] ?? remotes[key];
-    const remoteName = key.startsWith("repo-") && remote && !remote.startsWith("local:") ? remote.split("/").filter(Boolean).at(-1) : null;
-    const label = manual.get(target) ?? catalogLabels.get(target) ?? remoteName ?? aliases.displayNames[target] ?? aliases.displayNames[key];
+    const remote = remotes[target];
+    const remoteName = target.startsWith("repo-") && remote && !remote.startsWith("local:") ? remote.split("/").filter(Boolean).at(-1) : null;
+    // A scan can still describe the original folder after succession recorded its repository name.
+    const label = manual.get(target) ?? remoteName ?? aliases.displayNames[target] ?? catalogLabels.get(target) ?? aliases.displayNames[key];
     projects[key] = { name: presentationName(presentation[target], label?.trim() || "Unnamed project", roots.get(target)), kind: key.startsWith("repo-") ? "repo" : "dir" };
   }
   const text = serialize(projects);
