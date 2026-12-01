@@ -5740,10 +5740,10 @@ describe("CodexAppServerHost", () => {
       refuseNextIdentity = true;
       return endStdin();
     });
-    const target = host as unknown as { startTermination(): boolean };
+    const target = host as unknown as { startTermination(): Promise<boolean> };
     const startTermination = target.startTermination.bind(host);
-    const termination = spyOn(target, "startTermination").mockImplementation(() => {
-      const started = startTermination();
+    const termination = spyOn(target, "startTermination").mockImplementation(async () => {
+      const started = await startTermination();
       if (!started) terminationEvents.push("TERM-refused");
       return started;
     });
