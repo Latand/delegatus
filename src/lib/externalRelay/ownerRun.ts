@@ -395,7 +395,8 @@ export function ownerAnswer(text: string | null, request: ExternalRelayRequest, 
     const raw = { action: "reply", text: answer, reply_to: owner.messageId, format: parts?.format ?? "rich_markdown", ...(parts?.mentions ? { mentions: parts.mentions } : {}), buttons: parts?.buttons ?? [], attachments: parts?.attachments.map(f => ({attachment_id:f.id})) ?? [] };
     const options = { handoff: true, ignore: true, stagedAttachments: parts?.attachments.length ?? 0, scrubPlain: scrub };
     const drops = ownerAnswerDrops(request.request_id);
-    // A plain choice whose text carries Markdown would post its syntax literally.
+    // A plain choice whose text carries Markdown would post its syntax
+    // literally: the service escapes plain text, so links would not be links.
     if (raw.format === "rich_markdown" || relayMarkdownFormatting(answer)) {
       raw.format = "rich_markdown";
       const checked = checkedAnswerV2(raw, request, caps, options, drops);
@@ -449,23 +450,34 @@ function guestSeatHandoffAnswer(request: ExternalRelayRequest, owner: OwnerInstr
   }
 }
 
-/** A failed delivery is reported in plain words. Its cause (an account out
- * of quota, a lost history, an engine change) stays in custody and the
- * journal; the chat learns only whether the request waits in a seat's queue. */
-function continuationFailureText(ukrainian: boolean, queued: boolean): string {
-  if (queued) return ukrainian ? "Запит у черзі: зараз не вдалося взятися за нього одразу, але його виконають, щойно звільниться агент."
-    : "Your request is queued: I couldn't start on it right away, but it will be done as soon as an agent is free.";
-  return ukrainian ? "Зараз не вдалося взятися за цей запит. Надішліть його, будь ласка, ще раз за кілька хвилин."
-    : "I couldn't start on this request right now. Please send it again in a few minutes.";
+/** What the chat reads when a request never reached the agent. It says what
+ * happened in plain words and what happens next; the exact cause stays in
+ * custody and the journal. A failed turn breaks the chain, so the owner's
+ * next message starts a new conversation on an account that can run. */
+function continuationFailureText(diagnostic: OwnerTurnDiagnostic, ukrainian: boolean): string {
+  const cause = diagnostic.primaryFailure?.reason ?? diagnostic.message;
+  const [uk, en] = /usage limit|rate limit|quota|limit reached|exhausted/i.test(cause) ? [
+    "обліковий запис агента, який веде цю розмову, вичерпав свій ліміт використання.",
+    "the account of the agent running this conversation has used up its usage limit."]
+    : /signed out|logged out|not logged in|log in|login|unauthori[sz]ed|authenticat|credential|account/i.test(cause) ? [
+      "обліковий запис агента, який веде цю розмову, вийшов із системи або вимкнений.",
+      "the account of the agent running this conversation is signed out or turned off."]
+    : /history|transcript/i.test(cause) ? ["історія цієї розмови агента більше недоступна.", "this conversation's history is no longer available."]
+    : /different engine/i.test(cause) ? ["цю розмову перевели на інший рушій агента.", "this conversation was moved to a different agent engine."]
+    : /directory|project/i.test(cause) ? ["папка проєкту для цієї розмови недоступна.", "the project folder for this conversation is unavailable."]
+    : /host|runtime|structured delivery/i.test(cause) ? ["сесія агента не запустилася.", "the agent session did not start."]
+    : ["повідомлення не дійшло до агента.", "the message did not reach the agent."];
+  return ukrainian
+    ? `Цей запит не виконано: ${uk} Надішліть його ще раз: наступне повідомлення почне нову розмову.`
+    : `This request was not carried out: ${en} Send it again; your next message starts a new conversation.`;
 }
 
-export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic, credentials: readonly string[] = [],
-  queued = false): ExternalRelayAnswer | null {
+export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerInstruction, diagnostic: OwnerTurnDiagnostic, credentials: readonly string[] = []): ExternalRelayAnswer | null {
   const ukrainian = /[а-яіїєґ]/iu.test(owner.text);
   // Diagnostics stay in durable custody and the journal. They may contain
   // internal exception names and are never suitable as chat copy.
   const oversized = diagnostic.promptBudget?.kind === "mandatory_core_too_large";
-  const sizeExplanation = diagnostic.deliveryFailure ? continuationFailureText(ukrainian, queued) : oversized ? (ukrainian
+  const sizeExplanation = diagnostic.deliveryFailure ? continuationFailureText(diagnostic, ukrainian) : oversized ? (ukrainian
     ? "Текст вашого запиту завеликий. Скоротіть або розділіть сам запит."
     : "Your instruction text is too large. Shorten or split the instruction itself.") : ukrainian
     ? "Не вдалося завершити запит. Спробуйте ще раз."
@@ -489,7 +501,7 @@ export function ownerFailureAnswer(request: ExternalRelayRequest, owner: OwnerIn
     confirmation_pending: "Чекає підтвердження.", confirmation_expired: "Час згоди минув." }
     : { completed: "Done; context large.", unknown: "Outcome unknown.",
       confirmation_pending: "Confirm in chat.", confirmation_expired: "Confirmation expired." };
-  const compact = priorAction ? compactOutcomes[priorAction] : diagnostic.deliveryFailure ? queued ? (ukrainian ? "Запит у черзі." : "Queued.") : (ukrainian ? "Спробуйте пізніше." : "Try again later.") : oversized ? (ukrainian ? "Скоротіть запит." : "Shorten the request.") : ukrainian ? "Спробуйте ще раз." : "Please try again.";
+  const compact = priorAction ? compactOutcomes[priorAction] : diagnostic.deliveryFailure ? (ukrainian ? "Не виконано. Повторіть." : "Not done. Resend.") : oversized ? (ukrainian ? "Скоротіть запит." : "Shorten the request.") : ukrainian ? "Спробуйте ще раз." : "Please try again.";
   const text = Array.from(clean).length <= caps.plainMax ? clean : Array.from(scrubOwnerOutput(compact, credentials)).slice(0, caps.plainMax).join("");
   // A failure reply carries no answer parts the interrupted agent staged.
   const answer = checkedAnswerV2({ action: "reply", text, reply_to: owner.messageId, ...(caps.rich ? { format: "plain", buttons: [] } : {}) }, request, caps, { handoff: false, ignore: false });
@@ -580,7 +592,8 @@ export async function sendOwnerContinuation(run: OwnerSpawnedTurn, prompt: strin
   const accounts = engine === "claude" ? listClaudeAccounts() : listCodexAccounts();
   const unavailable = accounts.filter(account => account.id !== generation.accountId).map(account => account.id);
   const account = accountManager.resolveHeadlessSpawn(engine!, generation.accountId, [], target.project, target.model, unavailable);
-  if (account.kind !== "available" || account.account.accountId !== generation.accountId) return refuse("The conversation account is unavailable");
+  if (account.kind === "exhausted") return refuse("The conversation account reached its usage limit");
+  if (account.kind !== "available" || account.account.accountId !== generation.accountId) return refuse("The conversation account is signed out or unavailable");
   try { authorizeGeneration(); } catch (error) { if (error instanceof OwnerContinuationRefused) return refuse(error.message); throw error; }
   // Enqueue may admit before invoking a later guard or losing its reply.
   // From this boundary, a deadline cannot certify a pre-effect refusal.
@@ -1269,11 +1282,6 @@ type OwnerRunInput = {
   onPromptBytes?(bytes: number): void;
   onDiagnostic?(diagnostic: OwnerTurnDiagnostic): void;
   continuation?: { conversationId: string; prompt: string };
-  /** A continuation the Viewer refuses before admission (its account is out
-   * of quota or signed out, its history or engine is gone) carries out the
-   * same request in a fresh conversation instead. `accountId` answers an
-   * allowed account with headroom, or null when none can run now. */
-  freshFallback?: { prompt(): PreparedOwnerPrompt; accountId(): string | null };
 };
 export function continueOwnerAgent(input: OwnerRunInput & { conversationId: string; prompt: string }): EphemeralAgentRun {
   return runOwnerAgent({ ...input, continuation: { conversationId: input.conversationId, prompt: input.prompt } });
@@ -1293,8 +1301,6 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
   let standaloneDirectory: Promise<string> | undefined;
   let firstMessagePending = true;
   let continuationPrompt: string | null = null;
-  // False once a refused continuation switched this turn to a fresh launch.
-  let continuing = !!input.continuation;
   let diagnostic: OwnerTurnDiagnostic | undefined;
   let pendingContinuationFailure: OwnerTurnDiagnostic | undefined;
   let failureCustody: ReturnType<typeof ownerFailureCustody> | undefined;
@@ -1344,7 +1350,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
       changeRun(input.request.request_id, r => {
         if (custody && (r.leaseId !== custody.leaseId || r.ownerTurn?.clientAttemptId !== turn.clientAttemptId
           || r.ownerTurn?.continuation?.operationId !== turn.continuation?.operationId
-          || continuing && r.conversationId !== turn.conversationId)) {
+          || input.continuation && r.conversationId !== turn.conversationId)) {
           custodyLost = true;
           return r;
         }
@@ -1407,7 +1413,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
   const cancel = (status: typeof cancelStatus) => {
     if (settled && !stopped) return;
     if (!stopped) cancelStatus = status;
-    stopped ??= continuing || admitted && !firstMessagePending ? "interrupt" : "kill";
+    stopped ??= input.continuation || admitted && !firstMessagePending ? "interrupt" : "kill";
     persistStop(); wake.abort();
     void applyStop();
   };
@@ -1426,7 +1432,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
     }
   };
   const retryContinuation = async (reason: string): Promise<boolean> => {
-    if (!continuing || !custody?.ownerTurn || !turn.continuation || !continuationPrompt
+    if (!input.continuation || !custody?.ownerTurn || !turn.continuation || !continuationPrompt
       || turn.continuation.retryOfOperationId || !ports.continue || !ports.noExecution) return false;
     const previous = turn.continuation.operationId;
     if (!await bounded(ports.noExecution({ ...custody, ownerTurn: { ...custody.ownerTurn, admissionComplete: admitted,
@@ -1493,68 +1499,6 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
     }
     return true;
   };
-  const launchFresh = async (prompt: string, accountId: string | null): Promise<ReportSpawnResult> => {
-    const cwd = input.handoffOnly ? input.contextDirectory ?? os.tmpdir() : input.target.engine === "codex-cloud" ? cloudOwnerDirectory(input.target.project)
-      : (input.target.project ? projectDirectoryCandidates(input.target.project, 1)[0] : null) ?? os.homedir();
-    const authorizeLaunch = () => { authorize(); if (!input.handoffOnly && input.target.engine === "codex-cloud") cloudOwnerDirectory(input.target.project, cwd); };
-    const titlePrefix = "Relay · ";
-    let title = titlePrefix + input.target.name;
-    if (input.owner.entry?.tier === "requester") {
-      // Leave room for both names within the durable spawn title limit.
-      const label = input.owner.entry.label.slice(0, 80).trim();
-      const remaining = 120 - titlePrefix.length - " · ".length - label.length;
-      title = titlePrefix + input.target.name.slice(0, remaining).trimEnd() + " · " + label;
-    }
-    return ports.launch({
-      engine: localTarget.engine, model: input.target.model, effort: input.target.effort,
-      cwd, prompt,
-      title,
-      clientAttemptId: turn.clientAttemptId, accountId,
-      mcpServers: ["viewer"], plugins: [], notifyLauncher: false,
-      ...(input.handoffOnly && input.request.delivery === "guest" ? { ownerRelayHandoffOnly: true } : {}),
-    }, authorizeLaunch);
-  };
-  /** A refused continuation proved no admission on the old conversation.
-   * Carry out the same request in a fresh conversation on an account that can
-   * run now; custody becomes an ordinary launch before anything is sent. */
-  const switchToFreshConversation = async (reason: string): Promise<ReportSpawnResult | null> => {
-    if (!input.freshFallback || stopped || settled) return null;
-    let delivered: string, accountId: string | null;
-    try {
-      accountId = input.freshFallback.accountId();
-      if (!accountId) return null;
-      const prepared = input.freshFallback.prompt();
-      const directory = prepared.context === undefined ? null : input.contextDirectory ?? custody?.runDir
-        ?? await (standaloneDirectory = createOwnerRunDirectory());
-      delivered = prepared.context === undefined ? prepared.prompt : await ownerPromptWithContext(prepared, directory!);
-      if (Buffer.byteLength(delivered) > MAX_STRUCTURED_TEXT_BYTES) return null;
-      assertStructuredTextEnvelope(delivered);
-      authorize();
-    } catch { return null; }
-    const previous = turn.continuation?.operationId;
-    if (custody) {
-      let found = false;
-      await changeRunAsync(input.request.request_id, current => {
-        if (current.leaseId !== custody!.leaseId || current.ownerTurn?.clientAttemptId !== turn.clientAttemptId
-          || current.ownerTurn.continuation?.operationId !== previous || current.ownerTurn.cancel) return current;
-        found = true;
-        const { continuation: _continuation, ...ownerTurn } = current.ownerTurn;
-        const { conversationId: _conversationId, ...rest } = current;
-        return { ...rest, ownerTurn };
-      }, ownerRelayStoreDeadline());
-      if (!found) return null;
-      const { continuation: _continuation, ...ownerTurn } = custody.ownerTurn!;
-      const { conversationId: _conversationId, ...rest } = custody;
-      custody = { ...rest, ownerTurn };
-    }
-    console.info("Owner relay continuation refused; starting a fresh conversation", JSON.stringify({ requestId: input.request.request_id,
-      reason: ownerTurnDiagnostic("launch", reason, input.credentials).message }));
-    turn.conversationId = undefined;
-    turn.continuation = undefined;
-    continuing = false;
-    continuationPrompt = null;
-    return launchFresh(delivered, accountId);
-  };
   const timer = setTimeout(() => { diagnose("hard-cap", "Owner turn exceeded its execution time limit", { executionLimitMs: input.hardCapMs }); cancel("timeout"); }, input.hardCapMs); timer.unref();
   const firstMessageDeadline = input.admissionDeadlineAt ?? (deadline.declineAt <= started ? deadline.at : deadline.declineAt);
   const admissionTimer = setTimeout(() => {
@@ -1564,7 +1508,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
       deadlineSource: deadline.source, deadlineFallback: deadline.fallback,
       rawDeadlineAt: typeof input.rawDeadlineAt === "string" ? ownerTurnDiagnostic("admission-deadline", input.rawDeadlineAt, input.credentials).message : null,
     });
-    stopped = continuing ? "interrupt" : "kill"; cancelStatus = "failed";
+    stopped = input.continuation ? "interrupt" : "kill"; cancelStatus = "failed";
     persistStop(); wake.abort();
     void applyStop();
   }, Math.max(0, firstMessageDeadline - Date.now()));
@@ -1602,38 +1546,32 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
         const sent = await withViewerOperation("relay.owner-continuation.send", () => ports.continue?.(turn, continuationPrompt!, localTarget, authorizeContinuation, input.target.engine === "codex-cloud"));
         if (!sent || !sent.ok) {
           if ((!sent || sent.admission === "refused") && !stopped) {
-            const reason = sent?.error ?? "Structured delivery is unavailable";
-            const fresh = await switchToFreshConversation(reason);
-            if (!fresh) {
-              diagnose("launch", reason, { deliveryFailure: true });
-              finish("failed");
-              return;
-            }
-            launched = fresh;
-          } else {
-            const terminal = sent?.receipt && sent.operationId === turn.continuation!.operationId
-              ? journalVerdict(sent.receipt.status, sent.receipt.reason, sent.receipt.primaryFailure) : null;
-            if (terminal?.state === "failed" && (sent!.receipt!.status === "failed" || sent!.receipt!.status === "rejected")) {
-              // A synchronous terminal journal answer is already durable evidence
-              // for this reservation. Carry its primary cause into the shared
-              // recovery/diagnostic path before considering stop control.
-              const reason = sent!.receipt!.reason ?? terminal.reason ?? sent!.error ?? "Owner continuation delivery failed";
-              pendingContinuationFailure ??= { ...ownerTurnDiagnostic("observation", reason, input.credentials,
-                terminal.primaryFailure), deliveryFailure: true };
-              admitted = true;
-              try { if (await retryContinuation(reason)) {
-                launched = { status: 202, body: { conversationId: turn.conversationId!, initialMessage: "queued" } };
-              } else {
-                diagnose("observation", reason);
-                cancel("failed"); await applyStop(); return;
-              } } catch {
-                diagnose("observation", reason);
-                cancel("failed"); await applyStop(); return;
-              }
+            diagnose("launch", sent?.error ?? "Structured delivery is unavailable", { deliveryFailure: true });
+            finish("failed");
+            return;
+          }
+          const terminal = sent?.receipt && sent.operationId === turn.continuation!.operationId
+            ? journalVerdict(sent.receipt.status, sent.receipt.reason, sent.receipt.primaryFailure) : null;
+          if (terminal?.state === "failed" && (sent!.receipt!.status === "failed" || sent!.receipt!.status === "rejected")) {
+            // A synchronous terminal journal answer is already durable evidence
+            // for this reservation. Carry its primary cause into the shared
+            // recovery/diagnostic path before considering stop control.
+            const reason = sent!.receipt!.reason ?? terminal.reason ?? sent!.error ?? "Owner continuation delivery failed";
+            pendingContinuationFailure ??= { ...ownerTurnDiagnostic("observation", reason, input.credentials,
+              terminal.primaryFailure), deliveryFailure: true };
+            admitted = true;
+            try { if (await retryContinuation(reason)) {
+              launched = { status: 202, body: { conversationId: turn.conversationId!, initialMessage: "queued" } };
             } else {
-              diagnose("launch", sent?.error ?? "Owner continuation response unavailable", sent ? { status: sent.status } : {});
+              diagnose("observation", reason);
+              cancel("failed"); await applyStop(); return;
+            } } catch {
+              diagnose("observation", reason);
               cancel("failed"); await applyStop(); return;
             }
+          } else {
+            diagnose("launch", sent?.error ?? "Owner continuation response unavailable", sent ? { status: sent.status } : {});
+            cancel("failed"); await applyStop(); return;
           }
         } else {
           if (sent.operationId !== turn.continuation!.operationId) throw new Error("owner continuation operation binding changed");
@@ -1641,7 +1579,25 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
           launched = { status: 202, body: { conversationId: turn.conversationId, initialMessage: sent.outcome === "delivered" ? "delivered" : "queued" } };
         }
       } else {
-        launched = await launchFresh(initialPrompt!, input.accountId);
+        const cwd = input.handoffOnly ? input.contextDirectory ?? os.tmpdir() : input.target.engine === "codex-cloud" ? cloudOwnerDirectory(input.target.project)
+          : (input.target.project ? projectDirectoryCandidates(input.target.project, 1)[0] : null) ?? os.homedir();
+        const authorizeLaunch = () => { authorize(); if (!input.handoffOnly && input.target.engine === "codex-cloud") cloudOwnerDirectory(input.target.project, cwd); };
+        const titlePrefix = "Relay · ";
+        let title = titlePrefix + input.target.name;
+        if (input.owner.entry?.tier === "requester") {
+          // Leave room for both names within the durable spawn title limit.
+          const label = input.owner.entry.label.slice(0, 80).trim();
+          const remaining = 120 - titlePrefix.length - " · ".length - label.length;
+          title = titlePrefix + input.target.name.slice(0, remaining).trimEnd() + " · " + label;
+        }
+        launched = await ports.launch({
+          engine: localTarget.engine, model: input.target.model, effort: input.target.effort,
+          cwd, prompt: initialPrompt!,
+          title,
+          clientAttemptId: turn.clientAttemptId, accountId: input.accountId,
+          mcpServers: ["viewer"], plugins: [], notifyLauncher: false,
+          ...(input.handoffOnly && input.request.delivery === "guest" ? { ownerRelayHandoffOnly: true } : {}),
+        }, authorizeLaunch);
       }
       admitted = true;
       const id = launched.body.conversationId;
@@ -1658,7 +1614,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
       }
       if (hasConversation) {
         if (custody) custody = { ...custody, conversationId: id };
-        const initialPrompt = !continuing && typeof launched.body.launchId === "string"
+        const initialPrompt = !input.continuation && typeof launched.body.launchId === "string"
           ? { operationId: `spawn_message_${launched.body.launchId}`, initialMessage: String(launched.body.initialMessage ?? "pending") }
           : undefined;
         await input.onConversation(id, initialPrompt); // attribution persists even after a pending cutoff
@@ -1668,7 +1624,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
       try { authorize(); } catch { cancel("cancelled"); }
       if (stopped) { await applyStop(); return; }
       if (launched.status < 200 || launched.status >= 300 || !turn.conversationId) {
-        stopped = continuing ? "interrupt" : "kill"; cancelStatus = "failed"; persistStop(); await applyStop(); return;
+        stopped = input.continuation ? "interrupt" : "kill"; cancelStatus = "failed"; persistStop(); await applyStop(); return;
       }
       while (!settled && !stopped) {
         const guestSeatHandoff = input.handoffOnly === true && input.request.delivery === "guest";
@@ -1682,7 +1638,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
         authorize();
         if (observed.state === "failed" || observed.turnError) {
           const reason = observed.turnError || (observed.failure ? `${observed.failure.kind}: ${observed.failure.detail}` : "Owner turn observation failed without further details");
-          if (continuing) pendingContinuationFailure ??= { ...ownerTurnDiagnostic("observation", reason, input.credentials, observed.primaryFailure),
+          if (input.continuation) pendingContinuationFailure ??= { ...ownerTurnDiagnostic("observation", reason, input.credentials, observed.primaryFailure),
             ...(observed.deliveryFailure ? { deliveryFailure: true as const } : {}) };
           try { if (await retryContinuation(reason)) continue; }
           catch { /* Preserve the primary send failure when proof, deadline or retry fails. */ }
@@ -1726,7 +1682,7 @@ export function runOwnerAgent(input: OwnerRunInput): EphemeralAgentRun {
         ...ownerTurnDiagnostic("observation", turn.continuation.failureReason, input.credentials, turn.continuation.primaryFailure), deliveryFailure: true };
       diagnose("exception", error);
       if (!launchAttempted) {
-        admitted = true; cancelStatus = "failed"; stopped = continuing ? "interrupt" : "kill";
+        admitted = true; cancelStatus = "failed"; stopped = input.continuation ? "interrupt" : "kill";
         cancel("failed"); await applyStop(); return;
       }
       admitted = true;

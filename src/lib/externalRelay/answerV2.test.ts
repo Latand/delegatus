@@ -89,7 +89,7 @@ test("ignore strips parts; a media-only reply keeps its local references for sta
   expect(checkedAnswerV2(reply("", "plain", { attachments: [{path:"exec-1.png",kind:"photo",caption:"x"}] }), request, caps)).not.toBeNull();
 });
 
-test("a plain reply carrying Markdown is sent formatted, or as readable text when the rich subset refuses it", () => {
+test("a plain reply carrying Markdown is sent formatted so its links stay clickable", () => {
   const linked = "GLM hosting: [hetzner](https://www.hetzner.com/cloud) and [ovh](https://www.ovh.com/) are cheapest.";
   const drops: import("./answerV2").AnswerDrop[] = [];
   expect(checkedAnswerV2(reply(linked, "plain"), request, caps, undefined, drops)).toMatchObject({ format: "rich_markdown", text: linked });
@@ -98,16 +98,8 @@ test("a plain reply carrying Markdown is sent formatted, or as readable text whe
   // Text without Markdown keeps the plain choice, including bare links and list markers.
   for (const text of ["see https://example.com/a for details", "- one\n- two", "5 * 3 * 2 = 30", "snake_case_name"])
     expect(checkedAnswerV2(reply(text, "plain"), request, caps)).toMatchObject({ format: "plain", text });
-  // An http link is outside the rich subset: the label keeps its address in parentheses.
+  // The receiving service admits only public https links in rich text. Outside that
+  // subset the reply degrades as a refused rich reply always has, never as raw syntax.
   expect(checkedAnswerV2(reply("Read [the notes](http://example.com/notes) first", "plain"), request, caps))
-    .toMatchObject({ format: "plain", text: "Read the notes (http://example.com/notes) first" });
-  // A rich refusal of a rich_markdown reply flattens its links the same way.
-  const refused: import("./answerV2").AnswerDrop[] = [];
-  expect(checkedAnswerV2(reply("<b>x</b> [docs](https://example.com/docs)"), request, caps, undefined, refused))
-    .toMatchObject({ format: "plain", text: "<b>x</b> docs (https://example.com/docs)" });
-  expect(refused).toHaveLength(1);
-  // Without rich negotiation the legacy plain channel renders links readably too.
-  const legacy = requestSchema.parse(sampleRequest);
-  expect(checkedAnswerV2({ action: "reply", text: "[a](https://e.co/x)", reply_to: null }, legacy, answerCapabilities(legacy, "codex"),
-    { handoff: true, ignore: true, renderLegacyPlain: true })).toMatchObject({ text: "a (https://e.co/x)" });
+    .toMatchObject({ format: "plain", text: "Read the notes http://example.com/notes first" });
 });

@@ -55,7 +55,7 @@ import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
 import { hasRequesterRelayCustody, liveOwnerRelayProject, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayLinkedInstallAuthority, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
-import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
+import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, seatMessageReplyRequest, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { ROTATION_NOTE } from "@/app/api/orchestrator/seat/status/incumbent";
 import { autoRotationFailureAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
 import { readBridgeReportLog } from "@/lib/bridge/store";
@@ -6461,9 +6461,12 @@ async function sendMessageToOrchestrator(
     const link = resolveRemoteSeatMachine(machine, project, dependencies, !!bound?.target.identity?.startsWith("machine:"));
     if (link) {
       try {
-        const message = bound?.sendPayload ? splitRelayMessageText(bound.sendPayload.text)?.body ?? bound.sendPayload.text
-          : requiredMessageText(args);
         const clientMessageId = bound?.downstreamKey ?? orchestratorSendDownstreamKey(key);
+        const words = bound?.sendPayload ? splitRelayMessageText(bound.sendPayload.text)?.body ?? bound.sendPayload.text
+          : requiredMessageText(args);
+        // An owner relay asks for an answer it can read back and post in its chat.
+        const message = ownerRelayLinkSender(project, dependencies)
+          ? words + seatMessageReplyRequest(link.install, clientMessageId, project) : words;
         const response = await dispatchControl(control)("/api/orchestrator/message", {
           project, machine: link.install, text: message,
           ...(bound?.target.identity?.startsWith("machine:") ? { boundMachineInstall: link.install } : {}),
@@ -8967,13 +8970,19 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   };
 }
 
+/** The owner's own relayed request reaches a linked machine as the owner's session would. */
+function ownerRelayLinkSender(project: string, dependencies: ViewerMcpDomainDependencies): boolean {
+  const caller = attributionOf(dependencies);
+  const seat = (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()))
+    .find(seat => seat.conversationId === caller.conversationId && seat.project && canonicalOrchestratorProject(seat.project) === project);
+  return !seat && caller.kind === "agent" && !caller.via && !!caller.conversationId && ownerRelayLinkedInstallAuthority(caller.conversationId);
+}
+
 function resolveRemoteSeatMachine(machine: string, project: string, dependencies: ViewerMcpDomainDependencies, exactInstallOnly = false) {
   const caller = attributionOf(dependencies);
   const seat = (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()))
     .find(seat => seat.conversationId === caller.conversationId && seat.project && canonicalOrchestratorProject(seat.project) === project);
-  // The owner's own relayed request reaches a linked machine as the owner's session would.
-  const ownerRelay = !seat && caller.kind === "agent" && !caller.via && !!caller.conversationId
-    && ownerRelayLinkedInstallAuthority(caller.conversationId);
+  const ownerRelay = ownerRelayLinkSender(project, dependencies);
   if (!ownerRelay && (!seat || caller.via || hasRequesterRelayCustody(seat.conversationId)))
     throw new McpToolRefusal("only this project's designated seat or the owner's relay may relay over a link", { code: "orchestrator_relay_refused", retryable: false });
   try { return resolveSeatMessageMachine(machine, project, { exactInstallOnly }); }

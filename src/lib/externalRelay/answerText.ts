@@ -12,7 +12,7 @@ export function relayPlainText(source: string, scrub?: (text: string) => string)
     strong: format,
     emphasis: format,
     strikethrough: format,
-    link: (label, { href }) => format(/^https?:\/\//i.test(href) && label !== href ? `${label} (${href})` : label),
+    link: (label, { href }) => format(/^https?:\/\//i.test(href) && label !== href ? `${label} ${href}` : label),
     image: format,
     list: (children, { depth }) => depth ? "\n" + children : children + "\n",
     listItem: (children, { depth, ordered, start, index, checked }) => {

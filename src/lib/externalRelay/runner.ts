@@ -1,6 +1,5 @@
 import { requesterCodeMatch, redactRequesterCodes } from "./requesterEnrolment";
 import { answerDmTask, dmTaskTrigger } from "./dmTask";
-import { queueOwnerRequestWithSeat, type OwnerSeatQueue } from "./ownerSeatQueue";
 import { safeRelayHttpReason } from "./httpDiagnostics";
 import { checkProviderOpens } from "./providerOpens";
 import { deliverOwnerLateAnswer } from "./ownerLateDelivery";
@@ -238,7 +237,7 @@ const failed = (lease_id: string, reason: string): ExternalRelayCompletion => ({
 export { completeRelayRequest } from "./relayCompletion";
 const OWNER_INTENT_TIMEOUT_MS = 15_000;
 type RelayRuntime = HeadlessReviewRuntime & ToolLoopRuntime & {
-  timeoutMs?: number; ownerPorts?: OwnerRunPorts; ownerSeatQueue?: OwnerSeatQueue; cloudTransport?: CloudTransport; ownerIntentCommand?: string;
+  timeoutMs?: number; ownerPorts?: OwnerRunPorts; cloudTransport?: CloudTransport; ownerIntentCommand?: string;
   onUnknownFeature?: () => Promise<unknown>; onLeaseReady?: () => void; leaseWorker?: boolean; ownerRecovery?: RunRecord;
 };
 export async function runClaimedRequest(
@@ -646,15 +645,6 @@ export async function runClaimedRequest(
   const configuredTarget = relay.targets.find((item) => item.id === request.target_id);
   let cloud = configuredTarget?.engine === "codex-cloud";
   const target = configuredTarget ? { ...configuredTarget, engine: configuredTarget.engine === "codex-cloud" ? "codex" as const : configuredTarget.engine } : undefined;
-  // A delivery failure of an owner's own request goes to the target
-  // project's seat, so the chat can say truthfully that it is queued.
-  const queueOwnerFailure = async (instruction: OwnerInstruction, cause: OwnerTurnDiagnostic): Promise<boolean> => {
-    if (!request || instruction.entry?.tier !== "owner" || !cause.deliveryFailure || request.delivery === "guest") return false;
-    try {
-      return await (runtime?.ownerSeatQueue ?? queueOwnerRequestWithSeat)({ requestId, project: target?.project ?? null,
-        request: { text: instruction.text, requestText: instruction.requestText } });
-    } catch { return false; }
-  };
   activeTarget = target ?? null;
   if (!target || !target.engine || !target.model)
     return finish(declined(leaseId, "not_configured"));
@@ -1391,23 +1381,7 @@ export async function runClaimedRequest(
             admissionDeadlineAt: requesterTier ? Math.min(executionDeadline, deadline.declineAt) : executionDeadline, accountId: conversation?.conversationId ? null : selectedAccount().accountId,
             hardCapMs: Math.min(cloud || requesterTier ? Math.max(0, executionDeadline - Date.now()) : target.hardCapMinutes * 60_000,
               runtime?.timeoutMs ?? Infinity), ports: runtime?.ownerPorts,
-            ...(conversation?.conversationId ? { freshFallback: {
-              // The refused chain cannot run; the fresh prompt carries the same
-              // chat context and becomes the chain's cursor once launched.
-              ["prompt"]: () => {
-                const fresh = prepareOwnerPrompt(request, owner!, ownerTarget.hardCapMinutes, cloudFailed
-                  ? { mediaMessageIds, handoffOnly, mandatory: [inbound?.prompt, ownerFileInstructions].filter(Boolean).join("\n") }
-                  : ownerAdditions);
-                preparedOwner = fresh; turn = fresh;
-                return fresh;
-              },
-              accountId: () => {
-                const fallback = accountManager.resolveHeadlessSpawn(target.engine!, null, [], target.project, target.model);
-                return fallback.kind === "available" ? fallback.account.accountId : null;
-              },
-            } } : {}),
             onConversation: async (conversationId, initialPrompt) => {
-              if (localOwnerConversationId && localOwnerConversationId !== conversationId) ownerTools?.unbindConversation(localOwnerConversationId);
               localOwnerConversationId = conversationId;
               await changeRunAsync(requestId, current => ({ ...current, conversationId }), ownerRelayStoreDeadline());
               if (conversation) {
@@ -1647,7 +1621,6 @@ export async function runClaimedRequest(
     failureReply = !!owner && !!diagnostic && result?.status !== "cancelled";
     if (failureReply) stagedAttachments = [];
     failureNotice = !completion && failureReply && !!allowOwnerReply?.();
-    const queued = owner && diagnostic && failureNotice && !completion ? await queueOwnerFailure(owner, diagnostic) : false;
     const body: ExternalRelayCompletion = completion?.action === "handoff"
       ? declined(leaseId, "handoff", null, HANDOFF_DETAIL)
       : completion
@@ -1658,7 +1631,7 @@ export async function runClaimedRequest(
           duration_ms: Date.now() - started,
         }
       : owner && diagnostic && failureNotice
-      ? { lease_id: leaseId, outcome: "answered", answer: ownerFailureAnswer(request, owner, diagnostic, ownerCredentials, queued)!, duration_ms: Date.now() - started }
+      ? { lease_id: leaseId, outcome: "answered", answer: ownerFailureAnswer(request, owner, diagnostic, ownerCredentials)!, duration_ms: Date.now() - started }
       : failed(
           leaseId,
           result?.status === "violation"
@@ -1729,9 +1702,8 @@ export async function runClaimedRequest(
       stagedAttachments = [];
       if (allowOwnerReply?.()) {
         failureNotice = true;
-        const queued = await queueOwnerFailure(owner, diagnostic!);
         return await finish({ lease_id: leaseId, outcome: "answered",
-          answer: ownerFailureAnswer(request, owner, diagnostic!, ownerCredentials, queued)!, duration_ms: Date.now() - deadline.receivedAt });
+          answer: ownerFailureAnswer(request, owner, diagnostic!, ownerCredentials)!, duration_ms: Date.now() - deadline.receivedAt });
       }
     }
     return await finish(failed(leaseId, "agent_error"));

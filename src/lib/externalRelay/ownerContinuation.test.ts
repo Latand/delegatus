@@ -211,84 +211,58 @@ test(`production continuation retry rechecks custody at ${fence} after an await`
 });
 
 
-test("a delivery failure answer is one plain sentence that names no internal cause in either language", () => {
+test("a delivery failure answer says in plain words what happened and what happens next, in both languages", () => {
   const request = requestSchema.parse({ ...contextRequest, answer: { ...contextRequest.answer, max_chars: 4000 } });
-  for (const message of ["fixture internal admission refusal", "The conversation account is unavailable", "Conversation history is unavailable",
-    "The conversation uses a different engine", "Structured delivery is unavailable"]) {
+  const cases = [
+    ["The conversation account reached its usage limit", "the account of the agent running this conversation has used up its usage limit.",
+      "обліковий запис агента, який веде цю розмову, вичерпав свій ліміт використання."],
+    ["launch-failed: primary rejected: Claude usage limit reached", "the account of the agent running this conversation has used up its usage limit.",
+      "обліковий запис агента, який веде цю розмову, вичерпав свій ліміт використання."],
+    ["The conversation account is signed out or unavailable", "the account of the agent running this conversation is signed out or turned off.",
+      "обліковий запис агента, який веде цю розмову, вийшов із системи або вимкнений."],
+    ["Conversation history is unavailable", "this conversation's history is no longer available.", "історія цієї розмови агента більше недоступна."],
+    ["The conversation uses a different engine", "this conversation was moved to a different agent engine.", "цю розмову перевели на інший рушій агента."],
+    ["Structured delivery is unavailable", "the agent session did not start.", "сесія агента не запустилася."],
+    ["fixture internal admission refusal", "the message did not reach the agent.", "повідомлення не дійшло до агента."],
+  ] as const;
+  for (const [message, en, uk] of cases) {
     const diagnostic = { source: "launch" as const, message, deliveryFailure: true as const };
-    for (const [text, queued, expected] of [
-      ["Inspect fixture", false, "I couldn't start on this request right now. Please send it again in a few minutes."],
-      ["Inspect fixture", true, "Your request is queued: I couldn't start on it right away, but it will be done as soon as an agent is free."],
-      ["Перевір фікстуру", false, "Зараз не вдалося взятися за цей запит. Надішліть його, будь ласка, ще раз за кілька хвилин."],
-      ["Перевір фікстуру", true, "Запит у черзі: зараз не вдалося взятися за нього одразу, але його виконають, щойно звільниться агент."],
-    ] as const) {
-      const reply = ownerFailureAnswer(request, { messageId: contextRequest.input.respond_to!, text, requestText: null }, diagnostic, [], queued);
-      expect(reply).toMatchObject({ action: "reply", text: expected });
-    }
+    const answer = (text: string) => ownerFailureAnswer(request, { messageId: contextRequest.input.respond_to!, text, requestText: null }, diagnostic);
+    expect(answer("Inspect fixture")).toMatchObject({ action: "reply",
+      text: `This request was not carried out: ${en} Send it again; your next message starts a new conversation.` });
+    expect(answer("Перевір фікстуру")).toMatchObject({ action: "reply",
+      text: `Цей запит не виконано: ${uk} Надішліть його ще раз: наступне повідомлення почне нову розмову.` });
   }
+  // A primary cause recorded by the delivery journal names the reason, not the wrapper.
+  const wrapped = { source: "observation" as const, message: "accepted for delivery but never executed", deliveryFailure: true as const,
+    primaryFailure: { status: "rejected" as const, reason: "account is not logged in" } };
+  expect(ownerFailureAnswer(request, { messageId: contextRequest.input.respond_to!, text: "Inspect fixture", requestText: null }, wrapped)?.text)
+    .toContain("is signed out or turned off");
 });
 
-function freshFallbackFixture(options: { account: string | null; replaceLease?: boolean }) {
+for (const selection of ["exhausted", "unavailable", "other account"] as const)
+test(`a pinned conversation account that cannot run is refused before admission with its reason (${selection})`, async () => {
   const f = fixture();
-  const launches: Array<Record<string, unknown>> = [];
-  const conversations: Array<[string, unknown]> = [];
-  let prompts = 0;
-  f.ports.continue = async () => ({ ok: false, structured: true, admission: "refused", status: 409, outcome: "failed",
-    error: "The conversation account is unavailable" });
-  f.ports.launch = async body => {
-    launches.push(body);
-    return { status: 202, body: { conversationId: "conversation_fresh-fixture", initialMessage: "delivered", launchId: "fresh-launch" } };
-  };
-  f.ports.observe = async (turn): Promise<import("./ownerRun").OwnerTurnObservation> => turn.conversationId === "conversation_fresh-fixture" && !turn.continuation
-    ? { state: "ended", conversationId: turn.conversationId, firstMessagePending: false, finalText: relayReply("Fresh done") }
-    : { state: "failed" as const, conversationId: turn.conversationId ?? undefined, turnError: "fixture observed the refused conversation" };
-  const run = runOwnerAgent({ request: f.request, owner: { messageId: f.request.input.respond_to!, text: "Inspect fixture", requestText: null },
-    accountId: null, target: { ...newTargetSettings({ target_id: "target_1", name: "Fixture", answered_by: "install", fallback: "none" }), engine: "claude" },
-    hardCapMs: 5000, ports: f.ports,
-    deadline: { at: epoch + 60_000, declineAt: epoch + 50_000, receivedAt: epoch, source: "deadline_at", fallback: null },
-    continuation: { conversationId: f.conversationId, prompt: "Inspect fixture" }, preparedPrompt: { prompt: "Inspect fixture", seen: [], digest: "fixture" },
-    freshFallback: {
-      ["prompt"]: () => { prompts++; return { ["prompt"]: "Fresh prompt with the whole chat", seen: ["m_1"], digest: "fresh" }; },
-      accountId: () => {
-        if (options.replaceLease) changeRun(f.record.requestId, row => ({ ...row, leaseId: "replacement-lease" }));
-        return options.account;
-      },
-    },
-    onConversation: (id, prompt) => { conversations.push([id, prompt]); } });
-  return { f, run, launches, conversations, prompts: () => prompts };
-}
-
-test("a continuation refused for its account carries out the request in a fresh conversation on an allowed account", async () => {
-  const { f, run, launches, conversations, prompts } = freshFallbackFixture({ account: "account-with-headroom" });
-  const result = await run.done;
-  expect(result.status).toBe("done");
-  expect(result.answer).toMatchObject({ action: "reply", text: "Fresh done" });
-  expect(result.diagnostic).toBeUndefined();
-  expect(prompts()).toBe(1);
-  expect(launches).toHaveLength(1);
-  expect(launches[0]).toMatchObject({ engine: "claude", prompt: "Fresh prompt with the whole chat", accountId: "account-with-headroom",
-    clientAttemptId: f.operationId, mcpServers: ["viewer"] });
-  // The refused conversation was announced first; the fresh one carries its first-prompt cursor.
-  expect(conversations).toEqual([[f.conversationId, undefined],
-    ["conversation_fresh-fixture", { operationId: "spawn_message_fresh-launch", initialMessage: "delivered" }]]);
-  // Custody is an ordinary launch now: no continuation remains to recover or stop.
-  expect(f.saved().ownerTurn?.continuation).toBeUndefined();
-  // The caller's onConversation records the fresh id, as for any launch; the refused one is released here.
-  expect(f.saved().conversationId).toBeUndefined();
-  expect(f.counts()).toMatchObject({ stops: 0 });
-});
-
-for (const variant of ["no account", "custody replaced"] as const)
-test(`a refused continuation with ${variant} launches nothing and fails as a delivery failure`, async () => {
-  const { f, run, launches } = freshFallbackFixture(variant === "no account" ? { account: null } : { account: "account-with-headroom", replaceLease: true });
-  const result = await run.done;
-  expect(result.status).toBe("failed");
-  expect(result.diagnostic).toMatchObject({ source: "launch", deliveryFailure: true, message: expect.stringContaining("account is unavailable") });
-  expect(launches).toHaveLength(0);
-  expect(f.counts()).toMatchObject({ stops: 0 });
-  if (variant === "custody replaced") expect(f.saved()).toMatchObject({ leaseId: "replacement-lease", conversationId: f.conversationId,
-    ownerTurn: { continuation: { operationId: f.operationId } } });
-  else expect(f.saved().ownerTurn?.continuation).toMatchObject({ operationId: f.operationId });
+  const { sendOwnerContinuation } = await import("./ownerRun");
+  const registryModule = await import("@/lib/agent/registry");
+  const { accountManager } = await import("@/lib/accounts/manager");
+  const transcript = path.join(f.root, "session.jsonl");
+  fs.writeFileSync(transcript, "fixture");
+  const conversation = { id: f.conversationId, engine: "claude", generations: [{ id: "fixture-session", path: transcript, accountId: "pinned-account" }] };
+  const prepare = spyOn(registryModule, "prepareAgentRegistry").mockImplementation(async () => f.registry);
+  const lookup = spyOn(f.registry, "conversation").mockReturnValue(conversation as never);
+  const chosen = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue((selection === "exhausted" ? { kind: "exhausted", resetsAt: null }
+    : selection === "unavailable" ? { kind: "unavailable" } : { kind: "available", account: { accountId: "another-account" } }) as never);
+  const enqueue = await import("@/lib/runtime/structuredMessageDelivery");
+  let enqueues = 0;
+  const dispatch = spyOn(enqueue, "enqueueStructuredMessage").mockImplementation(async () => { enqueues++; throw new Error("refusal precedes admission"); });
+  cleanups.push(() => { prepare.mockRestore(); lookup.mockRestore(); chosen.mockRestore(); dispatch.mockRestore(); });
+  const result = await sendOwnerContinuation({ clientAttemptId: f.operationId, conversationId: f.conversationId, claimedAt: f.record.startedAt,
+    continuation: { operationId: f.operationId } }, "Fixture instruction",
+    { ...newTargetSettings({ target_id: "target_1", name: "Fixture", answered_by: "install", fallback: "none" }), engine: "claude" }, () => {});
+  expect(result).toMatchObject({ ok: false, admission: "refused", error: selection === "exhausted"
+    ? "The conversation account reached its usage limit" : "The conversation account is signed out or unavailable" });
+  expect(enqueues).toBe(0);
 });
 
 test("deadline expiry during retry registry preparation retains the proven no-execution retry without stopping the idle host", async () => {
@@ -390,7 +364,7 @@ test("orphan recovery in a fresh process spends the persisted continuation retry
   expect(code, error).toBe(0);
   const result = JSON.parse(output.trim().split("\n").at(-1)!);
   expect(result).toMatchObject({ starts: 0, stops: 0, diagnostic: { deliveryFailure: true, message: expect.stringContaining(f.primary), primaryFailure: { status: "rejected", reason: f.primary } },
-    lateAnswer: { body: { outcome: "answered", answer: { text: "Try again later." } } } });
+    lateAnswer: { body: { outcome: "answered", answer: { text: "Not done. Resend." } } } });
 }, 20_000);
 
 

@@ -1043,7 +1043,7 @@ test(`a linked machine's seat receives the owner's relayed request with the owne
   const { linkedContext } = await import("@/lib/links/linked");
   const outbox = seatMessagesPart(linkedContext().links.find(link => link.install === linked.install) ?? null).out ?? [];
   if (caller === "owner") {
-    expect(result).toMatchObject({ ok: true, operationId: expect.stringMatching(/^seatmsg_/), machine: "Home PC" });
+    expect(result).toMatchObject({ ok: true, operationId: `seatmsg_${outbox[0]?.id}`, machine: "Home PC" });
     expect(routed).toEqual(["/api/orchestrator/message"]);
     expect(outbox).toHaveLength(1);
     // The linked seat reads the quoted owner request and the relay's own words.
@@ -1051,6 +1051,21 @@ test(`a linked machine's seat receives the owner's relayed request with the owne
     expect(outbox[0]!.t).toContain(ownerWords);
     expect(outbox[0]!.t).toContain("Look through Downloads/Telegram Desktop there.");
     expect(outbox[0]!.t).toContain("carries operator authority");
+    // The request asks the linked seat to answer with its reply token.
+    const token = /begin it with "Relay reply ([0-9a-f]{12}):"/.exec(outbox[0]!.t)?.[1];
+    expect(token).toMatch(/^[0-9a-f]{12}$/);
+    const tools = toolsFor(sender, transport).service;
+    const operationId = `seatmsg_${outbox[0]!.id}`;
+    expect(await tools.callTool("message_receipt", { operationId })).not.toHaveProperty("reply");
+    // The linked seat's answer comes back over the link; an unrelated message does not count.
+    const { acceptSeatMessages } = await import("@/lib/links/seatMessages");
+    const peer = linkedContext().links.find(link => link.install === linked.install)!;
+    const words = (t: string) => ({ id: crypto.randomUUID(), p: linked.project, at: Date.now(), k: "0123456789abcdef", t });
+    acceptSeatMessages(peer, { v: 1, out: [words("Relay reply 000000000000: not this request"), words("A separate note for the seat.")] });
+    expect(await tools.callTool("message_receipt", { operationId })).not.toHaveProperty("reply");
+    acceptSeatMessages(peer, { v: 1, out: [words(`Relay reply ${token}: result.json is in Downloads/Telegram Desktop/ChatExport.`)] });
+    expect(await tools.callTool("message_receipt", { operationId })).toMatchObject({ ok: true,
+      reply: { text: "result.json is in Downloads/Telegram Desktop/ChatExport.", receivedAt: expect.any(String) } });
   } else {
     // Requesters keep their granted project; ordinary workers have no link authority.
     expect(result).toMatchObject({ ok: false, code: caller === "requester" ? "trusted_requester_project_refused" : "orchestrator_relay_refused" });

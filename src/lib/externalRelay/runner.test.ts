@@ -3841,7 +3841,8 @@ for (const worker of [false, true]) test(`owner ${seam} failure keeps its runtim
     }
     const record = readAnswerRecord(paired.id, "target_1", requestId);
     expect(record).toMatchObject({ diagnostic: { source: "observation", message: expect.stringContaining(reason) } });
-    const text = seam === "continuation-receipt" ? "I couldn't start on this request right now. Please send it again in a few minutes."
+    const text = seam === "continuation-receipt"
+      ? "This request was not carried out: the agent session did not start. Send it again; your next message starts a new conversation."
       : "Your request could not be completed. Please try again.";
     const expected = { outcome: "answered", answer: { action: "reply", text, reply_to: request.input.respond_to } };
     expect(completion).toMatchObject(expected);
@@ -4336,7 +4337,7 @@ test.each(["negotiated", "legacy", "locally refused"] as const)("owner Markdown 
   const url = "https://example.blog/?p=12345";
   const index = "https://example.test:8443";
   const markdown = `**Reading list**\n\n- [Open the post](${url})\n- *Read next* at [the index](${index})`;
-  const plain = `Reading list\n\n- Open the post (${url})\n- Read next at the index (${index})`;
+  const plain = `Reading list\n\n- Open the post ${url}\n- Read next at the index ${index}`;
   const rich = mode !== "legacy";
   const guide = richRequest().input.format!;
   const request = { ...contextRequest, request_id: `owner_markdown_${mode.replace(" ", "_")}`,
@@ -4817,76 +4818,36 @@ for (const refusal of ["history", "account", "accepted-failure"] as const) test(
   const paired = relay(`${server.origin}/v1`); paired.targets[0]!.ownerTier = true;
   updateRelayStore(store => ({ ...store, relays: [paired] })); setRelaySwitch("chain_conversations", true);
   let launches = 0, sends = 0;
-  const prompts: string[] = [];
   const first = { ...contextRequest, request_id: `chain-${refusal}-first`, chat: { key: "fixture-refusal-chain" }, answer: { ...contextRequest.answer, max_chars: 400 },
     input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } };
   const ports: import("./ownerRun").OwnerRunPorts = {
-    launch: async body => { launches++; prompts.push(String(body.prompt)); return { status: 202, body: { conversationId: `conversation_${refusal}_${launches}` } }; },
+    launch: async () => { launches++; return { status: 202, body: { conversationId: `conversation_${refusal}` } }; },
     continue: async turn => { sends++;
       if (refusal === "accepted-failure") return { ok: true, structured: true, target: turn.conversationId!, outcome: "held", operationId: turn.clientAttemptId };
       return { ok: false, structured: true, outcome: "failed", status: 409, admission: "refused",
         error: refusal === "history" ? "Conversation history is unavailable" : "The conversation account is unavailable" };
     },
-    observe: async turn => turn.continuation && refusal === "accepted-failure" ? { state: "failed" } : { state: "ended", finalText: relayReply(`Done in ${turn.conversationId}`) },
+    observe: async turn => turn.continuation && refusal === "accepted-failure" ? { state: "failed" } : { state: "ended", finalText: relayReply("Done") },
     stop: async () => {}, pollMs: 1,
   };
   try {
     expect((await runClaimedRequest(paired, first, undefined, { ownerPorts: ports }))?.outcome).toBe("answered");
     const next = { ...first, request_id: `chain-${refusal}-next`, claimed_at: new Date().toISOString(), deadline_at: new Date(Date.now() + 10200).toISOString(),
-      input: { ...first.input, respond_to: "next", conversation: [{ ...first.input.conversation[0]!, id: "next", text: "the next request", reply_to: first.input.respond_to }] } };
+      input: { ...first.input, respond_to: "next", conversation: [{ ...first.input.conversation[0]!, id: "next", reply_to: first.input.respond_to }] } };
     const result = await runClaimedRequest(paired, next, undefined, { ownerPorts: ports });
     expect(result?.outcome).toBe("answered");
-    expect(sends).toBe(1);
     if (refusal !== "accepted-failure") {
-      // The refused chain cannot run, so the same request runs once in a fresh
-      // conversation whose prompt carries the whole chat, and the chain follows it.
-      expect(launches).toBe(2);
-      expect(result).toMatchObject({ answer: { text: `Done in conversation_${refusal}_2` } });
-      expect(prompts[1]).toContain("<service_instructions>");
-      expect(prompts[1]).toContain("the next request");
-      expect(readAnswerRecord(paired.id, "target_1", next.request_id)).toMatchObject({ outcome: "answered" });
-      expect(readAnswerRecord(paired.id, "target_1", next.request_id)?.diagnostic).toBeUndefined();
-      const { readConversations } = await import("./conversations");
-      expect(readConversations().find(row => row.chatKey === "fixture-refusal-chain"))
-        .toMatchObject({ conversationId: `conversation_${refusal}_2`, state: "idle" });
-    } else {
-      expect(launches).toBe(1);
-      expect(readAnswerRecord(paired.id, "target_1", next.request_id)).toMatchObject({
-        diagnostic: { source: "observation", message: "Owner turn observation failed without further details" },
-      });
+      expect(result).toMatchObject({ answer: { text: refusal === "history"
+        ? "This request was not carried out: this conversation's history is no longer available. Send it again; your next message starts a new conversation."
+        : "This request was not carried out: the account of the agent running this conversation is signed out or turned off. Send it again; your next message starts a new conversation." } });
+      expect(readAnswerRecord(paired.id, "target_1", next.request_id)).toMatchObject({ outcome: "failure_notice",
+        diagnostic: { source: "launch", deliveryFailure: true } });
     }
+    if (refusal === "accepted-failure") expect(readAnswerRecord(paired.id, "target_1", next.request_id)).toMatchObject({
+      diagnostic: { source: "observation", message: "Owner turn observation failed without further details" },
+    });
+    expect(launches).toBe(1); expect(sends).toBe(1);
   } finally { await server.close(); }
-});
-
-for (const seat of ["queued", "unqueued"] as const) test(`owner chain continuation with no account left answers in plain words (${seat})`, async () => {
-  const server = await startTestRelay(() => ({ body: { status: "ok" } }));
-  const paired = relay(`${server.origin}/v1`); paired.targets[0]!.ownerTier = true; paired.targets[0]!.project = "repo-fixture-project";
-  updateRelayStore(store => ({ ...store, relays: [paired] })); setRelaySwitch("chain_conversations", true);
-  let launches = 0;
-  const queued: unknown[] = [];
-  const first = { ...contextRequest, request_id: `chain-exhausted-${seat}-first`, chat: { key: `fixture-exhausted-${seat}` }, answer: { ...contextRequest.answer, max_chars: 400 },
-    input: { ...contextRequest.input, requester: { ...contextRequest.input.requester, is_owner: true } } };
-  const ports: import("./ownerRun").OwnerRunPorts = {
-    launch: async () => { launches++; return { status: 202, body: { conversationId: `conversation_exhausted_${launches}` } }; },
-    continue: async () => ({ ok: false, structured: true, outcome: "failed", status: 409, admission: "refused", error: "The conversation account is unavailable" }),
-    observe: async () => ({ state: "ended", finalText: relayReply("Done") }), stop: async () => {}, pollMs: 1,
-  };
-  const runtime = { ownerPorts: ports, ownerSeatQueue: async (input: unknown) => { queued.push(input); return seat === "queued"; } };
-  let exhausted: ReturnType<typeof spyOn> | undefined;
-  try {
-    expect(await runClaimedRequest(paired, first, undefined, runtime)).toMatchObject({ outcome: "answered" });
-    exhausted = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "exhausted", resetsAt: null } as never);
-    const next = { ...first, request_id: `chain-exhausted-${seat}-next`, claimed_at: new Date().toISOString(), deadline_at: new Date(Date.now() + 10200).toISOString(),
-      input: { ...first.input, respond_to: "next", conversation: [{ ...first.input.conversation[0]!, id: "next", text: "закинь у делегатус", reply_to: first.input.respond_to }] } };
-    const result = await runClaimedRequest(paired, next, undefined, runtime);
-    expect(launches).toBe(1);
-    expect(queued).toEqual([{ requestId: next.request_id, project: "repo-fixture-project", request: { text: "закинь у делегатус", requestText: null } }]);
-    expect(result).toMatchObject({ outcome: "answered", answer: { text: seat === "queued"
-      ? "Запит у черзі: зараз не вдалося взятися за нього одразу, але його виконають, щойно звільниться агент."
-      : "Зараз не вдалося взятися за цей запит. Надішліть його, будь ласка, ще раз за кілька хвилин." } });
-    expect(readAnswerRecord(paired.id, "target_1", next.request_id)).toMatchObject({ outcome: "failure_notice",
-      diagnostic: { source: "launch", deliveryFailure: true, message: expect.stringContaining("account is unavailable") } });
-  } finally { exhausted?.mockRestore(); await server.close(); }
 });
 
 

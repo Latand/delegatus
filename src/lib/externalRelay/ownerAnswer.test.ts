@@ -88,7 +88,7 @@ test("owner mentions keep leading source whitespace and refuse redaction that wo
   } finally { await changed.dispose(); }
 });
 
-test("an owner answer staged as plain but written with Markdown links reaches the chat formatted", () => {
+test("an owner answer staged as plain but written with Markdown links reaches the chat with clickable links", () => {
   const request = richRequest(true);
   const owner = { messageId: request.input.respond_to!, text: "скільки коштує хостити", requestText: null };
   const parts = (text: string) => ({ text, format: "plain" as const, buttons: [], attachments: [] });
@@ -97,7 +97,7 @@ test("an owner answer staged as plain but written with Markdown links reaches th
   // Plain text without Markdown stays plain.
   expect(ownerAnswer("готово, дивись https://example.com/a", request, owner, [], false, parts("готово, дивись https://example.com/a")))
     .toMatchObject({ format: "plain", text: "готово, дивись https://example.com/a" });
-  // A link the rich subset refuses keeps its address readable instead of raw Markdown.
+  // A link outside the service's https subset degrades like any refused rich reply.
   const unsafe = "Звіт: [тут](http://example.com/report)";
-  expect(ownerAnswer(unsafe, request, owner, [], false, parts(unsafe))).toMatchObject({ format: "plain", text: "Звіт: тут (http://example.com/report)" });
+  expect(ownerAnswer(unsafe, request, owner, [], false, parts(unsafe))).toMatchObject({ format: "plain", text: "Звіт: тут http://example.com/report" });
 });

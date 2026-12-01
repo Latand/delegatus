@@ -203,8 +203,8 @@ export function checkedAnswerV2(value: unknown, request: ExternalRelayRequest, c
       if ([...text].length > caps.plainMax) return null;
     }
   } else if (relayMarkdownFormatting(text)) {
-    // A plain reply shows Markdown syntax literally. Send it formatted when
-    // the rich subset admits it, else as readable text with «label (url)» links.
+    // The service escapes plain text, so Markdown would post literally and its
+    // links would not be links. Send it formatted when the rich subset admits it.
     if (!mentions.length && !richTextRefusal(text, caps)) format = "rich_markdown";
     else {
       text = relayPlainText(text, options.scrubPlain);
