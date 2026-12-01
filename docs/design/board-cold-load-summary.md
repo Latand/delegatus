@@ -106,7 +106,7 @@ The newest row keeps `needsYouProjection.ts:119`'s "newer work" test identical. 
 | attempts, the latest per stage | Also `report` with status, at, result and verdict, plus `summary`. `summary` is complete when the attempt is `needs_decision` and clipped otherwise. The question line (`pipelineModel.ts:584`, `operatorAsk.ts:87`, `seatAgenda.ts:70`) therefore reads the author's whole text. Findings and `blockedReason` are clipped |
 | attempts, older | `verdict` keeps status and its `findings`/`rankedFindings` arrays at their length, with each text empty. `findingCount` (`taskChronologyModel.ts:89`) and the past-attempt rows count the same. The opened card reads the texts from the full record |
 | attempts, all | `accounting` and `publicationRepair` absent (no browser reader). `attempt.verdict` is dropped when `report.verdict` carries the same object, because the readers prefer the report's copy (`PipelineSection.tsx:93`) |
-| delivery | `journal` absent. `operation` keeps `phase`, `state` and `kind` |
+| delivery | `journal` absent. `operation` keeps `id`, `epoch`, `sha` and `state` (the stored record has no phase or kind) |
 | stageReports | The latest entry per stage (`PipelineBlock.tsx:377`, `:727`, `:957`), summary clipped |
 | Marker | `omitted: { texts: true }` |
 
