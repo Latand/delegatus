@@ -352,6 +352,45 @@ function revisionToken(rowKeys: readonly string[], slot: "__llvRoleViewReader" |
   throw new Error("memory database changed while reading summary revisions");
 }
 
+// Only a matching forward link makes a historical reverse edge live.
+function decisionAncestrySql(root: "?" | "archived.row_key") {
+  return `WITH RECURSIVE ancestry(key) AS (
+  SELECT ${root}
+  UNION
+  SELECT child.row_key FROM ancestry
+    JOIN state_rows parent ON parent.collection='role_memory' AND parent.row_key=ancestry.key
+    CROSS JOIN json_each(parent.value_json, '$.mergedFrom') edge
+    CROSS JOIN state_rows child ON child.collection='role_memory' AND child.row_key='r:' || edge.value
+  WHERE json_extract(child.value_json, '$.state')='merged'
+    AND json_extract(child.value_json, '$.versionOf') IS NULL
+    AND 'r:' || json_extract(child.value_json, '$.mergedInto')=parent.row_key
+)`;
+}
+
+const acceptedSourceSql = `((json_extract(src.value_json, '$.source.origin')='decision'
+  AND json_extract(src.value_json, '$.source.reviewId') IS NOT NULL)
+  OR json_extract(src.value_json, '$.id') IN (SELECT value FROM json_each(?)))`;
+
+/** Called under the writer lease. Project only decision IDs from the committed
+ * merge graph. Current writes carry their own inherited IDs on the survivor. */
+export function recoverDecisionAncestry(rule: RoleMemoryRule): RoleMemoryRule {
+  const edges = rule.mergedFrom?.length;
+  if (!edges || rule.decisionAncestrySize === edges) return rule;
+  const decisions = reader("__llvCurationVersionReader").query<{ id: string }, [string, string, string]>(`
+    ${decisionAncestrySql("?")}
+    , sources AS (
+      SELECT src.value_json FROM ancestry JOIN state_rows src ON src.collection='role_memory' AND src.row_key=ancestry.key
+      WHERE src.row_key <> ?
+    )
+    SELECT json_extract(src.value_json, '$.id') AS id FROM sources src WHERE ${acceptedSourceSql}
+    UNION SELECT value AS id FROM sources src, json_each(src.value_json, '$.acceptedDecisionIds')
+    ORDER BY id
+  `).all(`r:${rule.id}`, `r:${rule.id}`, JSON.stringify(legacyAcceptedRules));
+  const ids = new Set(rule.acceptedDecisionIds);
+  for (const { id } of decisions) ids.add(id);
+  return { ...rule, decisionAncestrySize: edges, ...(ids.size ? { acceptedDecisionIds: [...ids] } : {}) };
+}
+
 /** Cold, one-time recovery inventory. Read only archive identities, never texts
  * or request histories. Versions and explicit operator removals stay excluded. */
 export function budgetArchiveCandidates(limit?: number, decisionsOnly = false): { id: string; scope: string }[] {
@@ -365,21 +404,9 @@ export function budgetArchiveCandidates(limit?: number, decisionsOnly = false): 
             OR COALESCE(trim(json_extract(value_json, '$.reason')), '') = ''))
         OR (json_extract(value_json, '$.reason') IN ('budget', 'task-specific')
           AND (json_extract(value_json, '$.keptByOperatorAt') IS NOT NULL OR EXISTS (
-              WITH RECURSIVE ancestry(key) AS (
-                SELECT archived.row_key
-                UNION
-                SELECT child.row_key FROM ancestry
-                  JOIN state_rows parent ON parent.collection='role_memory' AND parent.row_key=ancestry.key
-                  JOIN json_each(parent.value_json, '$.mergedFrom') edge
-                  JOIN state_rows child ON child.collection='role_memory' AND child.row_key='r:' || edge.value
-                WHERE json_extract(child.value_json, '$.state')='merged'
-                  AND json_extract(child.value_json, '$.versionOf') IS NULL
-                  AND 'r:' || json_extract(child.value_json, '$.mergedInto')=parent.row_key
-              )
+              ${decisionAncestrySql("archived.row_key")}
               SELECT 1 FROM ancestry JOIN state_rows src ON src.collection='role_memory' AND src.row_key=ancestry.key
-              WHERE (json_extract(src.value_json, '$.source.origin')='decision' AND json_extract(src.value_json, '$.source.reviewId') IS NOT NULL)
-                OR json_array_length(src.value_json, '$.acceptedDecisionIds') > 0
-                OR json_extract(src.value_json, '$.id') IN (SELECT value FROM json_each(?))
+              WHERE ${acceptedSourceSql} OR json_array_length(src.value_json, '$.acceptedDecisionIds') > 0
           ))))
     ORDER BY row_key LIMIT ?
   `).all(Number(decisionsOnly), JSON.stringify(legacyAcceptedRules), limit ?? -1).map(row => ({ ...row, scope: canonicalScope(row.scope) }));

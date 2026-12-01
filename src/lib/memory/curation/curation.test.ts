@@ -2180,6 +2180,38 @@ test("the one-time sweep includes old archives across projects and keeps per-sco
   expect(JSON.parse(nextOutput)).toEqual({ sweep: null, prior: expected });
 });
 
+test("deep legacy decision ancestry survives lesson append and curator apply across restart", async () => {
+  const scope = projectScope(PROJECT);
+  const id = (level: number) => `r_history_${level}`;
+  const depth = 4097;
+  const survivor = fixture(scope, { id: id(depth), mergedFrom: [id(depth - 1)] });
+  const seed = row(survivor);
+  const decision: RuleSource = { origin: "decision", author: "typed", project: PROJECT, reviewId: "fixture-deep", roleId: null, fixRound: false };
+  roleMemoryCollection()!.patchSync(() => ({ records: Array.from({ length: depth }, (_, level): RoleMemoryRule => ({
+    ...seed, id: id(level), state: "merged", reason: "duplicate", mergedInto: id(level + 1),
+    source: level === 0 ? decision : seed.source, mergedFrom: level ? [id(level - 1)] : [],
+  })) }));
+  const p = pass();
+  const before = roleMemoryCollection()!.revision();
+  expect(() => applyCuration(p, input({ [scope]: [] }, { archive: [{ id: survivor, reason: "task-specific", note: why }] }), at(10)))
+    .toThrow("keep the operator decision active");
+  expect(roleMemoryCollection()!.revision()).toBe(before);
+  const stage = { project: PROJECT, pipelineId: "fixture-deep", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "fixture-deep" };
+  recordLessonRequest({ ...stage, at: at(20) });
+  const added = leaveLessons({ source: stage, request: stage, lessons: [{ scope: "project", rule: "Count the samples before combining measurements.", why }], none: null, now: at(20) }).left[0]!;
+  expect(row(survivor).acceptedDecisionIds).toEqual([id(0)]);
+  const edit = input({ [scope]: [survivor, added.id] });
+  const child = Bun.spawn([process.execPath, "--eval", `
+    import { applyCuration } from ${JSON.stringify(path.join(import.meta.dir, "apply.ts"))};
+    import { readPassAuthority } from ${JSON.stringify(path.join(import.meta.dir, "store.ts"))};
+    console.log(JSON.stringify(applyCuration(readPassAuthority(${JSON.stringify(p.id)}), ${JSON.stringify(edit)}, ${JSON.stringify(at(30))}).counts));
+  `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toMatchObject({ calls: 1 });
+  expect(row(survivor)).toMatchObject({ state: "active", curatedAt: at(30), acceptedDecisionIds: [id(0)] });
+}, 30_000);
+
 test("old merge chains protect active survivors under pressure and recover archived survivors after the old sweep", () => {
   curationCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "machine", current: null, budgetSweepCompletedAt: at(-1000) }));
   const scope = roleScope(PROJECT, "builder");

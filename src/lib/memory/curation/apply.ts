@@ -1,5 +1,5 @@
 import { candidateState, candidateById } from "../importCuration";
-import { roleScopePassLastAt, scopeRowForRewrite } from "../roleViewSource";
+import { recoverDecisionAncestry, roleScopePassLastAt, scopeRowForRewrite } from "../roleViewSource";
 import { importCollection, readImportRecord } from "../importStore";
 import { prepareImportEdits } from "./importApply";
 import { scopeRowWithEntry } from "../roleHistoryRows";
@@ -12,7 +12,7 @@ import { ROLE_IDS } from "@/lib/roles/types";
 import { roleIsClean } from "../eligibility";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { swarmRulesForRole } from "../swarmPack";
-import { archivedRule, legacyDecisionPairs, mergeSurvivor, withDecisionAncestry, lettersAndDigits, mergedDecisionProvenance, operatorAccepted, scopeChars } from "../roleConsolidate";
+import { archivedRule, legacyDecisionPairs, mergeSurvivor, lettersAndDigits, mergedDecisionProvenance, operatorAccepted, scopeChars } from "../roleConsolidate";
 import { taskIdentifier } from "../roleStage";
 import { assertGenericRule, problemInput } from "../roleProblems";
 import { canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, lessonKnownValuesFile, roleMemoryCollection, RoleMemoryRefusal, versionedRule, rulePrivacyHints } from "../roleStore";
@@ -152,7 +152,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       for (const id of row.active) {
         const rule = tx.get(`r:${id}`);
         if (rule?.kind !== "rule" || rule.versionOf || rule.state !== "active" || canonicalScope(rule.scope) !== item.scope) refuse("CURATE_INVALID", "scope has an invalid active row");
-        before.set(id, { ...withDecisionAncestry(rule, source => tx.get(`r:${source}`)), scope: item.scope });
+        before.set(id, { ...recoverDecisionAncestry(rule), scope: item.scope });
       }
     }
     const target = (scope: string) => {
@@ -198,7 +198,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       if (work.has(id)) refuse("CURATE_PARTITION", "restore ids must be distinct archived rules");
       const row = tx.get(`r:${id}`);
       if (row?.kind !== "rule" || row.versionOf || row.state !== "archived" || row.reason === "deleted" || !scopes.has(canonicalScope(row.scope))) refuse("CURATE_RESTORE", "restore must name an archived non-version rule in a named scope, except operator removals");
-      const restored = withDecisionAncestry(row, source => tx.get(`r:${source}`));
+      const restored = recoverDecisionAncestry(row);
       before.set(id, restored); work.set(id, { ...restored, scope: canonicalScope(row.scope), state: "active", reason: undefined, mergedInto: undefined, mergedAt: undefined, against: undefined, where: undefined }); touched.add(id);
     }
     for (const item of input.rewrite ?? []) {
