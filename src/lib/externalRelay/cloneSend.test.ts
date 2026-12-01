@@ -140,6 +140,7 @@ test.each([
   const delivered = new Map<string, Buffer>();
   const relay = await server((req, body, raw) => {
     expect(req.url).toBe("/api/relay/v1/targets/fixture-clone/send");
+    if (!raw) throw new Error("Missing captured request bytes");
     const request = body as CloneSendInput;
     attempts.push(raw);
     if (request.publication_kind) {

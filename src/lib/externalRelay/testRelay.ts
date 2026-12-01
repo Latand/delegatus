@@ -53,7 +53,7 @@ export async function startTestRelay(
   handler: (
     req: http.IncomingMessage,
     body: unknown,
-    raw: Buffer,
+    raw?: Buffer,
   ) =>
     | {
         status?: number;
