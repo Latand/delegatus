@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
-import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, type RegistryFile } from "@/lib/agent/registry";
-import { agentTurnNativeCursor } from "@/lib/agentState/model";
+import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, type AgentRegistryEntry, type RegistryFile } from "@/lib/agent/registry";
+import { agentTurnNativeCursor, validAgentFacts } from "@/lib/agentState/model";
+import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
+import { fileSignature } from "@/lib/agentState/transcript";
 import { subjectId } from "@/lib/agentState/store";
 import { registryAgentProjection, registryConversationsForEntryKey, registryKeysMatchingBounded, registryRowsMatching, SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
@@ -358,6 +360,7 @@ function ledgerSettled(directory: string, session: JournalSessionWork, fence?: F
   if (outstanding || pendingVoice.size || turns.size !== fencedEnds.size || attention.size || (busySeq && !busyEnded)) return false;
   if (activityCursor !== undefined && idleSeq <= activityCursor && !activityEnded) return false;
   const requiredCursor = Math.max(session.cursor, fence?.eventCursor ?? 0);
+  if (!Number.isSafeInteger(requiredCursor) || requiredCursor < 0) return false;
   if (ledger.state === "absent") return requiredCursor === 0;
   if (ledger.state !== "read" || !ledger.complete || (ledger.lastSeq ?? 0) < requiredCursor) return false;
   const unresolved = terminalVoice.unresolved();
@@ -370,6 +373,43 @@ function ledgerSettled(directory: string, session: JournalSessionWork, fence?: F
     replay.observe(event);
   } });
   return reread.state === "read" && reread.complete === true && reread.identity === ledger.identity && !replay.unresolved().size;
+}
+
+/** Settlement uses the evidence committed by the observer, even if publication
+ * failed or exit maintenance has since acknowledged the projection. Only a
+ * positioned open turn can be discharged separately by a later native end. */
+function generationSettled(events: string, file: RegistryFile, entry: AgentRegistryEntry, session: JournalSessionWork, work?: FencedWork): boolean {
+  const subject = subjectId(entry);
+  const observation = registryAgentProjection(file, subject);
+  if (!observation || observation.subject !== subject || observation.entryKey !== session.hostKey
+    || !validAgentFacts(observation.facts) || observation.facts.subject !== subject || observation.facts.engine !== entry.key.engine
+    || (observation.observedEventCursor !== undefined && (!Number.isSafeInteger(observation.observedEventCursor)
+      || observation.observedEventCursor < 0))) return false;
+  const { process, owner, turn, transcript, activity, attention, obligations } = observation.facts;
+  const identity = entry.structuredHost?.process ?? entry.structuredHost?.exitProcess ?? entry.hostExitProcess;
+  if (!identity || !process.determined || !sameRecordedProcessIdentity(process.value.identity, identity)
+    || !owner.determined || owner.value === "other" || !turn.determined || !transcript.determined
+    || !activity.determined || activity.value.flags.length || activity.value.tools || activity.value.providerRetry
+    || !attention.determined || attention.value.length || !obligations.determined || obligations.value.length) return false;
+
+  // An append can introduce a new turn or background task before the next
+  // reconciliation. Check the version without reading the transcript body.
+  if (!entry.artifactPath) return false;
+  try {
+    if (fileSignature(fs.statSync(entry.artifactPath, { bigint: true })) !== transcript.value.signature) return false;
+  } catch { return false; }
+  if (entry.key.engine === "claude" && obligations.evidence.ref !== `background-ledger:${transcript.value.signature}`) return false;
+
+  const cursor = agentTurnNativeCursor(turn);
+  if (cursor === undefined && (turn.evidence.source === "host-memory"
+    || (owner.value === "held" && observation.observedEventCursor === undefined))) return false;
+  session.cursor = Math.max(session.cursor, observation.observedEventCursor ?? 0, cursor ?? 0);
+  if (turn.value.state === "open") {
+    const id = turn.value.localRef;
+    if (!id || cursor === undefined) return false;
+    session.writerTurns.set(id, Math.max(cursor, session.writerTurns.get(id) ?? 0));
+  }
+  return ledgerSettled(events, session, work);
 }
 
 /** The registry's turn, reservations and operation custody come from one read
@@ -398,29 +438,18 @@ export function readCandidateHandoffWork(
       const sessions = journalClear.get(key);
       if (!sessions || ids.some(id => owedIds.has(id))) continue;
       const settled = [...sessions].every(([hostKey, session]) => {
-        if (owedKeys.has(hostKey)) return false;
         const entry = file.entries[hostKey];
+        if (!entry || owedKeys.has(hostKey)) return false;
         let work: FencedWork | undefined;
         if (hostKey === key) {
           work = rows.get(key)!.work;
         } else {
-          if (entry?.hostExitCheckpoint) work = fencedWork(entry.hostExitCheckpoint);
-          const host = entry?.structuredHost;
-          if (!work && (host?.signalDomain?.retired || (!host && entry?.hostExitProcess))) return false;
+          if (entry.hostExitCheckpoint) work = fencedWork(entry.hostExitCheckpoint);
+          const host = entry.structuredHost;
+          if (!work && (host?.signalDomain?.retired || (!host && entry.hostExitProcess))) return false;
           if (host) work = fencedWork(hostWorkCheckpoint(host), work);
         }
-        const observation = entry && registryAgentProjection(file, subjectId(entry));
-        if (observation?.pendingPublication) {
-          const turn = observation.facts.turn;
-          if (observation.entryKey !== hostKey || !turn.determined) return false;
-          if (turn.value.state === "open") {
-            const cursor = agentTurnNativeCursor(turn);
-            const id = turn.value.localRef;
-            if (cursor === undefined || !id) return false;
-            session.writerTurns.set(id, Math.max(cursor, session.writerTurns.get(id) ?? 0));
-          }
-        }
-        return ledgerSettled(events, session, work);
+        return generationSettled(events, file, entry, session, work);
       });
       if (!settled) continue;
       clear.add(key);

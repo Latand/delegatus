@@ -528,6 +528,9 @@ test("snapshot exposes the canonical projected runtime model", () => {
     tasks: [],
     deployments: [],
   });
+  const session = journal.readSession({ conversationId: "conv-one" });
+  expect(session?.activeTurnId).toBe("turn-one");
+  expect(session).not.toHaveProperty("handoffWriterWorkV2");
   journal.close();
 });
 

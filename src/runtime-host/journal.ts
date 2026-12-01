@@ -4201,11 +4201,11 @@ export class RuntimeJournal {
   private metaSet(key: string, value: string): void { this.db.query("INSERT INTO journal_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, value); }
 }
 
-function presentSession(stored: RuntimeSession): RuntimeSession {
-  // Dispatch custody evidence stays in the journal row; launchDispatchEvidence
-  // reads it there. Presented sessions keep their published shape.
-  const { nativeTurnSeen: _custody, ...session } = stored;
+function presentSession(stored: JournalSession): RuntimeSession {
+  // Dispatch and handoff checks read custody evidence directly from the stored row.
+  const { nativeTurnSeen: _custody, handoffWriterWorkV2: _handoff, ...session } = stored;
   void _custody;
+  void _handoff;
   return {
     ...session,
     liveTurn: session.turn === "running" ? normalizeRuntimeLiveTurn(session.liveTurn) : null,

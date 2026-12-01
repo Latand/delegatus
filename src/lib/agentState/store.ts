@@ -10,7 +10,7 @@ import {
   type AntigravityAgentStatesView,
 } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
-import { AGENT_STATE_POLICY, emptyAgentStateMetrics, evaluateAgentState, fact, validAgentFacts, validAgentEvidence, type AgentFacts, type AgentProjection, type AgentStateJournal, type AgentStateMetrics, type AgentStateMetricsRow } from "./model";
+import { AGENT_STATE_POLICY, agentTurnNativeCursor, emptyAgentStateMetrics, evaluateAgentState, fact, validAgentFacts, validAgentEvidence, type AgentFacts, type AgentProjection, type AgentStateJournal, type AgentStateMetrics, type AgentStateMetricsRow } from "./model";
 
 export function copyAgentStateRow<T>(row: T): T {
   if (row === null || typeof row !== "object") return row;
@@ -47,7 +47,9 @@ export function normalizeAgentStateRows(value: unknown, kind: "projection" | "jo
   const journalSubjectIndex = kind === "journal" ? new Map<string, AgentStateJournal>() : null;
   for (const [key, row] of Object.entries(value)) {
     if (!row || row.version !== 1 || key.length > 128 || Buffer.byteLength(JSON.stringify(row)) > 8192
-      || (kind === "projection" && (!validAgentFacts(row.facts) || row.subject !== row.facts.subject || !row.verdict || !Number.isSafeInteger(row.revision)))
+      || (kind === "projection" && (!validAgentFacts(row.facts) || row.subject !== row.facts.subject
+        || (row.observedEventCursor !== undefined && (!Number.isSafeInteger(row.observedEventCursor) || row.observedEventCursor < 0))
+        || !row.verdict || !Number.isSafeInteger(row.revision)))
       || (kind === "journal" && (row.id !== key || typeof row.at !== "number" || !Array.isArray(row.evidence) || row.evidence.length > 16 || !row.evidence.every(validAgentEvidence)))) throw new Error("invalid agent-state row");
     if (kind === "metrics") {
       const metrics = normalizeAgentStateMetrics(row);
@@ -188,7 +190,7 @@ function semantic(row: AgentProjection): string {
         : undefined;
       return [key, factMeaning(value, semanticValue)];
     }));
-  return JSON.stringify([row.subject, row.entryKey, row.conversationId, facts, row.verdict.state, row.verdict.reason,
+  return JSON.stringify([row.subject, row.entryKey, row.conversationId, facts, row.observedEventCursor, row.verdict.state, row.verdict.reason,
     row.verdict.stuck, row.verdict.missing, row.divergence, row.divergenceKey, row.rssBytes, row.publishable]);
 }
 /** Inputs exposed by the board that can change even while the session stays idle. */
@@ -213,6 +215,10 @@ export function commitAgentObservation(registry: AgentRegistry, observation: Sta
       ? antigravityStates.get(observation.projection.subject) ?? file.agentStates[observation.projection.subject]
       : file.agentStates[observation.projection.subject];
     const next = copyAgentStateRow(observation.projection);
+    // A newer observation can be unpositioned, including one made after release.
+    // Preserve the coverage owed by a previous (possibly unpublished) observation.
+    const previousCursor = old && (old.observedEventCursor ?? agentTurnNativeCursor(old.facts.turn));
+    if (previousCursor !== undefined) next.observedEventCursor = Math.max(previousCursor, next.observedEventCursor ?? 0);
     const open = next.facts.turn.determined && next.facts.turn.value.state === "open";
     if (observation.repair) {
       current.structuredHost!.activeTurnRef = null;

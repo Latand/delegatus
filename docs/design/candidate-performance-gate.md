@@ -679,7 +679,12 @@ measured by slice A's workflow.
     rows with a live listener remain in the census. Settlement checks the
     current generation in the runtime journal, outstanding requests in its
     host ledger, queued deliveries and unresolved recipient interruptions.
-    The check runs when the promoted release reports readiness.
+    Each registered host also needs readable agent-state evidence for its exact
+    process and transcript version, including the disposition of background
+    tasks. An unpublished observation still counts. The native ledger must
+    cover the highest observed cursor, and a positioned open turn needs a
+    matching end strictly after its observation. The check runs when the
+    promoted release reports readiness.
   - The bootstrap path (`runBootstrapRelease`) runs the same `verify`; the
     rollback preflight reports "not applicable" there because the legacy
     Viewer keeps the listener until publication, and the rehearsal runs the

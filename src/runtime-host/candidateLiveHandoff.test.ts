@@ -6,6 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { AgentRegistry, structuredClaimIdentity } from "@/lib/agent/registry";
 import { readAgentProjection, subjectId } from "@/lib/agentState/store";
+import { evaluateAgentState, fact, type AgentFacts, type AgentProjection } from "@/lib/agentState/model";
+import { currentClaudeRecords } from "@/lib/agentState/testFixture";
+import { fileSignature } from "@/lib/agentState/transcript";
 import { AgentStateService } from "@/lib/agentState/service";
 import { publishAgentProjection } from "@/lib/agentState/publication";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
@@ -66,6 +69,33 @@ const host = (pid: number, claimEpoch = 3) => ({
   },
 });
 
+// The baseline observation predates any work a case adds to the registry or ledger.
+function storeQuietObservation(registry: AgentRegistry, key: RuntimeWriterStatus["sessionKey"], conversationId: string) {
+  const entry = registry.hostEntry(key)!;
+  const artifact = entry.artifactPath!;
+  writeTranscript(artifact, []);
+  const signature = fileSignature(fs.statSync(artifact, { bigint: true }));
+  const subject = subjectId(entry);
+  const at = Date.parse(fenceStartedAt);
+  const evidence = { source: "native-transcript" as const, subjectRevision: "initial", observedAt: at, ref: signature };
+  const transcript = fact({ artifact: createHash("sha256").update(artifact).digest("hex").slice(0, 24), signature,
+    size: 0, bytesRead: 0, coveredFrom: 0, mtimeMs: at }, evidence);
+  const facts: AgentFacts = {
+    subject, transcript, engine: key.engine, revision: "initial",
+    process: fact({ status: "alive", identity: entry.structuredHost!.process! }, { ...evidence, source: "proc" }),
+    owner: fact("held", { ...evidence, source: "host-memory" }),
+    turn: fact({ state: "absent", nativeId: null, localRef: null, opening: null, closing: null, at: null, tools: 0 }, evidence),
+    activity: fact({ tools: 0, flags: [], providerRetry: false }, evidence), attention: fact([], evidence),
+    obligations: fact([], { ...evidence, source: "operation-ledger", ref: key.engine === "claude" ? `background-ledger:${signature}` : "obligations" }),
+  };
+  const observation: AgentProjection = { version: 1, subject, entryKey: `${key.engine}:${key.sessionId}`, conversationId,
+    observedEventCursor: 0, facts, verdict: evaluateAgentState(facts, at), revision: 0, pendingPublication: false, divergence: null, rssBytes: null };
+  registry.agentStateWrite((file, _metrics, antigravity) => {
+    if (key.engine === "antigravity") antigravity.set(subject, observation);
+    else file.agentStates[subject] = observation;
+  });
+}
+
 test.each(["off", "sqlite"] as const)("the %s deployment gate counts five adoptions and five settled incumbents", async mode => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-incident-"));
   const filename = path.join(directory, "agent-registry.json");
@@ -87,6 +117,7 @@ test.each(["off", "sqlite"] as const)("the %s deployment gate counts five adopti
     await initializeRecipientInterruptionIndex(interruptionObligationDirectory(filename));
     for (const { key, pid, conversationId, artifactPath } of subjects) {
       registry.upsert({ ...host(pid), key, artifactPath, cwd: "", accountId: null, host: null });
+      storeQuietObservation(registry, key, conversationId);
       if (pid >= 110) expect(registry.markStructuredHostHandoff(key, identity(pid))).toBe(true);
       else publishSession(journal, conversationId, key.sessionId);
     }
@@ -274,6 +305,7 @@ function handoffFixture(mode: "off" | "sqlite", fields: Partial<NonNullable<Cand
   let journal = openJournal();
   const row = host(100);
   registry.upsert({ ...row, key, claimOwner: owner, artifactPath, cwd: "", accountId: null, host: null, structuredHost: { ...row.structuredHost, ...fields } });
+  storeQuietObservation(registry, key, conversationId);
   const rows = () => readCandidateHandoffRows(directory, sqlite);
   const initial = candidateHandoffCensus(rows(), () => true);
   const fence = (disposition: ProcessIdentityStatus = "alive") => candidateHandoffAtFence(initial,
@@ -319,6 +351,10 @@ test.each(["off", "sqlite"] as const)("the %s registry gate checks persisted que
     expect(report()).toEqual({ total: 1, completed: 0 });
     publishSession(journal, conversationId, "other-generation");
     expect(report()).toEqual({ total: 1, completed: 0 });
+    const earlier = { engine: "codex" as const, sessionId: "other-generation" };
+    registry.upsert({ ...host(101), key: earlier, artifactPath: path.join(directory, "earlier.jsonl"), cwd: "", accountId: null, host: null });
+    storeQuietObservation(registry, earlier, conversationId);
+    expect(registry.terminateStructuredHost(earlier, identity(101))).toBe(true);
     publishSession(journal, conversationId, key.sessionId);
     const scope = { type: "session" as const, id: conversationId };
     journal.append({ scope, kind: "turn-started", payload: { turnId: "journal-turn" } });
@@ -444,6 +480,7 @@ test("two settled recipients with 257 discharged interruptions can transfer toge
     for (const [i, { key, hostKey, conversationId, artifactPath }] of recipients.entries()) {
       publishSession(journal, conversationId, key.sessionId);
       registry.upsert({ ...host(100 + i), key, artifactPath, cwd: "", accountId: null, host: null });
+      storeQuietObservation(registry, key, conversationId);
       for (let n = 0; n < 129 - i; n++) {
         const cut = { version: 1, engine: key.engine, hostKey, conversationId, path: artifactPath,
           claimEpoch: 3, boundary: `cut-${n}`, turnRef: null, owner: null, reason: "viewer-release",
@@ -626,6 +663,11 @@ test.each(["off", "sqlite"] as const)("the %s gate checks outstanding work on a 
     publishSession(f.journal, f.alias, "prior-session", historic);
     expect(f.report().completed).toBe(0);
     publishSession(f.journal, f.conversationId, f.key.sessionId);
+    expect(f.report().completed).toBe(0);
+    const earlier = { engine: "codex" as const, sessionId: "prior-session" };
+    f.registry.upsert({ ...host(101), key: earlier, artifactPath: path.join(f.directory, "prior.jsonl"), cwd: "", accountId: null, host: null });
+    storeQuietObservation(f.registry, earlier, f.alias);
+    expect(f.registry.terminateStructuredHost(earlier, identity(101))).toBe(true);
     expect(f.report().completed).toBe(1);
     const append = f.ledger.append.bind(f.ledger, "prior-session");
     const method = "item/tool/requestUserInput";
@@ -838,10 +880,11 @@ test.each(["off", "sqlite"] as const)("the %s gate requires ledger coverage for 
     publishSession(f.journal, f.conversationId, f.key.sessionId);
     publishSession(f.journal, f.alias, prior.sessionId, { host: "dead", writerClaim: null, turn: "unknown" });
     f.release();
-    expect(f.report().completed).toBe(1);
+    expect(f.report().completed).toBe(0);
     const row = host(101);
     f.registry.upsert({ ...row, key: prior, artifactPath: path.join(f.directory, "prior-session.jsonl"),
       cwd: "", accountId: null, host: null, structuredHost: { ...row.structuredHost, eventCursor: 12 } });
+    storeQuietObservation(f.registry, prior, f.alias);
     expect(f.report().completed).toBe(0);
     const idle = (seq: number) => f.ledger.append(prior.sessionId, { kind: "session-status", seq, status: "idle" });
     for (let seq = 1; seq < 12; seq++) idle(seq);
@@ -871,6 +914,7 @@ test.each(["off", "sqlite"] as const)("the %s gate retains a retired alias's che
     f.registry.upsert({ ...row, key: prior, artifactPath: path.join(f.directory, "prior-session.jsonl"),
       cwd: "", accountId: null, host: null, structuredHost: { ...row.structuredHost,
         eventCursor: 12, activeTurnRef: "prior-turn", pendingAttention: ["prior-question"], activeFlags: ["waitingForApproval"] } });
+    storeQuietObservation(f.registry, prior, f.alias);
     expect(f.registry.terminateStructuredHost(prior, identity(101))).toBe(true);
     const append = f.ledger.append.bind(f.ledger, prior.sessionId);
     for (let seq = 1; seq <= 12; seq++) append({ kind: "session-status", seq, status: "idle" });
@@ -1049,33 +1093,44 @@ test.each(["off", "sqlite"] as const)("the %s gate keeps the writer's native ord
   } finally { f.close(); }
 });
 
-for (const refused of [false, true]) {
-  test.each(["off", "sqlite"] as const)(`the %s gate orders a delayed end against a ${refused ? "pending" : "published"} agent-state observation`, async mode => {
-    const owner = `structured-host:${JSON.stringify(identity(101))}`;
-    const f = handoffFixture(mode, {}, owner);
+const observedOwner = `structured-host:${JSON.stringify(identity(101))}`;
+
+function observationClient(f: ReturnType<typeof handoffFixture>, refuse: boolean) {
+  return {
+    readSession: async request => f.journal.readSession(request),
+    filesRevision: async () => f.journal.filesRevision(),
+    append: async event => {
+      if (refuse && event.expectedSessionRevision !== undefined) {
+        publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${observedOwner}:3` });
+      }
+      return f.journal.append(event);
+    },
+  } as RuntimeHostClient;
+}
+
+function writeTranscript(filename: string, records: readonly unknown[], append = false) {
+  fs.writeFileSync(filename, records.map(row => JSON.stringify(row) + "\n").join(""), { flag: append ? "a" : "w" });
+  fs.utimesSync(filename, new Date(fenceStartedAt), new Date(fenceStartedAt));
+}
+
+for (const disposition of ["published", "pending", "exited"] as const) {
+  test.each(["off", "sqlite"] as const)(`the %s gate orders a delayed end against a ${disposition} agent-state observation`, async mode => {
+    const refused = disposition !== "published";
+    const f = handoffFixture(mode, {}, observedOwner);
     const end = { kind: "turn-ended", seq: 1, turnId: "observed-running", status: "completed" } as const;
-    const client = {
-      readSession: async request => f.journal.readSession(request),
-      filesRevision: async () => f.journal.filesRevision(),
-      append: async event => {
-        if (refused && event.expectedSessionRevision !== undefined) {
-          publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${owner}:3` });
-        }
-        return f.journal.append(event);
-      },
-    } as RuntimeHostClient;
+    const client = observationClient(f, refused);
+    let nativeStatus: ProcessIdentityStatus = "alive";
     const service = new AgentStateService({
-      registry: f.registry, now: () => Date.parse(fenceStartedAt), owns: () => true, process: () => "alive",
+      registry: f.registry, now: () => Date.parse(fenceStartedAt), owns: () => true, process: subject => subject.pid === 100 ? nativeStatus : "alive",
       memory: () => ({ activeTurnRef: end.turnId, pendingAttention: [], eventCursor: end.seq }),
       release: "fixture", publish: (row, current) => publishAgentProjection(f.registry, client, row, current),
     });
     try {
       await initializeRecipientInterruptionIndex(f.cutDirectory);
-      publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${owner}:3` });
+      publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${observedOwner}:3` });
       f.ledger.append(f.key.sessionId, end);
-      fs.writeFileSync(f.artifactPath, JSON.stringify({ type: "event_msg", timestamp: fenceStartedAt,
-        payload: { type: "task_started", turn_id: end.turnId } }) + "\n");
-      fs.utimesSync(f.artifactPath, new Date(fenceStartedAt), new Date(fenceStartedAt));
+      writeTranscript(f.artifactPath, [{ type: "event_msg", timestamp: fenceStartedAt,
+        payload: { type: "task_started", turn_id: end.turnId } }]);
       const entry = f.registry.hostEntry(f.key)!;
       const reconciled = service.reconcile(entry);
       if (refused) {
@@ -1088,20 +1143,138 @@ for (const refused of [false, true]) {
         await reconciled;
       }
       expect(f.journal.readSession({ conversationId: f.conversationId })?.writerStatus).toMatchObject({
-        turn: refused ? "idle" : "running", activeTurnId: refused ? null : end.turnId, writerClaim: `${owner}:3`,
+        turn: refused ? "idle" : "running", activeTurnId: refused ? null : end.turnId, writerClaim: `${observedOwner}:3`,
       });
-      f.release();
-      expect(f.report()).toEqual({ completed: 0, total: 1 });
+      if (disposition === "exited") {
+        f.terminate();
+        nativeStatus = "dead";
+        await service.request();
+        expect(readAgentProjection(f.registry, subjectId(entry))).toMatchObject({ pendingPublication: false,
+          verdict: { state: "dead" }, facts: { turn: { determined: true, value: { state: "open", localRef: end.turnId } } } });
+      } else {
+        f.release();
+      }
+      expect(f.report(nativeStatus)).toEqual({ completed: 0, total: 1 });
       f.journal.append(projectEngineHostEvent(f.conversationId, f.hostKey, end)!);
-      expect(f.report().completed).toBe(0);
+      expect(f.report(nativeStatus).completed).toBe(0);
       f.journal.compact(1);
       f.journal.maintainProducerReceipts();
-      expect(f.report().completed).toBe(0);
+      expect(f.report(nativeStatus).completed).toBe(0);
       f.ledger.append(f.key.sessionId, { ...end, seq: 2 });
-      expect(f.report().completed).toBe(1);
+      expect(f.report(nativeStatus).completed).toBe(1);
     } finally { service.stop(); f.close(); }
   });
 }
+
+function idleObserver(f: ReturnType<typeof handoffFixture>, cursor: number, refuse = false) {
+  const client = observationClient(f, refuse);
+  return new AgentStateService({ registry: f.registry, now: () => Date.parse(fenceStartedAt), owns: () => true,
+    process: () => "alive", memory: () => ({ activeTurnRef: null, pendingAttention: [], eventCursor: cursor }),
+    release: "fixture", publish: (row, current) => publishAgentProjection(f.registry, client, row, current) });
+}
+
+test.each(["off", "sqlite"] as const)("the %s gate retains a native-open and idle-memory conflict until adoption", async mode => {
+  const f = handoffFixture(mode, { eventCursor: 1 }, observedOwner);
+  const service = idleObserver(f, 1);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${observedOwner}:3` });
+    publishNative(f, { kind: "turn-ended", seq: 1, status: "completed", turnId: "observed-turn" });
+    writeTranscript(f.artifactPath, [{ type: "event_msg", timestamp: fenceStartedAt,
+      payload: { type: "task_started", turn_id: "observed-turn" } }]);
+    const observed = await service.reconcile(f.registry.hostEntry(f.key)!);
+    expect(observed).toMatchObject({ divergence: "native-open-memory-idle", pendingPublication: false,
+      facts: { turn: { determined: false } } });
+    f.release();
+    expect(f.report()).toEqual({ completed: 0, total: 1 });
+    f.adopt();
+    expect(f.report()).toEqual({ completed: 1, total: 1 });
+  } finally { service.stop(); f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate needs the full cursor of a refused idle observation", async mode => {
+  const f = handoffFixture(mode, { eventCursor: 1 }, observedOwner);
+  const service = idleObserver(f, 3, true);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${observedOwner}:3` });
+    publishNative(f, { kind: "turn-ended", seq: 1, status: "completed", turnId: "observed-turn" });
+    writeTranscript(f.artifactPath, ["task_started", "task_complete"].map(type => ({
+      type: "event_msg", timestamp: fenceStartedAt, payload: { type, turn_id: "observed-turn" },
+    })));
+    const entry = f.registry.hostEntry(f.key)!;
+    await expect(service.reconcile(entry)).rejects.toBeInstanceOf(RuntimeSessionFenceError);
+    expect(readAgentProjection(f.registry, subjectId(entry))).toMatchObject({ pendingPublication: true,
+      facts: { turn: { determined: true, value: { state: "closed" }, evidence: { ref: "seq:3" } } } });
+    f.release();
+    expect(f.report()).toEqual({ completed: 0, total: 1 });
+    // A prior-version projection stores the cursor on the turn alone.
+    f.registry.agentStateWrite(file => { delete file.agentStates[subjectId(entry)]!.observedEventCursor; });
+    expect(f.report().completed).toBe(0);
+    // Reconciliation without a held writer no longer has a positioned turn.
+    const afterRelease = await service.reconcile(f.registry.hostEntry(f.key)!);
+    expect(afterRelease).toMatchObject({ observedEventCursor: 3, facts: { owner: { value: "absent" } } });
+    f.ledger.append(f.key.sessionId, { kind: "session-status", status: "idle", seq: 2 });
+    expect(f.report().completed).toBe(0);
+    f.ledger.append(f.key.sessionId, { kind: "session-status", status: "idle", seq: 3 });
+    expect(f.report().completed).toBe(1);
+  } finally { service.stop(); f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate waits for a released Claude subject's background completion", async mode => {
+  const f = handoffFixture(mode, { kind: "claude-broker", eventCursor: 1 }, observedOwner);
+  const service = idleObserver(f, 1);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId, { sessionKey: f.key, hostKind: "claude-broker",
+      writerClaim: `${observedOwner}:3` });
+    publishNative(f, { kind: "turn-ended", seq: 1, status: "completed", turnId: "foreground" });
+    const transcript = currentClaudeRecords();
+    const output = transcript.open.find(row => row.uuid === "output-0")!;
+    output.toolUseResult = { backgroundTaskId: "fixture-background" };
+    writeTranscript(f.artifactPath, [...transcript.open, ...transcript.close].map(row => ({ ...row, timestamp: fenceStartedAt })));
+    const observe = () => service.reconcile(f.registry.hostEntry(f.key)!);
+    expect(await observe()).toMatchObject({ facts: { turn: { determined: true, value: { state: "closed" } },
+      attention: { determined: true, value: [] },
+      obligations: { determined: true, value: ["background:background task fixture-background"] } } });
+    f.release();
+    expect(f.report()).toEqual({ completed: 0, total: 1 });
+    const notice = (id: string) => {
+      const prompt = `<task-notification><task-id>${id}</task-id><status>completed</status></task-notification>`;
+      return { type: "attachment", attachment: { type: "queued_command", prompt } };
+    };
+    writeTranscript(f.artifactPath, [notice("other-task")], true);
+    expect(await observe()).toMatchObject({ facts: { obligations: { determined: true, value: ["background:background task fixture-background"] } } });
+    expect(f.report().completed).toBe(0);
+    writeTranscript(f.artifactPath, [notice("fixture-background")], true);
+    expect(f.report().completed).toBe(0);
+    service.ports.backgroundWork = async () => ({ state: "unreadable", reason: "incomplete coverage" });
+    expect(await observe()).toMatchObject({ facts: { obligations: { determined: false } } });
+    expect(f.report().completed).toBe(0);
+    delete service.ports.backgroundWork;
+    expect(await observe()).toMatchObject({ facts: { obligations: { determined: true, value: [] } } });
+    expect(f.report().completed).toBe(1);
+  } finally { service.stop(); f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate needs a readable observation for the fenced subject", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    f.release();
+    expect(f.report().completed).toBe(1);
+    writeTranscript(f.artifactPath, [{ type: "event_msg", payload: { type: "task_started", turn_id: "new-work" } }]);
+    expect(f.report().completed).toBe(0);
+    storeQuietObservation(f.registry, f.key, f.conversationId);
+    expect(f.report().completed).toBe(1);
+    const subject = subjectId(f.registry.hostEntry(f.key)!);
+    f.registry.agentStateWrite(file => { delete file.agentStates[subject]; });
+    expect(f.report().completed).toBe(0);
+    f.adopt();
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
 
 test.each(["off", "sqlite"] as const)("the %s gate keeps a legacy reconciliation with no native boundary unresolved", async mode => {
   const f = handoffFixture(mode);
@@ -1285,6 +1458,7 @@ test.each(["off", "sqlite"] as const)("the %s gate carries an unresolved writer 
     const row = host(101);
     f.registry.upsert({ ...row, key: prior, artifactPath: path.join(f.directory, "prior.jsonl"),
       cwd: "", accountId: null, host: null, structuredHost: { ...row.structuredHost, eventCursor: 1 } });
+    storeQuietObservation(f.registry, prior, f.conversationId);
     const turnId = "predecessor-turn";
     publishSession(f.journal, f.conversationId, prior.sessionId, {
       writerClaim: `${incumbent}:3`, turn: "running", activeTurnId: turnId,
@@ -1327,6 +1501,7 @@ test.each(["off", "sqlite"] as const)("the %s gate follows producer ownership th
     const row = host(101);
     f.registry.upsert({ ...row, key: prior, artifactPath: path.join(f.directory, "prior.jsonl"),
       cwd: "", accountId: null, host: null, structuredHost: { ...row.structuredHost, pendingAttention: ["waiting-question"], eventCursor: 1 } });
+    storeQuietObservation(f.registry, prior, f.conversationId);
     publishNative(f, { seq: 1, kind: "turn-ended", status: "completed", turnId: "prior-turn" }, prior);
     expect(f.registry.terminateStructuredHost(prior, identity(101))).toBe(true);
     publishSession(f.journal, f.conversationId, f.key.sessionId);

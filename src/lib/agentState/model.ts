@@ -136,6 +136,8 @@ export interface AgentProjection {
   verdict: AgentVerdict;
   revision: number;
   pendingPublication: boolean;
+  /** Highest native sequence observed for this physical subject across reconciliations. */
+  observedEventCursor?: number;
   /** Cleared with the publication acknowledgement. Older pending rows owe a refresh. */
   pendingFilesRevision?: boolean;
   publishable?: boolean;
