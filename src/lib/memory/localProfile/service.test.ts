@@ -1,7 +1,13 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
+import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
+import { BACKUP_DIRECTORY, backupDatabase, checkDatabaseAtActivation, stateDatabases } from "@/lib/state/durability";
+import { recordProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
+import { projectIdentityFromDirectory, projectIdentityFromRepositoryRoot } from "@/lib/projects/identity";
+import * as scan from "@/lib/scanner/scanCache";
 import { createManualProject } from "@/lib/projects/curation";
 import { setProjectPresentation } from "@/lib/projects/presentation";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
@@ -244,10 +250,172 @@ test("records the registered folder name and presentation-only renames without r
     const next = (await recordChanges()).profile!;
     expect(next).toMatchObject({ dirty: false, commitCount: 2, ruleCount: 1 });
     const bare = path.join(process.env.LLV_STATE_DIR!, "profiles", first.profileId + ".git");
-    for (const [head, name] of [[first.base, "Tile workshop"], [next.base, "Mosaic workshop"]]) {
+    if (!first.base || !next.base) throw new Error("Expected two recorded commits");
+    for (const [head, name] of [[first.base, "Tile workshop"], [next.base, "Mosaic workshop"]] as const) {
       expect(parseManifest(git(bare, "show", head + ":profile.json")).projects[key]).toEqual({ kind: "dir", name });
     }
     expect((await recordChanges()).profile?.base).toBe(next.base);
     expect(reads).toHaveBeenCalledTimes(0);
   } finally { reads.mockRestore(); }
+}));
+
+test("a revision change during Create exposes the failed first recording for retry", () => inProfileInstall(async () => {
+  const rule = example(1, "machine");
+  seed([rule]);
+  const commit = ProfileRepository.prototype.commit;
+  const race = spyOn(ProfileRepository.prototype, "commit").mockImplementationOnce(async function (this: ProfileRepository, ...args) {
+    const candidate = await commit.apply(this, args);
+    expect(await profilePanel()).toMatchObject({ state: "creating", profile: { ruleCount: 1 } });
+    await expect(recordChanges()).rejects.toThrow("profile_changed");
+    roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...rule, hints: ["email_address"] }));
+    return candidate;
+  });
+  try { await expect(createProfile("Tiles", "en", [])).rejects.toThrow("memory_changed"); }
+  finally { race.mockRestore(); }
+  const panel = await profilePanel();
+  expect(panel).toMatchObject({ state: "retryable", profile: { base: null, lastSync: { outcome: "failed", detail: "memory_changed" } } });
+  const bare = new ProfileRepository(panel.profile!.profileId).directory;
+  expect(git(bare, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)")).toBe("");
+  expect(await recordChanges()).toMatchObject({ state: "local", profile: { ruleCount: 0, commitCount: 1 } });
+  expect(git(bare, "ls-tree", "--name-only", "-r", "HEAD")).toBe("profile.json");
+}));
+
+test("reopening the profile after the creator exits can finish the first commit", () => inProfileInstall(async () => {
+  const code = `
+    import { ProfileRepository } from "./src/lib/memory/localProfile/repository";
+    import { createProfile } from "./src/lib/memory/localProfile/service";
+    ProfileRepository.prototype.commit = async () => process.exit(0);
+    await createProfile("Tiles", "en", []);
+    throw new Error("First recording passed interruption point");
+  `;
+  await promisify(execFile)(process.execPath, ["--no-env-file", "-e", code], { timeout: 20_000 });
+  const panel = await profilePanel();
+  expect(panel).toMatchObject({ state: "retryable", profile: { base: null, ruleCount: 0 } });
+  expect(await recordChanges()).toMatchObject({ state: "local", profile: { profileId: panel.profile!.profileId, commitCount: 1 } });
+}), 30_000);
+
+test.each(["history", "export", "record"])("%s reconciles a restored state database and preserves the later Git history", action => inProfileInstall(async root => {
+  const rule = example(1, "machine");
+  seed([rule]);
+  const first = (await createProfile("Tiles", "en", [])).profile!;
+  const stateDirectory = process.env.LLV_STATE_DIR!;
+  const database = stateDatabases(stateDirectory).find(db => db.name === "state.sqlite")!;
+  const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
+  if (action === "history") {
+    // Backups written before the profile recorded its database identity.
+    const db = new Database(database.filename);
+    try {
+      db.query("UPDATE state_rows SET value_json = json_remove(value_json, '$.baseDatabase') WHERE collection = ? AND row_key = ?")
+        .run("memory_profile_sync", "binding");
+    } finally { db.close(); }
+  }
+  expect(backupDatabase(database, { backupDirectory, now: new Date(now), freeBytes: () => Number.MAX_SAFE_INTEGER }).state).toBe("taken");
+  const edit = { ...rule, why: "The second tray has a square mark." };
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put(edit));
+  const second = (await recordChanges()).profile!;
+  expect(second.commitCount).toBe(2);
+  // Drive the real backup selection and file swap after an activation check reports damage.
+  expect(checkDatabaseAtActivation(database, { stateDirectory, now: new Date("2026-01-01T13:00:00Z"), testHooks: {
+    inspect: () => ({ verdict: "corrupt", detail: "fixture damage" }),
+  } }).state).toBe("restored");
+  expect((await profilePanel()).profile?.base).toBe(first.base);
+  const bare = new ProfileRepository(first.profileId).directory;
+  expect(git(bare, "rev-parse", "main")).toBe(second.base!);
+  if (action === "record") expect((await recordChanges()).profile?.commitCount).toBe(3);
+  const download = action === "export" ? await (await exportProfile()).arrayBuffer() : null;
+  const history = await profileHistory(null);
+  const restored = history.commits[0].commit;
+  expect(history.commits.map(entry => entry.commit)).toEqual([restored, second.base!, first.base!]);
+  expect(history.commits[0]).toMatchObject({ added: 0, changed: 1, removed: 0 });
+  expect((await recordChanges()).profile).toMatchObject({ base: restored, commitCount: 3, dirty: false });
+  fs.writeFileSync(path.join(root, "saved.bundle"), Buffer.from(download ?? await (await exportProfile()).arrayBuffer()));
+  git(root, "clone", "--bare", "saved.bundle", "saved.git");
+  const copy = path.join(root, "saved.git");
+  expect(git(copy, "rev-list", "main").split("\n")).toEqual([restored, second.base!, first.base!]);
+  expect(git(copy, "rev-parse", "main^{tree}")).toBe(git(copy, "rev-parse", first.base + "^{tree}"));
+  expect(git(copy, "show", second.base + ":machine/" + rule.id + ".md")).toContain(edit.why);
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...rule, why: "The third tray is violet." }));
+  expect((await recordChanges()).profile?.commitCount).toBe(4);
+  expect(git(bare, "rev-parse", "main^")).toBe(restored);
+}), 30_000);
+
+test("a history reader delayed across a new commit cannot reconcile its stale binding", () => inProfileInstall(async () => {
+  const rule = example(1, "machine");
+  seed([rule]);
+  await createProfile("Tiles", "en", []);
+  roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ ...rule, why: "The tray changed." }));
+  const settle = ProfileRepository.prototype.settle;
+  const delayed = spyOn(ProfileRepository.prototype, "settle").mockImplementationOnce(async function (this: ProfileRepository, ...args) {
+    expect((await recordChanges()).profile?.commitCount).toBe(2);
+    return settle.apply(this, args);
+  });
+  try { await expect(profileHistory(null)).rejects.toThrow("profile_changed"); }
+  finally { delayed.mockRestore(); }
+  expect((await profileHistory(null)).commits).toHaveLength(2);
+}));
+
+test("an advanced ref without a database restore stays untouched", () => inProfileInstall(async () => {
+  const first = (await createProfile("Tiles", "en", [])).profile!;
+  const repo = new ProfileRepository(first.profileId);
+  const rule = example(1, "machine");
+  const file = writeRule(rule.scope, rule);
+  const later = await repo.commit(first.base, new Map([[file.path, file.text]]), new Set(), {
+    machine: "Tile shelf", added: 1, changed: 0, removed: 0,
+  });
+  await repo.settle(later.base, first.base, () => Buffer.from(later.pack!, "base64"));
+  await expect(profileHistory(null)).rejects.toThrow("profile_changed");
+  await expect(exportProfile()).rejects.toThrow("profile_changed");
+  await expect(recordChanges()).rejects.toThrow("profile_changed");
+  expect((await profilePanel()).profile?.base).toBe(first.base);
+  expect(git(repo.directory, "rev-parse", "main")).toBe(later.base);
+}));
+
+test("manifest uses the registered repository name and the scanner's ordinary folder label", () => inProfileInstall(async root => {
+  const repo = path.join(root, "tile-repo");
+  fs.mkdirSync(repo);
+  git(repo, "init", "-q");
+  git(repo, "remote", "add", "origin", "../tile-origin.git");
+  const manual = createManualProject("Registered tiles", repo);
+  if (!manual.ok) throw new Error(manual.code);
+  const key = manual.entry.project;
+  const { canonicalRemote } = projectIdentityFromRepositoryRoot(repo)!;
+  recordProjectRemote({ project: key, canonicalRemote });
+  expect(recordedProjectRemotes()[key]).toBe(canonicalRemote);
+  const folder = projectIdentityFromDirectory(path.join(root, "tile-shelf"))!;
+  const catalog = [{ project: folder.project, displayName: folder.displayName, smt: 1, conversations: 1 }];
+  const scanned = spyOn(scan, "lastScannedProjectCatalog").mockReturnValue(catalog);
+  try {
+    seed([example(1, "project:" + key), example(2, "project:" + folder.project)]);
+    const first = (await createProfile("Tiles", "en", [])).profile!;
+    const bare = new ProfileRepository(first.profileId).directory;
+    expect(parseManifest(git(bare, "show", "HEAD:profile.json")).projects).toEqual({
+      [key]: { kind: "repo", name: "Registered tiles" }, [folder.project]: { kind: "dir", name: folder.displayName },
+    });
+    const reads = spyOn(source, "scopeMembershipRows");
+    try {
+      expect((await recordChanges()).profile?.base).toBe(first.base);
+      scanned.mockReturnValue([{ ...catalog[0], displayName: "Renamed shelf" }]);
+      expect((await profilePanel()).profile?.dirty).toBe(true);
+      expect((await recordChanges()).profile?.commitCount).toBe(2);
+      expect(parseManifest(git(bare, "show", "HEAD:profile.json")).projects[folder.project].name).toBe("Renamed shelf");
+      expect(reads).toHaveBeenCalledTimes(0);
+    } finally { reads.mockRestore(); }
+  } finally { scanned.mockRestore(); }
+}));
+
+test("a multiline project rename round trips through Create, Record and bundle download", () => inProfileInstall(async root => {
+  const key = "dir-" + "c".repeat(32);
+  seed([example(1, "project:" + key)]);
+  const initial = "Tile\nworkshop";
+  const renamed = "Amber\r\ntiles";
+  await setProjectPresentation(key, { name: initial }, "operator", undefined, now);
+  const first = (await createProfile("Tiles", "en", [])).profile!;
+  await setProjectPresentation(key, { name: renamed }, "operator", undefined, now);
+  const next = (await recordChanges()).profile!;
+  expect(next.commitCount).toBe(2);
+  fs.writeFileSync(path.join(root, "tiles.bundle"), Buffer.from(await (await exportProfile()).arrayBuffer()));
+  git(root, "clone", "--bare", "tiles.bundle", "tiles.git");
+  for (const [head, name] of [[first.base!, initial], [next.base!, renamed]] as const) {
+    expect(parseManifest(git(path.join(root, "tiles.git"), "show", head + ":profile.json")).projects[key].name).toBe(name);
+  }
 }));

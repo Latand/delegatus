@@ -9,6 +9,7 @@ import { statePath } from "@/lib/configDir";
 import { projectAliasResolver, projectAliasSnapshot, recordedProjectRemotes } from "@/lib/projects/aliases";
 import { readStateCollectionRevision, readStateCollectionSelection } from "@/lib/state/sqliteStateStore";
 import { presentationName, projectPresentationSnapshot } from "@/lib/projects/presentation";
+import { lastScannedProjectCatalog } from "@/lib/scanner/scanCache";
 import { scopeProject } from "../roleScopes";
 import { roleMemoryCollection, rulePrivacyHints } from "../roleStore";
 import { profileScopeKeys, scopeMembershipRows } from "../roleViewSource";
@@ -69,7 +70,7 @@ export function privacyReview(row: RoleMemoryRule) {
 
 // The panel polls the same manifest inputs that Record uses. Retain one
 // serialized manifest and invalidate it on a name, alias or referenced-key change.
-let cachedManifest: { signature: string; text: string } | undefined;
+let cachedManifest: { signature: string; catalog: ReturnType<typeof lastScannedProjectCatalog>; text: string } | undefined;
 export function manifestText(name: string, language: ProfileLanguage, projectCounts: Record<string, number>) {
   const keys = Object.keys(projectCounts).sort();
   const serialize = (projects: ProjectNames) => JSON.stringify(manifest(name, language, projects), null, 2) + "\n";
@@ -77,22 +78,32 @@ export function manifestText(name: string, language: ProfileLanguage, projectCou
   const signature = JSON.stringify([name, language, keys, projectStoreSignature("project-aliases.json"),
     projectStoreSignature("project-curation.json"), projectStoreSignature("project-remotes.json"),
     readStateCollectionRevision(file(), WORKTREE_RECOVERY_COLLECTION), fileToken(statePath("project-presentation.json"))]);
-  if (cachedManifest?.signature === signature) return cachedManifest.text;
+  const catalog = lastScannedProjectCatalog();
+  if (cachedManifest?.signature === signature && cachedManifest.catalog === catalog) return cachedManifest.text;
   const aliases = projectAliasSnapshot();
   const resolve = projectAliasResolver(aliases);
   const manual = new Map(projectCurationSnapshot().manualProjects.map(p => [resolve(p.project), p.displayName]));
   const presentation = projectPresentationSnapshot();
   const remotes = recordedProjectRemotes();
+  const targets = new Set(keys.map(resolve));
+  const catalogLabels = new Map<string, string>();
+  const roots = new Map<string, string>();
+  for (const entry of catalog ?? []) {
+    const target = resolve(entry.project);
+    if (!targets.has(target)) continue;
+    if (entry.displayName?.trim()) catalogLabels.set(target, entry.displayName.trim());
+    if (entry.projectRoot) roots.set(target, entry.projectRoot);
+  }
   const projects: ProjectNames = {};
   for (const key of keys) {
     const target = resolve(key);
     const remote = remotes[target] ?? remotes[key];
     const remoteName = key.startsWith("repo-") && remote && !remote.startsWith("local:") ? remote.split("/").filter(Boolean).at(-1) : null;
-    const label = aliases.displayNames[target] ?? aliases.displayNames[key] ?? remoteName ?? manual.get(target);
-    projects[key] = { name: presentationName(presentation[target], label?.trim() || "Unnamed project"), kind: key.startsWith("repo-") ? "repo" : "dir" };
+    const label = manual.get(target) ?? catalogLabels.get(target) ?? remoteName ?? aliases.displayNames[target] ?? aliases.displayNames[key];
+    projects[key] = { name: presentationName(presentation[target], label?.trim() || "Unnamed project", roots.get(target)), kind: key.startsWith("repo-") ? "repo" : "dir" };
   }
   const text = serialize(projects);
-  cachedManifest = { signature, text };
+  cachedManifest = { signature, catalog, text };
   return text;
 }
 

@@ -24,6 +24,11 @@ function line(value: unknown, max: number, empty = false): value is string {
 
 export function profileName(value: unknown): value is string { return line(value, 160); }
 
+// A project label is a JSON value. Presentation settings permit embedded line breaks.
+function projectName(value: unknown): value is string {
+  return typeof value === "string" && !!value.trim() && [...value].length <= 512;
+}
+
 function fields(value: unknown, names: string[]): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value)
     && Object.keys(value).length === names.length && names.every(key => Object.hasOwn(value, key));
@@ -41,7 +46,7 @@ export function parseManifest(text: string) {
     || !data.projects || typeof data.projects !== "object" || Array.isArray(data.projects)) throw invalid();
   const projects: ProjectNames = {};
   for (const [key, item] of Object.entries(data.projects)) {
-    if (!projectKey.test(key) || !fields(item, ["name", "kind"]) || !line(item.name, 512)
+    if (!projectKey.test(key) || !fields(item, ["name", "kind"]) || !projectName(item.name)
       || (item.kind !== "repo" && item.kind !== "dir") || !key.startsWith(item.kind + "-")) throw invalid();
     projects[key] = { name: item.name, kind: item.kind };
   }

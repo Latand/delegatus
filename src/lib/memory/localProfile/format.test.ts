@@ -15,7 +15,7 @@ test.each(["machine", "role:*:builder", `project:${project}`, `role:${project}:a
 test("counts supplementary code points and preserves an empty reason", () => {
   const file = writeRule("machine", { ...row, why: "", rule: "🟦".repeat(300) });
   expect(parseRule(file.path, file.text).rule).toBe("🟦".repeat(300));
-  for (const invalid of [{ rule: "🟦".repeat(301) }, { why: "🟦".repeat(161) }, { rule: "one\ntwo" }]) {
+  for (const invalid of [{ rule: "🟦".repeat(301) }, { why: "🟦".repeat(161) }, { rule: "one\ntwo" }, { why: "one\ntwo" }]) {
     expect(() => writeRule("machine", { ...row, ...invalid })).toThrow(ProfileError);
   }
 });
@@ -34,6 +34,9 @@ test("refuses malformed paths, fields, duplicate ids and undeclared projects", (
 test("names the invalid manifest and distinguishes a newer version", () => {
   for (const input of ["{", JSON.stringify({ ...profile, license: "sample" }), JSON.stringify({ ...profile, visibility: "public" })]) {
     expect(() => parseManifest(input)).toThrow("invalid_file");
+  }
+  for (const name of [" \r\n ", "x".repeat(513)]) {
+    expect(() => parseManifest(JSON.stringify({ ...profile, projects: { [project]: { kind: "dir", name } } }))).toThrow("invalid_file");
   }
   expect(() => parseManifest(JSON.stringify({ ...profile, version: 3 }))).toThrow("newer_format");
 });

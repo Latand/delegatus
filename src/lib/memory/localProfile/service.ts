@@ -1,9 +1,12 @@
 import type { ProfileLanguage, ProfilePanel, RuleListPage, SyncOutcome } from "./contract";
 import { randomUUID } from "node:crypto";
-import { statePath } from "@/lib/configDir";
+import path from "node:path";
+import { procBackend } from "@/lib/proc";
+import { databaseFileIdentity } from "@/lib/state/currentDatabase";
+import { stateDir, statePath } from "@/lib/configDir";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { readSelf } from "@/lib/links/self";
-import { initializeStateCollectionsAsync, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollectionsAsync, readStateCollectionSelection, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 import { roleMemoryEnabled, roleMemorySelectorEnabled } from "../settings";
 import { roleMemoryCollection } from "../roleStore";
 import { ProfileError, ruleId } from "./format";
@@ -19,7 +22,9 @@ interface Binding {
   generation: string;
   base: string | null;
   parent: string | null;
+  baseDatabase?: string | null;
   commitCount: number;
+  creator?: { pid: number; expiresAt: number };
   plan?: Pick<Projection, "ruleCount" | "holds">;
   pendingIds?: string[];
   acknowledgements?: Record<string, string>;
@@ -64,12 +69,13 @@ function bindingRow(store: SqliteStateCollection<ProfileRow> | null) {
   return row ?? null;
 }
 async function save(prior: Binding | null, next: Binding, options: {
-  delta?: Awaited<ReturnType<typeof projectChanges>>; pack?: AcceptedPack; revision?: number;
+  delta?: Awaited<ReturnType<typeof projectChanges>>; pack?: AcceptedPack; revision?: number; database?: string | null;
 } = {}) {
   const store = (await bindings(true))!;
   await waitForStateLock("memory.profile.commit", () => SqliteStateCollection.commitPatchesSync([{
     collection: store as SqliteStateCollection<unknown>, records: [next, ...(options.delta?.records ?? []), ...(options.pack ? [options.pack] : [])], deleteKeys: options.delta?.deleteKeys,
   }], { beforeMerge: read => {
+    if (options.database !== undefined && options.database !== databaseFileIdentity(store.filename)) throw new ProfileError("profile_changed", 409);
     if ((bindingRow(store)?.generation ?? null) !== (prior?.generation ?? null)) throw new ProfileError("profile_changed", 409);
     const revision = options.delta?.projection.revision ?? options.revision;
     if (revision !== undefined && (read.revision("role_memory") ?? 0) !== revision) throw new ProfileError("memory_changed", 409);
@@ -85,12 +91,48 @@ function dirty(row: Binding) {
   return Boolean(row.pendingIds?.length) || row.projection.revision !== memoryRevision()
     || row.projection.manifestBlob !== blobId(manifestText(row.name, row.language, row.projection.projectCounts));
 }
-async function settle(repo: ProfileRepository, row: Binding) {
+function machineLabel() {
+  return readSelf()?.label.replace(/[\r\n\t]/gu, " ").trim().slice(0, 160) || "This machine";
+}
+
+async function restoredBinding(row: Binding, identity: string) {
+  if (row.baseDatabase) return row.baseDatabase !== identity;
+  // Older bindings have no database identity. Match the binding in the
+  // backup named by the actual recovery before reconciling that format.
+  const { BACKUP_DIRECTORY, lastDatabaseRestore } = await import("@/lib/state/durability");
+  const incident = lastDatabaseRestore(stateDir(), "state.sqlite");
+  if (!incident?.backup || path.basename(incident.backup) !== incident.backup) return false;
+  const saved = readStateCollectionSelection(statePath(BACKUP_DIRECTORY, incident.backup), collection, { keys: ["binding"] })?.rows[0];
+  if (!saved) return false;
+  const backup = JSON.parse(saved.valueJson) as Binding;
+  return backup.profileId === row.profileId && backup.base === row.base;
+}
+async function settle(repo: ProfileRepository, row: Binding): Promise<Binding> {
   const store = await bindings();
-  await repo.settle(row.base!, row.parent, () => {
+  const base = row.base!;
+  const head = await repo.settle(base, row.parent, () => {
+    if (bindingRow(store)?.generation !== row.generation) throw new ProfileError("profile_changed", 409);
     const pack = store?.get("pack");
-    return pack?.kind === "pack" && pack.base === row.base ? Buffer.from(pack.data, "base64") : null;
+    return pack?.kind === "pack" && pack.base === base ? Buffer.from(pack.data, "base64") : null;
   });
+  if (head === undefined) return row;
+  const identity = databaseFileIdentity(statePath("state.sqlite"));
+  if (!identity || bindingRow(store)?.generation !== row.generation || !await restoredBinding(row, identity))
+    throw new ProfileError("profile_changed", 409);
+  const { base: recoveredBase, pack, commitCount } = await repo.restoreCommit(base, head, machineLabel());
+  const next = await save(row, { ...row, base: recoveredBase, commitCount, generation: randomUUID(), parent: head, baseDatabase: identity },
+    { database: identity, pack: pack ? { kind: "pack", base: recoveredBase, data: pack } : undefined });
+  // An interruption here leaves the normal parent-to-base move replayable.
+  return settle(repo, next);
+}
+function creatorClaim() {
+  // The generation CAS fences the writer. A reused PID can delay the retry
+  // hint only through the Git operation and state admission deadline.
+  return { pid: process.pid, expiresAt: Date.now() + 90_000 };
+}
+function creating(row: Binding) {
+  return !!row.creator && row.creator.expiresAt > Date.now()
+    && (row.creator.pid === process.pid || procBackend.pidAlive(row.creator.pid));
 }
 function panel(row: Binding | null): ProfilePanel {
   const pausedBy = roleMemoryEnabled() ? null : roleMemorySelectorEnabled() ? "memorySource" : "killSwitch";
@@ -99,7 +141,7 @@ function panel(row: Binding | null): ProfilePanel {
   const holds = counts?.holds ?? {};
   const heldBack = Object.keys(holds).sort().map(id => ({ id, reason: holds[id] }));
   return {
-    state: row.base ? "local" as const : "creating" as const, pausedBy,
+    state: row.base ? "local" : creating(row) ? "creating" : "retryable", pausedBy,
     profile: { profileId: row.profileId, name: row.name, language: row.language, visibility: "private" as const,
       storage: row.storage, base: row.base, commitCount: row.commitCount, ruleCount: counts?.ruleCount ?? null,
       heldBackCount: counts ? heldBack.length : null,
@@ -111,31 +153,31 @@ function panel(row: Binding | null): ProfilePanel {
 export async function profilePanel() { return panel(bindingRow(await bindings())); }
 
 async function record(row: Binding) {
+  const database = databaseFileIdentity(statePath("state.sqlite"));
   try {
     const repo = new ProfileRepository(row.profileId);
-    if (row.base) await settle(repo, row);
+    if (row.base) row = await settle(repo, row);
     else await repo.initialize();
     if (row.base && !dirty(row) && row.lastSync?.outcome === "synced") return panel(row);
     const delta = await projectChanges(row.projection, row.name, row.language, new Set(row.excluded), row.pendingIds ?? [], row.acknowledgements ?? {});
     const { projection, writes, deletes, counts } = delta;
     // A poll during the first Git write sees both counts from one plan.
     if (!row.base) {
-      row = await save(row, { ...row, generation: randomUUID(), plan: { ruleCount: projection.ruleCount, holds: projection.holds } }, { revision: projection.revision });
+      row = await save(row, { ...row, generation: randomUUID(), plan: { ruleCount: projection.ruleCount, holds: projection.holds } }, { database, revision: projection.revision });
     }
-    const machine = readSelf()?.label.replace(/[\r\n\t]/gu, " ").trim().slice(0, 160) || "This machine";
+    const machine = machineLabel();
     const { base, pack } = await repo.commit(row.base, writes, deletes, { machine, ...counts });
-    row = await save(row, { ...row, base, plan: undefined, pendingIds: [], acknowledgements: delta.reviewed, parent: base === row.base ? row.parent : row.base,
+    row = await save(row, { ...row, base, baseDatabase: database, creator: undefined, plan: undefined, pendingIds: [], acknowledgements: delta.reviewed, parent: base === row.base ? row.parent : row.base,
       commitCount: row.commitCount + Number(base !== row.base), generation: randomUUID(), projection,
       heldBack: Object.keys(projection.holds).sort(),
       lastSync: { at: new Date().toISOString(), outcome: "synced" },
-    }, { delta, pack: pack ? { kind: "pack", base, data: pack } : undefined });
+    }, { database, delta, pack: pack ? { kind: "pack", base, data: pack } : undefined });
     // After SQLite commits, every operation that uses the ref can replay this CAS.
-    await settle(repo, row);
-    return panel(row);
+    return panel(await settle(repo, row));
   } catch (error) {
-    if (!(error instanceof ProfileError && error.status === 409)) {
+    if (!row.base || !(error instanceof ProfileError && error.status === 409)) {
       const detail = error instanceof ProfileError ? error.code : "profile_unavailable";
-      try { await save(row, { ...row, generation: randomUUID(), lastSync: { at: new Date().toISOString(), outcome: "failed", detail } }); }
+      try { await save(row, { ...row, generation: randomUUID(), creator: undefined, lastSync: { at: new Date().toISOString(), outcome: "failed", detail } }, { database }); }
       catch (writeError) { if (!(writeError instanceof ProfileError && writeError.code === "profile_changed")) throw writeError; }
     }
     throw error;
@@ -144,16 +186,19 @@ async function record(row: Binding) {
 
 export async function createProfile(name: string, language: ProfileLanguage, excluded: string[]) {
   const row = await save(null, { kind: "binding", profileId: randomUUID(), name, language, storage: { kind: "local" }, generation: randomUUID(),
-    base: null, parent: null, commitCount: 0, excluded: [...new Set(excluded)].sort(), heldBack: [], folderMap: {}, autoApply: false,
+    base: null, parent: null, creator: creatorClaim(), commitCount: 0, excluded: [...new Set(excluded)].sort(), heldBack: [], folderMap: {}, autoApply: false,
     projection: emptyProjection(), lastSync: null });
   return record(row);
 }
 export async function recordChanges() {
   const row = await getBinding();
-  return record(row);
+  if (row.base) return record(row);
+  if (creating(row)) throw new ProfileError("profile_changed", 409);
+  return record(await save(row, { ...row, generation: randomUUID(), creator: creatorClaim(), plan: undefined, lastSync: null }));
 }
 export async function setExclusion(id: string, excluded: boolean) {
   const row = await getBinding();
+  if (!row.base && creating(row)) throw new ProfileError("profile_changed", 409);
   const ids = new Set(row.excluded);
   if (ids.has(id) === excluded) return panel(row);
   if (excluded) ids.add(id);
@@ -195,8 +240,8 @@ async function committed() {
   const row = await getBinding();
   if (!row.base) throw new ProfileError("no_commit", 409);
   const repo = new ProfileRepository(row.profileId);
-  await settle(repo, row);
-  return { repo, head: row.base };
+  const settled = await settle(repo, row);
+  return { repo, head: settled.base! };
 }
 export async function profileHistory(cursor: string | null) {
   const { repo, head } = await committed();

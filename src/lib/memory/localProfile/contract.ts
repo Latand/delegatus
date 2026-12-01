@@ -26,7 +26,7 @@ export interface LocalProfile {
 }
 export type ProfilePanel = { pausedBy: "memorySource" | "killSwitch" | null } & (
   | { state: "none"; profile: null }
-  | { state: "creating" | "local"; profile: LocalProfile }
+  | { state: "creating" | "retryable" | "local"; profile: LocalProfile }
 );
 export interface CommitCounts { added: number; changed: number; removed: number }
 export interface HistoryPage {
