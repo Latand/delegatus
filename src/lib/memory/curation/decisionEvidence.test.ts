@@ -5,6 +5,7 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { NextRequest } from "next/server";
 import { agentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
+import { updateOperatorSettings } from "@/lib/operator/settings";
 import { selfFile } from "@/lib/links/self";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { decidePrototype } from "@/lib/prototypeReview/decision";
@@ -554,7 +555,14 @@ test("Legatus lessons use their own scope and a decision cites one delivered or 
   const nextForm = form(2);
   const context = { kind: "legatus" as const, conversationId: conversation, ruleId: ref.id, authorize() {} };
   const world = { ...prototypeWorld, orchestrator: () => null };
-  expect(decidePrototype(context, null, { reviewId: nextForm.id, chosen: [], skip: true, comment: "" }, world)).toBe(true);
+  const choice = { reviewId: nextForm.id, chosen: [], skip: true as const, comment: "" };
+  startSeat();
+  expect(() => decidePrototype(context, null, choice, world)).toThrow("enabled setting and the current Legatus seat");
+  expect(updateOperatorSettings({ legatus: { enabled: true, changedBy: { kind: "operator" } } }, at(3))?.legatus?.enabled).toBe(true);
+  expect(() => decidePrototype({ ...context, conversationId: "conversation_other" }, null, choice, world))
+    .toThrow("enabled setting and the current Legatus seat");
+  expect(findSeatRound(nextForm.id)?.decision).toBeUndefined();
+  expect(decidePrototype(context, null, choice, world)).toBe(true);
   expect(findSeatRound(nextForm.id)?.decision?.decidedBy).toEqual({ kind: "legatus", conversationId: conversation, ruleId: ref.id });
 
   const profile = roleMemoryProfileForIdentity(emptyLaunchProfile({ cwd: sandbox }), "legatus", serviceProject, true)!;
