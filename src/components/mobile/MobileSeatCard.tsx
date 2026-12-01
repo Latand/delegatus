@@ -28,7 +28,7 @@ import {
   seatBindPending,
   seatRequestSettled,
   vacatedSeatReplacement,
-  type SeatBadge,
+  type SeatBadge as SeatBadgeKind,
   type SeatSubmitFailure,
 } from "../orchestrator/seatState";
 import { onOrchestratorDraftRequest, takePendingSeatOpen } from "../orchestrator/draftPrefill";
@@ -82,7 +82,7 @@ const STATE_DOT: Record<SeatBadgeTone, string> = {
   success: "bg-success", warning: "bg-warning", danger: "bg-danger", accent: "bg-accent", neutral: "bg-strong",
 };
 /** The desktop seat header's tone for each of its words, on the phone's tone scale. */
-const SEAT_WORD_TONE: Record<SeatBadge, SeatBadgeTone> = {
+const SEAT_WORD_TONE: Record<SeatBadgeKind, SeatBadgeTone> = {
   "needs-you": "warning", working: "success", waiting: "neutral", stalled: "warning",
   resumable: "neutral", dead: "danger", resolving: "neutral", missing: "danger",
 };
