@@ -56,7 +56,7 @@ function bindings(options: {
       posted.push({ pathname, body });
       return {
         deploymentId: "deploy-1",
-        revision: options.receiptRevision ?? body.revision,
+        revision: options.receiptRevision ?? body.trackedRevision,
         state: options.receiptState ?? "accepted",
         ...(options.replayed === undefined ? {} : { replayed: options.replayed }),
       };
@@ -95,7 +95,7 @@ test("the designated seat deploys directly: revision and idempotency key, nothin
   expect(receipt).toMatchObject({ revision: SHA, state: "accepted" });
   expect(posted).toEqual([{
     pathname: "/api/runtime/deployments",
-    body: { revision: SHA, idempotencyKey: "d1" },
+    body: { trackedRevision: SHA, idempotencyKey: "d1" },
   }]);
 });
 
@@ -294,7 +294,7 @@ test("a replayed deployment receipt is reported as a replay, not as a second dep
      one call, carrying the key the host serializes on. */
   expect(posted).toEqual([{
     pathname: "/api/runtime/deployments",
-    body: { revision: SHA, idempotencyKey: "d1" },
+    body: { trackedRevision: SHA, idempotencyKey: "d1" },
   }]);
 
   const fresh = bindings({ kind: "manager", callerProject: VIEWER_PROJECT, replayed: false });
