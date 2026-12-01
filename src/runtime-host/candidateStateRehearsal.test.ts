@@ -1,0 +1,112 @@
+import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { copyCandidateState } from "../../scripts/candidate-state-rehearsal";
+import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "@/lib/agent/registryPerformanceDataset";
+import { CANDIDATE_REHEARSAL_PREFIX, compareCandidateRehearsal, type CandidateRehearsalReport } from "./candidateStateRehearsal";
+import { clean } from "./fixtures/candidateArtifactEvidence";
+
+async function probe(root: string): Promise<{ code: number; report: CandidateRehearsalReport }> {
+  const state = path.join(root, "copy");
+  const home = path.join(root, "home");
+  const env = {
+    PATH: process.env.PATH,
+    HOME: home, TMPDIR: root, XDG_CONFIG_HOME: path.join(home, "config"),
+    XDG_CACHE_HOME: path.join(home, "cache"), CODEX_HOME: path.join(home, "codex"),
+    LLV_STATE_DIR: state, LLV_AGENT_REGISTRY_SQLITE: "sqlite",
+    LLV_RUNTIME_HOST_SOCKET: path.join(root, "absent.sock"), NODE_ENV: "production",
+  };
+  const child = Bun.spawn([process.execPath, "run", path.join(import.meta.dir, "candidateStateRehearsal.ts")], {
+    env, stdout: "pipe", stderr: "pipe",
+  });
+  const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  const line = stdout.split("\n").findLast(line => line.startsWith(CANDIDATE_REHEARSAL_PREFIX));
+  if (!line) throw new Error(`isolated rehearsal produced no report (exit ${code}): ${stderr.slice(-1_000)}`);
+  expect(fs.existsSync(env.LLV_RUNTIME_HOST_SOCKET)).toBeFalse();
+  return { code, report: JSON.parse(line.slice(CANDIDATE_REHEARSAL_PREFIX.length)) };
+}
+
+test("the real entry reads the seeded registry and persisted board with an empty HOME", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rehearsal-test-"));
+  try {
+    const source = path.join(root, "source");
+    fs.mkdirSync(source);
+    buildRegistryPerformanceDataset(source, scaledRegistryPerformanceShape(0.02));
+    fs.writeFileSync(path.join(source, "files-scan-snapshot.json"), JSON.stringify({
+      version: 1, schemaVersion: 13, epoch: "recorded", generation: 1,
+      snapshot: {
+        complete: true, projectCatalog: [{ project: "demo", smt: 10, conversations: 1 }],
+        files: [{ path: path.join(root, "fixture-session.jsonl"), root: "codex-sessions", name: "fixture-session.jsonl",
+          project: "demo", title: "Traced example", engine: "codex", fmt: "codex", kind: "main", parent: null,
+          mtime: 10, size: 20, activity: "idle", proc: null, pid: null, model: null, pendingQuestion: null, waitingInput: null }],
+      },
+    }));
+    copyCandidateState(source, path.join(root, "copy"));
+    const result = await probe(root);
+    expect(result).toMatchObject({ code: 0, report: { storage: { ok: true }, board: { ok: true }, rows: { snapshot: 1 } } });
+    expect(result.report.rows!.board).toBeGreaterThan(0);
+    expect(result.report.rows!.registry).toBeGreaterThan(0);
+    expect(fs.existsSync(path.join(source, "state.sqlite"))).toBeFalse();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 45_000);
+
+test("a failing schema refuses storage and an empty copy can answer zero rows", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rehearsal-empty-"));
+  try {
+    const copy = path.join(root, "copy");
+    fs.mkdirSync(copy);
+    fs.writeFileSync(path.join(copy, ".candidate-rehearsal"), "");
+    const empty = await probe(root);
+    expect(empty).toMatchObject({ code: 0, report: { storage: { ok: true }, board: { ok: true }, rows: { snapshot: 0, board: 0 } } });
+    const filename = path.join(copy, "state.sqlite");
+    const db = new Database(filename);
+    const statement = "CREATE TABLE fixture_schema (id INTEGER)";
+    db.exec(statement);
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    db.close();
+    const bytes = fs.readFileSync(filename);
+    const offset = bytes.indexOf(statement);
+    expect(offset).toBeGreaterThanOrEqual(0);
+    const invalidSql = "CREATE TABLE fixture_schema (id INT,".padEnd(statement.length - 1) + ")";
+    Buffer.from(invalidSql).copy(bytes, offset);
+    fs.writeFileSync(filename, bytes);
+    const invalid = await probe(root);
+    expect(invalid).toMatchObject({
+      code: 1, report: { storage: { ok: false, detail: expect.stringContaining("storage incompatible: state database") }, board: null },
+    });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 45_000);
+
+function observation(boardMs: number, load = clean): CandidateRehearsalReport {
+  return {
+    storage: { ok: true }, board: { ok: true }, rows: { registry: 5, snapshot: 1, board: 1 },
+    timings: { registryOpenMs: 400, stateOpenMs: 400, snapshotMs: 1_200, coldBoardMs: boardMs, warmBoardMs: 500, loopMaxMs: 60 },
+    load,
+  };
+}
+
+test("the same-host slowdown refuses only after an independent reverse-order confirmation", async () => {
+  const orders: string[] = [];
+  const result = await compareCandidateRehearsal(true, async order => {
+    orders.push(order.join(","));
+    return { base: { report: observation(orders.length === 1 ? 6_000 : 6_500) }, candidate: { report: observation(orders.length === 1 ? 13_000 : 12_800) } };
+  }, () => true);
+  expect(orders).toEqual(["base,candidate", "candidate,base"]);
+  expect(result).toMatchObject({ storage: { ok: true }, board: { ok: true }, timing: { ok: false, detail: expect.stringContaining("small-machine degradation: cold board read") }, retryable: false });
+});
+
+test("outside load requires a clean repeat and never overrides storage failure", async () => {
+  let attempts = 0;
+  const noisy = observation(13_000, { ...clean, stealPercent: 14 });
+  const result = await compareCandidateRehearsal(true, async () => ({
+    base: { report: observation(6_000) }, candidate: { report: ++attempts === 1 ? noisy : observation(6_200) },
+  }), () => true);
+  expect(attempts).toBe(2);
+  expect(result).toMatchObject({ timing: { ok: true }, retryable: false });
+  const bad = await compareCandidateRehearsal(false, async () => ({
+    base: null, candidate: { report: { ...noisy, storage: { ok: false, detail: "incompatible" }, board: null } },
+  }), () => { throw new Error("storage refusal must not repeat"); });
+  expect(bad).toMatchObject({ storage: { ok: false, detail: "incompatible" }, retryable: false });
+});

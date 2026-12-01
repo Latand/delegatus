@@ -43,6 +43,8 @@ export interface ManagedRecord {
   phase: ViewerDeploymentPhase | null;
   error: string | null;
   servingProgress: string | null;
+  retryReason?: ViewerDeploymentStatus["retryReason"];
+  retryAfter?: string;
 }
 
 export class DeploymentBusyError extends Error {
@@ -144,6 +146,8 @@ export function observeDeployment(record: ManagedRecord, status: ViewerDeploymen
     phase: status.phase,
     error: status.error,
     servingProgress: status.servingProgress ?? null,
+    retryReason: status.retryReason,
+    retryAfter: status.retryAfter,
     finishedAt: status.terminal ? (record.finishedAt ?? status.updatedAt) : null,
   };
 }

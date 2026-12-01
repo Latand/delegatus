@@ -69,7 +69,10 @@ jobs:
         with:
           script: |
             for (const name of ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_RESULTS_URL', 'ACTIONS_CACHE_SERVICE_V2']) {
-              if (process.env[name]) core.exportVariable(name, process.env[name])
+              const value = process.env[name]
+              if (!value) continue
+              if (name === 'ACTIONS_RUNTIME_TOKEN') core.setSecret(value)
+              core.exportVariable(name, value)
             }
       - name: Measure and publish
         env:

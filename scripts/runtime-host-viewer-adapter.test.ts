@@ -45,6 +45,8 @@ import { importLegacyTasks } from "../src/lib/tasks/store";
 import { VIEWER_CONTROL_TOKEN_ENV } from "../src/lib/mcp/controlEndpoint";
 import { candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease } from "./runtime-host-viewer-adapter";
 import { CANDIDATE_PERFORMANCE_BOUNDS } from "../src/runtime-host/candidatePerformance";
+import { CANDIDATE_ARTIFACT_CHECK, candidateArtifactExternalId } from "../src/runtime-host/candidateArtifactEvidence";
+import { passingArtifact } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
 
 const root = path.resolve(import.meta.dir, "..");
 const adapter = path.join(root, "scripts", "runtime-host-viewer-adapter.ts");
@@ -654,6 +656,7 @@ test("issue 2220: a recovered DNS warning does not retry a permanent final Docke
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; printf 'services: {}\\n' > "$6/docker-compose.yml"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "prune" ]; then exit 0; fi
@@ -731,6 +734,7 @@ test("issue 2220: a final Docker DNS verdict starts the bounded build retry", as
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; printf 'services: {}\\n' > "$6/docker-compose.yml"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "prune" ]; then exit 0; fi
@@ -1629,7 +1633,7 @@ test("a failed first-boot MCP probe restores the old release target and retires 
   }
 }, 20_000);
 
-test("candidate build stages the matching MCP package and stable dispatcher", async () => {
+test.each(["legacy", "verified", "missing", "mismatch"] as const)("candidate build uses the established artifact policy (%s)", async (mode) => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-build-adapter-"));
   const state = path.join(sandbox, "state");
   const bin = path.join(sandbox, "bin");
@@ -1638,6 +1642,11 @@ test("candidate build stages the matching MCP package and stable dispatcher", as
   const runtimeHome = path.join(sandbox, "runtime-home");
   const dockerLog = path.join(sandbox, "docker.log");
   const revision = "7".repeat(40);
+  const tree = "8".repeat(40);
+  const artifact = passingArtifact();
+  artifact.artifact.revision = artifact.artifact.image.revisionLabel = revision;
+  artifact.artifact.tree = mode === "mismatch" ? "9".repeat(40) : tree;
+  const preload = path.join(sandbox, "fetch.ts");
   fs.mkdirSync(bin, { recursive: true });
   fs.mkdirSync(path.join(template, "bin"), { recursive: true });
   fs.writeFileSync(path.join(template, "bin", "mcp-server.mjs"), "process.stdout.write('dispatcher\\n');\n");
@@ -1667,10 +1676,31 @@ test("candidate build stages the matching MCP package and stable dispatcher", as
   if (fixtureInstall.exitCode !== 0) {
     throw new Error(new TextDecoder().decode(fixtureInstall.stderr));
   }
+  fs.writeFileSync(preload, `
+    globalThis.fetch = async (input) => {
+      const url = new URL(input);
+      if (url.host !== "api.github.com" || !url.pathname.startsWith("/repos/example/project/")) throw new Error("unexpected fixture URL");
+      if (url.pathname.endsWith("/check-runs")) return Response.json(${JSON.stringify({ check_runs: mode === "missing" ? [] : [{
+        id: 4, name: CANDIDATE_ARTIFACT_CHECK, app: { id: 15368 }, status: "completed", conclusion: "success", head_sha: revision,
+        external_id: candidateArtifactExternalId(artifact.producer), output: { text: JSON.stringify(artifact) },
+      }] })});
+      if (url.pathname.endsWith("/candidate-performance.yml/runs")) return Response.json({ workflow_runs: [] });
+      if (url.pathname.endsWith("/attempts/2")) return Response.json(${JSON.stringify({
+        id: artifact.producer.runId, run_attempt: artifact.producer.runAttempt, head_branch: "main", head_sha: revision,
+        path: artifact.producer.path, event: "push", status: "completed", conclusion: "success",
+      })});
+      throw new Error("unexpected fixture API route");
+    };
+  `);
   const git = path.join(bin, "git");
   fs.writeFileSync(git, `#!/bin/sh
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then
+  if [ "$FAKE_ARTIFACT_MODE" != "legacy" ]; then printf 'present\\n'; fi
+  exit 0
+fi
+if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ] && [ "\${5:-}" = "$FAKE_REVISION^{tree}" ]; then printf '%s\\n' "$FAKE_ARTIFACT_TREE"; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; cp -R "$FAKE_SOURCE_TEMPLATE/." "$6/"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
@@ -1688,15 +1718,21 @@ if [ "$1 $2" = "build --pull" ]; then exit 0; fi
 if [ "$1 $2" = "build --target" ]; then exit 0; fi
 if [ "$1 $2" = "container ls" ]; then exit 0; fi
 if [ "$1 $2" = "image rm" ]; then exit 0; fi
+if [ "$1 $2" = "image inspect" ]; then printf '%s %s %s\\n' "$FAKE_IMAGE_ID" "$FAKE_REVISION" "$FAKE_ARTIFACT_TREE"; exit 0; fi
 exit 1
 `, { mode: 0o755 });
-  const child = Bun.spawn([process.execPath, adapter, "build-candidate"], {
+  const child = Bun.spawn([process.execPath, "--preload", preload, adapter, "build-candidate"], {
     cwd: root,
     env: {
       ...process.env,
       HOME: runtimeHome,
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       FAKE_COMPOSE: composeSnapshot(),
+      FAKE_ARTIFACT_MODE: mode,
+      FAKE_REVISION: revision,
+      FAKE_ARTIFACT_TREE: tree,
+      FAKE_IMAGE_ID: `sha256:${"a".repeat(64)}`,
+      LLV_VIEWER_CANONICAL_REMOTE: "https://github.com/example/project.git",
       FAKE_DOCKER_LOG: dockerLog,
       FAKE_SOURCE_TEMPLATE: template,
       LLV_DEPLOYMENT_ADAPTER_PROTOCOL: "1",
@@ -1716,9 +1752,16 @@ exit 1
   const stderr = await new Response(child.stderr).text();
   try {
     expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+    if (mode === "missing" || mode === "mismatch") {
+      expect(fs.existsSync(dockerLog)).toBeFalse();
+      expect(JSON.parse(stdout)).toMatchObject({ buildRefused: expect.stringContaining(mode === "missing" ? "no artifact evidence" : "the candidate is") });
+      return;
+    }
     const candidate = JSON.parse(stdout) as {
+      artifactEvidence: boolean;
       mcpRuntime: { revision: string; releaseId: string; artifactDigest: string };
     };
+    expect(candidate.artifactEvidence).toBe(mode === "verified");
     const candidateReleaseId = candidate.mcpRuntime.releaseId;
     expect(typeof candidateReleaseId).toBe("string");
     expect(candidate.mcpRuntime).toMatchObject({
@@ -1735,7 +1778,11 @@ exit 1
       .find((line) => line.startsWith("build --pull"));
     expect(buildCall).toContain(`--build-arg LLV_RUNTIME_HOME=${runtimeHome}`);
     const gateCall = fs.readFileSync(dockerLog, "utf8").split("\n").find((line) => line.startsWith("build --target candidate-gate"));
-    expect(gateCall).toContain(`-t ${(JSON.parse(stdout) as { image: string }).image}-gate`);
+    if (mode === "legacy") expect(gateCall).toContain(`-t ${(JSON.parse(stdout) as { image: string }).image}-gate`);
+    else {
+      expect(gateCall).toBeUndefined();
+      expect(buildCall).toContain(`--label dev.live-log-viewer.tree=${tree}`);
+    }
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
@@ -1753,6 +1800,7 @@ test("issue 1045: a Compose key the running deployer cannot apply is refused bef
 set -eu
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--is-bare-repository" ]; then printf 'true\\n'; exit 0; fi
 if [ "\${3:-}" = "rev-parse" ] && [ "\${4:-}" = "--verify" ]; then printf '%s\\n' "\${5%%^*}"; exit 0; fi
+if [ "\${3:-}" = "ls-tree" ]; then exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "add" ]; then mkdir -p "$6"; exit 0; fi
 if [ "\${3:-}" = "worktree" ] && [ "\${4:-}" = "remove" ]; then rm -rf "$6"; exit 0; fi
 if [ "\${3:-}" = "remote" ] || [ "\${3:-}" = "fetch" ] || [ "\${3:-}" = "cat-file" ]; then exit 0; fi

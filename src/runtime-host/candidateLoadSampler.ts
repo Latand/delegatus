@@ -146,7 +146,8 @@ export function candidateLoadSignals(
   counterpart?: CandidateLoadSummary,
 ): string[] {
   if (load?.preflightTimedOut) return ["CPU pressure did not clear before measurement"];
-  if (!load || load.outsideCores === null || load.stealPercent === null || load.swapInMiBPerSecond === null) return ["load not measured"];
+  if (!load || load.containerCpuSeconds === null || load.outsideCores === null
+    || load.stealPercent === null || load.swapInMiBPerSecond === null) return ["load not measured"];
   const limits = CANDIDATE_LOAD_LIMITS;
   const signals: string[] = [];
   if (mode === "ci" && load.outsideCores >= limits.outsideCores) {

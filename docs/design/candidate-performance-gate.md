@@ -84,7 +84,7 @@ until its runtime host moves past that change (§8).
    accepts, and the real-state rehearsal over this install's own history
    (§6).
 
-## What the code does today
+## Deployment path before #4286
 
 `verify-candidate` runs the scenario on every managed install, for every
 attempt. `buildCandidate` builds the candidate image and, beside it, the
@@ -217,7 +217,7 @@ the workflow artifact.
 ### What "bound to the image digest" means here
 
 CI cannot measure the image an install promotes, because every install builds
-its own (see "What the code does today"). The binding has two parts:
+its own (see "Deployment path before #4286"). The binding has two parts:
 
 - **The artifact key** is the commit and its tree. Every input the image is
   built from is in that tree: the source, the Dockerfile, the lockfile and the
@@ -247,16 +247,17 @@ evidence for a commit is evidence for that commit's scenario.
 
 ### How an install reads and checks it
 
-`src/runtime-host/candidateArtifactEvidence.ts` reads GitHub without a token,
-with a 15 s timeout per request, through the same kind of paginated, host-pinned
-reads `src/lib/selfUpdate/green.ts` already makes. The repository comes from
-the mirror's remote (`githubRepositoryOfRemote`).
+`src/runtime-host/candidateArtifactEvidence.ts` reads GitHub without a token.
+Each request stays on the API host, refuses redirects, and has a 15 s timeout.
+The repository comes from the canonical remote through
+`githubRepositoryOfRemote`.
 
 Evidence is **expected** for a revision when the remote is a GitHub repository
 and the revision's tree contains `.github/workflows/candidate-performance.yml`.
 A revision older than that workflow, or a remote that is not on GitHub, keeps
-the per-machine measurement, now judged with the load rule of §4 and the
-block rule of §5 against no base; the deployment record says which path ran.
+the per-machine measurement. The load rule of §4 applies when the report
+contains load readings. Older images supply their complete scenario verdict
+through the original report format. The deployment record says which path ran.
 
 When evidence is expected, the adapter checks, in order, and refuses with the
 reason in the right-hand column:
@@ -273,9 +274,9 @@ reason in the right-hand column:
 
 The whole list runs at the start of `build-candidate`, before any image is
 built, so a missing or refused artifact costs no build. The adapter keeps the
-envelope it read in `state/deployments/<id>/artifact-evidence.json`;
-`verify-candidate` checks that file again, without a new read, against the
-built candidate's revision label and tree. GitHub being unreachable or
+envelope it read in `state/deployments/artifact-evidence/`, keyed by the
+candidate's container identity. `verify-candidate` checks it again against the
+built candidate's digest, revision and tree. GitHub being unreachable or
 rate-limited is "artifact evidence unavailable (`<cause>`, retry after
 `<time>`)".
 
@@ -307,7 +308,7 @@ constant changes to what the run shows; nothing else does.
    and `state.sqlite` (and a byte copy of `agent-registry.json` when an older
    install still has one), plus `files-scan-snapshot.json`, which is written by
    rename and so is consistent as a byte copy. Copies go to
-   `state/deployments/<id>/rehearsal/` and are removed when the check ends,
+   a private directory under `state/deployments/artifact-evidence/` and are removed when the check ends,
    whatever the outcome. The adapter first checks that the state volume has
    room for two copies plus 1 GiB; with room for one it runs the candidate
    alone, and with none it refuses as retryable: "storage compatibility
@@ -355,7 +356,7 @@ are required; a run without them is spoiled as "load not measured". Pressure
 files are optional, so a kernel without them still classifies.
 
 The thresholds live in `CANDIDATE_LOAD_LIMITS` in
-`src/runtime-host/candidatePerformance.ts` and are copied into every envelope:
+`src/runtime-host/candidateLoadSampler.ts` and are copied into every envelope:
 
 | Signal | Spoiled when | Reason it is outside load |
 | --- | --- | --- |
@@ -650,9 +651,9 @@ measured by slice A's workflow.
     rehearsal, and return `artifactPerformance` and `localChecks`. When it is
     not, keep `measureCandidatePerformance`, now with the load rule and up to
     three spoiled attempts.
-  - `verify-promoted`: return `localChecks.handoff` from the promoted
-    release's startup counts, and fail with the named handoff reason when it
-    reaches `ready` with fewer hosts adopted than it found.
+  - `verify-promoted`: return `localChecks.handoff` from the fenced host census
+    and the promoted registry's writer claims. The check runs when the
+    promoted release reports readiness.
   - The bootstrap path (`runBootstrapRelease`) runs the same `verify`; the
     rollback preflight reports "not applicable" there because the legacy
     Viewer keeps the listener until publication, and the rehearsal runs the
