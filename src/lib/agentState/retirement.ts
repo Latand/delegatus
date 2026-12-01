@@ -153,6 +153,7 @@ export type StructuredHostRetirementVerdict =
   | { retire: true; passed: StructuredHostRetirementClause[]; startIdentity: string }
   | {
       retire: false;
+      passed?: StructuredHostRetirementClause[];
       clause: StructuredHostRetirementClause;
       reason: string;
       /** Set when the clause refused because it could not establish its input,
@@ -392,8 +393,8 @@ export function structuredHostRetirementVerdict(
   const passed: StructuredHostRetirementClause[] = [];
   for (const clause of STRUCTURED_HOST_RETIREMENT_CLAUSES) {
     const answer = CLAUSE_CHECKS[clause](subject, options);
-    if (!answer.determined) return { retire: false, clause, reason: answer.why, undetermined: true };
-    if (answer.value !== null) return { retire: false, clause, reason: answer.value };
+    if (!answer.determined) return { retire: false, passed, clause, reason: answer.why, undetermined: true };
+    if (answer.value !== null) return { retire: false, passed, clause, reason: answer.value };
     passed.push(clause);
   }
   /* Re-resolved rather than carried out of the loop: the same reader the

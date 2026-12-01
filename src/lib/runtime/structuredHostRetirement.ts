@@ -481,6 +481,8 @@ export interface StructuredHostRetirementRecord {
 }
 
 export interface StructuredHostRetirementRefusal {
+  /** Clauses proved by the ordered evaluator on this observation. */
+  passed?: StructuredHostRetirementClause[];
   key: string;
   conversationId: string | null;
   clause: StructuredHostRetirementClause;
@@ -801,7 +803,8 @@ export function retirementAlertEpisodes(report: StructuredHostRetirementReport,
   };
   for (const row of report.refused) {
     if (row.undetermined) observe(row.key, JSON.stringify([row.conversationId, row.clause]));
-    else if (episodes[row.key]?.condition === JSON.stringify([row.conversationId, row.clause])) delete episodes[row.key];
+    else if ([row.clause, ...(row.passed ?? [])].some(clause =>
+      episodes[row.key]?.condition === JSON.stringify([row.conversationId, clause]))) delete episodes[row.key];
   }
   const failed = new Set(report.failed.map(row => row.key));
   for (const row of [...report.retired, ...(report.gone ?? [])]) if (!failed.has(row.key)) delete episodes[row.key];
@@ -1310,6 +1313,7 @@ function refuse(
     key: subject.keyId,
     conversationId: subject.conversationId,
     clause: verdict.clause,
+    ...(verdict.passed?.length ? { passed: verdict.passed } : {}),
     reason: verdict.reason,
     ...(verdict.undetermined ? { undetermined: true as const } : {}),
     ...(changed ? { changed: true as const } : {}),

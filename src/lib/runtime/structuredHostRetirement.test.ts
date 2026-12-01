@@ -1079,6 +1079,7 @@ test.skipIf(process.platform !== "linux")("a host acquired locally during measur
   expect(probe.terminated).toEqual([]);
   expect(probe.report.retired).toEqual([]);
   expect(probe.report.refused).toMatchObject([{ clause: "events-flushed", changed: true }]);
+  expect(probe.report.refused[0]?.passed).toContain("turn-settled");
 });
 
 test("an unreadable event ledger blocks retirement", async () => {

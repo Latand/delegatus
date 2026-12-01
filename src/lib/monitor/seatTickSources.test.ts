@@ -3816,7 +3816,8 @@ test("retirement refusals and failures disclose only verified project subjects a
   const shown: string[] = [];
   const check = async (step: number, hasA: boolean, hasB: boolean) => {
     const report = { ...both, startedAt: new Date(NOW + step * 1000).toISOString(),
-      failed: hasB ? [failure] : [], refused: [{ ...refusal, undetermined: hasA ? true as const : undefined }], retired: [] };
+      failed: hasB ? [failure] : [], refused: hasA ? [refusal] : [{ ...refusal,
+        clause: "events-flushed" as const, passed: ["turn-settled" as const], reason: "cursor lag", undetermined: undefined }], retired: [] };
     prior = retirementAlertEpisodes(report, prior);
     ports.retirementReport = () => ({ ...report, alertEpisodes: prior });
     const input = await gatherSeatTickInput(PROJECT, { ...initial, itemsShown: shown }, DEFAULT_SEAT_TICK_POLICY, ports);
@@ -3830,6 +3831,7 @@ test("retirement refusals and failures disclose only verified project subjects a
   expect(await check(1, true, true)).toEqual(["host-retirement:codex:lane:failed"]);
   expect(await check(2, false, true)).toEqual([]);
   expect(await check(3, true, true)).toEqual(first);
+  expect(await check(4, true, true)).toEqual([]);
 });
 
 
