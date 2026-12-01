@@ -8,7 +8,7 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { ExternalRelayError, relayDownloadMedia } from "./client";
 import type { PairedRelay } from "./store";
 
-import { inputMediaExtensions as extensions, isInboundImage, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, MAX_INPUT_MEDIA_TOTAL_BYTES, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, type MediaRequest } from "./mediaInputValidation";
+import { inputMediaExtensions as extensions, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, MAX_IMAGE_PREVIEW_BYTES, MAX_INPUT_MEDIA_FILE_BYTES, MAX_INPUT_MEDIA_TOTAL_BYTES, RELAY_MEDIA_ANY_DOCUMENT, validateMediaInput, videoExtensions, type MediaRequest } from "./mediaInputValidation";
 export { hasInboundMedia, validateMediaInput } from "./mediaInputValidation";
 const MiB = 1024 * 1024;
 // A 1 MiB claim can expand sevenfold through prompt '<' escaping and JSONL
@@ -16,7 +16,7 @@ const MiB = 1024 * 1024;
 // and framing, while bounding the spool below the engine's request ceiling.
 const MAX_AGENT_INPUT_BYTES = 32 * MiB;
 const fail = (code: string, status: number): never => { throw new ExternalRelayError(code, status); };
-export type InboundFile = { ref: string; path: string; kind: "photo" | "document"; mime_type: string; snapshot?: { dev: number; ino: number; size: number; sha256: string } };
+export type InboundFile = { ref: string; path: string; kind: "photo" | "document" | "video"; mime_type: string; snapshot?: { dev: number; ino: number; size: number; sha256: string } };
 /** Metadata has already rejected separators, controls and dot paths. Keep ordinary
  * names intact, adapting only filesystem restrictions and duplicate basenames. */
 export function documentBasename(name: string, platform: NodeJS.Platform = process.platform) {
@@ -233,9 +233,13 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
       .flatMap(message => message.media?.map(media => media.ref) ?? []));
     const refs = admitted.filter(media => unseenRefs.has(media.ref) && !seenRefs.has(media.ref));
     const anyDocument = request.features?.includes(RELAY_MEDIA_ANY_DOCUMENT);
+    // Videos keep the service's bare media type, so the response must match it.
+    const video = (media: (typeof refs)[number]) => media.kind === "video" || media.kind === "document" && isInboundVideo(media.mime_type);
+    const mimeOf = (media: (typeof refs)[number]) => anyDocument && media.kind === "document" || video(media)
+      ? media.mime_type!.split(";")[0]!.trim().toLowerCase() : media.mime_type!;
     const basenames = new Map(refs.filter(media => media.availability === "ready").map((media, index) => [media.ref,
       anyDocument && media.kind === "document" && media.filename ? boundedBasename(documentBasename(media.filename))
-        : `${index}${Object.hasOwn(extensions, media.mime_type!) ? extensions[media.mime_type!] : ".bin"}`]));
+        : `${index}${Object.hasOwn(extensions, media.mime_type!) ? extensions[media.mime_type!] : video(media) ? videoExtensions[mimeOf(media)] ?? ".video" : ".bin"}`]));
     const reserved = new Set([...basenames.values()].map(filenameKey)), used = new Set<string>();
     let directory: string | null = null, total = 0;
     const dispose = async () => { if (directory) { const owned = directory; directory = null; await fs.promises.rm(owned, { recursive: true, force: true }); } };
@@ -260,8 +264,7 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
           filename = path.join(directory, basename);
           const destination = filename;
           let sha256 = "";
-          const mime = anyDocument && media.kind === "document"
-            ? media.mime_type!.split(";")[0]!.trim().toLowerCase() : media.mime_type!;
+          const mime = mimeOf(media);
           signal = AbortSignal.any([options.signal, AbortSignal.timeout(Math.max(1, Math.min(30000, options.deadlineAt - now(), Date.parse(media.expires_at!) - now())))]);
           const downloadSignal = signal;
           await relayDownloadMedia(relay.api_base, request.request_id, request.lease_id, media.ref, relay.credential, async response => {

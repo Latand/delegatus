@@ -1,0 +1,226 @@
+import { relayReply } from "./request.fixture";
+import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { accountManager } from "@/lib/accounts/manager";
+import type { AccountContext } from "@/lib/accounts/contracts";
+import { requestSchema, type ExternalRelayRequest } from "./protocol";
+import { MAX_INPUT_MEDIA_FILE_BYTES, RELAY_MEDIA_VIDEO, validateMediaInput, type MediaRequest } from "./mediaInputValidation";
+import { relayClaimCapabilities } from "./poller";
+import { runClaimedRequest } from "./runner";
+import type { OwnerRunPorts } from "./ownerRun";
+import { newTargetSettings, updateRelayStore, type PairedRelay } from "./store";
+import { startTestRelay } from "./testRelay";
+import { createToolResultMedia } from "./toolResultMedia";
+import type { ToolProjection } from "./toolLoop";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-video-media-"));
+process.env.LLV_STATE_DIR = path.join(root, "state");
+const home = path.join(root, "account"); fs.mkdirSync(home);
+const resolve = accountManager.resolveHeadlessSpawn;
+accountManager.resolveHeadlessSpawn = ((engine: string) => ({ kind: "available", account: {
+  engine, accountId: "fixture", kind: "managed", home, transcriptRoot: home, env: { ...process.env },
+} as AccountContext })) as typeof resolve;
+beforeEach(() => fs.rmSync(path.join(root, "state"), { recursive: true, force: true }));
+afterAll(() => { accountManager.resolveHeadlessSpawn = resolve; fs.rmSync(root, { recursive: true, force: true }); });
+
+// The media features of the recorded owner claims (2026-12-01), plus the
+// negotiated video feature this change adds.
+const RECORDED_MEDIA_FEATURES = ["requester_context", "relay_media_in", "relay_history_media", "relay_media_any_document"];
+const EXPIRES = "2099-01-01T00:00:00Z";
+const ids = { photo: "m_00000000000000000000a001", sticker: "m_00000000000000000000a002", link: "m_00000000000000000000a003",
+  video: "m_00000000000000000000a004", videoReply: "m_00000000000000000000a005", secondVideo: "m_00000000000000000000a006",
+  trigger: "m_00000000000000000000a007" };
+const refs = { photo: "media_00000000000000000000000000000001", video: "media_00000000000000000000000000000002",
+  large: "media_00000000000000000000000000000003" };
+const photo = (size: number) => ({ ref: refs.photo, kind: "photo" as const, availability: "ready" as const, filename: "photo.jpg",
+  mime_type: "image/jpeg", byte_size: size, expires_at: EXPIRES });
+const video = (size: number, ref = refs.video) => ({ ref, kind: "video" as const, availability: "ready" as const, filename: "video.mp4",
+  mime_type: "video/mp4", byte_size: size, expires_at: EXPIRES });
+// The service omits byte_size and expiry above its 20 MiB input ceiling.
+const largeVideo = () => ({ ref: refs.large, kind: "video" as const, availability: "too_large" as const, filename: "video.mp4", mime_type: "video/mp4" });
+
+/** The recorded owner request: a history photo, a sticker reply, two
+ * downloader-bot videos in history, and the owner's trigger replying to the first video. */
+function recordedClaim(options: { photoBytes?: number; videoBytes?: number; features?: string[]; videoMedia?: unknown[]; secondVideoMedia?: unknown[] } = {}) {
+  const raw = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "fixtures/relay_v1/claimed_guest_owner.json"), "utf8")).request;
+  delete raw.delivery;
+  raw.request_id = "00000000-0000-0000-0000-000000000d10";
+  raw.target_id = "target";
+  raw.features = options.features ?? [...RECORDED_MEDIA_FEATURES, RELAY_MEDIA_VIDEO];
+  raw.input.tools = [];
+  const owner = raw.input.conversation[0].author;
+  const other = (key: string, name: string) => ({ key, name, self: false });
+  const at = (second: number) => `2026-12-01T15:39:0${second}.000000Z`;
+  raw.input.conversation = [
+    { id: ids.photo, text: "Photo caption", author: other("u_00000000000000000000b001", "Participant"), sent_at: at(1), reply_to: null,
+      media: [photo(options.photoBytes ?? 77)] },
+    { id: ids.sticker, kind: "sticker", text: "", author: other("u_00000000000000000000b002", "Participant two"), sent_at: at(2),
+      reply_to: ids.photo, sticker_emoji: "x", sticker_format: "webp" },
+    { id: ids.video, text: "Downloaded video caption", author: other("u_00000000000000000000b003", "Downloader bot"), sent_at: at(3),
+      reply_to: ids.link, ...(options.videoMedia ? { media: options.videoMedia } : { media: [video(options.videoBytes ?? 64)] }) },
+    { id: ids.videoReply, text: "Reply to the video", author: other("u_00000000000000000000b002", "Participant two"), sent_at: at(4), reply_to: ids.video },
+    { id: ids.secondVideo, text: "Downloaded video caption", author: other("u_00000000000000000000b003", "Downloader bot"), sent_at: at(5),
+      reply_to: ids.link, media: options.secondVideoMedia ?? [largeVideo()] },
+    { id: ids.trigger, text: "/ai describe it", author: owner, sent_at: at(6), reply_to: ids.video },
+  ];
+  raw.input.respond_to = ids.trigger;
+  raw.input.request_text = "describe it";
+  return raw as ExternalRelayRequest;
+}
+const mediaOf = (request: ExternalRelayRequest, id: string) => request.input.conversation.find(message => message.id === id)?.media;
+
+test("a recorded owner claim keeps the replied-to video, history video and photo with their availability", () => {
+  const raw = recordedClaim(), before = structuredClone(raw);
+  const parsed = requestSchema.parse(raw);
+  expect(raw).toEqual(before);
+  expect(mediaOf(parsed, ids.video)).toEqual([video(64)]);
+  expect(mediaOf(parsed, ids.secondVideo)).toEqual([largeVideo()]);
+  expect(mediaOf(parsed, ids.photo)).toEqual([photo(77)]);
+  expect(validateMediaInput(parsed).map(media => [media.ref, media.availability])).toEqual([
+    [refs.video, "ready"], [refs.large, "too_large"], [refs.photo, "ready"]]);
+  expect(requestSchema.parse(parsed)).toEqual(parsed);
+});
+
+test("an oversized or non-video descriptor is kept with its refusal on the anchor and in history", () => {
+  const oversized = { ...video(MAX_INPUT_MEDIA_FILE_BYTES + 1), ref: refs.large };
+  const notVideo = { ...video(64), ref: refs.large, mime_type: "application/zip" };
+  for (const [descriptor, availability] of [[oversized, "too_large"], [notVideo, "unsupported_type"]] as const) {
+    const withoutSize: Partial<typeof descriptor> = { ...descriptor }; delete withoutSize.byte_size;
+    const expected = availability === "too_large" ? { ...withoutSize, availability } : { ...descriptor, availability };
+    const anchor = requestSchema.parse(recordedClaim({ videoMedia: [descriptor], secondVideoMedia: [] }));
+    expect(mediaOf(anchor, ids.video)).toEqual([expected]);
+    const history = requestSchema.parse(recordedClaim({ secondVideoMedia: [descriptor] }));
+    expect(mediaOf(history, ids.secondVideo)).toEqual([expected]);
+  }
+});
+
+test("without the negotiated video feature the claim keeps its existing rules", () => {
+  const log = spyOn(console, "info").mockImplementation(() => {});
+  try {
+    const features = RECORDED_MEDIA_FEATURES;
+    // A history video is dropped by index only, as before.
+    const history = requestSchema.parse(recordedClaim({ features, videoMedia: [] }));
+    expect(mediaOf(history, ids.secondVideo)).toBeUndefined();
+    expect(log.mock.calls).toContainEqual(["External relay history media dropped", JSON.stringify({ request: "00000000-0000-0000-0000-000000000d10", entryIndex: 4, count: 1 })]);
+    // A video kind on an anchor is not part of the unnegotiated contract.
+    expect(requestSchema.safeParse(recordedClaim({ features, secondVideoMedia: [] })).success).toBe(false);
+    // A video sent as a document stays unreadable without the feature.
+    const document = { ...video(64), kind: "document" };
+    expect(mediaOf(requestSchema.parse(recordedClaim({ features, videoMedia: [document], secondVideoMedia: [] })), ids.video))
+      .toEqual([{ ...document, availability: "unsupported_type" }]);
+    expect(mediaOf(requestSchema.parse(recordedClaim({ videoMedia: [document], secondVideoMedia: [] })), ids.video)).toEqual([document]);
+  } finally { log.mockRestore(); }
+});
+
+test("the install claims video input only when the service offers it with media input", () => {
+  const relay = (features: string[]) => ({ features }) as Pick<PairedRelay, "features">;
+  expect(relayClaimCapabilities(relay(["relay_media_in", RELAY_MEDIA_VIDEO])).features).toContain(RELAY_MEDIA_VIDEO);
+  expect(relayClaimCapabilities(relay([RELAY_MEDIA_VIDEO])).features).not.toContain(RELAY_MEDIA_VIDEO);
+  expect(relayClaimCapabilities(relay(["relay_media_in"])).features).not.toContain(RELAY_MEDIA_VIDEO);
+});
+
+function paired(origin: string): PairedRelay {
+  return { id: "video_fixture", origin, api_base: `${origin}/api/relay/v1`, name: "Fixture", description: "", credential: "x".repeat(43),
+    owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null }, pairedAt: "2026-12-01T12:00:00Z", paused: false,
+    features: ["relay_media_in", "relay_history_media", "relay_media_any_document", RELAY_MEDIA_VIDEO],
+    limits: { max_wait_s: 25, max_response_bytes: 1048576, max_answer_chars: 4000 },
+    targets: [{ ...newTargetSettings({ target_id: "target", name: "Fixture", answered_by: "install", fallback: "service" }),
+      engine: "claude", model: "fixture", ownerTier: true, memberLimitPerHour: null }] } as PairedRelay;
+}
+
+async function ownerRun(videoType = "video/mp4") {
+  const jpeg = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).jpeg().toBuffer();
+  const clip = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(52, 7)]);
+  const raw = recordedClaim({ photoBytes: jpeg.length, videoBytes: clip.length });
+  const downloads: string[] = [];
+  const server = await startTestRelay(req => {
+    if (req.url?.includes("/media/")) {
+      expect(req.headers["delegatus-relay-lease"]).toBe(raw.lease_id);
+      const ref = req.url.split("/").at(-1)!; downloads.push(ref);
+      const body = ref === refs.photo ? jpeg : clip;
+      return { raw: body, headers: { "content-type": ref === refs.photo ? "image/jpeg" : videoType, "content-length": String(body.length) } };
+    }
+    return { body: { status: "ok" } };
+  });
+  updateRelayStore(store => ({ ...store, relays: [paired(server.origin)] }));
+  let inbound: { ref: string; kind: string; availability: string; local_path?: string; readable?: boolean; reason?: string }[] = [];
+  const contents = new Map<string, Buffer>();
+  const ports: OwnerRunPorts = {
+    launch: async body => {
+      const prompt = String(body.prompt);
+      inbound = JSON.parse(prompt.split("<inbound_media>")[1]!.split("</inbound_media>")[0]!);
+      for (const item of inbound) if (item.local_path) contents.set(item.ref, fs.readFileSync(item.local_path));
+      return { status: 202, body: { conversationId: "conversation_video" } };
+    },
+    observe: async () => ({ state: "ended", finalText: relayReply("Done.") }), stop: async () => {}, pollMs: 1,
+  };
+  try {
+    const result = await runClaimedRequest(paired(server.origin), raw, undefined, { leaseWorker: false, ownerPorts: ports });
+    return { result, inbound, contents, downloads, jpeg, clip };
+  } finally { await server.close(); }
+}
+
+test("the owner agent receives the replied-to video as a downloaded local file, like the photo", async () => {
+  const f = await ownerRun();
+  expect(f.result).toMatchObject({ outcome: "answered" });
+  // The service is asked only for ready originals; the oversized video is never fetched.
+  expect(f.downloads).toEqual([refs.video, refs.photo]);
+  expect(f.inbound.map(item => [item.ref, item.kind, item.local_path ? path.extname(item.local_path) : item.reason])).toEqual([
+    [refs.video, "video", ".mp4"], [refs.large, "video", "too_large"], [refs.photo, "photo", ".jpg"]]);
+  expect(f.inbound.find(item => item.ref === refs.large)).toMatchObject({ readable: false, reason: "too_large" });
+  expect(f.contents.get(refs.video)).toEqual(f.clip);
+  expect(f.contents.get(refs.photo)).toEqual(f.jpeg);
+  for (const item of f.inbound) if (item.local_path) expect(fs.existsSync(item.local_path)).toBe(false);
+}, 30_000);
+
+test("a video served with another content type names its refusal and leaves no file", async () => {
+  const f = await ownerRun("application/octet-stream");
+  expect(f.result).toMatchObject({ outcome: "answered" });
+  expect(f.inbound.find(item => item.ref === refs.video)).toMatchObject({ readable: false, reason: "unsupported_media_type" });
+  expect(f.contents.has(refs.video)).toBe(false);
+  expect(f.contents.get(refs.photo)).toEqual(f.jpeg);
+}, 30_000);
+
+test("a get_media video original downloads to a local path; refusals name their reason", async () => {
+  const now = Date.parse("2026-12-01T15:40:00Z");
+  const clip = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(40, 3)]);
+  const result = (media: unknown[]): ToolProjection => ({ round: 1, tool: "get_media", status: "ok", truncated: false,
+    output: JSON.stringify({ action_taken: "media_retrieved", media_type: "video", selected_frames: [], media }) });
+  const base = (features: string[]): MediaRequest => ({ request_id: "request_video", lease_id: "lease_video_000000000000", features,
+    input: { respond_to: "trigger", conversation: [{ id: "trigger", reply_to: null }], documents: [] } });
+  for (const [features, descriptor, expected] of [
+    [[...RECORDED_MEDIA_FEATURES, RELAY_MEDIA_VIDEO], video(clip.length), "local"],
+    [[...RECORDED_MEDIA_FEATURES, RELAY_MEDIA_VIDEO], largeVideo(), "Video unavailable: too_large."],
+    [RECORDED_MEDIA_FEATURES, video(clip.length), "Video unavailable: unsupported_media_type."],
+  ] as const) {
+    const directory = await fsp.mkdtemp(path.join(root, "tool-"));
+    const downloads: string[] = [];
+    const server = await startTestRelay(req => { downloads.push(req.url!); return { raw: clip, headers: { "content-type": "video/mp4", "content-length": String(clip.length) } }; });
+    const media = createToolResultMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" }, base([...features]), directory,
+      { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {} });
+    try {
+      const projection = result([descriptor]);
+      await media.collect([projection]);
+      const { projections, content } = await media.images([projection]);
+      expect(content).toEqual([]);
+      expect(projections[0]!.media_images).toEqual([]);
+      if (expected === "local") {
+        expect(downloads).toEqual([`/v1/requests/request_video/media/${refs.video}`]);
+        const note = projection.media_notes!.join(" ");
+        const local = JSON.parse(note.match(/local_path=("(?:\\.|[^"\\])*")/)![1]!) as string;
+        expect(path.extname(local)).toBe(".mp4");
+        expect(fs.readFileSync(local)).toEqual(clip);
+        expect(media.attachment(refs.video).path).toBe(local);
+        expect(media.seedRefs.has(refs.video)).toBe(false);
+        await media.dispose();
+        expect(fs.existsSync(local)).toBe(false);
+      } else {
+        expect(downloads).toEqual([]);
+        expect(projection.media_notes).toEqual([expected]);
+      }
+    } finally { await media.dispose(); await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
+  }
+});

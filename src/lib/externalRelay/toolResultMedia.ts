@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ExternalRelayError } from "./client";
 import { prepareInboundMedia, previewImageContent, type InboundFile } from "./mediaInput";
-import { hasInboundMedia, isInboundImage, MAX_INPUT_MEDIA_REFS, MAX_INPUT_MEDIA_TOTAL_BYTES, validateMediaInput, type MediaRequest } from "./mediaInputValidation";
+import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, MAX_INPUT_MEDIA_TOTAL_BYTES, validateMediaInput, type MediaRequest } from "./mediaInputValidation";
 import type { PairedRelay } from "./store";
 import { canonical, type ToolProjection } from "./toolLoop";
 
@@ -33,6 +33,10 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
   const expiry = new Map(initial.map(media => [media.ref, Date.parse(media.expires_at ?? "")]));
   const now = options.now ?? Date.now;
   const frameRefs = new Set<string>();
+  const videoRefs = new Set<string>();
+  for (const media of initial) if (media.kind === "video" || isInboundVideo(media.mime_type)) {
+    videoRefs.add(media.ref); outcomes.set(media.ref, "Video supplied as inbound media.");
+  }
   const seedRefs = new Set(initialFiles.filter(file => isInboundImage(file.mime_type)).map(file => file.ref));
   const hasSeed = seedRefs.has.bind(seedRefs);
   seedRefs.has = ref => !disposed && !options.signal.aborted && hasSeed(ref) && now() < options.deadlineAt && (expiry.get(ref) ?? 0) > now();
@@ -95,22 +99,26 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
           const parsed = descriptor.safeParse(candidate);
           if (!parsed.success) { notes.push("Image unavailable: malformed media descriptor."); continue; }
           const media = parsed.data;
-          if (media.availability !== "ready") { notes.push(`Image unavailable: ${media.availability}.`); continue; }
-          if (media.kind !== "photo") { notes.push("Image unavailable: unsupported_media_type."); continue; }
-          if (!media.ref) { notes.push("Image unavailable: missing media ref."); continue; }
+          // A negotiated video original is downloaded like a photo and handed
+          // over by local path; it has no image preview and is never a seed.
+          const video = media.kind === "video" && hasVideoMedia(request);
+          const label = media.kind === "video" ? "Video" : "Image";
+          if (media.availability !== "ready") { notes.push(`${label} unavailable: ${media.availability}.`); continue; }
+          if (media.kind !== "photo" && !video) { notes.push(`${label} unavailable: unsupported_media_type.`); continue; }
+          if (!media.ref) { notes.push(`${label} unavailable: missing media ref.`); continue; }
           if (!hasInboundMedia(request)) { notes.push("Image unavailable: relay_media_in was not negotiated."); continue; }
-          if (!isInboundImage(media.mime_type)) { notes.push("Image unavailable: unsupported_media_type."); continue; }
+          if (video ? !isInboundVideo(media.mime_type) : !isInboundImage(media.mime_type)) { notes.push(`${label} unavailable: unsupported_media_type.`); continue; }
           try {
             // Use the same metadata validator and streaming downloader. The synthetic
             // message only scopes descriptors; request, lease and credential are unchanged.
             const projection: MediaRequest = { request_id: request.request_id, lease_id: request.lease_id, features: request.features,
-              input: { respond_to: "tool_result", conversation: [{ id: "tool_result", reply_to: null, media: [{ ...media, kind: "photo", ref: media.ref }] }], documents: [] } };
+              input: { respond_to: "tool_result", conversation: [{ id: "tool_result", reply_to: null, media: [{ ...media, kind: video ? "video" : "photo", ref: media.ref }] }], documents: [] } };
             validateMediaInput(projection);
             const identity = identityOf(media);
             if (Date.parse(media.expires_at!) <= now()) throw new ExternalRelayError("media_unavailable", 422);
             if (seen.has(media.ref)) {
               if (seen.get(media.ref) !== identity) throw new ExternalRelayError("malformed", 400);
-              if (availableFiles.has(media.ref)) refs.push(media.ref);
+              if (availableFiles.has(media.ref) && !videoRefs.has(media.ref)) refs.push(media.ref);
               notes.push(outcomes.get(media.ref)!);
               continue;
             }
@@ -124,14 +132,21 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
             check();
             files.push(...prepared.files);
             for (const file of prepared.files) {
-              if (!frameRefs.has(file.ref)) seedRefs.add(file.ref); availableFiles.set(file.ref, file); refs.push(file.ref);
+              availableFiles.set(file.ref, file);
+              if (video) {
+                videoRefs.add(file.ref);
+                const note = `Video downloaded: local_path=${JSON.stringify(file.path)}.`;
+                outcomes.set(file.ref, note); notes.push(note);
+                continue;
+              }
+              if (!frameRefs.has(file.ref)) seedRefs.add(file.ref); refs.push(file.ref);
               const note = "Image attached.";
               outcomes.set(file.ref, note); notes.push(note);
             }
           } catch (error) {
             check();
             if (error instanceof ExternalRelayError && error.code === "lease_lost") throw error;
-            const note = `Image unavailable: ${error instanceof ExternalRelayError && safeCauses.has(error.code) ? error.code : "download_failed"}.`;
+            const note = `${label} unavailable: ${error instanceof ExternalRelayError && safeCauses.has(error.code) ? error.code : "download_failed"}.`;
             if (seen.get(media.ref) === identityOf(media) && !outcomes.has(media.ref)) outcomes.set(media.ref, note);
             notes.push(note);
           }
@@ -175,7 +190,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
     dispose() {
       return disposing ??= (async () => {
       disposed = true; lifetime.abort();
-      previews.clear(); seedRefs.clear(); frameRefs.clear(); availableFiles.clear(); seen.clear(); outcomes.clear(); expiry.clear(); files.length = 0;
+      previews.clear(); seedRefs.clear(); frameRefs.clear(); videoRefs.clear(); availableFiles.clear(); seen.clear(); outcomes.clear(); expiry.clear(); files.length = 0;
       for (const prepared of owned.splice(0)) await prepared.dispose();
       })();
     },

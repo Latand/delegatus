@@ -142,3 +142,26 @@ including owner/group/guest, native Claude/Codex, explicit Cloud handoff,
 individual descriptor drops, negotiation absence, overflow and failed downloads.
 Its consecutive-thread tests count real HTTP downloads and inspect delivered
 prompts before and after a real conversation reset.
+
+## Negotiated video originals
+
+`relay_media_video` is claimed only when the paired service's descriptor offers
+it together with `relay_media_in`. On a request that negotiates it, a
+`kind: "video"` descriptor (or a document with a `video/*` type) is admitted on
+the trigger, its direct parent and, with `relay_history_media`, on history
+messages. A ready video downloads through the same lease-bound
+`GET /requests/{id}/media/{ref}` path, file limit (20 MiB), request budget
+(ten descriptors, 200 MiB) and deadlines as a photo, and `<inbound_media>` lists
+it with its `local_path` (`.mp4`, `.mov`, `.webm` and similar by type). Nothing
+decodes or previews a video: Claude and Codex receive no image block for it,
+and it is never an image seed. An oversized, unsupported or refused video stays
+on its message with that availability, and `<inbound_media>` names the reason
+(`readable: false`). A history video that fails structural checks is dropped
+like a history photo. A `get_media` result that returns a negotiated video
+descriptor downloads it the same way and tells the agent its local path in the
+result's media notes; refusals there name their reason too.
+
+Without the feature nothing changes: a history video is dropped with the
+index-only diagnostic, a video kind on an anchor refuses the claim as a
+contract violation, and a `video/*` document stays `unsupported_type`.
+`videoMedia.test.ts` builds these cases from the shape of recorded owner claims.

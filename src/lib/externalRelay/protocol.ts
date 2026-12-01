@@ -1,5 +1,5 @@
 import { hasTelegramPrototypeReference, unescapeTelegramPrototypeReply } from "@/lib/prototypeReview/reference";
-import { hasHistoryMedia, hasInboundMedia, MAX_INPUT_MEDIA_REFS, normalizeInputMediaDescriptor, validateInputMediaDescriptor, validateMediaInput, type InputMedia } from "./mediaInputValidation";
+import { hasHistoryMedia, hasInboundMedia, historyMediaKind, MAX_INPUT_MEDIA_REFS, normalizeInputMediaDescriptor, validateInputMediaDescriptor, validateMediaInput, type InputMedia } from "./mediaInputValidation";
 import { z } from "zod";
 
 // JSON Schema maxLength counts Unicode code points, including astral characters.
@@ -98,7 +98,7 @@ export const pairingConfirmedSchema = z.object({
   targets: z.array(targetSchema).max(100),
 });
 const inputMediaSchema = z.object({
-  ref: id, kind: z.enum(["photo", "document"]), availability: z.enum(["ready", "too_large", "unsupported_type", "missing", "protected"]),
+  ref: id, kind: z.enum(["photo", "document", "video"]), availability: z.enum(["ready", "too_large", "unsupported_type", "missing", "protected"]),
   mime_type: boundedString(100).optional(), filename: boundedString(128).optional(),
   byte_size: z.number().int().positive().max(20971520).optional(), expires_at: time.optional(),
 }).strict();
@@ -331,10 +331,13 @@ export const requestSchema = z.preprocess((raw, context) => {
       const kept: InputMedia[] = [];
       if (Object.hasOwn(message, "media")) {
         for (const rawMedia of Array.isArray(message.media) ? message.media : [message.media]) {
-          const parsed = history ? inputMediaSchema.safeParse(rawMedia) : null;
-          let media = parsed?.success && parsed.data.kind === "photo" ? parsed.data : null;
+          const parsed = history ? (rawMedia && typeof rawMedia === "object" && (rawMedia as { kind?: unknown }).kind === "video"
+            ? claimMediaSchema : inputMediaSchema).safeParse(rawMedia) : null;
+          let media: InputMedia | null = parsed?.success && historyMediaKind(parsed.data.kind, mediaPolicy.features) ? parsed.data : null;
           if (media) {
-            try { validateInputMediaDescriptor(media, mediaPolicy.features); }
+            // A refused or oversized history video stays on its message with
+            // the refusal as its availability, so the agent sees why it has no file.
+            try { media = media.kind === "video" ? normalizeInputMediaDescriptor(media, mediaPolicy.features) : media; validateInputMediaDescriptor(media, mediaPolicy.features); }
             catch { media = null; }
           }
           const previous = media && refs.get(media.ref);
