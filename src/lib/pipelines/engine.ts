@@ -5162,14 +5162,13 @@ async function advancePipeline(
 }
 
 /** Run repair-only validation until the lane would finish or join the critic's
-    pass path. The latest operational verdict carries the obligation across restarts. */
+    pass path. A failed attempt still owes review if its host exited without a verdict. */
 function outstandingCriticBefore(pipeline: Pipeline, next: string | null): PipelineStage | null {
   for (const critic of pipeline.stages) {
     if (critic.onFail?.onExhausted !== "park" || critic.id === next) continue;
     const review = latestOperationalStageAttempt(pipeline, critic.id);
     if (!review || !isVisualCriticStage(critic, review)) continue;
-    const failed = review.state === "failed" && review.verdict?.status === "fail";
-    if (!failed && !(review.state === "needs_decision" && review.decisionRequested)) continue;
+    if (review.state !== "failed" && !(review.state === "needs_decision" && review.decisionRequested)) continue;
     if (next === null) return critic;
     // Stored graphs have acyclic pass edges and every target exists.
     for (let id = critic.next; id !== null; id = pipeline.stages.find(stage => stage.id === id)!.next) {
@@ -10969,9 +10968,26 @@ async function tickRunStage(
 ): Promise<void> {
   const canSpendRecoveryCheck = () => ports.monotonicNow() < recoveryAccountingDeadline;
   const prior = currentAttempt(pipeline, stage.id);
-  const attempt = pipeline.cursor?.state === "pending" && prior && ["passed", "failed", "needs_decision", "skipped"].includes(prior.state)
-    ? await newAttempt(pipeline, stage, ports.now())
-    : prior ?? await newAttempt(pipeline, stage, ports.now());
+  const cursor = pipeline.cursor;
+  const needsAttempt = !prior || (cursor?.state === "pending"
+    && ["passed", "failed", "needs_decision", "skipped"].includes(prior.state));
+  if (needsAttempt && cursor?.state === "pending" && cursor.activatedBy?.edge !== "fail") {
+    // An older controller could checkpoint the repair's pass directly at publication.
+    const critic = outstandingCriticBefore(pipeline, stage.id);
+    if (critic) {
+      const source = cursor.activatedBy;
+      pipeline.cursor = {
+        stageId: critic.id,
+        state: "pending",
+        admittedAt: ports.now(),
+        input: cursor.input,
+        activatedBy: source ? { stageId: source.stageId, attempt: source.attempt, edge: source.edge } : null,
+      };
+      pipeline.stateDetail = null;
+      return;
+    }
+  }
+  const attempt = needsAttempt ? await newAttempt(pipeline, stage, ports.now()) : prior;
   if (!attempt || pipeline.state === "needs_decision") return;
   if (attempt.activation || unstartedPendingAttempt(attempt) && pipelineHasActivation(pipeline)) {
     if (!attempt.launchId && !attempt.conversationId && !attempt.report && !attempt.verdict) {

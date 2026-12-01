@@ -1,14 +1,15 @@
 import { spyOn } from "bun:test";
 import { pipelineRoleLookup } from "./roles";
 import { expect, test, create, BUDGET_STAGES, movingHeadHarness, driveWithController,
-  loadPipelines, savePipelines, realExec, pipelineCompletedUnreviewed, LIMITED_ACCOUNT } from "./engine.fixture";
+  loadPipelines, savePipelines, realExec, pipelineCompletedUnreviewed, LIMITED_ACCOUNT,
+  structuredLatest, tickPipelines } from "./engine.fixture";
 import { mergeEligible } from "@/lib/forge/autoMerge";
 import { prototypeCriticGate } from "@/lib/prototypeReview/criticGate";
 
 async function createFixedLane(h: ReturnType<typeof movingHeadHarness>, stages: unknown, caseId: string) {
   let sequence = 0;
   const ids = spyOn(crypto, "randomUUID").mockImplementation(() =>
-    `${caseId}-0000-4000-8000-${(++sequence).toString(16).padStart(12, "0")}`);
+    `${caseId}-0000-0000-0000-${(++sequence).toString(16).padStart(12, "0")}`);
   try { await create(h.ports, stages as never); }
   finally { ids.mockRestore(); }
 }
@@ -94,8 +95,43 @@ test.each(prototypeCases)("prototype routing ($policy, intermediate=$intermediat
   }
 });
 
-const restartCase = "the final prototype repair returns to the critic after a controller restart";
-test(restartCase, async () => {
+test("a prototype critic that loses both re-review retries still gates publication after the second fix", async () => {
+  const h = movingHeadHarness(() => "1".repeat(40));
+  h.ports.roleLookup = pipelineRoleLookup;
+  await createFixedLane(h, prototypeStages("park"), "00000021");
+  await driveWithController(h, id => id === "critic", 0, (id, n) => id === "critic" && n === 2);
+
+  h.setConversationActive(false);
+  for (const n of [2, 3, 4]) {
+    const running = loadPipelines()[0]!;
+    expect(running.cursor).toMatchObject({ stageId: "critic", state: "running" });
+    const index = running.runs.findIndex(run => run.stageId === "critic");
+    expect(running.runs[index]!.attempts.at(-1)!.n).toBe(n);
+    structuredLatest(index);
+    const lostAt = h.ports.now();
+    h.ports.conversationHostUnavailableSince = async () => lostAt;
+    h.advanceWallClock(5 * 60_000);
+    await tickPipelines([], h.ports);
+    const routed = loadPipelines()[0]!;
+    expect(routed.runs[index]!.attempts.at(-1)).toMatchObject({ state: "failed", verdict: null });
+    expect(routed.cursor).toMatchObject({ stageId: n < 4 ? "critic" : "protofix", state: "pending" });
+    if (n < 4) await tickPipelines([], h.ports);
+  }
+  h.setConversationActive(null);
+  const { pipeline: reviewing } = await driveWithController(h, new Set(), 0, (id, n) => id === "critic" && n === 5);
+  expect(reviewing.cursor).toMatchObject({ stageId: "critic", state: "running" });
+  expect(reviewing.runs.find(run => run.stageId === "protofix")!.attempts.at(-1)).toMatchObject({ n: 2, state: "passed" });
+  expect(reviewing.runs.find(run => run.stageId === "publish")!.attempts).toHaveLength(0);
+  expect(prototypeCriticGate(reviewing, "publish").ok).toBe(false);
+
+  const { pipeline } = await driveWithController(h, new Set());
+  expect(pipeline.state).toBe("completed");
+  expect(prototypeCriticGate(pipeline, "publish")).toMatchObject({ ok: true, pass: { attempt: 5, outcome: "passed" } });
+  expect(pipeline.runs.find(run => run.stageId === "publish")!.attempts).toHaveLength(1);
+});
+
+const restartCase = "a fresh controller returns to the prototype critic from a";
+test.each(["running repair", "pending publisher"])(`${restartCase} %s`, async checkpoint => {
   const h = movingHeadHarness(() => "1".repeat(40));
   h.ports.roleLookup = pipelineRoleLookup;
   const savedState = process.env.PROTOTYPE_RESTART_STATE;
@@ -105,8 +141,9 @@ test(restartCase, async () => {
       process.env.LLV_STATE_DIR = savedState;
       const lane = loadPipelines()[0]!;
       const fix = lane.runs.find(run => run.stageId === "protofix")!.attempts.at(-1)!;
-      expect(fix).toMatchObject({ n: 2, state: "running", activatedBy: { stageId: "critic", attempt: 2, edge: "fail" } });
-      h.advanceWallClock(Date.parse(fix.startedAt!) + 1_000 - Date.parse(h.ports.now()));
+      expect(fix).toMatchObject({ n: 2, state: checkpoint === "running repair" ? "running" : "passed",
+        activatedBy: { stageId: "critic", attempt: 2, edge: "fail" } });
+      h.advanceWallClock(Date.parse(fix.completedAt ?? fix.startedAt!) + 1_000 - Date.parse(h.ports.now()));
       h.beforeBuildPass();
       // The new process must reserve a fresh conversation for the third review.
       h.ports.spawnAgent = async (input, reserve) => {
@@ -122,10 +159,24 @@ test(restartCase, async () => {
     return;
   }
 
-  await createFixedLane(h, prototypeStages("park"), "00000020");
+  await createFixedLane(h, prototypeStages("park"), checkpoint === "running repair" ? "00000020" : "00000022");
   const { pipeline } = await driveWithController(h, id => id === "critic", 0, (id, n) => id === "protofix" && n === 2);
   expect(pipeline.cursor).toMatchObject({ stageId: "protofix", state: "running" });
-  const child = await realExec(process.execPath, ["test", import.meta.filename, "--test-name-pattern", restartCase], process.cwd(), {
+  if (checkpoint === "pending publisher") {
+    const fix = pipeline.runs.find(run => run.stageId === "protofix")!.attempts.at(-1)!;
+    h.beforeBuildPass();
+    const passed = h.finish(fix.agentPath!, "pass");
+    await tickPipelines([passed], h.ports);
+    const saved = loadPipelines()[0]!;
+    expect(saved.cursor).toMatchObject({ stageId: "critic", state: "pending",
+      activatedBy: { stageId: "protofix", attempt: 2, edge: "pass" } });
+    expect(saved.runs.find(run => run.stageId === "critic")!.attempts.at(-1)!.state).toBe("failed");
+    expect(saved.runs.find(run => run.stageId === "publish")!.attempts).toHaveLength(0);
+    // The previous controller wrote the same pass relay with the fix's declared successor.
+    saved.cursor!.stageId = "publish";
+    savePipelines([saved]);
+  }
+  const child = await realExec(process.execPath, ["test", import.meta.filename, "--test-name-pattern", `${restartCase} ${checkpoint}`], process.cwd(), {
     LLV_STATE_DIR: "", PROTOTYPE_RESTART_STATE: process.env.LLV_STATE_DIR!,
     LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_RUNTIME_HOST_CONTROL_URL: "http://127.0.0.1:1",
   }, { timeoutMs: 30_000 });
