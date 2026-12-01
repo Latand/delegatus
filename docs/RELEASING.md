@@ -125,7 +125,7 @@ The adapter protocol invokes one fixed executable with one action argument and
 sends one JSON object on stdin. Every action must be idempotent because restart
 recovery can replay it.
 
-For `resolve-revision`, match a 7–40 character hex prefix against the complete history of the configured tracked branch, including ancestors beyond a shallow checkout. Return `{ "revision": "<full commit SHA>" }` for a unique match. If the prefix is ambiguous or absent, exit successfully with `{ "revisionRefused": "<reason>" }`. The caller receives `deploy_revision_refused` with outcome `not-executed`. If a fetch or object read fails, exit nonzero with the Git diagnostic. The host can resolve a revision while a build or promotion runs. Keep the lookup independent of those processes and their release state.
+For `resolve-revision`, match a 7–40 character hex prefix against the complete history of the configured tracked branch. Fetch missing history from the canonical remote when the checkout or managed mirror is shallow. Return `{ "revision": "<full commit SHA>" }` for a unique match. If the prefix is ambiguous or absent, exit successfully with `{ "revisionRefused": "<reason>" }`. The caller receives `deploy_revision_refused` with outcome `not-executed`. If the history is still incomplete or Git fails to fetch or read it, exit nonzero with the diagnostic. The host can resolve a revision while a build or promotion runs. Keep the lookup independent of those processes and their release state.
 
 `ViewerReleaseIdentity` is an object with string fields `image`, `container`,
 `endpoint`, and `revision`.

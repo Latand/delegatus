@@ -184,7 +184,7 @@ test("a commit in a non-bare repository cannot bypass canonical mirror preparati
 test("canonical resolution fetches new commits and branch tips, preserves tag peeling and refuses other objects", async () => {
   const fixture = canonicalFixture();
   const options = { deploymentDir: fixture.deploymentDir, mirrorDir: fixture.mirrorDir, remote: fixture.source };
-  const dependencies = { run: fixture.run, ensureMirror: () => ensureCanonicalMirror(options, fixture) };
+  const dependencies = { run: fixture.run, ensureMirror: (complete?: boolean) => ensureCanonicalMirror(options, fixture, complete) };
   await ensureCanonicalMirror(options, fixture);
   fixture.git(fixture.source, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.com", "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "next release");
   const next = fixture.git(fixture.source, "rev-parse", "HEAD");

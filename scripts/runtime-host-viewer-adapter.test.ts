@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import { pathToFileURL } from "node:url";
 
 import { checkEnvironment } from "./gate-cache";
 import { createGateSandbox, isolatedEnvironment } from "./local-gate";
@@ -14,6 +15,8 @@ import { UnixRuntimeHostClient } from "../src/lib/runtime/client";
 import { artifactKey, viewerComposeSnapshotName } from "../src/runtime-host/deploymentArtifacts";
 import { RuntimeHost } from "../src/runtime-host/host";
 import { RuntimeJournal } from "../src/runtime-host/journal";
+import { ViewerDeploymentCoordinator } from "../src/runtime-host/deployment";
+import { writeCollidingCommits } from "../src/lib/testing/collidingCommits.fixture";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
 import {
   createMcpHealthProbeAdmissionChannel,
@@ -187,6 +190,48 @@ test("adapter resolves prefixes only on the configured literal branch", async ()
   const offBranch = await fixture.invoke("resolve-revision", main.slice(0, 9), true, true);
   expect(offBranch.code, offBranch.stderr).toBe(0);
   expect(JSON.parse(offBranch.stdout)).toEqual({ revisionRefused: "The requested revision was not found on the tracked branch" });
+});
+
+test("managed admission resolves the hidden parent and refuses its collision in a depth-one mirror", async () => {
+  const { git, source, sandbox, mirror, invoke } = canonicalAdapterFixture();
+  const { parent, tip } = await writeCollidingCommits(path.join(sandbox, "objects"), (...args) => git(source, ...args));
+  const resetMirror = () => {
+    fs.rmSync(mirror, { recursive: true });
+    git(sandbox, "clone", "--mirror", "--depth=1", pathToFileURL(source).href, mirror);
+    expect(git(mirror, "rev-list", "HEAD")).toBe(tip);
+  };
+  const commands = new HostCommandViewerDeploymentAdapter(async (action, input) => {
+    if (action !== "resolve-revision" || typeof input.trackedRevision !== "string") throw new Error(`unexpected action ${action}`);
+    const result = await invoke(action, input.trackedRevision, true, true);
+    if (result.code !== 0) throw new Error(result.stderr);
+    return JSON.parse(result.stdout);
+  });
+  resetMirror();
+  const journal = new RuntimeJournal(path.join(sandbox, "runtime.sqlite"));
+  try {
+    const coordinator = new ViewerDeploymentCoordinator(journal, commands, { pid: 10, startIdentity: "10:1" });
+    await expect(coordinator.requestViewerDeployment({ trackedRevision: parent.slice(0, 7), idempotencyKey: "mirror-collision" }))
+      .rejects.toMatchObject({ code: "deploy_revision_refused", message: expect.stringContaining("several commits") });
+    expect(journal.listViewerDeployments().deployments).toEqual([]);
+    resetMirror();
+    expect(await commands.resolveRevision(parent.slice(0, 9), true)).toBe(parent);
+  } finally { journal.close(); }
+});
+
+test("an incomplete canonical upstream causes an operational prefix lookup failure", async () => {
+  const { git, source, sandbox, mirror, revision, invoke, commit } = canonicalAdapterFixture();
+  commit("next release");
+  const complete = path.join(sandbox, "complete");
+  fs.renameSync(source, complete);
+  git(sandbox, "clone", "--depth=1", pathToFileURL(complete).href, source);
+  fs.rmSync(mirror, { recursive: true });
+  git(sandbox, "clone", "--mirror", "--depth=1", pathToFileURL(source).href, mirror);
+  const result = await invoke("resolve-revision", revision.slice(0, 9), true, true);
+  expect(result.code).toBe(1);
+  expect(result.calls.some(call => call.includes(" fetch ") && call.includes("--unshallow"))).toBe(true);
+  expect(result.stderr.trim()).not.toBe("");
+  expect(result.stdout.trim()).toBe("");
+  expect(result.calls.some(call => call.includes(" rev-list "))).toBe(false);
 });
 
 test("canonical mirror adapter refreshes stale refs, fetches absent commits and preserves object guards", async () => {

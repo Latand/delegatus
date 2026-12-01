@@ -247,10 +247,11 @@ async function command(argv: string[], options: { cwd?: string; timeoutMs?: numb
   return stdout;
 }
 
-async function ensureMirror(): Promise<void> {
+async function ensureMirror(requireCompleteHistory = false): Promise<void> {
   await ensureCanonicalMirror(
     { deploymentDir, mirrorDir, remote: canonicalRemote },
     { run: command, onRetry: reportNetworkRetry },
+    requireCompleteHistory,
   );
 }
 

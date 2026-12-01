@@ -28,6 +28,7 @@ import { GreenReader, type GreenVerdict } from "./green";
 import { buildEnv } from "./env";
 import * as deploymentGit from "./git";
 import { resolveTrackedCommitPrefix } from "@/lib/runtime/canonicalRevision";
+import { writeCollidingCommits } from "@/lib/testing/collidingCommits.fixture";
 import { checkForUpdate, readRevision, runGit } from "./git";
 import { launcherControlFile, readLauncherRecord, requestRestart } from "./launcher";
 import { releaseDirFor } from "./release";
@@ -1016,20 +1017,9 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     const dir = mkdtempSync(join(root, "collision-"));
     const source = join(dir, "source.git");
     await git(dir, "init", "--bare", "--initial-branch=main", source);
-    const input = join(dir, "fixture-input");
-    const object = async (type: string, contents: string) => {
-      writeFileSync(input, contents);
-      return git(source, "hash-object", "-w", "-t", type, input);
-    };
-    // Fixed commit bytes give the tip and its parent the same seven hex digits.
-    const tree = await object("tree", "");
-    const stamp = "Fixture <> 1700000000 +0000";
-    const identity = `author ${stamp}\ncommitter ${stamp}\n\n`;
-    const parent = await object("commit", `tree ${tree}\n${identity}base\n`);
-    const tip = await object("commit", `tree ${tree}\nparent ${parent}\n${identity}tip 0d846a0d\n`);
+    const { parent, tip } = await writeCollidingCommits(join(dir, "fixture-input"), (...args) => git(source, ...args));
     expect(tip.slice(0, 7)).toBe(parent.slice(0, 7));
     expect(tip.slice(0, 9)).not.toBe(parent.slice(0, 9));
-    await git(source, "update-ref", "refs/heads/main", tip);
     const shallow = join(dir, "install");
     const url = pathToFileURL(source).href;
     await git(root, "clone", "--depth=1", url, shallow);
@@ -1116,7 +1106,7 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     try {
       await entered.promise;
       const admitted = await peer.deployRevision(request);
-      expect(admitted.state).toBe("accepted");
+      if (admitted.state !== "accepted") throw new Error(`expected peer admission, received ${admitted.state}`);
       release.resolve();
       expect(await pending).toEqual({ ...admitted, replayed: true });
       expect(checkoutDeployments(h.deps.dir)).toHaveLength(1);

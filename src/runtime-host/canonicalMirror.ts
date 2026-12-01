@@ -58,6 +58,12 @@ async function isValidBareMirror(directory: string, run: CanonicalMirrorDependen
   }
 }
 
+async function isShallowMirror(directory: string, run: CanonicalMirrorDependencies["run"]): Promise<boolean> {
+  const value = (await run(["git", "--git-dir", directory, "rev-parse", "--is-shallow-repository"])).trim();
+  if (value !== "true" && value !== "false") throw new Error("Could not determine canonical mirror history depth");
+  return value === "true";
+}
+
 function syncDirectory(directory: string): void {
   const fd = fs.openSync(directory, "r");
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
@@ -66,6 +72,7 @@ function syncDirectory(directory: string): void {
 export async function ensureCanonicalMirror(
   options: CanonicalMirrorOptions,
   dependencies: CanonicalMirrorDependencies,
+  requireCompleteHistory = false,
 ): Promise<void> {
   fs.mkdirSync(options.deploymentDir, { recursive: true, mode: 0o700 });
   const now = dependencies.now ?? Date.now;
@@ -99,9 +106,12 @@ export async function ensureCanonicalMirror(
     fs.rmSync(incomingDir, { recursive: true, force: true });
   }
   await dependencies.run(["git", "--git-dir", options.mirrorDir, "remote", "set-url", "origin", options.remote]);
-  await retryNetwork(() => runNetwork(
-    ["git", "--git-dir", options.mirrorDir, "fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*"],
-  ));
+  await retryNetwork(async () => {
+    // Accept shallow updates so Git cannot silently skip a changed branch.
+    const depth = requireCompleteHistory ? ["--update-shallow"] : [];
+    if (requireCompleteHistory && await isShallowMirror(options.mirrorDir, dependencies.run)) depth.push("--unshallow");
+    await runNetwork(["git", "--git-dir", options.mirrorDir, "fetch", "--prune", ...depth, "origin", "+refs/heads/*:refs/heads/*"]);
+  });
 }
 
 /**
@@ -115,13 +125,16 @@ export async function ensureCanonicalMirror(
 export async function resolveCanonicalRevision(
   requested: string,
   options: Pick<CanonicalMirrorOptions, "mirrorDir" | "remote"> & { trackedRef?: string },
-  dependencies: CanonicalMirrorDependencies & { ensureMirror(): Promise<void> },
+  dependencies: CanonicalMirrorDependencies & { ensureMirror(requireCompleteHistory?: boolean): Promise<void> },
 ): Promise<string> {
   if (isRevisionPrefix(requested) || (options.trackedRef !== undefined && isExactRevision(requested.toLowerCase()))) {
     const ref = options.trackedRef ?? CANONICAL_MAIN_REF;
     if (!ref.startsWith("refs/heads/")) throw new Error("Invalid tracked deployment branch");
     await dependencies.run(["git", "check-ref-format", ref]);
-    await dependencies.ensureMirror();
+    await dependencies.ensureMirror(true);
+    if (await isShallowMirror(options.mirrorDir, dependencies.run)) {
+      throw new Error("The canonical remote did not provide complete tracked branch history");
+    }
     const history = await dependencies.run(["git", "--git-dir", options.mirrorDir, "rev-list", ref, "--"]);
     return resolveTrackedCommitPrefix(history, requested);
   }
