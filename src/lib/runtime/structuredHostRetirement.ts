@@ -27,7 +27,7 @@ import { agentRegistry, conversationIdsResolvingTo, resolveConversationAlias, st
 import { registryConversationsForEntryKey, registryLivenessRows, registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { statePath } from "@/lib/configDir";
-import { writeJsonDurably } from "@/lib/state/durableJson";
+import { readJsonCache, writeJsonDurably } from "@/lib/state/durableJson";
 import { activeOrchestratorSeatsOrUnknown, revokedOrchestratorSeatConversationsOrUnknown } from "@/lib/orchestrator/seats";
 import { procBackend } from "@/lib/proc";
 import { descendantPids } from "@/lib/proc/memory";
@@ -532,6 +532,8 @@ export interface StructuredHostRetirementReport {
       omit this census; unverified identities are never counted as live. */
   liveRefused?: { count: number; byClause: Partial<Record<StructuredHostRetirementClause, number>> };
   failed: StructuredHostRetirementFailure[];
+  /** First observation of an unresolved alert for each generation, including unvisited pages. */
+  alertEpisodes?: Record<string, { condition: string; since: string }>;
   unregisteredAgents?: UnregisteredAgentOutcome[];
   reclaimed: StructuredHostRetirementReclaim;
   /** Optional for reports persisted by earlier releases. */
@@ -774,6 +776,7 @@ export function structuredHostRetirementJournalRecord(
   undeterminedByClause: Record<string, number>;
 } {
   const { refused, ...rest } = report;
+  delete rest.alertEpisodes;
   const refusedByClause: Record<string, number> = {};
   const undeterminedByClause: Record<string, number> = {};
   for (const item of refused) {
@@ -789,8 +792,26 @@ export function structuredHostRetirementJournalRecord(
  * sweep that never ran — and the console only speaks when the sweep acted, so
  * a machine holding live agent sessions is not narrated at once a minute.
  */
-function recordRetirementReport(report: StructuredHostRetirementReport): void {
+export function retirementAlertEpisodes(report: StructuredHostRetirementReport,
+  previous: StructuredHostRetirementReport["alertEpisodes"], candidates?: ReadonlySet<string>) {
+  const episodes = { ...previous };
+  if (candidates) for (const key of Object.keys(episodes)) if (!candidates.has(key)) delete episodes[key];
+  const observe = (key: string, condition: string) => {
+    if (episodes[key]?.condition !== condition) episodes[key] = { condition, since: report.startedAt };
+  };
+  for (const row of report.refused) {
+    if (row.undetermined) observe(row.key, JSON.stringify([row.conversationId, row.clause]));
+    else if (episodes[row.key]?.condition === JSON.stringify([row.conversationId, row.clause])) delete episodes[row.key];
+  }
+  for (const row of [...report.retired, ...(report.gone ?? [])]) delete episodes[row.key];
+  for (const row of report.failed) observe(row.key, JSON.stringify([row.conversationId, "failed"]));
+  return episodes;
+}
+
+function recordRetirementReport(report: StructuredHostRetirementReport, candidates?: ReadonlySet<string>): void {
   try {
+    const prior = readJsonCache(REPORT_FILE()) as StructuredHostRetirementReport | undefined;
+    report.alertEpisodes = retirementAlertEpisodes(report, prior?.alertEpisodes, candidates);
     atomicWrite(REPORT_FILE(), report);
   } catch (error) {
     console.error("[host retirement] report could not be written", error);
@@ -1978,7 +1999,7 @@ export async function runStructuredHostRetirementSweep(
     });
   }
   report.finishedAt = new Date(now()).toISOString();
-  record(report);
+  record(report, new Set(all.map(entry => sessionKeyId(entry.key))));
   return report;
 }
 

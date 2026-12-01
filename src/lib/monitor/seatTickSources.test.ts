@@ -3514,7 +3514,7 @@ test("foreign flipping retirement reports never wake an idle project or make its
     const input = refreshSeatTickInput(await gatherSeatTickInput(PROJECT, state, DEFAULT_SEAT_TICK_POLICY, ports), ports);
     const decision = seatTickDecision(input);
     expect(decision.verdict.kind).not.toBe("wake");
-    expect(input.signals.some(signal => signal.id === "host-retirement")).toBe(false);
+    expect(input.signals.some(signal => signal.id.startsWith("host-retirement:"))).toBe(false);
     expect(seatTickBoardMoved(baseline.changeFingerprint, input.changeFingerprint)).toBe(false);
     state = decision.state;
   }
@@ -3793,20 +3793,43 @@ test("retirement refusals and failures disclose only verified project subjects a
       ...(own !== "failed" ? [{ key: "codex:own", conversationId: "fixtureOwn", clause: "turn-settled", reason: "turn unknown", undetermined: true }] : []),
     ] }) as never;
     const gathered = await gatherSeatTickInput(PROJECT, initial, DEFAULT_SEAT_TICK_POLICY, ports);
-    const signal = gathered.signals.find(s => s.id === "host-retirement")!;
-    expect(signal.actionable).toBe(true);
-    expect(signal.label).toContain(`${own === "refused" ? 0 : 1} failed, ${own === "failed" ? 0 : 1} undetermined`);
-    if (own !== "failed") expect(signal.label).toContain("Lost builder (fixtureOwn) turn-settled: turn unknown (launched by you)");
-    if (own !== "refused") expect(signal.label).toContain("Lane worker (fixtureLane) failed: termination failed");
-    for (const excluded of ["Other agent", "fixtureForeign", "fixtureUnknown", "fixtureMissing", "unscoped", "foreign failure"]) expect(signal.label).not.toContain(excluded);
+    const signals = gathered.signals.filter(s => s.id.startsWith("host-retirement:"));
+    expect(signals).toHaveLength(own === "both" ? 2 : 1);
+    expect(signals.every(signal => signal.actionable)).toBe(true);
+    const labels = signals.map(signal => signal.label).join(" ");
+    if (own !== "failed") expect(labels).toContain("Lost builder (fixtureOwn) turn-settled: turn unknown (launched by you)");
+    if (own !== "refused") expect(labels).toContain("Lane worker (fixtureLane) failed: termination failed");
+    for (const excluded of ["Other agent", "fixtureForeign", "fixtureUnknown", "fixtureMissing", "unscoped", "foreign failure"]) expect(labels).not.toContain(excluded);
     const { seatTickSignalVersion } = await import("./seatTick");
-    const shown = seatTickSignalVersion(signal, gathered.seat);
-    const repeated = await gatherSeatTickInput(PROJECT, { ...initial, itemsShown: [shown] }, DEFAULT_SEAT_TICK_POLICY, ports);
-    expect(repeated.signals.some(item => item.id === signal.id)).toBe(false);
+    const itemsShown = signals.map(signal => seatTickSignalVersion(signal, gathered.seat));
+    const repeated = await gatherSeatTickInput(PROJECT, { ...initial, itemsShown }, DEFAULT_SEAT_TICK_POLICY, ports);
+    expect(repeated.signals.some(item => item.id.startsWith("host-retirement:"))).toBe(false);
     const wake = seatTickDecision(gathered).verdict;
-    expect(wake.kind).toBe("wake");
-    expect(wake.kind === "wake" && wake.items.some(item => item.kind === "signal" && item.id === "host-retirement")).toBe(true);
+    expect(wake.kind === "wake" && wake.items.some(item => item.kind === "signal" && item.id.startsWith("host-retirement:"))).toBe(true);
   }
+  const { retirementAlertEpisodes } = await import("@/lib/runtime/structuredHostRetirement");
+  const { seatTickSignalVersion } = await import("./seatTick");
+  const both = ports.retirementReport()!;
+  const failure = both.failed.find(item => item.conversationId === "fixtureLane")!;
+  const refusal = both.refused.find(item => item.conversationId === "fixtureOwn")!;
+  let prior: typeof both.alertEpisodes;
+  const shown: string[] = [];
+  const check = async (step: number, hasA: boolean, hasB: boolean) => {
+    const report = { ...both, startedAt: new Date(NOW + step * 1000).toISOString(),
+      failed: hasB ? [failure] : [], refused: [{ ...refusal, undetermined: hasA ? true as const : undefined }], retired: [] };
+    prior = retirementAlertEpisodes(report, prior);
+    ports.retirementReport = () => ({ ...report, alertEpisodes: prior });
+    const input = await gatherSeatTickInput(PROJECT, { ...initial, itemsShown: shown }, DEFAULT_SEAT_TICK_POLICY, ports);
+    const alerts = input.signals.filter(item => item.id.startsWith("host-retirement:"));
+    shown.push(...alerts.map(item => seatTickSignalVersion(item, input.seat)));
+    return alerts.map(item => item.id);
+  };
+  const first = await check(0, true, false);
+  expect(first).toEqual(["host-retirement:codex:own:turn-settled"]);
+  conversations.fixtureOwn.generations[0]!.launchProfile.title = "Renamed worker";
+  expect(await check(1, true, true)).toEqual(["host-retirement:codex:lane:failed"]);
+  expect(await check(2, false, true)).toEqual([]);
+  expect(await check(3, true, true)).toEqual(first);
 });
 
 

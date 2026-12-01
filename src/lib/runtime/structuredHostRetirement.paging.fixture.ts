@@ -312,7 +312,7 @@ if (curator) {
     retirementReport: () => JSON.parse(fs.readFileSync(statePath("host-retirement-report.json"), "utf8")),
     retirementJournal: () => ({ covered: false, sweeps: [] }),
   });
-  signals = input.signals.filter(signal => signal.id === "host-retirement");
+  signals = input.signals.filter(signal => signal.id.startsWith("host-retirement:"));
 }
 console.log(JSON.stringify({ report, terminated, attempted, scopeReads, historyIntact, curation, signals, terminationErrors,
   status: status.status,
