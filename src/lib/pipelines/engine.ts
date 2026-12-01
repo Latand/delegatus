@@ -1,6 +1,7 @@
 import { registryHostWork } from "@/lib/agentState/work";
 import { centralIdleEligible } from "@/lib/agentState/model";
 import { conversationBinding, entryRevision, terminationEntryRevision } from "@/lib/agentState/binding";
+import { readIdleJournalSession } from "@/lib/runtime/deploymentLedger";
 import { idleFenceRevision, runtimeIdleFence } from "@/lib/runtime/contracts";
 import { restoreRejectedPublicationRepair } from "./publicationRepairRollback";
 import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type BriefWarning } from "./briefWarnings";
@@ -2586,7 +2587,17 @@ export function defaultPipelinePorts(
     stopInterruptedStageAgent: async (target, options) => {
       const probe = await stageHostProbe(target);
       const originalEntry = probe ? registry.hostEntry(probe.key) : null;
-      const stamp = () => {
+      const journalBoundary = () => {
+        if (!probe) return null;
+        const row = readIdleJournalSession(probe.conversationId);
+        if (!row || row.sessionKey.engine !== probe.key.engine || row.sessionKey.sessionId !== probe.key.sessionId
+          || row.retirementBlocked || row.pendingReconfigure || row.attentionIds.length || row.host === "conflict"
+          || !Array.isArray(row.nativeTurnClaims)) return null;
+        return { host: row.host, turn: row.turn, activeTurnId: row.activeTurnId, writer: row.writerClaim,
+          subject: row.idleSubject, witness: row.idleWitness ?? row.revision, claims: row.nativeTurnClaims };
+      };
+      const qualifiedBoundary = journalBoundary();
+      const stamp = (boundary = journalBoundary()) => {
         if (!probe) return null;
         const current = registry.readOnlySnapshot();
         const conversation = current.conversations[probe.conversationId];
@@ -2608,12 +2619,12 @@ export function defaultPipelinePorts(
         if (options?.pipelineId && (!pipeline || !attempt || attempt.n !== target.attempt || attempt.report
           || attempt.launchId !== target.launchId || attempt.conversationId !== target.conversationId)) return null;
         const receipt = target.launchId && current.receipts[target.launchId];
-        return JSON.stringify([conversationBinding(conversation), revision, artifact, work.obligationsRevision,
+        return JSON.stringify([conversationBinding(conversation), revision, artifact, work.obligationsRevision, boundary,
           receipt && [receipt.state, receipt.key, receipt.conversationId], pipeline?.controlGeneration, attempt?.state]);
       };
       let ownCapture: StructuredTerminationCapture | null = null;
       let effectStarted = false;
-      const observed = stamp();
+      const observed = stamp(qualifiedBoundary);
       // A new reader bypasses this sweep's cached runtime snapshot. Bind the
       // resulting stop to the registry revision captured before that await.
       const id = probe?.conversationId ?? target.conversationId;
@@ -2624,7 +2635,11 @@ export function defaultPipelinePorts(
       // captured host and artifact after that await before reporting it idle.
       if (stamp() !== observed) return null;
       if (!probe || !probe.resident()) return { outcome: "not-running" };
-      if (observed === null) return null;
+      if (observed === null || !qualifiedBoundary) return null;
+      const gone = qualifiedBoundary.host === "dead" || qualifiedBoundary.host === "unhosted";
+      if ((interrupted === "dead") !== gone || interrupted === "idle" && (qualifiedBoundary.host !== "hosted"
+        || qualifiedBoundary.turn !== "idle" || qualifiedBoundary.activeTurnId || qualifiedBoundary.claims.length)
+        || interrupted === "stalled" && qualifiedBoundary.turn !== "running" && qualifiedBoundary.turn !== "interrupt_requested") return null;
       let changed = false;
       const guard = (): { status: 409; error: string } | null => {
         if (stamp() === observed) return null;
