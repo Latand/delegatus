@@ -3460,21 +3460,22 @@ export class RuntimeJournal {
       const previous = this.entity<RuntimeSession>("session", scope.id) ?? baseSession(scope.id, {}, 0);
       const turnId = typeof payload.turnId === "string" ? payload.turnId : null;
       const producerKey = event.producer_key ?? "";
-      const producer = engineProducerCursor(event.producer_kind, producerKey);
-      const sameGeneration = !producer || !previous.sessionKey.sessionId ||
-        producer.prefix === `engine-host:${previous.sessionKey.engine}:${previous.sessionKey.sessionId}:`;
+      const native = isStructuredHostKind(event.producer_kind) && producerKey.startsWith("engine-host:");
+      const publishedKey = previous.sessionKey;
+      const sameGeneration = !native || previous.hostKind === "unhosted" && publishedKey.sessionId === scope.id
+        || producerKey.slice(0, producerKey.lastIndexOf(":")) === `engine-host:${publishedKey.engine}:${publishedKey.sessionId}`;
       const projectsTurn = sameGeneration && (event.kind === "turn-started" ||
         previous.activeTurnId === null || previous.activeTurnId === turnId);
       const next: RuntimeSession = {
         ...previous,
-        nativeTurnSeen: previous.nativeTurnSeen || projectsTurn,
+        ...(projectsTurn ? { nativeTurnSeen: true as const } : {}),
         revision: event.revision,
         turn: projectsTurn ? (event.kind === "turn-started" ? "running" : "idle") : previous.turn,
         activeTurnId: projectsTurn ? (event.kind === "turn-started" ? turnId : null) : previous.activeTurnId,
         liveTurn: previous.liveTurn,
         ...(previous.voiceDeliveries
           ? {
-            voiceDeliveries: event.kind === "turn-ended" && turnId
+            voiceDeliveries: sameGeneration && event.kind === "turn-ended" && turnId
               ? completeVoiceTurn(
                 previous.voiceDeliveries,
                 turnId,

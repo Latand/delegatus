@@ -114,7 +114,8 @@ test.each(["old-generation", "old-turn"])("late terminal from %s leaves the curr
     journal.append({ scope: { type: "session", id }, kind: "session-status", payload: {
       sessionKey: key, writerClaim: "fixture:2", host: "hosted", hostKind: "codex-app-server", turn: "running", activeTurnId: "current-turn" } });
     journal.append(projectEngineHostEvent(id, source === "old-turn" ? "codex:current-generation" : "codex:old-generation",
-      { kind: "turn-ended", turnId: source === "old-turn" ? "prior-turn" : "current-turn", seq: 20, status: "completed" } as never)!);
+      { kind: "turn-ended", turnId: source === "old-turn" ? "prior-turn" : "current-turn", seq: 20, status: "completed" })!);
+    expect(journal.replay(0).events.filter(event => event.kind === "turn-ended")).toHaveLength(1);
     const session = journal.readSession({ conversationId: id })!;
     expect(session).toMatchObject({ turn: "running", activeTurnId: "current-turn" });
     expect(journal.executeOperation({ kind: "kill", conversationId: id, sessionKey: key, operationId: "idle-kill",
