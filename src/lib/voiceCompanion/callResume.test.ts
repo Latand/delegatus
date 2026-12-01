@@ -602,6 +602,21 @@ for (const backend of ["api", "codex"] as const) test(`slice 2: ${backend} reloa
   await h.service.close(n.sessionId);
 });
 
+for (const backend of ["api", "codex"] as const) test(`slice 4 review: ${backend} records unknown playback and asks before replaying the latest reply`, async () => {
+  const h = harness(backend); const p = await start(h);
+  say(h, p.providerId, [["voice", "The delayed transcript describes this reply."]]); await h.service.drain(p.sessionId);
+  h.advance(3000); await h.service.close(p.sessionId, "transport");
+  const item = h.admission.transcriptRecord(p.sessionId).entries.find(row => row.kind === "reply")!;
+  const n = await h.service.start({ project: "fixture", locale: "en", sdp: "v=0", resume: p.sessionId, cursor: { uncertain: true } });
+  expect(h.admission.transcriptRecord(n.sessionId).entries.find(row => row.kind === "session_start")?.data)
+    .toMatchObject({ cursor: { uncertain: true }, resumePoint: { kind: "reply", resumeOf: { part: p.sessionId, item: item.id }, offset: 0 } });
+  expect(h.admission.reportSpeech(n.sessionId)[0]).toMatchObject({ kind: "resume", resumeOf: { part: p.sessionId, item: item.id } });
+  await h.service.events(n.sessionId, 0);
+  if (backend === "codex") expect(h.provider.commands.find(row => row.type === "session.commentary.append")?.content)
+    .toBe("The connection dropped at «The delayed transcript describes this reply.». Shall I go on?");
+  await h.service.close(n.sessionId);
+});
+
 test("slice 2: forged ids are ignored, playback is clamped, and the mint key binds the exact cursor", async () => {
   const h = harness(); const p = await start(h);
   say(h, p.providerId, [["voice", "An already heard reply."]]); await h.service.drain(p.sessionId); h.advance(3000); await h.service.close(p.sessionId, "transport");

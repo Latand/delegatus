@@ -44,6 +44,7 @@ function abortable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
 type StopReason = Extract<Payload, { type: "playback.stopped" }>["reason"];
 /** How long after the last growth of the operator's line, seen on the poll, they still count as speaking. */
 const OPERATOR_QUIET_MS = 1_500;
+const UNBOUND_TRANSCRIPT_GRACE_MS = 1_500;
 /** A pause in played audio shorter than the transcript's display pause continues the same line. */
 export const CONTINUE_MS = 1_500;
 const ICE_GRACE_MS = 5_000;
@@ -58,6 +59,8 @@ interface PendingCut {
   released: boolean;
   ready: boolean;
   sent: boolean;
+  operatorReconcile: boolean;
+  operatorPollAfter?: number;
 }
 
 /** Typed adapter consumed by useVoiceCompanion. Server events own transcripts,
@@ -120,12 +123,15 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   private poll: Promise<void> | null = null;
   private pollAbort: AbortController | null = null;
   private pollEpoch = -1;
+  private pollSequence = 0;
   private pollOutage: { since: number; failures: number } | null = null;
   private pollNotice: ReturnType<typeof setTimeout> | null = null;
   private iceNotice: ReturnType<typeof setTimeout> | null = null;
   private iceGrace: ReturnType<typeof setTimeout> | null = null;
   private unsteady = false;
   private cut: PendingCut | null = null;
+  private pendingCutReceipt: { sessionId: string; command: Extract<CompanionCommand, { type: "cut" }> } | null = null;
+  private unboundCutTimer: ReturnType<typeof setTimeout> | null = null;
   private diagnostics: RecoveryDiagnostic[] = [];
   private recoveryWork: Promise<void> | null = null;
   private readonly cues: CompanionCues;
@@ -191,6 +197,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     this.cursor = 0; this.seq = 0; this.born = performance.now();
     this.durations.clear(); this.operatorOpen = undefined; this.hearOperator(null); this.outputAudible = false; this.inputSpeaking = false;
     this.outputs = []; this.claimed = new Set(); this.playing = null; this.lastPlayed = null; this.unbound = [];
+    this.pendingCutReceipt = null;
     const callbacks: MediaCallbacks = { playback: sample => { if (epoch === this.epoch) this.playback(sample); },
       input: speaking => { if (epoch === this.epoch) { this.inputSpeaking = speaking; this.reportAudible(); } }, lost: (code, cause) => { if (epoch === this.epoch) this.lost(code, cause); },
       connection: (state, inputSpeaking) => { if (epoch === this.epoch) this.connection(state, inputSpeaking); },
@@ -290,6 +297,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     if (!sessionId || !this.hearReady) return Promise.resolve();
     if (this.poll && this.pollEpoch === this.epoch) return this.poll;
     const epoch = this.epoch;
+    const pollSequence = ++this.pollSequence;
     const started = this.clock();
     const abort = this.pollAbort = new AbortController();
     const deadline = setTimeout(() => abort.abort(), POLL_TIMEOUT_MS);
@@ -344,6 +352,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
       /* Another call's figures are that call's own: they come with its record and never reach this call's state. */
       if (sessionId === this.observedId && result.usage && typeof result.usage === "object") this.emit({ type: "usage.updated", usage: result.usage as CompanionUsage });
       if (epoch === this.epoch && this.sessionId === sessionId) {
+        if (this.cut?.operatorReconcile && this.peerConnected && pollSequence >= (this.cut.operatorPollAfter ?? Infinity)) this.cut.operatorReconcile = false;
         if (this.pollOutage) {
           this.addDiagnostic({ type: "poll-recovered", episodeId: crypto.randomUUID(), ms: this.elapsed(this.pollOutage.since), failures: this.pollOutage.failures });
           this.pollOutage = null;
@@ -394,7 +403,10 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     this.clearIceTimers();
     if (this.pollNotice) clearTimeout(this.pollNotice);
     this.pollNotice = null;
+    if (this.unboundCutTimer) clearTimeout(this.unboundCutTimer);
+    this.unboundCutTimer = null;
     this.episode = this.cut = this.pollOutage = null;
+    this.pendingCutReceipt = null;
     this.diagnostics = [];
     this.recoveryWork = null;
     this.updateNotice();
@@ -409,6 +421,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
       this.episode = null;
       this.clearIceTimers();
       this.updateNotice();
+      if (this.cut?.operatorReconcile) this.cut.operatorPollAfter = this.pollSequence + 1;
       this.addDiagnostic({ type: "episode", episodeId: crypto.randomUUID(), ms: this.elapsed(at), speaking });
       this.flushRecovery();
       return;
@@ -423,7 +436,20 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
       if (speaking || cursor.heard || cursor.unplayed?.length) {
         const id = crypto.randomUUID();
         this.cut = { id, cursor, responseId: voice?.responseId ?? id, interrupted: false, released: false, ready: false, sent: false,
+          operatorReconcile: speaking === "operator" || inputSpeaking === true || this.inputSpeaking,
           ...(voice && !voice.bound ? { unbound: this.heardMs(voice.playedMs) } : {}) };
+        if (this.cut.unbound !== undefined) {
+          if (this.unboundCutTimer) clearTimeout(this.unboundCutTimer);
+          const pending = this.cut;
+          this.unboundCutTimer = setTimeout(() => {
+            this.unboundCutTimer = null;
+            if (this.cut !== pending || pending.unbound === undefined) return;
+            delete pending.cursor.heard;
+            pending.cursor.uncertain = true;
+            pending.unbound = undefined;
+            this.flushRecovery();
+          }, UNBOUND_TRANSCRIPT_GRACE_MS);
+        }
       }
     }
     if (this.cut && !this.cut.sent) {
@@ -436,12 +462,18 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   /** Reconcile after an answered poll. Retries reuse each command's identity and stay on this part. */
   private flushRecovery(): void {
     const sessionId = this.sessionId;
-    if (!sessionId || this.pollOutage || this.recoveryWork || (!this.cut && !this.diagnostics.length)) return;
+    if (!sessionId || this.pollOutage || this.recoveryWork || (!this.cut && !this.pendingCutReceipt && !this.diagnostics.length)) return;
     const epoch = this.epoch;
     const current = () => epoch === this.epoch && sessionId === this.sessionId;
     const send = (command: CompanionCommand) => this.request({ action: "command", sessionId, command }, "", AbortSignal.timeout(POLL_TIMEOUT_MS));
     const cut = this.cut;
     const work = (async () => {
+      const receipt = this.pendingCutReceipt;
+      if (receipt?.sessionId === sessionId) {
+        await send(receipt.command);
+        if (!current()) return;
+        if (this.pendingCutReceipt === receipt) this.pendingCutReceipt = null;
+      }
       if (cut && !cut.interrupted) {
         await send({ type: "interrupt", responseId: cut.responseId, cutId: cut.id });
         if (!current() || this.cut !== cut) return;
@@ -453,10 +485,15 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
         if (this.media?.releaseInterrupt) this.media.releaseInterrupt();
         else cut.ready = true;
       }
-      if (cut?.ready) {
+      if (cut?.ready && !cut.sent) {
+        if (cut.operatorReconcile || cut.unbound !== undefined) return;
+        if (!cut.cursor.operatorOpen && this.operatorOpen) cut.cursor.operatorOpen = this.operatorOpen;
+        const command = { type: "cut" as const, cutId: cut.id, cursor: cut.cursor };
         cut.sent = true;
-        await send({ type: "cut", cutId: cut.id, cursor: cut.cursor });
+        const pending = this.pendingCutReceipt = { sessionId, command };
+        await send(command);
         if (!current()) return;
+        if (this.pendingCutReceipt === pending) this.pendingCutReceipt = null;
         if (this.cut === cut) this.cut = null;
       }
       const diagnostic = this.diagnostics[0];
@@ -486,6 +523,9 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
       if (this.cut && this.cut.unbound !== undefined && !this.cut.sent && this.cut.responseId === finished.responseId) {
         this.cut.cursor.heard = { itemId, playedMs: this.cut.unbound };
         this.cut.unbound = undefined;
+        if (this.unboundCutTimer) clearTimeout(this.unboundCutTimer);
+        this.unboundCutTimer = null;
+        this.flushRecovery();
       }
       this.emit({ type: "playback.stopped", responseId: finished.responseId, itemId, playedMs: finished.playedMs, reason: finished.reason });
       return;
@@ -648,7 +688,10 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     };
   }
   private takeDropCut(): void {
-    if (this.sessionId) this.resumeCut = { sessionId: this.sessionId, cursor: this.cut?.cursor ?? this.captureCursor() };
+    if (this.sessionId) {
+      const current = this.cut?.sent && this.playing && this.playing.responseId !== this.cut.responseId ? this.captureCursor() : this.cut?.cursor ?? this.captureCursor();
+      this.resumeCut = { sessionId: this.sessionId, cursor: current };
+    }
   }
   /** A failed peer, expired grace or closed channel drops the part. */
   private lost(code: string, cause?: DropCause): void {

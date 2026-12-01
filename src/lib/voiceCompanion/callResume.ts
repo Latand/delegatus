@@ -119,9 +119,17 @@ export function resolveResume(segments: readonly CallSegment[], part: string, su
     if (rows.some(row => row.kind === "utterance" && row.id === supplied.operatorOpen)) cursor!.operatorOpen = supplied.operatorOpen;
     else adjusted = true;
   }
+  if (supplied?.uncertain) cursor!.uncertain = true;
   const all = segments.flatMap(segment => safeRows(segment).map(row => ({ part: segment.id, row })));
   const alreadySaid = (item: string) => resumeWasSaid(segments, { part, item });
-  let reply = cursor?.heard ? replies.find(row => row.id === cursor.heard!.itemId) : undefined;
+  const openOperator = cursor?.operatorOpen && rows.find(row => row.kind === "utterance" && row.id === cursor.operatorOpen);
+  if (openOperator && !alreadySaid(openOperator.id)) {
+    const index = all.findIndex(entry => entry.part === part && entry.row.id === openOperator.id);
+    if (!all.slice(index + 1).some(({ row }) => row.kind === "reply" && textOf(row).trim()))
+      return { cursor, adjusted, point: { kind: "operator", resumeOf: { part, item: openOperator.id }, offset: textOf(openOperator).length,
+        heard: textOf(openOperator), remaining: "", cut: true } };
+  }
+  let reply = cursor?.heard ? replies.find(row => row.id === cursor.heard!.itemId) : cursor?.uncertain ? replies.at(-1) : undefined;
   let offset = 0;
   if (reply && cursor?.heard) {
     const text = textOf(reply);

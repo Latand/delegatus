@@ -1178,7 +1178,8 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
   }, [callHeld, collapsed, settle]);
   const saysCall = state.phase === "reconnecting" || state.connectionUnsteady || (state.phase === "offline" && !!state.resumable) || floaters.some((floater) => floater.kind === "notice" && floater.code === "CONNECTION_RESTORED");
   /* The notice that says the call's state, for the line a tile with no lane shows. */
-  const callLine = floaters.findLast((floater): floater is Extract<Floater, { kind: "notice" }> => floater.kind === "notice" && (floater.code === "RECONNECTING" || floater.code === "CONNECTION_RESTORED" || floater.key.includes(":drop:")));
+  const callLine = floaters.find((floater): floater is Extract<Floater, { kind: "notice" }> => floater.kind === "notice" && (floater.code === "RECONNECTING" || floater.code === "CONNECTION_UNSTEADY"))
+    ?? floaters.findLast((floater): floater is Extract<Floater, { kind: "notice" }> => floater.kind === "notice" && (floater.code === "CONNECTION_RESTORED" || floater.key.includes(":drop:")));
   useLayoutEffect(() => {
     /* While a Reconnect is on its way the call still has that line to say: its answer decides. */
     if (starting || callWords.current === saysCall) return;
@@ -1465,7 +1466,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
           >
             <CompanionCharacter ref={character} size={CHARACTER} />
           </button>
-          <span className="vc-state" data-companion-phase aria-hidden><span className="vc-phase"><span className="vc-dot" />{phaseLabel}</span>{adapter.mode === "simulated" ? <span className="vc-sim">{t("voiceCompanion.simulated")}</span> : null}{connected && micInUse?.label ? <span className="vc-mic" data-companion-mic title={micInUse.label}><Mic size={10} aria-hidden /><span className="vc-mic-name">{micInUse.label}</span></span> : null}</span>
+          <span className="vc-state" data-companion-phase aria-hidden><span className="vc-phase"><span className="vc-dot" />{state.phase === "reconnecting" || state.connectionUnsteady ? <span className="vc-sr">{phaseLabel}</span> : phaseLabel}</span>{adapter.mode === "simulated" ? <span className="vc-sim">{t("voiceCompanion.simulated")}</span> : null}{connected && micInUse?.label ? <span className="vc-mic" data-companion-mic title={micInUse.label}><Mic size={10} aria-hidden /><span className="vc-mic-name">{micInUse.label}</span></span> : null}</span>
           <div className="vc-controls">
             {connected || starting ? (
               <>
