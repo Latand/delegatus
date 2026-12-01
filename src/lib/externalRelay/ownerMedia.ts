@@ -17,9 +17,10 @@ import { assertOwnerHistoryCooldown, ownerHistoryDestination, ownerHistoryProduc
   OWNER_HISTORY_PRIVACY, setOwnerHistoryCooldown, type OwnerHistoryPorts } from "./ownerHistory";
 import type { PairedRelay } from "./store";
 import { MAX_LARGE_MEDIA_FILE_BYTES } from "./mediaInputValidation";
+import { reserveDiskSpace } from "./diskBudget";
 
 export const OWNER_MEDIA_LIMIT = MAX_LARGE_MEDIA_FILE_BYTES;
-const RESERVE = 2 * 1024 ** 3, DEADLINE_MS = 15 * 60_000;
+const DEADLINE_MS = 15 * 60_000;
 export const ownerMediaInputSchema = z.object({ action: z.literal("media"), chat: z.string().regex(/^-[1-9][0-9]{0,18}$/),
   messageId: z.number().int().min(1).max(2147483647), directory: z.string().max(4096).optional() }).strict();
 type Input = z.infer<typeof ownerMediaInputSchema>;
@@ -68,13 +69,6 @@ interface Job {
   result?: OwnerMediaOutcome; promise: Promise<OwnerMediaOutcome>; resolve: (result: OwnerMediaOutcome) => void;
 }
 
-// Shared by every registry using this filesystem. Entries live only while a
-// probe or admitted write owns them. Committed bytes also fence a probe whose
-// free-space snapshot predates another job's completion and reservation release.
-interface DiskBudget { users: number; reserved: number; committed: number }
-const budgetKey = Symbol.for("delegatus.ownerMedia.diskBudgets");
-const budgetOwner = globalThis as typeof globalThis & { [budgetKey]?: Map<number, DiskBudget> };
-const diskBudgets = budgetOwner[budgetKey] ??= new Map<number, DiskBudget>();
 export interface OwnerMediaOptions {
   evidenceRoot?: string; history?: OwnerHistoryPorts; joinMs?: number; deadlineMs?: number;
   headerMs?: number; idleMs?: number;
@@ -273,25 +267,12 @@ export class OwnerMediaRegistry {
   }
 
   private async reserveSpace(job: Job, size: number, check: () => void) {
-    const dev = job.directory.dev;
-    const budget = diskBudgets.get(dev) ?? { users: 0, reserved: 0, committed: 0 };
-    diskBudgets.set(dev, budget); budget.users++;
-    const committedBeforeProbe = budget.committed;
-    const release = () => { if (--budget.users === 0) diskBudgets.delete(dev); };
-    try {
-      const free = this.options.freeBytes ? await this.options.freeBytes(job.directory.real)
-        : await fs.statfs(job.directory.real).then(s => s.bavail * s.bsize);
-      check(); await this.checkDirectory(job.directory); check();
-      const needed = size + RESERVE + budget.reserved + budget.committed - committedBeforeProbe;
-      if (!Number.isFinite(free) || free < needed) fail("insufficient_space", { freeBytes: free, neededBytes: needed });
-      // No await between testing and debiting the shared filesystem budget.
-      budget.reserved += size;
-      job.releaseSpace = kept => {
-        budget.reserved -= size;
-        if (kept) budget.committed += size;
-        release();
-      };
-    } catch (error) { release(); throw error; }
+    // One budget per filesystem, shared with relay request media (diskBudget.ts).
+    const reservation = await reserveDiskSpace(job.directory.dev, size,
+      () => this.options.freeBytes ? this.options.freeBytes(job.directory.real) : fs.statfs(job.directory.real).then(s => s.bavail * s.bsize),
+      async () => { check(); await this.checkDirectory(job.directory); check(); });
+    if (!reservation.granted) fail("insufficient_space", { freeBytes: reservation.freeBytes, neededBytes: reservation.neededBytes });
+    job.releaseSpace = reservation.release;
   }
 
   private async write(job: Job, response: IncomingMessage, signal: AbortSignal): Promise<Done> {

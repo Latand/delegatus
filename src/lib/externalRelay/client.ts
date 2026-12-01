@@ -6,6 +6,7 @@ import net from "node:net";
 import { Readable } from "node:stream";
 import {
   descriptorSchema,
+  ownerMediaPreparingSchema,
   targetsSchema,
   type ExternalRelayDescriptor,
   type ExternalRelayTarget,
@@ -260,14 +261,13 @@ export async function relayDownloadMedia<T>(apiBase: string, requestId: string, 
             if (size > 65536) throw new ExternalRelayError("malformed", status);
             chunks.push(Buffer.from(chunk));
           }
-          let body: { error?: { code?: unknown; retry_after_s?: unknown }; status?: unknown; retry_after_s?: unknown };
+          let body: { error?: { code?: unknown; retry_after_s?: unknown } };
           try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { throw new ExternalRelayError("malformed", status); }
           // Large media: the service is still preparing the file (TDLib). Only a
           // caller that negotiated it may wait; the shape is the owner media fetch's.
           if (status === 202) {
-            const wait = body.retry_after_s;
-            if (options.preparing && body.status === "preparing" && Object.keys(body).length === 2
-              && typeof wait === "number" && Number.isInteger(wait) && wait >= 1 && wait <= 30) throw new ExternalRelayError("preparing", 202, wait);
+            const preparing = options.preparing ? ownerMediaPreparingSchema.safeParse(body) : null;
+            if (preparing?.success) throw new ExternalRelayError("preparing", 202, preparing.data.retry_after_s);
             throw new ExternalRelayError("malformed", status);
           }
           const code = body.error?.code;

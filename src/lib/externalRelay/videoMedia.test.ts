@@ -7,7 +7,10 @@ import path from "node:path";
 import { accountManager } from "@/lib/accounts/manager";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { requestSchema, type ExternalRelayRequest } from "./protocol";
-import { prepareInboundMedia } from "./mediaInput";
+import { LARGE_MEDIA_DISK_RESERVE_BYTES, prepareInboundMedia } from "./mediaInput";
+import { reserveDiskSpace } from "./diskBudget";
+import { ExternalRelayError } from "./errors";
+import { Writable } from "node:stream";
 import { MAX_INPUT_MEDIA_FILE_BYTES, MAX_LARGE_MEDIA_FILE_BYTES, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO, validateMediaInput, type MediaRequest } from "./mediaInputValidation";
 import { OWNER_MEDIA_LIMIT } from "./ownerMedia";
 import { relayClaimCapabilities } from "./poller";
@@ -322,5 +325,176 @@ test("without large media a `202 preparing` answer is malformed and a >20 MiB vi
     await expect(prepareInboundMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" }, request(video(LARGE_VIDEO_BYTES)), directory, options))
       .rejects.toMatchObject({ code: "too_large" });
     expect(requests).toBe(1);
+  } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
+});
+
+const largeClip = (bytes: number) => Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(bytes - 12, 7)]);
+const largeRequest = (requestId: string, media: unknown[]) => ({ request_id: requestId, lease_id: "lease_large_000000000000", features: LARGE_FEATURES,
+  input: { respond_to: "trigger", conversation: [{ id: "trigger", reply_to: null, media }], documents: [] } }) as MediaRequest;
+const inboundOf = (prompt: string) => JSON.parse(prompt.split("<inbound_media>")[1]!.split("</inbound_media>")[0]!) as { ref: string; readable?: boolean; reason?: string; local_path?: string }[];
+const preparingBody = { status: "preparing", retry_after_s: 1 };
+
+test("concurrent large transfers debit one disk budget shared with the owner media fetch", async () => {
+  const now = Date.parse("2026-12-01T15:40:00Z");
+  const clip = largeClip(LARGE_VIDEO_BYTES);
+  const directory = await fsp.mkdtemp(path.join(root, "large-shared-"));
+  // Every probe sees room for one large video and the reserve, never two.
+  const free = 2 * LARGE_VIDEO_BYTES + LARGE_MEDIA_DISK_RESERVE_BYTES - 1;
+  let requests = 0, arrived!: () => void, respond!: () => void;
+  const first = new Promise<void>(done => { arrived = done; }), held = new Promise<void>(done => { respond = done; });
+  const server = await startTestRelay(async () => {
+    requests++; arrived(); await held;
+    return { raw: clip, headers: { "content-type": "video/mp4", "content-length": String(clip.length) } };
+  });
+  const relay = { api_base: `${server.origin}/v1`, credential: "fixture-credential" };
+  const options = () => ({ signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {}, skipRejected: true, freeBytes: async () => free });
+  try {
+    const pending = prepareInboundMedia(relay, largeRequest("request_a", [video(LARGE_VIDEO_BYTES)]), directory, options());
+    await first;
+    // The first transfer holds its reservation while it downloads.
+    const second = await prepareInboundMedia(relay, largeRequest("request_b", [video(LARGE_VIDEO_BYTES)]), directory, options());
+    expect(second.files).toEqual([]);
+    expect(second.skipped).toEqual([{ ref: refs.video, reason: "insufficient_space" }]);
+    expect(inboundOf(second.prompt)[0]).toMatchObject({ ref: refs.video, readable: false, reason: "insufficient_space" });
+    expect(requests).toBe(1);
+    // The owner media fetch reserves through the same per-filesystem budget.
+    const { dev } = await fsp.stat(directory);
+    expect(await reserveDiskSpace(dev, LARGE_VIDEO_BYTES, async () => free))
+      .toEqual({ granted: false, freeBytes: free, neededBytes: 2 * LARGE_VIDEO_BYTES + LARGE_MEDIA_DISK_RESERVE_BYTES });
+    respond();
+    const done = await pending;
+    expect(done.skipped).toEqual([]);
+    expect(done.files.map(file => [file.ref, fs.statSync(file.path).size])).toEqual([[refs.video, LARGE_VIDEO_BYTES]]);
+    await done.dispose(); await second.dispose();
+    // A settled transfer leaves nothing reserved: a fresh probe with exactly enough room is granted.
+    const later = await reserveDiskSpace(dev, LARGE_VIDEO_BYTES, async () => LARGE_VIDEO_BYTES + LARGE_MEDIA_DISK_RESERVE_BYTES);
+    expect(later.granted).toBe(true);
+    if (later.granted) later.release(false);
+  } finally { respond(); await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
+}, 60_000);
+
+test("a full disk during a large transfer skips the video as insufficient_space and the request continues", async () => {
+  const now = Date.parse("2026-12-01T15:40:00Z");
+  const jpeg = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).jpeg().toBuffer();
+  const clip = largeClip(LARGE_VIDEO_BYTES);
+  const directory = await fsp.mkdtemp(path.join(root, "large-enospc-"));
+  const downloads: string[] = [];
+  const server = await startTestRelay(req => {
+    const ref = req.url!.split("/").at(-1)!; downloads.push(ref);
+    const body = ref === refs.photo ? jpeg : clip;
+    return { raw: body, headers: { "content-type": ref === refs.photo ? "image/jpeg" : "video/mp4", "content-length": String(body.length) } };
+  });
+  let videoPath = "";
+  try {
+    const prepared = await prepareInboundMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" },
+      largeRequest("request_enospc", [video(LARGE_VIDEO_BYTES), photo(jpeg.length)]), directory,
+      { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {}, skipRejected: true,
+        freeBytes: async () => Number.MAX_SAFE_INTEGER,
+        // The filesystem fills up under the video's write; the photo still fits.
+        writeStream: (handle, destination) => {
+          if (!destination.endsWith(".mp4")) return handle.createWriteStream();
+          videoPath = destination;
+          return new Writable({ write(_chunk, _encoding, done) { done(Object.assign(new Error("no space left on device"), { code: "ENOSPC" })); } });
+        } });
+    expect(downloads).toEqual([refs.video, refs.photo]);
+    expect(prepared.skipped).toEqual([{ ref: refs.video, reason: "insufficient_space" }]);
+    expect(prepared.files.map(file => [file.ref, fs.readFileSync(file.path).equals(jpeg)])).toEqual([[refs.photo, true]]);
+    const inbound = inboundOf(prepared.prompt);
+    expect(inbound.find(item => item.ref === refs.video)).toMatchObject({ readable: false, reason: "insufficient_space" });
+    expect(inbound.find(item => item.ref === refs.photo)!.local_path).toBe(prepared.files[0]!.path);
+    expect(videoPath).not.toBe("");
+    expect(fs.existsSync(videoPath)).toBe(false);
+    await prepared.dispose();
+    // The failed write returned its reservation.
+    const { dev } = await fsp.stat(directory);
+    const after = await reserveDiskSpace(dev, LARGE_VIDEO_BYTES, async () => LARGE_VIDEO_BYTES + LARGE_MEDIA_DISK_RESERVE_BYTES);
+    expect(after.granted).toBe(true);
+    if (after.granted) after.release(false);
+  } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
+}, 60_000);
+
+test("a service still preparing when the file's budget runs out skips the video as download_deadline; the request continues", async () => {
+  const now = Date.parse("2026-12-01T15:40:00Z");
+  const jpeg = await (await import("sharp")).default({ create: { width: 2, height: 2, channels: 3, background: "red" } }).jpeg().toBuffer();
+  const directory = await fsp.mkdtemp(path.join(root, "large-preparing-"));
+  const budget = new AbortController(), timers: number[] = [];
+  const downloads: string[] = [];
+  const server = await startTestRelay(req => {
+    const ref = req.url!.split("/").at(-1)!; downloads.push(ref);
+    if (ref === refs.photo) return { raw: jpeg, headers: { "content-type": "image/jpeg", "content-length": String(jpeg.length) } };
+    // The video's budget runs out while the service answers its second poll.
+    if (downloads.filter(item => item === refs.video).length === 2) budget.abort();
+    return { status: 202, body: preparingBody };
+  });
+  try {
+    const prepared = await prepareInboundMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" },
+      largeRequest("request_preparing", [video(LARGE_VIDEO_BYTES), photo(jpeg.length)]), directory,
+      { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {}, skipRejected: true,
+        freeBytes: async () => Number.MAX_SAFE_INTEGER,
+        timer: ms => { timers.push(ms); return timers.length === 1 ? budget.signal : AbortSignal.timeout(ms); } });
+    // The video's budget is the request's deadline less the answer reserve; the photo keeps 30 seconds.
+    expect(timers).toEqual([600_000 - 60_000, 30_000]);
+    expect(downloads).toEqual([refs.video, refs.video, refs.photo]);
+    expect(prepared.skipped).toEqual([{ ref: refs.video, reason: "download_deadline" }]);
+    expect(prepared.files.map(file => file.ref)).toEqual([refs.photo]);
+    expect(inboundOf(prepared.prompt).find(item => item.ref === refs.video)).toMatchObject({ readable: false, reason: "download_deadline" });
+    await prepared.dispose();
+  } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
+}, 30_000);
+
+test("a large transfer whose timer is cut short by the ref's expiry names media_unavailable", async () => {
+  const now = Date.now();
+  const directory = await fsp.mkdtemp(path.join(root, "large-expiry-"));
+  const expiry = new AbortController(), timers: number[] = [];
+  let requests = 0;
+  const server = await startTestRelay(() => { requests++; expiry.abort(); return { status: 202, body: preparingBody }; });
+  try {
+    const prepared = await prepareInboundMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" },
+      largeRequest("request_expiry", [{ ...video(LARGE_VIDEO_BYTES), expires_at: new Date(now + 5_000).toISOString() }]), directory,
+      { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {}, skipRejected: true,
+        freeBytes: async () => Number.MAX_SAFE_INTEGER, timer: ms => { timers.push(ms); return expiry.signal; } });
+    expect(timers).toEqual([5_000]);
+    expect(requests).toBe(1);
+    expect(prepared.skipped).toEqual([{ ref: refs.video, reason: "media_unavailable" }]);
+    await prepared.dispose();
+  } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
+});
+
+test("under large media a 202 outside the strict preparing shape is malformed and ends the request", async () => {
+  const now = Date.parse("2026-12-01T15:40:00Z");
+  for (const body of [{ status: "preparing", retry_after_s: 0 }, { status: "preparing", retry_after_s: 31 },
+    { status: "preparing", retry_after_s: 1.5 }, { ...preparingBody, phase: "queued" }, { status: "queued", retry_after_s: 1 }]) {
+    const directory = await fsp.mkdtemp(path.join(root, "large-malformed-"));
+    let requests = 0;
+    const server = await startTestRelay(() => { requests++; return { status: 202, body }; });
+    try {
+      await expect(prepareInboundMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" },
+        largeRequest("request_malformed", [video(LARGE_VIDEO_BYTES)]), directory,
+        { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, authorize: () => {}, skipRejected: true,
+          freeBytes: async () => Number.MAX_SAFE_INTEGER })).rejects.toMatchObject({ code: "malformed", status: 202 });
+      expect(requests).toBe(1);
+      // The request's media directory is gone.
+      expect(fs.readdirSync(directory)).toEqual([]);
+    } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
+  }
+});
+
+test("a lease lost during the preparing pause stops the request with lease_lost", async () => {
+  const now = Date.parse("2026-12-01T15:40:00Z");
+  const directory = await fsp.mkdtemp(path.join(root, "large-lease-"));
+  let requests = 0, lost = false;
+  const server = await startTestRelay(() => { requests++; lost = true; return { status: 202, body: preparingBody }; });
+  try {
+    await expect(prepareInboundMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" },
+      largeRequest("request_lease", [video(LARGE_VIDEO_BYTES)]), directory,
+      { signal: new AbortController().signal, deadlineAt: now + 600_000, now: () => now, skipRejected: true, freeBytes: async () => Number.MAX_SAFE_INTEGER,
+        authorize: () => { if (lost) throw new ExternalRelayError("lease_lost", 409); } })).rejects.toMatchObject({ code: "lease_lost" });
+    expect(requests).toBe(1);
+    expect(fs.readdirSync(directory)).toEqual([]);
+    // The stopped transfer returned its reservation.
+    const { dev } = await fsp.stat(directory);
+    const after = await reserveDiskSpace(dev, LARGE_VIDEO_BYTES, async () => LARGE_VIDEO_BYTES + LARGE_MEDIA_DISK_RESERVE_BYTES);
+    expect(after.granted).toBe(true);
+    if (after.granted) after.release(false);
   } finally { await server.close(); await fsp.rm(directory, { recursive: true, force: true }); }
 });

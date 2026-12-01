@@ -185,11 +185,20 @@ through TDLib, and while it prepares one it answers
 waits as told and asks again under the same lease and descriptor expiry.
 
 A large transfer may use the request's own deadline less a 60-second answer
-reserve, where every other download has 30 seconds. Before a file above
-20 MiB, Delegatus requires free space for the file plus a 2 GiB reserve, as
-the owner media fetch does. A large video that runs out of time
-(`download_deadline`) or space (`insufficient_space`) stays on its message,
-and `<inbound_media>` names that reason; the request continues. Without
+reserve, where every other download has 30 seconds; a ref that expires sooner
+cuts the timer to its expiry. A `202` outside the strict preparing shape is
+malformed and ends the request, as does a lease lost while Delegatus waits.
+
+Before a file above 20 MiB, Delegatus reserves the file's declared size in the
+owner media fetch's per-filesystem disk budget (`diskBudget.ts`, one budget per
+`st_dev` shared by both): the probe passes only when free space covers the file,
+the 2 GiB reserve and every reservation other relay requests and owner media
+jobs already hold, with no await between that test and the debit. The
+reservation is released when the file is written or removed. A large video that
+runs out of time (`download_deadline`), whose ref expires during the wait
+(`media_unavailable`), or that finds no space in the probe or a full disk
+(`ENOSPC`) during the write (`insufficient_space`) stays on its message, and
+`<inbound_media>` names that reason; the request continues. Without
 `relay_media_large`, a `202` answer is malformed and a ready video above
 20 MiB is refused as before.
 
