@@ -47958,15 +47958,15 @@ describe("first-run guide: variant 1 on the real components", () => {
     { token: "welcome-found", label: { en: "Welcome · an account found", uk: "Привітання · акаунт знайдено" } },
     { token: "welcome-signed-out", label: { en: "Welcome · programs installed, nobody signed in", uk: "Привітання · програми встановлено, входу немає" } },
     { token: "welcome-nothing", label: { en: "Welcome · no agent program installed", uk: "Привітання · жодної програми-агента не встановлено" } },
-    /* Onboarding v2, slice 4 (docs/design/onboarding-v2.md §5, §12.5): Roles, the second numbered step. Five lines, one
-       per group of the agent mapping, fitted to the accounts that are signed in; the last three are Claude alone, for
-       the driver to unfold a group, change a row, and press Continue and open the table with its receipt. */
+    /* Onboarding v2, slice 4 (docs/design/onboarding-v2.md §5, §12.5): Roles, the second numbered step. One row per
+       role, fitted to the accounts that are signed in, the rest under More; the last three are Claude alone, for
+       the driver to unfold More, change a row, and press Continue and open the table with its receipt. */
     { token: "roles-both", label: { en: "Roles · Claude, Codex and Antigravity signed in: nothing moves", uk: "Ролі · вхід виконано в Claude, Codex і Antigravity: нічого не переноситься" } },
     { token: "roles-claude-only", label: { en: "Roles · Claude alone: the Codex roles start on Claude", uk: "Ролі · лише Claude: ролі Codex запускаються на Claude" } },
     { token: "roles-codex-only", label: { en: "Roles · Codex alone: the visual critic still needs Claude", uk: "Ролі · лише Codex: критикові вигляду ще потрібен Claude" } },
     { token: "roles-antigravity-only", label: { en: "Roles · Antigravity alone: the critic and the orchestrator still need Claude", uk: "Ролі · лише Antigravity: критикові й оркестратору ще потрібен Claude" } },
     { token: "roles-nothing", label: { en: "Roles · nobody signed in: the usual engines", uk: "Ролі · входу немає ніде: звичні рушії" } },
-    { token: "roles-open", label: { en: "Roles · Change pressed on each group in turn", uk: "Ролі · «Змінити» натиснуто в кожній групі по черзі" } },
+    { token: "roles-open", label: { en: "Roles · More pressed: every role listed", uk: "Ролі · натиснуто «Додатково»: перелічено всі ролі" } },
     { token: "roles-changed", label: { en: "Roles · Builder pointed at Antigravity, which is not signed in", uk: "Ролі · розробника призначено на Antigravity, де входу немає" } },
     { token: "roles-receipt", label: { en: "Roles · Continue pressed: the table from the menu holds the receipt with Undo", uk: "Ролі · натиснуто «Далі»: таблиця з меню показує квитанцію зі «Скасувати»" } },
     { token: "orchestrator-one-press", label: { en: "Orchestrator · one press, both engines", uk: "Оркестратор · одне натискання, обидва рушії" } },
@@ -48450,9 +48450,9 @@ describe("first-run guide: variant 1 on the real components", () => {
     };
   };
 
-  /* The Roles step as the page draws it: its five lines with their runtimes, every row an open group shows, and the
-     step counter. A line's runtimes are measured from their text ranges: how many lines they take, and whether any of
-     them runs past the line's own box or under "Change". */
+  /* The Roles step as the page draws it: the rows it lists, the line of the rest with its counts, the column heads,
+     and the step counter. A row of the table is measured from its boxes: its name and its three controls on one
+     line, each control where its column's head starts. */
   const ROLES_READ = () => {
     const flat = (node: Element | null) => (node instanceof HTMLElement ? node.innerText : "").replaceAll("\u00a0", " ").replace(/\s+/g, " ").trim();
     const step = document.querySelector("[data-onboarding-roles]");
@@ -48502,54 +48502,45 @@ describe("first-run guide: variant 1 on the real components", () => {
     /* From the heading's box to the first paragraph's: the other steps keep 8 px. */
     const heading = document.querySelector("[data-onboarding-body] h2")?.getBoundingClientRect() ?? null;
     const leadBox = document.querySelector("[data-onboarding-roles-lead]")?.getBoundingClientRect() ?? null;
-    const groups = [...document.querySelectorAll<HTMLElement>("[data-roles-group]")].map((line) => {
-      const runtimes = line.querySelector<HTMLElement>("[data-roles-group-runtimes]");
-      const toggle = line.querySelector<HTMLElement>("[data-roles-group-toggle]");
-      const rects = runtimes ? linesOf(runtimes) : [];
-      const box = line.getBoundingClientRect();
-      const button = toggle?.getBoundingClientRect() ?? null;
-      const name = line.querySelector<HTMLElement>("[data-roles-group-name]")?.getBoundingClientRect() ?? null;
+    const rows = [...document.querySelectorAll<HTMLElement>("[data-roles-row]")].map((row) => {
+      const selects = [...row.querySelectorAll<HTMLSelectElement>("select")];
+      const name = row.querySelector<HTMLElement>("[data-roles-row-name]");
+      const words = name ? linesOf(name) : [];
+      const controls = [row.querySelector<HTMLElement>("[role=radiogroup]"), ...selects].filter((node): node is HTMLElement => node !== null).map((node) => node.getBoundingClientRect());
       return {
-        id: line.getAttribute("data-roles-group") ?? "",
-        name: flat(line.querySelector("[data-roles-group-name]")),
-        count: flat(line.querySelector("[data-roles-group-count]")),
-        needs: [...line.querySelectorAll("[data-roles-group-needs]")].map((node) => flat(node)),
-        runtimes: [...line.querySelectorAll("[data-roles-group-runtimes] [data-roles-runtime]")].map((node) => flat(node)),
-        models: [...line.querySelectorAll("[data-roles-group-runtimes] [data-roles-runtime-model]")].map((node) => flat(node)),
-        more: flat(line.querySelector("[data-roles-group-more]")),
-        runtimeLines: lineCount(rects),
-        /* "and N more" on a line with no runtime beside it. */
-        moreAlone: (() => {
-          const more = line.querySelector("[data-roles-group-more]")?.getBoundingClientRect();
-          if (!more) return false;
-          return ![...line.querySelectorAll("[data-roles-group-runtimes] [data-roles-runtime]")].some((node) => { const box = node.getBoundingClientRect(); return box.top < more.bottom - 2 && box.bottom > more.top + 2; });
-        })(),
-        /* The runtimes beside the name, on its row, or under it. */
-        beside: Boolean(name && rects.length && rects[0]!.top < name.bottom && rects[0]!.left > name.right),
-        spill: rects.length ? Math.max(0, Math.round((Math.max(...rects.map((rect) => rect.right)) - (button && rects[0]!.top < button.bottom && rects[0]!.bottom > button.top ? button.left : box.right)) * 10) / 10) : 0,
-        toggle: flat(toggle),
-        expanded: toggle?.getAttribute("aria-expanded") ?? null,
-        label: (toggle?.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => flat(document.getElementById(id))).join(" "),
-        rows: [...line.querySelectorAll<HTMLElement>("[data-roles-row]")].map((row) => {
-          const selects = [...row.querySelectorAll<HTMLSelectElement>("select")];
-          return {
-            id: row.getAttribute("data-roles-row") ?? "",
-            engine: row.getAttribute("data-roles-row-engine") ?? "",
-            name: flat(row.querySelector("[data-roles-row-name]")),
-            note: flat(row.querySelector("[data-roles-row-note]")),
-            noteKind: row.querySelector("[data-roles-row-note]")?.getAttribute("data-roles-row-note") ?? null,
-            runtime: flat(row.querySelector("[data-roles-runtime]")),
-            reset: row.querySelectorAll("[data-roles-reset]").length,
-            open: row.querySelectorAll("[data-roles-row-fields]").length,
-            segments: [...row.querySelectorAll("[data-engine-segment]")].map((node) => `${node.getAttribute("data-engine-segment")}${node.getAttribute("aria-checked") === "true" ? "*" : ""}`),
-            selected: selects.map((select) => select.selectedOptions[0]?.textContent ?? ""),
-            weights: selects.map((select) => getComputedStyle(select).fontWeight),
-            /* A name is whole: its words take as many lines as they need and none is cut by an ellipsis. */
-            nameCut: (() => { const node = row.querySelector<HTMLElement>("[data-roles-row-name]"); return node ? node.scrollWidth > node.clientWidth + 1 : false; })(),
-          };
-        }),
+        id: row.getAttribute("data-roles-row") ?? "",
+        /* Which list holds it: the roles on screen at once, or the ones under More. */
+        section: row.closest("[data-roles-rows]")?.getAttribute("data-roles-rows") ?? "",
+        engine: row.getAttribute("data-roles-row-engine") ?? "",
+        name: flat(name),
+        note: flat(row.querySelector("[data-roles-row-note]")),
+        noteKind: row.querySelector("[data-roles-row-note]")?.getAttribute("data-roles-row-note") ?? null,
+        runtime: flat(row.querySelector("[data-roles-runtime]")),
+        reset: row.querySelectorAll("[data-roles-reset]").length,
+        open: row.querySelectorAll("[data-roles-row-fields]").length,
+        segments: [...row.querySelectorAll("[data-engine-segment]")].map((node) => `${node.getAttribute("data-engine-segment")}${node.getAttribute("aria-checked") === "true" ? "*" : ""}`),
+        selected: selects.map((select) => select.selectedOptions[0]?.textContent ?? ""),
+        weights: selects.map((select) => getComputedStyle(select).fontWeight),
+        /* A name is whole: its words take as many lines as they need and none is cut by an ellipsis. */
+        nameCut: name ? name.scrollWidth > name.clientWidth + 1 : false,
+        nameLines: lineCount(words),
+        height: Math.round(row.getBoundingClientRect().height * 10) / 10,
+        /* The three controls stand on the line of the name's first words. */
+        oneLine: Boolean(words.length && controls.length === 3 && controls.every((control) => control.top < words[0]!.bottom && control.bottom > words[0]!.top)),
+        controlLefts: controls.map((control) => Math.round(control.left * 10) / 10),
+        /* No control runs past its row. */
+        spill: controls.length ? Math.max(0, Math.round((Math.max(...controls.map((control) => control.right)) - row.getBoundingClientRect().right) * 10) / 10) : 0,
       };
     });
+    const moreToggle = document.querySelector<HTMLElement>("[data-roles-more-toggle]");
+    const more = {
+      name: flat(moreToggle?.querySelector("[data-roles-more-name]") ?? null),
+      count: flat(moreToggle?.querySelector("[data-roles-more-count]") ?? null),
+      needs: [...(moreToggle?.querySelectorAll("[data-roles-more-needs]") ?? [])].map((node) => flat(node)),
+      expanded: moreToggle?.getAttribute("aria-expanded") ?? null,
+      lines: moreToggle ? lineCount(linesOf(moreToggle)) : 0,
+    };
+    const columns = [...document.querySelectorAll<HTMLElement>("[data-roles-head] > span")].map((cell) => ({ text: flat(cell), left: Math.round(cell.getBoundingClientRect().left * 10) / 10 }));
     return {
       state: step?.getAttribute("data-onboarding-roles") ?? null,
       layout: step?.getAttribute("data-roles-layout") ?? null,
@@ -48558,7 +48549,9 @@ describe("first-run guide: variant 1 on the real components", () => {
       leadGap: heading && leadBox ? Math.round((leadBox.top - heading.bottom) * 10) / 10 : null,
       heads: [...lineHeads(document.querySelector("[data-onboarding-roles-lead]")), ...lineHeads(document.querySelector("[data-onboarding-roles-note]"))],
       error: flat(document.querySelector("[data-onboarding-roles-error]")),
-      groups,
+      rows,
+      more,
+      columns,
       counter: flat(document.querySelector("[data-onboarding-dialog] footer span, [data-onboarding-step-list-toggle]")),
       steps: [...document.querySelectorAll("[data-onboarding-step]")].map((node) => `${node.getAttribute("data-onboarding-step")}:${flat(node)}`),
       current: document.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current") ?? null,
@@ -48589,8 +48582,8 @@ describe("first-run guide: variant 1 on the real components", () => {
     if (token === "accounts-installed") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity")];
     if (token.startsWith("accounts-install-failed") || token === "accounts-install-command") return [...head, ...recheck, row("claude"), row("codex"), row("antigravity")];
     if (token === "accounts-install-unsupported") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity")];
-    /* Slice 4. A Roles frame is about its heading, its first paragraph, the five lines, the sentence under them and the footer's button. */
-    if (token.startsWith("roles-")) return ["[data-onboarding-body] h2", "[data-onboarding-roles-lead]", "[data-roles-groups]", "[data-onboarding-roles-note]", "[data-onboarding-primary]"];
+    /* Slice 4. A Roles frame is about its heading, its first paragraph, the list of roles with its More line, the sentence under it and the footer's button. */
+    if (token.startsWith("roles-")) return ["[data-onboarding-body] h2", "[data-onboarding-roles-lead]", "[data-roles-list]", "[data-onboarding-roles-note]", "[data-onboarding-primary]"];
     if (token.startsWith("welcome-")) return ["[data-onboarding-welcome] h2", "[data-onboarding-welcome] h2 + p", "[data-onboarding-welcome-programs]", "[data-onboarding-welcome] [data-onboarding-programs]", "[data-onboarding-welcome-question]", "[data-onboarding-welcome-accounts]", ...(token === "welcome-found" ? ["[data-onboarding-welcome-continue]"] : [])];
     if (token === "orchestrator-one-press") return ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-orchestrator-create]"];
     if (token === "orchestrator-claude-only") return ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-orchestrator-create]"];
@@ -48667,7 +48660,7 @@ describe("first-run guide: variant 1 on the real components", () => {
             await page.evaluate((step) => window.dispatchEvent(new CustomEvent("llv:open-onboarding", { detail: { mode: "guide", step } })), firstVisit ? null : ROLES(spec.token) ? "agents" : "engines");
             await page.waitForSelector("[data-onboarding-dialog]");
             /* Roles has settled once the mapping and every account read have answered: the lines are drawn and the footer's button takes a press. */
-            if (ROLES(spec.token)) await page.waitForFunction(() => document.querySelectorAll("[data-roles-group]").length > 0 && (document.querySelector("[data-onboarding-primary]") as HTMLButtonElement | null)?.disabled === false, null, { timeout: 30_000 });
+            if (ROLES(spec.token)) await page.waitForFunction(() => document.querySelectorAll("[data-roles-row]").length > 0 && (document.querySelector("[data-onboarding-primary]") as HTMLButtonElement | null)?.disabled === false, null, { timeout: 30_000 });
             await page.waitForFunction(() => document.querySelector("[data-onboarding-engine=claude]")?.getAttribute("data-engine-state") !== "loading");
             /* The rows have settled once none holds its place and the accounts read has named the footer's button. */
             if (ROWS(spec.token)) await page.waitForFunction(() => !document.querySelector("[data-onboarding-programs] > [data-engine-state=loading]") && document.querySelectorAll("[data-onboarding-programs] > li").length === 4, null, { timeout: 30_000 });
@@ -48993,23 +48986,26 @@ describe("first-run guide: variant 1 on the real components", () => {
             const copilotRow = install.find((row) => row.program === "copilot");
             if (copilotRow?.start || copilotRow?.source) failures.push(`${name}: Copilot's row offers an install`);
           }
-          /* Slice 4: the Roles step as it opens. Five lines against the mapping's five groups, each with its count and
-             at most two runtimes; what the accounts moved and what still waits, counted from the catalogue the page itself
-             reads; the step counter; and on a desktop every line's runtimes on one line, beside the group's name. */
+          /* Slice 4: the Roles step as it opens. One dense row per role against the mapping's rows, the rest counted on
+             the More line; what the accounts moved and what still waits, counted from the catalogue the page itself
+             reads; the step counter; and on a desktop every row's name and three controls on one line, under their heads. */
           let slice4: Record<string, unknown> | null = null;
           const sayRoles = (key: string, params?: Record<string, string | number>) => translate(lang, key as Parameters<typeof translate>[1], params).replaceAll("\u00a0", " ");
           const ENGINE_WORD = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" } as const;
           const engineList = (engines: readonly (keyof typeof ENGINE_WORD)[]) => engines.length < 2 ? ENGINE_WORD[engines[0]!] ?? "" : sayRoles("onboarding.agents.listAnd", { first: engines.slice(0, -1).map((engine) => ENGINE_WORD[engine]).join(", "), last: ENGINE_WORD[engines.at(-1)!] });
           /* Every row of the catalogue the page reads, with the engine it ships on. The mapping has never listed the
-             curator, whose runtime is set in the seat's tick panel. */
+             curator, whose runtime is set in the seat's tick panel, nor Legatus, which has its own install switch. */
           const catalogueRows = ROLES(spec.token) ? await page.evaluate(async () => {
             const body = await (await fetch("/api/roles")).json() as { roles: Array<{ id: string; shipped: { config: { engine: string }; variants?: Record<string, { engine: string }> } }> };
-            return body.roles.filter((role) => role.id !== "curator").flatMap((role) => [{ id: role.id, engine: role.shipped.config.engine }, ...Object.entries(role.shipped.variants ?? {}).map(([variant, config]) => ({ id: `${role.id}:${variant}`, engine: config.engine }))]);
+            return body.roles.filter((role) => role.id !== "curator" && role.id !== "legatus").flatMap((role) => [{ id: role.id, engine: role.shipped.config.engine }, ...Object.entries(role.shipped.variants ?? {}).map(([variant, config]) => ({ id: `${role.id}:${variant}`, engine: config.engine }))]);
           }) : [];
           const signedInRoles = ROLES_SIGNED_IN[spec.token] ?? [];
           /* The rule of section 5 on a fresh catalogue with one engine or all of them signed in. */
           const movable = (row: { id: string }, engine: string) => row.id === "visual-critic" ? engine === "claude" : row.id !== "orchestrator" || engine !== "antigravity";
           const mappingOrder = MAPPING_GROUPS.flatMap((group) => group.rows.map(mappingRowId));
+          /* The roles the step lists at once (each role's own row, the rarely used ones aside), and the ones under More. */
+          const ROLES_MAIN = MAPPING_GROUPS.filter((group) => group.id !== "rare").flatMap((group) => group.rows.filter((row) => !row.variant).map(mappingRowId));
+          const ROLES_MORE = mappingOrder.filter((id) => !ROLES_MAIN.includes(id));
           const offEngine = catalogueRows.filter((row) => signedInRoles.length > 0 && !(signedInRoles as string[]).includes(row.engine)).sort((a, b) => mappingOrder.indexOf(a.id) - mappingOrder.indexOf(b.id));
           const movedRows = offEngine.filter((row) => movable(row, signedInRoles[0]!));
           const waitingRows = offEngine.filter((row) => !movable(row, signedInRoles[0]!));
@@ -49025,27 +49021,36 @@ describe("first-run guide: variant 1 on the real components", () => {
               if (numbered.join("|") !== owed.join("|")) failures.push(`${name}: the numbered steps read ${numbered.join(" | ")}`);
               if (read.steps.filter((step) => step.startsWith("agents:")).length !== 1) failures.push(`${name}: Roles is listed ${read.steps.filter((step) => step.startsWith("agents:")).length} times`);
             }
-            if (read.groups.map((group) => group.id).join("|") !== MAPPING_GROUPS.map((group) => group.id).join("|")) failures.push(`${name}: the lines are ${read.groups.map((group) => group.id).join(", ")} and the mapping's groups ${MAPPING_GROUPS.map((group) => group.id).join(", ")}`);
-            if (catalogueRows.length !== MAPPING_GROUPS.reduce((sum, group) => sum + group.rows.length, 0)) failures.push(`${name}: the catalogue has ${catalogueRows.length} rows and the groups hold ${MAPPING_GROUPS.reduce((sum, group) => sum + group.rows.length, 0)}`);
-            for (const group of MAPPING_GROUPS) {
-              const line = read.groups.find((entry) => entry.id === group.id);
-              if (!line) continue;
-              const at = `${name}: the line of ${group.id}`;
-              const ids = group.rows.map(mappingRowId);
-              const movedHere = movedRows.filter((row) => ids.includes(row.id)).length;
-              const waitingHere = waitingRows.filter((row) => ids.includes(row.id)).length;
-              const count = `${sayRoles("onboarding.roles.count", { count: ids.length })}${movedHere ? ` · ${sayRoles("onboarding.roles.movedCount", { count: movedHere })}` : ""}`;
-              if (line.name !== sayRoles(`onboarding.agents.group.${group.id}`)) failures.push(`${at} is named «${line.name}»`);
-              if (line.count !== count) failures.push(`${at} counts «${line.count}», expected «${count}»`);
-              if (line.needs.join("|") !== (waitingHere ? sayRoles("onboarding.roles.needsCount", { count: waitingHere, engine: "Claude" }) : "")) failures.push(`${at} says «${line.needs.join(" | ")}» of the ${waitingHere} rows that wait`);
-              if (line.runtimes.length < 1 || line.runtimes.length > 2) failures.push(`${at} shows ${line.runtimes.length} runtimes`);
-              if (line.toggle !== sayRoles("onboarding.roles.change") || line.expanded !== "false") failures.push(`${at} holds «${line.toggle}» (expanded ${line.expanded})`);
-              if (line.label !== `${sayRoles("onboarding.roles.change")} ${line.name}`) failures.push(`${at}: its button is named «${line.label}»`);
-              if (line.rows.length) failures.push(`${at} is open before a press`);
-              if (line.spill > 0.5) failures.push(`${at}: its runtimes run ${line.spill}px past their room`);
-              if (line.moreAlone) failures.push(`${at}: «${line.more}» stands on a line alone`);
-              /* On a desktop the runtimes stand beside the name and keep one line, "and N more" with them. */
-              if (width >= 1440 && (!line.beside || line.runtimeLines !== 1)) failures.push(`${at}: its runtimes take ${line.runtimeLines} lines${line.beside ? "" : ", under the name"} at ${width} px`);
+            /* The roles the step lists at once, in the mapping's order, and the rest on the More line: together, every row of the catalogue. */
+            if (catalogueRows.length !== mappingOrder.length) failures.push(`${name}: the catalogue has ${catalogueRows.length} rows and the mapping holds ${mappingOrder.length}`);
+            if (read.rows.map((row) => row.id).join("|") !== ROLES_MAIN.join("|") || read.rows.some((row) => row.section !== "main")) failures.push(`${name}: the step lists ${read.rows.map((row) => `${row.id} (${row.section})`).join(", ")} where its roles are ${ROLES_MAIN.join(", ")}`);
+            const movedMore = movedRows.filter((row) => ROLES_MORE.includes(row.id)).length;
+            const waitingMore = waitingRows.filter((row) => ROLES_MORE.includes(row.id)).length;
+            const moreCount = `${sayRoles("onboarding.roles.count", { count: ROLES_MORE.length })}${movedMore ? ` · ${sayRoles("onboarding.roles.movedCount", { count: movedMore })}` : ""}`;
+            if (read.more.name !== sayRoles("onboarding.roles.more") || read.more.expanded !== "false") failures.push(`${name}: the line of the rest reads «${read.more.name}» (expanded ${read.more.expanded})`);
+            if (read.more.count !== moreCount) failures.push(`${name}: the line of the rest counts «${read.more.count}», expected «${moreCount}»`);
+            if (read.more.needs.join("|") !== (waitingMore ? sayRoles("onboarding.roles.needsCount", { count: waitingMore, engine: "Claude" }) : "")) failures.push(`${name}: the line of the rest says «${read.more.needs.join(" | ")}» of the ${waitingMore} rows that wait`);
+            if (width >= 860 && read.more.lines !== 1) failures.push(`${name}: the line of the rest takes ${read.more.lines} lines at ${width} px`);
+            const tableRows = read.layout === "table";
+            if (tableRows ? read.columns.map((column) => column.text.toLowerCase()).join("|") !== ["role", "engine", "model", "effort"].map((column) => sayRoles(`onboarding.agents.col.${column}`).toLowerCase()).join("|") : read.columns.length > 0) failures.push(`${name}: the columns are headed ${read.columns.map((column) => column.text).join(", ") || "by nothing"} in the ${read.layout} layout`);
+            for (const row of read.rows) {
+              const at = `${name}: the row of ${row.id}`;
+              const moved = movedRows.find((other) => other.id === row.id);
+              const said = waitingRows.some((other) => other.id === row.id) ? sayRoles("onboarding.roles.needs", { engine: "Claude" }) : moved ? sayRoles("onboarding.roles.movedFrom", { engine: ENGINE_WORD[moved.engine as keyof typeof ENGINE_WORD] }) : "";
+              if (row.note !== said) failures.push(`${at} says «${row.note}», expected «${said}»`);
+              if (row.reset) failures.push(`${at} offers Reset before any change`);
+              if (row.nameCut) failures.push(`${at}: its name is cut`);
+              if (tableRows) {
+                /* One dense line per role: the name, the engine, the model and the effort, each control under its column's head. */
+                if (row.segments.length !== 3 || row.segments.filter((segment) => segment.endsWith("*")).length !== 1) failures.push(`${at}: its engines read ${row.segments.join(", ")}`);
+                if (row.selected.length !== 2 || row.selected.some((label) => !label)) failures.push(`${at} holds ${row.selected.length} selects`);
+                if (!row.oneLine || row.nameLines !== 1) failures.push(`${at}: its name takes ${row.nameLines} lines${row.oneLine ? "" : " and its controls stand off the name's line"}`);
+                if (row.height > 44) failures.push(`${at} is ${row.height} px high`);
+                if (row.spill > 0.5) failures.push(`${at}: its controls run ${row.spill}px past the row`);
+                if (row.controlLefts.some((left, index) => Math.abs(left - (read.columns[index + 1]?.left ?? NaN)) > 1)) failures.push(`${at}: its controls start at ${row.controlLefts.join(", ")} and the heads at ${read.columns.slice(1).map((column) => column.left).join(", ")}`);
+              } else if (!row.runtime || row.selected.length || row.open) {
+                failures.push(`${at}, closed, shows «${row.runtime}», ${row.selected.length} selects and ${row.open} open`);
+              }
             }
             /* The first paragraph: who is signed in, then what moved, then who still waits. No bare number in parentheses. */
             const who = signedInRoles.length ? sayRoles("onboarding.roles.lead.signedIn", { count: signedInRoles.length, engines: engineList(signedInRoles) }) : sayRoles("onboarding.roles.lead.none");
@@ -49062,18 +49067,18 @@ describe("first-run guide: variant 1 on the real components", () => {
             if (read.leadGap === null || Math.abs(read.leadGap - 8) > 1) failures.push(`${name}: the first paragraph stands ${read.leadGap} px under the heading, where the other steps keep 8 px`);
             if (read.heads.includes("→")) failures.push(`${name}: a line of the step's text starts with «→»`);
             if (read.primary !== sayRoles("onboarding.continue") || read.primaryDisabled) failures.push(`${name}: the footer's button reads «${read.primary}»${read.primaryDisabled ? " and takes no press" : ""}`);
-            /* The heading, the first paragraph and the main button are whole on the first screen at every width, and so are
-               the five lines, except in a window of 640 to 767 px: there the guide keeps its step list beside a 300 px
-               column, which the five lines outgrow, and the list scrolls. On a desktop and at 860 px the sentence under
-               the lines is on the first screen too, so no line of the step is cut by the fold. */
+            /* The heading, the first paragraph and the main button are whole on the first screen at every width, and so is
+               the list with its More line, except in a window of 640 to 767 px: there the guide keeps its step list
+               beside a 300 px column, which the list outgrows, and it scrolls. On a desktop and at 860 px the sentence
+               under the list is on the first screen too, so no line of the step is cut by the fold. */
             const columnOnly = width >= 640 && width < 768;
             for (const selector of first.offFirstScreen) {
-              if (selector === "[data-onboarding-roles-note]" ? width >= 860 : !(columnOnly && selector === "[data-roles-groups]")) failures.push(`${name}: ${selector} is not whole on the first screen`);
+              if (selector === "[data-onboarding-roles-note]" ? width >= 860 : !(columnOnly && selector === "[data-roles-list]")) failures.push(`${name}: ${selector} is not whole on the first screen`);
             }
             const filledNow = (await page.evaluate(FIRST_SCREEN)).filled;
             if (filledNow.join("|") !== sayRoles("onboarding.continue")) failures.push(`${name}: the filled buttons are «${filledNow.join(" | ")}»`);
-            /* A narrow column draws its rows compact, a wide one with their controls. */
-            if ((read.layout === "compact") !== (width < 768)) failures.push(`${name}: the rows are ${read.layout} at ${width} px`);
+            /* A narrow column draws its rows compact, a wide one as the table with their controls. */
+            if (read.layout !== (width < 768 ? "compact" : "table")) failures.push(`${name}: the rows are ${read.layout} at ${width} px`);
           }
           if (spec.token === "telegram-numbered") {
             const contradicted = await page.evaluate((words) => document.body.innerText.includes(words), lang === "uk" ? "Не підключено" : "Not connected");
@@ -49291,101 +49296,103 @@ describe("first-run guide: variant 1 on the real components", () => {
             const owed = spec.token === "accounts-installing" ? 1 : Object.keys(INSTALL_FAILURES[spec.token]!).length;
             if (opened.length !== owed) failures.push(`${name}: ${opened.length} Details opened where ${owed} are owed`);
           }
-          /* Slice 4: "Change" is pressed on each group in turn. One group is open at a time and shows exactly its rows of
-             the catalogue; a wide row holds its three controls, and a group's line names a model as the rows' selects do;
-             in a narrow column a row is its name and runtime and at most one is open, with selects at regular weight. */
+          /* Slice 4: "More" is pressed. Under the roles the step lists stand the variants and the rarely used roles:
+             together exactly the catalogue's rows, each once. A row of the table holds its three controls on its
+             name's line; in a narrow column a row is its name and runtime and at most one is open, with selects at
+             regular weight. A second press puts the rest away again. */
           if (spec.token === "roles-open") {
             const compact = width < 768;
-            const seen: string[] = [];
-            const groups: Array<Record<string, unknown>> = [];
-            for (const group of MAPPING_GROUPS) {
-              const at = `${name}: ${group.id} opened`;
-              const toggle = page.locator(`[data-roles-group-toggle=${group.id}]`);
-              await toggle.scrollIntoViewIfNeeded();
-              await toggle.click({ timeout: 5_000 });
-              await page.waitForSelector(`[data-roles-rows=${group.id}]`, { timeout: 5_000 });
-              let read = await page.evaluate(ROLES_READ);
-              const line = read.groups.find((entry) => entry.id === group.id)!;
-              const others = read.groups.filter((entry) => entry.id !== group.id && entry.rows.length).map((entry) => entry.id);
-              if (others.length) failures.push(`${at}: ${others.join(", ")} stayed open`);
-              if (line.toggle !== sayRoles("onboarding.roles.done") || line.expanded !== "true") failures.push(`${at}: its button reads «${line.toggle}» (expanded ${line.expanded})`);
-              const ids = group.rows.map(mappingRowId);
-              if (line.rows.map((row) => row.id).join("|") !== ids.join("|")) failures.push(`${at}: its rows are ${line.rows.map((row) => row.id).join(", ")} and the group's ${ids.join(", ")}`);
-              seen.push(...line.rows.map((row) => row.id));
-              for (const row of line.rows) {
-                const moved = movedRows.some((other) => other.id === row.id);
-                if (row.engine !== "claude") failures.push(`${at}: ${row.id} is on ${row.engine} with Claude alone signed in`);
-                if (row.note !== (moved ? sayRoles("onboarding.roles.movedFrom", { engine: "Codex" }) : "")) failures.push(`${at}: ${row.id} says «${row.note}» where ${moved ? "it was moved from Codex" : "it stands on its shipped engine"}`);
-                if (row.reset) failures.push(`${at}: ${row.id} offers Reset before any change`);
-                if (row.nameCut) failures.push(`${at}: the name of ${row.id} is cut`);
-                if (compact) {
-                  if (!row.runtime || row.selected.length) failures.push(`${at}: ${row.id}, closed, shows «${row.runtime}» and ${row.selected.length} selects`);
-                } else {
-                  if (row.segments.join("|") !== "claude*|codex|antigravity") failures.push(`${at}: the engines of ${row.id} read ${row.segments.join(", ")}`);
-                  if (row.selected.length !== 2 || row.selected.some((label) => !label)) failures.push(`${at}: ${row.id} holds ${row.selected.length} selects`);
-                }
-              }
-              /* A model has one name on this step: every model a line names is one its rows' selects show. */
-              if (!compact) for (const model of line.models) if (!line.rows.some((row) => row.selected[0] === model)) failures.push(`${at}: the line names «${model}», which no row's select shows`);
-              await page.locator(`[data-roles-group=${group.id}]`).evaluate((node) => node.scrollIntoView({ block: "nearest" }));
-              await page.waitForTimeout(120);
-              await page.screenshot({ path: file(`-pressed-${group.id}`) });
+            const at = `${name}: More opened`;
+            const toggle = page.locator("[data-roles-more-toggle]");
+            await toggle.scrollIntoViewIfNeeded();
+            await toggle.click({ timeout: 5_000 });
+            await page.waitForSelector("[data-roles-rows=more]", { timeout: 5_000 });
+            let read = await page.evaluate(ROLES_READ);
+            if (read.more.expanded !== "true") failures.push(`${at}: its line reads expanded ${read.more.expanded}`);
+            if (read.rows.map((row) => `${row.section}:${row.id}`).join("|") !== [...ROLES_MAIN.map((id) => `main:${id}`), ...ROLES_MORE.map((id) => `more:${id}`)].join("|")) failures.push(`${at}: the rows are ${read.rows.map((row) => `${row.section}:${row.id}`).join(", ")}`);
+            /* The open list against the catalogue's rows: every row of the catalogue, once. */
+            if (read.rows.map((row) => row.id).sort().join("|") !== catalogueRows.map((row) => row.id).sort().join("|")) failures.push(`${name}: the open list shows ${read.rows.length} rows and the catalogue has ${catalogueRows.length}`);
+            for (const row of read.rows) {
+              const moved = movedRows.some((other) => other.id === row.id);
+              if (row.engine !== "claude") failures.push(`${at}: ${row.id} is on ${row.engine} with Claude alone signed in`);
+              if (row.note !== (moved ? sayRoles("onboarding.roles.movedFrom", { engine: "Codex" }) : "")) failures.push(`${at}: ${row.id} says «${row.note}» where ${moved ? "it was moved from Codex" : "it stands on its shipped engine"}`);
+              if (row.reset) failures.push(`${at}: ${row.id} offers Reset before any change`);
+              if (row.nameCut) failures.push(`${at}: the name of ${row.id} is cut`);
               if (compact) {
-                /* One row at a time opens for its controls; the closed line names the model as the open row's select does. */
-                for (const id of ids.slice(0, 2)) {
-                  const rowToggle = page.locator(`[data-roles-row-toggle="${id}"]`);
-                  await rowToggle.scrollIntoViewIfNeeded();
-                  await rowToggle.click({ timeout: 5_000 });
-                  await page.waitForSelector(`[data-roles-row="${id}"] [data-roles-row-fields]`, { timeout: 5_000 });
-                  read = await page.evaluate(ROLES_READ);
-                  const rows = read.groups.find((entry) => entry.id === group.id)!.rows;
-                  const open = rows.filter((row) => row.open);
-                  if (open.length !== 1 || open[0]!.id !== id) failures.push(`${at}: after a tap on ${id}, the open rows are ${open.map((row) => row.id).join(", ") || "none"}`);
-                  const row = rows.find((entry) => entry.id === id)!;
-                  if (row.selected.length !== 2 || !row.runtime.startsWith(`${row.selected[0]} · ${row.selected[1]}`)) failures.push(`${at}: ${id} reads «${row.runtime}» closed and «${row.selected.join(" · ")}» in its selects`);
-                  if (row.weights.some((weight) => Number(weight) > 400)) failures.push(`${at}: the selects of ${id} are set at weight ${row.weights.join(", ")}`);
-                  if (row.segments.join("|") !== "claude*|codex|antigravity") failures.push(`${at}: the engines of ${id} read ${row.segments.join(", ")}`);
-                }
-                await page.locator(`[data-roles-row="${ids[Math.min(1, ids.length - 1)]}"]`).evaluate((node) => node.scrollIntoView({ block: "nearest" }));
-                await page.waitForTimeout(120);
-                await page.screenshot({ path: file(`-pressed-${group.id}-row`) });
+                if (!row.runtime || row.selected.length) failures.push(`${at}: ${row.id}, closed, shows «${row.runtime}» and ${row.selected.length} selects`);
+              } else {
+                if (row.segments.join("|") !== "claude*|codex|antigravity") failures.push(`${at}: the engines of ${row.id} read ${row.segments.join(", ")}`);
+                if (row.selected.length !== 2 || row.selected.some((label) => !label)) failures.push(`${at}: ${row.id} holds ${row.selected.length} selects`);
+                /* A long name may take a second line in its column; the controls stay on its first, in their columns. */
+                if (!row.oneLine) failures.push(`${at}: the controls of ${row.id} stand off its name's line`);
+                if (row.spill > 0.5) failures.push(`${at}: the controls of ${row.id} run ${row.spill}px past the row`);
+                if (row.controlLefts.some((left, index) => Math.abs(left - (read.columns[index + 1]?.left ?? NaN)) > 1)) failures.push(`${at}: the controls of ${row.id} start at ${row.controlLefts.join(", ")} and the heads at ${read.columns.slice(1).map((column) => column.left).join(", ")}`);
               }
-              /* Every row, scrolled until it is whole: nothing cut, covered or shortened, 44 px under a finger, no Latin word a Ukrainian line should not keep. */
-              for (const id of ids) {
-                const selector = `[data-roles-row="${id}"]`;
-                await page.locator(selector).evaluate((node) => node.scrollIntoView({ block: "nearest" }));
-                await page.waitForTimeout(60);
-                const inspected = await page.evaluate(INSPECT, { selector, coarse: phone, lang, latin: LATIN.source });
-                const row = `${at}: ${id}`;
-                if (inspected.cut.length) failures.push(`${row}: cut: ${inspected.cut.join(" | ")}`);
-                if (inspected.covered.length) failures.push(`${row}: covered: ${inspected.covered.join(" | ")}`);
-                if (inspected.ellipsis.length) failures.push(`${row}: ellipsis: ${inspected.ellipsis.join(" | ")}`);
-                if (inspected.small.length) failures.push(`${row}: targets under 44 px: ${inspected.small.join(" | ")}`);
-                if (inspected.latin.length) failures.push(`${row}: Latin words in Ukrainian: ${[...new Set(inspected.latin)].join(", ")}`);
-              }
-              const surface = await page.evaluate(OVERLAPS, "[data-roles-groups]");
-              if (surface.overlaps.length) failures.push(`${at}: text overlaps: ${surface.overlaps.join(" | ")}`);
-              if (surface.sideways > 1) failures.push(`${at}: scrolls sideways by ${surface.sideways}px`);
-              groups.push({ group: group.id, rows: line.rows.map((row) => row.id), models: line.models });
             }
-            reading.opened = groups;
-            /* The open table against the catalogue's rows: every row of the catalogue, once. */
-            if ([...seen].sort().join("|") !== catalogueRows.map((row) => row.id).sort().join("|")) failures.push(`${name}: the opened groups showed ${seen.length} rows and the catalogue has ${catalogueRows.length}`);
+            await page.locator("[data-roles-more-toggle]").evaluate((node) => node.scrollIntoView({ block: "start" }));
+            await page.waitForTimeout(120);
+            await page.screenshot({ path: file("-pressed-more") });
+            if (compact) {
+              /* One row at a time opens for its controls; the closed line names the model as the open row's select does. */
+              const tapped = [ROLES_MAIN[0]!, ROLES_MORE[0]!, ROLES_MORE[1]!];
+              for (const id of tapped) {
+                const rowToggle = page.locator(`[data-roles-row-toggle="${id}"]`);
+                await rowToggle.scrollIntoViewIfNeeded();
+                await rowToggle.click({ timeout: 5_000 });
+                await page.waitForSelector(`[data-roles-row="${id}"] [data-roles-row-fields]`, { timeout: 5_000 });
+                read = await page.evaluate(ROLES_READ);
+                const open = read.rows.filter((row) => row.open);
+                if (open.length !== 1 || open[0]!.id !== id) failures.push(`${at}: after a tap on ${id}, the open rows are ${open.map((row) => row.id).join(", ") || "none"}`);
+                const row = read.rows.find((entry) => entry.id === id)!;
+                if (row.selected.length !== 2 || !row.runtime.startsWith(`${row.selected[0]} · ${row.selected[1]}`)) failures.push(`${at}: ${id} reads «${row.runtime}» closed and «${row.selected.join(" · ")}» in its selects`);
+                if (row.weights.some((weight) => Number(weight) > 400)) failures.push(`${at}: the selects of ${id} are set at weight ${row.weights.join(", ")}`);
+                if (row.segments.join("|") !== "claude*|codex|antigravity") failures.push(`${at}: the engines of ${id} read ${row.segments.join(", ")}`);
+              }
+              await page.locator(`[data-roles-row="${tapped.at(-1)!}"]`).evaluate((node) => node.scrollIntoView({ block: "nearest" }));
+              await page.waitForTimeout(120);
+              await page.screenshot({ path: file("-pressed-more-row") });
+            }
+            /* Every row, scrolled until it is whole: nothing cut, covered or shortened, 44 px under a finger, no Latin word a Ukrainian line should not keep. */
+            for (const id of [...ROLES_MAIN, ...ROLES_MORE]) {
+              const selector = `[data-roles-row="${id}"]`;
+              await page.locator(selector).evaluate((node) => node.scrollIntoView({ block: "nearest" }));
+              await page.waitForTimeout(60);
+              const inspected = await page.evaluate(INSPECT, { selector, coarse: phone, lang, latin: LATIN.source });
+              const row = `${at}: ${id}`;
+              if (inspected.cut.length) failures.push(`${row}: cut: ${inspected.cut.join(" | ")}`);
+              if (inspected.covered.length) failures.push(`${row}: covered: ${inspected.covered.join(" | ")}`);
+              if (inspected.ellipsis.length) failures.push(`${row}: ellipsis: ${inspected.ellipsis.join(" | ")}`);
+              if (inspected.small.length) failures.push(`${row}: targets under 44 px: ${inspected.small.join(" | ")}`);
+              if (inspected.latin.length) failures.push(`${row}: Latin words in Ukrainian: ${[...new Set(inspected.latin)].join(", ")}`);
+            }
+            /* The last rows of the open list, as the frame's bottom holds them. */
+            await page.locator(`[data-roles-row="${ROLES_MORE.at(-1)!}"]`).evaluate((node) => node.scrollIntoView({ block: "nearest" }));
+            await page.waitForTimeout(120);
+            await page.screenshot({ path: file("-pressed-more-end") });
+            const surface = await page.evaluate(OVERLAPS, "[data-roles-list]");
+            if (surface.overlaps.length) failures.push(`${at}: text overlaps: ${surface.overlaps.join(" | ")}`);
+            if (surface.sideways > 1) failures.push(`${at}: scrolls sideways by ${surface.sideways}px`);
+            reading.opened = { rows: read.rows.map((row) => row.id), columns: read.columns };
             /* Nothing above wrote the mapping. */
             const unfolded = await page.evaluate(ROLES_READ);
             const sentence = unfolded.note;
-            if (sentence !== sayRoles("onboarding.roles.noteSaves", { count: movedRows.length })) failures.push(`${name}: after unfolding, the sentence under the lines reads «${sentence}»`);
+            if (sentence !== sayRoles("onboarding.roles.noteSaves", { count: movedRows.length })) failures.push(`${name}: after unfolding, the sentence under the list reads «${sentence}»`);
             if (unfolded.heads.includes("→")) failures.push(`${name}: after unfolding, a line of the step's text starts with «→»`);
+            /* A second press puts the rest away: the roles the step opened with, and nothing else. */
+            await toggle.scrollIntoViewIfNeeded();
+            await toggle.click({ timeout: 5_000 });
+            await page.waitForSelector("[data-roles-rows=more]", { state: "detached", timeout: 5_000 });
+            const folded = await page.evaluate(ROLES_READ);
+            if (folded.more.expanded !== "false" || folded.rows.map((row) => row.id).join("|") !== ROLES_MAIN.join("|")) failures.push(`${name}: folded again, the step lists ${folded.rows.map((row) => row.id).join(", ")} (expanded ${folded.more.expanded})`);
           }
           /* Slice 4: a row is changed by hand. Antigravity has no account here: its segment stays selectable, the row
-             says what it needs with Reset beside it, its group's line and the first paragraph say so too, and Reset
-             gives the row back to the accounts. A changed effort reads "changed". */
+             says what it needs with Reset beside it, the first paragraph says so too, and Reset gives the row back to
+             the accounts. A changed effort reads "changed". The Builder's row is one of the roles on screen: nothing
+             is unfolded to reach it, and the More line counts only the rows it holds. */
           if (spec.token === "roles-changed") {
             const compact = width < 768;
             const builderName = sayRoles("onboarding.agents.role.builder");
-            const rowNow = async () => (await page.evaluate(ROLES_READ)).groups.find((entry) => entry.id === "build")!.rows.find((row) => row.id === "builder")!;
-            await page.locator("[data-roles-group-toggle=build]").click({ timeout: 5_000 });
-            await page.waitForSelector("[data-roles-rows=build]", { timeout: 5_000 });
+            const rowNow = async () => (await page.evaluate(ROLES_READ)).rows.find((row) => row.id === "builder")!;
             if (compact) await page.locator('[data-roles-row-toggle="builder"]').click({ timeout: 5_000 });
             const segment = page.locator('[data-roles-row="builder"] [data-engine-segment=antigravity]');
             const segmentName = await segment.getAttribute("aria-label");
@@ -49396,8 +49403,8 @@ describe("first-run guide: variant 1 on the real components", () => {
             let row = await rowNow();
             const needs = sayRoles("onboarding.roles.needs", { engine: "Antigravity" });
             if (row.note !== needs || row.noteKind !== "needs" || row.reset !== 1) failures.push(`${name}: Builder on Antigravity says «${row.note}» with ${row.reset} Reset`);
-            const buildLine = read.groups.find((entry) => entry.id === "build")!;
-            if (buildLine.needs.join("|") !== sayRoles("onboarding.roles.needsCount", { count: 1, engine: "Antigravity" })) failures.push(`${name}: the Build line says «${buildLine.needs.join(" | ")}»`);
+            if (read.more.needs.length) failures.push(`${name}: the line of the rest says «${read.more.needs.join(" | ")}» of a row it does not hold`);
+            if (!compact && (!row.oneLine || row.spill > 0.5)) failures.push(`${name}: Builder on Antigravity: its controls ${row.oneLine ? `run ${row.spill}px past the row` : "stand off its name's line"}`);
             if (!read.lead.endsWith(sayRoles("onboarding.roles.lead.needs", { engine: "Antigravity", roles: builderName }))) failures.push(`${name}: the lead reads «${read.lead}»`);
             if (read.note !== sayRoles("onboarding.roles.noteSaves", { count: movedRows.length })) failures.push(`${name}: the sentence under the lines reads «${read.note}»`);
             await page.locator('[data-roles-row="builder"]').evaluate((node) => node.scrollIntoView({ block: "nearest" }));
@@ -49429,12 +49436,13 @@ describe("first-run guide: variant 1 on the real components", () => {
             await page.waitForSelector('[data-onboarding-current="project"]', { timeout: 10_000 });
             await page.screenshot({ path: file("-pressed-continue") });
             await page.locator(phone ? '[data-onboarding-dialog] header button[aria-label]' : "[data-onboarding-back]").first().click({ timeout: 5_000 });
-            await page.waitForFunction(() => document.querySelectorAll("[data-roles-group]").length > 0 && (document.querySelector("[data-onboarding-primary]") as HTMLButtonElement | null)?.disabled === false, null, { timeout: 10_000 });
+            await page.waitForFunction(() => document.querySelectorAll("[data-roles-row]").length > 0 && (document.querySelector("[data-onboarding-primary]") as HTMLButtonElement | null)?.disabled === false, null, { timeout: 10_000 });
             const back = await page.evaluate(ROLES_READ);
             if (back.note !== sayRoles("onboarding.roles.noteLater")) failures.push(`${name}: back on Roles after the write, the sentence reads «${back.note}»`);
             /* The step says of the written rows what it said before the write: the same first paragraph and the same counts. */
             const opened = (slice4 as { roles: Awaited<ReturnType<typeof ROLES_READ>> }).roles;
-            if (back.lead !== opened.lead || back.groups.map((group) => group.count).join("|") !== opened.groups.map((group) => group.count).join("|")) failures.push(`${name}: back on Roles after the write, the step reads «${back.lead}» with ${back.groups.map((group) => group.count).join(" | ")}`);
+            const said = (roles: typeof back) => [roles.more.count, ...roles.rows.map((row) => `${row.id}: ${row.note}`)].join(" | ");
+            if (back.lead !== opened.lead || said(back) !== said(opened)) failures.push(`${name}: back on Roles after the write, the step reads «${back.lead}» with ${said(back)}`);
             await page.screenshot({ path: file("-pressed-back") });
             await page.evaluate(() => window.dispatchEvent(new CustomEvent("llv:open-onboarding", { detail: { mode: "mapping", step: null } })));
             await page.waitForSelector("[data-mapping-receipt]", { timeout: 30_000 });

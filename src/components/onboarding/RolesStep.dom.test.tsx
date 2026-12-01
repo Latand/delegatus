@@ -22,8 +22,8 @@ import type { RolesSession } from "./RolesStep";
  * the table that opens later from the menu both talk to the real `/api/roles`
  * handlers over a private state directory, so what Continue writes and what
  * Undo restores are read back from the store itself. jsdom measures no layout:
- * one line per group on a desktop and the 44 px targets of a phone are
- * asserted in the guide block of `src/components/kanban/kanbanBoard.browser.test.tsx`.
+ * a role's name and controls on one line on a desktop and the 44 px targets of
+ * a phone are asserted in the guide block of `src/components/kanban/kanbanBoard.browser.test.tsx`.
  */
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-roles-step-"));
@@ -44,6 +44,9 @@ const { EMPTY_ROLES_SESSION, RolesStep, rolesLead, rolesView } = await import(".
 
 type Catalog = { revision: string; roles: MappingCatalogItem[] };
 const ALL_ROWS: RowKey[] = MAPPING_GROUPS.flatMap((group) => [...group.rows]);
+/* The rows the step lists at once, and the ones it keeps under "More": a role's variants and the rarely used roles. */
+const MAIN = ["builder", "reviewer", "verifier", "architect", "visual-critic", "orchestrator"];
+const MORE = ALL_ROWS.map((row) => row.variant ? `${row.roleId}:${row.variant}` : row.roleId).filter((id) => !MAIN.includes(id));
 const t = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate("en", key, params);
 
 /** The real handlers, called as the page calls them. */
@@ -128,7 +131,8 @@ async function mountTable(statuses: Record<RoleEngine, EngineStatus>) {
 
 const click = async (node: Element | null) => { await act(async () => { (node as HTMLElement).click(); await settle(); }); };
 const text = (node: Element | null) => (node?.textContent ?? "").replaceAll(" ", " ");
-const openGroup = (host: HTMLElement, group: string) => click(host.querySelector(`[data-roles-group-toggle=${group}]`));
+const openMore = (host: HTMLElement) => click(host.querySelector("[data-roles-more-toggle]"));
+const shownRows = (host: HTMLElement) => Array.from(host.querySelectorAll("[data-roles-row]")).map((row) => row.getAttribute("data-roles-row"));
 const rowOf = (host: HTMLElement, id: string) => host.querySelector<HTMLElement>(`[data-roles-row='${id}']`)!;
 /** The rows a request body names, as row ids. */
 const rowsOf = (body: unknown) => Object.entries((body as { overrides: Record<string, { config?: unknown; variants?: Record<string, unknown> }> }).overrides)
@@ -215,43 +219,46 @@ test("a row the install changed stays while its engine is signed in, goes back t
 
 /* ------- the step ------- */
 
-test("Claude only: five lines counted against the mapping's groups, the lead says what moved, and reading, unfolding and changing write nothing", async () => {
+test("Claude only: one row per role with its three controls, the rest under More, the lead says what moved, and reading, unfolding and changing write nothing", async () => {
   const { roles } = await serverCatalog();
   const moved = accountsMove(roles, accounts(true, false, false));
+  const movedIds = moved.rows.map(rowId);
   const { host, api } = await mountStep(accounts(true, false, false));
-  const lines = Array.from(host.querySelectorAll("[data-roles-group]"));
-  expect(lines.map((line) => line.getAttribute("data-roles-group"))).toEqual(MAPPING_GROUPS.map((group) => group.id));
-  expect(lines).toHaveLength(5);
+  expect(host.querySelector("[data-onboarding-roles]")?.getAttribute("data-roles-layout")).toBe("table");
   expect(text(host.querySelector("[data-onboarding-roles-lead]"))).toBe(`Only Claude is signed in. ${moved.count} roles that would run on another engine start on Claude.`);
-  /* Each line counts its group's rows and the ones the accounts moved, and names every runtime as its select does. */
-  for (const group of MAPPING_GROUPS) {
-    const line = host.querySelector(`[data-roles-group=${group.id}]`)!;
-    const movedHere = group.rows.filter((row) => moved.rows.some((other) => rowId(other) === rowId(row))).length;
-    expect(text(line.querySelector("[data-roles-group-count]"))).toBe(`${group.rows.length} ${group.rows.length === 1 ? "role" : "roles"}${movedHere ? ` · ${movedHere} moved` : ""}`);
-    expect(line.querySelectorAll("[data-roles-runtime]").length).toBeLessThanOrEqual(2);
-    expect(line.querySelector("[data-roles-rows]")).toBeNull();
-    for (const model of Array.from(line.querySelectorAll("[data-roles-runtime-model]"))) expect(["Opus 5.5", "Claude Sonnet 5.5"]).toContain(model.textContent!);
+  /* The six roles a person meets first, each on one row: its name, the engine segments, the model and the effort, as the accounts fitted them. */
+  expect(shownRows(host)).toEqual(MAIN);
+  expect(MAIN.length + MORE.length).toBe(ALL_ROWS.length);
+  expect(Array.from(host.querySelectorAll("[data-roles-head] > span")).map((cell) => cell.textContent)).toEqual(["Role", "Engine", "Model", "Effort"]);
+  for (const row of Array.from(host.querySelectorAll("[data-roles-row]"))) {
+    const id = row.getAttribute("data-roles-row")!;
+    expect(row.querySelector("[data-roles-row-name]")?.textContent).toBeTruthy();
+    expect(Array.from(row.querySelectorAll("[data-engine-segment]")).map((node) => node.getAttribute("data-engine-segment"))).toEqual(["claude", "codex", "antigravity"]);
+    expect(row.querySelectorAll("select")).toHaveLength(2);
+    expect(row.getAttribute("data-roles-row-engine")).toBe("claude");
+    expect(text(row.querySelector("[data-roles-row-note]"))).toBe(movedIds.includes(id) ? "moved from Codex" : "");
+    expect(row.querySelector("[data-roles-reset]")).toBeNull();
   }
-  expect(host.querySelectorAll("[data-roles-row]")).toHaveLength(0);
+  /* One line for the rest: how many, and how many of them the accounts moved. */
+  const toggle = host.querySelector("[data-roles-more-toggle]")!;
+  const movedMore = MORE.filter((id) => movedIds.includes(id)).length;
+  expect(movedMore).toBeGreaterThan(0);
+  expect(text(toggle.querySelector("[data-roles-more-name]"))).toBe("More");
+  expect(text(toggle.querySelector("[data-roles-more-count]"))).toBe(`${MORE.length} roles · ${movedMore} moved`);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(host.querySelector("[data-roles-rows=more]")).toBeNull();
   expect(text(host.querySelector("[data-onboarding-roles-note]"))).toBe(`Continue saves ${moved.count} roles as shown. To change them later or undo this: Settings → Roles and workers.`);
   expect(api.action.current).not.toBeNull();
 
-  /* "Change" unfolds that group's rows, one group at a time, with the three controls of the mapping's table. */
-  await openGroup(host, "review");
-  const toggle = host.querySelector("[data-roles-group-toggle=review]")!;
-  expect(toggle.textContent).toBe("Done");
+  /* "More" unfolds the variants and the rarely used roles under the six, with the same controls, and folds them again. */
+  await openMore(host);
   expect(toggle.getAttribute("aria-expanded")).toBe("true");
-  const review = MAPPING_GROUPS.find((group) => group.id === "review")!;
-  expect(Array.from(host.querySelectorAll("[data-roles-row]")).map((row) => row.getAttribute("data-roles-row"))).toEqual(review.rows.map(rowId));
-  for (const row of Array.from(host.querySelectorAll("[data-roles-row]"))) {
-    expect(Array.from(row.querySelectorAll("[data-engine-segment]")).map((node) => node.getAttribute("data-engine-segment"))).toEqual(["claude", "codex", "antigravity"]);
-    expect(row.querySelectorAll("select")).toHaveLength(2);
-    expect(text(row.querySelector("[data-roles-row-note]"))).toBe("moved from Codex");
-    expect(row.querySelector("[data-roles-reset]")).toBeNull();
+  expect(toggle.getAttribute("aria-controls")).toBe(host.querySelector("[data-roles-rows=more]")!.id);
+  expect(shownRows(host)).toEqual([...MAIN, ...MORE]);
+  for (const id of MORE) {
+    expect(rowOf(host, id).querySelectorAll("select")).toHaveLength(2);
+    expect(text(rowOf(host, id).querySelector("[data-roles-row-note]"))).toBe(movedIds.includes(id) ? "moved from Codex" : "");
   }
-  await openGroup(host, "build");
-  expect(host.querySelector("[data-roles-rows=review]")).toBeNull();
-  expect(host.querySelectorAll("[data-roles-row]")).toHaveLength(MAPPING_GROUPS.find((group) => group.id === "build")!.rows.length);
 
   /* A change by hand reads "changed" with Reset, and Reset gives the row back to what the accounts gave it. */
   const effort = rowOf(host, "builder").querySelectorAll("select")[1] as HTMLSelectElement;
@@ -260,6 +267,14 @@ test("Claude only: five lines counted against the mapping's groups, the lead say
   await click(host.querySelector("[data-roles-reset=builder]"));
   expect(text(rowOf(host, "builder").querySelector("[data-roles-row-note]"))).toBe("moved from Codex");
   expect((rowOf(host, "builder").querySelectorAll("select")[1] as HTMLSelectElement).value).toBe("high");
+
+  /* A folded row that waits for an engine is counted on the More line, so it is said with the rows put away. */
+  expect(toggle.querySelector("[data-roles-more-needs]")).toBeNull();
+  await click(rowOf(host, "builder:docs").querySelector("[data-engine-segment=codex]"));
+  await openMore(host);
+  expect(shownRows(host)).toEqual(MAIN);
+  expect(text(toggle.querySelector("[data-roles-more-needs=codex]"))).toBe("1 needs Codex");
+  expect(text(toggle.querySelector("[data-roles-more-count]"))).toBe(`${MORE.length} roles · ${movedMore - (movedIds.includes("builder:docs") ? 1 : 0)} moved`);
 
   expect(puts()).toEqual([]);
   expect(await storedRows()).toEqual(Object.fromEntries(ALL_ROWS.map((row) => [rowId(row), shippedOf(roles, row)])));
@@ -356,7 +371,6 @@ test("a capped row sent back to its shipped engine keeps its memory cap on Conti
   expect(moved.changes.find((change) => change.row.roleId === "architect")!.config).toEqual({ ...shipped, agentMemoryMaxBytes: cap });
 
   const { host, press } = await mountStep(accounts(true, false, false));
-  await openGroup(host, "design");
   expect(text(rowOf(host, "architect").querySelector("[data-roles-row-note]"))).toBe("moved from Codex");
   expect(await press()).toBe(true);
   expect(puts()).toHaveLength(1);
@@ -374,7 +388,6 @@ test("a row pointed at an engine with no account says what it needs, is written 
   const { roles } = await serverCatalog();
   const moved = accountsMove(roles, accounts(true, false, false));
   const { host, render, press, session } = await mountStep(accounts(true, false, false));
-  await openGroup(host, "build");
   /* Antigravity has no account: its segment stays selectable and says so by its label. */
   const agy = rowOf(host, "builder").querySelector<HTMLButtonElement>("[data-engine-segment=antigravity]")!;
   expect(agy.disabled).toBe(false);
@@ -383,7 +396,8 @@ test("a row pointed at an engine with no account says what it needs, is written 
   expect(rowOf(host, "builder").getAttribute("data-roles-row-engine")).toBe("antigravity");
   expect(text(rowOf(host, "builder").querySelector("[data-roles-row-note]"))).toBe("needs Antigravity");
   expect(host.querySelector("[data-roles-reset=builder]")).not.toBeNull();
-  expect(text(host.querySelector("[data-roles-group=build] [data-roles-group-needs]"))).toBe("1 needs Antigravity");
+  /* The row is one of the six on screen: it says so itself, and the More line counts only the rows it holds. */
+  expect(host.querySelector("[data-roles-more-needs]")).toBeNull();
   expect(text(host.querySelector("[data-onboarding-roles-lead]"))).toBe(`Only Claude is signed in. ${moved.count - 1} roles that would run on another engine start on Claude. Still needs Antigravity: Builder.`);
 
   expect(await press()).toBe(true);
@@ -394,7 +408,7 @@ test("a row pointed at an engine with no account says what it needs, is written 
   /* Back to Accounts and on to Roles again: the step is mounted anew and finds the person's pick where they left it. */
   await render({ shown: false });
   await render({ shown: true });
-  await openGroup(host, "build");
+  await openMore(host);
   expect(rowOf(host, "builder").getAttribute("data-roles-row-engine")).toBe("antigravity");
   expect(text(rowOf(host, "builder").querySelector("[data-roles-row-note]"))).toBe("needs Antigravity");
   /* The rows the accounts moved still read as moved, now that they are written. */
@@ -470,7 +484,7 @@ test("a second press while a write is out joins that write: one request", async 
 
 test("a row changed while a write is out keeps its change: the answer to the write does not put the older picks back", async () => {
   const { host, api, session } = await mountStep(accounts(true, false, false));
-  await openGroup(host, "build");
+  await openMore(host);
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   interceptPut = async (body) => { await held; return serverPut(body); };
@@ -512,21 +526,19 @@ test("nothing signed in: the shipped mapping with one sentence, no row said to m
   const { host, press } = await mountStep(accounts(false, false, false));
   expect(host.querySelector("[data-onboarding-roles]")?.getAttribute("data-onboarding-roles")).toBe("nothing");
   expect(text(host.querySelector("[data-onboarding-roles-lead]"))).toBe("No agent account is signed in yet. These are the usual engines; sign in to an account to start.");
-  expect(host.querySelector("[data-roles-group-needs]")).toBeNull();
-  for (const group of MAPPING_GROUPS) expect(text(host.querySelector(`[data-roles-group=${group.id}] [data-roles-group-count]`))).not.toContain("moved");
-  await openGroup(host, "design");
+  expect(host.querySelector("[data-roles-more-needs]")).toBeNull();
+  expect(text(host.querySelector("[data-roles-more-count]"))).toBe(`${MORE.length} roles`);
+  await openMore(host);
+  expect(shownRows(host)).toEqual([...MAIN, ...MORE]);
   expect(host.querySelector("[data-roles-row-note]")).toBeNull();
   expect(rowOf(host, "architect").getAttribute("data-roles-row-engine")).toBe(shippedOf(roles, { roleId: "architect" })!.engine);
   expect(await press()).toBe(true);
   expect(puts()).toEqual([]);
 });
 
-test("Codex only and Antigravity only: the rows that cannot move say what they need, on their group's line, in the lead and on the row", async () => {
+test("Codex only and Antigravity only: the rows that cannot move say what they need, in the lead and on the row", async () => {
   const codex = await mountStep(accounts(false, true, false));
   expect(text(codex.host.querySelector("[data-onboarding-roles-lead]"))).toEndWith("start on Codex. Still needs Claude: Visual critic.");
-  expect(text(codex.host.querySelector("[data-roles-group=design] [data-roles-group-needs=claude]"))).toBe("1 needs Claude");
-  expect(codex.host.querySelector("[data-roles-group=coordinate] [data-roles-group-needs]")).toBeNull();
-  await openGroup(codex.host, "design");
   expect(text(rowOf(codex.host, "visual-critic").querySelector("[data-roles-row-note]"))).toBe("needs Claude");
   expect(rowOf(codex.host, "visual-critic").querySelector("[data-roles-reset]")).toBeNull();
   expect(text(rowOf(codex.host, "architect").querySelector("[data-roles-row-note]"))).toBe("moved from Claude");
@@ -535,7 +547,9 @@ test("Codex only and Antigravity only: the rows that cannot move say what they n
 
   const agy = await mountStep(accounts(false, false, true));
   expect(text(agy.host.querySelector("[data-onboarding-roles-lead]"))).toEndWith("start on Antigravity. Still needs Claude: Visual critic, Orchestrator.");
-  expect(text(agy.host.querySelector("[data-roles-group=coordinate] [data-roles-group-needs=claude]"))).toBe("1 needs Claude");
+  expect(text(rowOf(agy.host, "orchestrator").querySelector("[data-roles-row-note]"))).toBe("needs Claude");
+  expect(text(rowOf(agy.host, "visual-critic").querySelector("[data-roles-row-note]"))).toBe("needs Claude");
+  expect(agy.host.querySelector("[data-roles-more-needs]")).toBeNull();
   expect(await agy.press()).toBe(true);
   const stored = await storedRows();
   expect(stored["visual-critic"]!.engine).toBe("claude");
@@ -546,9 +560,12 @@ test("Codex only and Antigravity only: the rows that cannot move say what they n
 test("on a phone a row is its name and runtime, one row at a time opens for its controls, and an open row's selects carry regular weight", async () => {
   const { host } = await mountStep(accounts(true, true, false), { phone: true });
   expect(host.querySelector("[data-onboarding-roles]")?.getAttribute("data-roles-layout")).toBe("compact");
-  await openGroup(host, "build");
+  /* No column heads over rows that hold no columns. */
+  expect(host.querySelector("[data-roles-head]")).toBeNull();
+  expect(shownRows(host)).toEqual(MAIN);
+  await openMore(host);
   const rows = Array.from(host.querySelectorAll("[data-roles-row]"));
-  expect(rows).toHaveLength(MAPPING_GROUPS.find((group) => group.id === "build")!.rows.length);
+  expect(rows).toHaveLength(ALL_ROWS.length);
   for (const row of rows) {
     expect(row.querySelector("[data-roles-row-name]")?.textContent).toBeTruthy();
     expect(row.querySelectorAll("[data-roles-runtime]")).toHaveLength(1);
@@ -588,7 +605,7 @@ test("a mapping that cannot be read says so with Retry, writes nothing, and Retr
   expect(api.ready.at(-1)).toBe(true);
   fail = false;
   await click(host.querySelector("[data-onboarding-roles] button"));
-  expect(host.querySelectorAll("[data-roles-group]")).toHaveLength(5);
+  expect(shownRows(host)).toEqual(MAIN);
   expect(api.action.current).not.toBeNull();
 });
 

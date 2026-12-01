@@ -1353,13 +1353,13 @@ browserTest("external relay: settings and the setup guide's step at 390 and desk
  * The page's `/api/roles` is this driver's server running the real route over
  * a private state directory, so the step fits a real catalogue and Continue
  * writes a real mapping. The fixture's accounts are Claude signed in and Codex
- * with none: the Codex rows move to Claude. Each frame checks the five lines
- * on the first screen, one row open at a time with 44 px controls, the write
- * on Continue as the store holds it, and the receipt with Undo in the table
- * the menu opens. 390 and 430 px, en and uk, light and dark. Frames and
+ * with none: the Codex rows move to Claude. Each frame checks the step's six
+ * roles and its More line on the first screen, the rest under More, one row
+ * open at a time with 44 px controls, the write on Continue as the store
+ * holds it, and the receipt with Undo in the table the menu opens. 390 and 430 px, en and uk, light and dark. Frames and
  * readings to `$LLV_EVIDENCE_DIR/onboarding-roles-phone`.
  */
-browserTest("onboarding v2 roles step on a phone: five lines on the first screen, one row open at a time, Continue writes the moved rows and the table's Undo gives them back", async () => {
+browserTest("onboarding v2 roles step on a phone: one row per role and the More line on the first screen, one row open at a time, Continue writes the moved rows and the table's Undo gives them back", async () => {
   const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "onboarding-roles-phone");
   fs.rmSync(out, { recursive: true, force: true });
   fs.mkdirSync(out, { recursive: true });
@@ -1402,7 +1402,7 @@ browserTest("onboarding v2 roles step on a phone: five lines on the first screen
         if (before.some((row) => row.engine !== row.shipped)) failures.push(`${label}: the store does not start on the shipped mapping`);
         await page.goto(`${base}/?roles=1`);
         await page.evaluate(() => window.dispatchEvent(new CustomEvent("llv:open-onboarding", { detail: { mode: "guide", step: "agents" } })));
-        await page.waitForFunction(() => document.querySelectorAll("[data-roles-group]").length > 0 && (document.querySelector("[data-onboarding-primary]") as HTMLButtonElement | null)?.disabled === false, null, { timeout: 60_000 });
+        await page.waitForFunction(() => document.querySelectorAll("[data-roles-row]").length > 0 && (document.querySelector("[data-onboarding-primary]") as HTMLButtonElement | null)?.disabled === false, null, { timeout: 60_000 });
         const read = () => page.evaluate(() => {
           const flat = (node: Element | null) => (node instanceof HTMLElement ? node.innerText : "").replaceAll("\u00a0", " ").replace(/\s+/g, " ").trim();
           const body = document.querySelector("[data-onboarding-body]")!.getBoundingClientRect();
@@ -1434,12 +1434,10 @@ browserTest("onboarding v2 roles step on a phone: five lines on the first screen
               return heading && lead ? Math.round((lead.top - heading.bottom) * 10) / 10 : null;
             })(),
             layout: document.querySelector("[data-onboarding-roles]")?.getAttribute("data-roles-layout") ?? null,
-            groups: [...document.querySelectorAll("[data-roles-group]")].map((line) => ({
-              id: line.getAttribute("data-roles-group") ?? "", count: flat(line.querySelector("[data-roles-group-count]")),
-              runtimes: [...line.querySelectorAll("[data-roles-group-runtimes] [data-roles-runtime]")].map((node) => flat(node)),
-              rows: [...line.querySelectorAll("[data-roles-row]")].map((row) => ({ id: row.getAttribute("data-roles-row") ?? "", open: row.querySelectorAll("[data-roles-row-fields]").length, runtime: flat(row.querySelector("[data-roles-runtime]")), note: flat(row.querySelector("[data-roles-row-note]")) })),
-            })),
-            firstScreen: { heading: whole("[data-onboarding-body] h2"), lead: whole("[data-onboarding-roles-lead]"), lines: whole("[data-roles-groups]") },
+            /* Every row on screen, with the list that holds it: the roles the step opens with, or the ones under More. */
+            rows: [...document.querySelectorAll("[data-roles-row]")].map((row) => ({ id: row.getAttribute("data-roles-row") ?? "", section: row.closest("[data-roles-rows]")?.getAttribute("data-roles-rows") ?? "", open: row.querySelectorAll("[data-roles-row-fields]").length, selects: row.querySelectorAll("select").length, runtime: flat(row.querySelector("[data-roles-runtime]")), note: flat(row.querySelector("[data-roles-row-note]")) })),
+            more: { name: flat(document.querySelector("[data-roles-more-name]")), count: flat(document.querySelector("[data-roles-more-count]")), expanded: document.querySelector("[data-roles-more-toggle]")?.getAttribute("aria-expanded") ?? null, heads: document.querySelectorAll("[data-roles-head]").length },
+            firstScreen: { heading: whole("[data-onboarding-body] h2"), lead: whole("[data-onboarding-roles-lead]"), lines: whole("[data-roles-list]") },
             shortControls: controls.filter((control) => Math.min(control.getBoundingClientRect().width, control.getBoundingClientRect().height) < 43.5).map((control) => `${(control.textContent || control.getAttribute("aria-label") || "").trim().slice(0, 30)} ${Math.round(control.getBoundingClientRect().width)}×${Math.round(control.getBoundingClientRect().height)}`),
             selectWeights: [...document.querySelectorAll("[data-roles-row-fields] select")].map((select) => getComputedStyle(select).fontWeight),
             selectSizes: [...document.querySelectorAll("[data-roles-row-fields] select")].map((select) => getComputedStyle(select).fontSize),
@@ -1453,36 +1451,44 @@ browserTest("onboarding v2 roles step on a phone: five lines on the first screen
         if (opened.heading !== say("onboarding.agents.heading")) failures.push(`${label}: the heading reads «${opened.heading}»`);
         const leadOwed = `${say("onboarding.roles.lead.signedIn", { count: 1, engines: "Claude" })} ${say("onboarding.roles.lead.moved", { count: moving.length, engines: "Claude" })}`;
         if (opened.lead !== leadOwed) failures.push(`${label}: the lead reads «${opened.lead}», expected «${leadOwed}»`);
-        if (opened.note !== say("onboarding.roles.noteSaves", { count: moving.length })) failures.push(`${label}: the sentence under the lines reads «${opened.note}»`);
+        if (opened.note !== say("onboarding.roles.noteSaves", { count: moving.length })) failures.push(`${label}: the sentence under the list reads «${opened.note}»`);
         if (opened.leadGap === null || Math.abs(opened.leadGap - 8) > 1) failures.push(`${label}: the first paragraph stands ${opened.leadGap} px under the heading, where the other steps keep 8 px`);
-        if (opened.groups.map((group) => group.id).join("|") !== MAPPING_GROUPS.map((group) => group.id).join("|")) failures.push(`${label}: the lines are ${opened.groups.map((group) => group.id).join(", ")}`);
-        if (opened.groups.some((group) => group.rows.length || group.runtimes.length < 1 || group.runtimes.length > 2)) failures.push(`${label}: a line is open, or shows no runtime or more than two`);
+        /* One row per role, each with its runtime and none open; the rest counted on the More line, with what the accounts moved. */
+        const mapping = MAPPING_GROUPS.flatMap((group) => group.rows.map(rowId));
+        const main = MAPPING_GROUPS.filter((group) => group.id !== "rare").flatMap((group) => group.rows.filter((row) => !row.variant).map(rowId));
+        const rest = mapping.filter((id) => !main.includes(id));
+        const movedRest = rest.filter((id) => moving.includes(id)).length;
+        if (opened.rows.map((row) => `${row.section}:${row.id}`).join("|") !== main.map((id) => `main:${id}`).join("|")) failures.push(`${label}: the step lists ${opened.rows.map((row) => `${row.section}:${row.id}`).join(", ")}`);
+        if (opened.rows.some((row) => row.open || row.selects || !row.runtime)) failures.push(`${label}: a row is open, or shows no runtime`);
+        for (const row of opened.rows) if (row.note !== (moving.includes(row.id) ? say("onboarding.roles.movedFrom", { engine: "Codex" }) : "")) failures.push(`${label}: ${row.id} says «${row.note}»`);
+        if (opened.more.name !== say("onboarding.roles.more") || opened.more.expanded !== "false" || opened.more.heads) failures.push(`${label}: the line of the rest reads «${opened.more.name}» (expanded ${opened.more.expanded}, ${opened.more.heads} column heads)`);
+        if (opened.more.count !== `${say("onboarding.roles.count", { count: rest.length })}${movedRest ? ` · ${say("onboarding.roles.movedCount", { count: movedRest })}` : ""}`) failures.push(`${label}: the line of the rest counts «${opened.more.count}»`);
         if (!opened.firstScreen.heading || !opened.firstScreen.lead || !opened.firstScreen.lines) failures.push(`${label}: not whole on the first screen: ${JSON.stringify(opened.firstScreen)}`);
         if (opened.layout !== "compact") failures.push(`${label}: the rows are ${opened.layout} on a phone`);
         if (opened.filled.join("|") !== say("onboarding.continue")) failures.push(`${label}: the filled buttons are «${opened.filled.join(" | ")}»`);
         if (opened.shortControls.length) failures.push(`${label}: controls under 44 px: ${opened.shortControls.join(" | ")}`);
         if (opened.sideways > 1) failures.push(`${label}: the step scrolls sideways by ${opened.sideways}px`);
 
-        /* Build unfolds to its seven rows; a tap opens one for its controls and the next tap closes it for another. */
-        const build = MAPPING_GROUPS.find((group) => group.id === "build")!.rows.map(rowId);
-        await page.locator("[data-roles-group-toggle=build]").tap();
-        await page.locator("[data-roles-rows=build]").waitFor();
+        /* More unfolds the rest under the six: every row of the mapping, once. A tap opens one row for its controls and the next tap closes it for another. */
+        await page.locator("[data-roles-more-toggle]").tap();
+        await page.locator("[data-roles-rows=more]").waitFor();
         const openRows: string[] = [];
-        for (const id of build.slice(0, 2)) {
+        const tapped = [main[0]!, rest[0]!, rest[1]!];
+        for (const id of tapped) {
           await page.locator(`[data-roles-row-toggle="${id}"]`).tap();
           await page.locator(`[data-roles-row="${id}"] [data-roles-row-fields]`).waitFor();
           const now = await read();
-          const rows = now.groups.find((group) => group.id === "build")!.rows;
+          const rows = now.rows;
           openRows.push(rows.filter((row) => row.open).map((row) => row.id).join(","));
-          if (rows.map((row) => row.id).join("|") !== build.join("|")) failures.push(`${label}: Build shows ${rows.map((row) => row.id).join(", ")}`);
+          if (now.more.expanded !== "true" || rows.map((row) => `${row.section}:${row.id}`).join("|") !== [...main.map((entry) => `main:${entry}`), ...rest.map((entry) => `more:${entry}`)].join("|")) failures.push(`${label}: with More open the step lists ${rows.map((row) => `${row.section}:${row.id}`).join(", ")} (expanded ${now.more.expanded})`);
           if (rows.filter((row) => row.open).length !== 1 || !rows.find((row) => row.id === id)!.open) failures.push(`${label}: after a tap on ${id}, the open rows are ${rows.filter((row) => row.open).map((row) => row.id).join(", ") || "none"}`);
           if (now.shortControls.length) failures.push(`${label}: with ${id} open, controls under 44 px: ${now.shortControls.join(" | ")}`);
           if (now.selectWeights.some((weight) => Number(weight) > 400) || now.selectSizes.some((size) => size !== "16px")) failures.push(`${label}: the selects of ${id} are set at ${now.selectSizes.join(", ")} weight ${now.selectWeights.join(", ")}`);
           if (now.sideways > 1) failures.push(`${label}: with ${id} open the step scrolls sideways by ${now.sideways}px`);
           for (const row of rows) if (row.note !== (moving.includes(row.id) ? say("onboarding.roles.movedFrom", { engine: "Codex" }) : "")) failures.push(`${label}: ${row.id} says «${row.note}»`);
         }
-        await page.locator(`[data-roles-row="${build[1]}"]`).evaluate((node) => node.scrollIntoView({ block: "nearest" }));
-        await page.screenshot({ path: path.join(out, `${label}-build-row-open.png`) });
+        await page.locator(`[data-roles-row="${tapped.at(-1)!}"]`).evaluate((node) => node.scrollIntoView({ block: "nearest" }));
+        await page.screenshot({ path: path.join(out, `${label}-more-row-open.png`) });
         if ((await stored()).some((row) => row.engine !== row.shipped)) failures.push(`${label}: reading and unfolding the step wrote the mapping`);
 
         /* Continue writes the moved rows; the sheet moves on to Project and the store holds every one of them on Claude. */

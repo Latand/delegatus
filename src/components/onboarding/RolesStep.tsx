@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, ChevronDown, ChevronUp } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 
 import { replaceRoleCatalog } from "@/components/DraftAgentPane";
@@ -10,16 +10,17 @@ import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 
 import {
   configOf, ENGINE_NAME, engineNames, handOffMoveReceipt, MAPPING_GROUPS, MAPPING_SELECT, modelLabel, moveOf, patchBody, rowId, rowLabel, ruledRuntime, runtimeControls, sameRuntime, shippedOf,
-  type EngineStatus, type MappingCatalogItem, type MappingGroupId, type MoveReceipt, type RoleMove, type RowKey,
+  type EngineStatus, type MappingCatalogItem, type MoveReceipt, type RoleMove, type RowKey,
 } from "./AgentMappingTable";
 
 /**
- * The guide's Roles step (docs/design/onboarding-v2.md §5 and §8.3, variant 1):
- * who does what, already fitted to the accounts that are signed in. Five
- * lines, one per group of the agent mapping, each with the runtimes its roles
- * start on and "Change", which unfolds that group's rows with the controls of
- * the mapping's own table. Nothing is written while the step is read or a row
- * is changed: Continue writes the rows the accounts moved and the rows the
+ * The guide's Roles step (docs/design/onboarding-v2.md §5 and §8.3, the compact
+ * table): who does what, already fitted to the accounts that are signed in.
+ * One dense row per role, its name and the three controls of the mapping's own
+ * table (engine, model, effort) on one line. The six roles a person meets
+ * first stand in the list; a role's variants and the rarely used roles wait
+ * under "More". Nothing is written while the step is read or a row is
+ * changed: Continue writes the rows the accounts moved and the rows the
  * person changed, in one `PUT /api/roles`, and hands the table that opens
  * later from the menu its receipt line with Undo.
  *
@@ -59,8 +60,12 @@ export type RoleRowView = {
 };
 
 export type RolesView = {
-  groups: { id: MappingGroupId; rows: RoleRowView[] }[];
+  /** Every row, in the mapping's order. */
   rows: RoleRowView[];
+  /** The rows the step lists at once: each role's own row, the rarely used roles aside. */
+  main: RoleRowView[];
+  /** The rows under "More": the variants of a role and the rarely used roles. */
+  more: RoleRowView[];
   /** The engines with a signed-in account, in the rule's order. */
   signedIn: RoleEngine[];
 };
@@ -96,8 +101,13 @@ export function rolesView(roles: readonly MappingCatalogItem[], statuses: Record
       needs: any && !statuses[config.engine].connected ? config.engine : null,
     };
   };
-  const groups = MAPPING_GROUPS.map((group) => ({ id: group.id, rows: group.rows.map(view).filter((row): row is RoleRowView => row !== null) }));
-  return { groups, rows: groups.flatMap((group) => group.rows), signedIn };
+  const listed = MAPPING_GROUPS.flatMap((group) => group.rows.flatMap((row) => { const entry = view(row); return entry ? [{ entry, main: group.id !== "rare" && !row.variant }] : []; }));
+  return {
+    rows: listed.map((item) => item.entry),
+    main: listed.filter((item) => item.main).map((item) => item.entry),
+    more: listed.filter((item) => !item.main).map((item) => item.entry),
+    signedIn,
+  };
 }
 
 /** What Continue writes: every row the step shows otherwise than the install holds it, and what Undo writes back. */
@@ -152,12 +162,14 @@ const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:rin
 const BUTTON = `inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-card px-3.5 text-ui font-semibold text-primary hover:bg-sunken max-sm:h-11 ${FOCUS}`;
 const TEXT_ACTION = `inline-flex shrink-0 items-center justify-center rounded-[6px] font-semibold text-accent hover:underline max-sm:min-h-11 max-sm:min-w-11 ${FOCUS}`;
 
-/* Under this width the step's column has no room for a row's name beside its three controls (a phone, and a window
-   that keeps the step list beside the step): a row is then its name and runtime, opened one at a time. */
-const COMPACT_BELOW = 440;
-/* From this width a group's line holds its name, its runtimes and "Change" side by side: the name column takes the
-   widest name or count of the five, and the two runtimes with "and N more" have room beside it in both languages. */
-const ONE_LINE_FROM = 500;
+/* The columns of the table, shared by the head and every row: the name takes what is left, the engine segments are
+   three 28 px marks in their frame, the model select gives up to 34 px of its 184 where the window is narrow, and
+   the effort select holds its longest word. */
+const TABLE_GRID = "grid grid-cols-[minmax(7.5rem,1fr)_90px_minmax(150px,184px)_96px] items-center gap-x-2";
+/* The tracks' smallest sum with their gaps and the row's inset (120 + 90 + 150 + 96, 24 and 24): the guide's column
+   is 514 px in the narrowest window that draws it beside the step list in full. Under this width (a phone, and a
+   window that keeps the step list beside a 300 px column) a row is its name and runtime, opened one at a time. */
+const TABLE_FROM = 504;
 
 /** "GPT-6.1-Sol · high" behind its engine's mark: a runtime as the model select names it. */
 function Runtime({ config }: { config: RoleConfig }) {
@@ -191,15 +203,16 @@ function Note({ entry }: { entry: RoleRowView }) {
 
 type RowProps = { entry: RoleRowView; statuses: Record<RoleEngine, EngineStatus>; onChange: (config: RoleConfig | "reset") => void };
 
-/** A row in a wide column: the name with its note, and the three controls on its line. */
-function WideRow({ entry, statuses, onChange }: RowProps) {
+/** A row of the table: its name with what it says about itself, and the three controls, each in its column. */
+function TableRow({ entry, statuses, onChange }: RowProps) {
   const { t } = useLocale();
   const label = rowLabel(entry.row, t);
   const { engineControl, modelSelect, effortSelect } = runtimeControls({ row: entry.row, config: entry.config, label, statuses, compact: true, t, onChange });
   return (
-    <div data-roles-row={entry.id} data-roles-row-engine={entry.config.engine} className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 py-1.5">
-      <span className="flex min-w-0 flex-[1_1_11rem] flex-col">
-        <span data-roles-row-name="" className="text-body font-semibold text-primary">{label}</span>
+    <li data-roles-row={entry.id} data-roles-row-engine={entry.config.engine} className={`${TABLE_GRID} min-w-0 px-3 py-[3px]`}>
+      {/* The note stands beside the name where the column has room for both, and under it where it has not. */}
+      <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+        <span data-roles-row-name="" className="min-w-0 text-ui font-semibold text-primary">{label}</span>
         {entry.needs || entry.changed || entry.movedFrom ? (
           <span className="flex flex-wrap items-center gap-x-1 text-label">
             <Note entry={entry} />
@@ -207,13 +220,10 @@ function WideRow({ entry, statuses, onChange }: RowProps) {
           </span>
         ) : null}
       </span>
-      {/* The three controls keep together: where the name leaves them no room they take the next line as one. */}
-      <span className="flex shrink-0 items-center gap-3">
-        {engineControl}
-        <span className="w-[184px] shrink-0">{modelSelect}</span>
-        <span className="w-[104px] shrink-0">{effortSelect}</span>
-      </span>
-    </div>
+      <span className="flex min-w-0">{engineControl}</span>
+      <span className="min-w-0">{modelSelect}</span>
+      <span className="min-w-0">{effortSelect}</span>
+    </li>
   );
 }
 
@@ -226,7 +236,7 @@ function CompactRow({ entry, statuses, onChange, open, onToggle }: RowProps & { 
   const { engineControl, modelSelect, effortSelect } = runtimeControls({ row: entry.row, config: entry.config, label, statuses, compact: true, t, onChange, selectClass: MAPPING_SELECT.replace("font-semibold", "font-normal") });
   const Arrow = open ? ChevronUp : ChevronDown;
   return (
-    <div data-roles-row={entry.id} data-roles-row-engine={entry.config.engine} className="flex min-w-0 flex-col">
+    <li data-roles-row={entry.id} data-roles-row-engine={entry.config.engine} className="flex min-w-0 flex-col px-3">
       <button type="button" data-roles-row-toggle={entry.id} aria-expanded={open} aria-controls={open ? fields : undefined} onClick={onToggle} className={`flex min-h-11 w-full min-w-0 items-center gap-2 rounded-[6px] py-1.5 text-left ${FOCUS}`}>
         <span className="flex min-w-0 flex-1 flex-col">
           <span data-roles-row-name="" className="text-body font-semibold text-primary">{label}</span>
@@ -250,7 +260,7 @@ function CompactRow({ entry, statuses, onChange, open, onToggle }: RowProps & { 
           </div>
         </div>
       ) : null}
-    </div>
+    </li>
   );
 }
 
@@ -277,13 +287,13 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
   const [catalog, setCatalog] = useState<{ roles: MappingCatalogItem[]; revision: string | null } | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [openGroup, setOpenGroup] = useState<MappingGroupId | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [openRow, setOpenRow] = useState<string | null>(null);
-  const listId = useId();
+  const moreId = useId();
 
-  /* The column's own width decides the layout: the guide gives the step some 670 px in a wide window, 300 px in a
-     narrow one that keeps the step list beside it, and the sheet's width on a phone. Without a ResizeObserver (jsdom)
-     the `phone` flag stands. */
+  /* The column's own width decides the layout: the guide gives the step some 670 px in a wide window, 514 px in the
+     narrowest one that draws it in full, 300 px in one that keeps the step list beside it, and the sheet's width on
+     a phone. Without a ResizeObserver (jsdom) the `phone` flag stands. */
   const [rootNode, setRootNode] = useState<HTMLDivElement | null>(null);
   const [width, setWidth] = useState<number | null>(null);
   /* Measured before the first paint, so a narrow column never shows the wide rows for a frame. */
@@ -295,8 +305,8 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
     observer.observe(rootNode);
     return () => observer.disconnect();
   }, [rootNode]);
-  const compact = phone || (width !== null && width < COMPACT_BELOW);
-  const oneLine = !phone && (width === null || width >= ONE_LINE_FROM);
+  const table = !phone && (width === null || width >= TABLE_FROM);
+  const compact = !table;
 
   /* One read of the mapping per mount, and one more per Retry. */
   const [attempt, setAttempt] = useState(0);
@@ -381,7 +391,7 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
     );
   }
   if (!view) {
-    return <div data-onboarding-roles="loading" className="flex flex-col gap-2" aria-busy>{MAPPING_GROUPS.map((group) => <div key={group.id} className="h-[57px] animate-pulse rounded-[8px] bg-sunken motion-reduce:animate-none" />)}</div>;
+    return <div data-onboarding-roles="loading" className="flex flex-col gap-1.5" aria-busy>{[0, 1, 2, 3, 4, 5].map((index) => <div key={index} className="h-9 animate-pulse rounded-[8px] bg-sunken motion-reduce:animate-none" />)}</div>;
   }
 
   const change = (entry: RoleRowView, next: RoleConfig | "reset") => {
@@ -391,80 +401,45 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
   const pending = rolesWrite(view).changes.length;
   const any = view.signedIn.length > 0;
 
+  const row = (entry: RoleRowView) => compact
+    ? <CompactRow key={entry.id} entry={entry} statuses={statuses} onChange={(next) => change(entry, next)} open={openRow === entry.id} onToggle={() => setOpenRow(openRow === entry.id ? null : entry.id)} />
+    : <TableRow key={entry.id} entry={entry} statuses={statuses} onChange={(next) => change(entry, next)} />;
+  const movedMore = view.more.filter((entry) => entry.movedFrom !== null).length;
+  const Fold = moreOpen ? ChevronDown : ChevronRight;
+
   return (
-    <div ref={setRootNode} data-onboarding-roles={any ? "fitted" : "nothing"} data-roles-layout={compact ? "compact" : "wide"} className="flex flex-col gap-3">
+    <div ref={setRootNode} data-onboarding-roles={any ? "fitted" : "nothing"} data-roles-layout={compact ? "compact" : "table"} className="flex flex-col gap-3">
       <p data-onboarding-roles-lead="" className="text-body leading-[1.45] text-secondary">{rolesLead(view, t)}</p>
-      {/* Side by side, the five lines share their columns: every name starts the same column and every runtime the next. */}
-      <ul id={listId} data-roles-groups="" className={`divide-y divide-border rounded-[12px] border border-border bg-card ${oneLine ? "grid grid-cols-[max-content_minmax(0,1fr)_auto]" : "flex flex-col"}`}>
-        {view.groups.map((group) => {
-          const runtimes = [...new Map(group.rows.map((entry) => [`${entry.config.engine}:${entry.config.model}:${entry.config.effort}:${entry.config.serviceTier ?? ""}`, entry.config] as const)).values()];
-          const moved = group.rows.filter((entry) => entry.movedFrom !== null).length;
-          const open = openGroup === group.id;
-          const nameId = `${listId}-${group.id}-name`;
-          const toggleId = `${listId}-${group.id}-toggle`;
-          const rowsId = `${listId}-${group.id}-rows`;
-          const name = (
-            <span className="flex min-w-0 flex-col">
-              <span id={nameId} data-roles-group-name="" className="text-body font-semibold text-primary">{t(`onboarding.agents.group.${group.id}` as Parameters<TFunction>[0])}</span>
-              <span data-roles-group-count="" className="text-label text-secondary">{t("onboarding.roles.count", { count: group.rows.length })}{moved ? ` · ${t("onboarding.roles.movedCount", { count: moved })}` : ""}</span>
-              {/* What still waits takes its own line: beside the count it wraps in a desktop's name column and starts a line on the separator. */}
-              {ENGINE_ORDER.map((engine) => {
-                const count = group.rows.filter((entry) => entry.needs === engine).length;
-                return count ? (
-                  <span key={engine} data-roles-group-needs={engine} className="flex items-center gap-1 text-label font-semibold text-warning">
-                    <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
-                    {t("onboarding.roles.needsCount", { count, engine: ENGINE_NAME[engine] })}
-                  </span>
-                ) : null;
-              })}
-            </span>
-          );
-          /* The first two, and how many more. "and N more" keeps to the second runtime's line: where the two runtimes
-             do not fit one line, the second takes the next with it, and it never stands on a line alone. */
-          const shown = (
-            <>
-              {runtimes[0] ? <Runtime config={runtimes[0]} /> : null}
-              {runtimes[1] ? (
-                <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-3 gap-y-0.5">
-                  <Runtime config={runtimes[1]} />
-                  {runtimes.length > 2 ? <span data-roles-group-more="" className="whitespace-nowrap text-ui text-secondary">{t("onboarding.roles.more", { count: runtimes.length - 2 })}</span> : null}
-                </span>
-              ) : null}
-            </>
-          );
-          const toggle = (
-            <button type="button" id={toggleId} data-roles-group-toggle={group.id} aria-expanded={open} aria-controls={open ? rowsId : undefined} aria-labelledby={`${toggleId} ${nameId}`} onClick={() => { setOpenGroup(open ? null : group.id); setOpenRow(null); }} className={BUTTON}>
-              {t(open ? "onboarding.roles.done" : "onboarding.roles.change")}
-            </button>
-          );
-          return (
-            <li key={group.id} data-roles-group={group.id} className={`min-w-0 px-4 py-2.5 ${oneLine ? "col-span-3 grid grid-cols-subgrid items-center gap-x-3" : "flex flex-col"}`}>
-              {oneLine ? (
-                <>
-                  <span className="min-w-0">{name}</span>
-                  <span data-roles-group-runtimes="" className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5">{shown}</span>
-                  {toggle}
-                </>
-              ) : (
-                <div className="flex min-w-0 flex-col gap-1">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <span className="min-w-0 flex-1">{name}</span>
-                    {toggle}
-                  </div>
-                  <span data-roles-group-runtimes="" className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5">{shown}</span>
-                </div>
-              )}
-              {open ? (
-                <div id={rowsId} data-roles-rows={group.id} className={`mt-2 flex flex-col divide-y divide-border border-t border-border ${oneLine ? "col-span-3" : ""}`}>
-                  {group.rows.map((entry) => compact
-                    ? <CompactRow key={entry.id} entry={entry} statuses={statuses} onChange={(next) => change(entry, next)} open={openRow === entry.id} onToggle={() => setOpenRow(openRow === entry.id ? null : entry.id)} />
-                    : <WideRow key={entry.id} entry={entry} statuses={statuses} onChange={(next) => change(entry, next)} />)}
-                </div>
-              ) : null}
-            </li>
-          );
-        })}
-      </ul>
+      <div data-roles-list="" className="rounded-[10px] border border-border bg-card">
+        {/* The columns say what they hold where the rows keep them. */}
+        {table ? (
+          <div data-roles-head="" className={`${TABLE_GRID} min-w-0 border-b border-border px-3 py-1.5 text-label font-semibold uppercase tracking-[0.02em] text-muted`}>
+            <span className="min-w-0">{t("onboarding.agents.col.role")}</span>
+            <span className="min-w-0">{t("onboarding.agents.col.engine")}</span>
+            <span className="min-w-0">{t("onboarding.agents.col.model")}</span>
+            <span className="min-w-0">{t("onboarding.agents.col.effort")}</span>
+          </div>
+        ) : null}
+        <ul data-roles-rows="main" className="flex flex-col divide-y divide-border">{view.main.map(row)}</ul>
+        {/* The variants of a role and the rarely used roles: one line that says how many, how many the accounts moved and how many wait. */}
+        <button type="button" data-roles-more-toggle="" aria-expanded={moreOpen} aria-controls={moreOpen ? moreId : undefined} onClick={() => { setMoreOpen(!moreOpen); setOpenRow(null); }} className={`flex min-h-9 w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-t border-border px-3 py-1.5 text-left hover:bg-sunken max-sm:min-h-11 focus-visible:ring-inset ${moreOpen ? "" : "rounded-b-[10px]"} ${FOCUS}`}>
+          <span className="flex items-center gap-1">
+            <Fold className="h-3.5 w-3.5 shrink-0 text-secondary" aria-hidden />
+            <span data-roles-more-name="" className="text-ui font-semibold text-primary">{t("onboarding.roles.more")}</span>
+          </span>
+          <span data-roles-more-count="" className="text-label text-secondary">{t("onboarding.roles.count", { count: view.more.length })}{movedMore ? ` · ${t("onboarding.roles.movedCount", { count: movedMore })}` : ""}</span>
+          {ENGINE_ORDER.map((engine) => {
+            const count = view.more.filter((entry) => entry.needs === engine).length;
+            return count ? (
+              <span key={engine} data-roles-more-needs={engine} className="flex items-center gap-1 text-label font-semibold text-warning">
+                <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
+                {t("onboarding.roles.needsCount", { count, engine: ENGINE_NAME[engine] })}
+              </span>
+            ) : null;
+          })}
+        </button>
+        {moreOpen ? <ul id={moreId} data-roles-rows="more" className="flex flex-col divide-y divide-border border-t border-border">{view.more.map(row)}</ul> : null}
+      </div>
       {saveError ? <p role="alert" data-onboarding-roles-error="" className="text-ui text-danger">{saveError}</p> : null}
       <p data-onboarding-roles-note="" className="text-label leading-[1.45] text-secondary">{pending ? t("onboarding.roles.noteSaves", { count: pending }) : t("onboarding.roles.noteLater")}</p>
     </div>

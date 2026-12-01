@@ -58,7 +58,7 @@ the same day, with eight variants and six questions in front of them.
 |---|---|
 | Welcome | **2**, welcome with what was found |
 | Accounts | **1**, rows (this settles Q7) |
-| Roles | **1**, summary by group |
+| Roles | **1**, summary by group; replaced by the compact table on 2026-12-01 (section 8.3) |
 | ChatGPT plan | **2**, the feature list with a switch per feature |
 
 Q1 to Q6 were all answered as recommended (section 9). One comment came with
@@ -829,6 +829,22 @@ menu.
 
 **Chosen: 1.**
 
+**Replaced on 2026-12-01.** The operator saw variant 1 built and asked for a
+compact step in its place; a neutral paraphrase of the request: the screen
+where roles, engines and models are set is too big, the choice in the
+prototype was a mistake, make it compact. The step is now the table of
+variant 2 with the rows a newcomer needs first:
+
+3. **Compact table.** One dense row per role (name, engine, model, effort),
+   already fitted to the signed-in accounts and changed in the row. The six
+   roles a person meets first stand in the list: Builder, Reviewer, Verifier,
+   Architect, Visual critic, Orchestrator. One line under them, "More",
+   unfolds the other thirteen: the variants of a role and the rarely used
+   roles. On a phone a row is its name and runtime, one open at a time
+   (section 5).
+
+Section 12.5 has what was built.
+
 ### 8.4 ChatGPT plan
 
 1. **One button.** The plan sign-in, the features it runs as plain lines, then
@@ -1467,6 +1483,31 @@ step to the list and touches none of the files that pull request rewrites.
     the lines from 860 up. In a window of 640 to 767 px the guide keeps its
     step list beside a 300 px column, which the five lines outgrow: there
     the list scrolls.
+  - *Reworked on 2026-12-01 into the compact table* (section 8.3, variant
+    3), before this slice merged. The rule, the write, the receipt and what
+    a row says are as above; the group lines, their counts and "Change" are
+    gone. The step lists one row per role: the role's own row of every group
+    but the rarely used one, six in all. A row is one line of the table:
+    name, engine segments, model select, effort select, under the heads
+    Role, Engine, Model and Effort; "moved from Codex", "changed" with Reset
+    or "needs Claude" stands beside the name where the column has room and
+    under it where it has not. Under the six stands one line, "More", with
+    the count of the other thirteen rows, how many of them the accounts
+    moved and how many wait; a press unfolds them in the mapping's order
+    with the same controls, and a second press puts them away. The table is
+    drawn from a column of 504 px, so in every window from 860 px; the
+    model column gives up to 34 px of its 184 where the window is narrow. In
+    a narrower column (a phone, a window of 640 to 767 px) a row is its name
+    and runtime, and one row at a time opens for its controls, in the list
+    and under More alike. In the drivers the state `roles-open` now presses
+    More and reads every row of the catalogue once, and the phone case opens
+    a row of the list and two under More.
+  - *The orchestrator step, reworked the same day.* The picture and its
+    three lines are gone. The step opens with what the orchestrator does in
+    plain sentences and, where Create is offered, what pressing it leads
+    to. Under the facts the Legatus switch (docs/design/legatus/build-plan.md,
+    slice 9) carries one paragraph: what Legatus is, how it works and why.
+    The switch stays one per install and off by default.
   - *Left out.* Section 5's sentence that Antigravity can take any role,
     shown when all three are signed in: the open rows already offer it. A
     way to sign in from a row that needs an engine: Back leads to Accounts.

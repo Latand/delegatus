@@ -13,19 +13,20 @@ import { SettingsDensity } from "@/components/settings/settingsRows";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { tokenRate } from "@/lib/activity/tokenPrices";
 import { CLAUDE_ALIAS_RELEASES, CODEX_GPT61_SOL_MODEL, defaultModelFor, ENGINE_MODELS, modelDisplayName } from "@/lib/agent/models";
-import { useLocale, type TFunction } from "@/lib/i18n";
+import { useLocale } from "@/lib/i18n";
 import type { RoleConfig } from "@/lib/roles/types";
 
 import type { MappingCatalogItem } from "./AgentMappingTable";
 import type { GuideProject } from "./ProjectStep";
-import { SeatSchematic } from "./TourSchematics";
 
 /**
  * Step 3, Orchestrator (#2166 §3.3): the step the guide ends on. It says in
- * one sentence and three lines what the orchestrator does, names the project
- * and the runtime it will start on, each with Change, and owns the one filled
- * button, "Create the orchestrator". A project or an engine it lacks is said
- * in that row, with the way to its step in place of Change. It writes nothing
+ * plain sentences what the project's orchestrator does and what pressing
+ * Create leads to, names the project and the runtime it will start on, each
+ * with Change, and owns the one filled button, "Create the orchestrator". A
+ * project or an engine it lacks is said in that row, with the way to its step
+ * in place of Change. Under the facts stands the installation's Legatus
+ * switch with what Legatus is, how it works and why. The step writes nothing
  * to the agent mapping: the Roles step before it has already fitted the roles
  * to the accounts (docs/design/onboarding-v2.md §3.5), and this step reads the
  * orchestrator's row as that step left it.
@@ -71,8 +72,6 @@ export function orchestratorRuntime(role: RoleConfig | null, connected: Record<E
 function seatHeld(status: ReturnType<typeof useOrchestratorSeat>["status"]): boolean {
   return Boolean(status?.seat?.conversationId && status.exists);
 }
-
-const lines = (t: TFunction) => [t("onboarding.orchestrator.line1"), t("onboarding.orchestrator.line2"), t("onboarding.orchestrator.line3")];
 
 export function OrchestratorStep(props: {
   project: GuideProject | null;
@@ -232,21 +231,12 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
   const rolesOnCodexOnly = !connected.claude && connected.codex;
   return (
     <div data-onboarding-orchestrator="" className="flex flex-col gap-4">
-      <div className="flex gap-4 rounded-[12px] border border-accent/35 bg-accent-soft/40 p-3 max-[859px]:order-3 max-[859px]:flex-col">
-        <div className="h-[100px] w-[160px] shrink-0 overflow-hidden rounded-[8px] bg-sunken max-[859px]:h-[112px] max-[859px]:w-full">
-          <SeatSchematic />
-        </div>
-        <ul className="flex min-w-0 flex-1 flex-col gap-1.5 text-ui leading-[1.45] text-secondary">
-          {lines(t).map((line) => (
-            <li key={line} className="flex gap-2">
-              <span aria-hidden className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-              <span>{line}</span>
-            </li>
-          ))}
-        </ul>
+      {/* What the orchestrator does, and what pressing Create leads to, said only where Create is offered. */}
+      <div className="flex flex-col gap-2 text-body leading-[1.45] text-secondary">
+        <p data-onboarding-orchestrator-what="">{t("onboarding.orchestrator.what")}</p>
+        {createVisible ? <p data-onboarding-orchestrator-next="">{t("onboarding.orchestrator.next")}</p> : null}
       </div>
-      {/* Below 860 px the facts come first: what it will run on is the question, the picture is not. */}
-      <div className="flex flex-col gap-2 max-[859px]:order-1">
+      <div className="flex flex-col gap-2">
         <div className="flex flex-col divide-y divide-border rounded-[10px] border border-border px-3">
           {project ? fact(
             t("onboarding.orchestrator.project"),
@@ -297,14 +287,15 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
             ) : null}
           </div>
         </div>
-        {/* Settings → Roles draws the same row: who answers the forms line 3 names, off until turned on here or there. */}
+        {/* Settings → Roles draws the same row: who answers the forms the first paragraph names, off until turned on here or there. Under it, what Legatus is, how it works and why. */}
         <SettingsDensity.Provider value={phone ? "sheet" : "dialog"}>
           <div data-onboarding-legatus="" className="rounded-[10px] border border-border [&>*>*]:px-3">
             <LegatusRow surface="onboarding" />
+            <p data-onboarding-legatus-about="" className="border-t border-border px-3 py-2 text-ui leading-[1.45] text-secondary">{t("onboarding.orchestrator.legatus")}</p>
           </div>
         </SettingsDensity.Provider>
       </div>
-      <div className="flex flex-col gap-1.5 text-caption leading-[1.5] text-secondary max-[859px]:order-2">
+      <div className="flex flex-col gap-1.5 text-caption leading-[1.5] text-secondary">
         {noEngine ? null : <p data-onboarding-orchestrator-plan="">{t("onboarding.orchestrator.costNote", { engine: launchEngineLabel(launch.engine), check: checkMinutes })}</p>}
         <p data-onboarding-permissions="">{t("onboarding.orchestrator.permissions")}</p>
         {newcomer && !noEngine ? <p data-onboarding-cost="">{cost === null ? t("onboarding.orchestrator.unpriced") : t("onboarding.orchestrator.estimate", { cost: costFormat.format(cost) })}</p> : null}
@@ -314,7 +305,7 @@ function StepBody({ project, connected, enginesSettled, checkMinutes, onGoEngine
           </button>
         ) : null}
       </div>
-      {action ? <div className="flex flex-col max-[859px]:order-4">{action}</div> : null}
+      {action ? <div className="flex flex-col">{action}</div> : null}
     </div>
   );
 }

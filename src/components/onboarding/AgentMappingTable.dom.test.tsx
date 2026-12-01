@@ -189,7 +189,8 @@ test("with Antigravity alone the banner offers the rule's move: every row but th
   /* An engine is signed in, so the table does not say to connect one first. */
   expect(host.textContent).not.toContain("Connect an engine first.");
   const roles = catalog("claude");
-  const all = roles.flatMap((role) => [role.id as string, ...Object.keys(role.variants ?? {}).map((variant) => `${role.id}:${variant}`)]).filter((id) => id !== "curator");
+  /* The curator and Legatus are roles of the catalogue that the mapping does not list: each has its own setting. */
+  const all = roles.flatMap((role) => [role.id as string, ...Object.keys(role.variants ?? {}).map((variant) => `${role.id}:${variant}`)]).filter((id) => id !== "curator" && id !== "legatus");
   const moving = all.filter((id) => id !== "visual-critic" && id !== "orchestrator");
   const banner = host.querySelector("[data-mapping-banner]")!;
   expect(banner.querySelector("p")!.textContent).toBe(`${moving.length} roles run on Claude and Codex, which are not connected. A stage on one of them will be refused at launch.`);

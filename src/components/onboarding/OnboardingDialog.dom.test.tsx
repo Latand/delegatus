@@ -671,7 +671,10 @@ test("#2166: Create hands the project's draft a confirm on the chosen runtime an
   flushSync(() => root.render(<OnboardingDialog mode="guide" initialStep="orchestrator" marker={null} markerStatus="read" projects={projects} onClose={(outcome, steps) => closes.push({ outcome, steps })} />));
   chooseProject(host, "orchestrator");
   expect(host.textContent).toContain("Create its orchestrator");
-  expect(host.textContent).toContain("The orchestrator takes your requests");
+  /* Under the heading, the step's first words: what the orchestrator does, in plain sentences, and what pressing Create leads to. */
+  expect(host.querySelector("[data-onboarding-orchestrator]")!.firstElementChild).toBe(host.querySelector("[data-onboarding-orchestrator-what]")!.parentElement);
+  expect(host.querySelector("[data-onboarding-orchestrator-what]")?.textContent).toBe("The orchestrator is the agent that runs this project for you. You write to it like to a colleague, for example “add a delete command to todo.py”: it opens a task on the board, starts agents to do the work and a separate agent to check it, and asks you with a form in “Needs you” when a decision is yours.");
+  expect(host.querySelector("[data-onboarding-orchestrator-next]")?.textContent).toBe("After you press “Create the orchestrator”, this setup closes and its conversation opens, ready for your first request.");
   expect(host.querySelector("[data-onboarding-primary]")?.textContent).toBe("Finish without it");
   await until(() => Boolean(host.querySelector<HTMLButtonElement>("[data-onboarding-orchestrator-create]:not([disabled])")) && (host.querySelector("[data-onboarding-orchestrator-runs-on]")?.textContent ?? "").includes("account Main"));
   expect(host.querySelector("[data-onboarding-orchestrator-runs-on]")?.textContent).toContain("Claude · Opus");
@@ -703,9 +706,15 @@ test("the Orchestrator step carries the installation's Legatus switch, off until
   expect(toggle()?.getAttribute("aria-label")).toBe("Legatus answers forms");
   expect(toggle()?.getAttribute("aria-checked")).toBe("false");
   expect(host.querySelector("[data-onboarding-legatus]")?.textContent).toContain("Off: orchestrators' forms wait for your answer.");
+  /* Under the switch, in plain words: what Legatus is, how it works and why. */
+  const about = host.querySelector("[data-onboarding-legatus] [data-onboarding-legatus-about]");
+  expect(about?.textContent).toBe("Legatus is an agent that answers orchestrators' forms for you when you have not got to them, usually with the recommended option. It records every answer in its decision log, and you can switch it off at any time. This way work does not stop while you are away.");
+  expect(host.querySelectorAll('[data-onboarding-legatus] [role="switch"]')).toHaveLength(1);
   requests.length = 0;
   flushSync(() => toggle()!.click());
   await until(() => toggle()?.getAttribute("aria-checked") === "true");
+  /* The explanation stays as it is with the switch on. */
+  expect(host.querySelector("[data-onboarding-legatus-about]")?.textContent).toBe(about!.textContent);
   expect(requests.filter((request) => request.method === "PUT")).toEqual([{ url: "/api/operator/settings", method: "PUT", body: { legatusEnabled: true } }]);
   expect(legatusSetting).toMatchObject({ enabled: true });
   flushSync(() => root.unmount());
@@ -730,6 +739,9 @@ test("#2166: step 3 says what is missing: a project, an engine, or a signed-in a
   /* The engine is connected, so its row still reads the runtime, with Change. */
   expect(host.querySelector("[data-onboarding-orchestrator-change=runs-on]")).not.toBeNull();
   expect(host.querySelector("[data-onboarding-orchestrator-create]")).toBeNull();
+  /* With no Create to press, the step says what the orchestrator does and nothing about what Create leads to. */
+  expect(host.querySelector("[data-onboarding-orchestrator-what]")).not.toBeNull();
+  expect(host.querySelector("[data-onboarding-orchestrator-next]")).toBeNull();
   flushSync(() => (host.querySelector("[data-onboarding-orchestrator-go=project]") as HTMLElement).click());
   expect(host.querySelector("[data-onboarding-step=project]")?.getAttribute("aria-current")).toBe("step");
   flushSync(() => root.unmount());
@@ -740,6 +752,7 @@ test("#2166: step 3 says what is missing: a project, an engine, or a signed-in a
   chooseProject(host, "orchestrator");
   await until(() => (host.textContent ?? "").includes("Connect Claude or Codex first."));
   expect(host.querySelector("[data-onboarding-orchestrator-go=engines]")).not.toBeNull();
+  expect(host.querySelector("[data-onboarding-orchestrator-next]")).toBeNull();
   flushSync(() => root.unmount());
 
   /* Two Claude accounts: Main signed in, Work signed out and active. The
@@ -761,6 +774,7 @@ test("#2166: step 3 says what is missing: a project, an engine, or a signed-in a
   chooseProject(host, "orchestrator");
   await until(() => Boolean(host.querySelector("[data-onboarding-orchestrator-signin]")));
   expect(host.textContent).toContain("is signed out, so the orchestrator cannot start yet.");
+  expect(host.querySelector("[data-onboarding-orchestrator-next]")).toBeNull();
   expect(host.querySelector("[data-onboarding-orchestrator-signin]")?.textContent).toContain("Sign in to Claude first");
   flushSync(() => (host.querySelector("[data-onboarding-orchestrator-signin]") as HTMLElement).click());
   expect(host.querySelector("[data-onboarding-step=engines]")?.getAttribute("aria-current")).toBe("step");
@@ -955,11 +969,11 @@ test("slice 3: the Dictation menu mode shows the Voice step alone, without the s
 test("the guide's title names Delegatus and its last step creates the orchestrator, in en and in uk", async () => {
   const { setLocale } = await import("@/lib/i18n");
   const cases = [
-    { locale: "en" as const, title: "Set up Delegatus", heading: "Create its orchestrator" },
-    { locale: "uk" as const, title: "Налаштування Delegatus", heading: "Створіть його оркестратора" },
+    { locale: "en" as const, title: "Set up Delegatus", heading: "Create its orchestrator", what: "The orchestrator is the agent that runs this project for you.", legatus: "Legatus is an agent that answers orchestrators' forms for you" },
+    { locale: "uk" as const, title: "Налаштування Delegatus", heading: "Створіть його оркестратора", what: "Оркестратор\u00a0— це агент, який веде цей проєкт за вас.", legatus: "Легат\u00a0— це агент, який відповідає на форми оркестраторів за вас" },
   ];
   try {
-    for (const { locale, title, heading } of cases) {
+    for (const { locale, title, heading, what, legatus } of cases) {
       setLocale(locale);
       const host = document.createElement("div");
       document.body.appendChild(host);
@@ -968,6 +982,8 @@ test("the guide's title names Delegatus and its last step creates the orchestrat
       const panel = host.querySelector<HTMLElement>("[role=dialog]")!;
       expect(panel.getAttribute("aria-label")).toBe(title);
       expect(panel.querySelector("h2")?.textContent).toBe(heading);
+      expect(panel.querySelector("[data-onboarding-orchestrator-what]")?.textContent).toStartWith(what);
+      expect(panel.querySelector("[data-onboarding-legatus-about]")?.textContent).toStartWith(legatus);
       expect(host.textContent).not.toContain("Agent Log Viewer");
       flushSync(() => root.unmount());
       host.remove();
@@ -1596,7 +1612,7 @@ test("a new install can choose the cheaper orchestrator without changing saved r
   flushSync(() => root.render(<OnboardingDialog mode="guide" initialStep="orchestrator" marker={null} markerStatus="read" projects={projects} onClose={(outcome, steps) => closes.push({ outcome, steps })} />));
   chooseProject(host, "orchestrator");
   expect(host.textContent).toContain("Create its orchestrator");
-  expect(host.textContent).toContain("The orchestrator takes your requests");
+  expect(host.textContent).toContain("The orchestrator is the agent that runs this project for you.");
   expect(host.querySelector("[data-onboarding-primary]")?.textContent).toBe("Finish without it");
   await until(() => Boolean(host.querySelector<HTMLButtonElement>("[data-onboarding-orchestrator-create]:not([disabled])")) && (host.querySelector("[data-onboarding-orchestrator-runs-on]")?.textContent ?? "").includes("account Main"));
   expect(host.querySelector("[data-onboarding-orchestrator-runs-on]")?.textContent).toContain("Claude · Opus");
@@ -1850,13 +1866,13 @@ async function statefulRoles() {
 /** The rows a write names, as row ids. */
 const writtenRows = (body: unknown) => Object.entries((body as RolePatch).overrides)
   .flatMap(([id, entry]) => [...("config" in entry ? [id] : []), ...Object.keys(entry.variants ?? {}).map((variant) => `${id}:${variant}`)]).sort();
-/** The factory rows on `engine`, as row ids, counted from the catalogue. */
+/** The factory rows on `engine`, as row ids, counted from the catalogue. The curator and Legatus are roles the mapping does not list. */
 async function factoryRowsOn(engine: "claude" | "codex"): Promise<string[]> {
   const { roles } = await factoryCatalog();
   return roles.flatMap((role) => [
     ...(role.config.engine === engine ? [role.id as string] : []),
     ...Object.entries(role.variants ?? {}).filter(([, config]) => config.engine === engine).map(([variant]) => `${role.id}:${variant}`),
-  ]).filter((id) => id !== "curator").sort();
+  ]).filter((id) => id !== "curator" && id !== "legatus").sort();
 }
 const ONE_PROJECT = [{ project: "repo-todo", name: "todo-cli", cwd: "projects/todo-cli", conversations: 0 }];
 const claudeOnly = () => answerAccounts({ claude: { active: "default", cli: "found", accounts: [signedIn("default", "Main")] }, codex: { active: "", cli: "found", accounts: [] }, copilot: { active: "", accounts: [] } });
@@ -1894,7 +1910,9 @@ test("one engine: Continue on Roles writes the rows the accounts moved, once, ag
     expect(currentOf(host)).toBe("agents");
     await until(() => Boolean(host.querySelector("[data-onboarding-roles-lead]")));
     expect(host.querySelector("[data-onboarding-roles-lead]")!.textContent).toBe(`Only Claude is signed in. ${moved.length} roles that would run on another engine start on Claude.`);
-    expect(host.querySelectorAll("[data-roles-group]")).toHaveLength(5);
+    /* One row per role, the rest under More. */
+    expect([...host.querySelectorAll("[data-roles-row]")].map((row) => row.getAttribute("data-roles-row"))).toEqual(["builder", "reviewer", "verifier", "architect", "visual-critic", "orchestrator"]);
+    expect(host.querySelector("[data-roles-more-toggle]")?.getAttribute("aria-expanded")).toBe("false");
     expect(host.textContent).toMatch(/Step 2 of \d/);
     expect(filledIn(host)).toEqual(["Continue"]);
     expect(rolesWrites()).toEqual([]);
@@ -2022,7 +2040,7 @@ test("Continue on Roles is held until the mapping has been read, so a second qui
     rolesBody = catalog;
     release();
     await until(() => !primaryOf(host).disabled);
-    expect(host.querySelectorAll("[data-roles-group]")).toHaveLength(5);
+    expect(host.querySelectorAll("[data-roles-row]")).toHaveLength(6);
     flushSync(() => primaryOf(host).click());
     await until(() => currentOf(host) === "project");
     expect(rolesWrites()).toHaveLength(1);

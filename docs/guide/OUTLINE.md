@@ -302,11 +302,12 @@ Headings and what each states:
    installed**), **Sign in** and **Add an account** on a row, and **Check
    again** beside the heading; a compatible provider is added on the accounts
    screen (one sentence, link to the accounts page); the roles fitted to
-   the signed-in accounts (five group lines, **Change**, saved by
+   the signed-in accounts (one row per role, **More** for the rest, saved by
    **Continue**, **Undo** in **Roles: engine and model**); the
    project choice (**Already on this computer**, **Open another folder**);
-   the orchestrator draft (engine, model, effort and account it will run on,
-   **Read its instructions first**, then **Create the orchestrator**). After
+   the orchestrator draft (what it does in a few sentences, the engine,
+   model, effort and account it will run on, the **Legatus answers forms**
+   switch, **Read its instructions first**, then **Create the orchestrator**). After
    it, the three-stop **Interface walk** (the orchestrator, the board, **Needs
    you**). Under **Later, any time** sit **Memory**, **Phone**, **Voice**,
    **Check** and **Relay service**. Reopen it from the sidebar's ⋯ menu →

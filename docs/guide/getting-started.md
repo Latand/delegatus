@@ -338,25 +338,30 @@ orchestrator.
    [Compatible providers](accounts-and-roles.md#compatible-providers) has the
    fields.
 2. **Roles** shows who does what, already fitted to the accounts that are
-   signed in: five lines (**Build**, **Review**, **Design and critique**,
-   **Coordinate**, **Rarely used**), each with the engine, model and effort
-   its roles start on. A role whose engine has no signed-in account starts on
-   one that has, and the step says how many moved; a role that no signed-in
-   engine may run stays and says what it needs. **Change** unfolds a group
-   to its roles, each with its engine, model and effort. Nothing is saved
-   until you press **Continue**; the table under ⋯ → **Settings** → **Roles
-   and workers** → **Roles: engine and model** then shows what was moved,
-   with **Undo**.
+   signed in: one row per role (Builder, Reviewer, Verifier, Architect,
+   Visual critic, Orchestrator), each with its engine, model and effort,
+   which you can change in the row. A role whose engine has no signed-in
+   account starts on one that has, and the step says how many moved; a role
+   that no signed-in engine may run stays and says what it needs. **More**
+   unfolds the rest: the variants of a role, such as the builder for small
+   changes, and the rarely used roles. Nothing is saved until you press
+   **Continue**; the table under ⋯ → **Settings** → **Roles and workers** →
+   **Roles: engine and model** then shows what was moved, with **Undo**.
 3. **Project** asks for the folder the orchestrator will work on. Pick it from
    **Already on this computer**, which lists the projects Delegatus already
    found here with how many conversations each has, or **Open another
    folder**.
 4. **Telegram (optional)** sends the orchestrator's reports to one Telegram
    chat as well as to its report log. Skip it if you do not use Telegram.
-5. **Orchestrator** shows the draft it will create: the engine, model, effort
-   and account it will run on, each of which you can change. **Read its
-   instructions first** shows its prewritten standing instructions, which you
-   can edit. **Create the orchestrator** starts it.
+5. **Orchestrator** says in a few sentences what the orchestrator does and
+   what pressing **Create the orchestrator** leads to, then shows the draft
+   it will create: the engine, model, effort and account it will run on,
+   each of which you can change. Under it is the **Legatus answers forms**
+   switch, off by default: Legatus is an agent that answers orchestrators'
+   forms for you when you have not got to them, usually with the recommended
+   option, so work does not stop while you are away. **Read its instructions
+   first** shows the orchestrator's prewritten standing instructions, which
+   you can edit. **Create the orchestrator** starts it.
 
 An **Interface walk** of three stops follows: the orchestrator's chat, the
 board, and **Needs you**.
