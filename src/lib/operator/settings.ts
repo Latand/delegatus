@@ -4,7 +4,7 @@ import path from "node:path";
 import { cachedJsonFile } from "@/lib/state/cachedJsonFile";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { statePath } from "@/lib/configDir";
-import { FileTransactionBusyError, withFileTransactionSync } from "@/lib/state/fileTransaction";
+import { FileTransactionBusyError, withFileTransactionAttempt, withFileTransactionSync } from "@/lib/state/fileTransaction";
 
 /*
  * The operator's own settings, installation-wide (docs/design/orchestrator-reports.md §4.2).
@@ -44,6 +44,12 @@ export interface CommitAttributionSetting {
   changedAt: string;
 }
 
+export interface LegatusSetting {
+  enabled: boolean;
+  changedAt: string;
+  changedBy: { kind: "operator" } | { kind: "member"; memberId: string };
+}
+
 /** The automatic disk cleaner's switch. Machine-local: a transfer leaves it. */
 export interface DiskCleanerSetting {
   value: boolean;
@@ -54,6 +60,7 @@ export interface OperatorSettings {
   locale: OperatorLocaleSetting | null;
   timeZone: OperatorTimeZoneSetting | null;
   commitAttribution: CommitAttributionSetting | null;
+  legatus: LegatusSetting | null;
   diskCleaner: DiskCleanerSetting | null;
 }
 
@@ -62,6 +69,7 @@ interface OperatorSettingsFile {
   locale?: OperatorLocaleSetting;
   timeZone?: OperatorTimeZoneSetting;
   commitAttribution?: CommitAttributionSetting;
+  legatus?: LegatusSetting;
   diskCleaner?: DiskCleanerSetting;
 }
 
@@ -109,6 +117,18 @@ function switchOf(value: unknown): CommitAttributionSetting | null {
   return { value: record.value, changedAt: record.changedAt };
 }
 
+function legatusOf(value: unknown): LegatusSetting | null {
+  const record = value as Partial<LegatusSetting> | null;
+  if (typeof record?.enabled !== "boolean" || typeof record.changedAt !== "string"
+    || !Number.isFinite(Date.parse(record.changedAt))) return null;
+  const actor = record.changedBy;
+  if (actor?.kind === "operator") return { enabled: record.enabled, changedAt: record.changedAt, changedBy: { kind: "operator" } };
+  if (actor?.kind === "member" && typeof actor.memberId === "string" && actor.memberId) {
+    return { enabled: record.enabled, changedAt: record.changedAt, changedBy: { kind: "member", memberId: actor.memberId } };
+  }
+  return null;
+}
+
 function parseSettings(raw: string | null): Partial<OperatorSettingsFile> {
   if (raw === null) return {};
   const parsed = JSON.parse(raw) as Partial<OperatorSettingsFile> | null;
@@ -118,7 +138,8 @@ function parseSettings(raw: string | null): Partial<OperatorSettingsFile> {
 
 function settingsOf(parsed: Partial<OperatorSettingsFile>): OperatorSettings {
   return { locale: localeOf(parsed.locale), timeZone: timeZoneOf(parsed.timeZone),
-    commitAttribution: switchOf(parsed.commitAttribution), diskCleaner: switchOf(parsed.diskCleaner) };
+    commitAttribution: switchOf(parsed.commitAttribution), legatus: legatusOf(parsed.legatus),
+    diskCleaner: switchOf(parsed.diskCleaner) };
 }
 
 function decodeSettings(raw: string | null): OperatorSettings {
@@ -142,6 +163,18 @@ function readCurrentSettingsFile(): Partial<OperatorSettingsFile> {
 
 export function readOperatorSettings(): OperatorSettings {
   return { ...cache.read(settingsFile()) };
+}
+
+export function legatusDecisionsEnabled(): boolean {
+  return readOperatorSettings().legatus?.enabled === true;
+}
+
+/** Serialize a decision's final check and commit against switch writes. */
+export function withLegatusDecisionSetting<T>(commit: () => T): T {
+  return withFileTransactionAttempt(settingsFile(), "operator settings are busy", () => {
+    cache.invalidate();
+    return commit();
+  });
 }
 
 /** The operator's interface language, or null until a client has reported it. */
@@ -180,6 +213,7 @@ function write(settings: OperatorSettings): boolean {
     ...(settings.locale ? { locale: settings.locale } : {}),
     ...(settings.timeZone ? { timeZone: settings.timeZone } : {}),
     ...(settings.commitAttribution ? { commitAttribution: settings.commitAttribution } : {}),
+    ...(settings.legatus ? { legatus: settings.legatus } : {}),
     ...(settings.diskCleaner ? { diskCleaner: settings.diskCleaner } : {}),
   };
   try {
@@ -197,6 +231,7 @@ export interface OperatorSettingsUpdate {
   source?: OperatorLocaleSource;
   timeZone?: string;
   commitAttribution?: boolean;
+  legatus?: Pick<LegatusSetting, "enabled" | "changedBy">;
   diskCleaner?: boolean;
 }
 
@@ -236,6 +271,10 @@ function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSett
   }
   if (typeof update.commitAttribution === "boolean" && current.commitAttribution?.value !== update.commitAttribution) {
     next.commitAttribution = { value: update.commitAttribution, changedAt: now };
+    changed = true;
+  }
+  if (update.legatus && current.legatus?.enabled !== update.legatus.enabled) {
+    next.legatus = { ...update.legatus, changedAt: now };
     changed = true;
   }
   if (typeof update.diskCleaner === "boolean" && current.diskCleaner?.value !== update.diskCleaner) {

@@ -100,6 +100,7 @@ export const WORKSPACE_ROUTES = {
   "/api/log": "project",
   "/api/log/preflight": "project",
   "/api/log/project-delete": "project",
+  "/api/legatus/decisions": "owner",
   "/api/log/provenance": "project",
   "/api/logs": "project",
   "/api/logs/stream": "project",

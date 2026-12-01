@@ -56,11 +56,11 @@ export function SectionHead({ title, count }: { title: string; count?: number })
     );
 }
 
-/** A label and its muted line are one block; the switch stands centred beside it. */
+/** A label with a muted hint. The switch appears beside it once its value is known. */
 export function SwitchRow({ label, hint, enabled, blocked, disabled, onToggle, onPressStart, attrs, switchAttrs, children }: {
   label: string;
   hint?: ReactNode;
-  enabled: boolean;
+  enabled: boolean | null;
   blocked?: boolean;
   disabled?: boolean;
   onToggle: () => void;
@@ -83,7 +83,7 @@ export function SwitchRow({ label, hint, enabled, blocked, disabled, onToggle, o
           {hint ? <span id={hintId} className={`block font-normal leading-snug text-muted ${d.hint}`}>{hint}</span> : null}
         </span>
         {/* The sheet's switch centres a 36 px track in a 48 px target: the row gives it those 6 px back, so its track ends on the edge a select and a chevron end on. */}
-        <SettingSwitch enabled={enabled} blocked={blocked} disabled={disabled} size={density === "sheet" ? "sheet" : "row"} className={density === "sheet" ? `-mr-1.5 ${hint ? "landscape:-mt-2" : ""}` : ""} aria-label={label} aria-describedby={hint ? hintId : undefined} onPointerDown={onPressStart} onClick={onToggle} {...switchAttrs} />
+        {enabled === null ? null : <SettingSwitch enabled={enabled} blocked={blocked} disabled={disabled} size={density === "sheet" ? "sheet" : "row"} className={density === "sheet" ? `-mr-1.5 ${hint ? "landscape:-mt-2" : ""}` : ""} aria-label={label} aria-describedby={hint ? hintId : undefined} onPointerDown={onPressStart} onClick={onToggle} {...switchAttrs} />}
       </div>
       {children}
     </div>
