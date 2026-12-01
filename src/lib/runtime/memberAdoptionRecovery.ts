@@ -1,3 +1,4 @@
+import { entryRevision } from "@/lib/agentState/binding";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
@@ -25,7 +26,7 @@ export async function recoverMemberAdoption(registry: AgentRegistry, key: Sessio
     const current = registry.spawnReceiptForHost(key);
     const bound = registry.hostEntry(key);
     if (!isDeepStrictEqual(current, receipt) || !entry || bound?.claimEpoch !== claimEpoch
-      || bound.claimOwner !== entry.claimOwner || !isDeepStrictEqual(bound.structuredHost, entry.structuredHost)
+      || bound.claimOwner !== entry.claimOwner || entryRevision(bound) !== entryRevision(entry)
       || processIdentityStatus(owner) !== "dead") throw new Error("member adoption recovery custody changed");
     assertMemberLaunchAllowed(current!);
   };
@@ -66,7 +67,7 @@ export async function recoverMemberAdoption(registry: AgentRegistry, key: Sessio
   if (!isDeepStrictEqual(settled, { ...receipt, admissionOwner: null,
     hostSetup: { ...receipt.hostSetup, cleanupConfirmed: true } })
     || bound?.claimEpoch !== claimEpoch || bound.claimOwner !== entry!.claimOwner
-    || !isDeepStrictEqual(bound.structuredHost, entry!.structuredHost)
+    || entryRevision(bound) !== entryRevision(entry!)
     || settled!.hostSetup!.processes.some(native => processIdentityStatus(native) !== "dead"))
     throw new Error("member adoption cleanup is not confirmed");
   return true;

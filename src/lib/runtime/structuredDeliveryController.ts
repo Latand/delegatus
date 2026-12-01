@@ -1,4 +1,7 @@
-import { checkpointControlFacts, hostControlFactsFromHealth } from "@/lib/agentState/control";
+import { entryRevision, turnBinding } from "@/lib/agentState/binding";
+import { subjectId } from "@/lib/agentState/store";
+import { checkpointHostHasWork } from "@/lib/agentState/work";
+import { matchesControlTransport, hostControlFactsFromHealth } from "@/lib/agentState/control";
 import { readControlProjection } from "@/lib/agentState/controlStore";
 import { viewerMcpOwnerForEntry, type SeatTickConversation } from "@/lib/agent/registry";
 import { boardFor } from "@/lib/board/store";
@@ -37,7 +40,6 @@ import { withRecordedHostFence } from "@/lib/recordedChecks/hostFence";
 import { wakeRecordedChecks } from "@/lib/recordedChecks/signal";
 import { providerRecoveryAttempt, readProviderRecoveryTurnProof } from "@/lib/pipelines/hostRetirement";
 import { handoffQueue } from "./handoffQueueStore";
-import { blockingHostActivityFlags } from "./hostActivityFlags";
 import { runtimeIdleKillMatches } from "./contracts";
 import { settleNativeQueueEntry } from "./nativeQueueSettlement";
 import { conversationActorRunning, recordObservedWait, recordWait, restoreMissingRecordsAsync } from "./recordWait";
@@ -368,8 +370,10 @@ function invalidateStagedHostFiles(client: RuntimeHostClient): void {
 function hostResolver(
   registry: AgentRegistry,
   hosts: ReadonlyMap<string, EngineHost>,
+  keyedRead?: () => void,
 ): (conversationId: string) => EngineHost | null {
   return (conversationId) => {
+    keyedRead?.();
     const conversation = registry.conversation(conversationId as `conversation_${string}`);
     const generation = conversation?.generations.at(-1);
     if (!conversation || !generation) return null;
@@ -654,7 +658,7 @@ type RegistrySessionProjection = Pick<RuntimeSession,
   | "cwd"
   | "artifactPath"
   | "capabilities"
-  | "activeTurnId"> & { writerClaim: null; producerKind: string; entryUpdatedAt: string | null };
+  | "idleSubject" | "idleBoundary" | "activeTurnId"> & { writerClaim: null; producerKind: string; entryUpdatedAt: string | null };
 
 /** The one runtime projection a conversation's current durable registry row
     supports while no live host publishes for it. */
@@ -697,6 +701,7 @@ function registrySessionProjection(
     /* A copy of the registry names no writer, so no writer's fence survives
        onto a row this copy relabels (docs/design/update-drain-liveness.md, R5). */
     writerClaim: null,
+    ...(entry ? { idleSubject: subjectId(entry), idleBoundary: turnBinding(entry) } : {}),
     producerKind: structuredKind ?? "structured-delivery-controller",
     entryUpdatedAt: entry?.updatedAt ?? null,
   };
@@ -773,6 +778,7 @@ async function publishHostState(
     payload: {
       conversationId,
       sessionKey: adopted.key,
+      idleSubject: subjectId(entry), idleBoundary: turnBinding(entry),
       hostKind: producerKind,
       host,
       turn,
@@ -803,7 +809,29 @@ async function publishHostState(
     },
   };
   if (!launch || !launchPrefix) {
-    await publishStructuredHostProjection(client, event);
+    if (!client.readSession || !client.appendSessionFenced) {
+      // A peer without the keyed publication contract uses its original fence.
+      delete event.payload.idleSubject;
+      delete event.payload.idleBoundary;
+      await publishStructuredHostProjection(client, event);
+      return;
+    }
+    const revision = entryRevision(entry);
+    for (let attempt = 0; ; attempt++) {
+      const session = await client.readSession({ conversationId });
+      const current = registry.hostEntry(adopted.key);
+      if (!current || entryRevision(current) !== revision || conversationIdForEntry(registry, current) !== conversationId) return;
+      const live = adopted.host.agentControlState?.();
+      if (live && (live.turnId !== turnId || live.sessionKey !== adopted.key.sessionId
+        || live.status !== state.status || live.transport && !matchesControlTransport(live, current.structuredHost))) return;
+      try {
+        await client.appendSessionFenced({ ...event, expectedSessionRevision: session?.revision ?? null });
+        break;
+      } catch (error) {
+        if (attempt || !(error instanceof Error) || !error.message.includes("the session row changed after this event's writer read it")) throw error;
+      }
+    }
+    await publishFilesRevision(client);
     return;
   }
   const assertWriter = () => {
@@ -894,6 +922,7 @@ export async function bindStructuredDeliveryQueue(
     progress?: DeliveryProgressStore;
     /** The queue's bounds; tests shorten them. */
     queueTiming?: Partial<StructuredDeliveryQueueTiming>;
+    measure?: (event: "nativeHostVisits" | "guardHostVisits" | "keyedHostReads" | "wakeCallbacks" | "recipientWakes" | "journalLists") => void;
     /** Watchdog and background settlement cadences; 0 leaves each to a direct call. */
     watchdogIntervalMs?: number;
     settlementSweepMs?: number;
@@ -917,8 +946,9 @@ export async function bindStructuredDeliveryQueue(
   const registry = dependencies.registry ?? agentRegistry();
   const permissionGuard = dependencies.permissionGuard ?? productionPermissionGuard(registry);
   const hosts = new Map<string, EngineHost>();
-  const nativeHostPage = new DeliveryHostPage(hosts);
-  const guardHostPage = new DeliveryHostPage(hosts);
+  const measure = dependencies.measure;
+  const nativeHostPage = new DeliveryHostPage(hosts, 8, measure && (() => measure("nativeHostVisits")));
+  const guardHostPage = new DeliveryHostPage(hosts, 8, measure && (() => measure("guardHostVisits")));
   // Registration events can request a drain while startup is still seating
   // the remaining hosts. Their original queued operations must wait for those
   // seats instead of attempting competing recovery and terminalizing them.
@@ -1178,14 +1208,28 @@ export async function bindStructuredDeliveryQueue(
         controllerDiagnosticError("[structured delivery] a failed switch's hold could not be written; it stays owed", { operationId: effect.operationId });
         return false;
       },
-      effects: (kinds, afterEventSeq) => effectPages.read(kinds, afterEventSeq),
-      effectsForConversation: (conversationId, kinds, afterEventSeq) => client.effectBatch(kinds, afterEventSeq, { conversationId }),
+      recipientWake: measure && (() => measure("recipientWakes")),
+      effects: (kinds, afterEventSeq) => {
+        measure?.("journalLists");
+        return effectPages.read(kinds, afterEventSeq);
+      },
+      effectsForConversation: (conversationId, kinds, afterEventSeq) => {
+        measure?.("journalLists");
+        return client.effectBatch(kinds, afterEventSeq, { conversationId });
+      },
       takeEffectsReadFailure: () => effectPages.takeReadFailure(),
-      idleContinuationCurrent: async (conversationId, fence) => {
-        const session = await readRuntimeSession(client, { conversationId });
+      idleContinuationCurrent: async (conversationId, fence, operationId) => {
+        const session = await readRuntimeSession(client, { conversationId, ...(fence.subject ? { idleContinuationId: operationId } : {}) });
         // This operation itself blocks retirement. Admission and the claim
         // checked other work; the shared actuation section now excludes sends.
-        return !!session && runtimeIdleKillMatches({ ...session, retirementBlocked: false }, session.sessionKey, fence);
+        if (!session || !runtimeIdleKillMatches({ ...session, retirementBlocked: false }, session.sessionKey, fence)) return false;
+        if (!fence.subject) return true;
+        if (session.idleContinuationCurrent !== true) return false;
+        const entry = registry.hostEntry(session.sessionKey);
+        const live = hosts.get(sessionKeyId(session.sessionKey))?.agentControlState?.();
+        return !!entry && subjectId(entry) === fence.subject && !!live?.idle && !live.attentionPending
+          && matchesControlTransport(live, entry.structuredHost) && !checkpointHostHasWork(entry)
+          && `${entry.claimOwner}:${entry.structuredHost?.writerClaimEpoch}` === fence.writerClaim;
       },
       seatQuotaDispatchGuard: prepareSeatQuotaDispatch,
       checkoutMergerDispatchGuard: async (operationId, conversationId) => {
@@ -1422,7 +1466,7 @@ export async function bindStructuredDeliveryQueue(
         }
       },
     },
-    hostResolver(registry, hosts),
+    hostResolver(registry, hosts, measure && (() => measure("keyedHostReads"))),
     async (conversationId, expectedKey, onlyIfIdle, authority, providerRecovery, explicit) => {
       if (providerRecovery && !onlyIfIdle) return false;
       const killConversation = conversationId as ViewerConversationId;
@@ -1486,6 +1530,10 @@ export async function bindStructuredDeliveryQueue(
         // Read the operation after preparation and native proof. Neither wait
         // may carry a superseded executor claim into the signal boundary.
         const result = await client.operationStatus(authority.operationId).catch(() => null);
+        if (onlyIfIdle.witness !== undefined) {
+          const session = await client.readSession?.({ conversationId }).catch(() => null);
+          if (!session || !runtimeIdleKillMatches(session, expectedKey, onlyIfIdle)) return false;
+        }
         // Rebind may have happened while the socket read was pending.
         return !stopped && state.activeQueue === queue && result?.receipt.status === "delivering"
           && result.receipt.retirementClaim?.executorId === authority.claim.executorId
@@ -1551,8 +1599,8 @@ export async function bindStructuredDeliveryQueue(
           && (entry.structuredTerminationSurvivors ?? []).some(identity => identity.pid === captured.root.pid
             && identity.startIdentity === captured.root.startIdentity && identity.bootEpoch === captured.root.bootEpoch);
         return !!entry?.structuredHost && generation?.id === expectedKey.sessionId
-          && !entry.host && entry.status === "idle" && checkpointControlFacts(entry.structuredHost).turnId === null
-          && entry.structuredHost.pendingAttention.length === 0 && blockingHostActivityFlags(entry.structuredHost.activeFlags).length === 0
+          && !entry.host && entry.status === "idle" && !checkpointHostHasWork(entry)
+          && (onlyIfIdle.subject === undefined || subjectId(entry) === onlyIfIdle.subject)
           && (`${entry.claimOwner}:${entry.structuredHost.writerClaimEpoch}` === onlyIfIdle.writerClaim || releasedCapturedWriter);
       };
       if (!await durableAuthority() || !idleAuthority()) return false;
@@ -1855,8 +1903,9 @@ export async function bindStructuredDeliveryQueue(
   };
   const enforceGuard = (onlyIfChanged = false) => guarding ??= enforceAccountCreditGuard(registry,
     guardHosts,
-    async (key, host) => hosts.get(sessionKeyId(key)) === host
-      && (await state.terminateActiveHost?.(key) ?? false),
+    async (key, host, process, current) => hosts.get(sessionKeyId(key)) === host
+      && (await state.terminateActiveHost?.(key, process, async () => !stopped && state.activeQueue === queue
+        && hosts.get(sessionKeyId(key)) === host && current() ? null : { status: 409, error: "credit guard authority changed" }) ?? false),
     (id, since) => hasRuntimeSwitchKill(client, id, since, [], true), async request => {
       const { enqueueStructuredMessage } = await import("./structuredMessageDelivery");
       const authorize = () => {
@@ -1890,6 +1939,7 @@ export async function bindStructuredDeliveryQueue(
   const scheduleDrain = (delayMs = DELIVERY_DRAIN_COALESCE_MS): boolean => !stopped && drainWake.schedule(delayMs);
   const drainWithRetry = async (afterAdmission = false, freshAdmission = false, conversationId?: string): Promise<void> => {
     if (stopped) return;
+    measure?.("wakeCallbacks");
     let guardFailed = false;
     try {
       if (!startupPending) {
@@ -2009,7 +2059,7 @@ export async function bindStructuredDeliveryQueue(
       && current.parentConversationId === payload.parentConversationId
       && current.cwd === payload.cwd
       && current.artifactPath === payload.artifactPath
-      && current.activeTurnId === null
+      && current.activeTurnId === null && current.idleSubject === payload.idleSubject && current.idleBoundary === payload.idleBoundary
       && (current.writerClaim ?? null) === null) return;
     projectionRevision += 1;
     const event: RuntimeEventInput = {

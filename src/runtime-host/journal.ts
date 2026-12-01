@@ -6,7 +6,7 @@ import { RuntimeDataCorruptionError } from "@/lib/runtime/dataCorruption";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { performanceSpans } from "@/lib/performanceSpans";
-import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
+import { idleFenceRevision, runtimeIdleKillMatches, type RuntimeIdleKillFence } from "@/lib/runtime/contracts";
 import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIELDS, type RuntimeSnapshotMetadata } from "@/lib/runtime/snapshotReads";
 import { measureBlocking } from "@/lib/blockingWaits";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
@@ -1311,7 +1311,7 @@ export class RuntimeJournal {
         const session = this.entity<RuntimeSession>("session", command.conversationId);
         if (!session || !runtimeIdleKillMatches(session, session.sessionKey, command.onlyIfIdle)
           || this.retirementBlocked(command.conversationId, operationId)
-          || this.idleContinuationStopped(command.conversationId, command.onlyIfIdle.revision, operationId)
+          || this.idleContinuationStopped(command.conversationId, command.onlyIfIdle, operationId)
           || this.retirementInProgress(command.conversationId)) {
           status = "failed";
           // Only an unclaimed effect proves that host execution never began.
@@ -1705,14 +1705,37 @@ export class RuntimeJournal {
     }
     // Presentation drops an ended turn's body, so its handoff is not read.
     const session = conversationId ? this.entity<RuntimeSession>("session", conversationId, false) : null;
-    if (session) return { ...this.presentSession(session), retirementBlocked: this.retirementBlocked(session.conversationId) };
+    if (session) return this.presentKeyedSession(session, identity.idleContinuationId);
     if (!artifactPath) return null;
     const row = this.db.query<{ state_json: string }, [string]>(
       "SELECT state_json FROM entities WHERE kind = 'session' AND json_extract(state_json, '$.artifactPath') = ? ORDER BY id LIMIT 1",
     ).get(artifactPath);
     if (!row) return null;
     const matched = JSON.parse(row.state_json) as RuntimeSession;
-    return { ...this.presentSession(matched), retirementBlocked: this.retirementBlocked(matched.conversationId) };
+    return this.presentKeyedSession(matched);
+  }
+
+  private presentKeyedSession(session: RuntimeSession, operationId?: string): RuntimeSession {
+    const presented = this.presentSession(session);
+    if (session.idleSubject) {
+      presented.semanticIdleFence = true;
+      presented.idleWitness = session.idleWitnessHead === session.revision ? session.idleWitness : session.revision;
+      presented.idleWitnessHead = session.revision;
+    }
+    if (operationId !== undefined) {
+      const held = typeof operationId === "string" && operationId.length <= 1024
+        ? this.db.query<{ request_json: string }, [string, string]>(`
+          SELECT request_json FROM operations WHERE operation_id = ? AND conversation_id = ?
+            AND json_extract(receipt_json, '$.status') = 'delivering'
+        `).get(operationId, session.conversationId) : null;
+      const command = held ? JSON.parse(held.request_json) as RuntimeOperationCommand : null;
+      presented.idleContinuationCurrent = !!(command?.kind === "send" && command.onlyIfIdle
+        && runtimeIdleKillMatches(session, session.sessionKey, command.onlyIfIdle)
+        && !this.retirementBlocked(session.conversationId, operationId)
+        && !this.retirementInProgress(session.conversationId)
+        && !this.idleContinuationStopped(session.conversationId, command.onlyIfIdle, operationId));
+    }
+    return { ...presented, retirementBlocked: this.retirementBlocked(session.conversationId) };
   }
 
   /** Indexed, snapshot-fenced proof for a launch's dispatch boundary. The
@@ -2797,6 +2820,14 @@ export class RuntimeJournal {
     const projection = stableJson({ revision, lastKind: input.kind, payload: input.payload });
     this.db.query("INSERT INTO projections(scope, revision, state_json, checkpoint_seq) VALUES (?, ?, ?, ?) ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision, state_json=excluded.state_json, checkpoint_seq=excluded.checkpoint_seq").run(scope, revision, projection, seq);
     this.project(event, input.payload);
+    if (input.scope.type === "session" && input.kind !== "session-status") {
+      // Even a late event that the entity fold ignores consumes the idle
+      // observation. A normal session projection already wrote this revision.
+      this.db.query(`UPDATE entities SET revision = ?, checkpoint_seq = ?, updated_at = ?,
+        state_json = json_set(state_json, '$.revision', ?)
+        WHERE kind = 'session' AND id = ? AND revision <> ?
+          AND json_type(state_json, '$.idleSubject') = 'text'`).run(revision, seq, event.created_at, revision, input.scope.id, revision);
+    }
     if (input.effect) this.insertEffect(input.effect, seq);
     this.metaSet("seq", String(seq));
     this.metaSet("published_seq", String(seq));
@@ -2919,7 +2950,7 @@ export class RuntimeJournal {
     } else if (command.kind === "send" && command.onlyIfIdle && !relayReply
       && (!session || !runtimeIdleKillMatches(session, session.sessionKey, command.onlyIfIdle)
         || this.retirementBlocked(command.conversationId)
-        || this.idleContinuationStopped(command.conversationId, command.onlyIfIdle.revision, operationId))) {
+        || this.idleContinuationStopped(command.conversationId, command.onlyIfIdle, operationId))) {
       status = "rejected";
       reason = "idle-continuation-cancelled";
     } else if (command.kind === "native-queue") {
@@ -3146,7 +3177,7 @@ export class RuntimeJournal {
 
   /** A stop admitted after the observed idle session fences automatic work
       even when teardown fails without changing that session's revision. */
-  private idleContinuationStopped(conversationId: string, revision: number, operationId: string): boolean {
+  private idleContinuationStopped(conversationId: string, fence: RuntimeIdleKillFence, operationId: string): boolean {
     const ids = ["stop", "interrupt", "kill"].flatMap(kind => ["operator", "unknown"].map(origin =>
       `${kind}-boundary:${conversationId}:${origin}`));
     ids.push(`kill-boundary:${conversationId}`);
@@ -3160,11 +3191,12 @@ export class RuntimeJournal {
             AND json_extract(boundary.payload_json, '$.origin') = 'unknown')
         AND boundary.state = 'retained'
         AND COALESCE(json_extract(boundary.payload_json, '$.origin'), 'unknown') != 'system'
-        AND (json_extract(boundary.payload_json, '$.sessionRevision') = ?
+        AND (json_extract(boundary.payload_json, '$.sessionRevision') BETWEEN ? AND ?
           OR json_extract(boundary.payload_json, '$.sessionRevision') IS NULL
-            AND COALESCE(json_extract(boundary.payload_json, '$.admissionEventSeq'), boundary.event_seq) > ?)
+            AND (? = 1 OR COALESCE(json_extract(boundary.payload_json, '$.admissionEventSeq'), boundary.event_seq) > ?))
       LIMIT 1
-    `).get(...ids, conversationId, revision, admission);
+    `).get(...ids, conversationId, idleFenceRevision(fence), fence.revision ??
+      this.entity<RuntimeSession>("session", conversationId, false)?.revision ?? idleFenceRevision(fence), Number(fence.witness !== undefined), admission);
   }
 
   /** Keyed, durable work evidence; the eight displayed receipts cannot prove
@@ -3450,6 +3482,21 @@ export class RuntimeJournal {
       const merged = baseSession(scope.id, { ...(previous ?? {}), ...payload }, event.revision);
       merged.attentionIds = strings(payload.attentionIds ?? previous?.attentionIds);
       merged.recentReceipts = receipts(previous?.recentReceipts);
+      // An unbound publication falls back to exact-revision fencing. The
+      // journal alone assigns the witness, including across process restart.
+      if (typeof payload.idleSubject === "string" && /^[a-f0-9]{48}$/.test(payload.idleSubject)) {
+        merged.idleSubject = payload.idleSubject;
+        if (typeof payload.idleBoundary === "string" && /^[a-f0-9]{64}$/.test(payload.idleBoundary)) merged.idleBoundary = payload.idleBoundary;
+        const unchanged = previous && previous.idleSubject === merged.idleSubject && previous.idleBoundary === merged.idleBoundary
+          && previous.conversationId === merged.conversationId
+          && previous.sessionKey.engine === merged.sessionKey.engine && previous.sessionKey.sessionId === merged.sessionKey.sessionId
+          && previous.writerClaim === merged.writerClaim && previous.host === merged.host && previous.turn === merged.turn
+          && previous.activeTurnId === merged.activeTurnId && previous.artifactPath === merged.artifactPath
+          && stableJson([...previous.attentionIds].sort()) === stableJson([...merged.attentionIds].sort());
+        merged.idleWitness = unchanged && previous.revision === event.revision - 1
+          ? (previous.idleWitnessHead === previous.revision ? previous.idleWitness : previous.revision) : event.revision;
+        merged.idleWitnessHead = event.revision;
+      }
       // Publishers cannot replace durable native custody. Preserve an absent
       // legacy checkpoint too: an idle sample cannot reconstruct lost starts.
       merged.nativeTurnClaims = previous ? previous.nativeTurnClaims : [];

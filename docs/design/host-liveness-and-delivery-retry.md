@@ -4,6 +4,23 @@ On 2026-11-24 the operator requested one decision about the live host, the unfin
 
 **Decision.** Extend the serving Viewer’s agent-state evaluator to answer for one exact host and turn. Let each effect owner verify that answer at the point of action. Schedule delivery work by obligation, with one controller timer for the earliest due obligation. A confirmed stop, a completed registration and a delivered message each require their own evidence.
 
+## Implementation on the integrated base
+
+The implementation of #4283 starts at `1c1344776`, which includes #4205 at
+`52e9d9692` and #4229 at `e7cdd81d1`. The stored v1 projection carries a
+`host-v2:` entry digest, a conversation binding, operation membership and cursor
+coverage. A legacy row remains readable and requires a fresh observation for
+effect authority. The ordered automatic-stop policy lives in
+`src/lib/agentState/retirement.ts`. The stop owner retains its original tree
+capture receipt and checks it before each effect.
+
+A keyed session read advertises semantic idle fencing after the journal receives
+a process-bound status publication. The command carries `subject`, `witness`
+and `writerClaim`. An identical status advances the replay revision and retains
+the idle witness. Turn events, including late output on a closed turn, advance
+the witness. Older publications and peers use the exact-revision command. The
+same conditional send or kill is checked at journal admission and execution.
+
 ## Evidence and baseline
 
 Source references below refer to main at `6d6298742dff628c32ae27d714dd5b83486b5edb`. The overlap table identifies its PR-head references separately. The measurements are historical. The review used prior incident records and fixtures (the 2026-11-20 architecture review, line 5).

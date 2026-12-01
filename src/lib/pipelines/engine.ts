@@ -1,3 +1,6 @@
+import { centralIdleEligible } from "@/lib/agentState/model";
+import { conversationBinding, entryRevision } from "@/lib/agentState/binding";
+import { idleFenceRevision, runtimeIdleFence } from "@/lib/runtime/contracts";
 import { restoreRejectedPublicationRepair } from "./publicationRepairRollback";
 import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type BriefWarning } from "./briefWarnings";
 import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDeliveryReasons";
@@ -1486,16 +1489,19 @@ export async function stopPipelineStageAgent(
         };
         if (!KILL_REFUSED_STATES.has(receipt.receipt.status)
           || !IDLE_STOP_NO_EFFECT_REASONS.has(receipt.receipt.reason ?? "")) {
-          if (probes.onlyIfIdle.revision <= previous.revision) {
+          if (idleFenceRevision(probes.onlyIfIdle) <= previous.revision) {
             return await confirmStageStop(probe, previous.operationId, receipt.receipt.status, probes, previous, receiptDeadline);
           }
           return { outcome: "unconfirmed", operationId: previous.operationId, detail: "the earlier stage stop has no no-effect receipt" };
         }
       }
       if (!probes.onlyIfIdle) return { outcome: "deferred" };
+      if (previous && (previous.writerClaim !== probes.onlyIfIdle.writerClaim
+        || previous.subject && previous.subject !== probes.onlyIfIdle.subject)) return { outcome: "deferred" };
       const owned = await claimIdleStop(ownerKey, {
         conversationId: probe.conversationId, sessionKey: probe.key, transcriptPath: probe.transcriptPath,
-        revision: probes.onlyIfIdle.revision, writerClaim: probes.onlyIfIdle.writerClaim,
+        revision: idleFenceRevision(probes.onlyIfIdle), ...(probes.onlyIfIdle.subject ? { subject: probes.onlyIfIdle.subject } : {}),
+        writerClaim: probes.onlyIfIdle.writerClaim,
       }, previous ?? undefined, previous?.operationId);
       binding = owned.binding;
       assertCurrent();
@@ -1603,7 +1609,7 @@ export async function retirePipelineStageAgent(
       return { outcome: "deferred" };
     }
     return await stopPipelineStageAgent(target, { ...probes, client,
-      onlyIfIdle: { revision: session.revision, writerClaim: session.writerClaim },
+      onlyIfIdle: runtimeIdleFence(session, session.writerClaim),
     });
   } catch {
     return { outcome: "deferred" };
@@ -1694,7 +1700,7 @@ export async function stopSettledPipelineStageWriter(
       return { outcome: "failed", error: `the runtime host holds the stage host but reads its turn as ${session.turn}, so no stop could be fenced on it` };
     }
     const stopped = settle(await stopPipelineStageAgent(target, { ...probes, client, automatic: true,
-      onlyIfIdle: { revision: session.revision, writerClaim: session.writerClaim }, observationGuard: guard }));
+      onlyIfIdle: runtimeIdleFence(session, session.writerClaim), observationGuard: guard }));
     if (stopped.outcome !== "deferred" || turnBegan) return stopped;
     /* The conditional kill was refused or did not answer. A turn that began
        explains it; a host still idle does not, and that try is spent. */
@@ -2578,10 +2584,11 @@ export function defaultPipelinePorts(
         ...(options?.recordedSurvivors ? { recordedSurvivors: options.recordedSurvivors } : {}) }),
     stopInterruptedStageAgent: async (target, options) => {
       const probe = await stageHostProbe(target);
+      const originalEntry = probe ? registry.hostEntry(probe.key) : null;
       const stamp = () => {
         if (!probe) return null;
         const current = registry.readOnlySnapshot();
-        const generation = current.conversations[probe.conversationId]?.generations.at(-1);
+        const conversation = current.conversations[probe.conversationId];
         const entry = current.entries[sessionKeyId(probe.key)];
         let artifact: [number, number, number] | null = null;
         try {
@@ -2590,8 +2597,9 @@ export function defaultPipelinePorts(
         } catch { /* An unreadable or removed artifact withdraws its old stamp. */ }
         /* The stop's own tree capture moves the row's revision. It is the one
            registry write this stamp reads through; any other still withdraws. */
-        const revision = ownCapture && entry?.updatedAt === ownCapture.updatedAt ? ownCapture.previousUpdatedAt : entry?.updatedAt;
-        return JSON.stringify([generation?.id, revision, entry?.structuredHost?.process, artifact]);
+        const own = ownCapture && entry?.structuredTerminationCaptureId === ownCapture.captureId;
+        const revision = entry && entryRevision(entry, own && originalEntry ? originalEntry : entry);
+        return JSON.stringify([conversationBinding(conversation), revision, artifact]);
       };
       let ownCapture: StructuredTerminationCapture | null = null;
       const observed = stamp();
@@ -2739,7 +2747,21 @@ export function defaultPipelinePorts(
           }
           return "dead";
         }
-        if (session.turn === "idle") return "idle";
+        if (session.turn === "idle") {
+          const conversation = registry.conversation(conversationId as ViewerConversationId);
+          const generation = conversation?.generations.at(-1);
+          if (!conversation || !generation) return null;
+          const entry = registry.hostEntry({ engine: conversation.engine, sessionId: generation.id });
+          if (!entry) return null;
+          const { servingAgentStateService } = await import("@/lib/agentState/service");
+          const service = servingAgentStateService();
+          const { readControlProjection } = await import("@/lib/agentState/controlStore");
+          if (service?.ports.registry === registry) await service.refreshForEffect(entry);
+          const current = registry.hostEntry(entry.key);
+          if (!current || entryRevision(current) !== entryRevision(entry)) return null;
+          const projection = readControlProjection(registry, current, conversationId);
+          return projection && centralIdleEligible(projection.facts, Date.now(), 0) ? "idle" : null;
+        }
         const liveness = await conversationTurnLiveness(registry, conversationId as ViewerConversationId, dependencies.liveness);
         return liveness?.state === "severed" ? "stalled" : null;
       } catch { return null; }

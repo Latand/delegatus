@@ -1,3 +1,4 @@
+import { hostTurnBusy } from "@/lib/agentState/model";
 import fs from "node:fs";
 import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport, runtimeControlFacts } from "@/lib/agentState/control";
 import { readControlProjection } from "@/lib/agentState/controlStore";
@@ -623,7 +624,10 @@ function awaitingRecipientTurn(
     return live.turnId !== null && (live.status === "active" || live.status === "attention");
   }
   const projection = entry && readControlProjection(registry, entry, conversation.id);
-  if (projection) return projection.facts.turn.determined && projection.facts.turn.value.state === "open";
+  if (projection) {
+    const busy = hostTurnBusy(projection.facts, Date.now());
+    if (busy.determined) return busy.value;
+  }
   return checkpointControlFacts(entry?.structuredHost).turnId !== null;
 }
 

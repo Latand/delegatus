@@ -1,3 +1,4 @@
+import { turnBinding } from "./binding";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { readRuntimeSession, type RuntimeHostClient } from "@/lib/runtime/client";
@@ -28,7 +29,7 @@ export async function publishAgentProjection(registry: AgentRegistry, client: Ru
   await publishStructuredHostProjection(client, { scope: { type: "session", id: projection.conversationId }, kind: "session-status",
     expectedSessionRevision: session.revision,
     producer: { kind: "viewer", eventKey: `agent-state:${projection.subject}:${projection.revision}` },
-    payload: { conversationId: projection.conversationId, sessionKey: entry.key, host, turn, activeTurnId,
+    payload: { conversationId: projection.conversationId, sessionKey: entry.key, idleSubject: projection.subject, idleBoundary: turnBinding(entry), host, turn, activeTurnId,
       writerClaim, reconciliationRevision: projection.revision } }, invalidateFiles);
   return current();
 }

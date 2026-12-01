@@ -65,6 +65,7 @@ interface StructuredOperationStatus {
 }
 
 export interface StructuredDeliveryQueuePort {
+  recipientWake?(): void;
   /** Restore the immutable admission cohort before a recovered kill can end. */
   fencePendingSends?(operationIds: readonly string[]): Promise<void>;
   /** Only affirmative current-seat authority opts a conversation in. */
@@ -75,7 +76,7 @@ export interface StructuredDeliveryQueuePort {
   /** Durable withdrawal of a pipeline attempt, including after replacement. */
   conversationRetired?(conversationId: string): string | null;
   /** Re-read the idle revision after claiming an automatic continuation. */
-  idleContinuationCurrent?(conversationId: string, fence: import("./contracts").RuntimeIdleKillFence): Promise<boolean>;
+  idleContinuationCurrent?(conversationId: string, fence: import("./contracts").RuntimeIdleKillFence, operationId: string): Promise<boolean>;
   seatQuotaDispatchGuard?(operationId: string, conversationId: string, project: string): Promise<() => void>;
   checkoutMergerDispatchGuard?(operationId: string, conversationId: string): Promise<() => void>;
   /** Pause durable effects while an automatic release handoff owns admission. */
@@ -1239,6 +1240,7 @@ export class StructuredDeliveryQueue {
         continue;
       }
       targets.push([conversationId, this.startLane(conversationId, async (lane) => {
+        this.port.recipientWake?.();
         if (await this.port.deferTarget?.(conversationId)) {
           const deferred = grouped.get(conversationId) ?? [];
           // Termination uses the recorded session identity without adopting
@@ -2667,7 +2669,7 @@ export class StructuredDeliveryQueue {
           if (!claimed.readable) this.retrySoon();
           continue;
         }
-        const current = await readEvidence(() => this.port.idleContinuationCurrent?.(effect.conversationId, effect.onlyIfIdle!) ?? false);
+        const current = await readEvidence(() => this.port.idleContinuationCurrent?.(effect.conversationId, effect.onlyIfIdle!, effect.operationId) ?? false);
         if (!current.readable) {
           // The claim succeeded and no host call began. Retry this same fenced
           // operation when its session evidence is readable again.

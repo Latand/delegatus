@@ -4824,7 +4824,7 @@ test.each(["runtime", "session", "session-error", "journal", "journal-error", "s
       readSession: async () => {
         if (outage === "session-error") throw new Error("session unavailable");
         const current = journal.readSession({ conversationId: conversation.id })!;
-        return outage === "session" ? null : outage === "same-revision" ? { ...current, revision: captured.revision }
+        return outage === "session" ? null : outage === "same-revision" ? { ...current, revision: captured.revision ?? current.revision }
           : outage === "unhosted" ? { ...current, host: "unhosted" as const, writerClaim: null } : current;
       },
       operationStatus: async () => { if (outage === "journal-error") throw new Error("journal unavailable"); return null; },

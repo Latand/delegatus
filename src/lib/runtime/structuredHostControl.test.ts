@@ -1,3 +1,7 @@
+import { conversationBinding, entryRevision } from "@/lib/agentState/binding";
+import { evaluateAgentState, fact, type AgentFacts } from "@/lib/agentState/model";
+import { subjectId } from "@/lib/agentState/store";
+import { registryHostWork } from "@/lib/agentState/work";
 import { readHostExit } from "./hostExit";
 import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -965,7 +969,7 @@ test("a ref with no observed identity grants no authority at all", async () => {
    re-read here, one step before the signal. These drive that gate with a
    snapshot the ref does not agree with — the state that changed in between. */
 function gateSnapshot(over: { turn?: string; seat?: boolean } = {}): RegistryFile {
-  return snapshot({
+  const file = snapshot({
     entries: { [`claude:${CLAUDE_SESSION}`]: entry({}) },
     conversations: {
       [LANE_CONVERSATION]: conversation({
@@ -982,6 +986,23 @@ function gateSnapshot(over: { turn?: string; seat?: boolean } = {}): RegistryFil
       }
       : {},
   });
+  const host = file.entries[`claude:${CLAUDE_SESSION}`]!;
+  const subject = subjectId(host);
+  const evidence = { source: "registry-cache" as const, observedAt: NOW_MS, subjectRevision: entryRevision(host), ref: "fixture" };
+  const transcript = fact({ artifact: "fixture", signature: "fixture", size: 0, coveredFrom: 0, bytesRead: 0, mtimeMs: NOW_MS - 6 * 3_600_000 }, evidence);
+  const facts: AgentFacts = { subject, engine: "claude", revision: evidence.subjectRevision,
+    process: fact({ status: "alive", identity: host.structuredHost!.process! }, evidence), owner: fact("absent", evidence),
+    turn: fact({ state: over.turn === "busy" ? "open" : "closed", nativeId: null, localRef: null, opening: null,
+      closing: null, tools: 0, at: NOW_MS }, evidence),
+    activity: fact({ tools: 0, flags: [], providerRetry: false }, evidence), attention: fact([], evidence), obligations: fact([], evidence),
+    transcript };
+  file.receipts = {}; file.heldDeliveries = {}; file.deliveryOperationOwners = {};
+  file.agentStates = { [subject]: { version: 1, subject, conversationId: LANE_CONVERSATION,
+    cursorEvidence: { durable: 3, memory: null, tail: 3, exact: false },
+    conversationBinding: conversationBinding(file.conversations[LANE_CONVERSATION]), workRevision: registryHostWork(file, host).obligationsRevision,
+    entryKey: `claude:${CLAUDE_SESSION}`, facts, verdict: evaluateAgentState(facts, NOW_MS), revision: 1,
+    pendingPublication: false, rssBytes: null, divergence: null } };
+  return file;
 }
 
 const NOW_MS = Date.parse("2026-08-26T12:00:00.000Z");
@@ -1026,8 +1047,17 @@ test("kill idle checks the current conversation turn without reading projections
   expect(projectionReads).toBe(0);
 });
 
+test("unfinished delivery protects a quiet resource target whose native turn already closed", () => {
+  const file = gateSnapshot();
+  file.heldDeliveries = { pending: { id: "pending", state: "held", conversationId: LANE_CONVERSATION,
+    runtimeConversationId: LANE_CONVERSATION, command: { operationId: "reserved" } } } as unknown as RegistryFile["heldDeliveries"];
+  expect(structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
+    snapshot: () => file, now: () => NOW_MS, transcriptSignature: () => "fixture", transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000,
+  })?.status).toBe(409);
+});
+
 test("kill idle refuses a host whose transcript moved since the list was taken", () => {
-  const dependencies = { snapshot: () => gateSnapshot(), now: () => NOW_MS };
+  const dependencies = { snapshot: () => gateSnapshot(), transcriptSignature: () => "fixture", now: () => NOW_MS };
 
   expect(structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
     ...dependencies,
@@ -1043,6 +1073,7 @@ test("kill idle refuses a host whose transcript moved since the list was taken",
 test("a seat taken since the list was taken survives both bulk kills until ticked", () => {
   const dependencies = {
     snapshot: () => gateSnapshot({ seat: true }),
+    transcriptSignature: () => "fixture",
     transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000,
     now: () => NOW_MS,
   };
@@ -1086,7 +1117,7 @@ test("kill all takes a live host, and a row kill takes a mid-turn one", () => {
 
 test("a host no registry record covers has no idle age to prove", () => {
   const orphan = ref({ pid: 4_100, startIdentity: "4100:start", lastActiveAt: new Date(NOW_MS - 6 * 3_600_000).toISOString() });
-  const dependencies = { snapshot: () => gateSnapshot(), now: () => NOW_MS };
+  const dependencies = { snapshot: () => gateSnapshot(), transcriptSignature: () => "fixture", now: () => NOW_MS };
 
   expect(structuredHostKillRefusal(orphan, { kind: "idle", hours: 2 }, false, dependencies))
     .toMatchObject({ status: 409, error: expect.stringContaining("own row") });
@@ -1122,7 +1153,7 @@ test("a complete row yields a ref bound to its conversation, with the owner gene
       sessionId: CLAUDE_SESSION,
       conversationId: LANE_CONVERSATION,
       seat: false,
-      turnBusy: false,
+      turnBusy: null,
       owned: false,
     },
     owner: { identity: { pid: process.pid }, status: "alive" },

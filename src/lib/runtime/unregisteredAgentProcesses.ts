@@ -1,3 +1,4 @@
+import { runtimeIdleFence, idleFenceRevision } from "./contracts";
 import fs from "node:fs";
 import { constants } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
@@ -330,19 +331,19 @@ export async function reconcileUnregisteredAgentProcesses(ports: OrphanSweepPort
         const releasedSession = (session.host === "dead" || session.host === "unhosted")
           && session.turn === "unknown" && session.writerClaim === null;
         if (releasedSession !== (session.writerClaim === null) || (!releasedSession && !session.writerClaim)) return false;
-        if (attemptRevision !== session.revision) {
-          attemptRevision = session.revision;
-          const attempt = ports.attemptId?.(launch.launchId, session.revision) ?? randomUUID();
-          retirementId = `unregistered-retirement-${launch.launchId}-${session.revision}-${attempt}`;
+        const fence = runtimeIdleFence(session, releasedSession ? "released-session" : session.writerClaim!, releasedSession);
+        const revision = idleFenceRevision(fence);
+        if (attemptRevision !== revision) {
+          attemptRevision = revision;
+          const attempt = ports.attemptId?.(launch.launchId, revision) ?? randomUUID();
+          retirementId = `unregistered-retirement-${launch.launchId}-${revision}-${attempt}`;
         }
         let admitted;
         try {
           admitted = await ports.client.command({
             kind: "kill", operationId: retirementId, idempotencyKey: retirementId,
             conversationId: launch.conversationId, sessionKey: launch.key,
-            onlyIfIdle: { revision: session.revision,
-              writerClaim: releasedSession ? "released-session" : session.writerClaim!,
-              ...(releasedSession ? { releasedSession: true as const } : {}) },
+            onlyIfIdle: fence,
           } satisfies RuntimeOperationCommand);
         } catch {
           await failUnclaimed("orphan retirement admission could not be confirmed");

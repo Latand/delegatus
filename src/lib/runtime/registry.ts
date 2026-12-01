@@ -1,3 +1,5 @@
+import { cursorEvidenceMatches } from "@/lib/agentState/model";
+import { registryHostWork } from "@/lib/agentState/work";
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
@@ -45,7 +47,7 @@ import { restartCutEvidenceHolds } from "./restartCutHold";
 import { verifiedSignalDomainProcesses } from "./agentSignalSandbox";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
-import { registryConversationsForEntryKey, registryKeysMatchingBounded, registryStartupSelectionUnchanged } from "@/lib/agent/sqliteRegistryStore";
+import { registryConversationsForEntryKey, registryStartupSelectionUnchanged } from "@/lib/agent/sqliteRegistryStore";
 import { entryRevision, readAgentProjection, subjectId as agentStateSubjectId } from "@/lib/agentState/store";
 import { cachedAgentObservationForRevision } from "@/lib/agentState/projectionCache";
 import { fileSignature } from "@/lib/agentState/transcript";
@@ -975,9 +977,10 @@ function settledOrphanWithPendingDelivery(registry: AgentRegistry, entry: AgentR
   // facts revision and separately recheck the exact process/claim/obligation
   // identities below.
   const factsRevision = expectedFactsRevision ?? currentRevision;
-  const projection = cachedAgentObservationForRevision(subject, factsRevision)
+  const projection = cachedAgentObservationForRevision(subject, factsRevision, registry.filename)
     ?? readAgentProjection(registry, subject);
   if (!projection || projection.entryKey !== sessionKeyId(entry.key) || projection.subject !== agentStateSubjectId(entry)
+    || !cursorEvidenceMatches(projection.cursorEvidence, entry.structuredHost.eventCursor)
     || projection.facts.revision !== factsRevision || projection.verdict.state !== "unowned"
     || projection.verdict.quality !== "verified" || projection.verdict.missing.length !== 0) return false;
   const { process: proc, owner, turn, attention, transcript, obligations } = projection.facts;
@@ -991,33 +994,11 @@ function settledOrphanWithPendingDelivery(registry: AgentRegistry, entry: AgentR
     try { return fileSignature(fs.statSync(entry.artifactPath!, { bigint: true })); } catch { return null; }
   })();
   if (!entry.artifactPath || !expectedProcessSignature || transcript.value.signature !== expectedProcessSignature) return false;
-  const durable = registry.agentStateRead(file => {
-    const conversations = registryConversationsForEntryKey(file, sessionKeyId(entry.key));
-    const ids = conversations.map(row => row.id);
-    const receipts = registryKeysMatchingBounded(file, "receipts", [
-      { field: "key.sessionId", value: entry.key.sessionId },
-      { field: "state", value: ["starting", "path-pending", "pane-bound", "host-verified", "prompt-delivered"] },
-    ], 33).map(key => file.receipts[key]!).filter(row => row.key?.engine === entry.key.engine);
-    const deliveries = registryKeysMatchingBounded(file, "heldDeliveries", [
-      { field: "conversationId", value: ids }, { field: "state", value: ["held", "assigned", "delivery-uncertain"] },
-    ], 33).map(key => file.heldDeliveries[key]!);
-    const owners = registryKeysMatchingBounded(file, "deliveryOperationOwners", [
-      { field: "conversationId", value: ids }, { field: "custodyState", value: "pending" },
-    ], 33).map(key => file.deliveryOperationOwners[key]!);
-    const current = file.entries[sessionKeyId(entry.key)];
-    const facts = [
-      ...(current?.pendingAction ? [`pending-${current.pendingAction}`] : []),
-      ...receipts.map(row => `launch:${row.state}`),
-      ...deliveries.map(row => `delivery:${row.state}`),
-      ...owners.map(() => "delivery-owner"),
-      ...((current?.structuredTerminationSurvivors?.length ?? 0) ? ["retained-descendants"] : []),
-    ].sort();
-    return { complete: Math.max(receipts.length, deliveries.length, owners.length) < 33, facts,
-      hasAcceptedWork: deliveries.length > 0 && deliveries.every(row => row.state === "assigned" || row.state === "held" || row.state === "delivery-uncertain") };
-  });
-  const result = durable.complete && durable.hasAcceptedWork
-    && JSON.stringify([...obligations.value].sort()) === JSON.stringify(durable.facts.filter(fact => fact !== "retained-descendants"));
-  return result;
+  const durable = registry.agentStateRead(file => registryHostWork(file, entry));
+  return durable.conversationBinding === projection.conversationBinding && durable.conversationCurrent
+    && durable.obligationsComplete && durable.obligationsRevision === projection.workRevision
+    && durable.obligations.some(work => work.startsWith("delivery:"))
+    && JSON.stringify([...obligations.value].sort()) === JSON.stringify(durable.obligations.filter(work => work !== "retained-descendants").sort());
 }
 
 async function stopSettledOrphanForPendingDelivery(
@@ -1051,6 +1032,7 @@ async function stopSettledOrphanForPendingDelivery(
   const originalEndpoint = host.endpoint;
   const mayEnd = (current: AgentRegistryEntry | undefined) => Boolean(current
     && current.key.sessionId === key.sessionId && current.key.engine === key.engine
+    && entryRevision(current, entry) === expectedFactsRevision
     && current.claimOwner === originalClaimOwner && current.claimEpoch === entry.claimEpoch
     && current.status === originalStatus && current.artifactPath === originalArtifactPath
     && current.structuredHost?.writerClaimEpoch === host.writerClaimEpoch
@@ -1083,7 +1065,8 @@ async function endRecordedStructuredTree(
   const engine = key.engine;
   if (engine !== "claude" && engine !== "codex" && engine !== "copilot" && engine !== "antigravity") return false;
   const root: ProcessIdentity = { pid: processIdentity.pid, startIdentity, bootEpoch };
-  const targetScope = recordedAgentScope(startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.structuredHost);
+  const observed = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
+  const targetScope = recordedAgentScope(observed?.structuredHost);
   const recordedDomain = startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.structuredHost?.signalDomain;
   const domainProcesses = recordedDomain ? verifiedSignalDomainProcesses(recordedDomain) : [];
   if (!domainProcesses || (recordedDomain && !sameRecordedProcessIdentity(recordedDomain.native, root))) return false;
@@ -1095,6 +1078,7 @@ async function endRecordedStructuredTree(
       return { status: 409, error: "the row no longer records this process" };
     }
     if (!sameAgentScope(recordedAgentScope(current.structuredHost), targetScope)) return { status: 409, error: "agent scope target changed" };
+    if (current.structuredTerminationCaptureId !== (capture?.captureId ?? observed?.structuredTerminationCaptureId)) return { status: 409, error: "termination capture changed" };
     if (!mayEnd(current)) return { status: 409, error: "a live writer claim owns this process" };
     return null;
   };

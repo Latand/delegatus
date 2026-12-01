@@ -1,8 +1,9 @@
+import { entryRevision } from "@/lib/agentState/binding";
+import { servingAgentStateService } from "@/lib/agentState/service";
 import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 
 import { agentRegistry } from "@/lib/agent/registry";
-import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { allowedStructuredHostTarget, consumeKillTarget } from "@/lib/resources";
 import {
   structuredHostKillRefusal,
@@ -69,24 +70,40 @@ export async function POST(req: NextRequest): Promise<NextResponse<KillResponse 
   if (ref === null) {
     return NextResponse.json({ error: "unknown host — refresh the resource list" }, { status: 400 });
   }
-  const refusal = structuredHostKillRefusal(ref, intent, body.includeSeat === true);
-  if (refusal) return NextResponse.json({ error: refusal.error }, { status: refusal.status });
-
   const key = ref.sessionId === null ? null : { engine: ref.engine, sessionId: ref.sessionId };
-  const observed = key ? agentRegistry().readOnlySnapshot().entries[sessionKeyId(key)] : null;
+  const registry = agentRegistry();
+  const observed = key ? registry.hostEntry(key) : null;
+  if (observed && intent.kind === "idle") await servingAgentStateService()?.refreshForEffect(observed);
+  let capture: ReturnType<typeof registry.captureStructuredTerminationSurvivors> = null;
+  const authorize = () => {
+    if (key) {
+      const current = registry.hostEntry(key);
+      if (!observed || !current || current.claimOwner !== observed.claimOwner || current.claimEpoch !== observed.claimEpoch
+        || current.structuredHost?.writerClaimEpoch !== observed.structuredHost?.writerClaimEpoch
+        || current.structuredTerminationCaptureId !== (capture?.captureId ?? observed.structuredTerminationCaptureId)
+        || intent.kind === "idle" && entryRevision(current, observed) !== entryRevision(observed)) {
+        return { status: 409 as const, error: "structured host changed since observation" };
+      }
+    }
+    return structuredHostKillRefusal(ref, intent, body.includeSeat === true, { captureBase: capture ? observed ?? undefined : undefined });
+  };
+  const refusal = authorize();
+  if (refusal) return NextResponse.json({ error: refusal.error }, { status: refusal.status });
+  const source = `resources-${intent.kind}-kill`;
   const outcome = await terminateStructuredHostTree(ref, {
-    stopOrigin: { path: `resources-${intent.kind}-kill`, operationId: randomUUID() },
-    orphanAlarmRegistry: agentRegistry(),
+    stopOrigin: { path: source, operationId: randomUUID() },
+    orphanAlarmRegistry: registry,
     retainedSurvivors: observed?.structuredTerminationSurvivors ?? [],
-    persistCapturedTree: identities => ref.sessionId === null || agentRegistry().deliveryWriteOrBusy({ label: "registry.operator-stop-capture" }, () => {
-      if (structuredHostKillRefusal(ref, intent, body.includeSeat === true)) return false;
-      const current = agentRegistry().hostEntry(key!);
-      if (!current || current.claimOwner !== observed?.claimOwner || current.claimEpoch !== observed?.claimEpoch
-        || current.structuredHost?.writerClaimEpoch !== observed?.structuredHost?.writerClaimEpoch) return false;
-      return agentRegistry().recordStructuredTerminationSurvivors(
-        key!, { pid: ref.pid, startIdentity: ref.startIdentity, bootEpoch: ref.bootEpoch }, identities,
-      );
+    authorize,
+    persistCapturedTree: identities => !key || registry.deliveryWriteOrBusy({ label: "registry.operator-stop-capture" }, () => {
+      if (authorize()) return false;
+      capture = registry.captureStructuredTerminationSurvivors(key, ref, identities, source);
+      return capture !== null;
     }),
+    withdrawCapturedTree: async () => {
+      if (key && capture) await registry.deliveryWriteOrBusy({ label: "registry.operator-stop-withdraw" },
+        () => registry.withdrawStructuredTerminationSurvivors(key, ref, capture!, source));
+    },
   });
   if (!outcome.ok) {
     /* A stale target names a pid the kernel has moved on from: its authority

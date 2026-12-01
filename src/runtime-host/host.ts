@@ -154,6 +154,7 @@ export class RuntimeHost {
         ? request.params.voiceBodiesFor.filter((id): id is string => typeof id === "string").slice(0, 1)
         : undefined));
       else if (request.method === "session-read") result = this.journal.readSession({
+        idleContinuationId: request.params?.idleContinuationId as string | undefined,
         conversationId: request.params?.conversationId as string | undefined,
         artifactPath: request.params?.artifactPath as string | undefined,
       });

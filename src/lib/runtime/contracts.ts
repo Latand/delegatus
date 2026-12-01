@@ -477,11 +477,22 @@ export interface RuntimeInterruptCommand extends RuntimeCommandBase {
 }
 
 /** Automatic retirement is bound to one observed idle session revision and writer. */
-export interface RuntimeIdleKillFence {
-  revision: number;
+export type RuntimeIdleKillFence = {
   writerClaim: string;
-  /** Explicitly fences the dead/unhosted registry fallback projection. */
   releasedSession?: true;
+} & ({ revision: number; witness?: never; subject?: never }
+  | { witness: number; subject: string; revision?: never });
+
+export function idleFenceRevision(fence: RuntimeIdleKillFence): number {
+  return fence.witness ?? fence.revision;
+}
+
+/** Only a keyed read from the serving journal advertises semantic fencing. */
+export function runtimeIdleFence(session: RuntimeSession, writerClaim: string, releasedSession = false): RuntimeIdleKillFence {
+  const writer = { writerClaim, ...(releasedSession ? { releasedSession: true as const } : {}) };
+  return session.semanticIdleFence && session.idleSubject && session.idleWitness !== undefined && session.idleWitnessHead === session.revision
+    ? { ...writer, subject: session.idleSubject, witness: session.idleWitness }
+    : { ...writer, revision: session.revision };
 }
 
 /** Engine recovery authority for one provider-cut attempt. Requires an idle fence. */
@@ -499,7 +510,9 @@ export function runtimeIdleKillMatches(
   fence: RuntimeIdleKillFence,
 ): boolean {
   if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId
-    || session.revision !== fence.revision || session.retirementBlocked === true) return false;
+    || session.retirementBlocked === true
+    || (fence.witness === undefined ? session.revision !== fence.revision
+      : session.idleSubject !== fence.subject || (session.idleWitnessHead === session.revision ? session.idleWitness : session.revision) !== fence.witness)) return false;
   const control = runtimeControlFacts(session);
   if (control.attentionPending) return false;
   return fence.releasedSession === true
@@ -697,6 +710,12 @@ export interface RuntimeWriterStatus {
 }
 
 export interface RuntimeSession {
+  idleSubject?: string;
+  idleBoundary?: string;
+  idleWitness?: number;
+  idleWitnessHead?: number;
+  semanticIdleFence?: true;
+  idleContinuationCurrent?: boolean;
   /** Sticky dispatch evidence survives compaction of the turn event pair. */
   nativeTurnSeen?: true;
   /** Unsettled native admissions, retained independently of events and display
@@ -1331,6 +1350,7 @@ export function assertRuntimeEvent(input: RuntimeEventInput): void {
 
 /** Identity precedence matches snapshot admission: conversation first, artifact fallback. */
 export interface RuntimeSessionRead {
+  idleContinuationId?: string;
   conversationId?: string;
   artifactPath?: string;
 }

@@ -1,7 +1,7 @@
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type IncomingDeliveryHealth } from "@/lib/runtime/incomingDeliveryHealth";
-import { invalidateAgentState } from "@/lib/agentState/invalidation";
+import { collectHostEvidenceChange, hostEvidenceCollections, invalidateAgentState, observingHostEvidence } from "@/lib/agentState/invalidation";
 import type { AgentProjection, AgentStateJournal, AgentStateMetrics, AgentStateMetricsRow } from "@/lib/agentState/model";
 import { agentStateMetricsForStorage, emptyAgentStateMetrics, validNativePromptAnchor } from "@/lib/agentState/model";
 import { copyAgentStateRow, normalizeAgentStateMetrics, normalizeAgentStateRows } from "@/lib/agentState/store";
@@ -3593,7 +3593,8 @@ function heldDeliveryRequestDigest(
     command.kind,
     command.policy,
     turnFence,
-    ...(command.onlyIfIdle ? [["idle", command.onlyIfIdle.revision, command.onlyIfIdle.writerClaim]] : []),
+    ...(command.onlyIfIdle?.witness !== undefined ? [["idle-v2", command.onlyIfIdle.subject, command.onlyIfIdle.witness, command.onlyIfIdle.writerClaim]]
+      : command.onlyIfIdle ? [["idle", command.onlyIfIdle.revision, command.onlyIfIdle.writerClaim]] : []),
     ...(command.roleMemoryRevision ? [["role-memory-revision", command.roleMemoryRevision]] : []),
   ])).digest("hex");
 }
@@ -6029,6 +6030,8 @@ export class AgentRegistry {
       normalize: (value, mode) => normalizeRegistry(value, storage.mcpGrantPolicy, mode),
       mcpGrantPolicy: storage.mcpGrantPolicy,
       onCreditGuardChange: () => this.invalidateAccountCreditGuard(),
+      observingHostEvidence: () => observingHostEvidence(this.filename),
+      onHostEvidenceChange: key => invalidateAgentState(this.filename, key),
       onWriterWait: (duration) => {
         this.recordMetric(this.writerWaits, duration);
         storage.onSqliteWriterWait?.(duration);
@@ -6909,6 +6912,20 @@ export class AgentRegistry {
           );
         }
         this.assertSqliteParity();
+      }
+      if (changed && observingHostEvidence(this.filename)) {
+        const prior = original.payload ? JSON.parse(original.payload) : {};
+        const next = JSON.parse(currentPayload);
+        const keys = new Map<string, SessionKey>();
+        for (const name of hostEvidenceCollections) {
+          const oldRows = prior[name] ?? {}, newRows = next[name] ?? {};
+          for (const id of new Set([...Object.keys(oldRows), ...Object.keys(newRows)])) {
+            if (JSON.stringify(oldRows[id]) !== JSON.stringify(newRows[id])) {
+              collectHostEvidenceChange(keys, file, name, id, oldRows[id] ?? null, newRows[id] ?? null);
+            }
+          }
+        }
+        for (const key of keys.values()) invalidateAgentState(this.filename, key);
       }
       // Keep an observed owner's proof view warm without forcing a first
       // read of a JSON registry that no reader has requested yet.
@@ -10409,7 +10426,6 @@ export class AgentRegistry {
     structuredHost: StructuredHostColumns | null,
     status?: AgentHostStatus,
   ): AgentRegistryEntry {
-    invalidateAgentState(this.filename, key);
     return this.mutateHostExit(key, (file) => {
       const keyId = sessionKeyId(key);
       const entry = file.entries[keyId];
@@ -10767,7 +10783,6 @@ export class AgentRegistry {
     claimEpoch: number,
     releaseClaim = false,
   ): AgentRegistryEntry | null {
-    invalidateAgentState(this.filename, key);
     return this.mutateHostExit(key, (file) => {
       const keyId = sessionKeyId(key);
       const entry = file.entries[keyId];
@@ -10817,7 +10832,6 @@ export class AgentRegistry {
       same session key concurrently. Publish any required cut after checking
       that fence and before committing the handoff marker. */
   markStructuredHostHandoff(key: SessionKey, expected: Readonly<ProcessIdentity>, publishCut?: () => void): boolean {
-    invalidateAgentState(this.filename, key);
     return this.mutate((file) => {
       const entry = file.entries[sessionKeyId(key)];
       const structuredHost = entry?.structuredHost;
@@ -10880,7 +10894,6 @@ export class AgentRegistry {
       decision?: StructuredHostClaimDecision;
     } = {},
   ): AgentRegistryEntry | null {
-    invalidateAgentState(this.filename, key);
     if (options.decision) options.decision.refusal = null;
     const refuse = (reason: StructuredHostClaimRefusal): null => {
       if (options.decision) options.decision.refusal = reason;
@@ -10998,7 +11011,6 @@ export class AgentRegistry {
 
   /** Releases a structured writer only while both ownership fences still match. */
   releaseStructuredHostClaim(key: SessionKey, owner: string, claimEpoch: number): boolean {
-    invalidateAgentState(this.filename, key);
     return this.mutate((file) => {
       const entry = file.entries[sessionKeyId(key)];
       if (!entry?.structuredHost

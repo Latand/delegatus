@@ -1,8 +1,9 @@
+import { conversationBinding, entryRevision } from "@/lib/agentState/binding";
 import type { OriginalSendBinding, SendReceipt } from "@/lib/runtime/sendSettlement";
 import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { parseMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
-import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
+import { checkpointHostHasWork } from "@/lib/agentState/work";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { statePath } from "@/lib/configDir";
@@ -226,16 +227,14 @@ export async function recoverFailedSeatDeliveries(context: {
     if (!conversation || !generation || !["idle", "terminal"].includes(conversation.turn.state)
       || conversation.migration || conversation.switchHold || conversation.reconfigure?.status === "applying") return true;
     const entry = registry.hostEntry({ engine: conversation.engine, sessionId: generation.id });
-    const host = entry?.structuredHost;
-    return !!(entry?.host || entry?.pendingAction || host && (host.activeTurnRef !== null || host.pendingAttention.length
-      || host.providerRetry || blockingHostActivityFlags(host.activeFlags).length));
+    return !!entry && (!!entry.host || checkpointHostHasWork(entry));
   };
   let idleIdentity: string | null = null;
   const identityNow = () => {
     const conversation = registry.conversation(seat.conversationId as never);
     const generation = conversation?.generations.at(-1);
     const entry = conversation && generation ? registry.hostEntry({ engine: conversation.engine, sessionId: generation.id }) : null;
-    return JSON.stringify([conversation?.turn, generation?.id, entry?.claimEpoch, entry?.claimOwner, entry?.structuredHost]);
+    return JSON.stringify([conversationBinding(conversation), entry && entryRevision(entry)]);
   };
   const idle = async () => {
     if (!same() || (registry.incomingDeliveryHealth(seat.conversationId!)?.uncertain ?? 0) > 0) return false;
@@ -246,16 +245,14 @@ export async function recoverFailedSeatDeliveries(context: {
     const key = { engine: before.engine, sessionId: generation.id };
     const entry = registry.hostEntry(key);
     const host = entry?.structuredHost;
-    if (!entry || entry.host || entry.pendingAction || !host?.process || host.activeTurnRef !== null
-      || host.pendingAttention.length || host.providerRetry || blockingHostActivityFlags(host.activeFlags).length) return false;
-    const identity = JSON.stringify([before.turn, generation.id, entry.claimEpoch, entry.claimOwner, host]);
+    if (!entry || entry.host || !host?.process || checkpointHostHasWork(entry)) return false;
+    const identity = JSON.stringify([conversationBinding(before), entryRevision(entry)]);
     const rows = await sources.liveness({ conversationId: seat.conversationId!, stallAfterMs: 0, limit: 1 });
     if (!same() || (registry.incomingDeliveryHealth(seat.conversationId!)?.uncertain ?? 0) > 0) return false;
     const current = registry.conversation(seat.conversationId as never);
     const currentEntry = registry.hostEntry(key);
     const row = rows.find(row => row.conversationId === seat.conversationId);
-    const settled = JSON.stringify([current?.turn, current?.generations.at(-1)?.id, currentEntry?.claimEpoch,
-      currentEntry?.claimOwner, currentEntry?.structuredHost]) === identity
+    const settled = JSON.stringify([conversationBinding(current), currentEntry && entryRevision(currentEntry)]) === identity
       && row?.verified === true && row.host.state === "alive" && row.turnState === "idle"
       && row.reason === "host_alive_turn_idle" && row.activity?.state === "idle";
     idleIdentity = settled ? identity : null;
@@ -513,7 +510,7 @@ async function cleanupFailedSeatHost(conversationId: string, guard: () => boolea
     pid: process.pid, startIdentity: process.startIdentity, bootEpoch: process.bootEpoch,
     seat: true, turnBusy: false, owned: false, lastActiveAt: entry.updatedAt };
   let effected = false;
-  const identity = JSON.stringify([entry.claimEpoch, entry.claimOwner, entry.structuredHost]);
+  const identity = entryRevision(entry);
   const authorize = () => {
     if (!guard()) return { status: 409 as const, error: "seat recovery authority changed" };
     const current = registry.hostEntry(key);
@@ -521,7 +518,9 @@ async function cleanupFailedSeatHost(conversationId: string, guard: () => boolea
     if (!effected && (currentConversation?.turn.state !== "idle" || currentConversation.migration || currentConversation.switchHold
       || currentConversation.reconfigure?.status === "applying" || current?.pendingAction))
       return { status: 409 as const, error: "seat recovery work changed" };
-    if (!effected && JSON.stringify([current?.claimEpoch, current?.claimOwner, current?.structuredHost]) !== identity)
+    if (!current || current.claimEpoch !== entry.claimEpoch || current.claimOwner !== entry.claimOwner
+      || capture && current.structuredTerminationCaptureId !== capture.captureId
+      || !effected && entryRevision(current, capture ? entry : current) !== identity)
       return { status: 409 as const, error: "seat recovery host changed" };
     return null;
   };

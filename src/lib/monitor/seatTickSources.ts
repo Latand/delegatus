@@ -1745,7 +1745,10 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
     if (subjects.length > 0) {
       const more = subjects.length > 3 ? `; and ${subjects.length - 3} more` : "";
       const names = `: ${subjects.slice(0, 3).map(subject => subject.label).join("; ")}${more}`;
-      found.push({ id: "host-retirement", actionable: true, label: redactBounded(`host retirement: ${failed.length} failed, ${unknown.length} undetermined${names}`, 800) });
+      const signal = { id: "host-retirement", actionable: true,
+        episode: JSON.stringify(subjects.map(subject => subject.label).sort()),
+        label: redactBounded(`host retirement: ${failed.length} failed, ${unknown.length} undetermined${names}`, 800) };
+      if (!shown.includes(seatTickSignalVersion(signal, seat))) found.push(signal);
     }
   }
   const stalled = sources.retirementJournal
