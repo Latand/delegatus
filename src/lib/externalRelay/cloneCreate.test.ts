@@ -114,8 +114,8 @@ test("serializes concurrent creates and handles a missing relay cancellation id"
     const second = refused(createCloneRequest("celestia", { name: "Quiet Fox" }));
     expect((await first).request_id).toBe("draft");
     expect(await second).toMatchObject({ code: "clone_request_open", payload: { requestId: "draft" } });
-    expect((await refused(setClonePhoto("celestia", "stale", null))).code).toBe("not_pending");
-    await setClonePhoto("celestia", "draft", null);
+    expect((await refused(setClonePhoto("celestia", "stale", { none: true }))).code).toBe("not_pending");
+    await setClonePhoto("celestia", "draft", { none: true });
     await cancelCloneRequest("celestia", "draft");
     expect(stored().cloneRequest).toBeUndefined();
     expect(calls).toEqual(["POST /v1/clone-requests", "PATCH /v1/clone-requests/draft", "DELETE /v1/clone-requests/draft", "GET /v1/clone-requests/draft"]);

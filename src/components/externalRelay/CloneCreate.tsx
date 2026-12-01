@@ -37,7 +37,7 @@ function OpenCloneRequest({ request, url, owner, onChanged, errorText }: {
       <div className="flex min-w-0 items-center gap-2.5">
         {request.photo?.preview.startsWith("data:image/jpeg;base64,") ? (
           // eslint-disable-next-line @next/next/no-img-element -- private, server-normalized data URL
-          <img data-clone-portrait="" src={request.photo.preview} width={44} height={44} alt="" className="h-11 w-11 shrink-0 rounded-full object-cover" />
+          <img data-clone-portrait={request.photo.kind} src={request.photo.preview} width={44} height={44} alt="" className="h-11 w-11 shrink-0 rounded-full object-cover" />
         ) : null}
         <div className="min-w-0 flex-1">
           <p className="break-words text-ui font-semibold text-primary">{request.name}</p>

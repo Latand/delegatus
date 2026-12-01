@@ -9,6 +9,7 @@ import {
   ExternalRelayError,
   fetchRelayTargets,
   relayCall,
+  readRelayBytesUrl,
   readRelayJsonUrl,
 } from "./client";
 import {
@@ -123,6 +124,23 @@ test("descriptor refuses cross origin and public HTTP", async () => {
     );
   } finally {
     await server.close();
+  }
+});
+
+test("paired media refuses HTTPS when a cross-origin host also resolves to loopback", async () => {
+  const relay = await startTestRelay(() => ({ status: 404 }));
+  const lookup = spyOn(dns, "lookup").mockImplementation((async () => [
+    { address: "127.0.0.1", family: 4 },
+    { address: "93.184.216.34", family: 4 },
+  ]) as unknown as typeof dns.lookup);
+  try {
+    const port = new URL(relay.origin).port;
+    await expect(readRelayBytesUrl(`https://assets.example:${port}/portrait.jpg`, 1024, { pairedOrigin: relay.origin }))
+      .rejects.toMatchObject({ code: "invalid_address" });
+    expect(lookup).toHaveBeenCalledTimes(1);
+  } finally {
+    lookup.mockRestore();
+    await relay.close();
   }
 });
 

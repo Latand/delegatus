@@ -2992,7 +2992,8 @@ export function createMcpToolService(
       // Receipt pages depend on current project access and retry authority on every call.
       const recordedRead = typedTool === "recorded_check" && effectiveArgs.action === "read";
       const bypassReceipt = RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
-        || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"))
+        || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"
+          || effectiveArgs.action === "avatar" && typeof effectiveArgs.jobId === "string"))
         || recordedRead
         || (typedTool === "backfill_worktree_projects" && effectiveArgs.dryRun !== false)
         || (["codex_cloud_environment", "claude_cloud_task"].includes(typedTool) && effectiveArgs.action === "read" && effectiveArgs.clientRequestId === undefined)
@@ -4397,7 +4398,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   relay_answer: relayAnswerDescription,
   relay_service_tools: "Only while you answer a relay message as its owner: the chat service tools for that message. op list searches the compact index; op describe (names) returns parameters and guidance; op call (calls: up to four {tool, arguments, cursor}) runs direct tools under the relay call, output and confirmation limits. in_progress means repeat unchanged. Ready photos and video frames include image content beside metadata; in code mode, forward image blocks with image(block). Reuse unexpired photo refs as seed_media_refs only on generate_image or update_self_profile_photo. Video frames cannot be seeds. relay_answer attachments can select media_ref from this request. Refused in any other conversation and once answered.",
   relay_trusted_requesters: "Manage trusted requesters for one relay target. The installation operator's own conversation can list entries and propose start_enrolment, confirm, decline or remove. Use the exact entry id from list. A proposal returns a single-use path to open on the Delegatus board. The signed-in owner reviews and approves it there. The enrolment code is shown in the owner browser after approval.",
-  relay_clones: "Manage Celestia clones of this installation's pairing. The operator or a designated seat can list them, create a clone and get a link for the owner to confirm in Telegram, check status, or cancel an open request. Before Telegram confirmation, set_photo accepts a picture file under the Viewer host's document roots or none:true to clear the photo. Use the requestId as returned. If there are multiple pairings, specify the relay id from list. Use clientRequestId on create, cancel and set_photo.",
+  relay_clones: "Manage Celestia clones of this installation's pairing. The operator or a designated seat can list, create, check status, cancel, generate portraits, and choose a photo. On an open request, avatar takes requestId and an optional prompt and starts a background job. Call avatar with the returned jobId and wait:true to check for ready previews. Use set_photo with requestId and one returned candidate, a file under the Viewer host's document roots, or none:true. Set the photo before giving the owner the Telegram link to confirm. If there are multiple pairings, specify the relay id from list. Use clientRequestId on create, cancel, avatar starts and set_photo.",
   relay_owner_history: [
     "Read the operator's Telegram groups where Celestia or a clone is present. action groups lists them; action messages reads one page for chat and today or inclusive from/to dates. The existing owner-tools switch defaults OFF. The operator's stored time zone is sent to Celestia. Messages are oldest first; sentAt is when Celestia stored them. A short page may continue: pass nextCursor alone as cursor, retaining the original dates and zone; nextCursor null ends the range. oldestStoredAt marks retained history. editsReported says whether the service reports edits; editedAt marks one. Media includes kind, fileName, mimeType, size, duration, dimensions and fetch availability when the service supplies them. Older services cannot report edits or all media facts. Telegram-side deletions may remain stored. Author ids are excluded. Live relay agents replying in Telegram cannot read this history. No MCP receipt is stored, even with an explicit clientRequestId.",
     "action media takes chat, messageId and optional directory: pass your LLV_EVIDENCE_DIR, an existing directory under the installation's evidence root; the default is evidence/relay-media. It streams one photo, document or video through the paired service, up to 2 GiB, and returns done with path, kind, mimeType, size and SHA-256 only after verification. Repeat the identical call on in_progress to join the same job. not_offered means the paired service must implement relay_owner_media first; too_large names the limit and how to lift it. Files, their contents and original names stay private to this conversation: never copy them into reports, messages to other agents, tasks, commits, pull requests, issues, lessons, Telegram hand-off folders or other chats.",
@@ -5472,14 +5473,18 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   relay_answer: relayAnswerSchema,
   relay_service_tools: relayServiceToolsSchema,
   relay_clones: z.strictObject({
-    action: z.enum(["list", "create", "status", "cancel", "set_photo"]),
+    action: z.enum(["list", "create", "status", "cancel", "avatar", "set_photo"]),
     relay: z.string().min(1).max(128).optional(),
     name: z.string().max(128).optional(),
     username: z.string().max(32).optional(),
     requestId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
+    clone: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
+    "prompt": z.string().optional(),
+    jobId: z.string().regex(/^[a-f0-9]{32}$/).optional(),
+    candidate: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
     file: z.string().min(1).max(4096).optional(),
     none: z.literal(true).optional(),
-    wait: z.boolean().optional().describe("For status, poll every three seconds for up to 25 seconds."),
+    wait: z.boolean().optional().describe("For status or an avatar job read, poll every three seconds for up to 25 seconds."),
     clientRequestId: clientRequestIdSchema.optional(),
   }),
   relay_trusted_requesters: z.strictObject({

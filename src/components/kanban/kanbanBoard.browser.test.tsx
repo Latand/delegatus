@@ -40732,12 +40732,13 @@ describe("Celestia clone creation in the relay card", () => {
       create: { width: 160, height: 160, channels: 3, background: "#527c9b" },
     }).composite([{ input: Buffer.from('<svg width="160" height="160"><circle cx="80" cy="58" r="32" fill="#e1eff8"/><ellipse cx="80" cy="150" rx="57" ry="49" fill="#e1eff8"/></svg>') }])
       .jpeg({ quality: 80 }).toBuffer()).toString("base64")}`;
-    const combos = ([390, 915, 1440] as const).flatMap(width => (["en", "uk"] as const)
+    const combos = ([320, 390, 440, 915, 1000, 1440] as const).flatMap(width => (["en", "uk"] as const)
       .flatMap(lang => (["light", "dark"] as const).map(scheme => ({ width, lang, scheme }))));
     const readings: Record<string, unknown>[] = [];
     const states = {
       waiting: "[data-clone-waiting]:not(:has([data-clone-portrait]))",
-      portrait: "[data-clone-waiting] [data-clone-portrait]",
+      "file-portrait": "[data-clone-waiting] [data-clone-portrait='file']",
+      "candidate-portrait": "[data-clone-waiting] [data-clone-portrait='candidate']",
       created: "[data-clone-created]:not(:has([data-clone-photo-failed], [data-clone-setup-failed]))",
       "photo-failed": "[data-clone-photo-failed]",
       "setup-failed": "[data-clone-setup-failed]",
@@ -40747,7 +40748,8 @@ describe("Celestia clone creation in the relay card", () => {
     type State = keyof typeof states | "empty" | "list";
     try {
       for (const { width, scheme, lang } of combos) {
-        const phone = width === 390;
+        const phone = width <= 440;
+        const portraitWidths = width === 320 || width === 440 || width === 1000;
         const context = await browser.newContext({
           viewport: { width, height: phone ? 844 : 900 }, colorScheme: scheme, reducedMotion: "reduce",
           timezoneId: "UTC", ...(phone ? { hasTouch: true, isMobile: true } : {}),
@@ -40801,8 +40803,10 @@ describe("Celestia clone creation in the relay card", () => {
                 const complete = state === "created" || state === "photo-failed";
                 const targets = state === "empty" ? [] : [...neighbours];
                 if (complete || state === "setup-failed") targets.push(target("fresh", name, { answered_by: complete ? "install" : "service" }));
+                const photo = state === "candidate-portrait" ? { kind: "candidate", preview: portrait }
+                  : state === "file-portrait" ? { kind: "file", preview: portrait } : undefined;
                 return json({ relays: [{ ...relay, targets,
-                  ...(state === "waiting" || state === "portrait" ? { cloneRequest: { ...request, ...(state === "portrait" ? { photo: { kind: "file", preview: portrait } } : {}) } } : {}),
+                  ...(state === "waiting" || photo ? { cloneRequest: { ...request, photo } } : {}),
                   ...(complete ? { cloneResult: { ...created, status: "created", photo_failed: state === "photo-failed" } } : {}),
                   ...(state === "setup-failed" ? { cloneCreated: { ...created, setup: { failed: "route", code: "unreachable" } } } : {}),
                   ...(state === "expired" || state === "failed" ? { cloneResult: { request_id: "draft", status: state } } : {}),
@@ -40811,7 +40815,7 @@ describe("Celestia clone creation in the relay card", () => {
               if (url.pathname === "/api/external-relay/known") return json({ known: [] });
               if (url.pathname === "/api/external-relay/relays/celestia/clone-requests/draft") {
                 if (method === "DELETE") { state = "list"; return json(null, 204); }
-                if (method === "GET") return json({ request: { status: state === "waiting" || state === "portrait" ? "pending" : state } });
+                if (method === "GET") return json({ request: { status: state === "waiting" || state.endsWith("-portrait") ? "pending" : state } });
               }
               return json({ error: "not_found" }, 404);
             };
@@ -40895,23 +40899,34 @@ describe("Celestia clone creation in the relay card", () => {
           };
 
           await card.getByText(translate(lang, "externalRelay.clone.emptyLead", { name: "Celestia" })).waitFor();
-          await frame("empty");
-          await show("list", "[data-external-relay-target='cloud']");
-          await frame("list");
-          for (const [id, status] of [["cloud", "active"], ["local", "suspended"]] as const) {
-            const row = card.locator(`[data-external-relay-target='${id}']`);
-            const fold = row.locator("[data-external-relay-target-fold]");
-            await (phone ? fold.tap() : fold.click());
-            await row.locator(`[data-external-relay-grant-status='${status}']`).waitFor();
-            expect(await row.locator(`[data-external-relay-grant-status='${status}']`).textContent()).toBe(translate(lang, `externalRelay.target.grant.${status}`));
-            await frame(`${id}-settings`);
-            await (phone ? fold.tap() : fold.click());
+          if (!portraitWidths) {
+            await frame("empty");
+            await show("list", "[data-external-relay-target='cloud']");
+            await frame("list");
+            for (const [id, status] of [["cloud", "active"], ["local", "suspended"]] as const) {
+              const row = card.locator(`[data-external-relay-target='${id}']`);
+              const fold = row.locator("[data-external-relay-target-fold]");
+              await (phone ? fold.tap() : fold.click());
+              await row.locator(`[data-external-relay-grant-status='${status}']`).waitFor();
+              expect(await row.locator(`[data-external-relay-grant-status='${status}']`).textContent()).toBe(translate(lang, `externalRelay.target.grant.${status}`));
+              await frame(`${id}-settings`);
+              await (phone ? fold.tap() : fold.click());
+            }
           }
-          for (const state of Object.keys(states) as (keyof typeof states)[]) {
+          const visibleStates = portraitWidths ? ["waiting", "candidate-portrait"] as const : Object.keys(states) as (keyof typeof states)[];
+          for (const state of visibleStates) {
             await show(state, states[state]);
+            if (state.endsWith("-portrait")) {
+              const image = card.locator(states[state]);
+              await image.evaluate((node: HTMLImageElement) => node.decode());
+              expect(await image.evaluate((node: HTMLImageElement) => ({
+                source: node.getAttribute("src"), pixels: [node.naturalWidth, node.naturalHeight],
+                size: [node.getBoundingClientRect().width, node.getBoundingClientRect().height],
+              }))).toEqual({ source: portrait, pixels: [160, 160], size: [44, 44] });
+            }
             await frame(state);
           }
-          await show("waiting", states.waiting);
+          await show("candidate-portrait", states["candidate-portrait"]);
           const waiting = card.locator("[data-clone-waiting]");
           for (const selector of ["[data-clone-open-telegram]", "[data-clone-cancel]"]) {
             const control = waiting.locator(selector);
