@@ -126,17 +126,18 @@ export type TaskFinishOutcome = "moved" | "already-done" | "missing" | "refused"
 
 /* ── Eligibility (§4.2) ─────────────────────────────────────────────────── */
 
-/** A review stage: a legacy review loop, or a read-only run stage that owns
-    a fail edge (§3.4). */
+/** Review loops, reviewer-role runs, read-only runs, and legacy named gates. */
 export function isReviewStage(pipeline: Pipeline, stage: PipelineStage): boolean {
   if (pipeline.proactiveTaskIds?.length) return pipeline.stages[0]?.id !== stage.id && proactiveResultReview(stage);
   if (stage.kind === "review-loop") return true;
-  if (stage.kind !== "run" || !stage.onFail) return false;
+  if (stage.kind !== "run") return false;
   const latest = pipeline.runs.find((run) => run.stageId === stage.id)?.attempts.filter((attempt) => !attempt.historical).at(-1);
   /* Older creator plans used a writable `review` run stage with a fail edge.
      Its passed verdict is still the review gate; excluding it stranded
      completed lanes before they could acquire a merge record. */
-  return /(?:^|[-_])review$/.test(stage.id) || (latest?.effectiveRole?.access ?? stage.effectiveRole?.access ?? stage.access ?? "read-write") === "read-only";
+  return (!!stage.onFail && /(?:^|[-_])review$/.test(stage.id))
+    || (latest?.effectiveRole ?? stage.effectiveRole)?.roleId === "reviewer"
+    || (latest?.effectiveRole?.access ?? stage.effectiveRole?.access ?? stage.access ?? "read-write") === "read-only";
 }
 
 /** An explicit exception covers the final implementation only when its pass
