@@ -1,3 +1,6 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { notifyLegatus } from "@/lib/monitor/seatAgenda";
 import { preflightCodexProtocol } from "@/lib/accounts/codexPinnedProtocol";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds } from "@/lib/tasks/proactiveExecution";
@@ -10,6 +13,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
+
+export function admittedSpawnCwd(rawCwd: string): string {
+  return path.resolve(rawCwd === "~" || rawCwd.startsWith("~/") ? path.join(os.homedir(), rawCwd.slice(1)) : rawCwd);
+}
+export function admittedSpawnProject(rawCwd: string): string | null {
+  return projectForCwd(admittedSpawnCwd(rawCwd.trim()));
+}
 
 import { codexLaunchTier, CodexServiceTierUnavailableError, hiddenAccountsTierRefusal } from "@/lib/accounts/codexServiceTiers";
 import { NextRequest, NextResponse } from "next/server";
@@ -69,7 +79,7 @@ import { loadPipelines } from "@/lib/pipelines/store";
 import { listFiles } from "@/lib/scanner";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
-import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAllows, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { TeamError } from "@/lib/team/members";
 import { projectDirectoryCandidates } from "@/lib/scanner/projectDirectories";
@@ -586,9 +596,18 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
      validated here and admitted as the conversation's durable projectOwnership.
      Sidebar selection or worker-initiated spawns never create ownership. */
   let explicitProject: string | null = null;
+  let legatusServiceLaunch = false;
   if (body.project !== undefined && body.project !== null) {
     explicitProject = typeof body.project === "string" ? validExplicitProject(body.project) : null;
     if (!explicitProject) return NextResponse.json({ error: "project must be a valid project key" }, { status: 400 });
+    if (isLegatusProject(explicitProject)) {
+      const claim = internalServiceClaim(req, { readOnly: true });
+      if (claim.claim !== "valid" || claim.service !== "orchestrator"
+        || explicitProject !== localLegatusProject() || body.role !== "legatus" || body.taskId != null) {
+        return NextResponse.json({ error: "the service project belongs to the Legatus seat" }, { status: 403 });
+      }
+      legatusServiceLaunch = true;
+    }
     if (agentInitiated && authenticatedCaller?.kind !== "operator") {
       return NextResponse.json({ error: "explicit project requires an authenticated Viewer operator spawn" }, { status: 403 });
     }
@@ -623,7 +642,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
 
   const rawCwd = typeof body.cwd === "string" ? body.cwd.trim() : "";
   if (!rawCwd) return NextResponse.json({ error: "working directory is required" }, { status: 400 });
-  const cwd = path.resolve(rawCwd === "~" || rawCwd.startsWith("~/") ? path.join(os.homedir(), rawCwd.slice(1)) : rawCwd);
+  const cwd = admittedSpawnCwd(rawCwd);
   let stat: fs.Stats;
   try {
     stat = fs.statSync(cwd);
@@ -637,9 +656,14 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   let workspacePrincipal: WorkspacePrincipal | null = null;
   let workspaceAccountId: string | null = null;
   const authorizeLaunch = (receipt: SpawnReceipt | null = existingAttempt) => {
-    if (workspacePrincipal && (!workspacePrincipalAllows(workspacePrincipal, explicitProject ?? projectForCwd(cwd))
-      || !workspacePrincipalAllows(workspacePrincipal, projectForCwd(cwd))
-      || !workspacePrincipalAllows(workspacePrincipal, projectForCwd(fs.realpathSync(cwd))))) throw new TeamError("workspace_forbidden", "workspace access denied", 403);
+    if (workspacePrincipal) {
+      const allows = workspacePrincipalAccess(workspacePrincipal);
+      const cwdProject = projectForCwd(cwd);
+      if ((!legatusServiceLaunch && !allows(explicitProject ?? cwdProject))
+        || !allows(cwdProject) || !allows(projectForCwd(fs.realpathSync(cwd)))) {
+        throw new TeamError("workspace_forbidden", "workspace access denied", 403);
+      }
+    }
     if (workspacePrincipal && engine !== "copilot" && engine !== "antigravity" && (receipt?.accountId ?? workspaceAccountId)) {
       const project = explicitProject ?? projectForCwd(cwd);
       const allowed = allowedAccountIdsForProject(project, engine);
@@ -953,6 +977,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         },
       }] : [],
     });
+    const signalOperatorLaunch = (receipt: SpawnReceipt) => {
+      if (receipt.operatorLaunchWake?.state !== "pending") return;
+      try { notifyLegatus(); }
+      catch { console.error("[seat tick] operator launch notification failed; the wake is pending"); }
+    };
     const preflightLaunchProfile = emptyLaunchProfile({
       cwd,
       model: selectedModel.model,
@@ -1187,13 +1216,20 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     const commitAccountAdmission = existingAttempt ? undefined : await dependencies.prepareAccountAdmission?.(account.accountId);
     // Retry deferred membership without holding the registry writer. Keeping
     // the original reservation result also keeps responsibility for dispatch.
-    const begun = await beginAccountSpawnRequest(canonicalSpawnRequest(
+    const launchRequest = canonicalSpawnRequest(
       receiptAccountId,
       spec.launchProfile,
       digest,
       existingAttempt?.accountPin ?? (requestedAccount !== undefined),
-    ), () => {
+    );
+    const operatorLaunchProject = spawnProject && !isLegatusProject(spawnProject)
+      && !body.src && !body.parent && !body.parentConversationId && !parentConversationId ? spawnProject : null;
+    const begun = await beginAccountSpawnRequest(launchRequest, () => {
       authorizeLaunch();
+      if (operatorLaunchProject) {
+        // The writer admits this provenance alongside the original receipt.
+        launchRequest.operatorLaunchWakeProject = directOperatorActivityAuthority(req).ok ? operatorLaunchProject : undefined;
+      }
       assertRequestedAccountBinding();
       const autonomous = authenticatedCaller?.kind === "agent" || req.headers.get(VIEWER_AUTONOMOUS_SPAWN_HEADER) === "1";
       if ((dependencies.autonomousAdmissionHeld?.() || (autonomous && activeDrain()))
@@ -1322,6 +1358,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         parentArtifactPath,
         pipelineSourceConversationId,
       }, queuedTitle)));
+      signalOperatorLaunch(queuedReceipt);
     }
     const adoptMaterializedAttempt = async (receipt: typeof begun.receipt, agentPath: string): Promise<void> => {
       if (!pipelineSourceConversationId || !dependencies.adoptPipelineAttemptFromSource) return;
@@ -1500,7 +1537,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       try { imageRefs = dependencies.storeImages(images); }
       catch (error) { throw new RuntimeImageStorageError(error instanceof Error ? error.message : String(error)); }
       const now = dependencies.runtimeAdmissionRetry?.now?.() ?? Date.now();
-      return registry.deliveryWriteOrBusy({ label: "registry.queueStructuredAdmission", operationId: receipt.launchId }, () => {
+      const queued = await registry.deliveryWriteOrBusy({ label: "registry.queueStructuredAdmission", operationId: receipt.launchId }, () => {
         const current = registry.spawnReceipt(receipt.launchId);
         if (current?.queuedPinnedSpawn) return current;
         return registry.queuePinnedSpawn(receipt.launchId, {
@@ -1512,6 +1549,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           parentArtifactPath, pipelineSourceConversationId,
         }, receipt.launchProfile.title ?? launchTitle);
       });
+      signalOperatorLaunch(queued);
+      return queued;
     };
     if (begun.kind === "replay") {
       const structured = identityMaterializationFence(registry.readOnlySnapshot()).isStructured(queuedReceipt);

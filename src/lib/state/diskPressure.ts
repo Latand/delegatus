@@ -14,6 +14,9 @@ import { attemptTempConfigParent } from "@/lib/runtime/attemptTempPaths";
 import { agentConfigSandboxRoot } from "@/lib/runtime/agentConfigSandbox";
 import { cachedSystemBootEpoch, systemBootEpoch } from "@/lib/processIdentity";
 import { enterStageHost, includeIdleHostViews, openHostTempRoots, stageHostNamespace, tempViewAvailable } from "@/lib/state/hostTempViews";
+import { readStateCollectionRevision, sharedStateReadonlyDatabase } from "@/lib/state/sqliteStateStore";
+import { sweepMemoryPressured, SweepWalkDeferred } from "@/lib/pipelines/sweepWalkAdmission";
+import { sweepMonotonicNow } from "@/lib/runtime/attemptTempDeadline";
 
 /**
  * Free space on the volumes Delegatus writes to: its state directory, the
@@ -36,6 +39,7 @@ export const DISK_SPACE_WAIT_PREFIX = "waiting for disk space:";
 const OBSERVATION_TTL_MS = 30_000;
 /** Consumer sizes walk every checkout; one walk per this long, and only in an episode. */
 const CONSUMER_CACHE_MS = 30 * 60_000;
+const CONSUMER_WALK_MS = 30_000;
 /** The wake waits this long for the consumer sizes before it goes without them. */
 const CONSUMER_WAKE_WAIT_MS = 15 * 60_000;
 
@@ -117,6 +121,161 @@ function tempViewFor(directory: string, roots: readonly TempSweepRoot[]): TempSw
   const matches = roots.filter(root => root.via && root.anchor
     && (directory === root.path || directory.startsWith(root.path + path.sep)));
   return matches.find(tempViewAvailable) ?? matches[0];
+}
+
+type ProvisioningPaths = { worktrees: string[]; usesClaude: boolean };
+type ProvisioningRow = { directory: string | null; claude: boolean };
+/** The two fields of every pipeline the probe needs, kept current from the
+ * collection's change journal. */
+type ProvisioningIndex = { identity: string; revision: number; rows: Map<string, ProvisioningRow>;
+  /** How many rows name each checkout. */
+  directories: Map<string, number>; claude: number; paths?: ProvisioningPaths };
+let provisioning: ProvisioningIndex | undefined;
+/** Rows the last probe read from the registry: a whole read, or the changed ones. */
+export const provisioningReads = { full: 0, rows: 0 };
+
+const PROVISIONING_COLUMNS = `CASE WHEN json_valid(r.value_json) THEN json_extract(r.value_json, '$.worktreeDir') END AS directory,
+  CASE WHEN json_valid(r.value_json) THEN EXISTS(SELECT 1 FROM json_each(r.value_json, '$.stages') stage
+    WHERE CASE WHEN stage.type = 'object' THEN json_extract(stage.value, '$.effectiveRole.engine') = 'claude' END) END AS claude`;
+type ProvisioningRead = { row_key: string; directory: string | null; claude: number | null };
+
+function placeProvisioningRow(index: ProvisioningIndex, key: string, next: ProvisioningRow | null) {
+  const prior = index.rows.get(key);
+  if (prior) {
+    if (prior.claude) index.claude--;
+    if (prior.directory) {
+      const left = index.directories.get(prior.directory)! - 1;
+      if (left) index.directories.set(prior.directory, left); else index.directories.delete(prior.directory);
+    }
+    index.rows.delete(key);
+  }
+  if (!next) return;
+  index.rows.set(key, next);
+  if (next.claude) index.claude++;
+  if (next.directory) index.directories.set(next.directory, (index.directories.get(next.directory) ?? 0) + 1);
+}
+
+/** Avoids decoding and retaining run histories in the dedicated reader. A poll
+ * after writes reads the changed rows alone; a pruned journal or another
+ * database file reads the collection once. Legacy stores still use their reader. */
+async function diskProvisioningPaths(): Promise<ProvisioningPaths> {
+  const file = statePath("state.sqlite");
+  if (readStateCollectionRevision(file, "pipelines") !== null) {
+    const stat = fs.statSync(file, { bigint: true });
+    const identity = `${file}:${stat.dev}:${stat.ino}`;
+    const db = sharedStateReadonlyDatabase(file);
+    // One read transaction binds the revision to the rows read under it.
+    return db.transaction(() => {
+      const meta = db.query<{ revision: number; change_floor: number }, []>(
+        "SELECT revision, change_floor FROM state_collections WHERE collection = 'pipelines'").get()!;
+      let index = provisioning;
+      const read = (row: ProvisioningRead) => {
+        provisioningReads.rows++;
+        placeProvisioningRow(index!, row.row_key, { directory: typeof row.directory === "string" && row.directory ? row.directory : null,
+          claude: !!row.claude });
+      };
+      if (index?.identity !== identity || index.revision > meta.revision || index.revision < meta.change_floor) {
+        provisioningReads.full++;
+        index = { identity, revision: meta.revision, rows: new Map(), directories: new Map(), claude: 0 };
+        for (const row of db.query<ProvisioningRead, []>(`
+          SELECT r.row_key, ${PROVISIONING_COLUMNS} FROM state_rows r WHERE r.collection = 'pipelines'`).iterate()) read(row);
+      } else if (index.revision !== meta.revision) {
+        for (const row of db.query<ProvisioningRead & { present: number }, [number]>(`
+          SELECT c.row_key, r.row_key IS NOT NULL AS present, ${PROVISIONING_COLUMNS}
+          FROM (SELECT DISTINCT row_key FROM state_changes WHERE collection = 'pipelines' AND revision > ?) c
+          LEFT JOIN state_rows r ON r.collection = 'pipelines' AND r.row_key = c.row_key`).iterate(index.revision)) {
+          if (row.present) read(row);
+          else { provisioningReads.rows++; placeProvisioningRow(index, row.row_key, null); }
+        }
+        index.revision = meta.revision;
+        delete index.paths;
+      }
+      provisioning = index;
+      return index.paths ??= { worktrees: [...index.directories.keys()], usesClaude: index.claude > 0 };
+    })();
+  }
+  const { loadPipelinesForList } = await import("@/lib/pipelines/store");
+  const pipelines = loadPipelinesForList();
+  return {
+    worktrees: pipelines.map(row => row.worktreeDir).filter(Boolean),
+    usesClaude: pipelines.some(row => row.stages.some(stage => stage.effectiveRole.engine === "claude")),
+  };
+}
+
+/** Which volume each checkout lies on, so a poll reads one checkout per volume.
+ * The mount table and the age of the placement bound its trust. */
+export type VolumePlacement = { stamp: string; at: number; volumes: Map<string, string> };
+const PLACEMENT_TTL_MS = 15 * 60_000;
+
+function mountStamp(views: readonly TempSweepRoot[], read: (file: string) => string = file => fs.readFileSync(file, "utf8")): string {
+  const hash = createHash("sha256");
+  for (const table of ["/proc/self/mountinfo", ...new Set(views.filter(view => view.anchor && view.via)
+    .map(view => `/proc/${view.anchor!.pid}/mountinfo`))]) {
+    try { hash.update(read(table)); } catch { hash.update(`unreadable:${table}`); }
+  }
+  return hash.digest("hex");
+}
+
+/** One root per distinct volume (and host view) among `roots`: the probe's work
+ * grows with the volumes. A root placed before is not read again here. */
+export function oneRootPerVolume(roots: readonly DiskRoot[], placement: VolumePlacement, probe: DiskProbe = probeDisk): DiskRoot[] {
+  const representatives = new Map<string, DiskRoot>();
+  const seen = new Set<string>();
+  for (const root of roots) {
+    seen.add(root.directory);
+    let volume = placement.volumes.get(root.directory);
+    if (volume === undefined) {
+      const observed = !root.view || tempViewAvailable(root.view) ? probe(root.directory) : null;
+      // An unreadable root stays unplaced and is asked again next poll.
+      if (observed) placement.volumes.set(root.directory, volume = observed.volume);
+    }
+    const key = `${volume ?? "unknown"}\0${root.view?.path ?? ""}\0${root.view?.via ?? ""}`;
+    if (!representatives.has(key)) representatives.set(key, root);
+  }
+  for (const directory of placement.volumes.keys()) if (!seen.has(directory)) placement.volumes.delete(directory);
+  return [...representatives.values()];
+}
+
+function placedVolumeReader(roots: { fixed: DiskRoot[]; checkouts: DiskRoot[]; temp: DiskRoot[] },
+  placement: VolumePlacement, probe: DiskProbe = probeDisk) {
+  let representatives: DiskRoot[] | undefined;
+  return () => {
+    const sampled = new Map<string, ReturnType<DiskProbe>>();
+    const read: DiskProbe = directory => {
+      if (!sampled.has(directory)) sampled.set(directory, probe(directory));
+      return sampled.get(directory)!;
+    };
+    representatives ??= oneRootPerVolume(roots.checkouts, placement, read);
+    if (representatives.some(root => placement.volumes.get(root.directory)
+      !== ((!root.view || tempViewAvailable(root.view)) ? read(root.directory)?.volume : undefined))) {
+      // Checkout paths can be replaced without a change to mountinfo.
+      // Rebuild the grouping before publishing a reading that lost a volume.
+      placement.volumes.clear();
+      representatives = oneRootPerVolume(roots.checkouts, placement, read);
+    }
+    return diskVolumes([...roots.fixed, ...representatives, ...roots.temp], read);
+  };
+}
+
+let keptPaths: { file: string; stamp: string; worktrees: string[] } | undefined;
+async function diskKeptPaths() {
+  const file = statePath("worktree-sweep-report.json");
+  try {
+    const stat = fs.statSync(file, { bigint: true });
+    const stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+    if (keptPaths?.file === file && keptPaths.stamp === stamp) return keptPaths.worktrees;
+    const { readWorktreeSweepReport } = await import("@/lib/pipelines/worktreeSweep");
+    const worktrees = (readWorktreeSweepReport()?.kept ?? []).map(row => row.path).filter(Boolean);
+    if (worktrees.length <= 8192) keptPaths = { file, stamp, worktrees };
+    return worktrees;
+  } catch { return []; }
+}
+
+export function diskConsumerMeasurementDue(pressure: DiskPressure, now = Date.now()) {
+  return !!pressure.episode && !pressure.consumers.some(row => {
+    const age = now - Date.parse(row.measuredAt);
+    return age >= 0 && age < CONSUMER_CACHE_MS;
+  });
 }
 
 /** One row per volume; available bytes are those this user can allocate. */
@@ -224,7 +383,9 @@ export function diskPressureWakeReady(pressure: DiskPressure, now = Date.now()):
   return pressure.consumers.length > 0 || now - Date.parse(pressure.episode) >= CONSUMER_WAKE_WAIT_MS;
 }
 
-type PressureCache = { pressure: DiskPressure; observedAt: number; consumersAt: number; measuring?: Promise<void>; unwrittenAgainst?: string };
+type PressureCache = { pressure: DiskPressure; observedAt: number; measuring?: Promise<void>; unwrittenAgainst?: string;
+  /** Reads the last poll's inputs again in the middle of a walk. */
+  readVolumes?: () => DiskVolume[]; placement?: VolumePlacement };
 const caches = new Map<string, PressureCache>();
 
 function readReport(file: string): DiskPressure | null {
@@ -277,6 +438,9 @@ export async function readDiskPressureInHelper(ports: {
   now?: () => number;
   dockerUsage?: typeof readDockerDiskConsumers;
   readOnly?: boolean;
+  probeOnly?: boolean;
+  measureOnly?: boolean;
+  deadline?: number;
 } = {}): Promise<DiskPressure> {
   const now = ports.now ?? Date.now;
   const readers = ports.caches ?? caches;
@@ -294,35 +458,49 @@ export async function readDiskPressureInHelper(ports: {
   let cached = readers.get(directory);
   if (!cached) {
     const prior = readReport(file);
-    cached = { pressure: prior ?? observeDiskPressure([], null, new Date(now()).toISOString()), observedAt: 0, consumersAt: 0 };
+    cached = { pressure: prior ?? observeDiskPressure([], null, new Date(now()).toISOString()), observedAt: 0 };
     readers.set(directory, cached);
   }
-  if (now() - cached.observedAt < OBSERVATION_TTL_MS) return structuredClone(cached.pressure);
-  cached.observedAt = now();
-  /* Loaded here: the pipeline engine imports this module for its admission check. */
-  const [{ loadPipelinesForList }, { diskConsumerBytes, readWorktreeSweepReport }] = await Promise.all([
-    import("@/lib/pipelines/store"),
-    import("@/lib/pipelines/worktreeSweep"),
-  ]);
-  const pipelines = ports.roots || ports.worktrees ? [] : loadPipelinesForList();
-  const sweep = ports.roots || ports.worktrees ? null : readWorktreeSweepReport();
-  const worktrees = ports.worktrees ?? [...new Set([...pipelines.map(row => row.worktreeDir), ...(sweep?.kept ?? []).map(row => row.path)].filter(Boolean))];
+  if (ports.measureOnly) {
+    const latest = readReport(file);
+    if (!latest || !diskConsumerMeasurementDue(latest, now())) return latest ?? cached.pressure;
+    cached.pressure = latest;
+  } else if (now() - cached.observedAt < OBSERVATION_TTL_MS) return structuredClone(cached.pressure);
+  const inputs = ports.roots || ports.worktrees ? { worktrees: [], usesClaude: false } : await diskProvisioningPaths();
+  const worktrees = ports.worktrees ?? (ports.roots ? [] : [...new Set([...inputs.worktrees, ...await diskKeptPaths()])]);
   const tempRoots = includeIdleHostViews(ports.tempRoots ?? (ports.roots ? [] : discoverSweepRoots([...ownTempRoots(), statePath("scratch")])));
   const worktreeView = (directory: string) => tempViewFor(directory, tempRoots);
   const accessible = (directory: string) => (worktreeView(directory)?.via ?? "") + directory;
-  const usesClaude = pipelines.some(pipeline => pipeline.stages.some(stage => stage.effectiveRole.engine === "claude"));
-  const roots: DiskRoot[] = ports.roots ?? [{ role: "state", directory }, ...stageDiskRoots(process.env, tempRoots, usesClaude),
-    ...worktrees.map(directory => ({ role: "worktrees", directory: accessible(directory), view: worktreeView(directory) })),
-    ...tempRoots.map(root => ({ role: "temp", directory: root.via + root.path, view: root }))];
-  const previousEpisode = cached.pressure.episode;
-  cached.pressure = observeDiskPressureReport(file, () => diskVolumes(roots, ports.probe), new Date(now()).toISOString(), cached);
-  if (previousEpisode !== cached.pressure.episode) {
-    cached.consumersAt = 0;
+  if (!ports.measureOnly) {
+    if (ports.roots) {
+      const roots = ports.roots;
+      cached.readVolumes = () => diskVolumes(roots, ports.probe);
+    } else {
+      const stamp = mountStamp(tempRoots);
+      if (cached.placement?.stamp !== stamp || now() - cached.placement.at >= PLACEMENT_TTL_MS || now() < cached.placement.at)
+        cached.placement = { stamp, at: now(), volumes: new Map() };
+      const fixed = [{ role: "state", directory }, ...stageDiskRoots(process.env, tempRoots, inputs.usesClaude)];
+      const checkouts = worktrees.map(directory => ({ role: "worktrees", directory: accessible(directory), view: worktreeView(directory) }));
+      const temp = tempRoots.map(root => ({ role: "temp", directory: root.via + root.path, view: root }));
+      cached.readVolumes = placedVolumeReader({ fixed, checkouts, temp }, cached.placement, ports.probe);
+    }
+    cached.pressure = observeDiskPressureReport(file, cached.readVolumes, new Date(now()).toISOString(), cached);
+    cached.observedAt = now();
   }
-  if (cached.pressure.episode && now() - cached.consumersAt > CONSUMER_CACHE_MS && !cached.measuring) {
+  if (!ports.probeOnly && diskConsumerMeasurementDue(cached.pressure, now()) && !cached.measuring) {
     const target = cached;
     const episode = cached.pressure.episode;
     target.measuring = (async () => {
+      const { diskConsumerBytes, readWorktreeSweepReport } = await import("@/lib/pipelines/worktreeSweep");
+      const until = Math.min(ports.deadline ?? Infinity, sweepMonotonicNow() + CONSUMER_WALK_MS);
+      let checkAfter = 0;
+      const budget: { entries: number; check: () => void } | undefined = ports.measureOnly ? { entries: 250_000, check: () => {
+        const at = sweepMonotonicNow();
+        if (at < checkAfter) return;
+        checkAfter = at + 250;
+        if (sweepMemoryPressured()) throw new SweepWalkDeferred("memory");
+        if (budget && at >= until - 1000) budget.entries = 0;
+      } } : undefined;
       const reader = await openHostTempRoots(tempRoots);
       const consumerRoots = reader.roots;
       const consumerView = (directory: string) => tempViewFor(directory, consumerRoots);
@@ -332,14 +510,14 @@ export async function readDiskPressureInHelper(ports: {
         const worktreePaths = worktrees.map(consumerPath);
         const seenAllocations = new Set<string>();
         const scratch = statePath("scratch");
-        const stateBytes = await diskConsumerBytes(directory, [scratch, ...worktreePaths], seenAllocations);
-        const scratchBytes = await diskConsumerBytes(scratch, worktreePaths, seenAllocations);
+        const stateBytes = await diskConsumerBytes(directory, [scratch, ...worktreePaths], seenAllocations, budget);
+        const scratchBytes = await diskConsumerBytes(scratch, worktreePaths, seenAllocations, budget);
         let worktreeBytes = 0;
         // Nested linked checkouts must be measured once, through the outer one.
         for (const worktree of worktrees.filter(candidate => !worktrees.some(other => other !== candidate && candidate.startsWith(other + path.sep)))) {
           const view = consumerView(worktree);
           if (view && !tempViewAvailable(view)) continue;
-          const bytes = await diskConsumerBytes(consumerPath(worktree), [directory], seenAllocations);
+          const bytes = await diskConsumerBytes(consumerPath(worktree), [directory], seenAllocations, budget);
           if (!view || tempViewAvailable(view)) worktreeBytes += bytes;
         }
         let tempBytes = scratchBytes, unmanagedTempBytes = 0;
@@ -355,17 +533,20 @@ export async function readDiskPressureInHelper(ports: {
               // checkout and independent role files; exclude only the checkout.
               if (canonicalChild === directory || canonicalChild.startsWith(directory + path.sep)) continue;
               if (!tempViewAvailable(root)) break;
-              const bytes = await diskConsumerBytes(child, [directory, ...worktreePaths], seenAllocations);
+              const bytes = await diskConsumerBytes(child, [directory, ...worktreePaths], seenAllocations, budget);
               if (tempViewAvailable(root)) {
                 if (isOwnedTempConsumerName(entry.name)) tempBytes += bytes; else unmanagedTempBytes += bytes;
               }
             }
-          } catch { /* An inaccessible root has no attributable consumer count. */ }
+          } catch (error) {
+            if (error instanceof SweepWalkDeferred) throw error;
+            // An inaccessible root has no attributable consumer count.
+          }
         }
         if (target.pressure.episode !== episode) return;
         const dockerRows = await (ports.dockerUsage ?? readDockerDiskConsumers)(directory);
         if (target.pressure.episode !== episode) return;
-        const evidenceBytes = await diskConsumerBytes(statePath("evidence"));
+        const evidenceBytes = await diskConsumerBytes(statePath("evidence"), [], undefined, budget);
         if (target.pressure.episode !== episode) return;
         let ledgerBytes = 0, attemptCategory = "Тимчасові дані агентів";
         try {
@@ -392,21 +573,38 @@ export async function readDiskPressureInHelper(ports: {
           ...dockerRows.map(row => ({ name: row.kind === "dockerCache" ? "Кеш збірок Docker" : "Образи Docker", bytes: row.bytes })),
           { name: "Поза обліком Delegatus", bytes: Math.max(0, used - stateBytes - worktreeBytes - tempBytes - unmanagedTempBytes - releaseBytes - dockerRows.reduce((sum, row) => sum + row.bytes, 0)) },
         ];
-        target.consumersAt = now();
         withFileTransactionSync(file, "disk pressure report is busy", () => {
           const latest = readReport(file);
           if (latest?.episode !== episode) return;
           writeJsonDurably(file, { ...latest, consumers: target.pressure.consumers, categories: target.pressure.categories });
         });
       } finally { await reader.close(); }
-    })().catch((error) => console.warn("[disk pressure] consumer measurement failed", error instanceof Error ? error.message : String(error)))
+    })().catch((error) => {
+      if (error instanceof SweepWalkDeferred) return;
+      console.warn("[disk pressure] consumer measurement failed", error instanceof Error ? error.message : String(error));
+    })
       .finally(() => { delete target.measuring; });
   }
+  if (ports.measureOnly) await cached.measuring;
   return structuredClone(cached.pressure);
 }
 
-/** The helper owns the 30 s observation cache, process inventory, probes and
- * consumer walks. Only the compact pressure report crosses back to readers. */
+/** Re-reads the volumes of the helper's last observation, for a walk that
+ * holds the helper: synchronous, because a walk may not yield, and cheap, one
+ * volume reading per root. Null while the last reading is still fresh or none
+ * was taken. */
+export function refreshDiskPressureInHelper(ports: { now?: () => number; caches?: Map<string, PressureCache> } = {}): DiskPressure | null {
+  const now = ports.now ?? Date.now;
+  const cached = (ports.caches ?? caches).get(stateDir());
+  if (!cached?.readVolumes || now() - cached.observedAt < OBSERVATION_TTL_MS) return null;
+  cached.pressure = observeDiskPressureReport(statePath("disk-pressure-report.json"),
+    cached.readVolumes, new Date(now()).toISOString(), cached);
+  cached.observedAt = now();
+  return structuredClone(cached.pressure);
+}
+
+/** The pressure helper owns the 30 s observation cache and volume probes.
+ * Consumer accounting publishes separately through the durable report. */
 export async function readDiskPressure(ports: Parameters<typeof readDiskPressureInHelper>[0] = {}): Promise<DiskPressure> {
   if (Object.keys(ports).length || process.env.LLV_STATE_OWNER === "mcp") return readDiskPressureInHelper(ports);
   if (process.env.LLV_STATE_OWNER === "viewer" && !viewerReleaseOwnsTraffic()) return readDiskPressureInHelper({ readOnly: true });

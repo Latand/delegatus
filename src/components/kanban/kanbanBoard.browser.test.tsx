@@ -51976,3 +51976,147 @@ describe("narrow board columns stay readable (#2194, #2209, #2184, #2077, #2093)
     expect(failures).toEqual([]);
   }, 600_000);
 });
+
+describe("background maintenance in the System panel and Settings", () => {
+  /*
+   * The System panel's background work section and the disk cleaner's switch in
+   * Settings, over `issue1695Evidence.fixture.tsx`, both languages and themes at
+   * 390 (touch), 768 and 1440:
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<browser> bun test src/components/kanban/kanbanBoard.browser.test.tsx -t 'background maintenance'
+   */
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const background = () => ({
+    cleaner: "off",
+    workers: [
+      { id: "disk-cleanup", running: true, cpuPercent: 13, rssBytes: 214 * 1024 ** 2, job: "attempt-temp",
+        waiting: [{ kind: "temp", reason: "memory" }], passes: [
+          { kind: "disk-cleaner", at: ago(7), outcome: "owners-unreadable", removed: 0, errors: 1, nextAt: ago(-53) },
+          { kind: "attempt-temp", at: ago(9), outcome: "done", removed: 3, errors: 2 },
+          { kind: "worktrees", at: ago(38), outcome: "done", removed: 0, errors: 37, nextAt: ago(-200) },
+          { kind: "temporary-data", at: ago(52), outcome: "memory-cap", removed: 0, errors: 1, nextAt: ago(-8) },
+        ] },
+      { id: "file-scan", running: false, cpuPercent: null, rssBytes: null, job: null, waiting: [],
+        passes: [{ kind: "file-scan", at: ago(1), outcome: "done", removed: 0, errors: 0 }] },
+      { id: "account-migrations", running: true, cpuPercent: 1, rssBytes: 640 * 1024 ** 2, job: null, waiting: [],
+        passes: [{ kind: "account-migrations", at: ago(2), outcome: "failed", removed: 0, errors: 1 }] },
+      { id: "release-retention", running: false, cpuPercent: null, rssBytes: null, job: null, waiting: [],
+        passes: [{ kind: "release-retention", at: ago(190), outcome: "time-cap", removed: 0, errors: 1 }] },
+    ],
+  });
+  /** Every text node inside `root` that leaves it sideways or is cut by its own box. */
+  const overflowing = (locator: Locator) => locator.evaluate((root) => {
+    const bounds = root.getBoundingClientRect(), found: string[] = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.textContent?.trim()) continue;
+      const range = document.createRange(); range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) if (rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5)
+        found.push(`${node.textContent}: ${rect.left.toFixed(1)}-${rect.right.toFixed(1)} outside ${bounds.left.toFixed(1)}-${bounds.right.toFixed(1)}`);
+      const parent = node.parentElement!;
+      if (parent.scrollWidth > parent.clientWidth + 1 && getComputedStyle(parent).overflow !== "visible") found.push(`${node.textContent}: clipped`);
+    }
+    return found;
+  });
+
+  browserTest("lists each worker with its usage and last results, and the settings switch turns the cleaner off", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "background-maintenance");
+    fs.mkdirSync(out, { recursive: true });
+    let enabled = true;
+    /** What the service environment forces over the switch, as the route reports it. */
+    let override: { mode: "off" | "dry-run"; variable: "LLV_CLEANER" | "LLV_TEMP_SWEEP" } | null = null;
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "background-bundle-")), undefined, {
+      "/api/resources": () => Response.json({ system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3,
+        swapUsed: 1024 ** 3, loadAverage: 5.8, cpuCores: 16, capturedAt: ago(0) }, sessions: [], background: background() }),
+      "/api/operator/settings": async (request: Request) => {
+        // The app also writes its language and time zone here.
+        if (request.method === "PUT") enabled = (await request.json() as { diskCleaner?: boolean }).diskCleaner ?? enabled;
+        return Response.json({ ok: true, locale: null, timeZone: null, commitAttribution: null, commitAccount: { state: "unresolved" },
+          diskCleaner: { value: enabled, changedAt: ago(0) }, diskCleanerEnvironment: override,
+          diskCleanerMode: !enabled || override?.mode === "off" ? "off" : override?.mode ?? "on" });
+      },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [], readings: unknown[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 800 }, { width: 1440, height: 900 }]) {
+        const phone = viewport.width < 640, name = `${viewport.width}-${lang}-${theme}`;
+        enabled = true;
+        const panel = await openFixture(browser, `${server.base}?disk-density=detail&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
+        try {
+          await panel.page.locator("[data-resources-footer] button[aria-expanded]").first().click();
+          const section = panel.page.getByTestId("resources-background");
+          await section.waitFor();
+          const text = (await section.innerText()).replace(/\s+/g, " ");
+          for (const needle of [translate(lang, "resources.background.cleaner.off"), translate(lang, "resources.background.worker.disk-cleanup"),
+            translate(lang, "resources.background.outcome.owners-unreadable"), translate(lang, "resources.background.outcome.memory-cap"),
+            translate(lang, "resources.background.outcome.time-cap"), translate(lang, "resources.background.outcome.failed")])
+            if (!text.includes(needle)) failures.push(`${name}: panel misses "${needle}"`);
+          const box = (await panel.page.locator("[data-resources-panel]").boundingBox())!;
+          if (box.x < 0 || box.x + box.width > viewport.width || box.y < 0 || box.y + box.height > viewport.height)
+            failures.push(`${name}: panel leaves the viewport ${JSON.stringify(box)}`);
+          await section.evaluate(element => element.scrollIntoView({ block: "start" }));
+          failures.push(...(await overflowing(section)).map(row => `${name}: ${row}`));
+          await panel.page.screenshot({ path: path.join(out, `${name}-panel-top.png`) });
+          await section.evaluate(element => element.scrollIntoView({ block: "end" }));
+          await panel.page.screenshot({ path: path.join(out, `${name}-panel-bottom.png`) });
+          expect(panel.pageErrors).toEqual([]);
+        } finally { await panel.context.close(); }
+        const settings = await openFixture(browser, `${server.base}?scenario=memory-settings&header=1&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
+        try {
+          await settings.page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
+          await settings.page.locator(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]").click();
+          if (phone) await settings.page.locator('[data-mobile2-menu-row="general"]').click();
+          const row = settings.page.locator("[data-disk-cleaner-setting]");
+          await row.waitFor();
+          const toggle = row.getByRole("switch", { name: translate(lang, "settings.general.cleaner"), exact: true });
+          await toggle.waitFor();
+          await settings.page.waitForFunction(() => document.querySelector('[data-disk-cleaner-setting] [role="switch"]')?.getAttribute("aria-checked") === "true");
+          await row.scrollIntoViewIfNeeded();
+          await settings.page.screenshot({ path: path.join(out, `${name}-settings-on.png`) });
+          await toggle.click();
+          await settings.page.waitForFunction(() => document.querySelector('[data-disk-cleaner-setting] [role="switch"]')?.getAttribute("aria-checked") === "false");
+          if (enabled) failures.push(`${name}: switching off wrote nothing`);
+          // The frame shows the settled switch.
+          await settings.page.mouse.move(0, 0);
+          await settings.page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
+          const target = (await toggle.boundingBox())!;
+          if (phone && (target.height < 44 || target.width < 44)) failures.push(`${name}: switch target ${target.width}x${target.height}`);
+          const rowBox = (await row.boundingBox())!;
+          if (rowBox.x < 0 || rowBox.x + rowBox.width > viewport.width) failures.push(`${name}: settings row leaves the viewport`);
+          failures.push(...(await overflowing(row)).map(item => `${name}: ${item}`));
+          await settings.page.screenshot({ path: path.join(out, `${name}-settings-off.png`) });
+          expect(settings.pageErrors).toEqual([]);
+          readings.push({ lang, theme, viewport, switchBox: target });
+        } finally { await settings.context.close(); }
+        // A service environment that forces the cleaner: the row names the
+        // variable, and an "off" override locks the switch.
+        for (const forced of [{ mode: "off", variable: "LLV_TEMP_SWEEP" }, { mode: "dry-run", variable: "LLV_TEMP_SWEEP" }] as const) {
+          enabled = true; override = forced;
+          const view = await openFixture(browser, `${server.base}?scenario=memory-settings&header=1&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
+          try {
+            await view.page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
+            await view.page.locator(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]").click();
+            if (phone) await view.page.locator('[data-mobile2-menu-row="general"]').click();
+            const row = view.page.locator(`[data-disk-cleaner-setting][data-disk-cleaner-mode="${forced.mode}"]`);
+            await row.waitFor();
+            await row.scrollIntoViewIfNeeded();
+            const toggle = row.getByRole("switch", { name: translate(lang, "settings.general.cleaner"), exact: true });
+            const locked = forced.mode === "off";
+            if (await toggle.isDisabled() !== locked) failures.push(`${name}-${forced.mode}: switch disabled should be ${locked}`);
+            if (await toggle.getAttribute("aria-checked") !== String(!locked)) failures.push(`${name}-${forced.mode}: switch shows the wrong state`);
+            const hint = translate(lang, locked ? "settings.general.cleanerForced" : "settings.general.cleanerDryRun", { variable: forced.variable });
+            if (!(await row.innerText()).replace(/\s+/g, " ").includes(hint)) failures.push(`${name}-${forced.mode}: row misses "${hint}"`);
+            const rowBox = (await row.boundingBox())!;
+            if (rowBox.x < 0 || rowBox.x + rowBox.width > viewport.width) failures.push(`${name}-${forced.mode}: settings row leaves the viewport`);
+            failures.push(...(await overflowing(row)).map(item => `${name}-${forced.mode}: ${item}`));
+            await view.page.screenshot({ path: path.join(out, `${name}-settings-forced-${forced.mode}.png`) });
+            expect(view.pageErrors).toEqual([]);
+          } finally { await view.context.close(); override = null; }
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+    expect(failures).toEqual([]);
+  }, 600_000);
+});
