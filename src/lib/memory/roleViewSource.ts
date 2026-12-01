@@ -92,6 +92,19 @@ const SCOPE_CHANGED = "memory scope changed while being read";
 const historyRange = (rows: HistoryRows): [string, string] => [historyEntryKey(rows.token, 0), historyEntryKey(rows.token, rows.next)];
 const HISTORY_ROWS_SQL = "FROM state_rows WHERE collection='role_memory_history' AND row_key >= ? AND row_key < ? ORDER BY row_key";
 
+/** Find the receipt for one displaced wording, including drained history. */
+export function hasCuratorRewrite(scope: RoleMemoryScopeRow, id: string, version: string, at: string): boolean {
+  if (scope.history.some(entry => entry.by === "curator" && entry.at === at
+    && entry.rewritten?.some(edit => edit.id === id && edit.version === version))) return true;
+  if (!scope.historyRows) return false;
+  return !!reader("__llvCurationVersionReader").query<{ found: number }, [string, string, string, string, string]>(`
+    SELECT 1 AS found FROM state_rows h CROSS JOIN json_each(h.value_json, '$.entry.rewritten') edit
+    WHERE h.collection='role_memory_history' AND h.row_key >= ? AND h.row_key < ?
+      AND json_extract(h.value_json, '$.entry.by')='curator' AND json_extract(h.value_json, '$.entry.at')=?
+      AND json_extract(edit.value, '$.id')=? AND json_extract(edit.value, '$.version')=? LIMIT 1
+  `).get(...historyRange(scope.historyRows), at, id, version);
+}
+
 /** A stored scope row with the entries of its history rows ahead of the ones
  * it holds. Undo payloads are read only on request: they are nearly all of a
  * long-lived scope's bytes and nothing but an undo uses them. */

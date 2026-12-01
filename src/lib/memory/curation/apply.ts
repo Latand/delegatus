@@ -15,7 +15,7 @@ import { swarmRulesForRole } from "../swarmPack";
 import { archivedRule, legacyDecisionPairs, mergeSurvivor, lettersAndDigits, mergedDecisionProvenance, operatorAccepted, scopeChars } from "../roleConsolidate";
 import { taskIdentifier } from "../roleStage";
 import { assertGenericRule, problemInput } from "../roleProblems";
-import { canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, lessonKnownValuesFile, roleMemoryCollection, RoleMemoryRefusal, versionedRule, rulePrivacyHints } from "../roleStore";
+import { canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, lessonKnownValuesFile, roleMemoryCollection, recoverCuratorWording, RoleMemoryRefusal, versionedRule, rulePrivacyHints } from "../roleStore";
 import { decisionRuleSource, LEGATUS_SCOPE } from "./decisionEvidence";
 import { scopeKind, scopeProject, scopeRole, isCrossProjectRoleScope } from "../roleScopes";
 import { lessonText, lessonTextLength, ROLE_MEMORY_BOUND, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type CuratorReason, type RoleMemoryRule, type RoleMemoryRow, type RoleMemoryScopeRow, type ProblemInput } from "../roleTypes";
@@ -154,7 +154,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       for (const id of row.active) {
         const rule = tx.get(`r:${id}`);
         if (rule?.kind !== "rule" || rule.versionOf || rule.state !== "active" || canonicalScope(rule.scope) !== item.scope) refuse("CURATE_INVALID", "scope has an invalid active row");
-        before.set(id, { ...recoverDecisionAncestry(rule), scope: item.scope });
+        before.set(id, { ...recoverCuratorWording(tx, recoverDecisionAncestry(rule)), scope: item.scope });
       }
     }
     const target = (scope: string) => {
@@ -199,7 +199,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       if (work.has(id)) refuse("CURATE_PARTITION", "restore ids must be distinct archived rules");
       const row = tx.get(`r:${id}`);
       if (row?.kind !== "rule" || row.versionOf || row.state !== "archived" || row.reason === "deleted" || !scopes.has(canonicalScope(row.scope))) refuse("CURATE_RESTORE", "restore must name an archived non-version rule in a named scope, except operator removals");
-      const restored = recoverDecisionAncestry(row);
+      const restored = recoverCuratorWording(tx, recoverDecisionAncestry(row));
       before.set(id, restored); work.set(id, { ...restored, scope: canonicalScope(row.scope), state: "active", reason: undefined, mergedInto: undefined, mergedAt: undefined, against: undefined, where: undefined }); touched.add(id);
     }
     for (const item of input.rewrite ?? []) {
@@ -501,15 +501,16 @@ export function revertCuratorPass(id: string, now = new Date().toISOString(), op
       for (const prior of history.prior ?? []) if (eligible.has(prior.id)) {
         const row = tx.get(`r:${prior.id}`), version = prior.version ? tx.get(`r:${prior.version}`) : row;
         if (row?.kind !== "rule" || version?.kind !== "rule") refuse("CURATE_INVALID", "pass version is unavailable");
-        const updated = prior.version ? versionedRule(tx, row, version, { by: "operator", at: now, revertedTo: version.id }).updated : row;
+        const saved = recoverCuratorWording(tx, { ...prior.fields, rule: version.rule, why: version.why, hints: version.hints });
+        const updated = prior.version ? versionedRule(tx, row, saved, { by: "operator", at: now, revertedTo: version.id }).updated : row;
         /* The departure log is append-only: an undo restores the fields and never
            erases a departure; undoing a restore records the rule leaving again. */
         const leaves = prior.fields.state === "archived" && row.state !== "archived";
         const departures = leaves ? [...row.departures ?? [], { at: now, reason: prior.fields.reason ?? "undone", curated: !!row.curatedAt }] : row.departures;
-        tx.put({ ...prior.fields, ...(departures ? { departures } : {}), rule: version.rule, why: version.why, hints: version.hints,
+        tx.put({ ...saved, ...(departures ? { departures } : {}),
           ...(prior.fields.operatorCorrection ? { correctionAt: prior.fields.correctionAt ?? prior.fields.changedAt } : {}),
           versions: updated.versions, revisedBy: { by: "operator", at: now, ...(prior.version ? { revertedTo: version.id } : {}) },
-          wordingRevision: prior.fields.wordingRevision ?? (prior.fields.revisedBy?.by === "agent" ? prior.fields.revisedBy : undefined), changedAt: now });
+          wordingRevision: saved.wordingRevision ?? (saved.revisedBy?.by === "agent" ? saved.revisedBy : undefined), changedAt: now });
       }
       for (const rule of history.created ?? []) if (eligible.has(rule)) {
         const row = tx.get(`r:${rule}`); if (row?.kind === "rule") tx.put(archivedRule(row, now, "undone"));

@@ -24,6 +24,7 @@ import { legatusDecisionRule } from "../legatusCitation";
 import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "../deliveryLedger";
 import { learnedRulesForLaunchProfile, roleMemoryProfileForIdentity } from "../roleLaunch";
 import { alwaysOn } from "../roleSelect";
+import { drainRoleHistory } from "../roleHistoryDrain";
 import { chooseSource } from "../fixtures/source";
 import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
 import { deleteRule, restoreRule, leaveLessons, recordLessonRequest, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
@@ -432,6 +433,75 @@ test.each(["same-call", "pass-undo", "version-restore"])("merge retains both aut
     expect(JSON.parse(output)).toMatchObject({ kept: [target.id], audit: { by: "operator", revertedTo: target.versions![0] },
       view: { rule: adopted, decisionAuthor: "typed", versions: [expect.objectContaining({ rule: merged, revisedBy: { by: "curator", at: at(mergeTime) } })] } });
   }
+});
+
+test.each(["version", "pass"] as const)("restart restores legacy wording attribution through %s undo", async action => {
+  startSeat();
+  chooseSource("active");
+  const count = action === "pass" ? 5 : 4;
+  for (let i = 1; i <= count; i++) answer(form(350 + i), 0, words, i);
+  const pass = claimPass({ project: serviceProject, now: START + 6, repoDir: null })!;
+  const ids = pass.decisionEvidence!.map(ref => ref.id);
+  expect(ids).toHaveLength(count);
+  const [edited, unchanged, firstSource, secondSource] = ids;
+  const targets = [edited, unchanged];
+  const merged = "Compare the saved preferences before choosing a review surface.";
+  applyCuration(pass, { scopes: order(LEGATUS_SCOPE, ...ids),
+    adoptDecision: ids.map(evidence => ({ evidence, to: LEGATUS_SCOPE, rule, why, note: why, quote: words })) }, at(6));
+  applyCuration(pass, { scopes: [{ scope: LEGATUS_SCOPE, revision: order(LEGATUS_SCOPE)[0].revision, order: [...targets, ...ids.slice(4)] }],
+    merge: [{ into: edited, from: [firstSource], rule: merged, note: why },
+      { into: unchanged, from: [secondSource], rule, note: why }] }, at(7));
+  if (action === "pass") {
+    applyCuration(pass, { scopes: [{ scope: LEGATUS_SCOPE, revision: order(LEGATUS_SCOPE)[0].revision, order: targets }],
+      merge: [{ into: edited, from: [ids[4]], rule: merged, note: why }] }, at(8));
+  }
+  patchPass(pass.id, { state: "succeeded", endedAt: at(9) });
+  const store = roleMemoryCollection()!;
+  const original = activeRule(edited).versions![0];
+  // The older writer retained its version chain and receipts but omitted the wording stamp.
+  store.boundedPatch(1, tx => tx.put({ ...activeRule(edited), wordingRevision: undefined }));
+  let passId: string | undefined;
+  const versions: string[] = [];
+  const later = CURATION_INTERVAL_MS + 10;
+  if (action === "version") {
+    for (const id of targets) {
+      const amended = leaveLessonForOperator({ project: formProject, conversationId: "fixture-operator" }, {
+        rewrite: { id, rule: "Read the latest sample before choosing a review surface.", why },
+      }, at(later));
+      versions.push(amended.left[0].version!);
+    }
+    store.boundedPatch(1, tx => tx.put({ ...activeRule(versions[0]), wordingRevision: undefined }));
+    expect(await drainRoleHistory({ minEntries: 1, now: START + later, newestBackupAt: () => START + later })).toBeGreaterThan(0);
+  } else {
+    const next = claimPass({ project: serviceProject, now: START + later, repoDir: null })!;
+    passId = next.id;
+    applyCuration(next, { scopes: order(LEGATUS_SCOPE) }, at(later + 1));
+    patchPass(next.id, { state: "succeeded", endedAt: at(later + 2) });
+    store.boundedPatch(2, tx => {
+      const scope = tx.get(`s:${LEGATUS_SCOPE}`);
+      if (scope?.kind !== "scope") throw Error("missing curator receipt");
+      for (const entry of scope.history.filter(entry => entry.pass === next.id)) {
+        for (const prior of entry.prior ?? []) delete prior.fields.wordingRevision;
+      }
+      tx.put(scope);
+    });
+  }
+  const child = Bun.spawn([process.execPath, "--eval", `
+    import { revertRule, roleMemoryCollection } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+    import { revertCuratorPass } from ${JSON.stringify(path.join(import.meta.dir, "apply.ts"))};
+    import { alwaysOn } from ${JSON.stringify(path.join(import.meta.dir, "../roleSelect.ts"))};
+    const now = ${JSON.stringify(at(later + 3))};
+    const undo = ${JSON.stringify(passId ?? null)};
+    const skipped = undo ? revertCuratorPass(undo, now).skipped : [];
+    for (const version of ${JSON.stringify(versions)}) revertRule(version, now);
+    const rows = ${JSON.stringify(targets)}.map(id => roleMemoryCollection().get("r:" + id));
+    const restored = revertRule(${JSON.stringify(original)}, ${JSON.stringify(at(later + 4))});
+    console.log(JSON.stringify({ skipped, rows, typed: [...alwaysOn(rows)], original: restored.rule, originalTyped: [...alwaysOn([restored])] }));
+  `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  assertStateChildSuccess(exit, error);
+  expect(JSON.parse(output)).toMatchObject({ skipped: [], typed: [unchanged], original: rule, originalTyped: [edited],
+    rows: [{ rule: merged, wordingRevision: { by: "curator", at: at(7) } }, { rule }] });
 });
 
 test.each([false, true])("a full protected scope admits a verified form decision with recovery %s", recover => {
