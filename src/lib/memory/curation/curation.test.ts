@@ -1204,6 +1204,41 @@ test("read pages are revision bound and include scaffold, budget archives and pr
   fixture(scope);
   await expect(readCuration(p, scope, first.cursor!)).rejects.toThrow(/changed/);
 });
+test("a wide survivor can be read through scope cursors, merged and restored", async () => {
+  const sources = Array.from({ length: 4097 }, (_, index) => `r_${index.toString(16).padStart(16, "0")}`);
+  const into = fixture("machine", { id: "r_wide_target", mergedFrom: sources });
+  const from = fixture("machine", { id: "r_new_source", rule: "Count independent observations before calculating the mean." });
+  const seed = row(from);
+  roleMemoryCollection()!.patchSync(() => ({ records: sources.map((id, i): RoleMemoryRule => ({
+    ...seed, id, state: "merged", mergedInto: into, reason: "duplicate",
+    scope: i < 80 ? "machine" : projectScope("archived-samples"),
+  })) }));
+  const p = pass();
+  let cursor: string | undefined, pages = 0;
+  const active: Record<string, unknown>[] = [];
+  let revision = 0;
+  do {
+    const page = await readCuration(p, "machine", cursor, NOW);
+    if (!("rules" in page)) throw Error("expected a scope page");
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(24_000);
+    revision = page.revision;
+    active.push(...page.rules.filter(entry => entry.kind === "active"));
+    cursor = page.cursor ?? undefined;
+    pages++;
+  } while (cursor);
+  expect(pages).toBeGreaterThan(1);
+  const target = active.find(rule => rule.mergedFromCount === sources.length)!;
+  const source = active.find(rule => rule.id !== target.id)!;
+  expect(target.mergedFrom).toEqual(sources.slice(-16));
+  applyCuration(p, { scopes: [{ scope: "machine", revision, order: [String(target.id)] }],
+    merge: [{ into: String(target.id), from: [String(source.id)], rule: "Count the observations before comparing sample groups.", note: why }] }, at(10));
+  expect(row(into).mergedFrom).toEqual([...sources, from]);
+  ended(p);
+  expect(revertCuratorPass(p.id, at(2000)).skipped).toEqual([]);
+  expect(row(into)).toMatchObject({ rule: text, mergedFrom: sources });
+  expect(row(from)).toMatchObject({ rule: seed.rule, state: "active" });
+}, 30_000);
+
 test("stale revisions and total-partition failures refuse atomically", () => {
   const scope = roleScope(PROJECT, "builder"), one = fixture(scope), two = fixture(scope), p = pass();
   refusal(p, input({ [scope]: [one] }), "CURATE_PARTITION");

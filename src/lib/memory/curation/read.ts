@@ -105,6 +105,10 @@ async function readRuleCuration(pass: CuratorPass, scope?: string, cursor?: stri
   if (role && !isCrossProjectRoleScope(resolvedScope)) entries.push(...otherProjectRoleRules(resolvedScope).map(row => ({ kind: "other-project", id: row.id, scope: canonicalScope(row.scope), rule: row.rule, why: row.why, readOnly: true })));
   const usage = ruleUsageCounts(entries.map(entry => String(entry.id)));
   for (const entry of entries) {
+    if (Array.isArray(entry.mergedFrom) && entry.mergedFrom.length > 16) {
+      entry.mergedFromCount = entry.mergedFrom.length;
+      entry.mergedFrom = entry.mergedFrom.slice(-16);
+    }
     Object.assign(entry, usage[String(entry.id)] ?? { applied: 0, misled: 0 });
     const hint = readabilityHint(String(entry.rule));
     if (hint) entry.readabilityHint = hint;
