@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
+import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
 import type { AgentRegistryEntry } from "@/lib/agent/registry";
 import { bootEpochProvesExit, sameRecordedProcessIdentity, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
 
 export type CandidateHandoffRow = Pick<AgentRegistryEntry, "status" | "claimEpoch" | "claimOwner" | "pendingAction" | "structuredHost">
-  & Partial<Pick<AgentRegistryEntry, "hostExitProcess" | "pendingHostExits" | "structuredTerminationSurvivors" | "structuredWriterRetired" | "updatedAt">>;
+  & Partial<Pick<AgentRegistryEntry, "hostExitProcess" | "hostExitCheckpoint" | "pendingHostExits" | "structuredTerminationSurvivors" | "structuredWriterRetired" | "updatedAt">>;
 type HostRow = CandidateHandoffRow;
 interface FencedRef { id: string; cursor: number }
 interface CensusHost {
@@ -112,17 +113,18 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, sel
   } finally { db.close(); }
 }
 
-function hostWorkIdentified(host: NonNullable<HostRow["structuredHost"]>): boolean {
-  return (host.activeTurnRef === null || (typeof host.activeTurnRef === "string" && host.activeTurnRef.length > 0))
-    && Array.isArray(host.pendingAttention) && Array.isArray(host.activeFlags)
-    && host.attentionVerified !== false && !host.agentStateAttention?.unverified
-    && !host.pendingToolUses?.length && !host.providerRetry;
+type WorkCheckpoint = ReturnType<typeof hostWorkCheckpoint>;
+
+function workIdentified(work: WorkCheckpoint): boolean {
+  return (work.activeTurnRef === null || (typeof work.activeTurnRef === "string" && work.activeTurnRef.length > 0))
+    && Array.isArray(work.pendingAttention) && work.pendingAttention.every(id => typeof id === "string" && id.length > 0)
+    && Array.isArray(work.activeFlags) && work.attentionVerified === true;
 }
 
-function hostQuiet(host: HostRow["structuredHost"]): boolean {
-  return !!host && hostWorkIdentified(host) && host.activeTurnRef === null
-    && !host.pendingAttention.length && !host.agentStateAttention?.pending?.length
-    && !host.pendingPermissions?.length && !host.pendingQuestions?.length && !blockingHostActivityFlags(host.activeFlags).length;
+function exitCheckpoint(row: HostRow, subject: CensusHost) {
+  const exit = row.hostExitCheckpoint;
+  if (exit?.writerClaimEpoch === subject.epoch && recordedProcess(exit.process)
+    && sameRecordedProcessIdentity(exit.process, subject.process) && validEpoch(exit.eventCursor)) return exit;
 }
 
 /** Missing claim fields cannot establish a different owner. */
@@ -140,12 +142,12 @@ function censusProcess(row: HostRow): ProcessIdentity | null {
   return retained;
 }
 
-function recordLiveHost(row: HostRow, process: ProcessIdentity, status: ProcessStatus, claimOwner: string | null): CensusHost | null {
+function recordLiveHost(row: HostRow, process: ProcessIdentity, status: ProcessStatus, claimOwner: string | null, previous?: CensusHost): CensusHost | null {
   const disposition = status(process);
   if (disposition === "dead") return null;
   if (disposition !== "alive" || !recordedProcess(process)) throw new Error("an incumbent host's process identity could not be verified at the fence");
   if (!validEpoch(row.claimEpoch)) throw new Error("an incumbent host has no verifiable writer epoch");
-  return { epoch: row.claimEpoch, claimOwner, process, ...fencedWork(row.structuredHost) };
+  return { epoch: row.claimEpoch, claimOwner, process, ...fencedWork(row.structuredHost && hostWorkCheckpoint(row.structuredHost), previous) };
 }
 
 function capturedTurns(subject?: CensusHost): FencedRef[] {
@@ -158,16 +160,12 @@ function refreshRefs(previous: FencedRef[], ids: string[], cursor: number): Fenc
   return Array.from(refs, ([id, cursor]) => ({ id, cursor }));
 }
 
-function fencedWork(host: HostRow["structuredHost"], previous?: CensusHost) {
+function fencedWork(host: WorkCheckpoint | null | undefined, previous?: CensusHost) {
   const cursor = host?.eventCursor;
-  if (!host || !validEpoch(cursor)) return { quiet: hostQuiet(host) };
+  if (!host || !validEpoch(cursor)) return { quiet: false };
   const turns = refreshRefs(capturedTurns(previous), host.activeTurnRef ? [host.activeTurnRef] : [], cursor);
-  const attention = refreshRefs(previous?.attention ?? [], [
-    ...(host.pendingAttention ?? []), ...(host.agentStateAttention?.pending ?? []),
-    ...(host.pendingPermissions ?? []).map(request => request.id),
-    ...(host.pendingQuestions ?? []).map(request => request.id),
-  ], cursor);
-  const identified = hostWorkIdentified(host);
+  const attention = refreshRefs(previous?.attention ?? [], host.pendingAttention ?? [], cursor);
+  const identified = workIdentified(host);
   const activityCursor = Array.isArray(host.activeFlags) && blockingHostActivityFlags(host.activeFlags).length
     ? Math.max(cursor, previous?.activityCursor ?? 0) : previous?.activityCursor;
   return {
@@ -197,11 +195,12 @@ export function candidateHandoffAtFence(
     const previous = census[key];
     if (previous !== undefined && row.claimEpoch <= (typeof previous === "number" ? previous : previous.epoch)) {
       const host = row.structuredHost;
-      if (typeof previous !== "number" && row.claimEpoch === previous.epoch && host?.writerClaimEpoch === previous.epoch
-        && validEpoch(host.eventCursor)) {
-        const process = host.process ?? host.exitProcess ?? row.hostExitProcess;
-        if (process && sameRecordedProcessIdentity(process, previous.process)) {
-          census[key] = { epoch: previous.epoch, process, claimOwner: previous.claimOwner, ...fencedWork(host, previous) };
+      if (typeof previous !== "number" && row.claimEpoch === previous.epoch) {
+        const process = host?.process ?? host?.exitProcess ?? row.hostExitProcess;
+        const work = host && !host.signalDomain?.retired && host.writerClaimEpoch === previous.epoch
+          ? hostWorkCheckpoint(host) : exitCheckpoint(row, previous);
+        if (work && validEpoch(work.eventCursor) && process && sameRecordedProcessIdentity(process, previous.process)) {
+          census[key] = { epoch: previous.epoch, process, claimOwner: previous.claimOwner, ...fencedWork(work, previous) };
         }
       }
       continue;
@@ -216,25 +215,37 @@ export function candidateHandoffAtFence(
     if (owner !== null && !claimInFence(owner)) continue;
     const process = censusProcess(row);
     if (!process) continue;
-    const captured = recordLiveHost(row, process, status, owner);
+    // A reclaim can advance the writer while the native session stays open.
+    // Keep the original fence for ambiguous replacements; adoption can still prove succession.
+    if (previous !== undefined && (typeof previous === "number" || !sameRecordedProcessIdentity(process, previous.process)
+      || !validEpoch(previous.eventCursor) || previous.unidentifiedWork || !validEpoch(host?.eventCursor)
+      || host?.writerClaimEpoch !== row.claimEpoch)) continue;
+    const captured = recordLiveHost(row, process, status, owner, previous);
     if (captured) census[key] = captured;
   }
   return census;
 }
 
-function settled(row: HostRow, subject: CensusHost, status: ProcessStatus): boolean {
+function settlementWork(row: HostRow, subject: CensusHost, status: ProcessStatus) {
   if (row.claimEpoch !== subject.epoch || (row.claimOwner !== null && row.claimOwner !== subject.claimOwner)
     || row.pendingAction !== null || row.structuredWriterRetired || row.structuredTerminationSurvivors?.length
-    || row.pendingHostExits?.length) return false;
+    || row.pendingHostExits?.length) return;
   const host = row.structuredHost;
   const process = host?.process ?? host?.exitProcess ?? row.hostExitProcess;
   if (!process || !sameRecordedProcessIdentity(process, subject.process)
-    || (host && host.writerClaimEpoch !== subject.epoch)) return false;
+    || (host && host.writerClaimEpoch !== subject.epoch)) return;
   const disposition = status(subject.process);
-  if (disposition === "unverified") return false;
-  if (host ? !hostQuiet(host) : subject.unidentifiedWork || (!subject.quiet
-    && !capturedTurns(subject).length && !subject.attention?.length && subject.activityCursor === undefined)) return false;
-  return disposition === "dead" || (!!host?.process && subject.claimOwner !== null && row.claimOwner === null);
+  const released = host?.process && subject.claimOwner !== null && row.claimOwner === null;
+  if (disposition !== "dead" && !(disposition === "alive" && released)) return;
+
+  if (host && !host.signalDomain?.retired) {
+    const work = hostWorkCheckpoint(host);
+    if (fencedWork(work).quiet) return fencedWork(work, subject);
+  } else {
+    const exit = exitCheckpoint(row, subject);
+    if (exit && !subject.unidentifiedWork && (subject.quiet || capturedTurns(subject).length
+      || subject.attention?.length || subject.activityCursor !== undefined)) return fencedWork(exit, subject);
+  }
 }
 
 export function candidateHandoffAdopted(
@@ -252,11 +263,11 @@ export function candidateHandoffAdopted(
     if (row.claimOwner && (row.status === "live" || row.status === "idle")
       && row.pendingAction !== "handoff" && Number.isSafeInteger(row.claimEpoch) && row.claimEpoch > epoch
       && host?.writerClaimEpoch === row.claimEpoch && host.process && owns(row.claimOwner, host.process)) return true;
-    if (settlement && typeof subject !== "number" && settled(row, subject, settlement.processStatus)) {
-      const cursor = host?.eventCursor ?? subject.eventCursor;
-      if (validEpoch(cursor)) awaitingWorkCheck.set(key, {
-        ...row, requiredCursor: Math.max(cursor, subject.eventCursor ?? 0),
-        fencedTurns: capturedTurns(subject), fencedAttention: subject.attention ?? [], activityCursor: subject.activityCursor,
+    if (settlement && typeof subject !== "number") {
+      const work = settlementWork(row, subject, settlement.processStatus);
+      if (work && !work.unidentifiedWork && validEpoch(work.eventCursor)) awaitingWorkCheck.set(key, {
+        ...row, requiredCursor: work.eventCursor, fencedTurns: work.turns ?? [],
+        fencedAttention: work.attention ?? [], activityCursor: work.activityCursor,
       });
     }
     return false;

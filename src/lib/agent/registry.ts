@@ -145,6 +145,7 @@ import { identityMaterializationFence } from "./identityMaterialization";
 import type { ResumePaneRecord } from "@/lib/resumePanesFile";
 import { normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type RuntimeDeliveryMode } from "@/lib/runtime/contracts";
 import { parseMessageOrigin, sameMessageOrigin } from "@/lib/runtime/messageOrigin";
+import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
 import { normalizePendingPermissions, normalizePendingQuestions, normalizePendingToolUses, type PendingPermissionRequest, type PendingQuestionRequest, type PendingToolUse } from "@/lib/runtime/permissionRequests";
 import type { ProviderRetryEvidence } from "@/lib/runtime/engineHost";
 import { assertStructuredTextEnvelope, parseStructuredImageRefs, structuredContent, type StructuredImageRef } from "@/lib/runtime/structuredContent";
@@ -298,6 +299,7 @@ export interface AgentRegistryEntry {
   structuredHost?: StructuredHostColumns | null;
   /** Original identity retained after the host columns are retired. */
   hostExitProcess?: ProcessIdentity;
+  hostExitCheckpoint?: ReturnType<typeof hostWorkCheckpoint> & { process: ProcessIdentity; writerClaimEpoch: number };
   /** Replaced natives whose independent waiter has not completed yet. */
   pendingHostExits?: { process: ProcessIdentity; launchId: string | null }[];
   previousHostExit?: HostExitRecord;
@@ -3122,6 +3124,17 @@ function normalizeProviderRetry(value: unknown): ProviderRetryEvidence | null {
     status: typeof retry.status === "number" ? retry.status : null,
     error: typeof retry.error === "string" ? retry.error : null,
   };
+}
+
+function terminalWorkCheckpoint(
+  entry: Pick<AgentRegistryEntry, "structuredHost" | "hostExitCheckpoint">,
+  nextHost?: StructuredHostColumns | null,
+): AgentRegistryEntry["hostExitCheckpoint"] {
+  if (nextHost && !nextHost.signalDomain?.retired) return undefined;
+  const host = entry.structuredHost;
+  if (!host || host.signalDomain?.retired) return entry.hostExitCheckpoint;
+  const process = host.process ?? host.exitProcess;
+  if (process) return { ...hostWorkCheckpoint(host), process, writerClaimEpoch: host.writerClaimEpoch };
 }
 
 function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
@@ -10401,6 +10414,7 @@ export class AgentRegistry {
       const changedHostPaths = activeHostPathsChangedByEntry(file, keyId, replacement);
       const readinessBefore = migrationReadinessSignature(file, entry.key.engine, changedHostPaths);
       const full = { ...replacement,
+        hostExitCheckpoint: terminalWorkCheckpoint(existing ?? entry, requestedHost),
         ...(requestedHost?.exitProcess ?? requestedHost?.process ?? existing?.hostExitProcess
           ? { hostExitProcess: requestedHost?.exitProcess ?? requestedHost?.process ?? existing!.hostExitProcess } : {}),
         ...(survivors.length > 0 ? { structuredTerminationSurvivors: survivors } : {}), updatedAt: now() };
@@ -10436,6 +10450,7 @@ export class AgentRegistry {
       };
       const changedHostPaths = activeHostPathsChangedByEntry(file, keyId, replacement);
       const readinessBefore = migrationReadinessSignature(file, key.engine, changedHostPaths);
+      entry.hostExitCheckpoint = terminalWorkCheckpoint(entry, structuredHost);
       entry.hostExitProcess = structuredHost?.exitProcess ?? structuredHost?.process ?? entry.structuredHost?.exitProcess ?? entry.structuredHost?.process ?? entry.hostExitProcess;
       entry.structuredHost = structuredHost ? normalizeStructuredHost(structuredHost) : null;
       if (status) entry.status = status;
@@ -10485,6 +10500,7 @@ export class AgentRegistry {
         ...entry,
         host: null,
         hostExitProcess: entry.structuredHost?.exitProcess ?? current ?? entry.hostExitProcess,
+        hostExitCheckpoint: terminalWorkCheckpoint(entry),
         structuredHost: domain ? { ...retiredHost!, endpoint: "stdio:released", process: null, activeTurnRef: null,
           pendingAttention: [], activeFlags: [], signalDomain: { ...domain, retired: true as const } } : null,
         structuredTerminationSurvivors: [],
@@ -10750,6 +10766,7 @@ export class AgentRegistry {
       const replacement = {
         ...entry,
         host: null,
+        hostExitCheckpoint: terminalWorkCheckpoint(entry),
         structuredHost: domain ? { ...entry.structuredHost!, endpoint: "stdio:released", process: null, activeTurnRef: null,
           pendingAttention: [], activeFlags: [], signalDomain: { ...domain, retired: true as const } } : null,
         status: "dead" as const,
