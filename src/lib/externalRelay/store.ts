@@ -41,8 +41,18 @@ export type RelayCloneRequest = {
   name: string;
   username: string;
   requestedAt: string;
-  photo?: { kind: "file"; preview: string };
+  photo?: { kind: "candidate" | "file"; preview: string };
 };
+export type RelayCloneAvatarJob = {
+  id: string;
+  requestId: string;
+  startedAt: number;
+  promptTruncated?: true;
+} & (
+  | { state: "generating"; pid: number; identity: string | null }
+  | { state: "ready"; candidates: string[]; remainingToday: number }
+  | { state: "failed"; code: string; retryAfterSeconds?: number; remainingToday?: 0 }
+);
 export type RelayCloneSetupFailure = { failed: "engine" | "route" | "forget"; code: string };
 /** Durable setup work for a clone confirmed in Telegram. */
 export type RelayCloneCreated = {
@@ -81,6 +91,7 @@ export type PairedRelay = {
   cloneRequest?: RelayCloneRequest;
   cloneCreated?: RelayCloneCreated;
   cloneResult?: RelayCloneResult;
+  avatarJob?: RelayCloneAvatarJob;
 };
 export type PendingRelay = {
   id: string;
@@ -668,7 +679,7 @@ export function mergeRelayTargets(
   });
 }
 export function publicRelay(relay: PairedRelay) {
-  const { credential: _credential, ...publicRecord } = relay;
+  const { credential: _credential, avatarJob: _avatarJob, ...publicRecord } = relay;
   const targets = relay.targets.map(target => {
     const entries = requesterEntries(relay, target);
     const project = canonicalRelayProject(target.project);

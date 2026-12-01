@@ -88,6 +88,12 @@ function addressClass(address: string, interfaces: ReturnType<typeof networkInte
   if (family === "ipv6" && !mappedV4.check(address, family) && !globalV6.check(address, family)) return "reserved";
   return null;
 }
+/** Check already resolved addresses so the caller can pin the same DNS answer. */
+export function arePublicNetworkAddresses(addresses: readonly string[]): boolean {
+  const interfaces = networkInterfaces();
+  const own = installationAddresses({}, installationNames({}));
+  return addresses.every(address => addressClass(address, interfaces, own) === null);
+}
 /** Bound DNS even when a resolver does not support cancellation. */
 export async function pageWithin<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
