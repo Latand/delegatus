@@ -52,7 +52,7 @@ function serveRoute(as: "owner" | "visitor") {
   const writes: unknown[] = [];
   globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
     expect(String(url)).toBe("/api/operator/settings");
-    const credentials = as === "owner" ? { cookie: `llv_operator=${soloBrowserSession()}`, "sec-fetch-site": "same-origin" } : {};
+    const credentials: Record<string, string> = as === "owner" ? { cookie: `llv_operator=${soloBrowserSession()}`, "sec-fetch-site": "same-origin" } : {};
     const request = new NextRequest(`${ORIGIN}/api/operator/settings`, {
       method: init?.method ?? "GET",
       headers: { "content-type": "application/json", origin: ORIGIN, host: "127.0.0.1:8899", ...credentials },
