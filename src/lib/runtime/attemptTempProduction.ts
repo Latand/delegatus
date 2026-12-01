@@ -372,6 +372,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const classified = new Map([...roots.outcomes, ...overCap?.outcomes ?? []].map(row => [row.directory, row]));
     const accounted = [...classified.values()].filter(row => mode === "dry-run" || row.disposition !== "removed").reduce((sum, row) => sum + row.bytes, 0);
     const report = { ...roots, errors: roots.errors + (overCap?.errors ?? 0) + (backfill.errors ?? 0) + (unregistered?.errors ?? 0), copies, backfill,
+      checked: roots.checked + (overCap?.checked ?? 0),
       removed: roots.removed + (overCap?.removed ?? 0), removedBytes: roots.removedBytes + (overCap?.removedBytes ?? 0),
       reclaimedBytes: roots.reclaimedBytes + (overCap?.reclaimedBytes ?? 0), rebound: roots.rebound + (overCap?.rebound ?? 0),
       bytes, overCapBytes: Math.max(0, bytes - roots.capBytes), unexaminedBytes: Math.max(0, bytes - accounted),
@@ -413,7 +414,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       const unregisteredText = u ? unregisteredScratchSummary(u, mode, gb) : "";
       const summary = passText + overCapText + unregisteredText + `${report.lowSpace ? "Scratch free space is below the working reserve. " : ""}`
         + `${report.spaceError ? `Scratch free-space observation failed: ${report.spaceError}. ` : ""}`
-        + `Recorded allocation ${gb(report.bytes)}; cap ${gb(report.capBytes)}; ${mode === "dry-run" ? "would reclaim" : "reclaimed"} ${gb(report.removedBytes)} attributed (${pathText}); `
+        + `This tick checked ${report.checked} registered roots. Recorded allocation ${gb(report.bytes)}; cap ${gb(report.capBytes)}; ${mode === "dry-run" ? "would reclaim" : "reclaimed"} ${gb(report.removedBytes)} attributed (${pathText}); `
         + `budget deferred ${gb(report.deferredBytes)}; held live ${gb(report.liveHeldBytes)}; held by evidence ${gb(report.evidenceHeldBytes)}; `
         + `held for the operator ${gb(report.operatorHeldBytes)}; other holds ${gb(report.otherHeldBytes)}; failed ${gb(report.failedBytes)}; outside this page ${gb(report.unexaminedBytes)}. `
         + `${report.blocked.roots} roots in the ledger (${gb(report.blocked.bytes)}) hold directories this user cannot remove; they are listed under "blocked". `
