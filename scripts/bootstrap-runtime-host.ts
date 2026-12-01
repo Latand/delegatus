@@ -12,7 +12,7 @@ import { withoutUnsupportedApiCredentials } from "../src/lib/environmentIsolatio
  *
  * Modes, in ascending order of what they touch:
  *   (default)     render the plan and exit; nothing on the machine changes
- *   --stage       build the image and stage the successor; nothing is stopped
+ *   --stage       build or refresh the parked successor while the predecessor serves
  *   --hand-over   --stage, then stop the predecessor so the successor takes
  *                 the singleton fence
  *
@@ -33,6 +33,7 @@ import path from "node:path";
 import { appDirIn } from "../bin/appDir.mjs";
 import type { ViewerReleaseIdentity } from "../src/lib/runtime/contracts";
 import { ensureCanonicalMirror, resolveCanonicalRevision } from "../src/runtime-host/canonicalMirror";
+import { tryLockFenceExclusive } from "../src/runtime-host/fenceLock";
 import { DOCKER_NAMES, runtimeHostServiceImageTag } from "../src/runtime-host/dockerNames";
 import {
   executeRuntimeHostBootstrap,
@@ -55,6 +56,7 @@ import {
   environmentMap,
   findRuntimeHostPredecessor,
   runtimeHostImageEnvironment,
+  runtimeHostFenceIdentity,
   serviceEnvironmentEntries,
   stageRuntimeHostSuccessorContainer,
 } from "../src/runtime-host/hostSuccessor";
@@ -66,7 +68,9 @@ const stateDir = process.env.LLV_STATE_DIR || path.join(appDirIn(defaultConfigDi
 const deploymentDir = path.join(stateDir, "deployments");
 const mirrorDir = path.join(deploymentDir, "canonical.git");
 const canonicalRemote = process.env.LLV_VIEWER_CANONICAL_REMOTE || "https://github.com/Latand/delegatus.git";
-const runtimeSocket = process.env.LLV_RUNTIME_HOST_SOCKET || path.join(stateDir, "runtime-host.sock");
+const socketDirectory = process.env.LLV_STATE_DIR || (process.env.LLV_CONFIG_DIR ? path.join(process.env.LLV_CONFIG_DIR, "state") : stateDir);
+const runtimeSocket = process.env.LLV_RUNTIME_HOST_SOCKET || path.join(socketDirectory, "runtime-host.sock");
+const runtimeFence = process.env.LLV_RUNTIME_HOST_FENCE?.trim() || `${runtimeSocket}.lock`;
 const runtimeHostImageTag = process.env.LLV_RUNTIME_HOST_IMAGE_TAG || runtimeHostServiceImageTag();
 const stableEndpoint = `http://127.0.0.1:${Number(process.env.LLV_VIEWER_PORT || 8898)}`;
 const PREDECESSOR_STOP_GRACE_SECONDS = 40;
@@ -156,7 +160,7 @@ async function containerPid(container: string): Promise<number | null> {
 
 function fenceOwnerPid(): number | null {
   try {
-    const owner = JSON.parse(fs.readFileSync(`${runtimeSocket}.lock`, "utf8")) as { pid?: unknown };
+    const owner = JSON.parse(fs.readFileSync(runtimeFence, "utf8")) as { pid?: unknown };
     return Number.isInteger(owner.pid) && (owner.pid as number) > 0 ? owner.pid as number : null;
   } catch {
     return null;
@@ -205,30 +209,43 @@ async function buildRuntimeHostImage(revision: string, image: string): Promise<v
 const runtimeSettings = [
   "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LLV_CONFIG_DIR", "LLV_UID", "LLV_GID",
   "LLV_DOCKER_GID", "LLV_RUNTIME_EVENTS", "LLV_RUNTIME_LEGACY_SCHEDULER",
-  "LLV_RUNTIME_HOST_SOCKET", "LLV_RUNTIME_JOURNAL", "LLV_VIEWER_DEPLOYMENTS",
+  "LLV_RUNTIME_JOURNAL", "LLV_VIEWER_DEPLOYMENTS",
   "LLV_VIEWER_DEPLOY_ADAPTER", "LLV_VIEWER_DEPLOY_TARGET", "LLV_VIEWER_PORT",
   "LLV_ALLOW_LEGACY_VIEWER",
 ];
 
+// Compose records its interpolation inputs separately from the file-owned
+// telemetry settings. Its environment map wins even for an empty override.
+const composeOverrides = ["DO_NOT_TRACK_OVERRIDE", "DELEGATUS_TELEMETRY_OVERRIDE", "LLV_TRANSCRIBE_BACKEND"];
+
 async function bootstrapServiceEnvironment(
-  predecessor: string[],
+  predecessor: NonNullable<Awaited<ReturnType<typeof findRuntimeHostPredecessor>>>,
   shell: Readonly<Record<string, string | undefined>>,
 ): Promise<string[]> {
-  const previous = environmentMap(predecessor);
-  const configDir = shell.DELEGATUS_CONFIG_DIR || shell.LLV_CONFIG_DIR;
-  const selectedFile = shell.DELEGATUS_ENV_FILE || shell.LLV_ENV_FILE || (!configDir && previous.get("LLV_ENV_FILE"));
-  const file = path.resolve(selectedFile || path.join(configDir || previous.get("LLV_CONFIG_DIR") || appDirIn(defaultConfigDir), "service.env"));
-  // Let Compose interpret quoting, interpolation and optional files exactly as
-  // it does for env_file. Request just that file, independent of overrides in
-  // the checkout's runtime-host environment map.
-  const service = { image: "scratch", env_file: [{ path: file.replaceAll("$", () => "$$"), required: false }] };
+  const previous = environmentMap(predecessor.env);
+  const configDir = previous.get("LLV_CONFIG_DIR") || shell.DELEGATUS_CONFIG_DIR || shell.LLV_CONFIG_DIR || appDirIn(defaultConfigDir);
+  const defaultFile = path.join(configDir, "service.env");
+  const override = shell.DELEGATUS_ENV_FILE || shell.LLV_ENV_FILE;
+  const selected = override || previous.get("LLV_ENV_FILE") || defaultFile;
+  const projectDir = predecessor.composeProjectDirectory;
+  if (!override && !path.isAbsolute(selected) && !projectDir) {
+    throw new Error("relative runtime-host env file has no recorded Compose project directory; set DELEGATUS_ENV_FILE");
+  }
+  const file = path.resolve(override ? process.cwd() : projectDir || process.cwd(), selected);
+  const required = Boolean(override) || selected !== defaultFile;
+  const service = {
+    image: "scratch",
+    env_file: [{ path: file.replaceAll("$", () => "$$"), required }],
+  };
   const model = JSON.stringify({ name: "bootstrap", services: { bootstrap: service } });
   let configured: Record<string, string | null>;
   try {
-    const raw = await command(["docker", "compose", "-f", "-", "config", "--format", "json"], { stdin: new Blob([model]) });
-    configured = JSON.parse(raw).services.bootstrap.environment ?? {};
+    const raw = await command(["docker", "compose", "-f", "-", "config", "--format", "json"], {
+      cwd: override ? undefined : projectDir, stdin: new Blob([model]),
+    });
+    // Compose escapes literal dollars for re-interpolation of rendered config.
+    configured = JSON.parse(raw.replaceAll("$$", () => "$")).services.bootstrap.environment ?? {};
   } catch {
-    // Compose parsing errors can include the offending line and its value.
     throw new Error("could not resolve the runtime-host service env file with Docker Compose");
   }
   const settings = new Map<string, string>();
@@ -236,9 +253,20 @@ async function bootstrapServiceEnvironment(
     const value = previous.get(key);
     if (value !== undefined) settings.set(key, value);
   }
+  const active = runtimeHostFenceIdentity(previous, runtimeSocket);
+  if (!path.isAbsolute(runtimeSocket) || !path.isAbsolute(runtimeFence) || active.socket !== runtimeSocket || active.fence !== runtimeFence) {
+    throw new Error("runtime-host predecessor socket or fence differs from the monitored endpoint");
+  }
+  // Pin the socket even on older installs that derived it from HOME or state.
+  settings.set("LLV_RUNTIME_HOST_SOCKET", runtimeSocket);
+  if (active.fence !== `${runtimeSocket}.lock`) settings.set("LLV_RUNTIME_HOST_FENCE", runtimeFence);
   for (const [key, value] of Object.entries(configured)) {
     if (value === null) settings.delete(key);
     else settings.set(key, value);
+  }
+  for (const key of composeOverrides) {
+    const value = previous.get(key);
+    if (value !== undefined) settings.set(key, value);
   }
   settings.delete("DELEGATUS_ENV_FILE");
   settings.set("LLV_ENV_FILE", file);
@@ -251,14 +279,31 @@ export async function prepareRuntimeHostBootstrap(
   shell: Readonly<Record<string, string | undefined>> = process.env,
 ) {
   const inspected = await findRuntimeHostPredecessor(ports);
-  const serviceEnvironment = inspected ? await bootstrapServiceEnvironment(inspected.env, shell) : [];
-  const imageDefaults = inspected ? serviceEnvironmentEntries(await runtimeHostImageEnvironment(ports, inspected.imageId)) : [];
+  const serviceEnvironment = inspected ? await bootstrapServiceEnvironment(inspected, shell) : [];
+  let defaults: string[] | null = [];
+  if (inspected) {
+    try {
+      defaults = await runtimeHostImageEnvironment(ports, target.image);
+    } catch (error) {
+      if (!(error instanceof Error && /no such (image|object)/i.test(error.message))) throw error;
+      defaults = null;
+    }
+    if (defaults && serviceEnvironmentEntries(defaults).length !== defaults.length) {
+      throw new Error("candidate runtime-host image contains reserved environment entries");
+    }
+    const effective = environmentMap([...(defaults ?? []), ...serviceEnvironment]);
+    const { socket, fence } = runtimeHostFenceIdentity(effective);
+    if (socket !== runtimeSocket || fence !== runtimeFence) {
+      throw new Error("runtime-host successor socket or fence differs from the serving predecessor");
+    }
+  }
   const plan = planRuntimeHostBootstrap({
     ...target,
     predecessor: inspected && { id: inspected.id, name: inspected.name, image: inspected.image },
-    changedEnvironmentKeys: inspected ? changedEnvironmentKeys(inspected.env, [...imageDefaults, ...serviceEnvironment]) : [],
+    imageDefaultsPending: defaults === null,
+    changedEnvironmentKeys: inspected && defaults ? changedEnvironmentKeys(inspected.env, [...defaults, ...serviceEnvironment]) : [],
   });
-  const bootstrapEnvironment = inspected ? { predecessorId: inspected.id, entries: serviceEnvironment } : undefined;
+  const bootstrapEnvironment = inspected ? { predecessorId: inspected.id, entries: serviceEnvironment, restage: target.mode === "stage" } : undefined;
   return { plan, bootstrapEnvironment };
 }
 
@@ -272,10 +317,21 @@ async function main(): Promise<number> {
       ensureMirror: () => ensureCanonicalMirror({ deploymentDir, mirrorDir, remote: canonicalRemote }, { run: (argv, options) => command(argv, options) }),
     },
   );
+  // Stage and hand-over must not race a replacement of the parked container.
+  if (mode === "plan") return bootstrap(revision, mode);
+  const fd = fs.openSync(deploymentDir, "r");
+  try {
+    if (!tryLockFenceExclusive({ fd, filename: deploymentDir })) throw new Error("another runtime-host bootstrap is active");
+    return await bootstrap(revision, mode);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+async function bootstrap(revision: string, mode: RuntimeHostBootstrapMode): Promise<number> {
   const image = `${DOCKER_NAMES.imageRepository}:hostboot-${revision}`;
-  const { plan, bootstrapEnvironment } = await prepareRuntimeHostBootstrap(
-    { mode, revision, image, stableEndpoint }, { docker, fenceOwnerPid },
-  );
+  const prepare = () => prepareRuntimeHostBootstrap({ mode, revision, image, stableEndpoint }, { docker, fenceOwnerPid });
+  let { plan, bootstrapEnvironment } = await prepare();
   console.log(renderRuntimeHostBootstrapPlan(plan));
   const refusal = runtimeHostBootstrapRefusal(plan);
   if (refusal) {
@@ -290,6 +346,14 @@ async function main(): Promise<number> {
   const currentRelease = readRuntimeHostRelease(runtimeHostReleaseFile());
   log(`the durable runtime-host release record currently names ${currentRelease?.revision ?? "no staged generation"}`);
   await buildRuntimeHostImage(revision, image);
+  if (plan.imageDefaultsPending) {
+    const final = await prepare();
+    if (final.plan.imageDefaultsPending || final.plan.predecessor?.id !== plan.predecessor?.id) {
+      throw new Error("could not finalize the bootstrap plan for the built image and original predecessor");
+    }
+    ({ plan, bootstrapEnvironment } = final);
+    console.log(renderRuntimeHostBootstrapPlan(plan));
+  }
   const candidate: ViewerReleaseIdentity = {
     revision,
     image,

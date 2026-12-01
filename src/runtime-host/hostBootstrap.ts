@@ -41,6 +41,7 @@ export const RUNTIME_HOST_FENCE_POLL_MS = 1_000;
 export type RuntimeHostBootstrapMode = "plan" | "stage" | "hand-over";
 
 export interface RuntimeHostBootstrapPlan {
+  imageDefaultsPending?: boolean;
   changedEnvironmentKeys: string[];
   mode: RuntimeHostBootstrapMode;
   revision: string;
@@ -60,9 +61,11 @@ export function planRuntimeHostBootstrap(input: {
   predecessor: RuntimeHostPredecessorIdentity | null;
   stableEndpoint: string;
   fenceTimeoutMs?: number;
+  imageDefaultsPending?: boolean;
   changedEnvironmentKeys: string[];
 }): RuntimeHostBootstrapPlan {
   return {
+    imageDefaultsPending: input.imageDefaultsPending,
     changedEnvironmentKeys: input.changedEnvironmentKeys,
     mode: input.mode,
     revision: input.revision,
@@ -103,7 +106,9 @@ export function renderRuntimeHostBootstrapPlan(plan: RuntimeHostBootstrapPlan): 
     ? bullet([
       `the predecessor runtime-host container ${plan.predecessor?.name ?? "(none)"}, and nothing else`,
     ])
-    : bullet(["nothing — this mode never stops a container"]);
+    : plan.mode === "stage"
+      ? bullet([`only the parked successor ${plan.successorContainer} if its service environment has changed`])
+      : bullet(["nothing — this mode never stops a container"]);
   return [
     "runtime-host bootstrap plan",
     `  mode         ${plan.mode}`,
@@ -111,7 +116,8 @@ export function renderRuntimeHostBootstrapPlan(plan: RuntimeHostBootstrapPlan): 
     `  image        ${plan.image}`,
     `  successor    ${plan.successorContainer}`,
     `  predecessor  ${predecessor}`,
-    `  changed service environment keys  ${plan.changedEnvironmentKeys.join(", ") || "none"}`,
+    plan.imageDefaultsPending ? "  changed service environment keys  pending candidate image build" :
+      `  changed service environment keys  ${plan.changedEnvironmentKeys.join(", ") || "none"}`,
     "",
     "will stop:",
     stops,
@@ -242,11 +248,12 @@ export async function executeRuntimeHostBootstrap(
   if (plan.mode === "plan") {
     return { successorContainer: plan.successorContainer, handedOver: false, fenceWaitedMs: null };
   }
+  if (plan.imageDefaultsPending) throw new Error("runtime-host bootstrap plan is waiting for the candidate image");
   ports.log(`staging runtime-host successor ${plan.successorContainer} for ${plan.revision}; ${predecessor.name} keeps serving`);
   const staged = await ports.stageSuccessor(candidate);
   ports.log(`staged runtime-host successor ${staged.successorContainer}; it is parked on the singleton fence with no deadline`);
   if (plan.mode === "stage") {
-    ports.log(`nothing was stopped; re-run with --hand-over to stop ${predecessor.name} and let the successor take over`);
+    ports.log(`the predecessor keeps serving; re-run with --hand-over to stop ${predecessor.name} and let the successor take over`);
     ports.log("there is no window to beat: the parked successor neither times out nor restart-loops, so the hand-over can run whenever you are ready");
     return { successorContainer: staged.successorContainer, handedOver: false, fenceWaitedMs: null };
   }
