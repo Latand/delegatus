@@ -48,7 +48,7 @@ async function repository(packageDir = "") {
   await commit("Released feature (#2)"); await git("tag", "v1.14.0");
   env.GIT_COMMITTER_DATE = "2026-10-20T00:00:00Z";
   const released = await commit("Release 1.15.0 (#3)");
-  await git("tag", "-a", "v1.15.0", "-m", "Release 1.15.0");
+  await git("tag", "-a", "v1.15.0", "-m", "Delegatus 1.15.0", "-m", `Release-Cut: ${released}`);
   env.GIT_COMMITTER_DATE = "2026-10-21T00:00:00Z";
   await commit("Next feature (#4)");
   const next = await commit("Next fix (#5)");
@@ -90,7 +90,7 @@ test("a queued request skips every repository read while releases are off, then 
 test("the newest stable real tag supplies both lastTag and the visible change range", async () => {
   const h = await repository();
   const tag = await latestReleaseTag(h.repo);
-  expect(tag).toEqual({ name: "v1.15.0", version: "1.15.0", at: Date.parse("2026-10-20T00:00:00Z"), boundary: null });
+  expect(tag).toEqual({ name: "v1.15.0", version: "1.15.0", at: Date.parse("2026-10-20T00:00:00Z"), boundary: h.released });
   const changes = await changesSinceRelease(h.repo, tag.name, h.next);
   expect(changes.map(change => change.subject)).toEqual(["Next fix (#5)", "Next feature (#4)"]);
   const policy = { ...ready(), now: Date.parse("2026-10-22T23:30:00Z"), mainVersion: tag.version,

@@ -27,6 +27,9 @@ export interface ReleaseController {
 export class ReleaseValidationRefusal extends Error {
   constructor(readonly digest: string, reason: string) { super(reason); }
 }
+export class ReleaseForgeUnavailable extends Error {
+  constructor(cause: unknown) { super("release: forge evidence unavailable", { cause }); }
+}
 const NOT_APPLICABLE = "release: not applicable (origin/main has no root package.json)";
 function retireInapplicableBlocker(project: string) {
   mutateReleaseProject(project, current => current.blocked ? { ...current, blocked: null } : current);
@@ -36,7 +39,10 @@ const globalLocks = globalThis as typeof globalThis & { [lockKey]?: Map<string, 
 function serialized(project: string, work: () => Promise<string | null>): Promise<string | null> {
   const locks = globalLocks[lockKey] ??= new Map();
   const held = locks.get(project); if (held) return held;
-  const next = work().finally(() => { if (locks.get(project) === next) locks.delete(project); });
+  const next = work().catch(error => {
+    if (error instanceof ReleaseForgeUnavailable) return error.message;
+    throw error;
+  }).finally(() => { if (locks.get(project) === next) locks.delete(project); });
   locks.set(project, next); return next;
 }
 /** Records the exact create payload before dispatch. The engine owns its durable replay key. */

@@ -16,7 +16,7 @@ import { releaseCutFromTag } from "../../../scripts/release-verify";
 import { readReleaseProject } from "./store";
 import type { CreatePipelineRequest, Pipeline } from "@/lib/pipelines/types";
 import { MAX_STAGE_PROMPT_LENGTH } from "@/lib/pipelines/limits";
-import { productionReleaseController, releaseRequestDigest, ReleaseValidationRefusal, type ReleasePorts } from "./run";
+import { productionReleaseController, ReleaseForgeUnavailable, releaseRequestDigest, ReleaseValidationRefusal, type ReleasePorts } from "./run";
 import { releaseCut, type ReleaseChange, type ReleaseDeployment } from "./policy";
 import { RELEASE_DEFAULTS } from "./settings";
 import { SEAT_TICK_WAKE_INTERVAL_MS } from "@/lib/monitor/seatTick";
@@ -89,25 +89,29 @@ async function registryHasRelease(packageName: string, version: string, revision
 }
 export async function mergedReleasePullRequests(repo: string, version: string, main: string, git: (...args: string[]) => Promise<string>, run: typeof command = command): Promise<MergedReleasePr[]> {
   if (!/^\d+\.\d+\.\d+$/.test(version)) return [];
+  let rows: {
+    title?: string; number?: number; baseRefName?: string; mergedAt?: string | null; headRefOid?: string;
+    headRefName?: string; isCrossRepository?: boolean; body?: string; mergeCommit?: { oid?: string } | null;
+  }[];
   try {
-    const rows = JSON.parse(await run("gh", ["pr", "list", "--repo", repo, "--state", "merged", "--base", "main", "--search", `Release ${version}`, "--limit", "100", "--json", "title,number,baseRefName,mergedAt,headRefOid,headRefName,isCrossRepository,mergeCommit,body"])) as {
-      title?: string; number?: number; baseRefName?: string; mergedAt?: string | null; headRefOid?: string;
-      headRefName?: string; isCrossRepository?: boolean; body?: string; mergeCommit?: { oid?: string } | null;
-    }[];
-    const candidates: MergedReleasePr[] = [];
-    for (const row of rows) {
-      const commit = row.mergeCommit?.oid;
-      if (typeof row.title !== "string" || !row.title.startsWith(`Release ${version}`) || row.baseRefName !== "main" || !row.mergedAt
-        || !Number.isSafeInteger(row.number) || row.number! < 1 || !commitSha.test(commit ?? "")) continue;
-      try {
-        await git("merge-base", "--is-ancestor", commit!, main);
-        const pkg = await releasePackage(commit!, git);
-        if (pkg?.version === version) candidates.push({ commit: commit!, pr: row.number!, head: row.headRefOid,
-          branch: row.headRefName, body: row.body, sameRepository: row.isCrossRepository === false });
-      } catch { /* A stale or unreadable PR is not recovery evidence. */ }
+    rows = JSON.parse(await run("gh", ["pr", "list", "--repo", repo, "--state", "merged", "--base", "main", "--search", `Release ${version}`, "--limit", "100", "--json", "title,number,baseRefName,mergedAt,headRefOid,headRefName,isCrossRepository,mergeCommit,body"]));
+    if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+      throw new Error("invalid merged release PR list");
     }
-    return candidates;
-  } catch { return []; }
+  } catch (error) { throw new ReleaseForgeUnavailable(error); }
+  const candidates: MergedReleasePr[] = [];
+  for (const row of rows) {
+    const commit = row.mergeCommit?.oid;
+    if (typeof row.title !== "string" || !row.title.startsWith(`Release ${version}`) || row.baseRefName !== "main" || !row.mergedAt
+      || !Number.isSafeInteger(row.number) || row.number! < 1 || !commitSha.test(commit ?? "")) continue;
+    try {
+      await git("merge-base", "--is-ancestor", commit!, main);
+      const pkg = await releasePackage(commit!, git);
+      if (pkg?.version === version) candidates.push({ commit: commit!, pr: row.number!, head: row.headRefOid,
+        branch: row.headRefName, body: row.body, sameRepository: row.isCrossRepository === false });
+    } catch { /* A stale or unreadable PR is not recovery evidence. */ }
+  }
+  return candidates;
 }
 /** A tag alone cannot prove publication, and an unrelated cut cannot supersede this run. */
 export async function supersedingReleaseTag(repoDir: string, saved: { cut: string; lastTag: string }, run: typeof command = command,
@@ -117,8 +121,8 @@ export async function supersedingReleaseTag(repoDir: string, saved: { cut: strin
   for (const tag of await remoteReleaseTags(repoDir, run)) {
     if (compareReleaseVersions(tag.name, saved.lastTag) >= 0) break;
     const target = await releaseTagTarget(tag, git);
-    if (!target) continue;
-    try { await git("merge-base", "--is-ancestor", saved.cut, target.boundary ?? target.revision); }
+    if (!target?.boundary) continue;
+    try { await git("merge-base", "--is-ancestor", saved.cut, target.boundary); }
     catch (error) { if ((error as { code?: number }).code === 1) continue; throw error; }
     const version = tag.name.slice(1);
     const pkg = await releasePackage(target.revision, git);
@@ -296,11 +300,10 @@ export function releaseControllerForSources(sources: SeatTickSources) {
           const mergeOwner = snapshot.resolve(preparation);
           const receipt = mergeOwner.merge;
           for (const releasePr of releasePrs) {
-            const directHandoff = receipt?.state === "merged" && receipt.by === "auto-merge"
-              && receipt.prNumber === releasePr.pr && receipt.mergeCommit === releasePr.commit
-              && receipt.repository?.toLowerCase() === repo.toLowerCase();
-            if (directHandoff) {
-              if (receipt.mergedHead === releasePr.head
+            // A numbered engine receipt binds the candidate before either route can prove the handoff.
+            if (receipt?.state === "merged" && receipt.by === "auto-merge" && receipt.prNumber != null) {
+              if (receipt.prNumber === releasePr.pr && receipt.mergeCommit === releasePr.commit
+                && receipt.repository?.toLowerCase() === repo.toLowerCase() && receipt.mergedHead === releasePr.head
                 && await proveReleasePrIdentity(repo, releasePr, runRecord.cut, project, preparation, mergeOwner, git)) {
                 proven.push({ ...releasePr, cut: runRecord.cut, preparationId: preparation.id });
               }

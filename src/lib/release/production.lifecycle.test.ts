@@ -128,11 +128,13 @@ async function observe(rows: Pipeline[], archived: Pipeline[] = [], versionAhead
   registry: () => { version: string; gitHead?: string } | null = () => ({ version: "1.0.0" })) {
   const bin = path.join(directory, "bin"); fs.mkdirSync(bin, { recursive: true });
   const gitLogFile = path.join(directory, "git-log.jsonl");
+  const pullRequestsFile = path.join(directory, "pull-requests.json");
+  fs.writeFileSync(pullRequestsFile, JSON.stringify(pullRequests));
   const priorPath = process.env.PATH, priorFetch = globalThis.fetch;
   let archiveReads = 0;
   const script = `#!${process.execPath}\nconst tool=process.argv[1].split('/').at(-1),a=process.argv.slice(2);let out='';
 if(tool==='git'){if(a[0]==='ls-remote')out='${"a".repeat(40)}\\trefs/tags/v1.0.0';else if(a[0]==='for-each-ref')out='1793318400';else if(a[0]==='rev-parse'&&a[1]==='refs/tags/v1.0.0')out='${"a".repeat(40)}';else if(a[0]==='rev-parse')out='${head}';else if(a[0]==='cat-file')out='object ${head}\\ntype commit\\ntag v1.0.0\\n\\nDelegatus 1.0.0${boundary ? `\\n\\nRelease-Cut: ${boundary}` : ""}';else if(a[0]==='ls-tree')out='package.json';else if(a[0]==='show')out=JSON.stringify({name:'package-example',version:'${versionAhead ? "1.1.0" : "1.0.0"}'});else if(a[0]==='log'){require('fs').appendFileSync(${JSON.stringify(gitLogFile)},JSON.stringify(a)+'\\n');out='${"f".repeat(40)} eligible change (#41)';}else if(a[0]==='diff')out='src/eligible.ts';}
-if(tool==='gh'){if(a[0]==='repo')out='example/release';else if(a[0]==='pr'&&a[1]==='list')out=${JSON.stringify(JSON.stringify(pullRequests))};else if(a[1]?.includes('/branches/'))out=JSON.stringify({protection:{required_status_checks:{contexts:[]}}});else if(a[1]?.includes('/check-runs'))out=JSON.stringify({check_runs:[]});else out=JSON.stringify({statuses:[]});}
+if(tool==='gh'){if(a[0]==='repo')out='example/release';else if(a[0]==='pr'&&a[1]==='list')out=require('fs').readFileSync(${JSON.stringify(pullRequestsFile)},'utf8');else if(a[1]?.includes('/branches/'))out=JSON.stringify({protection:{required_status_checks:{contexts:[]}}});else if(a[1]?.includes('/check-runs'))out=JSON.stringify({check_runs:[]});else out=JSON.stringify({statuses:[]});}
 if(tool==='bun')out=JSON.stringify({missing:[],chrome:'/fixture/chrome'});console.log(out);`;
   for (const name of realGit ? ["gh", "bun"] : ["git", "gh", "bun"]) fs.writeFileSync(path.join(bin, name), script, { mode: 0o700 });
   const withForge = async <T>(work: () => Promise<T>) => {
@@ -153,7 +155,7 @@ if(tool==='bun')out=JSON.stringify({missing:[],chrome:'/fixture/chrome'});consol
     const productionObserve = adapter.ports.observe;
     const observed = await productionObserve(project, frozenCut);
     if (!observed) throw new Error("fixture release is inapplicable");
-    return { ...observed, ports: adapter.ports, controller: adapter.controller, productionObserve, withForge, archiveReads,
+    return { ...observed, ports: adapter.ports, controller: adapter.controller, productionObserve, withForge, archiveReads, pullRequestsFile,
       gitLogs: fs.existsSync(gitLogFile) ? fs.readFileSync(gitLogFile, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [] };
   });
 }
@@ -347,6 +349,12 @@ async function forgeRecovery(scenario: string) {
     repository: "example/release", mergeCommit: integrated };
   if (scenario.startsWith("engine-receipt")) preparation.merge = { ...merge("merged"), prNumber: 23,
     mergedHead: scenario === "engine-receipt-wrong-head" ? reviewed : forgeHead, mergeCommit: integrated };
+  if (scenario === "engine-receipt-wrong-commit") {
+    preparation.delivery.target.pr = 23;
+    preparation.merge!.mergeCommit = companion;
+  }
+  if (scenario === "engine-receipt-wrong-number") preparation.merge!.prNumber = 24;
+  if (scenario === "engine-receipt-wrong-repository") preparation.merge!.repository = "example/other";
   if (scenario === "closed-reviewed") preparation.state = "closed";
   const archived = [];
   if (scenario === "successor" || scenario === "foreign-successor" || scenario === "stale-successor") {
@@ -412,17 +420,20 @@ function saveLivePreparation(h: Awaited<ReturnType<typeof forgeRecovery>>) {
 
 test.each(["batch", "suffixed-title", "wrong-branch", "unmerged", "wrong-base", "outside-receipt", "engine-receipt",
   "engine-receipt-wrong-cut", "engine-receipt-wrong-branch", "engine-receipt-fork", "engine-receipt-wrong-head",
+  "engine-receipt-wrong-commit", "engine-receipt-wrong-number", "engine-receipt-wrong-repository", "engine-receipt-forge-unavailable",
   "changed-landing", "moved-head-outside-receipt", "proof-withdrawn"])("a live preparation hands off only proven %s content", async scenario => {
   const h = await forgeRecovery(scenario);
   saveLivePreparation(h);
   const result = await observe([h.preparation], [], true, [h.pr], null, undefined, true, true);
   if (["unmerged", "wrong-base"].includes(scenario)) expect(result.recovery).toBeNull();
-  if (scenario.startsWith("engine-receipt-")) expect(result.recovery?.cut).toBeNull();
   let observations = 0;
   result.ports.observe = async (...args) => {
     const observed = await result.productionObserve(...args);
-    const withdrawProof = ++observations === 2 && scenario === "proof-withdrawn";
-    return observed && { ...observed, ...(withdrawProof ? { recovery: null } : {}),
+    if (++observations === 1) {
+      if (scenario === "proof-withdrawn") fs.writeFileSync(result.pullRequestsFile, "[]");
+      if (scenario === "engine-receipt-forge-unavailable") fs.unlinkSync(result.pullRequestsFile);
+    }
+    return observed && { ...observed,
       policy: { ...observed.policy, ...(scenario.startsWith("engine-receipt") ? { minChanges: 0, minGapHours: 0,
         lastTag: { ...observed.policy.lastTag, at: Date.parse(at) - 24 * 3_600_000 } } : {}),
       tickEnabled: true, mergeEnabled: true,
@@ -438,21 +449,35 @@ test.each(["batch", "suffixed-title", "wrong-branch", "unmerged", "wrong-base", 
     expect(admitted[0].stages.map(stage => stage.id)).toEqual(["review", "publish"]);
     expect(admitted[0].stages.at(-1)?.role?.params).toEqual({ sha: h.integrated, mode: "release" });
     expect(readReleaseProject(project).live).toMatchObject({ cut: h.cut, pipelineId: "forge-publisher", phase: "publish" });
+  } else if (scenario === "engine-receipt-forge-unavailable") {
+    expect(admitted).toEqual([]);
+    expect(reconciled).toBe("release: forge evidence unavailable");
+    const saved = readReleaseProject(project).live;
+    expect(saved).toMatchObject({ key: "forge-release:publish", cut: h.cut, phase: "publish", pipelineId: null,
+      releasePipelineId: h.preparation.id, request: { baseRef: h.integrated } });
+    expect(readReleaseProject(project).history).toEqual([]);
+    fs.writeFileSync(result.pullRequestsFile, JSON.stringify([h.pr]));
+    const restarted = runModule.productionReleaseController(result.ports);
+    expect(await result.withForge(() => restarted.reconcile(project))).toBe("release: launched");
+    expect(await result.withForge(() => restarted.reconcile(project))).toBe("release: pipeline unreadable");
+    expect(admitted).toEqual([saved!.request!]);
+    expect(readReleaseProject(project).live).toEqual({ ...saved!, pipelineId: "forge-publisher" });
   } else if (scenario === "proof-withdrawn") {
     expect(reconciled).toBe("release: recovery-candidate-changed");
     expect(admitted).toEqual([]);
     expect(readReleaseProject(project).live).toBeNull();
     expect(readReleaseProject(project).history.at(-1)?.reason).toBe("release-recovery-evidence-changed");
   } else {
-    expect(reconciled).toBeNull();
     expect(admitted).toEqual([]);
+    expect(reconciled).toBeNull();
+    if (scenario.startsWith("engine-receipt-")) expect(result.recovery?.cut).toBeNull();
     expect(readReleaseProject(project).live?.pipelineId).toBe(h.preparation.id);
   }
 });
 
 test.each(["suffixed-title", "engine-receipt"])("the %s preparation waits for the npm revision of its covering tag", async scenario => {
   const h = await forgeRecovery(scenario);
-  await h.git("tag", "v1.1.0", h.integrated);
+  await h.git("tag", "-a", "v1.1.0", h.integrated, "-m", "Delegatus 1.1.0", "-m", `Release-Cut: ${h.cut}`);
   saveLivePreparation(h);
   let manifest: { version: string; gitHead?: string } | null = null;
   const result = await observe([h.preparation], [], false, [h.pr], null, undefined, true, true, () => manifest);
@@ -477,10 +502,12 @@ test.each(["suffixed-title", "engine-receipt"])("the %s preparation waits for th
   expect(admitted).toEqual([]);
 });
 
-test.each(["older", "covering"])("a published annotated tag checks its %s Release-Cut before settling the preparation", async boundary => {
+test.each(["older", "covering", "missing", "lightweight"])("a published tag with %s cut evidence settles only a covered preparation", async boundary => {
   const h = await forgeRecovery("suffixed-title");
   const covering = boundary === "covering";
-  await h.git("tag", "-a", "v1.1.0", h.integrated, "-m", "Delegatus 1.1.0", "-m", `Release-Cut: ${covering ? h.cut : h.previous}`);
+  const annotation = boundary === "lightweight" ? [] : ["-a", "-m", "Delegatus 1.1.0"];
+  if (boundary === "older" || covering) annotation.push("-m", `Release-Cut: ${covering ? h.cut : h.previous}`);
+  await h.git("tag", ...annotation, "v1.1.0", h.integrated);
   saveLivePreparation(h);
   const result = await observe([h.preparation], [], false, [h.pr], null, undefined, true, true,
     () => ({ version: "1.1.0", gitHead: h.integrated }));
@@ -497,7 +524,7 @@ test("a tag arriving during the engine handoff keeps the saved claim pending unt
   result.ports.observe = async (...args) => {
     const observed = await result.productionObserve(...args);
     if (observed?.recovery?.cut === h.cut) {
-      await h.git("tag", "v1.1.0", h.integrated);
+      await h.git("tag", "-a", "v1.1.0", h.integrated, "-m", "Delegatus 1.1.0", "-m", `Release-Cut: ${h.cut}`);
       manifest = null;
     }
     return observed;
@@ -514,7 +541,7 @@ test("a tag arriving during the engine handoff keeps the saved claim pending unt
 
 test("a superseded preparation stays terminal after history rolls over and the watcher restarts", async () => {
   const h = await forgeRecovery("suffixed-title");
-  await h.git("tag", "v1.1.0", h.integrated);
+  await h.git("tag", "-a", "v1.1.0", h.integrated, "-m", "Delegatus 1.1.0", "-m", `Release-Cut: ${h.cut}`);
   saveLivePreparation(h);
   const closed = lane("closed-publisher", true);
   closed.state = "closed";
