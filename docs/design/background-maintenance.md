@@ -62,9 +62,9 @@ A capped launch that requests or inherits a scope requires the kernel to
 report membership in that scope, a finite `memory.max` at or below the launch
 limit and `memory.swap.max` of zero. A refused or unverifiable placement stops
 that launch. Standalone workers run in the starter's cgroup with low priority
-and the parent's RSS watchdog when `DELEGATUS_AGENT_CPU=off`, on a host
-without a user manager, or in Docker without host shims. macOS applies nice
-and Windows lowers the started process's priority class.
+and the parent's RSS watchdog when `DELEGATUS_AGENT_CPU=off`, when the host
+launch cannot reach its session bus, or in Docker without host shims. macOS
+applies nice and Windows lowers the started process's priority class.
 
 ## Memory and time caps
 

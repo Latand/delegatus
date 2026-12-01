@@ -38,15 +38,17 @@ const NICE = "/usr/bin/nice";
 const IONICE = "/usr/bin/ionice";
 const UNLIMITED = "18446744073709551615";
 
+const USER_BUS_ENV = `export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/$uid}"
+export DBUS_SESSION_BUS_ADDRESS="\${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"`;
+
 /* $1 uid, $2 pid, $3 unit, $4 memory limit in bytes, $5 place|inherit. Runs in the host's PID
    namespace. The command line proves that the pid names the launching process
    itself: a container without the host's PIDs would otherwise move a stranger.
    `OOMPolicy` keeps the guardian alive to report a kernel kill; a manager too
    old to know it on a scope is asked again without it. */
 const MANAGER_CALL = `grep -qa -- "$3" "/proc/$2/cmdline" || exit 1
-export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/$1}"
-export DBUS_SESSION_BUS_ADDRESS="\${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
-unit=$3 pid=$2 limit=$4
+uid=$1 unit=$3 pid=$2 limit=$4
+${USER_BUS_ENV}
 verify() {
   group=$(sed -n 's/^0:://p' "/proc/$pid/cgroup") || return 1
   case "$group" in */${MAINTENANCE_SLICE}/${MAINTENANCE_UNIT_PREFIX}*.scope) ;; *) return 1 ;; esac
@@ -71,7 +73,7 @@ while [ "$tries" -lt 200 ]; do
 done
 exit 1`;
 
-/* $1 host|container, $2 unit, $3 memory limit, $4 the manager call; the rest
+/* $1 placement mode, $2 unit, $3 memory limit, $4 the manager call; the rest
    is the command. The lifetime slot, lease and input stay out of placement calls. */
 const PLACE_AND_EXEC = `mode=$1 unit=$2 limit=$3 call=$4
 shift 4
@@ -85,6 +87,12 @@ place() {
     /bin/sh -c "$call" delegatus-manager "$uid" "$$" "$unit" "$limit" "$operation"
   fi
 }
+if [ "$mode" = auto-host ] && ! (
+  ${USER_BUS_ENV}
+  busctl --user --timeout=5 call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetId
+) </dev/null >/dev/null 2>&1 3<&- 4<&-; then
+  exec "$@"
+fi
 if [ "$limit" != ${UNLIMITED} ]; then
   if ! place </dev/null >/dev/null 2>&1 3<&- 4<&-; then
     echo "[maintenance] worker launch refused without a verified maintenance memory limit" >&2
@@ -120,7 +128,7 @@ function insideMaintenanceScope(read: () => string): boolean {
 
 /** Where this launch asks for its scope, or null to keep the starter's cgroup. */
 function placementMode(env: Readonly<Record<string, string | undefined>>, exists: (file: string) => boolean,
-  requested: NonNullable<BackgroundCommandPorts["placement"]>, cgroup: () => string): "host" | "container" | null {
+  requested: NonNullable<BackgroundCommandPorts["placement"]>, cgroup: () => string): "auto-host" | "host" | "container" | null {
   if (requested === "off") return null;
   if (requested !== "auto") return requested;
   if (env.NODE_ENV === "test" || delegatusSetting(env, "AGENT_CPU") === "off" || insideMaintenanceScope(cgroup)) return null;
@@ -130,10 +138,9 @@ function placementMode(env: Readonly<Record<string, string | undefined>>, exists
   }
   const uid = process.getuid?.();
   const runtimeDir = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
-  // Check for a manager before attempting placement. Its cgroup also covers a
-  // running manager whose socket is hidden or whose session bus is misconfigured.
-  const manager = `/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service`;
-  return exists(`${runtimeDir}/systemd/private`) || exists(manager) ? "host" : null;
+  // busctl uses the session bus. Probe it in the launcher so stale sockets
+  // also fall back before any placement request, without blocking the Viewer.
+  return env.DBUS_SESSION_BUS_ADDRESS || exists(`${runtimeDir}/bus`) ? "auto-host" : null;
 }
 
 /** `command` as a background maintenance process. The wrappers execute the

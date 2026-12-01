@@ -23,7 +23,7 @@ test("a production Linux launch first places its own process, then runs niced un
     env: {}, cgroup: () => "0::/system.slice/delegatus.service\n", memoryMaxBytes: 512 * 1024 ** 2 });
   expect(command).toBe("/bin/sh");
   expect(args[0]).toBe("-c");
-  expect(args.slice(2, 4)).toEqual(["delegatus-maintenance", "host"]);
+  expect(args.slice(2, 4)).toEqual(["delegatus-maintenance", "auto-host"]);
   expect(args[4]).toStartWith(MAINTENANCE_UNIT_PREFIX);
   expect(args[5]).toBe(String(512 * 1024 ** 2));
   expect(args.slice(7)).toEqual(["/usr/bin/ionice", "-t", "-c", "2", "-n", "7", "/usr/bin/nice", "-n", "10", "/runtime/bun", "worker.ts"]);
@@ -35,7 +35,7 @@ test("the placement follows the install: a container enters its host, and opted-
     const launch = backgroundCommand("bun", [], { platform: "linux", exists: file => file !== "/.dockerenv" || container, env, cgroup: () => cgroup });
     return launch.command === "/bin/sh" ? launch.args[3] : "unplaced";
   };
-  expect(mode({}, false)).toBe("host");
+  expect(mode({}, false)).toBe("auto-host");
   expect(mode({ LLV_DOCKER_NSENTER_SHIMS: "1" }, true)).toBe("container");
   // A container without the host shims keeps its own cgroup.
   expect(mode({}, true)).toBe("unplaced");
@@ -63,6 +63,26 @@ for (const { scenario, container, settings } of [
   expect(run.stdout.trim()).toBe("started");
 }, 25_000);
 
+for (const bus of ["absent", "unreachable"]) test.skipIf(process.platform !== "linux")(
+  `a capped helper runs with a manager cgroup and an ${bus} bus in its private runtime directory`, () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-no-session-bus-"));
+    const uid = process.getuid!();
+    try {
+      if (bus === "unreachable") fs.writeFileSync(path.join(root, "bus"), "");
+      const env = { NODE_ENV: "production", XDG_RUNTIME_DIR: root };
+      const { command, args } = backgroundCommand(process.execPath, ["-e", 'console.log("started")'], {
+        env,
+        cgroup: () => "0::/system.slice/delegatus.service\n",
+        exists: file => file === `/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service`
+          || (file !== "/.dockerenv" && fs.existsSync(file)),
+        memoryMaxBytes: 64 * 1024 ** 2,
+      });
+      const run = spawnSync(command, args, { env, encoding: "utf8", timeout: 20_000 });
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout.trim()).toBe("started");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }, 25_000);
+
 test("macOS is niced and Windows keeps its command", () => {
   expect(backgroundCommand("bun", ["w.js"], { platform: "darwin", exists: everything }))
     .toEqual({ command: "/usr/bin/nice", args: ["-n", "10", "bun", "w.js"] });
@@ -86,17 +106,26 @@ test.skipIf(process.platform !== "linux")("a placement the manager refuses still
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-for (const managerExit of [1, 0]) test.skipIf(process.platform !== "linux")(
-  `unverified placement (manager exit ${managerExit}) cannot start a capped worker's allocation burst between samples`, async () => {
+for (const placement of ["host", "auto"] as const) for (const managerExit of [1, 0]) test.skipIf(process.platform !== "linux")(
+  `unverified ${placement} placement (manager exit ${managerExit}) cannot start a capped worker's allocation burst between samples`, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-placement-burst-"));
   const marker = path.join(root, "entered");
   try {
-    fs.writeFileSync(path.join(root, "busctl"), `#!/bin/sh\nexit ${managerExit}\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(root, "busctl"), `#!/bin/sh
+[ "$7" = GetId ] && exit 0
+exit ${managerExit}
+`, { mode: 0o755 });
     const script = `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "entered");
       const burst = Buffer.alloc(128 * 1024 * 1024, 1);
       process.stdout.write(String(burst[burst.length - 1]));`;
-    const { command, args } = backgroundCommand(process.execPath, ["-e", script], { placement: "host", memoryMaxBytes: 64 * 1024 ** 2 });
-    const run = Bun.spawn([command, ...args], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` }, stdout: "pipe", stderr: "pipe" });
+    const env = { ...process.env, NODE_ENV: "production", PATH: `${root}:${process.env.PATH}`,
+      DELEGATUS_AGENT_CPU: "auto", XDG_RUNTIME_DIR: root, DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(root, "custom-bus")}` };
+    const { command, args } = backgroundCommand(process.execPath, ["-e", script], { placement, env,
+      cgroup: () => "0::/system.slice/delegatus.service\n",
+      exists: file => file !== "/.dockerenv" && fs.existsSync(file),
+      memoryMaxBytes: 64 * 1024 ** 2,
+    });
+    const run = Bun.spawn([command, ...args], { env, stdout: "pipe", stderr: "pipe" });
     const [out, err, code] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
     expect(code).toBe(78);
     expect(out).toBe("");
