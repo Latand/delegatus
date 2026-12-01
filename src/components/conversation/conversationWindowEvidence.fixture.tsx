@@ -2482,7 +2482,7 @@ function InboxFixture() {
   const parsed = createFeedSession({ engine: "claude", fmt: "claude", showSvc: true, lineFilter: "" }).feed([
     JSON.stringify({ type: "user", uuid: "inbox-render-uuid", promptSource: "sdk", timestamp: "2026-10-17T06:00:00Z", message: { role: "user", content: data.text } }),
   ], 0, false);
-  const feed = splitInboxBatchFeed(parsed, id => data.messages[id]?.parts);
+  const feed = splitInboxBatchFeed(parsed, id => data.messages[id]);
   const lookup = provenanceLookupFor({ messages: data.messages }, feed.items.map(e => e.item));
   return <main data-evidence-case="seat-inbox" className="mx-auto max-w-3xl space-y-4 bg-canvas px-3 py-5 text-primary">
     <MessageProvenanceProvider value={lookup}>{feed.items.map(e => <div key={e.key} data-inbox-member><FeedItem item={e.item} /></div>)}</MessageProvenanceProvider>

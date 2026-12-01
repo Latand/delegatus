@@ -2595,11 +2595,13 @@ describe("tool results carry their images (#1498)", () => {
       message: { role: "user", content: [{ type: "text", text: "look at this" }, picture] }, ...extra,
     });
     const own = (line: string) => itemsOfKind(buildFeed(claudeFile, [line], false, ""), "image").map((item) => (item as { own?: true }).own === true);
-    /* Typed, and delivered through the SDK for the operator. */
+    /* Typed by the operator. */
     expect(own(record({}))).toEqual([true]);
-    expect(own(record({ promptSource: "sdk" }))).toEqual([true]);
-    /* Another session's message, and the harness's own meta record. */
+    /* Delivered through the SDK: the delivery ledger names its author later
+       (splitInboxBatchFeed), so the record alone claims nothing. */
+    expect(own(record({ promptSource: "sdk" }))).toEqual([false]);
     expect(own(record({ promptSource: "sdk", origin: { kind: "peer" } }))).toEqual([false]);
+    /* The harness's own meta record. */
     expect(own(record({ isMeta: true }))).toEqual([false]);
   });
 
