@@ -1056,6 +1056,46 @@ test("unfinished delivery protects a quiet resource target whose native turn alr
   })?.status).toBe(409);
 });
 
+test.each(["capture", "grace", "republication"] as const)("resource idle stop requires the original journal turn through %s", async change => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { journalHostWorkReader } = await import("./deploymentLedger");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "resource-idle-"));
+  const previous = process.env.LLV_RUNTIME_JOURNAL;
+  const filename = process.env.LLV_RUNTIME_JOURNAL = path.join(root, "journal.sqlite");
+  const journal = new RuntimeJournal(filename, { structuredHosts: true });
+  const scope = { type: "session" as const, id: LANE_CONVERSATION };
+  const publish = () => journal.append({ scope, kind: "session-status", payload: {
+    sessionKey: { engine: "claude", sessionId: CLAUDE_SESSION }, idleSubject: "a".repeat(48),
+    hostKind: "claude-broker", host: "hosted", writerClaim: "fixture:1", turn: "idle", activeTurnId: null } });
+  const open = () => journal.append({ scope, kind: "turn-started", payload: { turnId: "new-work" } });
+  const journalWork = journalHostWorkReader();
+  const authorize = () => structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
+    snapshot: () => gateSnapshot(), journalWork, now: () => NOW_MS, transcriptSignature: () => "fixture",
+    transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000 });
+  try {
+    publish();
+    expect(authorize()).toBeNull();
+    let alive = true;
+    const signals: string[] = [];
+    const outcome = await terminateStructuredHostTree(quiet, { authorize, protectedPids: () => new Set(),
+      processIdentity: () => alive ? quiet.startIdentity : null, pidAlive: () => alive,
+      ppidMap: () => new Map(), processGroupId: () => null, graceMs: 0, terminateOwnedHost: async () => false,
+      persistCapturedTree: () => { if (change === "capture") open(); return true; },
+      signal: (_pid, signal) => {
+        signals.push(signal);
+        if (signal === "SIGKILL") alive = false;
+        else if (change === "grace") open();
+        else publish();
+      }, retireRegistryEntry: () => true });
+    expect(signals).toEqual(change === "capture" ? [] : change === "grace" ? ["SIGTERM"] : ["SIGTERM", "SIGKILL"]);
+    expect(outcome.ok).toBe(change === "republication");
+  } finally {
+    journal.close();
+    if (previous === undefined) delete process.env.LLV_RUNTIME_JOURNAL; else process.env.LLV_RUNTIME_JOURNAL = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a conversation-bound launch awaiting its key protects the resource and exact launch lookup", () => {
   const file = gateSnapshot();
   const entry = file.entries[`claude:${CLAUDE_SESSION}`]!;

@@ -79,10 +79,13 @@ export function journalHostWorkReader() {
   return (conversationId: string, key: SessionKey): boolean | null => {
     const session = readIdleJournalSession(conversationId);
     if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId) return null;
+    if (!Array.isArray(session.nativeTurnClaims)) return null;
     const released = session.writerClaim === null;
-    const fence = fences.get(conversationId) ?? runtimeIdleFence({ ...session, semanticIdleFence: !!session.idleSubject },
+    const fence = fences.get(conversationId) ?? runtimeIdleFence({ ...session, semanticIdleFence: true },
       session.writerClaim ?? "released-session", released);
-    if (!runtimeIdleKillMatches(session, key, fence)) return true;
+    if (session.pendingReconfigure || session.nativeTurnClaims.some(claim =>
+      claim.sessionKey.engine === key.engine && claim.sessionKey.sessionId === key.sessionId)
+      || !runtimeIdleKillMatches(session, key, fence)) return true;
     fences.set(conversationId, fence);
     return false;
   };
