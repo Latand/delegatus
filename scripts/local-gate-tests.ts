@@ -78,6 +78,7 @@ function registrationEvidence(root: string, sourcePath: string, source: string, 
   let registration: ts.CallExpression | undefined;
   const testCall = (node: ts.CallExpression) => {
     let expression = node.expression;
+    if (ts.isCallExpression(expression)) expression = expression.expression;
     const parts: string[] = [];
     while (ts.isPropertyAccessExpression(expression)) {
       parts.unshift(expression.name.text);
@@ -87,7 +88,8 @@ function registrationEvidence(root: string, sourcePath: string, source: string, 
     return /^(?:test|it)(?:\.(?:each|skip|only|todo|failing))*$/.test(parts.join("."));
   };
   const findRegistration = (node: ts.Node) => {
-    if (ts.isCallExpression(node) && testCall(node)) {
+    if (ts.isCallExpression(node) && testCall(node)
+      && !(ts.isCallExpression(node.parent) && node.parent.expression === node)) {
       const startLine = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line;
       const endLine = sourceFile.getLineAndCharacterOfPosition(node.end).line;
       if (startLine <= line - 1 && endLine >= line - 1
@@ -181,6 +183,7 @@ function registrationEvidence(root: string, sourcePath: string, source: string, 
   };
   collectImports(sourceFile);
   for (const declaration of referencedImports) {
+    if (!ts.isStringLiteral(declaration.moduleSpecifier)) continue;
     const resolved = resolveLocal(sourcePath, declaration.moduleSpecifier.text);
     if (resolved) visit(resolved, readFileSync(resolved, "utf8"), 0);
   }

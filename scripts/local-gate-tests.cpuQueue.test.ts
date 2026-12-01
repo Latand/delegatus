@@ -14,9 +14,9 @@ async function observeAdmissionWait(child: ReturnType<typeof Bun.spawn>, timeout
   let output = "", found!: (value: boolean) => void;
   const marker = "waiting for CPU admission queue SQLite lock";
   const observed = new Promise<boolean>(resolve => { found = resolve; });
-  const read = async (stream: ReadableStream<Uint8Array> | null) => {
-    if (!stream) return;
-    const reader = stream.getReader(), decoder = new TextDecoder();
+  const read = async (value: unknown) => {
+    if (!value || typeof value !== "object" || !("getReader" in value)) return;
+    const reader = (value as ReadableStream<Uint8Array>).getReader(), decoder = new TextDecoder();
     try {
       while (true) {
         const { value, done } = await reader.read();

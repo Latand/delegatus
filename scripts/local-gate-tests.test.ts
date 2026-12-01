@@ -463,6 +463,19 @@ describe("outer", () => {
   expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: outer > endpoint ready");
   expect(cli.stdout).not.toContain("NEW example.test.ts: outer > endpoint ready");
 });
+test("a changed parameterized callback cannot inherit the old row failure", () => {
+  const f = fixture(`import { test, expect } from "bun:test";
+const rows = ["broken", "healthy"];
+test.each(rows)("endpoint ready", row => { if (row === "broken") throw new Error("offline"); expect(row).toBe("healthy"); });`);
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
+const rows = ["broken", "healthy"];
+test.each(rows)("endpoint ready", row => { if (row === "broken") throw new Error("changed callback"); expect(row).toBe("healthy"); });`);
+  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
+  expect(cli.status, cli.stdout + cli.stderr).toBe(1);
+  expect(cli.stdout).toContain("NEW example.test.ts: endpoint ready");
+  expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoint ready");
+});
 test("a new unrelated relative import does not alter duplicate registration matching", () => {
   const f = fixture(`import { test, expect } from "bun:test";
 test("shared", () => expect(false).toBe(true));
