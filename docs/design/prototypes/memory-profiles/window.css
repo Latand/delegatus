@@ -361,6 +361,7 @@ details[open] > summary::before { content: "▾"; }
   .btn, .opt, .field, .nav-row, .check, .level, details > summary, .profile-open, a.link { min-height: 44px; }
   .btn, .opt { font-size: var(--text-body); }
   .btn.link { min-width: 44px; }
+  .check { padding: 12px 0; }
   .dot-button { width: 44px; height: 44px; }
   .step .dot-button { margin-left: -16px; }
   .switch { width: 48px; height: 44px; }

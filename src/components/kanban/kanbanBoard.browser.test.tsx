@@ -5405,11 +5405,12 @@ describe("memory profiles prototype", () => {
     const name = (element: Element) => `${element.tagName.toLowerCase()}.${element.getAttribute("class") ?? ""} «${(element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60)}»`;
     const rangesOf = (node: Node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0.5 && rect.height > 0.5); };
     const clipsOf = (element: Element) => {
-      const clips: { box: DOMRect; x: boolean; y: boolean; fade: number }[] = [];
+      const clips: { box: DOMRect; x: boolean; y: boolean; pane: boolean; fade: number }[] = [];
       for (let node: Element | null = element; node; node = node.parentElement) {
         const style = getComputedStyle(node);
         const x = /hidden|auto|scroll|clip/.test(style.overflowX), y = /hidden|auto|scroll|clip/.test(style.overflowY);
-        if (x || y) clips.push({ box: node.getBoundingClientRect(), x, y, fade: node.matches("[data-scroller]") && node.scrollHeight > node.clientHeight + 1 ? 24 : 0 });
+        const pane = node.matches("[data-scroller]");
+        if (x || y) clips.push({ box: node.getBoundingClientRect(), x, y, pane, fade: pane && node.scrollHeight > node.clientHeight + 1 ? 24 : 0 });
       }
       return clips;
     };
@@ -5430,9 +5431,11 @@ describe("memory profiles prototype", () => {
       const words = (element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 90);
       (whole ? defining : hidden).push(words);
     }
+    /* Sideways by the window or any clipping ancestor, and across the upper edge of a pane that opened scrolled. */
     for (const { element, rects } of textNodes) {
       const clips = clipsOf(element);
-      if (rects.some((rect) => rect.left < -0.5 || rect.right > innerWidth + 0.5 || clips.some((clip) => clip.x && (rect.left < clip.box.left - 0.5 || rect.right > clip.box.right + 0.5)))) cut.push(name(element));
+      if (rects.some((rect) => rect.left < -0.5 || rect.right > innerWidth + 0.5 || clips.some((clip) => (clip.x && (rect.left < clip.box.left - 0.5 || rect.right > clip.box.right + 0.5))
+        || (clip.pane && rect.top < clip.box.top - 0.5 && rect.bottom > clip.box.top + 0.5)))) cut.push(name(element));
     }
     /* The part of a text range its clipping ancestors leave on screen. */
     const shown = textNodes.flatMap(({ element, rects }) => rects.map((rect) => {

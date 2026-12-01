@@ -131,12 +131,33 @@
       ${state.dialog ? dialogHtml(state.dialog) : ""}`;
     openPopover = state.popover || (keepScroll ? openPopover : null);
     [...document.querySelectorAll("[data-scroller]")].forEach((element, index) => { element.scrollTop = scrolls[index] || 0; });
+    if (!keepScroll) reveal();
     if (focusKey) document.querySelector(focusKey)?.focus({ preventScroll: true });
     else if (state.dialog) document.querySelector(".dialog .btn")?.focus({ preventScroll: true });
     drawPopover();
     clearTimeout(advance);
     const next = SCREENS.autoAdvance[`${view.screen}:${view.state}`];
     if (next && !view.frame) advance = setTimeout(() => go(next), 1800);
+  }
+
+  /* Brings a marked section above the pane's lower fade, and stops where the
+     pane's upper edge cuts no line. */
+  function reveal() {
+    const target = document.querySelector("[data-reveal]");
+    const scroller = target?.closest("[data-scroller]");
+    if (!scroller) return;
+    const origin = scroller.getBoundingClientRect().top - scroller.scrollTop;
+    let top = target.getBoundingClientRect().bottom - origin - scroller.clientHeight + 28;
+    if (top <= 0) return;
+    const boxes = [...scroller.querySelectorAll("p, h3, h4, h5, a, button, label")].map((element) => element.getBoundingClientRect());
+    for (let moved = true; moved;) {
+      moved = false;
+      for (const box of boxes) if (box.top - origin < top - 0.5 && box.bottom - origin > top + 0.5) { top = box.bottom - origin; moved = true; }
+    }
+    /* The pane may end a few pixels before that edge: its foot takes them. */
+    const short = Math.ceil(top) - (scroller.scrollHeight - scroller.clientHeight);
+    if (short > 0) scroller.style.paddingBottom = `${28 + short}px`;
+    scroller.scrollTop = Math.ceil(top);
   }
 
   function focusSelector(element) {
@@ -167,6 +188,7 @@
     const popover = document.createElement("div");
     popover.className = "popover";
     popover.setAttribute("role", "tooltip");
+    popover.dataset.defining = "";
     popover.textContent = button.dataset.note;
     document.body.appendChild(popover);
     const left = Math.floor(dot.right) - 1;

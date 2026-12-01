@@ -11,6 +11,8 @@
      dialog  a confirmation over the window
      popover the id of a status dot whose popover is open
 
+   A section marked `data-reveal` is brought into view when its state opens.
+
    `data-defining` marks the words that tell the state apart; the capture case
    checks they are on the first screen. */
 (function () {
@@ -133,8 +135,8 @@
     if (!published) {
       return section(ui.t("sec.public"), row(`<p class="row-title">${ui.t("publicCopy.none")}</p>`, ui.button(ui.t("publicCopy.clean"), { go: "publish:setup" })));
     }
-    return section(ui.t("sec.public"), row(`<a class="mono link" href="#" data-noop>${D.publicTarget}</a><p class="hint">${ui.t("publicCopy.updated")}</p>`,
-      `${ui.button(ui.t("publicCopy.update"), { go: "publish:update" })}${ui.button(ui.t("publicCopy.stop"), { kind: "caution", go: "profile:stop-confirm" })}`));
+    return section(ui.t("sec.public"), row(`<a class="mono link" href="#" data-noop data-defining>${D.publicTarget}</a><p class="hint" data-defining>${ui.t("publicCopy.updated")}</p>`,
+      `${ui.button(defining(ui.t("publicCopy.update")), { go: "publish:update" })}${ui.button(defining(ui.t("publicCopy.stop")), { kind: "caution", go: "profile:stop-confirm" })}`), "data-reveal");
   }
 
   const transferRow = (ui) => section("", `<button type="button" class="nav-row" data-go="transfer:source"><span>${ui.t("sec.transfer")}</span>${ui.icon.chevron}</button>`);
@@ -150,7 +152,7 @@
     const banners = {
       local: banner({ title: `${ui.t("state.local")} · ${ui.t("state.localCount")}` }),
       synced: banner({ dot: "ok", title: ui.t("state.synced") }),
-      published: banner({ dot: "ok", title: ui.t("state.synced") }),
+      published: banner({ dot: "ok", title: ui.t("state.synced"), isDefining: false }),
       syncing: banner({ dot: "run", title: ui.t("state.syncing"), extra: progress() }),
       incoming: banner({ tone: "warn", dot: "warn", title: ui.t("state.incoming"), hint: ui.t("state.incomingHint") }),
       conflicts: banner({ tone: "warn", dot: "warn", title: ui.t("state.conflicts"), hint: ui.t("state.conflictsHint") }),
@@ -466,7 +468,7 @@
     profile: {
       entry: (ui) => landing(ui, DONE_ROW),
       "entry-conflicts": (ui) => landing(ui, { visibility: "private", dot: "warn", note: "pop.conflicts", count: 2 }),
-      "entry-popover": (ui) => Object.assign(landing(ui, DONE_ROW), { popover: "profile-row" }),
+      "entry-popover": (ui) => Object.assign(landing(ui, DONE_ROW), { popover: "profile-row", definingRow: false }),
       none: noProfile,
       "choose-storage": (ui) => chooseStorage(ui, "local"),
       "choose-storage-remote": (ui) => chooseStorage(ui, "remote"),

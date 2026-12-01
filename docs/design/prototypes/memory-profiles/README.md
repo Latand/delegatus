@@ -23,10 +23,13 @@ index.html?screen=merge&state=review&lang=en&theme=dark
 themselves; the capture uses it.
 
 Clicks follow the product's flows: the header's profile row opens the panel,
-the panel leads to export and import, the reviews and the cleaner, and every
-choice, tick, confirmation and primary action answers. Progress states move on
-after 1.8 s. A status dot opens its short popover; Escape or a second press
-closes it. A confirmation makes the window behind it inert.
+the panel leads to export and import, the reviews and the cleaner, and the
+choices, ticks, confirmations and the actions between these screens answer.
+Progress states move on after 1.8 s. A status dot opens its short popover;
+Escape or a second press closes it. A confirmation makes the window behind it
+inert. Buttons that would leave these screens do nothing: the file chooser,
+«Open Settings», «Check for updates», «Share again», a rule's ×, the topics, the
+public copy's link and the summary's «Refresh».
 
 ## Screens and states
 
