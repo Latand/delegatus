@@ -3,10 +3,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import Ajv2020 from "ajv/dist/2020";
+import addFormats from "ajv-formats";
 import type { StructuredMessageRequest } from "@/lib/runtime/structuredMessageDelivery";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { ExternalRelayAnswer, ExternalRelayCompletion } from "./protocol";
 import type { PairedRelay } from "./store";
+import dmTaskSchemas from "./fixtures/relay_v1/dm-task-schemas.json";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-dm-task-"));
 const originalState = process.env.LLV_STATE_DIR;
@@ -22,7 +25,8 @@ const taskStore = await import("@/lib/tasks/store");
 const { loadTasks, loadTasksFile, saveTasksFile } = taskStore;
 const { runClaimedRequest } = await import("./runner");
 const { DmTaskDeliveryRecovery, dmTaskTrigger } = await import("./dmTask");
-const { ensureExternalRelayPollers, relayClaimCapabilities, stopExternalRelayPollers } = await import("./poller");
+const { ensureExternalRelayPollers, relayClaimBody, relayClaimCapabilities, stopExternalRelayPollers } = await import("./poller");
+const { relayCall } = await import("./client");
 const { RELAY_DM_TASK_CHOICES, requestSchema, relayChoiceButtonsSchema } = await import("./protocol");
 const { updateRelayStore, writeRelayFile } = await import("./store");
 const { startTestRelay } = await import("./testRelay");
@@ -36,6 +40,14 @@ const publicAddress = "https://board.example.invalid";
 const chatKey = "private".repeat(3);
 const secondChat = "another".repeat(3);
 const feature = RELAY_DM_TASK_CHOICES;
+const contextFeature = "requester_context";
+const ajv = new Ajv2020({ strict: false });
+addFormats(ajv);
+ajv.addSchema(dmTaskSchemas);
+function validateWire(definition: string, value: unknown) {
+  const validate = ajv.getSchema(`${dmTaskSchemas.$id}#/$defs/${definition}`);
+  if (!validate?.(value)) throw new Error(`${definition}: ${ajv.errorsText(validate?.errors)}`);
+}
 const owner = { key: "owner", is_admin: false, can_restrict_members: false, can_delete_messages: false, is_owner: true, is_anonymous_admin: false };
 const trusted = { ...owner, key: "trusted", is_owner: false };
 const guest = { ...trusted, key: "visitor" };
@@ -48,6 +60,9 @@ let directives: StructuredMessageRequest[];
 let completions: ExternalRelayCompletion[];
 let heartbeat: () => void;
 let emptyClaim: (() => Promise<void>) | undefined;
+let nextClaim: { chat: unknown } | undefined;
+let claimBody: unknown;
+let checkChoiceWire: boolean;
 let completionRefusal: 415 | 422 | null;
 let service: Awaited<ReturnType<typeof startTestRelay>>;
 let paired: PairedRelay;
@@ -88,6 +103,9 @@ beforeEach(async () => {
   completions = [];
   heartbeat = () => {};
   emptyClaim = undefined;
+  nextClaim = undefined;
+  claimBody = undefined;
+  checkChoiceWire = false;
   completionRefusal = null;
   send = spyOn(structured, "enqueueStructuredMessage").mockImplementation(async message => {
     message.admissionGuard?.();
@@ -95,13 +113,21 @@ beforeEach(async () => {
     return { ok: true, structured: true, target: message.conversationId ?? null, outcome: "held", operationId: "fixture-operation" };
   });
   service = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/requests/claim") && nextClaim) {
+      claimBody = body;
+      const request = nextClaim;
+      nextClaim = undefined;
+      return { body: { request } };
+    }
     if (req.url?.endsWith("/requests/claim") && emptyClaim) return emptyClaim().then(() => ({ status: 204 }));
     if (req.url?.endsWith("/heartbeat")) {
       heartbeat();
       return { body: { status: "ok" } };
     }
     if (req.url?.endsWith("/complete")) {
-      completions.push(body as ExternalRelayCompletion);
+      const completion = body as ExternalRelayCompletion;
+      if (checkChoiceWire && completion.outcome === "answered") validateWire("AnswerV2", completion.answer);
+      completions.push(completion);
       if (completionRefusal !== null) {
         const status = completionRefusal;
         completionRefusal = null;
@@ -141,7 +167,7 @@ afterAll(() => {
 function claim(author = owner, text = "Fix Atlas build output", message = "trigger") {
   return {
     ...sampleRequest, request_id: `request-${++claims}`, claimed_at: stamp,
-    chat: { key: chatKey, type: "private" }, features: [feature, "relay_rich_messages"],
+    chat: { key: chatKey, type: "private" }, features: [contextFeature, feature, "relay_rich_messages"],
     input: {
       ...sampleRequest.input, format: formatGuide, requester: author, respond_to: message,
       conversation: [{ ...sampleRequest.input.conversation[0], id: message, author: { key: author.key, name: "Fixture", self: false }, text }],
@@ -150,20 +176,74 @@ function claim(author = owner, text = "Fix Atlas build output", message = "trigg
   };
 }
 
-async function reply(request: unknown) {
-  const result = await runClaimedRequest(paired, request, undefined, { leaseWorker: false });
+async function reply(request: unknown, leaseWorker = false) {
+  const result = await runClaimedRequest(paired, request, undefined, { leaseWorker });
   expect(result).toMatchObject({ outcome: "answered" });
   if (result?.outcome !== "answered") throw new Error("fixture expected a reply");
   expect(completions.at(-1)).toEqual(result);
   return result.answer;
 }
 
-function button(answer: ExternalRelayAnswer, label: string) {
+function button(answer: ExternalRelayAnswer, label: string, author = owner) {
   const { rows, message_id, expires_at } = relayChoiceButtonsSchema.parse(answer.choice_buttons);
   const value = rows.flat().find(button => button.text === label)?.value;
   if (!value) throw new Error("fixture project choice is absent");
-  return { sender_key: owner.key, chat_key: chatKey, message_id, value, expires_at };
+  const event = { sender_key: author.key, chat_key: chatKey, message_id, value, expires_at };
+  validateWire("RelayButtonChoice", event);
+  return event;
 }
+
+async function claimThroughRelay<T extends { chat: unknown }>(request: T) {
+  validateWire("RequestChat", request.chat);
+  if ("button_choice" in request) validateWire("RelayButtonChoice", request.button_choice);
+  nextClaim = request;
+  const result = await relayCall<{ request: unknown }>(paired.api_base, "/requests/claim", "POST",
+    relayClaimBody(paired), paired.credential, { timeoutMs: 1000 });
+  expect(result.status).toBe(200);
+  validateWire("ClaimRequest", claimBody);
+  const { features } = claimBody as { features: string[] };
+  expect(features).toContain(contextFeature);
+  expect(features.includes(feature)).toBe(paired.features?.includes(feature) === true);
+  expect(result.body).toEqual({ request });
+  return result.body!.request;
+}
+
+for (const author of [owner, trusted]) test(`choice-only claims offer and consume the wire keyboard for ${author.key}`, async () => {
+  paired = { ...paired, features: [feature] };
+  updateRelayStore(store => ({ ...store, relays: [paired] }));
+  checkChoiceWire = true;
+  const original = claim(author, "Fix the build output", "original-dm");
+  original.features = [contextFeature, feature];
+  original.answer.progress = "notes";
+  const { format: _format, ...input } = original.input;
+  const dm = { ...original, input: { ...input, conversation: [{ ...input.conversation[0]!, sent_at: stamp }] } };
+  const offered = await reply(await claimThroughRelay(dm));
+  expect(offered.choice_buttons?.rows.flat().map(item => item.text)).toEqual(author.is_owner ? ["Atlas", "Beacon"] : ["Atlas"]);
+  expect(offered.format).toBeUndefined();
+  expect(newTasks()).toEqual([]);
+  expect(send).toHaveBeenCalledTimes(0);
+
+  const event = button(offered, "Atlas", author);
+  const press = { ...dm, request_id: "press", input: { ...dm.input, owner_instructions: null, documents: [], request_text: null },
+    button_choice: event };
+  const confirmation = await reply(await claimThroughRelay(press), !author.is_owner);
+  const [task] = newTasks();
+  const url = `${publicAddress}/#task=${task!.id}`;
+  expect(task).toMatchObject({ project: atlas, status: "assigned" });
+  expect(confirmation).toMatchObject({ reply_to: null, buttons: [[{ text: "Open board card", url }]] });
+  expect(confirmation.text).toContain(url);
+  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
+  expect(directives[0]?.text).toContain(task!.id);
+
+  const done = completions.length;
+  expect(await runClaimedRequest(paired, press, undefined, { leaseWorker: false })).toEqual(completions.at(-1));
+  expect(completions).toHaveLength(done);
+  const replay = await reply(await claimThroughRelay({ ...press, request_id: "second-press" }));
+  expect(replay.text).toBe("This project choice was already used.");
+  expect(replay.buttons).toBeUndefined();
+  expect(newTasks()).toEqual([task!]);
+  expect(send).toHaveBeenCalledTimes(1);
+});
 
 function newTasks() {
   const tasks = loadTasks();
@@ -405,14 +485,18 @@ test("committed delivery resumes after choice expiry with its original directive
   if (!originalDirective) throw new Error("Expected the refused directive to be recorded");
   now = Date.parse(selection.expires_at);
   const retried = await reply({ ...original, request_id: "retry-after-expiry", button_choice: selection });
-  expect(retried.text).toContain("https://board.example.invalid/#task=");
+  expect(retried.text).toBe("This project choice expired. Resend the task request.");
+  expect(directives).toEqual([]);
+  const recovery = new DmTaskDeliveryRecovery(() => true);
+  try { await recovery.run(); }
+  finally { await recovery.close(); }
   expect(newTasks()).toHaveLength(1);
   expect(directives).toHaveLength(1);
   expect(directives[0]?.clientMessageId).toBe(originalDirective.clientMessageId);
   expect(directives[0]?.text).toBe(originalDirective.text);
 });
 
-test("an expired callback reconciles an existing board card before expiry and rejects foreign keyboard references", async () => {
+test("the outbox reconciles a committed card while expired and foreign callbacks leave it untouched", async () => {
   send.mockImplementationOnce(async () => ({ ok: false, structured: true, status: 503, outcome: "failed", error: "Fixture refusal" }))
     .mockImplementationOnce(async () => ({ ok: false, structured: true, status: 503, outcome: "failed", error: "Fixture refusal" }));
   const original = claim(owner, "Fix the build output", "commit-before-receipt");
@@ -429,28 +513,37 @@ test("an expired callback reconciles an existing board card before expiry and re
   if (!receiptFile) throw new Error("Expected the committed task receipt");
   const receipt = JSON.parse(fs.readFileSync(receiptFile, "utf8"));
   fs.writeFileSync(receiptFile, JSON.stringify({ ...receipt, phase: "creating" }));
-  fs.unlinkSync(path.join(process.env.LLV_STATE_DIR!, "external-relay", "dm-task-pending", path.basename(receiptFile)));
   now = Date.parse(selection.expires_at);
-  const recovered = await reply({ ...chosen, request_id: "expired-replay" });
-  expect(recovered.text).toContain("https://board.example.invalid/#task=");
+  expect((await reply({ ...chosen, request_id: "expired-replay" })).text).toContain("expired");
+  expect((await reply({ ...chosen, request_id: "foreign-keyboard", button_choice: { ...selection, message_id: "foreign" } })).text)
+    .toBe("This project choice does not match this request.");
+  expect(JSON.parse(fs.readFileSync(receiptFile, "utf8")).phase).toBe("creating");
   expect(newTasks()).toHaveLength(1);
+  expect(directives).toEqual([]);
+  const recovery = new DmTaskDeliveryRecovery(() => true);
+  try { await recovery.run(); }
+  finally { await recovery.close(); }
   expect(directives).toHaveLength(1);
-  expect((await reply({ ...chosen, request_id: "foreign-keyboard", button_choice: { ...selection, message_id: "foreign" } })).buttons).toEqual([]);
-  expect(directives).toHaveLength(1);
+  expect(JSON.parse(fs.readFileSync(receiptFile, "utf8")).phase).toBe("submitted");
 });
 
 test("a claimed private task consumes live authorization after the heartbeat, with no access for a guest or anonymous author", async () => {
   for (const author of [guest, { ...trusted, is_anonymous_admin: true }]) {
-    const answer = await reply(claim(author, "Fix Atlas build output", author.key));
+    const answer = await reply(await claimThroughRelay(claim(author, "Fix the build output", author.key)));
+    expect(answer.text).toBe("This chat cannot create that board task.");
     expect(answer.buttons).toEqual([]);
+    expect(answer.choice_buttons).toBeUndefined();
   }
   heartbeat = () => updateRelayStore(store => ({ ...store, relays: [{ ...paired,
     targets: [{ ...paired.targets[0]!, requesters: { revision: 2, entries: [] } }],
   }] }));
   const revoked = await reply(claim(trusted, "Fix Atlas build output", "revoked"));
   expect(revoked.buttons).toEqual([]);
+  expect(revoked.choice_buttons).toBeUndefined();
   expect(newTasks()).toEqual([]);
   expect(directives).toEqual([]);
+  expect(dmFiles("dm-tasks")).toEqual([]);
+  expect(send).toHaveBeenCalledTimes(0);
 });
 
 test("ambiguity offers project choices and spends only a matching sender, chat, message, value and expiry", async () => {
@@ -464,28 +557,93 @@ test("ambiguity offers project choices and spends only a matching sender, chat, 
   const foreignChat = { ...request({ ...choice, chat_key: secondChat }), chat: { key: secondChat, type: "private" } };
   for (const wrong of [foreignSender, foreignChat, request({ ...choice, message_id: "another-message" }),
     request({ ...choice, value: "wrong".repeat(8) }), request({ ...choice, expires_at: stamp })]) {
-    expect((await reply(wrong)).buttons).toEqual([]);
+    expect((await reply(await claimThroughRelay(wrong))).text).toBe("This project choice does not match this request.");
     expect(newTasks()).toEqual([]);
+    expect(send).toHaveBeenCalledTimes(0);
   }
   expect((await reply(request())).buttons?.[0]?.[0]?.url).toContain("#task=");
-  await reply(request());
+  expect((await reply(request())).text).toBe("This project choice was already used.");
+  expect((await reply(request(button(offered, "Atlas")))).text).toBe("This project choice was already used.");
   expect(newTasks()).toMatchObject([{ project: beacon }]);
   expect(directives).toHaveLength(1);
+});
+
+test("overlapping presses choose one project and dispatch one owner request", async () => {
+  const original = claim(owner, "Fix the build output", "concurrent-presses");
+  const offered = await reply(original);
+  const atlasPress = { ...original, request_id: "first-press", button_choice: button(offered, "Atlas") };
+  const beaconPress = { ...original, request_id: "overlapping-press", button_choice: button(offered, "Beacon") };
+  const firstAtSeat = Promise.withResolvers<void>();
+  const releaseSeat = Promise.withResolvers<void>();
+  const secondHeartbeat = Promise.withResolvers<void>();
+  send.mockImplementationOnce(async message => {
+    message.admissionGuard?.();
+    directives.push(message);
+    firstAtSeat.resolve();
+    await releaseSeat.promise;
+    return { ok: true, structured: true, target: message.conversationId ?? null, outcome: "held", operationId: "fixture-operation" };
+  });
+  const first = runClaimedRequest(paired, atlasPress, undefined, { leaseWorker: false });
+  try {
+    await Promise.race([firstAtSeat.promise, first.then(() => { throw new Error("The first press did not reach the seat"); })]);
+    heartbeat = () => secondHeartbeat.resolve();
+    const second = runClaimedRequest(paired, beaconPress, undefined, { leaseWorker: false });
+    await Promise.race([secondHeartbeat.promise, second.then(() => { throw new Error("The second press did not acknowledge its lease"); })]);
+    expect(newTasks()).toMatchObject([{ project: atlas, status: "assigned" }]);
+    expect(send).toHaveBeenCalledTimes(1);
+    releaseSeat.resolve();
+    expect(await first).toMatchObject({ outcome: "answered", answer: { text: expect.stringContaining("#task=") } });
+    expect(await second).toMatchObject({ outcome: "answered", answer: { text: "This project choice was already used." } });
+    expect(newTasks()).toMatchObject([{ project: atlas }]);
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally { releaseSeat.resolve(); }
 });
 
 test("an expired or revoked choice leaves the board and seat untouched", async () => {
   const ownerClaim = claim(owner, "Fix the build output", "stale");
   const stale = button(await reply(ownerClaim), "Atlas");
   now = Date.parse(stale.expires_at);
-  expect((await reply({ ...ownerClaim, request_id: "expired", button_choice: stale })).buttons).toEqual([]);
+  expect((await reply({ ...ownerClaim, request_id: "expired", button_choice: stale })).text).toContain("expired");
   const trustedClaim = claim(trusted, "Fix the build output", "revoke");
   const live = { ...button(await reply(trustedClaim), "Atlas"), sender_key: trusted.key };
   updateRelayStore(store => ({ ...store, relays: [{ ...paired,
     targets: [{ ...paired.targets[0]!, requesters: { revision: 2, entries: [] } }],
   }] }));
-  expect((await reply({ ...trustedClaim, request_id: "revoked-choice", button_choice: live })).buttons).toEqual([]);
+  expect((await reply({ ...trustedClaim, request_id: "revoked-choice", button_choice: live })).text)
+    .toBe("This chat cannot create that board task.");
   expect(newTasks()).toEqual([]);
   expect(directives).toEqual([]);
+  expect(dmFiles("dm-task-pending")).toEqual([]);
+  expect(send).toHaveBeenCalledTimes(0);
+});
+
+for (const change of ["expiry", "grant", "capability"] as const) test(`a choice rechecks ${change} at board admission`, async () => {
+  const original = claim(trusted, "Fix the build output", "admission-dm");
+  const selection = button(await reply(original), "Atlas", trusted);
+  if (change === "expiry") now = Date.parse(selection.expires_at) - 1000;
+  const mutate = taskStore.mutateTasksFile;
+  const barrier = spyOn(taskStore, "mutateTasksFile").mockImplementationOnce(run => {
+    if (change === "expiry") now = Date.parse(selection.expires_at);
+    if (change === "grant") updateRelayStore(store => ({ ...store, relays: [{ ...paired,
+      targets: [{ ...paired.targets[0]!, requesters: { revision: 2, entries: [] } }],
+    }] }));
+    if (change === "capability") updateRelayStore(store => ({ ...store, relays: [{ ...paired, features: [] }] }));
+    return mutate(run);
+  });
+  try {
+    const refused = await reply({ ...original, request_id: "at-board-admission", button_choice: selection });
+    expect(refused.text).toBe(change === "expiry" ? "This project choice expired. Resend the task request."
+      : "This chat cannot create that board task.");
+    expect(refused.choice_buttons).toBeUndefined();
+    expect(barrier).toHaveBeenCalledTimes(1);
+    expect(newTasks()).toEqual([]);
+    expect(send).toHaveBeenCalledTimes(0);
+    if (change === "expiry") {
+      const replay = await reply({ ...original, request_id: "original-replay-after-expiry" });
+      expect(replay.text).toContain("unavailable");
+      expect(barrier).toHaveBeenCalledTimes(1);
+    }
+  } finally { barrier.mockRestore(); }
 });
 
 test("a foreign callback has no pending-delivery recovery effects; independent recovery still delivers", async () => {
@@ -645,6 +803,35 @@ for (const refusal of [415, 422] as const) test(`project clarification keeps res
   expect(directives).toEqual([]);
 });
 
+test("a choice-only lease keeps the text fallback when the peer refuses either keyboard", async () => {
+  const original = claim(owner, "Fix the build output");
+  original.features = [contextFeature, feature];
+  const { format: _format, ...input } = original.input;
+  const dm = { ...original, input };
+  checkChoiceWire = true;
+  completionRefusal = 422;
+  const plain = await reply(await claimThroughRelay(dm));
+  expect(plain.text).toContain("Please resend the full request with the project name.");
+  expect(plain.choice_buttons).toBeUndefined();
+  expect(completions).toHaveLength(2);
+  const offered = completions[0]!;
+  if (offered.outcome !== "answered") throw new Error("Expected the first completion to carry choices");
+  expect(offered.answer.choice_buttons).toBeDefined();
+  expect(newTasks()).toEqual([]);
+  expect(send).toHaveBeenCalledTimes(0);
+
+  const delivered = await reply(await claimThroughRelay({ ...dm, request_id: "delivered-choices" }));
+  const press = { ...dm, request_id: "plain-url-fallback", button_choice: button(delivered, "Atlas") };
+  completionRefusal = 415;
+  const answer = await reply(await claimThroughRelay(press));
+  expect(answer).toMatchObject({ reply_to: null, text: expect.stringContaining("#task=") });
+  expect(answer.buttons).toBeUndefined();
+  expect(completions).toHaveLength(5);
+  expect(completions[3]).toMatchObject({ answer: { buttons: [[{ text: "Open board card" }]] } });
+  expect(newTasks()).toHaveLength(1);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
 test("legacy, group, guest and ordinary chat claims keep the existing path, and unnegotiated ambiguity asks in plain text", async () => {
   const original = claim(owner, "Fix the build output");
   const { type: _type, ...legacyChat } = original.chat;
@@ -657,18 +844,40 @@ test("legacy, group, guest and ordinary chat claims keep the existing path, and 
   ]) expect(dmTaskTrigger(requestSchema.parse(ordinary))).toBeNull();
   expect(relayClaimCapabilities(paired).features).toContain(feature);
   expect(relayClaimCapabilities({ features: [] }).features).not.toContain(feature);
-  const withoutFeature = await reply({ ...original, features: ["relay_rich_messages"] });
+  const withoutFeature = await reply(await claimThroughRelay({ ...original, features: [contextFeature, "relay_rich_messages"] }));
   expect(withoutFeature.text).toContain("project");
   expect(withoutFeature.choice_buttons).toBeUndefined();
   expect(withoutFeature.buttons).toEqual([]);
+  const withoutContext = await reply(await claimThroughRelay({ ...original, request_id: "without-requester-context",
+    features: [feature, "relay_rich_messages"] }));
+  expect(withoutContext).toEqual(withoutFeature);
   expect(newTasks()).toEqual([]);
   paired = { ...paired, features: ["relay_rich_messages"] };
-  const unsupported = await reply({ ...original, request_id: "claim-feature-only" });
+  updateRelayStore(store => ({ ...store, relays: [paired] }));
+  const unsupported = await reply(await claimThroughRelay({ ...original, request_id: "claim-feature-only" }));
   expect(unsupported.choice_buttons).toBeUndefined();
   expect(newTasks()).toEqual([]);
   const direct = await reply({ ...claim(owner, "Fix Atlas build output", "confident"), features: ["relay_rich_messages"] });
   expect(direct.buttons?.[0]?.[0]?.url).toContain("#task=");
   expect(direct.text).toContain("https://board.example.invalid/#task=");
+});
+
+test("groups, channels and legacy claims never enter the board task branch", async () => {
+  const select = spyOn(accountManager, "resolveHeadlessSpawn").mockReturnValue({ kind: "exhausted", resetsAt: null });
+  try {
+    for (const type of ["group", "supergroup", "channel", undefined]) {
+      const original = claim(owner, "Create a task to fix the build");
+      const chat = { key: chatKey, ...(type ? { type } : {}) };
+      const request = await claimThroughRelay({ ...original, chat });
+      const result = await runClaimedRequest(paired, request, undefined, { leaseWorker: false });
+      expect(result).toMatchObject({ outcome: "declined", reason: "no_capacity" });
+      expect(completions.at(-1)).toEqual(result);
+    }
+    expect(select).toHaveBeenCalledTimes(4);
+    expect(newTasks()).toEqual([]);
+    expect(dmFiles("dm-tasks")).toEqual([]);
+    expect(send).toHaveBeenCalledTimes(0);
+  } finally { select.mockRestore(); }
 });
 
 test("the wire rejects malformed opt-in and callback claims and leaves legacy tolerant parsing intact", () => {
@@ -680,6 +889,7 @@ test("the wire rejects malformed opt-in and callback claims and leaves legacy to
     { ...original, chat: { type: "private" } },
     { ...original, chat: { ...original.chat, type: "group" }, button_choice: event },
     { ...original, features: [], button_choice: event },
+    { ...original, features: [feature], button_choice: event },
     { ...original, button_choice: { ...event, expires_at: "later" } },
     { ...original, button_choice: { ...event, sender_key: trusted.key } },
     { ...original, button_choice: { ...event, chat_key: secondChat } },

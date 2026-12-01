@@ -73,15 +73,16 @@ export function dmTaskTrigger(request: ExternalRelayRequest) {
   return /^\/task(?:\s|$)/iu.test(text) || createCard.test(imperative) || projectWork.test(imperative) ? trigger : null;
 }
 
-function liveScope(relay: PairedRelay, request: ExternalRelayRequest): { project: string | null } | null {
+function liveScope(relay: PairedRelay, request: ExternalRelayRequest): { project: string | null; choices: boolean } | null {
   const { relays } = readRelayStore();
   const paired = relays.find(item => item.id === relay.id && item.credential === relay.credential);
   const target = paired?.targets.find(item => item.id === request.target_id);
   if (!paired || paired.paused !== false || target?.enabled !== true || ownerBindingRefusal(paired, request)) return null;
-  if (ownerRequesterTrigger(request.input) && pairedOwnerTier(paired, relays) === "owner") return { project: null };
+  const choices = paired.features?.includes(RELAY_DM_TASK_CHOICES) === true;
+  if (ownerRequesterTrigger(request.input) && pairedOwnerTier(paired, relays) === "owner") return { project: null, choices };
   const grant = elevatedRequesterFor(paired, target, request, relays);
   const project = grant && canonicalRelayProject(grant.entry.project);
-  return project ? { project } : null;
+  return project ? { project, choices } : null;
 }
 
 function projectWord(text: string, spelling: string): boolean {
@@ -105,7 +106,10 @@ function taskWords(text: string, fallback: string): { text: string; details?: st
 
 const replies = {
   en: {
-    denied: "This chat cannot create that board task.", expired: "This project choice is unavailable. Resend the task request.",
+    denied: "This chat cannot create that board task.", expired: "This project choice expired. Resend the task request.",
+    unavailable: "This project choice is unavailable. Resend the task request.",
+    wrongChoice: "This project choice does not match this request.",
+    replayed: "This project choice was already used.",
     chooseProject: "Which project should receive this task?", retry: "Please resend the full request with the project name.",
     noSeat: "This project needs a designated orchestrator before it can receive tasks.",
     noUrl: "Set a public HTTPS address for Delegatus to receive task links here.",
@@ -114,7 +118,10 @@ const replies = {
     pending: "Task created. Delivery to the orchestrator is unconfirmed.", open: "Open board card", title: "Review Telegram task request",
   },
   uk: {
-    denied: "У цьому чаті не можна створити цю задачу.", expired: "Цей вибір проєкту недоступний. Надішліть задачу ще раз.",
+    denied: "У цьому чаті не можна створити цю задачу.", expired: "Строк вибору проєкту минув. Надішліть задачу ще раз.",
+    unavailable: "Цей вибір проєкту недоступний. Надішліть задачу ще раз.",
+    wrongChoice: "Цей вибір проєкту не відповідає запиту.",
+    replayed: "Цей вибір проєкту вже використано.",
     chooseProject: "До якого проєкту додати задачу?", retry: "Надішліть повний запит ще раз із назвою проєкту.",
     noSeat: "Призначте оркестратора проєкту, щоб він міг приймати задачі.",
     noUrl: "Налаштуйте публічну HTTPS-адресу Delegatus, щоб отримувати тут посилання на задачі.",
@@ -269,8 +276,10 @@ export async function answerDmTask(
   const chat = request.chat!;
   const text = trigger.text.trim();
   const copy = replies[operatorLocale() === "uk" ? "uk" : "en"];
+  const choice = request.button_choice;
   const answer = (text: string, parts?: Pick<ExternalRelayAnswer, "buttons" | "choice_buttons">): ExternalRelayAnswer => ({
-    action: "reply", reply_to: trigger.id, text: [...text].slice(0, caps.plainMax).join(""),
+    // Let the service deliver callback replies even if the original DM was deleted.
+    action: "reply", reply_to: choice ? null : trigger.id, text: [...text].slice(0, caps.plainMax).join(""),
     ...(caps.rich ? { format: "plain", buttons: [] } : {}), ...parts,
   });
   // References are opaque and scoped to the pairing and target. Exclude the
@@ -282,35 +291,40 @@ export async function answerDmTask(
   const file = receiptPath(identity);
   const requestHash = digest(text);
   const sender = trigger.author.key;
-  const choice = request.button_choice;
-  const choicesAvailable = relay.features?.includes(RELAY_DM_TASK_CHOICES) && request.features?.includes(RELAY_DM_TASK_CHOICES);
+  const choicesNegotiated = relay.features?.includes(RELAY_DM_TASK_CHOICES)
+    && request.features?.includes(RELAY_DM_TASK_CHOICES) && request.features.includes("requester_context");
   const live = () => leaseHeld() ? liveScope(relay, request) : null;
 
   return withFileLockAsync(file, async () => {
     const scope = live();
     if (!scope) return leaseHeld() ? answer(copy.denied) : null;
-    if (choice && !choicesAvailable) return answer(copy.expired);
+    const choicesAvailable = choicesNegotiated && scope.choices;
+    if (choice && !choicesAvailable) return answer(copy.unavailable);
     let prior = readReceipt(file);
-    if (prior && (prior.sender !== sender || prior.request !== requestHash)) return answer(copy.denied);
+    if (prior && (prior.sender !== sender || prior.request !== requestHash)) return answer(choice ? copy.wrongChoice : copy.denied);
     const projectAllowed = (project: string) => {
       const current = live();
-      return current !== null && (current.project === null || current.project === project);
+      return current !== null && (!choice || current.choices) && (current.project === null || current.project === project);
     };
-    let committed = prior?.phase === "created" || prior?.phase === "submitted";
-    if (!committed && prior?.phase === "creating") {
+    let choiceProject: string | null = null;
+    if (choice) {
+      const option = prior?.choice && choice.message_id === promptId && choice.expires_at === prior.choice.expiresAt
+        ? prior.choice.projects.find(option => option.value === choice.value) : undefined;
+      choiceProject = canonicalRelayProject(option?.project ?? null);
+      if (!prior || !choiceProject) return answer(copy.wrongChoice);
+      if (Date.parse(choice.expires_at) <= Date.now()) return answer(copy.expired);
+      if (!projectAllowed(choiceProject)) return answer(copy.denied);
+      if (prior.phase !== "choice") {
+        if (prior.phase !== "creating" || loadTasksByIds(new Set([taskId])).length) return answer(copy.replayed);
+        if (canonicalRelayProject(prior.project) !== choiceProject) return answer(copy.unavailable);
+      }
+    } else if (prior?.phase === "creating") {
       const [boardTask] = loadTasksByIds(new Set([taskId]));
       if (boardTask?.project === prior.project) {
         prior = { ...prior, phase: "created" };
-        committed = true;
         writeRelayFile(file, prior);
-      }
+      } else if (prior.choice) return answer(copy.unavailable);
     }
-    const chosenOption = choice && prior?.choice && choice.message_id === promptId
-      && choice.expires_at === prior.choice.expiresAt && (committed || Date.parse(choice.expires_at) > Date.now())
-      ? prior.choice.projects.find(option => option.value === choice.value) : undefined;
-    const choiceProject = canonicalRelayProject(chosenOption?.project ?? null);
-    if (choice && (!chosenOption || choiceProject !== canonicalRelayProject(prior?.phase === "choice" ? chosenOption.project : prior?.project ?? null))) return answer(copy.expired);
-    if (choice && !committed && (!choiceProject || prior?.phase !== "choice" && canonicalRelayProject(prior?.project ?? null) !== choiceProject)) return answer(copy.expired);
     let project = prior?.phase !== "choice" ? prior?.project : choiceProject;
     if (!project) {
       const directory = namedProjectDirectory({ includeActiveSeats: false, authorizedSeats: seats });
@@ -371,12 +385,12 @@ export async function answerDmTask(
     // Every attempt starts with recoverable intent, including a retry after
     // writing only the receipt. The worker needs no post-commit outbox write.
     if (prior.phase !== "submitted") writePendingDelivery(identity, relay.id, { ...next, phase: prior.phase });
-    type CreateResult = "created" | "denied" | "expired" | "missing" | "noSeat" | "blocked";
+    type CreateResult = "created" | "denied" | "expired" | "replayed" | "missing" | "noSeat" | "blocked";
     const result = await withTaskPreparation(() => waitForStateLock("relay.dm-task.create", () => mutateTasksFile<CreateResult>(state => {
       if (!projectAllowed(selected)) return { state: undefined, result: "denied" };
       if (choice && !alreadyCreated && !canUseChoice()) return { state: undefined, result: "expired" };
       const existing = readMutationTask(state.tasks, taskId);
-      if (existing) return { state: undefined, result: existing.project === selected ? "created" : "missing" };
+      if (existing) return { state: undefined, result: existing.project !== selected ? "missing" : choice ? "replayed" : "created" };
       if (alreadyCreated || state.recentCreates.some(receipt => receipt.clientRequestId === key))
         return { state: undefined, result: "missing" };
       if (!alreadyCreated && !canUseChoice()) return { state: undefined, result: "expired" };
@@ -408,7 +422,8 @@ export async function answerDmTask(
     if (!projectAllowed(selected)) return leaseHeld() ? answer(copy.denied) : null;
     const message = submitted ? copy.created : copy.pending;
     const confirmation = [...`${message}\n${url.href}`].length <= caps.plainMax ? `${message}\n${url.href}` : url.href;
-    return caps.rows && caps.perRow && caps.totalButtons
+    const linkButton = caps.rich ? caps.rows && caps.perRow && caps.totalButtons : choicesAvailable && live()?.choices;
+    return linkButton
       ? answer(confirmation, { buttons: [[{ text: copy.open, url: url.href }]] })
       : answer(confirmation);
   }, deadline);

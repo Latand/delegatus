@@ -1,0 +1,342 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:delegatus:relay:v1",
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "Time": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "Feature": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+    },
+    "ChatKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{16,64}$"
+    },
+    "RequestChat": {
+      "type": "object",
+      "required": [
+        "key"
+      ],
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/ChatKey"
+        },
+        "type": {
+          "enum": [
+            "private",
+            "group",
+            "supergroup",
+            "channel"
+          ]
+        }
+      }
+    },
+    "ClaimRequest": {
+      "type": "object",
+      "required": [
+        "wait_s",
+        "kinds",
+        "slots"
+      ],
+      "properties": {
+        "wait_s": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Feature"
+          },
+          "maxItems": 32,
+          "description": "request_deadline enables the additive answer-request deadline_at field and a stall window capped by the configured inactivity window and the remaining total budget (minimum 10 seconds). relay_dm_task_choices enables verified RequestChat.type and private answer choice prompts. Unknown features are ignored. requester_context enables additive requester, memory and tool-index fields; relay_tool_calls enables direct read calls when requester_context is also enabled. relay_owner_tools (F4) is effective only with relay_tool_actions, relay_tool_calls and requester_context; otherwise it is dropped from negotiation. relay_tools_on_demand (F5) is effective only with relay_tool_calls and requester_context; advertised whenever master tool calls are enabled. relay_media_any_document permits opaque originals of any document MIME type only with relay_media_in and requester_context; it requires consumer opt-in and input-original readiness. relay_guest_answers enables guest requests together with requester_context. relay_isolated_requesters opts into isolated non-owner guest answers only, together with relay_guest_answers and requester_context. These answers carry no owner authority or tools. relay_history_media enables history photo references for ordinary owner-private and group requests only together with relay_media_in; anchors first, then newest photos, up to 10 refs per request in total."
+        },
+        "slots": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "required": [
+              "target_id",
+              "free"
+            ],
+            "properties": {
+              "target_id": {
+                "$ref": "#/$defs/Id"
+              },
+              "free": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 16
+              }
+            }
+          }
+        }
+      }
+    },
+    "Answer": {
+      "type": "object",
+      "required": [
+        "action",
+        "text",
+        "reply_to"
+      ],
+      "properties": {
+        "action": {
+          "enum": [
+            "reply",
+            "ignore"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 32000
+        },
+        "reply_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "AnswerV2": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Answer"
+        },
+        {
+          "if": {
+            "required": [
+              "mentions"
+            ],
+            "properties": {
+              "mentions": {
+                "minItems": 1
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "format"
+            ],
+            "properties": {
+              "format": {
+                "const": "rich_markdown"
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false,
+      "properties": {
+        "attachments": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "$ref": "#/$defs/AnswerAttachment"
+          }
+        },
+        "format": {
+          "enum": [
+            "plain",
+            "rich_markdown"
+          ]
+        },
+        "mentions": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/RelayMention"
+          }
+        },
+        "choice_buttons": {
+          "$ref": "#/$defs/RelayChoiceButtons"
+        },
+        "buttons": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 3,
+            "items": {
+              "$ref": "#/$defs/RelayUrlButton"
+            }
+          }
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 32000
+        }
+      }
+    },
+    "AnswerAttachment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attachment_id",
+        "kind",
+        "caption"
+      ],
+      "properties": {
+        "attachment_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "enum": [
+            "photo",
+            "document",
+            "audio",
+            "video"
+          ]
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 1024
+        }
+      }
+    },
+    "RelayMention": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "author_key",
+        "offset",
+        "length"
+      ],
+      "properties": {
+        "author_key": {
+          "$ref": "#/$defs/Id"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 31999
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        }
+      }
+    },
+    "RelayChoiceValue": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "RelayChoiceButtons": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "message_id",
+        "expires_at",
+        "rows"
+      ],
+      "properties": {
+        "message_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "text",
+                "value"
+              ],
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "value": {
+                  "$ref": "#/$defs/RelayChoiceValue"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "RelayButtonChoice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sender_key",
+        "chat_key",
+        "message_id",
+        "value",
+        "expires_at"
+      ],
+      "properties": {
+        "sender_key": {
+          "$ref": "#/$defs/Id"
+        },
+        "chat_key": {
+          "$ref": "#/$defs/ChatKey"
+        },
+        "message_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "value": {
+          "$ref": "#/$defs/RelayChoiceValue"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/Time"
+        }
+      }
+    },
+    "RelayUrlButton": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "url"
+      ],
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://",
+          "maxLength": 2048
+        }
+      }
+    }
+  }
+}
