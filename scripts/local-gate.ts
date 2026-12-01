@@ -772,6 +772,16 @@ export async function runAdmittedChecks(command: string[], root: string, env: No
       ...(deadline ? { LLV_GATE_PUSH_DEADLINE: String(deadline.at + (deadline.cpuWaitMs ?? 0)) } : {}),
       LLV_OWNED_RUN_TIMEOUT_MS: String(supervisorTimeoutMs(deadline ? deadline.at + (deadline.cpuWaitMs ?? 0) : Date.now() + 15 * 60_000, env)),
     }, Infinity, outputLog, cancel);
+    // Publication preparation captures the admitted output for the completion
+    // receipt. Forward refusals before its sandbox and log are removed.
+    if (outputLog && !outcome.cancelled && (outcome.code !== 0 || outcome.leaked)) {
+      try {
+        const output = readFileSync(outputLog, "utf8").trimEnd();
+        if (output) console.error(output);
+      } catch {
+        // A missing log cannot change the admitted check's verdict.
+      }
+    }
     if (outcome.leaked) throw new ContainmentFailed("admitted checks", outcome.leaked, outcome.cancelled);
     if (outcome.cancelled) return;
     if (outcome.stopped) throw new NoVerdict({ name: "push checks", command }, deadline ?? { startedAt: Date.now() - (outcome.ranMs ?? 0), at: Date.now() }, outcome);
