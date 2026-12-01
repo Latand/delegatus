@@ -35,13 +35,13 @@ let root: Root | null = null;
 const originalFetch = globalThis.fetch;
 const calls: Array<{ url: string; method: string; body: unknown }> = [];
 let startAnswer: () => Response = () => Response.json({ project: "legatus:install-1" });
-let screenRead: LegatusScreenRead = { project: null, seat: null, pending: false, orchestrators: [] };
+let screenRead: LegatusScreenRead = { project: null, seat: null, pending: false, workers: null, orchestrators: [] };
 
 beforeEach(() => {
   calls.length = 0;
   resetDecisionSurfacesForTests();
   startAnswer = () => Response.json({ project: "legatus:install-1" });
-  screenRead = { project: null, seat: null, pending: false, orchestrators: [] };
+  screenRead = { project: null, seat: null, pending: false, workers: null, orchestrators: [] };
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method ?? "GET").toUpperCase();
@@ -168,7 +168,7 @@ const screenProps = {
 
 test("not started: the screen says so, «Start Legatus» sends one key per press until it is answered, and the forms still wait in the column", async () => {
   startAnswer = () => Response.json({ error: "the host has not answered yet" }, { status: 503 });
-  const host = await render(<LegatusScreen {...screenProps} initial={{ project: null, seat: null, pending: false, orchestrators: [] }} initialSystem={null} />);
+  const host = await render(<LegatusScreen {...screenProps} initial={{ project: null, seat: null, pending: false, workers: null, orchestrators: [] }} initialSystem={null} />);
   expect(host.querySelector("[data-legatus-screen]")!.getAttribute("data-legatus-screen")).toBe("not-started");
   expect(host.querySelector("[data-legatus-not-started]")!.textContent).toContain("Legatus is not running");
   /* The column is there before Legatus runs: «Needs you», «Reports», «Answered for you». */
@@ -202,7 +202,7 @@ test("not started: the screen says so, «Start Legatus» sends one key per press
 });
 
 test("«Answered for you» carries no count and says nobody answered yet; «Needs you» pressed elsewhere brings the column back to it", async () => {
-  const host = await render(<LegatusScreen {...screenProps} waitingCount={3} initial={{ project: null, seat: null, pending: false, orchestrators: [] }} initialSystem={null} />);
+  const host = await render(<LegatusScreen {...screenProps} waitingCount={3} initial={{ project: null, seat: null, pending: false, workers: null, orchestrators: [] }} initialSystem={null} />);
   expect(host.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')!.textContent).toBe("3");
   await click(host.querySelector('[data-decision-tab="answered"]'));
   expect(host.querySelector('[data-decision-tab="answered"] [data-decision-tab-count]')).toBeNull();

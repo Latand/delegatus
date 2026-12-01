@@ -348,7 +348,7 @@ async function openNeedsYou(host: HTMLElement): Promise<void> {
   await until(() => Boolean(host.querySelector("[data-legatus-screen] [data-legatus-column='']") && host.querySelector("[data-decision-list]")));
 }
 /** The Legatus column's tab count, 0 when the tab shows none. */
-const tabCount = (root: ParentNode) => Number(root.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')?.textContent ?? "0");
+const tabCount = (root: Pick<ParentNode, "querySelector">) => Number(root.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')?.textContent ?? "0");
 /** The rail's Legatus row count. */
 const railLegatus = (host: HTMLElement) => Number(host.querySelector("[data-rail-legatus] [data-rail-needs]")?.textContent ?? "0");
 const waitRow = (root: ParentNode, kind: string) => root.querySelector(`[data-legatus-wait="${kind}"]`) as HTMLElement | null;
