@@ -61,7 +61,11 @@ here is the smallest mechanism that carries those.
 
 Status: design, 2026-12-01. Read-only stage; this file is the only output.
 Every `file:line` was read at `2afe4df23` (`main`, the pipeline's base), and
-rechecked at the same commit between 12:40 and 12:50 UTC.
+rechecked at the same commit between 12:40 and 12:50 UTC. The revision after
+review (pinned conflicts, the `base` move, key mapping back on export, the
+un-join, the forced review after Undo, the split of the merge slice) added
+citations of `roleProblems.ts:14-31`, `roleTypes.ts:177-200` and
+`src/lib/projects/aliases.ts`, read at the same commit.
 
 Live state of this machine was read through a read-only SQLite connection
 between 12:16 and 12:20 UTC on 2026-12-01. The queries returned counts only;
@@ -383,13 +387,16 @@ another person goes through the cleaner (§8), which drops both.
   has the same key. 364 of this machine's 596 active rules are bound to such
   keys.
 - On apply, each incoming key is resolved through this machine's aliases
-  (`canonicalProject`), so a machine still holding an older key for the same
-  repository files the rule under its current key.
+  (`canonicalProject`, `src/lib/projects/aliases.ts`), so a machine still
+  holding an older key for the same repository files the rule under its
+  current key. Export writes it back under the tree's key (§5.2.1).
 - A folder key is a hash of the path. When the other machine has no folder
   at that path, the merge lists the key under "Waiting for a folder" with the
   transfer's mapping control (`install-memory-transfer.md` §2.3,
   `projectKeys.ts`). Until mapped, those rules stay in the profile untouched
-  and are not applied here. A mapping is stored on this machine's binding.
+  and are not applied here. A mapping is stored on this machine's binding,
+  and export maps the local folder key back to the profile's key (§5.2.1),
+  so the tree path never changes because of a mapping.
 
 ### 4.6 Where the repository lives and who writes it
 
@@ -418,7 +425,7 @@ interface ProfileBinding {
   profileId: string;
   name: string;
   storage: { kind: "local" } | { kind: "remote"; url: string; visibility: "private-verified" | "owner-confirmed" };
-  base: string | null;            // last commit this machine agreed with
+  base: string | null;            // last commit this store agrees with: the fetched head after apply, the pushed commit after push
   excluded: string[];             // rule ids never shared from or to this machine
   heldBack: string[];             // hinted rules the owner has not ticked
   folderMap: Record<string, string>;
@@ -449,16 +456,27 @@ v1 binds one profile per install.
 
 Inputs, all keyed by rule id:
 
-- **Base**: the tree at `base`, the last commit this machine agreed with;
+- **Base**: the tree at `base`, the last commit this store agrees with
+  (§5.4);
 - **Here**: this machine's projection, the active rules of the exportable
-  scopes;
+  scopes, each written under the project key the tree already uses for it
+  (§5.2.1);
 - **Remote**: the tree at the fetched remote head (for a local-only profile,
   Remote = Base).
 
-Ids on this machine's exclusion or held-back lists are left out of all three:
-the tree keeps the remote's copy and the store keeps its own, so marking a
-rule never deletes it elsewhere. Ids under a folder key that is not mapped
-here are carried from Remote unchanged.
+**Pinned ids.** Three kinds of id are pinned on this machine: ids on the
+exclusion list, ids on the held-back list, and ids with an **open conflict**
+(§5.5). For a pinned id the planner takes Here to be Remote's copy (absent
+when Remote lacks it), so the row always ends as "keep the remote's copy in
+the tree, change nothing in this store". The tree keeps the remote's copy and
+the store keeps its own, so marking a rule never deletes it elsewhere, and a
+waiting conflict never resolves itself on a later sync. Ids under a folder key
+that is not mapped here are carried from Remote unchanged.
+
+An open conflict stays pinned until the owner resolves it; only that choice
+removes it from the conflict list (§5.5). While it waits, a later sync only
+refreshes the two sides it shows: a new remote text, or a remote deletion,
+replaces the remote side, and a new local text replaces the local side.
 
 | Base | Here | Remote | Result in the tree | Change to this store |
 | --- | --- | --- | --- | --- |
@@ -481,6 +499,27 @@ here are carried from Remote unchanged.
 path. A difference in `why` alone never raises a conflict: the side that
 changed it wins, and when both changed it the remote's wins, because the rule
 text is unchanged.
+
+#### 5.2.1 Project keys in the projection
+
+The level path names a project key (§4.1), and a machine may file the same
+project under another key: a folder mapped through `folderMap` (§4.5), or an
+older repository key resolved through this machine's aliases on apply. If
+the projection wrote the local key, every sync would show such a rule as a
+level move, and the other machine would either move it back or stop receiving
+its edits. So the projection maps keys back before the merge:
+
+- For an id already in Base, Here keeps Base's project key whenever that key
+  resolves on this machine, through `folderMap` or `canonicalProject`, to the
+  key the rule is stored under here. Only a real level change alters the
+  path.
+- For a rule new to the tree, a local key that is the target of a
+  `folderMap` entry is written as that entry's source key; any other key is
+  written as stored.
+
+Planner case: a rule under a mapped folder key, edited on this machine,
+reaches the tree under the same path with the new text, and three idle syncs
+in a row change nothing on either machine.
 
 ### 5.3 Duplicates and level conflicts
 
@@ -519,10 +558,17 @@ text is unchanged.
   commit and reads the scope again (`CURATE_STALE`,
   `curation/apply.ts:150`), as it already is when a lesson arrives
   mid-pass.
+- The same transaction moves the binding's `base` to the fetched remote head
+  whose changes it applied. From then on the store agrees with that head on
+  every id except this machine's own unpushed changes and pinned ids (§5.2),
+  which is exactly what Base must mean.
 - Then the merged tree is committed with the remote head as its parent and
   pushed. A rejected push (the remote moved) fetches again and re-merges with
-  the same `base`; the store already holds the applied changes, so the second
-  merge sees them as equal. `base` advances only after a successful push.
+  Base = the previously fetched head, now `base`, so a rule the remote added
+  and then deleted between the two fetches is archived here and stays out of
+  the tree, and changes already applied raise no conflict. A successful push
+  moves `base` to the pushed commit. A crash between apply and push leaves
+  `base` at the fetched head, and the next sync starts from there.
 
 ### 5.5 Conflicts after the first merge
 
@@ -530,7 +576,29 @@ Clean changes apply on their own once this machine has reviewed one incoming
 change (`autoApply`). A conflicting rule waits in the conflict list; every
 other change in the same sync still applies. The waiting rule keeps this
 machine's text locally and the remote's text in the tree until the owner
-chooses. The window's profile row shows a dot with the count.
+chooses, and its id is pinned (§5.2) for as long as it waits, so no later
+sync on this machine or any other picks a side. The window's profile row
+shows a dot with the count.
+
+The owner's choice is the only thing that ends the wait, and it is applied
+as a local change in one transaction with the conflict's removal from the
+list:
+
+- «Залишити цей»: the store keeps its text, the pin is lifted, and the next
+  export writes this text over the remote's (Base = remote copy, Here = this
+  text), so the other machines receive it as an ordinary change.
+- «Взяти з {machine}»: the store is rewritten to the remote's text through
+  `versionedRule`, so this machine's text stays a restorable version; the
+  tree already holds it, and no other machine changes.
+- «Залишити обидва»: the local text gets a new id and is exported as a new
+  rule; the remote's id is added here.
+- Removed on one side and changed on the other: «Залишити» keeps the rule on
+  both sides, «Видалити» removes it on both.
+
+Without that pin, the record of the conflict would be lost on the next sync:
+after the push `base` holds the remote's text, so Base = remote, Here = local,
+Remote = remote would read as a local edit and push this machine's text to
+every other machine without a choice.
 
 Both machines run their own curator over the same shared scopes (this
 machine claimed 134 passes in 7 days, §1.6), so two curators rewriting one
@@ -549,11 +617,49 @@ waits for the owner. The first convergence resolves nothing automatically
 | Size | How | Reaches the other machines |
 | --- | --- | --- |
 | One rule | Existing version list and «Повернути» (`revertRule`), restore of an archived rule (`restoreRule`) | Yes, at the next sync, as a local change |
-| One sync | «Undo» on the sync record. It reverses that sync's history entries, skipping any rule a later writer changed, the way `revertCuratorPass` does (`curation/apply.ts:407`), and lists what it skipped | Yes: the undone state is exported as local changes |
-| The profile | «Restore to here» on a commit in the history list. Delegatus makes a new commit whose tree equals the chosen one and shows the merge review before applying it. History is never rewritten and nothing is force-pushed | Yes |
+| One later sync | «Undo» on the sync record. It reverses that sync's history entries, skipping any rule a later writer changed, the way `revertCuratorPass` does (`curation/apply.ts:407`), and lists what it skipped | Yes: the undone state is pushed at once as its own commit, marked as an Undo, and every other machine reviews it (below) |
+| The join | «Скасувати приєднання» on the join's record: the un-join described below | Only the join's own contribution is withdrawn from the tree; the other machines review it |
+| The profile | «Restore to here» on a commit in the history list. Delegatus makes a new commit whose tree equals the chosen one and shows the merge review before applying it. History is never rewritten and nothing is force-pushed | Yes; the commit is marked as a restore, and every other machine reviews it |
 
 Undo and restore reach the other machines because the requirement asks for
 one memory. The confirmation says so in one sentence.
+
+**Undoing the join is an un-join.** Reversing the join's history entries on
+machine B and exporting the result would archive on B every rule that came
+from A, export each as a deletion, and archive A's own pre-merge rules on A.
+So the join's Undo does three things instead:
+
+1. It reverses the join's history entries on B, which restores B's prior
+   store exactly (B's own rules return from `merged` and from rewritten
+   versions, A's rules leave), skipping and listing any rule a later writer
+   changed.
+2. It removes B's binding, so nothing from that reversal is ever exported:
+   B never exports a deletion of a rule it received in the join.
+3. It pushes one commit, marked as an Undo, that withdraws only what the join
+   commit brought: the planner runs with Base = the join commit's tree,
+   Here = its parent's tree (A's tree when B joined) and Remote = the current
+   remote head. An id the join added and nobody changed since leaves the
+   tree; an id the join changed (a conflict B resolved for its own text, a
+   level B chose) returns to its parent's copy; an id changed after the join
+   is kept and listed. This planner run raises no conflict.
+
+On A, if A had not synced the join yet, its next sync changes nothing. If it
+had, the review shows B's rules leaving and A's own texts and levels coming
+back, so after it applies, A's active set equals its pre-join set. A rewrite
+returns through `versionedRule`, so the joined wording stays a version.
+
+**Undo and restore always open a review on the receiving machine.** Undo and
+restore commits carry a trailer with the sync id they reverse. When any
+commit between `base` and the fetched head carries one, that sync becomes a
+review whatever `autoApply` says. The review lists first, with nothing
+preselected, every rule that this machine wrote itself (an `added` entry here
+whose `by` is not `profile`, `roleTypes.ts:177-200`) and that the incoming
+change would archive. Each is a choice between «Вилучити» and «Залишити»;
+keeping one re-exports it as this machine's change. Rewrites are listed with
+the other changes, because each keeps this machine's text as a version. A
+machine's own rules therefore leave its active memory after another machine's
+Undo only by the owner's choice on that machine. In the un-join above, A's
+own rules are only rewritten back, so its review has no such row.
 
 ### 5.7 Replace
 
@@ -573,6 +679,12 @@ machine's exclusion list: it is neither exported from here nor changed here by
 incoming edits. No heuristic classifies rules; the owner decides per rule
 while reviewing, and the cleaner (§8) handles levels for other people.
 
+Marking a rule that is already in the profile keeps it in the tree, so it
+stays active on every machine that already received it. The mark's
+confirmation says so in one sentence and offers «Також прибрати з профілю»,
+which exports the rule's deletion once (the other machines archive it with
+reason `profile`) and then pins it here; this machine keeps it active.
+
 ### 5.9 Export and import as a file
 
 - **Save profile to a file**: a `git bundle` of the profile repository with
@@ -591,7 +703,8 @@ while reviewing, and the cleaner (§8) handles levels for other people.
    opens the review: conflicts first, then rules added from A by level,
    duplicates merged automatically, folder keys waiting for a mapping. The
    owner resolves each conflict, may mark rules "Only on this machine", and
-   applies. One sync record holds the Undo. B commits the union and pushes.
+   applies. One sync record holds the Undo, which is the un-join of §5.6.
+  B commits the union and pushes.
 3. **Machine A: next sync.** A's first incoming change is shown as a review
    too (A has not reviewed one yet), usually with no conflicts because B
    resolved them. A applies; both machines now hold the same active set.
@@ -721,6 +834,11 @@ The answer is untrusted. Each output rule must pass:
   profile's own `language`;
 - no project key pattern (`projectKeys.ts:9`) and no home path
   (`roleProblems.ts:21`);
+- `assertGenericRule(text, level)` with the rule's target level, `machine`
+  or `role` (`roleProblems.ts:14-31`): it refuses a concrete file, a home
+  path or a defect statement, and a machine rule that speaks of "this
+  project", so a rule the model moved to the machine level is judged at that
+  level;
 - the publication gate, run on the written files in scratch with
   `--require-known-values --paths`, whose known values are this machine's
   fingerprints plus every stored rule text and `why` line except the candidate
@@ -751,7 +869,10 @@ since you reviewed it; clean again".
 - **Public repository**: a URL different from the private profile's remote
   (the route compares canonical remotes and refuses the same one). For a
   GitHub target, the forge must report it public, so nobody mistakes a
-  private target for a publication. The commit uses the controller identity.
+  private target for a publication. The commit uses the controller identity,
+  a fixed message with no install label, machine name or project name, and
+  author and committer dates in UTC (`+0000`), so the timestamp does not
+  reveal the owner's time zone.
 - **Update**: a later cleaning run is diffed against the last published tree,
   so the owner reviews only changes.
 
@@ -846,6 +967,8 @@ Primary: «Застосувати злиття», enabled when every conflict ha
 | Applying | «Застосовую…» |
 | Applied | «Злито: +{a}, змінено {c}, вибуло {r}» with «Скасувати» |
 | Undo done | «Злиття скасовано» |
+| Join undone | «Приєднання скасовано: правила цієї машини відновлено» |
+| Incoming Undo | «{machine} скасувала зміни: перегляньте» with this machine's own rules first |
 | Undo partial | «Скасовано, крім {n} правил, змінених пізніше» with their list |
 | Stale | «Правила змінилися після перегляду» with «Порівняти знову» |
 | Later sync record | «Вирішено автоматично: {n}» (curator wording replaced, §5.5), each with «Повернути» |
@@ -901,7 +1024,7 @@ and the reason. Below: rules held back by checks, with reasons. Primary:
 | Decision | Verdict | Condition this design adds |
 | --- | --- | --- |
 | 1. Own git repository, private by default, pushed and pulled by Delegatus | Safe | Storage starts on "This machine only"; a remote passes the two-part visibility check before each push (§7.1); hinted rules held back; owner gate on every route; commits under the controller identity |
-| 2. One shared profile; first convergence a reviewed merge with rollback | Safe | Machine rules for one computer need "Only on this machine" (§5.8); each machine reviews its first incoming change; Undo reaches every machine; after the first merge, conflicts made only by a curator resolve to the remote's text with the local wording kept as a version (§5.5) |
+| 2. One shared profile; first convergence a reviewed merge with rollback | Safe | Machine rules for one computer need "Only on this machine" (§5.8); each machine reviews its first incoming change; a waiting conflict is pinned until the owner chooses (§5.2, §5.5); Undo reaches every machine, and every receiving machine reviews it; Undo of the join is an un-join that withdraws only the join's contribution (§5.6); after the first merge, conflicts made only by a curator resolve to the remote's text with the local wording kept as a version (§5.5) |
 | 3. v1 private; catalog later | Safe | The public format is fixed now as a subset (§9) |
 | 4. Cleaner with diff and explicit yes | Safe | Model output is rechecked by validators and the gate; approval binds to the tree hash; only the owner in a Delegatus page can approve |
 | Requirement: switch privacy back and forth | **Unsafe if read as flipping the private repository's visibility** | Implemented as publish and stop publishing a separate public repository (§7.2) |
@@ -962,29 +1085,64 @@ triggers, failure states.
   re-merges and lands; no commit is lost.
 - A sync that hangs is stopped at its deadline and recorded.
 
-**S3. Merge, apply, undo and join.** The three-way planner, duplicates,
-level conflicts, folder mapping, apply in one transaction with `by:
-"profile"`, sync records, Undo, restore to a commit, the join and first
-review, the conflict queue, curator-only conflict resolution, replace, import
-from a file.
+**S3. Planner and apply.** The three-way planner with pinned ids and key
+mapping, duplicates, level conflicts, apply in one transaction with `by:
+"profile"` and the `base` move, sync records, the conflict queue and the
+owner's resolution, curator-only conflict resolution.
 
-- Each row of the §5.2 table is a test of the planner.
-- Two isolated installs with different stores converge (A creates, B joins,
-  A syncs) to identical active sets; the same lesson learned on both sides
-  ends as one rule.
+- Each row of the §5.2 table is a test of the planner, and each pinned kind
+  (excluded, held back, open conflict) is a test that the row keeps the
+  remote's copy and changes nothing in the store.
+- A conflict stays waiting across two later syncs with the remote's text
+  unchanged in the tree; neither machine's store or tree changes in those
+  syncs, and the owner's later choice is the only thing that changes either
+  machine (each of the four choices of §5.5 is a case).
+- After a rejected push, a rule the remote added and then deleted between the
+  two fetches ends archived here and absent from the tree; a crash between
+  apply and push followed by a sync gives the same tree.
+- The §5.2.1 case: a rule under a mapped folder key and a rule under an older
+  repository key keep their tree path across edits here and three idle syncs.
 - After the first merge, a conflict whose local wording came from the
   curator resolves to the remote's text and keeps the local wording as a
   restorable version; the same conflict with an agent's wording waits; in
   the first merge both wait.
-- Undo restores the prior active set exactly; a rule edited after the sync is
-  skipped and listed; the undone state reaches the other install.
 - The known-values file holds every arrived text after apply.
 - A running attempt's frozen block is byte-identical after a sync rewrites a
   rule it holds.
 - The suite also runs under the minimum macOS SQLite preload.
 - Apply time for a store shaped like §1.6 is measured and reported.
 
-**S4. The cleaner and publication.** Level selection, pre-model checks, the
+**S4. Join and review.** The join with an empty base and its first review,
+folder mapping in the review, "Only on this machine" with «Також прибрати з
+профілю», each machine's first incoming review, import from a file.
+
+- Two isolated installs with different stores converge (A creates, B joins,
+  A syncs) to identical active sets; the same lesson learned on both sides
+  ends as one rule.
+- A rule marked "Only on this machine" after it was shared stays active on
+  the other install; with «Також прибрати з профілю» it is archived there and
+  stays active here.
+- A join from a file bundle reaches the same active sets as a join through a
+  remote.
+- Rendered evidence of the review screen (§10.3).
+
+**S5. Rollback.** Undo of a later sync, the un-join, restore to a commit,
+replace, the Undo and restore trailer and the forced review on receiving
+machines.
+
+- Undo of a later sync restores the prior active set here exactly; a rule
+  edited after the sync is skipped and listed; the other install opens a
+  review even with `autoApply` on, and its own rules that the Undo would
+  archive are listed first with nothing preselected.
+- A creates, B joins, A syncs, B undoes the join, A syncs and applies its
+  review (it opens even with A's `autoApply` on, and nothing on A changes
+  before it is applied): A's active set equals its pre-join set, B's equals its pre-join
+  set, and B has no binding. The same with B undoing before A syncs leaves A
+  unchanged.
+- Restore to a commit and replace show the review before any write, and their
+  Undo restores the prior active set.
+
+**S6. The cleaner and publication.** Level selection, pre-model checks, the
 headless model pass, output validators, the gate on written files, the diff,
 hash-bound approval, file and public-repository output, update diffs, stop
 publishing.
@@ -993,6 +1151,10 @@ publishing.
   repository name, another rule's text or a `why` line loses that row, and the
   row is listed with its reason; a control run with the same planted value in
   a second copy is refused by the gate.
+- A rule the model moves to the machine level that still speaks of "this
+  project" is refused with `LESSON_WRONG_LEVEL` and listed.
+- Public commits carry the controller identity, no install label, machine or
+  project name, and `+0000` dates.
 - An approval whose hash differs from the current cleaned tree is refused.
 - A target equal to the private remote is refused; a GitHub target the forge
   reports private is refused.
@@ -1000,12 +1162,12 @@ publishing.
 - Rendered evidence of all four screens in both languages, both themes, at
   desktop and phone widths.
 
-**S5 (later phase). The catalog.** Topic search, list with stars, rule
+**Later phase: the catalog.** Topic search, list with stars, rule
 browser with search, pull as a read-only pack or as a copy, per §9.
 
-v1 is S1-S4: S1-S3 deliver the private profile of decision 3, and S4 lets a
-cleaned copy be handed to someone or published, which the screens list
-includes.
+v1 is S1-S6: S1-S5 deliver the private profile of decision 3 (S3 and S4 the
+merge, S5 its rollback), and S6 lets a cleaned copy be handed to someone or
+published, which the screens list includes.
 
 ## 15. NOT in scope
 
