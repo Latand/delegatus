@@ -179,7 +179,8 @@ test("inside the open guide the notice is the guide's line above its footer with
   /* This machine has no agent program, so the Accounts step's button says what continuing means. */
   expect(footer.querySelector("[data-onboarding-primary]")!.textContent).toBe(translate("en", "onboarding.continueNoAgent"));
   await act(async () => { footer.querySelector<HTMLElement>("[data-onboarding-primary]")!.click(); });
-  expect(document.querySelector("[data-onboarding-dialog]")!.getAttribute("data-onboarding-current")).toBe("project");
+  /* The step after Accounts is Roles (stored id `agents`). */
+  expect(document.querySelector("[data-onboarding-dialog]")!.getAttribute("data-onboarding-current")).toBe("agents");
   expect(guideNotice()).not.toBeNull();
   await closeGuide();
   expect(document.querySelector("[data-onboarding-dialog]")).toBeNull();
