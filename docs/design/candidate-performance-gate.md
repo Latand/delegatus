@@ -249,8 +249,13 @@ evidence for a commit is evidence for that commit's scenario.
 `src/runtime-host/candidateArtifactEvidence.ts` reads GitHub without a token.
 Each read has a 15 s timeout shared across up to three 301, 307 or 308
 redirects within `https://api.github.com`.
-The repository comes from the checkout's remote through
-`githubRepositoryOfRemote`.
+The runtime-host service configuration supplies the repository. Its build
+adapter reads `LLV_VIEWER_CANONICAL_REMOTE`; self-update resolves `deps.remote`
+from `LLV_SELF_UPDATE_REMOTE`, then `LLV_VIEWER_CANONICAL_REMOTE`, then its
+built-in canonical remote. The runtime-host reads these values when its
+container starts, so an installed service needs a new runtime-host generation
+after its remote configuration changes. The checkout's Git origin has no
+effect on this lookup.
 
 Evidence is **expected** for a revision when the remote is a GitHub repository
 and the revision's tree contains `.github/workflows/candidate-performance.yml`.
