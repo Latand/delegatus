@@ -454,7 +454,8 @@ async function parkAtRestoreDeliveryDeadline(r: Awaited<ReturnType<typeof restor
   return parked;
 }
 
-test.each(["original", "replacement", "paused replacement", "unknown host identity", "unknown host identity on dead row"] as const)
+test.each(["original", "replacement", "paused replacement", "pre-upgrade resume", "unknown host identity",
+  "unknown host identity on dead row", "cleared live host", "cleared unverifiable host"] as const)
 ("the resumed conversation reports its saved output after retry and decision refuse (%s)", async scenario => {
   const output = "design.md";
   const fixture = await realWorktreeLane("restore-design-output", [
@@ -463,7 +464,7 @@ test.each(["original", "replacement", "paused replacement", "unknown host identi
   ]);
   let host: Awaited<ReturnType<typeof attachIdleStageHost>> | undefined;
   try {
-    const replacement = scenario === "replacement" || scenario === "paused replacement";
+    const replacement = scenario === "replacement" || scenario === "paused replacement" || scenario === "pre-upgrade resume";
     if (replacement) {
       const lane = loadPipelines()[0]!;
       const first = lane.runs[0]!.attempts[0]!;
@@ -500,13 +501,36 @@ test.each(["original", "replacement", "paused replacement", "unknown host identi
       const resumed = await patchPipeline(lane.id, { action: "resume" }, r.ports);
       expect(resumed.pipeline).toMatchObject({ state: "needs_decision", stateDetail: lane.stateDetail });
     }
-    if (scenario === "unknown host identity" || scenario === "unknown host identity on dead row") {
+    if (scenario === "pre-upgrade resume") {
+      // Load the old resume writer's record directly, before any action can repair its detail.
+      lane.pausedAt = r.ports.now();
+      r.advance(1_000);
+      lane.resumedAt = r.ports.now();
+      lane.controlGeneration = "legacy-resume";
+      lane.stateDetail = "resumed by operator";
+      await saveFromPeerProcess(lane);
+      expect(loadPipelines()[0]!.runs[0]!.attempts.at(-1)).toMatchObject({
+        restartRecovery: { replacedAttempt: 1 }, restoreContinuation: { conversationId: host.attempt.conversationId },
+        error: expect.stringContaining("continuation delivery did not complete before its deadline"),
+      });
+      expect(defaultPipelinePorts().conversationHostExited!(host.attempt.conversationId!, host.attempt.launchId)).toBe(false);
+    }
+    if (scenario === "cleared live host" || scenario === "cleared unverifiable host") {
+      host.registry.setStructuredHost(host.key, null, "dead");
+      expect(host.row()).toMatchObject({ structuredHost: null, hostExitProcess: { pid: host.hostPid } });
+      if (scenario === "cleared live host") {
+        expect(await r.ports.conversationHostProcess!(host.attempt.conversationId!, { requireProcessEvidence: true }))
+          .toEqual({ state: "alive", pid: host.hostPid });
+      }
+    }
+    if (scenario === "unknown host identity" || scenario === "unknown host identity on dead row" || scenario === "cleared unverifiable host") {
       if (scenario === "unknown host identity on dead row") {
         host.registry.upsert({ ...host.row(), status: "dead" });
         expect(host.row()).toMatchObject({ status: "dead", structuredHost: { process: { pid: host.hostPid } } });
       }
       r.ports.conversationHostProcess = defaultPipelinePorts({ liveness: { processIdentity: () => null } }).conversationHostProcess;
-      expect(await r.ports.conversationHostProcess!(host.attempt.conversationId!)).toEqual({ state: "unknown", pid: host.hostPid });
+      expect(await r.ports.conversationHostProcess!(host.attempt.conversationId!, { requireProcessEvidence: true }))
+        .toEqual({ state: "unknown", pid: host.hostPid });
     }
     const resume = () => {
       r.setCompleted(true);
@@ -560,21 +584,37 @@ test.each(["original", "replacement", "paused replacement", "unknown host identi
   }
 });
 
-test.each(["gone", "gone on dead row", "unknown at reset"] as const)("restore retry checks host exit at the cursor reset (%s)", async scenario => {
+test.each(["gone", "gone on dead row", "cleared host exits", "unknown at reset", "no PID at reset"] as const)
+("restore retry checks host exit at the cursor reset (%s)", async scenario => {
   const r = await restoredStage();
   try {
     const lane = await parkAtRestoreDeliveryDeadline(r);
     r.setCompleted(true);
+    const request = { action: "retry-stage" as const, expectedStageId: "build", expectedAttempt: 1 };
+    if (scenario === "cleared host exits") {
+      r.f.registry.setStructuredHost(r.f.key, null, "dead");
+      expect(await patchPipeline(lane.id, request, r.ports)).toMatchObject({ status: 409 });
+      expect(loadPipelines()[0]!.cursor).toEqual(lane.cursor);
+    }
     await stopFixtureProcess(r.f.child);
     if (scenario === "gone on dead row") r.f.registry.upsert({ ...r.f.row(), status: "dead" });
-    expect(await r.ports.conversationHostProcess!(r.f.attempt.conversationId!)).toMatchObject({ state: "gone" });
+    expect(await r.ports.conversationHostProcess!(r.f.attempt.conversationId!, { requireProcessEvidence: true }))
+      .toEqual({ state: "gone", pid: r.f.hostPid });
     r.ports.withRetryCut = async (_conversationId, commit) => {
       if (scenario === "unknown at reset") r.ports.conversationHostProcess = async () => ({ state: "unknown", pid: r.f.hostPid });
+      if (scenario === "no PID at reset") {
+        const file = r.f.registry.snapshot();
+        const row = file.entries[`claude:${r.f.key.sessionId}`]!;
+        row.status = "dead";
+        row.structuredHost = null;
+        delete row.hostExitProcess;
+        fs.writeFileSync(r.f.registry.filename, JSON.stringify(file));
+      }
       return commit(null);
     };
-    const retry = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, r.ports);
+    const retry = await patchPipeline(lane.id, request, r.ports);
     const after = loadPipelines()[0]!;
-    if (scenario !== "unknown at reset") {
+    if (scenario !== "unknown at reset" && scenario !== "no PID at reset") {
       expect(retry.error).toBeUndefined();
       expect(after).toMatchObject({ state: "running", cursor: { state: "pending" } });
     } else {

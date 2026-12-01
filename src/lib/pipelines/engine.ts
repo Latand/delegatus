@@ -483,9 +483,11 @@ export interface PipelinePorts {
       exists and its start identity matches the recorded one, whatever the
       row's status says (#2790), `gone` when the row is dead or the pid is
       absent or now somebody else's, `unknown` when nothing recorded or
-      observed can tell. Turn liveness answers a different question: a host
+      observed can tell. With requireProcessEvidence, also inspect the retained
+      exit identity and return unknown when only the row status indicates exit.
+      Turn liveness answers a different question: a host
       whose first message never landed has no turn at all. */
-  conversationHostProcess?(conversationId: string): Promise<{ state: "alive" | "gone" | "unknown"; pid: number | null }>;
+  conversationHostProcess?(conversationId: string, options?: { requireProcessEvidence: true }): Promise<{ state: "alive" | "gone" | "unknown"; pid: number | null }>;
   /** How the conversation's recorded host ended, in one clause, when the host
       recorded it (#2790). Null for a running host and for one that recorded none. */
   conversationHostEnded?(conversationId: string, launchId?: string | null): string | null;
@@ -1995,8 +1997,7 @@ export function defaultPipelinePorts(
     const evidence = receipt?.hostExit ?? readHostExit(pending?.process ?? entry?.hostExitProcess ?? entry?.structuredHost?.exitProcess ?? entry?.structuredHost?.process);
     return { evidence, ended };
   };
-  const exitStatusPending = (conversationId: string): boolean => {
-    const current = snapshot();
+  const exitStatusPending = (conversationId: string, current = snapshot()): boolean => {
     const conversation = current.conversations[conversationId as ViewerConversationId];
     const generation = conversation?.generations.at(-1);
     const entry = conversation && generation ? current.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })] : null;
@@ -2783,7 +2784,7 @@ export function defaultPipelinePorts(
       if (liveness?.state !== "severed" || liveness.since === null) return null;
       return exitStatusPending(conversationId) ? undefined : new Date(liveness.since).toISOString();
     },
-    conversationHostProcess: async (conversationId) => {
+    conversationHostProcess: async (conversationId, options) => {
       if (!conversationId.startsWith("conversation_")) return { state: "unknown", pid: null };
       const current = currentSnapshot();
       const conversation = current.conversations[conversationId as ViewerConversationId];
@@ -2792,15 +2793,17 @@ export function defaultPipelinePorts(
         ? current.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })]
         : null;
       if (!entry) return { state: "unknown", pid: null };
-      const host = readHostProcessEvidence(entry.structuredHost?.process ?? null, dependencies.liveness);
+      const identity = entry.structuredHost?.process ?? (options?.requireProcessEvidence ? entry.hostExitProcess : null);
+      const host = readHostProcessEvidence(identity ?? null, dependencies.liveness);
       const pid = host.expected?.pid ?? null;
+      if (options?.requireProcessEvidence && !host.expected) return { state: "unknown", pid };
       /* The process is asked before the row: a terminal row can stand over a
          live engine process (#2790). */
       if (host.present && host.expected) {
         if (host.observedIdentity === null || host.expected.startIdentity === null) return { state: "unknown", pid };
         if (host.observedIdentity === host.expected.startIdentity) return { state: "alive", pid };
       }
-      if (exitStatusPending(conversationId)) return { state: "unknown", pid };
+      if (exitStatusPending(conversationId, current)) return { state: "unknown", pid };
       if (host.expected || entry.status === "dead" || entry.status === "unhosted") return { state: "gone", pid };
       return { state: "unknown", pid };
     },
@@ -7970,9 +7973,16 @@ function restoreDeliveryTimeoutError(stageId: string, attempt: PipelineStageAtte
   return attempt.error === `${detail}; ${RESTORE_REPORT_HINT}` || attempt.error === `${detail}; ${RESTORE_RETRY_HINT}` ? attempt.error : null;
 }
 
+function isRestoreDeliveryTimeoutPark(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt): boolean {
+  if (pipeline.state !== "needs_decision" || !restoreDeliveryTimeoutError(stageId, attempt)) return false;
+  // Older controllers replaced the lane detail on resume and kept the attempt error.
+  return pipeline.stateDetail === attempt.error
+    || (!!pipeline.resumedAt && pipeline.stateDetail === pauseResumeDetail("resumed", OPERATOR_PAUSE_RESUME_ACTOR));
+}
+
 async function restoreRetryHostRefusal(target: StageCompletionTarget, ports: PipelinePorts): Promise<PipelinePatchResult | null> {
   const { conversationId } = target.attempt;
-  const host = conversationId ? await ports.conversationHostProcess?.(conversationId) : null;
+  const host = conversationId ? await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true }) : null;
   if (host?.state === "gone") return null;
   const detail = host?.state === "alive" ? "the failed attempt still has a live stage host; retry was cancelled"
     : "the stage host's exit is unconfirmed; retry was cancelled";
@@ -18376,8 +18386,7 @@ async function applyPipelinePatch(
       }
       // A replacement can retain restartRecovery from its predecessor. The
       // restore deadline leaves the current conversation responsible for its report.
-      const restoreRetry = pipeline.state === "needs_decision" && pipeline.stateDetail && stage && attempt
-        && pipeline.stateDetail === restoreDeliveryTimeoutError(stage.id, attempt)
+      const restoreRetry = stage && attempt && isRestoreDeliveryTimeoutPark(pipeline, stage.id, attempt)
         ? { pipeline, stageId: stage.id, attempt } : null;
       if (restoreRetry) {
         const refusal = await restoreRetryHostRefusal(restoreRetry, ports);
@@ -19673,9 +19682,9 @@ function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, p
     || pipeline.remoteAction?.state === "pending"
     || pipelineSurvivorRefusal(pipeline) || pipeline.cursor?.stageId !== stageId
     || currentAttempt(pipeline, stageId) !== attempt || !attempt.conversationId || !attempt.agentPath
-    || !attempt.error || pipeline.stateDetail !== attempt.error) return null;
+    || !attempt.error) return null;
   let kind: ReportablePark | null = null;
-  if (wait) {
+  if (wait && pipeline.stateDetail === attempt.error) {
     const step = stepBackgroundWait(wait, wait.tasks.map(task => ({ ...task, startedAt: 0, expiresAt: null })),
       wait.silentSince, wait.until, "");
     if (step.expired && [step.reason, step.reason + BACKGROUND_REPORT_AFTER_PARK].includes(attempt.error)) kind = "background";
@@ -19684,7 +19693,7 @@ function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, p
     && attempt.effectiveRole.engine === "claude"
     && restore.conversationId === attempt.conversationId && restore.transcriptPath === attempt.agentPath
     && unixMs(restore.cutAt) >= unixMs(attemptEvidenceFloor(attempt))) {
-    if (restoreDeliveryTimeoutError(stageId, attempt)) kind = "restore";
+    if (isRestoreDeliveryTimeoutPark(pipeline, stageId, attempt)) kind = "restore";
   }
   if (!kind) return null;
   const generation = ports.conversationGeneration?.(attempt.conversationId);
