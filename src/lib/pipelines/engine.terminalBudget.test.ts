@@ -1,7 +1,7 @@
 import { spyOn } from "bun:test";
 import { pipelineRoleLookup } from "./roles";
 import { expect, test, create, BUDGET_STAGES, movingHeadHarness, driveWithController,
-  loadPipelines, realExec, pipelineCompletedUnreviewed } from "./engine.fixture";
+  loadPipelines, savePipelines, realExec, pipelineCompletedUnreviewed } from "./engine.fixture";
 import { mergeEligible } from "@/lib/forge/autoMerge";
 import { prototypeCriticGate } from "@/lib/prototypeReview/criticGate";
 
@@ -27,6 +27,53 @@ function recordReviewLaunches(h: ReturnType<typeof movingHeadHarness>) {
   };
   return observed;
 }
+
+test.each([
+  { caseId: "00000011", policy: "park", criticPasses: true },
+  { caseId: "00000012", policy: "park", criticPasses: false },
+  { caseId: "00000013", policy: "advance", criticPasses: false },
+  { caseId: "00000014", policy: "stop-after-fix", criticPasses: false },
+  { caseId: "00000015", policy: undefined, criticPasses: false },
+] as const)("prototype fix pointing at publish follows the saved critic policy ($policy, re-review passes=$criticPasses)", async ({ caseId, policy, criticPasses }) => {
+  const h = movingHeadHarness(() => "1".repeat(40));
+  h.ports.roleLookup = pipelineRoleLookup;
+  const builder = { kind: "run", role: { roleId: "builder" }, prompt: "{{task}}" };
+  await createFixedLane(h, [
+    { ...builder, id: "prototype", next: "critic" },
+    { kind: "run", role: { roleId: "visual-critic" }, prompt: "{{prev.output}}", id: "critic", next: "publish",
+      onFail: { to: "protofix", maxRounds: 2, onExhausted: policy } },
+    { ...builder, id: "protofix", next: "publish" },
+    { ...builder, id: "publish", next: null },
+  ], caseId);
+  if (policy === undefined) {
+    // Older lanes predate the default that creation now writes to the critic edge.
+    const lane = loadPipelines()[0]!;
+    delete lane.stages.find(stage => stage.id === "critic")!.onFail!.onExhausted;
+    savePipelines([lane]);
+  }
+  const route: string[] = [];
+  const { pipeline } = await driveWithController(h, (id, n) => {
+    route.push(id);
+    return id === "critic" && (n === 1 || !criticPasses);
+  });
+  const expected = ["prototype", "critic", "protofix"];
+  if (policy === "park") {
+    expected.push("critic");
+    if (!criticPasses) expected.push("protofix", "critic");
+  }
+  const publishes = policy !== "park" || criticPasses;
+  if (publishes) expected.push("publish");
+  expect(route).toEqual(expected);
+  expect(pipeline.state).toBe(publishes ? "completed" : "needs_decision");
+  const gate = prototypeCriticGate(pipeline, "publish");
+  if (publishes) {
+    expect(gate).toMatchObject({ ok: true, pass: { stageId: "critic", outcome: criticPasses ? "passed" : "fixed" } });
+  } else {
+    expect(pipeline.cursor?.stageId).toBe("critic");
+    expect(pipeline.stateDetail).toContain("fail-edge budget exhausted after 2 round(s)");
+    expect(gate.ok).toBe(false);
+  }
+});
 
 test.each([null, "ship"] as const)("an unconfigured visual critic parks at its budget before %s", async next => {
   const h = movingHeadHarness();

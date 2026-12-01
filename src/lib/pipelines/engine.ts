@@ -5165,12 +5165,20 @@ function passSuccessor(
   attempt?: PipelineStageAttempt | null,
 ): { next: string | null; handoff: { source: PipelineStage; attempt: PipelineStageAttempt | null } | null; recheck?: boolean } {
   const activation = attempt?.activatedBy;
-  const source = activation?.edge === "fail" && activation.budgetSpent
+  const failSource = activation?.edge === "fail"
     ? pipeline.stages.find((candidate) => candidate.id === activation.stageId) ?? null
     : null;
-  const sourceAttempt = source && activation
-    ? pipeline.runs.find((run) => run.stageId === source.id)?.attempts[activation.attempt - 1] ?? null
+  const sourceAttempt = failSource && activation
+    ? runFor(pipeline, failSource.id)?.attempts.find(candidate => candidate.n === activation.attempt && !candidate.historical) ?? null
     : null;
+  // A repair that would take the critic's pass edge (or finish) still owes the critic a pass.
+  // Keep intermediate validation stages on their declared path.
+  if (failSource?.onFail?.to === stage.id && failSource.onFail.onExhausted === "park"
+    && (stage.next === failSource.next || stage.next === null)
+    && isVisualCriticStage(failSource, sourceAttempt)) {
+    return { next: failSource.id, handoff: null };
+  }
+  const source = activation?.budgetSpent ? failSource : null;
   const terminalGrant = attempt ? terminalReviewGrantForAttempt(pipeline, stage, attempt) : null;
   if (source?.next === null && source.onFail && failEdgeExhaustion(source.onFail) === "advance"
     && terminalGrant?.stageId === source.id && stage.next !== null && stage.next !== terminalGrant.stageId) {
