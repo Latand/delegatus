@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { SqliteStateCollection } from "@/lib/state/sqliteStateStore";
+import { SqliteStateCollection, type StateBoundedTransaction } from "@/lib/state/sqliteStateStore";
 import { realExec } from "@/lib/workflows/provision";
 import { FlowPipelineController } from "./controller";
 import { settlePipelineControllerJobs, startPipelineControllerJob } from "./controllerJobs";
@@ -113,11 +113,11 @@ test.each([false, true])("a provisioning replay that expires at lease admission 
     const nativePatch = SqliteStateCollection.prototype.boundedPatchAsync;
     let attempts = 0, now = 0, atRetryLease = false, reached = false;
     const clock = spyOn(performance, "now").mockImplementation(() => now);
-    const patch = spyOn(SqliteStateCollection.prototype, "boundedPatchAsync").mockImplementation(function (
-      this: SqliteStateCollection<unknown>, limit, operation, waitMs,
+    const patch = spyOn(SqliteStateCollection.prototype, "boundedPatchAsync").mockImplementation(function <R>(
+      this: SqliteStateCollection<unknown>, limit: number, operation: (tx: StateBoundedTransaction<unknown>) => R, waitMs?: number,
     ) {
       if (limit === 8) atRetryLease = true;
-      return nativePatch.call(this, limit, operation, waitMs);
+      return (nativePatch<R>).call(this, limit, operation, waitMs);
     });
     const exec = spyOn(Database.prototype, "exec").mockImplementation(function (this: Database, sql, ...bindings) {
       if (atRetryLease && !reached && sql === "BEGIN IMMEDIATE") {
@@ -171,11 +171,12 @@ test("a provisioning replay reads a replacement fence committed after rollback b
       wall++;
     };
     const nativePatch = SqliteStateCollection.prototype.boundedPatchAsync;
-    const patch = spyOn(SqliteStateCollection.prototype, "boundedPatchAsync").mockImplementation(async function (
-      this: SqliteStateCollection<unknown>, limit, operation, waitMs,
+    const patch = spyOn(SqliteStateCollection.prototype, "boundedPatchAsync").mockImplementation(async function <R>(
+      this: SqliteStateCollection<unknown>, limit: number, operation: (tx: StateBoundedTransaction<unknown>) => R, waitMs?: number,
     ) {
+      const run = nativePatch<R>;
       if (before && !firstWrite && limit === 4) {
-        return nativePatch.call(this, limit, tx => {
+        return run.call(this, limit, tx => {
           const result = operation({ ...tx, put: row => { firstWrite = row as Pipeline; tx.put(row); } });
           for (let i = 1; i <= 4; i++) tx.get(`replay-budget-row-${i}`);
           return result;
@@ -184,13 +185,13 @@ test("a provisioning replay reads a replacement fence committed after rollback b
       if (firstWrite && limit === 8) {
         reached.resolve();
         await peerCommitted.promise;
-        return nativePatch.call(this, limit, tx => operation({ ...tx, get: key => {
+        return run.call(this, limit, tx => operation({ ...tx, get: key => {
           const row = tx.get(key) as Pipeline | null;
           if (key === lane.id) replayToken = row?.provisioningJob?.token;
           return row;
         } }), waitMs);
       }
-      return nativePatch.call(this, limit, operation, waitMs);
+      return run.call(this, limit, operation, waitMs);
     });
     // Exclude the fixture barrier and process startup from the admission clock.
     const nativeNow = performance.now.bind(performance);

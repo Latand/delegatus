@@ -24,7 +24,7 @@ test("a row budget refusal rolls back without marking the disk full", () => {
   setStateFreeBytesProbeForTests(() => 1024 ** 3);
   try {
     initializeStateCollections(filename, [{ ...options, migrationId: "row-budget-health", loadRecords: () => [] }]);
-    const collection = store = new SqliteStateCollection(filename, options);
+    const collection = store = new SqliteStateCollection<Row>(filename, options);
     const revision = collection.revision();
     const row = { key: "uncommitted", value: 1 };
     assert.throws(() => collection.boundedPatch(1, tx => {
