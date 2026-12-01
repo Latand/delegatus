@@ -316,20 +316,15 @@ in-container rehearsal under `bun-container` remains in `verify-candidate`
 before promotion. Docker images still build and publish on main and v* tags;
 PRs build only when image install, build or runtime inputs change.
 
-`verify-candidate` also runs the candidate performance gate
-(`src/runtime-host/candidatePerformanceRun.ts`, bounds and reasons in
-`docs/design/candidate-performance-gate.md`) in another throwaway container,
-from the `candidate-gate` image (the candidate plus Chromium, never served):
-a synthetic registry of 53,299 rows of retained history, two Viewer
-releases as their own processes, live workers handed from one to the other
-through the real demotion and startup adoption, two concurrent writers, eight
-board scopes, and then eight Chromium views of the candidate's own production
-build while two writers run. Duration thresholds are diagnostic warnings.
-A missing measurement, a
-missing report or a successor that fails refuses the candidate and the serving
-release keeps serving. Run it locally with `bun scripts/verify-viewer-runtime.ts
---performance` after `bun run build`, with `CHROME_BIN` set; an empty registry
-proves nothing about a release that has to read history.
+The candidate performance workflow measures each release artifact in the
+`candidate-gate` image. The scenario uses 53,299 synthetic registry rows,
+two Viewer processes, live-worker adoption, concurrent writers, eight board
+scopes and eight Chromium views. Managed installs verify evidence for the
+candidate's commit and tree before building. They rehearse storage and a board
+read over a copy of local history and verify readiness, rollback availability
+and live-work handoff. Older revisions and other remotes keep the local
+synthetic gate. The conditions, refusal controls and transition procedure are
+in `docs/design/candidate-performance-gate.md`.
 
 Three consequences worth keeping:
 

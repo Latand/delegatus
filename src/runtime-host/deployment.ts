@@ -16,7 +16,7 @@ import type {
   ViewerReleaseIdentity,
   ViewerRuntimeHostHandoffEvidence,
 } from "@/lib/runtime/contracts";
-import { RuntimeIdempotencyConflictError } from "@/lib/runtime/contracts";
+import { CandidateBuildRefusal, RuntimeIdempotencyConflictError } from "@/lib/runtime/contracts";
 
 import { RuntimeJournal } from "./journal";
 
@@ -381,6 +381,7 @@ export class ViewerDeploymentCoordinator {
               phase: "failed",
               terminal: true,
               error: evidence.detail ?? "candidate health gate failed",
+              ...(evidence.retry ? { retryReason: evidence.retry.reason, retryAfter: evidence.retry.after } : {}),
             });
             continue;
           }
@@ -547,7 +548,11 @@ export class ViewerDeploymentCoordinator {
           return;
         }
       }
-      this.journal.updateViewerDeployment(latest.deploymentId, { phase: "failed", terminal: true, error: message });
+      const retry = error instanceof CandidateBuildRefusal ? error.retry : undefined;
+      this.journal.updateViewerDeployment(latest.deploymentId, {
+        phase: "failed", terminal: true, error: message,
+        ...(retry ? { retryReason: retry.reason, retryAfter: retry.after } : {}),
+      });
     }
   }
 }

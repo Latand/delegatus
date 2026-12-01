@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { Flow } from "@/lib/flows/types";
 import type { CandidatePerformanceEvidence } from "@/runtime-host/candidatePerformance";
+import type { CandidateLocalCheck, CandidateRehearsalOutcome } from "@/runtime-host/candidateStateRehearsal";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { Workflow } from "@/lib/workflows/types";
 import type { RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
@@ -828,6 +829,8 @@ export interface ViewerReleaseIdentity {
   revision: string;
   hotStateBackend?: "sqlite-v1";
   mcpRuntime?: ViewerMcpRuntimeIdentity;
+  /** The candidate was built under the per-artifact evidence protocol. */
+  artifactEvidence?: boolean;
 }
 
 /** What one refused probe read actually answered. `calls` says which read
@@ -1012,8 +1015,31 @@ export interface ViewerHealthEvidence {
   /** The candidate's registry and projection performance against retained
       history, measured before promotion (#2761). */
   performance?: CandidatePerformanceEvidence;
+  artifactPerformance?: { expected: false } | {
+    expected: true; revision: string; tree: string; measuredImage: string; candidateImage: string;
+    scenarioVersion: number; producerRunId: number;
+  };
+  localChecks?: {
+    readiness?: CandidateLocalCheck;
+    storage?: CandidateLocalCheck;
+    board?: CandidateLocalCheck | null;
+    timing?: CandidateLocalCheck | null;
+    rollback?: CandidateLocalCheck;
+    handoff?: CandidateLocalCheck & { completed: number | null; total: number | null };
+    rehearsal?: { attempts: CandidateRehearsalOutcome["attempts"]; copyCpuSeconds: number };
+  };
+  retry?: ViewerDeploymentRetry;
   ok: boolean;
   detail?: string;
+}
+
+export interface ViewerDeploymentRetry {
+  reason: "artifact-evidence" | "candidate-rehearsal";
+  after: string;
+}
+
+export class CandidateBuildRefusal extends Error {
+  constructor(message: string, readonly retry?: ViewerDeploymentRetry) { super(message); }
 }
 
 export interface ViewerDeploymentOwner {
@@ -1043,6 +1069,8 @@ export interface ViewerDeploymentStatus {
   candidateLogError?: string;
   runtimeHostHandoff?: ViewerRuntimeHostHandoffEvidence;
   error: string | null;
+  retryReason?: ViewerDeploymentRetry["reason"];
+  retryAfter?: string;
   owner: ViewerDeploymentOwner;
   createdAt: string;
   updatedAt: string;
