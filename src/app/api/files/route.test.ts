@@ -1074,7 +1074,9 @@ test("production-sized SQLite registry answers cold and warm files probes beside
   /* Reported, never asserted: how fast a shared runner reads 18 000 rows says
      nothing about the route (#1761). */
   console.log(JSON.stringify({ probe: "production-sqlite-files", coldMs: Math.round(coldDuration), warmMs: Math.round(warmDuration) }));
-});
+  /* Seeding 18 000 rows and the writer child pass Bun's 5 s default on a
+     loaded runner, so the time is bounded like the file's other heavy cases. */
+}, 60_000);
 
 test("concurrent cold files reads share one scan and one projection", async () => {
   const registry = agentRegistry();
