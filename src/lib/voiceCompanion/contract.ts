@@ -101,6 +101,7 @@ export type Payload =
   | { type: "context.updated"; project: string | null }
   | { type: "session.ready"; mode: CompanionMode }
   | { type: "session.closed"; reason: "operator" | "tool" | "cap" | "limit" | "transport" | "error" | "content"; incomplete?: boolean; cause?: DropCause; episode?: ConnectionEpisode }
+  | { type: "connection.unsteady"; unsteady: boolean }
   | { type: "input.speech.started"; itemId: Id }
   | { type: "input.speech.stopped"; itemId: Id }
   | { type: "transcript.delta"; speaker: "operator" | "companion"; itemId: Id; responseId?: Id; delta: string }
@@ -154,9 +155,11 @@ export type CompanionEvent = Payload & {
 };
 
 export type CompanionCommand =
-  | ({ type: "episode" } & ConnectionEpisode)
+  | ({ type: "episode"; episodeId?: Id } & ConnectionEpisode)
+  | { type: "poll-recovered"; episodeId: Id; ms: number; failures: number }
+  | { type: "cut"; cutId: Id; cursor: ResumeCursor }
   | { type: "confirmation"; proposalId: Id; decision: "send" | "cancel"; via: "tap" | "speech"; confirmationItemId?: Id }
-  | { type: "interrupt"; responseId: Id }
+  | { type: "interrupt"; responseId: Id; cutId?: Id }
   | { type: "mute"; muted: boolean };
 
 /** A call that dropped and can go on as the same conversation. */

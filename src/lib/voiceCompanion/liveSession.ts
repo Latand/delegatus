@@ -118,6 +118,9 @@ interface ActiveSession {
   timers: ReturnType<typeof setTimeout>[]; closePromise?: Promise<void>; resolveClose?: () => void;
   reason?: Extract<Payload, { type: "session.closed" }>["reason"]; ended: boolean; endRequested: boolean;
   cause?: DropCause; episode?: ConnectionEpisode;
+  /** Receipts live with the provider connection. A Viewer restart ends the part. */
+  recoveryCommands?: Set<string>;
+  cutHold?: { id: string; at: number };
   providerClosed?: boolean; finalDuration?: boolean; hungUp?: boolean;
   lastSeen: number; polled?: boolean;
   resumed?: boolean;
@@ -1327,7 +1330,8 @@ export class CompanionLiveSessions {
   /** Report parts wait while the operator speaks and while their request is handled; the poll rechecks a lapsed hold. */
   private reportsHeld(active: ActiveSession): boolean {
     return active.ended || !!active.closePromise || !active.connection || (active.resumed === true && !active.polled)
-      || (!!active.resumeHold && this.now() - active.resumeHold.at < INPUT_HOLD_MS) || active.backend.size > 0 || active.runningTurns.size > 0 || active.queue.length > 0
+      || (!!active.resumeHold && this.now() - active.resumeHold.at < INPUT_HOLD_MS)
+      || (!!active.cutHold && this.now() - active.cutHold.at < INPUT_HOLD_MS) || active.backend.size > 0 || active.runningTurns.size > 0 || active.queue.length > 0
       || (!!active.inputPending && this.now() - active.inputPending.at < INPUT_HOLD_MS);
   }
   private append(active: ActiveSession, delegationId: string | null, content: string, resumeOf?: { part: string; item: string }, type = "session.commentary.append", report?: { reportId: string; reportPart: number }, handed?: () => void): boolean {
@@ -1465,13 +1469,52 @@ export class CompanionLiveSessions {
     }
     const active = this.active.get(id);
     if (!active || active.ended || active.closePromise) throw new Error("SESSION_CLOSED");
+    const key = command.type === "cut" || command.type === "interrupt" ? command.cutId
+      : command.type === "episode" || command.type === "poll-recovered" ? command.episodeId : undefined;
+    const receipt = key && `${command.type}:${key}`;
+    if (receipt) {
+      active.recoveryCommands ??= new Set();
+      if (active.recoveryCommands.has(receipt)) return;
+      if (active.recoveryCommands.size >= 16_000) throw new Error("INVALID_REQUEST");
+    }
     if (command.type === "episode") {
       this.admission.record(id, { id: `connection-${randomUUID()}`, kind: "connection", atMs: Math.max(0, this.now() - active.createdAt), data: { ms: command.ms, speaking: command.speaking } });
-      return;
+    } else if (command.type === "poll-recovered") {
+      this.admission.record(id, { id: `connection-${randomUUID()}`, kind: "connection", atMs: Math.max(0, this.now() - active.createdAt),
+        data: { leg: "viewer", ms: command.ms, failures: command.failures } });
+    } else if (command.type === "cut") {
+      this.queueCut(active, command.cursor);
+      if (active.cutHold?.id === command.cutId) active.cutHold = undefined;
+    } else if (command.type === "mute") {
+      active.connection?.send({ type: command.muted ? "session.input_audio.mute" : "session.input_audio.unmute", event_id: randomUUID() });
+    } else if (command.type === "interrupt") {
+      active.connection?.send({ type: "session.instructions.append", event_id: randomUUID(), delegation_id: null,
+        content: "Yield to the operator now. Stop your current speech and listen. Leave already confirmed work unchanged." });
+      if (command.cutId) active.cutHold = { id: command.cutId, at: this.now() };
     }
-    if (command.type === "mute") active.connection?.send({ type: command.muted ? "session.input_audio.mute" : "session.input_audio.unmute", event_id: randomUUID() });
-    if (command.type === "interrupt") active.connection?.send({ type: "session.instructions.append", event_id: randomUUID(), delegation_id: null,
-      content: "Yield to the operator now. Stop your current speech and listen. Leave already confirmed work unchanged." });
+    if (receipt) active.recoveryCommands!.add(receipt);
+  }
+  private queueCut(active: ActiveSession, cursor: ResumeCursor): void {
+    const session = this.admission.session(active.id);
+    const { entries } = this.admission.transcriptRecord(active.id);
+    const { point } = resolveResume([{ id: active.id, createdAt: session.createdAt, entries }], active.id, cursor, active.codex ? "codex" : "api");
+    if (!point) return;
+    const { part, item } = point.resumeOf;
+    const row = entries.find(entry => entry.id === item);
+    // Keep the growing line that the owed speech refers to if the Viewer stops before its next fragment.
+    if (row && (row.kind === "reply" || row.kind === "utterance") && row.data.final !== true) this.admission.record(active.id, row);
+    const reportId = `resume-${part}-${item}`;
+    this.storage.change(document => {
+      const current = document.sessions[active.id];
+      if (current.reportSpeech?.some(row => row.reportId === reportId)) return;
+      current.reportSpeech = [{ reportId, kind: "resume", resumeOf: point.resumeOf, resumePoint: point,
+        project: current.project, status: "resume", text: resumeSpeech(point, current.locale), handed: 0 },
+      ...(current.reportSpeech ?? []).filter(row => row.kind !== "resume")];
+    });
+    if (point.kind === "operator" && point.cut && active.inputPending) {
+      const endMs = row?.data.endMs;
+      if (typeof endMs === "number" && active.inputPending.endMs <= endMs) this.inputHandled(active);
+    }
   }
   async events(id: string, after: number): Promise<CompanionEvent[]> {
     if (this.admission.session(id).resumedBy) return this.admission.events(id, after);

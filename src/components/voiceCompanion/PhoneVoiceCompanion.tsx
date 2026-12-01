@@ -502,7 +502,7 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
     setPhoneVoiceSide(nearSide);
   };
 
-  const phaseLabel = state.phase === "reconnecting" ? companionErrorMessage("RECONNECT_PHASE", speechLocale) : starting && !connected ? t("voiceCompanion.phase.connecting") : t(`voiceCompanion.phase.${state.phase}`);
+  const phaseLabel = state.phase === "reconnecting" || state.connectionUnsteady ? companionErrorMessage("RECONNECT_PHASE", speechLocale) : starting && !connected ? t("voiceCompanion.phase.connecting") : t(`voiceCompanion.phase.${state.phase}`);
   const seconds = callStart === null ? 0 : Math.max(0, Math.floor((now - callStart) / 1000));
   const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const lowHalf = rest.y + HEAD / 2 > shell.height / 2;
@@ -511,7 +511,8 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
   const pieces = playingLine ? bubblesOf(playingLine, PHONE_BUBBLE_CHARS) : [];
   const reached = playingLine ? (paced?.key === playingLine.key ? Math.max(1, paced.out) : bubblesOut(playingLine, pieces, state.playedMs)) : 0;
   const speech = speaking && reached > 0 ? pieces[Math.min(reached, pieces.length) - 1] ?? null : null;
-  const noticeCode = notice?.code === "RECONNECTING" || notice?.code === "RECONNECT_GAVE_UP" ? `${notice.code}_PHONE` : notice?.code;
+  const activeNotice = state.connectionUnsteady ? "CONNECTION_UNSTEADY" : notice?.code;
+  const noticeCode = activeNotice === "RECONNECTING" || activeNotice === "RECONNECT_GAVE_UP" ? `${activeNotice}_PHONE` : activeNotice;
   const said = noticeCode ? companionErrorMessage(noticeCode, speechLocale, { resetsAt: notice?.resetsAt }) : speech;
   /* Over a sheet as tall as the screen the head says nothing: the call goes on and is heard. */
   const showWords = said !== null && !drag && !menu && shell.footer === null;
@@ -519,7 +520,7 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
   const lane = { left: side === "right" ? EDGE + shell.insetLeft : rest.x + HEAD + EDGE, top: rest.y + HEAD / 2 - BAND / 2, width: laneWidth, height: BAND, side: side === "right" ? "left" : "right" };
   const plate = showWords ? <ClearedPage pane={shell.pane} held={[{ ...rest, width: HEAD, height: HEAD }]} /> : null;
   const pop = { left: side === "right" ? rest.x + HEAD - POPOVER_WIDTH : rest.x, top: lowHalf ? rest.y - EDGE : rest.y + HEAD + EDGE, transform: lowHalf ? "translateY(-100%)" : undefined };
-  const settingsFailure = notice !== null && SETTINGS_FAILURES.has(notice.code) && onOpenSettings;
+  const settingsFailure = activeNotice && SETTINGS_FAILURES.has(activeNotice) && onOpenSettings;
   /* A live or starting call holds the microphone, so its sign stays above every layer a phone surface paints (the image
      preview, search, full-screen dialogs) and below only the toasts; with no call the head keeps the dock's place. */
   const sheetState = shell.footer !== null ? "full" : sheetOpen ? "open" : undefined;
@@ -569,8 +570,8 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
         {sheetOpen ? null : plate}
         {showWords ? (
           <div className="vc-lane pvc-lane" data-phone-voice-words data-side={lane.side} aria-live="polite" style={{ left: lane.left, top: lane.top, width: lane.width, height: lane.height }}>
-            <p className="vc-bubble" data-speaker="companion" data-newest data-tone={notice ? "notice" : undefined} data-code={notice?.code} data-phone-voice-bubble role={notice ? "alert" : undefined}>
-              <span className="vc-text">{notice ? said : tied(said)}</span>
+            <p className="vc-bubble" data-speaker="companion" data-newest data-tone={activeNotice ? "notice" : undefined} data-code={activeNotice} data-phone-voice-bubble role={activeNotice ? "alert" : undefined}>
+              <span className="vc-text">{activeNotice ? said : tied(said)}</span>
             </p>
           </div>
         ) : null}

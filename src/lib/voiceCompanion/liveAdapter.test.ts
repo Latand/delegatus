@@ -83,24 +83,6 @@ test("media starts on request, mouth follows played output, microphone echo pres
   unsubscribe();
 });
 
-test("a three-second ICE episode mid-reply posts one connection row and keeps the call up", async () => {
-  const f = fixture();
-  await f.adapter.start({ project: "fixture", locale: "en" });
-  f.callbacks.playback({ speaking: true, rms: 0.6, playedMs: 800 });
-  f.callbacks.connection("disconnected");
-  f.callbacks.connection("disconnected");
-  f.advance(3000);
-  f.callbacks.connection("connected");
-  f.callbacks.connection("connected");
-  await f.adapter.refresh();
-  expect(f.requests.filter(row => row.action === "command")).toEqual([
-    { action: "command", sessionId: "fixture-session", command: { type: "episode", ms: 3000, speaking: "voice" } },
-  ]);
-  expect(f.requests.filter(row => row.action === "start")).toHaveLength(1);
-  expect(f.requests.filter(row => row.action === "close")).toHaveLength(0);
-  await f.adapter.dispose();
-});
-
 test("a server-admitted Live proposal is displayed with missing input and remains pending during partial duplex speech", async () => {
   const f = fixture();
   let state = INITIAL_COMPANION_STATE;
@@ -158,7 +140,7 @@ test("a confirmed delivery receives its correlated card after hangup without ope
   await f.adapter.dispose();
 });
 
-test("a Viewer that stops answering mid-call is a drop: the close says so, and only a real session is closed as one", async () => {
+test("operator hang-up and audio refusal keep their close semantics during poll failures", async () => {
   const f = fixture({ pollMs: 500 });
   const events: CompanionEvent[] = [];
   f.adapter.subscribe(event => events.push(event));
@@ -166,8 +148,8 @@ test("a Viewer that stops answering mid-call is a drop: the close says so, and o
   f.failPolls();
   f.advance(600);
   await f.adapter.close();
-  expect(events.filter(event => event.type === "error").map(event => (event as { code: string }).code)).toContain("CONNECTION_LOST");
-  expect(f.requests.filter(row => row.action === "close")).toEqual([{ action: "close", sessionId: "fixture-session", reason: "transport", cause: "viewer-unreachable" }]);
+  expect(events.some(event => event.type === "error" && event.code === "CONNECTION_LOST")).toBe(false);
+  expect(f.requests.filter(row => row.action === "close")).toEqual([{ action: "close", sessionId: "fixture-session" }]);
   /* An operator's own hang-up of the next call carries no reason. */
   f.healPolls();
   await f.adapter.start({ project: "fixture", locale: "en" });
@@ -820,16 +802,17 @@ for (const lost of [false, true]) test(`returning to the acknowledged project ke
 
 
 /** Loss occurs after the real service minted. Other requests, especially close, still reach it. */
-async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: number; failFirstPoll?: boolean; audioRefused?: boolean; answerError?: string; holdAnswer?: boolean; holdOffer?: boolean; closeAfterLost?: boolean; loseClose?: boolean; refusal?: string; contentClose?: boolean } = {}) {
+async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: number; failFirstPoll?: boolean; audioRefused?: boolean; answerError?: string; holdAnswer?: boolean; holdOffer?: boolean; closeAfterLost?: boolean; loseClose?: boolean; refusal?: string; contentClose?: boolean; backend?: "api" | "codex"; pollMs?: number; operatorSpeaking?: boolean } = {}) {
   const { createCompanionStore } = await import("@/hooks/useVoiceCompanion");
   const { CompanionStorage } = await import("./storage");
   const { CompanionAdmission } = await import("./admission");
   const { CompanionLiveSessions } = await import("./liveSession");
   let now = Date.UTC(2026, 10, 4, 12);
   process.env.LLV_STATE_DIR = path.join(root, `reconnect-${++reconnectFixture}`);
-  const storage = new CompanionStorage(() => now); storage.updateSettings({ enabled: true });
+  const storage = new CompanionStorage(() => now); storage.updateSettings({ enabled: true, backend: options.backend ?? "api" });
   const admission = new CompanionAdmission(storage, { recipient: () => null, reports: () => [], send: async () => { throw new Error("unexpected send"); } }, () => now);
   const provider = new FakeLiveProvider();
+  if (options.backend === "codex") Object.defineProperty(provider, "backend", { value: "codex" });
   const liveAtMint: number[] = [];
   const create = provider.create.bind(provider);
   provider.create = async (...args: Parameters<typeof create>) => { liveAtMint.push(provider.attached); return create(...args); };
@@ -838,6 +821,10 @@ async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: nu
     provider, { now: () => now, key: () => "synthetic-credential", timers: false, closeTimeoutMs: 20 });
   let callbacks!: MediaCallbacks;
   let opens = 0, peers = 0, muted = false, failures = options.lostAnswers ?? 0, preMintFailures = options.failBeforeMint ?? 0, failPoll = false;
+  let pollOutage = false, closeOnCut = false, outputReleases = 0;
+  let holdPoll = false;
+  const pollTimes: number[] = [];
+  const dropAnswers = new Set<string>();
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const requests: Record<string, unknown>[] = [];
@@ -847,11 +834,14 @@ async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: nu
     answer: async () => {
       callbacks.connection("connected");
       if (peers > 1 && (options.audioRefused || options.answerError)) { const code = options.audioRefused ? "AUDIO_REFUSED" : options.answerError; options.audioRefused = false; options.answerError = undefined; throw new Error(code); }
-    }, mute: value => { muted = value; }, interrupt() {}, close: async () => {} };
-  const adapter = new OfficialVoiceCompanionAdapter({ now: () => now, pollMs: 100_000, media: cb => { callbacks = cb; return media; }, cues,
+    }, mute: value => { muted = value; }, interrupt() {}, releaseInterrupt() { outputReleases++; }, close: async () => {} };
+  const adapter = new OfficialVoiceCompanionAdapter({ now: () => now, pollMs: options.pollMs ?? 100_000, media: cb => { callbacks = cb; return media; }, cues,
     fetch: (async (url, init) => {
       if (String(url).includes("/resume")) return Response.json({ resumable: service.resumable({ operator: true }) });
       if (!init?.body) {
+        pollTimes.push(now);
+        if (holdPoll) { holdPoll = false; await held; }
+        if (pollOutage) throw new TypeError("poll unavailable");
         if (failPoll) { failPoll = false; throw new TypeError("lost poll"); }
         const query = new URL(String(url), "http://127.0.0.1").searchParams;
         return Response.json({ events: await service.events(query.get("sessionId")!, Number(query.get("after"))) });
@@ -879,7 +869,11 @@ async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: nu
           if (options.loseClose && body.sessionId && body.reason === "transport") { options.loseClose = false; throw new TypeError("lost close request"); }
           await (body.sessionId ? service.close(body.sessionId, body.reason, body.cause, body.episode) : service.closeRequest(body.requestId));
         }
-        if (body.action === "command") await service.command(body.sessionId, body.command);
+        if (body.action === "command") {
+          if (body.command.type === "cut" && closeOnCut) await service.close(body.sessionId, "transport", "watchdog");
+          await service.command(body.sessionId, body.command);
+          if (dropAnswers.delete(body.command.type)) throw new TypeError("lost command answer");
+        }
         return Response.json({ ok: true });
       } catch (error) { if (error instanceof TypeError) throw error; return Response.json({ code: (error as Error).message }, { status: 409 }); }
     }) as typeof fetch });
@@ -887,18 +881,190 @@ async function reconnecting(options: { lostAnswers?: number; failBeforeMint?: nu
   const disconnect = store.connect();
   await store.start({ project: "fixture", locale: "en" });
   const first = Object.values(storage.read().sessions).at(-1)!;
-  provider.replay(first.providerId!, { type: "session.output_transcript.delta", event_id: "reply", delta: "The build passed.", start_ms: 0, end_ms: 1000 });
+  provider.replay(first.providerId!, options.operatorSpeaking
+    ? { type: "session.input_transcript.delta", event_id: "opener", delta: "Please check the", start_ms: 0, end_ms: 1000 }
+    : { type: "session.output_transcript.delta", event_id: "reply", delta: "The build passed.", start_ms: 0, end_ms: 1000 });
   await service.drain(first.id); await adapter.refresh();
-  callbacks.playback({ speaking: true, rms: 0.5, playedMs: 400 });
+  if (!options.operatorSpeaking) callbacks.playback({ speaking: true, rms: 0.5, playedMs: 400 });
   const flush = async () => { for (let i = 0; i < 200; i++) await Promise.resolve(); };
-  return { adapter, store, service, provider, storage, requests, sounds, liveAtMint, first, release,
+  return { adapter, store, service, provider, storage, requests, sounds, liveAtMint, first, release, pollTimes,
+    get outputReleases() { return outputReleases; },
+    pollsUnavailable(value: boolean) { pollOutage = value; },
+    holdNextPoll() { holdPoll = true; },
+    loseCommandAnswer(type: string) { dropAnswers.add(type); },
+    closeBeforeCut() { closeOnCut = true; },
     get callbacks() { return callbacks; }, get opens() { return opens; }, get muted() { return muted; },
-    async drop(poll = false, cause: "ice-failed" | "channel-closed" = "ice-failed") { if (poll) { failPoll = true; jest.advanceTimersByTime(100_000); } else callbacks.lost("PROVIDER_ERROR", cause); await flush(); },
+    async drop(cause: "ice-failed" | "channel-closed" = "ice-failed") { callbacks.lost("PROVIDER_ERROR", cause); await flush(); },
     async tick(ms: number) { now += ms; jest.advanceTimersByTime(ms); await flush(); },
     async dispose() { release(); await store.stop(); disconnect(); await flush(); },
   };
 }
 let reconnectFixture = 0;
+
+const recoveryCommands = (f: Awaited<ReturnType<typeof reconnecting>>, type: string) =>
+  f.requests.filter(row => row.action === "command" && (row.command as { type: string }).type === type);
+const interrupts = (f: Awaited<ReturnType<typeof reconnecting>>) =>
+  f.provider.commands.filter(row => row.type === "session.instructions.append" && String(row.content).startsWith("Yield to the operator"));
+const resumeLines = (f: Awaited<ReturnType<typeof reconnecting>>) =>
+  f.provider.commands.filter(row => row.type === "session.commentary.append" && /Shall I go on\?|ask whether to go on/.test(String(row.content)));
+
+for (const backend of ["api", "codex"] as const) {
+  for (const failedPolls of [false, true]) test(`slice 4: ${backend} stays in the same part through a 3 s ICE gap with ${failedPolls ? "unanswered" : "answered"} polls`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.pollsUnavailable(failedPolls);
+      f.callbacks.connection("disconnected"); f.callbacks.connection("disconnected");
+      await f.tick(500);
+      expect(interrupts(f)).toHaveLength(failedPolls ? 0 : 1);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+      await f.tick(500);
+      expect(f.store.get().connectionUnsteady).toBe(true);
+      await f.tick(2_000);
+      f.callbacks.connection("connected"); f.callbacks.connection("connected");
+      f.pollsUnavailable(false);
+      await f.adapter.refresh(); await f.tick(0);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+      expect(interrupts(f)).toHaveLength(1);
+      expect(f.outputReleases).toBe(1);
+      expect(recoveryCommands(f, "cut")).toHaveLength(0);
+      expect(resumeLines(f)).toHaveLength(0);
+      f.callbacks.outputUnmuted?.();
+      await f.tick(0); await f.adapter.refresh();
+      expect(recoveryCommands(f, "cut")).toHaveLength(1);
+      expect(recoveryCommands(f, "cut")[0].command).toMatchObject({ cursor: { heard: { itemId: "live-companion-1", playedMs: 400 } } });
+      expect(resumeLines(f)).toHaveLength(1);
+      expect(f.provider.sessions).toHaveLength(1);
+      expect(f.sounds).toEqual(["connect"]);
+      expect(f.service.admission.transcriptRecord(f.first.id).entries.filter(row => row.kind === "connection" && row.data.speaking === "voice"))
+        .toMatchObject([{ data: { ms: 3000, speaking: "voice" } }]);
+      expect(f.storage.read().sessions[f.first.id].backend ?? "api").toBe(backend);
+      expect(f.storage.read().sessions[f.first.id].closed).toBe(false);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} expires ICE grace and automatically mints with the original cut`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.callbacks.connection("disconnected");
+      await f.tick(500); await f.tick(4_499);
+      expect(f.provider.sessions).toHaveLength(1);
+      await f.tick(1);
+      expect(f.store.get().phase).toBe("reconnecting");
+      await f.tick(150); await f.tick(850);
+      expect(f.provider.sessions).toHaveLength(2);
+      expect(f.requests.filter(row => row.action === "start").at(-1)).toMatchObject({
+        resume: f.first.id, cursor: { heard: { itemId: "live-companion-1", playedMs: 400 } }, reconnect: { tier: 2 },
+      });
+      expect(f.service.admission.transcriptRecord(f.first.id).entries.find(row => row.kind === "session_end")?.data)
+        .toMatchObject({ cause: "ice-grace", episode: { ms: 5000, speaking: "voice" } });
+      expect(recoveryCommands(f, "cut")).toHaveLength(0);
+      expect(resumeLines(f)).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} invites the operator to finish their cut turn as soon as playback is ready`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500, operatorSpeaking: true });
+    try {
+      f.callbacks.connection("disconnected", true);
+      await f.tick(500); await f.tick(2_500);
+      f.callbacks.connection("connected"); await f.tick(0);
+      f.callbacks.outputUnmuted?.(); await f.tick(0);
+      await f.adapter.refresh();
+      expect(recoveryCommands(f, "cut")[0].command).toMatchObject({ cursor: { operatorOpen: "live-operator-1" } });
+      expect(f.provider.commands.filter(row => row.type === "session.commentary.append").map(row => row.content))
+        .toEqual([expect.stringContaining("Please check the")]);
+      expect(f.provider.sessions).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} keeps audio live during 20 s of poll failures and retries at the capped backoff`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      const start = f.pollTimes.length;
+      f.pollsUnavailable(true);
+      for (const delay of [500, 500, 1000, 2000, 4000, 2499]) await f.tick(delay);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+      await f.tick(1);
+      expect(f.store.get().connectionUnsteady).toBe(true);
+      for (const delay of [1500, 4000, 4000, 500]) await f.tick(delay);
+      const times = f.pollTimes.slice(start);
+      expect(times.map(at => at - times[0])).toEqual([0, 500, 1500, 3500, 7500, 11500, 15500, 19500]);
+      f.callbacks.playback({ speaking: true, rms: 0.6, playedMs: 500 });
+      expect(f.store.get().mouth).toBe(0.6);
+      expect(f.provider.sessions).toHaveLength(1);
+      expect(f.sounds).toEqual(["connect"]);
+      expect(recoveryCommands(f, "cut")).toHaveLength(0);
+      await f.service.close(f.first.id, "transport", "watchdog");
+      f.pollsUnavailable(false);
+      await f.adapter.refresh();
+      expect(f.store.get().phase).toBe("reconnecting");
+      await f.tick(150);
+      expect(f.provider.sessions).toHaveLength(2);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} detects a 10 s poll deadline and records recovery without a drop`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.holdNextPoll();
+      const start = f.pollTimes.length;
+      await f.tick(500); await f.tick(9_999);
+      expect(f.pollTimes.slice(start)).toHaveLength(1);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+      await f.tick(1);
+      expect(f.store.get().connectionUnsteady).toBe(true);
+      await f.tick(499);
+      expect(f.pollTimes.slice(start)).toHaveLength(1);
+      await f.tick(1);
+      expect(f.pollTimes.slice(start)).toHaveLength(2);
+      expect(f.store.get().connectionUnsteady).toBe(false);
+      f.release(); await f.tick(0);
+      expect(f.service.admission.transcriptRecord(f.first.id).entries.filter(row => row.kind === "connection"))
+        .toMatchObject([{ data: { leg: "viewer", failures: 1, ms: 10_500 } }]);
+      expect(f.provider.sessions).toHaveLength(1);
+      expect(recoveryCommands(f, "cut")).toHaveLength(0);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} reuses interrupt and cut identities after lost answers`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.loseCommandAnswer("interrupt"); f.loseCommandAnswer("cut");
+      f.callbacks.connection("disconnected");
+      await f.tick(500);
+      expect(interrupts(f)).toHaveLength(1);
+      await f.tick(500);
+      f.callbacks.connection("connected");
+      await f.tick(0);
+      f.callbacks.outputUnmuted?.();
+      await f.tick(0); await f.tick(500); await f.tick(500);
+      for (const type of ["interrupt", "cut"]) {
+        const requests = recoveryCommands(f, type);
+        expect(requests).toHaveLength(2);
+        expect(requests[0]).toEqual(requests[1]);
+      }
+      expect(interrupts(f)).toHaveLength(1);
+      expect(resumeLines(f)).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4: ${backend} sends the ICE cut on the next start when the cut command finds a closed part`, async () => {
+    const f = await reconnecting({ backend, pollMs: 500 });
+    try {
+      f.closeBeforeCut();
+      f.callbacks.connection("disconnected");
+      await f.tick(500);
+      f.callbacks.connection("connected"); await f.tick(0);
+      f.callbacks.outputUnmuted?.(); await f.tick(0);
+      expect(f.store.get().phase).toBe("reconnecting");
+      const cut = recoveryCommands(f, "cut")[0].command as { cursor: unknown };
+      await f.tick(150);
+      expect(f.requests.filter(row => row.action === "start").at(-1)).toMatchObject({ resume: f.first.id, cursor: cut.cursor });
+      expect(resumeLines(f)).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+}
 
 test("notice-to-request timing includes the replacement offer's preparation", async () => {
   const f = await reconnecting({ holdOffer: true });
@@ -948,11 +1114,11 @@ test("a lost browser close carries its cause into the resume that closes the ori
   } finally { await f.dispose(); }
 });
 
-for (const poll of [false, true]) test(`${poll ? "failed poll" : "failed peer"} mid-reply resumes within 300ms, keeps mute and one microphone, and sounds one cue each`, async () => {
+test("a failed peer mid-reply resumes within 300ms, keeps mute and one microphone, and sounds one cue each", async () => {
   const f = await reconnecting();
   try {
     await f.store.command({ type: "mute", muted: true });
-    await f.drop(poll);
+    await f.drop();
     expect(f.store.get().phase).toBe("reconnecting");
     expect(f.store.get().reconnected).toBe(false);
     await f.tick(150);
@@ -1098,7 +1264,7 @@ for (const cause of ["ice-failed", "channel-closed"] as const) test(`six automat
   const f = await reconnecting();
   try {
     for (let i = 0; i < 6; i++) { await f.drop(); await f.tick(150); expect(f.store.get().reconnected).toBe(true); }
-    await f.drop(false, cause); await f.tick(60_000);
+    await f.drop(cause); await f.tick(60_000);
     expect(f.provider.sessions).toHaveLength(7); expect(f.store.get().error).toBe("RECONNECT_GAVE_UP");
     expect(f.sounds.slice(-2)).toEqual(["disconnect", "give-up"]);
     const capped = Object.values(f.storage.read().sessions).at(-1)!;

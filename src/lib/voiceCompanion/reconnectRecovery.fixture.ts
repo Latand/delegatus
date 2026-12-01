@@ -38,6 +38,11 @@ if (!process.env.RECOVERY_RESUME) {
     { type: "session.input_transcript.delta", event_id: "operator", delta: "Check the result.", start_ms: 500, end_ms: 900 },
     { type: "session.output_transcript.delta", event_id: "answer", delta: "Checking.", start_ms: 3000, end_ms: 3400 });
   await service.drain(sessionId);
+  if (process.env.RECOVERY_FAULT === "cut") {
+    const item = admission.transcriptRecord(sessionId).entries.findLast(row => row.kind === "reply")!;
+    await service.command(sessionId, { type: "cut", cutId: "ice-cut", cursor: { unplayed: [item.id] } });
+    finish();
+  }
   if (process.env.RECOVERY_FAULT === "confirmation") {
     await admission.delegate(sessionId, "confirm-call", "confirm-turn", "Review the plan", { confirmation: "Send it?" });
     await service.close(sessionId, "transport");

@@ -46,6 +46,19 @@ type StopReason = Extract<Payload, { type: "playback.stopped" }>["reason"];
 const OPERATOR_QUIET_MS = 1_500;
 /** A pause in played audio shorter than the transcript's display pause continues the same line. */
 export const CONTINUE_MS = 1_500;
+const ICE_GRACE_MS = 5_000;
+const POLL_TIMEOUT_MS = 10_000;
+type RecoveryDiagnostic = Extract<CompanionCommand, { type: "episode" | "poll-recovered" }>;
+interface PendingCut {
+  id: string;
+  cursor: ResumeCursor;
+  responseId: string;
+  unbound?: number;
+  interrupted: boolean;
+  released: boolean;
+  ready: boolean;
+  sent: boolean;
+}
 
 /** Typed adapter consumed by useVoiceCompanion. Server events own transcripts,
  * proposals, receipt/reply correlation and usage. Local events own played RMS.
@@ -105,7 +118,16 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   private closing: Promise<void> | null = null;
   private starting: Promise<void> | null = null;
   private poll: Promise<void> | null = null;
-  private pollOwner: string | null = null;
+  private pollAbort: AbortController | null = null;
+  private pollEpoch = -1;
+  private pollOutage: { since: number; failures: number } | null = null;
+  private pollNotice: ReturnType<typeof setTimeout> | null = null;
+  private iceNotice: ReturnType<typeof setTimeout> | null = null;
+  private iceGrace: ReturnType<typeof setTimeout> | null = null;
+  private unsteady = false;
+  private cut: PendingCut | null = null;
+  private diagnostics: RecoveryDiagnostic[] = [];
+  private recoveryWork: Promise<void> | null = null;
   private readonly cues: CompanionCues;
   private readonly callAudio: CallAudio;
   /** The output analyser hears the voice right now. */
@@ -114,7 +136,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   private reported: "operator" | "agent" | null = null;
   /** Set by the connect cue, so a session that never connected has no disconnect to mark, and each end sounds once. */
   private connected = false;
-  private episode: (ConnectionEpisode & { at: number }) | null = null;
+  private episode: { at: number; speaking: ConnectionEpisode["speaking"] } | null = null;
   private inputSpeaking = false;
   private buffering: CompanionEvent[] | null = null;
   private attemptError: Error | null = null;
@@ -171,15 +193,11 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     this.outputs = []; this.claimed = new Set(); this.playing = null; this.lastPlayed = null; this.unbound = [];
     const callbacks: MediaCallbacks = { playback: sample => { if (epoch === this.epoch) this.playback(sample); },
       input: speaking => { if (epoch === this.epoch) { this.inputSpeaking = speaking; this.reportAudible(); } }, lost: (code, cause) => { if (epoch === this.epoch) this.lost(code, cause); },
-      connection: (state, inputSpeaking) => {
-        if (epoch !== this.epoch) return;
-        if (state === "connected") { this.peerConnected = true; this.peerReady?.(); }
-        else this.peerConnected = false;
-        if (state === "disconnected") this.episode ??= { at: this.clock(), ms: 0, speaking: this.playing ? "voice" : (inputSpeaking ?? this.inputSpeaking) ? "operator" : null };
-        else if (this.episode) {
-          const episode = this.episode; this.episode = null;
-          void this.command({ type: "episode", ms: Math.min(86_400_000, Math.max(0, Math.round(this.clock() - episode.at))), speaking: episode.speaking }).catch(() => undefined);
-        }
+      connection: (state, inputSpeaking) => { if (epoch === this.epoch) this.connection(state, inputSpeaking); },
+      outputUnmuted: () => {
+        if (epoch !== this.epoch || !this.cut?.released) return;
+        this.cut.ready = true;
+        this.flushRecovery();
       } };
     const retained = this.media;
     const media = this.media = retained?.restart ? retained : this.options.media?.(callbacks) ?? new BrowserCompanionMedia(callbacks);
@@ -226,6 +244,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
       failureCause = "viewer-unreachable";
       await abortable(this.readEvents(), signal);
       if (this.attemptError) throw this.attemptError;
+      if (epoch !== this.epoch) throw new Error("SESSION_CLOSED");
       if (!this.sessionId && options.resume) throw new Error("SESSION_CLOSED");
       this.recovering = false;
       this.contextMute();
@@ -263,24 +282,26 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     if (this.timer || epoch !== this.epoch || !this.observedId || (!this.sessionId && !this.pendingDeliveries.size)) return;
     this.timer = setTimeout(() => {
       this.timer = null;
-      void this.readEvents().then(() => this.schedule(epoch)).catch(() => {
-        if (epoch !== this.epoch) return;
-        if (this.sessionId) this.lost("PROVIDER_ERROR", "viewer-unreachable");
-        else this.emit({ type: "error", code: "COMPANION_UNAVAILABLE", recoverable: true });
-      });
-    }, this.options.pollMs ?? (this.sessionId ? 500 : 2_000));
+      void this.readEvents().catch(() => undefined);
+    }, this.pollOutage ? 500 * 2 ** Math.min(this.pollOutage.failures - 1, 3) : this.options.pollMs ?? (this.sessionId ? 500 : 2_000));
   }
   private readEvents(): Promise<void> {
     const sessionId = this.observedId;
     if (!sessionId || !this.hearReady) return Promise.resolve();
-    if (this.poll && this.pollOwner === sessionId) return this.poll;
+    if (this.poll && this.pollEpoch === this.epoch) return this.poll;
     const epoch = this.epoch;
+    const started = this.clock();
+    const abort = this.pollAbort = new AbortController();
+    const deadline = setTimeout(() => abort.abort(), POLL_TIMEOUT_MS);
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
     const promise = (async () => {
       // Context acknowledgements can take longer than the heartbeat window.
       // Reconcile independently; input stays paused until acknowledgement.
       void this.syncContext().catch(() => undefined);
-      const result = await this.request(undefined, `?sessionId=${encodeURIComponent(sessionId)}&after=${this.cursor}`);
-      if (epoch !== this.epoch || !Array.isArray(result.events)) return;
+      const result = await this.request(undefined, `?sessionId=${encodeURIComponent(sessionId)}&after=${this.cursor}`, abort.signal);
+      if (epoch !== this.epoch) return;
+      if (!Array.isArray(result.events)) throw new Error("COMPANION_UNAVAILABLE");
       for (const value of result.events as CompanionEvent[]) {
         if (epoch !== this.epoch) return;
         if (value.sessionId !== sessionId || value.seq <= this.cursor) continue;
@@ -304,7 +325,8 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
           this.hearOperator(null, value.itemId);
         }
         if (value.type === "session.closed") {
-          if (["transport", "error"].includes(value.reason)) this.takeCut();
+          if (["transport", "error"].includes(value.reason)) this.takeDropCut();
+          this.clearRecovery();
           this.disconnected();
           this.stopPlayback("closed");
           this.media?.mute(true);
@@ -320,14 +342,137 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
         }
       }
       /* Another call's figures are that call's own: they come with its record and never reach this call's state. */
-    if (sessionId === this.observedId && result.usage && typeof result.usage === "object") this.emit({ type: "usage.updated", usage: result.usage as CompanionUsage });
-      this.schedule(epoch);
+      if (sessionId === this.observedId && result.usage && typeof result.usage === "object") this.emit({ type: "usage.updated", usage: result.usage as CompanionUsage });
+      if (epoch === this.epoch && this.sessionId === sessionId) {
+        if (this.pollOutage) {
+          this.addDiagnostic({ type: "poll-recovered", episodeId: crypto.randomUUID(), ms: this.elapsed(this.pollOutage.since), failures: this.pollOutage.failures });
+          this.pollOutage = null;
+          if (this.pollNotice) clearTimeout(this.pollNotice);
+          this.pollNotice = null;
+          this.updateNotice();
+        }
+        this.flushRecovery();
+      }
     })();
-    this.poll = promise;
-    this.pollOwner = sessionId;
-    return promise.finally(() => { if (this.poll === promise) this.poll = null; });
+    const settled = promise.catch(error => {
+      if (epoch !== this.epoch) return;
+      if (!this.connected) {
+        if (this.sessionId) throw error; // The initial heartbeat still proves readiness.
+        this.emit({ type: "error", code: "COMPANION_UNAVAILABLE", recoverable: true });
+        return;
+      }
+      const outage = this.pollOutage ??= { since: started, failures: 0 };
+      if (++outage.failures === 1) {
+        const remaining = Math.max(0, POLL_TIMEOUT_MS - this.elapsed(outage.since));
+        if (remaining === 0) this.updateNotice();
+        else this.pollNotice = setTimeout(() => { this.pollNotice = null; this.updateNotice(); }, remaining);
+      }
+    }).finally(() => {
+      clearTimeout(deadline);
+      if (this.poll === settled) { this.poll = null; this.pollAbort = null; }
+      this.schedule(epoch);
+    });
+    this.poll = settled;
+    this.pollEpoch = epoch;
+    return settled;
   }
   private clock(): number { return this.options.now?.() ?? performance.now(); }
+  private elapsed(since: number): number { return Math.min(86_400_000, Math.max(0, Math.round(this.clock() - since))); }
+  private updateNotice(): void {
+    const unsteady = (!!this.episode && this.elapsed(this.episode.at) >= 1_000)
+      || (!!this.pollOutage && this.elapsed(this.pollOutage.since) >= POLL_TIMEOUT_MS);
+    if (unsteady === this.unsteady) return;
+    this.unsteady = unsteady;
+    this.emit({ type: "connection.unsteady", unsteady });
+  }
+  private clearIceTimers(): void {
+    if (this.iceNotice) clearTimeout(this.iceNotice);
+    if (this.iceGrace) clearTimeout(this.iceGrace);
+    this.iceNotice = this.iceGrace = null;
+  }
+  private clearRecovery(): void {
+    this.clearIceTimers();
+    if (this.pollNotice) clearTimeout(this.pollNotice);
+    this.pollNotice = null;
+    this.episode = this.cut = this.pollOutage = null;
+    this.diagnostics = [];
+    this.recoveryWork = null;
+    this.updateNotice();
+  }
+  private addDiagnostic(command: RecoveryDiagnostic): void { this.diagnostics = [...this.diagnostics, command].slice(-64); }
+  private connection(state: "disconnected" | "connected", inputSpeaking?: boolean): void {
+    this.peerConnected = state === "connected";
+    if (this.peerConnected) {
+      this.peerReady?.();
+      if (!this.episode) return;
+      const { at, speaking } = this.episode;
+      this.episode = null;
+      this.clearIceTimers();
+      this.updateNotice();
+      this.addDiagnostic({ type: "episode", episodeId: crypto.randomUUID(), ms: this.elapsed(at), speaking });
+      this.flushRecovery();
+      return;
+    }
+    if (!this.sessionId || this.episode) return;
+    const now = this.clock();
+    const voice = this.playing ?? (this.lastPlayed && now - this.lastPlayed.endedAt < CONTINUE_MS ? this.lastPlayed : null);
+    const speaking = this.outputAudible || this.playing ? "voice" : (inputSpeaking ?? this.inputSpeaking) || this.operatorHeard ? "operator" : null;
+    this.episode = { at: now, speaking };
+    if (!this.cut || this.cut.sent) {
+      const cursor = this.captureCursor(voice, speaking === "operator" ? this.operatorOpen : null);
+      if (speaking || cursor.heard || cursor.unplayed?.length) {
+        const id = crypto.randomUUID();
+        this.cut = { id, cursor, responseId: voice?.responseId ?? id, interrupted: false, released: false, ready: false, sent: false,
+          ...(voice && !voice.bound ? { unbound: this.heardMs(voice.playedMs) } : {}) };
+      }
+    }
+    if (this.cut && !this.cut.sent) {
+      this.cut.released = this.cut.ready = false;
+      this.yieldPlayback(true);
+    }
+    this.iceNotice = setTimeout(() => this.updateNotice(), 1_000);
+    this.iceGrace = setTimeout(() => this.lost("PROVIDER_ERROR", "ice-grace"), ICE_GRACE_MS);
+  }
+  /** Reconcile after an answered poll. Retries reuse each command's identity and stay on this part. */
+  private flushRecovery(): void {
+    const sessionId = this.sessionId;
+    if (!sessionId || this.pollOutage || this.recoveryWork || (!this.cut && !this.diagnostics.length)) return;
+    const epoch = this.epoch;
+    const current = () => epoch === this.epoch && sessionId === this.sessionId;
+    const send = (command: CompanionCommand) => this.request({ action: "command", sessionId, command }, "", AbortSignal.timeout(POLL_TIMEOUT_MS));
+    const cut = this.cut;
+    const work = (async () => {
+      if (cut && !cut.interrupted) {
+        await send({ type: "interrupt", responseId: cut.responseId, cutId: cut.id });
+        if (!current() || this.cut !== cut) return;
+        cut.interrupted = true;
+      }
+      if (!this.peerConnected) return;
+      if (cut && !cut.released) {
+        cut.released = true;
+        if (this.media?.releaseInterrupt) this.media.releaseInterrupt();
+        else cut.ready = true;
+      }
+      if (cut?.ready) {
+        cut.sent = true;
+        await send({ type: "cut", cutId: cut.id, cursor: cut.cursor });
+        if (!current()) return;
+        if (this.cut === cut) this.cut = null;
+      }
+      const diagnostic = this.diagnostics[0];
+      if (diagnostic) {
+        await send(diagnostic);
+        if (current() && this.diagnostics[0] === diagnostic) this.diagnostics.shift();
+      }
+    })().catch(async error => {
+      if (!current() || !(error instanceof Error) || error.message !== "SESSION_CLOSED") return;
+      // The poll can distinguish a transport drop from an intentional end.
+      // If it cannot reach the Viewer, the command's refusal still proves this part ended.
+      await this.readEvents().catch(() => undefined);
+      if (current()) this.lost("PROVIDER_ERROR");
+    }).finally(() => { if (this.recoveryWork === work) this.recoveryWork = null; });
+    this.recoveryWork = work;
+  }
   /** A companion line's words arrived: the oldest audio still waiting for its
    * line takes it. Audio that already finished came first, so it goes before
    * the stretch playing now, which waits for the line after. */
@@ -338,7 +483,16 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     const finished = this.unbound.shift();
     if (finished) {
       this.claimed.add(itemId);
+      if (this.cut && this.cut.unbound !== undefined && !this.cut.sent && this.cut.responseId === finished.responseId) {
+        this.cut.cursor.heard = { itemId, playedMs: this.cut.unbound };
+        this.cut.unbound = undefined;
+      }
       this.emit({ type: "playback.stopped", responseId: finished.responseId, itemId, playedMs: finished.playedMs, reason: finished.reason });
+      return;
+    }
+    if (this.cut && !this.cut.sent) {
+      this.claimed.add(itemId);
+      this.cut.cursor.unplayed = [...(this.cut.cursor.unplayed ?? []), itemId].slice(-64);
       return;
     }
     if (this.playing && !this.playing.bound) {
@@ -420,11 +574,11 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     this.lastPlayed = reason === "ended" ? { responseId, itemId, bound, endedAt, playedMs } : null;
   }
   /** An explicit interruption: what plays is cut, and lines that never played will not. */
-  private yieldPlayback(): void {
+  private yieldPlayback(hold = false): void {
     this.stopPlayback("interrupted");
     this.lastPlayed = null;
     for (const itemId of this.outputs) this.claimed.add(itemId);
-    this.media?.interrupt();
+    this.media?.interrupt(hold);
   }
   async command(command: CompanionCommand): Promise<void> {
     if (command.type === "mute") {
@@ -481,26 +635,27 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     this.hearOperator(null);
     this.cues.disconnect();
   }
+  private heardMs(playedMs: number): number { return Math.max(0, Math.round(playedMs - (!this.playing || this.paused ? 250 : 0))); }
   /** Take browser-only evidence before cleanup erases playback. A completed line is never marked cut. */
-  private takeCut(): void {
-    if (!this.sessionId) return;
-    const playing = this.playing ?? this.lastPlayed;
-    const quiet = !this.playing || this.paused;
-    const heard = playing?.bound ? { itemId: playing.itemId, playedMs: Math.max(0, Math.round(playing.playedMs - (quiet ? 250 : 0))) } : undefined;
+  private captureCursor(playing = this.playing ?? this.lastPlayed, operatorOpen: string | null | undefined = this.operatorOpen): ResumeCursor {
+    const heard = playing?.bound ? { itemId: playing.itemId, playedMs: this.heardMs(playing.playedMs) } : undefined;
     const duration = heard ? this.durations.get(heard.itemId) : undefined;
     const complete = heard && duration?.final && playing!.playedMs >= duration.ms;
-    this.resumeCut = { sessionId: this.sessionId, cursor: {
+    return {
       ...(heard && !complete ? { heard } : {}),
       unplayed: this.outputs.filter(id => !this.claimed.has(id)),
-      ...(this.operatorOpen ? { operatorOpen: this.operatorOpen } : {}),
-    } };
+      ...(operatorOpen ? { operatorOpen } : {}),
+    };
   }
-  /** A failed peer connection, a closed channel or a Viewer that stopped answering cut the call off: a drop. */
+  private takeDropCut(): void {
+    if (this.sessionId) this.resumeCut = { sessionId: this.sessionId, cursor: this.cut?.cursor ?? this.captureCursor() };
+  }
+  /** A failed peer, expired grace or closed channel drops the part. */
   private lost(code: string, cause?: DropCause): void {
     if (this.buffering) { this.attemptError = new Error(code); this.attemptCause = cause; return; }
     if (!this.sessionId) return;
     const drop = code === "PROVIDER_ERROR";
-    this.takeCut();
+    this.takeDropCut();
     this.stopPlayback("closed");
     this.disconnected();
     const ending = this.end(drop || this.resuming, cause);
@@ -542,6 +697,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   async refresh(): Promise<void> { await this.readEvents(); this.schedule(this.epoch); }
   private stopObserver(): void {
     if (this.timer) clearTimeout(this.timer); this.timer = null;
+    this.pollAbort?.abort();
     this.observedId = null; this.pendingDeliveries.clear();
   }
   async dispose(): Promise<void> {
@@ -558,7 +714,8 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     }
     ++this.epoch;
     this.peerReady?.();
-    if (retain && this.resumeCut?.sessionId !== this.sessionId) this.takeCut();
+    if (retain && this.resumeCut?.sessionId !== this.sessionId) this.takeDropCut();
+    this.pollAbort?.abort();
     if (this.timer) clearTimeout(this.timer); this.timer = null;
     this.disconnected();
     this.hearOperator(null);
@@ -567,8 +724,8 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     this.stopPlayback("closed");
     const sessionId = this.sessionId; const requestId = this.requestId;
     const dropped = retain;
-    const episode = this.episode ? { ms: Math.min(86_400_000, Math.max(0, Math.round(this.clock() - this.episode.at))), speaking: this.episode.speaking } : undefined;
-    this.episode = null;
+    const episode = this.episode ? { ms: this.elapsed(this.episode.at), speaking: this.episode.speaking } : undefined;
+    this.clearRecovery();
     const dropDiagnostic = sessionId && dropped && cause && BROWSER_DROP_CAUSES.includes(cause as typeof BROWSER_DROP_CAUSES[number])
       ? { sessionId, cause: cause as typeof BROWSER_DROP_CAUSES[number], ...(episode ? { episode } : {}) } : null;
     if (dropDiagnostic) this.pendingDrop = dropDiagnostic;

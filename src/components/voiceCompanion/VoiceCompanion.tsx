@@ -712,6 +712,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     if (refusedStart) say(`start${refusedStart.n}`, refusedStart.code);
     /* A call that dropped is said as a drop, whatever failure ended it, and stays offered until it is continued or replaced. */
     if (state.phase === "reconnecting") say("reconnecting", "RECONNECTING", "note", null, false);
+    else if (state.connectionUnsteady) say("unsteady", "CONNECTION_UNSTEADY", "note", null, false);
     else if (state.resumable && !awaiting) say(`drop:${state.resumable.sessionId}`, state.error ?? "CONNECTION_LOST", "failure", null, false);
     /* Until the session asked for is ready, an error the state still holds is the previous conversation's. */
     else if (state.error && !awaiting) say("error", state.error, "failure", state.errorResetsAt);
@@ -722,7 +723,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     if (state.phase !== "offline" && micInUse?.fellBack) say("device-in", "MICROPHONE_FALLBACK", "note");
     if (state.phase !== "offline" && speakersFellBack) say("device-out", "SPEAKERS_FALLBACK", "note");
     return [...speech, ...calls, ...deleg, ...reports, ...notices];
-  }, [state.lines, state.calls, state.delegation, state.deliveryCards, state.orchestratorReports, shownBubbles, state.phase, state.error, state.errorResetsAt, state.closure, state.usage?.backend, state.resumable, state.reconnected, paced, refusedStart, seat, talks, awaiting, charsOf, decidedFor, micInUse?.fellBack, speakersFellBack]);
+  }, [state.lines, state.calls, state.delegation, state.deliveryCards, state.orchestratorReports, shownBubbles, state.phase, state.connectionUnsteady, state.error, state.errorResetsAt, state.closure, state.usage?.backend, state.resumable, state.reconnected, paced, refusedStart, seat, talks, awaiting, charsOf, decidedFor, micInUse?.fellBack, speakersFellBack]);
 
   /* When each element arrived and when it settled. The lane is ordered by arrival,
      and one not stamped yet is the newest there is. */
@@ -1175,7 +1176,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     pageCorner.current = null;
     settle(collapsed);
   }, [callHeld, collapsed, settle]);
-  const saysCall = state.phase === "reconnecting" || (state.phase === "offline" && !!state.resumable) || floaters.some((floater) => floater.kind === "notice" && floater.code === "CONNECTION_RESTORED");
+  const saysCall = state.phase === "reconnecting" || state.connectionUnsteady || (state.phase === "offline" && !!state.resumable) || floaters.some((floater) => floater.kind === "notice" && floater.code === "CONNECTION_RESTORED");
   /* The notice that says the call's state, for the line a tile with no lane shows. */
   const callLine = floaters.findLast((floater): floater is Extract<Floater, { kind: "notice" }> => floater.kind === "notice" && (floater.code === "RECONNECTING" || floater.code === "CONNECTION_RESTORED" || floater.key.includes(":drop:")));
   useLayoutEffect(() => {
@@ -1196,7 +1197,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     /* Opening a companion that collapsed for want of a place free of text is the operator's request, answered
        as a drop is: the nearest place free of controls, which may lie over text. Home gives the default rule back. */
     if (!next && layout?.mode === "collapsed" && layout.yielded) { chosen.current = true; settledFor.current = null; }
-    openAsked.current = !next && (state.phase === "reconnecting" || (!connected && !!state.resumable));
+    openAsked.current = !next && (state.phase === "reconnecting" || state.connectionUnsteady || (!connected && !!state.resumable));
     if (openAsked.current && pageCorner.current) anchor.current = pageCorner.current;
     if (!next && !collapsed) settle(false);
   };
@@ -1263,7 +1264,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
     const timer = setInterval(read, 1_500);
     return () => { alive = false; clearInterval(timer); };
   }, [reading, adapter, following, waitingForReport, target, observe]);
-  const phaseLabel = state.phase === "reconnecting" ? companionErrorMessage("RECONNECT_PHASE", speechLocale) : starting && !connected ? t("voiceCompanion.phase.connecting") : t(`voiceCompanion.phase.${state.phase}`);
+  const phaseLabel = state.phase === "reconnecting" || state.connectionUnsteady ? companionErrorMessage("RECONNECT_PHASE", speechLocale) : starting && !connected ? t("voiceCompanion.phase.connecting") : t(`voiceCompanion.phase.${state.phase}`);
   const muteLabel = `${t(muted ? "voiceCompanion.unmute" : "voiceCompanion.mute")}${connected && micInUse?.label ? ` · ${t("voiceCompanion.micInUse", { name: micInUse.label })}` : ""}`;
   const failing = floaters.some((floater) => floater.kind === "notice" && floater.tone === "failure");
   const attention = stage === "awaiting-confirmation" || stage === "answered" || failing;

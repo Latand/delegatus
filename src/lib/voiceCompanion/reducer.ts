@@ -95,6 +95,8 @@ export interface CompanionState {
   mode: CompanionMode | null;
   generation: number;
   phase: CompanionPhase;
+  /** The media or Viewer is recovering while the provider session stays open. */
+  connectionUnsteady: boolean;
   /** Played-audio level in [0, 1]; changes every frame while speaking. */
   mouth: number;
   /** Milliseconds of the playing response that have played; moves with the mouth. */
@@ -129,7 +131,7 @@ const ID_LIMIT = 200;
 
 export const INITIAL_COMPANION_STATE: CompanionState = {
   usage: null, orchestratorReports: [], closure: null,
-  mode: null, generation: 0, phase: "offline", mouth: 0, playedMs: 0, revision: 0, lines: [], calls: [], delegation: null,
+  mode: null, generation: 0, phase: "offline", connectionUnsteady: false, mouth: 0, playedMs: 0, revision: 0, lines: [], calls: [], delegation: null,
   playing: null, error: null, errorResetsAt: null, seen: new Set(), levelSeq: -1, reports: new Set(), deliveryCards: [], resumable: null, reconnected: false,
 };
 
@@ -281,6 +283,8 @@ function reduceCurrent(state: CompanionState, event: CompanionEvent): CompanionS
   }
   if (event.type === "context.updated") return base.error === "CONTEXT_UNCONFIRMED"
     ? { ...base, error: null, revision: base.revision + 1 } : base;
+  if (event.type === "connection.unsteady") return base.connectionUnsteady === event.unsteady ? base
+    : { ...base, connectionUnsteady: event.unsteady, revision: base.revision + 1 };
   if (event.type === "playback.level") {
     if (event.seq <= base.levelSeq || base.playing?.responseId !== event.responseId) return base;
     return { ...base, mouth: clamp01(event.rms), playedMs: ms(event.playedMs), levelSeq: event.seq };
@@ -292,12 +296,12 @@ function reduceCurrent(state: CompanionState, event: CompanionEvent): CompanionS
 
   switch (event.type) {
     case "session.ready":
-      return next({ mode: event.mode, phase: "idle", error: null, errorResetsAt: null, closure: null });
+      return next({ mode: event.mode, phase: "idle", connectionUnsteady: false, error: null, errorResetsAt: null, closure: null });
     case "session.closed": {
       const lines = base.playing ? cut(base.lines, base.playing.itemId, base.playedMs, revision) : base.lines;
       const delegation = base.delegation && ["proposed", "awaiting-confirmation"].includes(base.delegation.stage)
         ? { ...base.delegation, stage: "cancelled" as const, refusal: "session_closed" } : base.delegation;
-      return next({ phase: "offline", playing: null, mouth: 0, lines, closure: { reason: event.reason, incomplete: event.incomplete ?? false },
+      return next({ phase: "offline", connectionUnsteady: false, playing: null, mouth: 0, lines, closure: { reason: event.reason, incomplete: event.incomplete ?? false },
         delegation,
         error: ["operator", "tool"].includes(event.reason) ? null : event.reason === "cap" ? "CAP_REACHED" : event.reason === "limit" ? "CODEX_LIMIT_ENDED"
           : event.reason === "content" ? "CONTENT_BLOCKED" : base.error ?? "CONNECTION_LOST",
