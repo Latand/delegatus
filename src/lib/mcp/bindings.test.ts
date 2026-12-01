@@ -4117,7 +4117,22 @@ test("send recovery maps the durable delivery record to the closed outcome set",
   }, { legacy }];
   const recover = tools.send_message!.recover;
 
+  /* A key with no delivery record asks the Viewer for control evidence. This
+     case's own server answers it; with no configured URL the lookup would go to
+     the stable control port of whatever Viewer runs on this machine. */
+  const lookups: string[] = [];
+  using viewer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: request => {
+      lookups.push(`${request.method} ${new URL(request.url).pathname}`);
+      return Response.json({}, { status: 404 });
+    },
+  });
+  process.env.LLV_VIEWER_CONTROL_URL = viewer.url.origin;
+
   expect(await recover(...binding("absent"))).toMatchObject({ outcome: "unknown", evidence: "none", ids: {} });
+  expect(lookups).toEqual(["GET /api/internal/mcp-request"]);
   /* Admitted first: its attempt below may not start behind a later admission still waiting (#1709). */
   const held = registry.holdDelivery(recipient.id, "hold", "accepted-key", "text", [], null, { operationId: "op_accepted", kind: "send", policy: "queue" });
   /* Legacy: a send has no durable sender identity, so ownership is never established. */
