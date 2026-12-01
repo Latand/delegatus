@@ -69,7 +69,7 @@ for (const bus of ["absent", "unreachable"]) test.skipIf(process.platform !== "l
     const uid = process.getuid!();
     try {
       if (bus === "unreachable") fs.writeFileSync(path.join(root, "bus"), "");
-      const env = { NODE_ENV: "production", XDG_RUNTIME_DIR: root };
+      const env: NodeJS.ProcessEnv = { NODE_ENV: "production", XDG_RUNTIME_DIR: root };
       const { command, args } = backgroundCommand(process.execPath, ["-e", 'console.log("started")'], {
         env,
         cgroup: () => "0::/system.slice/delegatus.service\n",

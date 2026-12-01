@@ -110,7 +110,7 @@ test("a cropped frame's root names the crop in points and keeps everything else"
 });
 
 test("the capture carries the workflow's CPU placement opt-out into the Viewer", () => {
-  const env = buildCaptureEnvironment("/capture-root", { DELEGATUS_AGENT_CPU: "off" });
+  const env = buildCaptureEnvironment("/capture-root", { NODE_ENV: "production", DELEGATUS_AGENT_CPU: "off" });
   expect(env.DELEGATUS_AGENT_CPU).toBe("off");
 });
 
