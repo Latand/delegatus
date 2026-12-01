@@ -391,6 +391,25 @@ export function recoverDecisionAncestry(rule: RoleMemoryRule): RoleMemoryRule {
   return { ...rule, decisionAncestrySize: edges, ...(ids.size ? { acceptedDecisionIds: [...ids] } : {}) };
 }
 
+/** Follow committed forward edges by primary key. UNION terminates a cycle.
+ * Only the terminal identity crosses into the editorial transaction. */
+export function persistedMergeEndpoint(id: string): string | undefined {
+  if (!roleMemoryCollection()) return;
+  return reader("__llvCurationVersionReader").query<{ id: string }, [string]>(`
+    WITH RECURSIVE chain(key) AS (
+      SELECT ?
+      UNION
+      SELECT 'r:' || json_extract(r.value_json, '$.mergedInto')
+      FROM chain JOIN state_rows r ON r.collection='role_memory' AND r.row_key=chain.key
+      WHERE json_extract(r.value_json, '$.state')='merged' AND json_extract(r.value_json, '$.versionOf') IS NULL
+    )
+    SELECT json_extract(r.value_json, '$.id') AS id
+    FROM chain JOIN state_rows r ON r.collection='role_memory' AND r.row_key=chain.key
+    WHERE json_extract(r.value_json, '$.state') IN ('active','archived') AND json_extract(r.value_json, '$.versionOf') IS NULL
+    LIMIT 1
+  `).get(`r:${id}`)?.id;
+}
+
 /** Cold, one-time recovery inventory. Read only archive identities, never texts
  * or request histories. Versions and explicit operator removals stay excluded. */
 export function budgetArchiveCandidates(limit?: number, decisionsOnly = false): { id: string; scope: string }[] {

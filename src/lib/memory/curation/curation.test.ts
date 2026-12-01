@@ -2212,6 +2212,36 @@ test("deep legacy decision ancestry survives lesson append and curator apply acr
   expect(row(survivor)).toMatchObject({ state: "active", curatedAt: at(30), acceptedDecisionIds: [id(0)] });
 }, 30_000);
 
+test("a known replacement with 4097 forward edges can be ordered and merged after restart", async () => {
+  const scope = projectScope(PROJECT);
+  const depth = 4097;
+  const id = (level: number) => level ? `r_forward_${level}` : legacySeatCopies[0]!;
+  const survivor = fixture(scope, { id: id(depth), mergedFrom: [id(depth - 1)] });
+  const original = fixture(scope, { id: legacyAcceptedRules[0] });
+  const other = fixture(scope, { id: "r_other_target" });
+  const seed = row(survivor);
+  roleMemoryCollection()!.patchSync(() => ({ records: Array.from({ length: depth }, (_, level): RoleMemoryRule => ({
+    ...seed, id: id(level), state: "merged", reason: "duplicate", mergedInto: id(level + 1), mergedFrom: level ? [id(level - 1)] : [],
+  })) }));
+  const p = pass();
+  expect(p.decisionRecoveryCopies).toEqual([id(0)]);
+  refusal(p, input({ [scope]: [original, other] }, { merge: [{ into: other, from: [survivor], rule: text, note: why }] }), "CURATE_DECISION");
+  const orderOnly = input({ [scope]: [survivor, other, original] });
+  const merge = input({ [scope]: [original, other] }, { merge: [{ into: original, from: [survivor], rule: text, note: why }] });
+  merge.scopes[0]!.revision++;
+  const child = Bun.spawn([process.execPath, "--eval", `
+    import { applyCuration } from ${JSON.stringify(path.join(import.meta.dir, "apply.ts"))};
+    import { patchPass, readPassAuthority } from ${JSON.stringify(path.join(import.meta.dir, "store.ts"))};
+    const p = readPassAuthority(${JSON.stringify(p.id)});
+    applyCuration(p, ${JSON.stringify(orderOnly)}, ${JSON.stringify(at(20))});
+    applyCuration(p, ${JSON.stringify(merge)}, ${JSON.stringify(at(30))});
+    console.log(patchPass(p.id, { state: "succeeded", endedAt: ${JSON.stringify(at(40))} }).state);
+  `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect({ exit, error, state: output.trim() }).toEqual({ exit: 0, error: "", state: "succeeded" });
+  expect(row(survivor)).toMatchObject({ state: "merged", mergedInto: original });
+}, 30_000);
+
 test("old merge chains protect active survivors under pressure and recover archived survivors after the old sweep", () => {
   curationCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "machine", current: null, budgetSweepCompletedAt: at(-1000) }));
   const scope = roleScope(PROJECT, "builder");

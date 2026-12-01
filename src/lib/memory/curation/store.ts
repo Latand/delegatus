@@ -9,13 +9,13 @@ import { ROLE_IDS } from "@/lib/roles/types";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 import { canonicalScope, projectScope, roleMemoryCollection, RoleMemoryRefusal, roleScope } from "../roleStore";
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeProject } from "../roleScopes";
-import { budgetArchiveCandidates, curationReadVersion, curationScopeInputs, curationScopeInputSteps, curationRuleInputs, roleRowWithHistory, roleScopeRowKeys, curationRowRevisionSteps } from "../roleViewSource";
+import { persistedMergeEndpoint, budgetArchiveCandidates, curationReadVersion, curationScopeInputs, curationScopeInputSteps, curationRuleInputs, roleRowWithHistory, roleScopeRowKeys, curationRowRevisionSteps } from "../roleViewSource";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { ROLE_MEMORY_BOUND, type RoleMemoryScopeRow, type RoleMemoryRule, CURATION_NEW_LESSONS, type CuratorPassView } from "../roleTypes";
 
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
 import { roleMemoryEnabled } from "../settings";
-import { legacyDecisionPairs, mergeSurvivor } from "../roleConsolidate";
+import { legacyDecisionPairs } from "../roleConsolidate";
 import { activeLegatusProject, evidenceScopes, LEGATUS_SCOPE, selectDecisionEvidence, type DecisionEvidenceRef } from "./decisionEvidence";
 
 export interface CuratorPass extends CuratorPassView {
@@ -594,6 +594,12 @@ async function curationReadCooperatively<T>(create: (fence: CurationReadFence) =
   }
   throw Error("memory changed while reading curation status");
 }
+function recoveryEndpoint(id: string): RoleMemoryRule | undefined {
+  const endpoint = persistedMergeEndpoint(id);
+  const row = endpoint && roleMemoryCollection()?.get(`r:${endpoint}`);
+  return row && row.kind === "rule" ? row : undefined;
+}
+
 function recoverableEndpoint(rule: RoleMemoryRule | undefined): rule is RoleMemoryRule {
   return !!rule && (rule.state === "active" || rule.state === "archived" && (rule.reason === "budget" || rule.reason === "task-specific"));
 }
@@ -636,11 +642,10 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
   if (sweepCandidates) for (const { id, scope } of budgetArchiveCandidates(undefined, sweepMode === "decisions")) (sweepCandidates[scope] ??= []).push(id);
   // The older form has known replacement rows. Let the curator compare their
   // actual conditions across scopes and merge each into the matching guidance.
-  const lookup = (id: string) => memory?.get(`r:${id}`);
   const recoveryScopes: string[] = [];
   const decisionCopies = sweepCandidates ? legacyDecisionPairs.flatMap(({ original, copy }) => {
-    const source = mergeSurvivor(original, lookup);
-    const replacement = mergeSurvivor(copy, lookup);
+    const source = recoveryEndpoint(original);
+    const replacement = recoveryEndpoint(copy);
     const pending = machine?.kind === "machine" && machine.pendingDecisionCopies?.includes(copy);
     if (!recoverableEndpoint(source) || !replacement || replacement.reason === "deleted" || source.id === replacement.id
       || !(pending || recoverableEndpoint(replacement))) return [];
@@ -719,10 +724,9 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
             && row.history.some(change => change.pass === id && !change.revertedAt && change.restored?.includes(candidate)));
         });
       });
-      const lookup = (id: string) => roleMemoryCollection()?.get(`r:${id}`);
       const remainingCopies = legacyDecisionPairs.filter(({ copy, original }) => {
-        const source = mergeSurvivor(original, lookup);
-        const replacement = mergeSurvivor(copy, lookup);
+        const source = recoveryEndpoint(original);
+        const replacement = recoveryEndpoint(copy);
         if (!claimedDecisionCopy(held, copy, source, replacement)) return false;
         return replacement?.state !== "active" || source?.id !== replacement.id;
       });

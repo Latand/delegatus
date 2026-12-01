@@ -1,5 +1,5 @@
 import { candidateState, candidateById } from "../importCuration";
-import { recoverDecisionAncestry, roleScopePassLastAt, scopeRowForRewrite } from "../roleViewSource";
+import { persistedMergeEndpoint, recoverDecisionAncestry, roleScopePassLastAt, scopeRowForRewrite } from "../roleViewSource";
 import { importCollection, readImportRecord } from "../importStore";
 import { prepareImportEdits } from "./importApply";
 import { scopeRowWithEntry } from "../roleHistoryRows";
@@ -284,12 +284,15 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     const lookup = (id: string) => work.get(id) ?? tx.get(`r:${id}`);
     for (const pair of legacyDecisionPairs) {
       if (!fresh.decisionArchiveSweep && !fresh.decisionRecoveryCopies?.includes(pair.copy)) continue;
-      const priorLookup = (id: string) => before.get(id) ?? tx.get(`r:${id}`);
-      const previous = mergeSurvivor(pair.copy, priorLookup);
-      if (!previous || !(dispositions.has(previous.id) || mergedTargets.has(previous.id))) continue;
-      if (!claimedDecisionCopy(fresh, pair.copy, mergeSurvivor(pair.original, priorLookup), previous)) continue;
-      const survivor = mergeSurvivor(pair.copy, lookup);
-      if (survivor?.state !== "active" || survivor.id !== mergeSurvivor(pair.original, lookup)?.id) {
+      // A persisted intermediate is merged, so this call can only edit the
+      // terminal row. Follow any new edges from there in the working set.
+      const copy = persistedMergeEndpoint(pair.copy);
+      if (!copy || !(dispositions.has(copy) || mergedTargets.has(copy))) continue;
+      const original = persistedMergeEndpoint(pair.original);
+      const priorOriginal = original ? before.get(original) ?? tx.get(`r:${original}`) : undefined;
+      if (!claimedDecisionCopy(fresh, pair.copy, priorOriginal?.kind === "rule" ? priorOriginal : undefined, before.get(copy))) continue;
+      const survivor = mergeSurvivor(copy, lookup);
+      if (!original || survivor?.state !== "active" || survivor.id !== mergeSurvivor(original, lookup)?.id) {
         refuse("CURATE_DECISION", "merge the replacement copy with the corresponding operator decision");
       }
     }
