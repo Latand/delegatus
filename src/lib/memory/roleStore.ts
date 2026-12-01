@@ -470,6 +470,17 @@ export function deleteRule(ruleId: string, now = new Date().toISOString()): Role
   });
 }
 
+/** Legacy agent duplicates were created in their merged state. Only that
+ * original state can supply evidence for a history edge with no marker. */
+function originalCorrectionMerge(rule?: RoleMemoryRule): RoleMemoryRule["originalCorrectionMerge"] {
+  if (rule?.originalCorrectionMerge) return rule.originalCorrectionMerge;
+  if (rule?.operatorCorrection && rule.state === "merged" && rule.reason === "duplicate" && rule.mergedInto
+    && rule.mergedAt === rule.createdAt && rule.changedAt === rule.createdAt && !rule.keptByOperatorAt) {
+    return { into: rule.mergedInto, at: rule.createdAt };
+  }
+  return undefined;
+}
+
 /** Undo, and the way back for any rule that left: it returns to its scope using the same retention policy as an append. */
 export function restoreRule(ruleId: string, now = new Date().toISOString()): RoleMemoryRule {
   joinMovedScopes(now);
@@ -484,7 +495,9 @@ export function restoreRule(ruleId: string, now = new Date().toISOString()): Rol
     const scope = canonicalScope(rule.scope);
     const held = tx.get(`s:${scope}`);
     const current: RoleMemoryScopeRow = held?.kind === "scope" ? held : { kind: "scope", scope, revision: 0, active: [], history: [] };
-    const restored: RoleMemoryRule = { ...rule, scope, state: "active", changedAt: now, keptByOperatorAt: now };
+    const correctionMerge = originalCorrectionMerge(rule);
+    const restored: RoleMemoryRule = { ...rule, scope, state: "active", changedAt: now, keptByOperatorAt: now,
+      ...(correctionMerge ? { originalCorrectionMerge: correctionMerge } : {}) };
     delete restored.reason;
     delete restored.mergedInto;
     delete restored.mergedAt;
@@ -619,8 +632,8 @@ function curationRevisions(history: RoleMemoryScopeRow["history"], rules: Readon
     if (change.by !== "agent") continue;
     for (const id of change.added) changed(id, { ...change, order });
     for (const merge of change.merged) {
-      // Older merge entries keep the evidence on the incoming rule itself.
-      const correction = merge.operatorCorrection ?? rules.get(merge.from)?.operatorCorrection;
+      const original = merge.operatorCorrection === undefined ? originalCorrectionMerge(rules.get(merge.from)) : undefined;
+      const correction = merge.operatorCorrection ?? (original?.into === merge.into && original?.at === change.at);
       if (correction || !rules.get(merge.into)?.operatorCorrection) changed(merge.into, { ...change, order });
     }
     for (const rewrite of change.rewritten ?? []) changed(rewrite.id, { ...change, order });

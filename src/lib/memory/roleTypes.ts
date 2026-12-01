@@ -139,6 +139,8 @@ export interface RoleMemoryRule {
   mergedInto?: string;
   /** When this rule was merged; split descendants ignore merges added afterward. */
   mergedAt?: string;
+  /** Evidence retained when restoring a lesson that arrived as a correction duplicate. */
+  originalCorrectionMerge?: { into: string; at: string };
   hints: RulePrivacyHint[];
   source: RuleSource;
   createdAt: string;

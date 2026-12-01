@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { joinMovedScopes, leaveLessons, projectView, recordLessonRequest, roleMemoryCollection, roleScope, newRuleId } from "../roleStore";
+import { joinMovedScopes, leaveLessons, projectView, recordLessonRequest, restoreRule, roleMemoryCollection, roleScope, newRuleId } from "../roleStore";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import type { StageRuleSource as RuleSource, RoleMemoryRule } from "../roleTypes";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
@@ -184,7 +184,7 @@ test("a budget-archived correction stays first after an unrelated review until i
   applyCuration(firstPass, input({ [scope()]: [id, ordinary] }), at(40));
   patchPass(firstPass.id, { state: "succeeded", endedAt: at(40) });
   const correctionSource = request("correction-later", "task-correction-later");
-  leaveLessons({ request: correctionSource, source: correctionSource, lessons: [{ scope: "role", rule: RULE, why: WHY }], correction: true, none: null, now: at(40) });
+  const duplicate = leaveLessons({ request: correctionSource, source: correctionSource, lessons: [{ scope: "role", rule: RULE, why: WHY }], correction: true, none: null, now: at(40) }).left[0];
   expect(row(id)).toMatchObject({ operatorCorrection: true, curatedAt: at(40) });
   // An older build archived the survivor before review and kept the correction
   // marker on the incoming rule alone.
@@ -222,9 +222,12 @@ test("a budget-archived correction stays first after an unrelated review until i
     firstRule: { id, kind: "left", reason: "budget", operatorCorrection: true, awaitingCuration: true },
   });
 
-  applyCuration(nextPass, input({ [scope()]: [id, ordinary] }, { restore: [id] }), at(2 * interval + 10));
-  expect(row(id)).toMatchObject({ state: "active", curatedAt: at(2 * interval + 10) });
-  const reviewed = await readCuration(nextPass, undefined, undefined, nextTime + 10);
+  restoreRule(duplicate.id, at(2 * interval + 10));
+  expect(projectView(PROJECT, nextTime + 10).scopes.find(entry => entry.scope === scope())?.left.find(rule => rule.id === id))
+    .toMatchObject({ awaitingCuration: true });
+  applyCuration(nextPass, input({ [scope()]: [id, ordinary, duplicate.id] }, { restore: [id] }), at(2 * interval + 20));
+  expect(row(id)).toMatchObject({ state: "active", curatedAt: at(2 * interval + 20) });
+  const reviewed = await readCuration(nextPass, undefined, undefined, nextTime + 20);
   expect(reviewed.scopes.find(entry => entry.scope === scope())).toMatchObject({ corrections: 0 });
 });
 
@@ -313,6 +316,39 @@ test("an ordinary duplicate keeps a reviewed correction below active rules after
   const page = await readCuration(pass, scope(), undefined, now);
   if (!("rules" in page)) throw Error("scope page expected");
   expect(page.rules[0]).toMatchObject({ kind: "active" });
+});
+
+test("a correction to a restored legacy duplicate leaves its former survivor reviewed", async () => {
+  const source = request("reviewed", "task-reviewed");
+  const original = leaveLessons({ request: source, source, correction: true, lessons: [{ scope: "role", rule: RULE, why: WHY }], none: null, now: at() }).left[0].id;
+  const firstPass = claimPass({ project: PROJECT, repoDir: root, now: NOW + 10 })!;
+  applyCuration(firstPass, input({ [scope()]: [original] }), at(20));
+  patchPass(firstPass.id, { state: "succeeded", endedAt: at(30) });
+  const ordinary = request("ordinary-duplicate", "task-reviewed");
+  const duplicate = leaveLessons({ request: ordinary, source: ordinary, lessons: [{ scope: "role", rule: RULE, why: WHY }], none: null, now: at(40) }).left[0];
+  expect(duplicate).toMatchObject({ state: "merged", mergedInto: original });
+  roleMemoryCollection(true)!.boundedPatch(2, tx => {
+    const held = tx.get(`s:${scope()}`);
+    if (held?.kind !== "scope") throw Error("scope missing");
+    tx.put({ ...held, history: held.history.map(change => ({ ...change,
+      merged: change.merged.map(({ from, into }) => ({ from, into })) })) });
+  });
+  addBudgetPressure(50);
+  const former = (now: number) => projectView(PROJECT, NOW + now).scopes.find(entry => entry.scope === scope())?.left.find(rule => rule.id === original);
+  expect(former(130)).toMatchObject({ state: "archived", reason: "budget", awaitingCuration: false });
+
+  restoreRule(duplicate.id, at(131));
+  const later = request("later-correction", "task-later");
+  const correction = leaveLessons({ request: later, source: later, correction: true, lessons: [{ scope: "role", rule: RULE, why: WHY }], none: null, now: at(132) }).left[0];
+  expect(correction).toMatchObject({ state: "merged", mergedInto: duplicate.id });
+  expect(former(133)).toMatchObject({ awaitingCuration: false });
+  const now = NOW + 7 * 60 * 60_000;
+  const pass = claimPass({ project: PROJECT, repoDir: root, now })!;
+  const agenda = await readCuration(pass, undefined, undefined, now);
+  expect(agenda.scopes.find(entry => entry.scope === scope())).toMatchObject({ corrections: 1 });
+  const page = await readCuration(pass, scope(), undefined, now);
+  if (!("rules" in page)) throw Error("scope page expected");
+  expect(page.rules[0]).toMatchObject({ id: duplicate.id, kind: "active", operatorCorrection: true, awaitingCuration: true });
 });
 
 test.each(["inline", "stored"] as const)("undo preserves review credit for a skipped correction in %s history", async (storage) => {

@@ -85,10 +85,13 @@ export function renderStagePrompt(
   let body = replaceAll(stage.prompt, "{{task}}", pipeline.task);
   body = replaceAll(body, RELAY_PLACEHOLDER, previousOutput);
   const storedScaffold = role.roleId ? role.promptScaffold : null;
-  // Named scaffolds can already carry the common duty, including inside the
-  // numbered working rules. Every launch gets it even without a scaffold.
-  let stageScaffold = storedScaffold?.includes(OPERATOR_CORRECTION_RULE)
-    ? storedScaffold : [OPERATOR_CORRECTION_RULE, storedScaffold].filter(Boolean).join("\n\n");
+  // An override and its appended working rules can both contain the duty.
+  // Normalize the saved scaffold before inserting any task or relay text.
+  const scaffold = storedScaffold ?? "";
+  const firstDuty = scaffold.indexOf(OPERATOR_CORRECTION_RULE);
+  let stageScaffold = firstDuty === -1
+    ? [OPERATOR_CORRECTION_RULE, storedScaffold].filter(Boolean).join("\n\n")
+    : scaffold.replaceAll(OPERATOR_CORRECTION_RULE, (duty, offset) => offset === firstDuty ? duty : "");
   stageScaffold = replaceAll(stageScaffold, "{{task}}", pipeline.task);
   if (role.roleId === "orchestrator" && workerLimit !== undefined) {
     stageScaffold = replaceAll(stageScaffold, "{{maxWorkers}}", String(workerLimit));
