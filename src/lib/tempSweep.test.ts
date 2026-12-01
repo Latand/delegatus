@@ -1745,7 +1745,18 @@ refusalTests("a live process that refuses inspection keeps the stray it works in
   expect((await sweepStaleTempDirs({ ...strayOptions(root), scan: undefined, procRoot: fixtureProcRoot([]) })).removed.map(row => row.path)).toEqual([directory]);
 });
 
-refusalTests("production expiry retains a daemon's unreadable cwd until the holder exits", async () => {
+async function descriptorHolder(file: string) {
+  const child = spawn("sh", ["-c", 'IFS= read -r file && exec 3<"$file" && echo ready && read -r done'], {
+    cwd: tempRoot(), stdio: ["pipe", "pipe", "ignore"],
+  });
+  children.push(child);
+  const ready = once(child.stdout, "data");
+  child.stdin.write(file + "\n");
+  await ready;
+  return child;
+}
+
+async function checkProductionExpiry(refusal: "namespace" | "fd") {
   const root = tempRoot(), previous = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(root, "state");
   const clock = spyOn(Date, "now").mockReturnValue(WORK_TICK);
@@ -1753,11 +1764,26 @@ refusalTests("production expiry retains a daemon's unreadable cwd until the hold
     const { store, directories } = seedWorkScratchFixture(root, 1, 1);
     try {
       const directory = directories[0]!;
-      const holder = await refusingHolder(directory, "ssh-agent");
+      const payload = path.join(directory, "payload");
+      const holder = refusal === "fd" ? await descriptorHolder(payload) : await refusingHolder(directory, "ssh-agent");
       const proc = fixtureProcRoot([holder])!;
-      const scan = () => scanProcesses(proc);
+      const fdDir = path.join(proc, String(holder.pid), "fd");
+      if (refusal === "fd") {
+        expect(scanProcesses(proc).processes[0]?.paths).toContain(payload);
+        expect(fs.readlinkSync(path.join(proc, String(holder.pid), "ns", "mnt"))).toStartWith("mnt:[");
+      }
+      const scan = () => {
+        if (refusal === "namespace") return scanProcesses(proc);
+        const readdir = fs.readdirSync;
+        const spy = spyOn(fs, "readdirSync").mockImplementation(((...args: Parameters<typeof fs.readdirSync>) => {
+          if (args[0] === fdDir) throw Object.assign(new Error("descriptor listing refused"), { code: "EACCES" });
+          return readdir(...args);
+        }) as typeof fs.readdirSync);
+        try { return scanProcesses(proc); } finally { spy.mockRestore(); }
+      };
       const observed = scan().processes;
-      expect(observed).toMatchObject([{ pid: holder.pid, uninspectable: "ssh-agent" }]);
+      expect(observed).toMatchObject([{ pid: holder.pid, uninspectable: refusal === "namespace" ? "ssh-agent" : expect.any(String) }]);
+      expect(observed[0]!.paths).not.toContain(payload);
       expect(observed[0]!.references?.some(arg => arg.includes(directory))).toBeFalse();
       const tick = () => runAttemptTempSweep({ scan, availableBytes: () => 412e9,
         references: (original, current, snapshot) => attemptReferencesClear(original, current, snapshot, async () => true),
@@ -1775,7 +1801,10 @@ refusalTests("production expiry retains a daemon's unreadable cwd until the hold
     closeAgentRegistryForTests();
     if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
   }
-});
+}
+refusalTests("production expiry retains a daemon's unreadable cwd until the holder exits", () => checkProductionExpiry("namespace"));
+test.skipIf(process.platform !== "linux")("production expiry retains an open payload when the fd listing is refused until the holder exits",
+  () => checkProductionExpiry("fd"));
 
 refusalTests("while a refusing daemon names a path inside the stray root, every stray stays", async () => {
   const root = tempRoot();

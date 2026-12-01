@@ -338,6 +338,15 @@ export class AttemptTempStore {
   trashRecoveryOwnerWasBound(directory: string) { return this.recovery.ownerWasBound(directory); }
   has(directory: string) { return !!this.db.query("SELECT 1 FROM roots WHERE directory=?").get(directory); }
   owner(directory: string): Row | null { return this.db.query<Row, [string]>("SELECT * FROM roots WHERE directory=?").get(directory); }
+  /** Serialize a synchronous scratch claim or ledger cleanup with register().
+   * The remover renames before its first await. Its child runs outside this transaction. */
+  withUnattributedRoot<T>(directory: string, identity: string, action: (adopted: boolean) => T): T | null {
+    return this.db.transaction(() => {
+      const owner = this.owner(directory);
+      if (owner && (owner.pipelineId !== null || owner.launchId !== "adopted" || owner.identity !== identity)) return null;
+      return action(!!owner);
+    }).immediate();
+  }
   /** Device numbers are not stable across reboots and remounts, so a recorded
    * identity can stop matching the directory it was recorded for. Bind the row
    * to the current device only for that same directory: an admitted path, the

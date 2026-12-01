@@ -15,7 +15,7 @@ import { attemptProcessReferencesClear, attemptProcessScanComplete, attemptRefer
   readContainerMounts, RepositoryLinkInventory, warmCheckoutInventory, type ContainerMount, type RetainedCheckoutReads } from "./attemptTempFilesystem";
 import { removeTreeWithinAttemptBudget } from "./attemptTempRemoval";
 import { attemptTempRootWindow, type AttemptTempStore } from "./attemptTempRetention";
-import { openLaneUseCheck } from "./attemptScratchLanes";
+import { openLaneUseCheck, scratchRootUseCheck } from "./attemptScratchLanes";
 import { UnregisteredScratchLedger, type UnregisteredPassSummary, type WalkCursor } from "./unregisteredScratchLedger";
 
 /** A root nothing has written to for this long is expired: the operator's "older than a day". */
@@ -311,7 +311,7 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
     // first, so the roots longest idle go before newer ones.
     type Entry = { name: string; directory: string; stat: fs.Stats };
     const roots: Entry[] = [], leftovers: Entry[] = [];
-    const begun = new Set(ledger.removals().map(row => row.identity));
+    const begun = new Map(ledger.removals().map(row => [row.identity, row.name]));
     for (const name of fs.readdirSync(scratch)) {
       // A claim tombstone is this pass's only when it recorded that identity first.
       const claim = TRASH_NAME.exec(name);
@@ -326,7 +326,7 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
     // An intent whose tombstone is gone finished, or never began: nothing is left to finish.
     if (!dry) {
       const tombstones = new Set(leftovers.map(entry => TRASH_NAME.exec(entry.name)!).map(match => `${match[1]}:${match[2]}`));
-      for (const identity of begun) if (!tombstones.has(identity)) ledger.endRemoval(identity);
+      for (const identity of begun.keys()) if (!tombstones.has(identity)) ledger.endRemoval(identity);
     }
     if (!dry) { const present = new Set([...roots, ...leftovers].map(entry => entry.name)); ledger.retainSkips(present); ledger.retainWalks(present); }
     const waiting = ledger.waiting(started);
@@ -339,6 +339,11 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       const found = readRecorded(recorded => recorded.rootBindings(directory, identity), { bindings: [], read: 0, overflow: false });
       return found.read > 0 || found.overflow;
     });
+    const currentLane = scratchRootUseCheck();
+    const custodyHold = (directory: string, identity: string) => {
+      if (attributable(directory, identity)) return "attributable_owner";
+      return recordedRootHeld(directory) ? "recorded_check_hold" : null;
+    };
     const remove = ports.remove ?? removeTreeWithinAttemptBudget;
     const keep = (entry: Entry, code: string, reason: string, bytes: number, retryAt = started + retryAfter(code)) => {
       report.kept[code] = (report.kept[code] ?? 0) + 1;
@@ -377,35 +382,48 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
     /** Removal of a root already proven expired, or of a tombstone left by an
      * interrupted removal. Returns whether the tree is gone; otherwise it
      * journals the refusal and records when to look again. */
-    const retire = async (entry: Entry, identity: string, bytes: number, why: string) => {
+    const retire = async (entry: Entry, original: string, identity: string, bytes: number, why: string) => {
       const window = Math.min(attemptTempRootWindow(bytes), Math.max(1, remainingMs()));
-      const attempt = (target: string) => withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS,
-        () => remove(target, () => undefined, undefined, identity, ports.accountCpuSeconds));
+      const attempt = async (target: string) => {
+        const inUse = ports.lanes?.() ?? currentLane;
+        const holdAt = (directory: string) => inUse(directory) ? "open_lane" : custodyHold(directory, identity);
+        const hold = holdAt(original) ?? (target !== original ? holdAt(target) : null);
+        const dispatch = hold ? null : store.withUnattributedRoot(original, identity, () => ({
+          removal: withAttemptTempDeadline(sweepMonotonicNow() + window + ATTEMPT_TEMP_REPLY_MARGIN_MS,
+            () => remove(target, () => undefined, undefined, identity, ports.accountCpuSeconds)),
+        }));
+        if (!dispatch) {
+          const code = hold ?? "attributable_owner";
+          keep({ ...entry, name: path.basename(target), directory: target }, code, describeHold(code), bytes);
+          if (target === original) ledger.endRemoval(identity);
+          return false;
+        }
+        await dispatch.removal;
+        return true;
+      };
       let current = entry.directory;
       try {
-        try { await attempt(current); }
+        try { if (!await attempt(current)) return false; }
         catch (error) {
           const claimed = (error as { claimedDirectory?: unknown }).claimedDirectory;
           if (typeof claimed !== "string" || !["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
           // The tombstone holds the tree now: grant the owner write access in it and delete again.
           current = claimed;
           await repairOwnerWriteAccess(claimed);
-          const hold = processHold(entry.directory, claimed, refreshScan());
+          const hold = processHold(original, claimed, refreshScan());
           if (hold) {
             keep({ ...entry, name: path.basename(claimed), directory: claimed }, hold, describeHold(hold), bytes);
             return false;
           }
-          await attempt(claimed);
+          if (!await attempt(claimed)) return false;
         }
-        ledger.endRemoval(identity);
-        return true;
       } catch (error) {
         const claimed = (error as { claimedDirectory?: unknown }).claimedDirectory;
         const tombstone = typeof claimed === "string" ? claimed : current !== entry.directory ? current : null;
         const found = tombstone ?? (fs.lstatSync(entry.directory, { throwIfNoEntry: false }) ? entry.directory
           : fs.readdirSync(scratch).map(name => path.join(scratch, name)).find(name => path.basename(name).startsWith(`${UNREGISTERED_CLAIM_PREFIX}-${identity.replace(":", "-")}-`)) ?? null);
-        // No tombstone means the removal never began, so there is nothing for a later pass to finish.
-        if (!found || found === entry.directory) ledger.endRemoval(identity);
+        // Leave the intent for the next full directory listing. A replacement
+        // at the original path can coexist with our interrupted claim.
         const deferred = error instanceof AttemptTempBudgetDeferred;
         const code = deferred ? "removal_interrupted" : ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "") ? "unremovable_permissions" : "failed";
         if (!deferred) report.errors++;
@@ -418,6 +436,10 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
         report.kept[code] = (report.kept[code] ?? 0) + 1;
         return false;
       }
+      ledger.endRemoval(identity);
+      try { store.withUnattributedRoot(original, identity, adopted => { if (adopted) store.forget(original); }); }
+      catch (error) { if (!stateDatabaseBusy(error)) throw error; /* The ledger also reconciles missing paths. */ }
+      return true;
     };
 
     /** Finishes the removals an earlier pass began: a tombstone is a quarantined
@@ -434,16 +456,21 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       if (mountPointsUnder(entry.directory).length) { keep(entry, "mount_boundary", describeHold("mount_boundary"), 0); continue; }
       let bytes = 0;
       try { bytes = (await measureAttemptAllocation(entry.directory, { budgetMs: Math.min(remainingMs(), limits.rootMs) })).bytes; } catch { bytes = 0; }
-      const hold = processHold(entry.directory, entry.directory, refreshScan());
+      const identity = `${stat.dev}:${stat.ino}`;
+      const originalName = begun.get(identity);
+      if (!originalName || !ROOT_NAME.test(originalName)) {
+        keep(entry, "path_not_admitted", "the removal intent has no verified original scratch name", bytes); continue;
+      }
+      const original = path.join(scratch, originalName);
+      const hold = processHold(original, entry.directory, refreshScan());
       if (hold) { keep(entry, hold, describeHold(hold), bytes); continue; }
       const ageMs = Math.max(0, started - stat.ctimeMs);
-      ledger.beginRemoval(`${stat.dev}:${stat.ino}`, entry.name, started);
-      try { journal("intent", entry.directory, bytes, "tombstone of an interrupted removal; identity matches its name", { reason: "interrupted-removal-finished", ageMs, kind: "scratch", scope: "unregistered", trigger: report.trigger, identity: `${stat.dev}:${stat.ino}` }); }
+      try { journal("intent", entry.directory, bytes, "tombstone of an interrupted removal; identity matches its name", { reason: "interrupted-removal-finished", ageMs, kind: "scratch", scope: "unregistered", trigger: report.trigger, identity }); }
       catch (error) { report.errors++; keep(entry, "journal_unavailable", `${describeHold("journal_unavailable")}: ${attemptTempFailureDetail(error)}`, bytes); continue; }
-      if (await retire(entry, `${stat.dev}:${stat.ino}`, bytes, "interrupted-removal-finished")) {
+      if (await retire(entry, original, identity, bytes, "interrupted-removal-finished")) {
         report.finishedInterrupted++; report.removedBytes += bytes;
         ledger.clearSkip(entry.name);
-        try { journal("removed", entry.directory, bytes, "interrupted removal finished", { reason: "interrupted-removal-finished", ageMs, kind: "scratch", scope: "unregistered", trigger: report.trigger, identity: `${stat.dev}:${stat.ino}` }); }
+        try { journal("removed", entry.directory, bytes, "interrupted removal finished", { reason: "interrupted-removal-finished", ageMs, kind: "scratch", scope: "unregistered", trigger: report.trigger, identity }); }
         catch { /* The tree is gone; the intent row stays and the ledger counts the removal. */ }
       }
     }
@@ -460,9 +487,8 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       if (fs.existsSync(path.join(directory, ".delegatus-keep"))) return miss("keep_marker");
       if (lanes(directory)) return miss("open_lane");
       const identity = `${stat.dev}:${stat.ino}`;
-      try { if (attributable(directory, identity)) return miss("attributable_owner"); }
+      try { const hold = custodyHold(directory, identity); if (hold) return miss(hold); }
       catch (error) { return miss("evidence_unreadable", 0, `recorded custody could not be read: ${attemptTempFailureDetail(error)}`); }
-      if (recordedRootHeld(directory)) return miss("recorded_check_hold");
       const window = Math.min(limits.rootMs, Math.max(1, remainingMs()));
       const cutoff = started - UNREGISTERED_SCRATCH_EXPIRY_MS;
       // A walk begun on an earlier pass continues while it is the same directory
@@ -561,13 +587,11 @@ async function passOverScratch(store: AttemptTempStore, ledger: UnregisteredScra
       const proof = `unregistered root: real path equals its path under the scratch root, no tree entry modified since ${new Date(verdict.newestMs).toISOString()} (24 h or more), no live process reference, no evidence, keep, Git or mount hold`;
       try { journal("intent", entry.directory, verdict.bytes, proof, { reason: "expired-24h-unreferenced", ageMs: verdict.ageMs, kind: "scratch", scope: "unregistered", trigger: report.trigger, identity: verdict.identity }); }
       catch (error) { report.errors++; keep(entry, "journal_unavailable", `${describeHold("journal_unavailable")}: ${attemptTempFailureDetail(error)}`.slice(0, 512), verdict.bytes); continue; }
-      if (await retire(entry, verdict.identity, verdict.bytes, "expired-24h-unreferenced")) {
+      if (await retire(entry, entry.directory, verdict.identity, verdict.bytes, "expired-24h-unreferenced")) {
         report.removed++; report.removedBytes += verdict.bytes;
         try { journal("removed", entry.directory, verdict.bytes, proof, { reason: report.trigger ? `expired-24h-unreferenced; low free space (${report.trigger})` : "expired-24h-unreferenced", ageMs: verdict.ageMs, kind: "scratch", scope: "unregistered", trigger: report.trigger, identity: verdict.identity }); }
         catch { /* The tree is gone; the intent row stays and the ledger counts the removal. */ }
         ledger.clearSkip(entry.name); ledger.clearWalk(entry.name);
-        try { if (store.owner(entry.directory)) store.forget(entry.directory); }
-        catch (error) { if (!stateDatabaseBusy(error)) throw error; /* The ledger forgets a missing path on its own. */ }
       }
     }
     if (freeBefore !== null && !dry && (report.removed || report.finishedInterrupted)) {
