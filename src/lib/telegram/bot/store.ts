@@ -691,13 +691,16 @@ export class TelegramBotStore {
     return this.transaction(() => {
       const existing = this.sendRow(callerKey, clientRequestId);
       const resumeUnsent = options.retryUnsentPending === true && existing?.state === "pending"
-        && !existing.cloneDispatchStarted && existing.chatId === chatId
+        && !existing.cloneDispatchStarted && existing.botId !== null && existing.cloneSenderId !== null && existing.chatId === chatId
+        && (resumePlan === undefined || existing.resumePlan === resumePlan);
+      const restartUnselected = options.retryUnsentPending === true && existing?.state === "pending"
+        && !existing.cloneDispatchStarted && existing.botId === null && existing.cloneSenderId === null && existing.chatId === chatId
         && (resumePlan === undefined || existing.resumePlan === resumePlan);
       const resume = existing?.state === "failed" && existing.errorCode === "rate_limited"
         && (existing.messageIds.length > 0 || existing.botId !== null) ? existing : undefined;
       if (resume && (resume.chatId !== chatId || (resumePlan !== undefined && resume.resumePlan !== resumePlan)))
         return { claimed: false as const, row: existing! };
-      if (existing && !resume && !resumeUnsent && (existing.state !== "failed" || existing.messageIds.length > 0)) return { claimed: false as const, row: existing };
+      if (existing && !resume && !resumeUnsent && !restartUnselected && (existing.state !== "failed" || existing.messageIds.length > 0)) return { claimed: false as const, row: existing };
       if (resumeUnsent) {
         this.db.query("UPDATE sends SET retain_forever = MAX(retain_forever, ?3) WHERE caller_key=?1 AND client_request_id=?2")
           .run(callerKey, clientRequestId, options.retainForever ? 1 : 0);

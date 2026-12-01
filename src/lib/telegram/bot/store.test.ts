@@ -229,9 +229,19 @@ test("a clone claim retries after restart only when dispatch never began", () =>
   expect(store.claimSend("prototype-review", "pre-dispatch", String(PRIVATE.id), NOW, "same payload",
     { retryUnsentPending: true, retainForever: true })).toMatchObject({ claimed: false, row: { cloneDispatchStarted: true } });
 
-  store.claimSend("prototype-review", "owed-before-dispatch", String(PRIVATE.id), NOW, "same payload", { retainForever: true });
-  expect(store.claimSend("prototype-review", "owed-before-dispatch", String(PRIVATE.id), NOW, "same payload",
-    { retryUnsentPending: true, retainForever: true })).toMatchObject({ claimed: true, resume: { cloneDispatchStarted: false } });
+  store.claimSend("prototype-review", "unselected", String(PRIVATE.id), NOW, "same payload", { retainForever: true });
+  store.close();
+  store = new TelegramBotStore(filename);
+  expect(store.claimSend("prototype-review", "unselected", String(PRIVATE.id), NOW, "same payload",
+    { retryUnsentPending: true, retainForever: true })).toEqual({ claimed: true });
+  expect(store.sendRow("prototype-review", "unselected")).toMatchObject({ state: "pending", botId: null,
+    cloneSenderId: null, cloneDispatchStarted: false });
+
+  store.claimSend("prototype-review", "selected-before-dispatch", String(PRIVATE.id), NOW, "same payload", { retainForever: true });
+  store.postingState(db => db.query("UPDATE sends SET bot_id='clone:relay:target', clone_sender_id='sender' WHERE caller_key=? AND client_request_id=?")
+    .run("prototype-review", "selected-before-dispatch"));
+  expect(store.claimSend("prototype-review", "selected-before-dispatch", String(PRIVATE.id), NOW, "same payload",
+    { retryUnsentPending: true, retainForever: true })).toMatchObject({ claimed: true, resume: { cloneDispatchStarted: false, botId: "clone:relay:target" } });
 });
 
 test("paging is newest first, and the cursor stays stable while new messages arrive", () => {

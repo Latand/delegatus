@@ -142,10 +142,9 @@ export async function recoverSeatAuthentication(
         }
       } catch { settled = false; }
     }
-    if (settled) {
-      input.state = { ...input.state, authTelegramOwed: telegramQueue.slice(1) };
-      persist();
-    }
+    if (settled) input.state = { ...input.state, authTelegramOwed: telegramQueue.slice(1) };
+    else if (owedTelegram) input.state = { ...input.state, authTelegramOwed: [...telegramQueue.slice(1), owedTelegram] };
+    if (settled || owedTelegram) persist();
   }
   const outcome = seat && !seatTurnProgressing(seat) ? await sources.seatTurnOutcome?.(seat.conversationId) ?? null : null;
   const credentialScope = seat ? `seat-auth-baseline:${input.project}:${seat.seatEpoch}` : null;

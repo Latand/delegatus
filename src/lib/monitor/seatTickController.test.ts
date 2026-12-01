@@ -1532,7 +1532,7 @@ describe("seat authentication recovery through production seams", () => {
       registry.persistMigrationProviderReceipt(id, revision, starting.migration!.operationId, receipt);
       registry.commitSuccessor(id, { id: "fixture-manual-moved", path: targetPath, accountId }, revision, starting.migration!.operationId, receipt);
     }
-    async function restartAuthentication(credentialReader?: string, retryTelegram = false, crashBeforeDispatch = false, crashAfterSend = false) {
+    async function restartAuthentication(credentialReader?: string, retryTelegram = false, crashBeforeDispatch = false, crashAfterSend = false, crashBeforeSender = false) {
       const active = orchestratorSeatFor(PROJECT).active!;
       const activeTranscript = registry.conversation(active.conversationId! as Parameters<typeof registry.conversation>[0])?.generations.at(-1)?.path ?? active.path ?? transcript;
       const script = `
@@ -1545,7 +1545,7 @@ describe("seat authentication recovery through production seams", () => {
         const { readSeatTickState, writeSeatTickState } = await import("./src/lib/monitor/seatTickState");
         const { defaultSeatTickSources } = await import("./src/lib/monitor/seatTickSources");
         let bot;
-        if (${retryTelegram} || ${crashBeforeDispatch} || ${crashAfterSend}) {
+        if (${retryTelegram} || ${crashBeforeDispatch} || ${crashAfterSend} || ${crashBeforeSender}) {
           const { TelegramBotService, productionTelegramBotDependencies, setTelegramBotServiceForTests } = await import("./src/lib/telegram/bot/service");
           const { FakeBotTransport } = await import("./src/lib/telegram/bot/fakeTransport");
           bot = new FakeBotTransport();
@@ -1560,13 +1560,17 @@ describe("seat authentication recovery through production seams", () => {
           const { CloneDirectory } = await import("./src/lib/externalRelay/cloneDirectory");
           CloneDirectory.prototype.refreshAuthoritySnapshot = async function () { process.exit(0); };
         }
+        if (${crashBeforeSender}) {
+          const { BotSelector } = await import("./src/lib/telegram/bot/multiBot");
+          BotSelector.prototype.selection = function () { process.exit(0); };
+        }
         const project = ${JSON.stringify(PROJECT)};
         const input = { project, now: ${clock}, state: readSeatTickState(project),
           seat: ${JSON.stringify({ conversationId: active.conversationId, seatEpoch: active.seatEpoch, path: activeTranscript, designatedAt: active.designatedAt, turn: "idle", activity: null })} };
         const unexpected = () => { throw new Error("restart attempted another authentication effect"); };
         await recoverSeatAuthentication(input, { ...defaultSeatTickSources(), seatTurnOutcome: () => readSeatTurnOutcome(${JSON.stringify(engine)}, ${JSON.stringify(activeTranscript)}) },
           readSeatTickState, writeSeatTickState, readSeatTickState(project).authCardsOwed?.length ? () => false : unexpected, { rotate: unexpected,
-            telegram: ${retryTelegram || crashBeforeDispatch || crashAfterSend} ? undefined : readSeatTickState(project).authTelegramOwed?.length ? async () => { throw Object.assign(new Error("fixture restart refusal"), { code: "bot_not_connected" }); } : unexpected });
+            telegram: ${retryTelegram || crashBeforeDispatch || crashAfterSend || crashBeforeSender} ? undefined : readSeatTickState(project).authTelegramOwed?.length ? async () => { throw Object.assign(new Error("fixture restart refusal"), { code: "bot_not_connected" }); } : unexpected });
         writeSeatTickState(project, input.state);
         if (bot?.calls.some(call => call.method.startsWith("send"))) throw new Error("restart used the Bot API");
         console.log(JSON.stringify(readSeatTickState(project)));
@@ -1575,7 +1579,7 @@ describe("seat authentication recovery through production seams", () => {
       const output = await new Response(child.stdout).text();
       const errors = await new Response(child.stderr).text();
       expect({ status: await child.exited, errors }).toEqual({ status: 0, errors: "" });
-      if (crashBeforeDispatch || crashAfterSend) return readSeatTickState(PROJECT);
+      if (crashBeforeDispatch || crashAfterSend || crashBeforeSender) return readSeatTickState(PROJECT);
       return JSON.parse(output.trimEnd().split("\n").at(-1)!) as SeatTickProjectState;
     }
     // Authentication repair permits a wake only while the independent MCP
@@ -1973,6 +1977,57 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.botSends()).toHaveLength(0);
       expect(f.reports()).toHaveLength(1);
       expect(f.reports()[0]?.telegram).toBeUndefined();
+    });
+  });
+
+  test("an uncertain owed notice does not block later notices from reaching the verified clone", async () => {
+    await authFixture(false, async f => {
+      f.setCatalogAvailable(false);
+      await f.check();
+      const first = f.row().authTelegramOwed![0]!;
+      writeSeatTickState(PROJECT, { ...f.row(), authTelegramOwed: [first,
+        { id: `${first.id}-later`, audience: "operator", text: "Later private notice" }] });
+      f.setCatalogAvailable(true);
+      f.setCloneSendError("send_uncertain");
+      await f.restartAuthentication(undefined, true);
+      expect(f.row().authTelegramOwed?.map(notice => notice.id)).toEqual([`${first.id}-later`, first.id]);
+      expect(f.cloneSends.map(call => call.client_key)).toHaveLength(1);
+      expect(f.botSends()).toHaveLength(0);
+
+      f.setCloneSendError(null);
+      await f.restartAuthentication(undefined, true);
+      expect(f.row().authTelegramOwed).toEqual([first]);
+      expect(f.cloneSends.map(call => call.text)).toEqual([first.text, "Later private notice"]);
+      await f.restartAuthentication(undefined, true);
+      expect(f.row().authTelegramOwed).toEqual([first]);
+      expect(f.cloneSends.map(call => call.text)).toEqual([first.text, "Later private notice"]);
+      expect(f.cloneSends.filter(call => call.text === "Later private notice")).toHaveLength(1);
+      expect(f.botSends()).toHaveLength(0);
+    });
+  });
+
+  test("a restart after claim but before sender selection retries the unselected notice", async () => {
+    await authFixture(false, async f => {
+      f.setCatalogAvailable(false);
+      await f.check();
+      f.setCatalogAvailable(true);
+      const id = f.row().authTelegramOwed![0]!.id;
+      const exited = await f.restartAuthentication(undefined, false, false, false, true);
+      expect(exited.authTelegramOwed).toHaveLength(1);
+      const { statePath } = await import("@/lib/configDir");
+      const { TelegramBotStore } = await import("@/lib/telegram/bot/store");
+      const receipts = new TelegramBotStore(statePath("telegram", "bot.sqlite"));
+      try {
+        expect(receipts.sendRow("prototype-review", id)).toMatchObject({ state: "pending", botId: null,
+          cloneSenderId: null, cloneDispatchStarted: false });
+      } finally { receipts.close(); }
+      expect(f.cloneSends).toHaveLength(0);
+
+      const recovered = await f.restartAuthentication(undefined, true);
+      expect(recovered.authTelegramOwed).toEqual([]);
+      expect(f.cloneSends).toHaveLength(1);
+      expect(f.cloneSends[0]?.chat_id).toBe(41);
+      expect(f.botSends()).toHaveLength(0);
     });
   });
 
