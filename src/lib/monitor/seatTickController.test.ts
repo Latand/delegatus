@@ -1549,7 +1549,8 @@ describe("seat authentication recovery through production seams", () => {
           const { TelegramBotService, productionTelegramBotDependencies, setTelegramBotServiceForTests } = await import("./src/lib/telegram/bot/service");
           const { FakeBotTransport } = await import("./src/lib/telegram/bot/fakeTransport");
           bot = new FakeBotTransport();
-          const service = new TelegramBotService({ ...productionTelegramBotDependencies(), transportFor: () => bot });
+          const service = new TelegramBotService({ ...productionTelegramBotDependencies(), transportFor: () => bot,
+            now: () => new Date(${JSON.stringify(AUTH_AT)}) });
           if (${crashAfterSend}) {
             const send = service.sendOwnerNotice.bind(service);
             service.sendOwnerNotice = async input => { await send(input); process.exit(0); return null; };
@@ -2081,9 +2082,10 @@ describe("seat authentication recovery through production seams", () => {
       const receipts = new TelegramBotStore(statePath("telegram", "bot.sqlite"));
       try {
         const id = crashed.authTelegramOwed![0]!.id;
-        expect(receipts.sendRow("prototype-review", id)).toMatchObject({ state: "sent", messageIds: [1] });
-        receipts.retain([], new Date("2026-11-09T00:00:00Z"), { messages: 100, days: 30 });
-        expect(receipts.sendRow("prototype-review", id)).toMatchObject({ state: "sent", messageIds: [1] });
+        const sentReceipt = { state: "sent", messageIds: [1], sentAt: AUTH_AT };
+        expect(receipts.sendRow("prototype-review", id)).toMatchObject(sentReceipt);
+        receipts.retain([], new Date(AUTH_TS + 32 * 86_400_000), { messages: 100, days: 30 });
+        expect(receipts.sendRow("prototype-review", id)).toMatchObject(sentReceipt);
       } finally { receipts.close(); }
 
       const recovered = await f.restartAuthentication(undefined, true);
