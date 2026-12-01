@@ -23,9 +23,9 @@ console.info = (...args) => console.error(...args);
 console.debug = (...args) => console.error(...args);
 /** A walk's claim waits this long for another holder to hand over. */
 const LEASE_WAIT_MS = 30_000;
-/** A walk asks this often whether its volume reading has gone stale, and its
- * checkpoints, which run at every step, ask no more often than this part. */
+/** A walk asks on this beat whether its volume reading has gone stale. */
 const WALK_OBSERVATION_BEAT_MS = 5_000;
+/** Its checkpoints run at every step, so they ask at most this often. */
 const WALK_OBSERVATION_CHECK_MS = 1_000;
 let cache: WorktreeSweepCache | undefined;
 let discovery: WorktreeSweepDiscovery | undefined;
