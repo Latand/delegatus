@@ -246,11 +246,11 @@ test("phone: Dismiss takes a lane out of the pin and out of the bar's badge on t
   expect(card(host, "p-a")).not.toBeNull();
   expect(badge(host)).toBe("1");
   expect(host.querySelector("[data-phone-kanban-tab=inbox] [data-phone-tab-needs]")?.textContent).toBe("1");
-  /* The queue sheet the badge opens lists the same one lane. */
+  /* The Legatus sheet the badge opens lists the same one lane. */
   act(() => (host.querySelector('[data-mobile2-open="attention"]') as HTMLElement).click());
   const sheet = dom.document.querySelector('[data-mobile2-sheet="attention"]')!;
   expect(sheet).not.toBeNull();
-  expect([...sheet.querySelectorAll("[data-mobile2-pipeline-row]")].map((el) => el.getAttribute("data-mobile2-pipeline-row"))).toEqual(["p-b"]);
+  expect([...sheet.querySelectorAll('[data-legatus-wait="pipeline"]')].map((el) => el.getAttribute("data-legatus-wait-id"))).toEqual(["p-b"]);
   act(() => (sheet.querySelector("[data-mobile2-close]") as unknown as HTMLElement).click());
 
   await until(() => refuse !== null);

@@ -8188,6 +8188,99 @@ browserTest("task chip: the phone task screen's Ask button attaches the task and
   if (failures.length) throw new Error(failures.join("\n"));
 }, 180_000);
 
+describe("Legatus screen on the phone", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 4, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=<state>` at
+   * 390 and 560 px, uk and en, light and dark: the switcher's Legatus row and
+   * New agent after Overview, the Legatus screen it opens (the seat card or
+   * «Start Legatus», the column, the orchestrators), and the ⚠'s Legatus
+   * sheet. Readings: the ⚠, the switcher's row, the tab and the list's rows
+   * say one number; the switcher's rows and «Start Legatus» are 44 px tall.
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-screen/phone/` with
+   * `readings-phone.json`; `LLV_LEGATUS_FRAMES` narrows the run.
+   *
+   *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "Legatus screen on the phone"
+   */
+  browserTest("the switcher's Legatus row, its screen and the ⚠ sheet, every state", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-screen", "phone");
+    const bundle = path.resolve(".artifacts/legatus-phone-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(bundle, { recursive: true });
+    const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+    const server = await serveEvidenceFixture(bundle, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await launchChromium();
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const states = [["not-started", 3], ["empty", 0], ["normal", 2], ["busy", 6]] as const;
+    try {
+      for (const [state, forms] of states) for (const width of [390, 560] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const base = `${width}-${lang}-${theme}-${state}`;
+        if (only.length && !only.some((term) => base.includes(term))) continue;
+        const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, colorScheme: theme, reducedMotion: "reduce", locale: lang === "uk" ? "uk-UA" : "en-GB" });
+        try {
+          const page = await context.newPage();
+          await page.goto(`${server.base}?lang=${lang}&legatus=${state}&scenario=forms&forms=${forms}`);
+          await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          const fail = (frame: string, what: string) => failures.push(`${base}-${frame}: ${what}`);
+          const badge = () => page.evaluate(() => Number(document.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count") ?? "0"));
+
+          /* The switcher: Overview, then Legatus and New agent. */
+          await page.click('[data-mobile2-open="projects"]');
+          await page.waitForSelector("[data-mobile2-legatus]", { timeout: 10_000 });
+          await page.waitForTimeout(300);
+          const switcher = await page.evaluate(() => {
+            const row = document.querySelector("[data-mobile2-legatus]") as HTMLElement;
+            const add = document.querySelector("[data-mobile2-new-agent]") as HTMLElement;
+            return { needs: Number(row.querySelector("[data-rail-needs]")?.textContent?.replace(/\D+/g, "") || "0"), rowHeight: row.getBoundingClientRect().height, addHeight: add.getBoundingClientRect().height };
+          });
+          readings[`${base}-sheet`] = { ...switcher, badge: await badge() };
+          if (switcher.rowHeight < 44 || switcher.addHeight < 44) fail("sheet", `rows under 44 px ${JSON.stringify(switcher)}`);
+          if (switcher.needs !== await badge()) fail("sheet", `the Legatus row says ${switcher.needs}, the ⚠ ${await badge()}`);
+          await page.screenshot({ path: path.join(out, `${base}-sheet.png`) });
+
+          /* The Legatus screen. */
+          await page.click("[data-mobile2-legatus]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-column] [data-decision-list]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          const screen = await page.evaluate(() => {
+            const column = document.querySelector("[data-legatus-column]");
+            const start = document.querySelector("[data-legatus-start]") as HTMLElement | null;
+            return {
+              state: document.querySelector("[data-legatus-screen]")?.getAttribute("data-legatus-screen") ?? null,
+              tab: Number(column?.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')?.textContent ?? "0"),
+              rows: Number(column?.querySelector("[data-decision-list]")?.getAttribute("data-decision-list") ?? "-1"),
+              startHeight: start ? start.getBoundingClientRect().height : null,
+              cards: document.querySelectorAll("[data-legatus-card]").length,
+              done: /«?(Done|Готово)»?/.test(column?.textContent ?? ""),
+            };
+          });
+          readings[`${base}-screen`] = screen;
+          if (screen.tab !== await badge() || screen.rows !== screen.tab) fail("screen", `counters differ ${JSON.stringify(screen)} against ⚠ ${await badge()}`);
+          if (screen.startHeight !== null && screen.startHeight < 44) fail("screen", `«Start Legatus» is ${screen.startHeight} px`);
+          if (screen.done) fail("screen", "«Done» is drawn in the column");
+          await page.screenshot({ path: path.join(out, `${base}-screen.png`), fullPage: true });
+
+          /* The ⚠ sheet: the same column. */
+          if (await badge() > 0) {
+            await page.click('[data-mobile2-open="attention"]');
+            await page.waitForSelector("[data-legatus-sheet] [data-decision-list]", { timeout: 10_000 });
+            await page.waitForTimeout(500);
+            const sheet = await page.evaluate(() => Number(document.querySelector("[data-legatus-sheet] [data-decision-list]")?.getAttribute("data-decision-list") ?? "-1"));
+            readings[`${base}-needs`] = { rows: sheet };
+            if (sheet !== await badge()) fail("needs", `the sheet lists ${sheet}, the ⚠ says ${await badge()}`);
+            await page.screenshot({ path: path.join(out, `${base}-needs.png`) });
+          }
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "readings-phone.json"), `${JSON.stringify(readings, null, 2)}\n`);
+      if (failures.length) throw new Error(failures.join("\n"));
+    } finally { await browser.close(); server.stop(); }
+  }, 3_600_000);
+});
+
 describe("agent memory isolation", () => {
   browserTest("memory Needs-you row names the stage and limit in en and uk", async () => {
     const out = path.resolve(".artifacts/agent-memory-phone");

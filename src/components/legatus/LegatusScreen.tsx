@@ -1,0 +1,290 @@
+"use client";
+
+import { Landmark, LoaderCircle } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react";
+
+import type { MobileAttentionEntry } from "@/components/attention/attentionQueue";
+import { AnsweredForYou, DecisionList, DecisionTabs, type DecisionTab } from "@/components/decisions/DecisionColumn";
+import { DecisionOriginProvider, type DecisionOrigin } from "@/components/decisions/decisionOrigin";
+import { takeLegatusNeedsRequest, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
+import { ALL_DECISIONS } from "@/components/decisions/useOperatorDecisions";
+import { KanbanSeat } from "@/components/kanban/KanbanSeat";
+import { MobileBarTitle, MobileShell, type MobileShellHost } from "@/components/mobile/MobileShell";
+import { MobileSeatCard } from "@/components/mobile/MobileSeatCard";
+import { ReportLog } from "@/components/orchestrator/reportLog/ReportLog";
+import type { LegatusSeatSlots } from "@/components/orchestrator/OrchestratorPanel";
+import { DashboardBar } from "@/components/ProjectBar";
+import { projectTitle } from "@/lib/displayNames";
+import { useLocale } from "@/lib/i18n";
+import type { LegatusScreenRead } from "@/lib/orchestrator/legatusScreen";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import type { FileEntry, ResourcesSystem } from "@/lib/types";
+
+import { LegatusSeatLines } from "./LegatusSeatLines";
+import { NeedsYouWaitRows, nonFormWaits } from "./NeedsYouWaitRows";
+import { OrchestratorGrid } from "./OrchestratorGrid";
+import { startLegatus, useLegatusScreen, type LegatusScreenState } from "./useLegatusScreen";
+
+/*
+ * The Legatus screen (docs/design/legatus/build-plan.md, slice 4; accepted
+ * prototype at c0f7da57, variant 2). The board's bar with only the needs-you
+ * island; the Legatus seat as the project boards draw theirs (`KanbanSeat`),
+ * titled «Legatus», with its state and next wake, the load gauge and a closed
+ * «How far Legatus decides alone» under the header, the chat, and a column of
+ * every project's forms beside it; then the orchestrators of every machine.
+ *
+ * Before Legatus is started the screen says so and offers «Start Legatus»:
+ * starting it gives Legatus a seat, nothing more. The forms still wait in the
+ * same column, so «Needs you» opens here whether Legatus runs or not.
+ */
+
+/** How a cross-project list names a project: Legatus's own forms by «Legatus», the rest by their display name. */
+export function useLegatusOrigin(projectDisplayNames: Readonly<Record<string, string>>): DecisionOrigin {
+  const { t } = useLocale();
+  const legatus = t("legatus.title");
+  return useMemo(() => ({
+    projectName: (project: string) => isLegatusProject(project) ? legatus : projectTitle(project, projectDisplayNames[project], undefined) ?? project,
+  }), [projectDisplayNames, legatus]);
+}
+
+export type LegatusScreenStateName = "loading" | "not-started" | "starting" | "running";
+
+export function legatusScreenState(read: LegatusScreenRead | null): LegatusScreenStateName {
+  if (!read) return "loading";
+  if (read.seat) return "running";
+  return read.pending ? "starting" : "not-started";
+}
+
+/** The column over every project's forms, the Legatus reports, and «Answered for you». */
+export interface LegatusWaits {
+  /** The header's list; the column lists the entries that are not forms after the forms. */
+  entries: readonly MobileAttentionEntry[];
+  onOpen: (entry: MobileAttentionEntry) => void;
+}
+
+export function LegatusColumn({ project, tab, onTab, focus, count, touch = false, waits }: {
+  project: string | null;
+  waits?: LegatusWaits;
+  tab: DecisionTab;
+  onTab: (tab: DecisionTab) => void;
+  focus?: { reviewId?: string; nonce: number } | null;
+  count: number;
+  touch?: boolean;
+}) {
+  const others = waits ? nonFormWaits(waits.entries) : [];
+  const tail = waits && others.length ? { count: others.length, node: <NeedsYouWaitRows entries={others} onOpen={waits.onOpen} touch={touch} /> } : undefined;
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-card" data-decision-column={tab} data-legatus-column="">
+      <DecisionTabs tab={tab} onTab={onTab} count={count} touch={touch} answered />
+      {tab === "decisions"
+        ? <DecisionList key={ALL_DECISIONS} project={ALL_DECISIONS} focus={focus} touch={touch} {...(tail ? { tail } : {})} />
+        : tab === "answered"
+          ? <AnsweredForYou touch={touch} />
+          : project
+            ? <ReportLog key={project} project={project} variant={touch ? "screen" : "column"} headless={!touch} />
+            : <ReportsNone touch={touch} />}
+    </div>
+  );
+}
+
+/** Reports before this installation has a Legatus identity: there is no log to read yet. */
+function ReportsNone({ touch }: { touch: boolean }) {
+  const { t } = useLocale();
+  return <p data-legatus-reports-none="" className={`m-0 text-body text-muted ${touch ? "px-4 py-3" : "p-4"}`}>{t("legatus.reportsNone")}</p>;
+}
+
+/** The not-started face: what Legatus is, «Start Legatus», and why a start failed. */
+function NotStarted({ starting, onStart, error }: { starting: boolean; onStart: () => void; error: string | null }) {
+  const { t } = useLocale();
+  return (
+    <div data-legatus-not-started="" className="flex min-w-0 flex-col gap-2 px-3 py-3">
+      <p className="m-0 text-body font-semibold text-primary">{t("legatus.notStarted.title")}</p>
+      <p className="m-0 max-w-[640px] text-ui text-secondary">{t("legatus.notStarted.body")}</p>
+      <button
+        type="button"
+        data-legatus-start=""
+        disabled={starting}
+        onClick={onStart}
+        className="inline-flex h-9 items-center justify-center gap-1.5 self-start rounded-control bg-accent px-3.5 text-ui font-semibold text-white hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60 [@media(pointer:coarse)]:h-11"
+      >
+        {starting ? <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden /> : <Landmark className="h-4 w-4" aria-hidden />}
+        {starting ? t("legatus.starting") : t("legatus.start")}
+      </button>
+      {error ? <p role="alert" data-legatus-start-error="" className="m-0 text-ui text-danger">{error}</p> : null}
+    </div>
+  );
+}
+
+function LegatusMark() {
+  return (
+    <span data-legatus-mark="" className="inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
+      <Landmark className="h-4 w-4" aria-hidden />
+    </span>
+  );
+}
+
+export interface LegatusScreenProps {
+  files: readonly FileEntry[];
+  projectDisplayNames: Readonly<Record<string, string>>;
+  /** Waiting forms per project, the header's own count split by project. */
+  needsByProject: ReadonlyMap<string, number>;
+  /** The header's «Needs you» number. */
+  waitingCount: number;
+  /** Epoch ms. */
+  now: number;
+  phone?: boolean;
+  mobileShell?: MobileShellHost | null;
+  onOpenProject: (project: string) => void;
+  /** Phone: the Legatus chat as the standard conversation screen. */
+  onOpenConversation?: (file: FileEntry) => void;
+  /** The header's list, for the waits that are not forms. */
+  waits?: LegatusWaits;
+  /** The page's own read of the seats, which the sidebar's row shares; absent, the screen reads its own. */
+  screen?: LegatusScreenState;
+  /** A known read and machine load, drawn without requests (the evidence drivers pass them). */
+  initial?: LegatusScreenRead;
+  initialSystem?: ResourcesSystem | null;
+}
+
+export function LegatusScreen({ files, projectDisplayNames, needsByProject, waitingCount, now, phone = false, mobileShell = null, onOpenProject, onOpenConversation, screen, initial, initialSystem, waits }: LegatusScreenProps) {
+  const { t } = useLocale();
+  const own = useLegatusScreen(!screen, initial);
+  const legatus = screen ?? own;
+  const read = legatus.read;
+  const state = legatusScreenState(read);
+  const gridId = useId();
+  /* The key of a start whose outcome is unknown: a retry replays it. */
+  const [requestId, setRequestId] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+  const start = useCallback(async () => {
+    const key = requestId ?? `legatus-start-${crypto.randomUUID()}`;
+    setRequestId(key);
+    setSending(true);
+    setStartError(null);
+    const answer = await startLegatus(key);
+    setSending(false);
+    if (answer.ok) { setRequestId(null); await legatus.refresh(); return; }
+    if (answer.status === 403) setStartError(t("legatus.startOwnerOnly"));
+    else setStartError(t("legatus.startFailed", { error: answer.error }));
+    /* A refusal settled that key; a lost answer or a server fault leaves it for the retry. */
+    if (answer.status >= 400 && answer.status < 500) setRequestId(null);
+  }, [requestId, legatus, t]);
+
+  const origin = useLegatusOrigin(projectDisplayNames);
+  const projectName = origin.projectName;
+
+  /* The column's tab: «Needs you» until the operator picks another; a press on «Needs you» puts it back. */
+  const [tab, setTab] = useState<DecisionTab>("decisions");
+  const needsNonce = useLegatusNeedsRequest();
+  const seatHolds = state === "running";
+  useEffect(() => {
+    /* While a seat runs its panel takes the request and opens its own column. */
+    if (seatHolds) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- a press elsewhere opens this column once
+    if (takeLegatusNeedsRequest()) setTab("decisions");
+  }, [needsNonce, seatHolds]);
+
+  const legatusKey = read?.project ?? null;
+  const slots = useMemo<LegatusSeatSlots | undefined>(() => legatusKey ? {
+    belowHeader: <LegatusSeatLines project={legatusKey} now={now} {...(initialSystem !== undefined ? { initialSystem } : {})} />,
+    column: (columnTab, onTab, focus) => <LegatusColumn project={legatusKey} tab={columnTab} onTab={onTab} focus={focus} count={waitingCount} {...(waits ? { waits } : {})} />,
+    count: waitingCount,
+  } : undefined, [legatusKey, now, initialSystem, waitingCount, waits]);
+
+  const grid = (
+    <OrchestratorGrid
+      cards={read?.orchestrators ?? []}
+      files={files}
+      projectName={projectName}
+      needsByProject={needsByProject}
+      phone={phone}
+      onOpenProject={onOpenProject}
+    />
+  );
+  const failedLine = legatus.failed ? <p role="status" data-legatus-read-failed="" className="m-0 text-ui text-warning">{t("legatus.readFailed")}</p> : null;
+  const notStarted = state === "loading" ? (
+    <p role="status" className="m-0 flex items-center gap-2 px-3 py-3 text-ui text-muted"><LoaderCircle className="h-4 w-4 animate-spin" aria-hidden />{t("decisions.loading")}</p>
+  ) : <NotStarted starting={state === "starting" || sending} onStart={() => void start()} error={startError} />;
+
+  if (phone) {
+    return (
+      <DecisionOriginProvider value={origin}>
+        <MobileShell
+          screen="board"
+          title={<MobileBarTitle eyebrow={mobileShell?.workspaceEyebrow}>{t("legatus.title")}</MobileBarTitle>}
+          titleLabel={t("mobile2.bar.switchProject")}
+          titleOpens={mobileShell ? "projects" : undefined}
+          host={mobileShell}
+          /* Legatus's screen has no board, so no board menu. */
+          menu={false}
+        >
+          <div data-legatus-screen={state} className="kb flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 pb-6 pt-3">
+            {failedLine}
+            {read?.seat && read.project ? (
+              <div className="flex flex-col overflow-hidden rounded-surface border border-border bg-card">
+                <MobileSeatCard project={read.project} projectName={t("legatus.title")} files={files} now={Math.floor(now / 1000)}
+                  onOpenConversation={(file) => onOpenConversation?.(file)} />
+                <LegatusSeatLines project={read.project} now={now} {...(initialSystem !== undefined ? { initialSystem } : {})} />
+              </div>
+            ) : (
+              <section aria-label={t("legatus.title")} className="flex items-start gap-2 rounded-surface border border-border bg-card px-1 py-1">
+                <span className="pl-2 pt-3"><LegatusMark /></span>
+                {notStarted}
+              </section>
+            )}
+            <section className="flex min-h-[320px] flex-col overflow-hidden rounded-surface border border-border bg-card">
+              <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} count={waitingCount} {...(waits ? { waits } : {})} touch />
+            </section>
+            {grid}
+          </div>
+        </MobileShell>
+      </DecisionOriginProvider>
+    );
+  }
+
+  let seat: ReactNode;
+  if (read?.seat && read.project && slots) {
+    seat = <KanbanSeat project={read.project} projectName={t("legatus.title")} files={files} boardId={gridId} legatus={slots} />;
+  } else {
+    seat = (
+      <section aria-label={t("legatus.title")} data-legatus-seat-placeholder={state}
+        className="relative z-[3] mx-auto mt-[var(--kb-stack)] flex h-[min(75dvh,760px)] w-[calc(100%-2*var(--kb-edge))] max-w-[1040px] flex-col overflow-hidden rounded-surface border border-border bg-card shadow-1">
+        <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
+          <LegatusMark />
+          <strong className="text-body text-primary">{t("legatus.title")}</strong>
+        </header>
+        {notStarted}
+        <div className="flex min-h-0 flex-1 flex-col border-t border-border">
+          <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} count={waitingCount} {...(waits ? { waits } : {})} />
+        </div>
+      </section>
+    );
+  }
+  return (
+    <DecisionOriginProvider value={origin}>
+      <div className="kb flex h-full min-h-0 min-w-0 flex-1 flex-col" data-legatus-screen={state} aria-label={t("legatus.screenAria")}>
+        <DashboardBar
+          lead={() => (
+            <h1 data-bar-whole="" className="m-0 flex min-w-0 items-center gap-1.5 text-body font-bold text-primary">
+              <span className="truncate">{t("legatus.title")}</span>
+              <Landmark className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+            </h1>
+          )}
+          status={null}
+          find={null}
+          trail={() => null}
+        />
+        <div className="kb-body">
+          <div className="kb-pane">
+            <div className="kb-page">
+              {failedLine ? <div className="px-[var(--kb-edge)] pt-2">{failedLine}</div> : null}
+              {seat}
+              <div id={gridId} tabIndex={-1} className="px-[var(--kb-edge)] pb-6 pt-4 outline-none">{grid}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </DecisionOriginProvider>
+  );
+}

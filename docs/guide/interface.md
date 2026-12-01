@@ -1,7 +1,7 @@
 # A tour of the interface
 
 This page walks through the screens you work in, one piece at a time: the
-board, the **Needs you** panel, a card's ⋯ menu, the agent window, the sidebar,
+board, **Needs you** and the Legatus screen, a card's ⋯ menu, the agent window, the sidebar,
 conversations and the composer. For the ideas behind them, read
 [Core concepts](concepts.md); for the things you do every day, read
 [Everyday workflows](workflows.md).
@@ -48,16 +48,35 @@ project's orchestrator can handle goes to it first, and the card says so; the
 manual answers, such as skip and retry, are in the card's ⋯.
 
 - **The counter.** **Needs you** at the top of the board counts what waits
-  across all projects.
-- **The panel.** It lists each item by project, with the waiting agent's role,
-  and lets you dismiss an item or answer a permission prompt in place.
+  across all projects. The sidebar's **Legatus** row and the phone's ⚠ show
+  the same number.
+- **The list.** A press on **Needs you**, from any board, opens the Legatus
+  screen with its column on **Needs you N**: every project's forms, each with
+  who asked and from which project, then any other wait of a project with no
+  orchestrator, which opens its card. On a phone the ⚠ opens the same column
+  as a sheet.
 - **What it holds.** Only what waits on you. What a rule or the orchestrator
   settled goes to the Reports log as a completed line.
-- **Done.** This section lists what finished in the last seven days (landed
-  pull requests, deploys, incidents, limits that came back) until you accept
-  each item.
 - **The filter.** While something waits, the **Needs you** filter beside the
   search (or the F key) dims every card that does not wait on you.
+
+## Legatus
+
+Legatus is the orchestrator above every project's orchestrator, on this
+machine and on the machines you linked. The sidebar shows it after
+**Overview**, with **New agent** under it.
+
+- **Its screen.** Legatus's seat with its chat, its state and next wake, the
+  machine's CPU and RAM against a 75–80 % target, and **How far Legatus decides
+  alone**, closed. Beside the chat its column holds **Needs you N**,
+  **Reports** and **Answered for you**. Under the seat, one card per
+  orchestrator on every machine; a card on another machine opens that
+  machine's own Delegatus.
+- **Not started.** An installation starts without Legatus. The screen says so
+  and offers **Start Legatus**, which gives it a seat and a chat. The forms
+  still wait in its column, and Legatus answers none of them for you.
+- **New agent.** Opens a new agent on the board of the project you are on,
+  or of the first project in the sidebar from the Overview or Legatus.
 
 ## A card's ⋯ menu
 

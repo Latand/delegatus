@@ -22542,6 +22542,82 @@ describe("optimistic UI fix line: refusals and older pages say so in place", () 
   }, 600_000);
 });
 
+describe("Legatus screen: frames and readings over the real Viewer", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 4, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=<state>`: the
+   * Legatus screen as «Needs you» opens it from a project's board, in the
+   * not-started, empty, normal and busy states, at 1440, 1200, 1000, 880 and
+   * 768 px, in uk and en, light and dark. Each frame is read before it is
+   * shot: the island, the column's tab, the rail's Legatus row and the rows
+   * of the list say one number; no «Done» is drawn in the column; the column
+   * stands on «Needs you». The phone's widths are the phone driver's.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus screen"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-screen/` (else
+   * `.artifacts/legatus-screen/`) with `readings-desktop.json`;
+   * `LLV_LEGATUS_FRAMES` narrows a run to the frames whose name holds one of
+   * its comma-separated terms.
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-screen");
+  const STATES = [["not-started", 3], ["empty", 0], ["normal", 2], ["busy", 6]] as const;
+  const WIDTHS = [1440, 1200, 1000, 880, 768] as const;
+  const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+
+  browserTest("the Legatus screen from a project's board, every state, width, language and theme", async () => {
+    const work = path.resolve(".artifacts/legatus-screen-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const [state, forms] of STATES) for (const width of WIDTHS) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}-${state}-needs`;
+        if (only.length && !only.some((term) => name.includes(term))) continue;
+        const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=${state}&scenario=forms&forms=${forms}`, { width, height: 900 }, theme, lang, "reduce");
+        try {
+          const page = opened.page;
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-column] [data-decision-list]", { timeout: 20_000 });
+          await page.waitForTimeout(700);
+          const reading = await page.evaluate(() => {
+            const number = (selector: string) => Number((document.querySelector(selector)?.textContent ?? "0").replace(/\D+/g, "") || "0");
+            const column = document.querySelector("[data-legatus-column]");
+            return {
+              screen: document.querySelector("[data-legatus-screen]")?.getAttribute("data-legatus-screen") ?? null,
+              island: document.querySelector("[data-attention-island]")?.hasAttribute("data-attention-zero") ? 0 : number("[data-attention-count]"),
+              tab: number('[data-legatus-column] [data-decision-tab="decisions"] [data-decision-tab-count]'),
+              tabSelected: column?.querySelector('[data-decision-tab="decisions"]')?.getAttribute("aria-selected") ?? null,
+              rail: number("[data-rail-legatus] [data-rail-needs]"),
+              rows: Number(column?.querySelector("[data-decision-list]")?.getAttribute("data-decision-list") ?? "-1"),
+              done: /«?(Done|Готово)»?/.test(column?.textContent ?? ""),
+              cards: document.querySelectorAll("[data-legatus-card]").length,
+              start: Boolean(document.querySelector("[data-legatus-start]")),
+            };
+          });
+          readings[name] = reading;
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          if (reading.island !== reading.tab || reading.tab !== reading.rail || reading.rail !== reading.rows) fail(`counters differ ${JSON.stringify(reading)}`);
+          if (reading.done) fail("«Done» is drawn in the column");
+          if (reading.tabSelected !== "true") fail("the column is not on «Needs you»");
+          if ((state === "not-started") !== reading.start) fail(`«Start Legatus» ${reading.start ? "shown" : "missing"} in ${state}`);
+          await page.screenshot({ path: path.join(OUT, `${name}.png`) });
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 3_600_000);
+});
+
 describe("needs-you panel: renders and readings over the real Viewer", () => {
   /*
    * docs/design/needs-you-options.md, option B, as built: the header control,

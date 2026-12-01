@@ -470,6 +470,59 @@ if (FORMS !== null) {
       decision: { chosen: [{ number: 1, name: say("Коротка", "Short") }], comment: "", at: stuckAt, delivery: "failed", phase: "attention" } } });
 }
 
+/* ── ?legatus=not-started|empty|normal|busy (docs/design/legatus/build-plan.md, slice 4) ──
+   The Legatus screen over the same board: its seat (none before it is
+   started), its own forms beside the projects' (`scenario=forms&forms=N` adds
+   theirs), every orchestrator on this machine and on two linked ones, and the
+   machine's load. Every route below answers only in this mode, so the other
+   frames of this fixture stay as they were. */
+const LEGATUS_STATE = params.get("legatus");
+const LEGATUS_KEY = "legatus:fixture-install";
+NAMES[LEGATUS_KEY] = "legatus";
+const legatusSeat = LEGATUS_STATE && LEGATUS_STATE !== "not-started"
+  ? conversation(LEGATUS_KEY, "Legatus", { engine: "codex", model: "gpt-6.2-sol", ...(LEGATUS_STATE === "empty" ? working(40) : {}) })
+  : null;
+if (legatusSeat) seats[LEGATUS_KEY] = legatusSeat;
+if (legatusSeat && LEGATUS_STATE !== "empty") {
+  const own = LEGATUS_STATE === "busy"
+    ? [{ ago: 3 * MIN, uk: "Відкотити реліз на 1.41.3?", en: "Roll the release back to 1.41.3?" }, { ago: 48 * MIN, uk: "Перевести shop-web на запасний акаунт до ночі?", en: "Move shop-web to the backup account until tonight?" }]
+    : [{ ago: 8 * MIN, uk: "Дозволити оркестратору delegatus злити два лейни підряд?", en: "Let the delegatus orchestrator merge two lanes in a row?" }];
+  own.forEach((form, index) => {
+    const reviewId = `pr_legatus_${index + 1}`;
+    seatDecisions.push({ id: `prototype:${reviewId}`, project: LEGATUS_KEY, taskId: null, reviewId, title: say(form.uk, form.en), createdAt: iso(form.ago),
+      asks: "questions", source: { conversationId: idOf(legatusSeat) }, target: { kind: "seat-decision", project: LEGATUS_KEY, reviewId } });
+  });
+}
+const REMOTE_MACHINES = { work: { label: say("робочий сервер", "work server"), install: "install-work", url: "https://work.example.test/" }, staging: { label: "staging", install: "install-staging", url: null } } as const;
+const remoteCard = (project: string, machine: keyof typeof REMOTE_MACHINES, state: "working" | "waiting" | "done", engine = "codex") => ({
+  project, conversationId: null, path: null, engine, model: engine === "codex" ? "gpt-6.2-sol" : "claude-opus-5-5", remote: true,
+  machine: REMOTE_MACHINES[machine].label, install: REMOTE_MACHINES[machine].install, state, url: REMOTE_MACHINES[machine].url,
+});
+function legatusRead() {
+  const local = Object.entries(seats).filter(([project]) => project !== LEGATUS_KEY).map(([project, path]) => ({
+    project, conversationId: idOf(path), path, engine: "claude", model: "claude-opus-5-5", remote: false, machine: null, install: null }));
+  const remote = LEGATUS_STATE === "busy"
+    ? [remoteCard(D, "work", "working"), remoteCard(S, "work", "waiting"), remoteCard(B, "work", "working", "claude"), remoteCard(D, "staging", "done"),
+      remoteCard(S, "staging", "working"), remoteCard(B, "staging", "waiting", "claude"), remoteCard("repo-notes", "work", "working")]
+    : LEGATUS_STATE === "normal" ? [remoteCard(B, "work", "working", "claude")] : [];
+  const seat = legatusSeat ? { conversationId: idOf(legatusSeat), path: legatusSeat, engine: "codex", model: "gpt-6.2-sol", designatedAt: iso(86_400) } : null;
+  return { project: LEGATUS_KEY, seat, pending: false, orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote] };
+}
+/* The forms `/api/projects/decisions` answers: the seats' own and the tasks' waiting rounds. */
+function legatusDecisions(project: string | null) {
+  const question = (title: string) => [{ id: "choice", text: title, options: [{ label: say("Так", "Yes"), recommended: true }, { label: say("Ні", "No") }] }];
+  const fromSeats = seatDecisions.filter((notice) => !notice.undelivered).map((notice) => ({
+    id: notice.reviewId, title: notice.title, project: notice.project, taskId: null, createdAt: notice.createdAt, source: notice.source ?? { conversationId: null }, variants: [], questions: question(notice.title) }));
+  const fromTasks = tasks.flatMap((row) => {
+    const review = row.prototypeReview as { waitingReviewId?: string | null; title?: string; createdAt?: string } | undefined;
+    return review?.waitingReviewId ? [{ id: review.waitingReviewId, title: review.title ?? String(row.text), project: String(row.project), taskId: String(row.id), taskTitle: String(row.text),
+      createdAt: review.createdAt ?? iso(3_600), source: { conversationId: null }, variants: [], questions: question(review.title ?? String(row.text)) }] : [];
+  });
+  return [...fromTasks, ...fromSeats].filter((row) => project === null || row.project === project).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+const legatusSystem = { ramTotal: 64e9, ramAvailable: LEGATUS_STATE === "busy" ? 11e9 : 22e9, swapTotal: 8e9, swapUsed: 0,
+  loadAverage: LEGATUS_STATE === "busy" ? 13.6 : LEGATUS_STATE === "empty" ? 2.1 : 9.4, cpuCores: 16, capturedAt: new Date(now * 1000).toISOString() };
+
 // A lane parked before any attempt: the same record the engine and MCP read.
 if (params.get("scenario") === "hidden-lane") {
   setKanbanCardsOpenByDefault(true);
@@ -642,6 +695,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       pending: null, exists: true,
     });
   }
+  if (LEGATUS_STATE && url.pathname === "/api/legatus" && method === "GET") return json(legatusRead());
+  if (LEGATUS_STATE && url.pathname === "/api/projects/decisions" && method === "GET") {
+    const all = url.searchParams.get("scope") === "all";
+    return json({ project: all ? "*" : url.searchParams.get("project"), decisions: legatusDecisions(all ? null : url.searchParams.get("project")) });
+  }
+  if (LEGATUS_STATE && url.pathname === "/api/resources") return json({ system: legatusSystem, sessions: [] });
   if (url.pathname === "/api/conversations") return json({ items: [], total: 0, nextCursor: null });
   if (url.pathname === "/api/runtime/snapshot") return json({ code: RUNTIME_PLANE_ABSENT }, 503);
   if (url.pathname === "/api/attention") return json({ ok: true, rootId: "root-fixture", offer: null, live: [], expired: [], records: null, notices: [] });
