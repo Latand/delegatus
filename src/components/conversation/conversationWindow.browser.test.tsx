@@ -8399,7 +8399,7 @@ describe("attached pictures on the phone", () => {
           await page.fill("textarea", DRAFT[lang]);
           const stage = async (files: number[]) => {
             await page.setInputFiles('input[type="file"]', files.map((index) => ({
-              name: `screenshot-${index + 1}.png`, mimeType: "image/png", buffer: SHOTS[index]!,
+              name: `screenshot-${index + 1}.png`, mimeType: "image/png", buffer: SHOTS[index % 3]!,
             })));
           };
           await stage([0]);
@@ -8416,6 +8416,16 @@ describe("attached pictures on the phone", () => {
             (readings[`${tag}-composer-3`] as ComposerReading).hoverRemoveHit = await hoverRemove(page);
             await page.mouse.move(0, 0);
           }
+          /* Six: more than a phone row holds, so the strip scrolls sideways. Then the three extra are removed again. */
+          await stage([3, 4, 5]);
+          await page.waitForFunction(() => document.querySelectorAll('[data-testid="attachment-tile"][data-status="ready"]').length === 6);
+          await page.waitForTimeout(150);
+          readings[`${tag}-composer-6`] = await readComposer(page, mobile, viewport.touch);
+          await page.screenshot({ path: path.join(out, `${tag}-composer-6.png`) });
+          for (const n of [6, 5, 4]) {
+            await page.evaluate((label) => document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click(), translate(lang, "img.removeAria", { n }));
+          }
+          await page.waitForFunction(() => document.querySelectorAll('[data-testid="attachment-tile"]').length === 3);
 
           await page.click('button[type="submit"]');
           await page.evaluate(() => (window as unknown as { llvHost: { settle(status: string): void } }).llvHost.settle("delivered"));
@@ -8469,7 +8479,7 @@ describe("attached pictures on the phone", () => {
     const failures: string[] = [];
     for (const [key, reading] of Object.entries(readings)) {
       if ("tiles" in reading) {
-        const staged = key.endsWith("composer-3") ? 3 : 1;
+        const staged = key.endsWith("composer-6") ? 6 : key.endsWith("composer-3") ? 3 : 1;
         if (reading.tiles.length !== staged) failures.push(`${key}: ${reading.tiles.length} tiles`);
         /* A touch tile is a 48 px thumbnail with a remove that is always
            there; the desktop's 40 px tile shows its remove under the pointer. */
@@ -8482,6 +8492,8 @@ describe("attached pictures on the phone", () => {
         });
         if (reading.hoverRemoveHit === false) failures.push(`${key}: remove under the pointer is covered`);
         if (reading.tray && reading.tray.scrollWidth > reading.tray.clientWidth + 0.5 && !/auto|scroll/.test(reading.tray.overflowX)) failures.push(`${key}: strip squeezes instead of scrolling`);
+        /* Six tiles are wider than a phone: the strip has to be scrolling there, its tiles at full size. */
+        if (staged === 6 && /phone-(320|390)/.test(key) && !(reading.tray && reading.tray.scrollWidth > reading.tray.clientWidth + 0.5)) failures.push(`${key}: six tiles do not scroll`);
         if (reading.fieldVisibleHeight < 30) failures.push(`${key}: field ${reading.fieldVisibleHeight}px`);
         if (!reading.sendHit) failures.push(`${key}: Send not reachable`);
         if (reading.overflowX > 0) failures.push(`${key}: page overflows by ${reading.overflowX}px`);
