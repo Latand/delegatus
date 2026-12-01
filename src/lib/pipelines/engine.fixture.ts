@@ -1945,7 +1945,7 @@ export async function attachIdleStageHost(lane: Pipeline) {
     claimEpoch: 1, claimOwner, pendingAction: null,
   });
   if (settled.kind !== "settled") throw new Error("structured conversation was unavailable");
-  const attempt = lane.runs[0]!.attempts[0]!;
+  const attempt = lane.runs[0]!.attempts.at(-1)!;
   attempt.paneId = null;
   attempt.conversationId = begun.receipt.conversationId;
   attempt.agentPath = transcriptPath;

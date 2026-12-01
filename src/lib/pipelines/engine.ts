@@ -7965,6 +7965,24 @@ function restoreParkDetail(stageId: string, count: number, reason: string): stri
   return `Claude stage ${stageId} restart continuation ${count} of ${RESTORE_CONTINUATION_LIMIT} stopped: ${reason}`;
 }
 
+function restoreDeliveryTimeoutPark(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt): boolean {
+  const restore = attempt.restoreContinuation;
+  if (!restore || pipeline.state !== "needs_decision" || attempt.state !== "needs_decision"
+    || pipeline.stateDetail !== attempt.error) return false;
+  const detail = restoreParkDetail(stageId, restore.count, RESTORE_DELIVERY_TIMEOUT);
+  return attempt.error === `${detail}; ${RESTORE_REPORT_HINT}` || attempt.error === `${detail}; ${RESTORE_RETRY_HINT}`;
+}
+
+async function restoreRetryHostRefusal(target: StageCompletionTarget, ports: PipelinePorts): Promise<PipelinePatchResult | null> {
+  const { conversationId } = target.attempt;
+  const host = conversationId ? await ports.conversationHostProcess?.(conversationId) : null;
+  if (host?.state === "gone") return null;
+  const detail = host?.state === "alive" ? "the failed attempt still has a live stage host; retry was cancelled"
+    : "the stage host's exit is unconfirmed; retry was cancelled";
+  const canReport = reportablePark(target, ports) === "restore";
+  return { error: canReport ? `${detail}. ${RESTORE_REPORT_HINT}` : detail, status: 409 };
+}
+
 /** Startup restores Claude without a prompt and discharges pipeline cuts to
     this controller. Keep custody of that same attempt through native no-op
     turns, missing reports and unavailable-host grace; never replace its session
@@ -18356,6 +18374,14 @@ async function applyPipelinePatch(
         await persist(); requestPipelineTick();
         return { pipeline };
       }
+      // A replacement can retain restartRecovery from its predecessor. The
+      // restore deadline leaves the current conversation responsible for its report.
+      const restoreRetry = stage && attempt && restoreDeliveryTimeoutPark(pipeline, stage.id, attempt)
+        ? { pipeline, stageId: stage.id, attempt } : null;
+      if (restoreRetry) {
+        const refusal = await restoreRetryHostRefusal(restoreRetry, ports);
+        if (refusal) return refusal;
+      }
       const switchRetry = attempt && recoverableRuntimeSwitch(attempt);
       if (stage && attempt && switchRetry && ["running", "needs_decision"].includes(pipeline.state)) {
         if (attempt.report) return { error: "stage already reported", status: 409 };
@@ -18503,7 +18529,7 @@ async function applyPipelinePatch(
         }
         return { error: "stage launch recovery could not verify that the first message remains unanswered", status: 409 };
       }
-      if (pipeline.state === "needs_decision" && stage && attempt?.restartRecovery && !attempt.verdict) {
+      if (!restoreRetry && pipeline.state === "needs_decision" && stage && attempt?.restartRecovery && !attempt.verdict) {
         /* The retained recovery belongs to the old launch. An exit receipt
            never authorizes stopping the conversation's latest generation. */
         const hostExited = !!attempt.conversationId
@@ -18927,11 +18953,9 @@ async function applyPipelinePatch(
         const hostRefusal = await releaseParkedProviderHost(pipeline, stage, attempt, "retry-stage", ports, persist);
         if (hostRefusal) return hostRefusal;
         delete attempt.providerWait?.stageRetry;
-      } else if (!completedRetry && (attempt?.state === "failed" || attempt?.state === "needs_decision")
+      } else if (!restoreRetry && !completedRetry && (attempt?.state === "failed" || attempt?.state === "needs_decision")
         && attempt.conversationId && (await ports.conversationHostProcess?.(attempt.conversationId))?.state === "alive") {
-        const canReport = stage && reportablePark({ pipeline, stageId: stage.id, attempt }, ports) === "restore";
-        const detail = "the failed attempt still has a live stage host; retry was cancelled";
-        return { error: canReport ? `${detail}. ${RESTORE_REPORT_HINT}` : detail, status: 409 };
+        return { error: "the failed attempt still has a live stage host; retry was cancelled", status: 409 };
       }
       if (attempt?.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId)) {
         return { error: "the attempt has a pending delivery; retry once that delivery settles", status: 409 };
@@ -18946,6 +18970,10 @@ async function applyPipelinePatch(
         }
       }
       const commitRetryReset = async (cut: StageInterruption | null): Promise<PipelinePatchResult | null> => {
+        if (restoreRetry) {
+          const refusal = await restoreRetryHostRefusal(restoreRetry, ports);
+          if (refusal) return refusal;
+        }
         assertAuthority?.();
         if (attempt && (cut && unixMs(cut.recordedAt) >= unixMs(attemptEvidenceFloor(attempt)) && deployCutHoldsAttempt(cut, ports)
           || attempt.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId))) {
@@ -19655,8 +19683,7 @@ function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, p
     && attempt.effectiveRole.engine === "claude"
     && restore.conversationId === attempt.conversationId && restore.transcriptPath === attempt.agentPath
     && unixMs(restore.cutAt) >= unixMs(attemptEvidenceFloor(attempt))) {
-    const detail = restoreParkDetail(stageId, restore.count, RESTORE_DELIVERY_TIMEOUT);
-    if (attempt.error === `${detail}; ${RESTORE_REPORT_HINT}` || attempt.error === `${detail}; ${RESTORE_RETRY_HINT}`) kind = "restore";
+    if (restoreDeliveryTimeoutPark(pipeline, stageId, attempt)) kind = "restore";
   }
   if (!kind) return null;
   const generation = ports.conversationGeneration?.(attempt.conversationId);
