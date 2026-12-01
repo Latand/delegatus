@@ -454,7 +454,7 @@ async function parkAtRestoreDeliveryDeadline(r: Awaited<ReturnType<typeof restor
   return parked;
 }
 
-test.each(["original", "replacement", "unknown host identity"] as const)
+test.each(["original", "replacement", "paused replacement", "unknown host identity", "unknown host identity on dead row"] as const)
 ("the resumed conversation reports its saved output after retry and decision refuse (%s)", async scenario => {
   const output = "design.md";
   const fixture = await realWorktreeLane("restore-design-output", [
@@ -463,7 +463,8 @@ test.each(["original", "replacement", "unknown host identity"] as const)
   ]);
   let host: Awaited<ReturnType<typeof attachIdleStageHost>> | undefined;
   try {
-    if (scenario === "replacement") {
+    const replacement = scenario === "replacement" || scenario === "paused replacement";
+    if (replacement) {
       const lane = loadPipelines()[0]!;
       const first = lane.runs[0]!.attempts[0]!;
       first.paneId = null;
@@ -486,11 +487,24 @@ test.each(["original", "replacement", "unknown host identity"] as const)
     const draft = "Draft retained after the restart.\n";
     fs.writeFileSync(filename, draft);
     const lane = await parkAtRestoreDeliveryDeadline(r);
-    const attemptNumber = scenario === "replacement" ? 2 : 1;
+    const attemptNumber = replacement ? 2 : 1;
     const guard = { expectedStageId: "design", expectedAttempt: attemptNumber };
     const stopCalls = () => r.h.calls.filter(call => call.startsWith("stop-host:"));
     const previousStops = stopCalls();
-    if (scenario === "unknown host identity") {
+    if (scenario === "paused replacement") {
+      expect(lane.runs[0]!.attempts.at(-1)).toMatchObject({
+        restartRecovery: { replacedAttempt: 1 }, restoreContinuation: { conversationId: host.attempt.conversationId },
+      });
+      const paused = await patchPipeline(lane.id, { action: "pause", reason: "Wait for the design review" }, r.ports);
+      expect(paused.pipeline).toMatchObject({ state: "paused", stateDetail: "paused by operator" });
+      const resumed = await patchPipeline(lane.id, { action: "resume" }, r.ports);
+      expect(resumed.pipeline).toMatchObject({ state: "needs_decision", stateDetail: lane.stateDetail });
+    }
+    if (scenario === "unknown host identity" || scenario === "unknown host identity on dead row") {
+      if (scenario === "unknown host identity on dead row") {
+        host.registry.upsert({ ...host.row(), status: "dead" });
+        expect(host.row()).toMatchObject({ status: "dead", structuredHost: { process: { pid: host.hostPid } } });
+      }
       r.ports.conversationHostProcess = defaultPipelinePorts({ liveness: { processIdentity: () => null } }).conversationHostProcess;
       expect(await r.ports.conversationHostProcess!(host.attempt.conversationId!)).toEqual({ state: "unknown", pid: host.hostPid });
     }
@@ -503,14 +517,15 @@ test.each(["original", "replacement", "unknown host identity"] as const)
       r.write();
     };
     if (scenario !== "original") resume();
+    const beforeRetry = loadPipelines()[0]!;
     const retry = await patchPipeline(lane.id, { action: "retry-stage", ...guard }, r.ports);
     expect(retry).toMatchObject({ status: 409, error: expect.stringContaining("call stage_report") });
     expect(stopCalls()).toEqual(previousStops);
     const afterRetry = loadPipelines()[0]!;
     expect(afterRetry.state).toBe("needs_decision");
     expect(afterRetry.stateDetail).toBe(lane.stateDetail);
-    expect(afterRetry.cursor).toEqual(lane.cursor);
-    expect(afterRetry.runs).toEqual(lane.runs);
+    expect(afterRetry.cursor).toEqual(beforeRetry.cursor);
+    expect(afterRetry.runs).toEqual(beforeRetry.runs);
     const answer = await patchPipeline(lane.id, { action: "resolve-decision", ...guard,
       answer: "Continue", clientRequestId: "answer-restore-timeout", expectedRevision: pipelineRevision(loadPipelines()[0]!) },
       r.ports, { kind: "operator" });
@@ -545,12 +560,13 @@ test.each(["original", "replacement", "unknown host identity"] as const)
   }
 });
 
-test.each(["gone", "unknown at reset"] as const)("restore retry checks host exit at the cursor reset (%s)", async scenario => {
+test.each(["gone", "gone on dead row", "unknown at reset"] as const)("restore retry checks host exit at the cursor reset (%s)", async scenario => {
   const r = await restoredStage();
   try {
     const lane = await parkAtRestoreDeliveryDeadline(r);
     r.setCompleted(true);
     await stopFixtureProcess(r.f.child);
+    if (scenario === "gone on dead row") r.f.registry.upsert({ ...r.f.row(), status: "dead" });
     expect(await r.ports.conversationHostProcess!(r.f.attempt.conversationId!)).toMatchObject({ state: "gone" });
     r.ports.withRetryCut = async (_conversationId, commit) => {
       if (scenario === "unknown at reset") r.ports.conversationHostProcess = async () => ({ state: "unknown", pid: r.f.hostPid });
@@ -558,7 +574,7 @@ test.each(["gone", "unknown at reset"] as const)("restore retry checks host exit
     };
     const retry = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, r.ports);
     const after = loadPipelines()[0]!;
-    if (scenario === "gone") {
+    if (scenario !== "unknown at reset") {
       expect(retry.error).toBeUndefined();
       expect(after).toMatchObject({ state: "running", cursor: { state: "pending" } });
     } else {

@@ -2794,17 +2794,15 @@ export function defaultPipelinePorts(
       if (!entry) return { state: "unknown", pid: null };
       const host = readHostProcessEvidence(entry.structuredHost?.process ?? null, dependencies.liveness);
       const pid = host.expected?.pid ?? null;
-      const proven = Boolean(host.expected && host.present && host.observedIdentity !== null
-        && host.expected.startIdentity !== null && host.observedIdentity === host.expected.startIdentity);
       /* The process is asked before the row: a terminal row can stand over a
          live engine process (#2790). */
-      if (proven) return { state: "alive", pid };
+      if (host.present && host.expected) {
+        if (host.observedIdentity === null || host.expected.startIdentity === null) return { state: "unknown", pid };
+        if (host.observedIdentity === host.expected.startIdentity) return { state: "alive", pid };
+      }
       if (exitStatusPending(conversationId)) return { state: "unknown", pid };
-      if (entry.status === "dead" || entry.status === "unhosted") return { state: "gone", pid };
-      if (!host.expected) return { state: "unknown", pid };
-      if (!host.present) return { state: "gone", pid };
-      if (host.observedIdentity === null || host.expected.startIdentity === null) return { state: "unknown", pid };
-      return { state: host.observedIdentity === host.expected.startIdentity ? "alive" : "gone", pid };
+      if (host.expected || entry.status === "dead" || entry.status === "unhosted") return { state: "gone", pid };
+      return { state: "unknown", pid };
     },
     conversationHostExited: (conversationId, launchId) => Boolean(hostEndEvidence(conversationId, launchId)?.evidence?.exit),
     conversationHostEnded: (conversationId, launchId) => {
@@ -7965,12 +7963,11 @@ function restoreParkDetail(stageId: string, count: number, reason: string): stri
   return `Claude stage ${stageId} restart continuation ${count} of ${RESTORE_CONTINUATION_LIMIT} stopped: ${reason}`;
 }
 
-function restoreDeliveryTimeoutPark(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt): boolean {
+function restoreDeliveryTimeoutError(stageId: string, attempt: PipelineStageAttempt): string | null {
   const restore = attempt.restoreContinuation;
-  if (!restore || pipeline.state !== "needs_decision" || attempt.state !== "needs_decision"
-    || pipeline.stateDetail !== attempt.error) return false;
+  if (!restore || attempt.state !== "needs_decision") return null;
   const detail = restoreParkDetail(stageId, restore.count, RESTORE_DELIVERY_TIMEOUT);
-  return attempt.error === `${detail}; ${RESTORE_REPORT_HINT}` || attempt.error === `${detail}; ${RESTORE_RETRY_HINT}`;
+  return attempt.error === `${detail}; ${RESTORE_REPORT_HINT}` || attempt.error === `${detail}; ${RESTORE_RETRY_HINT}` ? attempt.error : null;
 }
 
 async function restoreRetryHostRefusal(target: StageCompletionTarget, ports: PipelinePorts): Promise<PipelinePatchResult | null> {
@@ -18319,9 +18316,12 @@ async function applyPipelinePatch(
         delete attempt.suspension.operatorStoppedAt;
       }
       /* #1938: a resumed needs_review lane still names its unreviewed head. */
-      pipeline.stateDetail = (pipeline.state === "needs_review" || pipeline.state === "needs_decision" && currentTerminalReviewPending(pipeline)) && pipeline.reviewPending
-        ? reviewPendingDetail(pipeline.reviewPending)
-        : pauseResumeDetail("resumed", actor);
+      if ((pipeline.state === "needs_review" || pipeline.state === "needs_decision" && currentTerminalReviewPending(pipeline)) && pipeline.reviewPending) {
+        pipeline.stateDetail = reviewPendingDetail(pipeline.reviewPending);
+      } else {
+        const timeout = pipeline.state === "needs_decision" && stage && attempt ? restoreDeliveryTimeoutError(stage.id, attempt) : null;
+        pipeline.stateDetail = timeout ?? pauseResumeDetail("resumed", actor);
+      }
       if (resumedHead && passed) await parkMovedPassedPublication(pipeline, passed, resumedHead, ports);
       if (flow?.state === "paused") ports.patchFlow(flow.id, "resume", undefined, actor);
     } else if (req.action === "retry-stage") {
@@ -18376,7 +18376,8 @@ async function applyPipelinePatch(
       }
       // A replacement can retain restartRecovery from its predecessor. The
       // restore deadline leaves the current conversation responsible for its report.
-      const restoreRetry = stage && attempt && restoreDeliveryTimeoutPark(pipeline, stage.id, attempt)
+      const restoreRetry = pipeline.state === "needs_decision" && pipeline.stateDetail && stage && attempt
+        && pipeline.stateDetail === restoreDeliveryTimeoutError(stage.id, attempt)
         ? { pipeline, stageId: stage.id, attempt } : null;
       if (restoreRetry) {
         const refusal = await restoreRetryHostRefusal(restoreRetry, ports);
@@ -19683,7 +19684,7 @@ function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, p
     && attempt.effectiveRole.engine === "claude"
     && restore.conversationId === attempt.conversationId && restore.transcriptPath === attempt.agentPath
     && unixMs(restore.cutAt) >= unixMs(attemptEvidenceFloor(attempt))) {
-    if (restoreDeliveryTimeoutPark(pipeline, stageId, attempt)) kind = "restore";
+    if (restoreDeliveryTimeoutError(stageId, attempt)) kind = "restore";
   }
   if (!kind) return null;
   const generation = ports.conversationGeneration?.(attempt.conversationId);
