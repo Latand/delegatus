@@ -320,7 +320,8 @@ try {
   expect(cutoff.status, cutoff.stdout + cutoff.stderr).toBe(75);
   expect(cutoff.stdout).toContain("checkpoint sealed before phase finished: true");
   const firstWave = Math.min(effectiveTestRunnerCap(f.env), 3);
-  expect(cutoff.stdout.match(/^touched-tests: unjudged baseline file .+$/gm)).toEqual(files.slice(firstWave).map(file =>
+  const unjudgedFiles = cutoff.stdout.split("\n").filter(line => line.startsWith("touched-tests: unjudged baseline file "));
+  expect(unjudgedFiles).toEqual(files.slice(firstWave).map(file =>
     `touched-tests: unjudged baseline file ${file}; budget exhausted before a complete sample`));
   const warm = run("warm");
   expect(warm.status, warm.stdout + warm.stderr).toBe(0);
