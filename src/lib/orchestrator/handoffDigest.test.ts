@@ -26,7 +26,7 @@ import {
   mandatePreflight,
   type HandoffDigestRuntime,
 } from "./handoffDigest";
-import { ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateForDelivery } from "./prompt";
+import { ORCHESTRATOR_SECRET_DIRECTIVE, ORCHESTRATOR_SYSTEM_PROMPT, orchestratorMandateForDelivery } from "./prompt";
 
 /* Issue #1067. Every test here runs against an isolated LLV_STATE_DIR and an
    injected runtime: nothing spawns a process, opens a socket, reads an account
@@ -469,7 +469,9 @@ test("the delivered default mandate fits the delivery bound with room for a rota
     // The real structured envelope and history trimming still enforce the cap.
     const v58MaintenancePracticeShortfall = 200;
     const v59CorrectionBytes = Buffer.byteLength(` ${OPERATOR_CORRECTION_RULE}`);
-    expect(remaining + retiredTaskListBytes - Buffer.byteLength(HANDOFF_BOARD_REPORT_POINTER)).toBeGreaterThan(HISTORY_BUDGET_BYTES - v58MaintenancePracticeShortfall - v59CorrectionBytes);
+    // v74 spends its one secret line (docs/design/secure-secret-input.md §14) the same way.
+    const v74SecretBytes = Buffer.byteLength(`\n${ORCHESTRATOR_SECRET_DIRECTIVE}`);
+    expect(remaining + retiredTaskListBytes - Buffer.byteLength(HANDOFF_BOARD_REPORT_POINTER)).toBeGreaterThan(HISTORY_BUDGET_BYTES - v58MaintenancePracticeShortfall - v59CorrectionBytes - v74SecretBytes);
   }
   /* Delivery appends only the role table (#1880) to the current default, and
      preflight measured the delivered text, table included. */

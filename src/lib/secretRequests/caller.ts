@@ -1,7 +1,7 @@
+import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { agentRegistry, readOnlyConversationLookupFromSnapshot, type RegistryConversation } from "@/lib/agent/registry";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { projectAliasResolver } from "@/lib/projects/aliases";
-import { projectForCwd } from "@/lib/scanner/describe";
 import { prototypeWorld } from "@/lib/prototypeReview/world";
 import { indexSessionTitles, overrideForEntry, readSessionTitles } from "@/lib/session/titleStore";
 import { SecretRequestError, type SecretRequester } from "./types";
@@ -41,7 +41,8 @@ export function secretCallerWorld(): SecretCallerWorld {
         ...conversation.generations.map(item => item.path), ...conversation.continuityPaths,
       ]);
       return {
-        project: conversation.projectOwnership?.project ?? (profile?.cwd ? projectForCwd(profile.cwd) : null),
+        // The registry's canonical rule: recorded ownership, the launch's named project, then its folder.
+        project: conversationProjectKey(conversation.projectOwnership, profile),
         launcher: conversation.launcher?.conversationId,
         role: conversation.agentRole,
         title: customTitle?.title ?? profile?.title ?? null,

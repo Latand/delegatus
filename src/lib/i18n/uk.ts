@@ -2474,6 +2474,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "secretRequest.error.secret_env_unparsed": "Delegatus не зміг безпечно прочитати файл dotenv.",
   "secretRequest.error.secret_platform_unsupported": "Безпечне введення недоступне на цій платформі.",
   "secretRequest.error.secret_request_unavailable": "Delegatus не зміг підтвердити дію. Перевірте запит перед повторною спробою.",
+  "secretRequest.error.secret_request_not_found": "Цього запиту більше немає.",
   "secretRequest.error.secret_caller_not_allowed": "Автор більше не має права просити секрет.",
   "secretRequest.error.secret_too_many_open": "Забагато запитів очікують на відповідь.",
   "secretRequest.error.secret_request_input": "Некоректні дані запиту.",

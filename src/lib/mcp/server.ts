@@ -137,6 +137,8 @@ export const MCP_TOOL_NAMES = [
   "publish_prototype_review",
   "resend_prototype_review_telegram",
   "read_prototype_review",
+  "request_secret",
+  "read_secret_request",
   "dismiss_attention",
   "bridge_report",
   "bridge_directive",
@@ -212,6 +214,9 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
   "request_attention",
   "publish_prototype_review",
   "resend_prototype_review_telegram",
+  /* Creates or withdraws a secret request the operator answers in Delegatus.
+     A replayed clientRequestId answers the request the first call made. */
+  "request_secret",
   /* Clears a needs-you flag the operator is shown, durably and attributed. A
      replayed clientRequestId must answer with the first result rather than
      clear again something that asked anew since. */
@@ -277,6 +282,7 @@ export const OPTIONAL_READ_KEY_TOOLS = new Set<McpToolName>([
   "relay_answer",
   "relay_service_tools",
   "read_prototype_review",
+  "read_secret_request",
   "message_receipt", "list_conversations", "search_transcripts", "get_conversation",
   "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot",
   "list_pipelines", "list_tasks", "get_task",
@@ -328,6 +334,11 @@ const INTERRUPTED_RECOVERABLE_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolN
      payload under the same key is refused by the digest check above. */
   "publish_prototype_review",
   "resend_prototype_review_telegram",
+  /* The Viewer derives the request id from the caller and clientRequestId and
+     checks the argument digest, so a re-dispatch answers the one request the
+     stopped call created, or creates it once. A withdrawal converges the same
+     way: a repeat answers the request it already withdrew. */
+  "request_secret",
   // The downstream service persists caller/key receipts and one request row
   // per repository before publishing its idempotent form.
   "github_app_connect",
@@ -3990,7 +4001,7 @@ export function createMcpToolService(
           /* Named issue, workspace, cross-project and orchestrator refusals preserve the
              server's cause and whether the same call can succeed later. */
           const namedRefusal = error instanceof McpToolRefusal && typeof error.details.code === "string" && typeof error.details.retryable === "boolean"
-            && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
+            && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "request_secret" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
               || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha"].includes(typedTool)
               || error.details.code === "CONVERSATION_NOT_FOUND" && error.details.retryable === false)
             ? { code: error.details.code, retryable: error.details.retryable } : null;
@@ -4297,6 +4308,9 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   ].join(" "),
   publish_prototype_review: "Trimmed question text: 1–300 Unicode code points, recommended target 240; option label: 1–120, recommended target 90. Hard maxima remain 300/120. Preserve complete decision scope and option identity. Other text bounds in Unicode code points: clientRequestId 1–160, title 1–120 trimmed, variant name 1–60 trimmed, variant description 1–300 trimmed, caption 0–200, path 1–4096. Byte bounds: image 4194304, video 67108864, image set 50331648, total set 201326592; retained store 2147483648, at most 200 rounds, and task history at most 30 rounds/1048576 metadata bytes. For issue-report approval pass issueReport from show, omitting title, taskId, questions and variants. questions (3–7 on a task, 1–7 without one): {id, text, options: 2–6 {label, recommended?} with exactly one recommended, multiple?, other?}; a review may carry questions without variants. Publish a prototype review on a TASK. Variants require a lane visual-critic pass, an eligible passed fix after its last fail, or an explicit operator skip recorded on the critic attempt. Operator skips publish with a skipped-critic statement; agents cannot skip this gate and must retry the critic stage or leave the skip to the operator; use prototype → critic → proto-fix (2 rounds) → publish, whose publish stage calls this tool. A refusal names the missing evidence; retry after it is resolved with a new clientRequestId. In a pipeline omit taskId: the server binds your stage to its pipeline's task. Outside a pipeline supply taskId in your own project. A seat may omit taskId: the form (questions required) then lives in its conversation and the «Рішення» column. Short form: title, dir, variants [{number:1..9,name,description}]; immediate files use variant-N or vN, viewport width, en/uk and caption in their filenames. Matching -original and -changed suffixes form before/after pairs. Full form: variants with frames [{path,originalPath?,caption,width?,lang?}] and videos [{path,caption}]. Every variant needs a short name, one or two lines about its character and differences, and media. Delegatus copies PNG/JPEG/WebP and MP4/WebM to local state. The paired owner also receives a rich Telegram carousel with up to 50 image previews; a definite Telegram limit refusal uses a smaller preview and a link to the full review. Failed or unconfirmed posts carry telegramPost state and a reason on the review and in the seat wake. Bounds: 9 variants, 240 files including originals, 4 MiB/image, 64 MiB/video, 48 MiB images and 192 MiB total. Read roots match the image viewer: home/worktrees, stage scratch and evidence roots (the durable evidence folder and legacy /var/tmp); unreadable sources refuse the whole review with a copy instruction. Same clientRequestId replays the original publication. The operator opens the task review, chooses one variant or a combination and comments; read_prototype_review returns the saved decision and history.",
   resend_prototype_review_telegram: "Resend a saved round to the paired owner as a rich Telegram carousel by reviewId. Only the caller’s project is readable, as with read_prototype_review. The same clientRequestId sends once; a new key intentionally sends another copy. The answer includes durable telegramPost state and a reason code on failure or uncertainty. This does not choose a variant or send the operator’s answer to the seat.",
+  /* Quoted: a bare key ending in "secret" before a string reads as a credential line to the privacy gate. */
+  "request_secret": "Ask the operator for a secret (a password, token or key) that Delegatus writes to a file for you; you never see the value. Never ask for a secret in chat. Only this project's orchestrator and the agents it launched may ask. The operator types the value in Delegatus (Decisions, desktop and phone) and sees who asks, the purpose and the exact destination. destination: {kind:\"file\", path, replace?, trailingNewline?} writes a file holding the value (and by default one newline), or {kind:\"env\", path, key} adds or replaces one KEY=value line in a .env file. path is absolute (~/ expands) and lies inside this project's folders or an operator-allowed folder; the parent directory must exist; inside a git work tree the file must be untracked and ignored. The file ends at mode 600. format: line (default, one line of text) or token (printable ASCII, no spaces); minLength optional; expiresInMinutes 5–10080, default 1440. The answer is pending with the resolved destination; when the request is saved, declined or expires you get one message with the destination and the value's length, and read_secret_request reads its state. cancelRequestId with clientRequestId alone withdraws your own pending request. Do not print, copy or commit the written file.",
+  read_secret_request: "Read secret requests: requestId reads one, otherwise your own requests newest first (state filter, limit 1–20). The project's orchestrator reads every request of its project. Answers carry the state, destination, purpose, times and, once saved, the value's length; never the value. A pending request past its expiry is recorded as expired by the read.",
   read_prototype_review: "Rounds carry questions; decision.answers holds option indexes per question id; decision.skipped:true means the operator took the recommendations, and an answer's skipped:true (no options) means the operator set that question aside as already decided or no longer relevant: do not ask it again. Read a task's prototype reviews, newest waiting round, chosen variant numbers, exact operator comment, time and delivery state. Only the newest round can wait; an undecided round a later decision retired stays in the history with supersededBy naming that decided round. Pipeline callers may omit taskId; a seat that omits it reads its own taskless questions; other callers supply it. Only your own project is readable. Media URLs are installation-local and absent where copies are unavailable. This tool makes no choice and sends no message.",
   dismiss_attention: [
     'For a decided round whose answer was carried out another way, pass a prototype target and acknowledge:{evidence:"What was carried out and its durable proof"}. Only its project seat or operator may acknowledge. Stores evidence (1–2000 characters), server attribution and time; settles delivery as acknowledged without sending anything. The task may then complete, its delivery attention clears and its wake signal stops. Undecided, successfully sent and pending deliveries refuse. Same evidence replays; different evidence conflicts. Cannot combine with undo, reason or escalate. Read read_prototype_review for the retained evidence. This acknowledgement is available through MCP.',
@@ -4625,6 +4639,36 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   publish_prototype_review: prototypePublishSchema,
   resend_prototype_review_telegram: z.object({ clientRequestId: clientRequestIdSchema, reviewId: z.string().regex(/^pr_[a-f0-9]{7,32}$/i) }).strict(),
   read_prototype_review: z.object({ clientRequestId: clientRequestIdSchema.optional(), taskId: z.string().min(1).optional() }).strict(),
+  request_secret: z.object({
+    clientRequestId: clientRequestIdSchema,
+    purpose: z.string().min(1).max(1200).optional().describe("What the secret is for, 1–300 characters, shown to the operator as your words. Required unless cancelRequestId."),
+    destination: z.discriminatedUnion("kind", [
+      z.object({
+        kind: z.literal("file"),
+        path: z.string().min(1).max(4096).describe("Absolute path of the file to write; ~/ expands to the home directory."),
+        replace: z.boolean().optional().describe("Replace an existing file; default false."),
+        trailingNewline: z.boolean().optional().describe("End the file with one newline; default true."),
+      }).strict(),
+      z.object({
+        kind: z.literal("env"),
+        path: z.string().min(1).max(4096).describe("Absolute path of a .env, .env.<suffix> or <name>.env file; created when absent."),
+        key: z.string().min(1).max(64).describe("Variable name, ^[A-Za-z_][A-Za-z0-9_]{0,63}$."),
+      }).strict(),
+    ]).optional().describe("Where the value is written. Required unless cancelRequestId."),
+    format: z.enum(["line", "token"]).optional(),
+    minLength: z.number().int().min(1).max(256).optional().describe("Minimum length in characters."),
+    expiresInMinutes: z.number().int().min(5).max(10_080).optional().describe("Default 1440."),
+    taskId: z.string().min(1).optional().describe("A task of your project the request names; a stage's own task is used when omitted."),
+    cancelRequestId: z.string().regex(/^sr_[a-f0-9]{32}$/).optional().describe("Withdraw this pending request of yours; pass it with clientRequestId alone."),
+  }).strict().refine(args => args.cancelRequestId !== undefined
+    ? [args.purpose, args.destination, args.format, args.minLength, args.expiresInMinutes, args.taskId].every(value => value === undefined)
+    : args.purpose !== undefined && args.destination !== undefined, "give purpose and destination, or cancelRequestId alone"),
+  read_secret_request: z.object({
+    clientRequestId: clientRequestIdSchema.optional(),
+    requestId: z.string().regex(/^sr_[a-f0-9]{32}$/).optional(),
+    state: z.enum(["pending", "writing", "entered", "cancelled", "expired"]).optional(),
+    limit: z.number().int().min(1).max(20).optional(),
+  }).strict().refine(args => args.requestId === undefined || (args.state === undefined && args.limit === undefined), "requestId reads one request; omit state and limit"),
   spawn_agent: z.object({
     clientRequestId: clientRequestIdSchema,
     cwd: z.string().min(1).describe("Existing working directory for the new agent."),
