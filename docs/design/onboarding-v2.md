@@ -1495,7 +1495,7 @@ step to the list and touches none of the files that pull request rewrites.
     the count of the other thirteen rows, how many of them the accounts
     moved and how many wait; a press unfolds them in the mapping's order
     with the same controls, and a second press puts them away. The table is
-    drawn from a column of 504 px, so in every window from 860 px; the
+    drawn from a column of 496 px, so in every window from 860 px; the
     model column gives up to 34 px of its 184 where the window is narrow. In
     a narrower column (a phone, a window of 640 to 767 px) a row is its name
     and runtime, and one row at a time opens for its controls, in the list

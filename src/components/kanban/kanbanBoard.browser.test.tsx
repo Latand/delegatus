@@ -48721,8 +48721,8 @@ describe("first-run guide: variant 1 on the real components", () => {
               await goStep("telegram");
             } else if (spec.token === "telegram-numbered") {
               await chooseProject();
-              /* The bot read has answered once the counter reads four steps: Telegram is a numbered step only with a bot. */
-              await page.waitForFunction(() => /\b4\b/.test(document.querySelector("[data-onboarding-dialog] footer span, [data-onboarding-step-list-toggle]")?.textContent ?? ""), null, { timeout: 30_000 });
+              /* The bot read has answered once the counter reads five steps: Telegram is a numbered step only with a bot, beside Accounts, Roles, Project and Orchestrator. */
+              await page.waitForFunction(() => /\b5\b/.test(document.querySelector("[data-onboarding-dialog] footer span, [data-onboarding-step-list-toggle]")?.textContent ?? ""), null, { timeout: 30_000 });
               await goStep("telegram");
               await page.waitForSelector("[data-onboarding-report-chat]", { timeout: 30_000 });
             }

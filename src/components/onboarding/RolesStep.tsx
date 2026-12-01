@@ -165,11 +165,14 @@ const TEXT_ACTION = `inline-flex shrink-0 items-center justify-center rounded-[6
 /* The columns of the table, shared by the head and every row: the name takes what is left, the engine segments are
    three 28 px marks in their frame, the model select gives up to 34 px of its 184 where the window is narrow, and
    the effort select holds its longest word. */
-const TABLE_GRID = "grid grid-cols-[minmax(7.5rem,1fr)_90px_minmax(150px,184px)_96px] items-center gap-x-2";
-/* The tracks' smallest sum with their gaps and the row's inset (120 + 90 + 150 + 96, 24 and 24): the guide's column
+const TABLE_GRID = "grid grid-cols-[minmax(7.5rem,1fr)_90px_minmax(150px,184px)_88px] gap-x-2";
+/* The tracks' smallest sum with their gaps and the row's inset (120 + 90 + 150 + 88, 24 and 24): the guide's column
    is 514 px in the narrowest window that draws it beside the step list in full. Under this width (a phone, and a
    window that keeps the step list beside a 300 px column) a row is its name and runtime, opened one at a time. */
-const TABLE_FROM = 504;
+const TABLE_FROM = 496;
+/* A row's first line is as high as its tallest control, the engine segments: the name stands in the middle of it,
+   and what the row says about itself takes the lines under the name without moving the controls off the name's line. */
+const TABLE_LINE = "min-h-[34px]";
 
 /** "GPT-6.1-Sol · high" behind its engine's mark: a runtime as the model select names it. */
 function Runtime({ config }: { config: RoleConfig }) {
@@ -209,20 +212,17 @@ function TableRow({ entry, statuses, onChange }: RowProps) {
   const label = rowLabel(entry.row, t);
   const { engineControl, modelSelect, effortSelect } = runtimeControls({ row: entry.row, config: entry.config, label, statuses, compact: true, t, onChange });
   return (
-    <li data-roles-row={entry.id} data-roles-row-engine={entry.config.engine} className={`${TABLE_GRID} min-w-0 px-3 py-[3px]`}>
-      {/* The note stands beside the name where the column has room for both, and under it where it has not. */}
-      <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+    <li data-roles-row={entry.id} data-roles-row-engine={entry.config.engine} className={`${TABLE_GRID} min-w-0 items-start px-3 py-[3px]`}>
+      {/* The note stands beside the name where the column has room for both, and under it where it has not; Reset
+          follows it as a word of its own, so no line starts with a separator. */}
+      <span className={`flex ${TABLE_LINE} min-w-0 flex-wrap content-center items-baseline gap-x-2`}>
         <span data-roles-row-name="" className="min-w-0 text-ui font-semibold text-primary">{label}</span>
-        {entry.needs || entry.changed || entry.movedFrom ? (
-          <span className="flex flex-wrap items-center gap-x-1 text-label">
-            <Note entry={entry} />
-            {entry.changed ? <><span className="text-secondary" aria-hidden>·</span><button type="button" data-roles-reset={entry.id} onClick={() => onChange("reset")} className={`${TEXT_ACTION} px-0.5`}>{t("onboarding.agents.reset")}</button></> : null}
-          </span>
-        ) : null}
+        {entry.needs || entry.changed || entry.movedFrom ? <span className="text-label"><Note entry={entry} /></span> : null}
+        {entry.changed ? <button type="button" data-roles-reset={entry.id} onClick={() => onChange("reset")} className={`${TEXT_ACTION} text-label`}>{t("onboarding.agents.reset")}</button> : null}
       </span>
-      <span className="flex min-w-0">{engineControl}</span>
-      <span className="min-w-0">{modelSelect}</span>
-      <span className="min-w-0">{effortSelect}</span>
+      <span className={`flex ${TABLE_LINE} min-w-0 items-center`}>{engineControl}</span>
+      <span className={`flex ${TABLE_LINE} min-w-0 items-center`}>{modelSelect}</span>
+      <span className={`flex ${TABLE_LINE} min-w-0 items-center`}>{effortSelect}</span>
     </li>
   );
 }
@@ -410,10 +410,10 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
   return (
     <div ref={setRootNode} data-onboarding-roles={any ? "fitted" : "nothing"} data-roles-layout={compact ? "compact" : "table"} className="flex flex-col gap-3">
       <p data-onboarding-roles-lead="" className="text-body leading-[1.45] text-secondary">{rolesLead(view, t)}</p>
-      <div data-roles-list="" className="rounded-[10px] border border-border bg-card">
+      <div data-roles-list="" className="rounded-[12px] border border-border bg-card">
         {/* The columns say what they hold where the rows keep them. */}
         {table ? (
-          <div data-roles-head="" className={`${TABLE_GRID} min-w-0 border-b border-border px-3 py-1.5 text-label font-semibold uppercase tracking-[0.02em] text-muted`}>
+          <div data-roles-head="" className={`${TABLE_GRID} min-w-0 items-center border-b border-border px-3 py-1.5 text-label font-semibold uppercase tracking-[0.02em] text-muted`}>
             <span className="min-w-0">{t("onboarding.agents.col.role")}</span>
             <span className="min-w-0">{t("onboarding.agents.col.engine")}</span>
             <span className="min-w-0">{t("onboarding.agents.col.model")}</span>
@@ -422,7 +422,7 @@ export function RolesStep({ statuses, settled, phone = false, session, onSession
         ) : null}
         <ul data-roles-rows="main" className="flex flex-col divide-y divide-border">{view.main.map(row)}</ul>
         {/* The variants of a role and the rarely used roles: one line that says how many, how many the accounts moved and how many wait. */}
-        <button type="button" data-roles-more-toggle="" aria-expanded={moreOpen} aria-controls={moreOpen ? moreId : undefined} onClick={() => { setMoreOpen(!moreOpen); setOpenRow(null); }} className={`flex min-h-9 w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-t border-border px-3 py-1.5 text-left hover:bg-sunken max-sm:min-h-11 focus-visible:ring-inset ${moreOpen ? "" : "rounded-b-[10px]"} ${FOCUS}`}>
+        <button type="button" data-roles-more-toggle="" aria-expanded={moreOpen} aria-controls={moreOpen ? moreId : undefined} onClick={() => { setMoreOpen(!moreOpen); setOpenRow(null); }} className={`flex min-h-9 w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-t border-border px-3 py-1.5 text-left hover:bg-sunken max-sm:min-h-11 focus-visible:ring-inset ${moreOpen ? "" : "rounded-b-[11px]"} ${FOCUS}`}>
           <span className="flex items-center gap-1">
             <Fold className="h-3.5 w-3.5 shrink-0 text-secondary" aria-hidden />
             <span data-roles-more-name="" className="text-ui font-semibold text-primary">{t("onboarding.roles.more")}</span>
