@@ -2651,6 +2651,55 @@ describe("older history of a long conversation keeps its rows, its frames and it
   }, 900_000);
 });
 
+describe("attachment send refusal", () => {
+  browserTest("the composer shows a localized attachment refusal and keeps the draft", async () => {
+    const out = path.resolve(".artifacts/attachment-send-refusal");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) {
+        for (const [code, message, width] of [[403, "attach.sendAccessDenied", 390], [413, "attach.sendTooLarge", 1440]] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=lifecycle&lang=${lang}`,
+            { width, height: 900 }, width === 390 ? "dark" : "light", lang, "reduce", width === 390);
+          try {
+            const draft = page.locator("textarea");
+            await draft.fill("Please inspect this image.");
+            const png = fixtureRasterPng();
+            await page.setInputFiles('input[type="file"]', { name: "diagram.png", mimeType: "image/png", buffer: png });
+            const tile = page.locator('[data-testid="attachment-tile"][data-status="ready"]');
+            await tile.waitFor();
+            await page.evaluate(status => {
+              const original = window.fetch;
+              window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+                if (String(input) !== "/api/runtime/send" || init?.method !== "POST") return original(input, init);
+                const { images } = JSON.parse(String(init.body));
+                document.body.dataset.sentImage = images[0]?.base64;
+                return status === 403
+                  ? Response.json({ error: "workspace access denied (route-target)", code: "workspace_forbidden" }, { status })
+                  : Response.json({ error: "attachment request is too large", delivery: "refused" }, { status });
+              }) as typeof fetch;
+            }, code);
+            await page.click('button[type="submit"]');
+            const status = page.getByTestId("composer-status").filter({ hasText: translate(lang, message) });
+            await status.waitFor({ state: "visible" });
+            expect(await status.innerText()).toBe(translate(lang, message));
+            expect(await page.locator("body").getAttribute("data-sent-image")).toBe(png.toString("base64"));
+            expect(await draft.inputValue()).toBe("Please inspect this image.");
+            expect(await tile.count()).toBe(1);
+            expect(pageErrors).toEqual([]);
+            if (process.env.LLV_EVIDENCE_DIR) {
+              const evidence = path.join(process.env.LLV_EVIDENCE_DIR, "attachment-send-refusal");
+              fs.mkdirSync(evidence, { recursive: true });
+              await page.screenshot({ path: path.join(evidence, `${lang}-${code}.png`) });
+            }
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); served.stop(); }
+  }, 120_000);
+});
+
 describe("delivery outcome settlement", () => {
   browserTest("plain delivery status at phone and desktop disappears after confirmation", async () => {
     const out = path.resolve(".artifacts/delivery-outcome");
