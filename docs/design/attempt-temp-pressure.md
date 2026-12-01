@@ -146,8 +146,10 @@ Permission failures keep a reason in the ledger; partial native removals keep th
 quarantine journal, and later roots continue. Scheduling and allocation records
 grant no deletion authority.
 
-Attempt retention has its own leased helper and coalesced request queue, so a
-long worktree pass cannot consume its 60-second admission window. A busy state
+Attempt retention runs in the Viewer's one sweep helper, one request at a time
+([background maintenance](background-maintenance.md)). A tick queued behind
+another walk keeps its whole 60-second window for its own turn, and readings
+asked for during a walk answer from the last one. A busy state
 database on one root defers that root and preserves the already-checkpointed
 cursor. Busy diagnostic or final bookkeeping writes cannot abort later visits.
 An unavailable shared ledger at connection setup defers the tick safely.

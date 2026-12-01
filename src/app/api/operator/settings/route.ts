@@ -8,6 +8,8 @@ import {
   type OperatorSettings,
 } from "@/lib/operator/settings";
 import { forgeCommitAccountStatus, resolveForgeCommitAccount, type CommitAccountStatus } from "@/lib/git/forgeCommitAccount";
+import { diskCleanerEnvironment, diskCleanerMode, type DiskCleanerOverride } from "@/lib/cleaner/mode";
+import { clearBackoff } from "@/lib/maintenance/passLedger";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { keysOwnerRequest } from "@/lib/keys/access";
 import { teamActor } from "@/lib/team";
@@ -22,13 +24,22 @@ const headers = { "Cache-Control": "no-store" };
 export interface OperatorSettingsResponse extends OperatorSettings {
   ok: true;
   commitAccount: CommitAccountStatus;
+  /** What the disk cleaner does now: the switch, lowered by the environment. */
+  diskCleanerMode: "on" | "dry-run" | "off";
+  /** What the service environment forces on the disk cleaner, over the switch. */
+  diskCleanerEnvironment: DiskCleanerOverride | null;
 }
 
 export async function GET(request: Request): Promise<NextResponse> {
   if (new URL(request.url).searchParams.get("refreshCommitAccount") === "1") {
     await resolveForgeCommitAccount({ forceRefresh: true });
   }
-  return NextResponse.json({ ok: true, ...readOperatorSettings(), commitAccount: forgeCommitAccountStatus() } satisfies OperatorSettingsResponse, { headers });
+  return NextResponse.json(response(readOperatorSettings()), { headers });
+}
+
+function response(settings: OperatorSettings): OperatorSettingsResponse {
+  return { ok: true, ...settings, commitAccount: forgeCommitAccountStatus(), diskCleanerEnvironment: diskCleanerEnvironment(process.env),
+    diskCleanerMode: diskCleanerMode(process.env) ?? "off" };
 }
 
 /** The client's write: the toggle sends `{ locale, source: "chosen" }`, a
@@ -50,15 +61,18 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
   const timeZone = record?.timeZone;
   const commitAttribution = record?.commitAttribution;
   const legatusEnabled = record?.legatusEnabled;
+  const diskCleaner = record?.diskCleaner;
   const shapeOk = !!record
     && (locale === undefined || isOperatorLocale(locale))
     && (source === undefined || source === "chosen" || source === "detected")
     && (timeZone === undefined || isTimeZone(timeZone))
     && (commitAttribution === undefined || typeof commitAttribution === "boolean")
     && (legatusEnabled === undefined || typeof legatusEnabled === "boolean")
-    && (locale !== undefined || timeZone !== undefined || commitAttribution !== undefined || legatusEnabled !== undefined);
+    && (diskCleaner === undefined || typeof diskCleaner === "boolean")
+    && (locale !== undefined || timeZone !== undefined || commitAttribution !== undefined || legatusEnabled !== undefined
+      || diskCleaner !== undefined);
   if (!shapeOk) {
-    return NextResponse.json({ error: "INVALID_REQUEST", message: "provide locale, timeZone, commitAttribution or legatusEnabled with its expected type" }, { status: 400, headers });
+    return NextResponse.json({ error: "INVALID_REQUEST", message: "locale (en or uk) with an optional source (chosen or detected), a timeZone, a boolean commitAttribution, a boolean legatusEnabled or a boolean diskCleaner is required" }, { status: 400, headers });
   }
   let legatus: Parameters<typeof updateOperatorSettings>[0]["legatus"];
   if (typeof legatusEnabled === "boolean") {
@@ -73,6 +87,7 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
     ...(typeof timeZone === "string" ? { timeZone } : {}),
     ...(typeof commitAttribution === "boolean" ? { commitAttribution } : {}),
     ...(legatus ? { legatus } : {}),
+    ...(typeof diskCleaner === "boolean" ? { diskCleaner } : {}),
   });
   if (!updated) {
     return NextResponse.json({ error: "INTERNAL_ERROR", message: "could not persist the setting" }, { status: 500, headers });
@@ -81,5 +96,7 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
     try { notifyLegatus(); }
     catch { console.error("[seat tick] Legatus settings wake deferred"); }
   }
-  return NextResponse.json({ ok: true, ...updated, commitAccount: forgeCommitAccountStatus() } satisfies OperatorSettingsResponse, { headers });
+  // Switching the cleaner back on asks for a pass now, past any error back-off.
+  if (diskCleaner === true) clearBackoff("disk-cleaner");
+  return NextResponse.json(response(updated), { headers });
 }

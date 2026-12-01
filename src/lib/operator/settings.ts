@@ -50,11 +50,18 @@ export interface LegatusSetting {
   changedBy: { kind: "operator" } | { kind: "member"; memberId: string };
 }
 
+/** The automatic disk cleaner's switch. Machine-local: a transfer leaves it. */
+export interface DiskCleanerSetting {
+  value: boolean;
+  changedAt: string;
+}
+
 export interface OperatorSettings {
   locale: OperatorLocaleSetting | null;
   timeZone: OperatorTimeZoneSetting | null;
   commitAttribution: CommitAttributionSetting | null;
   legatus: LegatusSetting | null;
+  diskCleaner: DiskCleanerSetting | null;
 }
 
 interface OperatorSettingsFile {
@@ -63,6 +70,7 @@ interface OperatorSettingsFile {
   timeZone?: OperatorTimeZoneSetting;
   commitAttribution?: CommitAttributionSetting;
   legatus?: LegatusSetting;
+  diskCleaner?: DiskCleanerSetting;
 }
 
 const cache = cachedJsonFile(decodeSettings, "operator/settings");
@@ -101,7 +109,8 @@ function timeZoneOf(value: unknown): OperatorTimeZoneSetting | null {
   return { value: record.value, changedAt: record.changedAt };
 }
 
-function commitAttributionOf(value: unknown): CommitAttributionSetting | null {
+/** The shape of every on/off setting. */
+function switchOf(value: unknown): CommitAttributionSetting | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   if (typeof record.value !== "boolean" || typeof record.changedAt !== "string") return null;
@@ -120,14 +129,36 @@ function legatusOf(value: unknown): LegatusSetting | null {
   return null;
 }
 
+function parseSettings(raw: string | null): Partial<OperatorSettingsFile> {
+  if (raw === null) return {};
+  const parsed = JSON.parse(raw) as Partial<OperatorSettingsFile> | null;
+  if (parsed?.schemaVersion !== 1) throw new Error("invalid operator settings");
+  return parsed;
+}
+
+function settingsOf(parsed: Partial<OperatorSettingsFile>): OperatorSettings {
+  return { locale: localeOf(parsed.locale), timeZone: timeZoneOf(parsed.timeZone),
+    commitAttribution: switchOf(parsed.commitAttribution), legatus: legatusOf(parsed.legatus),
+    diskCleaner: switchOf(parsed.diskCleaner) };
+}
+
 function decodeSettings(raw: string | null): OperatorSettings {
-  const empty: OperatorSettings = { locale: null, timeZone: null, commitAttribution: null, legatus: null };
-  try {
-    const parsed = JSON.parse(raw ?? "") as Partial<OperatorSettingsFile>;
-    if (parsed.schemaVersion === 1) return { locale: localeOf(parsed.locale), timeZone: timeZoneOf(parsed.timeZone),
-      commitAttribution: commitAttributionOf(parsed.commitAttribution), legatus: legatusOf(parsed.legatus) };
-  } catch { /* An absent or unreadable opt-in stays off. */ }
-  return empty;
+  try { return settingsOf(parseSettings(raw)); }
+  catch { return settingsOf({}); }
+}
+
+/** Removal and writes need a readable current file. The display cache treats
+ * an unavailable snapshot the same as a missing one. */
+function readCurrentSettingsFile(): Partial<OperatorSettingsFile> {
+  const file = settingsFile();
+  const before = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!before) return {};
+  if (!before.isFile()) throw new Error("operator settings must be a regular file");
+  const raw = fs.readFileSync(file, "utf8");
+  const after = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!after || before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs
+    || before.mtimeNs !== after.mtimeNs || before.size !== after.size) throw new Error("operator settings changed during read");
+  return parseSettings(raw);
 }
 
 export function readOperatorSettings(): OperatorSettings {
@@ -155,6 +186,17 @@ export function operatorLocale(): OperatorLocale | null {
   }
 }
 
+/** Legacy installations with no setting start enabled. An unreadable or
+ * invalid setting withholds automatic removal authority. */
+export function operatorDiskCleanerEnabled(): boolean {
+  try {
+    const { diskCleaner } = readCurrentSettingsFile();
+    return diskCleaner === undefined || switchOf(diskCleaner)?.value === true;
+  } catch {
+    return false;
+  }
+}
+
 /** The operator's IANA time zone, or null until a client has reported it. */
 export function operatorTimeZone(): string | null {
   try {
@@ -172,6 +214,7 @@ function write(settings: OperatorSettings): boolean {
     ...(settings.timeZone ? { timeZone: settings.timeZone } : {}),
     ...(settings.commitAttribution ? { commitAttribution: settings.commitAttribution } : {}),
     ...(settings.legatus ? { legatus: settings.legatus } : {}),
+    ...(settings.diskCleaner ? { diskCleaner: settings.diskCleaner } : {}),
   };
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -189,6 +232,7 @@ export interface OperatorSettingsUpdate {
   timeZone?: string;
   commitAttribution?: boolean;
   legatus?: Pick<LegatusSetting, "enabled" | "changedBy">;
+  diskCleaner?: boolean;
 }
 
 /**
@@ -205,7 +249,11 @@ export function updateOperatorSettings(update: OperatorSettingsUpdate, now: stri
 }
 
 function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSettings | null {
-  const current = readOperatorSettings();
+  let parsed: Partial<OperatorSettingsFile>;
+  try { parsed = readCurrentSettingsFile(); }
+  catch { return null; }
+  const current = settingsOf(parsed);
+  if (parsed.diskCleaner !== undefined && !current.diskCleaner && update.diskCleaner === undefined) return null;
   const next: OperatorSettings = { ...current };
   let changed = false;
   if (update.locale) {
@@ -227,6 +275,10 @@ function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSett
   }
   if (update.legatus && current.legatus?.enabled !== update.legatus.enabled) {
     next.legatus = { ...update.legatus, changedAt: now };
+    changed = true;
+  }
+  if (typeof update.diskCleaner === "boolean" && current.diskCleaner?.value !== update.diskCleaner) {
+    next.diskCleaner = { value: update.diskCleaner, changedAt: now };
     changed = true;
   }
   if (!changed) return current;

@@ -2282,3 +2282,39 @@ test.skipIf(process.platform !== "linux").each(JOINED_REFERENCES)(
     expect((await sweepStaleTempDirs(options(fixtureProcRoot([])!))).removed.map(row => row.path)).toEqual([directory]);
   },
 );
+
+test("a temp sweep asked to pause stops before the next candidate and keeps what it had removed", async () => {
+  const root = tempRoot();
+  const first = aged(root, "llv-pause-a", 3 * DAY), second = aged(root, "llv-pause-b", 2 * DAY);
+  let pressured = false;
+  const report = await sweepStaleTempDirs({ maxAgeMs: DAY, roots: [{ path: root, via: "" }], scan: { ownNamespace: null, processes: [] },
+    checkpoint: () => pressured,
+    remove: async directory => { await fs.promises.rm(directory, { recursive: true }); pressured = true; } });
+  expect(report.paused).toBeTrue();
+  expect(report.errors).toEqual([]);
+  expect(report.removed.map(row => row.path)).toEqual([first]);
+  expect(fs.existsSync(first)).toBeFalse();
+  expect(fs.readFileSync(path.join(second, "file.txt"), "utf8")).toBe("export");
+});
+
+test("a temp sweep asked to pause inside its walk removes nothing on partial evidence", async () => {
+  const root = tempRoot();
+  const candidate = aged(root, "llv-pause-walk", 3 * DAY);
+  // The pause arrives while the candidate's own tree is being measured.
+  let reads = 0;
+  const original = fs.promises.opendir.bind(fs.promises);
+  const opendir = spyOn(fs.promises, "opendir");
+  opendir.mockImplementation(((directory: fs.PathLike, ...args: unknown[]) => {
+    if (String(directory).startsWith(candidate)) reads++;
+    return (original as (...input: unknown[]) => unknown)(directory, ...args);
+  }) as typeof fs.promises.opendir);
+  try {
+    const report = await sweepStaleTempDirs({ maxAgeMs: DAY, roots: [{ path: root, via: "" }], scan: { ownNamespace: null, processes: [] },
+      checkpoint: () => reads > 0 });
+    expect(report.paused).toBeTrue();
+    expect(report.removed).toEqual([]);
+    expect(report.errors).toEqual([]);
+    expect(reads).toBe(1);
+  } finally { opendir.mockRestore(); }
+  expect(fs.existsSync(path.join(candidate, "node_modules/pkg/index.js"))).toBeTrue();
+});
