@@ -7,6 +7,7 @@ import path from "node:path";
 import { gateTemporaryRoot, isolatedEnvironment } from "./local-gate";
 import { comparatorEnding, touchedTests } from "./local-gate-tests";
 import { fixtureCheckAdmissionEnv } from "./local-gate.fixture";
+import { effectiveTestRunnerCap } from "./gate-test-slots";
 import { CpuAdmissionQueue } from "../src/lib/runtime/cpuAdmission";
 
 const directories: string[] = [];
@@ -60,15 +61,14 @@ test("queued heavy command", async () => {
     expect(await child.exited).toBe(0);
   } finally { clearTimeout(release); queue.cancel("command:predecessor"); queue.close(); }
 }, 30000);`;
-  // Fill the head pool so its next file starts after the long admission.
-  // Two files start together and cannot detect a lost comparator credit.
-  const queued = Array.from({ length: 8 }, (_, index) => `a-${index}.test.ts`);
+  // Fill every reserved slot so the next file starts after the long admission.
+  const queued = Array.from({ length: effectiveTestRunnerCap(f.env) }, (_, index) => `a-${index}.test.ts`);
   for (const file of queued) writeFileSync(path.join(f.dir, file), source);
   const marker = path.join(f.dir, "next-file");
   writeFileSync(path.join(f.dir, "b.test.ts"), `import { test } from "bun:test"; import { writeFileSync } from "node:fs";
 test("next file", () => writeFileSync(${JSON.stringify(marker)}, "completed"));`);
   const started = Date.now();
-  const result = await touchedTests(f.dir, f.base, [...queued, "b.test.ts"], { env: { ...f.env, LLV_GATE_TEST_WORKERS: "8" }, log: () => {}, budgets: { fileMs: 4000, runMs: 8000 } });
+  const result = await touchedTests(f.dir, f.base, [...queued, "b.test.ts"], { env: f.env, log: () => {}, budgets: { fileMs: 4000, runMs: 8000 } });
   expect(Date.now() - started).toBeGreaterThan(12000);
   expect(result.introduced).toHaveLength(0);
   expect(readFileSync(marker, "utf8")).toBe("completed");
