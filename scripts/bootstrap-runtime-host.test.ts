@@ -192,7 +192,7 @@ function serviceFixture() {
         fenceWait: "parked", bootstrapEnvironment,
       }),
       stopPredecessor: async id => { expect(id).toBe("original-id"); ownerPid = 43; },
-      successorPid: () => 43, fenceOwnerPid: ports.fenceOwnerPid, log: () => {}, sleep: async () => {},
+      successorPid: async () => 43, fenceOwnerPid: ports.fenceOwnerPid, log: () => {}, sleep: async () => {},
     });
   }
   return { root, file, mounts, activationFile, originalEnv, originalLabels, defaults, state, calls, prepare, execute, values,
@@ -394,10 +394,14 @@ case "$1 $2" in
   *) echo "$*" >> "$HOME/mutations"; exit 1 ;;
 esac
 `, { mode: 0o700 });
-    const run = (...args: string[]) => spawnSync(process.execPath, [bootstrap, candidate, ...args], {
-      env: { HOME: root, XDG_CONFIG_HOME: root, TMPDIR: root, PATH: `${root}:${process.env.PATH}`, LLV_RUNTIME_HOST_SOCKET: socket },
-      encoding: "utf8", timeout: 10_000,
-    });
+    const run = (...args: string[]) => {
+      const env: Record<string, string> = {
+        HOME: root, XDG_CONFIG_HOME: root, TMPDIR: root, PATH: `${root}:${process.env.PATH}`, LLV_RUNTIME_HOST_SOCKET: socket,
+      };
+      return spawnSync(process.execPath, [bootstrap, candidate, ...args], {
+        env: env as NodeJS.ProcessEnv, encoding: "utf8", timeout: 10_000,
+      });
+    };
     if (cached === legacy) fs.symlinkSync(legacy, preferred, "dir");
     const plan = run();
     expect(plan.status, plan.stderr).toBe(0);
