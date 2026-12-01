@@ -247,7 +247,7 @@ test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "ba
       let lostReply = false;
       if (change === "lost-refusal-reply") {
         const held = registry.holdDelivery(conversationId as `conversation_${string}`, "continue", id, "text", [], null,
-          { operationId: id, kind: "send", policy: "queue", onlyIfIdle });
+          { operationId: id, kind: "send", policy: "queue", turnId: null, onlyIfIdle });
         registry.beginDeliveryAttempt(held.id, held.generationId!);
         const transition = client.transitionOperation.bind(client);
         client.transitionOperation = async (...args) => {
