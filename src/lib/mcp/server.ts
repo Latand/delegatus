@@ -161,6 +161,7 @@ export const MCP_TOOL_NAMES = [
   "telegram_bot_messages",
   "relay_owner_history",
   "relay_trusted_requesters",
+  "relay_clones",
   "relay_answer",
   "relay_service_tools",
   "issue_report",
@@ -174,6 +175,7 @@ export type McpToolName = typeof MCP_TOOL_NAMES[number];
 type ReceiptRetention = "bounded" | "durable";
 
 export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
+  "relay_clones",
   "grant_agent_browser_access",
   "recorded_check",
   "voice_tools",
@@ -2962,7 +2964,7 @@ export function createMcpToolService(
         }
       });
       let result = withoutPrototypeTaskFields({ ...record.result, replayed: true });
-      if (effective.full !== true) result = shortIdsInAnswer(result);
+      if (effective.full !== true && tool !== "relay_clones") result = shortIdsInAnswer(result);
       return result;
     },
     callTool: async function callTool(toolName: string, args: McpToolArgs, context: McpToolCallContext = {}): Promise<McpToolResult> {
@@ -2990,6 +2992,7 @@ export function createMcpToolService(
       // Receipt pages depend on current project access and retry authority on every call.
       const recordedRead = typedTool === "recorded_check" && effectiveArgs.action === "read";
       const bypassReceipt = RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
+        || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"))
         || recordedRead
         || (typedTool === "backfill_worktree_projects" && effectiveArgs.dryRun !== false)
         || (["codex_cloud_environment", "claude_cloud_task"].includes(typedTool) && effectiveArgs.action === "read" && effectiveArgs.clientRequestId === undefined)
@@ -3032,7 +3035,7 @@ export function createMcpToolService(
         // The consumer must receive the exact bytes the custody ledger stores.
         // Media SHA-256 is content verification data used by the caller.
         const exactHistoryMedia = typedTool === "relay_service_tools" || typedTool === "relay_owner_history" && effectiveArgs.action === "media";
-        if (effectiveArgs.full !== true && typedTool !== "recorded_check" && typedTool !== "relay_trusted_requesters" && !exactHistoryMedia && !(typedTool === "curate_rules" && effectiveArgs.action === "apply")) result = shortIdsInAnswer(result);
+        if (effectiveArgs.full !== true && typedTool !== "recorded_check" && typedTool !== "relay_trusted_requesters" && typedTool !== "relay_clones" && !exactHistoryMedia && !(typedTool === "curate_rules" && effectiveArgs.action === "apply")) result = shortIdsInAnswer(result);
         if (rawRelayResults && result && typeof result === "object") {
           Object.defineProperty(result, MCP_PAGE_CURSOR_RAW_RELAY_RESULTS, { value: rawRelayResults });
         }
@@ -3986,7 +3989,7 @@ export function createMcpToolService(
           /* Named issue, workspace, cross-project and orchestrator refusals preserve the
              server's cause and whether the same call can succeed later. */
           const namedRefusal = error instanceof McpToolRefusal && typeof error.details.code === "string" && typeof error.details.retryable === "boolean"
-            && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
+            && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
               || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha"].includes(typedTool)
               || error.details.code === "CONVERSATION_NOT_FOUND" && error.details.retryable === false)
             ? { code: error.details.code, retryable: error.details.retryable } : null;
@@ -4166,7 +4169,7 @@ export const RECOVERY_CONTRACT_DESCRIPTION = [
 
 const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   link_check_address: "Check this install's public address, the one another Delegatus install links to. Only the designated seat itself or the operator's own session may ask. Runs the same check as Linked installs and answers the saved address, the result, whether this install can accept a link now, the corrected Caddy and nginx configuration when a proxy fails the check, the linked machines with this project's sharing state, and link proposals. It saves no address and changes no setting; the operator saves an address in Linked installs.",
-  link_propose: "Propose linking this install to another one at its https address. Only the designated seat itself or the operator's own session may ask. Pass address, optionally name for the other machine, and project (this project) to share it on both machines with the same confirmation. Delegatus asks the other install for a request and publishes one decision form whose link opens the confirmation there; after the operator presses Link on that page (and, on a team install, an owner chooses the link on the form here), this install collects the code and links by itself and tells the project's seat. No code is ever shown, typed or returned, and you do not open the link. The same address while a proposal waits answers with that proposal and its form. A proposal expires after 10 minutes. No wait parameter.",
+  link_propose: "Propose linking this install to another one at its https address. Only the designated seat itself or the operator's own session may ask. Pass address, optionally name for the other machine, and project (this project) to share it on both machines with the same confirmation. Delegatus asks the other install for a request and publishes one decision form whose link opens the confirmation there; after the operator presses Link on that page (and, for an address this install has no link record of, the operator allows it on the form here; on a team install an owner chooses the link on the form), this install collects the code and links by itself and tells the project's seat. No code is ever shown, typed or returned, and you do not open the link. The same address while a proposal waits answers with that proposal and its form. A proposal expires after 10 minutes. No wait parameter.",
   link_share_project: "Share a project with the linked machines. Only the designated seat itself or the operator's own session may ask; a seat shares only its own project. Pass project as a repository key or name, default this project, and machine to report one linked machine. Sharing is per project and reaches every linked machine; the other side shares it too before boards and seat messages cross. On a team install sharing is the owner's and this tool refuses. Answers each machine's state: linked, only-here or only-there.",
   github_app_connect: "Ask once to connect a GitHub repository or grant missing App permissions. Only the designated seat itself or the operator's own session may ask. Pass repository as owner/name or a GitHub URL, optionally owner for a bare name, and permissions as a map of GitHub permission keys to read or write (default contents/write, pull_requests/write, metadata/read). Delegatus sends one decision form with the required GitHub links, then checks for up to 24 hours, proves the credential and declares the repository. It never changes App settings or installs the App itself. When the repository belongs to the calling project, follow the GitHub steps; Delegatus verifies the grant and completes without another answer. For a different project's repository, follow the links and choose Connect in the form. The same clientRequestId replays its first answer; a fresh id reads an open request's current state without a second form. Completion goes to the project's current seat. Running agents retain their launch environment. No wait parameter.",
   pipeline_checks: "Choose Cloud or local checks for a pipeline stage, lane or its project default. Stage scope requires stageId. Cloud is the default. A null execution restores inheritance. The voice companion can ask its project orchestrator to change this setting.",
@@ -4394,6 +4397,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   relay_answer: relayAnswerDescription,
   relay_service_tools: "Only while you answer a relay message as its owner: the chat service tools for that message. op list searches the compact index; op describe (names) returns parameters and guidance; op call (calls: up to four {tool, arguments, cursor}) runs direct tools under the relay call, output and confirmation limits. in_progress means repeat unchanged. Ready photos and video frames include image content beside metadata; in code mode, forward image blocks with image(block). Reuse unexpired photo refs as seed_media_refs only on generate_image or update_self_profile_photo. Video frames cannot be seeds. relay_answer attachments can select media_ref from this request. Refused in any other conversation and once answered.",
   relay_trusted_requesters: "Manage trusted requesters for one relay target. The installation operator's own conversation can list entries and propose start_enrolment, confirm, decline or remove. Use the exact entry id from list. A proposal returns a single-use path to open on the Delegatus board. The signed-in owner reviews and approves it there. The enrolment code is shown in the owner browser after approval.",
+  relay_clones: "Manage Celestia clones of this installation's pairing. The operator or a designated seat can list them, create a clone and get a link for the owner to confirm in Telegram, check status, or cancel an open request. Before Telegram confirmation, set_photo accepts a picture file under the Viewer host's document roots or none:true to clear the photo. Use the requestId as returned. If there are multiple pairings, specify the relay id from list. Use clientRequestId on create, cancel and set_photo.",
   relay_owner_history: [
     "Read the operator's Telegram groups where Celestia or a clone is present. action groups lists them; action messages reads one page for chat and today or inclusive from/to dates. The existing owner-tools switch defaults OFF. The operator's stored time zone is sent to Celestia. Messages are oldest first; sentAt is when Celestia stored them. A short page may continue: pass nextCursor alone as cursor, retaining the original dates and zone; nextCursor null ends the range. oldestStoredAt marks retained history. editsReported says whether the service reports edits; editedAt marks one. Media includes kind, fileName, mimeType, size, duration, dimensions and fetch availability when the service supplies them. Older services cannot report edits or all media facts. Telegram-side deletions may remain stored. Author ids are excluded. Live relay agents replying in Telegram cannot read this history. No MCP receipt is stored, even with an explicit clientRequestId.",
     "action media takes chat, messageId and optional directory: pass your LLV_EVIDENCE_DIR, an existing directory under the installation's evidence root; the default is evidence/relay-media. It streams one photo, document or video through the paired service, up to 2 GiB, and returns done with path, kind, mimeType, size and SHA-256 only after verification. Repeat the identical call on in_progress to join the same job. not_offered means the paired service must implement relay_owner_media first; too_large names the limit and how to lift it. Files, their contents and original names stay private to this conversation: never copy them into reports, messages to other agents, tasks, commits, pull requests, issues, lessons, Telegram hand-off folders or other chats.",
@@ -5467,6 +5471,17 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   relay_answer: relayAnswerSchema,
   relay_service_tools: relayServiceToolsSchema,
+  relay_clones: z.strictObject({
+    action: z.enum(["list", "create", "status", "cancel", "set_photo"]),
+    relay: z.string().min(1).max(128).optional(),
+    name: z.string().max(128).optional(),
+    username: z.string().max(32).optional(),
+    requestId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
+    file: z.string().min(1).max(4096).optional(),
+    none: z.literal(true).optional(),
+    wait: z.boolean().optional().describe("For status, poll every three seconds for up to 25 seconds."),
+    clientRequestId: clientRequestIdSchema.optional(),
+  }),
   relay_trusted_requesters: z.strictObject({
     action: z.enum(["list", "start_enrolment", "confirm", "decline", "remove"]),
     relay: z.string().min(1).max(128), target: z.string().min(1).max(128),

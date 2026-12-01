@@ -24,7 +24,8 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 
 import { offersCloneCreate } from "@/lib/externalRelay/cloneNames";
 
-import { CloneCreateRow, CloneEmpty, CloneForm, ClonePendingRow, CloneStatus, useCloneCreate, useCloneSetup, type CloneCreatedView, type CloneRequestView } from "./CloneCreate";
+import { CloneStatus } from "./CloneCreate";
+import type { RelayCloneCreated, RelayCloneRequest, RelayCloneResult } from "@/lib/externalRelay/store";
 import { alertLine, call, Dot, FOCUS, LINK, openBlankWindow, ownerLine, PRIMARY, QUIET, safeLink } from "./relayUi";
 
 /**
@@ -68,8 +69,9 @@ export type RelayView = {
   targets: Target[];
   /** What the relay's descriptor offers; "clone_create" shows the «Створити клона» block. */
   features?: string[];
-  cloneRequest?: CloneRequestView;
-  cloneCreated?: CloneCreatedView;
+  cloneRequest?: RelayCloneRequest;
+  cloneCreated?: RelayCloneCreated;
+  cloneResult?: RelayCloneResult;
 };
 export type PendingView = {
   id: string;
@@ -576,8 +578,7 @@ function TargetRow({ relay, target, running, signedIn, actions, open, onOpen, fr
 /**
  * Gives a new pairing's unset targets an engine with its default model and,
  * when `here`, routes each to this install unless it is answered elsewhere.
- * A clone created from the card is
- * set up by `useCloneSetup` instead, which retries what failed.
+ * The server sets up clones created through MCP.
  */
 async function adoptTargets(relayId: string, targets: Target[], engine: RelayEngine | null, here: boolean, cloudHere: boolean): Promise<void> {
   const base = `/api/external-relay/relays/${encodeURIComponent(relayId)}`;
@@ -601,8 +602,7 @@ async function adoptTargets(relayId: string, targets: Target[], engine: RelayEng
  * as the sidebar's meter lines; then one folded row per target. What the
  * relay's chats said is never shown here: those conversations are listed with
  * the others (the sidebar's entry for the service) and open in the agent window.
- * A relay whose descriptor lists `clone_create` adds «Створити клона» below the
- * rows (CloneCreate.tsx); new clones use Codex Cloud and are answered here.
+ * For clone-capable relays the card also shows the agent's latest request.
  */
 function RelayCard({ relay: stored, status, signedIn, onChanged }: { relay: RelayView; status: StatusRow | null; signedIn: Record<RelayEngine, boolean>; onChanged: () => Promise<void> }) {
   const { t, locale } = useLocale();
@@ -640,11 +640,8 @@ function RelayCard({ relay: stored, status, signedIn, onChanged }: { relay: Rela
   const [refused, setRefused] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const cloneable = offersCloneCreate(relay);
-  const clone = useCloneCreate({ relayId: relay.id, stored: relay.cloneRequest ?? null, created: relay.cloneCreated ?? null, onChanged });
-  const freshId = clone.phase.kind === "created" ? clone.phase.targetId : null;
+  const freshId = relay.cloneCreated?.target_id ?? (relay.cloneResult?.status === "created" ? relay.cloneResult.target_id : null);
   const fresh = freshId ? relay.targets.find((target) => target.id === freshId) ?? null : null;
-  const defaultEngine = "codex-cloud" as const;
-  const setup = useCloneSetup({ relayId: relay.id, phase: clone.phase, recorded: relay.cloneCreated?.request_id ?? null, target: fresh, engine: defaultEngine, onChanged });
   const act = async (url: string, method: string, body?: object, claim?: { code: string; take: () => void }) => {
     setBusy(true); setError(null);
     const result = await call<{ warned?: boolean }>(url, method, body);
@@ -711,24 +708,20 @@ function RelayCard({ relay: stored, status, signedIn, onChanged }: { relay: Rela
         {alarm ? <MeterLine label={t("externalRelay.alarm")} value={<span data-external-relay-alarm={alarmKind ?? undefined} className="text-warning">{alarm}</span>} percent={null} color="" bar={false} /> : null}
         {progress ? <MeterLine label={t("externalRelay.lastProgress")} value={<span data-external-relay-last-progress="" title={progress.label}>{`${progressTarget} · ${clock(progress.at, locale)}`}</span>} percent={null} color="" bar={false} /> : null}
       </div>
-      {relay.targets.length || (cloneable && clone.phase.kind === "waiting") ? (
+      {relay.targets.length ? (
         <div className="flex min-w-0 flex-col">
           {relay.targets.map((target) => (
             <TargetRow key={target.id} relay={relay} target={target} running={status?.running[target.id] ?? 0} signedIn={signedIn} actions={actions}
               open={open === target.id} onOpen={() => setOpen((value) => value === target.id ? null : target.id)} fresh={target.id === freshId} />
           ))}
-          {cloneable ? <ClonePendingRow clone={clone} /> : null}
-          {cloneable && relay.targets.length ? (
-            clone.phase.kind === "form" ? <CloneForm clone={clone} errorText={errorText} />
-              : clone.phase.kind === "idle" || (clone.phase.kind === "created" && setup.settled) ? <CloneCreateRow clone={clone} /> : null
-          ) : null}
         </div>
       ) : null}
-      {relay.targets.length ? null
-        : !cloneable ? <p className="text-caption text-muted">{t("externalRelay.noTargets")}</p>
-          : clone.phase.kind === "form" ? <CloneForm clone={clone} errorText={errorText} bare />
-            : clone.phase.kind === "idle" ? <CloneEmpty relayName={relay.name} clone={clone} /> : null}
-      {cloneable ? <CloneStatus clone={clone} setup={setup} owner={relay.owner} here={fresh?.answered_by === "install" && fresh.engine !== null} name={fresh?.name ?? null} errorText={errorText} /> : null}
+      {!relay.targets.length ? (
+        <p className="text-caption text-muted">{cloneable ? t("externalRelay.clone.emptyLead", { name: relay.name }) : t("externalRelay.noTargets")}</p>
+      ) : null}
+      {cloneable ? <CloneStatus relayId={relay.id} request={relay.cloneRequest} created={relay.cloneCreated} result={relay.cloneResult}
+        owner={relay.owner} here={fresh?.answered_by === "install" && fresh.engine !== null} name={fresh?.name ?? null}
+        onChanged={onChanged} errorText={errorText} /> : null}
       {error ? alertLine(relayErrorText(t, error)) : null}
       {warned ? <p role="status" className="flex items-start gap-1.5 text-caption leading-4 text-warning"><AlertTriangle className="mt-px h-3 w-3 shrink-0" aria-hidden />{t("externalRelay.removeWarning")}</p> : null}
     </div>

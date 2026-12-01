@@ -22,6 +22,9 @@ import { callableTools, createToolLoop } from "./toolLoop";
 import { requestSchema, type ExternalRelayRequest } from "./protocol";
 import { readRelayStore, updateRelayStore, type PairedRelay } from "./store";
 import { relayCall } from "./client";
+import { CloneDirectory } from "./cloneDirectory";
+import { cloneMethodDescriptor } from "./cloneMethods.fixture";
+import { sendAsClone } from "./cloneSend";
 
 const captures: Record<string, unknown> = {};
 test.each([true, false])("owner private loop captures real selection, claim, Telegram publish, copied answer and completion (owner tier %s)", async ownerTier => {
@@ -30,8 +33,15 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
   saveTasks([telegramTask([round])]);
   const wire: Record<string, unknown> = { claim: null, publish: null, copied_answer: null, completion: null };
   let claimed: ExternalRelayRequest | undefined;
-  let completeCount = 0, publishes = 0;
+  let completeCount = 0, publishes = 0, cloneAttempts = 0;
   const server = await startTestRelay((req, body) => {
+    if (req.url === "/.well-known/delegatus-relay.json") return { body: { ...cloneMethodDescriptor(server.origin), api_base: `${server.origin}/v1` } };
+    if (req.url === "/v1/targets?include=chats") return { body: { targets: [{ target_id: "target_1", name: "Fixture clone", active: true, chats: [] }] } };
+    if (req.url === "/v1/targets/target_1/send") {
+      cloneAttempts++;
+      expect(body).toMatchObject({ chat_id: 41, method: "sendRichMessage" });
+      return { status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } };
+    }
     if (req.url?.endsWith("/requests/claim")) {
       wire.claim = body;
       return { body: { request: claimed } };
@@ -58,7 +68,12 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
   let token: string | null = null;
   let published: Promise<unknown> | undefined;
   const publisher = createTelegramPublisher(() => readRelayStore().relays, () => token ? "123" : null);
+  const clones = new CloneDirectory({ file: path.join(process.env.TMPDIR!, `owner-clones-${ownerTier}.json`),
+    relays: () => [{ ...paired, origin: server.origin }], now: Date.now, origin: server.origin });
   const service = new TelegramBotService({ ...productionTelegramBotDependencies(), openStore: () => store, removeStoreFiles: () => {},
+    clones: { route: (chat, options) => clones.route(chat, options), peek: chat => clones.peek(chat), valid: (route, chat) => clones.valid(route, chat),
+      confirmationSender: chat => clones.confirmationSender(chat), invalidate: (route, kind) => clones.invalidate(route, kind),
+      send: (route, input, options) => sendAsClone(route.relay, route.targetId, input, options) },
     transportFor: () => transport, saveToken: t => { token = t; }, removeToken: () => { token = null; },
     withStoredToken: consume => token ? consume(token, "123") : null,
     publishMessage: receipt => {
@@ -76,6 +91,7 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
     try { rich = renderPrototypeTelegram(round, [], "Review layout"); }
     finally { origin.mockRestore(); }
     await service.sendOwnerReview({ clientRequestId: round.id, message: rich });
+    expect(cloneAttempts).toBe(1);
     expect(transport.callsOf("sendRichMessage")[0]!.params.chat_id).toBe(41);
     expect(store.chat("41")!.postAllowed).toBe(false);
     const sentMarkdown = (transport.callsOf("sendRichMessage")[0]!.params.rich_message as { markdown: string }).markdown;
@@ -92,6 +108,7 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
     expect(sentText).toContain("Проєкт: Orchard");
     expect(sentText).not.toMatch(/Review layout · #proto-/);
     await service.sendOwnerReview({ clientRequestId: round.id, message: rich });
+    expect(cloneAttempts).toBe(1);
     expect(publishes).toBe(1);
     expect(transport.callsOf("sendPoll")).toHaveLength(0);
     wire.copied_answer = copied;
@@ -127,5 +144,5 @@ test.each([true, false])("owner private loop captures real selection, claim, Tel
       const expected = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "fixtures/relay_v1/install_owner_private_full_reference.json"), "utf8"))[String(ownerTier)];
       expect(wire).toEqual(expected);
     }
-  } finally { await service.remove(); await server.close(); }
+  } finally { await service.remove(); await clones.idle(); await server.close(); }
 });

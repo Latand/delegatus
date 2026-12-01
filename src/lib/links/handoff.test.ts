@@ -16,7 +16,7 @@ Object.assign(process.env, { HOME: path.join(root, "home"), TMPDIR: root, LLV_ST
 const { createLinkRequest, claimLinkRequest, decideLinkRequest, readLinkRequest } = await import("./linkRequests");
 const { challengeOf, peerLabel } = await import("./handoff");
 const { listCodes } = await import("./protocol");
-const { atomicWrite, linkFile, readGrants } = await import("./state");
+const { atomicWrite, linkFile, readGrants, writePeers } = await import("./state");
 const { proxySnippets, snippetHost } = await import("./proxySnippet");
 const { listProposals, pollLinkProposals, proposalPorts, readProposals } = await import("./linkProposals");
 const { LINK_QUESTION, publishLinkProposalForm } = await import("./linkProposalSeat");
@@ -114,6 +114,9 @@ test("on a team install a seat's proposal collects nothing until an owner choose
     source: { kind: "seat", project: `repo-${"a".repeat(32)}`, conversationId: "conversation_fixture_team_seat" },
     status: "waiting" as const, created: Date.now(), expires: Date.now() + 60_000, updated: Date.now() };
   atomicWrite(proposals, { v: 1, proposals: [row] });
+  // The address was linked before, so a solo install owes no answer of its own.
+  writePeers({ v: 1, peers: [{ id: "earlier", url: row.url, token: "t".repeat(43), grantId: "earlier-grant", install: "earlier", label: "work", store: "earlier-store",
+    state: "revoked", lastCall: null, error: "revoked" }] });
   const reviewId = await publishLinkProposalForm(row as LinkProposal, () => {});
   let claims = 0;
   const poll = () => pollLinkProposals({ ...proposalPorts, ownsTraffic: () => true,
@@ -123,7 +126,7 @@ test("on a team install a seat's proposal collects nothing until an owner choose
       answers: [{ questionId: LINK_QUESTION, options: [option] }],
       delivery: { state: "sent", clientMessageId: `fixture-${memberId}-${option}`, conversationId: null, text: "" } };
   });
-  // Solo: the confirmation on the other install is the whole consent.
+  // Solo, for an address linked before: the confirmation on the other install is the whole consent.
   await poll();
   expect(claims).toBe(1);
   const { member: owner } = claimInstall(teamStore(), "Owner", { surface: "desktop", browser: "chrome" });
