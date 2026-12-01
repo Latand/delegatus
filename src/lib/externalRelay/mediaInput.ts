@@ -294,7 +294,7 @@ export async function prepareInboundMedia(relay: Pick<PairedRelay, "api_base" | 
             const { dev } = await fs.promises.stat(scratch); check();
             const reservation = await reserveDiskSpace(dev, media.byte_size!,
               () => options.freeBytes ? options.freeBytes(scratch) : fs.promises.statfs(scratch).then(stat => stat.bavail * stat.bsize), check);
-            if (!reservation.granted) fail("insufficient_space", 507);
+            if (!reservation.granted) throw new ExternalRelayError("insufficient_space", 507);
             releaseSpace = reservation.release;
           }
           const untilExpiry = Date.parse(media.expires_at!) - now();
