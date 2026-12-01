@@ -1,5 +1,5 @@
-import { expect, test, fs, path, spawn, harness, idleStageHostFixture, defaultPipelinePorts,
-  tickPipelines, loadPipelines, savePipelines, durableStageTurnEvidence, withRuntimeSnapshot, recoveryReport, engineModule, entry } from "./engine.fixture";
+import { expect, test, fs, path, spawn, realExec, harness, idleStageHostFixture, defaultPipelinePorts,
+  patchPipeline, pipelineRevision, tickPipelines, loadPipelines, savePipelines, durableStageTurnEvidence, withRuntimeSnapshot, recoveryReport, engineModule, entry } from "./engine.fixture";
 import { syntheticNoOpRecord, queueOperationRecords } from "@/lib/accounts/migration/fixtures/claudeRecoveryTail";
 import type { PipelinePorts } from "./engine";
 import { driveRuntimeSwitch, switchOperationKey } from "./runtimeSwitch";
@@ -431,6 +431,99 @@ test("a pending delivery holds the restore continuation and cannot spend a secon
     expect(loadPipelines()[0]!.state).toBe("needs_decision");
   } finally { await r.f.end(); }
 });
+
+async function parkAtRestoreDeliveryDeadline(r: Awaited<ReturnType<typeof restoredStage>>) {
+  const lane = loadPipelines()[0]!;
+  lane.runs[0]!.attempts[0]!.sessionId = r.f.key.sessionId;
+  savePipelines([lane]);
+  await tickPipelines([], r.ports);
+  r.setCompleted(false);
+  r.advance(WAIT);
+  await tickPipelines([], r.ports);
+  const parked = loadPipelines()[0]!;
+  expect(parked.state).toBe("needs_decision");
+  expect(parked.stateDetail).toContain("continuation delivery did not complete before its deadline");
+  const registryPorts = defaultPipelinePorts();
+  r.ports.conversationGeneration = registryPorts.conversationGeneration;
+  r.ports.spawnReceipt = registryPorts.spawnReceipt;
+  r.ports.conversationHostProcess = registryPorts.conversationHostProcess;
+  r.ports.sourcePathAllowed = pathname => pathname === r.f.transcriptPath;
+  return parked;
+}
+
+test("after retry and decision refuse, the resumed conversation reports its uncommitted output on the original attempt", async () => {
+  const r = await restoredStage();
+  try {
+    const lane = loadPipelines()[0]!;
+    lane.worktreeDir = path.join(path.dirname(r.f.transcriptPath), "checkout");
+    fs.mkdirSync(lane.worktreeDir);
+    expect((await realExec("git", ["init", "-q"], lane.worktreeDir)).code).toBe(0);
+    const output = "design.md";
+    lane.stages[0]!.outputs = [output];
+    lane.runs[0]!.attempts[0]!.definition!.outputs = [output];
+    savePipelines([lane]);
+    await parkAtRestoreDeliveryDeadline(r);
+    const guard = { expectedStageId: "build", expectedAttempt: 1 };
+    const retry = await patchPipeline(lane.id, { action: "retry-stage", ...guard }, r.ports);
+    expect(retry).toMatchObject({ status: 409, error: expect.stringContaining("call stage_report") });
+    const answer = await patchPipeline(lane.id, { action: "resolve-decision", ...guard,
+      answer: "Continue", clientRequestId: "answer-restore-timeout", expectedRevision: pipelineRevision(loadPipelines()[0]!) },
+      r.ports, { kind: "operator" });
+    expect(answer).toMatchObject({ status: 409, error: expect.stringContaining("needs_decision verdict") });
+
+    r.advance(1_000);
+    r.records.push({ type: "user", timestamp: r.ports.now(), origin: { kind: "human" },
+      message: { role: "user", content: "Finish the design and report it." } });
+    r.write();
+    const filename = path.join(lane.worktreeDir, output);
+    const draft = "Draft retained after the restart.\n";
+    fs.writeFileSync(filename, draft);
+    expect((await realExec("git", ["status", "--porcelain", "--", output], lane.worktreeDir)).stdout.trim()).toBe("?? design.md");
+    r.advance(1_000);
+    const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Design complete." },
+      { kind: "agent", role: "builder", conversationId: r.f.attempt.conversationId! }, r.ports);
+    expect(report).toMatchObject({ attempt: 1, report: { verdict: { status: "pass" }, provenance: { outputs: [{ path: output }] } } });
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.restoreContinuation).toBeUndefined();
+    r.advance(1_000);
+    r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+      stop_reason: "end_turn", content: [{ type: "text", text: "Design complete." }] } });
+    r.write();
+    await tickPipelines([], r.ports);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toMatchObject([{ n: 1, verdict: { status: "pass" } }]);
+    expect(fs.readFileSync(filename, "utf8")).toBe(draft);
+    expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
+  } finally { await r.f.end(); }
+});
+
+test.each(["legacy timeout", "successor", "other park", "generation changed during report"] as const)(
+  "a resumed report checks the persisted restore timeout and current owner (%s)", async scenario => {
+    const r = await restoredStage();
+    try {
+      const lane = await parkAtRestoreDeliveryDeadline(r);
+      const run = lane.runs[0]!;
+      const attempt = run.attempts[0]!;
+      if (scenario === "legacy timeout") {
+        attempt.error = lane.stateDetail = "Claude stage build restart continuation 1 of 3 stopped: continuation delivery did not complete before its deadline; inspect background command outputs and retry-stage to continue";
+      } else if (scenario === "successor") {
+        run.attempts.push({ ...attempt, n: 2, conversationId: "conversation_replacement", state: "running" });
+      } else if (scenario === "other park") {
+        attempt.error = lane.stateDetail = "An operator decision is required.";
+      } else {
+        r.ports.durableTurnEvidence = async () => { r.ports.conversationGeneration = () => null; return null; };
+      }
+      savePipelines([lane]);
+      const before = loadPipelines();
+      const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Design complete." },
+        { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, r.ports);
+      if (scenario === "legacy timeout") {
+        expect(report.report?.verdict.status).toBe("pass");
+      } else {
+        expect(report).toMatchObject({ status: 409, code: "STAGE_REPORT_SETTLED" });
+        expect(loadPipelines()).toEqual(before);
+      }
+    } finally { await r.f.end(); }
+  },
+);
 
 test.each(["missing", "failed"] as const)("%s delivery proof cannot admit a second continuation", async proof => {
   const r = await restoredStage();
