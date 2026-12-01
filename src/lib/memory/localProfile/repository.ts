@@ -1,0 +1,124 @@
+import type { HistoryPage, CommitCounts } from "./contract";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
+import { statePath } from "@/lib/configDir";
+import { PROFILE_REF, ProfileError } from "./format";
+
+const ZERO = "0".repeat(40);
+export const objectId = /^[a-f0-9]{40}$/u;
+export function blobId(text: string) {
+  return createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0`).update(text).digest("hex");
+}
+
+export interface CommitInfo extends CommitCounts { machine: string }
+
+export class ProfileRepository {
+  readonly directory: string;
+  private readonly deadline = Date.now() + 60_000;
+  constructor(id: string) {
+    if (!/^[a-f0-9-]{36}$/u.test(id)) throw new ProfileError("invalid_binding", 500);
+    this.directory = statePath("profiles", id + ".git");
+  }
+
+  /** Git sees no ambient repository, templates, identities, signing settings or hooks. */
+  private git(args: string[], input = "", index?: string): Promise<string> {
+    const remaining = this.deadline - Date.now();
+    if (remaining <= 0) throw new ProfileError("git_deadline", 503);
+    return new Promise((resolve, reject) => {
+      const child = execFile("git", ["--git-dir", this.directory, "-c", "core.hooksPath=/dev/null", ...args], {
+        cwd: this.directory, timeout: remaining, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
+        env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_ATTR_NOSYSTEM: "1",
+          ...controllerCommitIdentityEnv(), ...(index ? { GIT_INDEX_FILE: index } : {}) },
+      }, (error, stdout) => {
+        if (!error) resolve(stdout.trimEnd());
+        else reject(new ProfileError(error.killed ? "git_deadline" : "git_" + args[0].replaceAll("-", "_"), 503));
+      });
+      // An early Git refusal also closes stdin. The completion callback owns its verdict.
+      child.stdin?.on("error", () => {}).end(input);
+    });
+  }
+
+  async initialize() {
+    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    await this.git(["init", "--bare", "--initial-branch=main", "--object-format=sha1", "--template="]);
+  }
+
+  /** SQLite records the commit and its parent before moving the ref. A later
+      reader can finish this exact move after a process exit. A stale reader
+      cannot move a newer head backwards. */
+  async settle(base: string, parent: string | null) {
+    if (!objectId.test(base) || (parent !== null && !objectId.test(parent))) throw new ProfileError("invalid_binding", 500);
+    const current = () => this.git(["for-each-ref", "--format=%(objectname)", PROFILE_REF]);
+    const head = await current();
+    if (head === base) return;
+    if (head !== (parent ?? "")) throw new ProfileError("profile_changed", 409);
+    try { await this.git(["update-ref", PROFILE_REF, base, parent ?? ZERO]); }
+    catch (error) { if (await current() !== base) throw error; }
+  }
+
+  async commit(base: string | null, writes: Map<string, string>, deletes: Set<string>, info: CommitInfo) {
+    if (!writes.size && !deletes.size && base) return base;
+    const temp = await mkdtemp(path.join(this.directory, "index-"));
+    try {
+      const index = path.join(temp, "index");
+      if (base) await this.git(["read-tree", base], "", index);
+      const blobs = new Map<string, string>();
+      const entries: string[] = [];
+      for (const file of deletes) entries.push(`0 ${ZERO}\t${file}\0`);
+      for (const [file, text] of writes) {
+        const hash = blobId(text);
+        blobs.set(hash, text);
+        entries.push(`100644 ${hash}\t${file}\0`);
+      }
+      // Feed all new blobs through one child. No worktree or rule files.
+      if (blobs.size) await this.git(["fast-import", "--quiet", "--done"], [...blobs.values()]
+        .map(text => `blob\ndata ${Buffer.byteLength(text)}\n${text}\n`).join("") + "done\n");
+      await this.git(["update-index", "-z", "--index-info"], entries.join(""), index);
+      const tree = await this.git(["write-tree"], "", index);
+      if (base && tree === await this.git(["rev-parse", base + "^{tree}"])) return base;
+      return await this.git(["commit-tree", tree, ...(base ? ["-p", base] : [])],
+        `Record learned rules on ${info.machine}\n\n${JSON.stringify(info)}\n`);
+    } finally { await rm(temp, { recursive: true, force: true }); }
+  }
+
+  private async history(start: string, limit = 40): Promise<HistoryPage> {
+    if (!objectId.test(start)) throw new ProfileError("invalid_cursor", 400);
+    const log = await this.git(["log", "--first-parent", "-n", String(limit + 1), "--format=%H%x09%cI%x09%b%x00", start]);
+    const entries = log.split("\0").map(item => item.trim()).filter(Boolean).map(item => {
+      const [commit, at, metadata] = item.split("\t");
+      const info: CommitInfo = JSON.parse(metadata);
+      return { commit, at, machine: info.machine, added: info.added, changed: info.changed, removed: info.removed };
+    });
+    return { commits: entries.slice(0, limit), nextCursor: entries[limit]?.commit ?? null };
+  }
+
+  async historyPage(head: string, cursor: string | null) {
+    if (cursor) {
+      if (!objectId.test(cursor)) throw new ProfileError("invalid_cursor", 400);
+      try { await this.git(["merge-base", "--is-ancestor", cursor, head]); }
+      catch { throw new ProfileError("invalid_cursor", 400); }
+    }
+    return this.history(cursor ?? head);
+  }
+
+  async bundle(): Promise<Response> {
+    const temp = await mkdtemp(path.join(this.directory, "export-"));
+    const file = path.join(temp, "profile.bundle");
+    try {
+      await this.git(["bundle", "create", file, PROFILE_REF]);
+      await chmod(file, 0o600);
+      const stream = createReadStream(file);
+      stream.once("close", () => { void rm(temp, { recursive: true, force: true }).catch(() => {}); });
+      return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, { headers: {
+        "Cache-Control": "no-store", "Content-Type": "application/octet-stream",
+        "Content-Disposition": 'attachment; filename="memory-profile.bundle"',
+      } });
+    } catch (error) { await rm(temp, { recursive: true, force: true }); throw error; }
+  }
+}
