@@ -1,9 +1,10 @@
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { IncompatibleSchemaError, schemaCompileFailure } from "@/lib/state/schemaCompatibility";
 import { RuntimeDataCorruptionError } from "@/lib/runtime/dataCorruption";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
+import { fsyncPath } from "@/lib/state/durableJson";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
 import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIELDS, type RuntimeSnapshotMetadata } from "@/lib/runtime/snapshotReads";
@@ -148,16 +149,77 @@ export const RUNTIME_PENDING_EFFECT_STALE_MS = 60 * 60 * 1_000;
  * terminal receipts at a time, and each row is a receipt, not a transcript. */
 export const RUNTIME_UNPROJECTED_RECEIPT_RETENTION_LIMIT = 512;
 
-// This expression is shared by the index and both keyset query forms. SQLite
-// maintains it for old-host writes too, so a rollback needs no metadata repair.
-// Milliseconds come from julianday(): the 'subsec' modifier is SQLite 3.42 and
-// macOS 13 ships 3.39, where it yields NULL and every row would sort as the
-// fallback. Both read the same millisecond Julian day, so the values are equal.
-// The index carries a new name because its expression changed; the previous
-// `deployment_list_recent` stays on SQLite 3.42+ for older hosts that name it.
-// On 3.39 its stored keys can disagree with the now-NULL expression, so it is
-// removed at startup before any entity changes.
-export const DEPLOYMENT_LIST_STARTED_AT = "COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER), CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000)";
+function deploymentTimestampMs(field: "createdAt" | "updatedAt"): string {
+  const timestamp = `json_extract(state_json, '$.${field}')`;
+  const dot = `instr(${timestamp}, '.')`;
+  const fractionAndZone = `substr(${timestamp}, ${dot} + 1)`;
+  const zone = `ltrim(${fractionAndZone}, '0123456789')`;
+  const digits = `substr(${fractionAndZone}, 1, length(${fractionAndZone}) - length(${zone}))`;
+  // SQLite 3.39 can lose a millisecond while parsing the fraction. Pass only
+  // whole seconds and the original zone to SQLite's date parser.
+  return `CASE WHEN ${dot} >= 20 AND ${fractionAndZone} GLOB '[0-9]*'
+    THEN unixepoch(substr(${timestamp}, 1, ${dot} - 1) || ${zone}) * 1000 + CAST(substr(${digits} || '00', 1, 3) AS INTEGER)
+    ELSE unixepoch(${timestamp}) * 1000 END`;
+}
+
+// SQLite maintains the same integer keys for every writer, including older
+// hosts. The query uses the indexed expression for both order and cursors.
+export const DEPLOYMENT_LIST_STARTED_AT = `COALESCE(${deploymentTimestampMs("createdAt")}, ${deploymentTimestampMs("updatedAt")}, -8640000000000000)`;
+const deploymentListIndex = `CREATE INDEX deployment_list_started ON entities(${DEPLOYMENT_LIST_STARTED_AT} DESC, id DESC) WHERE kind = 'deployment'`;
+
+function backupDeploymentListMigration(filename: string, hasOldIndex: boolean): void {
+  const directory = dirname(filename);
+  const target = `${filename}.before-deployment-list-millis.sqlite`;
+  // Only the writer holding this journal's lock can stage its backup.
+  const staging = `${target}.partial`;
+  fs.rmSync(staging, { recursive: true, force: true });
+  fs.mkdirSync(staging, { mode: 0o700 });
+  const partial = join(staging, "journal.sqlite");
+  try {
+    // The migration holds the writer lock on the WAL database. A second
+    // connection can copy that exact committed state, including its WAL.
+    const source = new Database(filename, { readonly: true });
+    try {
+      source.exec(`PRAGMA busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`);
+      source.query("VACUUM INTO ?").run(partial);
+    } finally { source.close(); }
+
+    const backup = new Database(partial, { readwrite: true });
+    try {
+      backup.exec("PRAGMA journal_mode = DELETE");
+      // VACUUM INTO can copy the old keys as-is. Recompute them in the
+      // backup so its old schema is readable on the SQLite taking the copy.
+      if (hasOldIndex) backup.exec("REINDEX deployment_list_started");
+      const result = backup.query<{ integrity_check: string }, []>("PRAGMA integrity_check").all();
+      if (result.length !== 1 || result[0]?.integrity_check !== "ok") {
+        throw new Error(`deployment list migration backup failed its integrity check: ${result[0]?.integrity_check ?? "no result"}`);
+      }
+    } finally { backup.close(); }
+    fs.chmodSync(partial, 0o600);
+    fsyncPath(partial);
+    fs.renameSync(partial, target);
+    fsyncPath(directory);
+  } finally { fs.rmSync(staging, { recursive: true, force: true }); }
+}
+
+function installDeploymentListIndex(db: Database): void {
+  const current = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'deployment_list_started'");
+  if (current.get()?.sql === deploymentListIndex) return;
+  assertStateStartupMutation(dirname(db.filename), "runtime journal deployment list index");
+  measureBlocking("state-write-lock", "runtime-journal/deployment-list-index", () => {
+    db.transaction(() => {
+      const index = current.get();
+      if (index?.sql === deploymentListIndex) return;
+      if (db.filename !== ":memory:" && (index || db.query("SELECT 1 FROM entities WHERE kind = 'deployment' LIMIT 1").get())) {
+        backupDeploymentListMigration(db.filename, Boolean(index));
+      }
+      // Older readers hint this name. In WAL mode the old index remains
+      // visible to readers until both schema changes commit together.
+      db.exec("DROP INDEX IF EXISTS deployment_list_started");
+      db.exec(deploymentListIndex);
+    }).immediate();
+  });
+}
 
 export type RuntimeRegistryConversationRetentionState = "current" | "dead" | "superseded";
 
@@ -448,7 +510,6 @@ const journalDeploymentIndexes = declaredIndexes([
 ]);
 
 const journalEventIndexes = declaredIndexes([
-  `CREATE INDEX IF NOT EXISTS deployment_list_started ON entities(${DEPLOYMENT_LIST_STARTED_AT} DESC, id DESC) WHERE kind = 'deployment'`,
   `CREATE UNIQUE INDEX IF NOT EXISTS events_event_id ON events(event_id)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS events_scope_revision ON events(scope, revision)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS events_producer_key ON events(producer_kind, producer_key) WHERE producer_key IS NOT NULL`,
@@ -622,6 +683,7 @@ export class RuntimeJournal {
           requested_revision TEXT NOT NULL, request_hash TEXT NOT NULL
         )`,
       ]) this.db.exec(statement);
+      installDeploymentListIndex(this.db);
       this.db.exec(`INSERT OR IGNORE INTO viewer_deployment_requests(idempotency_key, deployment_id, requested_revision, request_hash)
         SELECT idempotency_key, deployment_id, json_extract(status_json, '$.requestedRevision'), request_hash FROM viewer_deployments`);
       journalDeploymentIndexes.install(this.db, dirname(filename));
