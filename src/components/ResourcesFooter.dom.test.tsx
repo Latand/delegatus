@@ -5,7 +5,9 @@ import { createRoot, type Root } from "react-dom/client";
 
 import type { ResourceSession, ResourcesViewer } from "@/lib/types";
 
-import { setLocale } from "@/lib/i18n";
+import { setLocale, translate, type MessageKey } from "@/lib/i18n";
+import type { BackgroundWork } from "@/lib/maintenance/types";
+import { fmtBytes } from "./resources/fmtBytes";
 import type { MemoryPressure } from "@/lib/state/memoryPressure";
 
 import { CleanupPanel, DiskPressureNotice, MemoryPressureLines, ResourcesFooter, ServicePriorityLines, stickySnap } from "./ResourcesFooter";
@@ -660,4 +662,47 @@ test("the CPU bar turns amber at 70% of the cores and red at the core count", as
     globalThis.setTimeout = realTimeout;
     globalThis.fetch = realFetch;
   }
+});
+
+test.each(["en", "uk"] as const)("%s: the panel lists each background worker with its usage and how its jobs ended", (locale) => {
+  setLocale(locale);
+  const background: BackgroundWork = {
+    cleaner: "off",
+    workers: [
+      { id: "disk-cleanup", running: true, cpuPercent: 12.4, rssBytes: 180 * 1024 ** 2, job: "attempt-temp",
+        waiting: [{ kind: "temp", reason: "memory" }], passes: [
+          { kind: "disk-cleaner", at: hoursAgo(0.1), outcome: "owners-unreadable", removed: 0, errors: 1, nextAt: hoursAgo(-0.9) },
+          { kind: "worktrees", at: hoursAgo(1), outcome: "done", removed: 0, errors: 37, nextAt: hoursAgo(-3) },
+          { kind: "attempt-temp", at: hoursAgo(2), outcome: "done", removed: 3, errors: 0 },
+          { kind: "temporary-data", at: hoursAgo(3), outcome: "memory-cap", removed: 0, errors: 1 },
+        ] },
+      { id: "file-scan", running: false, cpuPercent: null, rssBytes: null, job: null, waiting: [],
+        passes: [{ kind: "file-scan", at: hoursAgo(0.01), outcome: "done", removed: 0, errors: 0 }] },
+      { id: "account-migrations", running: true, cpuPercent: null, rssBytes: null, job: null, waiting: [], passes: [] },
+      { id: "release-retention", running: false, cpuPercent: null, rssBytes: null, job: null, waiting: [], passes: [] },
+    ],
+  };
+  const element = document.createElement("div");
+  document.body.append(element);
+  const root = createRoot(element);
+  flushSync(() => { root.render(<CleanupPanel sessions={[]} now={NOW} background={background} onRefresh={async () => {}} onClose={() => {}} />); });
+  mounted.push(() => { flushSync(() => { root.unmount(); }); element.remove(); });
+  const t = (key: string, params?: Record<string, string | number>) => translate(locale, key as MessageKey, params);
+  const section = element.querySelector('[data-testid="resources-background"]')!;
+  const worker = (id: string) => section.querySelector(`[data-background-worker="${id}"]`)!.textContent!;
+  expect(section.textContent).toContain(t("resources.background.cleaner.off"));
+  expect(worker("disk-cleanup")).toContain(t("resources.background.usage", { cpu: 12, memory: fmtBytes(180 * 1024 ** 2) }));
+  expect(worker("disk-cleanup")).toContain(t("resources.background.now", { pass: t("resources.background.pass.attempt-temp") }));
+  expect(worker("disk-cleanup")).toContain(t("resources.background.outcome.owners-unreadable"));
+  expect(worker("disk-cleanup")).toContain(t("resources.background.nextMinutes", { n: 54 }));
+  expect(worker("disk-cleanup")).toContain(t("resources.background.outcome.errors", { errors: 37 }));
+  expect(worker("disk-cleanup")).toContain(t("resources.background.nextHours", { n: 3 }));
+  expect(worker("disk-cleanup")).toContain(t("resources.background.outcome.removed", { n: 3 }));
+  expect(worker("disk-cleanup")).toContain(t("resources.background.outcome.memory-cap"));
+  expect(worker("disk-cleanup")).toContain(t("resources.background.waiting.memory", { pass: t("resources.background.pass.temp") }));
+  expect(worker("file-scan")).toContain(t("resources.background.idle"));
+  expect(worker("file-scan")).toContain(`${t("resources.background.pass.file-scan")}: ${t("resources.background.outcome.done")}`);
+  expect(worker("account-migrations")).toContain(t("resources.background.running"));
+  expect(worker("release-retention")).toContain(t("resources.background.idle"));
+  setLocale("en");
 });

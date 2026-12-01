@@ -12,6 +12,7 @@ import type { ResourceSession, ResourcesPayload, ResourcesViewer } from "@/lib/t
 import { X } from "./icons";
 import { LINE_EDGE, MeterLine, type RailFooterDensity } from "./railFooterDensity";
 import { fmtBytes } from "./resources/fmtBytes";
+import { BackgroundWorkSection } from "./resources/BackgroundWork";
 import { WorktreeDrilldown } from "./resources/WorktreeDrilldown";
 import { bulkKillTargets, idleKillTargets, isStructuredHost, resourceCounts } from "./resources/hostSelection";
 import { activityDot, engineTintOf, fmtAge } from "./utils";
@@ -244,6 +245,7 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
       sessionsStale={sessionsStale}
       sessionsCapturedAt={sessionsCapturedAt}
       viewer={viewer}
+      background={snap.data.background}
       onRefresh={() => loadRef.current(true)}
       onClose={() => setOpen(false)}
       onWorktrees={() => { setOpen(false); setWorktreesOpen(true); }}
@@ -357,6 +359,7 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
           sessionsStale={sessionsStale}
           sessionsCapturedAt={sessionsCapturedAt}
           viewer={viewer}
+          background={snap.data.background}
           onRefresh={() => loadRef.current(true)}
           onClose={() => setOpen(false)}
           onWorktrees={() => { setOpen(false); setWorktreesOpen(true); }}
@@ -540,6 +543,7 @@ export function CleanupPanel({
   sessionsStale = false,
   sessionsCapturedAt = null,
   viewer = null,
+  background,
   onRefresh,
   onClose,
   onWorktrees,
@@ -553,6 +557,8 @@ export function CleanupPanel({
   sessionsCapturedAt?: string | null;
   /** Delegatus's own processes, listed without any kill control. */
   viewer?: ResourcesViewer | null;
+  /** Delegatus's background maintenance and each job's last result. */
+  background?: ResourcesPayload["background"];
   onRefresh: () => Promise<void>;
   onClose: () => void;
   onWorktrees?: () => void;
@@ -721,6 +727,7 @@ export function CleanupPanel({
             />
           ))
         )}
+        {background ? <BackgroundWorkSection work={background} now={now} /> : null}
         {viewer ? <ViewerSection viewer={viewer} /> : null}
       </div>
       <footer className="flex items-center gap-2 border-t border-border px-3 py-2">

@@ -45,7 +45,30 @@ type RepositoryLinkRead = { at: number; targets: Promise<string[]>; directories?
 type RepositoryDiscovery = { repository: string | null; signature: string };
 /** Completed checkout reads that outlive one tick, keyed by checkout. Each is
  * used again only while every directory it lists still validates. */
-export type RetainedCheckoutReads = Map<string, { at: number; lexicalTargets: string[]; directories: RepositoryDirectoryVersion[] }>;
+export type RetainedCheckoutReads = Map<string, RepositoryLinkSnapshot & { at: number; weight: number }>;
+export const RETAINED_CHECKOUT_BYTES_LIMIT = 16 * 1024 ** 2;
+
+function retainCheckoutRead(retained: RetainedCheckoutReads, repository: string, snapshot: RepositoryLinkSnapshot, at: number) {
+  // Charge strings and per-row object/array overhead against one worker-wide
+  // cache budget. Each checkout's active retirement proof stays independent.
+  let weight = repository.length * 2 + 128;
+  for (const directory of snapshot.directories) weight += (directory.path.length + directory.identity.length) * 2 + 128;
+  for (const target of snapshot.lexicalTargets) weight += target.length * 2 + 32;
+  if (weight > RETAINED_CHECKOUT_BYTES_LIMIT) return;
+  retained.delete(repository);
+  // The byte budget is the cache bound. A separate entry count caused sorted
+  // inventories of small checkouts to rotate forever at the count boundary.
+  let total = 0;
+  for (const row of retained.values()) total += row.weight;
+  while (total + weight > RETAINED_CHECKOUT_BYTES_LIMIT && retained.size) {
+    const oldest = retained.keys().next().value;
+    if (oldest === undefined) break;
+    total -= retained.get(oldest)!.weight;
+    retained.delete(oldest);
+  }
+  if (total + weight > RETAINED_CHECKOUT_BYTES_LIMIT) return;
+  retained.set(repository, { ...snapshot, at, weight });
+}
 /** A retained read older than this is repeated in full. */
 export const RETAINED_CHECKOUT_READ_MAX_AGE_MS = 10 * 60_000;
 const sameStrings = (left: readonly string[], right: readonly string[]) =>
@@ -116,11 +139,15 @@ function resolveObservedPhysicalPaths(candidate: string): string[] {
   return followLinkChain(target);
 }
 /** A link target under its lexical name and under each physical one. */
-const observedTargets = (targets: readonly string[]) =>
-  targets.flatMap(target => {
+const observedTargets = (targets: readonly string[]) => {
+  const observed = new Set<string>();
+  for (const target of targets) {
     checkAttemptTempDeadline();
-    return [path.resolve(target), ...resolveObservedPhysicalPaths(target)];
-  });
+    observed.add(path.resolve(target));
+    for (const physical of resolveObservedPhysicalPaths(target)) observed.add(physical);
+  }
+  return [...observed];
+};
 
 /** A relative link target, joined to the link's directory without collapsing
  * `..` across a component that may itself be a link. Leading `..` inside the
@@ -278,12 +305,18 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
 async function repositoryLinkTargets(repository: string, timeout?: number, tolerateChange = false): Promise<RepositoryLinkSnapshot> {
   const deadline = performance.now() + attemptTempRemaining(timeout ?? 15_000);
   const inventory = await repositoryLinks(repository, timeout, tolerateChange), lexicalTargets: string[] = [];
+  // Repeated dependency links commonly point at one shared cache target. Their
+  // proof is identical, so each target is kept once.
+  const uniqueTargets = new Set<string>();
   for (const link of inventory.links) {
     checkAttemptTempDeadline();
     let target: string;
     try { target = uncollapsedLinkTarget(repository, link, fs.readlinkSync(link)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-    lexicalTargets.push(target);
+    if (!uniqueTargets.has(target)) {
+      uniqueTargets.add(target);
+      lexicalTargets.push(target);
+    }
   }
   // A nested directory can change after its own readdir/lstat pair while the
   // remainder of this checkout is still being traversed. Revalidate the full
@@ -523,7 +556,7 @@ export class RepositoryLinkInventory {
         read.directories = result.directories;
         this.lexicalTargets.set(read, result.lexicalTargets);
         read.at = this.now();
-        this.options.retained?.set(repository, { at: read.at, lexicalTargets: result.lexicalTargets, directories: result.directories });
+        if (this.options.retained) retainCheckoutRead(this.options.retained, repository, result, read.at);
       }
     }, () => undefined);
     this.walks.push(repository);
