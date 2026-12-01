@@ -52,11 +52,13 @@ export function useLegatusOrigin(projectDisplayNames: Readonly<Record<string, st
   }), [projectDisplayNames, legatus]);
 }
 
-export type LegatusScreenStateName = "loading" | "not-started" | "starting" | "running";
+export type LegatusScreenStateName = "loading" | "not-started" | "starting" | "running" | "member";
 
 export function legatusScreenState(read: LegatusScreenRead | null): LegatusScreenStateName {
   if (!read) return "loading";
   if (read.seat) return "running";
+  /* A workspace member never reads the seat, so the screen cannot say whether it runs, only whose it is. */
+  if (read.owner === false) return "member";
   return read.pending ? "starting" : "not-started";
 }
 
@@ -116,6 +118,17 @@ function NotStarted({ starting, onStart, error }: { starting: boolean; onStart: 
         {starting ? t("legatus.starting") : t("legatus.start")}
       </button>
       {error ? <p role="alert" data-legatus-start-error="" className="m-0 text-ui text-danger">{error}</p> : null}
+    </div>
+  );
+}
+
+/** A member's face: Legatus is the owner's, and the member's own forms wait in the column. No start. */
+function OwnerRuns() {
+  const { t } = useLocale();
+  return (
+    <div data-legatus-owner-runs="" className="flex min-w-0 flex-col gap-2 px-3 py-3">
+      <p className="m-0 text-body font-semibold text-primary">{t("legatus.member.title")}</p>
+      <p className="m-0 max-w-[640px] text-ui text-secondary">{t("legatus.member.body")}</p>
     </div>
   );
 }
@@ -246,7 +259,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
   const failedLine = legatus.failed ? <p role="status" data-legatus-read-failed="" className="m-0 text-ui text-warning">{t("legatus.readFailed")}</p> : null;
   const notStarted = state === "loading" ? (
     <p role="status" className="m-0 flex items-center gap-2 px-3 py-3 text-ui text-muted"><LoaderCircle className="h-4 w-4 animate-spin" aria-hidden />{t("decisions.loading")}</p>
-  ) : <NotStarted starting={state === "starting" || sending} onStart={() => void start()} error={startError} />;
+  ) : state === "member" ? <OwnerRuns /> : <NotStarted starting={state === "starting" || sending} onStart={() => void start()} error={startError} />;
 
   if (phone) {
     return (
@@ -260,7 +273,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
           /* Legatus's screen has no board, so no board menu. */
           menu={false}
         >
-          <div data-legatus-screen={state} className="kb flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 pb-6 pt-3">
+          <div data-legatus-screen={state} className="kb kb-viewer flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 pb-6 pt-3">
             {failedLine}
             {read?.seat && read.project ? (
               <MobileSeatCard project={read.project} projectName={t("legatus.title")} files={files} now={Math.floor(now / 1000)}
@@ -297,7 +310,7 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
   } else {
     seat = (
       <section aria-label={t("legatus.title")} data-legatus-seat-placeholder={state}
-        className="relative z-[3] mx-auto mt-[var(--kb-stack)] flex h-[min(75dvh,760px)] w-[calc(100%-2*var(--kb-edge))] max-w-[1040px] flex-col overflow-hidden rounded-surface border border-border bg-card shadow-1">
+        className="kb-viewer relative z-[3] mx-auto mt-[var(--kb-stack)] flex h-[min(75dvh,760px)] w-[calc(100%-2*var(--kb-edge))] max-w-[1040px] flex-col overflow-hidden rounded-surface border border-border bg-card shadow-1">
         <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
           <LegatusMark />
           <strong className="text-body text-primary">{t("legatus.title")}</strong>
@@ -326,9 +339,9 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
         <div className="kb-body">
           <div className="kb-pane">
             <div className="kb-page">
-              {failedLine ? <div className="px-[var(--kb-edge)] pt-2">{failedLine}</div> : null}
+              {failedLine ? <div className="kb-viewer px-[var(--kb-edge)] pt-2">{failedLine}</div> : null}
               {seat}
-              <div id={gridId} tabIndex={-1} className="px-[var(--kb-edge)] pb-6 pt-4 outline-none">{grid}</div>
+              <div id={gridId} tabIndex={-1} className="kb-viewer px-[var(--kb-edge)] pb-6 pt-4 outline-none">{grid}</div>
             </div>
           </div>
         </div>

@@ -8213,7 +8213,8 @@ describe("Legatus screen on the phone", () => {
     const browser = await launchChromium();
     const readings: Record<string, unknown> = {};
     const failures: string[] = [];
-    const states = [["not-started", 3], ["empty", 0], ["normal", 2], ["busy", 6], ["incident", 2]] as const;
+    /* `member`: a workspace member's read, which names no seat and no start. */
+    const states = [["not-started", 3], ["empty", 0], ["normal", 2], ["busy", 6], ["incident", 2], ["member", 3]] as const;
     try {
       for (const [state, forms] of states) for (const width of [390, 560] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
         const base = `${width}-${lang}-${theme}-${state}`;
@@ -8259,6 +8260,20 @@ describe("Legatus screen on the phone", () => {
               body: [...(document.querySelector("[data-mobile2-legatus-body]")?.children ?? [])].map((child) => child.hasAttribute("data-legatus-facts") ? "facts"
                 : child.hasAttribute("data-legatus-needs-action") ? "action" : child.hasAttribute("data-legatus-lines") ? "section" : child.tagName),
               lefts: [...(document.querySelector("[data-mobile2-legatus-body]")?.children ?? [])].map((child) => Math.round(child.getBoundingClientRect().left)),
+              /* The screen's own controls keep their fill and padding: the board's button reset never reaches them. */
+              fills: [...document.querySelectorAll("[data-legatus-start], [data-legatus-needs-action]")].map((control) => ({
+                control: control.hasAttribute("data-legatus-start") ? "start" : "needs",
+                background: getComputedStyle(control).backgroundColor,
+                padding: parseFloat(getComputedStyle(control).paddingLeft),
+              })),
+              tabs: [...(column?.querySelectorAll("[data-decision-tab]") ?? [])].map((tab) => ({ padding: parseFloat(getComputedStyle(tab).paddingLeft), border: parseFloat(getComputedStyle(tab).borderBottomWidth) })),
+              ownerRuns: Boolean(document.querySelector("[data-legatus-owner-runs]")),
+              start: Boolean(document.querySelector("[data-legatus-start]")),
+              /* Each orchestrator card's name: whole, or ellipsized with its full text as the title and the card's name. */
+              names: [...document.querySelectorAll<HTMLElement>("[data-legatus-card-name]")].map((name) => ({
+                text: name.textContent ?? "", whole: name.scrollWidth <= name.clientWidth + 0.5,
+                named: name.getAttribute("title") === name.textContent && name.closest("[data-legatus-card]")?.getAttribute("aria-label") === name.textContent,
+              })),
               /* The meters: 4 px tracks whose labels and numbers line up, nothing taller inside a track. */
               meters: [...document.querySelectorAll("[data-legatus-meter]")].map((meter) => {
                 const box = meter.getBoundingClientRect();
@@ -8275,6 +8290,11 @@ describe("Legatus screen on the phone", () => {
           if (screen.tab !== await badge() || screen.rows !== screen.tab) fail("screen", `counters differ ${JSON.stringify(screen)} against ⚠ ${await badge()}`);
           if (screen.startHeight !== null && screen.startHeight < 44) fail("screen", `«Start Legatus» is ${screen.startHeight} px`);
           if (screen.done) fail("screen", "«Done» is drawn in the column");
+          for (const fill of screen.fills) if (/rgba\(0, 0, 0, 0\)|transparent/.test(fill.background) || fill.padding <= 0) fail("screen", `the ${fill.control} control lost its fill or padding ${JSON.stringify(fill)}`);
+          if (screen.tabs.some((tab) => tab.padding <= 0 || tab.border < 2)) fail("screen", `the column's tabs lost their styling ${JSON.stringify(screen.tabs)}`);
+          if ((state === "not-started") !== screen.start) fail("screen", `«Start Legatus» ${screen.start ? "shown" : "missing"} in ${state}`);
+          if ((state === "member") !== screen.ownerRuns) fail("screen", `the member's line ${screen.ownerRuns ? "shown" : "missing"} in ${state}`);
+          for (const name of screen.names) if (!name.whole && !name.named) fail("screen", `the card name «${name.text}» is cut with no full name`);
           await page.screenshot({ path: path.join(out, `${base}-screen.png`), fullPage: true });
 
           /* The ⚠ sheet: the same column. */
@@ -8310,9 +8330,9 @@ describe("agent memory isolation", () => {
           const page = await context.newPage();
           const errors: string[] = [];
           page.on("pageerror", (error) => errors.push(error.message));
-          await page.goto(`${server.base}?lang=${locale}&memory=1&open=1`);
+          await page.goto(`${server.base}?lang=${locale}&memory=1`);
           await page.locator('[data-mobile2-open="attention"]').click();
-          const row = page.locator("[data-needs-you-row]").filter({ hasText: locale === "en" ? "Killed: out of memory" : "Зупинено: нестача пам’яті" });
+          const row = page.locator('[data-mobile2-sheet="attention"] [data-legatus-wait]').filter({ hasText: locale === "en" ? "Killed: out of memory" : "Зупинено: нестача пам’яті" });
           await row.waitFor({ timeout: 15000 });
           expect(await row.innerText()).toContain(locale === "en" ? "build · limit 15 GB" : "build · ліміт 15 ГБ");
           await row.scrollIntoViewIfNeeded();
@@ -8629,7 +8649,8 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
           const page = await context.newPage();
           const errors: string[] = [];
           page.on("pageerror", (error) => errors.push(error.message));
-          await page.goto(`${server.base}?lang=${lang}&scenario=forms&forms=${forms}&overview=1`);
+          /* `legatus=not-started`: the fixture answers the cross-project forms read the sheet lists. */
+          await page.goto(`${server.base}?lang=${lang}&scenario=forms&forms=${forms}&overview=1&legatus=not-started`);
           await page.locator("[data-mobile2-bar]").waitFor({ timeout: 20_000 });
           if (forms) await page.waitForFunction((n) => document.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count") === String(n), forms, { timeout: 20_000 });
           else await page.waitForFunction(() => document.body.hasAttribute("data-needs-you-fixture-ready") && document.querySelectorAll("[data-mobile2-screen]").length > 0, undefined, { timeout: 20_000 });
@@ -8709,35 +8730,25 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
             await page.locator('[data-mobile2-open="attention"]').click();
             const element = page.locator('[data-mobile2-sheet="attention"]');
             await element.waitFor({ timeout: 10_000 });
-            await page.locator("[data-attention-prototype]").first().waitFor({ timeout: 10_000 });
+            await element.locator("[data-decision-list] [data-decision-row]").first().waitFor({ timeout: 10_000 });
             await page.waitForTimeout(400);
+            /* The sheet «Needs you» opens (docs/design/legatus/build-plan.md, slice 4): the cross-project
+               list of forms, each row naming its project, and nothing that dismisses or says «Готово». */
             const readSheet = () => element.evaluate((root) => {
-              const head = root.querySelector<HTMLElement>("h2")!;
-              const body = root.querySelector<HTMLElement>("[data-mobile2-sheet-body]")!;
+              const list = root.querySelector<HTMLElement>("[data-decision-list]")!;
+              const body = root.querySelector<HTMLElement>("[data-mobile2-sheet-body]") ?? list;
               const bodyBox = body.getBoundingClientRect();
-              const ink = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return range.getBoundingClientRect(); };
-              const headInk = ink(head);
-              const rows = [...root.querySelectorAll<HTMLElement>("[data-attention-prototype]")];
+              const rows = [...list.querySelectorAll<HTMLElement>("[data-decision-row]")];
               const visible = rows.filter((row) => { const box = row.getBoundingClientRect(); return box.bottom > bodyBox.top && box.top < bodyBox.bottom; });
-              /* A row is whole when its box sits inside the scroller: a long title ends in its own ellipsis. */
               const whole = (row: HTMLElement | undefined) => { if (!row) return null; const box = row.getBoundingClientRect(); return box.top >= bodyBox.top - 0.5 && box.bottom <= bodyBox.bottom + 0.5 && box.left >= 0 && box.right <= innerWidth; };
+              const origins = rows.map((row) => row.querySelector("[data-decision-origin]")?.getAttribute("data-decision-origin") ?? null);
               return {
-                title: head.textContent,
-                titleWhole: headInk.left >= 0 && headInk.right <= innerWidth && headInk.right <= root.getBoundingClientRect().right,
+                listed: Number(list.getAttribute("data-decision-list") ?? "-1"),
                 rows: rows.length,
-                /* Every row carries this mark; a form's row holds the form's button. */
-                otherRows: [...root.querySelectorAll("[data-needs-you-row]")].filter((row) => !row.querySelector("[data-attention-prototype]") && !row.hasAttribute("data-attention-prototype")).length,
-                sections: [...root.querySelectorAll("[data-needs-you-section]")].map((section) => [section.getAttribute("data-needs-you-section"), Number(section.querySelector("[data-needs-you-section-count]")?.textContent ?? "0")]),
-                dismiss: root.querySelectorAll("[data-needs-you-dismiss], [data-needs-you-dismiss-all], [data-needs-you-dismiss-section]").length,
-                placeholders: root.querySelectorAll("[data-mobile2-attention-list] .invisible").length,
+                otherRows: list.querySelectorAll("[data-legatus-wait]").length,
+                tab: root.querySelector<HTMLElement>('[data-decision-tab="decisions"] [data-decision-tab-count]')?.dataset.decisionTabCount ?? null,
+                sections: [...new Set(origins)].map((project) => [project, origins.filter((origin) => origin === project).length]),
                 done: root.querySelectorAll("[data-done-section]").length,
-                /* A form's row: its kind, its title and its age; its question only when it says more than the title. */
-                sentences: root.querySelectorAll("[data-needs-you-row] [data-needs-you-sentence]").length,
-                echoes: rows.filter((row) => {
-                  const question = row.querySelector("[data-needs-you-question]")?.textContent?.trim();
-                  return Boolean(question && question === row.querySelector("[data-needs-you-title-line]")?.textContent?.trim());
-                }).length,
-                titlesCut: rows.filter((row) => { const title = row.querySelector<HTMLElement>("[data-needs-you-title-line]"); return Boolean(title && title.scrollHeight > title.clientHeight + 1); }).length,
                 firstWhole: whole(visible[0]),
                 lastWhole: whole(rows.at(-1)),
                 scrolls: body.scrollHeight > body.clientHeight + 1,
@@ -8745,12 +8756,9 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
               };
             });
             const opened = await readSheet();
-            check(opened.title === t("attention.panelTitle", { count: forms }), `the sheet head reads «${opened.title}»`);
-            check(opened.titleWhole, "the sheet head is whole");
-            check(opened.rows === forms && opened.otherRows === 0, `the sheet lists ${opened.rows} forms and ${opened.otherRows} other rows`);
-            check(opened.dismiss === 0 && opened.placeholders === 0 && opened.done === 0, "no «Dismiss», no unseen «Dismiss» and no «Готово»");
-            check(opened.sentences === 0 && opened.echoes === 0, `${opened.sentences} rows repeat an instruction and ${opened.echoes} repeat their title`);
-            check(opened.titlesCut === 0, `${opened.titlesCut} row titles are cut`);
+            check(opened.listed === forms && opened.rows === forms && opened.otherRows === 0, `the sheet lists ${opened.rows} forms of ${opened.listed} rows and ${opened.otherRows} other rows`);
+            check(opened.tab === String(forms), `the sheet's tab counts ${opened.tab}`);
+            check(opened.done === 0, "«Готово» in the sheet");
             check(opened.firstWhole !== false, "the first row is whole");
             check(opened.right <= width + 0.5, `the sheet reaches ${opened.right}`);
             await page.screenshot({ path: path.join(out, `${frame}-sheet.png`) });
@@ -8828,8 +8836,9 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
  * screen under the top bar, its list scrolls there, and a drag down folds it
  * back. At 390 and the iPhone-class 440, dark and light, in uk and en, over the
  * needs-you fixture with 27 waiting forms (a tall list; «Готово» no longer
- * sits in this sheet), without them, and in the short case with the rows
- * dismissed down to one (a sheet well under 88 %).
+ * sits in this sheet) and without them. Nothing in the sheet dismisses a
+ * row any more (docs/design/legatus/build-plan.md, slice 4), so the old
+ * one-row case is gone with the «Dismiss» it used.
  * The handle is a named button: Tab reaches it, Enter and Space switch the
  * detent, and it is 44 px high above the header.
  */
@@ -8849,13 +8858,10 @@ describe("the «Needs you» sheet pulls up to nearly full height", () => {
         { width: 440, scheme: "dark", lang: "uk", done: true },
         { width: 440, scheme: "light", lang: "uk", done: true },
         { width: 390, scheme: "light", lang: "uk", done: false },
-        { width: 390, scheme: "light", lang: "uk", done: false, short: true },
-        { width: 440, scheme: "light", lang: "uk", done: false, short: true },
       ] as const;
-      for (const { width, scheme, lang, done, ...rest } of cases) {
-        const short = "short" in rest;
+      for (const { width, scheme, lang, done } of cases) {
         const height = width === 390 ? 844 : 932;
-        const tag = `${width}-${lang}-${scheme}${short ? "-one-row" : done ? "" : "-no-done"}`;
+        const tag = `${width}-${lang}-${scheme}${done ? "" : "-no-done"}`;
         const context = await browser.newContext({ viewport: { width, height }, isMobile: true, hasTouch: true, colorScheme: scheme, reducedMotion: "reduce" });
         try {
           await context.addInitScript((value) => localStorage.setItem("llv_lang", value), lang);
@@ -8863,23 +8869,14 @@ describe("the «Needs you» sheet pulls up to nearly full height", () => {
           const errors: string[] = [];
           page.on("pageerror", (error) => errors.push(error.message));
           const cdp = await context.newCDPSession(page);
-          await page.goto(`${server.base}?lang=${lang}${done ? "&scenario=forms&forms=27" : ""}`);
+          /* `legatus=not-started`: the fixture answers the cross-project forms read the sheet lists. */
+          await page.goto(`${server.base}?lang=${lang}${done ? "&scenario=forms&forms=27&legatus=not-started" : ""}`);
           await page.waitForSelector('[data-mobile2-open="attention"]', { timeout: 15_000 });
           if (done) await page.waitForFunction(() => Number(document.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count") ?? 0) > 10, undefined, { timeout: 15_000 });
           await page.locator('[data-mobile2-open="attention"]').click();
           const sheet = page.locator('[data-mobile2-sheet="attention"]');
           await sheet.waitFor({ timeout: 15_000 });
-          await page.locator("[data-needs-you-row]").first().waitFor();
-          if (short) {
-            /* Dismiss the decisions down to one row, then wait for the receipt to leave the sheet. */
-            const rows = page.locator("[data-needs-you-row]");
-            while ((await rows.count()) > 1) {
-              const before = await rows.count();
-              await page.locator("[data-needs-you-dismiss]").first().click();
-              await page.waitForFunction((n) => document.querySelectorAll("[data-needs-you-row]").length < n, before, { timeout: 15_000 });
-            }
-            await page.waitForSelector("[data-mobile2-receipt]", { state: "detached", timeout: 30_000 });
-          }
+          await sheet.locator("[data-decision-list] :is([data-decision-row], [data-legatus-wait])").first().waitFor();
           const bar = (await page.locator("[data-mobile2-bar]").boundingBox())!;
           const read = () => sheet.evaluate((element) => {
             const rect = element.getBoundingClientRect();
@@ -8908,7 +8905,6 @@ describe("the «Needs you» sheet pulls up to nearly full height", () => {
           const collapsed = await read();
           expect(collapsed.detent).toBe("collapsed");
           expect(collapsed.height).toBeLessThanOrEqual(Math.round(height * 0.88) + 1);
-          if (short) expect(collapsed.height, "one row is a sheet well under 88 %").toBeLessThan(Math.round(height * 0.5));
           await page.screenshot({ path: path.join(out, `${tag}-1-collapsed.png`) });
 
           /* Pulled up by the handle: nearly full height, the top bar left showing. */
@@ -8932,7 +8928,7 @@ describe("the «Needs you» sheet pulls up to nearly full height", () => {
             await body.evaluate((element) => { element.scrollTop = element.scrollHeight; });
             scrolled = await body.evaluate((element) => element.scrollTop);
             expect(scrolled).toBeGreaterThan(0);
-            const last = await sheet.locator("[data-needs-you-row]").last().evaluate((row) => {
+            const last = await sheet.locator("[data-decision-list] :is([data-decision-row], [data-legatus-wait])").last().evaluate((row) => {
               const rect = row.getBoundingClientRect();
               const scroller = row.closest("[data-mobile2-sheet-body]")!.getBoundingClientRect();
               return { cutAbove: rect.top < scroller.top - 0.5, cutBelow: rect.bottom > scroller.bottom + 0.5 };
@@ -11131,21 +11127,9 @@ describe("short questionnaire rendered evidence", () => {
             await page.waitForSelector("[data-mobile2-bar]");
             await page.waitForSelector("[data-phone-kanban]");
             await page.locator('[data-phone-kanban-tab="assigned"]').click();
-            if (taskId === "t-search") {
-              await page.locator("[data-mobile2-open=attention]").click();
-              const notice = page.locator('[data-mobile2-sheet=attention] [data-attention-prototype="t-search"]');
-              await notice.waitFor();
-              const rowText = await notice.textContent();
-              expect(rowText).toContain(lang === "uk" ? "Питання до вас" : "Questions for you");
-              expect(await notice.getAttribute("aria-label")).toContain(lang === "uk" ? "Відповісти" : "Answer");
-              readings.push({ lang, scheme, width: 390, needsYouRow: rowText });
-              await page.screenshot({ path: path.join(out, `${lang}-${scheme}-needs-you.png`) });
-              await notice.click();
-            } else {
-              const opener = page.locator(`[data-phone-card-prototype-button="${taskId}"]`);
-              await opener.scrollIntoViewIfNeeded();
-              await opener.click();
-            }
+            const opener = page.locator(`[data-phone-card-prototype-button="${taskId}"]`);
+            await opener.scrollIntoViewIfNeeded();
+            await opener.click();
             await page.waitForSelector("[data-prototype-questions]");
             const reading = await capturePrototypeQuestions(page, true);
             expect(reading.sideways).toBeLessThanOrEqual(1);

@@ -101,31 +101,36 @@ function OrchestratorCard({ entry, onOpenProject }: { entry: GridCard; onOpenPro
       data-legatus-card-remote={card.remote ? "1" : "0"}
       aria-label={name}
     >
-      <div className="flex min-w-0 items-center gap-1">
-        <span className="title min-w-0 flex-1 truncate text-ui font-semibold text-primary" title={name}>{name}</span>
-        {needs > 0 ? <NeedsMark count={needs} label={t("legatus.grid.needsAria", { count: needs })} /> : null}
-        <button
-          type="button"
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-primary hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
-          aria-label={t("legatus.grid.menu", { project: name })}
-          aria-haspopup="menu"
-          aria-expanded={Boolean(menu)}
-          data-legatus-card-menu=""
-          onClick={(event) => setMenu(menu ? null : event.currentTarget)}
-        >
-          <MoreHorizontal className="h-4 w-4" aria-hidden />
-        </button>
-        <button
-          type="button"
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-primary hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:text-muted [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
-          aria-label={openLabel}
-          title={openLabel}
-          disabled={card.remote && !remoteUrl}
-          data-legatus-card-open={card.remote ? "remote" : "board"}
-          onClick={open}
-        >
-          <ChevronRight className="h-4 w-4" aria-hidden />
-        </button>
+      {/* The name keeps its whole width: on a narrow card (two to a phone's row) the
+          needs mark, ⋯ and › wrap under it, and only a name wider than the card is
+          ellipsized, its full text in the title and the card's accessible name. */}
+      <div className="flex min-w-0 flex-wrap items-center gap-1" data-legatus-card-head="">
+        <span className="block min-w-0 max-w-full flex-[1_0_auto] truncate text-ui font-semibold text-primary" data-legatus-card-name="" title={name}>{name}</span>
+        <span className="ml-auto flex shrink-0 items-center gap-1">
+          {needs > 0 ? <NeedsMark count={needs} label={t("legatus.grid.needsAria", { count: needs })} /> : null}
+          <button
+            type="button"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-primary hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
+            aria-label={t("legatus.grid.menu", { project: name })}
+            aria-haspopup="menu"
+            aria-expanded={Boolean(menu)}
+            data-legatus-card-menu=""
+            onClick={(event) => setMenu(menu ? null : event.currentTarget)}
+          >
+            <MoreHorizontal className="h-4 w-4" aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-primary hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:text-muted [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
+            aria-label={openLabel}
+            title={openLabel}
+            disabled={card.remote && !remoteUrl}
+            data-legatus-card-open={card.remote ? "remote" : "board"}
+            onClick={open}
+          >
+            <ChevronRight className="h-4 w-4" aria-hidden />
+          </button>
+        </span>
       </div>
       <p className="m-0 flex min-w-0 items-center gap-1.5 text-label text-muted">
         <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${STATE_DOT[state]}`} />

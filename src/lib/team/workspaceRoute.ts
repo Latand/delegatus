@@ -272,7 +272,12 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     for (const id of (url.searchParams.get("ids") ?? "").split(",").filter(Boolean)) projects.push(await taskProject(id));
   }
   const supplied = (key: string) => typeof input[key] === "string" && Boolean((input[key] as string).trim()) || Boolean(url.searchParams.get(key)?.trim());
-  if ((route.startsWith("/api/projects/") || route.startsWith("/api/orchestrator/") || route === "/api/board" || route === "/api/timeline" || (route === "/api/tasks/curator" && request.method === "GET") || route === "/api/log/project-delete") && !supplied("project") && !(route === "/api/orchestrator/ghost" && (supplied("askId") || supplied("retryAskId")))) return [null];
+  /* «Needs you» across projects (docs/design/legatus/build-plan.md, slice 4)
+     names no project: its handler keeps only the rows of the projects the
+     caller reaches, so it passes as the collection read its route declares. */
+  const crossProjectDecisions = route === "/api/projects/decisions" && ["GET", "HEAD"].includes(request.method)
+    && url.searchParams.get("scope") === "all";
+  if ((route.startsWith("/api/projects/") || route.startsWith("/api/orchestrator/") || route === "/api/board" || route === "/api/timeline" || (route === "/api/tasks/curator" && request.method === "GET") || route === "/api/log/project-delete") && !supplied("project") && !crossProjectDecisions && !(route === "/api/orchestrator/ghost" && (supplied("askId") || supplied("retryAskId")))) return [null];
   if ((route === "/api/spawn" || route === "/api/spawn/validate") && request.method === "POST" && !supplied("cwd")) return [null];
   if (route === "/api/pipelines" && request.method === "POST" && (!supplied("project") || !supplied("repoDir"))) return [null];
   if (route === "/api/pipelines/preflight" && !supplied("repoDir")) return [null];

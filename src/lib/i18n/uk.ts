@@ -2507,6 +2507,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "legatus.rail.groupAria": "Система",
   "legatus.notStarted.title": "Легат не запущений",
   "legatus.notStarted.body": "Легат стежить за оркестраторами кожного проєкту на кожній під’єднаній машині. Запуск дає йому місце й чат; жодної форми він за вас не відповідає.",
+  "legatus.member.title": "Легатом керує власник",
+  "legatus.member.body": "Легата запускає й читає його чат власник цієї установки. Форми ваших проєктів чекають у колонці нижче.",
   "legatus.start": "Запустити Легата",
   "legatus.starting": "Легат запускається…",
   "legatus.startFailed": "Легат не запустився: {error}",

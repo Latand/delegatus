@@ -48,6 +48,7 @@ test("the owner reads the Legatus seat and every orchestrator here and on linked
   expect(read.project).toBe(LEGATUS);
   expect(read.seat).toMatchObject({ conversationId: `conversation_${LEGATUS}`, engine: "codex" });
   expect(read.pending).toBe(false);
+  expect(read.owner).toBe(true);
   expect(read.workers).toEqual({ running: 14, limit: 30 });
   expect(read.orchestrators.map((card) => [card.project, card.remote, card.machine])).toEqual([
     ["repo-ledger", false, null],
@@ -69,8 +70,11 @@ test("a member reads only the projects in reach, local and remote, without the p
   expect(read.orchestrators.every((card) => !("url" in card))).toBe(true);
   /* The machine's worker count is the owner's. */
   expect(read.workers).toBeNull();
-  /* The service project is not in the member's reach. */
+  /* The service project is not in the member's reach, and the read says the caller is no owner,
+     so the screen names the owner instead of claiming Legatus is stopped. */
   expect(read.seat).toBeNull();
+  expect(read.pending).toBe(false);
+  expect(read.owner).toBe(false);
 });
 
 test("not started: no seat, no designation under way; a pending designation reads as starting", () => {

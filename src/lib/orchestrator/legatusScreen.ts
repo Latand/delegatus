@@ -50,8 +50,12 @@ export interface LegatusSeatView {
 export interface LegatusScreenRead {
   /** The service project key; null while this installation has no identity yet. */
   project: string | null;
-  /** The active Legatus seat; null in the not-started state. */
+  /** The active Legatus seat; null in the not-started state, and always null
+      for a workspace member, whose reach does not include Legatus's project. */
   seat: LegatusSeatView | null;
+  /** The caller is the installation's owner: only the owner sees Legatus's
+      seat and starts it. A member's screen names the owner and offers no start. */
+  owner: boolean;
   /** A designation is under way. */
   pending: boolean;
   /** The machine's workers against its default limit: what Legatus keeps loaded. Null when unread. */
@@ -134,6 +138,7 @@ export function legatusScreenRead(
   return {
     project,
     seat: held?.active ? seatView(held.active) : null,
+    owner,
     pending: Boolean(held?.pending),
     /* The machine's count is the owner's; a member reads only their projects' cards. */
     workers: owner ? safely(sources.machineWorkers) : null,

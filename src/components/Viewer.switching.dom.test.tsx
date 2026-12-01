@@ -997,6 +997,8 @@ test("phone: the bar's badge counts every project's waits, the one list the Lega
   expect(sheet.textContent).toContain("Rebuild the board status projection");
   expect(sheet.querySelectorAll('[data-legatus-wait="conversation"]')).toHaveLength(2);
   expect(sheet.querySelectorAll('[data-legatus-wait="pipeline"]')).toHaveLength(1);
+  /* Each waiting conversation says how long it has waited, as the panel these rows replace did. */
+  expect(sheet.querySelectorAll('[data-legatus-wait="conversation"] [data-attention-age]')).toHaveLength(2);
   expect(sheet.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')!.textContent).toBe("3");
 });
 

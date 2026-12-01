@@ -234,7 +234,7 @@ function stubFetch(): void {
       return Response.json({ seat: null, pending: null, exists: true });
     }
     /* The Legatus screen's reads: no Legatus seat yet, and every project's forms. */
-    if (url === "/api/legatus") return Response.json({ project: null, seat: null, pending: false, orchestrators: [] });
+    if (url === "/api/legatus") return Response.json({ project: null, seat: null, pending: false, owner: true, orchestrators: [] });
     if (url.startsWith("/api/projects/decisions")) return Response.json({ project: "*", decisions: servedDecisions() });
     /* The dismissal route, answered the way the server answers it. */
     if (url === "/api/attention/dismissals") {
@@ -699,7 +699,7 @@ test("desktop: 631 finished items, nine forms and a seated project's worker ques
     expect(origins.filter((project) => project === ATLAS)).toHaveLength(5);
     expect(host.querySelectorAll('[data-legatus-column] [data-author-badge="orchestrator"]')).toHaveLength(5);
     /* A form is answered or withdrawn in the column: nothing here dismisses. */
-    expect(host.querySelector("[data-needs-you-dismiss], [data-needs-you-dismiss-all], [data-needs-you-dismiss-section]")).toBeNull();
+    expect([...host.querySelectorAll("[data-legatus-column] button")].filter((button) => /dismiss/i.test(button.textContent ?? ""))).toEqual([]);
     /* The seated worker's question is its seat's, and it is not a row. */
     expect(waitRow(host, "conversation")).toBeNull();
     expect(railNeeds(host, ATLAS)).toBe(5);
@@ -755,7 +755,7 @@ test("phone: the ⚠ badge and the Legatus sheet behind it read the same nine fo
     expect(tabCount(sheet)).toBe(9);
     await until(() => sheet.querySelector("[data-decision-list]")?.getAttribute("data-decision-list") === "9");
     expect(sheet.querySelector("[data-done-section]")).toBeNull();
-    expect(sheet.querySelector("[data-needs-you-dismiss], [data-needs-you-dismiss-all]")).toBeNull();
+    expect([...sheet.querySelectorAll("button")].filter((button) => /dismiss/i.test(button.textContent ?? ""))).toEqual([]);
   } finally {
     restoreAtlasWorker();
   }

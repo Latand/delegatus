@@ -1,14 +1,13 @@
 /*
- * The page the needs-you panel is rendered on (docs/design/needs-you-options.md,
- * option B): the real Viewer over an invented three-project board with every
- * needs-you reason and several roles, answered by an in-page fetch double. The
- * dismissal route is answered the way the server records it, so a row
- * dismissed on the panel, a question ticked in the report log, and Undo, all
- * survive the next poll here as they do in production. All data is invented.
+ * The page «Needs you» is rendered on: the real Viewer over an invented
+ * three-project board with every needs-you reason and several roles, answered
+ * by an in-page fetch double. Since docs/design/legatus/build-plan.md, slice 4,
+ * «Needs you» opens the Legatus column (`&legatus=` below answers its reads).
+ * The dismissal route is answered the way the server records it, so a
+ * question ticked in the report log and Undo survive the next poll here as
+ * they do in production. All data is invented.
  *
  *   ?lang=uk|en           the interface language (uk by default)
- *   &open=1               the panel open (it docks when the board has room)
- *   &placement=overlay    the panel floating over the board
  *   &seat=beside          the orchestrator seat open beside the board
  *   &overview=1           the Overview instead of the delegatus board
  *   &done=1               «Готово» pinned above the decisions and the report log (docs/design/done-section.md):
@@ -470,9 +469,9 @@ if (FORMS !== null) {
       decision: { chosen: [{ number: 1, name: say("Коротка", "Short") }], comment: "", at: stuckAt, delivery: "failed", phase: "attention" } } });
 }
 
-/* ── ?legatus=not-started|empty|normal|busy|incident (docs/design/legatus/build-plan.md, slice 4) ──
+/* ── ?legatus=not-started|empty|normal|busy|incident|member (docs/design/legatus/build-plan.md, slice 4) ──
    The Legatus screen over the same board: its seat (none before it is
-   started), its own forms beside the projects' (`scenario=forms&forms=N` adds
+   started, nor in `member`, a workspace member's read), its own forms beside the projects' (`scenario=forms&forms=N` adds
    theirs), every orchestrator on this machine and on two linked ones, and the
    machine's load (above the 75–85 % band in `incident`, whose incident line
    itself comes with slice 12a). Every route below answers only in this mode, so the other
@@ -480,7 +479,7 @@ if (FORMS !== null) {
 const LEGATUS_STATE = params.get("legatus");
 const LEGATUS_KEY = "legatus:fixture-install";
 NAMES[LEGATUS_KEY] = "legatus";
-const legatusSeat = LEGATUS_STATE && LEGATUS_STATE !== "not-started"
+const legatusSeat = LEGATUS_STATE && LEGATUS_STATE !== "not-started" && LEGATUS_STATE !== "member"
   ? conversation(LEGATUS_KEY, "Legatus", { engine: "codex", model: "gpt-6.2-sol", ...(LEGATUS_STATE === "empty" ? working(40) : {}) })
   : null;
 if (legatusSeat) seats[LEGATUS_KEY] = legatusSeat;
@@ -507,7 +506,8 @@ function legatusRead() {
       remoteCard(S, "staging", "working"), remoteCard(B, "staging", "waiting", "claude"), remoteCard("repo-notes", "work", "working")]
     : LEGATUS_STATE === "normal" ? [remoteCard(B, "work", "working", "claude")] : [];
   const seat = legatusSeat ? { conversationId: idOf(legatusSeat), path: legatusSeat, engine: "codex", model: "gpt-6.2-sol", designatedAt: iso(86_400) } : null;
-  return { project: LEGATUS_KEY, seat, pending: false, workers: { running: LEGATUS_STATE === "empty" ? 0 : LEGATUS_STATE === "normal" ? 9 : 14, limit: 30 },
+  /* A workspace member reads no seat and no machine count (`owner: false`). */
+  return { project: LEGATUS_KEY, seat, pending: false, owner: LEGATUS_STATE !== "member", workers: LEGATUS_STATE === "member" ? null : { running: LEGATUS_STATE === "empty" ? 0 : LEGATUS_STATE === "normal" ? 9 : 14, limit: 30 },
     orchestrators: LEGATUS_STATE === "empty" ? [] : [...local, ...remote] };
 }
 /* The forms `/api/projects/decisions` answers: the seats' own and the tasks' waiting rounds. */
@@ -719,8 +719,6 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
 try {
   localStorage.setItem("llv_lang", LANG);
-  if (params.has("open")) localStorage.setItem("llvNeedsYouPanel", "open");
-  if (params.get("placement") === "overlay") localStorage.setItem("llvNeedsYouPlacement", "overlay");
   localStorage.setItem("llvProject", OVERVIEW ? "__overview__" : D);
   /* The seat folded on top (§4: "seat collapsed"), or open at the side for B's width frame. */
   localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { [D]: !SEAT_BESIDE }, placement: SEAT_BESIDE ? "side" : "top", width: null, topWidths: {}, sideWidths: {}, heightV: 2 }));

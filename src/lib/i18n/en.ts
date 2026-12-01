@@ -2547,6 +2547,8 @@ export const en = {
   "legatus.rail.groupAria": "System",
   "legatus.notStarted.title": "Legatus is not running",
   "legatus.notStarted.body": "Legatus watches the orchestrators of every project on every linked machine. Starting it gives it a seat and a chat; it answers no form for you.",
+  "legatus.member.title": "The owner runs Legatus",
+  "legatus.member.body": "The owner of this installation starts Legatus and reads its chat. The forms of your projects wait in the column below.",
   "legatus.start": "Start Legatus",
   "legatus.starting": "Starting Legatus…",
   "legatus.startFailed": "Legatus did not start: {error}",

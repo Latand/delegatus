@@ -40,6 +40,9 @@ import { queuePipelineCreation, pipelineCreationQueueDir } from "@/lib/pipelines
 import * as creationQueue from "@/lib/pipelines/creationQueue";
 import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
 import { GET as settingsGET, PUT as settingsPUT } from "@/app/api/projects/settings/route";
+import { GET as decisionsRouteGET } from "@/app/api/projects/decisions/route";
+import { GET as legatusGET } from "@/app/api/legatus/route";
+import { clearSeatRoundsForTests, insertSeatRound } from "@/lib/prototypeReview/seatRounds";
 import { setBridgeReports, setMergeOnReview, setReportTelegram } from "@/lib/projects/settings";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
 import * as scanner from "@/lib/scanner";
@@ -785,6 +788,43 @@ describe("workspace authority", () => {
     for (const [actor, expected] of [[owner, ["owner", "owner", "owner"]], [manager, ["manager", "none", "manager"]], [member, ["member", "none", "none"]], [outsider, ["none", "none", "none"]]] as const) {
       const scope = workspaceScope(store, actor.id);
       expect([scope.access("repo-alpha"), scope.access("repo-beta"), scope.access("repo-new")]).toEqual([...expected]);
+    }
+  });
+
+  test("«Needs you» across projects: the real decisions route admits a member's scope=all and keeps only the forms of the projects they reach", async () => {
+    clearSeatRoundsForTests();
+    const question = [{ id: "go", text: "Go?", options: [{ label: "Yes", recommended: true }, { label: "No" }] }];
+    for (const [index, project] of (["repo-alpha", "repo-beta"] as const).entries()) insertSeatRound({ id: `pr_${String(index + 1).repeat(32)}`, taskId: null, project, title: `Form ${project}`,
+      createdAt: new Date(now - (2 - index) * 60_000).toISOString(), publicationKey: `fixture-${project}`, inputDigest: "fixture", source: { conversationId: null }, variants: [], questions: question });
+    const across = async (actor: Member, query = "?scope=all") => {
+      const response = await decisionsRouteGET(request(`/api/projects/decisions${query}`, actor));
+      return { status: response.status, body: await response.json() as { project?: string; decisions?: { project: string; title: string }[]; code?: string } };
+    };
+    const projects = (read: Awaited<ReturnType<typeof across>>) => read.body.decisions?.map(row => row.project);
+    expect(await across(owner).then(projects)).toEqual(["repo-alpha", "repo-beta"]);
+    for (const actor of [manager, member]) {
+      const read = await across(actor);
+      expect(read.status, actor.id).toBe(200);
+      expect(read.body.project).toBe("*");
+      expect(projects(read), actor.id).toEqual(["repo-alpha"]);
+      /* scope=all never widens a named project: a foreign one is still refused before the handler. */
+      expect((await across(actor, "?scope=all&project=repo-beta")).body, actor.id).toEqual(routeTargetDenied);
+      /* Without scope=all a read still names its project. */
+      expect((await across(actor, "")).body, actor.id).toEqual(routeTargetDenied);
+    }
+    /* A member placed in no workspace reaches no project: an empty list, never another workspace's form. */
+    const outside = await across(outsider);
+    expect(outside.status).toBe(200);
+    expect(outside.body.decisions).toEqual([]);
+  });
+
+  test("the Legatus read tells a member the seat is the owner's, so their screen neither claims Legatus stopped nor offers a start", async () => {
+    for (const [actor, isOwner] of [[owner, true], [member, false]] as const) {
+      const response = await legatusGET(request("/api/legatus", actor));
+      expect(response.status, actor.id).toBe(200);
+      const read = await response.json() as { seat: unknown; owner: boolean; workers: unknown };
+      expect(read.owner, actor.id).toBe(isOwner);
+      if (!isOwner) expect([read.seat, read.workers]).toEqual([null, null]);
     }
   });
 
