@@ -762,7 +762,11 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
       const reviewed = new Set(held.decisionReadIds);
       const memory = next.state === "succeeded" && held.decisionEvidence && reviewed.size < held.decisionEvidence.length
         ? roleMemoryCollection() : null;
-      const completed = next.state === "succeeded" && held.decisionEvidence?.every(ref => reviewed.has(ref.id) || memory?.get(`r:${ref.id}`));
+      const completed = next.state === "succeeded" && held.decisionEvidence?.every(ref => {
+        if (reviewed.has(ref.id)) return true;
+        const rule = memory?.get(`r:${ref.id}`);
+        return rule?.kind === "rule" && !rule.versionOf && rule.source.origin === "decision";
+      });
       if (machine?.kind === "machine" && machine.current === id) tx.put({ ...machine, current: null,
         ...(completed && !held.decisionEvidenceHasMore ? { decisionsThrough: held.claimedAt, decisionReviewedIds: [] }
           : next.state === "succeeded" && reviewed.size

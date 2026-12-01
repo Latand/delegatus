@@ -129,6 +129,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     let remaining = 4096;
     const consume = () => { if (--remaining < 0) refuse("CURATE_BOUND", "curation row budget exceeded"); };
     const tx = {
+      reservedIds: new Set(fresh.decisionEvidence?.map(ref => ref.id)),
       get: (key: string) => { consume(); return records.get(key) ?? (key.startsWith("r:") ? created.get(key.slice(2)) : undefined) ?? held.get(key); },
       put: (row: RoleMemoryRow) => { consume(); records.set(row.kind === "rule" ? `r:${row.id}` : row.kind === "scope" ? `s:${row.scope}` : `q:${row.pipelineId}:${row.stageId}:${row.attempt}`, row); },
     };
@@ -193,7 +194,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       work.set(row.id, row);
       placeholders[`decision:${ref.id}`] = row.id;
     }
-    const importRows = prepareImportEdits(fresh, input, now, { work, created, placeholders, get: tx.get, target, text, note, evidence: where => evidence(fresh.repoDir, where) });
+    const importRows = prepareImportEdits(fresh, input, now, { work, created, placeholders, newId: () => newRuleId(tx), target, text, note, evidence: where => evidence(fresh.repoDir, where) });
     for (const id of input.restore ?? []) {
       if (work.has(id)) refuse("CURATE_PARTITION", "restore ids must be distinct archived rules");
       const row = tx.get(`r:${id}`);

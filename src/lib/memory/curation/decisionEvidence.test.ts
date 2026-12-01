@@ -302,6 +302,36 @@ test("a curator cannot split, rewrite or archive an adopted form decision", () =
   expect(activeRule(ref.id)).toMatchObject({ rule, state: "active", source: { author: "typed", reviewId: round.id } });
 });
 
+test("a wording version leaves later evidence available in the same pass", () => {
+  startSeat();
+  const existing = lesson();
+  const first = form(340), second = form(341);
+  answer(first, 0, words, 1);
+  answer(second, 0, words, 2);
+  const pass = claimPass({ project: serviceProject, now: START + 3, repoDir: null })!;
+  const [later, earlier] = pass.decisionEvidence!;
+  const scope = existing.scope;
+  const target = projectScope(formProject);
+  const merged = "Check the recorded preference before choosing the review surface.";
+  const versionHex = "abcd000000000042";
+  const draws = [later!.id.slice(2), versionHex];
+  const real = crypto.randomBytes.bind(crypto);
+  const spy = spyOn(crypto, "randomBytes").mockImplementation(((size: number) =>
+    size === 8 && draws.length ? Buffer.from(draws.shift()!, "hex") : real(size)) as typeof crypto.randomBytes);
+  try {
+    applyCuration(pass, { scopes: [...order(target), { scope, revision: order(scope)[0]!.revision, order: [] },
+      ...order(LEGATUS_SCOPE, earlier!.id)],
+      adoptDecision: [{ evidence: earlier!.id, quote: words, to: LEGATUS_SCOPE, rule, why, note: why }],
+      merge: [{ into: earlier!.id, from: [existing.id], rule: merged, note: why }] }, at(4));
+  } finally { spy.mockRestore(); }
+  applyCuration(pass, { scopes: order(target, later!.id),
+    adoptDecision: [{ evidence: later!.id, quote: words, to: target, rule, why, note: why }] }, at(5));
+  expect(activeRule(later!.id)).toMatchObject({ rule, state: "active", source: { reviewId: second.id } });
+  expect(activeRule(earlier!.id)).toMatchObject({ rule: merged, versions: [`r_${versionHex}`] });
+  expect(activeRule(`r_${versionHex}`)).toMatchObject({ rule, versionOf: earlier!.id });
+  expect(activeRule(existing.id)).toMatchObject({ rule, mergedInto: earlier!.id });
+});
+
 test.each(["same-call", "pass-undo", "version-restore"])("merge retains both authors through %s", async action => {
   const previous = action !== "same-call";
   startSeat();

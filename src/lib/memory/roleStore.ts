@@ -236,10 +236,10 @@ export function joinMovedScopes(now = new Date().toISOString(), scopeKeys: () =>
 }
 
 /** A rule id no stored rule holds: drawn again on a collision, never overwriting a lesson. */
-export function newRuleId(tx: { get(key: string): RoleMemoryRow | null }): string {
+export function newRuleId(tx: { get(key: string): RoleMemoryRow | null; reservedIds?: ReadonlySet<string> }): string {
   for (let draw = 0; draw < 16; draw += 1) {
     const id = `r_${crypto.randomBytes(8).toString("hex")}`;
-    if (!tx.get(`r:${id}`)) return id;
+    if (!tx.reservedIds?.has(id) && !tx.get(`r:${id}`)) return id;
   }
   throw new RoleMemoryRefusal("RULE_ID_UNAVAILABLE", "no free rule id was drawn; leave the lesson again");
 }
