@@ -252,17 +252,17 @@ test("offline, the slot is Queue and says the text is delivered on reconnect", a
    settled — offers no restart on the phone (operator, 2026-12-01): the bar
    says «stopped» or «done», and the slot and the placeholder are the ones an
    idle conversation shows, because the next message brings the agent back. */
-const HOST_GONE = [
-  { name: "lost mid-turn", entry: { proc: "killed", pid: null, activity: "recent", lastTurn: { startedAt: Date.now() - 60_000, endedAt: null } } },
-  { name: "stopped after its turn settled", entry: { proc: "killed", pid: null, activity: "idle", lastTurn: { startedAt: Date.now() - 600_000, endedAt: Date.now() - 120_000 } } },
-] as const;
+const HOST_GONE: { name: string; entry: Partial<FileEntry> }[] = [
+  { name: "lost mid-turn", entry: { proc: "killed", pid: null, activity: "recent", lastTurn: { startedAt: Date.now() - 60_000, endedAt: null } } as Partial<FileEntry> },
+  { name: "stopped after its turn settled", entry: { proc: "killed", pid: null, activity: "idle", lastTurn: { startedAt: Date.now() - 600_000, endedAt: Date.now() - 120_000 } } as Partial<FileEntry> },
+];
 
 test.each(HOST_GONE)("a host $name keeps the ordinary send and placeholder, and the slot never resumes by itself", async ({ entry }) => {
   const idle = await render(conversation({ proc: null, pid: null, activity: "idle", lastTurn: { startedAt: Date.now() - 900_000, endedAt: Date.now() - 800_000 } }));
   const idlePlaceholder = (idle.host.querySelector("textarea") as HTMLTextAreaElement).getAttribute("placeholder");
   flushSync(() => idle.root.unmount());
 
-  const { host, root } = await render(conversation(entry as unknown as Partial<FileEntry>));
+  const { host, root } = await render(conversation(entry));
   try {
     expect(slotKind(host)).toBe("send");
     expect(slot(host)!.getAttribute("type")).toBe("submit");
@@ -285,7 +285,7 @@ test.each(HOST_GONE)("a host $name keeps the ordinary send and placeholder, and 
 
 test("offline over a host that has gone: the slot is the queue", async () => {
   connection = "offline";
-  const { host, root } = await render(conversation(HOST_GONE[0].entry as unknown as Partial<FileEntry>));
+  const { host, root } = await render(conversation(HOST_GONE[0]!.entry));
   expect(slotKind(host)).toBe("queue");
   flushSync(() => root.unmount());
 });
