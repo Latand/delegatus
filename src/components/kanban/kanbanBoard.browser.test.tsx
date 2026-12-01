@@ -5970,7 +5970,7 @@ describe("administrator self-update policy", () => {
 
 describe("Updates dialog first state", () => {
   browserTest("pending, error and loaded states and their controls on desktop and phone in en and uk", async () => {
-    const out = path.resolve(".artifacts/updates-dialog-first-state");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "updates-dialog-first-state");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
     const browser = await chromium.launch(LAUNCH);
@@ -5998,9 +5998,9 @@ describe("Updates dialog first state", () => {
     });
     const readings: Record<string, unknown>[] = [];
     try {
-      for (const lang of ["en", "uk"] as const) for (const width of [1440, 390]) {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 390]) {
         const phone = width === 390;
-        const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, colorScheme: "light", reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+        const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
         const page = await context.newPage();
         const pageErrors: string[] = [];
         page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -6008,7 +6008,7 @@ describe("Updates dialog first state", () => {
         const nativeDialogs: string[] = [];
         page.on("dialog", (dialog) => { nativeDialogs.push(dialog.message()); void dialog.dismiss(); });
         try {
-          await context.addInitScript(({ lang }) => {
+          await context.addInitScript(({ lang, theme }) => {
             localStorage.setItem("llv_lang", lang);
             /* The fixture installs its silent EventSource. The dialog's own
                stream (no readOnly) becomes one the driver speaks through. */
@@ -6046,7 +6046,8 @@ describe("Updates dialog first state", () => {
               return dialogStreams.length;
             }, selfUpdateHeldChecks: () => heldChecks.length,
             selfUpdateAnswerCheck: (index: number, status: number, body: unknown) => heldChecks[index]!(status, body) });
-          }, { lang });
+            localStorage.setItem("llv-theme", theme);
+          }, { lang, theme });
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
           await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
@@ -6093,6 +6094,21 @@ describe("Updates dialog first state", () => {
           const loaded = await frame("loaded-work-pending", "[data-work='pending']");
           expect(loaded.work).toBe(translate(lang, "selfUpdate.work.pending"));
           expect(loaded.controls.some((control) => control.action === "update" && !control.disabled)).toBe(true);
+          const retryUntil = "2026-10-07T09:05:00.000Z";
+          const retrySnapshot = {
+            ...snapshot(OLD, "pending"),
+            auto: { availability: "available", enabled: true, off: null, phase: "idle", target: rev(TARGET, "1.9.2"),
+              green: { state: "green" }, blockers: null, waitingSince: null, longWait: false,
+              deferred: { at, until: retryUntil, reason: "candidate-retry" } },
+          };
+          await emit("state", retrySnapshot);
+          const retryNotice = dialog.locator("[data-section='auto']");
+          await retryNotice.waitFor();
+          const retryText = (await retryNotice.innerText()).replaceAll("\\n", " ");
+          expect(retryText).toContain(translate(lang, "selfUpdate.status.nextCheck", { time: "" }).trim());
+          expect(retryText).toMatch(/\d{1,2}:\d{2}/);
+          await retryNotice.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-candidate-retry.png`) });
+          readings.push({ lang, theme, width, state: "candidate-retry", notice: retryText });
           const confirmation = page.locator("[data-team-dialog='self-update-confirm']");
           await dialog.locator("[data-action='update']").click();
           await confirmation.locator("[data-confirm-work='pending']").waitFor();
@@ -29735,6 +29751,61 @@ describe("parallel ask idle fallback", () => {
  * are never committed); the measurement records are written to `evidence/voice-companion/`.
  */
 describe("floating voice companion", () => {
+  browserTest("same-part voice recovery notice on desktop", async () => {
+    const out = path.resolve(process.env.LLV_VOICE_RECONNECT_EVIDENCE ?? ".artifacts/voice-reconnect", "desktop");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    type Controls = ReturnType<typeof import("@/components/voiceCompanion/reconnectEvidence.fixture").reconnectEvidence>["controls"];
+    try {
+      for (const width of [1_440, 1_000, 930, 860]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const height = width === 1_440 || width === 1_000 ? 700 : 750;
+        const { context, page, pageErrors } = await openVoice(browser, server.base, "&reconnect=1&rail=many", { viewport: { width: 1_440, height: 900 }, lang, scheme, motion: "reduce", clock: Date.UTC(2026, 10, 4, 12) });
+        try {
+          const expand = page.locator("[data-companion-expand]");
+          if (await expand.count()) { await expand.click(); await page.clock.runFor(100); }
+          await page.locator("[data-companion-talk]").click();
+          await page.clock.runFor(100);
+          await page.waitForFunction(() => document.querySelector("[data-voice-companion]")?.getAttribute("data-phase") === "idle");
+          const ring = () => page.locator("[data-voice-companion]").evaluate(node => getComputedStyle(node).getPropertyValue("--vc-ring").trim());
+          const liveRing = await ring();
+          await page.setViewportSize({ width, height }); await page.clock.runFor(300);
+          const collapse = page.locator("[data-companion-collapse]").first();
+          if (await collapse.isVisible()) { await collapse.click(); await page.clock.runFor(100); }
+          await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.blip());
+          await page.clock.runFor(1_500);
+          expect(await page.locator("[data-voice-companion]").getAttribute("data-phase")).toBe("reconnecting");
+          expect(await ring()).not.toBe(liveRing);
+          const notice = page.locator('[data-companion-notice][data-code="CONNECTION_UNSTEADY"]').last();
+          const compact = page.locator('[data-companion-line] [data-companion-notice][data-code="CONNECTION_UNSTEADY"]');
+          expect((await compact.innerText()).trim()).toBe(lang === "uk" ? "Перепідключаюся…" : "Reconnecting…");
+          expect(await notice.evaluate(node => {
+            const rect = node.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight;
+          })).toBe(true);
+          expect(await page.locator("[data-companion-end]").first().isEnabled()).toBe(true);
+          await page.screenshot({ path: path.join(out, `${width}-${lang}-${scheme}-same-part.png`) });
+          await page.locator("[data-companion-expand]").click(); await page.clock.runFor(100);
+          expect(await page.locator('[data-companion-notice][data-code="CONNECTION_UNSTEADY"]').count()).toBe(1);
+          expect(await page.locator(".vc-state .vc-phase .vc-sr").evaluate(node => {
+            const rect = node.getBoundingClientRect(); return rect.width <= 1 && rect.height <= 1;
+          })).toBe(true);
+          expect(await ring()).not.toBe(liveRing);
+          const session = await page.evaluate(() => {
+            const control = (window as unknown as { voiceReconnect: Controls }).voiceReconnect;
+            control.heal(); return control.read();
+          });
+          await page.clock.runFor(100);
+          expect(await notice.count()).toBe(0);
+          expect(await page.locator("[data-voice-companion]").getAttribute("data-phase")).toBe("idle");
+          expect(await ring()).toBe(liveRing);
+          expect(session).toMatchObject({ starts: 1, opens: 1, sounds: ["connect"] });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 240_000);
+
   browserTest("automatic voice reconnect: reconnecting, back and gave up on desktop in both languages and themes", async () => {
     const out = path.resolve(".artifacts/voice-reconnect/desktop"); fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -40677,12 +40748,13 @@ describe("Celestia clone creation in the relay card", () => {
       create: { width: 160, height: 160, channels: 3, background: "#527c9b" },
     }).composite([{ input: Buffer.from('<svg width="160" height="160"><circle cx="80" cy="58" r="32" fill="#e1eff8"/><ellipse cx="80" cy="150" rx="57" ry="49" fill="#e1eff8"/></svg>') }])
       .jpeg({ quality: 80 }).toBuffer()).toString("base64")}`;
-    const combos = ([390, 915, 1440] as const).flatMap(width => (["en", "uk"] as const)
+    const combos = ([320, 390, 440, 915, 1000, 1440] as const).flatMap(width => (["en", "uk"] as const)
       .flatMap(lang => (["light", "dark"] as const).map(scheme => ({ width, lang, scheme }))));
     const readings: Record<string, unknown>[] = [];
     const states = {
       waiting: "[data-clone-waiting]:not(:has([data-clone-portrait]))",
-      portrait: "[data-clone-waiting] [data-clone-portrait]",
+      "file-portrait": "[data-clone-waiting] [data-clone-portrait='file']",
+      "candidate-portrait": "[data-clone-waiting] [data-clone-portrait='candidate']",
       created: "[data-clone-created]:not(:has([data-clone-photo-failed], [data-clone-setup-failed]))",
       "photo-failed": "[data-clone-photo-failed]",
       "setup-failed": "[data-clone-setup-failed]",
@@ -40692,7 +40764,8 @@ describe("Celestia clone creation in the relay card", () => {
     type State = keyof typeof states | "empty" | "list";
     try {
       for (const { width, scheme, lang } of combos) {
-        const phone = width === 390;
+        const phone = width <= 440;
+        const portraitWidths = width === 320 || width === 440 || width === 1000;
         const context = await browser.newContext({
           viewport: { width, height: phone ? 844 : 900 }, colorScheme: scheme, reducedMotion: "reduce",
           timezoneId: "UTC", ...(phone ? { hasTouch: true, isMobile: true } : {}),
@@ -40746,8 +40819,10 @@ describe("Celestia clone creation in the relay card", () => {
                 const complete = state === "created" || state === "photo-failed";
                 const targets = state === "empty" ? [] : [...neighbours];
                 if (complete || state === "setup-failed") targets.push(target("fresh", name, { answered_by: complete ? "install" : "service" }));
+                const photo = state === "candidate-portrait" ? { kind: "candidate", preview: portrait }
+                  : state === "file-portrait" ? { kind: "file", preview: portrait } : undefined;
                 return json({ relays: [{ ...relay, targets,
-                  ...(state === "waiting" || state === "portrait" ? { cloneRequest: { ...request, ...(state === "portrait" ? { photo: { kind: "file", preview: portrait } } : {}) } } : {}),
+                  ...(state === "waiting" || photo ? { cloneRequest: { ...request, photo } } : {}),
                   ...(complete ? { cloneResult: { ...created, status: "created", photo_failed: state === "photo-failed" } } : {}),
                   ...(state === "setup-failed" ? { cloneCreated: { ...created, setup: { failed: "route", code: "unreachable" } } } : {}),
                   ...(state === "expired" || state === "failed" ? { cloneResult: { request_id: "draft", status: state } } : {}),
@@ -40756,7 +40831,7 @@ describe("Celestia clone creation in the relay card", () => {
               if (url.pathname === "/api/external-relay/known") return json({ known: [] });
               if (url.pathname === "/api/external-relay/relays/celestia/clone-requests/draft") {
                 if (method === "DELETE") { state = "list"; return json(null, 204); }
-                if (method === "GET") return json({ request: { status: state === "waiting" || state === "portrait" ? "pending" : state } });
+                if (method === "GET") return json({ request: { status: state === "waiting" || state.endsWith("-portrait") ? "pending" : state } });
               }
               return json({ error: "not_found" }, 404);
             };
@@ -40840,23 +40915,34 @@ describe("Celestia clone creation in the relay card", () => {
           };
 
           await card.getByText(translate(lang, "externalRelay.clone.emptyLead", { name: "Celestia" })).waitFor();
-          await frame("empty");
-          await show("list", "[data-external-relay-target='cloud']");
-          await frame("list");
-          for (const [id, status] of [["cloud", "active"], ["local", "suspended"]] as const) {
-            const row = card.locator(`[data-external-relay-target='${id}']`);
-            const fold = row.locator("[data-external-relay-target-fold]");
-            await (phone ? fold.tap() : fold.click());
-            await row.locator(`[data-external-relay-grant-status='${status}']`).waitFor();
-            expect(await row.locator(`[data-external-relay-grant-status='${status}']`).textContent()).toBe(translate(lang, `externalRelay.target.grant.${status}`));
-            await frame(`${id}-settings`);
-            await (phone ? fold.tap() : fold.click());
+          if (!portraitWidths) {
+            await frame("empty");
+            await show("list", "[data-external-relay-target='cloud']");
+            await frame("list");
+            for (const [id, status] of [["cloud", "active"], ["local", "suspended"]] as const) {
+              const row = card.locator(`[data-external-relay-target='${id}']`);
+              const fold = row.locator("[data-external-relay-target-fold]");
+              await (phone ? fold.tap() : fold.click());
+              await row.locator(`[data-external-relay-grant-status='${status}']`).waitFor();
+              expect(await row.locator(`[data-external-relay-grant-status='${status}']`).textContent()).toBe(translate(lang, `externalRelay.target.grant.${status}`));
+              await frame(`${id}-settings`);
+              await (phone ? fold.tap() : fold.click());
+            }
           }
-          for (const state of Object.keys(states) as (keyof typeof states)[]) {
+          const visibleStates = portraitWidths ? ["waiting", "candidate-portrait"] as const : Object.keys(states) as (keyof typeof states)[];
+          for (const state of visibleStates) {
             await show(state, states[state]);
+            if (state.endsWith("-portrait")) {
+              const image = card.locator(states[state]);
+              await image.evaluate((node: HTMLImageElement) => node.decode());
+              expect(await image.evaluate((node: HTMLImageElement) => ({
+                source: node.getAttribute("src"), pixels: [node.naturalWidth, node.naturalHeight],
+                size: [node.getBoundingClientRect().width, node.getBoundingClientRect().height],
+              }))).toEqual({ source: portrait, pixels: [160, 160], size: [44, 44] });
+            }
             await frame(state);
           }
-          await show("waiting", states.waiting);
+          await show("candidate-portrait", states["candidate-portrait"]);
           const waiting = card.locator("[data-clone-waiting]");
           for (const selector of ["[data-clone-open-telegram]", "[data-clone-cancel]"]) {
             const control = waiting.locator(selector);

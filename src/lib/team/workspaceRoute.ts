@@ -9,9 +9,10 @@ import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
 import { workspaceScope } from "./workspaceAccess";
 import type { ImageReach } from "./workspaceExecution";
-import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "./workspacePrincipal";
+import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "./workspacePrincipal";
 import { agentRegistry } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
+import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 
 type Scope = ReturnType<typeof workspaceScope>;
 type Context = { params?: Promise<Record<string, string>> };
@@ -33,8 +34,10 @@ export function requestWorkspaceScope(request: Request): Scope | null {
     if (!principal) return null;
     const scope = workspaceScope(store, principal.memberId);
     const allows = workspacePrincipalAccess(principal, store);
-    const workspaces = scope.workspaces.filter(workspace => workspace.id === principal.workspaceId);
-    return { ...scope, owner: false, workspaces, projectFilter: { allowed: workspaces.flatMap(workspace => workspace.projects) },
+    const allMemberProjects = principal.workspaceId === MEMBER_WORKSPACE_SET;
+    const workspaces = allMemberProjects ? scope.workspaces : scope.workspaces.filter(workspace => workspace.id === principal.workspaceId);
+    return { ...scope, owner: false, workspaces,
+      projectFilter: { allowed: allMemberProjects ? scope.projectFilter.allowed : workspaces.flatMap(workspace => workspace.projects) },
       canAct: allows, canReadFile: allows, access: project => allows(project) ? scope.access(project) : "none" };
   }
   if (internalServiceClaim(request, { readOnly: true }).claim === "valid") return null;
@@ -271,6 +274,11 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     const seat = authorizedManagerSeats(productionManagerAuthoritySources()).find(seat => seat.conversationId === caller);
     projects.push(seat?.project ?? null);
   }
+  // An agent's secret request acts only in its own conversation's project.
+  if (["/api/secret-requests", "/api/secret-requests/read"].includes(route) && agentCapabilityClaim(request) === "valid") {
+    const caller = callerConversationId(request);
+    projects.push(caller ? await workspaceConversationProject(caller) : null);
+  }
   const params = await ctx?.params;
   if (params?.id && route.startsWith("/api/tasks/")) projects.push(await taskProject(params.id));
   if (params?.id && route.startsWith("/api/pipelines/")) projects.push(await (
@@ -319,11 +327,15 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
     if (!scope.memberId) return NextResponse.json({ error: "sign in required", code: MEMBER_REQUIRED_CODE }, { status: 401 });
     return (async () => {
       let projects: (string | null)[];
-      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
+      const read = ["GET", "HEAD"].includes(request.method) || ["/api/logs", "/api/attention/needs-you", "/api/prototype-reviews/read", "/api/secret-requests/read", "/api/spawn/validate", "/api/recorded-check"].includes(route);
       const managerWrite = route === "/api/projects/settings" && request.method === "PUT"
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
+      const legatusProject = route === "/api/orchestrator/seat" && request.method === "POST"
+        ? localLegatusProject() : null;
       const permitted = (project: string | null) => read ? scope!.access(project) !== "none"
-        : scope!.canAct(project) && (!managerWrite || ["owner", "manager"].includes(scope!.access(project)));
+        : (scope!.canAct(project) || route === "/api/orchestrator/seat" && request.method === "POST"
+          && !!legatusProject && project === legatusProject && scope!.workspaces.length > 0 && scope!.projectFilter.allowed.length > 0)
+          && (!managerWrite || ["owner", "manager"].includes(scope!.access(project)));
       try {
         projects = await targetProjects(route, request, args[0] as Context | undefined);
         if (projects.some(project => !permitted(project)) || (!projects.length && !collection)) return workspaceDenied();

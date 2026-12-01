@@ -165,6 +165,30 @@ test("baseline cache keeps the whole-file key across head changes and misses on 
   expect(run()).not.toContain("reused baseline");
 });
 
+test("a warm baseline retains skipped duplicate registrations when the failing case changes", () => {
+  const f = fixture("");
+  const enabled = path.join(f.scratch, "enable-other-registration");
+  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
+import { existsSync } from "node:fs";
+import { basename } from "node:path";
+const switched = basename(process.cwd()) !== "baseline" && existsSync(${JSON.stringify(enabled)});
+if (!switched) test("same endpoint", () => expect("first").toBe("ready"));
+test.skipIf(!switched)("same endpoint", () => expect("second").toBe("ready"));`);
+  f.git("add", "example.test.ts"); f.git("commit", "-m", "Duplicate registration with a skip");
+  const base = f.git("rev-parse", "HEAD");
+  const run = (status: number) => {
+    const result = cliAt(f, base);
+    expect(result.status, result.stdout + result.stderr).toBe(status);
+    return result.stdout;
+  };
+  run(0); run(0);
+  writeFileSync(enabled, "");
+  const warm = run(1);
+  expect(warm).toContain("reused baseline");
+  expect(warm).toContain("1 new failures, 0 pre-existing failures");
+  expect(warm).not.toContain("paired whole-file confirmation");
+}, 30_000);
+
 test("two disagreeing base observations never certify a failure", () => {
   const markerRoot = mkdtempSync(path.join(gateTemporaryRoot(), "gate-base-mixed-")); roots.push(markerRoot);
   const marker = path.join(markerRoot, "count");

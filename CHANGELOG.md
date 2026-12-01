@@ -32,6 +32,12 @@ compatibility raises the major version.
   that no open checkout links into a scratch folder resolves each shared link
   target once, so it finishes within a folder's time window ([#4558]).
 
+### Maintainer notes
+
+- Measure synthetic candidate performance once per release artifact in CI
+  (#4286). Managed installs verify the evidence and rehearse their own state,
+  readiness, rollback and live-work handoff locally.
+
 ## [2.6.0] — 2026-11-30
 
 The `v2.5.0` tag already contains twenty-seven of the pull requests listed

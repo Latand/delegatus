@@ -4616,6 +4616,12 @@ browserTest("telegram bot switch: one tap allows a chat, and a typed alias rides
  * the after readings to `evidence/needs-attention/phone.json`.
  */
 const NEEDS_PHASE = process.env.LLV_NEEDS_PHASE === "before" ? "before" : "after";
+/* `LLV_NEEDS_LANG` (en | uk) and `LLV_NEEDS_SCHEME` (light | dark) render the same scene in another language or theme;
+   only the default pair rewrites the committed readings. */
+const NEEDS_LANG = process.env.LLV_NEEDS_LANG === "uk" ? "uk" : "en";
+const NEEDS_SCHEME = process.env.LLV_NEEDS_SCHEME === "dark" ? "dark" : "light";
+const NEEDS_DEFAULT_VIEW = NEEDS_LANG === "en" && NEEDS_SCHEME === "light";
+const NEEDS_TAG = NEEDS_DEFAULT_VIEW ? NEEDS_PHASE : `${NEEDS_PHASE}-${NEEDS_LANG}-${NEEDS_SCHEME}`;
 const NEEDS_OUT = path.resolve(process.env.LLV_NEEDS_FRAMES || ".artifacts/needs-attention");
 const NEEDS_EVIDENCE = path.resolve("evidence/needs-attention");
 const NEEDS_READER = "/state/agent-log-viewer/shared/accounts/claude/spare/projects/atlas/running.jsonl";
@@ -4637,6 +4643,8 @@ const needsReading = (page: Page, status: string) => page.evaluate((wanted) => {
       const undo = frame?.querySelector("[data-phone-card-undo]") ?? null;
       const inks = [...card.querySelectorAll("[data-phone-card-title], [data-phone-card-badge]")].map((node) => node.getBoundingClientRect());
       const control = (dismiss ?? undo)?.getBoundingClientRect() ?? null;
+      const frameBox = frame?.getBoundingClientRect() ?? null;
+      const faceBox = card.getBoundingClientRect();
       return {
         key: card.getAttribute("data-phone-card"),
         title: card.querySelector("[data-phone-card-title]")?.textContent ?? "",
@@ -4647,6 +4655,9 @@ const needsReading = (page: Page, status: string) => page.evaluate((wanted) => {
         cleared: card.querySelector("[data-phone-card-cleared]")?.textContent ?? null,
         dismiss: rect(dismiss),
         undo: rect(undo),
+        /* How much of the frame's width the card's own lines are denied: a Dismiss column takes its 44 px, an Undo takes none. */
+        width: Math.round(faceBox.width * 10) / 10,
+        widthDenied: frameBox ? Math.round((frameBox.width - faceBox.width) * 10) / 10 : 0,
         /* The card's own button and its control are side by side, never on
            top of each other, and the control covers none of the card's text. */
         controlCrossesCard: control ? cross(control, card.getBoundingClientRect()) > 0.5 : false,
@@ -4680,10 +4691,12 @@ browserTest("needs attention: why a phone card needs the operator, its Dismiss, 
   const failures: string[] = [];
   const fail = (label: string) => failures.push(label);
   const after = NEEDS_PHASE === "after";
-  const shot = (page: Page, name: string) => page.screenshot({ path: path.join(NEEDS_OUT, `${NEEDS_PHASE}-${name}.png`) });
+  /* The wording checks read English; another language records its frames and geometry only. */
+  const words = after && NEEDS_LANG === "en";
+  const shot = (page: Page, name: string) => page.screenshot({ path: path.join(NEEDS_OUT, `${NEEDS_TAG}-${name}.png`) });
   try {
-    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 3, colorScheme: "light" });
-    await context.addInitScript(() => { localStorage.setItem("llv_lang", "en"); });
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 3, colorScheme: NEEDS_SCHEME });
+    await context.addInitScript((lang) => { localStorage.setItem("llv_lang", lang); }, NEEDS_LANG);
     try {
       const page = await context.newPage();
       const pageErrors: string[] = [];
@@ -4724,20 +4737,26 @@ browserTest("needs attention: why a phone card needs the operator, its Dismiss, 
           if (card && (!card.dismiss || card.dismiss.width < 44 || card.dismiss.height < 44)) fail(`${key} has no 44 × 44 Dismiss: ${JSON.stringify(card.dismiss)}`);
           if (card?.controlCrossesCard || card?.controlOnText) fail(`${key}'s Dismiss sits over the card`);
         };
-        expectBadge("task:t-data", /^needs a decision · /);
-        expectBadge("task:t-copilot", /^review budget spent · /);
-        expectBadge("task:t-prompt", /^permission prompt$/);
-        expectBadge("task:t-owed", /^message not delivered$/);
+        if (words) {
+          expectBadge("task:t-data", /^needs a decision · /);
+          expectBadge("task:t-copilot", /^review budget spent · /);
+          expectBadge("task:t-prompt", /^permission prompt$/);
+          expectBadge("task:t-owed", /^message not delivered$/);
+        }
         const cleared = byKey.get("task:t-cleared");
-        if (!cleared || cleared.needs || !/^Cleared · orchestrator · /.test(cleared.cleared ?? "")) fail(`the cleared card reads ${JSON.stringify(cleared)}`);
+        if (words && (!cleared || cleared.needs || !/^Cleared · orchestrator · /.test(cleared.cleared ?? ""))) fail(`the cleared card reads ${JSON.stringify(cleared)}`);
         if (cleared && (!cleared.undo || cleared.undo.height < 44)) fail("the cleared card has no 44 px Undo");
+        /* The Undo is a row of its own: every line of the card keeps the frame's full width. */
+        if (cleared && cleared.widthDenied > 1) fail(`the Undo takes ${cleared.widthDenied} px of the card's width`);
+        const plain = byKey.get("task:t-plain");
+        if (!plain || !cleared || Math.abs(plain.width - cleared.width) > 1) fail(`the card with the Undo is ${cleared?.width} px wide, the card without it ${plain?.width}`);
         if (geometry.crossingControls.length) fail(`controls crossing: ${JSON.stringify(geometry.crossingControls)}`);
         if (geometry.inkOverlaps.length) fail(`text over text: ${JSON.stringify(geometry.inkOverlaps.slice(0, 6))}`);
         if (geometry.inkOnControls.length) fail(`text over a control: ${JSON.stringify(geometry.inkOnControls.slice(0, 6))}`);
         if (geometry.smallControls.length) fail(`controls under 44 px: ${JSON.stringify(geometry.smallControls)}`);
         const loose = inbox.cards.filter((card) => card.key !== "task:t-systemd" && card.state);
-        if (!loose.some((card) => /resets/.test(card.state ?? ""))) fail("the walled row does not say when it resets");
-        if (!loose.some((card) => /^stalled/i.test(card.state ?? ""))) fail("a stalled row lost its word");
+        if (words && !loose.some((card) => /resets/.test(card.state ?? ""))) fail("the walled row does not say when it resets");
+        if (words && !loose.some((card) => /^stalled/i.test(card.state ?? ""))) fail("a stalled row lost its word");
         if (inbox.cards.some((card) => card.state && card.needs)) fail("a stalled or walled row is pinned as needing the operator");
 
         /* One tap on Dismiss: the card clears on the tap and says who cleared it. */
@@ -4752,7 +4771,7 @@ browserTest("needs attention: why a phone card needs the operator, its Dismiss, 
         readings.dismissed = dismissedReading;
         readings.dismissals = await page.evaluate(() => (window as unknown as { evidence: { dismissals: unknown[] } }).evidence.dismissals);
         const prompt = dismissedReading.cards.find((card) => card.key === "task:t-prompt");
-        if (!prompt || prompt.needs || !/^Cleared · you · /.test(prompt.cleared ?? "")) fail(`the dismissed card reads ${JSON.stringify(prompt)}`);
+        if (!prompt || prompt.needs || (words && !/^Cleared · you · /.test(prompt.cleared ?? ""))) fail(`the dismissed card reads ${JSON.stringify(prompt)}`);
       }
 
       /* The operator reads a conversation; the orchestrator asks for them. */
@@ -4809,10 +4828,12 @@ browserTest("needs attention: why a phone card needs the operator, its Dismiss, 
     stop();
   }
   readings.failures = failures;
-  fs.writeFileSync(path.join(NEEDS_OUT, `readings-${NEEDS_PHASE}.json`), `${JSON.stringify(readings, null, 2)}\n`);
+  fs.writeFileSync(path.join(NEEDS_OUT, `readings-${NEEDS_TAG}.json`), `${JSON.stringify(readings, null, 2)}\n`);
   if (after) {
-    fs.mkdirSync(NEEDS_EVIDENCE, { recursive: true });
-    fs.writeFileSync(path.join(NEEDS_EVIDENCE, "phone.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    if (NEEDS_DEFAULT_VIEW) {
+      fs.mkdirSync(NEEDS_EVIDENCE, { recursive: true });
+      fs.writeFileSync(path.join(NEEDS_EVIDENCE, "phone.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    }
     if (failures.length) throw new Error(failures.join("\n"));
   }
 }, 300_000);
@@ -12441,6 +12462,47 @@ describe("phone voice drop", () => {
     return { text: node.textContent, inside: rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight, clipped,
       clamped: [...node.querySelectorAll<HTMLElement>(".vc-text")].some(text => text.scrollHeight > text.clientHeight + 1) };
   };
+  browserTest("same-part voice recovery notice on phone", async () => {
+    const out = path.resolve(process.env.LLV_VOICE_RECONNECT_EVIDENCE ?? ".artifacts/voice-reconnect", "phone");
+    fs.mkdirSync(out, { recursive: true });
+    const { base, stop } = await serveFixture();
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, ignoreDefaultArgs: ["--hide-scrollbars"], args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+    type Controls = ReturnType<typeof import("@/components/voiceCompanion/reconnectEvidence.fixture").reconnectEvidence>["controls"];
+    try {
+      for (const width of [320, 390]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const context = await browser.newContext({ viewport: { width, height: 844 }, hasTouch: true, isMobile: true, colorScheme: scheme, reducedMotion: "reduce" });
+        try {
+          await context.addInitScript(lang => localStorage.setItem("llv_lang", lang), lang);
+          const page = await context.newPage();
+          const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
+          await page.clock.install({ time: Date.UTC(2026, 10, 4, 12) }); await page.clock.pauseAt(Date.UTC(2026, 10, 4, 12, 1));
+          await page.goto(`${base}/?voice=reconnect&voice-long=1&seatnoise=ii&runtime=structured#c=conversation_running`);
+          await page.clock.runFor(1_500);
+          const head = page.locator("[data-phone-voice-head]");
+          for (let frame = 0; frame < 50 && !(await head.count()); frame++) await page.clock.runFor(100);
+          await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap();
+          await page.clock.runFor(100);
+          await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "idle");
+          await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.blip());
+          await page.clock.runFor(1_500);
+          const notice = page.locator('[data-phone-voice-bubble][data-code="CONNECTION_UNSTEADY"]');
+          const geometry = await notice.evaluate(voiceBubbleGeometry);
+          expect(geometry).toMatchObject({ inside: true, clipped: [], clamped: false });
+          expect(geometry.text?.replace(/\u00a0/gu, " ")).toBe(lang === "uk" ? "Перепідключаюся…" : "Reconnecting…");
+          await page.screenshot({ path: path.join(out, `${width}-${lang}-${scheme}-same-part.png`) });
+          await head.tap(); expect(await page.locator("[data-phone-voice-end]").isEnabled()).toBe(true); await head.tap();
+          const session = await page.evaluate(() => {
+            const control = (window as unknown as { voiceReconnect: Controls }).voiceReconnect;
+            control.heal(); return control.read();
+          });
+          await page.clock.runFor(100);
+          expect(await notice.count()).toBe(0);
+          expect(session).toMatchObject({ starts: 1, opens: 1, sounds: ["connect"] });
+          expect(errors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); stop(); }
+  }, 240_000);
   /*
    * A call whose connection drops keeps what was said, offers the same call back in one tap, still does after a
    * reload, and goes on with its history (docs/design/voice-call-memory.md, "A dropped call resumes"). The phone
@@ -12451,6 +12513,37 @@ describe("phone voice drop", () => {
    *
    * Frames go to `.artifacts/voice-companion/phone-drop/` and are never committed.
    */
+  browserTest("phone indicator marks a same-session blip reconnecting at 320 and 390 px in both languages and themes", async () => {
+    const { base, stop } = await serveFixture();
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, ignoreDefaultArgs: ["--hide-scrollbars"], args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+    type Controls = ReturnType<typeof import("@/components/voiceCompanion/reconnectEvidence.fixture").reconnectEvidence>["controls"];
+    try {
+      for (const width of [320, 390]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const context = await browser.newContext({ viewport: { width, height: 844 }, hasTouch: true, isMobile: true, colorScheme: scheme, reducedMotion: "reduce" });
+        try {
+          await context.addInitScript(lang => localStorage.setItem("llv_lang", lang), lang);
+          const page = await context.newPage(); const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
+          await page.clock.install({ time: Date.UTC(2026, 10, 4, 12) }); await page.clock.pauseAt(Date.UTC(2026, 10, 4, 12, 1));
+          await page.goto(`${base}/?voice=reconnect&voice-long=1&seatnoise=ii&runtime=structured#c=conversation_running`);
+          await page.clock.runFor(1_500);
+          const head = page.locator("[data-phone-voice-head]");
+          for (let frame = 0; frame < 50 && !(await head.count()); frame++) await page.clock.runFor(100);
+          await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap(); await page.clock.runFor(100);
+          await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "idle");
+          const root = page.locator("[data-phone-voice]");
+          const ring = () => root.evaluate(node => getComputedStyle(node).getPropertyValue("--vc-ring").trim());
+          const liveRing = await ring();
+          const control = (action: "blip" | "heal") => page.evaluate(action => (window as unknown as { voiceReconnect: Controls }).voiceReconnect[action](), action);
+          await control("blip"); await page.clock.runFor(1_500);
+          expect(await root.getAttribute("data-phase")).toBe("reconnecting"); expect(await ring()).not.toBe(liveRing);
+          await control("heal"); await page.clock.runFor(100);
+          expect(await root.getAttribute("data-phase")).toBe("idle"); expect(await ring()).toBe(liveRing);
+          expect(errors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); stop(); }
+  }, 240_000);
+
   browserTest("automatic voice reconnect: reconnecting, back and gave up at 390 px in both languages and themes", async () => {
     const out = path.resolve(".artifacts/voice-reconnect/phone"); fs.mkdirSync(out, { recursive: true });
     const { base, stop } = await serveFixture();

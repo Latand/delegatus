@@ -1778,6 +1778,51 @@ test("large completed prefixes yield before scanning the full auto-merge sweep",
 });
 
 describe("eligibility (#2187 §4.2)", () => {
+  test.each([
+    { label: "a read-only reviewer", roleId: "reviewer", access: "read-only" },
+    { label: "a writable reviewer", roleId: "reviewer", access: "read-write" },
+    { label: "a read-only run without a role", roleId: null, access: "read-only" },
+  ] as const)("$label enters the queue without a fail edge", async ({ roleId, access }) => {
+    const completed = lane("terminal-check");
+    const effectiveRole = { ...completed.stages[1]!.effectiveRole, roleId, access };
+    completed.stages[0]!.next = "check";
+    Object.assign(completed.stages[1]!, { id: "check", effectiveRole });
+    delete completed.stages[1]!.onFail;
+    completed.runs[1]!.stageId = "check";
+    Object.assign(completed.runs[1]!.attempts[0]!, { effectiveRole, reviewHeadSha: HEAD_A });
+    const h = harness({ required: ["ci"], lanes: [completed], prs: [openPr(11)] });
+    await h.sweep();
+    expect(h.merge(completed.id)).toMatchObject({ state: "waiting-checks", head: HEAD_A });
+    await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS, () => h.merges().length > 0);
+    expect(h.merge(completed.id)?.state).toBe("merged");
+    expect(h.merges()).toHaveLength(1);
+  });
+
+  test("a failed terminal review without a fail edge blocks admission after an earlier pass", async () => {
+    const completed = lane("terminal-failure");
+    const review = completed.stages[1]!;
+    review.next = "final-review";
+    completed.stages.push({ ...review, id: "final-review", next: null, onFail: null });
+    const passed = completed.runs[1]!.attempts[0]!;
+    passed.reviewHeadSha = HEAD_A;
+    completed.runs.push({ stageId: "final-review", attempts: [{ ...passed, state: "failed" }] });
+    const h = harness({ lanes: [completed], prs: [openPr(11)] });
+    await h.sweep();
+    expect(h.merge(completed.id)).toBeUndefined();
+    expect(h.writes).toEqual([]);
+  });
+
+  test("a writable non-reviewer run named review stays out of the queue", async () => {
+    const completed = lane("writable-review-name");
+    const effectiveRole = completed.stages[0]!.effectiveRole;
+    Object.assign(completed.stages[1]!, { effectiveRole, onFail: null });
+    Object.assign(completed.runs[1]!.attempts[0]!, { effectiveRole, reviewHeadSha: HEAD_A });
+    const h = harness({ lanes: [completed], prs: [openPr(11)] });
+    await h.sweep();
+    expect(h.merge(completed.id)).toBeUndefined();
+    expect(h.writes).toEqual([]);
+  });
+
   test("a passed review is eligible; no review stage, or one still failed, is not", () => {
     expect(mergeEligible(lane("ok"))).toBe(true);
     const designReview = lane("design-review");
