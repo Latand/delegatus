@@ -689,6 +689,12 @@ async function postViewerControl(
     if (result.code === "workspace_forbidden") throw new McpToolRefusal(message, {
       code: "workspace_forbidden", retryable: false, status: response.status, check: text(result.check) || "route-target",
     });
+    if ((pathname === "/api/secret-requests" || pathname === "/api/secret-requests/read") && text(result.code)
+      && response.status >= 400 && response.status < 500) {
+      /* The Viewer answered a definite refusal and recorded nothing for it:
+         keep its code and words; a corrected call takes a new key. */
+      throw new McpToolRefusal(text(result.error) || text(result.code), { code: text(result.code), status: response.status, retryable: false });
+    }
     if (pathname === "/api/forge/app-connect") throw new McpToolRefusal(message, {
       code: text(result.code) || "app_connection_unavailable", status: response.status, retryable: response.status >= 500,
     });
@@ -6165,11 +6171,20 @@ function relayClonesIdentity(): string {
 
 async function relayClones(args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   const { clientRequestId: _clientRequestId, wait, ...operation } = args;
-  const reading = operation.action === "list" || operation.action === "status";
-  if (wait !== undefined && operation.action !== "status")
-    throw new McpToolRefusal("wait is only available for status.", { code: "invalid_request", retryable: false });
+  if (operation.action === "avatar" && "requestId" in operation && typeof operation.prompt === "string") {
+    const prompt = [...operation.prompt];
+    if (prompt.length > 500) {
+      operation.prompt = prompt.slice(0, 500).join("");
+      operation.promptTruncated = true;
+    }
+  }
+  const avatarRead = operation.action === "avatar" && typeof operation.jobId === "string";
+  const canWait = operation.action === "status" || avatarRead;
+  const reading = operation.action === "list" || canWait;
+  if (wait !== undefined && !canWait)
+    throw new McpToolRefusal("wait is available for status and avatar job reads.", { code: "invalid_request", retryable: false });
   const deadline = Math.min(Date.now() + 25_000, context?.deadlineAt ?? Infinity);
-  const waiting = operation.action === "status" && wait === true;
+  const waiting = canWait && wait === true;
   const budget = waiting ? AbortSignal.timeout(Math.max(1, deadline - Date.now())) : undefined;
   const signal = budget && context?.signal ? AbortSignal.any([budget, context.signal]) : budget ?? context?.signal;
   const send = dispatchControl(viewerControlForCall(control, waiting ? { ...context, deadlineAt: deadline, signal } : context));
@@ -6187,13 +6202,16 @@ async function relayClones(args: McpToolArgs, control: ViewerControlDependencies
     } catch (error) {
       if (pending && !context?.signal?.aborted && (budget?.aborted || Date.now() >= deadline - CONTROL_DEADLINE_RESERVE_MS)
         && relayClonesIdentity() === identity) return pending;
+      if (error instanceof McpDispatchVerdictError && error.details.code === "photo_change_unsupported")
+        throw new McpToolRefusal("Set the photo while the clone is being created.", { ...error.details, retryable: false });
       if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string")
         throw new McpToolRefusal(error.message, { ...error.details, retryable: false });
       throw error;
     }
     if (reading && relayClonesIdentity() !== identity)
       throw new McpToolRefusal("The clone caller changed.", { code: "relay_clones_refused", status: 403, retryable: false });
-    if (!waiting || response.status !== "pending" || Date.now() + 3_000 >= deadline)
+    const stillWorking = avatarRead ? response.state === "generating" : response.status === "pending";
+    if (!waiting || !stillWorking || Date.now() + 3_000 >= deadline)
       return response;
     pending = response;
     await waitForControlRetry(3_000, context?.signal);
@@ -9727,6 +9745,18 @@ export function viewerMcpBindings(
         ...(context?.prototypeReceiptScope ? { [PROTOTYPE_RECEIPT_SCOPE_HEADER]: context.prototypeReceiptScope } : {}) });
     },{ receiptScope: (args: McpToolArgs,context?: McpToolCallContext) => prototypeReceiptScope("read",args,controlDependencies,context),
       replayReceiptScope: (args: McpToolArgs) => prototypeSeatReceiptScope("read", args, domainDependencies) }),
+    /* The Viewer names the caller from its capability; the binding forwards
+       the arguments and adds nothing a caller could not supply (§4.3). */
+    request_secret: (args: McpToolArgs, context?: McpToolCallContext) => {
+      const capability = callerCapability();
+      if (!capability) throw new McpToolRefusal("secret requests require an identified caller", { code: "secret_caller_not_allowed", retryable: false });
+      return viewerControlForCall(controlDependencies, context).post("/api/secret-requests", args, { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
+    },
+    read_secret_request: (args: McpToolArgs, context?: McpToolCallContext) => {
+      const capability = callerCapability();
+      if (!capability) throw new McpToolRefusal("secret requests require an identified caller", { code: "secret_caller_not_allowed", retryable: false });
+      return viewerControlForCall(controlDependencies, context).post("/api/secret-requests/read", withoutKeys(args, ["clientRequestId"]), { [VIEWER_SPAWN_CAPABILITY_HEADER]: capability });
+    },
     dismiss_attention: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => dismissAttentionTool(args, domainDependencies, controlDependencies, context), {
       authorizeReceipt: (args: McpToolArgs) => prototypeDismissalAuthority(args, domainDependencies),
     }),

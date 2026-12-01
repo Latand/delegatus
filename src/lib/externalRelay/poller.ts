@@ -24,6 +24,7 @@ import { recordCompletionRefusal } from "./completionRefusal";
 import { DmTaskDeliveryRecovery } from "./dmTask";
 import { discoverRelay, ExternalRelayError, fetchRelayTargets, isUnknownFeatureRefusal, relayCall } from "./client";
 import { CLONE_POLL_MS, pollCloneRequests } from "./cloneCreate";
+import { sweepCloneAvatarPreviews } from "./cloneAvatar";
 import { offersCloneCreate } from "./cloneNames";
 import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_OWNER_TOOLS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
 import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT } from "./mediaInputValidation";
@@ -70,6 +71,7 @@ type PollerController = {
   cloneSignal?: AbortController;
   clonePass?: Promise<void>;
   cloneIdleRevision?: string;
+  clonePreviewsSweptAt?: number;
   dmTaskRecovery?: DmTaskDeliveryRecovery;
   armed: boolean;
   targetRefreshes?: Map<string, TargetRefresh>;
@@ -669,6 +671,11 @@ export function ensureExternalRelayPollers(): void {
 
 export function runExternalRelayClonePass(signal?: AbortSignal): Promise<void> {
   return controller.clonePass ??= withViewerOperation("external-relay.clone-poll", async () => {
+    const now = Date.now();
+    if (now - (controller.clonePreviewsSweptAt ?? 0) >= 60_000) {
+      controller.clonePreviewsSweptAt = now;
+      await sweepCloneAvatarPreviews(now).catch(() => console.warn("Relay clone preview sweep deferred"));
+    }
     // The store is replaced atomically. Idle passes can skip decoding it until its revision changes.
     const filename = externalRelayFile("relays");
     const file = fs.statSync(filename, { throwIfNoEntry: false });
