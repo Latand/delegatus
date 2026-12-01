@@ -13,6 +13,9 @@ export function hostWorkCheckpoint(host: StructuredHostColumns) {
     eventCursor: host.eventCursor, activeTurnRef: host.activeTurnRef,
     pendingAttention, activeFlags: host.activeFlags,
     attentionVerified: Array.isArray(host.pendingAttention) && host.attentionVerified !== false
-      && !host.agentStateAttention?.unverified && !host.providerRetry,
+      && !host.agentStateAttention?.unverified
+      // Claude reports provider retries on the active turn. Its matching end
+      // settles the retry. A retry without that identity remains unknown.
+      && (!host.providerRetry || (host.kind === "claude-broker" && !!host.activeTurnRef)),
   };
 }

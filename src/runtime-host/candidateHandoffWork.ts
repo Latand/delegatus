@@ -6,7 +6,7 @@ import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias
 import { registryConversationsForEntryKey, registryKeysMatchingBounded, registryRowsMatching, SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
-import { runtimeHostKindForEngine, type RuntimeEngine } from "@/lib/runtime/contracts";
+import { runtimeHostKindForEngine, type RuntimeEngine, type RuntimeWriterStatus } from "@/lib/runtime/contracts";
 import { codexRequestDigest } from "@/lib/runtime/codexRequestReceipt";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import type { HandoffRow } from "@/lib/runtime/handoffQueue";
@@ -33,8 +33,10 @@ function queuedHandoffs(directory: string): HandoffRow[] {
   } finally { db.close(); }
 }
 
+type NativeSession = RuntimeWriterStatus["sessionKey"];
+
 function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, CandidateSettlementRow>) {
-  const clear = new Map<string, { ids: string[] }>();
+  const clear = new Map<string, { ids: string[]; generations: NativeSession[]; epoch: number }>();
   for (const [key, observed] of rows) {
     const entry = file.entries[key];
     if (!entry || entry.claimEpoch !== observed.claimEpoch || entry.claimOwner !== observed.claimOwner
@@ -63,24 +65,90 @@ function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, Candida
         { field, value: ids }, { field: "custodyState", value: "pending" },
       ], 1).length);
     if (pendingDelivery) continue;
-    clear.set(key, { ids });
+    const generations = ids.flatMap(id => {
+      const row = file.conversations[id];
+      return row?.generations.map(generation => ({ engine: row.engine, sessionId: generation.id })) ?? [];
+    });
+    clear.set(key, { ids, generations, epoch: entry.claimEpoch });
   }
   return clear;
+}
+
+interface JournalSessionWork {
+  sessionId: string;
+  cursor: number;
+  writerTurns: Map<string, number>;
+}
+
+/** Read the native cursor from the named writer's publication. Older or
+ * unsequenced publications need a matching native end later in journal order. */
+function writerTurnCursor(db: Database, id: string, mark: RuntimeWriterStatus): number | null {
+  const scope = `session:${id}`;
+  const hostKey = `${mark.sessionKey.engine}:${mark.sessionKey.sessionId}`;
+  const kind = runtimeHostKindForEngine(mark.sessionKey.engine);
+  const publication = db.query<{ producer_key: string | null; producer_kind: string; revision: number }, [string]>(`
+    SELECT producer_key, producer_kind, revision FROM events WHERE scope=? AND kind='session-status'
+      AND json_type(payload_json, '$.writerClaim')='text' AND json_type(payload_json, '$.activeTurnId') IS NOT NULL
+      AND json_type(payload_json, '$.turn') IS NOT NULL AND json_type(payload_json, '$.host') IS NOT NULL
+    ORDER BY revision DESC LIMIT 1
+  `).get(scope);
+  const epoch = /:(\d+)$/.exec(mark.writerClaim)?.[1];
+  const prefix = `structured-host:${hostKey}:${epoch}:`;
+  const producer = publication?.producer_key;
+  const publicationKey = producer?.replace(/^structured-launch:[^:]+:/, "");
+  if (publication?.producer_kind === kind && epoch && publicationKey?.startsWith(prefix)) {
+    const cursor = /^(\d+):/.exec(publicationKey.slice(prefix.length));
+    if (cursor && Number.isSafeInteger(Number(cursor[1]))) return Number(cursor[1]);
+  }
+  const nativePrefix = `engine-host:${hostKey}:`;
+  const terminal = db.query<{ producer_key: string }, [string, number, string, string, string, string]>(`
+    SELECT producer_key FROM events WHERE scope=? AND revision>? AND kind='turn-ended'
+      AND producer_kind=? AND producer_key>=? AND producer_key<? AND json_extract(payload_json,'$.turnId')=?
+    ORDER BY revision DESC LIMIT 1
+  `).get(scope, publication?.revision ?? 0, kind, nativePrefix, `${nativePrefix}\uffff`, mark.activeTurnId!);
+  const seq = terminal && /^(\d+)$/.exec(terminal.producer_key.slice(nativePrefix.length));
+  return seq && Number.isSafeInteger(Number(seq[1])) ? Number(seq[1]) - 1 : null;
+}
+
+function nativeReceiptOwners(db: Database, ids: string[]) {
+  // A successor may have replaced the sole session entity for this ID.
+  // The native producer's retained receipt still owns its original scope.
+  const idsJson = JSON.stringify(ids);
+  const receiptSessions = new Map<string, Map<string, NativeSession>>();
+  const ownedReceipts = db.query<{ id: string; producer_key: string }, [string, string, string, string]>(`
+    SELECT json_extract(event_json, '$.scope.id') AS id, producer_key FROM producer_receipts
+    WHERE producer_kind=? AND producer_key>=? AND producer_key<?
+      AND json_extract(event_json, '$.scope.type')='session'
+      AND json_extract(event_json, '$.scope.id') IN (SELECT value FROM json_each(?))
+  `);
+  for (const engine of ["codex", "claude", "copilot", "antigravity"] as const) {
+    const prefix = `engine-host:${engine}:`;
+    for (const receipt of ownedReceipts.iterate(runtimeHostKindForEngine(engine), prefix, `${prefix}\uffff`, idsJson)) {
+      const match = /^(.+?):\d+(?::tail:\d+)?$/.exec(receipt.producer_key.slice(prefix.length));
+      if (!match) throw new Error("a native handoff receipt has no verifiable session key");
+      const owned = receiptSessions.get(receipt.id) ?? new Map<string, NativeSession>();
+      const sessionId = match[1]!;
+      owned.set(`${engine}:${sessionId}`, { engine, sessionId });
+      receiptSessions.set(receipt.id, owned);
+    }
+  }
+  return receiptSessions;
 }
 
 /** A released writer may have stopped before its last turn or delivery reached
  * the registry. Read the host's journal directly while it awaits this probe. */
 function journalClearedKeys(filename: string, candidates: ReturnType<typeof clearRegistryWork>) {
-  const clear = new Map<string, Map<string, { sessionId: string; cursor: number }>>();
+  const clear = new Map<string, Map<string, JournalSessionWork>>();
   if (!fs.statSync(filename, { throwIfNoEntry: false })) return clear;
   const db = new Database(filename, { readonly: true });
   try {
     db.transaction(() => {
-      const session = db.query<{ sessionId: string | null; engine: RuntimeEngine | null; current: number | null; retired: number | null; quiet: number | null }, [string, string]>(`
+      const session = db.query<{ sessionId: string | null; engine: RuntimeEngine | null; current: number | null; retired: number | null; writerStatus: string | null; quiet: number | null }, [string, string]>(`
         SELECT json_extract(state_json, '$.sessionKey.sessionId') AS sessionId,
           json_extract(state_json, '$.sessionKey.engine') AS engine,
           (json_extract(state_json, '$.sessionKey.engine') || ':' || json_extract(state_json, '$.sessionKey.sessionId')) = ? AS current,
           json_extract(state_json, '$.host') IN ('dead','unhosted') AND json_type(state_json, '$.writerClaim') = 'null' AS retired,
+          json_extract(state_json, '$.writerStatus') AS writerStatus,
           json_extract(state_json, '$.conversationId') = id
           AND (json_extract(state_json, '$.turn') = 'idle' OR
             (json_extract(state_json, '$.host') IN ('dead','unhosted') AND json_extract(state_json, '$.turn') = 'unknown'
@@ -88,6 +156,10 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           AND json_type(state_json, '$.activeTurnId') = 'null'
           AND json_type(state_json, '$.attentionIds') = 'array' AND json_array_length(state_json, '$.attentionIds') = 0
           AND json_type(state_json, '$.nativeTurnClaims') = 'array' AND json_array_length(state_json, '$.nativeTurnClaims') = 0
+          AND NOT EXISTS (SELECT 1 FROM json_each(state_json, '$.voiceDeliveries') delivery
+            WHERE json_extract(delivery.value, '$.ready') = 1
+              AND NOT EXISTS (SELECT 1 FROM json_each(state_json, '$.acknowledgedVoiceDeliveryIds') ack
+                WHERE ack.value=json_extract(delivery.value, '$.deliveryId')))
           AND json_extract(state_json, '$.pendingReconfigure') IS NULL AS quiet
         FROM entities WHERE kind='session' AND id=?
       `);
@@ -100,26 +172,47 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
       const receipts = db.query<{ producer_key: string }, [string, string, string]>(`
         SELECT producer_key FROM producer_receipts WHERE producer_kind=? AND producer_key>=? AND producer_key<?
       `);
+      const receiptSessions = nativeReceiptOwners(db, ids);
       for (const [key, candidate] of candidates) {
-        const sessions = new Map<string, { sessionId: string; cursor: number }>();
+        const sessions = new Map<string, JournalSessionWork>();
+        const addSession = (engine: RuntimeEngine, sessionId: string) => {
+          const hostKey = `${engine}:${sessionId}`;
+          let work = sessions.get(hostKey);
+          if (!work) {
+            const prefix = `engine-host:${hostKey}:`;
+            let cursor = 0;
+            for (const receipt of receipts.iterate(runtimeHostKindForEngine(engine), prefix, `${prefix}\uffff`)) {
+              const sequence = /^(\d+)(?::tail:\d+)?$/.exec(receipt.producer_key.slice(prefix.length));
+              if (sequence) cursor = Math.max(cursor, Number(sequence[1]));
+            }
+            work = { sessionId, cursor, writerTurns: new Map() };
+            sessions.set(hostKey, work);
+          }
+          return work;
+        };
+        for (const generation of candidate.generations) addSession(generation.engine, generation.sessionId);
         let matched = false;
         const quiet = candidate.ids.every(id => {
           if (openAttention.has(id) || journalHasPendingWork(db, id)) return false;
+          for (const owner of receiptSessions.get(id)?.values() ?? []) addSession(owner.engine, owner.sessionId);
           const row = session.get(key, id);
           if (!row) return true; // An alias need never have published a session.
           if (row.current === 1) matched = true;
           else if (row.current !== 0 || row.retired !== 1) return false;
           if (typeof row.sessionId !== "string" || !row.sessionId || !row.engine
             || !["claude", "codex", "copilot", "antigravity"].includes(row.engine)) return false;
-          const hostKey = `${row.engine}:${row.sessionId}`;
-          if (!sessions.has(hostKey)) {
-            const prefix = `engine-host:${hostKey}:`;
-            let cursor = 0;
-            for (const receipt of receipts.iterate(runtimeHostKindForEngine(row.engine), prefix, `${prefix}\uffff`)) {
-              const sequence = /^(\d+)(?::tail:\d+)?$/.exec(receipt.producer_key.slice(prefix.length));
-              if (sequence) cursor = Math.max(cursor, Number(sequence[1]));
+          addSession(row.engine, row.sessionId);
+          const mark: RuntimeWriterStatus | null = row.writerStatus ? JSON.parse(row.writerStatus) : null;
+          if (mark && (mark.activeTurnId || mark.turn === "running" || mark.turn === "interrupt_requested")) {
+            const markKey = `${mark.sessionKey.engine}:${mark.sessionKey.sessionId}`;
+            const epoch = /:(\d+)$/.exec(mark.writerClaim);
+            if (markKey !== key || !epoch || Number(epoch[1]) === candidate.epoch) {
+              if (!mark.activeTurnId) return false;
+              const cursor = writerTurnCursor(db, id, mark);
+              if (cursor === null) return false;
+              const turns = addSession(mark.sessionKey.engine, mark.sessionKey.sessionId).writerTurns;
+              turns.set(mark.activeTurnId, Math.max(turns.get(mark.activeTurnId) ?? 0, cursor));
             }
-            sessions.set(hostKey, { sessionId: row.sessionId, cursor });
           }
           return row.quiet === 1;
         });
@@ -132,9 +225,10 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
 
 /** The restart cut may close at transport loss. Settlement needs the subsequent native
  * disposition for each captured identity and each request still ahead of its projection. */
-function ledgerSettled(directory: string, sessionId: string, requiredCursor: number, fence?: FencedWork): boolean {
+function ledgerSettled(directory: string, session: JournalSessionWork, fence?: FencedWork): boolean {
   if (fence && (fence.unidentifiedWork || fence.eventCursor === undefined)) return false;
   const turns = new Map(fence?.turns?.map(ref => [ref.id, ref.cursor] as const));
+  for (const [id, cursor] of session.writerTurns) turns.set(id, Math.max(cursor, turns.get(id) ?? 0));
   const attention = new Map(fence?.attention?.map(ref => [ref.id, ref.cursor] as const));
   // During reverse replay this is the first end after the event being visited.
   // Restated starts share that end; a later correction to a closed turn cannot settle a new wait.
@@ -154,16 +248,28 @@ function ledgerSettled(directory: string, sessionId: string, requiredCursor: num
   const acknowledged = new Set<string>();
   const pendingVoice = new Map<string, number>();
   const cancelledAt = new Map<string, number>();
-  const ledger = readHostTurnRecord(sessionId, { directory, frames: false, visitNewestFirst(event) {
+  const completedReviews = new Set<string>();
+  const interruptedReviewTurns = new Set<string>();
+  const ledger = readHostTurnRecord(session.sessionId, { directory, frames: false, visitNewestFirst(event) {
     if (event.kind === "turn-ended") {
       if (!cancelledAt.has(event.turnId)) cancelledAt.set(event.turnId, event.status === "completed" ? 0 : event.seq);
+      if (event.status === "interrupted" && event.interruptionSource !== "history") interruptedReviewTurns.add(event.turnId);
+      else interruptedReviewTurns.delete(event.turnId);
       nextEnd.set(event.turnId, event.seq);
       if (event.seq > (turns.get(event.turnId) ?? Infinity)) fencedEnds.set(event.turnId, event.seq);
     } else if (event.kind === "turn-started") {
       if (!cancelledAt.has(event.turnId)) cancelledAt.set(event.turnId, 0);
+      interruptedReviewTurns.delete(event.turnId);
       const end = nextEnd.get(event.turnId);
       if (end === undefined) outstanding = true;
       else observeTurn(event.seq, end);
+    } else if (event.kind === "item") {
+      const item = event.item as { type?: unknown; id?: unknown } | null;
+      if (item?.type !== "autoApprovalReview") return;
+      if (typeof item.id !== "string" || !item.id) { outstanding = true; return; }
+      const review = JSON.stringify([event.turnId, item.id]);
+      if (event.phase === "completed") completedReviews.add(review);
+      else if (!completedReviews.has(review) && !(event.turnId && interruptedReviewTurns.has(event.turnId))) outstanding = true;
     } else if (event.kind === "realtime-delivery-acknowledged") {
       acknowledged.add(JSON.stringify([event.deliveryId, event.digest]));
     } else if (event.kind === "realtime-delivery-progress") {
@@ -192,6 +298,7 @@ function ledgerSettled(directory: string, sessionId: string, requiredCursor: num
   for (const [id, end] of fencedEnds) observeTurn(turns.get(id)!, end);
   if (outstanding || pendingVoice.size || turns.size !== fencedEnds.size || attention.size || (busySeq && !busyEnded)) return false;
   if (activityCursor !== undefined && idleSeq <= activityCursor && !activityEnded) return false;
+  const requiredCursor = Math.max(session.cursor, fence?.eventCursor ?? 0);
   if (ledger.state === "absent") return requiredCursor === 0;
   return ledger.state === "read" && ledger.complete === true && (ledger.lastSeq ?? 0) >= requiredCursor;
 }
@@ -233,7 +340,7 @@ export function readCandidateHandoffWork(
           if (!work && (host?.signalDomain?.retired || (!host && entry?.hostExitProcess))) return false;
           if (host) work = fencedWork(hostWorkCheckpoint(host), work);
         }
-        return ledgerSettled(events, session.sessionId, Math.max(session.cursor, work?.eventCursor ?? 0), work);
+        return ledgerSettled(events, session, work);
       });
       if (!settled) continue;
       clear.add(key);

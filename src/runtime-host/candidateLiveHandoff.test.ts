@@ -7,6 +7,8 @@ import path from "node:path";
 import { AgentRegistry, structuredClaimIdentity } from "@/lib/agent/registry";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
 import { codexRequestDigest, codexRequestIdentity } from "@/lib/runtime/codexRequestReceipt";
+import type { RuntimeEvent } from "@/lib/runtime/engineHost";
+import { projectEngineHostEvent } from "@/lib/runtime/engineHostEvents";
 import { FileRuntimeEventStore, readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { HandoffQueue, InMemoryHandoffQueueStore } from "@/lib/runtime/handoffQueue";
 import { initializeRecipientInterruptionIndex, interruptionObligationDirectory, interruptionObligationId, interruptionObligationStore } from "@/lib/runtime/interruptionObligations";
@@ -210,8 +212,9 @@ test("an exact process that exits inside the fence can settle without a writer r
   }
 });
 
-function publishSession(journal: RuntimeJournal, conversationId: string, sessionId: string, fields: Record<string, unknown> = {}) {
-  journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+function publishSession(journal: RuntimeJournal, conversationId: string, sessionId: string, fields: Record<string, unknown> = {}, eventKey?: string) {
+  journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status",
+    ...(eventKey && { producer: { kind: "codex-app-server", eventKey } }), payload: {
     conversationId, sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "hosted", turn: "idle",
     activeTurnId: null, writerClaim: incumbent, attentionIds: [], capabilities: { nativeQueue: true }, ...fields,
   } });
@@ -967,6 +970,155 @@ for (const pending of [false, true]) {
         append({ kind: "attention-resolved", seq: 4, id: "retiring-question", resolution: "answered" });
         expect(f.report("dead", census).completed).toBe(1);
       }
+    } finally { f.close(); }
+  });
+}
+
+function publishNative(f: ReturnType<typeof handoffFixture>, event: RuntimeEvent, key = f.key) {
+  f.ledger.append(key.sessionId, event);
+  const projection = projectEngineHostEvent(f.conversationId, `${key.engine}:${key.sessionId}`, event);
+  if (projection) f.journal.append(projection);
+}
+
+test.each(["off", "sqlite"] as const)("the %s gate follows the turn the named writer still claims", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    const turn = "writer-turn";
+    const end = (seq: number, turnId: string) => publishNative(f, { seq, kind: "turn-ended", status: "completed", turnId });
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    end(1, turn);
+    publishSession(f.journal, f.conversationId, f.key.sessionId, {
+      writerClaim: `${incumbent}:3`, turn: "running", activeTurnId: turn,
+    });
+    end(2, "other-turn");
+    f.release();
+    expect(f.journal.readSession({ conversationId: f.conversationId })).toMatchObject({
+      turn: "idle", activeTurnId: null, nativeTurnClaims: [], writerStatus: { activeTurnId: turn, writerClaim: `${incumbent}:3` },
+    });
+    expect(f.report()).toEqual({ total: 1, completed: 0 });
+    end(3, turn);
+    expect(f.report().completed).toBe(1);
+
+    // The structured publisher records its native cursor. A later native end
+    // can settle this observation while projection of that end is still pending.
+    publishSession(f.journal, f.conversationId, f.key.sessionId, {
+      writerClaim: `${incumbent}:3`, turn: "running", activeTurnId: turn,
+    }, `structured-host:${f.hostKey}:3:3:active:${turn}:`);
+    end(4, "other-turn");
+    expect(f.report().completed).toBe(0);
+    f.ledger.append(f.key.sessionId, { kind: "turn-ended", seq: 5, turnId: turn, status: "completed" });
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate follows producer ownership through replacement of a session projection", async mode => {
+  const f = handoffFixture(mode);
+  const prior = { engine: "codex" as const, sessionId: "retired-producer" };
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, prior.sessionId);
+    const row = host(101);
+    f.registry.upsert({ ...row, key: prior, artifactPath: path.join(f.directory, "prior.jsonl"),
+      cwd: "", accountId: null, host: null, structuredHost: { ...row.structuredHost, pendingAttention: ["waiting-question"], eventCursor: 1 } });
+    publishNative(f, { seq: 1, kind: "turn-ended", status: "completed", turnId: "prior-turn" }, prior);
+    expect(f.registry.terminateStructuredHost(prior, identity(101))).toBe(true);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    f.release();
+    f.journal.compact(1);
+    expect(f.journal.readSession({ conversationId: f.conversationId })?.sessionKey).toEqual(f.key);
+    expect(f.report()).toEqual({ total: 1, completed: 0 });
+    f.ledger.append(f.key.sessionId, { kind: "attention-resolved", seq: 1, id: "waiting-question", resolution: "answered" });
+    f.ledger.append(prior.sessionId, { kind: "attention-resolved", seq: 2, id: "other", resolution: "answered" });
+    expect(f.report().completed).toBe(0);
+    f.ledger.append(prior.sessionId, { kind: "attention-resolved", seq: 3, id: "waiting-question", resolution: "answered" });
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate waits for a ready terminal voice delivery before its first progress record", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    publishNative(f, { kind: "voice-transcript", seq: 1, realtimeSessionId: "fixture-call", segmentId: "utterance",
+      role: "user", text: "Read the result", final: true });
+    publishNative(f, { kind: "item", seq: 2, turnId: "spoken", phase: "completed",
+      item: { id: "response", type: "agentMessage", text: "The result is ready." } });
+    publishNative(f, { kind: "turn-ended", seq: 3, turnId: "spoken", status: "completed" });
+    const delivery = f.journal.readSession({ conversationId: f.conversationId })!.voiceDeliveries![0]!;
+    expect(delivery.ready).toBe(true);
+    f.release();
+    expect(f.report()).toEqual({ total: 1, completed: 0 });
+    const ack = { kind: "realtime-delivery-acknowledged" as const, deliveryId: delivery.deliveryId,
+      digest: createHash("sha256").update(JSON.stringify(delivery.responses)).digest("hex") };
+    publishNative(f, { ...ack, seq: 4, deliveryId: "other-response" });
+    expect(f.report().completed).toBe(0);
+    publishNative(f, { ...ack, seq: 5 });
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate requires the outcome of the identified native approval review", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    const review = (seq: number, phase: "started" | "completed", id: string, turnId = "review-turn") =>
+      publishNative(f, { seq, kind: "item", turnId, phase, item: { type: "autoApprovalReview", id } });
+    review(1, "started", "approval");
+    f.release();
+    expect(f.report()).toEqual({ total: 1, completed: 0 });
+    review(2, "completed", "other");
+    review(3, "completed", "approval", "other-turn");
+    expect(f.report().completed).toBe(0);
+    review(4, "completed", "approval");
+    expect(f.report().completed).toBe(1);
+    review(5, "started", "another-approval");
+    publishNative(f, { kind: "turn-ended", seq: 6, turnId: "other-turn", status: "interrupted" });
+    expect(f.report().completed).toBe(0);
+    publishNative(f, { kind: "turn-ended", seq: 7, turnId: "review-turn", status: "interrupted" });
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate settles a Claude provider retry after a verified checkpoint and its turn end", async mode => {
+  const f = handoffFixture(mode, { kind: "claude-broker", activeTurnRef: "retrying", eventCursor: 1,
+    providerRetry: { at: fenceStartedAt, retryAt: fenceStartedAt, status: 503, error: "provider unavailable" } });
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId, { sessionKey: f.key, hostKind: "claude-broker" });
+    const columns = f.registry.readOnlySnapshot().entries[f.hostKey]!.structuredHost!;
+    const append = f.ledger.append.bind(f.ledger, f.key.sessionId);
+    append({ kind: "turn-started", seq: 1, turnId: "retrying" });
+    expect(f.report("dead").completed).toBe(0);
+    append({ kind: "turn-ended", seq: 2, turnId: "another", status: "completed" });
+    expect(f.registry.setStructuredHostClaimed(f.key, { ...columns, providerRetry: null, activeTurnRef: null, eventCursor: 2 },
+      "idle", incumbent, 3)).toBeTruthy();
+    expect(f.report("dead")).toEqual({ total: 1, completed: 0 });
+    append({ kind: "turn-ended", seq: 3, turnId: "retrying", status: "completed" });
+    expect(f.registry.setStructuredHostClaimed(f.key, { ...columns, providerRetry: null, activeTurnRef: null, eventCursor: 3 },
+      "idle", incumbent, 3)).toBeTruthy();
+    f.release();
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
+for (const unknown of ["turn", "attention"] as const) {
+  test.each(["off", "sqlite"] as const)(`the %s gate retains unknown ${unknown} evidence during a provider retry`, async mode => {
+    const f = handoffFixture(mode, { kind: "claude-broker", activeTurnRef: unknown === "turn" ? null : "retrying",
+      attentionVerified: unknown !== "attention", eventCursor: 1,
+      providerRetry: { at: fenceStartedAt, retryAt: fenceStartedAt, status: 503, error: null } });
+    try {
+      await initializeRecipientInterruptionIndex(f.cutDirectory);
+      publishSession(f.journal, f.conversationId, f.key.sessionId, { sessionKey: f.key, hostKind: "claude-broker" });
+      publishNative(f, { kind: "turn-started", seq: 1, turnId: "retrying" });
+      publishNative(f, { kind: "turn-ended", seq: 2, turnId: "retrying", status: "completed" });
+      const columns = f.registry.readOnlySnapshot().entries[f.hostKey]!.structuredHost!;
+      expect(f.registry.setStructuredHostClaimed(f.key, { ...columns, providerRetry: null, attentionVerified: true,
+        activeTurnRef: null, eventCursor: 2 }, "idle", incumbent, 3)).toBeTruthy();
+      f.release();
+      expect(f.report()).toEqual({ total: 1, completed: 0 });
     } finally { f.close(); }
   });
 }
