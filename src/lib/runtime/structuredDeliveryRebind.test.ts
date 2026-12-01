@@ -189,15 +189,17 @@ function fixture(name: string) {
 
 // Recreate a journal written by a host that admitted idle effects despite
 // outstanding native claims. Keep the very same witness at the effect boundary.
-function restoreNativeClaims(filename: string, session: import("./contracts").RuntimeSession) {
+function restoreNativeClaims(filename: string, journal: InstanceType<typeof RuntimeJournal>, conversationId: string) {
+  const session = journal.readSession({ conversationId })!;
   const claims = ["native-first", "native-second"].map(turnId => ({
     sessionKey: session.sessionKey, writerClaim: session.writerClaim, revision: session.revision, turnId,
   }));
   const db = new Database(filename);
   try {
-    expect(db.query("UPDATE entities SET state_json = json_set(state_json, '$.nativeTurnClaims', json(?)) WHERE kind = 'session' AND id = ?")
-      .run(JSON.stringify(claims), session.conversationId).changes).toBe(1);
+    db.query("UPDATE entities SET state_json = json_set(state_json, '$.nativeTurnClaims', json(?)) WHERE kind = 'session' AND id = ?")
+      .run(JSON.stringify(claims), conversationId);
   } finally { db.close(); }
+  expect(journal.readSession({ conversationId })).toMatchObject({ revision: session.revision, nativeTurnClaims: claims });
 }
 
 async function observeFixtureTurn(registry: AgentRegistry, key: SessionKey, conflict = false) {
@@ -263,7 +265,7 @@ test.each(["same-status", "native-claims", "late-delta", "intervening-turn", "op
           attempts++;
           await Promise.resolve();
           if (change === "background-at-write" && attempts === 1) complete = startBackgroundTask(entry.artifactPath);
-          if (change === "native-claims") restoreNativeClaims(path.join(directory, "runtime.sqlite"), journal.readSession({ conversationId })!);
+          if (change === "native-claims") restoreNativeClaims(path.join(directory, "runtime.sqlite"), journal, conversationId);
           if (change === "late-delta") journal.append({ scope, kind: "delta", payload: { turnId: "previous", text: "tail" } });
           if (change === "intervening-turn") {
             journal.append({ scope, kind: "turn-started", payload: { turnId: "intervening" } });
@@ -342,6 +344,9 @@ test.each(["same-status", "native-claims", "late-delta", "intervening-turn", "op
         return;
       }
       expect(attempts).toBe(1);
+      if (change === "native-claims") {
+        expect(journal.operationResult(id)?.receipt).toMatchObject({ status: "failed", reason: "idle-continuation-cancelled" });
+      }
       expect(host.ledger.writes.map(row => row.id)).toEqual(change === "same-status" ? [id] : []);
     } finally {
       await close();
@@ -1248,7 +1253,7 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
     await new Promise<void>(resolve => server.once("listening", resolve));
     const engine = scenario === "background-work" || scenario === "turn-conflict" ? "claude" : "codex";
     const kind = engine === "claude" ? "claude-broker" : "codex-app-server";
-    const key: SessionKey = { engine, sessionId: ["10000000", "0000", "4000", "8000", "000000000001"].join("-") };
+    const key: SessionKey = { engine, sessionId: "10000000-0000-0000-0000-000000000001" };
     const transcript = path.join(root, key.sessionId + ".jsonl");
     fs.writeFileSync(transcript, "");
     const begun = beginLegacySpawnFixture(registry, { engine, cwd: root, transport: "structured", accountId: "account-a" });
@@ -1280,7 +1285,7 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
       if (operationId === "withdraw-retire" && result?.receipt.status === "delivering" && captured && scenario !== "turn-conflict") {
         if (reservation) {
           if (!settleReservation && scenario === "native-claims") {
-            restoreNativeClaims(path.join(root, "journal.sqlite"), journal.readSession({ conversationId })!);
+            restoreNativeClaims(path.join(root, "journal.sqlite"), journal, conversationId);
             settleReservation = () => {
               for (const [index, turnId] of ["native-first", "native-second"].entries()) {
                 journal.append({ scope: { type: "session", id: conversationId }, kind: "turn-ended", payload: { turnId },
