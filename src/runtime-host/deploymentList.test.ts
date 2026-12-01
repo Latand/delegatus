@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 import { GET } from "@/app/api/runtime/deployments/route";
-import type { ViewerDeploymentStatus } from "@/lib/runtime/contracts";
+import type { RuntimeSocketRequest, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import { viewerDeploymentSummary } from "@/lib/runtime/contracts";
 import { newestDeploymentsFirst, compactDeployment } from "@/lib/mcp/compactAnswers";
 import { DEPLOYMENT_LIST_STARTED_AT, RuntimeJournal } from "./journal";
@@ -41,14 +41,13 @@ test("HTTP deployment list fetches a bounded wire payload despite a large sessio
   seed(journal);
   const host = new RuntimeHost(journal);
   const beforeWireBytes = Buffer.byteLength(`{"id":"${"x".repeat(36)}","ok":true,"result":${journal.snapshotJson()}}\n`);
-  let wireBytes = 0;
-  const methods: string[] = [];
+  const calls: { method: string; params: RuntimeSocketRequest["params"]; bytes: number }[] = [];
   const server = serveRuntimeHost(socketPath, { handle: async (request) => {
-    methods.push(request.method);
     const response = await host.handle(request);
-    wireBytes += Buffer.byteLength(response.result instanceof PreserializedJson
+    const bytes = Buffer.byteLength(response.result instanceof PreserializedJson
       ? `{"id":"${response.id}","ok":true,"result":${response.result.json}}\n`
       : JSON.stringify(response) + "\n");
+    calls.push({ method: request.method, params: request.params, bytes });
     return response;
   } });
   const previous = process.env.LLV_RUNTIME_HOST_SOCKET;
@@ -58,14 +57,24 @@ test("HTTP deployment list fetches a bounded wire payload despite a large sessio
     expect(response.status).toBe(200);
     const answer = await response.json();
     expect(answer.deployments.map((row: ViewerDeploymentStatus) => row.deploymentId)).toEqual(["deployment-0002"]);
-    console.log(JSON.stringify({ profile: "deployment-list-wire", beforeWireBytes, wireBytes, responseBytes: Buffer.byteLength(JSON.stringify(answer)), methods }));
+    const wireBytes = calls.reduce((total, { bytes }) => total + bytes, 0);
+    const methods = () => calls.map(({ method }) => method);
+    const pageMethods = ["viewer-deployment-read", "viewer-deployment-list"];
+    console.log(JSON.stringify({ profile: "deployment-list-wire", beforeWireBytes, wireBytes, responseBytes: Buffer.byteLength(JSON.stringify(answer)), methods: methods() }));
     expect(wireBytes).toBeLessThan(64 * 1024);
-    expect(methods).toEqual(["viewer-deployment-list"]);
+    expect(methods()).toEqual(pageMethods);
     const next = await GET(new NextRequest(`http://localhost/api/runtime/deployments?limit=1&compact=true&cursor=${answer.nextCursor}`));
+    expect(next.status).toBe(200);
     expect((await next.json()).deployments).toEqual([compactDeployment(deployment("deployment-0001"))]);
     const invalid = await GET(new NextRequest("http://localhost/api/runtime/deployments?cursor=invalid"));
     expect(invalid.status).toBe(400);
-    expect(methods).toEqual(["viewer-deployment-list", "viewer-deployment-list"]);
+    // Mode detection probes on every request to this host without a deployment
+    // coordinator. The client rejects the invalid cursor before sending a list RPC.
+    expect(methods()).toEqual([...pageMethods, ...pageMethods, "viewer-deployment-read"]);
+    for (const { params, bytes } of calls.filter(({ method }) => method === "viewer-deployment-read")) {
+      expect(params).toEqual({ deploymentId: "self-update-mode-probe" });
+      expect(bytes).toBeLessThan(1024);
+    }
   } finally {
     if (previous === undefined) delete process.env.LLV_RUNTIME_HOST_SOCKET;
     else process.env.LLV_RUNTIME_HOST_SOCKET = previous;
