@@ -1,3 +1,4 @@
+import { OPEN_SPAWN_RECEIPTS, receiptAbandoned } from "@/lib/runtime/retirementOperation";
 import { conversationBinding } from "./binding";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
 import { checkpointControlFacts } from "./control";
@@ -13,15 +14,21 @@ export type HostWorkAction = { kind: "delivery" | "delivery-owner" | "launch"; s
 /** Read an individual obligation by its source key even when the bounded
  * inventory cannot establish the total. An operation transferred to another
  * generation or recipient belongs to that successor. */
-export function registryHostWork(file: RegistryFile, entry: AgentRegistryEntry, action?: HostWorkAction) {
+export function registryHostWork(file: RegistryFile, entry: AgentRegistryEntry, action?: HostWorkAction, now = Date.now()) {
   const conversations = registryConversationsForEntryKey(file, sessionKeyId(entry.key));
   const conversation = conversations.find(row => row.generations.at(-1)?.id === entry.key.sessionId) ?? conversations[0];
   const ids = conversations.map(row => row.id);
-  const receiptKeys = registryKeysMatchingBounded(file, "receipts", [
-    { field: "key.sessionId", value: entry.key.sessionId },
-    { field: "state", value: ["starting", "path-pending", "pane-bound", "host-verified", "prompt-delivered"] },
-  ], 33);
-  const receipts = [...receiptKeys].sort().map(key => file.receipts[key]!).filter(row => row.key?.engine === entry.key.engine);
+  const currentIds = conversations.filter(row => row.generations.at(-1)?.id === entry.key.sessionId).map(row => row.id);
+  const open = { field: "state" as const, value: OPEN_SPAWN_RECEIPTS };
+  const receiptKeys = new Set([
+    ...registryKeysMatchingBounded(file, "receipts", [{ field: "key.sessionId", value: entry.key.sessionId }, open], 33),
+    ...(currentIds.length ? registryKeysMatchingBounded(file, "receipts", [{ field: "conversationId", value: currentIds }, open], 33) : []),
+  ]);
+  const ownsLaunch = (row: RegistryFile["receipts"][string]) => OPEN_SPAWN_RECEIPTS.includes(row.state)
+    && (row.key ? sessionKeyId(row.key) === sessionKeyId(entry.key)
+      : row.engine === entry.key.engine && row.conversationId !== null && currentIds.includes(row.conversationId)
+        && !receiptAbandoned(row.createdAt, now));
+  const receipts = [...receiptKeys].sort().slice(0, 33).map(key => file.receipts[key]!).filter(ownsLaunch);
   const deliveryKeys = new Set(ids.length ? (["conversationId", "runtimeConversationId"] as const).flatMap(field =>
     registryKeysMatchingBounded(file, "heldDeliveries", [
       { field, value: ids }, { field: "state", value: ["held", "assigned", "delivery-uncertain"] },
@@ -42,8 +49,7 @@ export function registryHostWork(file: RegistryFile, entry: AgentRegistryEntry, 
   let actionPresent: boolean | null = null;
   if (action?.kind === "launch") {
     const receipt = file.receipts[action.sourceId];
-    actionPresent = !!receipt?.key && sessionKeyId(receipt.key) === sessionKeyId(entry.key)
-      && !["completed", "failed", "conflicted"].includes(receipt.state);
+    actionPresent = !!receipt && ownsLaunch(receipt);
   } else if (action?.kind === "delivery") {
     const delivery = file.heldDeliveries[action.sourceId];
     actionPresent = !!delivery && ids.includes(delivery.runtimeConversationId)
@@ -56,7 +62,7 @@ export function registryHostWork(file: RegistryFile, entry: AgentRegistryEntry, 
   }
   return { actionPresent, conversationBinding: conversationBinding(conversation), conversationId: conversation?.id ?? null, conversationRevision: conversationRevision(file, entry),
     conversationCurrent: conversation?.generations.at(-1)?.id === entry.key.sessionId, conversationTurnState: conversation?.turn.state ?? null,
-    obligationsComplete: Math.max(receiptKeys.length, deliveryKeys.size, ownerKeys.size) < 33 && obligations.length <= 32,
+    obligationsComplete: Math.max(receiptKeys.size, deliveryKeys.size, ownerKeys.size) < 33 && obligations.length <= 32,
     obligations, obligationsRevision: digest([
       receipts.map(row => [row.launchId, row.state, row.key]),
       deliveries.map(row => [row.id, row.state, row.generationId, row.command.operationId, row.runtimeConversationId, row.fencedBy]),

@@ -54,7 +54,7 @@ import {
 import { realtimeBoundConversationIds } from "./voiceViewBinding";
 import { runtimeHostClient } from "./client";
 import { reconcileUnregisteredAgentProcesses, type UnregisteredAgentOutcome } from "./unregisteredAgentProcesses";
-import { OPEN_RETIREMENT_DELIVERIES, OPEN_SPAWN_RECEIPTS, TERMINAL_SPAWN_RECEIPTS } from "./retirementOperation";
+import { receiptAbandoned, OPEN_RETIREMENT_DELIVERIES, OPEN_SPAWN_RECEIPTS, TERMINAL_SPAWN_RECEIPTS } from "./retirementOperation";
 import { pipelineRetirementReader, type PipelineRetirementStanding, type RetirementTarget } from "@/lib/pipelines/retirementEvidence";
 import type { PipelineRetirementReason } from "@/lib/pipelines/hostRetirement";
 
@@ -445,12 +445,7 @@ const TERMINAL_RECEIPT_STATES = TERMINAL_SPAWN_RECEIPTS;
     transcript on disk has already proven it can resume, so a day is far past
     any launch that is still waiting. A receipt whose age cannot be read is not
     called abandoned. */
-export const RETIREMENT_ABANDONED_RECEIPT_MS = 24 * 3_600_000;
-
-function receiptAbandoned(createdAt: string, nowMs: number): boolean {
-  const created = Date.parse(createdAt);
-  return Number.isFinite(created) && nowMs - created > RETIREMENT_ABANDONED_RECEIPT_MS;
-}
+export { RETIREMENT_ABANDONED_RECEIPT_MS } from "./retirementOperation";
 export interface StructuredHostRetirementReclaim {
   rssBytes: number;
   swapBytes: number;

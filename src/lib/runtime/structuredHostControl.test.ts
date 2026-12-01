@@ -1056,6 +1056,22 @@ test("unfinished delivery protects a quiet resource target whose native turn alr
   })?.status).toBe(409);
 });
 
+test("a conversation-bound launch awaiting its key protects the resource and exact launch lookup", () => {
+  const file = gateSnapshot();
+  const entry = file.entries[`claude:${CLAUDE_SESSION}`]!;
+  file.receipts = { launch: { launchId: "launch", engine: "claude", state: "starting", key: null,
+    conversationId: LANE_CONVERSATION, createdAt: new Date(NOW_MS).toISOString() } } as unknown as RegistryFile["receipts"];
+  const check = () => structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
+    snapshot: () => file, now: () => NOW_MS, transcriptSignature: () => "fixture",
+    transcriptMtimeMs: () => NOW_MS - 6 * 3_600_000, journalWork: () => false });
+  const work = () => registryHostWork(file, entry, { kind: "launch", sourceId: "launch" }, NOW_MS);
+  expect(work()).toMatchObject({ actionPresent: true, obligations: ["launch:starting"] });
+  expect(check()?.status).toBe(409);
+  file.receipts.launch!.state = "completed";
+  expect(work()).toMatchObject({ actionPresent: false, obligations: [] });
+  expect(check()).toBeNull();
+});
+
 test.each([true, null, false])("resource idle stop requires a drained generation-bound journal (%s)", blocked => {
   const refusal = structuredHostKillRefusal(quiet, { kind: "idle", hours: 2 }, false, {
     snapshot: () => gateSnapshot(), now: () => NOW_MS, transcriptSignature: () => "fixture",

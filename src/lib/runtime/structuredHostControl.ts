@@ -264,7 +264,7 @@ function currentStructuredHostState(
       const row = boundHostProjection(file, entry, conversation, dependencies.snapshot ? null : agentRegistry(), dependencies.captureBase);
       if (row?.facts.transcript.determined) {
         const now = (dependencies.now ?? Date.now)();
-        const work = registryHostWork(file, entry);
+        const work = registryHostWork(file, entry, undefined, now);
         const projectionIdle = centralIdleEligible(row.facts, now, 0);
         const liveWork = work.obligations.some(work => work !== "retained-descendants" || !dependencies.captureBase);
         if (!projectionIdle || !work.obligationsComplete || liveWork || row.workRevision !== work.obligationsRevision) turnBusy = true;
