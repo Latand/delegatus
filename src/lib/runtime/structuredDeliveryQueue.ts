@@ -4200,11 +4200,12 @@ export class StructuredDeliveryQueue {
     const writerChanged = !!effect.binding && writer.readable && writer.value !== effect.binding.writerClaim;
     if (effect.binding && writer.readable) {
       const key = this.port.currentHostSessionKey?.(effect.conversationId);
-      // A new Viewer can adopt the same live session. Recovery of a potentially
-      // issued control still requires the admission writer.
+      // A successor can recover a control on the same live session. The
+      // recovery fence below binds its retry to the successor's writer claim.
       if ((key?.sessionId ?? health.sessionKey) !== effect.binding.sessionId
         || (key && effect.binding.engine && key.engine !== effect.binding.engine)
-        || (writerChanged && (recovering || !writer.value || health.sessionKey !== effect.binding.sessionId))) {
+        || (writerChanged && (!writer.value || health.sessionKey !== effect.binding.sessionId
+          || (recovering && effect.binding.engine && !key)))) {
         if (recovering) return settleRecovery("uncertain", unverified);
         await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "stale-generation" });
         return { blocked: false, terminated: false };

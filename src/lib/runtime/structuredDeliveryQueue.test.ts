@@ -320,11 +320,15 @@ for (const kind of ["interrupt", "answer"] as const) {
     ["update handoff before its first drain", "pending"],
     ["update handoff before its first drain", "resolved before adoption"],
     ["update handoff before its first drain", "resolved during successor's delivering write"],
+    ["Viewer exits after its delivering write", "pending"],
   ] as const)(
     `the journaled ${kind} control rechecks its target after %s (%s)`,
     async (handoff, target) => {
       setSystemTime(new Date("2026-11-25T00:00:00Z"));
-      const journal = new RuntimeJournal(":memory:", { structuredHosts: true });
+      const crashed = handoff === "Viewer exits after its delivering write";
+      const root = crashed ? fs.mkdtempSync(path.join(os.tmpdir(), "control-replay-")) : null;
+      const filename = root ? path.join(root, "journal.sqlite") : ":memory:";
+      let journal = new RuntimeJournal(filename, { structuredHosts: true });
       const conversationId = "conversation-one";
       const operationId = "control";
       const sessionKey = { engine: "codex", sessionId: "session-one" } as const;
@@ -383,23 +387,44 @@ for (const kind of ["interrupt", "answer"] as const) {
           : { ...command, kind, attentionId: "permission-one", resolution });
         expect(admitted.receipt.status).toBe("pending");
         expect(effects()[0]?.payload.controlBinding).toEqual({ ...sessionKey, writerClaim: "writer:1" });
-        await queue.drain();
-        expect(journal.operationResult(operationId)?.receipt).toMatchObject(heldAtAdmission
-          ? { status: "pending" } : { status: "queued", reason: "automatic-update-handoff" });
+        if (crashed) {
+          journal.transitionOperation(operationId, "delivering", {
+            reason: "delivering-owner:previous-executor@writer:1",
+            ...(kind === "interrupt" ? { turnId: "turn-one" } : {}),
+          }, { fromStatuses: ["pending"] });
+        } else {
+          await queue.drain();
+          expect(journal.operationResult(operationId)?.receipt).toMatchObject(heldAtAdmission
+            ? { status: "pending" } : { status: "queued", reason: "automatic-update-handoff" });
+        }
         expect(writes).toEqual([]);
         queue.retire();
+        if (crashed) {
+          journal.close();
+          journal = new RuntimeJournal(filename, { structuredHosts: true });
+          expect(journal.operationResult(operationId)?.receipt.status).toBe("delivering");
+        }
         writer = "writer:2";
         targetPending = target !== "resolved before adoption";
         publishHost();
         held = false;
         await successor.drain();
+        if (crashed) {
+          expect(journal.operationResult(operationId)?.receipt.status).toBe("queued");
+          expect(writes).toEqual([]);
+        }
         await successor.drain();
         expect(journal.operationResult(operationId)?.receipt).toMatchObject(pending
           ? { status: kind === "interrupt" ? "interrupted" : "answered" }
           : { status: "failed", reason: kind === "interrupt" ? "stale-turn" : "attention changed before dispatch" });
         expect(writes).toEqual(!pending ? [] : kind === "interrupt"
           ? [["interrupt", "turn-one"]] : [["answer", "permission-one", resolution]]);
-      } finally { queue.retire(); successor.retire(); journal.close(); }
+      } finally {
+        queue.retire();
+        successor.retire();
+        journal.close();
+        if (root) fs.rmSync(root, { recursive: true, force: true });
+      }
     },
   );
 }
@@ -2469,22 +2494,28 @@ for (const kind of ["answer", "interrupt"] as const) {
     ["previous writer", "gone"],
     ["previous writer", "gone while requeuing"],
     ["previous writer", "gone during claim"],
-    ["previous writer", "different binding"],
+    ["previous writer", "different session"],
+    ["previous writer", "different engine"],
+    ["previous writer", "unverified engine"],
+    ["previous writer", "writer changes while requeuing"],
     ["live writer", "pending"],
     ["unreadable writer", "pending"],
   ] as const)(
     `a delivering ${kind} respects its executor fence (%s, %s)`,
     async (owner, fence) => {
+      const admittedAt = new Date("2026-11-25T00:00:00Z");
+      setSystemTime(admittedAt);
       let row: { status: StructuredDeliveryTransition; reason?: string | null } = {
         status: "delivering", reason: owner === "legacy" ? null : "delivering-owner:other-executor@writer:1",
       };
+      let writer = owner === "previous writer" ? "writer:2" : "writer:1";
       let pending = fence !== "gone";
       const transitions: string[] = [];
       const actuations: string[] = [];
       const request = {};
       const adapter = host(async () => ({ outcome: "turn-started", turnId: "turn-next" }));
       adapter.agentControlState = () => hostControlFactsFromHealth({
-        ...idleState(), status: "attention",
+        ...idleState(fence === "different session" ? "session-two" : "session-one"), status: "attention",
         activeTurnRef: pending || kind === "answer" ? "turn-one" : "turn-two",
         pendingAttention: pending ? ["permission-one"] : ["different-permission"],
       });
@@ -2498,13 +2529,16 @@ for (const kind of ["answer", "interrupt"] as const) {
             ...(kind === "answer" ? { attentionId: "permission-one", resolution: { behavior: "allow" } }
               : { turnId: "turn-one" }),
             ...(owner === "previous writer" ? {
-              controlBinding: { engine: "codex", sessionId: "session-one", writerClaim: fence === "different binding" ? "writer:1" : "writer:2" },
+              controlBinding: { engine: "codex", sessionId: "session-one", writerClaim: "writer:1" },
             } : {}) },
         }],
-        status: async () => row,
+        status: async () => ({ ...row, admittedAt: admittedAt.toISOString() }),
         hostClaim: async () => {
           if (owner === "unreadable writer") throw new Error("host claim unavailable");
-          return owner === "previous writer" ? "writer:2" : "writer:1";
+          return writer;
+        },
+        currentHostSessionKey: () => fence === "unverified engine" ? null : {
+          engine: fence === "different engine" ? "claude" : "codex", sessionId: "session-one",
         },
         transition: async (_id, next, details, options) => {
           if (options?.fromStatuses) expect(options.fromStatuses).toContain(row.status);
@@ -2512,6 +2546,7 @@ for (const kind of ["answer", "interrupt"] as const) {
           row = { status: next, reason: details?.reason };
           if ((next === "queued" && fence === "gone while requeuing")
             || (next === "delivering" && fence === "gone during claim")) pending = false;
+          if (next === "queued" && fence === "writer changes while requeuing") writer = "writer:3";
         },
       }, () => adapter);
       try {
@@ -2523,10 +2558,17 @@ for (const kind of ["answer", "interrupt"] as const) {
         const completed = kind === "answer" ? "answered" : "interrupted";
         const expected = held ? [] : fence === "pending" ? ["queued", "delivering", completed]
           : fence === "gone during claim" ? ["queued", "delivering", "uncertain"]
-          : fence === "gone while requeuing" ? ["queued", "uncertain"] : ["uncertain"];
+          : fence === "gone while requeuing" || fence === "writer changes while requeuing"
+            ? ["queued", "uncertain"] : ["uncertain"];
         expect(transitions).toEqual(expected);
         expect(row.status).toBe(held ? "delivering" : delivered ? completed : "uncertain");
         expect(actuations).toEqual(delivered ? [kind === "answer" ? "permission-one" : "turn-one"] : []);
+        if (owner === "unreadable writer") {
+          setSystemTime(admittedAt.getTime() + CONTROL_SETTLEMENT_WINDOW_MS);
+          await queue.drain();
+          expect(transitions).toEqual(["uncertain"]);
+          expect(actuations).toEqual([]);
+        }
       } finally { queue.retire(); }
     },
   );
