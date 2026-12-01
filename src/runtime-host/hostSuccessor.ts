@@ -88,6 +88,8 @@ export type RuntimeHostSuccessorFenceWait = "handoff-budget" | "parked";
 export interface RuntimeHostSuccessorOptions {
   registryBackendMode?: AgentRegistryBackendMode;
   fenceWait?: RuntimeHostSuccessorFenceWait;
+  /** Bootstrap's effective service environment, captured when rendering the plan. */
+  bootstrapEnvironment?: { predecessorId: string; entries: string[] };
 }
 
 export interface RuntimeHostPredecessorIdentity {
@@ -156,6 +158,7 @@ interface PredecessorTopology {
   image: string;
   env: string[];
   cmd: string[];
+  imageId: string;
   containerUser: string;
   workingDir: string;
   binds: string[];
@@ -169,8 +172,32 @@ function stringArray(value: unknown): string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string") ? value as string[] : [];
 }
 
+export async function runtimeHostImageEnvironment(ports: Pick<RuntimeHostSuccessorPorts, "docker">, image: string): Promise<string[]> {
+  const raw = await ports.docker(["image", "inspect", "--format", "{{json .Config.Env}}", image]);
+  return stringArray(JSON.parse(raw));
+}
+
+export function environmentMap(entries: readonly string[]): Map<string, string> {
+  return new Map(entries.map((entry): [string, string] => {
+    const separator = entry.indexOf("=");
+    return separator < 0 ? [entry, ""] : [entry.slice(0, separator), entry.slice(separator + 1)];
+  }));
+}
+
+export function changedEnvironmentKeys(before: string[], after: string[]): string[] {
+  const previous = environmentMap(before);
+  const next = environmentMap(after);
+  return [...new Set([...previous.keys(), ...next.keys()])].filter((key) => previous.get(key) !== next.get(key)).sort();
+}
+
 function isEnvironmentEntry(entry: string, key: string): boolean {
   return entry === key || entry.startsWith(`${key}=`);
+}
+
+export function serviceEnvironmentEntries(entries: readonly string[]): string[] {
+  return withoutUnsupportedApiCredentialEntries(entries).filter((entry) =>
+    !RUNTIME_HOST_GENERATION_ENV.some((key) =>
+      isEnvironmentEntry(entry, key) || isEnvironmentEntry(entry, key.replace("LLV_", "DELEGATUS_"))));
 }
 
 function parseTopology(id: string, raw: string): PredecessorTopology {
@@ -184,12 +211,12 @@ function parseTopology(id: string, raw: string): PredecessorTopology {
   return {
     id,
     name: name || id,
+    imageId: typeof container.Image === "string" ? container.Image : "",
     image: typeof config.Image === "string" ? config.Image : "",
     /* PR #521: keep unsupported credentials and predecessor-owned generation
        markers outside the cloned environment. The successor appends one
        authoritative value for every reserved generation key below. */
-    env: withoutUnsupportedApiCredentialEntries(stringArray(config.Env))
-      .filter((entry) => !RUNTIME_HOST_GENERATION_ENV.some((key) => isEnvironmentEntry(entry, key))),
+    env: serviceEnvironmentEntries(stringArray(config.Env)),
     cmd,
     containerUser: typeof config.User === "string" ? config.User : "",
     workingDir: typeof config.WorkingDir === "string" ? config.WorkingDir : "",
@@ -221,11 +248,32 @@ async function findPredecessor(ports: PredecessorDiscoveryPorts): Promise<Predec
     (#1216). `null` means no running generation holds the fence. */
 export async function findRuntimeHostPredecessor(
   ports: PredecessorDiscoveryPorts,
-): Promise<RuntimeHostPredecessorIdentity | null> {
+): Promise<(RuntimeHostPredecessorIdentity & { env: string[]; imageId: string }) | null> {
   const predecessor = await findPredecessor(ports);
   return predecessor === null
     ? null
-    : { id: predecessor.id, name: predecessor.name, image: predecessor.image };
+    : { id: predecessor.id, name: predecessor.name, image: predecessor.image, env: predecessor.env, imageId: predecessor.imageId };
+}
+
+function successorEnvironment(
+  name: string,
+  candidate: ViewerReleaseIdentity,
+  entries: string[],
+  options: RuntimeHostSuccessorOptions,
+): string[] {
+  const environment = serviceEnvironmentEntries(entries);
+  return [
+    ...(options.registryBackendMode === undefined ? environment : environment.filter((entry) =>
+      !isEnvironmentEntry(entry, AGENT_REGISTRY_SQLITE_ENV)
+      && !isEnvironmentEntry(entry, AGENT_REGISTRY_SQLITE_ENV.replace("LLV_", "DELEGATUS_")))),
+    ...(options.registryBackendMode === undefined ? [] : [`${AGENT_REGISTRY_SQLITE_ENV}=${options.registryBackendMode}`]),
+    options.fenceWait === "parked"
+      ? `${RUNTIME_HOST_FENCE_PARK_ENV}=1`
+      : `${RUNTIME_HOST_FENCE_WAIT_ENV}=${SUCCESSOR_FENCE_WAIT_MS}`,
+    `${RUNTIME_HOST_IMAGE_ENV}=${candidate.image}`,
+    `${RUNTIME_HOST_REVISION_ENV}=${candidate.revision}`,
+    `${RUNTIME_HOST_CONTAINER_ENV}=${name}`,
+  ];
 }
 
 function successorRunArgs(
@@ -234,9 +282,7 @@ function successorRunArgs(
   predecessor: PredecessorTopology,
   options: RuntimeHostSuccessorOptions,
 ): string[] {
-  const inheritedEnvironment = options.registryBackendMode === undefined
-    ? predecessor.env
-    : predecessor.env.filter((entry) => !isEnvironmentEntry(entry, AGENT_REGISTRY_SQLITE_ENV));
+  const environment = successorEnvironment(name, candidate, options.bootstrapEnvironment?.entries ?? predecessor.env, options);
   return [
     "run", "-d",
     "--name", name,
@@ -261,16 +307,7 @@ function successorRunArgs(
     ...(predecessor.workingDir ? ["--workdir", predecessor.workingDir] : []),
     ...predecessor.groupAdd.flatMap((group) => ["--group-add", group]),
     ...predecessor.binds.flatMap((bind) => ["-v", bind]),
-    ...inheritedEnvironment.flatMap((entry) => ["-e", entry]),
-    ...(options.registryBackendMode === undefined
-      ? []
-      : ["-e", `${AGENT_REGISTRY_SQLITE_ENV}=${options.registryBackendMode}`]),
-    ...(options.fenceWait === "parked"
-      ? ["-e", `${RUNTIME_HOST_FENCE_PARK_ENV}=1`]
-      : ["-e", `${RUNTIME_HOST_FENCE_WAIT_ENV}=${SUCCESSOR_FENCE_WAIT_MS}`]),
-    "-e", `${RUNTIME_HOST_IMAGE_ENV}=${candidate.image}`,
-    "-e", `${RUNTIME_HOST_REVISION_ENV}=${candidate.revision}`,
-    "-e", `${RUNTIME_HOST_CONTAINER_ENV}=${name}`,
+    ...environment.flatMap((entry) => ["-e", entry]),
     candidate.image,
     ...predecessor.cmd,
   ];
@@ -386,6 +423,13 @@ async function resumeSuccessorContainer(
   ports: RuntimeHostSuccessorPorts,
   options: RuntimeHostSuccessorOptions,
 ): Promise<void> {
+  if (options.bootstrapEnvironment) {
+    const [container] = JSON.parse(await ports.docker(["container", "inspect", name]));
+    const defaults = await runtimeHostImageEnvironment(ports, container.Image);
+    const expected = successorEnvironment(name, candidate, options.bootstrapEnvironment.entries, options);
+    const changes = changedEnvironmentKeys([...defaults, ...expected], stringArray(container.Config?.Env));
+    if (changes.length) throw new Error(`staged runtime-host environment differs from the bootstrap plan for keys: ${changes.join(", ")}`);
+  }
   try {
     await ports.docker(["container", "start", name]);
   } catch (error) {
@@ -533,6 +577,10 @@ export async function stageRuntimeHostSuccessorContainer(
     && intent.revision === candidate.revision
     && intent.image === candidate.image
     && intent.successorContainer === name;
+  const plannedPredecessor = options.bootstrapEnvironment?.predecessorId;
+  if (exactIntent && plannedPredecessor && intent.predecessorId !== plannedPredecessor) {
+    throw new Error("recorded runtime-host predecessor differs from the bootstrap plan");
+  }
   if (intent && !exactIntent) {
     /* A completed handoff can still leave its intent behind: cleanup only
        clears the file when it runs from the matching successor generation, so
@@ -573,6 +621,9 @@ export async function stageRuntimeHostSuccessorContainer(
   phase("locating the runtime-host predecessor container");
   const predecessor = await findPredecessor(ports);
   if (!predecessor) throw new Error("runtime-host predecessor container is unavailable for successor staging");
+  if (plannedPredecessor && predecessor.id !== plannedPredecessor) {
+    throw new Error("runtime-host predecessor changed after the bootstrap plan");
+  }
   let predecessorId = predecessor.id;
   const previousRelease = ports.readRelease();
   try {
@@ -590,6 +641,9 @@ export async function stageRuntimeHostSuccessorContainer(
     }
     const encoded = encodedPredecessorId(collision, name);
     if (!encoded) throw new Error("runtime-host successor container lacks durable predecessor identity");
+    if (plannedPredecessor && encoded !== plannedPredecessor) {
+      throw new Error("staged runtime-host predecessor differs from the bootstrap plan");
+    }
     predecessorId = encoded;
     phase("resuming a same-attempt runtime-host successor container");
     await resumeSuccessorContainer(name, candidate, ports, options);

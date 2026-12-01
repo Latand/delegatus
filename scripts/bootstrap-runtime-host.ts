@@ -51,7 +51,11 @@ import {
   writeRuntimeHostRelease,
 } from "../src/runtime-host/hostRelease";
 import {
+  changedEnvironmentKeys,
+  environmentMap,
   findRuntimeHostPredecessor,
+  runtimeHostImageEnvironment,
+  serviceEnvironmentEntries,
   stageRuntimeHostSuccessorContainer,
 } from "../src/runtime-host/hostSuccessor";
 
@@ -84,10 +88,11 @@ export function parseArguments(argv: string[]): { revision: string; mode: Runtim
   return { revision: requested, mode };
 }
 
-async function command(argv: string[], options: { cwd?: string; timeoutMs?: number } = {}): Promise<string> {
+async function command(argv: string[], options: { cwd?: string; timeoutMs?: number; stdin?: Blob } = {}): Promise<string> {
   const command = options.timeoutMs === undefined ? argv : ["/usr/bin/setsid", "--wait", ...argv];
   const child = Bun.spawn(command, {
     cwd: options.cwd,
+    stdin: options.stdin,
     stdout: "pipe",
     stderr: "pipe",
     env: withoutUnsupportedApiCredentials(process.env),
@@ -195,6 +200,68 @@ async function buildRuntimeHostImage(revision: string, image: string): Promise<v
   }
 }
 
+// The original Compose launch pins the mounted home, socket, deployment target
+// and activation switches. A bootstrap shell may not have those exports.
+const runtimeSettings = [
+  "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LLV_CONFIG_DIR", "LLV_UID", "LLV_GID",
+  "LLV_DOCKER_GID", "LLV_RUNTIME_EVENTS", "LLV_RUNTIME_LEGACY_SCHEDULER",
+  "LLV_RUNTIME_HOST_SOCKET", "LLV_RUNTIME_JOURNAL", "LLV_VIEWER_DEPLOYMENTS",
+  "LLV_VIEWER_DEPLOY_ADAPTER", "LLV_VIEWER_DEPLOY_TARGET", "LLV_VIEWER_PORT",
+  "LLV_ALLOW_LEGACY_VIEWER",
+];
+
+async function bootstrapServiceEnvironment(
+  predecessor: string[],
+  shell: Readonly<Record<string, string | undefined>>,
+): Promise<string[]> {
+  const previous = environmentMap(predecessor);
+  const configDir = shell.DELEGATUS_CONFIG_DIR || shell.LLV_CONFIG_DIR;
+  const selectedFile = shell.DELEGATUS_ENV_FILE || shell.LLV_ENV_FILE || (!configDir && previous.get("LLV_ENV_FILE"));
+  const file = path.resolve(selectedFile || path.join(configDir || previous.get("LLV_CONFIG_DIR") || appDirIn(defaultConfigDir), "service.env"));
+  // Let Compose interpret quoting, interpolation and optional files exactly as
+  // it does for env_file. Request just that file, independent of overrides in
+  // the checkout's runtime-host environment map.
+  const service = { image: "scratch", env_file: [{ path: file.replaceAll("$", () => "$$"), required: false }] };
+  const model = JSON.stringify({ name: "bootstrap", services: { bootstrap: service } });
+  let configured: Record<string, string | null>;
+  try {
+    const raw = await command(["docker", "compose", "-f", "-", "config", "--format", "json"], { stdin: new Blob([model]) });
+    configured = JSON.parse(raw).services.bootstrap.environment ?? {};
+  } catch {
+    // Compose parsing errors can include the offending line and its value.
+    throw new Error("could not resolve the runtime-host service env file with Docker Compose");
+  }
+  const settings = new Map<string, string>();
+  for (const key of runtimeSettings) {
+    const value = previous.get(key);
+    if (value !== undefined) settings.set(key, value);
+  }
+  for (const [key, value] of Object.entries(configured)) {
+    if (value === null) settings.delete(key);
+    else settings.set(key, value);
+  }
+  settings.delete("DELEGATUS_ENV_FILE");
+  settings.set("LLV_ENV_FILE", file);
+  return serviceEnvironmentEntries(Array.from(settings, ([key, value]) => `${key}=${value}`));
+}
+
+export async function prepareRuntimeHostBootstrap(
+  target: { mode: RuntimeHostBootstrapMode; revision: string; image: string; stableEndpoint: string },
+  ports: Parameters<typeof findRuntimeHostPredecessor>[0],
+  shell: Readonly<Record<string, string | undefined>> = process.env,
+) {
+  const inspected = await findRuntimeHostPredecessor(ports);
+  const serviceEnvironment = inspected ? await bootstrapServiceEnvironment(inspected.env, shell) : [];
+  const imageDefaults = inspected ? serviceEnvironmentEntries(await runtimeHostImageEnvironment(ports, inspected.imageId)) : [];
+  const plan = planRuntimeHostBootstrap({
+    ...target,
+    predecessor: inspected && { id: inspected.id, name: inspected.name, image: inspected.image },
+    changedEnvironmentKeys: inspected ? changedEnvironmentKeys(inspected.env, [...imageDefaults, ...serviceEnvironment]) : [],
+  });
+  const bootstrapEnvironment = inspected ? { predecessorId: inspected.id, entries: serviceEnvironment } : undefined;
+  return { plan, bootstrapEnvironment };
+}
+
 async function main(): Promise<number> {
   const { revision: requested, mode } = parseArguments(process.argv.slice(2));
   const revision = await resolveCanonicalRevision(
@@ -206,8 +273,9 @@ async function main(): Promise<number> {
     },
   );
   const image = `${DOCKER_NAMES.imageRepository}:hostboot-${revision}`;
-  const predecessor = await findRuntimeHostPredecessor({ docker, fenceOwnerPid });
-  const plan = planRuntimeHostBootstrap({ mode, revision, image, predecessor, stableEndpoint });
+  const { plan, bootstrapEnvironment } = await prepareRuntimeHostBootstrap(
+    { mode, revision, image, stableEndpoint }, { docker, fenceOwnerPid },
+  );
   console.log(renderRuntimeHostBootstrapPlan(plan));
   const refusal = runtimeHostBootstrapRefusal(plan);
   if (refusal) {
@@ -244,6 +312,7 @@ async function main(): Promise<number> {
          this successor at its budget and let dockerd restart-loop the very
          container the runbook calls idle. */
       fenceWait: "parked",
+      bootstrapEnvironment,
     }),
     stopPredecessor: async (predecessorId) => {
       await docker(["container", "stop", "--time", String(PREDECESSOR_STOP_GRACE_SECONDS), predecessorId]);

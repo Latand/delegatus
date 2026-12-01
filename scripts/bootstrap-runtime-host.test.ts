@@ -5,7 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
-import { parseArguments } from "./bootstrap-runtime-host";
+import { parseArguments, prepareRuntimeHostBootstrap } from "./bootstrap-runtime-host";
+import { renderRuntimeHostBootstrapPlan } from "../src/runtime-host/hostBootstrap";
+import { stageRuntimeHostSuccessorContainer, type RuntimeHostSuccessorPorts } from "../src/runtime-host/hostSuccessor";
+import type { RuntimeHostHandoffIntent } from "../src/runtime-host/hostRelease";
 
 const source = fs.readFileSync(new URL("./bootstrap-runtime-host.ts", import.meta.url), "utf8");
 const bootstrap = path.join(import.meta.dir, "bootstrap-runtime-host.ts");
@@ -60,6 +63,92 @@ test("issue 1216: the bootstrap never stops or removes a Viewer release containe
   /* The single stop it performs is the predecessor runtime-host container,
      reached only through the hand-over port. */
   expect(source.match(/"container", "stop"/g)).toHaveLength(1);
+});
+
+test("bootstrap plans and stages the current service file and refuses to resume a stale stage", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-service-"));
+  const file = path.join(root, "service.env");
+  const remote = "LLV_VIEWER_CANONICAL_REMOTE";
+  const pluginKey = ["FIXTURE", "API", "KEY"].join("_");
+  const target = { mode: "stage" as const, revision: "a".repeat(40), image: "fixture:successor", stableEndpoint: "http://127.0.0.1:1" };
+  const original = {
+    Name: "/fixture-predecessor", Image: "fixture-original-image", State: { Pid: 42 },
+    Config: { Image: "fixture:original", Cmd: ["serve"], Env: [
+      `${remote}=old-location`, "REMOVED_SETTING=yes", "LLV_RUNTIME_EVENTS=1", "IMAGE_DEFAULT=1", `LLV_ENV_FILE=${file}`,
+    ] },
+  };
+  let intent: RuntimeHostHandoffIntent | null = null;
+  let created: string[] = [];
+  const calls: string[][] = [];
+  const ports: RuntimeHostSuccessorPorts = {
+    docker: async (argv) => {
+      calls.push(argv);
+      if (argv[0] === "image") return argv.includes("--format") ? JSON.stringify(["IMAGE_DEFAULT=1"]) : "[]";
+      if (argv[0] === "tag" || argv[1] === "update" || argv[1] === "start") return "";
+      if (argv[1] === "ls") return "original-id";
+      if (argv[1] === "inspect" && argv[2] === "original-id") return JSON.stringify([original]);
+      if (argv[0] === "run") {
+        created = argv;
+        return "successor-id";
+      }
+      if (argv[1] === "inspect" && created.length) {
+        const values = (flag: string) => created.filter((_, i) => created[i - 1] === flag);
+        return JSON.stringify([{
+          Id: "successor-id", Image: "fixture-successor-image", State: { Running: true, Status: "running" },
+          Config: {
+            Image: target.image, Env: [...values("-e"), "IMAGE_DEFAULT=1"],
+            Labels: Object.fromEntries(values("--label").map((pair) => pair.split("="))),
+          },
+        }]);
+      }
+      throw new Error("unexpected fixture Docker operation");
+    },
+    fenceOwnerPid: () => 42,
+    readHandoffIntent: () => intent,
+    writeHandoffIntent: (value) => { intent = value; },
+    clearHandoffIntent: () => { intent = null; },
+    readRelease: () => null, writeRelease: () => {},
+    now: () => "2026-01-01T00:00:00.000Z", wait: async () => {},
+  };
+  try {
+    fs.writeFileSync(file, [
+      `${remote}="new=location"`, "EMPTY_SETTING=", "LLV_AGENT_REGISTRY_SQLITE=read",
+      `${pluginKey}=fixture`, "DELEGATUS_RUNTIME_HOST_REVISION=obsolete",
+    ].join("\n"));
+    const { plan, bootstrapEnvironment } = await prepareRuntimeHostBootstrap(target, ports, {});
+    const rendered = renderRuntimeHostBootstrapPlan(plan);
+    expect(plan.changedEnvironmentKeys).toEqual(["EMPTY_SETTING", "LLV_AGENT_REGISTRY_SQLITE", remote, "REMOVED_SETTING"]);
+    expect(rendered).toContain(plan.changedEnvironmentKeys.join(", "));
+    expect(rendered).not.toContain("old-location");
+    expect(rendered).not.toContain("new=location");
+    const candidate = { ...target, container: plan.successorContainer, endpoint: target.stableEndpoint };
+    const stage = (environment: typeof bootstrapEnvironment) => stageRuntimeHostSuccessorContainer(candidate, "fixture:runtime", ports, {
+      fenceWait: "parked", bootstrapEnvironment: environment,
+    });
+    await stage(bootstrapEnvironment);
+    const entries = created.filter((_, i) => created[i - 1] === "-e");
+    expect(entries).toContain(`${remote}=new=location`);
+    expect(entries).toContain("LLV_RUNTIME_EVENTS=1");
+    expect(entries).toContain("EMPTY_SETTING=");
+    expect(entries).toContain("LLV_AGENT_REGISTRY_SQLITE=read");
+    expect(entries).toContain(`LLV_RUNTIME_HOST_REVISION=${target.revision}`);
+    expect(entries.some((entry) => entry.startsWith("REMOVED_SETTING=") || entry.startsWith(`${pluginKey}=`)
+      || entry.startsWith("DELEGATUS_RUNTIME_HOST_REVISION="))).toBe(false);
+
+    await stage(bootstrapEnvironment);
+    fs.writeFileSync(file, "EMPTY_SETTING=\nLLV_AGENT_REGISTRY_SQLITE=read\n");
+    const revised = await prepareRuntimeHostBootstrap(target, ports, {});
+    const beforeRetry = calls.length;
+    await expect(stage(revised.bootstrapEnvironment)).rejects.toThrow(`bootstrap plan for keys: ${remote}`);
+    expect(calls.slice(beforeRetry).some((args) => args[1] === "start" || args[1] === "update")).toBe(false);
+
+    fs.writeFileSync(file, 'UNTERMINATED="private-fixture\n');
+    await expect(prepareRuntimeHostBootstrap(target, ports, {})).rejects.toThrow(
+      "could not resolve the runtime-host service env file with Docker Compose",
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("the bootstrap retries a fetch after timing out a command with a hanging child", async () => {

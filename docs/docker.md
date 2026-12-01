@@ -198,6 +198,16 @@ one container it will stop. It also states what it never stops: Viewer release
 containers, the structured and engine hosts inside them, and every live agent
 session, pipeline, and orchestrator they own.
 
+The plan lists service environment changes by key name and keeps their values
+private. Bootstrap reads the current install's `service.env` for each run.
+`DELEGATUS_ENV_FILE` or `LLV_ENV_FILE` selects another file. The successor
+uses those settings, its own generation markers, and the predecessor's runtime
+settings for the mounted home, listener and deployment configuration. Removing
+a service setting restores its image default if one exists. A hand-over
+checks that a previously staged container still has the planned environment
+before resuming it. If settings changed since staging, the predecessor keeps
+serving and the diagnostic names the differing keys.
+
 Read the plan, then choose how far to go:
 
 ```bash

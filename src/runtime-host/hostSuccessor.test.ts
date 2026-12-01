@@ -126,6 +126,7 @@ test("issue 521 review: successor cleanup converges when the predecessor is alre
 
 
 const predecessorInspect = JSON.stringify([{
+  Image: "original-image-id",
   Name: "/llv-runtime-host-704ff4636294-0123456789ab",
   State: { Pid: 3970 },
   Config: {
@@ -1041,6 +1042,8 @@ test("issue 1216: the fence owner is resolvable as a named predecessor container
     id: "abc123",
     name: "llv-runtime-host-704ff4636294-0123456789ab",
     image: "agent-log-viewer:deploy-704ff4636294",
+    imageId: "original-image-id",
+    env: JSON.parse(predecessorInspect)[0].Config.Env,
   });
 });
 

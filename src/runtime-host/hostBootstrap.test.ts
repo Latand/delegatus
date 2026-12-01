@@ -29,6 +29,7 @@ function predecessor(overrides: Partial<{ id: string; name: string; image: strin
 function plan(mode: RuntimeHostBootstrapMode, overrides: Partial<Parameters<typeof planRuntimeHostBootstrap>[0]> = {}) {
   return planRuntimeHostBootstrap({
     mode,
+    changedEnvironmentKeys: [],
     revision,
     image,
     predecessor: predecessor(),

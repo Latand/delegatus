@@ -41,6 +41,7 @@ export const RUNTIME_HOST_FENCE_POLL_MS = 1_000;
 export type RuntimeHostBootstrapMode = "plan" | "stage" | "hand-over";
 
 export interface RuntimeHostBootstrapPlan {
+  changedEnvironmentKeys: string[];
   mode: RuntimeHostBootstrapMode;
   revision: string;
   image: string;
@@ -59,8 +60,10 @@ export function planRuntimeHostBootstrap(input: {
   predecessor: RuntimeHostPredecessorIdentity | null;
   stableEndpoint: string;
   fenceTimeoutMs?: number;
+  changedEnvironmentKeys: string[];
 }): RuntimeHostBootstrapPlan {
   return {
+    changedEnvironmentKeys: input.changedEnvironmentKeys,
     mode: input.mode,
     revision: input.revision,
     image: input.image,
@@ -108,6 +111,7 @@ export function renderRuntimeHostBootstrapPlan(plan: RuntimeHostBootstrapPlan): 
     `  image        ${plan.image}`,
     `  successor    ${plan.successorContainer}`,
     `  predecessor  ${predecessor}`,
+    `  changed service environment keys  ${plan.changedEnvironmentKeys.join(", ") || "none"}`,
     "",
     "will stop:",
     stops,
