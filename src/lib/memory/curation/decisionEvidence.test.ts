@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -258,11 +259,18 @@ test.each([false, true])("merge retains both authors with a previously adopted t
     mergePass = claimPass({ project: serviceProject, now: START + mergeTime, repoDir: null })!;
   }
   const [{ revision }] = order(LEGATUS_SCOPE);
-  applyCuration(mergePass, {
-    scopes: [{ scope: LEGATUS_SCOPE, revision, order: [previous ? newer!.id : `decision:${newer!.id}`] }],
-    adoptDecision: previous ? [] : [adoption],
-    merge: [{ into: newer!.id, from: [older!.id], rule: merged, note: why }],
-  }, at(mergeTime));
+  const versionHex = "abcd000000000001";
+  const draws = [newer!.id.slice(2), versionHex];
+  const real = crypto.randomBytes.bind(crypto);
+  const spy = previous ? undefined : spyOn(crypto, "randomBytes").mockImplementation(((size: number) =>
+    size === 8 && draws.length ? Buffer.from(draws.shift()!, "hex") : real(size)) as typeof crypto.randomBytes);
+  try {
+    applyCuration(mergePass, {
+      scopes: [{ scope: LEGATUS_SCOPE, revision, order: [previous ? newer!.id : `decision:${newer!.id}`] }],
+      adoptDecision: previous ? [] : [adoption],
+      merge: [{ into: newer!.id, from: [older!.id], rule: merged, note: why }],
+    }, at(mergeTime));
+  } finally { spy?.mockRestore(); }
   const target = activeRule(newer!.id);
   expect(target).toMatchObject({ state: "active", rule: merged, mergedFrom: [older!.id], acceptedDecisionIds: [older!.id], wordingRevision: { by: "curator" } });
   expect(activeRule(older!.id)).toMatchObject({ state: "merged", mergedInto: newer!.id });
@@ -272,6 +280,25 @@ test.each([false, true])("merge retains both authors with a previously adopted t
   expect(view.versions).toEqual([expect.objectContaining({ rule: adopted, decisionAuthor: "typed" })]);
   expect(view.revisedBy?.by).toBe("curator");
   expect(view).not.toHaveProperty("decisionAuthor");
+  if (!previous) {
+    expect(target.versions).toEqual([`r_${versionHex}`]);
+    patchPass(mergePass.id, { state: "succeeded", endedAt: at(mergeTime + 1) });
+    const child = Bun.spawn([process.execPath, "--eval", `
+      import { revertCuratorPass } from ${JSON.stringify(path.join(import.meta.dir, "apply.ts"))};
+      import { roleMemoryCollection } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+      const read = () => roleMemoryCollection().get(${JSON.stringify("r:" + target.id)});
+      const before = read();
+      const undo = revertCuratorPass(${JSON.stringify(mergePass.id)}, ${JSON.stringify(at(mergeTime + 2))});
+      const after = read();
+      const version = roleMemoryCollection().get("r:" + after.versions[0]);
+      console.log(JSON.stringify({ before, after, version, skipped: undo.skipped }));
+    `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+    const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect({ exit, error }).toEqual({ exit: 0, error: "" });
+    expect(JSON.parse(output)).toMatchObject({ before: { rule: merged, state: "active" },
+      after: { rule: merged, state: "archived", reason: "undone" },
+      version: { id: `r_${versionHex}`, versionOf: target.id, rule: adopted }, skipped: [] });
+  }
   if (previous) {
     patchPass(mergePass.id, { state: "succeeded", endedAt: at(mergeTime + 1) });
     expect(revertCuratorPass(mergePass.id, at(mergeTime + 2)).skipped).toEqual([]);

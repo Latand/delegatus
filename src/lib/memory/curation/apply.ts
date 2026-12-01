@@ -125,10 +125,11 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
   let result!: CurationApplyResult;
   const prepare = () => {
     const records = new Map<string, RoleMemoryRow>();
+    const created = new Map<string, RoleMemoryRule>();
     let remaining = 4096;
     const consume = () => { if (--remaining < 0) refuse("CURATE_BOUND", "curation row budget exceeded"); };
     const tx = {
-      get: (key: string) => { consume(); return records.get(key) ?? held.get(key); },
+      get: (key: string) => { consume(); return records.get(key) ?? (key.startsWith("r:") ? created.get(key.slice(2)) : undefined) ?? held.get(key); },
       put: (row: RoleMemoryRow) => { consume(); records.set(row.kind === "rule" ? `r:${row.id}` : row.kind === "scope" ? `s:${row.scope}` : `q:${row.pipelineId}:${row.stageId}:${row.attempt}`, row); },
     };
 
@@ -164,7 +165,6 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     const work = new Map([...before].map(([id, rule]) => [id, structuredClone(rule)]));
     const touched = new Set<string>();
     const dispositions = new Set<string>();
-    const created = new Map<string, RoleMemoryRule>();
     const placeholders: Record<string, string> = {};
     const requireCuratorEdit = (rule: RoleMemoryRule) => {
       if (rule.keptByOperatorAt) refuse("CURATE_KEPT", "the operator returned this rule; keep it whole and active");
@@ -221,7 +221,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         const fields = text(part.rule, part.why ?? rule.why);
         if (!index) work.set(item.id, { ...rule, ...fields, scope: part.to, note: item.note, movedFrom: rule.scope });
         else {
-          const id = newRuleId({ get: key => created.has(key.slice(2)) ? created.get(key.slice(2))! : tx.get(key) });
+          const id = newRuleId(tx);
           const row: RoleMemoryRule = { ...rule, ...fields, id, scope: part.to, createdAt: now, changedAt: now, versions: [], splitFrom: rule.id, splitAt: now, note: item.note };
           if (row.rule !== rule.rule || row.why !== rule.why) {
             row.revisedBy = row.wordingRevision = { by: "curator", at: now };
