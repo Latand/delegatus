@@ -82,9 +82,9 @@ test("a canonical branch ref resolves to the tip commit the mirror holds", async
 test("a request that names neither a branch of the canonical repository nor a SHA never reaches git", async () => {
   const fixture = resolver({});
 
-  for (const requested of ["refs/tags/v1", "main", "HEAD", "refs/heads/main~1", "--upload-pack=touch"]) {
+  for (const requested of ["refs/tags/v1", "main", "HEAD", "abcdef", "abcdxyz", "a".repeat(41), "refs/heads/main~1", "--upload-pack=touch"]) {
     await expect(resolveCanonicalRevision(requested, { mirrorDir: "/mirror", remote: "ssh://canonical" }, fixture))
-      .rejects.toThrow("deployment revision must be origin/main, a canonical branch ref, or a full commit SHA");
+      .rejects.toThrow("deployment revision must be origin/main, a canonical branch ref, a full commit SHA, or a unique tracked-branch prefix of at least 7 hex characters");
   }
   expect(fixture.queries).toEqual([]);
   expect(fixture.ensuredCount()).toBe(0);
@@ -178,6 +178,12 @@ test("canonical resolution fetches new commits and branch tips, preserves tag pe
   fixture.git(fixture.root, "--git-dir", fixture.mirrorDir, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.com", "tag", "-a", "release", "-m", "release", next);
   const tag = fixture.git(fixture.root, "--git-dir", fixture.mirrorDir, "rev-parse", "refs/tags/release");
   await expect(resolveCanonicalRevision(tag, options, dependencies)).resolves.toBe(next);
+  fixture.git(fixture.source, "branch", "release", fixture.head);
+  for (const length of [7, 9, 39]) {
+    await expect(resolveCanonicalRevision(fixture.head.slice(0, length).toUpperCase(), options, dependencies)).resolves.toBe(fixture.head);
+  }
+  await expect(resolveCanonicalRevision(next.slice(0, 9), { ...options, trackedRef: "refs/heads/release" }, dependencies))
+    .rejects.toMatchObject({ code: "deploy_revision_refused", message: expect.stringContaining("not found on the tracked branch") });
   const tree = fixture.git(fixture.source, "rev-parse", "HEAD^{tree}");
   const blobFile = path.join(fixture.root, "blob");
   fs.writeFileSync(blobFile, "fixture");

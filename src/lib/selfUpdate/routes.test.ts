@@ -375,11 +375,12 @@ describe("managed install: an update is one Viewer deployment", () => {
     }));
   }
 
-  test("managed installs refuse short revisions before runtime admission", async () => {
+  test("managed installs forward short revisions for runtime resolution", async () => {
     setSelfUpdateServiceForTests(managedService());
-    const response = await deployPost(post("/runtime/deployments", { revision: tipSha.slice(0, 9), idempotencyKey: "managed-short" }));
-    expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ error: "pass the full SHA or a ref" });
+    const request = { revision: tipSha.slice(0, 9), idempotencyKey: "managed-short" };
+    const response = await deployPost(post("/runtime/deployments", request));
+    expect(response.status).toBe(202);
+    expect(requests).toEqual([request]);
   });
 
   test("check, deploy the exact revision, follow the phases to success", async () => {
@@ -2427,7 +2428,10 @@ test.each(["published", "never-published"] as const)("a package install checks a
     if (installedShape === "never-published") return new Response('"version not found: 1.8.0"', { status: 404 });
     return Response.json({ ...JSON.parse(published), version: "1.8.0" });
   }) as typeof fetch);
-  const service = new SelfUpdateService(baseDeps(dir, { mode: async () => ({ mode: "package", reason: null, record }) }));
+  const service = new SelfUpdateService(baseDeps(dir, {
+    mode: async () => ({ mode: "package", reason: null, record }),
+    prepareCheckRepo: async () => checkout,
+  }));
   try {
     await service.check();
     const result = await service.snapshot();
@@ -2439,6 +2443,8 @@ test.each(["published", "never-published"] as const)("a package install checks a
     expect(await service.startUpdate("package-registry")).toMatchObject({ ok: false, status: 409, code: "cannot-update" });
     expect(existsSync(join(dir, "apply.json"))).toBe(false);
     await expect(service.deployRevision({ revision: tipSha, idempotencyKey: "package-registry" })).rejects.toThrow("no published package");
+    await expect(service.deployRevision({ revision: tipSha.slice(0, 9), idempotencyKey: "package-prefix" }))
+      .rejects.toMatchObject({ code: "deploy_revision_refused", message: expect.stringContaining("no published package") });
   } finally { service.stop(); fetcher.mockRestore(); }
 });
 

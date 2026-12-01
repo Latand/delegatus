@@ -14,6 +14,9 @@ import { NextRequest } from "next/server";
 import { GET as deploymentList, POST as deploymentPost } from "@/app/api/runtime/deployments/route";
 import { GET as deploymentCapabilities } from "@/app/api/runtime/deployments/capabilities/v1/route";
 import { markStructuredHostStartupFailed, markStructuredHostStartupProgress, markStructuredHostStartupReady } from "@/lib/runtime/startupStatus";
+import { resolveTrackedCommitPrefix } from "@/lib/runtime/canonicalRevision";
+import { UnixRuntimeHostClient } from "@/lib/runtime/client";
+import { testEndpoint } from "../../runtime-host/fixtures/testEndpoint";
 import { setDeploymentRuntimeForTests } from "@/lib/runtime/deploymentRuntime";
 import { productionDeps, setSelfUpdateServiceForTests } from "@/lib/selfUpdate/instance";
 import { SelfUpdateService } from "@/lib/selfUpdate/service";
@@ -159,6 +162,61 @@ test("startup timeouts leave durable deploy admission open and unsafe handoff fa
     journal.close();
     if (previousSocket === undefined) delete process.env.LLV_RUNTIME_HOST_SOCKET; else process.env.LLV_RUNTIME_HOST_SOCKET = previousSocket;
     if (previous === undefined) delete process.env.LLV_VIEWER_CONTROL_URL; else process.env.LLV_VIEWER_CONTROL_URL = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("managed prefix admission resolves once per key and refuses collisions before joining a deployment", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-prefix-"));
+  const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { now: () => 1_000 });
+  const store = new SqliteMcpReceiptStore(path.join(root, "mcp.sqlite"));
+  const adapter = new FakeDeploymentAdapter();
+  let history = SHA;
+  adapter.resolveRevision = async prefix => resolveTrackedCommitPrefix(history, prefix);
+  const build = Promise.withResolvers<void>();
+  adapter.buildGate = build.promise;
+  const coordinator = new ViewerDeploymentCoordinator(journal, adapter, { pid: 27, startIdentity: "27:1" });
+  const socket = testEndpoint(root, "host");
+  const runtime = serveRuntimeHost(socket, new RuntimeHost(journal, undefined, coordinator));
+  const host = new UnixRuntimeHostClient(socket);
+  setDeploymentRuntimeForTests((request, authorize) => host.requestViewerDeployment(request, authorize));
+  setSelfUpdateServiceForTests(new SelfUpdateService({ ...productionDeps(), mode: async () => ({ mode: "managed", record: null, reason: null }) }));
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    return capabilityResponse(request) ?? deploymentPost(new NextRequest(request));
+  } });
+  const previous = process.env.LLV_VIEWER_CONTROL_URL;
+  process.env.LLV_VIEWER_CONTROL_URL = server.url.origin;
+  const service = createMcpToolService(viewerMcpBindings(undefined, productionViewerControlDependencies(true), domain as never), store);
+  const prefix = SHA.slice(0, 9);
+  const request = { revision: prefix, clientRequestId: "unique-prefix", full: true };
+  try {
+    await once(runtime, "listening");
+    const accepted = await service.callTool("deploy_exact_sha", request);
+    expect(accepted).toMatchObject({ ok: true, state: "accepted", revision: SHA });
+    const row = journal.viewerDeploymentByIdempotencyKey(request.clientRequestId)!;
+    expect(row).toMatchObject({ requestedRevision: prefix, revision: SHA });
+    const join = { revision: SHA.slice(0, 7), clientRequestId: "join-prefix" };
+    expect(await service.callTool("deploy_exact_sha", join)).toMatchObject({ ok: true, state: "accepted", deploymentId: row.deploymentId });
+    history += `\n${prefix}${"b".repeat(31)}`;
+    expect(await host.requestViewerDeployment({ revision: prefix, idempotencyKey: request.clientRequestId, reconcileOnly: true }))
+      .toMatchObject({ state: "accepted", revision: SHA, replayed: true });
+    for (const [revision, reason] of [[prefix, "pass more characters"], ["fffffff", "not found"]]) {
+      const key = `refuse-${revision}`;
+      const refusal = await service.callTool("deploy_exact_sha", { revision, clientRequestId: key });
+      expect(refusal).toMatchObject({ ok: false, code: "deploy_revision_refused", retryable: false,
+        error: expect.stringContaining(reason), details: { outcome: "not-executed", nextAction: "new-request-permitted" } });
+      expect(journal.viewerDeploymentByIdempotencyKey(key)).toBeNull();
+    }
+  } finally {
+    build.resolve();
+    const row = journal.viewerDeploymentByIdempotencyKey(request.clientRequestId);
+    if (row) await coordinator.waitForDeployment(row.deploymentId);
+    server.stop(true);
+    await new Promise<void>(resolve => runtime.close(() => resolve()));
+    setDeploymentRuntimeForTests(null);
+    setSelfUpdateServiceForTests(null);
+    if (previous === undefined) delete process.env.LLV_VIEWER_CONTROL_URL; else process.env.LLV_VIEWER_CONTROL_URL = previous;
+    store.close(); journal.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 15_000);
@@ -680,12 +738,16 @@ test.each(["pending", "reconnect", "busy"] as const)("an unbound %s deployment r
   } finally { store.close(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test.each([SHA.slice(0, 12), SHA.toUpperCase()])("a busy full SHA matches the requested prefix or case: %s", async revision => {
-  const bindings = viewerMcpBindings(undefined, { post: async () => ({
-    state: "busy", deploymentId: "prefix-building", revision: SHA,
-  }) }, { ...domain, recordSeatDeployment: () => {} } as never);
-  expect(await bindings.deploy_exact_sha({ revision, clientRequestId: `join-${revision}` }))
-    .toMatchObject({ state: "accepted", deploymentId: "prefix-building", wakeOnSettle: true });
+test.each([[SHA.slice(0, 12), "busy"], [SHA.toUpperCase(), "accepted"]])("a busy receipt can confirm only an exact SHA: %s", async (revision, state) => {
+  const key = `join-${revision}`;
+  const receipt = { state: "busy", deploymentId: "prefix-building", revision: SHA };
+  const bindings = viewerMcpBindings(undefined, { post: async () => {
+    await recordSeatDeploymentAdmission(key, receipt);
+    return receipt;
+  } }, { ...domain, recordSeatDeployment: () => {} } as never);
+  expect(await bindings.deploy_exact_sha({ revision, clientRequestId: key }))
+    .toMatchObject({ state, deploymentId: receipt.deploymentId, wakeOnSettle: state === "accepted" });
+  expect(seatDeploymentsFor(SEAT).some(row => row.idempotencyKeys?.includes(key))).toBe(state === "accepted");
 });
 
 test.each(["accepted", "unknown"])("authority is checked before replay of an %s receipt", async outcome => {

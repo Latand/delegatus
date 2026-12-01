@@ -21,6 +21,7 @@ import type {
   ViewerRuntimeHostProbeEvidence,
   ViewerDeploymentRetry,
 } from "@/lib/runtime/contracts";
+import { DeploymentRevisionRefused } from "@/lib/runtime/canonicalRevision";
 import { CandidateBuildRefusal } from "@/lib/runtime/contracts";
 
 import type { ViewerDeploymentAdapter } from "./deployment";
@@ -740,6 +741,7 @@ export class HostCommandViewerDeploymentAdapter implements ViewerDeploymentAdapt
 
   async resolveRevision(revision: string): Promise<string> {
     const result = object(await this.run("resolve-revision", { revision }));
+    if (typeof result.revisionRefused === "string") throw new DeploymentRevisionRefused(result.revisionRefused);
     if (typeof result.revision !== "string") throw new Error("deployment adapter did not resolve a revision");
     return result.revision;
   }

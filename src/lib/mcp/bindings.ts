@@ -669,6 +669,11 @@ async function postViewerControl(
   if (deployment && uncertainPriorPost && !response.ok) {
     throw new McpDeploymentPendingError(`${controlFailureMessage(response.status, result.error)} after an earlier deploy request may have reached admission`);
   }
+  if (deployment && response.status === 422 && result.code === "deploy_revision_refused" && result.outcome === "not-executed") {
+    throw new McpToolRefusal(controlFailureMessage(response.status, result.error), {
+      code: result.code, outcome: "not-executed", evidence: "not-admitted", nextAction: "new-request-permitted", retryable: false,
+    });
+  }
   if (pathname === "/api/prototype-reviews" && response.ok
     && (typeof result.reviewId !== "string" || !/^pr_[a-f0-9]{32}$/.test(result.reviewId))) {
     throw new McpPrototypePublicationPendingError("Viewer publication response did not name its reviewId");
@@ -4341,7 +4346,7 @@ async function deployExactSha(
     }
   }
   const matchingBusy = receipt.state === "busy" && typeof receipt.revision === "string"
-    && /^[0-9a-f]{40}$/i.test(receipt.revision) && receipt.revision.toLowerCase().startsWith(revision.toLowerCase());
+    && /^[0-9a-f]{40}$/i.test(receipt.revision) && receipt.revision.toLowerCase() === revision.toLowerCase();
   if (matchingBusy) receipt = { ...receipt, state: "accepted" };
   if (receipt.state === "busy" || receipt.state === "refused") {
     await forgetSeatDeploymentRequest(idempotencyKey, actor.conversationId);

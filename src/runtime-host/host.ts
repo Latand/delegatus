@@ -2,6 +2,7 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { runtimeDataCorruptionCode } from "@/lib/runtime/dataCorruption";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { canonicalNativeQueueProof, type NativeQueueCompactedProof, type NativeQueueTransition } from "@/lib/runtime/nativeQueueContracts";
+import { DeploymentRevisionRefused } from "@/lib/runtime/canonicalRevision";
 import { isStructuredHostKind, parseRuntimeScope, RUNTIME_RECEIPT_STATUSES, STARTUP_SESSION_VERSION_BATCH, RuntimeIdempotencyConflictError, DeploymentAdmissionClosedError, type RuntimeEvent, type RuntimeEventInput, type RuntimeOperationCommand, type RuntimeOperationReceipt, type RuntimeReceiptStatus, type RuntimeStartupOperationCursor, type RuntimeSocketRequest, type RuntimeSocketResponse, type RuntimeTransitionDetails } from "@/lib/runtime/contracts";
 import { structuredHostsEnabled } from "@/lib/runtime/flags";
 import { consumeRuntimeEvent, RuntimeConsumerDeferredError, type RuntimeConsumerPorts } from "@/lib/runtime/consumers";
@@ -418,7 +419,7 @@ export class RuntimeHost {
       } else throw new Error("runtime request method is unsupported");
       return { id: request.id, ok: true, result };
     } catch (error) {
-      const code = error instanceof RuntimeIdempotencyConflictError || error instanceof DeploymentAdmissionClosedError
+      const code = error instanceof RuntimeIdempotencyConflictError || error instanceof DeploymentAdmissionClosedError || error instanceof DeploymentRevisionRefused
         || error instanceof RuntimeJournalAdmissionDeadlineError ? error.code : runtimeDataCorruptionCode(error);
       return {
         id: request.id,

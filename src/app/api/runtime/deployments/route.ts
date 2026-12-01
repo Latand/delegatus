@@ -101,7 +101,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
  * server-attributed designated-seat identity. No confirmation proof exists
  * anywhere anymore, so nothing here forwards or verifies one.
  *
- * A request names its target one of two ways. `revision` is a full commit SHA:
+ * A request names its target one of two ways. `revision` names a commit by full SHA or unique tracked-branch prefix:
  * an exact-SHA deployment ships one immutable commit, and "deploy whatever the
  * host picks" is not a request. `ref` names a branch of the canonical
  * repository (#1033) and the host resolves it to a commit machine-to-machine,
@@ -197,6 +197,10 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
     });
     return NextResponse.json(receipt, { status: receipt.state === "busy" ? 409 : 202 });
   } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "deploy_revision_refused") {
+      return NextResponse.json({ error: error.message, code: error.code, outcome: "not-executed",
+        evidence: "not-admitted", nextAction: "new-request-permitted", retryable: false }, { status: 422 });
+    }
     if (error && typeof error === "object" && "code" in error && error.code === "deploy_attempt_superseded") {
       return NextResponse.json({ error: "This admission attempt was refused before execution. Retry with the same request key.",
         code: "deploy_attempt_superseded", outcome: "not-executed", evidence: "not-admitted", nextAction: "retry-same-key", retryable: true }, { status: 409 });

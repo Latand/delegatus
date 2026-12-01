@@ -2,8 +2,13 @@ import fs from "node:fs";
 
 import { retryTransientNetwork } from "@/lib/git/transientFailure";
 import {
+  CANONICAL_MAIN_REF,
   canonicalRevisionQuery,
+  DeploymentRevisionRefused,
+  isCanonicalBranchRef,
   isExactRevision,
+  isRevisionPrefix,
+  resolveTrackedCommitPrefix,
   REQUESTED_REVISION_REFUSAL,
   revisionNotFoundMessage,
 } from "@/lib/runtime/canonicalRevision";
@@ -110,9 +115,16 @@ export async function ensureCanonicalMirror(
  */
 export async function resolveCanonicalRevision(
   requested: string,
-  options: Pick<CanonicalMirrorOptions, "mirrorDir" | "remote">,
+  options: Pick<CanonicalMirrorOptions, "mirrorDir" | "remote"> & { trackedRef?: string },
   dependencies: CanonicalMirrorDependencies & { ensureMirror(): Promise<void> },
 ): Promise<string> {
+  if (isRevisionPrefix(requested)) {
+    const ref = options.trackedRef ?? CANONICAL_MAIN_REF;
+    if (!isCanonicalBranchRef(ref)) throw new Error("Invalid tracked deployment branch");
+    await dependencies.ensureMirror();
+    const history = await dependencies.run(["git", "--git-dir", options.mirrorDir, "rev-list", ref, "--"]);
+    return resolveTrackedCommitPrefix(history, requested);
+  }
   const query = canonicalRevisionQuery(requested);
   if (!query) throw new Error(REQUESTED_REVISION_REFUSAL);
   const readRevision = async (): Promise<string> => {
@@ -135,7 +147,7 @@ export async function resolveCanonicalRevision(
   try {
     revision = await readRevision();
   } catch {
-    throw new Error(revisionNotFoundMessage(requested, options.remote));
+    throw new DeploymentRevisionRefused(revisionNotFoundMessage(requested, options.remote));
   }
   if (!isExactRevision(revision)) throw new Error("canonical repository returned an invalid revision");
   return revision;

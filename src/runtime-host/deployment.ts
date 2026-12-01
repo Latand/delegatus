@@ -2,6 +2,7 @@ import { procBackend } from "@/lib/proc";
 import {
   isCanonicalBranchRef,
   isExactRevision,
+  isRevisionPrefix,
   REQUESTED_REVISION_REFUSAL,
 } from "@/lib/runtime/canonicalRevision";
 import type {
@@ -90,7 +91,7 @@ export interface ViewerDeploymentCoordinatorOptions {
 }
 
 function validRequestedRevision(revision: string): boolean {
-  return revision === "origin/main" || isExactRevision(revision) || isCanonicalBranchRef(revision);
+  return revision === "origin/main" || isExactRevision(revision) || isRevisionPrefix(revision) || isCanonicalBranchRef(revision);
 }
 
 function safeError(error: unknown): string {
@@ -204,10 +205,13 @@ export class ViewerDeploymentCoordinator {
       return { state: "accepted", deploymentId: existing.deploymentId, revision: existing.revision, replayed: true };
     }
     this.journal.assertViewerDeploymentOpen(request.idempotencyKey, requestedRevision);
+    const prefixTarget = isRevisionPrefix(requestedRevision) ? await this.adapter.resolveRevision(requestedRevision) : null;
+    if (prefixTarget !== null && (!isExactRevision(prefixTarget) || !prefixTarget.startsWith(requestedRevision.toLowerCase()))) {
+      throw new Error("canonical repository did not resolve the requested commit prefix");
+    }
     const active = this.journal.activeViewerDeployment();
     if (active) {
-      const requested = requestedRevision.toLowerCase();
-      if (/^[0-9a-f]{7,40}$/.test(requested) && active.revision.toLowerCase().startsWith(requested)) {
+      if (active.revision === (prefixTarget ?? requestedRevision)) {
         const joined = await this.journal.joinActiveViewerDeployment({
           idempotencyKey: request.idempotencyKey,
           requestedRevision,
@@ -217,7 +221,7 @@ export class ViewerDeploymentCoordinator {
       }
       return { state: "busy", deploymentId: active.deploymentId, revision: active.revision };
     }
-    const revision = await this.adapter.resolveRevision(requestedRevision);
+    const revision = prefixTarget ?? await this.adapter.resolveRevision(requestedRevision);
     if (!/^[0-9a-f]{40}$/.test(revision)) throw new Error("canonical repository did not resolve an immutable commit SHA");
 
     const receipt = this.journal.admitViewerDeployment({ idempotencyKey: request.idempotencyKey, requestedRevision, revision }, this.owner);

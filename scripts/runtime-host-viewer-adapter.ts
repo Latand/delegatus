@@ -49,7 +49,7 @@ import {
   viewerRegistryBackendMode,
 } from "../src/runtime-host/candidateContainer";
 import { ensureCanonicalMirror, resolveCanonicalRevision } from "../src/runtime-host/canonicalMirror";
-import { isExactRevision } from "../src/lib/runtime/canonicalRevision";
+import { DeploymentRevisionRefused, isExactRevision } from "../src/lib/runtime/canonicalRevision";
 import { connectionFailure, retryTransientNetwork } from "../src/lib/git/transientFailure";
 import { allocateBuiltCandidatePort, candidatePortsFromEnvironmentLists, isCandidatePortAvailable } from "../src/runtime-host/candidatePort";
 import { withBootstrapMcpHealthProbeAdmission } from "../src/runtime-host/bootstrapMcpHealthProbeAdmission";
@@ -287,7 +287,8 @@ function retryBuildNetwork(argv: string[], options: { cwd?: string } = {}): Prom
 }
 
 async function resolveRevision(requested: string): Promise<string> {
-  return resolveCanonicalRevision(requested, { mirrorDir, remote: canonicalRemote }, { run: command, ensureMirror });
+  return resolveCanonicalRevision(requested, { mirrorDir, remote: canonicalRemote,
+    trackedRef: `refs/heads/${process.env.LLV_SELF_UPDATE_BRANCH?.trim() || "main"}` }, { run: command, ensureMirror });
 }
 
 async function mirrorEntry(revision: string, filename: string): Promise<boolean> {
@@ -1998,7 +1999,13 @@ async function main(): Promise<unknown> {
   const healthProbeCapability = typeof input.healthProbeCapability === "string"
     ? input.healthProbeCapability
     : undefined;
-  if (action === "resolve-revision") return { revision: await resolveRevision(String(input.revision ?? "")) };
+  if (action === "resolve-revision") {
+    try { return { revision: await resolveRevision(String(input.revision ?? "")) }; }
+    catch (error) {
+      if (error instanceof DeploymentRevisionRefused) return { revisionRefused: error.message };
+      throw error;
+    }
+  }
   if (action === "build-candidate") {
     try { return await buildCandidate(String(input.deploymentId ?? ""), String(input.revision ?? "")); }
     catch (error) {

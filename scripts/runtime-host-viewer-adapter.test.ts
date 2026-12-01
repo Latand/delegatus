@@ -162,7 +162,7 @@ test("canonical mirror adapter refreshes stale refs, fetches absent commits and 
   const fixture = canonicalAdapterFixture();
   fixture.commit("next release");
   const next = fixture.git(fixture.source, "rev-parse", "HEAD");
-  for (const requested of [next, "origin/main", "refs/heads/main"]) {
+  for (const requested of [next, next.slice(0, 9), "origin/main", "refs/heads/main"]) {
     fixture.git(fixture.sandbox, "--git-dir", fixture.mirror, "update-ref", "refs/heads/main", fixture.revision);
     const result = await fixture.invoke("resolve-revision", requested, true);
     expect(result.code, result.stderr).toBe(0);
@@ -172,6 +172,9 @@ test("canonical mirror adapter refreshes stale refs, fetches absent commits and 
   fixture.git(fixture.source, "-c", "user.name=Fixture", "-c", "user.email=noreply@example.com", "tag", "-a", "release", "-m", "release", next);
   fixture.git(fixture.sandbox, "--git-dir", fixture.mirror, "fetch", "origin", "refs/tags/release:refs/tags/release");
   const tag = fixture.git(fixture.source, "rev-parse", "refs/tags/release");
+  const unknown = await fixture.invoke("resolve-revision", "d".repeat(9), true);
+  expect(unknown.code, unknown.stderr).toBe(0);
+  expect(JSON.parse(unknown.stdout)).toEqual({ revisionRefused: "The requested revision was not found on the tracked branch" });
   const peeled = await fixture.invoke("resolve-revision", tag, true);
   expect(peeled.code, peeled.stderr).toBe(0);
   expect(JSON.parse(peeled.stdout)).toEqual({ revision: next });
@@ -181,7 +184,10 @@ test("canonical mirror adapter refreshes stale refs, fetches absent commits and 
   for (const action of ["resolve-revision", "build-candidate"] as const) {
     for (const requested of [fixture.tree, blob, absent, ...(action === "resolve-revision" ? ["HEAD", "--upload-pack=touch"] : [])]) {
       const result = await fixture.invoke(action, requested, true);
-      expect(result.code).toBe(1);
+      if (action === "resolve-revision" && [fixture.tree, blob, absent].includes(requested)) {
+        expect(result.code, result.stderr).toBe(0);
+        expect(JSON.parse(result.stdout)).toMatchObject({ revisionRefused: expect.stringContaining("not found in the canonical repository") });
+      } else expect(result.code).toBe(1);
       expect(result.checkedOut).toBeNull();
       if (action === "resolve-revision" && (requested === "HEAD" || requested.startsWith("--"))) expect(result.calls).toEqual([]);
     }

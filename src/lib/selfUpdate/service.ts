@@ -2,6 +2,7 @@ import { registerCleanerReleaseSweep, registerDiskPressureSweep } from "@/lib/st
 import type { CleanerSlice } from "@/lib/cleaner/diskJournal";
 import { diskCleanerAllowed } from "@/lib/cleaner/diskState";
 import { checkoutAdmission } from "./deploymentAdmission";
+import { DeploymentRevisionRefused, isRevisionPrefix } from "@/lib/runtime/canonicalRevision";
 import { resolveTrackedRevision } from "./git";
 import { prepareLauncherCredentials, releaseLauncherCredentials } from "../../../bin/launcher-credentials.mjs";
 import { cliRuntimeHostConfig } from "../../../bin/server-runtime.mjs";
@@ -2105,17 +2106,22 @@ export class SelfUpdateService {
         saveCheckoutDeployment(this.deps.dir, { ...current, idempotencyKeys, idempotencyRequests });
         return { state: "accepted" as const, deploymentId: current.deploymentId, revision: current.revision, replayed: false };
       };
+      let target = request.revision?.toLowerCase() ?? "";
+      if (isRevisionPrefix(target)) {
+        const repo = record.checkout ?? await this.deps.prepareCheckRepo();
+        target = await resolveTrackedRevision(repo, this.deps.remote, this.deps.branch, target);
+        authorize?.();
+      }
       const active = checkoutDeployments(this.deps.dir).find(row => !row.terminal);
       if (active) {
-        const requested = request.revision?.toLowerCase() ?? "";
-        if (/^[0-9a-f]{7,40}$/.test(requested) && active.revision.toLowerCase().startsWith(requested)) {
+        if (active.revision === target) {
           const joinTarget = checkoutDeployments(this.deps.dir).find(row => row.deploymentId === active.deploymentId);
-          if (joinTarget && joinTarget.revision.toLowerCase().startsWith(requested)) {
+          if (joinTarget && joinTarget.revision === target) {
             return checkoutAdmission(this.deps.dir, request, authorize, () => {
               // Admission may wait for another process. Preserve its latest
               // phase and joins rather than writing the pre-lock snapshot.
               const current = checkoutDeployments(this.deps.dir).find(row => row.deploymentId === active.deploymentId);
-              if (!current || !current.revision.toLowerCase().startsWith(requested)) throw new Error("The deployment changed during admission");
+              if (!current || current.revision !== target) throw new Error("The deployment changed during admission");
               return joinDeployment(current);
             }, { attempt, deadlineAt });
           }
@@ -2129,23 +2135,18 @@ export class SelfUpdateService {
         const settledBusy = await finishBusy(record);
         return settledBusy === busyHolderSettled ? run() : settledBusy;
       }
-      let target = request.revision ?? "";
-      if (/^[a-f0-9]{7,39}$/i.test(target)) {
-        if (!record.checkout) throw new Error("pass the full SHA or a ref");
-        target = await resolveTrackedRevision(record.checkout, this.deps.remote, this.deps.branch, target);
-      }
       if (request.ref) {
         const resolved = await runGit(["ls-remote", this.deps.remote, request.ref], record.checkout ?? this.deps.dir);
         target = resolved.stdout.trim().split(/\s/)[0] ?? "";
       }
-      if (!/^[a-f0-9]{40}$/.test(target)) throw new Error("The requested revision was not found on the tracked branch");
+      if (!/^[a-f0-9]{40}$/.test(target)) throw new DeploymentRevisionRefused("The requested revision was not found on the tracked branch");
       let revision: Revision;
       if (record.checkout) {
-        if (!await targetOnCurrentBranch(record.checkout, this.deps.remote, this.deps.branch, target)) throw new Error("The requested revision was not found on the tracked branch");
+        if (!await targetOnCurrentBranch(record.checkout, this.deps.remote, this.deps.branch, target)) throw new DeploymentRevisionRefused("The requested revision was not found on the tracked branch");
         revision = await this.deps.describe(record.checkout, target);
       } else {
         revision = await registryRevision();
-        if (revision.sha !== target) throw new Error("The requested revision has no published package; deploy its published revision");
+        if (revision.sha !== target) throw new DeploymentRevisionRefused("The requested revision has no published package; deploy its published revision");
       }
       const observedGreen = await this.installRevisionGreen(record, target, "exact-deploy");
       // Running CI remains pending after the automatic check-wait budget expires.
