@@ -29,7 +29,7 @@ import { questions } from "./questionnaire.fixture";
 import { clearFormDeadlinesForTests, expiredFormDeadlines, FORM_DEADLINE_DUE_SQL, FORM_DEADLINE_EXTEND_MS, formTimerEligibility, readFormDeadline, writeFormDeadline, type FormDeadline } from "./formDeadlines";
 import { FORM_DEADLINE_IDLE_POLL_MS, fireFormDeadline, resetFormDeadlineClockForTests, runFormDeadlineClock, startFormDeadlineClock, type FormDeadlineClockPorts } from "./formDeadlineClock";
 import { operatorDecisions, withNoticeTimers } from "./read";
-import type { OperatorDecisionsRead, PrototypeDecision, PrototypeReviewNotice, PrototypeReviewRound } from "./types";
+import type { OperatorDecisionsRead, PrototypeDecision, PrototypeQuestion, PrototypeReviewNotice, PrototypeReviewRound } from "./types";
 
 /* docs/design/legatus/build-plan.md, slice 5: the answer timer and the
    Legatus decision log. Every clock here is a fake: the timer port records
@@ -86,7 +86,7 @@ afterEach(async () => {
   setSystemTime();
 });
 
-const seatForm = (key: string, project = PROJECT, qs: typeof questions = questions) =>
+const seatForm = (key: string, project = PROJECT, qs: PrototypeQuestion[] = questions) =>
   publishPrototype({ clientRequestId: key, title: key, questions: qs }, null, { conversationId: SEAT }, project);
 function boardTask(id: string, extra: Partial<BoardTask> = {}): BoardTask {
   return { id, project: PROJECT, text: `Task ${id}`, status: "inbox", placement: "unplaced", assignments: [], createdAt: AT, updatedAt: AT, ...extra } as BoardTask;
@@ -290,7 +290,7 @@ test("at the deadline Legatus takes the recommended answers under its own name, 
 
   clock.advance(10 * MINUTE);
   expect((await clock.elapse()).sort((a, b) => a.reviewId.localeCompare(b.reviewId))).toEqual(
-    [{ reviewId: onTask.id, outcome: "decided" }, { reviewId: seatless.id, outcome: "decided" }].sort((a, b) => a.reviewId.localeCompare(b.reviewId)));
+    [{ reviewId: onTask.id, outcome: "decided" as const }, { reviewId: seatless.id, outcome: "decided" as const }].sort((a, b) => a.reviewId.localeCompare(b.reviewId)));
   await settlePrototypeDeliveriesForTests();
   expect(findPrototypeRound("task-timer", onTask.id)?.decision?.delivery).toMatchObject({ conversationId: SEAT, state: "sent" });
   expect(findPrototypeRound(null, seatless.id)?.decision?.delivery).toMatchObject({ conversationId: null, state: "no-orchestrator" });

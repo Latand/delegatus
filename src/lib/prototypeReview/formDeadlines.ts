@@ -229,7 +229,8 @@ async function underDecisionLock<T>(reviewId: string, work: () => T): Promise<T>
  */
 export async function setFormDeadline(input: { reviewId: string; at: unknown; basis: unknown; conversationId: string; assertCaller: (project: string) => void; now?: () => number }): Promise<FormDeadline> {
   const now = input.now ?? Date.now;
-  if (typeof input.basis !== "string" || !input.basis.trim() || prototypeTextLength(input.basis) > FORM_DEADLINE_BASIS_LIMIT) {
+  const basis = typeof input.basis === "string" ? input.basis.trim() : "";
+  if (!basis || prototypeTextLength(basis) > FORM_DEADLINE_BASIS_LIMIT) {
     throw new PrototypeError(`basis: say in 1–${FORM_DEADLINE_BASIS_LIMIT} characters why this deadline`);
   }
   const atMs = typeof input.at === "string" && /^\d{4}-\d{2}-\d{2}T/.test(input.at) ? Date.parse(input.at) : Number.NaN;
@@ -250,7 +251,7 @@ export async function setFormDeadline(input: { reviewId: string; at: unknown; ba
     const entry = { at: new Date(current).toISOString(), by: { kind: "legatus" as const, conversationId: input.conversationId }, action: "set" as const };
     const base: FormDeadline = held?.state === "running" ? held
       : { reviewId: input.reviewId, taskId: form.taskId, project: form.task?.project ?? form.round.project, state: "running", at, due: at, basis: "", extendedMs: 0, history: [] };
-    const record: FormDeadline = { ...base, state: "running", at, due: at, basis: input.basis.trim(), history: withHistory(base, entry) };
+    const record: FormDeadline = { ...base, state: "running", at, due: at, basis, history: withHistory(base, entry) };
     delete record.closed;
     writeFormDeadline(record, current);
     return record;
