@@ -13,7 +13,7 @@ import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
 import { IdleLiveTurnCompaction, installEntityWriteSchema, liveTurnStillOpen, markOwnSessionEvents } from "./journalEntityWrites";
-import { observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
+import { nativeReceipt, otherAntigravityProducer, observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
 import { journalHasPendingWork } from "./journalPendingWork";
 import { NativeQueueJournal } from "./nativeQueueJournal";
 import type { NativeQueueCommand, NativeQueueCompactedProof, NativeQueueCompactedSettlement, NativeQueueRecord, NativeQueueTransition } from "@/lib/runtime/nativeQueueContracts";
@@ -595,6 +595,11 @@ export class RuntimeJournal {
         )`,
         `CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL, event_seq INTEGER NOT NULL, state TEXT NOT NULL)`,
         `CREATE TABLE IF NOT EXISTS producer_receipts (producer_kind TEXT NOT NULL, producer_key TEXT NOT NULL, event_json TEXT NOT NULL, PRIMARY KEY(producer_kind, producer_key))`,
+        `CREATE TABLE IF NOT EXISTS handoff_native_cursors (
+          conversation_id TEXT NOT NULL, engine TEXT NOT NULL, session_id TEXT NOT NULL, cursor INTEGER NOT NULL,
+          PRIMARY KEY(conversation_id, engine, session_id)
+        )`,
+        `CREATE INDEX IF NOT EXISTS handoff_native_generation ON handoff_native_cursors(engine, session_id, cursor)`,
         `CREATE TABLE IF NOT EXISTS operations (
           operation_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
           request_hash TEXT NOT NULL, request_json TEXT NOT NULL,
@@ -2359,12 +2364,15 @@ export class RuntimeJournal {
     if (!producerKind || !eventKeyPrefix) throw new Error("runtime producer cursor is invalid");
     const rows = this.db.query<{ producer_key: string }, [string, string, string]>(
       "SELECT producer_key FROM producer_receipts WHERE producer_kind = ? AND producer_key >= ? AND producer_key < ?",
-    ).all(producerKind, eventKeyPrefix, `${eventKeyPrefix}\uffff`);
+    );
+    const alias = otherAntigravityProducer(producerKind, eventKeyPrefix);
+    const kinds = alias ? [producerKind, alias] : [producerKind];
     let cursor = 0;
-    for (const row of rows) {
-      if (!row.producer_key.startsWith(eventKeyPrefix)) continue;
-      const sequence = Number(row.producer_key.slice(eventKeyPrefix.length));
-      if (Number.isSafeInteger(sequence) && sequence > cursor) cursor = sequence;
+    for (const kind of kinds) {
+      for (const row of rows.iterate(kind, eventKeyPrefix, `${eventKeyPrefix}\uffff`)) {
+        const sequence = Number(row.producer_key.slice(eventKeyPrefix.length));
+        if (Number.isSafeInteger(sequence) && sequence > cursor) cursor = sequence;
+      }
     }
     return cursor;
   }
@@ -2677,13 +2685,17 @@ export class RuntimeJournal {
     this.assertHealthy();
     const limit = Math.max(1, budget);
     const anchorSeq = Number(this.meta("anchor_seq"));
-    const rows = this.db.query<{ rowid: number; producer_kind: string; producer_key: string; event_seq: number | null }, [number, number]>(
-      "SELECT rowid, producer_kind, producer_key, CAST(json_extract(event_json, '$.seq') AS INTEGER) AS event_seq FROM producer_receipts WHERE rowid > ? ORDER BY rowid LIMIT ?",
+    const rows = this.db.query<{ rowid: number; producer_kind: string; producer_key: string; event_seq: number | null; conversation_id: string | null }, [number, number]>(
+      `SELECT rowid, producer_kind, producer_key, CAST(json_extract(event_json, '$.seq') AS INTEGER) AS event_seq,
+        CASE WHEN (producer_key GLOB 'engine-host:copilot:*' OR producer_key GLOB 'engine-host:antigravity:*') AND json_extract(event_json, '$.scope.type')='session'
+          THEN json_extract(event_json, '$.scope.id') END AS conversation_id
+        FROM producer_receipts WHERE rowid > ? ORDER BY rowid LIMIT ?`,
     ).all(this.receiptSweepCursor, limit);
     const cycled = rows.length < limit;
     this.receiptSweepCursor = cycled ? 0 : rows[rows.length - 1]!.rowid;
     const latestByPrefix = new Map<string, string>();
     const stale: number[] = [];
+    const checkpoints: [string, string, string, number][] = [];
     for (const row of rows) {
       const cursor = engineProducerCursor(row.producer_kind, row.producer_key);
       if (cursor) {
@@ -2697,12 +2709,22 @@ export class RuntimeJournal {
         }
         if (row.producer_key !== latestKey) stale.push(row.rowid);
       } else if (row.event_seq !== null && row.event_seq <= anchorSeq) {
+        // ACP receipts expire by age. Keep their native coverage and scope
+        // in the same transaction that retires the idempotency evidence.
+        if (row.conversation_id) {
+          const native = nativeReceipt(row);
+          if (native) checkpoints.push([row.conversation_id, native.engine, native.sessionId, native.sequence]);
+        }
         stale.push(row.rowid);
       }
     }
     if (stale.length > 0) {
       this.db.exec("BEGIN IMMEDIATE");
       try {
+        const checkpoint = this.db.query(`INSERT INTO handoff_native_cursors(conversation_id, engine, session_id, cursor)
+          VALUES (?, ?, ?, ?) ON CONFLICT(conversation_id, engine, session_id)
+          DO UPDATE SET cursor=max(cursor, excluded.cursor)`);
+        for (const row of checkpoints) checkpoint.run(...row);
         for (let start = 0; start < stale.length; start += 500) {
           const batch = stale.slice(start, start + 500);
           this.db.query(`DELETE FROM producer_receipts WHERE rowid IN (${batch.map(() => "?").join(", ")})`).run(...batch);
@@ -2741,7 +2763,9 @@ export class RuntimeJournal {
           if (latestCursor) input = unrecordedFoldedText(input, engineCursor.sequence, latestCursor.sequence);
         }
       } else {
-        const duplicate = this.db.query<{ event_json: string }, [string, string]>("SELECT event_json FROM producer_receipts WHERE producer_kind = ? AND producer_key = ?").get(input.producer.kind, producerKey);
+        const receipt = this.db.query<{ event_json: string }, [string, string]>("SELECT event_json FROM producer_receipts WHERE producer_kind = ? AND producer_key = ?");
+        const alias = otherAntigravityProducer(input.producer.kind, producerKey);
+        const duplicate = receipt.get(input.producer.kind, producerKey) ?? (alias && receipt.get(alias, producerKey));
         if (duplicate) return JSON.parse(duplicate.event_json) as RuntimeEvent;
       }
     }
@@ -3452,7 +3476,7 @@ export class RuntimeJournal {
       const mark = publication ?? previous?.writerStatus;
       const handoffWriterWork = previous?.handoffWriterWork === undefined
         ? recoverHandoffWriterWork(this.db, event.scope, event.revision - 1) : previous.handoffWriterWork;
-      if (publication) observeHandoffWriter(handoffWriterWork, publication, event);
+      if (publication) observeHandoffWriter(handoffWriterWork, publication, event, payload.nativeCursor);
       if (mark) merged.writerStatus = mark;
       if (mark?.activeTurnId && merged.nativeTurnClaims) {
         merged.nativeTurnClaims = merged.nativeTurnClaims.map((claim) => claim.writerClaim === null && claim.turnId === mark.activeTurnId

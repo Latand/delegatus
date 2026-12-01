@@ -5,6 +5,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AgentRegistry, structuredClaimIdentity } from "@/lib/agent/registry";
+import { AgentStateService } from "@/lib/agentState/service";
+import { publishAgentProjection } from "@/lib/agentState/publication";
+import type { RuntimeHostClient } from "@/lib/runtime/client";
+import { runtimeEngineForHostKind, type RuntimeWriterStatus } from "@/lib/runtime/contracts";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
 import { codexRequestDigest, codexRequestIdentity } from "@/lib/runtime/codexRequestReceipt";
 import type { RuntimeEvent } from "@/lib/runtime/engineHost";
@@ -248,7 +252,7 @@ test.each(["off", "sqlite"] as const)("the %s census retains terminal streams an
 function handoffFixture(mode: "off" | "sqlite", fields: Partial<NonNullable<CandidateHandoffRow["structuredHost"]>> = {}, owner = incumbent, ownerAlive = () => true) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-work-"));
   const filename = path.join(directory, "agent-registry.json");
-  const key = { engine: fields.kind === "claude-broker" ? "claude" as const : "codex" as const, sessionId: "fixture-host" };
+  const key: RuntimeWriterStatus["sessionKey"] = { engine: runtimeEngineForHostKind(fields.kind) ?? "codex", sessionId: "fixture-host" };
   const hostKey = `${key.engine}:${key.sessionId}`;
   const conversationId = "conversation_fixture";
   const alias = "conversation_fixture_alias";
@@ -1032,6 +1036,105 @@ test.each(["off", "sqlite"] as const)("the %s gate keeps the writer's native ord
     expect(f.report().completed).toBe(1);
   } finally { f.close(); }
 });
+
+test.each(["off", "sqlite"] as const)("the %s gate orders a delayed native end against the agent-state observation", async mode => {
+  const owner = `structured-host:${JSON.stringify(identity(101))}`;
+  const f = handoffFixture(mode, {}, owner);
+  const end = { kind: "turn-ended", seq: 1, turnId: "observed-running", status: "completed" } as const;
+  const client = {
+    readSession: async request => f.journal.readSession(request),
+    filesRevision: async () => f.journal.filesRevision(),
+    append: async event => f.journal.append(event),
+  } as RuntimeHostClient;
+  const service = new AgentStateService({
+    registry: f.registry, now: () => Date.parse(fenceStartedAt), owns: () => true, process: () => "alive",
+    memory: () => ({ activeTurnRef: end.turnId, pendingAttention: [], eventCursor: end.seq }),
+    release: "fixture", publish: (row, current) => publishAgentProjection(f.registry, client, row, current),
+  });
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${owner}:3` });
+    f.ledger.append(f.key.sessionId, end);
+    fs.writeFileSync(f.artifactPath, JSON.stringify({ type: "event_msg", timestamp: fenceStartedAt,
+      payload: { type: "task_started", turn_id: end.turnId } }) + "\n");
+    fs.utimesSync(f.artifactPath, new Date(fenceStartedAt), new Date(fenceStartedAt));
+    await service.reconcile(f.registry.hostEntry(f.key)!);
+    expect(f.journal.readSession({ conversationId: f.conversationId })?.writerStatus).toMatchObject({
+      turn: "running", activeTurnId: end.turnId, writerClaim: `${owner}:3`,
+    });
+    f.release();
+    expect(f.report()).toEqual({ completed: 0, total: 1 });
+    f.journal.append(projectEngineHostEvent(f.conversationId, f.hostKey, end)!);
+    expect(f.report().completed).toBe(0);
+    f.journal.compact(1);
+    f.journal.maintainProducerReceipts();
+    expect(f.report().completed).toBe(0);
+    f.ledger.append(f.key.sessionId, { ...end, seq: 2 });
+    expect(f.report().completed).toBe(1);
+  } finally { service.stop(); f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate keeps a legacy reconciliation with no native boundary unresolved", async mode => {
+  const f = handoffFixture(mode);
+  const turnId = "legacy-observed-turn";
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    const writer = { writerClaim: `${incumbent}:3`, host: "hosted", turn: "running", activeTurnId: turnId };
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    const end = { kind: "turn-ended", seq: 1, turnId, status: "completed" } as const;
+    f.ledger.append(f.key.sessionId, end);
+    f.journal.append({ scope: { type: "session", id: f.conversationId }, kind: "session-status",
+      producer: { kind: "viewer", eventKey: "agent-state:legacy-observation:7" },
+      payload: { ...writer, sessionKey: f.key, reconciliationRevision: 7 } });
+    f.journal.append(projectEngineHostEvent(f.conversationId, f.hostKey, end)!);
+    f.release();
+    f.journal.compact(1);
+    expect(f.report()).toEqual({ completed: 0, total: 1 });
+    publishSession(f.journal, f.conversationId, f.key.sessionId, writer,
+      `structured-host:${f.hostKey}:3:1:active:${turnId}:`);
+    publishNative(f, { ...end, seq: 2 });
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
+for (const source of ["copilot-acp", "antigravity-acp", "legacy-antigravity"] as const) {
+  test.each(["off", "sqlite"] as const)(`the %s gate retains incomplete ${source} ledger coverage after pruning`, async mode => {
+    const kind = source === "legacy-antigravity" ? "antigravity-acp" : source;
+    const f = handoffFixture(mode, { kind, eventCursor: 1 });
+    try {
+      await initializeRecipientInterruptionIndex(f.cutDirectory);
+      publishSession(f.journal, f.conversationId, f.key.sessionId, { sessionKey: f.key, hostKind: kind });
+      const idle = { kind: "session-status", status: "idle" } as const;
+      f.ledger.append(f.key.sessionId, { ...idle, seq: 1 });
+      f.release();
+      expect(f.report()).toEqual({ completed: 1, total: 1 });
+
+      const limits = { kind: "limits", seq: 3, snapshot: {} } as const;
+      const projection = projectEngineHostEvent(f.conversationId, f.hostKey, limits)!;
+      expect(projection.producer?.kind).toBe(kind);
+      if (source === "legacy-antigravity") {
+        const old = f.journal.append({ ...projection, producer: { ...projection.producer!, kind: "claude-broker" } });
+        expect(f.report().completed).toBe(0);
+        expect(f.journal.producerCursor(kind, `engine-host:${f.hostKey}:`)).toBe(3);
+        expect(f.journal.append(projection).eventId).toBe(old.eventId);
+      } else {
+        f.journal.append(projection);
+      }
+      expect(f.report().completed).toBe(0);
+      // Move the compaction anchor past the receipt, leaving only this status.
+      publishSession(f.journal, f.conversationId, f.key.sessionId, { sessionKey: f.key, hostKind: kind });
+      f.journal.compact(1);
+      expect(f.report().completed).toBe(0);
+      f.journal.maintainProducerReceipts();
+      expect(f.journal.producerCursor(kind, `engine-host:${f.hostKey}:`)).toBe(0);
+      expect(f.report().completed).toBe(0);
+      f.ledger.append(f.key.sessionId, { ...idle, seq: 2 });
+      expect(f.report().completed).toBe(0);
+      f.ledger.append(f.key.sessionId, limits);
+      expect(f.report().completed).toBe(1);
+    } finally { f.close(); }
+  });
+}
 
 test.each(["off", "sqlite"] as const)("the %s gate recovers legacy writer evidence only from a complete scope", async mode => {
   const f = handoffFixture(mode);

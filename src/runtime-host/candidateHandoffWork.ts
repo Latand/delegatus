@@ -6,7 +6,7 @@ import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias
 import { registryConversationsForEntryKey, registryKeysMatchingBounded, registryRowsMatching, SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
-import { runtimeHostKindForEngine, type RuntimeEngine, type RuntimeWriterStatus } from "@/lib/runtime/contracts";
+import type { RuntimeEngine, RuntimeWriterStatus } from "@/lib/runtime/contracts";
 import { codexRequestDigest } from "@/lib/runtime/codexRequestReceipt";
 import type { RuntimeEvent as HostEvent } from "@/lib/runtime/engineHost";
 import { engineItemVoiceResponse } from "@/lib/runtime/engineHostEvents";
@@ -15,7 +15,7 @@ import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import type { HandoffRow } from "@/lib/runtime/handoffQueue";
 import { interruptionObligationDirectory, visitUnresolvedRecipientInterruptions } from "@/lib/runtime/interruptionObligations";
 import { OPEN_RETIREMENT_DELIVERIES, OPEN_SPAWN_RECEIPTS } from "@/lib/runtime/retirementOperation";
-import { recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
+import { nativeReceiptKinds, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
 import { journalHasPendingWork } from "./journalPendingWork";
 import { fencedWork, type CandidateSettlementRow, type FencedWork } from "./candidateLiveHandoff";
 
@@ -92,13 +92,13 @@ function nativeReceiptOwners(db: Database, ids: string[]) {
   const receiptSessions = new Map<string, Map<string, NativeSession>>();
   const ownedReceipts = db.query<{ id: string; producer_key: string }, [string, string, string, string]>(`
     SELECT json_extract(event_json, '$.scope.id') AS id, producer_key FROM producer_receipts
-    WHERE producer_kind=? AND producer_key>=? AND producer_key<?
+    WHERE producer_kind IN (SELECT value FROM json_each(?)) AND producer_key>=? AND producer_key<?
       AND json_extract(event_json, '$.scope.type')='session'
       AND json_extract(event_json, '$.scope.id') IN (SELECT value FROM json_each(?))
   `);
   for (const engine of ["codex", "claude", "copilot", "antigravity"] as const) {
     const prefix = `engine-host:${engine}:`;
-    for (const receipt of ownedReceipts.iterate(runtimeHostKindForEngine(engine), prefix, `${prefix}\uffff`, idsJson)) {
+    for (const receipt of ownedReceipts.iterate(JSON.stringify(nativeReceiptKinds(engine)), prefix, `${prefix}\uffff`, idsJson)) {
       const match = /^(.+?):\d+(?::tail:\d+)?$/.exec(receipt.producer_key.slice(prefix.length));
       if (!match) throw new Error("a native handoff receipt has no verifiable session key");
       const owned = receiptSessions.get(receipt.id) ?? new Map<string, NativeSession>();
@@ -143,9 +143,24 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           AND COALESCE(json_extract(state_json,'$.state'), '') NOT IN ('resolved','expired-confirmed','cancelled')
       `).all(JSON.stringify(ids)).map(row => row.id));
       const receipts = db.query<{ producer_key: string }, [string, string, string]>(`
-        SELECT producer_key FROM producer_receipts WHERE producer_kind=? AND producer_key>=? AND producer_key<?
+        SELECT producer_key FROM producer_receipts WHERE producer_kind IN (SELECT value FROM json_each(?)) AND producer_key>=? AND producer_key<?
       `);
       const receiptSessions = nativeReceiptOwners(db, ids);
+      // The incumbent journal can predate the compacted ACP cursor table.
+      const checkpointed = db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='handoff_native_cursors'").get() !== null;
+      const generationCursor = checkpointed ? db.query<{ cursor: number | null }, [string, string]>(
+        "SELECT MAX(cursor) AS cursor FROM handoff_native_cursors WHERE engine=? AND session_id=?",
+      ) : null;
+      if (checkpointed) {
+        for (const row of db.query<NativeSession & { id: string }, [string]>(`
+          SELECT conversation_id AS id, engine, session_id AS sessionId FROM handoff_native_cursors
+          WHERE conversation_id IN (SELECT value FROM json_each(?))
+        `).iterate(JSON.stringify(ids))) {
+          const owned = receiptSessions.get(row.id) ?? new Map<string, NativeSession>();
+          owned.set(`${row.engine}:${row.sessionId}`, row);
+          receiptSessions.set(row.id, owned);
+        }
+      }
       for (const [key, candidate] of candidates) {
         const sessions = new Map<string, JournalSessionWork>();
         const addSession = (engine: RuntimeEngine, sessionId: string) => {
@@ -153,8 +168,8 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           let work = sessions.get(hostKey);
           if (!work) {
             const prefix = `engine-host:${hostKey}:`;
-            let cursor = 0;
-            for (const receipt of receipts.iterate(runtimeHostKindForEngine(engine), prefix, `${prefix}\uffff`)) {
+            let cursor = generationCursor?.get(engine, sessionId)?.cursor ?? 0;
+            for (const receipt of receipts.iterate(JSON.stringify(nativeReceiptKinds(engine)), prefix, `${prefix}\uffff`)) {
               const sequence = /^(\d+)(?::tail:\d+)?$/.exec(receipt.producer_key.slice(prefix.length));
               if (sequence) cursor = Math.max(cursor, Number(sequence[1]));
             }
@@ -182,7 +197,7 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
             const session = addSession(generation.engine, generation.sessionId);
             session.cursor = Math.max(session.cursor, generation.cursor);
             for (const turn of generation.turns) {
-              if (!turn.id || turn.needsProjection) return false;
+              if (!turn.id || turn.needsProjection || turn.cursor === null) return false;
               const cursor = turn.projectedEnd === undefined ? turn.cursor : turn.projectedEnd - 1;
               session.writerTurns.set(turn.id, Math.max(cursor, session.writerTurns.get(turn.id) ?? 0));
             }

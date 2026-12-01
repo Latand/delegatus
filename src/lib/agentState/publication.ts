@@ -17,6 +17,9 @@ export async function publishAgentProjection(registry: AgentRegistry, client: Ru
   const host = projection.facts.process.value.status === "dead" ? "dead" : projection.facts.owner.value === "held" ? "hosted" : "unhosted";
   const turn = projection.facts.turn.value.state === "open" ? "running" : "idle";
   const activeTurnId = projection.facts.turn.value.localRef;
+  const evidence = projection.facts.turn.evidence;
+  const observed = evidence.source === "host-memory" && /^seq:(\d+)$/.exec(evidence.ref);
+  const nativeCursor = observed ? Number(observed[1]) : undefined;
   let invalidateFiles = projection.pendingFilesRevision !== false;
   if (!invalidateFiles && (session.host !== host || session.turn !== turn || session.activeTurnId !== activeTurnId
     || (session.writerClaim ?? null) !== writerClaim)) {
@@ -29,6 +32,6 @@ export async function publishAgentProjection(registry: AgentRegistry, client: Ru
     expectedSessionRevision: session.revision,
     producer: { kind: "viewer", eventKey: `agent-state:${projection.subject}:${projection.revision}` },
     payload: { conversationId: projection.conversationId, sessionKey: entry.key, host, turn, activeTurnId,
-      writerClaim, reconciliationRevision: projection.revision } }, invalidateFiles);
+      writerClaim, ...(Number.isSafeInteger(nativeCursor) && { nativeCursor }), reconciliationRevision: projection.revision } }, invalidateFiles);
   return current();
 }
