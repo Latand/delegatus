@@ -82,14 +82,13 @@ const HEADING_KEY: Record<OnboardingStepId, Parameters<TFunction>[0]> = {
 };
 
 /* The Check step writes its own lead: it names the model the run will use.
-   So does the Roles step, whose first paragraph says what the accounts gave,
-   and the Orchestrator step, whose second sentence stands only where Create
-   is offered. */
+   So does the Roles step, whose first paragraph says what the accounts gave.
+   The orchestrator's lead is the one sentence its draft opens with. */
 const LEAD_KEY: Record<OnboardingStepId, Parameters<TFunction>[0] | null> = {
   engines: "onboarding.engines.lead",
   project: "onboarding.project.lead",
   telegram: "onboarding.telegram.lead",
-  orchestrator: null,
+  orchestrator: "orchPanel.intro",
   agents: null,
   memory: "onboarding.memory.lead",
   phone: "onboarding.phone.lead",
@@ -481,9 +480,9 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
       {LEAD_KEY[current] ? <p className="mt-2 text-body leading-[1.45] text-secondary">{t(LEAD_KEY[current]!)}</p> : null}
     </>
   );
-  /* Under the heading a step's body keeps 16 px; the Roles and Orchestrator steps open with their own lead, which
-     stands 8 px under the heading as every other step's lead does. */
-  const below = !heading ? "" : view === "guide" && (current === "agents" || current === "orchestrator") ? "mt-2" : "mt-4";
+  /* Under the heading a step's body keeps 16 px; the Roles step opens with its own lead, which stands 8 px under the
+     heading as every other step's lead does. */
+  const below = !heading ? "" : view === "guide" && current === "agents" ? "mt-2" : "mt-4";
   const content = cover ? (
     <WelcomeStep claude={claude} codex={codex} antigravity={antigravity} cli={cli} installs={installs} cliAnswered={cliAnswered} canInstall={install.offer.mode === "button"} now={now} platform={hostPlatform} onContinue={() => leaveWelcome(true)} onAccounts={() => leaveWelcome(false)} />
   ) : view === "mapping" ? (

@@ -305,9 +305,8 @@ Headings and what each states:
    the signed-in accounts (one row per role, **More** for the rest, saved by
    **Continue**, **Undo** in **Roles: engine and model**); the
    project choice (**Already on this computer**, **Open another folder**);
-   the orchestrator draft (what it does in a few sentences, the engine,
-   model, effort and account it will run on, the **Legatus answers forms**
-   switch, **Read its instructions first**, then **Create the orchestrator**). After
+   the orchestrator draft (engine, model, effort and account it will run on,
+   **Read its instructions first**, then **Create the orchestrator**). After
    it, the three-stop **Interface walk** (the orchestrator, the board, **Needs
    you**). Under **Later, any time** sit **Memory**, **Phone**, **Voice**,
    **Check** and **Relay service**. Reopen it from the sidebar's ⋯ menu →

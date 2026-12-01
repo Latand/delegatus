@@ -1502,12 +1502,10 @@ step to the list and touches none of the files that pull request rewrites.
     and under More alike. In the drivers the state `roles-open` now presses
     More and reads every row of the catalogue once, and the phone case opens
     a row of the list and two under More.
-  - *The orchestrator step, reworked the same day.* The picture and its
-    three lines are gone. The step opens with what the orchestrator does in
-    plain sentences and, where Create is offered, what pressing it leads
-    to. Under the facts the Legatus switch (docs/design/legatus/build-plan.md,
-    slice 9) carries one paragraph: what Legatus is, how it works and why.
-    The switch stays one per install and off by default.
+  - *The orchestrator step is left as it was.* Its picture, its three
+    lines and the Legatus switch under the facts keep their content: a
+    separate design lane reworks how the orchestrator and Legatus are
+    explained.
   - *Left out.* Section 5's sentence that Antigravity can take any role,
     shown when all three are signed in: the open rows already offer it. A
     way to sign in from a row that needs an engine: Back leads to Accounts.
