@@ -3,6 +3,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { tokensMatch } from "@/lib/authToken";
 import { agentCapabilityClaim, internalServiceClaim } from "@/lib/agent/callerClaims";
 import { composerUploadOwner } from "@/lib/composerUploads";
+import { MAX_ATTACHMENT_JSON_BYTES } from "@/lib/filePolicy";
+import { readBoundedJson as readByteBoundedJson, ViewValidationError } from "@/lib/view/validation";
 import { teamActor } from "./actor";
 import { MEMBER_REQUIRED_CODE } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
@@ -148,6 +150,13 @@ async function pidProjectIndex(): Promise<(value: string | number) => (string | 
    project the file is attached for. */
 const UPLOAD_ROUTES = new Set(["/api/composer-upload", "/api/task-attachments"]);
 
+/* These handlers accept inline attachment bytes. The workspace gate still
+   resolves every target in their body before handing it to the route. */
+const ATTACHMENT_JSON_ROUTES = new Set([
+  "/api/conversation-host", "/api/tmux", "/api/runtime/send", "/api/runtime/steer",
+  "/api/runtime/inject", "/api/runtime/queue", "/api/orchestrator/ghost", "/api/spawn",
+]);
+
 /** Every supplied resource is checked, including copied parents and nested targets. */
 async function targetProjects(route: string, request: Request, ctx?: Context): Promise<(string | null)[]> {
   const url = new URL(request.url);
@@ -231,9 +240,16 @@ async function targetProjects(route: string, request: Request, ctx?: Context): P
     if (!(request.headers.get("content-type") ?? "").includes("application/json")) return [null];
     let body: unknown;
     try {
-      const { readBoundedJson } = await import("@/lib/attention/validation");
-      body = await readBoundedJson(request.clone());
-    } catch { return [null]; }
+      if (request.method === "POST" && ATTACHMENT_JSON_ROUTES.has(route)) {
+        body = await readByteBoundedJson(request.clone(), MAX_ATTACHMENT_JSON_BYTES);
+      } else {
+        const { readBoundedJson } = await import("@/lib/attention/validation");
+        body = await readBoundedJson(request.clone());
+      }
+    } catch (error) {
+      if (error instanceof ViewValidationError && error.status === 413) throw error;
+      return [null];
+    }
     if (body && typeof body === "object" && !Array.isArray(body)) input = body as Record<string, unknown>;
     await check("body", body);
   }
@@ -341,7 +357,12 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
         if (projects.some(project => !permitted(project)) || (!projects.length && !collection)) return workspaceDenied();
         scope = requestWorkspaceScope(request);
         if (!scope || projects.some(project => !permitted(project))) return workspaceDenied();
-      } catch { return unavailable(); }
+      } catch (error) {
+        if (error instanceof ViewValidationError && error.status === 413) {
+          return NextResponse.json({ error: "attachment request is too large", code: error.code, delivery: "refused" }, { status: 413 });
+        }
+        return unavailable();
+      }
       try {
         const before = read ? scopeSignature(scope) : null;
         const response = await invoke(request, ...args);

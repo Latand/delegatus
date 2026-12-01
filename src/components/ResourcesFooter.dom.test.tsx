@@ -7,10 +7,11 @@ import type { ResourceSession, ResourcesViewer } from "@/lib/types";
 
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
 import type { BackgroundWork } from "@/lib/maintenance/types";
-import { fmtBytes } from "./resources/fmtBytes";
+import type { DiskPressure, DiskVolume } from "@/lib/state/diskPressure";
 import type { MemoryPressure } from "@/lib/state/memoryPressure";
 
 import { CleanupPanel, DiskPressureNotice, MemoryPressureLines, ResourcesFooter, ServicePriorityLines, stickySnap } from "./ResourcesFooter";
+import { fmtBytes } from "./resources/fmtBytes";
 
 const dom = new Window();
 Object.assign(globalThis, {
@@ -424,7 +425,7 @@ test("the System panel names the low volume, the largest consumers first, and th
 });
 
 /* The sidebar draws the same warning on the system block's grid (docs/design/sidebar-redesign.md):
-   a line per low volume, one line of what takes the space, and a short line while new checkouts wait.
+   disk lines, one line of what takes the space, and a short line while new checkouts wait.
    Behind "Windows + priority" only the lines fit, and their tooltips say the rest. */
 for (const density of ["line", "detail"] as const) {
   test(`the ${density} System block draws low disk space as grid lines, coloured by level`, () => {
@@ -485,6 +486,84 @@ for (const density of ["line", "detail"] as const) {
     expect(element.querySelector("[data-disk-pressure]")).toBeNull();
   });
 }
+
+test("compact System groups low disk rows and accessible readings by filesystem", () => {
+  const GiB = 1024 ** 3;
+  const element = document.createElement("div");
+  const root = createRoot(element);
+  const pressure: DiskPressure = {
+    at: "2026-12-01T10:05:00.000Z", episode: "2026-12-01T10:00:00.000Z",
+    warningBytes: 10 * GiB, criticalBytes: 2 * GiB, volumes: [], consumers: [],
+  };
+  const state: DiskVolume = { roles: ["state", "worktrees"], totalBytes: 100 * GiB, freeBytes: 8 * GiB, level: "warning" };
+  const temp: DiskVolume = { ...state, roles: ["worktrees", "temp"], level: "critical" };
+  const render = (volumes: DiskVolume[], density: "line" | "detail" = "line") => {
+    flushSync(() => root.render(<DiskPressureNotice pressure={{ ...pressure, volumes }} density={density} />));
+    const notice = element.querySelector("[data-disk-pressure]")!;
+    return { notice, lines: [...notice.querySelectorAll<HTMLElement>("[data-disk-level]")] };
+  };
+
+  try {
+    for (const lang of ["en", "uk"] as const) {
+      setLocale(lang);
+      const en = lang === "en";
+      const heading = en ? "Disk space low" : "Мало місця на диску";
+      const measuring = en ? "Measuring Delegatus disk use…" : "Вимірюємо зайняте місце Delegatus…";
+      const groupedRoles = en ? "State / Worktrees / Temp" : "Стан / Робочі копії / Тимчасові файли";
+      const amount = (value: string) => en ? `${value} GiB free` : `${value} GiB вільно`;
+      const sameDevice = [{ ...state, volume: "101" }, { ...temp, volume: "101", freeBytes: 1.5 * GiB }];
+      const smallDrift = [{ ...state, volume: "101" }, { ...temp, volume: "102", freeBytes: 8 * GiB + 1024 ** 2 }];
+      const capacityDrift = [
+        { ...state, volume: "101", totalBytes: 1024 * GiB, freeBytes: 10 * GiB },
+        { ...temp, volume: "102", totalBytes: 1024 * GiB },
+      ];
+      for (const [volumes, value] of [[sameDevice, "1.5"], [smallDrift, "8.0"], [capacityDrift, "8.0"], [[state, temp], "8.0"]] as const) {
+        const { notice, lines } = render([...volumes]);
+        const reading = `${groupedRoles}: ${amount(value)}`;
+        expect(lines.map((line) => line.title)).toEqual([`${heading} · ${reading}`]);
+        expect(notice.getAttribute("aria-label")).toBe(`${heading} · ${reading} · ${measuring}`);
+        expect(lines[0]!.dataset.diskLevel).toBe("critical");
+        expect(lines[0]!.querySelector("[data-meter-value] .text-danger")?.textContent).toBe(amount(value));
+      }
+
+      const alias = { ...state, volume: "102", roles: ["repository"] };
+      const repository = en ? "Repository" : "Репозиторій";
+      const bridged = render([alias, sameDevice[1]!, sameDevice[0]!]);
+      expect(bridged.lines.map(line => line.title)).toEqual([
+        `${heading} · ${repository} / ${en ? "Worktrees / Temp / State" : "Робочі копії / Тимчасові файли / Стан"}: ${amount("1.5")}`,
+      ]);
+
+      const liveShape = render(["state", "worktrees", "temp", "repository"].map((role, index) => ({
+        volume: ["2049", "67", "84", "89"][index]!,
+        roles: [role],
+        totalBytes: 1_478_491_570_176,
+        freeBytes: index === 0 ? 91_631_087_616 : 91_657_936_896,
+        level: "warning",
+      })));
+      const liveReading = `${groupedRoles} / ${repository}: ${amount("85")}`;
+      expect(liveShape.lines.map(line => line.title)).toEqual([`${heading} · ${liveReading}`]);
+      expect(liveShape.notice.getAttribute("aria-label")).toBe(`${heading} · ${liveReading} · ${measuring}`);
+      expect(liveShape.lines[0]!.querySelector("[data-meter-value] .text-warning")?.textContent).toBe(amount("85"));
+
+      // Matching rounded labels can still describe distinct filesystems.
+      const distinct = [{ ...state, volume: "101" }, { ...temp, volume: "102", totalBytes: 120 * GiB }];
+      const stateRoles = en ? "State / Worktrees" : "Стан / Робочі копії";
+      const tempRoles = en ? "Worktrees / Temp" : "Робочі копії / Тимчасові файли";
+      const { notice, lines } = render(distinct);
+      const readings = [`${stateRoles}: ${amount("8.0")}`, `${tempRoles}: ${amount("8.0")}`];
+      expect(lines.map((line) => line.title)).toEqual(readings.map((reading) => `${heading} · ${reading}`));
+      expect(lines.map((line) => line.dataset.diskLevel)).toEqual(["warning", "critical"]);
+      expect(notice.getAttribute("aria-label")).toBe([heading, ...readings, measuring].join(" · "));
+      expect(render([{ ...state, volume: "101" }, { ...temp, volume: "102", freeBytes: 6 * GiB }]).lines).toHaveLength(2);
+
+      // Windows + priority keeps its volume rows even when they have the same device.
+      expect(render(sameDevice, "detail").lines).toHaveLength(2);
+    }
+  } finally {
+    flushSync(() => root.unmount());
+    setLocale("en");
+  }
+});
 
 /* The desktop sidebar's drawings (docs/design/sidebar-redesign.md): the amber dot of an aged reading says why,
    on the one-line block and behind "Windows + priority", as the phone's full block does. */
