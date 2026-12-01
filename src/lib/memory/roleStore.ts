@@ -14,7 +14,7 @@ import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { effectiveCurationSetting, readSeatTickSettings, seatTickSettingsPath } from "@/lib/monitor/seatTickSettings";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 
-import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, operatorAccepted, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
+import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
@@ -183,7 +183,7 @@ export function joinMovedScopes(now = new Date().toISOString(), scopeKeys: () =>
     return [scope, retentionPolicy(scopeProject(into) ?? "*", [into]).forScope(into)] as const;
   }));
   held.boundedPatch(4096, (tx) => {
-    const rulesOf = (ids: readonly string[]) => ids.flatMap((id) => { const row = tx.get(`r:${id}`); return row?.kind === "rule" ? [row] : []; });
+    const rulesOf = (ids: readonly string[]) => ids.flatMap((id) => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
     for (const from of moved) {
       const moving = tx.get(`s:${from}`);
       if (moving?.kind !== "scope") continue;
@@ -315,6 +315,11 @@ export interface LeftLesson {
 
 type RuleTransaction = { get(key: string): RoleMemoryRow | null; put(row: RoleMemoryRow): void };
 
+function readRuleForWrite(tx: Pick<RuleTransaction, "get">, id: string) {
+  const row = tx.get(`r:${id}`);
+  return row?.kind === "rule" ? withDecisionAncestry(row, source => tx.get(`r:${source}`)) : null;
+}
+
 export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text: Pick<RoleMemoryRule, "rule" | "why" | "hints">, revisedBy: RuleRevision): { updated: RoleMemoryRule; version: string } {
   const version = newRuleId(tx);
   const prior: RoleMemoryRule = { ...current, id: version, state: "archived", reason: "rewritten", versionOf: current.id, changedAt: revisedBy.at };
@@ -396,7 +401,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
     }
     const left: LeftLesson[] = [];
     if (input.rewrite) {
-      const target = tx.get(`r:${input.rewrite.id}`);
+      const target = readRuleForWrite(tx, input.rewrite.id);
       const scope = target?.kind === "rule" ? canonicalScope(target.scope) : "";
       const held = tx.get(`s:${scope}`);
       if (target?.kind !== "rule" || target.versionOf || target.state !== "active" || held?.kind !== "scope"
@@ -413,10 +418,13 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
         const closest = closestReadableRuleIds(input.rewrite.id, candidates);
         throw new RoleMemoryRefusal("RULE_NOT_READABLE", `rewrite must name an active readable rule of this stage${closest.length ? `; closest readable rule${closest.length > 1 ? "s" : ""}: ${closest.join(", ")}. Retry with an exact id` : ""}`);
       }
+      if ((operatorAccepted(target) || target.keptByOperatorAt) && input.source.origin !== "operator") {
+        throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", "only the operator can amend this guidance");
+      }
       if (sameRule(target.rule, input.rewrite.rule)) throw new RoleMemoryRefusal("LESSON_INVALID", "rewrite must change the rule text");
-      const { updated, version } = versionedRule(tx, target, { rule: input.rewrite.rule, why: input.rewrite.why, hints: rulePrivacyHints(`${input.rewrite.rule}\n${input.rewrite.why}`) }, { by: "agent", at: now, source: { ...input.source, project } });
+      const { updated, version } = versionedRule(tx, target, { rule: input.rewrite.rule, why: input.rewrite.why, hints: rulePrivacyHints(`${input.rewrite.rule}\n${input.rewrite.why}`) }, { by: input.source.origin === "operator" ? "operator" : "agent", at: now, source: { ...input.source, project } });
       const order = !target.curatedAt && !target.keptByOperatorAt ? [...held.active.filter(id => id !== target.id), target.id] : held.active;
-      const active = order.flatMap(id => { const row = tx.get(`r:${id}`); return row?.kind === "rule" ? [row] : []; });
+      const active = order.flatMap(id => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
       const retained = retainWithPolicy(active, now, new Set([target.id]), ROLE_MEMORY_BOUND, policyFor(scope));
       for (const changed of retained.changed) tx.put(changed);
       const revision = held.revision + 1;
@@ -428,7 +436,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       const scope = lessonScope(lesson);
       const held = tx.get(`s:${scope}`);
       const current: RoleMemoryScopeRow = held?.kind === "scope" ? held : { kind: "scope", scope, revision: 0, active: [], history: [] };
-      const active = current.active.flatMap((id) => { const row = tx.get(`r:${id}`); return row?.kind === "rule" ? [row] : []; });
+      const active = current.active.flatMap((id) => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
       const hints = rulePrivacyHints(`${lesson.rule}\n${lesson.why}`);
       const incoming: RoleMemoryRule = {
         kind: "rule", id: newRuleId(tx), scope, rule: lesson.rule, why: lesson.why,
@@ -490,7 +498,7 @@ export function restoreRule(ruleId: string, now = new Date().toISOString()): Rol
     delete restored.mergedAt;
     delete restored.against;
     delete restored.where;
-    const next = [...current.active.flatMap((id) => { const row = tx.get(`r:${id}`); return row?.kind === "rule" ? [row] : []; }), restored];
+    const next = [...current.active.flatMap((id) => { const row = readRuleForWrite(tx, id); return row ? [row] : []; }), restored];
     tx.put(restored);
     const retained = retainWithPolicy(next, now, new Set([ruleId]), ROLE_MEMORY_BOUND, policy);
     for (const changed of retained.changed) tx.put(changed);
@@ -517,7 +525,7 @@ export function revertRule(versionId: string, now = new Date().toISOString()): R
     const held = tx.get(`s:${scope}`);
     if (held?.kind !== "scope") throw new RoleMemoryRefusal("RULE_NOT_FOUND", "the rule's scope is missing");
     const { updated, version: replaced } = versionedRule(tx, current, version, { by: "operator", at: now, revertedTo: versionId });
-    const active = held.active.flatMap(id => { const row = tx.get(`r:${id}`); return row?.kind === "rule" ? [row] : []; });
+    const active = held.active.flatMap(id => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
     const retained = retainWithPolicy(active, now, new Set([current.id]), ROLE_MEMORY_BOUND, policy);
     for (const changed of retained.changed) tx.put(changed);
     const revision = held.revision + 1;
@@ -639,7 +647,7 @@ function view(row: RoleMemoryRule, now: number, byId: ReadonlyMap<string, RoleMe
   });
   return {
     id: row.id, rule: row.rule, why: row.why, state: row.state, hints: row.hints, tasks,
-    ...(operatorAccepted(row) ? { operatorAccepted: true } : {}),
+    ...(operatorAccepted(withDecisionAncestry(row, id => byId.get(id))) ? { operatorAccepted: true } : {}),
     ...(row.operatorCorrection ? { operatorCorrection: true as const } : {}),
     ...(row.reason ? { reason: row.reason } : {}), ...(row.mergedInto ? { mergedInto: row.mergedInto } : {}),
     roleId: row.source.roleId, fixRound: row.source.fixRound, stageId: row.source.origin === "seat" ? "seat" : row.source.origin === "operator" ? "operator" : row.source.origin === "import" ? "import" : row.source.origin === "conversation" ? "conversation" : row.source.origin === "decision" ? "decision" : row.source.stageId,

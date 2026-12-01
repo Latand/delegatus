@@ -19,8 +19,9 @@ import { legatusDecisionRule } from "../legatusCitation";
 import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "../deliveryLedger";
 import { learnedRulesForLaunchProfile, roleMemoryProfileForIdentity } from "../roleLaunch";
 import { alwaysOn } from "../roleSelect";
-import { leaveLessonForSeat } from "../roleStage";
-import { deleteRule, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
+import { chooseSource } from "../fixtures/source";
+import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
+import { deleteRule, leaveLessons, recordLessonRequest, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
 import { CURATION_INTERVAL_MS, type RoleMemoryRule } from "../roleTypes";
 import { applyCuration, type CurationApply } from "./apply";
 import { LEGATUS_SCOPE, decisionRuleSource, selectDecisionEvidence } from "./decisionEvidence";
@@ -152,52 +153,38 @@ test("curation ranks operator answers, attributes literal quotes, runs privacy h
   expect(later.decisionEvidence).toEqual([]);
 });
 
-test("Legatus rewrites keep version authorship and the curator cannot relocate the accepted decision", () => {
+test("only the operator can amend adopted guidance through the lesson writer", () => {
   lesson();
+  chooseSource("active");
   const round = form(30);
   answer(round, 0, words, 1);
   const pass = claimPass({ project: serviceProject, now: START + 2, repoDir: null })!;
   const ref = pass.decisionEvidence![0]!;
-  applyCuration(pass, { scopes: order(LEGATUS_SCOPE, `decision:${ref.id}`), adoptDecision: [
-    { evidence: ref.id, quote: words, to: LEGATUS_SCOPE, rule, why, note: why },
+  const scope = projectScope(formProject);
+  applyCuration(pass, { scopes: order(scope, `decision:${ref.id}`), adoptDecision: [
+    { evidence: ref.id, quote: words, to: scope, rule, why, note: why },
   ] }, at(3));
+  const revision = roleMemoryCollection()!.revision();
+  const amendment = { rewrite: { id: ref.id, rule: "Check the current review surface before applying the saved preference.", why } };
+  expect(() => leaveLessonForSeat({ project: formProject, conversationId: conversation },
+    amendment, at(4))).toThrow("only the operator can amend");
+  expect(activeRule(ref.id)).toMatchObject({ state: "active", rule, changedAt: at(3) });
   expect(alwaysOn([activeRule(ref.id)])).toContain(ref.id);
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
 
-  const replacement = "Check the dedicated review surface before following the existing rule.";
-  leaveLessonForSeat({ project: serviceProject, roleId: "legatus", conversationId: conversation }, {
-    rewrite: { id: ref.id, rule: replacement, why: "The earlier choice was overturned by the seat." },
-  }, at(4));
-  const secondReplacement = "Review the current choice before relying on a remembered preference.";
-  leaveLessonForSeat({ project: serviceProject, roleId: "legatus", conversationId: conversation }, {
-    rewrite: { id: ref.id, rule: secondReplacement, why: "A later answer changed the remembered condition." },
-  }, at(5));
+  const stage = { project: formProject, roleId: "builder", fixRound: false, pipelineId: "sample", stageId: "build", attempt: 1, conversationId: "fixture-stage" };
+  recordLessonRequest({ ...stage, at: at(4) });
+  const beforeStage = roleMemoryCollection()!.revision();
+  expect(() => leaveLessons({ source: stage, request: stage, ...amendment, lessons: [], none: null, now: at(4) })).toThrow("only the operator can amend");
+  expect(roleMemoryCollection()!.revision()).toBe(beforeStage);
 
+  leaveLessonForOperator({ project: formProject, conversationId: "fixture-operator" }, amendment, at(5));
   const current = activeRule(ref.id);
-  expect(current.source).toMatchObject({ origin: "decision", author: "typed" });
-  expect(current.revisedBy).toMatchObject({ by: "agent", source: { origin: "seat", roleId: "legatus" } });
-  expect(alwaysOn([current])).not.toContain(ref.id);
-  const view = projectView(serviceProject).scopes.find(scope => scope.scope === LEGATUS_SCOPE)!.active.find(item => item.id === ref.id)!;
+  expect(current).toMatchObject({ rule: amendment.rewrite.rule, source: { author: "typed" }, wordingRevision: { by: "operator" } });
+  const view = projectView(formProject).scopes.find(item => item.scope === scope)!.active.find(item => item.id === ref.id)!;
+  expect(view.versions).toEqual([expect.objectContaining({ decisionAuthor: "typed", rule })]);
+  expect(view.revisedBy?.by).toBe("operator");
   expect(view).not.toHaveProperty("decisionAuthor");
-  expect(view.revisedBy).toMatchObject({ by: "agent", roleId: "legatus" });
-  expect(view.versions).toEqual([
-    expect.objectContaining({ decisionAuthor: "typed", rule }),
-    expect.objectContaining({ rule: replacement, revisedBy: expect.objectContaining({ by: "agent" }) }),
-  ]);
-  expect(view.versions?.[1]).not.toHaveProperty("decisionAuthor");
-  const destination = projectScope(formProject);
-  const sourceScope = roleMemoryCollection()?.get(`s:${LEGATUS_SCOPE}`);
-  expect(pass.scopes).toContain(destination);
-  expect(pass.scopes).toContain(LEGATUS_SCOPE);
-  const moveInput = { scopes: [
-    { scope: LEGATUS_SCOPE, revision: sourceScope?.kind === "scope" ? sourceScope.revision : 0,
-      order: sourceScope?.kind === "scope" ? sourceScope.active.filter(id => id !== ref.id) : [] },
-    order(destination, ref.id)[0]!,
-  ],
-    move: [{ id: ref.id, to: destination, note: "Keep the decision at its source project." }] };
-  expect(() => applyCuration(pass, moveInput, at(6))).toThrow("keep the operator decision active");
-  expect(activeRule(ref.id).scope).toBe(LEGATUS_SCOPE);
-  expect(activeRule(ref.id).revisedBy).toMatchObject({ by: "agent" });
-  expect(alwaysOn([activeRule(ref.id)])).not.toContain(ref.id);
 });
 
 test("a failed first curator pass retries from the original decision scan boundary", () => {
@@ -225,6 +212,7 @@ test("a curator cannot split, rewrite or archive an adopted form decision", () =
   const edits: CurationApply[] = [
     { scopes: order(LEGATUS_SCOPE, `split:${ref.id}:1`), split: [{ id: ref.id, note: why, parts: [{ to: LEGATUS_SCOPE, rule }, { to: LEGATUS_SCOPE, rule: replacement }] }] },
     { scopes: order(LEGATUS_SCOPE), rewrite: [{ id: ref.id, rule: replacement, note: why }] },
+    { scopes: [...order(LEGATUS_SCOPE), ...order(projectScope(formProject), ref.id)], move: [{ id: ref.id, to: projectScope(formProject), note: why }] },
     ...(["task-specific", "budget", "stale"] as const).map(reason => ({
       scopes: order(LEGATUS_SCOPE), archive: [{ id: ref.id, reason, note: why }],
     })),
@@ -238,7 +226,7 @@ test("a curator cannot split, rewrite or archive an adopted form decision", () =
   expect(activeRule(ref.id)).toMatchObject({ rule, state: "active", source: { author: "typed", reviewId: round.id } });
 });
 
-test("adoption and merge in one apply save final wording, provenance and the merged source", () => {
+test.each([false, true])("merge retains both authors with a previously adopted target: %s", previous => {
   startSeat();
   const first = form(311), second = form(312);
   answer(first, 0, words, 1);
@@ -252,10 +240,12 @@ test("adoption and merge in one apply save final wording, provenance and the mer
   ] }, at(4));
   const adopted = "Read the most recent operator answer before acting on a form.";
   const merged = "Keep the existing review surface and check the latest answer before acting.";
+  const adoption = { evidence: newer!.id, quote: "most recent answer", to: LEGATUS_SCOPE, rule: adopted, why, note: why };
+  if (previous) applyCuration(pass, { scopes: order(LEGATUS_SCOPE, `decision:${newer!.id}`), adoptDecision: [adoption] }, at(5));
   const [{ revision }] = order(LEGATUS_SCOPE);
   applyCuration(pass, {
-    scopes: [{ scope: LEGATUS_SCOPE, revision, order: [`decision:${newer!.id}`] }],
-    adoptDecision: [{ evidence: newer!.id, quote: "most recent answer", to: LEGATUS_SCOPE, rule: adopted, why, note: why }],
+    scopes: [{ scope: LEGATUS_SCOPE, revision, order: [previous ? newer!.id : `decision:${newer!.id}`] }],
+    adoptDecision: previous ? [] : [adoption],
     merge: [{ into: newer!.id, from: [older!.id], rule: merged, note: why }],
   }, at(5));
   const target = activeRule(newer!.id);
@@ -263,6 +253,10 @@ test("adoption and merge in one apply save final wording, provenance and the mer
   expect(activeRule(older!.id)).toMatchObject({ state: "merged", mergedInto: newer!.id });
   expect(activeRule(target.versions![0]!)).toMatchObject({ rule: adopted, source: { author: "typed" }, versionOf: target.id });
   expect(alwaysOn([target])).not.toContain(target.id);
+  const view = projectView(serviceProject).scopes.find(item => item.scope === LEGATUS_SCOPE)!.active.find(item => item.id === target.id)!;
+  expect(view.versions).toEqual([expect.objectContaining({ rule: adopted, decisionAuthor: "typed" })]);
+  expect(view.revisedBy?.by).toBe("curator");
+  expect(view).not.toHaveProperty("decisionAuthor");
 });
 
 test("a successful 50-item curator batch leaves overflow eligible and deduplicates adopted evidence", () => {

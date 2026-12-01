@@ -12,7 +12,7 @@ import { ROLE_IDS } from "@/lib/roles/types";
 import { roleIsClean } from "../eligibility";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { swarmRulesForRole } from "../swarmPack";
-import { archivedRule, includesLegacyDecision, lettersAndDigits, mergedDecisionProvenance, operatorAccepted, scopeChars } from "../roleConsolidate";
+import { archivedRule, legacyDecisionPairs, mergeSurvivor, withDecisionAncestry, lettersAndDigits, mergedDecisionProvenance, operatorAccepted, scopeChars } from "../roleConsolidate";
 import { taskIdentifier } from "../roleStage";
 import { assertGenericRule, problemInput } from "../roleProblems";
 import { canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, lessonKnownValuesFile, roleMemoryCollection, RoleMemoryRefusal, versionedRule, rulePrivacyHints } from "../roleStore";
@@ -152,7 +152,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       for (const id of row.active) {
         const rule = tx.get(`r:${id}`);
         if (rule?.kind !== "rule" || rule.versionOf || rule.state !== "active" || canonicalScope(rule.scope) !== item.scope) refuse("CURATE_INVALID", "scope has an invalid active row");
-        before.set(id, { ...rule, scope: item.scope });
+        before.set(id, { ...withDecisionAncestry(rule, source => tx.get(`r:${source}`)), scope: item.scope });
       }
     }
     const target = (scope: string) => {
@@ -167,6 +167,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     const created = new Map<string, RoleMemoryRule>();
     const placeholders: Record<string, string> = {};
     const requireCuratorEdit = (rule: RoleMemoryRule) => {
+      if (rule.keptByOperatorAt) refuse("CURATE_KEPT", "the operator returned this rule; keep it whole and active");
       if (operatorAccepted(rule)) refuse("CURATE_DECISION", "keep the operator decision active or merge it into broader guidance");
     };
     const dispose = (id: string, protectedOperation = false) => {
@@ -197,7 +198,8 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       if (work.has(id)) refuse("CURATE_PARTITION", "restore ids must be distinct archived rules");
       const row = tx.get(`r:${id}`);
       if (row?.kind !== "rule" || row.versionOf || row.state !== "archived" || row.reason === "deleted" || !scopes.has(canonicalScope(row.scope))) refuse("CURATE_RESTORE", "restore must name an archived non-version rule in a named scope, except operator removals");
-      before.set(id, row); work.set(id, { ...row, scope: canonicalScope(row.scope), state: "active", reason: undefined, mergedInto: undefined, mergedAt: undefined, against: undefined, where: undefined }); touched.add(id);
+      const restored = withDecisionAncestry(row, source => tx.get(`r:${source}`));
+      before.set(id, restored); work.set(id, { ...restored, scope: canonicalScope(row.scope), state: "active", reason: undefined, mergedInto: undefined, mergedAt: undefined, against: undefined, where: undefined }); touched.add(id);
     }
     for (const item of input.rewrite ?? []) {
       const rule = get(item.id); requireCuratorEdit(rule); note(item.note);
@@ -279,11 +281,13 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       if (moved.has(item.id) || mergedTargets.has(item.id) || (input.rewrite ?? []).some(edit => edit.id === item.id)) refuse("CURATE_PARTITION", "problem needs one source disposition");
       work.set(item.id, { ...archivedRule(rule, now, "problem", true), problem: problemInput(item), problemEpisode: `${pass.id}:${now}`, problemDeliveredAt: undefined, note: note(item.note), where: undefined, against: undefined });
     }
-    for (const id of fresh.decisionRecoveryCopies ?? []) {
-      const copy = work.get(id);
-      if (!copy || copy.state === "active") continue;
-      const survivor = copy.mergedInto ? work.get(copy.mergedInto) : undefined;
-      if (copy.state !== "merged" || !survivor || !includesLegacyDecision(survivor)) {
+    const lookup = (id: string) => work.get(id) ?? tx.get(`r:${id}`);
+    for (const pair of legacyDecisionPairs) {
+      if (!fresh.decisionRecoveryCopies?.includes(pair.copy)) continue;
+      const previous = mergeSurvivor(pair.copy, id => before.get(id) ?? tx.get(`r:${id}`));
+      if (!previous || !(dispositions.has(previous.id) || mergedTargets.has(previous.id))) continue;
+      const survivor = mergeSurvivor(pair.copy, lookup);
+      if (survivor?.state !== "active" || survivor.id !== mergeSurvivor(pair.original, lookup)?.id) {
         refuse("CURATE_DECISION", "merge the replacement copy with the corresponding operator decision");
       }
     }
@@ -335,6 +339,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const edited = next.rule !== rule || next.why !== why;
       const saved = edited ? versionedRule(tx, row, next, { by: "curator", at: now }) : null;
       tx.put({ ...next, versions: saved?.updated.versions ?? row.versions,
+        wordingRevision: saved?.updated.wordingRevision ?? next.wordingRevision,
         revisedBy: saved?.updated.revisedBy ?? (touched.has(id) && row.revisedBy?.by !== "agent" ? { by: "curator", at: now } : row.revisedBy),
         changedAt: now, curatedAt: now });
       prior.set(id, { id, version: saved?.version ?? null, fields });
@@ -459,9 +464,14 @@ export function revertCuratorPass(id: string, now = new Date().toISOString(), op
     for (const { history } of histories.slice().reverse()) for (const rule of [...(history.prior ?? []).map(p => p.id), ...(history.created ?? [])]) last.set(rule, history.at);
     const eligible = new Set([...last].filter(([rule, at]) => {
       const row = tx.get(`r:${rule}`);
-      if (row?.kind !== "rule" || row.changedAt !== at) return false;
+      if (row?.kind !== "rule") return false;
       const scope = tx.get(`s:${canonicalScope(row.scope)}`);
       if (scope?.kind !== "scope") return false;
+      // An undo has its own write time. Its durable receipt identifies the
+      // curator revision restored on this rule, including across restarts.
+      if (row.changedAt !== at && !(row.curatedAt === at && scope.history.some(change =>
+        change.revertedAt === row.changedAt && !change.undoSkipped?.includes(rule)
+        && change.prior?.some(prior => prior.id === rule && prior.fields.curatedAt === at)))) return false;
       const passHistory = scope.history.find(change => change.pass === id && change.at === at);
       if (!passHistory) return false;
       const revision = passHistory.revision;
@@ -469,6 +479,7 @@ export function revertCuratorPass(id: string, now = new Date().toISOString(), op
       // including writes after a move and another curator's complete active partition.
       const revisionScope = passHistory.revisionScope ?? scope.scope;
       return !scope.history.some(change => {
+        if (change.revertedAt && !change.undoSkipped?.includes(rule)) return false;
         const sameRevisionLineage = (change.revisionScope ?? scope.scope) === revisionScope
           || change.revisionScope === scope.revisionScope;
         const later = sameRevisionLineage ? change.revision > revision : change.at > at;

@@ -7,7 +7,7 @@ import { defaultRoleParameterValue } from "@/lib/roles/parameters";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { canonicalScope, projectViewAsync, roleMemoryCollection, RoleMemoryRefusal } from "../roleStore";
 import { isCrossProjectRoleScope, scopeRole, scopeProject } from "../roleScopes";
-import { scopeChars } from "../roleConsolidate";
+import { legacyDecisionPairs, scopeChars } from "../roleConsolidate";
 import { ROLE_MEMORY_BOUND, type RuleView } from "../roleTypes";
 import { leftRuleCount, otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts } from "../roleViewSource";
 import { swarmRulesForRole } from "../swarmPack";
@@ -69,7 +69,8 @@ async function readRuleCuration(pass: CuratorPass, scope?: string, cursor?: stri
   const correctionCounts = new Map(view.scopes.map(s => [s.scope, s.active.filter(isPendingCorrection).length + s.left.filter(isPendingCorrection).length]));
   const corrections = (key: string) => correctionCounts.get(key) ?? 0;
   if (!scope) return { pass: pass.id,
-    ...(pass.decisionRecoveryCopies?.length ? { decisionRecoveryCopies: pass.decisionRecoveryCopies } : {}),
+    ...(pass.decisionRecoveryCopies?.length ? { decisionRecoveryCopies: pass.decisionRecoveryCopies,
+      decisionRecoveryPairs: legacyDecisionPairs.filter(pair => pass.decisionRecoveryCopies!.includes(pair.copy)) } : {}),
     ...(pass.budgetSweepCandidates ? { budgetSweep: Object.entries(pass.budgetSweepCandidates).map(([scope, ids]) => ({ scope, candidates: ids.length })) } : {}),
     ...(roleMemoryEnabled() && pass.decisionEvidence?.length ? { decisions: { scope: "decisions", count: pass.decisionEvidence.length } } : {}),
     ...(pass.importBatch ? { import: { candidates: pass.importBatch.candidates.length, scope: "imports" } } : {}), scopes: scopes.slice().sort((a, b) => Number(corrections(b) > 0) - Number(corrections(a) > 0)).map(key => {

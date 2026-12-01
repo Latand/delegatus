@@ -1,15 +1,52 @@
-import { ROLE_MEMORY_BOUND, type RoleMemoryRule, type RuleLeftReason } from "./roleTypes";
+import { ROLE_MEMORY_BOUND, type RoleMemoryRow, type RoleMemoryRule, type RuleLeftReason } from "./roleTypes";
 
 /* Exact duplicates combine without a model. Distinct lessons wait for the
    curator to integrate their conditions. Emergency budget archives are reversible
    and use evidence, never curation status, to choose what leaves. */
 
 // These confirmed form decisions predate server-attributed decision sources.
-export const legacyAcceptedRules = ["r_49b5c14e3dac4629", "r_967b1c9920d22cca", "r_6414ea0bb6ed60b4"] as const;
-export const legacySeatCopies = ["r_8b209055ce36b451", "r_914b57ebb286c3ff", "r_af4c99a52b16921e"] as const;
+export const legacyDecisionPairs = [
+  { original: "r_49b5c14e3dac4629", copy: "r_8b209055ce36b451" },
+  { original: "r_967b1c9920d22cca", copy: "r_914b57ebb286c3ff" },
+  { original: "r_6414ea0bb6ed60b4", copy: "r_af4c99a52b16921e" },
+] as const;
+export const legacyAcceptedRules = legacyDecisionPairs.map(pair => pair.original);
+export const legacySeatCopies = legacyDecisionPairs.map(pair => pair.copy);
 
-export function includesLegacyDecision(rule: RoleMemoryRule): boolean {
-  return legacyAcceptedRules.some(id => id === rule.id || rule.acceptedDecisionIds?.includes(id));
+type RuleLookup = (id: string) => RoleMemoryRow | null | undefined;
+
+/** Follow live merge edges only. An operator restore severs the source edge. */
+export function mergeSurvivor(id: string, lookup: RuleLookup): RoleMemoryRule | undefined {
+  const seen = new Set<string>();
+  while (!seen.has(id)) {
+    seen.add(id);
+    const row = lookup(id);
+    if (row?.kind !== "rule" || row.versionOf) return;
+    if (row.state !== "merged") return row;
+    if (!row.mergedInto) return;
+    id = row.mergedInto;
+  }
+}
+
+/** Old curators recorded both endpoints of a merge before they recorded decision ids. */
+export function withDecisionAncestry(rule: RoleMemoryRule, lookup: RuleLookup): RoleMemoryRule {
+  if (!rule.mergedFrom?.length) return rule;
+  const ids = new Set(rule.acceptedDecisionIds);
+  const seen = new Set([rule.id]);
+  const pending = [rule];
+  while (pending.length) {
+    const parent = pending.pop()!;
+    for (const id of parent.mergedFrom ?? []) {
+      if (seen.has(id)) continue;
+      const source = lookup(id);
+      if (source?.kind !== "rule" || source.versionOf || source.state !== "merged" || source.mergedInto !== parent.id) continue;
+      seen.add(id);
+      if (acceptedAtSource(source)) ids.add(id);
+      for (const decision of source.acceptedDecisionIds ?? []) ids.add(decision);
+      pending.push(source);
+    }
+  }
+  return ids.size > (rule.acceptedDecisionIds?.length ?? 0) ? { ...rule, acceptedDecisionIds: [...ids] } : rule;
 }
 
 function acceptedAtSource(rule: RoleMemoryRule): boolean {

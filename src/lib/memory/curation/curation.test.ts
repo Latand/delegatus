@@ -1340,6 +1340,8 @@ test("curator edits accept generic Node.js and Next.js guidance", () => {
 });
 test("operator-kept rules cannot be archived, split or merged away", () => {
   const scope = roleScope(PROJECT, "builder"), one = fixture(scope, { keptByOperatorAt: at() }), two = fixture(scope), p = pass();
+  refusal(p, input({ [scope]: [one, two] }, { rewrite: [{ id: one, rule: text + " Check the result.", note: why }] }), "CURATE_KEPT");
+  refusal(p, input({ [scope]: [two], machine: [one] }, { move: [{ id: one, to: "machine", note: why }] }), "CURATE_KEPT");
   refusal(p, input({ [scope]: [two] }, { archive: [{ id: one, reason: "stale", note: "The command was removed." }] }), "CURATE_KEPT");
   refusal(p, input({ [scope]: [two] }, { merge: [{ into: two, from: [one], rule: text, note: "One class covers both." }] }), "CURATE_KEPT");
   refusal(p, input({ [scope]: [one, two] }, { split: [{ id: one, note: "Two roles need different parts.", parts: [{ to: scope, rule: text }, { to: scope, rule: text }] }] }), "CURATE_KEPT");
@@ -2178,6 +2180,36 @@ test("the one-time sweep includes old archives across projects and keeps per-sco
   expect(JSON.parse(nextOutput)).toEqual({ sweep: null, prior: expected });
 });
 
+test("old merge chains protect active survivors under pressure and recover archived survivors after the old sweep", () => {
+  curationCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "machine", current: null, budgetSweepCompletedAt: at(-1000) }));
+  const scope = roleScope(PROJECT, "builder");
+  const source: RuleSource = { origin: "decision", author: "typed", reviewId: "fixture-review", project: PROJECT, roleId: null, fixRound: false };
+  for (const state of ["active", "archived"] as const) {
+    const chainScope = state === "active" ? scope : "machine";
+    const root = `r_root_${state}`, middle = `r_middle_${state}`, survivor = `r_survivor_${state}`;
+    fixture(chainScope, { id: root, source, state: "merged", mergedInto: middle });
+    fixture(chainScope, { id: middle, state: "merged", mergedFrom: [root], mergedInto: survivor });
+    fixture(chainScope, { id: survivor, state, mergedFrom: [middle], createdAt: at(-2000), ...(state === "archived" ? { reason: "task-specific" as const } : {}) });
+  }
+  // A stale reverse link points at a source that belongs to a different survivor.
+  fixture(scope, { id: "r_old_target", state: "archived", reason: "budget", mergedFrom: ["r_root_active"] });
+  const fill = Array.from({ length: capacity(undefined, 1.25) + 1 }, (_, i) => fixture(scope, {
+    id: `r_${i.toString(16).padStart(16, "0")}`, rule: `Count group ${i} before combining samples. `.repeat(10).slice(0, 300),
+  }));
+  const p = pass();
+  expect(p.budgetSweepCandidates).toEqual({ machine: ["r_survivor_archived"] });
+  refusal(p, input({ [scope]: fill }, { archive: [{ id: "r_survivor_active", reason: "budget", note: why }] }), "CURATE_DECISION");
+  const stage = { project: PROJECT, pipelineId: "retention", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "fixture-retention" };
+  recordLessonRequest({ ...stage, at: at(20) });
+  const incoming = leaveLessons({ source: stage, request: stage, lessons: [{ scope: "role", rule: "Check the sample count before computing the average.", why }], none: null, now: at(20) });
+  expect(incoming.left[0]!.archived.length).toBeGreaterThan(0);
+  expect(row("r_survivor_active").state).toBe("active");
+  applyCuration(p, input({ machine: ["r_survivor_archived"] }, { restore: ["r_survivor_archived"] }), at(40));
+  expect(row("r_survivor_archived")).toMatchObject({ state: "active", acceptedDecisionIds: ["r_root_archived"] });
+  ended(p);
+  expect(readPassAuthority(p.id)?.state).toBe("succeeded");
+});
+
 test("a completed legacy sweep recovers accepted archives and merges replacement copies in a reversible pass", async () => {
   curationCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "machine", current: null, budgetSweepCompletedAt: at(-1000) }));
   const scopes = [projectScope(PROJECT), roleScope(PROJECT, "orchestrator"), "machine"];
@@ -2239,10 +2271,16 @@ test("a completed legacy sweep recovers accepted archives and merges replacement
   expect(JSON.parse(output)).toEqual({ claimed: true, recovery: false });
 });
 
-test("a partial decision reconciliation retries the copy merges after the archives have been restored", () => {
+test("a partial decision reconciliation retries the copy merges after the archives have been restored", async () => {
   const foreign = projectScope("sample-foreign");
-  for (const id of legacyAcceptedRules) fixture(foreign, { id, state: "archived", reason: "task-specific" });
-  for (const id of legacySeatCopies) fixture("machine", { id });
+  const initial = legacyAcceptedRules.flatMap((id, i) => {
+    const reason = i === 1 ? "budget" : "task-specific";
+    const original = { id, state: "archived" as const, reason, rule: `Measure sample group ${i} before comparing results.` } as const;
+    const copy = { id: legacySeatCopies[i]!, state: "active" as const, rule: `Count the samples in group ${i} before comparing results.` };
+    fixture(foreign, original);
+    fixture("machine", copy);
+    return [original, copy];
+  });
   const first = pass();
   applyCuration(first, input({ [foreign]: [...legacyAcceptedRules] }, { restore: [...legacyAcceptedRules] }), at(100));
   ended(first);
@@ -2251,15 +2289,56 @@ test("a partial decision reconciliation retries the copy merges after the archiv
   expect(second.scopes).toContain(foreign);
   expect(second.decisionRecoveryCopies).toEqual([...legacySeatCopies]);
   expect(second.budgetSweepCandidates).toEqual({});
+  refusal(second, input({ [foreign]: [], machine: [...legacySeatCopies] }, {
+    merge: legacySeatCopies.map((into, i) => ({ into, from: [legacyAcceptedRules[(i + 1) % legacyAcceptedRules.length]!], rule: text, note: why })),
+  }), "CURATE_DECISION");
   applyCuration(second, input({ [foreign]: [], machine: [...legacySeatCopies] }, {
     merge: legacySeatCopies.map((into, i) => ({ into, from: [legacyAcceptedRules[i]!], rule: text, note: why })),
   }), at(CURATION_INTERVAL_MS + 2100));
   ended(second, CURATION_INTERVAL_MS + 2200);
   expect(readPassAuthority(second.id)?.state).toBe("succeeded");
   for (const [i, copy] of legacySeatCopies.entries()) expect(row(copy).acceptedDecisionIds).toEqual([legacyAcceptedRules[i]]);
+  expect(revertCuratorPass(second.id, at(CURATION_INTERVAL_MS + 2300)).skipped).toEqual([]);
+  const child = Bun.spawn([process.execPath, "--eval", `import { revertCuratorPass } from ${JSON.stringify(path.join(import.meta.dir, "apply.ts"))};
+    import { roleMemoryCollection } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+    const { skipped } = revertCuratorPass(${JSON.stringify(first.id)}, ${JSON.stringify(at(CURATION_INTERVAL_MS + 2400))});
+    const rules = ${JSON.stringify(initial.map(rule => rule.id))}.map(key => {
+      const { id, state, reason, rule } = roleMemoryCollection().get("r:" + key);
+      return { id, state, reason, rule };
+    });
+    console.log(JSON.stringify({ skipped, rules }));`], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({ skipped: [], rules: initial });
 });
 
-test("restoring protected guidance may exceed the bound once only protected rules remain", () => {
+test.each(["deleted", "missing"])("a %s original leaves the other recovery pairs eligible", missing => {
+  const scope = projectScope(PROJECT);
+  const [excluded, ...originals] = legacyAcceptedRules;
+  const [unpaired, ...copies] = legacySeatCopies;
+  if (missing === "deleted") deleteRule(fixture(scope, { id: excluded }), at(-100));
+  for (const id of originals) fixture(scope, { id, state: "archived", reason: "budget" });
+  for (const id of legacySeatCopies) fixture(scope, { id });
+  const first = pass();
+  expect(first.decisionRecoveryCopies).toEqual(copies);
+  applyCuration(first, input({ [scope]: [...legacySeatCopies, originals[1]!] }, { restore: originals, merge: [
+    { into: copies[0]!, from: [originals[0]!], rule: text, note: why },
+  ] }), at(100));
+  ended(first);
+  expect(readPassAuthority(first.id)).toMatchObject({ state: "failed", failure: "decision-copy-merge-incomplete: 1 copies" });
+  const retry = pass(NOW + CURATION_INTERVAL_MS + 2000);
+  expect(retry.decisionRecoveryCopies).toEqual([copies[1]]);
+  applyCuration(retry, input({ [scope]: [...legacySeatCopies] }, { merge: [
+    { into: copies[1]!, from: [originals[1]!], rule: text, note: why },
+  ] }), at(CURATION_INTERVAL_MS + 2100));
+  ended(retry, CURATION_INTERVAL_MS + 2200);
+  expect(readPassAuthority(retry.id)?.state).toBe("succeeded");
+  expect(row(unpaired!).state).toBe("active");
+  expect(roleMemoryCollection()!.get(`r:${excluded}`)).toEqual(missing === "deleted" ? expect.objectContaining({ state: "archived", reason: "deleted" }) : null);
+  for (const [i, id] of originals.entries()) expect(row(id)).toMatchObject({ state: "merged", mergedInto: copies[i] });
+});
+
+test("restoring protected guidance may exceed the bound once only protected rules remain", async () => {
   const scope = projectScope(PROJECT);
   const ids = Array.from({ length: capacity() + 1 }, (_, i) => fixture(scope, {
     id: `r_${i.toString(16).padStart(16, "0")}`, keptByOperatorAt: at(), rule: "Record the sample range before comparing values. ".repeat(8).slice(0, 300),
@@ -2274,6 +2353,17 @@ test("restoring protected guidance may exceed the bound once only protected rule
   ] }), at(200));
   expect(row(recovered).state).toBe("active");
   expect(row(ordinary).reason).toBe("budget");
+  ended(p);
+  expect(readPassAuthority(p.id)?.state).toBe("succeeded");
+  const child = Bun.spawn([process.execPath, "--eval", `import { claimPass, curationStatus } from ${JSON.stringify(path.join(import.meta.dir, "store.ts"))};
+    const args = { project: ${JSON.stringify(PROJECT)}, repoDir: null, now: ${NOW + 1001} };
+    console.log(JSON.stringify({ claim: claimPass(args), later: curationStatus(args.project, args.now + ${CURATION_INTERVAL_MS}).due }));`],
+  { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect({ exit, error }).toEqual({ exit: 0, error: "" });
+  expect(JSON.parse(output)).toEqual({ claim: null, later: true });
+  fixture(scope, { id: "r_new_sample" });
+  expect(curationStatus(PROJECT, NOW + 1002)).toMatchObject({ due: true, urgent: true });
 });
 
 test("an archive-only machine requests recovery and an incomplete pass retries without losing candidates", async () => {

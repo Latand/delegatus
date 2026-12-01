@@ -358,16 +358,29 @@ export function budgetArchiveCandidates(limit?: number, decisionsOnly = false): 
   if (!roleMemoryCollection()) return [];
   return reader("__llvCurationVersionReader").query<{ id: string; scope: string }, [number, string, number]>(`
     SELECT json_extract(value_json, '$.id') AS id, json_extract(value_json, '$.scope') AS scope
-    FROM state_rows WHERE collection = 'role_memory' AND row_key > 'r:' AND row_key < 'r;'
+    FROM state_rows AS archived WHERE collection = 'role_memory' AND row_key > 'r:' AND row_key < 'r;'
       AND json_extract(value_json, '$.state') = 'archived'
       AND json_extract(value_json, '$.versionOf') IS NULL
       AND ((? = 0 AND (json_extract(value_json, '$.reason') = 'budget'
             OR COALESCE(trim(json_extract(value_json, '$.reason')), '') = ''))
         OR (json_extract(value_json, '$.reason') IN ('budget', 'task-specific')
-          AND ((json_extract(value_json, '$.source.origin') = 'decision' AND json_extract(value_json, '$.source.reviewId') IS NOT NULL)
-            OR json_extract(value_json, '$.keptByOperatorAt') IS NOT NULL
-            OR json_array_length(value_json, '$.acceptedDecisionIds') > 0
-            OR json_extract(value_json, '$.id') IN (SELECT value FROM json_each(?)))))
+          AND (json_extract(value_json, '$.keptByOperatorAt') IS NOT NULL OR EXISTS (
+              WITH RECURSIVE ancestry(key) AS (
+                SELECT archived.row_key
+                UNION
+                SELECT child.row_key FROM ancestry
+                  JOIN state_rows parent ON parent.collection='role_memory' AND parent.row_key=ancestry.key
+                  JOIN json_each(parent.value_json, '$.mergedFrom') edge
+                  JOIN state_rows child ON child.collection='role_memory' AND child.row_key='r:' || edge.value
+                WHERE json_extract(child.value_json, '$.state')='merged'
+                  AND json_extract(child.value_json, '$.versionOf') IS NULL
+                  AND 'r:' || json_extract(child.value_json, '$.mergedInto')=parent.row_key
+              )
+              SELECT 1 FROM ancestry JOIN state_rows src ON src.collection='role_memory' AND src.row_key=ancestry.key
+              WHERE (json_extract(src.value_json, '$.source.origin')='decision' AND json_extract(src.value_json, '$.source.reviewId') IS NOT NULL)
+                OR json_array_length(src.value_json, '$.acceptedDecisionIds') > 0
+                OR json_extract(src.value_json, '$.id') IN (SELECT value FROM json_each(?))
+          ))))
     ORDER BY row_key LIMIT ?
   `).all(Number(decisionsOnly), JSON.stringify(legacyAcceptedRules), limit ?? -1).map(row => ({ ...row, scope: canonicalScope(row.scope) }));
 }
@@ -410,7 +423,7 @@ export function ruleUsageCounts(ids: readonly string[]): Record<string, { applie
 export type CurationClaim = { lastClaimAt?: string | null; claimRevisions?: Record<string, number> };
 type PassCounts = NonNullable<ScopeHistoryEntry["counts"]>;
 type ScopeCalls = Map<string, Map<string, PassCounts>>;
-export type CurationScopeInput = Pick<RoleMemoryScopeRow, "scope" | "revision" | "revisionScope" | "active"> & { newLessons: number; calls?: Map<string, PassCounts> };
+export type CurationScopeInput = Pick<RoleMemoryScopeRow, "scope" | "revision" | "revisionScope" | "active"> & { reviewedRevision: number; newLessons: number; calls?: Map<string, PassCounts> };
 function* passCalls(calls: ScopeCalls, pass?: string): Generator<null, Map<string, PassCounts> | undefined> {
   if (!pass) return undefined;
   const result = new Map<string, PassCounts>();
@@ -439,7 +452,7 @@ export function* curationScopeInputSteps(row: RoleMemoryScopeRow, claim: Curatio
     yield null;
   }
   const since = [row.curatedAt, claim.lastClaimAt].filter((at): at is string => !!at).sort().at(-1) ?? "";
-  return { scope: row.scope, revision: row.revision, revisionScope: row.revisionScope, active: [...row.active], newLessons: yield* countLessons(facts, curated, since, claim) };
+  return { scope: row.scope, revision: row.revision, revisionScope: row.revisionScope, active: [...row.active], reviewedRevision: curated.get(row.revisionScope ?? row.scope) ?? 0, newLessons: yield* countLessons(facts, curated, since, claim) };
 }
 
 /** At most one cursor connection per active caller. It is closed before that
@@ -541,7 +554,7 @@ export function* curationScopeInputs(rowKeys: readonly string[], claim: Curation
       if (changed) continue;
       const since = [curatedAt, claim.lastClaimAt].filter((at): at is string => !!at).sort().at(-1) ?? "";
       const row: CurationScopeInput = { scope, revision: rev, ...(revisionScope == null ? {} : { revisionScope }), active,
-        newLessons: yield* countLessons(facts, curated, since, claim) };
+        reviewedRevision: curated.get(revisionScope ?? scope) ?? 0, newLessons: yield* countLessons(facts, curated, since, claim) };
       if (revision() !== version || databaseFileIdentity(file) !== identity) continue;
       result.push({ ...row, active: [...active], calls: yield* passCalls(calls, pass) }); settled = true;
       const bytes = Buffer.byteLength(rowKey + stamp + JSON.stringify(row)) + callBytes;

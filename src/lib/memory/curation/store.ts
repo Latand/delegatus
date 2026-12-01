@@ -15,7 +15,7 @@ import { ROLE_MEMORY_BOUND, type RoleMemoryScopeRow, CURATION_NEW_LESSONS, type 
 
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
 import { roleMemoryEnabled } from "../settings";
-import { includesLegacyDecision, legacyAcceptedRules, legacySeatCopies } from "../roleConsolidate";
+import { legacyDecisionPairs, mergeSurvivor } from "../roleConsolidate";
 import { activeLegatusProject, evidenceScopes, LEGATUS_SCOPE, selectDecisionEvidence, type DecisionEvidenceRef } from "./decisionEvidence";
 
 export interface CuratorPass extends CuratorPassView {
@@ -401,7 +401,7 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
       const grouped = activeByCanonicalScope.get(canonical) ?? new Map();
       for (const rule of rules) grouped.set(rule.id, rule);
       activeByCanonicalScope.set(canonical, grouped);
-      if (row.revision > (held?.claimRevisions?.[row.revisionScope ?? row.scope] ?? 0)) changedScopes.add(canonical);
+      if (row.revision > Math.max(row.reviewedRevision, held?.claimRevisions?.[row.revisionScope ?? row.scope] ?? 0)) changedScopes.add(canonical);
       newLessons += row.newLessons;
     }
     // Aliased physical rows represent one scope in the launch snapshot. Apply
@@ -623,15 +623,16 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
   if (sweepCandidates) for (const { id, scope } of budgetArchiveCandidates(undefined, sweepMode === "decisions")) (sweepCandidates[scope] ??= []).push(id);
   // The older form has known replacement rows. Let the curator compare their
   // actual conditions across scopes and merge each into the matching guidance.
-  const originals = sweepCandidates ? legacyAcceptedRules.flatMap(id => {
-    const row = memory?.get(`r:${id}`);
-    return row?.kind === "rule" && (row.state !== "archived" || row.reason === "budget" || row.reason === "task-specific") ? [row] : [];
+  const lookup = (id: string) => memory?.get(`r:${id}`);
+  const recoveryScopes: string[] = [];
+  const decisionCopies = sweepCandidates ? legacyDecisionPairs.flatMap(({ original, copy }) => {
+    const source = mergeSurvivor(original, lookup);
+    const replacement = mergeSurvivor(copy, lookup);
+    if (!source || source.state === "archived" && source.reason !== "budget" && source.reason !== "task-specific"
+      || replacement?.state !== "active" || source.id === replacement.id) return [];
+    recoveryScopes.push(canonicalScope(source.scope), canonicalScope(replacement.scope));
+    return [copy];
   }) : [];
-  const decisionCopies = originals.length === legacyAcceptedRules.length ? legacySeatCopies.flatMap(id => {
-    const row = memory?.get(`r:${id}`);
-    return row?.kind === "rule" && row.state === "active" && !includesLegacyDecision(row) ? [row] : [];
-  }) : [];
-  const recoveryScopes = decisionCopies.length ? [...originals, ...decisionCopies].map(row => canonicalScope(row.scope)) : [];
   const scopes = [...new Set([...passScopes(project), ...Object.keys(sweepCandidates ?? {}), ...recoveryScopes, ...(importBatch ? importBatchScopes(importBatch) : []),
     ...(decisionEvidence?.length ? [LEGATUS_SCOPE, ...evidenceScopes(decisionEvidence)] : [])])];
   const claimRevisions: Record<string, number> = Object.fromEntries(scopes.map(scope => [scope, 0]));
@@ -659,7 +660,7 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
       ...(decisionEvidence ? { decisionEvidence } : {}),
       ...(decisionSelection ? { decisionEvidenceHasMore: decisionSelection.hasMore } : {}),
       ...(sweepCandidates ? { budgetSweepCandidates: sweepCandidates, decisionArchiveSweep: true } : {}),
-      ...(decisionCopies.length ? { decisionRecoveryCopies: decisionCopies.map(row => row.id) } : {}),
+      ...(decisionCopies.length ? { decisionRecoveryCopies: decisionCopies } : {}),
       counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } };
     tx.put(pass); tx.put({ ...(machine?.kind === "machine" ? machine : {}), kind: "machine", current: id,
       ...(decisionSelection && decisionsThrough === undefined ? { decisionsThrough: firstWindow } : {}),
@@ -699,12 +700,15 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
             && row.history.some(change => change.pass === id && !change.revertedAt && change.restored?.includes(candidate)));
         });
       });
-      const remainingCopies = held.decisionRecoveryCopies?.filter(copy => {
-        const row = roleMemoryCollection()?.get(`r:${copy}`);
-        return row?.kind !== "rule" || row.state === "active" && !includesLegacyDecision(row)
-          || row.state === "archived" && row.reason !== "deleted";
+      const lookup = (id: string) => roleMemoryCollection()?.get(`r:${id}`);
+      const remainingCopies = legacyDecisionPairs.filter(({ copy, original }) => {
+        if (!held.decisionRecoveryCopies?.includes(copy)) return false;
+        const source = mergeSurvivor(original, lookup);
+        const replacement = mergeSurvivor(copy, lookup);
+        if (source?.reason === "deleted" || replacement?.reason === "deleted") return false;
+        return replacement?.state !== "active" || source?.id !== replacement.id;
       });
-      if (remainingCopies?.length) { next.state = "failed"; next.failure = `decision-copy-merge-incomplete: ${remainingCopies.length} copies`; }
+      if (remainingCopies.length) { next.state = "failed"; next.failure = `decision-copy-merge-incomplete: ${remainingCopies.length} copies`; }
       if (missing.length) { next.state = "failed"; next.failure = `budget-sweep-incomplete: ${missing.length} scopes`; }
     }
     if (!passIsLive(next)) Object.assign(next, sweepCounts(next));
