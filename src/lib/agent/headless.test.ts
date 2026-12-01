@@ -46,9 +46,26 @@ test("headless launch asynchronously retains publication fields through restrict
     expect(probes).toBe(0);
     const prepared = await prepareHeadlessPublication(built, process.env.LLV_STATE_DIR!);
     expect(probes).toBe(1);
-    const storageKeys = ["TMPDIR", "LLV_EVIDENCE_DIR"].filter(key => process.env[key] !== undefined);
-    expect(prepared.args).toContain(`shell_environment_policy.include_only=${JSON.stringify([...new Set(["PATH", "HOME", ...Object.keys(agentPublicationIdentityEnv(process.env)), ...storageKeys])])}`);
+    const launchKeys = ["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "GOMODCACHE", "LLV_GATE_CPU_PRIORITY_SOURCE", "TMPDIR", "LLV_EVIDENCE_DIR"]
+      .filter(key => process.env[key] !== undefined);
+    expect(prepared.args).toContain(`shell_environment_policy.include_only=${JSON.stringify([...new Set(["PATH", "HOME", ...Object.keys(agentPublicationIdentityEnv(process.env)), ...launchKeys])])}`);
   } finally { restore(); }
+});
+
+test("headless Codex preparation replaces machine arguments when repository Git config supplies authorship", async () => {
+  const cwd = fs.mkdtempSync(path.join(process.env.LLV_STATE_DIR!, "headless-git-config-"));
+  try {
+    const initialized = Bun.spawnSync(["git", "init", "--quiet"], { cwd, stdout: "pipe", stderr: "pipe" });
+    expect(initialized.exitCode, initialized.stderr.toString()).toBe(0);
+    const built = reviewerCommand({ engine: "codex", model: null, effort: null }, "Review", "review.txt", cwd);
+    const isIdentityArg = (arg: string) => /^shell_environment_policy\.set\.GIT_(?:AUTHOR|COMMITTER)_/.test(arg);
+    expect(built.args.filter(isIdentityArg)).toHaveLength(4);
+    const prepared = await prepareHeadlessPublication(built, cwd);
+    expect(prepared.args.filter(isIdentityArg)).toEqual([]);
+    expect(prepared.env.GIT_AUTHOR_EMAIL).toBeUndefined();
+    expect(prepared.env.GIT_COMMITTER_EMAIL).toBeUndefined();
+    expect(prepared.args.filter(arg => arg.startsWith("shell_environment_policy.set.GIT_CONFIG_COUNT="))).toHaveLength(1);
+  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
 });
 
 const EVENTS = [
