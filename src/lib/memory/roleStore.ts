@@ -327,7 +327,10 @@ function readRuleForWrite(tx: RuleTransaction, id: string) {
  * A wording edit saved the displaced text and appended its ID to versions.
  * Archived snapshots omit that list, so their caller supplies the preceding ID. */
 export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: RoleMemoryRule, predecessor = row.versions?.at(-1)): RoleMemoryRule {
-  if (row.source.origin !== "decision" || row.wordingRevision || row.revisedBy?.by !== "curator" || !predecessor) return row;
+  if (row.source.origin !== "decision" || row.wordingRevision || !predecessor) return row;
+  const revision = row.revisedBy;
+  // Older order-only undos recorded an operator action without a version target.
+  if (revision?.by !== "curator" && !(revision?.by === "operator" && !revision.revertedTo)) return row;
   const prior = tx.get(`r:${predecessor}`);
   const id = row.versionOf ?? row.id;
   if (prior?.kind !== "rule" || prior.versionOf !== id || (prior.rule === row.rule && prior.why === row.why)) return row;

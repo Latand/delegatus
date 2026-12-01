@@ -435,7 +435,9 @@ test.each(["same-call", "pass-undo", "version-restore"])("merge retains both aut
   }
 });
 
-test.each(["version", "pass"] as const)("restart restores legacy wording attribution through %s undo", async action => {
+test.each([
+  ["version", false], ["pass", false], ["version", true], ["pass", true],
+] as const)("restart restores legacy wording attribution through %s undo (prior order-only undo %s)", async (action, priorUndo) => {
   startSeat();
   chooseSource("active");
   const count = action === "pass" ? 5 : 4;
@@ -451,18 +453,26 @@ test.each(["version", "pass"] as const)("restart restores legacy wording attribu
   applyCuration(pass, { scopes: [{ scope: LEGATUS_SCOPE, revision: order(LEGATUS_SCOPE)[0].revision, order: [...targets, ...ids.slice(4)] }],
     merge: [{ into: edited, from: [firstSource], rule: merged, note: why },
       { into: unchanged, from: [secondSource], rule, note: why }] }, at(7));
-  if (action === "pass") {
+  if (action === "pass" && !priorUndo) {
     applyCuration(pass, { scopes: [{ scope: LEGATUS_SCOPE, revision: order(LEGATUS_SCOPE)[0].revision, order: targets }],
       merge: [{ into: edited, from: [ids[4]], rule: merged, note: why }] }, at(8));
   }
   patchPass(pass.id, { state: "succeeded", endedAt: at(9) });
   const store = roleMemoryCollection()!;
   const original = activeRule(edited).versions![0];
+  let later = CURATION_INTERVAL_MS + 10;
+  if (priorUndo) {
+    const ordered = claimPass({ project: serviceProject, now: START + later, repoDir: null })!;
+    applyCuration(ordered, { scopes: order(LEGATUS_SCOPE) }, at(later + 1));
+    patchPass(ordered.id, { state: "succeeded", endedAt: at(later + 2) });
+    expect(revertCuratorPass(ordered.id, at(later + 3)).skipped).toEqual([]);
+    expect(activeRule(edited).revisedBy).toEqual({ by: "operator", at: at(later + 3) });
+    later += CURATION_INTERVAL_MS + 10;
+  }
   // The older writer retained its version chain and receipts but omitted the wording stamp.
   store.boundedPatch(1, tx => tx.put({ ...activeRule(edited), wordingRevision: undefined }));
   let passId: string | undefined;
   const versions: string[] = [];
-  const later = CURATION_INTERVAL_MS + 10;
   if (action === "version") {
     for (const id of targets) {
       const amended = leaveLessonForOperator({ project: formProject, conversationId: "fixture-operator" }, {
@@ -470,12 +480,18 @@ test.each(["version", "pass"] as const)("restart restores legacy wording attribu
       }, at(later));
       versions.push(amended.left[0].version!);
     }
+    expect(activeRule(versions[0]).wordingRevision).toEqual({ by: "curator", at: at(7) });
     store.boundedPatch(1, tx => tx.put({ ...activeRule(versions[0]), wordingRevision: undefined }));
     expect(await drainRoleHistory({ minEntries: 1, now: START + later, newestBackupAt: () => START + later })).toBeGreaterThan(0);
   } else {
     const next = claimPass({ project: serviceProject, now: START + later, repoDir: null })!;
     passId = next.id;
-    applyCuration(next, { scopes: order(LEGATUS_SCOPE) }, at(later + 1));
+    if (priorUndo) {
+      applyCuration(next, { scopes: [{ ...order(LEGATUS_SCOPE)[0], order: targets }],
+        merge: [{ into: edited, from: [ids[4]], rule: "Review the sample count before choosing the next step.", note: why }] }, at(later + 1));
+    } else {
+      applyCuration(next, { scopes: order(LEGATUS_SCOPE) }, at(later + 1));
+    }
     patchPass(next.id, { state: "succeeded", endedAt: at(later + 2) });
     store.boundedPatch(2, tx => {
       const scope = tx.get(`s:${LEGATUS_SCOPE}`);
