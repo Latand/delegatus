@@ -10,7 +10,7 @@ import { executeRuntimeHostBootstrap, renderRuntimeHostBootstrapPlan, type Runti
 import { environmentMap, stageRuntimeHostSuccessorContainer, type RuntimeHostSuccessorPorts } from "../src/runtime-host/hostSuccessor";
 import { foldDelegatusEnvironment } from "../bin/envAlias.mjs";
 import { activateParkedHost, retireParkedHost } from "../src/runtime-host/parkedActivation";
-import { writeRuntimeHostHandoffIntent, type RuntimeHostHandoffIntent, type RuntimeHostReleaseRecord } from "../src/runtime-host/hostRelease";
+import { runtimeHostReleaseFile, writeRuntimeHostHandoffIntent, type RuntimeHostHandoffIntent, type RuntimeHostReleaseRecord } from "../src/runtime-host/hostRelease";
 
 const source = fs.readFileSync(new URL("./bootstrap-runtime-host.ts", import.meta.url), "utf8");
 const bootstrap = path.join(import.meta.dir, "bootstrap-runtime-host.ts");
@@ -86,7 +86,13 @@ function serviceFixture() {
   for (const [key, value] of environmentMap(clientProxies)) originalEnv.set(key, value);
   fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ proxies: { default: { httpProxy: "client-proxy", noProxy: "client-bypass" } } }));
   const target = { revision: "a".repeat(40), image: "fixture:successor", stableEndpoint: "http://127.0.0.1:1" };
-  const originalLabels: Record<string, string> = { "com.docker.compose.project.working_dir": root };
+  const originalLabels: Record<string, string> = {
+    "com.docker.compose.project.working_dir": root, "com.docker.compose.project": "fixture-launch",
+  };
+  const sharedDirs = [root, path.dirname(runtimeHostReleaseFile())];
+  const mounts = sharedDirs.map(dir => ({ Type: "bind", Source: dir, Destination: dir, RW: true }));
+  const binds = sharedDirs.map(dir => `${dir}:${dir}:rw`);
+  let dockerEnvironment: Record<string, string> = {};
   let intent: RuntimeHostHandoffIntent | null = null;
   let release: RuntimeHostReleaseRecord | null = null;
   let generation = 0;
@@ -96,6 +102,7 @@ function serviceFixture() {
   const state = {
     onIntent: undefined as ((intent: RuntimeHostHandoffIntent) => void) | undefined,
     beforeRetire: () => {}, beforeRemove: () => {}, stopped: false,
+    successorMounts: mounts,
     imageExists: true, failRun: false, loseFenceOnRearm: false,
     extraEnv: [] as string[], labels: {} as Record<string, string>,
   };
@@ -105,6 +112,13 @@ function serviceFixture() {
   const ports: RuntimeHostSuccessorPorts = {
     docker: async (args) => {
       calls.push(args);
+      if (args[0] === "context" && args[1] === "inspect") {
+        const result = Bun.spawnSync(["docker", ...args], {
+          env: { PATH: process.env.PATH, HOME: root, ...dockerEnvironment }, stdout: "pipe", stderr: "pipe",
+        });
+        expect(result.exitCode).toBe(0);
+        return result.stdout.toString().trim();
+      }
       if (args[0] === "image" && args.at(-1) === target.image) {
         if (!state.imageExists) throw new Error("No such image");
         return args.includes("--format") ? JSON.stringify(defaults) : "[]";
@@ -114,7 +128,7 @@ function serviceFixture() {
       if (args[1] === "ls") return "original-id";
       if (args[1] === "inspect" && args[2] === "original-id") {
         return JSON.stringify([{
-          Name: "/fixture-predecessor", State: { Pid: 42 },
+          Name: "/fixture-predecessor", State: { Pid: 42 }, Mounts: mounts, HostConfig: { Binds: binds },
           Config: { Image: "fixture:original", Cmd: ["serve"], Labels: originalLabels,
             Env: Array.from(originalEnv, ([key, value]) => `${key}=${value}`) },
         }]);
@@ -145,7 +159,7 @@ function serviceFixture() {
         if (!created.length || args[2] !== values("--name")[0]) throw new Error("No such container");
         const env = environmentMap([...defaults, ...clientProxies, ...values("-e"), ...state.extraEnv]);
         return JSON.stringify([{
-          Id: `successor-${generation}`, State: { Running: !state.stopped, Status: state.stopped ? "exited" : "running" },
+          Id: `successor-${generation}`, Mounts: state.successorMounts, State: { Running: !state.stopped, Status: state.stopped ? "exited" : "running" },
           Config: {
             Image: target.image, Env: Array.from(env, ([key, value]) => `${key}=${value}`),
             Labels: { ...Object.fromEntries(environmentMap(values("--label"))), ...state.labels },
@@ -160,7 +174,10 @@ function serviceFixture() {
     readRelease: () => release, writeRelease: value => { release = value; },
     now: () => "2026-01-01T00:00:00.000Z", wait: async () => {},
   };
-  const prepare = (mode: RuntimeHostBootstrapMode = "stage", shell = {}) => prepareRuntimeHostBootstrap({ ...target, mode }, ports, { DOCKER_CONFIG: root, ...shell });
+  const prepare = (mode: RuntimeHostBootstrapMode = "stage", shell = {}) => {
+    dockerEnvironment = { DOCKER_CONFIG: root, ...shell };
+    return prepareRuntimeHostBootstrap({ ...target, mode }, ports, dockerEnvironment);
+  };
   async function execute(prepared: Awaited<ReturnType<typeof prepare>>) {
     const { plan, bootstrapEnvironment } = prepared;
     const candidate = { ...target, container: plan.successorContainer, endpoint: target.stableEndpoint };
@@ -172,7 +189,7 @@ function serviceFixture() {
       successorPid: () => 43, fenceOwnerPid: ports.fenceOwnerPid, log: () => {}, sleep: async () => {},
     });
   }
-  return { root, file, activationFile, originalEnv, originalLabels, defaults, state, calls, prepare, execute, values,
+  return { root, file, mounts, activationFile, originalEnv, originalLabels, defaults, state, calls, prepare, execute, values,
     owner: ports.fenceOwnerPid, setRelease: ports.writeRelease,
     setOwner: (pid: number) => { ownerPid = pid; } };
 }
@@ -299,25 +316,82 @@ test("handoff intent paths agree with the writer after a state directory change"
   try {
     const writer = path.join(fixture.root, "handoff.json");
     process.env[key] = writer;
-    fixture.state.onIntent = intent => writeRuntimeHostHandoffIntent(intent);
+    const prepared = await fixture.prepare("hand-over");
+    fixture.state.onIntent = intent => writeRuntimeHostHandoffIntent(intent, prepared.records.handoff);
     fixture.setRelease({ image: "fixture:original", revision: "original", container: "original-id",
       endpoint: "http://127.0.0.1:1", stagedAt: "2026-01-01T00:00:00.000Z" });
-    await fixture.execute(await fixture.prepare("hand-over"));
+    await fixture.execute(prepared);
     const successor = Object.fromEntries(environmentMap(fixture.values("-e")));
     foldDelegatusEnvironment(successor);
     expect(successor.LLV_STATE_DIR).toBe(state);
     expect(successor[key]).toBe(writer);
-    const reader = Bun.spawnSync([process.execPath, "-e",
-      'import { readRuntimeHostHandoffIntent } from "./src/runtime-host/hostRelease"; console.log(JSON.stringify(readRuntimeHostHandoffIntent()))'], {
-      cwd: path.join(import.meta.dir, ".."), env: { HOME: fixture.root, XDG_CONFIG_HOME: fixture.root, TMPDIR: fixture.root, ...successor }, stdout: "pipe", stderr: "pipe",
-    });
-    expect(reader.exitCode).toBe(0);
-    expect(JSON.parse(reader.stdout.toString())).toMatchObject({
+    // Resolve the reader's paths under its own root. Only the directory
+    // passed to docker run exposes the host writer's file to this reader.
+    const readerRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bootstrap-reader-"));
+    fixtureRoots.push(readerRoot);
+    const readIntent = () => {
+      const reader = Bun.spawnSync([process.execPath, "-e",
+        'import { readRuntimeHostHandoffIntent } from "./src/runtime-host/hostRelease"; console.log(JSON.stringify(readRuntimeHostHandoffIntent()))'], {
+        cwd: path.join(import.meta.dir, ".."), env: {
+          ...successor, HOME: readerRoot, XDG_CONFIG_HOME: readerRoot, TMPDIR: readerRoot,
+          [key]: path.join(readerRoot, successor[key]),
+        }, stdout: "pipe", stderr: "pipe",
+      });
+      expect(reader.exitCode).toBe(0);
+      return JSON.parse(reader.stdout.toString());
+    };
+    expect(readIntent()).toBeNull();
+    const bind = fixture.values("-v").find(value => value.split(":")[1] === fixture.root);
+    expect(bind).toBe(`${fixture.root}:${fixture.root}:rw`);
+    const [source, destination] = bind!.split(":");
+    const mounted = path.join(readerRoot, destination);
+    fs.mkdirSync(path.dirname(mounted), { recursive: true });
+    fs.symlinkSync(source, mounted, "dir");
+    expect(readIntent()).toMatchObject({
       predecessorId: "original-id", previousRelease: { image: "fixture:original" }, successorRelease: { image: "fixture:successor" },
     });
   } finally {
     if (previous === undefined) delete process.env[key];
     else process.env[key] = previous;
+  }
+}, 30_000);
+
+test("equal record paths require a shared writable parent that the successor will mount", async () => {
+  const fixture = serviceFixture();
+  const key = "LLV_RUNTIME_HOST_HANDOFF_INTENT_TARGET";
+  const saved = process.env[key];
+  const privateDir = path.join(fixture.root, "private");
+  const file = path.join(privateDir, "handoff.json");
+  const privateMount = { Type: "tmpfs", Source: "", Destination: privateDir, RW: true };
+  try {
+    process.env[key] = file;
+    fs.writeFileSync(fixture.file, `${key}=${file}`);
+    // The top-level bind is shared, but a nested mount hides its contents.
+    fixture.mounts.push(privateMount);
+    await expect(fixture.prepare()).rejects.toThrow("shared writable directory bind");
+    Object.assign(privateMount, { Type: "bind", Source: privateDir, RW: false });
+    await expect(fixture.prepare()).rejects.toThrow("shared writable directory bind");
+    Object.assign(privateMount, { Source: fixture.root, RW: true });
+    await expect(fixture.prepare()).rejects.toThrow("shared writable directory bind");
+    privateMount.Source = privateDir;
+    await expect(fixture.prepare()).rejects.toThrow("bind is not copied");
+
+    fixture.mounts.pop();
+    const rootMount = fixture.mounts.shift()!;
+    await expect(fixture.prepare()).rejects.toThrow("shared writable directory bind");
+    expect(fixture.calls.every(args => args[1] === "ls" || args[1] === "inspect")).toBe(true);
+    fixture.mounts.unshift(rootMount);
+    const prepared = await fixture.prepare("hand-over");
+    // Inspect the parked reader too. The candidate image can add a volume.
+    fixture.state.successorMounts = [...fixture.mounts, { ...privateMount, Type: "volume" }];
+    let published = false;
+    fixture.state.onIntent = () => { published = true; };
+    await expect(fixture.execute(prepared)).rejects.toThrow("shared writable directory bind");
+    expect(published).toBe(false);
+    expect(fixture.owner()).toBe(42);
+  } finally {
+    if (saved === undefined) delete process.env[key];
+    else process.env[key] = saved;
   }
 }, 30_000);
 
@@ -341,6 +415,30 @@ test("Compose project interpolation survives the original launch and a successor
     const next = await fixture.prepare("plan", { COMPOSE_PROJECT_NAME: "unrelated" });
     expect(next.bootstrapEnvironment!.entries).toContain(`INSTANCE=${original}`);
   }
+}, 30_000);
+
+test("the first upgrade of a legacy successor requires the launch project when the service file uses it", async () => {
+  const fixture = serviceFixture();
+  for (const key of Object.keys(fixture.originalLabels)) delete fixture.originalLabels[key];
+  Object.assign(fixture.originalLabels, {
+    "dev.live-log-viewer.runtime-host-successor": "1", "dev.live-log-viewer.runtime-host-predecessor": "launch-id",
+  });
+  fs.writeFileSync(fixture.file, "LITERAL='project name'");
+  const literal = await fixture.prepare();
+  expect(literal.bootstrapEnvironment!.entries).toContain("LITERAL=project name");
+  expect(literal.bootstrapEnvironment!.composeProjectName).toBeUndefined();
+
+  const project = "previous-install";
+  fs.writeFileSync(fixture.file, "INSTANCE=${COMPOSE_PROJECT_NAME}");
+  const launch = compose(fixture.root, { LLV_ENV_FILE: fixture.file, COMPOSE_PROJECT_NAME: project });
+  fixture.originalEnv.set("INSTANCE", launch.services["runtime-host"].environment.INSTANCE);
+  await expect(fixture.prepare()).rejects.toThrow("set COMPOSE_PROJECT_NAME to the original launch project");
+  expect(fixture.calls.some(args => args[0] === "run")).toBe(false);
+  const prepared = await fixture.prepare("stage", { COMPOSE_PROJECT_NAME: project });
+  expect(prepared.plan.changedEnvironmentKeys).not.toContain("INSTANCE");
+  await fixture.execute(prepared);
+  expect(fixture.values("-e")).toContain(`INSTANCE=${project}`);
+  expect(fixture.values("--label")).toContain(`dev.live-log-viewer.compose-project=${project}`);
 }, 30_000);
 
 test("an absolute service file survives removal of the original launch checkout", async () => {
@@ -372,6 +470,28 @@ test("printed changes use client proxies and expose service proxy edits and remo
   fs.writeFileSync(fixture.file, "");
   expect(await plan()).toContain("HTTP_PROXY");
   expect(await plan()).not.toContain("http_proxy");
+}, 30_000);
+
+test("Docker resolves a shorthand daemon host for the proxy plan and parked hand-over", async () => {
+  const fixture = serviceFixture();
+  const shell = { DOCKER_HOST: "unix://" };
+  fs.writeFileSync(path.join(fixture.root, "config.json"), JSON.stringify({ proxies: {
+    "unix:///var/run/docker.sock": { httpProxy: "client-proxy", noProxy: "client-bypass" },
+  } }));
+  const settings = (await fixture.prepare("plan", shell)).bootstrapEnvironment!.entries;
+  const priorProxies = [...fixture.originalEnv].filter(([key]) => /_proxy$/i.test(key));
+  fixture.originalEnv.clear();
+  for (const [key, value] of [...environmentMap([...fixture.defaults, ...settings]), ...priorProxies]) {
+    fixture.originalEnv.set(key, value);
+  }
+  const stage = await fixture.prepare("stage", shell);
+  expect(stage.plan.changedEnvironmentKeys).toEqual([]);
+  await fixture.execute(stage);
+  expect(fixture.values("-e").some(entry => /_proxy=/i.test(entry))).toBe(false);
+  const resume = await fixture.prepare("hand-over", shell);
+  expect(resume.plan.changedEnvironmentKeys).toEqual([]);
+  expect((await fixture.execute(resume)).handedOver).toBe(true);
+  expect(fixture.calls.filter(args => args[0] === "run")).toHaveLength(1);
 }, 30_000);
 
 test("restaging at the removal boundary keeps a successor that has acquired the fence running", async () => {

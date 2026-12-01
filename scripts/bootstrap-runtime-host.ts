@@ -54,6 +54,7 @@ import {
   writeRuntimeHostRelease,
 } from "../src/runtime-host/hostRelease";
 import {
+  assertSharedRecordMounts,
   changedEnvironmentKeys,
   environmentMap,
   findRuntimeHostPredecessor,
@@ -240,20 +241,31 @@ async function bootstrapServiceEnvironment(
     env_file: [{ path: file.replaceAll("$", () => "$$"), required }],
   };
   const model = JSON.stringify({ services: { bootstrap: service } });
-  const projectName = predecessor.composeProjectName || shell.COMPOSE_PROJECT_NAME || "agent-log-viewer";
+  const projectName = predecessor.composeProjectName || shell.COMPOSE_PROJECT_NAME;
   // Keep the install's .env interpolation context while it exists. A
   // retired checkout is only required to resolve a recorded relative path.
   const cwd = !override && projectDir && (!path.isAbsolute(selected) || fs.existsSync(projectDir))
     ? projectDir : undefined;
-  let configured: Record<string, string | null>;
-  try {
-    const raw = await command(["docker", "compose", "-p", projectName, "-f", "-", "config", "--format", "json"], {
-      cwd, stdin: new Blob([model]), env: { ...process.env, COMPOSE_PROJECT_NAME: projectName },
-    });
-    // Compose escapes literal dollars for re-interpolation of rendered config.
-    configured = JSON.parse(raw.replaceAll("$$", () => "$")).services.bootstrap.environment ?? {};
-  } catch {
-    throw new Error("could not resolve the runtime-host service env file with Docker Compose");
+  async function render(name: string): Promise<Record<string, string | null>> {
+    try {
+      const raw = await command(["docker", "compose", "-p", name, "-f", "-", "config", "--format", "json"], {
+        cwd, stdin: new Blob([model]), env: { ...process.env, COMPOSE_PROJECT_NAME: name },
+      });
+      // Compose escapes literal dollars for re-interpolation of rendered config.
+      return JSON.parse(raw.replaceAll("$$", () => "$")).services.bootstrap.environment ?? {};
+    } catch {
+      throw new Error("could not resolve the runtime-host service env file with Docker Compose");
+    }
+  }
+  const configured = await render(projectName || "bootstrap-a");
+  if (!projectName) {
+    // Legacy successors have no project label. Let Compose evaluate quoting
+    // and indirect references, and only require the launch name if it matters.
+    const alternate = await render("bootstrap-b");
+    if (Object.keys(configured).length !== Object.keys(alternate).length
+      || Object.keys(configured).some(key => configured[key] !== alternate[key])) {
+      throw new Error("set COMPOSE_PROJECT_NAME to the original launch project to resolve the runtime-host service env file");
+    }
   }
   const settings = new Map<string, string>();
   for (const [key, value] of Object.entries(configured)) {
@@ -294,8 +306,7 @@ async function clientProxyEntries(shell: Readonly<Record<string, string | undefi
   if (!proxies) return [];
   let config = proxies.default;
   if (Object.keys(proxies).some(key => key !== "default")) {
-    const endpoint = (!shell.DOCKER_CONTEXT && shell.DOCKER_HOST)
-      || await docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]);
+    const endpoint = await docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]);
     config = proxies[endpoint] ?? config;
   }
   return ["http", "https", "ftp", "no", "all"].flatMap(protocol => {
@@ -303,6 +314,18 @@ async function clientProxyEntries(shell: Readonly<Record<string, string | undefi
     const key = `${protocol}_proxy`;
     return value ? [`${key}=${value}`, `${key.toUpperCase()}=${value}`] : [];
   });
+}
+
+// Pin the writer and reader to the same physical parent even if the host
+// uses a configuration directory alias. The durable writer creates missing
+// directories, and replaces the final directory entry by atomic rename.
+function physicalDirectory(directory: string): string {
+  try {
+    return fs.realpathSync(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || fs.lstatSync(directory, { throwIfNoEntry: false })) throw error;
+    return path.join(physicalDirectory(path.dirname(directory)), path.basename(directory));
+  }
 }
 
 type RuntimeHostDocker = Parameters<typeof findRuntimeHostPredecessor>[0]["docker"];
@@ -339,23 +362,28 @@ export async function prepareRuntimeHostBootstrap(
     // Bootstrap and the booted adapter must address the same durable records
     // even when the service file changes the default state directory.
     const previous = environmentMap(inspected.env);
-    for (const [key, filename] of [
-      ["LLV_RUNTIME_HOST_RELEASE_TARGET", records.release],
-      ["LLV_RUNTIME_HOST_HANDOFF_INTENT_TARGET", records.handoff],
-      ["LLV_RUNTIME_HOST_ROLLBACK_TARGET", records.rollback],
-      ["LLV_RUNTIME_HOST_ROLLBACK_INTENT_TARGET", records.rollbackIntent],
+    for (const [key, record] of [
+      ["LLV_RUNTIME_HOST_RELEASE_TARGET", "release"],
+      ["LLV_RUNTIME_HOST_HANDOFF_INTENT_TARGET", "handoff"],
+      ["LLV_RUNTIME_HOST_ROLLBACK_TARGET", "rollback"],
+      ["LLV_RUNTIME_HOST_ROLLBACK_INTENT_TARGET", "rollbackIntent"],
     ] as const) {
       const alias = key.replace("LLV_", "DELEGATUS_");
       const selected = effective.get(alias) ?? effective.get(key);
       const installed = previous.get(alias) ?? previous.get(key);
-      if (!path.isAbsolute(filename) || (selected && selected !== filename) || (installed && installed !== filename)) {
+      const filename = records[record];
+      if (!path.isAbsolute(filename)) throw new Error(`runtime-host record must be absolute for ${key}`);
+      const physical = path.join(physicalDirectory(path.dirname(filename)), path.basename(filename));
+      if ([selected, installed].some(value => value && value !== filename && value !== physical)) {
         throw new Error(`runtime-host record location differs from bootstrap for ${key}`);
       }
-      if (!selected) {
-        // An empty alias would win again when the runtime folds prefixes.
-        serviceEnvironment.set(effective.has(alias) ? alias : key, filename);
+      if (fs.lstatSync(physical, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new Error(`runtime-host record is a symbolic link for ${key}`);
       }
+      records[record] = physical;
+      serviceEnvironment.set(effective.has(alias) ? alias : key, physical);
     }
+    assertSharedRecordMounts(inspected.mounts, Object.values(records), inspected.binds);
     if (defaults) clientProxies = await clientProxyEntries(shell, ports.docker);
   }
   const entries = Array.from(serviceEnvironment, ([key, value]) => `${key}=${value}`);
@@ -367,7 +395,7 @@ export async function prepareRuntimeHostBootstrap(
   });
   const bootstrapEnvironment = inspected && service ? {
     predecessorId: inspected.id, composeProjectName: service.projectName,
-    clientProxies, entries,
+    clientProxies, entries, recordFiles: Object.values(records),
     restage: target.mode === "stage",
   } : undefined;
   return { plan, bootstrapEnvironment, records };

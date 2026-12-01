@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import { withoutUnsupportedApiCredentialEntries } from "@/lib/environmentIsolation";
 
 import type { ViewerReleaseIdentity } from "@/lib/runtime/contracts";
@@ -97,7 +98,14 @@ export interface RuntimeHostSuccessorOptions {
   registryBackendMode?: AgentRegistryBackendMode;
   fenceWait?: RuntimeHostSuccessorFenceWait;
   /** Bootstrap's effective service environment, captured when rendering the plan. */
-  bootstrapEnvironment?: { predecessorId: string; entries: string[]; composeProjectName?: string; clientProxies: string[]; restage?: boolean };
+  bootstrapEnvironment?: {
+    predecessorId: string;
+    entries: string[];
+    composeProjectName?: string;
+    clientProxies: string[];
+    recordFiles: string[];
+    restage?: boolean;
+  };
 }
 
 export interface RuntimeHostPredecessorIdentity {
@@ -172,11 +180,37 @@ interface PredecessorTopology {
   composeProjectName?: string;
   containerUser: string;
   workingDir: string;
+  mounts: ContainerMount[];
   binds: string[];
   groupAdd: string[];
   networkMode: string;
   pidMode: string;
   privileged: boolean;
+}
+
+interface ContainerMount {
+  Type: string;
+  Source: string;
+  Destination: string;
+  RW: boolean;
+}
+
+/** Records are atomically replaced inside a directory shared with the host.
+    The deepest mount wins, including a private mount shadowing a shared one. */
+export function assertSharedRecordMounts(mounts: ContainerMount[], files: string[], copiedBinds?: string[]): void {
+  for (const file of files) {
+    const mount = mounts.filter(({ Destination }) => Destination === file || file.startsWith(path.join(Destination, "/")))
+      .sort((a, b) => b.Destination.length - a.Destination.length)[0];
+    if (!mount || mount.Type !== "bind" || !mount.RW || mount.Source !== mount.Destination || mount.Destination === file) {
+      throw new Error(`runtime-host record requires a shared writable directory bind for ${path.basename(file)}`);
+    }
+    // successorRunArgs replays HostConfig.Binds. An inspected mount created
+    // some other way on the predecessor does not establish a successor bind.
+    const spec = `${mount.Source}:${mount.Destination}`;
+    if (copiedBinds && !copiedBinds.some(bind => bind === spec || bind.startsWith(`${spec}:`))) {
+      throw new Error(`runtime-host record bind is not copied to the successor for ${path.basename(file)}`);
+    }
+  }
 }
 
 function stringArray(value: unknown): string[] {
@@ -249,6 +283,7 @@ function parseTopology(id: string, pid: number, raw: string): PredecessorTopolog
     cmd,
     containerUser: typeof config.User === "string" ? config.User : "",
     workingDir: typeof config.WorkingDir === "string" ? config.WorkingDir : "",
+    mounts: Array.isArray(container.Mounts) ? container.Mounts : [],
     binds: stringArray(hostConfig.Binds),
     groupAdd: stringArray(hostConfig.GroupAdd),
     networkMode: typeof hostConfig.NetworkMode === "string" ? hostConfig.NetworkMode : "host",
@@ -277,12 +312,15 @@ async function findPredecessor(ports: PredecessorDiscoveryPorts): Promise<Predec
     (#1216). `null` means no running generation holds the fence. */
 export async function findRuntimeHostPredecessor(
   ports: PredecessorDiscoveryPorts,
-): Promise<(RuntimeHostPredecessorIdentity & { env: string[]; imageId: string; composeProjectDirectory?: string; composeProjectName?: string }) | null> {
+): Promise<Pick<PredecessorTopology,
+  keyof RuntimeHostPredecessorIdentity | "env" | "imageId" | "mounts" | "binds" | "composeProjectDirectory" | "composeProjectName"
+> | null> {
   const predecessor = await findPredecessor(ports);
   return predecessor === null
     ? null
     : {
       id: predecessor.id, name: predecessor.name, image: predecessor.image, imageId: predecessor.imageId, env: predecessor.env,
+      mounts: predecessor.mounts, binds: predecessor.binds,
       ...(predecessor.composeProjectName ? { composeProjectName: predecessor.composeProjectName } : {}),
       ...(predecessor.composeProjectDirectory ? { composeProjectDirectory: predecessor.composeProjectDirectory } : {}),
     };
@@ -587,6 +625,10 @@ async function observeStableSuccessor(
   const firstEvidence = await ports.docker(["container", "inspect", name]);
   if (!successorIsReady(firstEvidence, name, candidate, options)) {
     throw new Error(`runtime-host successor container failed its identity or running-state gate - ${runtimeHostSuccessorObservation(firstEvidence, name, candidate, options)}`);
+  }
+  if (options.bootstrapEnvironment) {
+    const [container] = JSON.parse(firstEvidence);
+    assertSharedRecordMounts(container.Mounts ?? [], options.bootstrapEnvironment.recordFiles);
   }
   ports.reportPhase?.(`observing runtime-host successor stability for ${Math.round(DOCKER_RESTART_POLICY_STABILITY_MS / 1_000)}s`);
   await (ports.wait ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds))))(DOCKER_RESTART_POLICY_STABILITY_MS);

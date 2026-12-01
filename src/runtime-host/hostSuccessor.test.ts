@@ -1044,6 +1044,7 @@ test("issue 1216: the fence owner is resolvable as a named predecessor container
     image: "agent-log-viewer:deploy-704ff4636294",
     imageId: "original-image-id",
     env: JSON.parse(predecessorInspect)[0].Config.Env,
+    mounts: [], binds: JSON.parse(predecessorInspect)[0].HostConfig.Binds,
   });
 });
 
