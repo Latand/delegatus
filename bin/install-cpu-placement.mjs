@@ -20,12 +20,12 @@
  * file with other content is left alone unless --force is given.
  */
 import fs from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AGENT_SLICE, AGENT_WEIGHT, SERVICE_SLICE, VIEWER_WEIGHT, effectiveWeights, viewerCgroup } from "./service-priority.mjs";
+import { AGENT_SLICE, AGENT_WEIGHT, SERVICE_SLICE, VIEWER_WEIGHT, effectiveWeights, userServiceCgroup } from "./service-priority.mjs";
 import { managerConfigHome, SERVICE_NAME, serviceCommand } from "./service-manager.mjs";
 
 const serviceDropIn = (weight = VIEWER_WEIGHT) =>
@@ -145,20 +145,34 @@ export async function applyCpuPlacement({ unit, dir, run = systemctl, forceReloa
 }
 
 /** Update only the service that owns the running launcher. */
-export async function refreshLauncherCpuPlacement() {
+export async function refreshLauncherCpuPlacement(installRoot) {
   const testFixture = process.env.NODE_ENV === "test";
   const membershipsPath = testFixture ? process.env.LLV_TEST_CPU_PLACEMENT_MEMBERSHIPS : undefined;
   if (process.platform !== "linux" || !process.env.INVOCATION_ID && !membershipsPath) return;
   const cgroupRoot = testFixture ? process.env.LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT || "/sys/fs/cgroup" : "/sys/fs/cgroup";
-  const groups = viewerCgroup(await readFile(membershipsPath || "/proc/self/cgroup", "utf8"));
+  const groups = userServiceCgroup(await readFile(membershipsPath || "/proc/self/cgroup", "utf8"));
   if (!groups) return;
-  await applyCpuPlacement({ unit: SERVICE_NAME, dir: await managerUnitDirectory() });
-  const [viewer, agents] = await Promise.all([
+  if (groups.unit !== SERVICE_NAME) {
+    // A terminal or transient agent service can also launch the CLI. Only
+    // install drop-ins for a persistent service that actually owns it.
+    const shown = await systemctl(["show", groups.unit, "-p", "Transient", "-p", "ExecStart", "-p", "WorkingDirectory", "-p", "MainPID"]).catch(() => "");
+    if (!shown.split("\n").includes("Transient=no")) return;
+    const { unitRunsLauncher } = await import("./launcher-service-proof.mjs");
+    if (!unitRunsLauncher(groups.unit, installRoot, process.pid, { show: () => shown })) return;
+  }
+  process.env.LLV_PRIORITY_SERVICE_UNIT = groups.unit;
+  await applyCpuPlacement({ unit: groups.unit, dir: await managerUnitDirectory() });
+  const agentDirectory = path.join(cgroupRoot, groups.agents);
+  const [viewer, agents, activeAgents] = await Promise.all([
     effectiveWeights(path.join(cgroupRoot, groups.viewer), VIEWER_WEIGHT),
-    effectiveWeights(path.join(cgroupRoot, groups.agents), AGENT_WEIGHT),
+    effectiveWeights(agentDirectory, AGENT_WEIGHT),
+    stat(agentDirectory).then(() => true, error => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }),
   ]);
   if (!groups.siblings || viewer.cpu !== VIEWER_WEIGHT || viewer.io !== VIEWER_WEIGHT
-      || (agents.cpu !== null && agents.cpu !== AGENT_WEIGHT) || (agents.io !== null && agents.io !== AGENT_WEIGHT)) {
+      || (activeAgents && (agents.cpu !== AGENT_WEIGHT || agents.io !== AGENT_WEIGHT))) {
     throw new Error("the kernel has not applied the required service priority");
   }
 }

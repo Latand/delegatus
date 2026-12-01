@@ -267,7 +267,7 @@ the members that neither the serving generation nor an agent accounts for; the
 the kernel's `cpu.weight` in the actual cgroup must read `1000`: systemd
 accepts the setting even where the parent slice never enabled the cpu
 controller. Missing, invalid or unreadable weights fail the check. The sample
-records both as `weight` and `effectiveWeight`. For `delegatus.service` it also
+records both as `weight` and `effectiveWeight`. For an installed service it also
 records the configured and kernel CPU and I/O weights of the Viewer and agent
 slice in `placement.priority`. An inactive agent slice has configured weights
 and no kernel readings. An undelegated I/O controller appears as a warning in

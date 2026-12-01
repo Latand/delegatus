@@ -803,7 +803,9 @@ directory into their isolated environment.
 `delegatus service install` writes the profiles into the user manager's
 persistent configuration. The approved checkout deploy applies them before
 publication. The launcher reconciles them when starting in `delegatus.service`
-and before an in-process serving restart. Applying a release reloads the manager
+and before an in-process serving restart. A custom persistent user service
+receives the same weights after the launcher verifies that the unit starts
+this installation or owns its launcher process. Applying a release reloads the manager
 if the drop-ins change or are absent from its loaded state. This step leaves
 restart and relocation to the lifecycle procedure.
 
@@ -912,14 +914,20 @@ weight from persistent configuration.
 For Docker, the managed serving containers use elevated CPU shares and block
 I/O weights. The Compose testing container requests lower CPU and I/O weights.
 The Docker engine and cgroup driver translate those values into host controls.
-The weights compare containers in the same parent. Agent processes that share
-a serving container's cgroup also share its container priority. Entering the
-host namespaces through a shim does not change cgroup membership.
+The weights compare containers in the same parent. Entering the host namespaces leaves cgroup
+membership in place. The image starts agent CLIs with a nice increment of 10
+and best-effort I/O priority 7 before entering the host. Their descendants
+inherit those priorities, including when the signal sandbox falls back. Gates
+started by the user manager take their own service weights. System reports the
+Viewer container's kernel readings and flags missing or unexpected weights.
+Separate agent slice weights are visible on systemd installations.
 
 macOS and Windows lack the Linux controller hierarchy. macOS launchd installs
 already request `ProcessType=Interactive` for the launcher. Delegatus does not
 apply per-agent process priority classes on macOS or Windows, so the two
-platforms have no equivalent CPU and disk weights.
+platforms have no equivalent CPU and disk weights. A nice value or Windows
+priority class affects individual processes. It cannot reserve a share for
+the Viewer against the combined load of all agents and independent gates.
 
 Runtime values are a separate matter. Once a checkout carries this change, every
 gate it runs creates `delegatus-agents-work.slice` at runtime and sets

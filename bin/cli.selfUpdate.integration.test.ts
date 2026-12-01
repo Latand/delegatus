@@ -48,14 +48,14 @@ test("relaunch replaces launcher, web and host under the same supervisor PID", a
   expect(child.exitCode).toBeNull();
 }, 30_000);
 
-test("managed launcher replacement restores and reads back removed persistent priority", async () => {
+test.each(["delegatus.service", "viewer-fixture.service"])("managed launcher replacement restores persistent priority in %s", async unit => {
   const fixture = install();
   const root = path.join(fixture.root, "priority-fixture");
   const config = path.join(root, "config");
   const commands = path.join(root, "commands");
   const cgroups = path.join(root, "cgroups");
   const manager = "/user.slice/user-501.slice/user@501.service";
-  const viewerGroup = `${manager}/delegatus.slice/delegatus.service`;
+  const viewerGroup = `${manager}/delegatus.slice/${unit}`;
   const agentsGroup = `${manager}/delegatus.slice/delegatus-agents.slice`;
   const memberships = path.join(root, "memberships");
   const managerCalls = path.join(root, "systemctl.calls");
@@ -75,21 +75,25 @@ shift
 case "$1" in
   show-environment) printf 'XDG_CONFIG_HOME=%s\\n' "$LLV_TEST_CPU_PLACEMENT_CONFIG" ;;
   daemon-reload)
-    for unit in delegatus.service delegatus-agents.slice; do
+    for unit in ${unit} delegatus-agents.slice; do
       file="$LLV_TEST_CPU_PLACEMENT_CONFIG/systemd/user/$unit.d/cpu.conf"
       cpu=$(sed -n 's/^CPUWeight=//p' "$file")
       io=$(sed -n 's/^IOWeight=//p' "$file")
-      if [ "$unit" = delegatus.service ]; then group="$LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT${viewerGroup}"; bfq=181; else group="$LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT${agentsGroup}"; bfq=20; fi
+      if [ "$unit" = ${unit} ]; then group="$LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT${viewerGroup}"; bfq=181; else group="$LLV_TEST_CPU_PLACEMENT_CGROUP_ROOT${agentsGroup}"; bfq=20; fi
       printf '%s\\n' "$cpu" > "$group/cpu.weight"
       [ "$io" = 1000 ] || [ "$io" = 20 ]
       printf 'default %s\\n' "$bfq" > "$group/io.bfq.weight"
     done ;;
   show)
     unit="$2"
+    if [ "$4" = Transient ]; then
+      printf 'Transient=no\\nMainPID=%s\\n' "$PPID"
+      exit 0
+    fi
     file="$LLV_TEST_CPU_PLACEMENT_CONFIG/systemd/user/$unit.d/cpu.conf"
     if [ -f "$file" ]; then
       printf 'DropInPaths=%s\\n' "$file"
-      if [ "$unit" = delegatus.service ]; then printf 'Slice=delegatus.slice\\n'; fi
+      if [ "$unit" = ${unit} ]; then printf 'Slice=delegatus.slice\\n'; fi
       sed -n '/^CPUWeight=/p; /^IOWeight=/p' "$file"
     fi ;;
   *) exit 2 ;;

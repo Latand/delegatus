@@ -4023,6 +4023,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "resources.free": "{amount} вільно",
   "resources.stale": "дані про ресурси застарілі: {stale}",
   "resources.captured": "знято {age}",
+  "resources.priorityContainer": "Ваги контейнера Viewer",
+  "resources.priorityContainerWarning": "Перевірте пріоритет ЦП і диска для контейнера Viewer. Вага відсутня або відрізняється від налаштувань розгортання.",
   "resources.priorityViewer": "Ваги Viewer",
   "resources.priorityAgents": "Ваги агентів",
   "resources.priorityWeights": "ЦП {cpu} · диск {io}",

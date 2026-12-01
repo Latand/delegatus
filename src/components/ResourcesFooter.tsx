@@ -68,9 +68,9 @@ export function ServicePriorityLines({ priority }: { priority: NonNullable<Resou
   });
   return (
     <div className="space-y-0.5 text-[11px] leading-[14px] tabular-nums" data-service-priority>
-      <div>{t("resources.priorityViewer")} · {weights(priority.viewer)}</div>
-      <div>{t("resources.priorityAgents")} · {weights(priority.agents)}</div>
-      {priority.warning ? <div role="status" className="text-warning">{t("resources.priorityWarning")}</div> : null}
+      <div>{t(priority.agents ? "resources.priorityViewer" : "resources.priorityContainer")} · {weights(priority.viewer)}</div>
+      {priority.agents && <div>{t("resources.priorityAgents")} · {weights(priority.agents)}</div>}
+      {priority.warning ? <div role="status" className="text-warning">{t(priority.agents ? "resources.priorityWarning" : "resources.priorityContainerWarning")}</div> : null}
     </div>
   );
 }

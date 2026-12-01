@@ -1878,7 +1878,7 @@ class Checkout:
         if not configured or not actual:
             raise RuntimeError("service placement unreadable")
         parent = systemd_properties(self.command(["systemctl", "--user", "show", CPU_SLICE, "-p", "ControlGroup"])).get("ControlGroup")
-        if parent == "" and self.unit == VIEWER_UNIT:
+        if parent == "":
             # A fresh installation may have no running agents to activate the
             # destination slice. Its path follows from the serving user manager.
             manager = re.match(r"^(/user\.slice/user-(\d+)\.slice/user@\2\.service)/", actual)
@@ -1889,10 +1889,16 @@ class Checkout:
         return {"slice": configured, "expected": parent.rstrip("/") + "/" + self.unit, "actual": actual,
                 "weight": unit.get("CPUWeight")}
 
+    def persistent_priority_unit(self):
+        if self.unit == VIEWER_UNIT:
+            return True
+        transient = systemd_properties(self.show([self.unit], "Transient")).get("Transient")
+        if transient not in {"yes", "no"}:
+            raise RuntimeError("service persistence unreadable")
+        return transient == "no"
+
     def apply_priority(self):
-        # A custom installation may use a different hierarchy. Its existing
-        # placement contract remains the one that installation configured.
-        if self.unit != VIEWER_UNIT:
+        if not self.persistent_priority_unit():
             return
         writer = pathlib.Path(__file__).resolve().parent.parent / "bin/install-cpu-placement.mjs"
         try:
@@ -1919,8 +1925,9 @@ class Checkout:
                                if line.startswith("default ")), None)
                 if io is None:
                     with contextlib.suppress(FileNotFoundError):
-                        bfq = next((int(line.split()[1]) for line in (cgroup / "io.bfq.weight").read_text().splitlines()
-                                    if line.startswith("default ")), None)
+                        output = (cgroup / "io.bfq.weight").read_text().strip()
+                        bfq = int(output) if output.isdecimal() else next(
+                            (int(line.split()[1]) for line in output.splitlines() if line.startswith("default ")), None)
             effective_io = int(io) if io is not None else (int(expected) if bfq is not None and bfq_weight(expected) == bfq else None)
             result[name] = {"CPUWeight": unit["CPUWeight"], "IOWeight": unit["IOWeight"],
                             "cpu.weight": cpu, "io.weight": io, "io.bfq.weight": bfq}
@@ -3356,7 +3363,7 @@ class Checkout:
                 observed["effectiveWeight"] = None
             if observed["weight"] != CPU_WEIGHT or observed["effectiveWeight"] != CPU_WEIGHT:
                 raise RuntimeError("required CPU weight not in effect")
-            if self.unit == VIEWER_UNIT:
+            if self.persistent_priority_unit():
                 observed["priority"] = self.priority(observed["actual"])
         check("placement", placement)
         return result

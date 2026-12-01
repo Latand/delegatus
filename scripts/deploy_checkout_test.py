@@ -441,8 +441,15 @@ class AdapterContracts(unittest.TestCase):
         self.assertEqual(args[2:], ["--unit", "delegatus.service", "--apply"])
         self.assertEqual(timeout, 25)
         adapter.unit = "fixture.service"
+        adapter.show = lambda units, prop: "Transient=yes"
         adapter.apply_priority()
         self.assertEqual(len(calls), 1)
+        adapter.show = lambda units, prop: "Transient=no"
+        adapter.apply_priority()
+        self.assertEqual(calls[-1][0][2:], ["--unit", "fixture.service", "--apply"])
+        adapter.show = lambda units, prop: ""
+        with self.assertRaisesRegex(RuntimeError, "persistence unreadable"):
+            adapter.apply_priority()
 
     def test_priority_checks_both_units_and_distinguishes_io_delegation(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -472,6 +479,8 @@ class AdapterContracts(unittest.TestCase):
                 (parent / name / "io.bfq.weight").write_text(f"default {value}\n")
             self.assertEqual(adapter.priority(viewer_group)[adapter.unit]["io.bfq.weight"], 181)
             self.assertEqual(adapter.priority(viewer_group)["delegatus-agents.slice"]["io.bfq.weight"], 20)
+            (parent / adapter.unit / "io.bfq.weight").write_text("181\n")
+            self.assertEqual(adapter.priority(viewer_group)[adapter.unit]["io.bfq.weight"], 181)
             (parent / "delegatus-agents.slice" / "io.bfq.weight").write_text("default 21\n")
             with self.assertRaisesRegex(RuntimeError, "required I/O weight"):
                 adapter.priority(viewer_group)
@@ -2282,6 +2291,8 @@ class CheckoutIntegration(unittest.TestCase):
             return ""
         state = "ActiveState=" + ("active" if self.active else "inactive")
         if "show" in args:
+            if "Transient" in args:
+                return "Transient=yes"
             if "Id" in args:
                 return "\n\n".join("\n".join(key + "=" + value for key, value in self.scopes.get(name, {}).items())
                                    for name in args[3:args.index("-p")])

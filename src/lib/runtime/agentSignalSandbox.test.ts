@@ -590,14 +590,14 @@ const ENTER_HOST = 'nsenter -t 1 -m -p -C --no-fork -- /usr/bin/setpriv --reuid=
 
 /** The Dockerfile's host CLI shim, written into the fixture with its host
  * entry replaced by the fixture's own and, optionally, its python3 moved. */
-function bridgeShim(root: string, python = "/usr/bin/python3", engine = "/bin/sh"): string {
+function bridgeShim(root: string, python = "/usr/bin/python3", engine = "/bin/sh", name = "engine"): string {
   const bin = path.join(root, "bridge-bin"); fs.mkdirSync(bin, { recursive: true });
   const source = fs.readFileSync(path.resolve("Dockerfile"), "utf8").match(/make_nsenter_shim\(\) \{[\s\S]*?\n\}/)![0];
   for (const part of [ENTER_HOST, '"/usr/local/bin/$name"', "/usr/bin/python3"]) expect(source).toContain(part);
   const fixture = source.replace(ENTER_HOST, '"\\$FIXTURE_ENTER"').replaceAll('"/usr/local/bin/$name"', `"${bin}/$name"`).replaceAll("/usr/bin/python3", python);
-  const made = spawnSync("bash", ["-c", `${fixture}\nmake_nsenter_shim engine '${engine.replaceAll("'", "'\\''")}'`], { encoding: "utf8" });
+  const made = spawnSync("bash", ["-c", `${fixture}\nmake_nsenter_shim ${name} '${engine.replaceAll("'", "'\\''")}'`], { encoding: "utf8" });
   expect(made.status, made.stderr).toBe(0);
-  return path.join(bin, "engine");
+  return path.join(bin, name);
 }
 
 const signalRuns = path.join(os.homedir(), ".cache/delegatus/signal-runs");
@@ -610,6 +610,25 @@ function secureExecEnter(root: string): string {
   fs.writeFileSync(enter, `#!/bin/sh\nexec env -u TMPDIR "$@"\n`, { mode: 0o700 });
   return enter;
 }
+
+test.skipIf(process.platform !== "linux")("Docker agent shims lower inherited CPU and disk priority before entering the host", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-bridge-priority-"));
+  try {
+    const env = fallbackEnv(root, { FIXTURE_ENTER: secureExecEnter(root), LC_ALL: "C" });
+    const probe = ["-c", 'ps -o ni= -p "$$"; ionice -p "$$"'];
+    const read = (name: string) => {
+      const shim = bridgeShim(root, "/usr/bin/python3", "/bin/sh", name);
+      const result = spawnSync(shim, probe, { env, encoding: "utf8", timeout: 5_000 });
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim().split("\n").map(line => line.trim());
+    };
+    const [original] = read("bun");
+    expect(Number(original)).toBe(os.getPriority());
+    for (const agent of ["claude", "codex", "copilot", "agy"]) {
+      expect(read(agent)).toEqual([String(Math.min(19, os.getPriority() + 10)), "best-effort: prio 7"]);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
 
 test.skipIf(process.platform !== "linux")("the host shim carries a stage TMPDIR across the setuid nsenter to the engine", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-bridge-tmpdir-"));

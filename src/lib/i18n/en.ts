@@ -4068,6 +4068,8 @@ export const en = {
   "resources.free": "{amount} free",
   "resources.stale": "resource data is stale: {stale}",
   "resources.captured": "captured {age}",
+  "resources.priorityContainer": "Viewer container weights",
+  "resources.priorityContainerWarning": "Check CPU and disk priority for the Viewer container. A weight is missing or differs from the deployment settings.",
   "resources.priorityViewer": "Viewer weights",
   "resources.priorityAgents": "Agent weights",
   "resources.priorityWeights": "CPU {cpu} · I/O {io}",
