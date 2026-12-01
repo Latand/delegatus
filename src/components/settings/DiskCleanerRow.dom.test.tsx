@@ -61,6 +61,20 @@ test.each(["en", "uk"] as const)("%s: the cleaner defaults on, switches off at o
 
 const mode = () => document.querySelector("[data-disk-cleaner-setting]")!.getAttribute("data-disk-cleaner-mode");
 
+test("an invalid stored setting shows the cleaner off and the switch can replace it", async () => {
+  const writes: unknown[] = [];
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    if (init?.method !== "PUT") return Response.json({ ...answer(null, null), diskCleanerMode: "off" });
+    writes.push(JSON.parse(String(init.body)));
+    return Response.json(answer(true, null));
+  }) as unknown as typeof fetch;
+  const toggle = await render();
+  expect(toggle().getAttribute("aria-checked")).toBe("false");
+  await act(async () => { toggle().click(); });
+  expect(writes).toEqual([{ diskCleaner: true }]);
+  expect(toggle().getAttribute("aria-checked")).toBe("true");
+});
+
 test.each(["LLV_CLEANER", "LLV_TEMP_SWEEP"] as const)("%s turning the cleaner off locks the switch off and names the variable", async variable => {
   serve({ value: true, environment: { mode: "off", variable } });
   const toggle = await render();

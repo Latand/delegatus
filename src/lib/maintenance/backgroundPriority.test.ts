@@ -45,6 +45,24 @@ test("the placement follows the install: a container enters its host, and opted-
   expect(mode({}, false, `0::/user.slice/${MAINTENANCE_UNIT_PREFIX}abc.scope\n`)).toBe("unplaced");
 });
 
+for (const { scenario, container, settings } of [
+  { scenario: "CPU placement is off", container: false, settings: { DELEGATUS_AGENT_CPU: "off" } },
+  { scenario: "Docker has no host shims", container: true, settings: {} },
+  { scenario: "the host has no user manager", container: false, settings: {} },
+]) test.skipIf(process.platform !== "linux")(`a capped Linux helper runs when ${scenario}`, () => {
+  const env: NodeJS.ProcessEnv = { ...settings, NODE_ENV: "production" };
+  const { command, args } = backgroundCommand(process.execPath, ["-e", 'console.log("started")'], {
+    env,
+    cgroup: () => "0::/system.slice/delegatus.service\n",
+    exists: file => file === "/.dockerenv" ? container : ["/usr/bin/nice", "/usr/bin/ionice"].includes(file) && fs.existsSync(file),
+    memoryMaxBytes: 64 * 1024 ** 2,
+  });
+  expect(command).not.toBe("/bin/sh");
+  const run = spawnSync(command, args, { env, encoding: "utf8", timeout: 20_000 });
+  expect(run.status, run.stderr).toBe(0);
+  expect(run.stdout.trim()).toBe("started");
+}, 25_000);
+
 test("macOS is niced and Windows keeps its command", () => {
   expect(backgroundCommand("bun", ["w.js"], { platform: "darwin", exists: everything }))
     .toEqual({ command: "/usr/bin/nice", args: ["-n", "10", "bun", "w.js"] });

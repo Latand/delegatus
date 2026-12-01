@@ -49,22 +49,22 @@ crosses between processes.
 
 ## Priority and placement
 
-Every Linux launch begins with a short shell step that asks the user's systemd
-manager to move its own process into a transient scope of
-`delegatus_maintenance.slice` (`CPUWeight=10`, `IOWeight=10`), then runs the
-command under `ionice -t -c 2 -n 7 nice -n 10`. The step runs in the process it
-moves, so the first launch of a Viewer is placed like every later one and each
-child is born in the scope. The scope has `MemoryMax` at the process's cap plus
-128 MiB and no swap. In a container install the call enters the host the way the
-agent shims do, and the helper leaves the Viewer container's cgroup, whatever
-weight that cgroup has. A capped Linux launch requires the kernel to report
-membership in that scope, a finite `memory.max` at or below the launch limit
-and `memory.swap.max` of zero. A nested helper can inherit the verified scope.
-A refused or unverifiable placement leaves the worker stopped. That includes a
-standalone launch when the user manager is unavailable or
-`DELEGATUS_AGENT_CPU=off` disables placement. `IOWeight` takes effect where the
-host delegates the IO controller. The command also sets ionice priority.
-macOS applies nice and Windows lowers the started process's priority class.
+Linux workers run under `ionice -t -c 2 -n 7 nice -n 10` where those commands
+are available. When systemd placement is enabled and a user manager is present,
+a short shell step first moves its own process into a transient scope of
+`delegatus_maintenance.slice` (`CPUWeight=10`, `IOWeight=10`). Each child is
+born in the scope. The scope has `MemoryMax` at the process's cap plus 128 MiB
+and no swap. A container with the nsenter shims requests the scope on the host
+and the helper leaves the Viewer's cgroup. `IOWeight` takes effect where the
+host delegates the IO controller.
+
+A capped launch that requests or inherits a scope requires the kernel to
+report membership in that scope, a finite `memory.max` at or below the launch
+limit and `memory.swap.max` of zero. A refused or unverifiable placement stops
+that launch. Standalone workers run in the starter's cgroup with low priority
+and the parent's RSS watchdog when `DELEGATUS_AGENT_CPU=off`, on a host
+without a user manager, or in Docker without host shims. macOS applies nice
+and Windows lowers the started process's priority class.
 
 ## Memory and time caps
 
@@ -76,12 +76,12 @@ macOS applies nice and Windows lowers the started process's priority class.
 | Release retention | ended above 768 MiB | 2 min per pass |
 
 The memory of a process includes its children (Git, the allocation worker). The
-parent samples the tree once a second and ends it above the cap. The scope's
-`MemoryMax` bounds what a sample misses: a burst between two samples, a
-descendant, or a large synchronous read. A helper the kernel ends is recorded as
-a memory cap. Reference proofs have no size limit of their own: a checkout of any
-size is proved within these marks, and only the reuse of a proof between ticks is
-bounded (16 MiB of kept reads).
+parent samples the tree once a second and ends it above the cap. Where the
+worker has a verified scope, `MemoryMax` also bounds bursts between samples
+and includes descendants. A helper the kernel ends is recorded as a memory
+cap. Reference proofs have no size limit of their own. A checkout of any size
+is proved within these marks, and reuse of a proof between ticks is bounded
+at 16 MiB of kept reads.
 
 Walks are deferred while the machine is short of memory: less than the smaller
 of a quarter of RAM and 8 GiB available, or memory PSI at `some avg10 >= 10` or

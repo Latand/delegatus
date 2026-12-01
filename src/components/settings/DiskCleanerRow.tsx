@@ -64,7 +64,7 @@ export function DiskCleanerRow() {
   };
   const override = status?.diskCleanerEnvironment ?? null;
   const locked = override?.mode === "off";
-  const enabled = !locked && status?.diskCleaner?.value !== false;
+  const enabled = status !== null && status.diskCleanerMode !== "off";
   const hint = locked ? t("settings.general.cleanerForced", { variable: override.variable })
     : override?.mode === "dry-run" ? t("settings.general.cleanerDryRun", { variable: override.variable })
       : t("settings.general.cleanerHint");
@@ -73,7 +73,7 @@ export function DiskCleanerRow() {
       attrs={{ "data-disk-cleaner-setting": "", "data-disk-cleaner-mode": status?.diskCleanerMode ?? "" }}
       label={t("settings.general.cleaner")}
       hint={hint}
-      enabled={status !== null && enabled}
+      enabled={enabled}
       disabled={busy || status === null || locked}
       onToggle={() => request(!enabled)}
     >

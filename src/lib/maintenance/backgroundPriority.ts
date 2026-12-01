@@ -13,8 +13,9 @@
  *
  * The user's systemd manager can move a process of the same user out of any
  * cgroup, a Viewer container's included. In a container the call enters the
- * host the way the agent shims do. A capped Linux worker starts only after
- * procfs and cgroupfs confirm its placement and limit.
+ * host the way the agent shims do. Where placement is disabled or unavailable,
+ * nice, ionice and the caller's RSS watchdog still apply. A capped launch that
+ * uses a scope requires procfs and cgroupfs to confirm its placement and limit.
  */
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -78,7 +79,6 @@ uid=$(id -u)
 place() {
   operation=place
   case "$mode" in inherit-*) operation=inherit ;; esac
-  if [ "$mode" = unavailable ]; then return 1; fi
   if [ "\${mode##*-}" = container ]; then
     nsenter -t 1 -m -p -C --no-fork -- /usr/bin/setpriv --reuid="$uid" --regid="$(id -g)" --groups="$(id -G | tr ' ' ',')" -- /usr/bin/env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS /bin/sh -c "$call" delegatus-manager "$uid" "$$" "$unit" "$limit" "$operation"
   else
@@ -124,9 +124,16 @@ function placementMode(env: Readonly<Record<string, string | undefined>>, exists
   if (requested === "off") return null;
   if (requested !== "auto") return requested;
   if (env.NODE_ENV === "test" || delegatusSetting(env, "AGENT_CPU") === "off" || insideMaintenanceScope(cgroup)) return null;
-  if (!exists("/.dockerenv")) return "host";
-  // The image's shims enter the host through a setuid nsenter with shared PIDs.
-  return env.LLV_DOCKER_NSENTER_SHIMS === "1" ? "container" : null;
+  if (exists("/.dockerenv")) {
+    // The image's shims enter the host through a setuid nsenter with shared PIDs.
+    return env.LLV_DOCKER_NSENTER_SHIMS === "1" ? "container" : null;
+  }
+  const uid = process.getuid?.();
+  const runtimeDir = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
+  // Check for a manager before attempting placement. Its cgroup also covers a
+  // running manager whose socket is hidden or whose session bus is misconfigured.
+  const manager = `/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service`;
+  return exists(`${runtimeDir}/systemd/private`) || exists(manager) ? "host" : null;
 }
 
 /** `command` as a background maintenance process. The wrappers execute the
@@ -146,9 +153,9 @@ export function backgroundCommand(command: string, args: string[], ports: Backgr
   let mode: string | null = platform === "linux" ? placementMode(env, exists, requested, cgroup) : null;
   const requireLimit = platform === "linux" && ports.memoryMaxBytes !== undefined
     && (env.NODE_ENV !== "test" || requested === "host" || requested === "container");
-  if (!mode && requireLimit) mode = insideMaintenanceScope(cgroup)
-    ? env.LLV_DOCKER_NSENTER_SHIMS === "1" ? "inherit-container" : "inherit-host"
-    : "unavailable";
+  if (!mode && requireLimit && insideMaintenanceScope(cgroup)) {
+    mode = env.LLV_DOCKER_NSENTER_SHIMS === "1" ? "inherit-container" : "inherit-host";
+  }
   if (!mode) return { command: wrapped[0]!, args: wrapped.slice(1) };
   const unit = `${MAINTENANCE_UNIT_PREFIX}${randomUUID().slice(0, 12)}.scope`;
   const limit = ports.memoryMaxBytes === undefined ? UNLIMITED : String(Math.ceil(ports.memoryMaxBytes));
