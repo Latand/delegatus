@@ -1,0 +1,18 @@
+{
+  "format": "delegatus.memory-profile",
+  "version": 2,
+  "visibility": "private",
+  "manifest": "profile.json",
+  "storage": "bare-git",
+  "download": "git-bundle",
+  "ref": "refs/heads/main",
+  "rulePaths": [
+    "machine/<id>.md",
+    "roles/<role>/all-projects/<id>.md",
+    "roles/<role>/projects/<project-key>/<id>.md",
+    "projects/<project-key>/<id>.md"
+  ],
+  "frontmatter": ["id", "why"],
+  "ruleCodePoints": 300,
+  "whyCodePoints": 160
+}
