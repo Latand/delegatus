@@ -5777,7 +5777,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return respond();
   }
   if (url.pathname === "/api/resources") {
-    const diskRole = new URLSearchParams(location.search).get("disk-role");
+    const resourceParams = new URLSearchParams(location.search);
+    const diskRole = resourceParams.get("disk-role");
+    const diskRows = resourceParams.get("disk-rows");
+    const GiB = 1024 ** 3;
     const priority = new URLSearchParams(location.search).get("service-priority");
     const diskWarning = new URLSearchParams(location.search).get("disk-level") === "warning";
     /* `memory=calm|swap|tmp`: RAM, swap and a tmpfs /tmp, quiet or over one warning line. */
@@ -5799,7 +5802,20 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         at: "2026-10-23T10:00:00.000Z", mode: "on", summary: "", removed: 0, removedBytes: 0, trimmedBytes: 0,
         keptCounts: { "local-only-commits": 10 }, keptBytes: { "local-only-commits": 78 * 1048576 }, waitsForDecision: 10, waitsForDecisionBytes: 78 * 1048576,
       } } : {}),
-      ...(diskRole ? { diskPressure: {
+      ...(diskRows ? { diskPressure: {
+        at: iso(0), episode: iso(MIN), warningBytes: 100 * GiB, criticalBytes: 2 * GiB,
+        volumes: diskRows === "same-filesystem"
+          ? ["state", "worktrees", "temp", "repository"].map(role => ({ volume: "101", roles: [role], totalBytes: 1024 * GiB, freeBytes: 69 * GiB, level: "warning" }))
+          : [
+            { volume: "101", roles: ["state"], totalBytes: 1024 * GiB, freeBytes: 69 * GiB, level: "warning" },
+            { volume: "102", roles: ["temp"], totalBytes: 128 * GiB, freeBytes: 1.5 * GiB, level: "critical", provisioning: true },
+          ],
+        consumers: [
+          { kind: "worktrees", bytes: 187 * GiB, measuredAt: iso(0) },
+          { kind: "temp", bytes: 15 * GiB, measuredAt: iso(0) },
+          { kind: "state", bytes: 2.1 * GiB, measuredAt: iso(0) },
+        ],
+      } } : diskRole ? { diskPressure: {
         at: iso(0), episode: iso(MIN), warningBytes: 10 * 1024 ** 3, criticalBytes: 2 * 1024 ** 3,
         /* `all`: one 256 GiB volume under state, worktrees and temp, with every consumer measured; `disk-level=warning` leaves it above the admission threshold. */
         volumes: diskRole === "all"

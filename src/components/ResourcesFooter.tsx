@@ -5,7 +5,7 @@ import { startTransition, useEffect, useRef, useState } from "react";
 import { modelDisplayName } from "@/lib/agent/models";
 import { createFreshAwareCoalescer } from "@/lib/asyncCoalescer";
 import { useLocale, type MessageKey } from "@/lib/i18n";
-import type { DiskPressure } from "@/lib/state/diskPressure";
+import type { DiskPressure, DiskVolume } from "@/lib/state/diskPressure";
 import type { MemoryPressure } from "@/lib/state/memoryPressure";
 import type { ResourceSession, ResourcesPayload, ResourcesViewer } from "@/lib/types";
 
@@ -461,11 +461,29 @@ export function MemoryPressureLines({ pressure, density = "full" }: { pressure: 
   );
 }
 
-/** Low free space on a volume Delegatus writes to, while its episode lasts
-    and a volume is still below the warning threshold. The sidebar draws it on
-    the system block's grid: one line per low volume, then what takes the space.
-    Behind "Windows + priority" the block has room for the line alone, so the rest is
-    in its tooltip. */
+function compactDiskVolumes(volumes: DiskVolume[]): DiskVolume[] {
+  const filesystems = new Map<string | number, DiskVolume>();
+  for (const [index, volume] of volumes.entries()) {
+    // Older observations can lack the device ID. Use both raw readings when available.
+    const key = volume.volume ? `device:${volume.volume}`
+      : volume.totalBytes && volume.freeBytes !== null ? `bytes:${volume.totalBytes}:${volume.freeBytes}`
+        : index;
+    const group = filesystems.get(key);
+    if (!group) {
+      filesystems.set(key, { ...volume });
+      continue;
+    }
+    group.roles = [...new Set([...group.roles, ...volume.roles])];
+    group.totalBytes ??= volume.totalBytes;
+    if (volume.freeBytes !== null) group.freeBytes = Math.min(group.freeBytes ?? volume.freeBytes, volume.freeBytes);
+    if (volume.level === "critical") group.level = "critical";
+  }
+  return [...filesystems.values()];
+}
+
+/** Low free space on a volume Delegatus writes to, while its episode lasts.
+    Compact mode shows one line per filesystem, then what takes the space.
+    Behind "Windows + priority", the tooltip carries the extra status. */
 export function DiskPressureNotice({ pressure, density = "full" }: { pressure: DiskPressure; density?: RailFooterDensity }) {
   const { t } = useLocale();
   const low = pressure.volumes.filter((volume) => volume.level === "warning" || volume.level === "critical");
@@ -477,19 +495,20 @@ export function DiskPressureNotice({ pressure, density = "full" }: { pressure: D
   });
   const consumers = rows.join(", ");
   const waiting = low.some((volume) => volume.level === "critical" && (volume.provisioning || volume.roles.includes("state")));
-  const volumeText = (volume: DiskPressure["volumes"][number]) => `${volume.roles.map(role).join(" / ")}: ${t("resources.free", { amount: fmtBytes(volume.freeBytes ?? 0) })}`;
+  const volumeText = (volume: DiskVolume) => `${volume.roles.map(role).join(" / ")}: ${t("resources.free", { amount: fmtBytes(volume.freeBytes ?? 0) })}`;
   if (density !== "full") {
     const NOTE = "block break-words text-[10px] leading-[13px] text-muted";
     const rest = [consumers ? `${t("resources.diskConsumers")} ${consumers}` : t("resources.diskMeasuring"), waiting ? t("resources.diskWaiting") : null].filter(Boolean).join(" · ");
     const notes = density === "line";
+    const volumes = notes ? compactDiskVolumes(low) : low;
     return (
       <div
         role="status"
         data-disk-pressure
-        aria-label={[t("resources.diskLow"), ...low.map(volumeText), rest].join(" · ")}
+        aria-label={[t("resources.diskLow"), ...volumes.map(volumeText), rest].join(" · ")}
         className={`${LINE_EDGE} -mt-1 pb-1`}
       >
-        {low.map((volume, index) => {
+        {volumes.map((volume, index) => {
           const critical = volume.level === "critical";
           const share = volume.totalBytes ? (100 * (volume.freeBytes ?? 0)) / volume.totalBytes : null;
           return (
