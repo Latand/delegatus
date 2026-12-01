@@ -625,7 +625,7 @@ function awaitingRecipientTurn(
   if (local?.turnId && (local.status === "active" || local.status === "attention")) return true;
   const projection = entry && readControlProjection(registry, entry, conversation.id);
   if (projection) {
-    const busy = hostTurnBusy(projection.facts, now, local ? false : undefined);
+    const busy = hostTurnBusy(projection.facts, now);
     if (busy.determined) return busy.value;
   }
   return !local && checkpointControlFacts(entry?.structuredHost).turnId !== null;

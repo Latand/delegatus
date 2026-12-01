@@ -307,6 +307,26 @@ test("idle Claude conflict has a restart-stable deadline and retains genuinely o
   expect(row.facts.turn).toMatchObject({ determined: true, value: { state: "open" }, evidence: { ref: "native-open-after-idle-conflict-grace" } });
   expect(row.verdict.state).toBe("working");
   expect(centralIdleEligible(row.facts, f.service.ports.now())).toBe(false);
+  const columns = f.entry().structuredHost!;
+  const idle = spyOn(deliveryController, "structuredDeliveryHostForConversation").mockReturnValue({
+    agentControlState: () => ({ sessionKey: FIXTURE_SESSION, status: "idle", turnId: null, idle: true,
+      attentionPending: false, activeFlags: [], transport: { pid: columns.process!.pid,
+        startIdentity: columns.process!.startIdentity, endpoint: columns.endpoint } }),
+  } as EngineHost);
+  try {
+    setSystemTime(new Date(f.service.ports.now()));
+    const owner = f.registry.recordDirectAdmission({ handOff: { conversationId: FIXTURE_CONVERSATION,
+      clientMessageId: "native-open-send", command: { kind: "send", policy: "queue" }, text: "continue",
+      contentDigest: null, evidenceText: "continue", evidenceImageCount: 0 } })!;
+    f.advance(500);
+    await successor.request();
+    const { resolveSendReceipt, sendSettlementDeadline } = await import("@/lib/runtime/sendSettlement");
+    const ports = { registry: f.registry, client: null, progress: null, now: f.service.ports.now, windowMs: 100, inTurnCeilingMs: 1000 };
+    expect(sendSettlementDeadline(owner.command.operationId, ports)?.policy).toBe("in-turn-ceiling");
+    expect((await resolveSendReceipt(owner.command.operationId, ports))?.state).toBe("in-flight");
+    f.advance(500);
+    expect((await resolveSendReceipt(owner.command.operationId, ports))?.state).toBe("failed");
+  } finally { setSystemTime(); idle.mockRestore(); }
 });
 
 test.each([
