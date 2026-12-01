@@ -115,6 +115,7 @@ window.STRINGS = {
 
   "sync": ["Sync", "Синхронізувати"],
   "sync.hint": ["Commits your changes, pushes them and pulls the others’.", "Фіксує ваші зміни комітом, надсилає їх і забирає чужі."],
+  "sync.local": ["Record changes", "Записати зміни"],
   "sync.hintLocal": ["Records new changes in the history on this machine.", "Записує нові зміни в історію на цій машині."],
 
   "sec.storage": ["Storage", "Де зберігається"],
@@ -211,8 +212,7 @@ window.STRINGS = {
 
   /* ── Merge review ──────────────────────────────────────────────────── */
   "mg.title": ["Merge from {machine}", "Злиття з {machine}"],
-  "mg.counts": ["Conflicts:\u00a03 · Added:\u00a06 · Duplicates merged:\u00a04 · Waiting for a folder:\u00a04", "Конфлікти:\u00a03 · Додаються:\u00a06 · Злиті дублікати:\u00a04 · Чекають на папку:\u00a04"],
-  "mg.countsReady": ["Conflicts:\u00a03 · Added:\u00a05 · Duplicates merged:\u00a04 · Waiting for a folder:\u00a04", "Конфлікти:\u00a03 · Додаються:\u00a05 · Злиті дублікати:\u00a04 · Чекають на папку:\u00a04"],
+  "mg.counts": ["Conflicts:\u00a03 · Added:\u00a0{a} · Duplicates merged:\u00a04 · Waiting for a folder:\u00a04", "Конфлікти:\u00a03 · Додаються:\u00a0{a} · Злиті дублікати:\u00a04 · Чекають на папку:\u00a04"],
   "mg.mode": ["How to combine", "Як поєднати"],
   "mg.merge": ["Merge", "Злити"],
   "mg.replace": ["Replace", "Замінити"],
@@ -244,7 +244,7 @@ window.STRINGS = {
   "mg.need": ["Conflicts without a choice:\u00a0{n}", "Конфлікти без рішення:\u00a0{n}"],
   "mg.ready": ["Every conflict has a choice", "Кожен конфлікт має рішення"],
   "rp.title": ["Replace this machine’s rules with the profile", "Замінити правила цієї машини профілем"],
-  "rp.text": ["Every conflict resolves to the profile, and rules only this machine has are archived. You can undo it the same way.", "Усі конфлікти вирішуються на користь профілю, а правила, які є лише на цій машині, архівуються. Скасувати можна так само."],
+  "rp.text": ["Every conflict resolves to the profile, and rules only this machine has are archived. You can undo it the same way.", "Усі конфлікти вирішуються на користь профілю, а правила, які є лише на цій машині, архівуються. Заміну можна скасувати так само."],
   "rp.counts": ["Taken from the profile:\u00a03 · Added:\u00a06 · Leaving this machine:\u00a05", "Беруться з профілю:\u00a03 · Додаються:\u00a06 · Вибувають з цієї машини:\u00a05"],
   "rp.taken": ["Taken from the profile ·\u00a0{n}", "Беруться з профілю ·\u00a0{n}"],
   "rp.leaving": ["Leaving this machine ·\u00a0{n}", "Вибудуть з цієї машини ·\u00a0{n}"],
@@ -256,7 +256,7 @@ window.STRINGS = {
   "mg.replaced": ["This machine now holds the profile’s rules", "На цій машині тепер правила профілю"],
   "mg.replacedHint": ["Rules only this machine had are archived:\u00a05. Recorded as one sync.", "Правила, які були лише тут, архівовано:\u00a05. Записано однією синхронізацією."],
   "mg.appliedHint": ["Recorded as one sync. This machine’s earlier texts are kept as earlier versions.", "Записано однією синхронізацією. Тексти, які були на цій машині, збережено як попередні версії."],
-  "mg.undo": ["Undo", "Скасувати"],
+  "mg.undo": ["Undo", "Скасувати синхронізацію"],
   "mg.unjoin": ["Undo the join", "Скасувати приєднання"],
   "unjoin.title": ["Undo the join?", "Скасувати приєднання?"],
   "unjoin.text": ["This machine gets its own rules back and leaves the profile. Only what the join brought is withdrawn from the profile, and your other machines review that change.", "Ця машина поверне свої правила й вийде з профілю. З профілю прибереться лише те, що додало приєднання, а ваші інші машини переглянуть цю зміну."],

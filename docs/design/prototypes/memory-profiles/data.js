@@ -76,8 +76,8 @@ window.DATA = {
     { level: ["level.projectIn", "notes-site"], counts: [0, 0, 0, 0, 1, 0] },
   ],
   folders: [
-    { name: "sketches", key: "dir-8c41f2a95b7d4e0f9a6c1d3b52e7f084", rules: 3, options: ["~/work/sketches", "~/archive/sketches"], chosen: "~/work/sketches" },
-    { name: "notes-site", key: "dir-1b7e9d4c03a2486fb5d0c9e8217a6f35", rules: 1, options: ["~/work/notes-site"], chosen: "" },
+    { name: "sketches", rules: 3, options: ["~/work/sketches", "~/archive/sketches"], chosen: "~/work/sketches" },
+    { name: "notes-site", rules: 1, options: ["~/work/notes-site"], chosen: "" },
   ],
 
   conflicts: {

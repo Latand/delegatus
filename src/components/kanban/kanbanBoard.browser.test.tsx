@@ -5397,7 +5397,7 @@ describe("memory profile window: levels on the left, rules on the right", () => 
  * "merge,publish:diff" narrows a rerun.
  */
 describe("memory profiles prototype", () => {
-  type Reading = { defining: string[]; hidden: string[]; cut: string[]; overlaps: string[]; targets: string[]; contrast: string[]; overflow: string[]; primaries: number; popover: string[]; scrolls: boolean; dialog: boolean };
+  type Reading = { defining: string[]; hidden: string[]; cut: string[]; overlaps: string[]; targets: string[]; contrast: string[]; overflow: string[]; broken: string[]; primaries: number; popover: string[]; scrolls: boolean; dialog: boolean };
 
   /* Runs in the page. Only what a person can reach counts: nothing under an inert window, and nothing a closed
      <details> keeps hidden, whose text still reports boxes. */
@@ -5464,7 +5464,7 @@ describe("memory profiles prototype", () => {
     }
     const targets: string[] = [];
     const floor = touch ? 44 : 24;
-    for (const control of document.querySelectorAll("button, a, summary, select, textarea, input:not([type=checkbox]), label.check")) {
+    for (const control of document.querySelectorAll("button, a, summary, select, textarea, [role=textbox], input:not([type=checkbox]), label.check")) {
       if (!reachable(control)) continue;
       const box = control.getBoundingClientRect();
       if (box.width < floor - 0.5 || box.height < floor - 0.5) targets.push(`${name(control)} is ${Math.round(box.width)}×${Math.round(box.height)}`);
@@ -5493,16 +5493,18 @@ describe("memory profiles prototype", () => {
     }
     const overflow: string[] = [];
     if (document.documentElement.scrollWidth > innerWidth) overflow.push(`document ${document.documentElement.scrollWidth} > ${innerWidth}`);
-    for (const box of document.querySelectorAll("[data-scroller], .dialog, .pane-foot, .win-head, input:not([type=checkbox]), textarea")) {
+    for (const box of document.querySelectorAll("[data-scroller], .dialog, .pane-foot, .win-head, input:not([type=checkbox]), [role=textbox]")) {
       if (reachable(box) && box.scrollWidth > box.clientWidth + 1) overflow.push(`${name(box)} ${box.scrollWidth} > ${box.clientWidth}`);
     }
-    for (const field of document.querySelectorAll("textarea")) {
-      if (reachable(field) && field.scrollHeight > field.clientHeight + 1) overflow.push(`${name(field)} hides lines: ${field.scrollHeight} > ${field.clientHeight}`);
+    /* An address wraps between its parts, after a "/", so each part sits on one line. */
+    const broken: string[] = [];
+    for (const part of document.querySelectorAll(".url > span")) {
+      if (reachable(part) && new Set(rangesOf(part).map((rect) => Math.round(rect.top))).size > 1) broken.push(name(part));
     }
     const dialog = document.querySelector(".dialog");
     if (dialog) { const box = dialog.getBoundingClientRect(); if (box.top < -0.5 || box.bottom > innerHeight + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) overflow.push("dialog leaves the viewport"); }
     return {
-      defining, hidden, cut, overlaps, targets, contrast, overflow, popover,
+      defining, hidden, cut, overlaps, targets, contrast, overflow, broken, popover,
       primaries: [...document.querySelectorAll(".btn.primary")].filter(reachable).length,
       scrolls: [...document.querySelectorAll("[data-scroller]")].some((box) => reachable(box) && box.scrollHeight > box.clientHeight + 1),
       dialog: !!dialog,
@@ -5533,6 +5535,8 @@ describe("memory profiles prototype", () => {
           await page.addStyleTag({ content: ".btn.primary{min-height:0;height:20px;padding:0}.banner-title{color:var(--color-border)}.mono{white-space:nowrap;font-size:26px}.row-title{margin-bottom:-14px}[data-defining]{position:relative;top:1200px}" });
           const planted = await page.evaluate(measure, true);
           for (const key of ["hidden", "cut", "overlaps", "targets", "contrast", "overflow"] as const) expect({ key, reported: planted[key].length > 0 }).toEqual({ key, reported: true });
+          await page.addStyleTag({ content: ".url>span{width:4em;white-space:normal}" });
+          expect((await page.evaluate(measure, true)).broken.length).toBeGreaterThan(0);
         } finally { await context.close(); }
       }
       for (const width of [390, 820, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
@@ -5552,7 +5556,7 @@ describe("memory profiles prototype", () => {
             readings[frame] = reading;
             await page.screenshot({ path: path.join(out, `${frame}.png`) });
             frames.push(`${frame}.png`);
-            for (const key of ["hidden", "cut", "overlaps", "targets", "contrast", "overflow", "popover"] as const) {
+            for (const key of ["hidden", "cut", "overlaps", "targets", "contrast", "overflow", "broken", "popover"] as const) {
               if (reading[key].length) failures.push(`${frame}: ${key}: ${[...new Set(reading[key])].slice(0, 6).join(" | ")}`);
             }
             if (!reading.defining.length) failures.push(`${frame}: no defining words on the first screen`);
@@ -5567,7 +5571,7 @@ describe("memory profiles prototype", () => {
             await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
             expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(width === 390);
             const full = await page.evaluate(measure, width === 390);
-            for (const key of ["cut", "overlaps", "targets", "contrast", "overflow"] as const) {
+            for (const key of ["cut", "overlaps", "targets", "contrast", "overflow", "broken"] as const) {
               if (full[key].length) failures.push(`${frame}-full: ${key}: ${[...new Set(full[key])].slice(0, 6).join(" | ")}`);
             }
             await page.screenshot({ path: path.join(out, `${frame}-full.png`) });
@@ -5595,10 +5599,18 @@ describe("memory profiles prototype", () => {
           await press("[data-go='merge:computing']"); await at("merge", "review");
           const apply = page.locator("[data-go='merge:applying']");
           expect(await apply.isDisabled()).toBe(true);
+          expect(await page.locator("[data-choice='c2'] .radio:visible").count()).toBe(2);
           await press("[data-choice='c1'][data-value='there']"); await press("[data-choice='c2'][data-value='machine']");
           expect(await apply.isDisabled()).toBe(true);
           await press("[data-choice='c3'][data-value='delete']");
           expect(await apply.isDisabled()).toBe(false);
+          /* Leaving a rule on the other machine takes it out of the header's count and the section's. */
+          for (const expected of [5, 6]) {
+            await press("[data-press='add0']");
+            expect(await page.locator("[data-added] [data-press][aria-pressed='false']").count()).toBe(expected);
+            expect(await page.locator("[data-added] h4").textContent()).toEndWith(`\u00a0${expected}`);
+            expect(await page.locator(".pane-head p[data-defining]").textContent()).toContain(`:\u00a0${expected} ·`);
+          }
           await press("[data-go='merge:applying']"); await at("merge", "applied-join");
           await press("[data-go='merge:unjoin-confirm']"); await at("merge", "unjoin-confirm");
           expect(await page.locator(".window").evaluate((element) => element.hasAttribute("inert"))).toBe(true);

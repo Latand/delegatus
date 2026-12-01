@@ -16,7 +16,7 @@ body {
 }
 h2, h3, h4, h5, p { margin: 0; }
 ul, ol { margin: 0; padding: 0; list-style: none; }
-button, input, select, textarea { font: inherit; color: inherit; }
+button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; }
 [hidden] { display: none !important; }
@@ -157,7 +157,11 @@ button:disabled { cursor: not-allowed; }
 .muted { color: var(--color-muted); }
 .body-text { font-size: var(--text-body); line-height: 20px; color: var(--color-primary); }
 .mono { font-family: var(--font-mono); font-size: 11.5px; line-height: 17px; overflow-wrap: anywhere; word-break: break-word; }
-.mono.muted { color: var(--color-muted); }
+/* The parts of an address or a path: the line breaks between them. */
+.url { min-width: 0; }
+.url > span { display: inline-block; max-width: 100%; }
+a.link .url, a.link .url > span { text-decoration: inherit; }
+.nowrap { white-space: nowrap; }
 a.link { display: inline-flex; align-items: center; min-height: 24px; color: var(--color-accent); text-decoration: underline; text-underline-offset: 2px; }
 
 .sec { padding: 10px 16px; border-top: 1px solid var(--color-border); }
@@ -196,9 +200,9 @@ a.link { display: inline-flex; align-items: center; min-height: 24px; color: var
 .label { display: block; margin-bottom: 4px; font-size: var(--text-ui); font-weight: 600; color: var(--color-secondary); }
 .field { width: 100%; min-width: 0; min-height: 36px; padding: 0 10px; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--surface-well); font-size: var(--text-body); }
 .field.mono { font-family: var(--font-mono); font-size: 12px; }
-textarea.field { display: block; field-sizing: content; resize: none; padding-top: 8px; padding-bottom: 8px; line-height: 20px; overflow-wrap: anywhere; word-break: break-all; }
-textarea.field::placeholder { font-family: var(--font-sans); word-break: normal; }
-.field:disabled { opacity: 0.55; }
+.address { padding-top: 8px; padding-bottom: 8px; line-height: 20px; cursor: text; }
+.address:empty::before { content: attr(data-placeholder); color: var(--color-muted); font-family: var(--font-sans); }
+.field:disabled, .field[aria-disabled="true"] { opacity: 0.55; cursor: default; }
 .field[aria-invalid="true"] { border-color: var(--color-danger); }
 .field-error { margin-top: 4px; font-size: var(--text-ui); font-weight: 600; color: var(--color-danger); }
 .indent { padding: 4px 0 8px 34px; }
@@ -211,7 +215,7 @@ textarea.field::placeholder { font-family: var(--font-sans); word-break: normal;
 .radio-row[aria-checked="true"] { background: var(--color-accent-soft); }
 .radio-row[aria-checked="true"] .hint { color: var(--color-primary); }
 .radio { flex: none; width: 16px; height: 16px; margin-top: 1px; border: 1.5px solid var(--color-muted); border-radius: 999px; }
-.radio-row[aria-checked="true"] .radio { border: 5px solid var(--color-accent); }
+.radio-row[aria-checked="true"] .radio, .opt[aria-checked="true"] .radio { border: 5px solid var(--color-accent); }
 .radio-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 
 .check { display: flex; align-items: flex-start; gap: 10px; min-height: 32px; padding: 6px 0; cursor: pointer; }
@@ -231,11 +235,12 @@ textarea.field::placeholder { font-family: var(--font-sans); word-break: normal;
 /* The chosen option says so with a mark as well as a colour. */
 .opt[aria-checked="true"]::before { content: "✓"; color: var(--color-accent); }
 .choices { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 8px; }
-/* A level choice says who will read the rule; the ✓ keeps its own column. */
-.opt.tall { display: grid; flex: 1 1 240px; grid-template-columns: 12px 1fr; align-content: start; align-items: start; justify-content: stretch; column-gap: 6px; text-align: left; }
-.opt.tall::before { content: ""; grid-row: 1 / span 3; }
-.opt.tall[aria-checked="true"]::before { content: "✓"; }
-.opt.tall > span { display: block; grid-column: 2; }
+/* A level choice says who will read the rule. Its radio shows there is one to
+   pick, in a column of its own. */
+.opt.tall { display: grid; flex: 1 1 240px; grid-template-columns: 16px 1fr; align-content: start; align-items: start; justify-content: stretch; column-gap: 8px; text-align: left; }
+.opt.tall::before { content: none; }
+.opt.tall > .radio { grid-column: 1; grid-row: 1; }
+.opt.tall > span:not(.radio) { display: block; grid-column: 2; }
 .opt.tall .opt-hint, .opt.tall .opt-where { font-weight: 400; color: var(--color-secondary); }
 .opt.tall .opt-where { margin-top: 2px; font-size: var(--text-label); }
 
@@ -367,6 +372,6 @@ details[open] > summary::before { content: "▾"; }
   .switch { width: 48px; height: 44px; }
   .rule-remove { width: 44px; height: 44px; margin-top: -13px; }
   .radio-row { min-height: 44px; }
-  .field, input, select, textarea { font-size: 16px; }
+  .field, input, select { font-size: 16px; }
   .field.mono { font-size: 16px; }
 }

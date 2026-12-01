@@ -910,7 +910,8 @@ small dot with a short popover; each screen has one primary action.
 Where: a profile row in the window's header line, «Профіль: {name} · Приватний»
 with a status dot; it opens the panel. Contents: name; storage (this machine
 only, or the remote with its checked visibility); machines that synced, with
-their last sync; «Синхронізувати» (primary); history (commit time, machine,
+their last sync; «Синхронізувати» (primary; a profile kept on this machine has
+no sync, so it reads «Записати зміни»); history (commit time, machine,
 counts, «Відновити до цього»); rules only on this machine; the automatic
 apply switch; the public copy (not published, or published with its link,
 last update, «Оновити», «Зупинити публікацію»).
@@ -947,16 +948,17 @@ held back) and «Далі: перегляд».
 | Invalid | «Це не профіль Delegatus» or the invalid file path |
 | Newer format | «Потрібна новіша версія Delegatus» |
 | Dry run | The per-level counts table |
-| Folder mapping | «Чекають на папку: {n}» with a folder picker per key |
+| Folder mapping | «Чекають на папку: {n}» with a folder picker per project, named by its display name; the folder key is not shown |
 | Exported | «Файл збережено» with its size |
 
 ### 10.3 Machine merge review with rollback
 
 Header: «Злиття з {machine}» and counts. Sections in order: conflicts (text
 conflicts side by side with «Залишити цей» / «Взяти з {machine}» / «Залишити
-обидва»; level conflicts with both levels in plain readers; removed here and
-changed there), added from the other machine by level with «Лише на тій
-машині» per rule, duplicates merged (collapsed), waiting for a folder.
+обидва»; level conflicts as a radio choice between both levels in plain
+readers; removed here and changed there), added from the other machine by level
+with «Лише на тій машині» per rule and a count of the rules this machine takes,
+duplicates merged (collapsed), waiting for a folder.
 Primary: «Застосувати злиття», enabled when every conflict has a choice.
 
 | State | Defining visible text |
@@ -965,7 +967,7 @@ Primary: «Застосувати злиття», enabled when every conflict ha
 | Nothing to merge | «Правила вже однакові» |
 | Review | Section headings with counts |
 | Applying | «Застосовую…» |
-| Applied | «Злито: +{a}, змінено {c}, вибуло {r}» with «Скасувати» |
+| Applied | «Злито: +{a}, змінено {c}, вибуло {r}» with «Скасувати синхронізацію», or «Скасувати приєднання» after a join |
 | Undo done | «Злиття скасовано» |
 | Join undone | «Приєднання скасовано: правила цієї машини відновлено» |
 | Incoming Undo | «{machine} скасувала зміни: перегляньте» with this machine's own rules first |
@@ -980,7 +982,8 @@ dot); diff; publish. Each diff row: private text (shown only here), public
 text, level before → after, disposition in words («Без змін», «Переписано»,
 «Перенесено на рівень машини», «Вилучено: стосується лише цього проєкту»),
 and the reason. Below: rules held back by checks, with reasons. Primary:
-«Опублікувати {n} правил у {target}».
+«Опублікувати {n} правил у {target}», where {target} is the repository's name
+and the whole address stands beside the button.
 
 | State | Defining visible text |
 | --- | --- |

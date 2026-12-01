@@ -44,8 +44,12 @@
 
   const progress = () => `<div class="progress" aria-hidden="true"><span></span></div>`;
 
+  /* An address or a path wraps only after a "/". One part breaks inside only
+     when that part alone is wider than the line. */
+  const url = (value) => value ? `<span class="url">${value.match(/[^/]*\/+|[^/]+$/g).map((part) => `<span>${part}</span>`).join("")}</span>` : "";
+
   /* A repository address wraps inside its field, so it always reads whole. */
-  const address = (id, value, attrs = "") => `<textarea id="${id}" class="field mono address" rows="1" spellcheck="false" ${attrs}>${value}</textarea>`;
+  const address = (id, label, value, { placeholder = "", disabled = false, attrs = "" } = {}) => `<p class="label" id="${id}-label">${label}</p><div id="${id}" class="field mono address" role="textbox" aria-labelledby="${id}-label" contenteditable="${disabled ? "false" : "plaintext-only"}" ${disabled ? 'aria-disabled="true"' : ""} data-placeholder="${placeholder}" spellcheck="false" ${attrs}>${url(value)}</div>`;
 
   /* ── The memory window's levels and rules ──────────────────────────── */
 
@@ -88,7 +92,7 @@
       return section(ui.t("sec.storage"), row(`<p class="hint">${ui.t("storage.localHint")}</p>`, ui.button(ui.t("storage.add"), { go: "profile:choose-storage-remote" })));
     }
     const fact = state === "public-stopped" ? ui.t("storage.reported") : state === "unreachable" ? ui.t("storage.stale") : ui.t("storage.confirmed");
-    return section(ui.t("sec.storage"), row(`<p class="row-title">${ui.t("storage.remote")}</p><p class="mono">${D.privateUrl}</p><p class="hint">${fact}</p>`));
+    return section(ui.t("sec.storage"), row(`<p class="row-title">${ui.t("storage.remote")}</p><p class="mono">${url(D.privateUrl)}</p><p class="hint">${fact}</p>`));
   }
 
   /* A sync that could not finish leaves this machine at its morning sync. */
@@ -135,7 +139,7 @@
     if (!published) {
       return section(ui.t("sec.public"), row(`<p class="row-title">${ui.t("publicCopy.none")}</p>`, ui.button(ui.t("publicCopy.clean"), { go: "publish:setup" })));
     }
-    return section(ui.t("sec.public"), row(`<a class="mono link" href="#" data-noop data-defining>${D.publicTarget}</a><p class="hint" data-defining>${ui.t("publicCopy.updated")}</p>`,
+    return section(ui.t("sec.public"), row(`<a class="mono link" href="#" data-noop data-defining>${url(D.publicTarget)}</a><p class="hint" data-defining>${ui.t("publicCopy.updated")}</p>`,
       `${ui.button(defining(ui.t("publicCopy.update")), { go: "publish:update" })}${ui.button(defining(ui.t("publicCopy.stop")), { kind: "caution", go: "profile:stop-confirm" })}`), "data-reveal");
   }
 
@@ -175,7 +179,7 @@
     }
 
     const foot = owner ? null
-      : local ? panelFoot(ui, ui.t("sync"), "profile:syncing", { note: ui.t("sync.hintLocal") })
+      : local ? panelFoot(ui, ui.t("sync.local"), "profile:local", { note: ui.t("sync.hintLocal") })
       : incoming ? panelFoot(ui, ui.t("state.review"), "merge:review", { secondSync: true })
       : state === "conflicts" ? panelFoot(ui, ui.t("state.resolve"), "merge:review", { secondSync: true })
       : state === "public-stopped" ? panelFoot(ui, ui.t("state.recheck"), "profile:synced")
@@ -212,7 +216,7 @@
       heading(ui.t("choose.title"), { isDefining: true })
       + `<div class="sec flat"><label class="label" for="profile-name">${ui.t("choose.name")}</label><input id="profile-name" class="field" value="${ui.t("profile.name")}"></div>
       <div class="sec flat" role="radiogroup" aria-label="${ui.t("choose.title")}">${option("local", ui.t("choose.local"), ui.t("choose.localHint"))}${option("remote", ui.t("choose.remote"), ui.t("choose.remoteHint"))}
-      <div class="indent"><label class="label" for="profile-url">${ui.t("choose.address")}</label>${address("profile-url", remote ? D.otherHostUrl : "", `placeholder="${ui.t("choose.placeholder")}" ${remote ? "" : "disabled"}`)}</div></div>`,
+      <div class="indent">${address("profile-url", ui.t("choose.address"), remote ? D.otherHostUrl : "", { placeholder: ui.t("choose.placeholder"), disabled: !remote })}</div></div>`,
       foot: { note: "", actions: ui.button(ui.t("cancel"), { go: "profile:none" }) + ui.button(ui.t(remote ? "choose.check" : "choose.create"), { kind: "primary", go: remote ? "profile:checking" : "profile:creating" }) } };
   }
 
@@ -227,7 +231,7 @@
     const source = ui.choice("source", preset);
     const radio = (value, label) => `<button type="button" class="opt" role="radio" aria-checked="${source === value}" data-choice="source" data-value="${value}">${defining(label)}</button>`;
     const input = source === "url"
-      ? `<label class="label" for="source-url">${ui.t("tr.url")}</label>${address("source-url", D.privateUrl)}`
+      ? address("source-url", ui.t("tr.url"), D.privateUrl)
       : row(`<p class="mono">${ui.t("tr.chosen")}</p>`, ui.button(ui.t("tr.choose"), { noop: true }));
     return { row: { visibility: "private", dot: "ok", note: "pop.synced" }, back: "profile:synced", pane:
       heading(ui.t("tr.title"))
@@ -252,7 +256,7 @@
   function folderRows(ui) {
     return D.folders.map((folder, index) => {
       const selected = ui.value(`folder${index}`, folder.chosen);
-      return `<div class="folder"><p class="row-title">${ui.t("level.projectIn", { project: folder.name })} · ${folder.rules}\u00a0${ui.plural("rules", folder.rules)}</p><p class="mono muted">${folder.key}</p>
+      return `<div class="folder"><p class="row-title">${ui.t("level.projectIn", { project: folder.name })} · ${folder.rules}\u00a0${ui.plural("rules", folder.rules)}</p>
         <label class="label" for="folder-${index}">${ui.t("folder.pick")}</label><select id="folder-${index}" class="field" data-select="folder${index}">
         <option value="">${ui.t("folder.skip")}</option>${folder.options.map((option) => `<option value="${option}" ${selected === option ? "selected" : ""}>${option}</option>`).join("")}</select></div>`;
     }).join("");
@@ -269,7 +273,7 @@
     return `<div class="side"><p class="side-label">${label}</p><p class="rule-text">${ui.x(text)}</p></div>`;
   }
 
-  const levelChoice = (ui, label, readers, where) => `<span class="opt-title">${ui.t(label)}</span><span class="opt-hint">${ui.t(readers)}</span><span class="opt-where">${where}</span>`;
+  const levelChoice = (ui, label, readers, where) => `<span class="radio" aria-hidden="true"></span><span class="opt-title">${ui.t(label)}</span><span class="opt-hint">${ui.t(readers)}</span><span class="opt-where">${where}</span>`;
 
   function conflicts(ui, preset) {
     const other = D.otherMachine;
@@ -294,6 +298,9 @@
 
   const need = (ui, ids, preset) => ids.filter((id) => !ui.choice(id, preset[id]) && !ui.checked(`only-${id}`)).length;
 
+  /* The other machine's rules this one takes: every added rule not left there. */
+  const addedHere = (ui, preset = {}) => D.added.flatMap((group) => group.rules).filter((_, index) => !ui.checked(`add${index}`, !!preset[`add${index}`])).length;
+
   function addedSection(ui, { withButtons = true, preset = {} } = {}) {
     let index = 0;
     const groups = D.added.map((group) => {
@@ -305,7 +312,7 @@
       }).join("");
       return `<h5>${ui.t(group.level)}</h5>${rows}`;
     }).join("");
-    return section(ui.t("mg.added", { machine: D.otherMachine, n: 6 }), groups);
+    return section(ui.t("mg.added", { machine: D.otherMachine, n: addedHere(ui, preset) }), groups, 'data-added=""');
   }
 
   const duplicatesSection = (ui) => section("", `<details><summary>${ui.t("mg.dups", { n: D.duplicates.length })}</summary><p class="hint">${ui.t("mg.dupsHint")}</p>${D.duplicates.map((text) => row(`<p class="rule-text">${ui.x(text)}</p>`)).join("")}</details>`);
@@ -319,8 +326,7 @@
   function review(ui, ready) {
     const preset = ready ? { c1: "there", c2: "machine", c3: "delete", add3: true } : {};
     const missing = need(ui, ["c1", "c2", "c3"], preset);
-    const away = [0, 1, 2, 3, 4, 5].filter((index) => ui.checked(`add${index}`, !!preset[`add${index}`])).length;
-    const counts = away === 0 ? ui.t("mg.counts") : ui.t("mg.countsReady").replace(/(Added|Додаються):\s5/, `$1:\u00a0${6 - away}`);
+    const counts = ui.t("mg.counts", { a: addedHere(ui, preset) });
     const body = `<header class="pane-head"><h3 data-defining>${ui.t("mg.title", { machine: D.otherMachine })}</h3><p class="hint" data-defining>${counts}</p></header>`
       + modeSwitch(ui, "merge")
       + section(ready ? ui.t("mg.conflicts", { n: 3 }) : defining(ui.t("mg.conflicts", { n: 3 })), conflicts(ui, preset), 'data-bleed=""')
@@ -398,14 +404,17 @@
     const target = ui.choice("target", ui.value("target", "repo"));
     const levels = D.publishLevels.map((level, index) => `<label class="check"><input type="checkbox" data-check="level${index}" ${ui.checked(`level${index}`, level.on) ? "checked" : ""}><span><span class="row-title" data-defining>${ui.t(level.label)}</span> <span class="hint">· ${level.count}\u00a0${ui.plural("rules", level.count)}${level.on ? "" : ` · ${ui.t("pb.aboutRepo")}`}</span></span></label>`).join("");
     const radio = (value, label) => `<button type="button" class="radio-row" role="radio" aria-checked="${target === value}" data-choice="target" data-value="${value}"><span class="radio" aria-hidden="true"></span><span class="radio-text"><span class="row-title" ${value === "repo" ? "data-defining" : ""}>${label}</span></span></button>`;
-    const repoFields = target === "repo" ? `<div class="indent"><label class="label" for="public-url">${ui.t("pb.address")}</label>${address("public-url", addressValue, error ? 'aria-invalid="true" aria-describedby="target-error"' : "")}${error ? `<p class="field-error" id="target-error" data-defining>${error}</p>` : ""}</div>` : "";
+    const repoFields = target === "repo" ? `<div class="indent">${address("public-url", ui.t("pb.address"), addressValue, { attrs: error ? 'aria-invalid="true" aria-describedby="target-error"' : "" })}${error ? `<p class="field-error" id="target-error" data-defining>${error}</p>` : ""}</div>` : "";
     const license = `<div class="indent"><label class="label" for="license">${ui.t("pb.license")}</label><select id="license" class="field" data-select="license">${["CC BY 4.0", "CC0 1.0", "MIT"].map((name) => `<option ${ui.value("license", "CC BY 4.0") === name ? "selected" : ""}>${name}</option>`).join("")}</select></div>`;
     return section(ui.t("pb.levels"), levels)
       + section(ui.t("pb.target"), `<div role="radiogroup" aria-label="${ui.t("pb.target")}">${radio("repo", ui.t("pb.targetRepo"))}${repoFields}${radio("file", ui.t("pb.targetFile"))}</div>${license}<p class="hint">${ui.t("pb.private")}</p>`);
   }
 
   const toFile = (ui) => ui.value("target", "repo") === "file";
-  const publishLabel = (ui, count) => ui.t(toFile(ui) ? "pb.saveFile" : "pb.publish", { n: count, rules: ui.plural("rules", count), target: D.publicTarget });
+  const repositoryName = (target) => target.split("/").pop();
+  const publishLabel = (ui, count) => `<span>${ui.t(toFile(ui) ? "pb.saveFile" : "pb.publish", { n: count, rules: ui.plural("rules", count), target: `<span class="nowrap">${repositoryName(D.publicTarget)}</span>` })}</span>`;
+  /* The approval screens give the whole address beside the button that sends there. */
+  const publishNote = (ui) => toFile(ui) ? "" : `<span class="mono">${url(D.publicTarget)}</span>`;
 
   function diffRow(ui, entry, index) {
     const dropped = entry.kind === "dropProject" || entry.kind === "dropDup";
@@ -444,7 +453,7 @@
       : `<p class="pane-counts" data-defining>${counts}</p>`;
     const body = cleanHead(ui, 3) + head + `<div class="diffs">${shown.map(({ entry, index }) => diffRow(ui, entry, index)).join("")}</div>` + heldByChecks(ui);
     return { row: DONE_ROW, back: "publish:setup", pane: body,
-      foot: { note: "", actions: ui.button(publishLabel(ui, count), { kind: "primary", go: "publish:published", disabled: count < 1 }) } };
+      foot: { note: publishNote(ui), actions: ui.button(publishLabel(ui, count), { kind: "primary", go: "publish:published", disabled: count < 1 }) } };
   }
 
   function updateView(ui) {
@@ -455,7 +464,7 @@
     }).join("");
     const body = cleanHead(ui, 3) + `<header class="pane-sub"><p class="row-title" data-defining>${ui.t("pb.update")}</p><p class="hint">${ui.t("pb.updateCounts")}</p></header><div class="diffs">${rows}</div>`;
     return { row: DONE_ROW, back: "profile:published", pane: body,
-      foot: { note: "", actions: ui.button(publishLabel(ui, 7), { kind: "primary", go: "publish:published" }) } };
+      foot: { note: publishNote(ui), actions: ui.button(publishLabel(ui, 7), { kind: "primary", go: "publish:published" }) } };
   }
 
   function publishResult(ui, step, { tone = "plain", dot = "ok", title, hint = "", extra = "", body = "", actions }) {
@@ -473,13 +482,13 @@
       "choose-storage": (ui) => chooseStorage(ui, "local"),
       "choose-storage-remote": (ui) => chooseStorage(ui, "remote"),
       checking: (ui) => ({ row: NO_PROFILE, back: "profile:choose-storage-remote", pane:
-        heading(ui.t("checking.title"), { isDefining: true }) + `<div class="sec flat"><p class="mono">${D.otherHostUrl}</p>${progress()}<ul class="steps">`
+        heading(ui.t("checking.title"), { isDefining: true }) + `<div class="sec flat"><p class="mono">${url(D.otherHostUrl)}</p>${progress()}<ul class="steps">`
         + stepRow(ui, { id: "check-anonymous", dot: "ok", name: ui.t("checking.anonymous"), word: ui.t("checking.anonymousDone"), note: ui.t("checking.anonymousDone") })
         + stepRow(ui, { id: "check-server", dot: "run", name: ui.t("checking.server"), word: ui.t("checking.serverNow"), note: ui.t("checking.serverNow") })
         + "</ul></div>",
         foot: { note: "", actions: ui.button(ui.t("cancel"), { go: "profile:choose-storage-remote" }) } }),
       "other-host": (ui) => ({ row: NO_PROFILE, back: "profile:choose-storage-remote", pane:
-        heading(ui.t("host.title"), { isDefining: true }) + `<div class="sec flat"><p class="mono">${D.otherHostUrl}</p><p class="body-text">${ui.t("host.text")}</p></div>`,
+        heading(ui.t("host.title"), { isDefining: true }) + `<div class="sec flat"><p class="mono">${url(D.otherHostUrl)}</p><p class="body-text">${ui.t("host.text")}</p></div>`,
         foot: { note: "", actions: ui.button(ui.t("cancel"), { go: "profile:choose-storage-remote" }) + ui.button(defining(ui.t("host.confirm")), { kind: "primary", go: "profile:syncing" }) } }),
       creating: (ui) => ({ row: { visibility: "creating", dot: "run", note: "pop.creating" }, back: "profile:none", foot: null, pane:
         heading(ui.t("creating.title"), { isDefining: true }) + `<div class="sec flat"><p class="body-text" data-defining>${ui.t("creating.count")}</p>${progress()}</div>` }),
@@ -511,7 +520,7 @@
         foot: { note: "", actions: ui.button(ui.t("cancel"), { go: "transfer:source" }) } }),
       invalid: (ui) => transferResult(ui, { pane: heading(ui.t("tr.title")) + banner({ tone: "danger", dot: "danger", title: ui.t("tr.invalid"), hint: ui.t("tr.invalidHint") }),
         foot: { note: "", actions: ui.button(ui.t("tr.other"), { kind: "primary", go: "transfer:source" }) } }),
-      "invalid-file": (ui) => transferResult(ui, { pane: heading(ui.t("tr.title")) + banner({ tone: "danger", dot: "danger", title: ui.t("tr.invalidFile"), extra: `<p class="mono" data-defining>${D.brokenFile}</p><p class="banner-hint">${ui.t("tr.invalidFileHint")}</p>` }),
+      "invalid-file": (ui) => transferResult(ui, { pane: heading(ui.t("tr.title")) + banner({ tone: "danger", dot: "danger", title: ui.t("tr.invalidFile"), extra: `<p class="mono" data-defining>${url(D.brokenFile)}</p><p class="banner-hint">${ui.t("tr.invalidFileHint")}</p>` }),
         foot: { note: "", actions: ui.button(ui.t("tr.other"), { kind: "primary", go: "transfer:source" }) } }),
       "newer-format": (ui) => transferResult(ui, { pane: heading(ui.t("tr.title")) + banner({ tone: "warn", dot: "warn", title: ui.t("tr.newer"), hint: ui.t("tr.newerHint") }),
         foot: { note: "", actions: ui.button(ui.t("tr.other"), { go: "transfer:source" }) + ui.button(ui.t("tr.updates"), { kind: "primary", noop: true }) } }),
@@ -568,13 +577,13 @@
       "target-private": (ui) => ({ row: DONE_ROW, back: PUB_BACK,
         pane: cleanHead(ui, 1) + setup(ui, { addressValue: D.privateUrl, error: `${ui.t("pb.privateTarget")}. ${ui.t("pb.privateTargetHint")}` }),
         foot: { note: "", actions: ui.button(ui.t("pb.changeAddress"), { kind: "primary", go: "publish:setup" }) } }),
-      "target-not-public": (ui) => publishResult(ui, 1, { tone: "danger", dot: "danger", title: ui.t("pb.notPublic"), hint: ui.t("pb.notPublicHint"), extra: `<p class="mono">${D.publicUrl}</p>`,
+      "target-not-public": (ui) => publishResult(ui, 1, { tone: "danger", dot: "danger", title: ui.t("pb.notPublic"), hint: ui.t("pb.notPublicHint"), extra: `<p class="mono">${url(D.publicUrl)}</p>`,
         actions: ui.button(ui.t("pb.changeAddress"), { go: "publish:setup" }) + ui.button(ui.t("state.recheck"), { kind: "primary", go: "publish:setup" }) }),
       stale: (ui) => publishResult(ui, 3, { tone: "warn", dot: "warn", title: ui.t("pb.stale"), hint: ui.t("pb.staleHint"),
         actions: ui.button(ui.t("pb.again"), { kind: "primary", go: "publish:cleaning" }) }),
       published: (ui) => publishResult(ui, 4, toFile(ui)
         ? { title: ui.t("pb.fileSaved"), extra: `<p class="mono" data-defining>${ui.t("pb.fileMeta")}</p>`, actions: ui.button(ui.t("done"), { kind: "primary", go: "profile:synced" }) }
-        : { title: ui.t("pb.published"), extra: `<a class="mono link" href="#" data-noop data-defining>${D.publicTarget}</a><p class="banner-hint">${ui.t("pb.publishedMeta")}</p><p class="banner-hint">${ui.t("pb.publishedHint")}</p>`,
+        : { title: ui.t("pb.published"), extra: `<a class="mono link" href="#" data-noop data-defining>${url(D.publicTarget)}</a><p class="banner-hint">${ui.t("pb.publishedMeta")}</p><p class="banner-hint">${ui.t("pb.publishedHint")}</p>`,
           actions: ui.button(ui.t("done"), { kind: "primary", go: "profile:published" }) }),
       "push-failed": (ui) => publishResult(ui, 4, { tone: "danger", dot: "danger", title: ui.t("pb.failed"), hint: ui.t("pb.failedHint"), extra: `<p class="mono" data-defining>${ui.t("pb.failedError")}</p>`,
         actions: ui.button(ui.t("state.retry"), { kind: "primary", go: "publish:published" }) }),

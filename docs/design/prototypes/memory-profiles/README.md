@@ -47,7 +47,7 @@ and is absent from its screen's table.
 | profile | `checking` | Checking that strangers cannot read the repository… |
 | profile | `other-host` | This server does not say who reads the repository · Only I control access |
 | profile | `creating` | Writing the first commit… with the rule count |
-| profile | `local` | This machine only · 3 commits in history |
+| profile | `local` | This machine only · 3 commits in history, with «Record changes» as its action |
 | profile | `synced` | Synced today at 14:20 |
 | profile | `published` | the public copy with its link, Update and Stop publishing |
 | profile | `syncing` | Syncing… |
@@ -65,12 +65,12 @@ and is absent from its screen's table.
 | transfer | `invalid`, `invalid-file` | This is not a Delegatus profile, or the invalid file's path |
 | transfer | `newer-format` | A newer version of Delegatus is needed |
 | transfer | `dry-run` | the per-level counts and «Next: review» |
-| transfer | `folder-mapping` | Waiting for a folder: 4, with a folder picker per key |
+| transfer | `folder-mapping` | Waiting for a folder: 4, with a folder picker per project |
 | transfer | `exported` | File saved, with its size |
 | merge | `computing` | Comparing rules… |
 | merge | `identical` | The rules are already the same |
-| merge | `review` | conflicts, added rules, duplicates and folders; Apply merge waits for every conflict |
-| merge | `review-ready` | every conflict chosen, one rule left on the other machine, Apply merge enabled |
+| merge | `review` | conflicts (a level conflict as two radio cards), added rules, duplicates and folders; Apply merge waits for every conflict |
+| merge | `review-ready` | every conflict chosen, one rule left on the other machine and out of both «Added» counts, Apply merge enabled |
 | merge | `replace` (§5.7) | Replace this machine's rules with the profile |
 | merge | `applying` | Applying… |
 | merge | `applied-join`, `applied` | Merged with its counts, with «Undo the join» for a join and «Undo» for a later sync |
@@ -85,7 +85,7 @@ and is absent from its screen's table.
 | merge | `sync-record` | Resolved automatically: 2, each with Return |
 | publish | `setup` | level checkboxes with their defaults, the target and the licence |
 | publish | `cleaning` | Cleaning: checks ✓ · agent… · gate |
-| publish | `diff` | counts per disposition, private and public text, level, reason, held back; «Publish 6 rules to …» |
+| publish | `diff` | counts per disposition, private and public text, level, reason, held back; the whole address over «Publish 6 rules to delegatus-memory-garden» |
 | publish | `nothing` | No rules are left after cleaning |
 | publish | `gate-refused` | Refused by a check: 2, with reasons |
 | publish | `target-private`, `target-not-public` | This is the private profile's address; The repository is not public |
@@ -120,9 +120,9 @@ These are the prototype's choices, for the review to accept or change:
 3. A screen's one primary action is the filled brand button, pinned under the
    pane. The summary's «Refresh» is outlined, as the product draws it when the
    summary is fresh.
-4. §10.1 makes «Sync» the panel's primary action, and §7.1 says a profile kept
-   on this machine has no sync. The local panel keeps the button and says that
-   it records new changes in the history on this machine.
+4. §7.1 says a profile kept on this machine has no sync, so the local panel's
+   primary action reads «Record changes» and its note says the changes go to
+   the history on this machine.
 5. A state that asks for attention replaces the primary action with its own
    (Review, Resolve, Check again, Try again). «Sync» stays beside Review and
    Resolve.
@@ -134,6 +134,13 @@ These are the prototype's choices, for the review to accept or change:
    «Merge» selected.
 9. With a file as the cleaner's target, the primary action reads «Save 6 rules
    to a file».
+10. In Ukrainian a later sync's Undo names what it undoes, «Скасувати
+    синхронізацію», so «Скасувати» alone always dismisses.
+11. The publication button names the repository; the whole address stands above
+    it. An address wraps only after a «/», so its field is a one-value text box
+    that can break there.
+12. A folder waiting for a mapping is named by its project's display name. The
+    folder key stays inside the profile.
 
 The public catalog (§9) is a later phase and has no screen here. Nothing here
 talks to git, so sizes, errors and times are fixed sample values.
@@ -158,8 +165,9 @@ readings. `MEMORY_PROTOTYPE_ONLY=merge,publish:diff` narrows a rerun.
 
 For every frame the block checks that: the state's defining words are whole on
 the first screen; no text runs past the window or a clipping edge; text runs
-and the popover do not overlap; every control is at least 44 px on the phone and
-24 px elsewhere; text meets 4.5:1; nothing scrolls sideways; at most one
-primary action is reachable; and nothing is requested outside the files. It
-first plants defects in one state and requires each reading to report them,
-and at the end it clicks through the screens at 390 (uk) and 1440 (en).
+and the popover do not overlap; every part of an address stays on one line;
+every control is at least 44 px on the phone and 24 px elsewhere; text meets
+4.5:1; nothing scrolls sideways; at most one primary action is reachable; and
+nothing is requested outside the files. It first plants defects in one state
+and requires each reading to report them, and at the end it clicks through the
+screens at 390 (uk) and 1440 (en).
