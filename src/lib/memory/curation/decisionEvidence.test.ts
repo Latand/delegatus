@@ -23,7 +23,7 @@ import { chooseSource } from "../fixtures/source";
 import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
 import { deleteRule, leaveLessons, recordLessonRequest, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
 import { CURATION_INTERVAL_MS, type RoleMemoryRule } from "../roleTypes";
-import { applyCuration, type CurationApply } from "./apply";
+import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
 import { LEGATUS_SCOPE, decisionRuleSource, selectDecisionEvidence } from "./decisionEvidence";
 import { readCuration } from "./read";
 import { claimPass, patchPass } from "./store";
@@ -226,7 +226,7 @@ test("a curator cannot split, rewrite or archive an adopted form decision", () =
   expect(activeRule(ref.id)).toMatchObject({ rule, state: "active", source: { author: "typed", reviewId: round.id } });
 });
 
-test.each([false, true])("merge retains both authors with a previously adopted target: %s", previous => {
+test.each([false, true])("merge retains both authors with a previously adopted target: %s", async previous => {
   startSeat();
   const first = form(311), second = form(312);
   answer(first, 0, words, 1);
@@ -241,13 +241,19 @@ test.each([false, true])("merge retains both authors with a previously adopted t
   const adopted = "Read the most recent operator answer before acting on a form.";
   const merged = "Keep the existing review surface and check the latest answer before acting.";
   const adoption = { evidence: newer!.id, quote: "most recent answer", to: LEGATUS_SCOPE, rule: adopted, why, note: why };
-  if (previous) applyCuration(pass, { scopes: order(LEGATUS_SCOPE, `decision:${newer!.id}`), adoptDecision: [adoption] }, at(5));
+  let mergePass = pass;
+  const mergeTime = previous ? CURATION_INTERVAL_MS + 8 : 5;
+  if (previous) {
+    applyCuration(pass, { scopes: order(LEGATUS_SCOPE, `decision:${newer!.id}`), adoptDecision: [adoption] }, at(5));
+    patchPass(pass.id, { state: "succeeded", endedAt: at(6) });
+    mergePass = claimPass({ project: serviceProject, now: START + mergeTime, repoDir: null })!;
+  }
   const [{ revision }] = order(LEGATUS_SCOPE);
-  applyCuration(pass, {
+  applyCuration(mergePass, {
     scopes: [{ scope: LEGATUS_SCOPE, revision, order: [previous ? newer!.id : `decision:${newer!.id}`] }],
     adoptDecision: previous ? [] : [adoption],
     merge: [{ into: newer!.id, from: [older!.id], rule: merged, note: why }],
-  }, at(5));
+  }, at(mergeTime));
   const target = activeRule(newer!.id);
   expect(target).toMatchObject({ state: "active", rule: merged, mergedFrom: [older!.id], acceptedDecisionIds: [older!.id], wordingRevision: { by: "curator" } });
   expect(activeRule(older!.id)).toMatchObject({ state: "merged", mergedInto: newer!.id });
@@ -257,6 +263,21 @@ test.each([false, true])("merge retains both authors with a previously adopted t
   expect(view.versions).toEqual([expect.objectContaining({ rule: adopted, decisionAuthor: "typed" })]);
   expect(view.revisedBy?.by).toBe("curator");
   expect(view).not.toHaveProperty("decisionAuthor");
+  if (previous) {
+    patchPass(mergePass.id, { state: "succeeded", endedAt: at(mergeTime + 1) });
+    expect(revertCuratorPass(mergePass.id, at(mergeTime + 2)).skipped).toEqual([]);
+    const child = Bun.spawn([process.execPath, "--eval", `
+      import { projectView, roleMemoryCollection } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+      import { alwaysOn } from ${JSON.stringify(path.join(import.meta.dir, "../roleSelect.ts"))};
+      const stored = roleMemoryCollection().get(${JSON.stringify("r:" + target.id)});
+      const scope = projectView(${JSON.stringify(serviceProject)}).scopes.find(s => s.scope === ${JSON.stringify(LEGATUS_SCOPE)});
+      console.log(JSON.stringify({ kept: [...alwaysOn([stored])], view: scope.active.find(r => r.id === stored.id), audit: stored.revisedBy }));
+    `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+    const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect({ exit, error }).toEqual({ exit: 0, error: "" });
+    expect(JSON.parse(output)).toMatchObject({ kept: [target.id], audit: { by: "operator" },
+      view: { rule: adopted, decisionAuthor: "typed", versions: [expect.objectContaining({ rule: merged, revisedBy: { by: "curator", at: at(mergeTime) } })] } });
+  }
 });
 
 test("a successful 50-item curator batch leaves overflow eligible and deduplicates adopted evidence", () => {
