@@ -3459,12 +3459,18 @@ export class RuntimeJournal {
     if (event.kind === "turn-started" || event.kind === "turn-ended") {
       const previous = this.entity<RuntimeSession>("session", scope.id) ?? baseSession(scope.id, {}, 0);
       const turnId = typeof payload.turnId === "string" ? payload.turnId : null;
+      const producerKey = event.producer_key ?? "";
+      const producer = engineProducerCursor(event.producer_kind, producerKey);
+      const sameGeneration = !producer || !previous.sessionKey.sessionId ||
+        producer.prefix === `engine-host:${previous.sessionKey.engine}:${previous.sessionKey.sessionId}:`;
+      const projectsTurn = sameGeneration && (event.kind === "turn-started" ||
+        previous.activeTurnId === null || previous.activeTurnId === turnId);
       const next: RuntimeSession = {
         ...previous,
-        nativeTurnSeen: true,
+        nativeTurnSeen: previous.nativeTurnSeen || projectsTurn,
         revision: event.revision,
-        turn: event.kind === "turn-started" ? "running" : "idle",
-        activeTurnId: event.kind === "turn-started" && turnId ? turnId : null,
+        turn: projectsTurn ? (event.kind === "turn-started" ? "running" : "idle") : previous.turn,
+        activeTurnId: projectsTurn ? (event.kind === "turn-started" ? turnId : null) : previous.activeTurnId,
         liveTurn: previous.liveTurn,
         ...(previous.voiceDeliveries
           ? {
@@ -3479,7 +3485,6 @@ export class RuntimeJournal {
           }
           : {}),
       };
-      const producerKey = event.producer_key ?? "";
       if (event.kind === "turn-started" && producerKey.startsWith("operation:") && producerKey.endsWith(":native-turn-started")
         && Array.isArray(previous.nativeTurnClaims)) {
         // A delayed native receipt can name a predecessor's known turn after

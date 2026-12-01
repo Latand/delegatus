@@ -106,6 +106,22 @@ test("native custody survives receipt and event retention, reopen, and older or 
   } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test.each(["old-generation", "old-turn"])("late terminal from %s leaves the current turn running", source => {
+  const dir = sandbox("late-terminal");
+  const journal = new RuntimeJournal(path.join(dir, "events.sqlite"), { structuredHosts: true });
+  const id = "late-terminal", key = { engine: "codex" as const, sessionId: "current-generation" };
+  try {
+    journal.append({ scope: { type: "session", id }, kind: "session-status", payload: {
+      sessionKey: key, writerClaim: "fixture:2", host: "hosted", hostKind: "codex-app-server", turn: "running", activeTurnId: "current-turn" } });
+    journal.append(projectEngineHostEvent(id, source === "old-turn" ? "codex:current-generation" : "codex:old-generation",
+      { kind: "turn-ended", turnId: source === "old-turn" ? "prior-turn" : "current-turn", seq: 20, status: "completed" } as never)!);
+    const session = journal.readSession({ conversationId: id })!;
+    expect(session).toMatchObject({ turn: "running", activeTurnId: "current-turn" });
+    expect(journal.executeOperation({ kind: "kill", conversationId: id, sessionKey: key, operationId: "idle-kill",
+      idempotencyKey: "idle-kill", onlyIfIdle: { revision: session.revision, writerClaim: "fixture:2" } }).receipt.status).toBe("rejected");
+  } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("a legacy native custody gap remains unknown after a later admission and idle publication", () => {
   const dir = sandbox("legacy-native-custody"), filename = path.join(dir, "events.sqlite");
   const journal = new RuntimeJournal(filename, { structuredHosts: true });
