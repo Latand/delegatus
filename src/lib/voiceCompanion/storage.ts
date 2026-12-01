@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { configFilePath, statePath } from "@/lib/configDir";
 import { withFileTransaction, withFileTransactionSync } from "@/lib/state/fileTransaction";
 import type { CompanionEvent, CompanionPlan, CompanionUsage, Delivery, Locale, Proposal } from "./contract";
+import type { PlanBilling } from "@/lib/chatgptPlan/public";
 import type { BackendTokens } from "./usage";
 import type { DelegationCode } from "./delegationOutcome";
 import type { OperatorInput } from "./gate";
@@ -34,6 +35,7 @@ export interface CompanionSettings {
   /** A mint whose answer was lost may have opened a provider session nobody
    * can name; no new voice session starts until the operator releases it. */
   uncertainSession: boolean;
+  planBilling?: PlanBilling;
   lastSession?: { usd: number; seconds: number; endedAt: number; incomplete: boolean };
   /** The latest Codex call that ended: its length and the plan window it left. */
   lastCodexSession?: { seconds: number; endedAt: number; plan: CompanionPlan | null };
@@ -78,6 +80,8 @@ export interface ReportSpeech { reportId: string; project: string; status: strin
   kind?: "message" | "resume" | "notice";
   resumeOf?: { part: string; item: string };
   resumePoint?: import("./callResume").ResumePoint;
+  /** An uncertain playback cursor can be corrected by a transcript arriving just after the cut. */
+  resumeAfter?: number;
   at?: string | null;
   /** The operator asked to hear a report this call already relayed once more. */
   reread?: boolean }

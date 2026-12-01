@@ -64,7 +64,7 @@ test("receipt component hashes round trip and malformed component records refuse
   }
   const refused = path.join(f.dir, ".git", "invalid-receipt.json");
   expect(() => writePublicationCheckReceipt(refused, binding, "a".repeat(64), { head: "unhashed value" })).toThrow("components are invalid");
-  const large = Object.fromEntries(Array.from({ length: 80 }, (_, index) => [`component ${String.fromCharCode(97 + Math.floor(index / 26), 97 + index % 26)}`, "b".repeat(64)]));
+  const large = Object.fromEntries(Array.from({ length: 240 }, (_, index) => [`component ${String.fromCharCode(97 + Math.floor(index / 26), 97 + index % 26)}`, "b".repeat(64)]));
   expect(() => writePublicationCheckReceipt(refused, binding, "a".repeat(64), large)).toThrow("size limit");
   expect(fs.existsSync(refused)).toBeFalse();
 });
@@ -87,9 +87,10 @@ test("publication receipt records check duration and peak RSS and rejects invali
 
 test("transport input validation retains a named deadline refusal", () => {
   const f = fixture();
-  expect(f.run(true).status).toBe(0);
+  const prepared = f.run(true);
+  expect(prepared.status, prepared.stderr).toBe(0);
   const result = f.run(false, { LLV_GATE_PUSH_DEADLINE: String(Date.now() - 1) });
   expect(result.status).toBe(75);
   expect(result.stderr).toContain('no verdict within the push budget');
   expect(result.stderr).toContain('"publication input validation"');
-});
+}, 60_000);

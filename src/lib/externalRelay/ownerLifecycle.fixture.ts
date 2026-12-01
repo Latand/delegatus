@@ -1,3 +1,4 @@
+import { relayReply } from "./request.fixture";
 // Process fixture for durable restart recovery; never launches a real agent.
 import fs from "node:fs";
 import { runClaimedRequest, relayRequestInFlight } from "./runner";
@@ -31,11 +32,11 @@ const ports = {
       }
       if (phase === "cap-unresponsive") await new Promise(() => {});
       while (await fs.promises.readFile(controlFile, "utf8") !== "finish") await Bun.sleep(10);
-      return { state: "ended" as const, firstMessagePending: false, finalText: "Done" };
+      return { state: "ended" as const, firstMessagePending: false, finalText: relayReply("Done") };
     }
     if (phase !== "finish" && phase !== "complete-now") await new Promise(() => {});
     if (observedAt !== undefined) await fs.promises.writeFile(clockFile, String(observedAt));
-    return { state: "ended" as const, finalText: finalText ?? "Restart answer" };
+    return { state: "ended" as const, finalText: finalText ?? relayReply("Restart answer") };
   },
   stop: async (_id: string, action: string) => { console.log(`fixture-stop:${action}`); },
   pollMs: 10,

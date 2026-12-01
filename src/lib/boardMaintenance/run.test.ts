@@ -15,7 +15,8 @@ import { maintenanceRuns, readMaintenanceProject, readMaintenanceRun, recordMain
 import type { TaskWorkEvidence } from "./evidence";
 import { composeStructuredFirstMessage } from "@/lib/runtime/structuredFirstMessage";
 import { setMergeOnReview } from "@/lib/projects/settings";
-import { defaultSeatTickSettings, writeSeatTickSettings } from "@/lib/monitor/seatTickSettings";
+import { defaultSeatTickSettings, effectiveSeatTickSettings, writeSeatTickSettings } from "@/lib/monitor/seatTickSettings";
+import { SEAT_TICK_WAKE_INTERVAL_MS } from "@/lib/monitor/seatTick";
 let held: ReturnType<typeof sandbox>;
 afterEach(() => held?.restore());
 const tasks = () => loadTasks(statePath("tasks.json"));
@@ -32,6 +33,42 @@ function harness(archiveOverride = true, evidenceOrOverrides: TaskWorkEvidence[]
   const ports: BoardMaintenancePorts = { sources, evidence: async () => evidence, ...(archiveOverride ? { archive: run => { archived.push(run.runId); } } : {}), locale: () => "uk", timeZone: () => "UTC", launch: async body => { bodies.push(body); return response; }, observe: async () => observation };
   return { controller: productionBoardMaintenanceController(sources, { ...ports, ...overrides }), sources, registry, bodies, archived, run: () => readMaintenanceRun(readMaintenanceProject(PROJECT)!.currentRunId!)!, observe: (value: MaintenanceObservation) => { observation = value; }, respond: (value: typeof response) => { response = value; }, now: (value: number) => { now = value; } };
 }
+test("a project nobody configured is maintained, and its run triages stuck lanes once, before the agent", async () => {
+  const closes: string[] = [];
+  const stuck = (id: string, daysStopped: number, extra: Record<string, unknown> = {}) => ({ id, project: PROJECT, repoDir: "/fixtures/absent", worktreeDir: "/fixtures/absent-worktree",
+    branch: `pipeline/${id}`, baseBranch: "main", baseRef: "", lastPassedCommit: "", taskIds: [], runs: [], state: "needs_decision", pausedState: null, stateDetail: "a stage asked a question",
+    createdAt: new Date(NOW - daysStopped * 86_400_000).toISOString(), closedAt: null, ...extra }) as never;
+  const stale = stuck("pipeline_stale", 20);
+  const mine = stuck("pipeline_kept", 2);
+  let lanes = [stale, mine];
+  const h = harness(true, { triage: {
+    record: async id => { const pipeline = lanes.find(lane => (lane as { id: string }).id === id); return pipeline ? { pipeline, revision: "fixed" } : null; },
+    closeLane: async id => { closes.push(id); lanes = lanes.map(lane => (lane as { id: string }).id === id ? { ...(lane as object), state: "closed" } as never : lane); return { ok: true }; },
+  } });
+  h.sources.pipelines = () => lanes;
+  h.sources.settings = project => defaultSeatTickSettings(project);
+  const request = input();
+  request.settings = effectiveSeatTickSettings(defaultSeatTickSettings(PROJECT), NOW, SEAT_TICK_WAKE_INTERVAL_MS);
+  expect(await h.controller.launchIfDue(request)).toContain("launched");
+  expect(closes).toEqual(["pipeline_stale"]);
+  expect(h.run().log.triage).toMatchObject({ done: true, closed: [{ pipelineId: "pipeline_stale", rule: "stale" }], seat: [{ pipelineId: "pipeline_kept" }] });
+  expect(String(h.bodies[0].prompt)).toContain("pipeline_stale");
+  await h.controller.reconcile(PROJECT);
+  expect(closes).toEqual(["pipeline_stale"]);
+  h.observe({ state: "ended", finalText: "Verdict: pass" });
+  await h.controller.reconcile(PROJECT);
+  const card = tasks().find(task => task.id === maintenanceRuns(PROJECT)[0]!.taskId)!;
+  expect(card.text).toContain("закрито 1, передано оркестратору 1");
+  expect(maintenanceRuns(PROJECT)[0]!.log.triage!.closed).toHaveLength(1);
+});
+test("a triage that cannot read the board says so on the run and the agent still launches", async () => {
+  const h = harness(true, { triage: { record: async () => { throw new Error("pipeline store unreadable"); } } });
+  h.sources.pipelines = () => [{ id: "pipeline_unread", project: PROJECT, repoDir: "/fixtures/repository", state: "needs_decision", runs: [], taskIds: [], closedAt: null,
+    createdAt: new Date(NOW - 86_400_000).toISOString() } as never];
+  const request = input();
+  expect(await h.controller.launchIfDue(request)).toContain("launched");
+  expect(h.run().log.triage).toMatchObject({ done: true, closed: [], error: "pipeline store unreadable" });
+});
 test("off, no seat, live run and deploy defer without spending the slot", async () => {
   const h = harness(); await h.controller.launchIfDue(input(false)); expect(h.bodies).toHaveLength(0);
   await h.controller.launchIfDue({ ...input(), seat: null }); expect(readMaintenanceProject(PROJECT)).toBeNull();

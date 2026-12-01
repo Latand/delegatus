@@ -494,6 +494,8 @@ export interface ClaudeStreamBrokerHostOptions {
   systemPrompt?: string;
   permissionMode?: string;
   tools?: string[];
+  /** Durable guest owner grant. Viewer rechecks live authority on every send. */
+  ownerRelayHandoffOnly?: boolean;
   env?: NodeJS.ProcessEnv;
   /** Only the resolved provider account may forward its Anthropic endpoint. */
   providerAccount?: boolean;
@@ -1270,7 +1272,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       "--include-partial-messages", "--replay-user-messages",
       "--permission-prompt-tool", "stdio",
-      "--permission-mode", effectiveClaudePermissionMode(options),
+      "--permission-mode", options.ownerRelayHandoffOnly ? "dontAsk" : effectiveClaudePermissionMode(options),
       ...(options.restricted ? ["--restricted"] : []),
     ];
     const disallowedTools = [
@@ -1313,7 +1315,9 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (options.systemPrompt) args.push("--system-prompt", options.systemPrompt);
     const appended = [options.cleanMemory ? "" : options.appendSystemPrompt, telegram.unavailable ? TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE : ""].filter(Boolean).join("\n\n");
     if (appended) args.push("--append-system-prompt", appended);
-    if (options.tools) args.push("--tools", options.tools.join(","));
+    if (options.ownerRelayHandoffOnly) {
+      args.push("--tools", "Read", "--allowedTools", "Read(./**),mcp__viewer__send_message_to_orchestrator");
+    } else if (options.tools) args.push("--tools", options.tools.join(","));
     let child: ChildProcessWithoutNullStreams;
     let initialDeliveries: ClaudeDeliveryState[];
     options = { ...options, deliveryLedger: options.deliveryLedger ?? new FileClaudeDeliveryLedger() };

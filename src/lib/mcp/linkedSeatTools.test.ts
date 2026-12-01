@@ -10,7 +10,16 @@ const previous = { ...process.env };
 for (const [key, folder] of Object.entries({ HOME: "home", TMPDIR: "tmp", LLV_STATE_DIR: "state", XDG_CONFIG_HOME: "config" })) {
   process.env[key] = path.join(root, folder); fs.mkdirSync(process.env[key]!, { recursive: true });
 }
-process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:1";
+/* Empty linked-seat reads fall back to the Viewer's agent list. This file's own
+   server answers it with no agents and refuses every other request. */
+const viewer = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch: request => request.method === "GET" && new URL(request.url).pathname === "/api/links/agents"
+    ? Response.json({ agents: [] })
+    : new Response(null, { status: 404 }),
+});
+process.env.LLV_VIEWER_CONTROL_URL = viewer.url.origin;
 const { agentRegistry } = await import("@/lib/agent/registry");
 const { projectIdentityFromRemote } = await import("@/lib/projects/identity");
 const { recordProjectRemote } = await import("@/lib/projects/aliases");
@@ -24,6 +33,7 @@ import type { McpRequestBinding, McpToolResult, McpRecoveryReceiptStore } from "
 import type { ViewerMcpDomainDependencies } from "./bindings";
 
 afterAll(async () => {
+  viewer.stop(true);
   await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker();
   for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
   Object.assign(process.env, previous);

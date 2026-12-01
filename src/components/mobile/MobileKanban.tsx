@@ -88,8 +88,9 @@ import { usePhoneBoardModel, type PhoneBoardInput, type TaskMutations } from "./
  */
 
 const CARD = "flex w-full min-h-14 flex-col gap-1.5 rounded-[12px] bg-card px-3 py-2.5 text-left shadow-1 active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40";
-/* A card with a Dismiss or an Undo beside its body: the frame holds both, so
-   the card's own button and the control never overlap (#699). */
+/* A card with a Dismiss beside its body, or an Undo or review button under it:
+   the frame holds both, so the card's own button and the control never overlap
+   (#699). */
 const FRAME = "flex w-full min-w-0 items-stretch rounded-[12px] bg-card shadow-1";
 const BODY = "flex min-h-14 min-w-0 flex-1 flex-col gap-1.5 rounded-[12px] py-2.5 pl-3 text-left active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40";
 const QUIET = "bg-quiet shadow-none ring-1 ring-inset ring-border";
@@ -432,7 +433,12 @@ function AgentsLine({ item, nowMs, remote }: { item: PhoneCard; nowMs: number; r
      lane above says so. The word "no agents yet" would contradict that lane,
      so a remote card keeps the working count and the age and drops the word
      (the desktop card does the same). */
-  const word = agents.conversations ? t("mobile2.kanban.agents", { count: agents.conversations }) : remote ? null : t("mobile2.kanban.noAgents");
+  /* The motion line already says "Working · N" for these agents, so the
+     count word would repeat the same fact; it stays when some agents idle. */
+  const loose = item.kind === "conversation" || item.kind === "flow";
+  const motionCountsAgents = !(loose && item.firstAgent?.agentActivity) && item.card.motion.key === "working"
+    && item.card.working > 0 && !cardWaitsForCpu(item.card.pipelines, item.card.working) && agents.conversations <= item.card.working;
+  const word = agents.conversations ? (motionCountsAgents ? null : t("mobile2.kanban.agents", { count: agents.conversations })) : remote ? null : t("mobile2.kanban.noAgents");
   const showWorking = agents.working > 0 && item.card.motion.key !== "working";
   const lead = Boolean(showWorking || word);
   if (!lead && agents.atMs <= 0) return null;
@@ -585,7 +591,8 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
           </span>
         ) : null}
         {loose && item.firstAgent?.agentActivity ? <CardStatusBadge file={item.firstAgent} /> : null}
-        <NeedBadge item={item} />
+        {/* A fault the state line already names (a message stuck in delivery) draws no badge beside it. */}
+        {state?.subject.kind === "fault" ? null : <NeedBadge item={item} />}
       </span>
       {state ? (
         <CardStateLine state={state} nowMs={nowMs} title={title} phone motion={motion} spend={spendTask ? <TaskSpendMarks taskId={spendTask} interactive={false} /> : undefined}
@@ -597,7 +604,7 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
       {/* The needs-you question has its own slot below motion. */}
       {item.kind === "task" ? <TaskStatusNote note={card.task?.note} nowMs={nowMs} /> : null}
       {item.shown && !loose ? (
-        <PipelineBlock summary={item.shown} density="card" nowMs={nowMs} taskTitle={item.kind === "task" ? title : null} aside={othersText(t, item)} reasonLine={!state} onOpenStage={onOpen ? onOpenStage ?? undefined : undefined} stagesInFace />
+        <PipelineBlock summary={item.shown} density="card" nowMs={nowMs} taskTitle={item.kind === "task" ? title : null} aside={othersText(t, item)} reasonLine={!state || Boolean(item.shown.pipeline.provisioningStep)} onOpenStage={onOpen ? onOpenStage ?? undefined : undefined} stagesInFace />
       ) : null}
       {loose ? <LooseLine item={item} now={now} /> : <AskLine item={item} />}
       <AgentsLine item={item} nowMs={nowMs} remote={remote !== null} />
@@ -607,12 +614,15 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
   );
   const quiet = item.kind === "task" && item.finished && !item.need;
   const tone = `${quiet ? QUIET : ""} ${item.edge ? EDGE[item.edge] : ""}${remote ? " remote-surface" : ""}`;
-  const aside = onDismiss || onUndo;
+  /* Dismiss is a narrow icon column beside the face. Undo is a word, so it
+     takes its own row under the face and never reserves width from the lines
+     above it. */
+  const undoRow = !onDismiss && onUndo ? onUndo : null;
   /* The task's prototype review has its own button under the face, so the
      card's one tap still opens the task and the review is one tap away. */
   const review = usePrototypeButton(item.kind === "task" ? card.task ?? null : null);
-  const framed = Boolean(aside || review || answerRow);
-  const className = framed ? `${BODY}${aside ? "" : " pr-3"}${review ? " pb-1" : ""}` : `${CARD} ${tone}`;
+  const framed = Boolean(onDismiss || undoRow || review || answerRow);
+  const className = framed ? `${BODY}${onDismiss ? "" : " pr-3"}${review || undoRow ? " pb-1" : ""}` : `${CARD} ${tone}`;
   /* The phone draws no borders, so the remote card's tinted line joins the
      shadows its colour edge and its lift already write. */
   const faceStyle = framed ? undefined : remote
@@ -641,8 +651,8 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
     <>
     <Pressable onLongPress={onLongPress} lift={lift} waits={item.reasons.length > 0 || item.waitsOnPrototype}>
       {framed ? (
-        <div data-phone-card-frame={item.key} className={`${FRAME} ${review || answerRow ? "flex-col" : ""} ${tone}`} style={colour}>
-          {aside ? <div className="flex w-full min-w-0 items-stretch">{face}{onDismiss ? (
+        <div data-phone-card-frame={item.key} className={`${FRAME} ${review || answerRow || undoRow ? "flex-col" : ""} ${tone}`} style={colour}>
+          {onDismiss ? <div className="flex w-full min-w-0 items-stretch">{face}
             <button
               type="button"
               data-phone-card-dismiss={item.key}
@@ -653,17 +663,20 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
             >
               <Check className="h-[18px] w-[18px]" aria-hidden />
             </button>
-          ) : (
-            <button
-              type="button"
-              data-phone-card-undo={item.key}
-              aria-label={t("needs.undoAria", { title })}
-              className="inline-flex h-11 shrink-0 items-center self-end rounded-[12px] px-3 text-ui font-semibold text-accent active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
-              onClick={onUndo ?? undefined}
-            >
-              {t("needs.undo")}
-            </button>
-          )}</div> : face}
+          </div> : face}
+          {undoRow ? (
+            <div data-phone-card-undo-row="" className="flex justify-end px-1 pb-1">
+              <button
+                type="button"
+                data-phone-card-undo={item.key}
+                aria-label={t("needs.undoAria", { title })}
+                className="inline-flex h-11 shrink-0 items-center rounded-[12px] px-3 text-ui font-semibold text-accent active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
+                onClick={undoRow}
+              >
+                {t("needs.undo")}
+              </button>
+            </div>
+          ) : null}
           {review && card.task ? (
             <div data-phone-card-review-row="" className="flex justify-end px-1 pb-1">
               <PhoneCardPrototypeButton task={card.task} title={title} review={review} />

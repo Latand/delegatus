@@ -106,8 +106,8 @@ then an Archive fold, each section with its count.
   agents whose turn is running right now, the same rule the board uses.
 - **The system block.** Below the list, one line each for free memory and
   swap, every account with what is left of its weekly limit, Copilot and
-  Telegram. **All windows** in its header adds each account's plan and every
-  window with its reset time.
+  Telegram. **Windows + priority** in its header adds each account's plan and
+  every window with its reset time and the service priority readings.
 - **Low disk.** A "Disk" line shows free space and names what takes the most
   room. New lanes wait while it is critically low.
 

@@ -28,6 +28,8 @@ import { contextWindowPolicyFor } from "@/lib/orchestrator/contextPolicy";
 import { contextReading, readOrchestratorTranscriptFacts } from "@/lib/orchestrator/health";
 import type { SeatContextUsage } from "./seatAutoRotation";
 import { readDiskPressure, diskPressureLabel, diskPressureWakeReady, type DiskPressure } from "@/lib/state/diskPressure";
+import { currentMemoryPressure, memoryPressureLine, memoryPressureSignals, type MemoryPressure } from "@/lib/state/memoryPressure";
+import { tempSweepStatus } from "@/lib/tempSweep";
 import { maintenanceRuns } from "@/lib/boardMaintenance/store";
 import { memoryProblemSignals, prepareMemoryProblemRead } from "@/lib/memory/roleProblems";
 import { acknowledgeCurationNoAccountWarning, curationNoAccountWarning } from "@/lib/memory/curation/store";
@@ -37,6 +39,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
+import { laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
 import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
@@ -67,6 +70,7 @@ import { recordDeploySnapshots } from "@/lib/bridge/taskChanges";
 import type { SeatTickReportLog } from "./seatTickReports";
 import { operatorLocale } from "@/lib/operator/settings";
 import { bridgeReportsEnabled } from "@/lib/projects/settings";
+import { diskCleanerSignals } from "@/lib/cleaner/diskReport";
 import { viewerRepositoryProjects } from "@/lib/projects/viewerRepository";
 import viewerPackageManifest from "../../../package.json";
 import type { AgentLivenessRecord } from "@/lib/lifecycle/liveness";
@@ -558,6 +562,10 @@ export interface SeatTickSources {
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;
   seatContextUsage?: (conversationId: string) => SeatContextUsage | null;
   diskPressure?: () => Promise<DiskPressure>;
+  /** RAM, swap and the tmpfs /tmp; absent reads as no machine line. */
+  memoryPressure?: () => MemoryPressure | null;
+  /** The last temp sweep's stray counts, for the machine line. */
+  tempSweep?: () => ReturnType<typeof tempSweepStatus>;
   maintenanceRuns?: (project: string) => readonly MaintenanceRun[];
   seatFor: typeof orchestratorSeatFor;
   /** Whether an orchestrator ever held the project (#2170). Absent: assumed,
@@ -866,6 +874,8 @@ export function defaultSeatTickSources(): SeatTickSources {
     deploymentByKey: findSeatDeploymentByKey,
     deployment: (deploymentId) => ledgerDeployment(deploymentId),
     diskPressure: () => readDiskPressure(),
+    memoryPressure: () => currentMemoryPressure(),
+    tempSweep: () => tempSweepStatus(),
     retirementReport: () => {
       const report = readJsonCache(statePath("host-retirement-report.json"));
       return report && typeof report === "object" ? report as StructuredHostRetirementReport : null;
@@ -1313,6 +1323,29 @@ function pausedBy(pipeline: Pipeline, seat: SeatTickSeatInput | null): SeatTickP
   return seat && actor === seat.conversationId ? "seat" : "other";
 }
 
+/** What a stopped lane stands on, for its daily re-raise: when it stopped, and
+    one clause saying why. Kept with an immutable row, so a warm refresh reads no
+    attempt again. */
+function stoppedLane(pipeline: Pipeline, by: SeatTickPipelineInput["pausedBy"]): Pick<SeatTickPipelineInput, "stopped"> {
+  const cache = seatProjectionHost.__llvSeatTickStoppedLanes ??= new WeakMap();
+  const held = deeplyFrozen(pipeline) ? cache.get(pipeline) : undefined;
+  if (held && held.by === by) return held.value;
+  const value = readStoppedLane(pipeline, by);
+  if (deeplyFrozen(pipeline)) cache.set(pipeline, { by, value });
+  return value;
+}
+function readStoppedLane(pipeline: Pipeline, by: SeatTickPipelineInput["pausedBy"]): Pick<SeatTickPipelineInput, "stopped"> {
+  const since = laneStoppedSinceMs(pipeline);
+  if (since === null) return {};
+  const detail = pipeline.stateDetail || stageAttempt(pipeline)?.error || null;
+  const actor = by === "operator" ? "paused by the operator, who alone resumes it" : by === "seat" ? "paused by you" : "paused by another agent";
+  const reason = pipeline.state === "paused"
+    ? `${actor}: ${pipeline.pause?.reason ?? "no reason recorded"}${pipeline.pausedState === "needs_decision" || pipeline.pausedState === "needs_review" ? `; it was already parked (${pipeline.pausedState})` : ""}`
+    : detail ?? "no reason recorded";
+  return { stopped: { state: pipeline.state as NonNullable<SeatTickPipelineInput["stopped"]>["state"], since: new Date(since).toISOString(),
+    reason: redactBounded(reason, OWN_LANE_DETAIL_LIMIT) } };
+}
+
 /** Only cached quota rows are read, once per engine with a paused condition. */
 function pauseInputs(pipelines: readonly Pipeline[], seat: SeatTickSeatInput | null, sources: SeatTickSources, now: number) {
   return withViewerOperation("seat-tick.pause-conditions", () => {
@@ -1725,6 +1758,21 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
   return found;
 }
 
+/** Read once per check; a failed read leaves the machine line and its item out. */
+function memoryPressureOf(sources: SeatTickSources): MemoryPressure | null {
+  try { return sources.memoryPressure?.() ?? null; } catch { return null; }
+}
+
+/** The wake's machine line: memory, swap, the tmpfs /tmp, and what the last
+    temp sweep removed from /tmp and /var/tmp. */
+export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: ReturnType<typeof tempSweepStatus> | null | undefined): string | null {
+  if (!pressure) return null;
+  const stray = sweep?.stray;
+  return memoryPressureLine(pressure) + (stray && sweep
+    ? ` Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`
+    : "");
+}
+
 async function diskPressureSignals(sources: SeatTickSources): Promise<SeatTickSignalInput[]> {
   if (!sources.diskPressure) return [];
   let pressure: DiskPressure;
@@ -2021,7 +2069,7 @@ function localLaneDelivery(pipeline: Pipeline, cache: ForgeCacheView): "none" | 
 
 /** Compare path, mode and postimage, including deletions. NUL separators keep
  * arbitrary Git filenames intact. Rename detection is disabled by the caller. */
-function gitPostimages(raw: string): Array<[string, string]> {
+export function gitPostimages(raw: string): Array<[string, string]> {
   const parts = raw.split("\0"), images: Array<[string, string]> = [];
   for (let index = 0; index < parts.length; index++) {
     const header = /^:\d+ (\d+) [0-9a-f]+ ([0-9a-f]+) [A-Z]\d*$/.exec(parts[index]!.trimStart());
@@ -2033,7 +2081,7 @@ function gitPostimages(raw: string): Array<[string, string]> {
 /** Squash and batch merges change commit identity. Main's bounded raw history
  * proves delivery of each changed path even after later edits replace it.
  * Failure to complete the read is unknown, never evidence of missing work. */
-async function localLaneContentMissing(base: string, sha: string, ref: string, git: (args: string[]) => Promise<string>): Promise<boolean> {
+export async function localLaneContentMissing(base: string, sha: string, ref: string, git: (args: string[]) => Promise<string>): Promise<boolean> {
   const images = new Map(gitPostimages(await git(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, sha, "--"])));
   if (!images.size) return false;
   const history = await git(["--literal-pathspecs", "log", "--format=", "--raw", "-z", "--no-abbrev", "--no-renames", "-m", `${base}..${ref}`, "--", ...images.keys()]);
@@ -2926,6 +2974,7 @@ export function refreshSeatTickInput(input: SeatTickCheckInput, sources: SeatTic
       && previous.get(lane.id)?.updatedAt === evidence[index]!.updatedAt
       ? previous.get(lane.id)?.stageActivity ?? null : null,
     ...pauses.get(lane.id),
+    ...stoppedLane(lane, pauses.get(lane.id)?.pausedBy),
   }));
   const sourceById = performanceSpans.sync("seat-tick.project", () => new Map(projectRows(sourceTasks, input.project).map(task => [task.id, task] as const)), sourceTasks.length);
   const board = performanceSpans.sync("seat-tick.project", () => seatTaskPipelineIds(projectRows(sourceTasks, input.project).filter(task => !taskMonitorRef(task)), hotLanes));
@@ -3091,6 +3140,7 @@ const seatProjectionHost = globalThis as typeof globalThis & {
   __llvSeatTickTaskEvidence?: WeakMap<object, EvidenceItem>;
   __llvSeatTickPipelineMovement?: WeakMap<Pipeline, string | null>;
   __llvSeatTickPipelineSettlement?: WeakMap<Pipeline, SeatTickOwnLaneInput["settled"] | null>;
+  __llvSeatTickStoppedLanes?: WeakMap<Pipeline, { by: SeatTickPipelineInput["pausedBy"]; value: Pick<SeatTickPipelineInput, "stopped"> }>;
 };
 function pipelineEvidence(pipeline: Pipeline): EvidenceItem {
   const cache = seatProjectionHost.__llvSeatTickPipelineEvidence ??= new WeakMap();
@@ -3493,6 +3543,7 @@ async function gatherSeatTickInputWork(
     stageAttemptState: stageAttempt(pipeline)?.state ?? null,
     stageAttempt: observedStages.get(pipeline.id)!.attempt,
     ...pauses.get(pipeline.id),
+    ...stoppedLane(pipeline, pauses.get(pipeline.id)?.pausedBy),
   }));
 
   /* Pipeline membership is the read model the board itself uses, so "owned"
@@ -3596,10 +3647,15 @@ async function gatherSeatTickInputWork(
   });
 
   await yieldToRuntime();
+  const memory = memoryPressureOf(sources);
+  let sweep: ReturnType<typeof tempSweepStatus> = null;
+  try { sweep = sources.tempSweep?.() ?? null; } catch { /* The line goes without the sweep. */ }
+  const machine = seatTickMachineLine(memory, sweep);
   const gathered: SeatTickCheckInput = {
     project: canonical,
     now,
     seat,
+    ...(machine ? { machine } : {}),
     workers: { ...(() => {
       const limit = effectiveWorkerLimit(canonical);
       return { limit: limit.value, source: limit.source, machine: limit.machine };
@@ -3618,7 +3674,7 @@ async function gatherSeatTickInputWork(
     pullRequestsUnavailable,
     pullRequestsObserved,
     pullRequestEvidenceKey: pullRequestEvidenceKeyAtRead,
-    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, state.itemsShown ?? [], canonicalProject.keys(canonical)), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources)],
+    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, state.itemsShown ?? [], canonicalProject.keys(canonical)), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
     ownLanes,
     settledDeploys,
     settledMaintenance,

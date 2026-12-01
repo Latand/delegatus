@@ -5,6 +5,7 @@ import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { ReleaseForgeUnavailable } from "./run";
 
 const exec = promisify(execFile);
 const maxBuffer = 4 * 1024 * 1024;
@@ -19,17 +20,43 @@ export type MergedReleasePr = {
   sameRepository: boolean;
 };
 
+export async function releasePrIsAncestor(git: (...args: string[]) => Promise<string>, ancestor: string, descendant: string): Promise<boolean> {
+  try { await git("merge-base", "--is-ancestor", ancestor, descendant); return true; }
+  catch (error) {
+    if ((error as { code?: number })?.code === 1) return false;
+    throw new ReleaseForgeUnavailable(error);
+  }
+}
+
 async function bodyMatchesReleaseCut(body: string, cut: string, git: (...args: string[]) => Promise<string>): Promise<boolean> {
   const fields = [...body.matchAll(/^Release-Cut:[ \t]*(.*)$/gim)].map(match => match[1]!.trim().toLowerCase());
   // Older release PRs named the production cut in prose, sometimes abbreviated.
   const prose = [...body.matchAll(/\bproduction cut `?([a-f0-9]{10,40})\b/gi)].map(match => match[1]!.toLowerCase());
-  const declaredCuts = new Set([...fields, ...prose]);
-  if (!declaredCuts.size) return false;
+  const declaredCuts = [...new Set([...fields, ...prose])];
+  if (!declaredCuts.length || declaredCuts.some(sha => !/^[a-f0-9]{10,40}$/.test(sha) || !cut.startsWith(sha))) return false;
   for (const sha of declaredCuts) {
-    if (!/^[a-f0-9]{10,40}$/.test(sha) || !cut.startsWith(sha)
-      || (sha !== cut && await git("rev-parse", "--verify", `${sha}^{commit}`) !== cut)) return false;
+    if (sha === cut) continue;
+    try {
+      if (await git("rev-parse", "--verify", `${sha}^{commit}`) !== cut) return false;
+    } catch (error) { throw new ReleaseForgeUnavailable(error); }
   }
   return true;
+}
+
+export async function proveReleasePrIdentity(repo: string, pr: MergedReleasePr, cut: string, project: string,
+  preparation: Pipeline, owner: Pipeline, git: (...args: string[]) => Promise<string>): Promise<string | null> {
+  const targetsPr = (target: NonNullable<Pipeline["delivery"]>["target"]) =>
+    canonicalOrchestratorProject(target.repository) === project
+      && githubRepositoryOfRemote(target.remote)?.toLowerCase() === repo.toLowerCase() && target.branch === `refs/heads/${pr.branch}`
+      && (target.pr == null || target.pr === pr.pr) && !target.prRepository;
+  const delivery = owner.delivery;
+  const terminalOwner = owner.state === "completed" || (owner.id === preparation.id && owner.state === "closed");
+  if (!pr.sameRepository || typeof pr.branch !== "string" || !pr.branch || typeof pr.body !== "string"
+    || !pr.head || !commitSha.test(pr.head) || !preparation.delivery || !targetsPr(preparation.delivery.target)
+    || !delivery || !targetsPr(delivery.target) || delivery.disposition !== "owner" || delivery.ownerId !== owner.id
+    || delivery.active || !terminalOwner) return null;
+  if (!await bodyMatchesReleaseCut(pr.body, cut, git)) return null;
+  return await releasePrIsAncestor(git, cut, pr.commit) ? pr.head : null;
 }
 
 async function releasePatchId(repoDir: string, base: string, head: string, signal: AbortSignal): Promise<string | null> {
@@ -50,16 +77,6 @@ async function releasePatchId(repoDir: string, base: string, head: string, signa
 
 export async function proveForgeRelease(repoDir: string, repo: string, main: string, pr: MergedReleasePr, cut: string,
   project: string, preparation: Pipeline, lane: Pipeline): Promise<boolean> {
-  const targetsPr = (target: NonNullable<Pipeline["delivery"]>["target"]) =>
-    canonicalOrchestratorProject(target.repository) === project
-      && githubRepositoryOfRemote(target.remote)?.toLowerCase() === repo.toLowerCase() && target.branch === `refs/heads/${pr.branch}`
-      && (target.pr == null || target.pr === pr.pr) && !target.prRepository;
-  const delivery = lane.delivery;
-  const terminalOwner = lane.state === "completed" || (lane.id === preparation.id && lane.state === "closed");
-  if (!pr.sameRepository || typeof pr.branch !== "string" || !pr.branch || typeof pr.body !== "string"
-    || !pr.head || !commitSha.test(pr.head) || !preparation.delivery || !targetsPr(preparation.delivery.target)
-    || !delivery || !targetsPr(delivery.target) || delivery.disposition !== "owner" || delivery.ownerId !== lane.id
-    || delivery.active || !terminalOwner) return false;
   const review = latestOperationalStageAttempt(lane, "review");
   const reviewed = review?.state === "passed" ? review.reviewHeadSha ?? review.outputBaseHead ?? review.report?.provenance.head : null;
   // A fix-only owner supplies its completed head. The publisher still
@@ -71,10 +88,9 @@ export async function proveForgeRelease(repoDir: string, repo: string, main: str
   const signal = AbortSignal.timeout(30_000);
   const git = async (...args: string[]) => (await exec("git", ["--no-replace-objects", ...args], { cwd: repoDir, signal, maxBuffer })).stdout.trim();
   try {
-    if (!await bodyMatchesReleaseCut(pr.body, cut, git)) return false;
-    await git("merge-base", "--is-ancestor", pr.commit, main);
-    await git("merge-base", "--is-ancestor", cut, pr.commit);
-    const differentHeads = [...new Set([reviewedHead, pr.head])].filter(head => head !== pr.commit);
+    const head = await proveReleasePrIdentity(repo, pr, cut, project, preparation, lane, git);
+    if (!head || !await releasePrIsAncestor(git, pr.commit, main)) return false;
+    const differentHeads = [...new Set([reviewedHead, head])].filter(head => head !== pr.commit);
     if (!differentHeads.length) return true;
     const tree = await git("rev-parse", `${pr.commit}^{tree}`);
     // Bind proof to the commits GitHub integrated for this PR. A squash has
@@ -114,5 +130,8 @@ export async function proveForgeRelease(repoDir: string, repo: string, main: str
     }
     if (!rangeMatched) return false;
     return true;
-  } catch { return false; }
+  } catch (error) {
+    if (error instanceof ReleaseForgeUnavailable) throw error;
+    return false;
+  }
 }

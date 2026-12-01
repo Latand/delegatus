@@ -4,8 +4,8 @@ import { statePath } from "@/lib/configDir";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { ExternalRelayError, relayCall } from "./client";
 import { knownRelay } from "./knownRelays";
-import { readRelayStore, writeRelayFile, type PairedRelay } from "./store";
-import { CloneCapabilitiesDirectory, type CloneCapabilities } from "./cloneCapabilities";
+import { readRelayStore, readRelayStoreAsync, writeRelaySnapshot, type PairedRelay } from "./store";
+import { clonePairingIdentity, CloneCapabilitiesDirectory, type CloneCapabilities } from "./cloneCapabilities";
 
 const chatSchema = z.object({ chat_id: z.number().int().safe().negative(), title: z.string().max(1024) });
 const targetSchema = z.object({ target_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/), name: z.string().max(1024), active: z.boolean(),
@@ -18,10 +18,16 @@ type Snapshot = z.infer<typeof snapshotSchema>;
 const entrySchema = z.object({ relayId: z.string(), apiBase: z.string(), pairedAt: z.string(), attemptedAt: z.number().finite(),
   snapshot: snapshotSchema.nullable() });
 type Entry = z.infer<typeof entrySchema>;
-export interface CloneRoute { id: string; relay: PairedRelay; targetId: string; name: string;
-  methodsFeature?: boolean; send?: CloneCapabilities | null }
+export interface CloneRoutePreference { relayId: string; targetId: string }
+export interface CloneRouteOptions { discoverFileCapabilities?: boolean; preferred?: CloneRoutePreference }
+export interface CloneRoute { id: string; relay: PairedRelay; targetId: string; chatId: string; name: string;
+  preferred?: CloneRoutePreference; privateChat?: boolean; methodsFeature?: boolean; send?: CloneCapabilities | null; verifiedNoFileMethods?: boolean }
+export function cloneSenderIdentity({ relay, targetId }: Pick<CloneRoute, "relay" | "targetId">): string {
+  return `clone:${targetId}:${clonePairingIdentity(relay)}`;
+}
+export const cloneRouteId = (relayId: string, targetId: string) => `clone:${relayId}:${targetId}`;
 export interface DiscoveredCloneChat { chatId: string; title: string }
-export interface CloneDirectoryPorts { file: string; relays(): PairedRelay[]; now(): number; origin: string }
+export interface CloneDirectoryPorts { file: string; relays(): PairedRelay[]; readRelays?(): Promise<PairedRelay[]>; now(): number; origin: string }
 const same = (entry: Pick<Entry, "relayId" | "apiBase" | "pairedAt">, relay: PairedRelay) =>
   entry.relayId === relay.id && entry.apiBase === relay.api_base && entry.pairedAt === relay.pairedAt;
 const SOFT_TTL = 15 * 60000, MIN_FETCH_INTERVAL = 60000;
@@ -31,24 +37,41 @@ const SOFT_TTL = 15 * 60000, MIN_FETCH_INTERVAL = 60000;
 export class CloneDirectory {
   readonly #capabilities: CloneCapabilitiesDirectory;
   readonly #entries = new Map<string, Entry>();
+  #pendingEntries: Entry[] = [];
   readonly #flights = new Map<string, Promise<void>>();
   readonly #maps = new WeakMap<Snapshot, Map<string, Snapshot["targets"][number]>>();
+  #writing = Promise.resolve();
+  #authorityRelays: PairedRelay[] = [];
   constructor(private readonly ports: CloneDirectoryPorts) {
     this.#capabilities = new CloneCapabilitiesDirectory(`${ports.file}.send.json`, () => this.relays(), ports.now);
     try {
       if (fs.statSync(ports.file).size > 128 * 1024 * 1024) return;
       const parsed = z.object({ v: z.literal(1), entries: z.array(entrySchema).max(100) }).parse(JSON.parse(fs.readFileSync(ports.file, "utf8")));
-      for (const entry of parsed.entries) {
-        const relay = this.relays().find(r => same(entry, r));
-        if (relay && (!entry.snapshot || same(entry.snapshot, relay))) this.#entries.set(entry.relayId, entry);
-      }
+      this.#pendingEntries = parsed.entries;
     } catch { /* Missing or invalid artifacts provide no coverage. */ }
   }
-  private relays() { return this.ports.relays().filter(r => !r.paused && r.origin === this.ports.origin).slice(0, 100); }
+  private relays() { return this.#authorityRelays.filter(relay => !relay.paused && relay.origin === this.ports.origin); }
+  private async refreshAuthority(): Promise<PairedRelay[]> {
+    const records = this.ports.readRelays ? await this.ports.readRelays() : this.ports.relays();
+    this.#authorityRelays = records.filter(relay => relay.origin === this.ports.origin).slice(0, 100);
+    for (const entry of this.#pendingEntries) {
+      const relay = this.#authorityRelays.find(candidate => !candidate.paused && same(entry, candidate));
+      if (relay && (!entry.snapshot || same(entry.snapshot, relay))) this.#entries.set(entry.relayId, entry);
+    }
+    this.#pendingEntries = [];
+    for (const [id, entry] of this.#entries) {
+      const relay = this.#authorityRelays.find(candidate => !candidate.paused && same(entry, candidate));
+      if (!relay || (entry.snapshot && !same(entry.snapshot, relay))) this.#entries.delete(id);
+    }
+    return this.#authorityRelays.filter(relay => !relay.paused);
+  }
+  async refreshAuthoritySnapshot(): Promise<void> { await this.refreshAuthority(); }
   private persist() {
     const relays = this.relays();
     for (const [id, entry] of this.#entries) if (!relays.some(r => same(entry, r))) this.#entries.delete(id);
-    writeRelayFile(this.ports.file, { v: 1, entries: [...this.#entries.values()] });
+    const pending = this.#writing.then(() => writeRelaySnapshot(this.ports.file, { v: 1, entries: [...this.#entries.values()] }));
+    this.#writing = pending.catch(() => {});
+    return pending;
   }
   private snapshot(relay: PairedRelay) {
     const entry = this.#entries.get(relay.id);
@@ -62,8 +85,6 @@ export class CloneDirectory {
     const entry: Entry = { relayId: relay.id, apiBase: relay.api_base, pairedAt: relay.pairedAt,
       attemptedAt: now, snapshot: old && same(old, relay) ? old.snapshot : null };
     this.#entries.set(relay.id, entry);
-    // Persist admission before HTTP; failure cannot create an unbounded retry loop.
-    try { this.persist(); } catch { return Promise.resolve(); }
     const work = withViewerOperation("external-relay.clone-directory", async () => {
       const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 5000);
       let outcome = "failed", status: number | null = null;
@@ -72,6 +93,8 @@ export class CloneDirectory {
           onResponseStatus: value => { status = value; },
           beforeSend: () => { if (!this.relays().some(r => same(entry, r) && r.credential === relay.credential)) throw new Error("pairing changed"); } });
       try {
+        // Admission is durable before HTTP, including across a restart.
+        await this.persist();
         let targets: Snapshot["targets"] = [], supported = false;
         try {
           const answer = await request("/targets?include=chats");
@@ -97,7 +120,7 @@ export class CloneDirectory {
         }
         if (this.relays().some(r => same(entry, r) && r.credential === relay.credential) && this.#entries.get(relay.id) === entry) {
           entry.snapshot = { relayId: relay.id, apiBase: relay.api_base, pairedAt: relay.pairedAt, fetchedAt: this.ports.now(), supported, targets };
-          this.persist();
+          await this.persist();
         }
         outcome = supported ? "supported" : "unsupported";
       } catch { /* Preserve the last validated artifact on transport failure. */ }
@@ -129,36 +152,105 @@ export class CloneDirectory {
     this.#maps.set(snapshot, map);
     return map;
   }
-  peek(chatId: string): CloneRoute | null {
-    if (!/^-[1-9]\d*$/.test(chatId)) return null;
-    for (const relay of this.relays()) {
-      const snapshot = this.schedule(relay);
+  private coveredTarget(chatId: string, refresh: boolean, preferred?: CloneRoutePreference) {
+    if (!/^-?[1-9]\d*$/.test(chatId) || !Number.isSafeInteger(Number(chatId))) return null;
+    const relays = this.relays();
+    if (!chatId.startsWith("-")) {
+      for (const relay of this.privateRelays(relays, chatId, preferred)) {
+        const snapshot = refresh ? this.schedule(relay) : this.snapshot(relay);
+        if (!snapshot?.supported) continue;
+        // Target refresh rewrites binding order. Use the lowest eligible ID.
+        let target: Snapshot["targets"][number] | undefined;
+        for (const binding of relay.targets) {
+          if (!binding.enabled || (preferred ? binding.id !== preferred.targetId : binding.answered_by !== "install")) continue;
+          if (!target || binding.id < target.target_id) {
+            target = snapshot.targets.find(t => t.target_id === binding.id && t.active) ?? target;
+          }
+        }
+        if (target) return { relay, target, privateChat: true };
+      }
+      return null;
+    }
+    for (const relay of relays) {
+      const snapshot = refresh ? this.schedule(relay) : this.snapshot(relay);
       if (!snapshot?.supported) continue;
       const target = this.chatMap(snapshot).get(chatId);
-      if (target?.active && relay.targets.some(t => t.id === target.target_id && t.enabled)) {
-        const send = this.#capabilities.peek(relay, target.target_id, chatId);
-        return { id: `clone:${relay.id}:${target.target_id}`, relay, targetId: target.target_id, name: target.name,
-          ...(send ? { methodsFeature: true, send } : {}) };
-      }
+      if (target?.active && relay.targets.some(t => t.id === target.target_id && t.enabled)) return { relay, target, privateChat: false };
     }
     return null;
   }
-  async route(chatId: string): Promise<CloneRoute | null> {
+  private privateRelays(relays: PairedRelay[], chatId: string, preferred?: CloneRoutePreference) {
+    const telegram = relays.filter(relay => relay.owner.namespace === "telegram");
+    if (preferred) return telegram.filter(relay => relay.id === preferred.relayId);
+    const owners = telegram.filter(relay => relay.owner.id === chatId);
+    // Discovery names active senders. The send endpoint decides whether the
+    // immutable private recipient can receive from the chosen sender.
+    return owners.length ? owners : telegram;
+  }
+  peek(chatId: string, preferred?: CloneRoutePreference): CloneRoute | null {
+    const covered = this.coveredTarget(chatId, true, preferred);
+    if (!covered) return null;
+    return this.routeFromCoverage(covered, chatId, preferred);
+  }
+  private routeFromCoverage(covered: NonNullable<ReturnType<CloneDirectory["coveredTarget"]>>, chatId: string, preferred?: CloneRoutePreference): CloneRoute {
+    const { relay, target, privateChat } = covered;
+    const send = this.#capabilities.peek(relay, target.target_id, chatId);
+    return { id: cloneRouteId(relay.id, target.target_id), relay: { ...relay, owner: { ...relay.owner } }, targetId: target.target_id, chatId, name: target.name,
+      ...(privateChat ? { privateChat } : {}), ...(send ? { methodsFeature: true, send } : {}),
+      ...(preferred ? { preferred: { ...preferred } } : {}),
+      ...(this.#capabilities.descriptorHasNoFileMethods(relay) ? { verifiedNoFileMethods: true } : {}) };
+  }
+  confirmationSender(chatId: string, preferred?: CloneRoutePreference): string | null {
+    const covered = this.coveredTarget(chatId, false, preferred);
+    if (covered) return cloneSenderIdentity({ relay: covered.relay, targetId: covered.target.target_id });
+    if (!chatId.startsWith("-")) return null;
+    // A cold group lookup can bind an approval to the only configured sender.
+    // The live route must still prove that sender covers the chat before dispatch.
+    let sender: string | null = null;
+    for (const relay of this.relays()) {
+      for (const target of relay.targets) {
+        if (!target.enabled) continue;
+        if (sender) return null;
+        sender = cloneSenderIdentity({ relay, targetId: target.id });
+      }
+    }
+    return sender;
+  }
+  async route(chatId: string, options: CloneRouteOptions = {}): Promise<CloneRoute | null> {
     // A cold lookup has one five-second budget across pairings, not per pairing.
-    const relays = this.relays();
-    if (!this.peek(chatId)) await Promise.all(relays.filter(r => !this.snapshot(r)).map(r => this.refresh(r)));
-    const route = this.peek(chatId);
-    if (route?.relay.features?.includes("clone_send_methods")) await this.#capabilities.refresh(route.relay, route.targetId);
-    return this.peek(chatId);
+    const live = await this.refreshAuthority();
+    const relays = chatId.startsWith("-") ? live : this.privateRelays(live, chatId, options.preferred);
+    if (!this.peek(chatId, options.preferred)) await Promise.all(relays.filter(r => !this.snapshot(r)).map(r => this.refresh(r)));
+    const route = this.peek(chatId, options.preferred);
+    // The active pairing and its pinned API origin authorize descriptor
+    // discovery; older pairing records may not store a features list.
+    if (route && (options.discoverFileCapabilities || route.relay.features?.includes("clone_send_methods"))) {
+      await this.#capabilities.refresh(route.relay, route.targetId, { descriptorOnly: route.privateChat });
+    }
+    return this.peek(chatId, options.preferred);
+  }
+  privateRefusal(): string | null {
+    const paired = this.#authorityRelays.filter(relay => relay.owner.namespace === "telegram");
+    if (!paired.length) return null;
+    return paired.every(relay => relay.paused) ? "Celestia pairing is paused" : "Celestia has no verified active clone for this private chat";
+  }
+  hasPairing(): boolean {
+    return this.#authorityRelays.some(relay => relay.owner.namespace === "telegram");
   }
   async discoverChats(): Promise<DiscoveredCloneChat[]> {
-    const relays = this.relays();
+    const relays = await this.refreshAuthority();
     await Promise.all(relays.map(relay => {
       const snapshot = this.snapshot(relay);
       return !snapshot || this.ports.now() - snapshot.fetchedAt >= SOFT_TTL ? this.refresh(relay) : Promise.resolve();
     }));
-    for (const relay of relays) for (const target of this.snapshot(relay)?.targets ?? [])
-      if (target.active && relay.targets.some(t => t.id === target.target_id && t.enabled)) await this.#capabilities.refresh(relay, target.target_id);
+    for (const relay of this.relays()) {
+      if (!relay.features?.includes("clone_send_methods")) continue;
+      for (const target of this.snapshot(relay)?.targets ?? []) {
+        if (target.active && relay.targets.some(binding => binding.id === target.target_id && binding.enabled)) {
+          await this.#capabilities.refresh(relay, target.target_id);
+        }
+      }
+    }
     const chats = new Map<string, DiscoveredCloneChat>();
     for (const relay of relays) {
       const snapshot = this.snapshot(relay);
@@ -173,12 +265,19 @@ export class CloneDirectory {
     }
     return [...chats.values()];
   }
-  async idle(): Promise<void> { await Promise.all(this.#flights.values()); }
+  async idle(): Promise<void> { await Promise.all(this.#flights.values()); await this.#writing; }
   valid(route: CloneRoute, chatId: string) {
-    const current = this.peek(chatId);
-    return !!current && current.id === route.id && current.relay.credential === route.relay.credential
-      && (route.methodsFeature === current.methodsFeature && (!route.methodsFeature || JSON.stringify(current.send) === JSON.stringify(route.send))) && same({
-      relayId: route.relay.id, apiBase: route.relay.api_base, pairedAt: route.relay.pairedAt }, current.relay);
+    // Dispatch checks the current artifact without scheduling network or disk work.
+    if (route.chatId !== chatId) return false;
+    const covered = this.coveredTarget(chatId, false, route.preferred);
+    if (!covered || covered.target.target_id !== route.targetId || covered.relay.credential !== route.relay.credential
+      || covered.relay.owner.id !== route.relay.owner.id || covered.relay.owner.namespace !== route.relay.owner.namespace
+      || !same({ relayId: route.relay.id, apiBase: route.relay.api_base, pairedAt: route.relay.pairedAt }, covered.relay)) return false;
+    // Private sends use the limits selected for the operation. Long carousels
+    // can outlive the descriptor cache, and Relay rechecks the chat on each part.
+    if (covered.privateChat) return true;
+    const current = this.routeFromCoverage(covered, chatId);
+    return route.methodsFeature === current.methodsFeature && (!route.methodsFeature || JSON.stringify(current.send) === JSON.stringify(route.send));
   }
   invalidate(route: CloneRoute, kind: "stale" | "unsupported") {
     this.#capabilities.invalidate(route.relay, route.targetId);
@@ -187,7 +286,7 @@ export class CloneDirectory {
     entry.snapshot = { ...entry.snapshot, fetchedAt: 0, ...(kind === "unsupported" ? { supported: false } : {}) };
     // The in-memory refusal must take effect even when the artifact cannot be
     // replaced; callers can then safely continue with the bot path.
-    try { this.persist(); } catch { /* Keep the in-memory invalidation. */ }
+    void this.persist().catch(() => {});
   }
   readTarget(relays = this.relays()): { relay: PairedRelay; targetId: string } | null {
     for (const relay of relays.filter(r => !r.paused && r.origin === this.ports.origin)) {
@@ -203,6 +302,7 @@ const shared = globalThis as typeof globalThis & { [sharedKey]?: { file: string;
 export function cloneDirectory(): CloneDirectory {
   const file = statePath("external-relay/clone-directory.json");
   if (shared[sharedKey]?.file !== file) shared[sharedKey] = { file, directory: new CloneDirectory({ file,
-    relays: () => readRelayStore().relays, now: Date.now, origin: knownRelay("celestia")!.origin }) };
+    relays: () => readRelayStore().relays, readRelays: async () => (await readRelayStoreAsync()).relays,
+    now: Date.now, origin: knownRelay("celestia")!.origin }) };
   return shared[sharedKey]!.directory;
 }

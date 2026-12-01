@@ -11,6 +11,9 @@ import { resolveFavoriteRows } from "./favorites/favoriteRows";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { BOARD_CLOCK_MS, useNowSeconds } from "@/hooks/useNowSeconds";
 import { selectionInOrder, viewBus } from "@/hooks/viewPresenceBus";
+import { GLOBAL_RUNTIME_GATES } from "@/hooks/runtimeSubscriptions";
+import { activeDeliveryConversations } from "./runtime/activeDeliveries";
+import { createCatalogReading } from "@/lib/client/catalogOverlay";
 import { useRuntimeSelector } from "@/hooks/useRuntime";
 import { DelegatusBadge } from "@/components/brand/BrandMark";
 import { ProjectAccounts } from "@/components/ProjectAccounts";
@@ -116,12 +119,12 @@ import { BAR_MENU_ROW, BarMenuGroup, BarMenuSection, BarMoreMenu, BarPanelToggle
 /** How long an opened node keeps its highlight ring on the scheme. */
 const HIGHLIGHT_MS = 1800;
 
-const ACTIVE_DELIVERY_RECEIPTS = new Set(["pending", "delivering", "applying", "queued", "uncertain"]);
 /* Stable empties for the layout inputs: a fresh `[]` per render re-lays-out
    the board (#1432). */
 const EMPTY_MANUAL: FileEntry[] = [];
 const EMPTY_DRAFTS: string[] = [];
 const EMPTY_TASKS: BoardTask[] = [];
+const EMPTY_ACTIVE_DELIVERIES = new Set<string>();
 const NO_READING_PATHS: readonly string[] = [];
 const EMPTY_LAUNCHED: ReadonlyMap<string, FileEntry> = new Map();
 
@@ -379,7 +382,7 @@ function ProjectDashboardView({
   /* The runtime word for the menu's «Host details» row (README §4.1): a badge
      only while the plane is not connected. One projection, so a bus frame
      never re-renders the board. */
-  const mobileRuntime = useRuntimeSelector((state) => (state.enabled ? state.connection : "live"), "live");
+  const mobileRuntime = useRuntimeSelector((state) => (state.enabled ? state.connection : "live"), "live", Object.is, true, GLOBAL_RUNTIME_GATES);
   /* The phone board's seat (mobile v2 lane 2): the seat conversation is the
      card above the sections, never a row inside them, so the list has to know
      which transcript holds it.
@@ -414,8 +417,11 @@ function ProjectDashboardView({
   const seatFile = resolveSeatFile({ files, conversationId: seatId,
     seatPath: seatRead.status?.seat?.path ?? null, currentPath: seatIncumbent?.transcriptPath ?? null });
   const seatPath = seatFile?.path ?? seatRead.status?.seat?.path ?? null;
+  /* A recorded seat whose transcript the board lacks is still a seat (the card
+     reads it, and says when it is missing); the footer offers no create over it. */
   const seatState = deriveOrchestratorPanelState({ status: seatRead.status, statusFailed: seatRead.failed,
-    submitting: false, submitFailure: null, file: seatFile, surface: null });
+    submitting: false, submitFailure: null, file: seatFile, surface: null,
+    transcriptPending: seatId !== null && seatFile === null });
   /* The DESKTOP's read of the seat (#1841). The phone's read above is gated on
      its board leaf; this one is not gated on a face, because on the
      Conversations face the board, which used to do this reading, is not
@@ -544,6 +550,7 @@ function ProjectDashboardView({
      provisional file with its durable conversation id): the screen follows
      the agent when the scan replaces the window with its transcript. */
   const [launchedConversations, setLaunchedConversations] = useState<ReadonlyMap<string, FileEntry>>(EMPTY_LAUNCHED);
+  const [openedSeatTranscript, setOpenedSeatTranscript] = useState<{ project: string; file: FileEntry } | null>(null);
   useEffect(() => {
     /* Keep the last scanned launch window: the confirm's local preview may
        predate the server's composed mandate and rotation handoff. */
@@ -588,26 +595,21 @@ function ProjectDashboardView({
   /* Runtime receipts bridge the scan interval: a queued send immediately keeps
      its target on the board, then the next files poll carries the new turn. */
   // Collapse protection is queried only for files on this project's board.
-  const projectConversationIds = useMemo(() => new Set(files.flatMap(file => file.conversationId ? [file.conversationId] : [])), [files]);
-  const activeDeliverySignature = useRuntimeSelector(
-    (state) => {
-      const active = new Set(Object.values(state.store.operations)
-        /* #1560: an injection being admitted keeps its card marked active
-           between board polls, exactly as a send does. */
-        .filter((receipt) => (receipt.kind === "send" || receipt.kind === "steer" || receipt.kind === "inject")
-          && ACTIVE_DELIVERY_RECEIPTS.has(receipt.status) && projectConversationIds.has(receipt.conversationId))
-        .map((receipt) => receipt.conversationId));
-      for (const id of projectConversationIds) {
-        const turn = state.store.sessions[id]?.turn;
-        if (turn === "running" || turn === "interrupt_requested") active.add(id);
+  const readConversationIds = useMemo(() => createCatalogReading(rows => new Set(rows.flatMap(file => file.conversationId ? [file.conversationId] : []))), []);
+  const projectConversationIds = useMemo(() => readConversationIds(files), [files, readConversationIds]);
+  const deliveryInterest = useMemo(() => ({ keys: { deliveries: projectConversationIds } }), [projectConversationIds]);
+  const activeDeliveryConversationIds = useRuntimeSelector(
+    state => {
+      const active = new Set<string>();
+      for (const id of activeDeliveryConversations(state.store)) {
+        if (projectConversationIds.has(id)) active.add(id);
       }
-      return [...active].sort().join("\n");
+      return active;
     },
-    "",
-  );
-  const activeDeliveryConversationIds = useMemo(
-    () => new Set(activeDeliverySignature ? activeDeliverySignature.split("\n") : []),
-    [activeDeliverySignature],
+    EMPTY_ACTIVE_DELIVERIES,
+    (a, b) => a.size === b.size && [...a].every(id => b.has(id)),
+    true,
+    deliveryInterest,
   );
   /* Only active execution cursors receive pipeline expansion protection.
      Completed prior stages remain reachable through compact history. */
@@ -1647,6 +1649,19 @@ function ProjectDashboardView({
     openSwitchboardFile(file);
     showMobileConversation(file.path);
   };
+  const openSeatConversation = (file: FileEntry, openFromWindow: (file: FileEntry) => void) => {
+    const inWindow = files.find((entry) => entry.path === file.path);
+    if (inWindow) {
+      openFromWindow(inWindow);
+      return;
+    }
+    // Carry the addressed row into the phone's conversation screen.
+    onUserNavigate?.();
+    setOpenedSeatTranscript({ project, file });
+    recordFocusNavigation(file, project);
+    markConversationSeen(file);
+    showMobileConversation(file.path);
+  };
 
   /* A stage row on the pipeline screen, and an agent on a task screen, open
      the conversation the way a board row does: one entry, over the screen the
@@ -1774,6 +1789,10 @@ function ProjectDashboardView({
   const mobilePendingLaunch = mobileConversationKey && !mobileLaunchSuccessor
     && !files.some((file) => file.path === mobileConversationKey)
     ? launchedConversations.get(mobileConversationKey) ?? null : null;
+  const mobileSeatTranscript = openedSeatTranscript?.project === project && openedSeatTranscript.file.path === mobileConversationKey
+    ? files.find((file) => file.path === mobileConversationKey) ?? openedSeatTranscript.file
+    : null;
+  const mobileExtraFile = mobilePendingLaunch ?? mobileSeatTranscript;
   useEffect(() => {
     if (!mobileLaunchSuccessor) return;
     mobileNav.replace({ kind: "chat", id: mobileLaunchSuccessor.path });
@@ -2451,7 +2470,7 @@ function ProjectDashboardView({
                         /* The board's own clock, so the card's badge ticks with
                            the cards beside it rather than on a second one. */
                         now={nowSeconds}
-                        onOpenConversation={openBoardRow}
+                        onOpenConversation={(file) => openSeatConversation(file, openBoardRow)}
                       />
                     </div>
                   )}
@@ -2464,13 +2483,13 @@ function ProjectDashboardView({
                   onShown={reportMobileKanbanShown}
                   onHiddenCount={setMobileHiddenCount}
                 />
-              ) : projectView === "scheme" && schemeAvailable ? (
+              ) : mobileSeatTranscript || (projectView === "scheme" && schemeAvailable) ? (
                 <MobileFocusView
                   project={project}
                   projectName={projectName}
                   groups={layoutGroups}
-                  manual={mobilePendingLaunch ? [...layoutManual, mobilePendingLaunch] : layoutManual}
-                  files={mobilePendingLaunch ? [...files, mobilePendingLaunch] : files}
+                  manual={mobileExtraFile && !layoutManual.some((file) => file.path === mobileExtraFile.path) ? [...layoutManual, mobileExtraFile] : layoutManual}
+                  files={mobileExtraFile && !files.some((file) => file.path === mobileExtraFile.path) ? [...files, mobileExtraFile] : files}
                   flows={flows}
                   reviewGroups={directReviewGroups}
                   pipelines={pipelines}
@@ -2520,7 +2539,7 @@ function ProjectDashboardView({
                       projectName={projectName}
                       files={files}
                       now={nowSeconds}
-                      onOpenConversation={openFullCatalogFile}
+                      onOpenConversation={(file) => openSeatConversation(file, openFullCatalogFile)}
                     />
                   </div>
                   {listAvailable ? (
@@ -2569,6 +2588,7 @@ function ProjectDashboardView({
                 closedPaths={board.prefs.hidden}
                 onRestoreConversation={restoreClosedConversation}
                 onReadersChange={holdReaders}
+                onReaderClosed={onCloseFile ? (file) => onCloseFile(file.path) : undefined}
                 seat={(boardId) => (
                   <KanbanSeat project={project} projectName={projectName} projectCwd={projectCwd} files={files} tasks={projectTasks} boardId={boardId} seatRead={desktopSeatRead} />
                 )}

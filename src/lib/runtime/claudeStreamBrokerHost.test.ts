@@ -344,6 +344,32 @@ function fakeSpawn(
   };
 }
 
+for (const resume of [false, true]) {
+  test(`Claude guest owner handoff admits the seat tool on ${resume ? "resume" : "start"}`, async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-guest-handoff-"));
+    const captured: { args?: string[] } = {};
+    const sessionId = ["00000000", "0000", "4000", "8000", "000000000001"].join("-");
+    const options = {
+      sessionId, cwd: directory, readOnly: true, restricted: true, permissionMode: "plan", ownerRelayHandoffOnly: true,
+      eventStore: new MemoryEventStore(), readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      spawnProcess: fakeSpawn(new FakeClaude(new RecordingDeliveryLedger()), captured),
+    };
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      host = resume ? await ClaudeStreamBrokerHost.adopt(sessionId, options) : await ClaudeStreamBrokerHost.start(options);
+      const args = captured.args!;
+      expect(args[args.indexOf("--permission-mode") + 1]).toBe("dontAsk");
+      expect(args[args.indexOf("--tools") + 1]).toBe("Read");
+      expect(args[args.indexOf("--allowedTools") + 1]).toBe("Read(./**),mcp__viewer__send_message_to_orchestrator");
+      expect(args).toContain("--restricted");
+    } finally {
+      await host?.release();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
+
 test.each([
   { readOnly: false, sandbox: "full" },
   { readOnly: true, sandbox: "full" },
@@ -381,6 +407,9 @@ test.each([
         const expected = path.join(access.scratchDirectory!, "tmp");
         expect(path.dirname(access.scratchDirectory!)).toBe(directory);
         expect(captured.options?.env?.TMPDIR).toBe(expected);
+        /* Tools that read TMP or TEMP instead of TMPDIR land in the same scratch. */
+        expect(captured.options?.env?.TMP).toBe(expected);
+        expect(captured.options?.env?.TEMP).toBe(expected);
         expect(captured.options?.env?.LLV_EVIDENCE_DIR).toBe(access.env.LLV_EVIDENCE_DIR);
         expect(expected).not.toBe(sourceEnv.TMPDIR);
         const child = Bun.spawnSync([process.execPath, "-e",
@@ -653,6 +682,15 @@ test.each([
       const denied = args[args.indexOf("--disallowedTools") + 1];
       expect(denied.includes("Edit,Write,NotebookEdit")).toBe(sandbox === null);
       expect(captured.options?.env).toMatchObject({ LLV_GATE_CPU_PRIORITY_SOURCE: prioritySource });
+      /* A host re-hosted at startup gets its own on-disk attempt scratch as
+         TMPDIR, TMP and TEMP, like the launch it replaces. */
+      const temporary = captured.options?.env?.TMPDIR ?? "";
+      expect(path.basename(temporary)).toBe("tmp");
+      expect(path.dirname(path.dirname(temporary))).toBe(path.join(directory, "state", "scratch"));
+      expect(path.basename(path.dirname(temporary))).toMatch(sandbox === "restricted" || sandbox === null ? /^llv-read-only-stage-/ : /^llv-stage-/);
+      expect(fs.statSync(temporary).isDirectory()).toBeTrue();
+      expect(captured.options?.env?.TMP).toBe(temporary);
+      expect(captured.options?.env?.TEMP).toBe(temporary);
       expect(captured.options?.env?.LLV_STATE_DIR).toBe(path.join(
         captured.options?.env?.XDG_CONFIG_HOME ?? "", "agent-log-viewer", "state",
       ));

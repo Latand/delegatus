@@ -231,42 +231,43 @@ for (const state of STATES) {
       root = null;
       dom.document.body.replaceChildren();
     }
-    /* A silent zero would make every assertion above vacuous. On a finger the
-       command's control ends its meta row instead (#2148), so only the code
-       block and the output anchor one there. */
-    expect(checked, state.coarse ? "code block + output block each anchor one action" : "code block + command block + output block each anchor one action").toBe(state.coarse ? 2 : 3);
+    /* A silent zero would make every assertion above vacuous. The command's
+       control ends its meta row at every pointer (#2148), so only the code
+       block and the output anchor one. */
+    expect(checked, "code block + output block each anchor one action").toBe(2);
   });
 }
 
-test("the command's one copy control: pinned in its gutter for a mouse, ending the meta row for a finger (#2148)", async () => {
+test("the command's one copy control follows its last word, never in the output's right-hand column (#4430)", async () => {
   const event = toolEvent({ command: "rg --files src", outputPreview: "src/index.ts", exitCode: 0 });
-  const commandCopies = (host: Element) => Array.from(host.querySelectorAll("button")).filter((button) => button.getAttribute("aria-label") === en("tools.copyCommand"));
+  const isCommandCopy = (button: Element) => button.getAttribute("aria-label") === en("tools.copyCommand");
   const commandBlock = (host: Element) => Array.from(host.querySelectorAll("pre")).find((pre) => (pre.textContent ?? "").includes("rg --files src"))!;
   for (const coarse of [false, true]) {
     narrowViewport = coarse;
     coarsePointer = coarse;
     const host = mount(<ToolBody event={event} />);
-    const controls = commandCopies(host);
+    const controls = Array.from(host.querySelectorAll("button")).filter(isCommandCopy);
     expect(controls, "exactly one control copies the command").toHaveLength(1);
     const block = commandBlock(host);
-    if (coarse) {
-      /* It ends the row above the command and is the full 44 px target... */
-      const row = controls[0]!.closest("[data-command-copy]");
-      expect(row?.getAttribute("data-command-copy")).toBe("meta");
-      expect(resolveControlPx(controls[0]!)).toBe(ACTION_SIZE_COARSE_PX);
-      expect(block.contains(controls[0]!)).toBe(false);
-      /* ...so the command block is the height of its text: no reserved band,
-         no gutter. */
-      expect(classOf(block.parentElement!)).not.toMatch(/min-h-/);
-      expect(classOf(block)).not.toMatch(/(?:^|\s|:)pr-/);
-    } else {
-      expect(controls[0]!.closest("[data-command-copy]")).toBeNull();
-      expect(block.parentElement!.contains(controls[0]!)).toBe(true);
-      expect(classOf(controls[0]!)).toContain("absolute");
-    }
+    /* It sits on the command's own line, after its text, and is not anchored to the block's edge. */
+    expect(block.contains(controls[0]!)).toBe(true);
+    expect(block.lastElementChild).toBe(controls[0]);
+    expect(host.querySelector("[data-command-copy]")).toBeNull();
+    expect(classOf(controls[0]!)).not.toContain("absolute");
+    expect(resolveControlPx(controls[0]!)).toBe(coarse ? ACTION_SIZE_COARSE_PX : ACTION_SIZE_FINE_PX);
+    /* The output's control is the only one anchored at the block's right edge. */
+    const anchored = Array.from(host.querySelectorAll("button")).filter((button) => classOf(button).includes("absolute"));
+    expect(anchored).toHaveLength(1);
+    expect(anchored[0]!.getAttribute("aria-label")).toBe(en("tools.copyOutput"));
+    /* The command block is the height of its text: no reserved band, no gutter. */
+    expect(classOf(block.parentElement!)).not.toMatch(/min-h-/);
+    expect(classOf(block)).not.toMatch(/(?:^|\s|:)pr-/);
     click(controls[0]!);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(copied.at(-1)).toBe("rg --files src");
+    click(anchored[0]!);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(copied.at(-1)).toBe("src/index.ts");
     flushSync(() => root!.unmount());
     root = null;
     dom.document.body.replaceChildren();

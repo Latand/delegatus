@@ -36,11 +36,13 @@ test("seat tick actions wait for committed worktree recovery without blocking co
   let finishRecovery!: () => void;
   const recovery = new Promise<void>(resolve => { finishRecovery = resolve; });
   let tickStarted = false;
+  let loadedControllers = 0;
   await startCurrentReleaseControllers({}, {
     loadFlowPipelineController: async () => ({ startFlowPipelineController: () => {} }),
     loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
     loadSeatTick: async () => ({ startSeatTick: () => { tickStarted = true; return true; } }),
-  }, { beforeSeatTick: recovery });
+  }, { beforeSeatTick: recovery, onStep: () => { loadedControllers++; } });
+  expect(loadedControllers).toBe(3);
   expect(tickStarted).toBeFalse();
   finishRecovery();
   await recovery;
@@ -322,6 +324,24 @@ test("a seat-channel startup failure leaves saved-answer delivery running", asyn
     loadPrototypeDelivery: async () => ({ startPrototypeDeliveryWorker: () => { started.push("answers"); } }),
   });
   expect(started).toEqual(["pipeline", "answers"]);
+});
+
+test("the secret request sweep starts at boot, and its failure stops no other controller", async () => {
+  const started: string[] = [];
+  const controllers = { loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
+    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadPrototypeDelivery: async () => ({ startPrototypeDeliveryWorker: () => { started.push("answers"); } }) };
+  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
+    loadSecretRequestSweep: async () => ({ startSecretRequestSweep: () => { started.push("secrets"); } }) });
+  expect(started).toEqual(["pipeline", "answers", "secrets"]);
+  started.length = 0;
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
+      loadSecretRequestSweep: async () => ({ startSecretRequestSweep: () => { throw new Error("collection refused"); } }),
+      loadVoiceTimers: async () => ({ startVoiceTimers: () => { started.push("timers"); } }) });
+  } finally { errors.mockRestore(); }
+  expect(started).toEqual(["pipeline", "answers", "timers"]);
 });
 
 test("voice timers start at boot, and their failure stops no other controller", async () => {

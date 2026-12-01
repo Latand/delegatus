@@ -1,7 +1,7 @@
 import { nativeAssociationDecisionApproves } from "@/lib/attention/nativeAssociationForm";
 import { nativeAssociationCurrent } from "@/lib/attention/nativeCallerSources";
 import fs from "node:fs";
-import { attentionDismissalIndex, readExistingAttentionDismissals, type AttentionDismissalV1 } from "@/lib/attention/dismissals";
+import { readExistingPrototypeDismissals, type AttentionDismissalV1 } from "@/lib/attention/dismissals";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import type { BoardTask } from "@/lib/tasks/types";
 import { prototypeRoot, storedMediaPath } from "./store";
@@ -26,8 +26,9 @@ export function resolvedPrototypeSummary(task: BoardTask, index: ReadonlyMap<str
     ...(record?.kind === "prototype" && record.taskId === task.id ? { waitingDismissal: { at: record.at, by: record.by } } : {}) };
 }
 
-export function withPrototypeReviewSummaries<T extends BoardTask>(tasks: readonly T[], index: ReadonlyMap<string, AttentionDismissalV1> = prototypeDismissals(), now = Date.now()): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica"> & { prototypeReview?: PrototypeReviewSummary }> {
-  return tasks.map(({ prototypeReviews, prototypeReviewReplica, ...task }) => {
+export function withPrototypeReviewSummaries<T extends BoardTask>(tasks: readonly T[], index: ReadonlyMap<string, AttentionDismissalV1> = prototypeDismissals(), now = Date.now()): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica" | "prototypeReviewEvictions" | "prototypeReviewHistoryTruncated"> & { prototypeReview?: PrototypeReviewSummary }> {
+  return tasks.map(({ prototypeReviews, prototypeReviewReplica, prototypeReviewEvictions: _evictions,
+    prototypeReviewHistoryTruncated: _historyTruncated, ...task }) => {
     const prototypeReview = resolvedPrototypeSummary({ ...task, prototypeReviews, prototypeReviewReplica }, index, now);
     return prototypeReview ? { ...task, prototypeReview } : task;
   });
@@ -35,10 +36,11 @@ export function withPrototypeReviewSummaries<T extends BoardTask>(tasks: readonl
 /** What a caller that names itself with a capability gets on a shared board
     read: the task, and nothing of its review. The board has no project fence,
     so an agent reads a review only through the project-scoped review tool. */
-export function withoutPrototypeReviews<T extends BoardTask>(tasks: readonly T[]): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica" | "prototypeReview">> {
+export function withoutPrototypeReviews<T extends BoardTask>(tasks: readonly T[]): Array<Omit<T, "prototypeReviews" | "prototypeReviewReplica" | "prototypeReview" | "prototypeReviewEvictions" | "prototypeReviewHistoryTruncated">> {
   return tasks.map(held => {
     const task = { ...held };
     delete task.prototypeReviews; delete task.prototypeReviewReplica; delete task.prototypeReview;
+    delete task.prototypeReviewEvictions; delete task.prototypeReviewHistoryTruncated;
     return task;
   });
 }
@@ -170,5 +172,5 @@ function isActiveNativeApproval(round: PrototypeReviewRound): boolean {
 }
 
 function prototypeDismissals(): ReadonlyMap<string, AttentionDismissalV1> {
-  try { return attentionDismissalIndex(readExistingAttentionDismissals()); } catch { return new Map(); }
+  try { return readExistingPrototypeDismissals(); } catch { return new Map(); }
 }

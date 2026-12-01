@@ -42,11 +42,11 @@ test("plain and HTML send preserve the contract and record both fresh and replay
 for (const [status, code, mapped, fallback] of [
   [400,"malformed","bad_request",true], [400,"format_invalid","format_invalid",true], [400,"text_too_long","text_too_long",true],
   [401,"unauthorized","chat_not_allowed",true], [403,"chat_not_allowed","chat_not_allowed",true], [404,"not_found","bot_not_in_chat",true],
-  [409,"clone_inactive","bot_not_in_chat",true], [409,"clone_not_in_chat","bot_not_in_chat",true], [413,"too_large","bad_request",true],
+  [409,"clone_inactive","bot_not_in_chat",true], [409,"clone_not_in_chat","bot_not_in_chat",true], [413,"too_large","document_too_large",true],
   [422,"telegram_rejected","bad_request",true], [426,"unsupported_version","telegram_failed",true], [503,"telegram_unavailable","telegram_failed",true],
   [429,"rate_limited","rate_limited",false],
 ] as const) test(`unused key ${status}/${code} has explicit fallback=${fallback}`, async () => {
-  const relay = await server(() => ({ status, body: { error: { code, retry_after_s: 7 } } }));
+  const relay = await server(() => ({ status, body: { error: { code, key_state: "unused", retry_after_s: 7 } } }));
   expect(await sendAsClone(relay, "fixture-clone", input())).toMatchObject({ kind: "refused", code: mapped, fallback,
     ...(status === 429 ? { retryAfterSeconds: 7 } : {}) });
 });
@@ -79,9 +79,42 @@ test("unknown send outcomes exhaust the deadline and later connection failures c
     : { status: 503, body: { error: { code: "telegram_unavailable" } } });
   expect(await sendAsClone(laterRefusal, "fixture-clone", input(), { now: () => now, deadline: now + 300,
     sleep: async ms => { now += ms; } })).toEqual({ kind: "uncertain" });
+  expect(attempts).toBe(3);
+});
+test("an unused authentication refusal after a dropped request does not settle that request", async () => {
+  let now = 1000, attempts = 0;
+  const relay = await server(() => ++attempts === 1 ? { drop: true }
+    : { status: 401, body: { error: { code: "unauthorized", key_state: "unused" } } });
+  expect(await sendAsClone(relay, "fixture-clone", input(), { now: () => now, deadline: now + 500,
+    sleep: async ms => { now += ms; } })).toEqual({ kind: "uncertain" });
   expect(attempts).toBe(2);
 });
-test("closed port falls back; oversized payloads and withdrawn authority issue no request; logs contain only fixed metadata", async () => {
+test("pre-ledger unused multipart refusal after a dropped request remains uncertain", async () => {
+  let now = 1000, attempts = 0;
+  const relay = await server(() => ++attempts === 1 ? { drop: true }
+    : { status: 413, body: { error: { code: "too_large", key_state: "unused" } } });
+  expect(await sendAsClone(relay, "fixture-clone", input(), { payload: { input: input(), files: [], method: "sendDocument" } as never,
+    now: () => now, deadline: now + 500, sleep: async ms => { now += ms; } })).toEqual({ kind: "uncertain" });
+  expect(attempts).toBe(2);
+});
+test.each(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"])("local %s failure never authorizes Bot API fallback", code => {
+  expect(classifyCloneFailure(Object.assign(new Error("local connectivity"), { code }))).toMatchObject({ kind: "uncertain" });
+});
+test("generic HTTP failures and malformed refusal envelopes do not prove non-delivery", () => {
+  expect(classifyCloneFailure(new ExternalRelayError("telegram_unavailable", 503, null, { error: { code: "telegram_unavailable" } }))).toBeNull();
+  expect(classifyCloneFailure(new ExternalRelayError("chat_not_allowed", 403, null, { error: { code: "chat_not_allowed" } }))).toBeNull();
+  expect(classifyCloneFailure(new ExternalRelayError("telegram_unavailable", 503, null,
+    { error: { code: "telegram_unavailable", key_state: "unused" } }))).toMatchObject({ kind: "refused", fallback: true });
+});
+test("a taken or pending key overrides a nominal refusal code", () => {
+  for (const [status, code] of [[429, "rate_limited"], [409, "clone_not_in_chat"]] as const) {
+    expect(classifyCloneFailure(new ExternalRelayError(code, status, null, { error: { code, key_state: "taken" } }), true))
+      .toEqual({ kind: "uncertain", cause: "idempotency_conflict" });
+    expect(classifyCloneFailure(new ExternalRelayError(code, status, null, { error: { code, key_state: "pending" } }), true))
+      .toEqual({ kind: "uncertain" });
+  }
+});
+test("closed port remains uncertain; oversized payloads and withdrawn authority issue no request; logs contain only fixed metadata", async () => {
   let count = 0;
   const relay = await server(() => { count++; return { body: cloneReceipt() }; });
   const logs: string[] = [], log = spyOn(console, "info").mockImplementation(value => { logs.push(String(value)); });
@@ -90,13 +123,13 @@ test("closed port falls back; oversized payloads and withdrawn authority issue n
     expect(clonePayloadSupported(input({ text: "😀".repeat(16385), parse_mode: "HTML" }))).toBe(false);
     expect(clonePayloadSupported(input({ text: "\u0000".repeat(12000), parse_mode: "HTML" }))).toBe(false);
     expect(await sendAsClone(relay, "fixture-clone", input(), { beforeSend: () => { throw new Error(relay.credential); } }))
-      .toMatchObject({ kind: "refused", code: "chat_not_allowed" });
+      .toMatchObject({ kind: "refused", code: "chat_not_allowed", fallback: false });
     expect(count).toBe(0);
     await sendAsClone(relay, "fixture-clone", input());
     for (const secret of [relay.credential, input().text, String(input().chat_id), input().client_key, "fixture-clone"])
       expect(logs.join("\n")).not.toContain(secret);
     await servers[0]!.close(); servers.shift();
-    expect(await sendAsClone(relay, "fixture-clone", input())).toMatchObject({ kind: "refused", code: "network_failed", fallback: true });
+    expect(await sendAsClone(relay, "fixture-clone", input())).toEqual({ kind: "uncertain" });
   } finally { log.mockRestore(); }
 });
 

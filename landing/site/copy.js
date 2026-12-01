@@ -46,7 +46,13 @@
     "6. Give me the link to open. The setup guide there connects my agents,",
     "   picks a project and creates its orchestrator.",
     "",
-    "On native Windows, stop after step 1 and tell me to run this inside WSL 2.",
+    "On native Windows, run `wsl --list --verbose` and look for a distribution at",
+    "version 2. If there is none, install it yourself from an elevated Windows",
+    "PowerShell and ask me to approve the Windows prompt: `wsl --install` on a fresh",
+    "setup, or `wsl --install -d Ubuntu` if WSL exists without a distribution. Tell me",
+    "a reboot may be needed and continue after it as the regular Linux user, letting me",
+    "finish any first-run account prompt. Once its Linux shell launches, run every step",
+    "above inside WSL 2, without asking me to do it by hand.",
   ];
 
   const mcpStep = {

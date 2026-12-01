@@ -73,7 +73,7 @@ review and verify. It has up to eight stages and works in its own git
 worktree and branch, so your own checkout is left alone. Some messages call a
 pipeline a "lane".
 
-![A pipeline opened from its task: Build, Review and Verify stages, with Review's loop back to Build folded under it, and the builder's and the reviewer's conversations side by side](../media/readme/pipeline.svg)
+![A pipeline opened from its task: stage tabs Build, Review and Verify with Review selected, the rule «If Review fails → back to Build» under the tabs, and the reviewer's conversation open in the stage below](../media/readme/pipeline.svg)
 
 Each stage has a role, such as builder, reviewer, verifier, architect or
 visual critic. The role sets the engine, model and effort the stage runs on,
@@ -137,8 +137,8 @@ account has usage windows: five-hour and weekly for Claude and Codex, and a
 monthly allowance for Copilot.
 
 The sidebar's system block shows each account with what is left of its
-weekly limit, and **All windows** in its header lists every window with its
-reset time. A project can be limited to some of your accounts on the
+weekly limit, and **Windows + priority** in its header lists every window
+with its reset time and the service priority readings. A project can be limited to some of your accounts on the
 **Accounts** page of the board's ⋯ menu.
 
 When a pipeline stage hits a usage limit, Delegatus moves it to another

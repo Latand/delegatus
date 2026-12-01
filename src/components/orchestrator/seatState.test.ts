@@ -651,6 +651,44 @@ describe("the dock binds the seat by its durable conversation id (#1182)", () =>
     })).toBe(successor);
   });
 
+  test("a predecessor id hit cannot stand in for a known current path", () => {
+    const predecessor = file({ path: "/transcripts/orchestrator.archived.jsonl", migratedTo: successorPath } as Partial<FileEntry>);
+    expect(resolveSeatFile({
+      files: [predecessor],
+      conversationId: "conversation_orchestrator",
+      seatPath: predecessor.path,
+      currentPath: successorPath,
+    })).toBeNull();
+    const successor = file({ path: successorPath, conversationId: "conversation_successor" });
+    expect(resolveSeatFile({
+      files: [predecessor, successor],
+      conversationId: "conversation_orchestrator",
+      seatPath: predecessor.path,
+      currentPath: successorPath,
+    })).toBe(successor);
+  });
+
+  test("a board row update cannot bind an archived activation path before the incumbent supplies its replacement", () => {
+    const archived = file({
+      path: "/transcripts/orchestrator.archived.jsonl",
+      migratedTo: successorPath,
+    } as Partial<FileEntry>);
+    expect(resolveSeatFile({
+      files: [archived],
+      conversationId: "conversation_orchestrator",
+      seatPath: archived.path,
+      currentPath: archived.path,
+    })).toBeNull();
+
+    const successor = file({ path: successorPath, name: "orchestrator.successor.jsonl" });
+    expect(resolveSeatFile({
+      files: [archived, successor],
+      conversationId: "conversation_orchestrator",
+      seatPath: archived.path,
+      currentPath: successor.path,
+    })).toBe(successor);
+  });
+
   test("the recorded path is a hint: it binds when nothing better answers, and never outranks the id", () => {
     const recorded = file();
     const successor = file({ path: successorPath, name: "orchestrator.successor.jsonl" });
@@ -659,9 +697,33 @@ describe("the dock binds the seat by its durable conversation id (#1182)", () =>
     /* The recorded path is an archived predecessor of the live generation, so
        the id's current entry wins over the entry the path names. */
     const archived = file({ migratedTo: successorPath } as Partial<FileEntry>);
+    expect(resolveSeatFile({ files: [archived], conversationId: "conversation_orchestrator", seatPath: archived.path, currentPath: null }))
+      .toBeNull();
     expect(resolveSeatFile({ files: [archived, successor], conversationId: "conversation_orchestrator", seatPath: archived.path, currentPath: null })).toBe(successor);
     /* No seat at all binds nothing, whatever the catalog holds. */
     expect(resolveSeatFile({ files: [successor], conversationId: null, seatPath: successorPath, currentPath: successorPath })).toBeNull();
+  });
+
+  test("the activation row cannot stand in for a newer generation the incumbent names", () => {
+    /* The board holds only the activation row, before its migratedTo marker
+       arrives, and the status read already names the successor. */
+    const activation = file();
+    expect(resolveSeatFile({
+      files: [activation], conversationId: "conversation_orchestrator", seatPath: activation.path, currentPath: successorPath,
+    })).toBeNull();
+  });
+
+  test("a missing incumbent path recovers the current transcript by conversation id", () => {
+    const successor = file({ path: successorPath, name: "orchestrator.successor.jsonl" });
+    expect(resolveSeatFile({
+      files: [successor], conversationId: "conversation_orchestrator", seatPath: "/transcripts/activation.jsonl",
+      currentPath: "/transcripts/activation.jsonl",
+    })).toBe(successor);
+    const archived = file({ migratedTo: successorPath, path: "/transcripts/archived.jsonl" } as Partial<FileEntry>);
+    expect(resolveSeatFile({ files: [archived, successor], conversationId: "conversation_orchestrator", seatPath: archived.path,
+      currentPath: "/transcripts/activation.jsonl" })).toBe(successor);
+    expect(resolveSeatFile({ files: [archived, successor], conversationId: "conversation_orchestrator", seatPath: archived.path,
+      currentPath: archived.path })).toBe(successor);
   });
 });
 
@@ -688,6 +750,15 @@ describe("«opening» is bounded once the status read says the host is alive (#1
     expect(deriveOrchestratorPanelState({ ...stuck, file: file(), surface: "live-root", unboundForMs: 10 * SEAT_BIND_TIMEOUT_MS }))
       .toMatchObject({ liveness: "live", bindFailure: null });
   });
+});
+
+test("a missing activation path remains resolving while lookup is pending, then becomes terminal", () => {
+  const statusWithMissingActivation = status({ seat: seat(), exists: false });
+  expect(deriveOrchestratorPanelState({ ...base, status: statusWithMissingActivation, transcriptPending: true }))
+    .toMatchObject({ kind: "live", conversationId: seat().conversationId, bindFailure: null });
+  expect(deriveOrchestratorPanelState({ ...base, status: statusWithMissingActivation, transcriptMissing: true }))
+    .toMatchObject({ kind: "live", conversationId: seat().conversationId, liveness: "missing", bindFailure: "catalog" });
+  expect(deriveOrchestratorPanelState({ ...base, status: status() })).toMatchObject({ kind: "draft", vacated: false });
 });
 
 describe("a decision the operator owes outranks every word for «it is running» (#1167)", () => {
@@ -743,6 +814,22 @@ describe("a decision the operator owes outranks every word for «it is running»
     const state = deriveOrchestratorPanelState({ ...seated, file: waiting, surface: "live-root" });
     expect(state).toMatchObject({ liveness: "stalled" });
     expect(badgeOf(state)).toBe("needs-you");
+  });
+
+  test("«needs you» is a waiting form or the seat's own turn asking: its report-log questions and a stuck delivery are not", () => {
+    const report = { id: "report-merge-order", at: new Date(NOW * 1000 - 60_000).toISOString(), seq: 1_204, body: "Which merges first?" };
+    const reporting = file({ bridgeAsks: [report], bridgeAsk: report });
+    const quiet = deriveOrchestratorPanelState({ ...seated, file: reporting, surface: "live-root" });
+    expect(quiet).toMatchObject({ attention: null, formsWaiting: false });
+    expect(badgeOf(quiet)).toBe("working");
+    const stuck = deriveOrchestratorPanelState({ ...seated, file: file({ stuckDelivery: { since: new Date(NOW * 1000 - 60_000).toISOString(), attempts: 2, state: "held" } }), surface: "live-root" });
+    expect(badgeOf(stuck)).toBe("working");
+    /* A form of the seat's project waits: the seat needs the operator. */
+    expect(badgeOf(deriveOrchestratorPanelState({ ...seated, file: reporting, surface: "live-root", formsWaiting: true }))).toBe("needs-you");
+    /* The turn's own question under an open report-log question still counts. */
+    const both = deriveOrchestratorPanelState({ ...seated, file: file({ bridgeAsks: [report], bridgeAsk: report, pendingQuestion: asked }), surface: "live-root" });
+    expect(both).toMatchObject({ attention: "tool-use-orch" });
+    expect(badgeOf(both)).toBe("needs-you");
   });
 
   test("the attention read follows the queue: stalled turns owe nothing", () => {

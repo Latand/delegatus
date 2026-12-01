@@ -69,6 +69,19 @@ local dictation, the MCP server and `--tailscale` are missing there, so run
 under WSL 2 if you need them. Windows also has no open-file scan, so
 Delegatus judges whether an agent is alive from file modification times.
 
+Under WSL 2, **Create project → Use an existing folder…** lists the Windows
+drives that are mounted and readable (`/mnt/c`, `/mnt/d`, or under the
+`[automount] root` that `/etc/wsl.conf` sets) as a **Windows drives** group,
+and a drive opens like any other folder: type `/mnt/d/` in the filter field
+to see its folders. You can also paste a Windows path there, such as
+`D:\projects\app` or `D:/projects/app`; Delegatus uses the mounted Linux
+folder, `/mnt/d/projects/app`. A
+`\\wsl$\<distro>\…` or `\\wsl.localhost\<distro>\…` path works when
+`<distro>` is the distribution Delegatus runs in. Git and bun are much slower
+on a Windows drive than in the WSL filesystem, so the form says so when the
+folder is on one: for a faster project, keep it in your WSL home, for example
+`~/Projects`.
+
 ## Choose how to install
 
 On Ubuntu, Debian or a Mac, start with the app. The command-line options also work on the
@@ -150,8 +163,11 @@ agent and it does the following, in order:
 
 The command stays installed, and it updates like the installed command.
 
-On native Windows it stops after the first step and asks you to run it inside
-WSL 2. On macOS the Claude desktop app needs the separate Claude Code CLI,
+On native Windows it checks `wsl --list --verbose` for a WSL 2 distribution and,
+when there is none, installs one with `wsl --install` from an elevated Windows
+PowerShell (you approve the Windows prompt). It tells you if a reboot is needed,
+continues after it as the regular Linux user, and runs the steps inside WSL 2
+itself once the Linux shell launches. On macOS the Claude desktop app needs the separate Claude Code CLI,
 and the Codex app may carry a CLI of its own;
 [docs/macos-newcomer.md](../macos-newcomer.md) explains what the prompt
 checks there.
@@ -297,16 +313,29 @@ window needs the running Delegatus even to open.
 ## The setup guide
 
 On a new install, the page opens the setup guide, titled **Set up
-Delegatus**. Its numbered steps are **Engines**, **Project**, **Telegram
+Delegatus**. It opens on a welcome that lists the agent programs found on the
+computer running Delegatus. With an account already signed in, **Continue
+with these** goes straight to the project; otherwise its button leads to the
+first step. The numbered steps are **Accounts**, **Project**, **Telegram
 (optional)** and **Orchestrator**, and they end on a running orchestrator.
 
-1. **Engines** shows Claude Code, Codex and GitHub Copilot, each as
-   **Connected**, **Installed, signed out** or **Not installed**. Sign in to
-   the ones you use. After installing a missing CLI, press **Check again**.
-   If you use a service that speaks the Anthropic Messages API, **Add
-   compatible provider** under Claude accounts takes its address, token and
-   models; [Compatible providers](accounts-and-roles.md#compatible-providers)
-   has the fields.
+1. **Accounts** has one row each for Claude Code, Codex, Antigravity and
+   GitHub Copilot, reading **Connected**, **Installed, signed out** or **Not
+   installed**; the dot before each state says more when pressed. **Sign in**
+   on a Claude Code or Codex row starts the sign-in under that row, and **Add
+   an account** adds another one. Antigravity and Copilot sign in from their
+   own terminal, and the row says how. On Linux a Claude Code, Codex or
+   Antigravity row that reads **Not installed** holds **Install**, with one
+   line saying where the program comes from and where it goes; it runs under
+   your user, without administrator rights. The row then shows the step it is
+   on and the seconds, with **Cancel**, and after a failure the reason,
+   **Try again** and the command to run yourself. On macOS and Windows and
+   in Docker the row shows the command to copy, and Copilot's row says to
+   install it yourself; after installing, press **Check again** beside the
+   step's heading. One signed-in account is enough to continue. A service
+   that speaks the Anthropic Messages API is added on the accounts screen;
+   [Compatible providers](accounts-and-roles.md#compatible-providers) has the
+   fields.
 2. **Project** asks for the folder the orchestrator will work on. Pick it from
    **Already on this computer**, which lists the projects Delegatus already
    found here with how many conversations each has, or **Open another
@@ -394,7 +423,7 @@ one of those, or a setup with only Claude Code connected, is refused before
 any stage starts, with a message that a stage's engine is not connected.
 Before the first pipeline, do one of these:
 
-- connect the other engine in the setup guide's **Engines** step;
+- connect the other engine in the setup guide's **Accounts** step;
 - open the sidebar's ⋯ menu → **Settings** → **Roles and workers** → **Roles: engine and model**
   and move every role you will use to the engine you have. When roles sit on
   an engine that is not connected, the table says so above its rows and
@@ -420,10 +449,10 @@ fix or a small feature in one file. Then watch it appear:
    pipelines finish on their branch. The orchestrator files a report in the
    **Reports** log beside its chat.
 
-![A pipeline opened from its task: Build, Review and Verify stages, with Review's loop back to Build folded under it, and the builder's and the reviewer's conversations side by side](../media/readme/pipeline.svg)
+![A pipeline opened from its task: stage tabs Build, Review and Verify with Review selected, the rule «If Review fails → back to Build» under the tabs, and the reviewer's conversation open in the stage below](../media/readme/pipeline.svg)
 
 If the pipeline needs you, **Needs you** counts it and the card's state line
-says why. A question for you waits in the **Decisions** tab beside the
+says why. A question for you waits in the **Needs you** tab beside the
 orchestrator's chat.
 
 Merging is off by default, so you merge the pull request yourself, on GitHub
@@ -435,8 +464,8 @@ turn on **Merge when the review passes**; see
 
 - **No agent CLI found.** The start output prints the install commands for
   Claude Code and Codex. Install one, restart Delegatus, and press **Check
-  again** in the setup guide's **Engines** step.
-- **An account is signed out.** The **Engines** step shows **Installed, signed
+  again** in the setup guide's **Accounts** step.
+- **An account is signed out.** The **Accounts** step shows **Installed, signed
   out**. Sign in there; the orchestrator draft also asks you to sign in
   before it can start.
 - **The port is busy.** The start output suggests the next port; start again

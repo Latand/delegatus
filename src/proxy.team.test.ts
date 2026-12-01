@@ -6,10 +6,11 @@ import path from "node:path";
 import { NextRequest } from "next/server";
 
 import { installSpawnCapabilityResolver, internalServiceHeaders, spawnCapabilityDigest } from "@/lib/agent/callerClaims";
+import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { productionViewerControlDependencies, viewerMcpBindings } from "@/lib/mcp/bindings";
 import { requestRemotePipelineTick } from "@/lib/pipelines/controllerSignal";
 import { viewerHealthRequestPlan, viewerRefusesUnauthorized } from "@/runtime-host/deploymentHealth";
-import { claimInstall, createHandoff } from "@/lib/team/members";
+import { claimInstall, createHandoff, createInvite, redeemJoin } from "@/lib/team/members";
 import { MEMBER_COOKIE } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { POST as inviteRoute } from "@/app/api/team/invites/route";
@@ -22,6 +23,7 @@ import { probeHeadersFrom } from "../bin/internalService.mjs";
 
 import { proxy } from "./proxy";
 import { mcpHttpAccessToken, MCP_HTTP_ACCESS_HEADER } from "@/lib/mcp/httpAccess";
+import { GET as chatgptPlanGET, POST as chatgptPlanPOST, DELETE as chatgptPlanDELETE } from "@/app/api/chatgpt-plan/route";
 
 /* The two layers of sign-in-and-team D1 through the real proxy: the access
    key decides who reaches the Viewer at all, and only then, on a team
@@ -78,6 +80,36 @@ describe("team install", () => {
   let cookie = "";
   beforeEach(() => {
     cookie = claimInstall(teamStore(), "Mira", DESKTOP).cookie;
+  });
+
+  test("the production proxy admits member plan status while the handler hides account data and refuses writes", async () => {
+    const priorClient = process.env.LLV_CHATGPT_PLAN_CLIENT_ID;
+    delete process.env.LLV_CHATGPT_PLAN_CLIENT_ID;
+    try {
+      const store = teamStore();
+      const owner = store.owner()!;
+      const member = redeemJoin(store, createInvite(store, owner, null).code, "Plan member", DESKTOP);
+      const headers = { cookie: `${MEMBER_COOKIE}=${member.cookie}` };
+      const read = get("/api/chatgpt-plan", headers);
+      expect(proxy(read).headers.get("x-middleware-next")).toBe("1");
+      const response = await chatgptPlanGET(read);
+      expect(await response.json()).toEqual({ state: "off_unconfigured" });
+
+      const write = (method: "POST" | "DELETE") => new NextRequest("https://dev.example.net/api/chatgpt-plan", {
+        method, headers: { host: "dev.example.net", origin: "https://dev.example.net", ...headers,
+          "content-type": "application/json" },
+        ...(method === "POST" ? { body: JSON.stringify({ action: "sign-in" }) } : {}),
+      });
+      const post = write("POST");
+      expect(proxy(post).headers.get("x-middleware-next")).toBe("1");
+      expect((await chatgptPlanPOST(post)).status).toBe(403);
+      const remove = write("DELETE");
+      expect(proxy(remove).headers.get("x-middleware-next")).toBe("1");
+      expect((await chatgptPlanDELETE(remove)).status).toBe(403);
+    } finally {
+      if (priorClient === undefined) delete process.env.LLV_CHATGPT_PLAN_CLIENT_ID;
+      else process.env.LLV_CHATGPT_PLAN_CLIENT_ID = priorClient;
+    }
   });
 
   test("the key without a member sends a browser to sign in", () => {
@@ -251,32 +283,33 @@ describe("team install: first-party callers name themselves and are checked", ()
     }
   });
 
-  /* The MCP control client, exactly as an agent's tools use it, with the
-     proxy in place of the network: a read and deploy_exact_sha, on a team
-     install with the key and on one without any. */
+  /* The MCP control client, exactly as an agent's tools use it, over its own
+     transport into a stand-in on a port of its own that answers through the
+     proxy: a read and deploy_exact_sha, on a team install with the key and on
+     one without any. */
   test("an agent's MCP reads and deploy_exact_sha pass, with the key and without one", async () => {
-    const realFetch = globalThis.fetch;
     const previousControl = { url: process.env.LLV_VIEWER_CONTROL_URL, token: process.env.LLV_VIEWER_CONTROL_TOKEN };
     const SHA = "4f3c1b9a8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a";
     /* The Viewer makes the key the tag is minted from at startup. */
     internalServiceHeaders("mcp");
+    let reached: string[] = [];
+    const viewer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
+      const body = request.method === "POST" ? await request.text() : undefined;
+      const response = proxy(new NextRequest(request.url, { method: request.method, headers: request.headers, body }));
+      if (response.headers.get("x-middleware-next") !== "1") return response;
+      const pathname = new URL(request.url).pathname;
+      reached.push(`${request.method} ${pathname}`);
+      if (pathname === "/api/runtime/deployments/capabilities/v1") return Response.json({ capability: "viewer-deployments", version: 1, admissionFence: true });
+      return Response.json(request.method === "POST" ? { deploymentId: "deploy-1", revision: SHA, state: "accepted" } : { tasks: [] });
+    } });
     try {
       for (const token of [TOKEN, null]) {
         if (token) process.env.LLV_TOKEN = token;
         else delete process.env.LLV_TOKEN;
-        process.env.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:18898";
+        process.env.LLV_VIEWER_CONTROL_URL = `http://127.0.0.1:${viewer.port}`;
         if (token) process.env.LLV_VIEWER_CONTROL_TOKEN = token;
         else delete process.env.LLV_VIEWER_CONTROL_TOKEN;
-        const reached: string[] = [];
-        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-          const url = String(input);
-          const headers = new Headers(init?.headers);
-          headers.set("host", new URL(url).host);
-          const response = proxy(new NextRequest(url, { method: init?.method, headers, body: init?.body as string }));
-          if (response.headers.get("x-middleware-next") !== "1") return response;
-          reached.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
-          return Response.json(init?.method === "POST" ? { deploymentId: "deploy-1", revision: SHA, state: "accepted" } : { tasks: [] });
-        }) as typeof fetch;
+        reached = [];
 
         const control = productionViewerControlDependencies();
         expect(await control.get!("/api/tasks")).toEqual({ tasks: [] });
@@ -288,10 +321,12 @@ describe("team install: first-party callers name themselves and are checked", ()
           recordSeatDeployment: () => {},
         } as never).deploy_exact_sha;
         expect(await deploy({ revision: SHA, clientRequestId: `deploy-${token ? "key" : "open"}` })).toMatchObject({ deploymentId: "deploy-1" });
-        expect(reached).toEqual(["GET /api/tasks", "POST /api/runtime/deployments"]);
+        expect(reached).toEqual(["GET /api/tasks", "GET /api/runtime/deployments/capabilities/v1", "POST /api/runtime/deployments"]);
       }
     } finally {
-      globalThis.fetch = realFetch;
+      viewer.stop(true);
+      // A deployment opens the process-wide registry in this test's state directory.
+      closeAgentRegistryForTests();
       if (previousControl.url === undefined) delete process.env.LLV_VIEWER_CONTROL_URL;
       else process.env.LLV_VIEWER_CONTROL_URL = previousControl.url;
       if (previousControl.token === undefined) delete process.env.LLV_VIEWER_CONTROL_TOKEN;

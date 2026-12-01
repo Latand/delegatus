@@ -72,6 +72,7 @@ import { renderTaskPriorityRule } from "@/lib/tasks/priority";
 import { collapseSpaces } from "@/lib/tasks/summary";
 import { TASK_STEPS_LIMIT } from "@/lib/tasks/steps";
 import { TASK_NOTE_LIMIT, TASK_DETAILS_LIMIT, TASK_SUMMARY_HEADLINE_LIMIT, TASK_SUMMARY_TEXT_LIMIT, TASK_SUMMARY_LEFT_LIMIT, TASK_COLORS, TASK_HOLD_KINDS, TASK_PRIORITIES } from "@/lib/tasks/types";
+import { TASK_DUE_STEP_ACTIONS } from "@/lib/tasks/dueStep";
 import { BOT_MESSAGES_LIMIT, BOT_MESSAGES_MAX_CHARS, TELEGRAM_BOT_LIMITS } from "@/lib/telegram/bot/contracts";
 import {
   MAX_SCOPE_PATHS, MAX_SNAPSHOT_CHARS_PER_CONVERSATION, MAX_SNAPSHOT_LAST_MESSAGES, MAX_SNAPSHOT_STRING_LENGTH,
@@ -136,6 +137,8 @@ export const MCP_TOOL_NAMES = [
   "publish_prototype_review",
   "resend_prototype_review_telegram",
   "read_prototype_review",
+  "request_secret",
+  "read_secret_request",
   "dismiss_attention",
   "bridge_report",
   "bridge_directive",
@@ -160,16 +163,21 @@ export const MCP_TOOL_NAMES = [
   "telegram_bot_messages",
   "relay_owner_history",
   "relay_trusted_requesters",
+  "relay_clones",
   "relay_answer",
   "relay_service_tools",
   "issue_report",
   "github_app_connect",
+  "link_check_address",
+  "link_propose",
+  "link_share_project",
 ] as const;
 
 export type McpToolName = typeof MCP_TOOL_NAMES[number];
 type ReceiptRetention = "bounded" | "durable";
 
 export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
+  "relay_clones",
   "grant_agent_browser_access",
   "recorded_check",
   "voice_tools",
@@ -206,6 +214,9 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
   "request_attention",
   "publish_prototype_review",
   "resend_prototype_review_telegram",
+  /* Creates or withdraws a secret request the operator answers in Delegatus.
+     A replayed clientRequestId answers the request the first call made. */
+  "request_secret",
   /* Clears a needs-you flag the operator is shown, durably and attributed. A
      replayed clientRequestId must answer with the first result rather than
      clear again something that asked anew since. */
@@ -255,6 +266,10 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
      must answer with the issue the first call filed, never file a second. */
   "issue_report",
   "github_app_connect",
+  /* Files a link request with another install and a decision form, or shares a
+     project; both are held under the caller's key (docs/design/linked-installs.md M.14). */
+  "link_propose",
+  "link_share_project",
 ]);
 
 /** Private request data is never receipted. Service actions use the relay call id for idempotency. */
@@ -267,10 +282,12 @@ export const OPTIONAL_READ_KEY_TOOLS = new Set<McpToolName>([
   "relay_answer",
   "relay_service_tools",
   "read_prototype_review",
+  "read_secret_request",
   "message_receipt", "list_conversations", "search_transcripts", "get_conversation",
   "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot",
   "list_pipelines", "list_tasks", "get_task",
   "deployment_status", "resources", "get_orchestrator", "account_limits", "agent_fleet",
+  "link_check_address",
 ]);
 
 export const isMutatingMcpTool = (tool: McpToolName): boolean => MUTATING_MCP_TOOL_NAMES.has(tool);
@@ -317,9 +334,18 @@ const INTERRUPTED_RECOVERABLE_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolN
      payload under the same key is refused by the digest check above. */
   "publish_prototype_review",
   "resend_prototype_review_telegram",
+  /* The Viewer derives the request id from the caller and clientRequestId and
+     checks the argument digest, so a re-dispatch answers the one request the
+     stopped call created, or creates it once. A withdrawal converges the same
+     way: a repeat answers the request it already withdrew. */
+  "request_secret",
   // The downstream service persists caller/key receipts and one request row
   // per repository before publishing its idempotent form.
   "github_app_connect",
+  // A repeated proposal answers with the one still waiting and its form;
+  // sharing a shared project changes nothing.
+  "link_propose",
+  "link_share_project",
 ]);
 
 /**
@@ -359,6 +385,7 @@ function boardReadFailure(tool: string, args: McpToolArgs, error: unknown): McpT
 }
 
 function responseAuthorityResult(tool: string, args: McpToolArgs, authority: McpResponseAuthority | undefined, result: McpToolResult): McpToolResult {
+  if (isOriginalKeyLookupResult(result)) return result;
   try { for (const check of authority?.checks ?? []) check(); return result; }
   catch (error) {
     if (BOARD_READ_TOOLS.has(tool)) return boardReadFailure(tool, args, error);
@@ -382,6 +409,8 @@ export interface McpBoardRead {
 
 export interface McpToolCallContext {
   responseAuthority?: McpResponseAuthority;
+  /** Canonical target selected for this invocation before receipt admission. */
+  receiptProject?: string;
   /** Board selection and current authority captured before normalization can await. */
   boardRead?: McpBoardRead;
   /** Canonical selection resolved by the workspace fence; never a wire argument. */
@@ -489,6 +518,11 @@ export function nativeWorkFromRequestMeta(meta: unknown): McpNativeWork | null {
 export interface McpDispatchTracker {
   attempted: boolean;
 }
+export interface McpReceiptAccess {
+  project: string;
+  fingerprint: string;
+  assert(): void;
+}
 function curatorDisclosureResult(tool: string, args: McpToolArgs, authority: McpToolCallContext["curatorResponse"], result: McpToolResult): McpToolResult {
   try { authority?.assertCurrent?.(); return result; }
   catch (error) {
@@ -496,6 +530,10 @@ function curatorDisclosureResult(tool: string, args: McpToolArgs, authority: Mcp
   }
 }
 export type McpToolBinding = ((args: McpToolArgs, context?: McpToolCallContext) => Promise<McpToolPayload>) & {
+  /** Server-derived caller and project, captured before consulting a receipt. */
+  receiptIdentity?: () => string;
+  /** Pin a project selected by this tool, including an implicit selection. */
+  captureReceiptTarget?: (args: McpToolArgs) => McpReceiptAccess;
   captureBoardRead?: (args: McpToolArgs, context: McpToolCallContext) => McpBoardRead;
   /** Curator apply only: pin current disclosure authority and read its atomic
    * domain acknowledgement. This hook must never dispatch an apply. */
@@ -737,6 +775,13 @@ export class McpDeploymentPendingError extends Error {}
 
 export type McpToolResult = McpToolSuccess | McpToolFailure;
 
+function isOriginalKeyLookupResult(result: McpToolResult): boolean {
+  if (result.code !== "outcome_unknown") return false;
+  const details = result.details;
+  return typeof details === "object" && details !== null
+    && "nextAction" in details && details.nextAction === "original-key-lookup";
+}
+
 /**
  * Where one recoverable mutation's dispatch stands (#1490).
  *
@@ -887,7 +932,7 @@ function reclaimFencedSeatClaim(receipt: Receipt | McpReceiptRecord | undefined,
   return !!receipt && !!held && !!binding && receipt.stage === "not-executed"
     && retryableSeatFence(receipt.recoveryResult ?? receipt.result)
     && held.toolName === "send_message_to_orchestrator" && binding.toolName === held.toolName
-    && binding.clientRequestId === held.clientRequestId && sameCaller(held.caller, binding.caller, held.toolName)
+    && binding.clientRequestId === held.clientRequestId && sameCaller(held.caller, binding.caller)
     && !!held.target.identity?.startsWith("machine:") && JSON.stringify(binding.target) === JSON.stringify(held.target)
     && binding.downstreamKey === held.downstreamKey && binding.seatMessageDigest === digest
     && !!binding.seatMessageFence && binding.seatMessageFence !== held.seatMessageFence;
@@ -2497,6 +2542,13 @@ export function requestDigest(toolName: McpToolName, args: McpToolArgs): string 
   return crypto.createHash("sha256").update(JSON.stringify(stable({ toolName, args }))).digest("hex");
 }
 
+/** Keep the existing key so an unbound legacy claim cannot be replayed or
+ * replaced. The digest binds both pending work and its eventual answer. */
+function callerBoundDigest(digest: string, identity?: string, target?: string): string {
+  return identity === undefined && target === undefined ? digest
+    : crypto.createHash("sha256").update(JSON.stringify(["mcp-receipt-v1", digest, identity, target])).digest("hex");
+}
+
 function clientRequestId(args: McpToolArgs): string | null {
   return typeof args.clientRequestId === "string" && args.clientRequestId.trim() ? args.clientRequestId.trim() : null;
 }
@@ -2513,10 +2565,14 @@ function failure(
   return { ok: false, toolName, clientRequestId: requestId, replayed, error, code, retryable, ...(details ? { details } : {}) };
 }
 
+function receiptConflict(toolName: string, requestId: string): McpToolFailure {
+  return failure(toolName, requestId, "idempotency_conflict", "clientRequestId does not match the original call", false, true);
+}
+
 export interface McpToolService {
   callTool(toolName: string, args: McpToolArgs, context?: McpToolCallContext): Promise<McpToolResult>;
   /** Read an already settled, caller-owned receipt; never claim or dispatch. */
-  replayTool?(toolName: string, args: McpToolArgs): Promise<McpToolResult | null>;
+  replayTool?(toolName: string, args: McpToolArgs, context?: McpToolCallContext): Promise<McpToolResult | null>;
 }
 
 type McpTimingOutcome = "success" | "failure" | "replay" | "conflict" | "pending" | "deadline" | "cancelled";
@@ -2769,12 +2825,10 @@ export class McpDispatchSettledRefusalError extends McpToolRefusal {
   }
 }
 
-function sameCaller(recorded: McpRequestCaller, current: McpRequestCaller, toolName: McpToolName): boolean {
+function sameCaller(recorded: McpRequestCaller, current: McpRequestCaller): boolean {
   return recorded.kind === current.kind
     && recorded.project === current.project
-    && (recorded.conversationId === current.conversationId
-      || (toolName !== "send_message_to_orchestrator" && recorded.conversationId !== null
-        && (current.predecessors ?? []).includes(recorded.conversationId)));
+    && recorded.conversationId === current.conversationId;
 }
 
 function identifiedCaller(caller: McpRequestCaller): boolean {
@@ -2862,7 +2916,7 @@ function withoutPrototypeTaskFields<T>(value: T): T {
     const task = typeof record.id === "string" && typeof record.project === "string" && typeof record.status === "string";
     const copy: Record<string, unknown> = {}; seen.set(item, copy);
     for (const [key, child] of Object.entries(record)) {
-      if (task && ["prototypeReviews", "prototypeReviewReplica", "prototypeReview"].includes(key)) continue;
+      if (task && ["prototypeReviews", "prototypeReviewReplica", "prototypeReview", "prototypeReviewEvictions", "prototypeReviewHistoryTruncated"].includes(key)) continue;
       Object.defineProperty(copy, key, { value: visit(child), enumerable: true, writable: true, configurable: true });
     }
     return copy;
@@ -2885,11 +2939,13 @@ export function createMcpToolService(
   const pendingLocalReleases = new Map<string, { digest: string; binding: McpRequestBinding; store: McpRecoveryReceiptStore }>();
   bindings = witnessStoreWriters(bindings);
   const service: McpToolService = {
-    async replayTool(toolName, args) {
+    async replayTool(toolName, args, context) {
       if (!(MCP_TOOL_NAMES as readonly string[]).includes(toolName) || !supportsMcpRecovery(receipts)) return null;
       const tool = toolName as McpToolName;
       const scopeOf = bindings[tool].replayReceiptScope;
       if (!scopeOf) return null;
+      const identityOf = bindings[tool].receiptIdentity;
+      const identity = identityOf?.();
       const effective = (await normalizeShortIdArgs(normalizeBoundedMcpNumerics(tool, args).args));
       const requestId = clientRequestId(effective);
       const scope = scopeOf(effective);
@@ -2902,16 +2958,24 @@ export function createMcpToolService(
       catch { return failure(tool, requestId, "receipt_unavailable", "the caller's receipt could not be read", true, false, { check: "receipt-store" }); }
       // Storage may yield across a caller switch or a seat replacement. A
       // receipt read cannot acquire the departed caller's authority.
-      if (scopeOf(effective) !== scope) return null;
+      const stillOwnsReceipt = () => runWithMcpCallerResolution(() => identityOf?.() === identity && scopeOf(effective) === scope);
+      const scopeRefusal = { code: "workspace_forbidden", check: "prototype-receipt-scope", retryable: false };
+      const scopeError = "workspace access denied (prototype-receipt-scope)";
+      if (!stillOwnsReceipt()) return failure(tool, requestId, scopeRefusal.code, scopeError, false, false, scopeRefusal);
       const current = permit();
       if (current && !current.allowed) return failure(tool, requestId, current.code, current.error, false);
       if (!record?.result) return null;
-      const digest = requestDigest(tool, bindings[tool].canonicalizeReceiptArgs?.(effective) ?? effective);
-      if (record.digest !== digest) return failure(tool, requestId, "idempotency_conflict", "clientRequestId was already used with different arguments", false, true);
+      const digest = callerBoundDigest(requestDigest(tool, bindings[tool].canonicalizeReceiptArgs?.(effective) ?? effective), identity);
+      if (record.digest !== digest) return receiptConflict(tool, requestId);
       // A retryable publication still needs the Viewer's claim recovery path.
       if (!record.result.ok && record.result.retryable) return null;
+      if (context) retainResponseAuthority(context, () => {
+        if (!stillOwnsReceipt()) {
+          throw new McpToolRefusal(scopeError, scopeRefusal);
+        }
+      });
       let result = withoutPrototypeTaskFields({ ...record.result, replayed: true });
-      if (effective.full !== true) result = shortIdsInAnswer(result);
+      if (effective.full !== true && tool !== "relay_clones") result = shortIdsInAnswer(result);
       return result;
     },
     callTool: async function callTool(toolName: string, args: McpToolArgs, context: McpToolCallContext = {}): Promise<McpToolResult> {
@@ -2931,9 +2995,20 @@ export function createMcpToolService(
           () => callTool(toolName, logicalArgs, context));
       }
       const typedTool = toolName as McpToolName;
+      const binding = bindings[typedTool];
+      const recoverable = options.recovery?.[typedTool] ?? null;
       const pageCaller = mcpPageCursorCaller();
       const normalized = normalizeBoundedMcpNumerics(typedTool, args);
       let effectiveArgs = normalized.args;
+      // Receipt pages depend on current project access and retry authority on every call.
+      const recordedRead = typedTool === "recorded_check" && effectiveArgs.action === "read";
+      const bypassReceipt = RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
+        || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"
+          || effectiveArgs.action === "avatar" && typeof effectiveArgs.jobId === "string"))
+        || recordedRead
+        || (typedTool === "backfill_worktree_projects" && effectiveArgs.dryRun !== false)
+        || (["codex_cloud_environment", "claude_cloud_task"].includes(typedTool) && effectiveArgs.action === "read" && effectiveArgs.clientRequestId === undefined)
+        || (effectiveArgs.clientRequestId === undefined && OPTIONAL_READ_KEY_TOOLS.has(typedTool));
       if (typedTool === "search_memory" && typeof effectiveArgs.clientRequestId === "string"
         && effectiveArgs.clientRequestId.trim().length > 256) {
         return failure(typedTool, null, "invalid_request", "clientRequestId must be at most 256 characters for search_memory", false);
@@ -2964,13 +3039,15 @@ export function createMcpToolService(
         const imageNote = relayImageNote(result);
         if (!result.replayed) result = bindMcpPageCursorResult(typedTool, result, pageCaller);
         result = withoutPrototypeTaskFields(result);
-        context.assertResult?.(result);
+        if (!isOriginalKeyLookupResult(result)) {
+          context.assertResult?.(result);
+        }
         const rawRelayResults = result.ok && typedTool === "relay_service_tools" && Array.isArray(result.results) ? result.results : undefined;
         // Receipt identities and acknowledgement digests are protocol values.
         // The consumer must receive the exact bytes the custody ledger stores.
         // Media SHA-256 is content verification data used by the caller.
         const exactHistoryMedia = typedTool === "relay_service_tools" || typedTool === "relay_owner_history" && effectiveArgs.action === "media";
-        if (effectiveArgs.full !== true && typedTool !== "recorded_check" && typedTool !== "relay_trusted_requesters" && !exactHistoryMedia && !(typedTool === "curate_rules" && effectiveArgs.action === "apply")) result = shortIdsInAnswer(result);
+        if (effectiveArgs.full !== true && typedTool !== "recorded_check" && typedTool !== "relay_trusted_requesters" && typedTool !== "relay_clones" && !exactHistoryMedia && !(typedTool === "curate_rules" && effectiveArgs.action === "apply")) result = shortIdsInAnswer(result);
         if (rawRelayResults && result && typeof result === "object") {
           Object.defineProperty(result, MCP_PAGE_CURSOR_RAW_RELAY_RESULTS, { value: rawRelayResults });
         }
@@ -2994,7 +3071,11 @@ export function createMcpToolService(
       };
       // Activity resolves project scope after recovering verified host identities;
       // the generic directory can still be missing a newly launched project.
-      try { if (typedTool !== "agent_activity") effectiveArgs = await measure("caller", () => normalizeShortIdArgs(effectiveArgs, context)); }
+      let receiptIdentity: string | undefined;
+      try {
+        if (!bypassReceipt && !recoverable && clientRequestId(effectiveArgs)) receiptIdentity = binding.receiptIdentity?.();
+        if (typedTool !== "agent_activity") effectiveArgs = await measure("caller", () => normalizeShortIdArgs(effectiveArgs, context));
+      }
       catch (error) {
         const rawDetails = error !== null && typeof error === "object" && "details" in error ? error.details : undefined;
         const details = isRecord(rawDetails) ? rawDetails : {};
@@ -3007,12 +3088,11 @@ export function createMcpToolService(
       const requestId = clientRequestId(effectiveArgs);
       // Omitted keys on pure reads mean a fresh observation, without a receipt.
       // Private reads bypass receipts with explicit keys too; other keyed reads replay below.
-      if (RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
-        || (typedTool === "backfill_worktree_projects" && effectiveArgs.dryRun !== false)
-        || (["codex_cloud_environment", "claude_cloud_task"].includes(typedTool) && effectiveArgs.action === "read" && effectiveArgs.clientRequestId === undefined)
-        || (effectiveArgs.clientRequestId === undefined && OPTIONAL_READ_KEY_TOOLS.has(typedTool))) {
+      if (bypassReceipt) {
+        const responseRequestId = recordedRead ? requestId : null;
+        if (recordedRead && !requestId) return finish(failure(typedTool, null, "invalid_request", "clientRequestId is required", false), "failure");
         const verdict = permit();
-        if (verdict && !verdict.allowed) return finish(failure(typedTool, null, verdict.code, verdict.error, false), "failure");
+        if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, false), "failure");
         try {
           await measure("caller", async () => bindings[typedTool].authorizeReceipt?.(effectiveArgs));
           context.boardRead?.assert();
@@ -3020,19 +3100,18 @@ export function createMcpToolService(
           const payload = await measure("binding", () => bindings[typedTool](effectiveArgs, context));
           if (context.signal?.aborted) throw context.signal.reason;
           return finish({ ...payload, ...(normalized.clamped ? { clamped: normalized.clamped } : {}),
-            ok: true, toolName: typedTool, clientRequestId: null, replayed: false }, "success");
+            ok: true, toolName: typedTool, clientRequestId: responseRequestId, replayed: false }, "success");
         } catch (error) {
           if (BOARD_READ_TOOLS.has(typedTool)) return finish(boardReadFailure(typedTool, args, error), "failure");
           const reason = context.signal?.aborted ? context.signal.reason : error;
           const outcome = reason instanceof DeadlineExceededError ? "deadline" : context.signal?.aborted ? "cancelled" : "failure";
-          return finish(failure(typedTool, null,
+          return finish(failure(typedTool, responseRequestId,
             error instanceof McpToolRefusal && typeof error.details.code === "string" ? error.details.code : "tool_failed",
             reason instanceof Error ? reason.message : String(reason), error instanceof McpToolRefusal && typeof error.details.retryable === "boolean" ? error.details.retryable : true, false,
             error instanceof McpToolRefusal ? error.details : undefined), outcome);
         }
       }
       if (!requestId) return finish(failure(toolName, null, "invalid_request", "clientRequestId is required", false), "failure");
-      const recoverable = options.recovery?.[typedTool] ?? null;
       const recoveryStore = recoverable && supportsMcpRecovery(receipts) ? receipts : null;
       if (recoverable && !recoveryStore) throw new Error(`MCP receipt store cannot recover ${typedTool}`);
 
@@ -3044,7 +3123,27 @@ export function createMcpToolService(
       if (verdict && !verdict.allowed) {
         return finish(failure(typedTool, requestId, verdict.code, verdict.error, false), "failure");
       }
+      let receiptTarget: McpReceiptAccess | undefined;
+      // Identity is pinned to this invocation and rechecked at claim admission.
+      // This retained guard checks live caller/target authority across awaits
+      // without resolving the invocation's identity in a new scope each time.
+      const assertReceiptAccess = () => {
+        context.assertCaller?.();
+        receiptTarget?.assert();
+      };
+      const assertReceiptIdentity = () => {
+        if (binding.receiptIdentity?.() !== receiptIdentity) {
+          throw new McpToolRefusal("receipt caller authority changed", { code: "caller_unidentified", retryable: false });
+        }
+      };
       try {
+        if (!recoverable) {
+          receiptTarget = binding.captureReceiptTarget?.(effectiveArgs);
+          if (receiptTarget) context = { ...context, receiptProject: receiptTarget.project };
+          if (receiptIdentity !== undefined || receiptTarget) {
+            retainResponseAuthority(context, assertReceiptAccess);
+          }
+        }
         const authorize = bindings[typedTool].authorizeReceipt;
         if (authorize) {
           const assertReceipt = await authorize(effectiveArgs, context);
@@ -3098,8 +3197,14 @@ export function createMcpToolService(
         ? Object.fromEntries(Object.entries(effectiveArgs).filter(([name]) => name !== "recoveryOnly"))
         : effectiveArgs;
       const canonicalArgs = bindings[typedTool].canonicalizeReceiptArgs?.(digestArgs) ?? digestArgs;
-      const digest = requestDigest(typedTool, canonicalArgs);
+      const argumentDigest = requestDigest(typedTool, canonicalArgs);
+      const digest = callerBoundDigest(argumentDigest, receiptIdentity, receiptTarget?.fingerprint);
       const key = receiptKey(typedTool, requestId, scope);
+      const checkReceiptAccess = !recoverable && (receiptIdentity !== undefined || receiptTarget) ? assertReceiptAccess : undefined;
+      const disclose = (answer: McpToolResult): McpToolResult => {
+        if (isOriginalKeyLookupResult(answer)) return answer;
+        return responseAuthorityResult(typedTool, effectiveArgs, checkReceiptAccess ? { checks: [checkReceiptAccess] } : undefined, answer);
+      };
       const finishReceipt = trackMcpClaim(key, digest);
       try {
       /* A recoverable mutation never joins an in-process duplicate: who is
@@ -3108,12 +3213,12 @@ export function createMcpToolService(
       const active = recoverable || curatorApply ? undefined : inFlight.get(key);
       if (active) {
         if (active.digest !== digest) {
-          return finish(failure(toolName, requestId, "idempotency_conflict", "clientRequestId was already used with different arguments", false, true), "conflict");
+          return finish(receiptConflict(toolName, requestId), "conflict");
         }
         const replayStartedAt = performance.now();
         const replayed = { ...await active.result, replayed: true };
         phaseDurations.replay = performance.now() - replayStartedAt;
-        return finish(replayed, "replay");
+        return finish(disclose(replayed), "replay");
       }
       let outcome: McpTimingOutcome = "failure";
       let revalidateNative: () => McpToolResult | null = () => null;
@@ -3160,7 +3265,7 @@ export function createMcpToolService(
           if (!invocationProof) return null;
           let current: McpRequestCaller | undefined;
           try { current = tool.currentCaller?.(); } catch { /* Unavailable evidence grants no identity. */ }
-          if (current && identifiedCaller(current) && current.conversationId === binding.caller.conversationId
+          if (current && identifiedCaller(current) && sameCaller(current, binding.caller)
             && current.nativeProof === invocationProof) return null;
           return failure(typedTool, requestId, "caller_unidentified", nativeAdmissionMessage(current?.admission ?? { reason: "session-changed", retryable: false }), false, false);
         };
@@ -3202,7 +3307,7 @@ export function createMcpToolService(
         const readableStoredResult = async (): Promise<McpToolResult | null> => {
           const current = await store.lookup(key);
           if (!current?.result || current.digest !== digest || !current.binding
-            || !sameCaller(current.binding.caller, binding.caller, typedTool)) return null;
+            || !sameCaller(current.binding.caller, binding.caller)) return null;
           return current.recoveryResult ?? current.result;
         };
         /* Terminal downstream evidence becomes the row's answer, written
@@ -3226,8 +3331,7 @@ export function createMcpToolService(
           } catch (cause) {
             return unreadableReceipt(cause, replayed);
           }
-          if (current?.binding && !sameCaller(current.binding.caller, binding.caller, typedTool)) return notPermitted();
-          if (current && current.digest !== digest) return notPermitted();
+          if (current && (!current.binding || !sameCaller(current.binding.caller, binding.caller) || current.digest !== digest)) return notPermitted();
           // Contradictory ownership never licenses disclosure of cached IDs.
           if (evidence.ownership === "unknown") return recoveryAnswer(typedTool, requestId, evidence, replayed);
           const previous = current?.recoveryResult ?? current?.result ?? original;
@@ -3297,14 +3401,19 @@ export function createMcpToolService(
               outcome = "conflict";
               return failure(typedTool, requestId, "idempotency_conflict", "clientRequestId was already used with different arguments", false, true);
             }
-            if (record.result && !recoveryOnly && (typedTool !== "spawn_agent" || terminalResult(record.result))) {
-              outcome = "replay";
-              return { ...record.result, replayed: true };
-            }
             outcome = evidence.outcome === "unknown" ? "failure" : "replay";
-            return recoveryAnswer(typedTool, requestId, evidence, true, record.result);
+            return recoveryAnswer(typedTool, requestId, evidence, true);
           }
-          if (!sameCaller(recorded.caller, binding.caller, typedTool)) return notPermitted();
+          if (!sameCaller(recorded.caller, binding.caller)) {
+            // An explicit successor recovery can consult downstream evidence
+            // in its own project. Only the original caller can replay the row.
+            if (!recoveryOnly || typedTool === "send_message_to_orchestrator" || recorded.caller.kind !== binding.caller.kind
+              || recorded.caller.project === null || recorded.caller.project !== binding.caller.project
+              || !recorded.caller.conversationId || !binding.caller.predecessors?.includes(recorded.caller.conversationId)
+              || record.digest !== digest) return notPermitted();
+            outcome = "replay";
+            return recoveryAnswer(typedTool, requestId, await readEvidence(recorded, false, false), true);
+          }
           if (record.digest !== digest) {
             outcome = "conflict";
             return failure(typedTool, requestId, "idempotency_conflict", "clientRequestId was already used with different arguments", false, true);
@@ -3377,7 +3486,7 @@ export function createMcpToolService(
           return answerFromEvidence(evidence, true, record.result, recorded);
         };
         const retryCandidate = (record: McpReceiptRecord): boolean => !recoveryOnly && record.digest === digest
-          && !!record.binding && sameCaller(record.binding.caller, binding.caller, typedTool)
+          && !!record.binding && sameCaller(record.binding.caller, binding.caller)
           && record.binding.toolName === "send_message_to_orchestrator" && !!record.binding.target.identity?.startsWith("machine:")
           && !!record.binding.target.project && record.stage === "not-executed" && retryableSeatFence(record.recoveryResult ?? record.result);
         const claimStartedAt = performance.now();
@@ -3395,7 +3504,7 @@ export function createMcpToolService(
             try {
               const retry = record?.binding;
               const fresh = await tool.bind(retry ? { ...digestArgs, machine: retry.target.identity!.slice(8), project: retry.target.project } : digestArgs);
-              if (!identifiedCaller(fresh.caller) || !sameCaller(binding.caller, fresh.caller, typedTool)) return notPermitted();
+              if (!identifiedCaller(fresh.caller) || !sameCaller(binding.caller, fresh.caller)) return notPermitted();
               if (invocationProof && fresh.caller.nativeProof !== invocationProof) return failure(typedTool, requestId, "caller_unidentified", nativeAdmissionMessage({ reason: "session-changed", retryable: false }), false, false);
               binding = { ...binding, ...fresh, ...(retry ? { downstreamKey: retry.downstreamKey } : {}),
                 ...(fresh.seatMessageFence ? { seatMessageDigest: digest } : {}) };
@@ -3679,27 +3788,45 @@ export function createMcpToolService(
             }, false);
           }
         }
-        context.boardRead?.assert();
-        const claim = await measure("claim", () => receipts.claim(key, digest, retention, localBinding, context.boardRead?.assert));
-        context.boardRead?.assert();
-        curatorApply?.assertCurrent();
-        if (claim.kind === "conflict") {
-          outcome = "conflict";
-          return failure(toolName, requestId, "idempotency_conflict", "clientRequestId was already used with different arguments", false, true);
-        }
         const interruptedAnswer = () => {
           const read = typedTool === "update_task" ? "get_task" : typedTool === "create_task" ? "list_tasks" : "original-key-lookup";
           return failure(toolName, requestId, "outcome_unknown",
             `The previous call has no committed operation receipt; execution is uncertain. Read ${read} to resolve its outcome and retain the original clientRequestId.`,
             false, true, { outcome: "unknown", nextAction: read, evidence: "mcp-receipt" });
         };
+        const beforeClaim = context.boardRead || checkReceiptAccess ? () => {
+          context.boardRead?.assert();
+          assertReceiptIdentity();
+          checkReceiptAccess?.();
+        } : undefined;
+        const claim = await measure("claim", () => {
+          beforeClaim?.();
+          return receipts.claim(key, digest, retention, localBinding, beforeClaim);
+        }).catch((error: unknown) => {
+          if (error instanceof McpToolRefusal) return error;
+          throw error;
+        });
+        if (claim instanceof McpToolRefusal) return boardReadFailure(typedTool, effectiveArgs, claim);
+        context.boardRead?.assert();
+        curatorApply?.assertCurrent();
         if (curatorApply && claim.kind !== "fresh") {
-          // This reader cannot resend. Missing or legacy evidence stays
-          // UNKNOWN, even when a generic receipt happens to contain success.
+          // The editorial operation proves its own caller, canonical project
+          // and arguments after an alias changes. Only that witness can answer.
           const saved = curatorApply.recoverCommitted();
           curatorApply.assertCurrent();
-          outcome = saved ? "replay" : "pending";
-          return saved ? { ...saved, ok: true, toolName: typedTool, clientRequestId: requestId, replayed: true } : interruptedAnswer();
+          if (saved) {
+            outcome = "replay";
+            return { ...saved, ok: true, toolName: typedTool, clientRequestId: requestId, replayed: true };
+          }
+          if (claim.kind !== "conflict") {
+            outcome = "pending";
+            return interruptedAnswer();
+          }
+        }
+        if (claim.kind === "conflict") {
+          outcome = "conflict";
+          if (claim.record?.digest === argumentDigest && !claim.record.result) return interruptedAnswer();
+          return receiptConflict(toolName, requestId);
         }
         if (claim.kind === "pending" && !interruptedCallIsRecoverable(typedTool, effectiveArgs)) {
           outcome = "pending";
@@ -3717,7 +3844,7 @@ export function createMcpToolService(
         const retryPrototypePublication = typedTool === "publish_prototype_review"
           && claim.kind === "replay" && !claim.result.ok && claim.result.retryable;
         const retryDeployment = typedTool === "deploy_exact_sha" && claim.kind === "replay"
-          && (claim.result.ok ? claim.result.state === "accepted" && claim.result.wakeOnSettle === false : (
+          && (claim.result.ok ? scope === null && claim.result.state === "accepted" && claim.result.wakeOnSettle === false : (
             claim.result.code === "tool_failed" && claim.result.retryable
               && claim.result.error.startsWith("Viewer control")
             || claim.result.code === "outcome_unknown" && claim.result.details?.outcome === "unknown"
@@ -3806,6 +3933,18 @@ export function createMcpToolService(
         const bindingStartedAt = performance.now();
         try {
           context.boardRead?.assert();
+          try { checkReceiptAccess?.(); }
+          catch (error) {
+            // Only a fresh claim belongs to this invocation. Existing claims
+            // may describe work already performed by the original caller.
+            if (claim.kind === "fresh") {
+              let released = false;
+              try { released = await receipts.release?.(key, digest, localBinding) ?? false; }
+              catch { /* Retain the pre-dispatch proof for the original caller. */ }
+              if (!released && localStore && localBinding) pendingLocalReleases.set(key, { digest, binding: localBinding, store: localStore });
+            }
+            return boardReadFailure(typedTool, effectiveArgs, error);
+          }
           const payload = await bindings[typedTool](effectiveArgs, typedTool === "deploy_exact_sha" && (retryDeployment || claim.kind === "pending")
             ? { ...context, priorAttemptUncertain: true,
               ...(retryDeployment && claim.result.ok && claim.result.state === "accepted"
@@ -3862,7 +4001,7 @@ export function createMcpToolService(
           /* Named issue, workspace, cross-project and orchestrator refusals preserve the
              server's cause and whether the same call can succeed later. */
           const namedRefusal = error instanceof McpToolRefusal && typeof error.details.code === "string" && typeof error.details.retryable === "boolean"
-            && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "message_receipt" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
+            && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "request_secret" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
               || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha"].includes(typedTool)
               || error.details.code === "CONVERSATION_NOT_FOUND" && error.details.retryable === false)
             ? { code: error.details.code, retryable: error.details.retryable } : null;
@@ -3944,13 +4083,22 @@ export function createMcpToolService(
         await measure("completion", () => receipts.complete(key, digest, settled, retention));
         context.boardRead?.assert();
         curatorApply?.assertCurrent();
+        try {
+          checkReceiptAccess?.();
+        } catch {
+          // The effect has already happened. Keep its durable receipt settled,
+          // and give the changed caller only a bounded recovery instruction.
+          return failure(typedTool, requestId, "outcome_unknown",
+            "The operation completed, but caller authority changed before its result could be disclosed. Look up the original clientRequestId.",
+            false, false, { outcome: "unknown", nextAction: "original-key-lookup" });
+        }
         return settled;
       })();
       inFlight.set(key, { digest, result });
       try {
         const answered = await result;
         curatorApply?.assertCurrent();
-        return finish(revalidateNative() ?? answered, outcome, unfinishedAgeMs);
+        return finish(revalidateNative() ?? disclose(answered), outcome, unfinishedAgeMs);
       } catch (error) {
         if (!curatorApply) throw error;
         try {
@@ -3986,7 +4134,7 @@ export function createMcpToolService(
       return await runWithMcpCallerResolution(() => service.callTool(tool, args, context));
     } finally { finish(); }
   } });
-  return { replayTool: (tool, args) => service.replayTool!(tool, args), callTool: async function callTool(tool: string, args: McpToolArgs, context: McpToolCallContext = {}): Promise<McpToolResult> {
+  return { replayTool: (tool, args, context) => service.replayTool!(tool, args, context), callTool: async function callTool(tool: string, args: McpToolArgs, context: McpToolCallContext = {}): Promise<McpToolResult> {
     const board = BOARD_READ_TOOLS.has(tool);
     // Establish native proof and the canonical board before cursor filter matching.
     if (board && "nativeCallerProof" in args) {
@@ -3998,7 +4146,7 @@ export function createMcpToolService(
         () => callTool(tool, logicalArgs, context));
     }
     const curatorResponse = context.curatorResponse ?? (tool === "curate_rules" ? {} : undefined);
-    const authority = context.responseAuthority ?? (board || tool === "pipeline_action" && args.action === "set-src" ? { checks: [] } : undefined);
+    const authority = context.responseAuthority ?? { checks: [] };
     context = { ...context, responseAuthority: authority, curatorResponse };
     try {
       if (board) {
@@ -4032,6 +4180,9 @@ export const RECOVERY_CONTRACT_DESCRIPTION = [
 ].join(" ");
 
 const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
+  link_check_address: "Check this install's public address, the one another Delegatus install links to. Only the designated seat itself or the operator's own session may ask. Runs the same check as Linked installs and answers the saved address, the result, whether this install can accept a link now, the corrected Caddy and nginx configuration when a proxy fails the check, the linked machines with this project's sharing state, and link proposals. It saves no address and changes no setting; the operator saves an address in Linked installs.",
+  link_propose: "Propose linking this install to another one at its https address. Only the designated seat itself or the operator's own session may ask. Pass address, optionally name for the other machine, and project (this project) to share it on both machines with the same confirmation. Delegatus asks the other install for a request and publishes one decision form whose link opens the confirmation there; after the operator presses Link on that page (and, for an address this install has no link record of, the operator allows it on the form here; on a team install an owner chooses the link on the form), this install collects the code and links by itself and tells the project's seat. No code is ever shown, typed or returned, and you do not open the link. The same address while a proposal waits answers with that proposal and its form. A proposal expires after 10 minutes. No wait parameter.",
+  link_share_project: "Share a project with the linked machines. Only the designated seat itself or the operator's own session may ask; a seat shares only its own project. Pass project as a repository key or name, default this project, and machine to report one linked machine. Sharing is per project and reaches every linked machine; the other side shares it too before boards and seat messages cross. On a team install sharing is the owner's and this tool refuses. Answers each machine's state: linked, only-here or only-there.",
   github_app_connect: "Ask once to connect a GitHub repository or grant missing App permissions. Only the designated seat itself or the operator's own session may ask. Pass repository as owner/name or a GitHub URL, optionally owner for a bare name, and permissions as a map of GitHub permission keys to read or write (default contents/write, pull_requests/write, metadata/read). Delegatus sends one decision form with the required GitHub links, then checks for up to 24 hours, proves the credential and declares the repository. It never changes App settings or installs the App itself. When the repository belongs to the calling project, follow the GitHub steps; Delegatus verifies the grant and completes without another answer. For a different project's repository, follow the links and choose Connect in the form. The same clientRequestId replays its first answer; a fresh id reads an open request's current state without a second form. Completion goes to the project's current seat. Running agents retain their launch environment. No wait parameter.",
   pipeline_checks: "Choose Cloud or local checks for a pipeline stage, lane or its project default. Stage scope requires stageId. Cloud is the default. A null execution restores inheritance. The voice companion can ask its project orchestrator to change this setting.",
   spawn_agent: [
@@ -4069,7 +4220,8 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   update_task: [
     "The orchestrator may set or correct the task summary with summary; null clears it.",
     "Compact acknowledgement by default with ids, revision and changedFields; full:true includes the complete record.",
-    "Give an undated open task a dueAt when you touch it. Reschedule with a future dueAt and dueReason (1 to 200 UTF-16 code units after trimming) when moving a passed date later; this records a slip. Moves before the date passes or to an earlier instant count nothing. Only the operator may clear a date. Keep the task due no later than its earliest open promise.",
+    "Give an undated open task a dueAt when you touch it. Reschedule with a future dueAt and dueReason (1 to 200 UTF-16 code units after trimming) when moving a passed date later; this records a slip. Moves to an earlier instant count nothing, and so do moves ahead of the date on a task that slipped less than twice. Only the operator may clear a date. Keep the task due no later than its earliest open promise.",
+    "A date stops moving. For a task that has slipped twice, any later date counts as a move and needs dueStep, the concrete step it buys: launch (the pipelineId you launched), merge (the pr, or the pipelineId that will merge) or close. From the fifth move a later date is refused: finish the task (status done) or close it (status done with a note). The operator is not bound.",
     "Update a durable board task. Orchestrators and stage agents: set note whenever the situation changes — why it is parked, what or whom it waits for, or what runs now. Keep it current in one or two short plain sentences in the operator's language (at most 280 UTF-16 code units after whitespace collapse; recommended target 220). A write replaces it; null clears it.",
     "When work stops, set hold with its kind and one-line reason, plus a reference or until date when relevant. Kind operator moves the task to Waiting for an action only the operator can take, such as answering a published decision form or supplying access or a setting they control. Other kinds keep the task in its work column. Delegatus brings the wait back to the seat when it clears or nobody carries it. Use worker for a free worker slot and resource for machine capacity. Clear or update the hold when work resumes.",
     "Use steps for partial outcomes: each step has a stable id, human text, declared state, and optional pipeline, issue or PR reference; attach hold to an open step when it waits.",
@@ -4085,7 +4237,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`taskIds` binds the pipeline to existing board tasks in the same call (#1720): every stage launch reads that list and joins those tasks, and a pipeline created without it is given a placeholder task of its own.",
     "`finishesTask` marks this pipeline as the one that finishes its tasks (#2187): true for every linked task, or a list of ids from taskIds (others are dropped and named in `finishesTaskDropped`). With the project's merge setting on, a marked lane's task moves to Done when its PR merges; with it off, when the lane completes. Either way it waits for every other started pipeline on the task to end. Default off; set it only when this lane's PR delivers the whole task.",
     "Stages are a graph, not a list: each stage names its pass successor with `next` (a stage id, or null to end the chain), and a run stage may name a fail successor with `onFail` ({to, maxRounds?, onExhausted?}). `maxRounds` defaults to 3; more requires an explicit value. What happens when the last review fails is `onExhausted`. advance (default): the fix stage (`to`) takes the last findings. After that fix, a nonterminal gate follows its pass edge. A terminal gate (next:null) re-checks the fix once: a pass completes, a fail parks with budget-spent findings. stop-after-fix: after that fix the lane waits for the operator in needs_review. park: stop before the fix. A fail loop from another gate permits a fresh handoff; the round count remains cumulative. `next` defaults to null, so a plan whose stages never set it is a set of disconnected stages, not a chain.",
-    "A review is a run stage with role reviewer (read-only by its role) whose onFail names a fix stage, and the fix stage's next is the reviewer, so every round gets a fresh reviewer on the new head. The fixer is builder mode=apply-fixes: it fixes every handed finding and every in-spec discovery immediately, adds focused checks, and leaves grading to reviewers. It never returns fail for its own discovery: it fixes it or lists an outside-spec observation under Notes. It returns fail only when blocked, setting blocked:true and blockedReason. A self-fail with a new committed head, without blocked:true, proceeds to review with the fixer's findings as notes for the reviewer; a fail with no new head still parks with its reason. New `review-loop` definitions refuse with STAGE_KIND_RETIRED. Stored legacy definitions remain readable and support explicit conversion preview before start.",
+    "A review is a run stage with role reviewer (read-only by its role) whose onFail names a fix stage, and the fix stage's next is the reviewer, so every round gets a fresh reviewer on the new head. The fixer is builder mode=apply-fixes: it fixes every handed finding except latency or long-task findings below the stop rule (less than 2× base and not user-felt), which it records as PR notes; it also fixes every in-spec discovery immediately, adds focused checks, and leaves grading to reviewers. It never returns fail for its own discovery: it fixes it or lists an outside-spec observation under Notes. It returns fail only when blocked, setting blocked:true and blockedReason. A self-fail with a new committed head, without blocked:true, proceeds to review with the fixer's findings as notes for the reviewer; a fail with no new head still parks with its reason. New `review-loop` definitions refuse with STAGE_KIND_RETIRED. Stored legacy definitions remain readable and support explicit conversion preview before start.",
     "Runtime overrides (engine, model, effort, access) belong on the stage; `role` carries only `roleId` and its `params`. access is the repository-mutation policy enforced at settlement. sandbox is the independent tool/network boundary, defaults to full, and never changes the repository policy.",
     "A read-only stage may name repository-relative outputs. It can write those paths, while the controller refuses undeclared worktree changes and agent-created commits and records only the declared outputs.",
     "autoStart:false creates a draft the operator starts from the board; a draft pinned to a commit must also pass `baseRef` (the caller resolves the SHA), and a draft given only `baseBranch` follows that branch: it is stored at the checkout's current origin/<baseBranch> and resolved again at Start.",
@@ -4112,7 +4264,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "Every accepted call is recorded on the pipeline with the calling conversation, the attempt and the time.",
     "When the project keeps learned rules, the first accepted report of a stage that is not a review carries lessonRequest: answer it with leave_lesson before the turn ends.",
   ].join(" "),
-  curate_rules: "Only the machine's live scheduled curator conversation may call. read lists this pass's scopes, import batch and any one-time machine budgetSweep candidate counts; scope imports reads up to 40 candidate parts / 64 KB, with every occurrence; adopt/drop/defer account for that entire batch. adopt orders use adopt:<candidate>:<index>. Ordinary scope reads page its active rules, versions, budget archives, unexplained sweep archives, recent departures, role scaffold, role attempts and other-project evidence within 24 KB (follow cursor). apply accounts for every active rule of the named scopes at their read revisions, orders survivors best first, and can rewrite, merge, move, split, archive with reasons or restore. Every change needs a note: 1–1000 UTF-16 code units after schema trimming, recommended target 750. Rule/why bounds count normalized Unicode code points, 20–300/1–160. Role moves up to project or machine require why every role there acts on it. Split placeholders: split:<source-id>:1 for the second part and so on; the first keeps its id. Read always returns a fresh authorized observation. A committed apply returns its operation identity, revisions, placeholders, counts and maintenance status; exact-key replay returns that historical disposition. Changed arguments conflict. Pending maintenance grants no publication permission. For new work after CURATE_STALE, read again. An authority refusal can withhold a committed result. problem [{id, statement, evidence, note}] transfers a concrete defect or mismatch to its original project seat agenda and archives it reversibly. The seat decides whether to propose a task or issue and asks the operator; create none yourself. Writes stay local. Operator-kept rules remain whole and active. Earlier texts and pass history are immutable and reversible from the learned-rules window.",
+  curate_rules: "Only the machine's live scheduled curator conversation may call. read lists this pass's scopes, operator decision evidence, import batch and any one-time machine budgetSweep candidate counts. Read scope decisions and follow its cursor. adoptDecision uses an evidence id in the pass, optional literal quote, target, rule, why and note. Order with decision:<evidence-id>. The server sets the author. Scope imports reads up to 40 candidate parts / 64 KB, with every occurrence; adopt/drop/defer account for that entire batch. adopt orders use adopt:<candidate>:<index>. Ordinary scope reads page its active rules, versions, budget archives, unexplained sweep archives, recent departures, role scaffold, role attempts and other-project evidence within 24 KB (follow cursor). apply accounts for every active rule of the named scopes at their read revisions, orders survivors best first, and can rewrite, merge, move, split, archive with reasons or restore. Every change needs a note: 1–1000 UTF-16 code units after schema trimming, recommended target 750. Rule/why bounds count normalized Unicode code points, 20–300/1–160. Role moves up to project or machine require why every role there acts on it. Split placeholders: split:<source-id>:1 for the second part and so on; the first keeps its id. Read always returns a fresh authorized observation. A committed apply returns its operation identity, revisions, placeholders, counts and maintenance status; exact-key replay returns that historical disposition. Changed arguments conflict. Pending maintenance grants no publication permission. For new work after CURATE_STALE, read again. An authority refusal can withhold a committed result. problem [{id, statement, evidence, note}] transfers a concrete defect or mismatch to its original project seat agenda and archives it reversibly. The seat decides whether to propose a task or issue and asks the operator; create none yourself. Writes stay local. Operator-kept rules remain whole and active. Earlier texts and pass history are immutable and reversible from the learned-rules window.",
   leave_lesson: [
     "If the answer is store_busy with details.nextAction set to retry-same-key, repeat the call with the same clientRequestId and identical arguments.",
     "When an operator corrects a result or reveals a misunderstood task, call in that same turn with correction:true and lesson, naming the misread in why and the preventing practice in rule at the narrowest true level. This includes seat-relayed corrections. Any recorded stage conversation, including a clean or review role, may leave corrections before stage_report or after settlement; each call is independent of the closing request. A registered role conversation outside a pipeline may also leave corrections, using its server-attributed role and project. Correction calls carry no applied/misled measurements. New work alone needs no correction lesson.",
@@ -4133,7 +4285,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   get_conversation: "Read a conversation summary and its recent messages and tools, newest kept within an answer budget: each record keeps its first maxChars characters with truncated:true when cut, and omitted counts the older records left out. full:true returns complete records and tail lines. With tailLines, conversationId or selectedContext uses the bounded identity path, while transcriptPath uses the validated pinned reader; both return a bounded raw tail without a corpus scan. For normalized, filtered, paged messages use conversation_messages.",
   conversation_deliverability: "Read whether one conversation currently has a deliverable host from the durable registry record. An accepted resume stays synchronizing until the current generation records a claimed process; reclaimed, orphaned (the engine runs but its recorded owner process is gone), synchronizing, superseded, and unknown are distinct conditions.",
   conversation_messages: "Read one conversation newest-first as engine-normalized records; Claude and Codex return the same shape, while hook attachments and usage envelopes are omitted. Identity accepts conversationId, transcriptPath, or selectedContext and resolves through the same bounded paths as get_conversation. kinds is a non-empty subset of message | reasoning | tool_call | tool_result | trace (default message). roles is a non-empty subset of user | assistant | system | tool (default all). since is an inclusive ISO timestamp lower bound. limit clamps to 1..200 (default 20); maxChars clamps to 1..16000 (default 4000), and truncated marks cut text after secret redaction. Records are newest-first. Pass the opaque cursor unchanged with an omitted or fresh clientRequestId for each next-older page while hasMore is true; cursors are bound to the transcript and filters. A normal empty page returns records: []. File work is bounded by the page, so a 100 MB rollout is never parsed in full.",
-  deploy_exact_sha: "Deploy the serving Delegatus application by commit SHA or unique prefix of at least 7 characters on the tracked branch. Never a branch name. Only its server-attributed designated seat deploys; other projects cannot deploy through this tool. Idempotent by clientRequestId; deployments serialize at admission. Green means the tracked branch's required checks passed on the requested SHA. A not-green refusal gives outcome:not-executed, the green state and check names; retry the same key once green. A permanently closed key gives outcome:not-executed and nextAction:new-request-permitted. Checkout admission has a ten-second work budget plus admission-lock settlement, and waits up to one second for a transient holder at each custody observation. Busy names a live deployment, retention, update or pending restart, without a finished deployment id; it is not executed and the same key can be retried after its holder settles. A control timeout gets a separate five-second admission reconciliation budget: accepted names the deployment id; a fenced absence gives not-executed. If the reconciliation source itself is unavailable, preserve the original key for recovery. A matching SHA already deploying joins that deployment; a different SHA stays busy. An accepted deploy records wakeOnSettle:true for the seat: end the turn, and its next wake reports the terminal phase and paused lanes.",
+  deploy_exact_sha: "Deploy the serving Delegatus application by commit SHA or unique prefix of at least 7 characters on the tracked branch. Never a branch name. Its server-attributed designated seat can deploy. A deployer launched by the seat or by the operator’s session can deploy its approved SHA while its launch and grant are active. Idempotent by clientRequestId; deployments serialize at admission. Green means the tracked branch's required checks passed on the requested SHA. A not-green refusal gives outcome:not-executed, the green state and check names; retry the same key once green. A permanently closed key gives outcome:not-executed and nextAction:new-request-permitted. Checkout admission has a ten-second work budget plus admission-lock settlement, and waits up to one second for a transient holder at each custody observation. Busy names a live deployment, retention, update or pending restart, without a finished deployment id; it is not executed and the same key can be retried after its holder settles. A control timeout gets a separate five-second admission reconciliation budget: accepted names the deployment id; a fenced absence gives not-executed. If the reconciliation source itself is unavailable, preserve the original key for recovery. A matching SHA already deploying joins that deployment; a different SHA stays busy. An accepted seat deploy records wakeOnSettle:true. End the turn and the next wake reports the terminal phase and paused lanes. A deployer receives wakeOnSettle:false and polls deployment_status.",
   get_pipeline: "Read one pipeline by durable id, with stageDigests and graphDigest for a guarded graph edit. Use full:true for delivery ownership, closeReport, work links and retained bodies. Compact by default; full:true or compact:false returns the whole record, prompts, role scaffolds and attempt transcripts included. `stageId` narrows the answer to that stage and one attempt (the latest by default, or `attempt`): its verdict, findings, reported summary, conversation and error, with no prompts or transcripts. `compact: true` answers the list_pipelines compact row plus the digests.",
   board_snapshot: "Read a bounded, redacted snapshot of the Delegatus board, durable placement, and the selected project's hidden conversation count.",
   list_pipelines: "Accepts a project key, display name or repository folder in any letter case; omission uses the caller's existing board scope. List durable pipelines newest-created first, compact by default, with cursor pagination and a 24 KB page budget. Follow nextCursor with the same filters. full:true reads complete records; compact:false restores the previous bounded board cards: id, task, project, branch/worktree, state and stateDetail, cursor stage, task links, and a per-stage summary (role, engine, attempt count, latest attempt's state and verdict). Deliberately carries no bodies — the spec, stage prompts, role scaffolds and every attempt's input/output transcript are read with get_pipeline, which still returns the whole record. hasSpec tells you a spec exists; long free text is truncated. `state: \"open\"` selects every state a lane can still move from (everything but completed and closed). `compact: true` shrinks each row to id, the title's first line, state, cursor, a clamped stateDetail and per stage its id and latest attempt {n, state, verdict}; get_pipeline with `stageId` then reads one stage's conclusion.",
@@ -4156,6 +4308,9 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   ].join(" "),
   publish_prototype_review: "Trimmed question text: 1–300 Unicode code points, recommended target 240; option label: 1–120, recommended target 90. Hard maxima remain 300/120. Preserve complete decision scope and option identity. Other text bounds in Unicode code points: clientRequestId 1–160, title 1–120 trimmed, variant name 1–60 trimmed, variant description 1–300 trimmed, caption 0–200, path 1–4096. Byte bounds: image 4194304, video 67108864, image set 50331648, total set 201326592; retained store 2147483648, at most 200 rounds, and task history at most 30 rounds/1048576 metadata bytes. For issue-report approval pass issueReport from show, omitting title, taskId, questions and variants. questions (3–7 on a task, 1–7 without one): {id, text, options: 2–6 {label, recommended?} with exactly one recommended, multiple?, other?}; a review may carry questions without variants. Publish a prototype review on a TASK. Variants require a lane visual-critic pass, an eligible passed fix after its last fail, or an explicit operator skip recorded on the critic attempt. Operator skips publish with a skipped-critic statement; agents cannot skip this gate and must retry the critic stage or leave the skip to the operator; use prototype → critic → proto-fix (2 rounds) → publish, whose publish stage calls this tool. A refusal names the missing evidence; retry after it is resolved with a new clientRequestId. In a pipeline omit taskId: the server binds your stage to its pipeline's task. Outside a pipeline supply taskId in your own project. A seat may omit taskId: the form (questions required) then lives in its conversation and the «Рішення» column. Short form: title, dir, variants [{number:1..9,name,description}]; immediate files use variant-N or vN, viewport width, en/uk and caption in their filenames. Matching -original and -changed suffixes form before/after pairs. Full form: variants with frames [{path,originalPath?,caption,width?,lang?}] and videos [{path,caption}]. Every variant needs a short name, one or two lines about its character and differences, and media. Delegatus copies PNG/JPEG/WebP and MP4/WebM to local state. The paired owner also receives a rich Telegram carousel with up to 50 image previews; a definite Telegram limit refusal uses a smaller preview and a link to the full review. Failed or unconfirmed posts carry telegramPost state and a reason on the review and in the seat wake. Bounds: 9 variants, 240 files including originals, 4 MiB/image, 64 MiB/video, 48 MiB images and 192 MiB total. Read roots match the image viewer: home/worktrees, stage scratch and evidence roots (the durable evidence folder and legacy /var/tmp); unreadable sources refuse the whole review with a copy instruction. Same clientRequestId replays the original publication. The operator opens the task review, chooses one variant or a combination and comments; read_prototype_review returns the saved decision and history.",
   resend_prototype_review_telegram: "Resend a saved round to the paired owner as a rich Telegram carousel by reviewId. Only the caller’s project is readable, as with read_prototype_review. The same clientRequestId sends once; a new key intentionally sends another copy. The answer includes durable telegramPost state and a reason code on failure or uncertainty. This does not choose a variant or send the operator’s answer to the seat.",
+  /* Quoted: a bare key ending in "secret" before a string reads as a credential line to the privacy gate. */
+  "request_secret": "Ask the operator for a secret (a password, token or key) that Delegatus writes to a file for you; you never see the value. Never ask for a secret in chat. Only this project's orchestrator and the agents it launched may ask. The operator types the value in Delegatus (Decisions, desktop and phone) and sees who asks, the purpose and the exact destination. destination: {kind:\"file\", path, replace?, trailingNewline?} writes a file holding the value (and by default one newline), or {kind:\"env\", path, key} adds or replaces one KEY=value line in a .env file. path is absolute (~/ expands) and lies inside this project's folders or an operator-allowed folder; the parent directory must exist; inside a git work tree the file must be untracked and ignored. The file ends at mode 600. format: line (default, one line of text) or token (printable ASCII, no spaces); minLength optional; expiresInMinutes 5–10080, default 1440. The answer is pending with the resolved destination; when the request is saved, declined or expires you get one message with the destination and the value's length, and read_secret_request reads its state. cancelRequestId with clientRequestId alone withdraws your own pending request. Do not print, copy or commit the written file.",
+  read_secret_request: "Read secret requests: requestId reads one, otherwise your own requests newest first (state filter, limit 1–20). The project's orchestrator reads every request of its project. Answers carry the state, destination, purpose, times and, once saved, the value's length; never the value. A pending request past its expiry is recorded as expired by the read.",
   read_prototype_review: "Rounds carry questions; decision.answers holds option indexes per question id; decision.skipped:true means the operator took the recommendations, and an answer's skipped:true (no options) means the operator set that question aside as already decided or no longer relevant: do not ask it again. Read a task's prototype reviews, newest waiting round, chosen variant numbers, exact operator comment, time and delivery state. Only the newest round can wait; an undecided round a later decision retired stays in the history with supersededBy naming that decided round. Pipeline callers may omit taskId; a seat that omits it reads its own taskless questions; other callers supply it. Only your own project is readable. Media URLs are installation-local and absent where copies are unavailable. This tool makes no choice and sends no message.",
   dismiss_attention: [
     'For a decided round whose answer was carried out another way, pass a prototype target and acknowledge:{evidence:"What was carried out and its durable proof"}. Only its project seat or operator may acknowledge. Stores evidence (1–2000 characters), server attribution and time; settles delivery as acknowledged without sending anything. The task may then complete, its delivery attention clears and its wake signal stops. Undecided, successfully sent and pending deliveries refuse. Same evidence replays; different evidence conflicts. Cannot combine with undo, reason or escalate. Read read_prototype_review for the retained evidence. This acknowledgement is available through MCP.',
@@ -4257,6 +4412,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   relay_answer: relayAnswerDescription,
   relay_service_tools: "Only while you answer a relay message as its owner: the chat service tools for that message. op list searches the compact index; op describe (names) returns parameters and guidance; op call (calls: up to four {tool, arguments, cursor}) runs direct tools under the relay call, output and confirmation limits. in_progress means repeat unchanged. Ready photos and video frames include image content beside metadata; in code mode, forward image blocks with image(block). Reuse unexpired photo refs as seed_media_refs only on generate_image or update_self_profile_photo. Video frames cannot be seeds. relay_answer attachments can select media_ref from this request. Refused in any other conversation and once answered.",
   relay_trusted_requesters: "Manage trusted requesters for one relay target. The installation operator's own conversation can list entries and propose start_enrolment, confirm, decline or remove. Use the exact entry id from list. A proposal returns a single-use path to open on the Delegatus board. The signed-in owner reviews and approves it there. The enrolment code is shown in the owner browser after approval.",
+  relay_clones: "Manage Celestia clones of this installation's pairing. The operator or a designated seat can list, create, check status, cancel, generate portraits, and choose a photo. On an open request, avatar takes requestId and an optional prompt and starts a background job. Call avatar with the returned jobId and wait:true to check for ready previews. Use set_photo with requestId and one returned candidate, a file under the Viewer host's document roots, or none:true. Set the photo before giving the owner the Telegram link to confirm. If there are multiple pairings, specify the relay id from list. Use clientRequestId on create, cancel, avatar starts and set_photo.",
   relay_owner_history: [
     "Read the operator's Telegram groups where Celestia or a clone is present. action groups lists them; action messages reads one page for chat and today or inclusive from/to dates. The existing owner-tools switch defaults OFF. The operator's stored time zone is sent to Celestia. Messages are oldest first; sentAt is when Celestia stored them. A short page may continue: pass nextCursor alone as cursor, retaining the original dates and zone; nextCursor null ends the range. oldestStoredAt marks retained history. editsReported says whether the service reports edits; editedAt marks one. Media includes kind, fileName, mimeType, size, duration, dimensions and fetch availability when the service supplies them. Older services cannot report edits or all media facts. Telegram-side deletions may remain stored. Author ids are excluded. Live relay agents replying in Telegram cannot read this history. No MCP receipt is stored, even with an explicit clientRequestId.",
     "action media takes chat, messageId and optional directory: pass your LLV_EVIDENCE_DIR, an existing directory under the installation's evidence root; the default is evidence/relay-media. It streams one photo, document or video through the paired service, up to 2 GiB, and returns done with path, kind, mimeType, size and SHA-256 only after verification. Repeat the identical call on in_progress to join the same job. not_offered means the paired service must implement relay_owner_media first; too_large names the limit and how to lift it. Files, their contents and original names stay private to this conversation: never copy them into reports, messages to other agents, tasks, commits, pull requests, issues, lessons, Telegram hand-off folders or other chats.",
@@ -4471,12 +4627,48 @@ const taskSummaryInputSchema = z.object({
 });
 
 export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
+  link_check_address: z.object({ clientRequestId: clientRequestIdSchema.optional() }).strict(),
+  link_propose: z.object({ clientRequestId: clientRequestIdSchema, address: z.string().min(1).max(2048).describe("The other install's https address, with no path."),
+    name: z.string().min(1).max(100).optional().describe("What to call the other machine here."),
+    project: z.string().min(1).max(512).optional().describe("A repository key or name to share on both machines with this link; a seat names its own project.") }).strict(),
+  link_share_project: z.object({ clientRequestId: clientRequestIdSchema, project: z.string().min(1).max(512).optional(),
+    machine: z.string().min(1).max(100).optional().describe("A linked machine's name or install id.") }).strict(),
   github_app_connect: z.object({ clientRequestId: clientRequestIdSchema, repository: z.string().min(1).max(1024), owner: z.string().min(1).max(39).optional(),
     permissions: z.record(z.string().regex(/^[a-z][a-z_]{0,63}$/), z.enum(["read", "write"])).optional() }).strict(),
   pipeline_checks: z.object({ clientRequestId: clientRequestIdSchema, pipelineId: entityIdSchema, stageId: entityIdSchema.optional(), scope: z.enum(["stage", "lane", "project"]), execution: z.enum(["cloud", "local"]).nullable() }),
   publish_prototype_review: prototypePublishSchema,
   resend_prototype_review_telegram: z.object({ clientRequestId: clientRequestIdSchema, reviewId: z.string().regex(/^pr_[a-f0-9]{7,32}$/i) }).strict(),
   read_prototype_review: z.object({ clientRequestId: clientRequestIdSchema.optional(), taskId: z.string().min(1).optional() }).strict(),
+  request_secret: z.object({
+    clientRequestId: clientRequestIdSchema,
+    purpose: z.string().min(1).max(1200).optional().describe("What the secret is for, 1–300 characters, shown to the operator as your words. Required unless cancelRequestId."),
+    destination: z.discriminatedUnion("kind", [
+      z.object({
+        kind: z.literal("file"),
+        path: z.string().min(1).max(4096).describe("Absolute path of the file to write; ~/ expands to the home directory."),
+        replace: z.boolean().optional().describe("Replace an existing file; default false."),
+        trailingNewline: z.boolean().optional().describe("End the file with one newline; default true."),
+      }).strict(),
+      z.object({
+        kind: z.literal("env"),
+        path: z.string().min(1).max(4096).describe("Absolute path of a .env, .env.<suffix> or <name>.env file; created when absent."),
+        key: z.string().min(1).max(64).describe("Variable name, ^[A-Za-z_][A-Za-z0-9_]{0,63}$."),
+      }).strict(),
+    ]).optional().describe("Where the value is written. Required unless cancelRequestId."),
+    format: z.enum(["line", "token"]).optional(),
+    minLength: z.number().int().min(1).max(256).optional().describe("Minimum length in characters."),
+    expiresInMinutes: z.number().int().min(5).max(10_080).optional().describe("Default 1440."),
+    taskId: z.string().min(1).optional().describe("A task of your project the request names; a stage's own task is used when omitted."),
+    cancelRequestId: z.string().regex(/^sr_[a-f0-9]{32}$/).optional().describe("Withdraw this pending request of yours; pass it with clientRequestId alone."),
+  }).strict().refine(args => args.cancelRequestId !== undefined
+    ? [args.purpose, args.destination, args.format, args.minLength, args.expiresInMinutes, args.taskId].every(value => value === undefined)
+    : args.purpose !== undefined && args.destination !== undefined, "give purpose and destination, or cancelRequestId alone"),
+  read_secret_request: z.object({
+    clientRequestId: clientRequestIdSchema.optional(),
+    requestId: z.string().regex(/^sr_[a-f0-9]{32}$/).optional(),
+    state: z.enum(["pending", "writing", "entered", "cancelled", "expired"]).optional(),
+    limit: z.number().int().min(1).max(20).optional(),
+  }).strict().refine(args => args.requestId === undefined || (args.state === undefined && args.limit === undefined), "requestId reads one request; omit state and limit"),
   spawn_agent: z.object({
     clientRequestId: clientRequestIdSchema,
     cwd: z.string().min(1).describe("Existing working directory for the new agent."),
@@ -4609,6 +4801,11 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     dueAt: z.string().nullable().optional(),
     dueTz: z.string().nullable().optional(),
     dueReason: utf16Text(200, 0, true).optional().describe("Reason for moving a passed due date to a later instant: 1 to 200 UTF-16 code units after trimming. Validated against the current task before admission."),
+    dueStep: z.object({
+      action: z.enum(TASK_DUE_STEP_ACTIONS),
+      pipelineId: z.string().optional().describe("The pipeline the step is about: launched for launch, the one that will merge for merge."),
+      pr: z.union([z.string(), z.number()]).optional().describe("The pull request a merge step names: #123, owner/repo#123 or its URL."),
+    }).optional().describe("The concrete step a later date buys. Required from the third move of a task's date; a launch needs pipelineId, a merge needs pr or pipelineId, close states that you intend to close the task. Validated before admission; a pipeline id must name a live lane of this task's project."),
     board: z.enum(["shown", "hidden"]).optional()
       .describe("Board membership of this task's band (#1614). hidden takes the band off the board and shown puts it back; the task itself is never removed, keeps its row in the task list and every assignment, and either direction is one write. It governs EMPTY tasks only — a task holding a durable agent association draws its band whatever this says."),
     color: z.enum(["none", ...TASK_COLORS]).optional()
@@ -4649,7 +4846,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       .describe("Board tasks this pipeline's work belongs to (#1720), recorded durably on the pipeline. EVERY stage launch — run, review-loop, retry, fail branch — reads this list at launch time and joins those tasks, so passing it in the create call is what keeps one product outcome on one card; a pipeline created without it is given a placeholder task of its own. Each id must name an existing task in the pipeline's project. pipeline_action \"link-task\" adds one afterwards, for the stages that have not started yet."),
     finishesTask: z.union([z.boolean(), z.array(z.string())]).optional()
       .describe("#2187: true marks every task in taskIds as one this pipeline finishes; a list marks those ids, and an id outside taskIds is dropped and named in the answer's finishesTaskDropped. A marked lane's task moves to Done when the lane completes (merge setting off) or when its PR merges (on), once no other started pipeline on the task is open. pipeline_action link-task with finishes changes it later."),
-    spec: z.string().optional().describe("Acceptance criteria shared by every stage."),
+    spec: z.string().optional().describe("Acceptance criteria shared by every stage. Set latency and long-task bounds relative to base. Block at ≥2× base or when users would feel the change. Record smaller misses of absolute targets as PR notes."),
     inputContext: z.object({ taskDetails: z.string().optional(), handoffDigest: z.string().optional(),
       skillPaths: z.array(z.string()).optional() }).strict().optional()
       .describe("Source conversation handoff summary and repository-relative tracked skill paths for every stage. Cloud stages with a source conversation require handoffDigest; supply a summary, never a raw transcript."),
@@ -4761,11 +4958,16 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     split: z.array(z.object({ id: z.string(), parts: z.array(z.object({ to: z.string(), rule: lessonTextSchema(RULE_MIN_CHARS, RULE_MAX_CHARS), why: lessonTextSchema(1, WHY_MAX_CHARS).optional() }).strict()).min(2).max(16), note: utf16Text(1000, 1, true) }).strict()).max(512).optional(),
     archive: z.array(z.object({ id: z.string(), reason: z.enum(["task-specific", "stale", "in-code", "in-instructions", "no-reader", "contradicted", "duplicate", "budget"]), against: z.string().optional(), where: z.string().max(512).optional(), note: utf16Text(1000, 1, true) }).strict()).max(512).optional(),
     adopt: z.array(z.object({ candidate: z.string(), occurrences: z.array(z.string()).min(1).max(512), parts: z.array(z.object({ to: z.string(), rule: lessonTextSchema(RULE_MIN_CHARS, RULE_MAX_CHARS), why: lessonTextSchema(1, WHY_MAX_CHARS) }).strict()).min(1).max(16), note: utf16Text(1000, 1, true) }).strict()).max(40).optional(),
+    adoptDecision: z.array(z.object({
+      evidence: z.string().regex(/^r_[a-f0-9]{16}$/), quote: z.string().max(800).optional(),
+      to: z.string().min(1).max(512), rule: lessonTextSchema(RULE_MIN_CHARS, RULE_MAX_CHARS),
+      why: lessonTextSchema(1, WHY_MAX_CHARS), note: utf16Text(1000, 1, true),
+    }).strict()).max(50).optional(),
     drop: z.array(z.object({ candidate: z.string(), occurrences: z.array(z.string()).min(1).max(512), reason: z.enum(["task-specific", "stale", "in-code", "in-instructions", "no-reader", "contradicted", "duplicate"]), where: z.string().max(512).optional(), note: utf16Text(1000, 1, true), forRoom: z.boolean().optional() }).strict()).max(40).optional(),
     defer: z.array(z.object({ candidate: z.string(), occurrences: z.array(z.string()).min(1).max(512) }).strict()).max(40).optional(),
     restore: z.array(z.string()).max(512).optional(),
     problem: z.array(z.object({ id: z.string(), statement: lessonTextSchema(1, PROBLEM_MAX_CHARS), evidence: lessonTextSchema(1, PROBLEM_EVIDENCE_MAX_CHARS), note: utf16Text(1000, 1, true) }).strict()).max(512).optional(),
-  }).strict().refine(args => args.action === "read" ? ![args.scopes, args.rewrite, args.merge, args.move, args.split, args.archive, args.restore, args.problem, args.adopt, args.drop, args.defer].some(value => value !== undefined) : !!args.scopes && args.scope === undefined && args.cursor === undefined, "read takes scope/cursor; apply takes scopes and editorial operations"),
+  }).strict().refine(args => args.action === "read" ? ![args.scopes, args.rewrite, args.merge, args.move, args.split, args.archive, args.restore, args.problem, args.adopt, args.adoptDecision, args.drop, args.defer].some(value => value !== undefined) : !!args.scopes && args.scope === undefined && args.cursor === undefined, "read takes scope/cursor; apply takes scopes and editorial operations"),
   leave_lesson: z.object({
     clientRequestId: clientRequestIdSchema,
     correction: z.literal(true).optional().describe("A same-turn operator correction lesson, independent of the closing stage request."),
@@ -5186,7 +5388,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     curation: z.object({ enabled: z.boolean().optional(), intervalHours: z.union([z.number(), z.string()]).nullable().optional() }).optional()
       .describe("Role memory curator: independent per-project timer, enabled by default, minimum gap 1–168 hours, default 6; null restores 6. Every trigger respects this gap. Needs no reason."),
     maintenance: z.object({ enabled: z.boolean().optional(), intervalHours: z.union([z.number(), z.string()]).nullable().optional(), window: z.object({ timeZone: z.string(), weekdays: z.array(z.number()), startHour: z.number(), endHour: z.number() }).nullable().optional() }).optional()
-      .describe("Board maintenance (#2162): one built-in agent on the seat tick, off until enabled. intervalHours is the minimum gap (1–168, default 3; null restores 3). Needs no reason. Optional window: IANA timeZone, ISO weekdays 1–7, startHour inclusive and endHour exclusive (0–24, same day); null removes it. Missed windows skip and overdue intervals coalesce into one run."),
+      .describe("Board maintenance (#2162): one built-in agent on the seat tick, on by default; enabled:false turns it off. Each run first closes stopped lanes whose work is on the base branch or that stood 14 days with nothing moving, keeping branches and worktrees, and hands the rest to the seat. intervalHours is the minimum gap (1–168, default 3; null restores 3). Needs no reason. Optional window: IANA timeZone, ISO weekdays 1–7, startHour inclusive and endHour exclusive (0–24, same day); null removes it. Missed windows skip and overdue intervals coalesce into one run."),
     clientRequestId: clientRequestIdSchema,
     full: z.unknown().optional().describe("true returns the full record; default answers omit large bodies and name the detail read."),
     project: z.string().trim().min(1).optional()
@@ -5314,6 +5516,21 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   relay_answer: relayAnswerSchema,
   relay_service_tools: relayServiceToolsSchema,
+  relay_clones: z.strictObject({
+    action: z.enum(["list", "create", "status", "cancel", "avatar", "set_photo"]),
+    relay: z.string().min(1).max(128).optional(),
+    name: z.string().max(128).optional(),
+    username: z.string().max(32).optional(),
+    requestId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
+    clone: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
+    "prompt": z.string().optional(),
+    jobId: z.string().regex(/^[a-f0-9]{32}$/).optional(),
+    candidate: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
+    file: z.string().min(1).max(4096).optional(),
+    none: z.literal(true).optional(),
+    wait: z.boolean().optional().describe("For status or an avatar job read, poll every three seconds for up to 25 seconds."),
+    clientRequestId: clientRequestIdSchema.optional(),
+  }),
   relay_trusted_requesters: z.strictObject({
     action: z.enum(["list", "start_enrolment", "confirm", "decline", "remove"]),
     relay: z.string().min(1).max(128), target: z.string().min(1).max(128),
@@ -5504,7 +5721,7 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
       });
       const finishClaim = trackMcpClaim(`${toolName}:${clientRequestId(args as McpToolArgs) ?? "unkeyed"}`);
       try {
-        const authority: McpResponseAuthority | undefined = BOARD_READ_TOOLS.has(toolName) || toolName === "pipeline_action" && args.action === "set-src" ? { checks: [] } : undefined;
+        const authority: McpResponseAuthority = { checks: [] };
         const curatorResponse: McpToolCallContext["curatorResponse"] = toolName === "curate_rules" ? {} : undefined;
         const call = () => service.callTool(toolName, args as McpToolArgs, {
           responseAuthority: authority,

@@ -22,6 +22,9 @@ import { queuePipelineCreation, admitQueuedPipelineCreations, queuedPipelineCrea
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { POST as taskSendPOST } from "@/app/api/tasks/[id]/send/route";
+import { recordAttachmentUploader, storeAttachment } from "@/lib/tasks/attachments";
+import { createTask } from "@/lib/tasks/commands";
+import { mutateTasks } from "@/lib/tasks/store";
 import { POST as ghostPOST } from "@/app/api/orchestrator/ghost/route";
 import * as deputyPorts from "@/lib/orchestrator/deputyCommandPorts";
 import { askOrchestratorInParallel, type DeputyCommandPorts } from "@/lib/orchestrator/deputyCommand";
@@ -202,6 +205,7 @@ test.each(["seat", "task"])("#3818: a refused transcript read leaves %s forms an
       const dependencies = { ...productionDomainDependencies,
         attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_member", role: "orchestrator" }),
         authorizedSeats: () => [{ conversationId: "conversation_member", project: ${JSON.stringify(own)}, path: null }],
+        workspaceProject: () => ${JSON.stringify(own)},
         workspaceConversation: () => { throw new Error("replay reached workspace admission"); } };
       const control = { get: async () => { throw new Error("replay dispatched"); }, post: async () => { throw new Error("replay dispatched"); } };
       const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, control, dependencies), new FileMcpReceiptStore(${JSON.stringify(receiptFile)})), dependencies);
@@ -874,6 +878,41 @@ test("an existing conversation designated for a member keeps its seat scope acro
 });
 
 
+test("a restricted caller attaches its own uploads and the images of its projects' tasks to a new task", async () => {
+  const stored = (seed: number, uploader: string) => {
+    const result = storeAttachment(Buffer.from([0x89, 0x50, 0x4e, 0x47, seed]), "image/png", AT);
+    if (!result.ok) throw new Error(result.error);
+    recordAttachmentUploader(result.attachment, uploader);
+    return result.attachment;
+  };
+  /* The project's seat, which makes `own` a project `create_task` may name; its
+     launch binds it to the member. */
+  designateCaller();
+  const held = (project: string, image: ReturnType<typeof stored>) => mutateTasks(tasks => {
+    const made = createTask(tasks, { project, text: "Holds a picture", placement: "unplaced", attachments: [image] });
+    if (!made.ok) throw new Error(made.error);
+    return { tasks: made.tasks, result: null };
+  });
+  const mine = stored(1, "agent:conversation_member");
+  const ours = stored(2, "member:m_other");
+  const foreign = stored(3, `member:${owner.id}`);
+  /* Uploaded by someone and on no task: still waiting in their composer. */
+  const staged = [stored(4, "member:m_other"), stored(5, `member:${member.id}`)];
+  held(own, ours);
+  held(other, foreign);
+  const missing = { ...mine, sha256: "0".repeat(64) };
+  const create = (attachments: unknown[], clientRequestId: string) => service.callTool("create_task",
+    { clientRequestId, project: own, text: "Fix the layout", dueAt: "2099-01-01T00:00:00.000Z", attachments });
+  for (const [index, image] of [foreign, ...staged, missing].entries()) {
+    expect(await create([mine, image], `refused-image-${index}`)).toMatchObject({ ok: false, error: "attachment not found in store" });
+  }
+  expect(await create([mine, ours], "project-images")).toMatchObject({ ok: true });
+  /* A caller under no member restriction attaches as before. */
+  snapshot.conversations.conversation_member = conversation("conversation_member", own, false) as never;
+  rebuild();
+  expect(await create([foreign, ...staged], "unrestricted-images")).toMatchObject({ ok: true });
+});
+
 for (const failure of [false, true, "revoke-after-first"] as const) test(`member task fan-out binds every target before delivery; authority failure=${failure}`, async () => {
   const registry = new AgentRegistry(path.join(root, "task-send-registry.json"));
   setAgentRegistryForTests(registry);
@@ -1286,6 +1325,7 @@ test.each(["read", "publish"] as const)("implicit pipeline-task %s receipts repl
         const dependencies = { ...productionDomainDependencies,
           attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_member", role: "orchestrator" }),
           authorizedSeats: () => [{ conversationId: "conversation_member", project: ${JSON.stringify(own)}, path: null }],
+          workspaceProject: () => ${JSON.stringify(own)},
           workspaceConversation: () => { throw new Error("replay reached workspace admission"); } };
         const control = { get: async () => { throw new Error("replay dispatched"); }, post: async () => { throw new Error("replay dispatched"); } };
         const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, control, dependencies), new FileMcpReceiptStore(${JSON.stringify(receiptFile)})), dependencies);
@@ -1418,23 +1458,27 @@ for (const mode of ["read", "publish"] as const) for (const target of ["seat", "
   });
 });
 
-for (const mode of ["read", "publish"] as const) for (const changed of [false, true]) test(`fresh ${mode} receipts bind HTTP scope to dispatch (project changed=${changed})`, async () => {
+for (const mode of ["read", "publish"] as const) for (const change of ["none", "viewer", "both"] as const) test(`fresh ${mode} receipts bind HTTP scope to dispatch (project change=${change})`, async () => {
   const { reviewScopePOST, reviewReadPOST, publishPOST } = await import("@/lib/prototypeReview/http");
   const { prototypeWorld } = await import("@/lib/prototypeReview/world");
   const { publishPrototype } = await import("@/lib/prototypeReview/store");
   const { loadSeatRounds } = await import("@/lib/prototypeReview/seatRounds");
   designateCaller({ memberId: member.id, workspaceId: W1 });
-  let project = own;
-  dependencies.authorizedSeats = () => [{ conversationId: "conversation_member", project, path: null }];
+  let callerProject = own;
+  let viewerProject = own;
+  let dispatches = 0;
+  dependencies.authorizedSeats = () => [{ conversationId: "conversation_member", project: callerProject, path: null }];
   await publishPrototype({ clientRequestId: "private-form", title: "Private project Beta answer", questions: formQuestions }, null, { conversationId: "conversation_private" }, other);
   const original = loadSeatRounds(other);
-  const world = { ...prototypeWorld, caller: () => ({ conversationId: "conversation_member", project }), stage: () => null, orchestrator: () => "conversation_member" };
+  const world = { ...prototypeWorld, caller: () => ({ conversationId: "conversation_member", project: viewerProject }), stage: () => null, orchestrator: () => "conversation_member" };
   const previousControl = process.env.LLV_VIEWER_CONTROL_URL;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(incoming) {
     const scope = new URL(incoming.url).pathname.endsWith("/scope");
     const handler = scope ? reviewScopePOST : mode === "read" ? reviewReadPOST : publishPOST;
+    if (!scope) dispatches++;
     const response = await handler(new NextRequest(incoming), world);
-    if (scope && changed) project = other;
+    if (scope && change !== "none") viewerProject = other;
+    if (scope && change === "both") callerProject = other;
     return response;
   } });
   process.env.LLV_VIEWER_CONTROL_URL = `http://127.0.0.1:${server.port}`;
@@ -1448,13 +1492,26 @@ for (const mode of ["read", "publish"] as const) for (const changed of [false, t
       const tool = mode === "read" ? "read_prototype_review" : "publish_prototype_review";
       const args = { clientRequestId: "scope-dispatch-project-change", ...(mode === "publish" ? { title: "Choose", questions: formQuestions } : {}) };
       const answer = await core.callTool(tool, args);
-      expect(answer.ok).toBe(!changed);
-      if (changed) expect(answer).toMatchObject({ ...REFUSED, error: expect.stringContaining("prototype receipt identity changed"), details: { check: "prototype-receipt-scope" } });
+      expect(answer.replayed).toBe(false);
       expect(JSON.stringify(answer)).not.toContain("Private project Beta answer");
       expect(loadSeatRounds(other)).toEqual(original);
-      project = own;
-      const replay = await core.replayTool!(tool, args);
-      expect(replay).toMatchObject(changed ? { ...REFUSED, replayed: true, details: { check: "prototype-receipt-scope" } } : { ok: true, replayed: true });
+      callerProject = own;
+      viewerProject = own;
+      if (change === "both") {
+        // MCP rechecks the caller's project before claiming a receipt.
+        expect(answer).toMatchObject({ ok: false, code: "caller_unidentified", retryable: false });
+        expect(dispatches).toBe(0);
+        expect(await core.replayTool!(tool, args)).toBeNull();
+        expect(fs.existsSync(file)).toBe(false);
+        return;
+      }
+      if (change === "viewer") {
+        expect(answer).toMatchObject({ ...REFUSED, error: expect.stringContaining("prototype receipt identity changed"), details: { check: "prototype-receipt-scope", status: 403 } });
+      } else {
+        expect(answer.ok).toBe(true);
+      }
+      expect(await core.replayTool!(tool, args)).toEqual({ ...answer, replayed: true });
+      expect(dispatches).toBe(1);
       expect(fs.readFileSync(file, "utf8")).not.toContain("Private project Beta answer");
     });
   } finally {

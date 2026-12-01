@@ -5,7 +5,7 @@ import { tokensMatch } from "@/lib/authToken";
 import { isTeamAuthPage, teamGate, teamPerimeter } from "@/lib/team/gate";
 import { statePath } from "@/lib/configDir";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
-import { rejectForeignHost } from "@/lib/sameOrigin";
+import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
 import { admitsMcpHttpAccess } from "@/lib/mcp/httpAccess";
 
 const AUTH_COOKIE = "llv_auth";
@@ -72,6 +72,12 @@ export function proxy(request: NextRequest): NextResponse {
   // signed frames. Credentials never authorize an attacker-chosen DNS name.
   const foreignHost = rejectForeignHost(request);
   if (foreignHost) return foreignHost;
+  // Enforce the shared write-origin rule for every API mutation, including
+  // handlers whose own authorization is a cookie or bearer token.
+  if (request.nextUrl.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+    const crossOrigin = rejectCrossOrigin(request);
+    if (crossOrigin) return crossOrigin;
+  }
   // The readiness route discloses only this process's public build revision.
   // Its handler still requires the launcher's exact revision, and the normal
   // host check above remains in force. Let it reach the handler even when an
@@ -94,6 +100,14 @@ export function proxy(request: NextRequest): NextResponse {
     response.headers.set("X-Frame-Options", "DENY");
     response.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
     response.headers.set("Referrer-Policy", "no-referrer");
+  }
+  /* The link confirmation grants another install access. Its own press has to
+     carry a real Origin, and under `no-referrer` the Fetch standard lets a
+     browser send "null", which the origin rule refuses. */
+  if (request.nextUrl.pathname === "/links/authorize") {
+    response.headers.set("X-Frame-Options", "DENY");
+    response.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
+    response.headers.set("Referrer-Policy", "same-origin");
   }
   return response;
 }

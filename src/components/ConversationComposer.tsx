@@ -1,5 +1,6 @@
 "use client";
 
+import { GLOBAL_RUNTIME_GATES } from "@/hooks/runtimeSubscriptions";
 import { composerFilePayload, isComposerUploadRef } from "@/lib/filePolicy";
 
 import { messageTextAttachmentFromText, type MessageTextAttachment } from "@/lib/messageTextAttachment";
@@ -9,7 +10,7 @@ import { createPortal } from "react-dom";
 
 import { ArrowRight, ArrowUpToLine, Check, ChevronRight, Layers, Loader2, Play, RotateCw, Trash2, X } from "@/components/icons";
 import { ContextToggle } from "./ContextToggle";
-import { isSettledLaunchPlaceholder } from "./launchHistoryModel";
+import { isLaunchPlaceholderPath, isSettledLaunchPlaceholder } from "./launchHistoryModel";
 import { turnReading, useContextMode } from "./composerContextMode";
 import { CircleAlert, RotateCcw } from "lucide-react";
 
@@ -2296,6 +2297,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     /* #1224: this composer delivers a general file by writing it to the
        conversation's inbox and naming its path, so it takes any file. */
     acceptFiles: true,
+    uploadProject: file.project,
     /* Queue-first (issue #561): a submitted message lives in the durable
        outbox, so the field never locks behind an in-flight delivery. */
     holdInputWhileBusy: false,
@@ -2343,7 +2345,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* The runtime's own connection, for the phone's Queue slot (§4.2): while the
      bus is off this reads inert, so nothing changes on the landing-disabled
      path. */
-  const runtimeOffline = useRuntimeSelector(state => state.enabled && state.connection === "offline", false, Object.is, viewActive);
+  const runtimeOffline = useRuntimeSelector(state => state.enabled && state.connection === "offline", false, Object.is, viewActive, GLOBAL_RUNTIME_GATES);
   /* Context has no outbox to wait in: an insertion is either answered now or
      left unconfirmed, so with the runtime offline it is refused before
      anything is filed and the draft stays in the field. */
@@ -3643,6 +3645,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const queueSubmit = (overrideText?: string, options?: { preserveDraft?: boolean; policy?: "steer-if-active"; idleParallelFallback?: { images: PendingImage[]; chips: ReturnType<typeof readTaskChips> } }) => {
     if (parallelRequests.has(cardId) || composerSubmissionSaving(cardId)) return;
     const preserveDraft = options?.preserveDraft ?? false;
+    /* The tray is read before a retained fallback may be retried: that retry is
+       this draft's own send, and would leave without the unfinished file. A
+       quick answer and an idle fallback carry their own attachments. */
+    if (!preserveDraft && !options?.idleParallelFallback && composer.attachmentsUnsent()) return;
     const retainedFallback = retainedParallelFallback(overrideText ?? textRef.current);
     if (retainedFallback) {
       // Retry stays on the original key; a pending/uncertain copy cannot send
@@ -5022,6 +5028,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       setStatus({ kind: "err", text: t("queue.queueUnavailable") });
       return;
     }
+    if (composer.attachmentsUnsent()) return;
     if (!requestedText && !requestedImages.length && !requestedFiles.length) return;
     /* The hand-off carries and clears the whole tray, so a document an
        unanswered Add to context is carrying would be queued a second time, or
@@ -5498,6 +5505,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      along; documents are refused by name rather than dropped. */
   const askInParallel = () => {
     if (!seatProject || parallelRequests.has(cardId) || busy || voiceSending || sendBlocked) return;
+    if (composer.attachmentsUnsent()) return;
     const retainedFallback = retainedParallelFallback(textRef.current);
     if (retainedFallback) {
       // A failed idle fallback still owns this authored generation. Retry its
@@ -5990,7 +5998,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           ? t("composer.placeholderResolving")
           : relayMode
             ? t("composer.placeholderRelay")
-            : spawnMode && !isSettledLaunchPlaceholder(file)
+            : isLaunchPlaceholderPath(file.path) && !isSettledLaunchPlaceholder(file)
               ? t("composer.placeholderSpawn")
               : t("composer.placeholderSend"))}
       sendSlot={isMobile ? { kind: slotKind, busy: slotBusy, ...SLOT[slotKind] } : null}

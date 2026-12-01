@@ -1,57 +1,91 @@
 import { hasActiveGateSandbox, recordGateSandbox, releaseGateSandbox } from "./gateSandboxRecords";
 import { gateTaskDiagnostics } from "./gate-tasks";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, statSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import { decodeXML } from "entities";
-import { gateInputSnapshot, gateTemporaryRoot, ISOLATED_DIRECTORY_KEYS, isolatedEnvironment } from "./local-gate";
-import { cacheDirectory, checkInputEnvironment, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint } from "./gate-cache";
+import { SaxesParser } from "saxes";
+import { gateInputSnapshot, gateTemporaryRoot, ISOLATED_DIRECTORY_KEYS, isolatedEnvironment, SUPERVISOR_MARGIN_MS } from "./local-gate";
+import { cacheDirectory, checkInputEnvironment, environmentFingerprint, fileFingerprint, fingerprint, GateCache, gateToolFiles, installedFingerprint, workingInputsFingerprint } from "./gate-cache";
+import { decisiveRefusal } from "../src/lib/pipelines/publication";
+import { registrationFingerprints } from "./test-registration-evidence";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
+import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
 
-export interface TestSite { file: string; suite: string; name: string; kind: "test" | "error"; occurrence?: number }
-export interface TestRun { failures: TestSite[]; passed: TestSite[]; elapsedMs: number; completed: string[] }
+export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string }
+export interface TestRun { failures: TestSite[]; passed: TestSite[]; skipped?: TestSite[]; elapsedMs: number; completed: string[]; selections?: Record<string, string>; incomplete?: Record<string, string> }
 const escapedTemporaryRoot = path.join(gateTemporaryRoot(), "delegatus-test-comparison-").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const privateTestRoot = new RegExp(`${escapedTemporaryRoot}[a-zA-Z0-9]{6}[/\\\\]test-[a-zA-Z0-9]{6}`, "g");
 const diagnosticName = (site: TestSite) => site.kind === "error" ? site.name.replace(privateTestRoot, "<sandbox>") : site.name;
+const normalizeMembers = (members: string, format: RegExp) => {
+  const identities = members.split(", ");
+  return identities.every(identity => format.test(identity)) ? identities.map(() => "<child>").join(", ") : members;
+};
+const scopedIdentity = /^\d+ \((?:\d+:\d+|null)\)$/;
+const normalizedOwnedIdentities = (text: string) => text
+  .replace(/((?:owned runner: surviving owned processes|owned test scope children survived teardown): )(.*)$/gm,
+    (_whole, prefix: string, members: string) => prefix + normalizeMembers(members, scopedIdentity))
+  .replace(/(owned test children survived teardown: )(.*?)(; guardian=)/g,
+    (_whole, prefix: string, members: string, guardian: string) => prefix + normalizeMembers(members, /^\d+$/) + guardian);
+const diagnosticProvenance = (site: TestSite) => normalizedOwnedIdentities(site.provenance ?? "");
 // Keep the concrete identities in displayed evidence. A head/base comparison
 // of the same survivor failure must not depend on the different PIDs allocated
 // to those two isolated runs.
-const key = (site: TestSite) => JSON.stringify([site.file, site.suite,
-  site.kind === "error" ? diagnosticName(site)
-    .replace(/(owned runner: surviving owned processes: ).*$/, "$1<run-owned identities>")
-    .replace(/(owned test children survived teardown: )[\d, ]*(; guardian=)/, "$1<run-owned identities>$2")
-    .replace(/(owned test scope children survived teardown: )\d+ \((?:\d+:\d+|null)\)(?:, \d+ \((?:\d+:\d+|null)\))*$/, "$1<run-owned identities>")
-    : diagnosticName(site), site.kind]);
-const occurrenceKey = (site: TestSite) => JSON.stringify([key(site), site.occurrence ?? 0]);
-const comparisonKey = (site: TestSite) => site.kind === "test" && site.occurrence !== undefined ? occurrenceKey(site) : key(site);
-const mergeObservedSites = (first: readonly TestSite[], retry: readonly TestSite[]) => {
+const key = (site: TestSite) => JSON.stringify([site.file, site.suitePath ?? site.suite,
+  site.identity ?? (site.kind === "error" ? normalizedOwnedIdentities(diagnosticName(site))
+    : diagnosticName(site)), site.kind, site.selection ?? "full", diagnosticProvenance(site)]);
+const testIdentity = (site: TestSite) => [site.file, site.suitePath ?? site.suite, site.name, site.kind, site.selection ?? "full"];
+const testNameKey = (site: TestSite) => JSON.stringify(testIdentity(site));
+const occurrenceKey = (site: TestSite) => JSON.stringify([...testIdentity(site), site.occurrence ?? 0]);
+const comparisonKey = (site: TestSite) => site.kind === "test" && site.occurrence !== undefined
+  ? JSON.stringify([occurrenceKey(site), site.provenance ?? "", site.ambiguous === true]) : key(site);
+const completedSiteKey = (site: TestSite) => site.kind === "test"
+  ? testNameKey(site)
+  : comparisonKey(site);
+const registrationKey = (site: TestSite) => JSON.stringify([
+  site.registrationFingerprint ? ["parsed", site.registrationFingerprint] : ["line", site.registration],
+  site.occurrence ?? 0,
+]);
+const duplicateRowKey = (site: TestSite) => JSON.stringify([testNameKey(site), registrationKey(site)]);
+const mergeObservedSites = (first: readonly TestSite[], retry: readonly TestSite[], identityOf = comparisonKey) => {
   const merged = [...first];
   const counts = new Map<string, number>();
-  for (const site of first) counts.set(comparisonKey(site), (counts.get(comparisonKey(site)) ?? 0) + 1);
+  for (const site of first) counts.set(identityOf(site), (counts.get(identityOf(site)) ?? 0) + 1);
   const retryCounts = new Map<string, number>();
-  for (const site of retry) retryCounts.set(comparisonKey(site), (retryCounts.get(comparisonKey(site)) ?? 0) + 1);
+  for (const site of retry) retryCounts.set(identityOf(site), (retryCounts.get(identityOf(site)) ?? 0) + 1);
   for (const [identity, count] of retryCounts) {
     const missing = count - (counts.get(identity) ?? 0);
-    if (missing > 0) merged.push(...retry.filter(site => comparisonKey(site) === identity).slice(0, missing));
+    if (missing > 0) merged.push(...retry.filter(site => identityOf(site) === identity).slice(-missing));
   }
   return merged;
 };
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-const RUN_BUDGET_MS = 15 * 60 * 1000;
+
+const MIN_PHASE_BUDGET_MS = 15 * 60_000;
+const COMPARISON_BUDGET_MS = 40 * 60_000;
 const FILE_BUDGET_MS = 5 * 60 * 1000;
-const FILE_CLEANUP_MARGIN_MS = 5_000;
 // Engine selections took eleven minutes at six workers, leaving no room for
 // confirmations after a slow full-file baseline. Bound head work to eight owned
 // runners in the shared CPU work slice; baseline and retries retain three.
 const HEAD_FILE_WORKERS = 8;
 const NESTED_FILE_WORKERS = 2;
 
-const nestedComparisonFile = (file: string): boolean =>
-  /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|privacy-)/.test(file.split(path.sep).join("/"));
+/** Expand larger selections gradually. Head, baseline and confirmations
+ * also share the comparison ceiling. */
+export function comparisonPhaseBudgetMs(fileCount: number): number {
+  return Math.min(COMPARISON_BUDGET_MS, MIN_PHASE_BUDGET_MS + Math.ceil(Math.max(0, fileCount - 30) / 4) * 60_000);
+}
 
-/** Multiple gate fixtures can exhaust a service's task limit. Limit that
- * class while letting ordinary source tests use the remaining file workers. */
+const nestedComparisonFile = (file: string): boolean => {
+  const relative = file.split(path.sep).join("/");
+  return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
+    || /^src\/lib\/pipelines\/(?:git|parkedPublication|publicationRecovery|stageAttemptPush|stageCommitRepair|stagePublicationRepair)\./.test(relative)
+    || relative === "src/lib/git/agentHistoryGuard.test.ts";
+};
+
+/** Limit fixtures that run their own test runners or repeatedly launch Git
+ * and its hooks. Ordinary files can still use the remaining workers. */
 export function comparisonFileWorkers(files: readonly string[], ceiling: number, sharedPortable = false): number {
   const nested = files.filter(nestedComparisonFile).length;
   if (nested && sharedPortable) return 1;
@@ -60,7 +94,9 @@ export function comparisonFileWorkers(files: readonly string[], ceiling: number,
 
 export const FLAKY_RERUNS = 3;
 export const FLAKY_BUDGET_MS = 5 * 60 * 1000;
-export class BudgetExhausted extends Error {}
+export class BudgetExhausted extends Error {
+  partial?: TestRun;
+}
 
 export function comparatorEnding(error: unknown): { line: string; code: number } {
   const message = error instanceof Error ? error.message : String(error);
@@ -69,155 +105,405 @@ export function comparatorEnding(error: unknown): { line: string; code: number }
     : { line: `touched-tests: ${message}; gate error (blocking)`, code: 1 };
 }
 
-function assertWorkersSucceeded(workers: readonly PromiseSettledResult<unknown>[], diagnostics: readonly string[] = []): void {
+function assertWorkersSucceeded<T>(workers: readonly PromiseSettledResult<T>[], diagnostics: readonly string[] = []): asserts workers is readonly PromiseFulfilledResult<T>[] {
   const rejected = workers.filter((worker): worker is PromiseRejectedResult => worker.status === "rejected");
   if (!rejected.length) return;
-  // Filtered workers can throw before recording a file result. Inspect every
-  // rejection, including the peer of a timed-out confirmation side.
+  // Inspect every worker rejection, including siblings that have evidence
+  // of a refusal when another worker exhausts the phase budget.
   if (diagnostics.length || rejected.some(worker => !(worker.reason instanceof BudgetExhausted))) {
     throw new Error([...rejected.map(worker => worker.reason instanceof Error ? worker.reason.message : String(worker.reason)), ...diagnostics].join("\n"));
   }
   throw rejected[0]!.reason;
 }
 const RUNNER_ERROR = "<runner error> ";
-interface Counts { pass: number; fail: number }
-interface FlakySite extends TestSite { base: Counts; head: Counts }
-const occurrenceCount = (sites: readonly TestSite[], site: TestSite) => sites.filter(other => occurrenceKey(other) === occurrenceKey(site)).length;
+const isRunnerAbort = (site: TestSite) => site.kind === "error" && site.name.startsWith(RUNNER_ERROR);
+const comparableSite = (site: TestSite) => !site.ambiguous && (!isRunnerAbort(site) || !!site.identity);
+const normalizePaths = (text: string, root: string) => {
+  const checkout = root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`${privateTestRoot.source}|${checkout}|[\\\\<>]`, "g");
+  return text.replace(pattern, token => {
+    if (token === "\\") return "\\\\";
+    if (token === "<") return "\\x3c";
+    if (token === ">") return "\\x3e";
+    return token === root ? "<checkout>" : "<sandbox>";
+  });
+};
+const taskMetrics = /^(gate-slot: )delegatus-gate-[0-9a-f-]+\.service: pids\.peak=(?:\d+|unavailable)(?: \(sampled lower bound\))?( pids\.max=(?:\d+|max|unavailable) pids\.events:max=0)$/m;
+const queueTiming = /^gate-slot: (?:waiting for CPU admission queue SQLite lock \(deadline \d+ ms\)|CPU admission queue lock acquired after \d+ ms)\n/gm;
+const testStatus = /^(\s*(?:\(pass\)|\(fail\)|\(skip\)|✓|✔|✗|×) .+) \[\d+(?:\.\d+)?ms\]$/gm;
+export const runnerAbortIdentity = (evidence: string, status: string | number, runnerOutput = "") => JSON.stringify([
+  status,
+  evidence.replace(testStatus, "$1").replace(/^(Ran \d+ tests? across \d+ files?\.) \[\d+(?:\.\d+)?m?s\]$/gm, "$1"),
+  runnerOutput.replace(queueTiming, "").replace(taskMetrics, "$1<owned-task>: pids.peak=<volatile>$2"),
+]);
 
-/** Confirm assertions that failed the first head sample and did not fail the
- * first base sample: those alone can refuse the push. A failure the base sample
- * already showed stays PRE-EXISTING on that one sample per side and costs no
- * reruns, since neither label it could end with blocks. Mixed results on either
- * side make a confirmed assertion non-blocking FLAKY and retire that occurrence
- * from later rounds; runner and between-tests errors keep their comparison by
- * identity. Never treat absence as a pass.
- */
-export async function confirmFailures(base: TestRun, head: TestRun, rerun: (side: "base" | "head", sites: readonly TestSite[]) => TestRun | Promise<TestRun>) {
-  const comparison = compareTests(base, head);
-  const initialAssertions = new Set(head.failures.filter(site => site.kind === "test").map(comparisonKey));
-  const needsConfirmation = (site: TestSite) => site.kind === "test" && initialAssertions.has(comparisonKey(site));
-  const flaky: FlakySite[] = [];
-  // A completed file can still report an unhandled rejection after a timed-out
-  // test. Re-run that entire file once before a transient diagnostic parks a
-  // lane. Ownership, incomplete reports and failed cleanup remain decisive.
-  const diagnostics = comparison.introduced.filter(site => site.kind === "error" && site.name.startsWith("<between-tests error> "));
-  let diagnosticRetryCompleted = false;
-  try {
-    if (diagnostics.length) {
-      const retry = await rerun("head", diagnostics);
-      const files = new Set(diagnostics.map(site => site.file));
-      if ([...files].some(file => !retry.completed.includes(file))) throw new Error("head diagnostic retry: incomplete file");
-      const recovered = new Set<string>();
-      for (const site of diagnostics) {
-        if (retry.failures.some(other => key(other) === key(site))) continue;
-        recovered.add(key(site));
-        flaky.push({ ...site, base: { pass: base.completed.includes(site.file) ? 1 : 0, fail: 0 }, head: { pass: 1, fail: 1 } });
-      }
-      comparison.introduced = comparison.introduced.filter(site => !recovered.has(key(site)));
-      // Compare the complete retry against the base so base occurrences are
-      // consumed once. Merge the two samples by maximum multiplicity: repeated
-      // observations do not inflate evidence, while an extra retry occurrence
-      // remains visible even when its identity appeared in the first sample.
-      const retried = compareTests(base, retry);
-      comparison.introduced = mergeObservedSites(comparison.introduced, retried.introduced);
-      comparison.preexisting = mergeObservedSites(comparison.preexisting, retried.preexisting);
-      comparison.fixed = mergeObservedSites(comparison.fixed, retried.fixed);
-      comparison.absent = mergeObservedSites(comparison.absent, retried.absent);
-      diagnosticRetryCompleted = true;
+function bunTerminalDiagnostic(output: string, status: number | string): boolean {
+  // Bun's framed unhandled exception and final summary establish that Bun
+  // ended the run. An explicit exit can leave arbitrary earlier stderr.
+  if (status !== 1 || !/\n[ \t]+[1-9]\d* errors?\r?\nRan \d+ tests? across 1 file\. \[\d+(?:\.\d+)?m?s\]\s*$/.test(output)) return false;
+  const lines = output.split("\n");
+  const lastCase = lines.findLastIndex(line => /^\s*(?:\(pass\)|\(fail\)|\(skip\)|✓|✔|✗|×) /.test(line));
+  const diagnostic = lines.findLastIndex(line => line === "# Unhandled error between tests");
+  if (diagnostic <= lastCase || !/^-{5,}$/.test(lines[diagnostic + 1] ?? "")) return false;
+  const closing = lines.findLastIndex(line => /^-{5,}$/.test(line));
+  const body = lines.slice(diagnostic + 2, closing);
+  return body.some(line => /^(?:[\w.]*Error|error):/.test(line)) && body.some(line => /^[ \t]+at .+/.test(line));
+}
+function observedOutputFailures(output: string, file: string, selection: string): TestSite[] {
+  const failures: TestSite[] = [];
+  const lines = output.split("\n");
+  const occurrences = new Map<string, number>();
+  let diagnosticStart = 0;
+  for (let index = 0; index < lines.length; index++) {
+    const match = /^\s*(\(pass\)|\(fail\)|\(skip\)|✓|✔|✗|×) (.+?)(?: \[[\d.]+ms\])?\s*$/.exec(lines[index]!);
+    if (!match) continue;
+    const [, status, name] = match;
+    const diagnostic = lines.slice(diagnosticStart, index).join("\n").trim();
+    diagnosticStart = index + 1;
+    const occurrence = occurrences.get(name!) ?? 0;
+    occurrences.set(name!, occurrence + 1);
+    if (status === "(fail)" || status === "✗" || status === "×") {
+      // Console statuses describe results. They cannot inventory registrations
+      // that the abort prevented from running.
+      failures.push({ file, suite: "", name: name!, kind: "test", occurrence, selection, ambiguous: true,
+        provenance: diagnostic || undefined });
     }
-    // Only assertions in the initial sample have the occurrence counts required
-    // for filtered confirmation. New retry failures above remain blocking.
-    const candidates = [...new Map(comparison.introduced.filter(needsConfirmation).map(site => [occurrenceKey(site), site])).values()];
-    if (!candidates.length) return { ...comparison, flaky };
-    const evidence = candidates.map(site => ({ site,
-      base: { pass: occurrenceCount(base.passed, site), fail: occurrenceCount(base.failures, site) },
-      head: { pass: occurrenceCount(head.passed, site), fail: occurrenceCount(head.failures, site) },
-      baseRetryFailed: false,
-      headRetryPassed: false,
-    }));
-    for (let round = 0; round < FLAKY_RERUNS; round++) {
-      // One complete recovery proves intermittency under the existing verdict
-      // rule. Spend later rounds only on occurrences still able to refuse.
-      const pending = evidence.filter(item => !item.baseRetryFailed && !item.headRetryPassed);
-      if (!pending.length) break;
-      const sites = pending.map(item => item.site);
-      const sides = ["base", "head"] as const;
-      // The two isolated sides owe the same samples and share one deadline.
-      // Await both even on refusal so no owned runner outlives this round.
-      const samples = await Promise.allSettled(sides.map(async side => {
-        const run = await rerun(side, sites);
-        // A between-tests error the same side already showed in its first sample
-        // is that file's known state; only a diagnostic the first sample lacked
-        // leaves the retry without usable evidence.
-        const known = new Set((side === "base" ? base : head).failures.filter(site => site.kind === "error").map(key));
-        const newDiagnostics = run.failures.filter(site => site.kind === "error" && !known.has(key(site)));
-        if (newDiagnostics.length) throw new Error(`${side} rerun: incomplete runner or between-tests error: ${newDiagnostics.map(site => `${site.file}: ${diagnosticName(site)}`).join("; ")}`);
-        for (const item of pending) {
-          const first = side === "base" ? base : head;
-          if (occurrenceCount(run.failures, item.site) + occurrenceCount(run.passed, item.site)
-            !== occurrenceCount(first.failures, item.site) + occurrenceCount(first.passed, item.site)) {
-            throw new Error(`${side} rerun: missing or skipped test ${item.site.file}: ${item.site.name}`);
-          }
-        }
-        return run;
-      }));
-      assertWorkersSucceeded(samples);
-      for (const [index, side] of sides.entries()) {
-        const sample = samples[index]!;
-        if (sample.status === "rejected") throw sample.reason;
-        const run = sample.value;
-        for (const item of pending) {
-          const fail = occurrenceCount(run.failures, item.site), pass = occurrenceCount(run.passed, item.site);
-          if (side === "base" && fail) item.baseRetryFailed = true;
-          if (side === "head" && pass) item.headRetryPassed = true;
-          item[side].pass += pass; item[side].fail += fail;
-        }
-      }
-    }
-    const flakyOccurrences = new Set<string>();
-    for (const item of evidence) {
-      // Keep evidence attached to its duplicate assertion. A base retry failure
-      // and a different occurrence's head recovery cannot cancel each other.
-      if (!item.baseRetryFailed && !item.headRetryPassed) continue;
-      flakyOccurrences.add(occurrenceKey(item.site));
-      flaky.push({ ...item.site, base: item.base, head: item.head });
-    }
-    const keepNonFlaky = (sites: TestSite[]) => sites.filter(site => !flakyOccurrences.has(occurrenceKey(site)));
-    return { ...comparison, introduced: keepNonFlaky(comparison.introduced), preexisting: keepNonFlaky(comparison.preexisting), flaky };
-  } catch (error) {
-    // Every exceptional exit retains refusals already established against
-    // the base, including retry-only assertions outside filtered confirmation.
-    // Initial assertions and between-tests errors still owe their existing
-    // confirmations; an ordinary runner deadline alone remains retryable.
-    const retained = comparison.introduced.filter(site => site.kind === "test"
-      ? !needsConfirmation(site)
-      : site.name !== `${RUNNER_ERROR}runner did not finish (124)`
-        && (diagnosticRetryCompleted || !site.name.startsWith("<between-tests error> ")));
-    if (!retained.length) throw error;
-    throw new Error([error instanceof Error ? error.message : String(error),
-      ...retained.map(site => `NEW ${site.file}: ${site.suite ? `${site.suite} > ` : ""}${diagnosticName(site)}`)].join("\n"));
   }
+  return failures;
+}
+export function observedJUnitFailures(xml: string, file: string, root: string, selection: string): TestSite[] {
+  const attrs = (tag: string) => Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map(match => [match[1]!, decodeXML(match[2]!)]));
+  const output: TestSite[] = [], counts = new Map<string, number>();
+  for (const match of xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
+    const testcase = attrs(match[1]!);
+    if (!testcase.name || testcase.file !== file || !match[2]) continue;
+    const identity = JSON.stringify([testcase.classname ?? "", testcase.name]);
+    const occurrence = counts.get(identity) ?? 0; counts.set(identity, occurrence + 1);
+    const diagnostic = match[2].match(/<(failure|error)\b([^>]*)>([\s\S]*?)<\/\1>/);
+    if (!diagnostic) continue;
+    const details = attrs(`<${diagnostic[1]}${diagnostic[2]}>`);
+    const body = decodeXML(diagnostic[3]!.replace(/<[^>]*>/g, " ")).trim();
+    const frames = body.split("\n").map(line => line.trim()).filter(line => /^(?:[-*] )?at\s/.test(line));
+    const signature = [details.type ?? diagnostic[1]!, details.message ?? body, ...frames]
+      .map(value => normalizePaths(value, root)).join("\n");
+    output.push({ file, suite: testcase.classname ?? "", name: testcase.name, kind: "test", occurrence,
+      selection, provenance: signature, ambiguous: true });
+  }
+  return output;
+}
+const fileDiagnostics = (run: TestRun) => run.failures.filter(site => site.kind === "error");
+const describeSite = (site: TestSite) => singleTestLine(`${site.file}: ${site.suite ? `${site.suite} > ` : ""}${diagnosticName(site)}`);
+const emptyRun = (): TestRun => ({ failures: [], passed: [], completed: [], elapsedMs: 0 });
+const withoutIncompleteFailures = (run: TestRun) => run.failures.filter(site => !run.incomplete?.[site.file]);
+export function mergeFileRetry(first: TestRun, retry: TestRun, options: { preserveCompleteFailures?: boolean } = {}): TestRun {
+  // A complete longer run is a fresh inventory of the whole file. Pooling it
+  // with the earlier partial inventory can make identical retries conflict.
+  const replaced = new Set(retry.completed);
+  const retain = (site: TestSite) => !replaced.has(site.file);
+  const firstGroups = indexTestOutcomes(first), retryGroups = indexTestOutcomes(retry);
+  const retainedFailures = options.preserveCompleteFailures
+    ? first.failures.filter(site => replaced.has(site.file) && first.completed.includes(site.file)) : [];
+  const retainedFailureRows = new Set(retainedFailures.filter(site => site.kind === "test")
+    .map(duplicateRowKey));
+  const retainRetryOutcome = (site: TestSite) => !replaced.has(site.file)
+    || !retainedFailureRows.has(duplicateRowKey(site));
+  const failureKey = (site: TestSite) => {
+    if (!site.ambiguous || site.kind !== "test") return completedSiteKey(site);
+    const name = testNameKey(site);
+    const before = firstGroups.get(name), after = retryGroups.get(name);
+    return !before?.skipped.length && !after?.skipped.length && sharedRegistration(before) && sharedRegistration(after)
+      ? name : duplicateRowKey(site);
+  };
+  return {
+    failures: mergeObservedSites(withoutIncompleteFailures(first).filter(retain),
+      [...retainedFailures, ...withoutIncompleteFailures(retry).filter(retainRetryOutcome)], failureKey),
+    passed: mergeObservedSites(first.passed.filter(retain), retry.passed.filter(retainRetryOutcome)),
+    skipped: mergeObservedSites((first.skipped ?? []).filter(retain), (retry.skipped ?? []).filter(retainRetryOutcome)),
+    completed: [...new Set([...first.completed, ...retry.completed])],
+    elapsedMs: first.elapsedMs + retry.elapsedMs,
+  };
 }
 
-/** Match occurrences, so a duplicate test name cannot hide an additional failure. */
-export function compareTests(base: TestRun, head: TestRun) {
-  const remaining = new Map<string, number>();
-  for (const site of base.failures) remaining.set(comparisonKey(site), (remaining.get(comparisonKey(site)) ?? 0) + 1);
+/** Compare complete reports across fresh whole-file observations. An incomplete
+ * pair is admissible only as a unit: both sides must have the same concrete
+ * abort and identical observed failures in that pair.
+ */
+export async function confirmFailures(base: TestRun, head: TestRun,
+  rerun?: (side: "base" | "head", sites: readonly TestSite[]) => TestRun | Promise<TestRun>) {
+  const observedBase = emptyRun(), observedHead = emptyRun();
+  const duplicates = new Map<string, ReturnType<typeof compareTests>>();
+  const duplicateNames = new Set<string>();
+  const duplicateBaseRows = new Set<string>();
+  const establishedUnmatched = new Map<string, TestSite>();
+  let observations = 0;
+  const isDuplicate = (site: TestSite) => site.kind === "test" && (site.ambiguous === true || duplicateNames.has(testNameKey(site)));
+  const matchedBase = new Map<TestSite, TestSite>();
+  let incompleteMatched: TestSite[] = [], incompleteNew: TestSite[] = [], baseProblems: TestSite[] = [], baseDiagnostics: TestSite[] = [];
+  const record = (baseRun: TestRun, headRun: TestRun) => {
+    observations++;
+    for (const run of [baseRun, headRun]) {
+      for (const [name, group] of indexTestOutcomes(run)) {
+        if (group.failures.length + group.passed.length + group.skipped.length > 1) duplicateNames.add(name);
+      }
+    }
+    for (const site of baseRun.failures) {
+      if (site.kind === "test" && duplicateNames.has(testNameKey(site))) {
+        duplicateBaseRows.add(duplicateRowKey(site));
+      }
+    }
+    const pairedFiles = new Set<string>();
+    baseDiagnostics = mergeObservedSites(baseDiagnostics, fileDiagnostics(baseRun));
+    for (const file of new Set([...baseRun.failures, ...headRun.failures].map(site => site.file))) {
+      const before = baseRun.failures.filter(site => site.file === file);
+      const after = headRun.failures.filter(site => site.file === file);
+      const baseAbort = before.find(isRunnerAbort);
+      const headAbort = after.find(isRunnerAbort);
+      if (baseAbort || headAbort || (after.length && !headRun.completed.includes(file))) {
+        const paired = compareTests({ ...emptyRun(), failures: before }, { ...emptyRun(), failures: after });
+        if (baseAbort?.identity && headAbort?.identity && ![...before, ...after].some(site => site.ambiguous)
+          && !paired.introduced.length && !paired.absent.length) {
+          incompleteMatched = mergeObservedSites(incompleteMatched, after);
+        } else {
+          incompleteNew = mergeObservedSites(incompleteNew, after);
+          if (baseAbort && !headAbort) baseProblems = mergeObservedSites(baseProblems, [baseAbort]);
+        }
+        continue;
+      }
+      if (headRun.completed.includes(file) && (baseRun.completed.includes(file) || !base.completed.includes(file))) pairedFiles.add(file);
+      if (baseRun.completed.includes(file)) observedBase.failures = mergeObservedSites(observedBase.failures, before, completedSiteKey);
+      if (headRun.completed.includes(file)) observedHead.failures = mergeObservedSites(observedHead.failures, after, completedSiteKey);
+    }
+    // Compare duplicate groups one complete observation at a time. Taking
+    // the union of rows across reruns can invent a larger base allowance.
+    const casePairs = (run: TestRun): TestRun => {
+      const keep = (site: TestSite) => pairedFiles.has(site.file) && isDuplicate(site);
+      return { ...run, failures: run.failures.filter(keep), passed: run.passed.filter(keep), skipped: run.skipped?.filter(keep) };
+    };
+    const paired = compareTests(casePairs(baseRun), casePairs(headRun), (site, baseline) => matchedBase.set(site, baseline));
+    for (const site of paired.introduced) {
+      if (site.kind === "test") {
+        const row = duplicateRowKey(site);
+        if (!duplicateBaseRows.has(row) || establishedUnmatched.has(row)) establishedUnmatched.set(row, site);
+      }
+    }
+    const byName = new Map<string, ReturnType<typeof compareTests>>();
+    for (const outcome of ["introduced", "preexisting", "fixed", "absent"] as const) {
+      for (const site of paired[outcome]) {
+        const name = testNameKey(site);
+        let result = byName.get(name);
+        if (!result) { result = { introduced: [], preexisting: [], fixed: [], absent: [] }; byName.set(name, result); }
+        result[outcome].push(site);
+      }
+    }
+    for (const [name, result] of byName) {
+      const previous = duplicates.get(name);
+      if (!previous) duplicates.set(name, result);
+      else {
+        const rowSignature = (site: TestSite) => JSON.stringify([duplicateRowKey(site), site.provenance ?? ""]);
+        const seen = new Set(previous.introduced.map(rowSignature));
+        previous.introduced.push(...result.introduced.filter(site => {
+          const key = rowSignature(site);
+          const row = duplicateRowKey(site);
+          if (seen.has(key) || (duplicateBaseRows.has(row) && !establishedUnmatched.has(row))) return false;
+          seen.add(key);
+          return true;
+        }));
+      }
+    }
+    observedBase.completed = [...new Set([...observedBase.completed, ...baseRun.completed])];
+    observedBase.passed = mergeObservedSites(observedBase.passed, baseRun.passed);
+    observedBase.skipped = mergeObservedSites(observedBase.skipped ?? [], baseRun.skipped ?? []);
+    observedHead.passed = mergeObservedSites(observedHead.passed, headRun.passed);
+    observedHead.skipped = mergeObservedSites(observedHead.skipped ?? [], headRun.skipped ?? []);
+    observedHead.completed = [...new Set([...observedHead.completed, ...headRun.completed])];
+    if (observations > 1) {
+      // Confirmation observations may report the same unique case as both a
+      // pass and failure over time. Keep its failure evidence once; do not
+      // reinterpret that temporal change as a duplicate registration.
+      for (const run of [observedBase, observedHead]) {
+        const failedRegistrations = new Set(run.failures.filter(site => site.kind === "test")
+          .map(duplicateRowKey));
+        run.passed = run.passed.filter(site => !failedRegistrations.has(duplicateRowKey(site)));
+        run.skipped = (run.skipped ?? []).filter(site => !failedRegistrations.has(duplicateRowKey(site)));
+      }
+    }
+  };
+  const classify = () => {
+    const unique = (run: TestRun): TestRun => {
+      const keep = (site: TestSite) => !isDuplicate(site);
+      return { ...run, failures: run.failures.filter(keep), passed: run.passed.filter(keep), skipped: run.skipped?.filter(keep) };
+    };
+    const result = compareTests(unique(observedBase), unique(observedHead), (site, baseline) => matchedBase.set(site, baseline));
+    for (const duplicate of duplicates.values()) {
+      result.introduced.push(...duplicate.introduced);
+      result.preexisting.push(...duplicate.preexisting);
+      result.fixed.push(...duplicate.fixed);
+      result.absent.push(...duplicate.absent);
+    }
+    // A later same-named registration must not erase an unmatched failure
+    // already observed before the identity became ambiguous.
+    for (const site of establishedUnmatched.values()) {
+      if (duplicateNames.has(testNameKey(site))
+        && !result.introduced.some(other => occurrenceKey(other) === occurrenceKey(site))) result.introduced.push(site);
+    }
+    result.introduced.push(...incompleteNew);
+    result.preexisting.push(...incompleteMatched);
+    return { ...result, baseProblems, baseDiagnostics, matchedBase };
+  };
+
+  record(base, head);
+  for (const site of classify().introduced) {
+    if (site.kind === "test") establishedUnmatched.set(duplicateRowKey(site), site);
+  }
+  const originalHead = new Set(head.failures.map(completedSiteKey));
+  const cleanConfirmations = new Map<string, number>();
+  const repeatedHead = new Set<string>();
+  const passedCleanly = (run: TestRun, site: TestSite, sameRevision = false) => run.completed.includes(site.file)
+    && !run.failures.some(failure => failure.file === site.file)
+    && run.passed.some(passed => !passed.ambiguous && occurrenceKey(passed) === occurrenceKey(site)
+      && (!sameRevision || passed.registration === site.registration));
+  const confirmedDiagnostics = new Set<string>();
+  for (let round = 0; rerun && round < FLAKY_RERUNS; round++) {
+    const first = classify();
+    const incompleteFiles = new Set(incompleteNew.map(site => site.file));
+    const sites = first.introduced.filter(site => base.completed.includes(site.file) && !incompleteFiles.has(site.file)
+      && (site.kind === "test" ? !site.ambiguous && !isDuplicate(site)
+        : site.name.startsWith("<between-tests error> ") && !confirmedDiagnostics.has(site.file)));
+    if (!sites.length || baseProblems.length) break;
+
+    const sides = await Promise.allSettled([Promise.resolve().then(() => rerun("base", sites)),
+      Promise.resolve().then(() => rerun("head", sites))]);
+    const sample = (side: PromiseSettledResult<TestRun>) => side.status === "fulfilled" ? side.value
+      : side.reason instanceof BudgetExhausted ? side.reason.partial ?? emptyRun() : emptyRun();
+    const baseRetry = sample(sides[0]!), headRetry = sample(sides[1]!);
+    record(baseRetry, headRetry);
+    for (const site of headRetry.failures) {
+      if (site.kind === "test" && !headRetry.completed.includes(site.file)) continue;
+      const identity = completedSiteKey(site);
+      if (originalHead.has(identity)) repeatedHead.add(identity);
+    }
+    for (const original of head.failures) {
+      if (original.kind !== "test" || original.ambiguous) continue;
+      const identity = occurrenceKey(original);
+      if (passedCleanly(baseRetry, original) && passedCleanly(headRetry, original, true)) {
+        cleanConfirmations.set(identity, (cleanConfirmations.get(identity) ?? 0) + 1);
+      }
+    }
+    const rejected = sides.filter((side): side is PromiseRejectedResult => side.status === "rejected");
+    if (rejected.length) {
+      const result = classify();
+      const known = result.introduced.filter(site => !originalHead.has(completedSiteKey(site))
+        || repeatedHead.has(completedSiteKey(site)) || !base.completed.includes(site.file)
+        || (site.kind === "error" && (!site.name.startsWith("<between-tests error> ") || confirmedDiagnostics.has(site.file))));
+      for (const site of establishedUnmatched.values()) {
+        if (isDuplicate(site) && !known.some(other => duplicateRowKey(other)
+          === duplicateRowKey(site))) known.push(site);
+      }
+      const causes = rejected.map(side => side.reason instanceof Error ? side.reason.message : String(side.reason));
+      if (result.baseProblems.length || known.length || rejected.some(side => !(side.reason instanceof BudgetExhausted))) {
+        throw new Error([...causes, ...result.baseProblems.map(site => `baseline: ${describeSite(site)}`),
+          ...known.map(site => `NEW ${describeSite(site)}`)].join("\n"));
+      }
+      throw rejected[0]!.reason;
+    }
+    for (const site of sites) confirmedDiagnostics.add(site.file);
+  }
+  const result = classify();
+  const cleared = (site: TestSite) => site.kind === "test" && !site.ambiguous && !isDuplicate(site)
+    && cleanConfirmations.get(occurrenceKey(site)) === FLAKY_RERUNS;
+  return { ...result, flaky: result.introduced.filter(cleared), introduced: result.introduced.filter(site => !cleared(site)) };
+}
+
+type TestOutcomes = { failures: TestSite[]; passed: TestSite[]; skipped: TestSite[] };
+
+function indexTestOutcomes(run: TestRun) {
+  const groups = new Map<string, TestOutcomes>();
+  for (const outcome of ["failures", "passed", "skipped"] as const) {
+    for (const site of run[outcome] ?? []) {
+      if (site.kind !== "test") continue;
+      const name = testNameKey(site);
+      let group = groups.get(name);
+      if (!group) { group = { failures: [], passed: [], skipped: [] }; groups.set(name, group); }
+      group[outcome].push(site);
+    }
+  }
+  return groups;
+}
+
+const registeredSites = (group: TestOutcomes) => [...group.failures, ...group.passed, ...group.skipped];
+
+function sharedRegistration(group: TestOutcomes | undefined): boolean {
+  if (!group) return false;
+  const sites = registeredSites(group);
+  const line = sites[0]?.sourceLine;
+  return !!line && sites.every(site => site.sourceLine === line);
+}
+
+function duplicateMatchMode(base: TestOutcomes, head: TestOutcomes): "count" | "registration" | "unmatched" {
+  const baseSites = registeredSites(base), headSites = registeredSites(head);
+  if (baseSites.length <= 1 && headSites.length <= 1 && !base.skipped.length && !head.skipped.length) return "count";
+  if (baseSites.length !== headSites.length || ![...baseSites, ...headSites].every(site => site.registrationFingerprint)) return "unmatched";
+  // A complete JUnit inventory supplies the ordinals. Parsed registration
+  // evidence must agree before any of those ordinals can carry a failure.
+  const inventory = (sites: TestSite[]) => sites.map(registrationKey).sort();
+  return JSON.stringify(inventory(baseSites)) === JSON.stringify(inventory(headSites)) ? "registration" : "unmatched";
+}
+
+/** Complete reports match assertion failures as a multiset of test names. */
+export function compareTests(base: TestRun, head: TestRun, onMatch?: (head: TestSite, base: TestSite) => void) {
+  const completeBase = new Set(base.completed), completeHead = new Set(head.completed);
+  const completePair = (site: TestSite) => completeBase.has(site.file) && completeHead.has(site.file);
+  const before = indexTestOutcomes(base), after = indexTestOutcomes(head);
+  const modes = new Map<string, ReturnType<typeof duplicateMatchMode>>();
+  const identity = (site: TestSite) => {
+    if (site.kind !== "test" || !completePair(site)) return comparableSite(site) ? comparisonKey(site) : undefined;
+    const name = testNameKey(site);
+    const baseGroup = before.get(name), headGroup = after.get(name);
+    if (!baseGroup || !headGroup) return name;
+    let mode = modes.get(name);
+    if (!mode) { mode = duplicateMatchMode(baseGroup, headGroup); modes.set(name, mode); }
+    if (mode === "count") return name;
+    if (mode === "registration") return JSON.stringify([name, registrationKey(site)]);
+    return undefined;
+  };
+  const remaining = new Map<string, TestSite[]>();
+  for (const site of [...base.failures].reverse()) {
+    const id = identity(site);
+    if (id === undefined) continue;
+    const sites = remaining.get(id);
+    if (sites) sites.push(site);
+    else remaining.set(id, [site]);
+  }
+  const matched = new Map<TestSite, number>();
   const introduced: TestSite[] = [], preexisting: TestSite[] = [];
   for (const site of head.failures) {
-    const identity = comparisonKey(site), count = remaining.get(identity) ?? 0;
-    if (count) { preexisting.push(site); remaining.set(identity, count - 1); }
+    const id = identity(site);
+    const baseline = id === undefined ? undefined : remaining.get(id)?.pop();
+    if (baseline) {
+      preexisting.push(site);
+      matched.set(baseline, (matched.get(baseline) ?? 0) + 1);
+      onMatch?.(site, baseline);
+    }
     else introduced.push(site);
   }
   const passes = new Map<string, number>();
-  for (const site of head.passed) passes.set(comparisonKey(site), (passes.get(comparisonKey(site)) ?? 0) + 1);
+  for (const site of head.passed) {
+    const id = identity(site);
+    if (id !== undefined) passes.set(id, (passes.get(id) ?? 0) + 1);
+  }
   const fixed: TestSite[] = [], absent: TestSite[] = [];
   for (const site of base.failures) {
-    const identity = comparisonKey(site), count = remaining.get(identity) ?? 0;
-    if (!count) continue;
-    remaining.set(identity, count - 1);
-    const passed = passes.get(identity) ?? 0;
-    if (passed || (site.kind === "error" && head.completed.includes(site.file))) { fixed.push(site); passes.set(identity, passed - 1); }
+    const id = identity(site);
+    if (id === undefined) continue;
+    const count = matched.get(site) ?? 0;
+    if (count) { matched.set(site, count - 1); continue; }
+    const passed = passes.get(id) ?? 0;
+    const sameSelection = site.kind !== "error" || (head.selections?.[site.file] ?? "full") === (site.selection ?? "full");
+    if (site.kind === "error" && head.completed.includes(site.file) && !sameSelection) continue;
+    if (passed || (site.kind === "error" && head.completed.includes(site.file))) {
+      fixed.push(site);
+      passes.set(id, passed - 1);
+    }
     else absent.push(site);
   }
   return { introduced, preexisting, fixed, absent };
@@ -226,53 +512,116 @@ export function compareTests(base: TestRun, head: TestRun) {
 /** Bun's JUnit format retains describe ancestry and handles multiline/escaped names.
  * Validate totals; a truncated report must never certify a baseline.
  */
-export function parseReport(xml: string, output: string, file: string, root: string, filtered = false): Omit<TestRun, "elapsedMs" | "completed"> {
-  const attributes = (tag: string) => Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map(m => [m[1]!, decodeXML(m[2]!)]));
-  const opening = xml.match(/<testsuites\b[^>]*>/)?.[0];
-  if (!opening || !xml.trimEnd().endsWith("</testsuites>")) throw new Error("missing or incomplete JUnit report");
-  const totals = attributes(opening);
-  const failures: TestSite[] = [], passed: TestSite[] = [];
-  let tests = 0, namedFailures = 0;
+export function parseReport(xml: string, output: string, file: string, root: string, filtered: boolean | string = false): Omit<TestRun, "elapsedMs" | "completed"> & { cleanupFailure?: string } {
+  const selection = typeof filtered === "string" ? filtered : filtered ? "filtered" : "full";
+  const failures: TestSite[] = [], passed: TestSite[] = [], skippedSites: TestSite[] = [];
+  const sourcePath = path.resolve(root, file);
+  const source = existsSync(sourcePath) ? readFileSync(sourcePath, "utf8") : undefined;
+  const sourceLines = source?.split(/\r?\n/) ?? [];
+  let cleanupFailure: string | undefined;
+  let tests = 0, namedFailures = 0, skipped = 0;
+  let totals: Record<string, string> | undefined;
   const testcaseOccurrences = new Map<string, number>();
-  for (const match of xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
-    const attrs = attributes(match[1]!);
+  let testcase: { attributes: Record<string, string>; outcome?: string; diagnostic?: Record<string, string>; body: string } | undefined;
+  const ancestors: string[] = [];
+  const suiteNames: string[] = [];
+  const parser = new SaxesParser();
+  parser.on("doctype", () => { throw new Error("unexpected JUnit doctype"); });
+  parser.on("opentag", ({ name, attributes }) => {
+    const parent = ancestors.at(-1);
+    if (name === "testsuites" && parent === undefined) totals = attributes;
+    else if (name === "testsuite" && (parent === "testsuites" || parent === "testsuite")) { /* Bun nests describe suites. */ }
+    else if (name === "testcase" && (parent === "testsuite" || parent === "testsuites")) testcase = { attributes, body: "" };
+    else if (testcase && parent === "testcase" && ["failure", "error", "skipped"].includes(name) && !testcase.outcome) {
+      testcase.outcome = name;
+      if (name !== "skipped") testcase.diagnostic = attributes;
+    } else throw new Error(`unexpected JUnit element: ${name}`);
+    ancestors.push(name);
+    suiteNames.push(name === "testsuite" ? String(attributes.name ?? "") : "");
+  });
+  const text = (value: string) => {
+    if (testcase && (ancestors.at(-1) === "failure" || ancestors.at(-1) === "error")) testcase.body += value;
+    else if (value.trim()) throw new Error("unexpected JUnit text");
+  };
+  parser.on("text", text);
+  parser.on("cdata", text);
+  parser.on("closetag", ({ name }) => {
+    ancestors.pop(); suiteNames.pop();
+    if (name !== "testcase" || !testcase) return;
+    const { attributes: attrs, outcome, diagnostic, body } = testcase;
+    testcase = undefined;
     if (attrs.name === undefined || attrs.file !== file) throw new Error("JUnit testcase has an invalid identity");
     tests++;
-    const identity = JSON.stringify([attrs.classname ?? "", attrs.name]);
+    const suitePath = ancestors.flatMap((name, index) => name === "testsuite"
+      ? [suiteNames[index] ?? ""] : []).filter(Boolean);
+    const identity = JSON.stringify([suitePath, attrs.name]);
     const occurrence = testcaseOccurrences.get(identity) ?? 0;
     testcaseOccurrences.set(identity, occurrence + 1);
-    const site: TestSite = { file, suite: attrs.classname ?? "", name: attrs.name, kind: "test", occurrence };
-    if (/<(?:failure|error)\b/.test(match[2] ?? "")) {
-      // Bun gives failing lifecycle hooks a line-less "(unnamed)" testcase.
-      // It cannot be selected by a test-name filter. Keep the real diagnostic
-      // blocking, including the survivor names from the ownership afterAll.
+    const line = attrs.line && /^\d+$/.test(attrs.line) ? Number(attrs.line) : 0;
+    const registration = line > 0 && sourceLines[line - 1] !== undefined ? digest(sourceLines[line - 1]!.trim()) : undefined;
+    const site: TestSite = { file, suite: attrs.classname ?? "", suitePath, name: attrs.name, kind: "test", occurrence,
+      registration, sourceLine: line || undefined, ...(filtered ? { selection } : {}) };
+    if (diagnostic) {
+      const message = diagnostic.message ?? body;
+      if (!message.trim()) throw new Error("unidentified JUnit failure");
+      cleanupFailure ??= ownedTestCleanupRefusal(`${message}\n${body}`);
+      const type = diagnostic.type ?? outcome!;
+      const signature = [type, message, body].map(value => normalizePaths(value, root));
       if (attrs.name === "(unnamed)" && attrs.line === undefined) {
-        const tag = match[2]!.match(/<(?:failure|error)\b[^>]*>/)?.[0];
-        const message = tag ? attributes(tag).message : undefined;
-        if (!message) throw new Error("unidentified JUnit hook failure");
-        failures.push({ file, suite: site.suite, name: `<hook error> ${message.split(root).join("<checkout>")}`, kind: "error" });
-      } else failures.push(site);
+        failures.push({ file, suite: site.suite, name: `<hook error> ${diagnostic.type ? `${type}: ` : ""}${signature[1]}`, kind: "error",
+          selection, provenance: signature.join("\n") });
+      } else failures.push({ ...site, provenance: JSON.stringify(signature) });
       namedFailures++;
-    }
-    else if (!/<skipped\b/.test(match[2] ?? "")) passed.push(site);
+    } else if (outcome === "skipped") { skipped++; skippedSites.push(site); }
+    else passed.push(site);
+  });
+  parser.write(xml).close();
+  // Complete reports establish multiplicity. Keep the ambiguous registration
+  // marker for incomplete reports and named-case flake confirmations.
+  const duplicates = [...failures, ...passed, ...skippedSites].filter(site =>
+    site.kind === "test" && (testcaseOccurrences.get(JSON.stringify([site.suitePath ?? [], site.name])) ?? 0) > 1);
+  const lines = new Set(duplicates.flatMap(site => site.sourceLine ? [site.sourceLine] : []));
+  const evidence = source === undefined || !lines.size ? undefined : registrationFingerprints(root, sourcePath, source, lines);
+  for (const site of duplicates) {
+    site.ambiguous = true;
+    const parsed = site.sourceLine && evidence?.get(site.sourceLine);
+    if (parsed) site.registrationFingerprint = parsed;
   }
-  if (tests !== Number(totals.tests) || namedFailures !== Number(totals.failures) || (!tests && !filtered)) throw new Error("JUnit totals incomplete or no tests executed");
+  if (!totals || !/^\d+$/.test(totals.tests ?? "") || !/^\d+$/.test(totals.failures ?? "")
+    || tests !== Number(totals.tests) || namedFailures !== Number(totals.failures)
+    || (totals.skipped !== undefined && skipped !== Number(totals.skipped))
+    || (!tests && !filtered)) throw new Error("JUnit totals incomplete or no tests executed");
   // Bun omits out-of-test exceptions from JUnit. Keep these visible as named
   // file-level diagnostics instead of losing them beside an existing assertion.
   let errors = 0;
-  for (const match of output.matchAll(/# Unhandled error between tests\s*\n-+\n([\s\S]*?)\n-+/g)) {
-    const message = match[1]!.match(/^(?:[\w.]*Error|error): (.*)$/m)?.[0];
-    if (!message) throw new Error("unidentified error between tests");
+  const headers = [...output.matchAll(/^# Unhandled error between tests[ \t]*$/gm)];
+  for (const [index, header] of headers.entries()) {
+    const start = header.index! + header[0].length;
+    const end = headers[index + 1]?.index ?? output.length;
+    const block = output.slice(start, end);
+    const separators = [...block.matchAll(/^[-]{5,}[ \t]*$/gm)];
+    // Exception text may itself contain Bun's divider line. The actual closing
+    // boundary is the final divider in this diagnostic block; a missing one
+    // leaves the report ambiguous and cannot certify a base match.
+    if (separators.length < 2) throw new Error("ambiguous between-tests diagnostic boundary");
+    const body = block.slice(separators[0]!.index! + separators[0]![0].length, separators.at(-1)!.index).replace(/^\r?\n|\r?\n$/g, "");
+    // Bun prints a source excerpt before the exception. The exception starts
+    // at its type and message and includes everything through its last frame.
+    const diagnostic = /^(?:[\w.]*Error|error):[^\n]*/m.exec(body);
+    if (!diagnostic) throw new Error("unidentified error between tests");
+    cleanupFailure ??= ownedTestCleanupRefusal(body.slice(diagnostic.index));
     errors++;
-    failures.push({ file, suite: "", name: `<between-tests error> ${message.split(root).join("<checkout>")}`, kind: "error" });
+    failures.push({ file, suite: "", name: `<between-tests error> ${normalizePaths(diagnostic[0], root)}`, kind: "error",
+      selection, provenance: normalizePaths(body.slice(diagnostic.index), root) });
   }
-  const reportedErrors = Number(output.match(/^\s*(\d+) errors?\s*$/m)?.[1] ?? 0);
+  const reportedErrors = Number([...output.matchAll(/^[ \t]*(\d+) errors?[ \t]*$/gm)].at(-1)?.[1] ?? 0);
   if (errors !== reportedErrors) throw new Error("incomplete between-tests error diagnostics");
-  return { failures, passed };
+  return { failures, passed, skipped: skippedSites, cleanupFailure };
 }
 
-function command(command: string[], cwd: string, env: NodeJS.ProcessEnv, timeout = FILE_BUDGET_MS): string {
+function command(command: string[], cwd: string, env: NodeJS.ProcessEnv, timeout = FILE_BUDGET_MS, deadlineMessage?: string): string {
   const result = spawnSync(command[0]!, command.slice(1), { cwd, env, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024 });
+  if (deadlineMessage && result.error && "code" in result.error && result.error.code === "ETIMEDOUT") throw new BudgetExhausted(deadlineMessage);
   if (result.error || result.status !== 0) throw new Error(`${command[0]} ${command[1]} failed (${result.status ?? result.signal}): ${result.error?.message ?? result.stderr.trim()}`);
   return result.stdout;
 }
@@ -280,7 +629,7 @@ function command(command: string[], cwd: string, env: NodeJS.ProcessEnv, timeout
 /** The preload and service can report the same surviving tree. Keep one
  * ownership failure for that exact identity set; other hook errors still block.
  */
-export function appendOwnershipFailure(failures: TestSite[], file: string, diagnostic: string): void {
+export function appendOwnershipFailure(failures: TestSite[], file: string, diagnostic: string, selection = "full"): void {
   const runnerPrefix = "owned runner: surviving owned processes: ";
   const hookPrefix = "<hook error> owned test scope children survived teardown: ";
   const identities = (value: string) => value.split(", ").sort().join(", ");
@@ -288,7 +637,7 @@ export function appendOwnershipFailure(failures: TestSite[], file: string, diagn
   const duplicate = failures.findIndex(site => site.file === file && site.kind === "error"
     && site.name.startsWith(hookPrefix) && identities(site.name.slice(hookPrefix.length)) === members);
   if (duplicate >= 0) failures.splice(duplicate, 1);
-  failures.push({ file, suite: "", name: `<ownership error> ${diagnostic}`, kind: "error" });
+  failures.push({ file, suite: "", name: `<ownership error> ${diagnostic}`, kind: "error", selection });
 }
 
 /** Bun arguments that run only the named cases of one file. */
@@ -318,27 +667,49 @@ export function testNameFilter(sites: readonly TestSite[]): string[] {
 }
 
 interface TestBudgets { fileMs: number; runMs: number }
-const DEFAULT_TEST_BUDGETS: TestBudgets = { fileMs: FILE_BUDGET_MS, runMs: RUN_BUDGET_MS };
+interface FileRunOptions {
+  now: () => number;
+  budgets: TestBudgets;
+  comparisonDeadline: number;
+  log: (line: string) => void;
+  confirmationDeadline?: number;
+  retryDeadline?: number;
+  allowIncomplete?: boolean;
+  workers?: number;
+  reserveFileBudget?: boolean;
+  onFile?: (run: TestRun, observation: { headCheckpoint: boolean; receipt: boolean; fullFileBudget: boolean }) => void;
+  rootForFile?: (file: string) => string | Promise<string>;
+  afterFile?: (file: string, root: string) => void;
+}
+export function confirmedFileCleanup(input: { platform: string; exitCode: number; survivors?: string; taskPeak?: string | null;
+  output: string; cloudCleanup: boolean; receipt?: string; token: string }): boolean {
+  if (input.platform !== "linux" || input.exitCode !== 0 || input.survivors) return false;
+  if (input.cloudCleanup) return input.receipt === input.token;
+  return !!input.taskPeak && !input.output.includes("portable cleanup")
+    && !input.output.includes("no reachable systemd user manager");
+}
 const fileRunnerPath = (env: NodeJS.ProcessEnv) => `${path.dirname(process.execPath)}${path.delimiter}${env.PATH ?? ""}`;
 const sharesPortableRunner = () => process.platform === "linux" && Number(process.env.LLV_PORTABLE_TEST_RUNNER_PID) > 0;
-async function runFiles(root: string, files: readonly string[], sandbox: string, inherited: NodeJS.ProcessEnv, label: string, options: { sites?: readonly TestSite[]; deadline?: number; onFailure?: () => void; onFile?: (run: TestRun, cleanupConfirmed: boolean) => void; now?: () => number; budgets?: TestBudgets; log?: (line: string) => void; workers?: number; reserveFileBudget?: boolean } = {}): Promise<TestRun> {
+async function runFiles(root: string, files: readonly string[], sandbox: string, inherited: NodeJS.ProcessEnv, label: string, options: FileRunOptions): Promise<TestRun> {
   const started = performance.now(), failures: TestSite[] = [], passed: TestSite[] = [], completed: string[] = [];
-  const now = options.now ?? (() => performance.now());
-  const budgetStart = now(), budgets = options.budgets ?? DEFAULT_TEST_BUDGETS;
+  const { now, budgets } = options;
+  const deadline = Math.min(now() + budgets.runMs, options.comparisonDeadline, options.confirmationDeadline ?? Infinity, options.retryDeadline ?? Infinity);
+  const budgetLabel = deadline === options.comparisonDeadline ? "comparison" : options.confirmationDeadline === undefined ? "phase" : "flaky rerun";
   const results: TestRun[] = new Array(files.length);
   const runFile = async (index: number) => {
     const file = files[index]!;
+    if (options.retryDeadline !== undefined && deadline - now() < budgets.fileMs + SUPERVISOR_MARGIN_MS) {
+      throw new BudgetExhausted(`${label}: remaining ${budgetLabel} budget cannot fit the longer retry for ${singleTestLine(file)} and its cleanup`);
+    }
+    const workingRoot = await options.rootForFile?.(file) ?? root;
     const fileStarted = performance.now();
-    const failures: TestSite[] = [], passed: TestSite[] = [], completed: string[] = [];
-    const remaining = Math.floor(Math.min(budgets.runMs - (now() - budgetStart), (options.deadline ?? Infinity) - now()));
-    if (remaining <= 0) throw new BudgetExhausted(`${label}: test run exceeded its ${options.deadline ? "flaky rerun" : "15 minute"} budget; ${results.filter(run => run?.completed.length).length} of ${files.length} files completed`);
-    if (options.reserveFileBudget && remaining < budgets.fileMs + FILE_CLEANUP_MARGIN_MS) {
+    const failures: TestSite[] = [], passed: TestSite[] = [], skipped: TestSite[] = [], completed: string[] = [];
+    const remaining = Math.floor(deadline - now());
+    if (remaining <= 0) throw new BudgetExhausted(`${label}: test run exceeded its ${budgetLabel} budget; ${results.filter(run => run?.completed.length).length} of ${files.length} files completed`);
+    if ((options.reserveFileBudget || options.retryDeadline !== undefined) && remaining < budgets.fileMs + SUPERVISOR_MARGIN_MS) {
       throw new BudgetExhausted(`${label}: remaining run budget cannot fit a full file and its cleanup; ${results.filter(run => run?.completed.length).length} of ${files.length} pending files completed`);
     }
-    const sites = options.sites?.filter(site => site.file === file);
-    const filtered = !!sites && !sites.some(site => site.kind === "error");
-    const filter = filtered ? testNameFilter(sites) : [];
-    const privateRoot = mkdtempSync(path.join(sandbox, "test-"));
+    const privateRoot = recordGateSandbox(mkdtempSync(path.join(sandbox, "test-")));
     const env = isolatedEnvironment(privateRoot, inherited);
     // HOME is private before this Bun process starts. The preload verifies it
     // against os.homedir(); binding it avoids a second owned service with an
@@ -350,73 +721,154 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
     mkdirSync(env.LLV_GATE_LOCK_DIR, { recursive: true });
     env.PATH = fileRunnerPath(env);
     env.NO_COLOR = "1"; env.FORCE_COLOR = "0";
-    const report = path.join(privateRoot, "junit.xml"), log = path.join(privateRoot, "output.log");
-    const fd = openSync(log, "w");
+    const report = path.join(privateRoot, "junit.xml");
+    const stdoutLog = path.join(privateRoot, "stdout.log"), stderrLog = path.join(privateRoot, "stderr.log");
+    const runnerLog = path.join(privateRoot, "runner.log");
+    const cleanupReceipt = path.join(privateRoot, "owned-cleanup.complete"), cleanupToken = randomUUID();
+    env.LLV_OWNED_RUN_COMPLETION_RECEIPT = cleanupReceipt;
+    env.LLV_OWNED_RUN_COMPLETION_TOKEN = cleanupToken;
+    const runnerFd = openSync(runnerLog, "w");
     let result: Bun.Subprocess;
     let exitCode: number;
     let cleanupConfirmed = false;
+    let cleanupReceiptConfirmed = false;
     let taskPeak: string | null = null;
     let survivors: string | undefined;
+    let incomplete: string | undefined;
+    let cleanupFailure: string | undefined;
+    const fileMs = Math.min(budgets.fileMs, remaining);
     try {
-      result = Bun.spawn({ cmd: [process.execPath, path.join(import.meta.dir, "owned-runner.ts"), "--budget", String(Math.min(budgets.fileMs, remaining) + FILE_CLEANUP_MARGIN_MS), process.execPath, path.join(import.meta.dir, "owned-runner.ts"), ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath, "test", `./${file}`, "--timeout=60000", "--reporter=junit", `--reporter-outfile=${report}`, ...filter],
-        // Keep the independent five-second cleanup allowance, measured as
-        // execution time by the outer guard. A fixed wall timeout here would
-        // kill a healthy supervisor during a nested CPU queue wait.
-        cwd: root, env: { ...env, LLV_OWNED_RUN_TIMEOUT_MS: String(Math.min(budgets.fileMs, remaining)) }, stdio: ["ignore", fd, fd],
+      // The outer clock starts before systemd starts the inner service. Give
+      // that service time to enforce its own deadline and drain its cgroup.
+      // Both clocks still exclude independently observed CPU queue waits.
+      result = Bun.spawn({ cmd: [process.execPath, path.join(import.meta.dir, "owned-runner.ts"), "--budget", String(fileMs + SUPERVISOR_MARGIN_MS), process.execPath, path.join(import.meta.dir, "owned-runner.ts"), "--capture-command", stdoutLog, stderrLog, ...(process.platform === "linux" ? [] : ["--portable"]), process.execPath, "test", `./${file}`, "--timeout=60000", "--reporter=junit", `--reporter-outfile=${report}`],
+        cwd: workingRoot, env: { ...env, LLV_OWNED_RUN_TIMEOUT_MS: String(fileMs) }, stdio: ["ignore", runnerFd, runnerFd],
       });
       exitCode = await result.exited;
-    } finally { closeSync(fd); }
+    } finally { closeSync(runnerFd); }
     // The owned runner ends the service cgroup. A group number after the root
     // exits is neither a bound handle nor proof against PID reuse.
+    let output = "", stdout = "", runner = "";
     try {
-      const output = readFileSync(log, "utf8");
-      survivors = output.split("\n").find(line => line.startsWith("owned runner: surviving owned processes:"));
-      const task = gateTaskDiagnostics(output);
-      taskPeak = task.peak;
-      if (exitCode !== 0 && task.failure) throw new Error(task.failure);
-      if (result.signalCode || ![0, 1].includes(exitCode)) throw new Error(`runner did not finish (${result.signalCode ?? exitCode})`);
-      const parsed = parseReport(readFileSync(report, "utf8"), output, file, root, filtered);
-      // A complete report still needs the service's ownership verdict.
-      // Retain it so cleanup fixed on head can recover a broken baseline.
-      if (survivors && exitCode !== 0) {
-        appendOwnershipFailure(parsed.failures, file, survivors);
-      }
-      if ((exitCode === 0) !== (parsed.failures.length === 0)) {
-        throw new Error(`runner exit disagrees with its report${survivors ? `; ${survivors}` : ""}`);
-      }
-      // Portable cleanup is best effort and can miss detached descendants.
-      // Its result remains observable but cannot certify later file reuse.
-      cleanupConfirmed = process.platform === "linux" && exitCode === 0 && !!task.peak && !survivors
-        && !output.includes("portable cleanup") && !output.includes("no reachable systemd user manager");
-      failures.push(...parsed.failures); passed.push(...parsed.passed); completed.push(file);
-      if (parsed.failures.length) options.onFailure?.();
-    } catch (error) {
-      const cause = error instanceof Error ? error.message : String(error);
-      const message = survivors && !cause.includes(survivors) ? `${cause}; ${survivors}` : cause;
-      if (filtered) {
-        const detail = `${label}: ${file}: ${message}; elapsed ${(performance.now() - started).toFixed(0)}ms`;
-        if (message === "runner did not finish (124)") {
-          const budget = options.deadline === undefined ? "test run" : "flaky rerun";
-          throw new BudgetExhausted(`${detail}; ${budget} budget exhausted`);
+      runner = readFileSync(runnerLog, "utf8");
+      output = existsSync(stderrLog) ? readFileSync(stderrLog, "utf8") : "";
+      stdout = existsSync(stdoutLog) ? normalizePaths(readFileSync(stdoutLog, "utf8"), workingRoot) : "";
+      const lines = runner.split("\n");
+      const survivorPrefix = "owned runner: surviving owned processes: ";
+      const members = new Set<string>();
+      for (const recordFile of [`${stderrLog}.survivors`, `${stderrLog}.entry-survivors`]) {
+        if (!existsSync(recordFile)) continue;
+        const record = JSON.parse(readFileSync(recordFile, "utf8"));
+        if (record.token !== cleanupToken || typeof record.diagnostic !== "string"
+          || !record.diagnostic.startsWith(survivorPrefix)) {
+          throw new Error("invalid owned runner survivor record");
         }
-        throw new Error(detail);
+        for (const member of record.diagnostic.slice(survivorPrefix.length).split(", ")) members.add(member);
       }
-      // A caller's TMPDIR may sit inside its checkout. Normalize the report
-      // sandbox before replacing that checkout prefix on only the head side.
-      failures.push({ file, suite: "", name: `${RUNNER_ERROR}${message.replace(privateTestRoot, "<sandbox>").split(root).join("<checkout>")}`, kind: "error" });
-    } finally { rmSync(privateRoot, { recursive: true, force: true }); }
+      survivors = members.size ? survivorPrefix + [...members].sort().join(", ")
+        : lines.find(line => line.startsWith("owned runner: surviving owned processes"));
+      const task = gateTaskDiagnostics(runner);
+      taskPeak = task.peak;
+      cleanupFailure = survivors ?? ownedTestCleanupRefusal(runner);
+      if (cleanupFailure) throw new Error(cleanupFailure);
+      if (exitCode !== 0 && task.failure) throw new Error(task.failure);
+      const xml = existsSync(report) ? readFileSync(report, "utf8") : undefined;
+      const status = result.signalCode ?? exitCode;
+      const receipt = existsSync(cleanupReceipt) ? readFileSync(cleanupReceipt, "utf8") : undefined;
+      cleanupReceiptConfirmed = receipt === cleanupToken;
+      let parsed: ReturnType<typeof parseReport> | undefined;
+      let reportProblem = xml === undefined ? "missing JUnit report" : "";
+      if (xml !== undefined) {
+        try { parsed = parseReport(xml, output, file, workingRoot); }
+        catch (error) { reportProblem = error instanceof Error ? error.message : String(error); }
+      }
+      cleanupFailure = parsed ? parsed.cleanupFailure : ownedTestCleanupRefusal(output);
+      if (cleanupFailure) throw new Error(cleanupFailure);
+      const ambiguous = parsed?.failures.find(site => site.ambiguous);
+      if (ambiguous) options.log(singleTestLine(`touched-tests: ${label}: ${file}: duplicate JUnit testcase identity: ${ambiguous.name}; comparing registrations`));
+      if (parsed && !result.signalCode && [0, 1].includes(exitCode) && (exitCode === 0) === (parsed.failures.length === 0)) {
+        if (options.retryDeadline !== undefined && receipt !== cleanupToken) {
+          cleanupFailure = "owned runner: missing cleanup receipt for whole-file retry";
+          throw new Error(cleanupFailure);
+        }
+        cleanupConfirmed = confirmedFileCleanup({ platform: process.platform, exitCode, survivors, taskPeak: task.peak, output: runner,
+          cloudCleanup: env.LLV_GATE_CHECKPOINT_CLEANUP === "cloud-owned-runner",
+          receipt, token: cleanupToken });
+        failures.push(...parsed.failures); passed.push(...parsed.passed); skipped.push(...(parsed.skipped ?? [])); completed.push(file);
+      } else {
+        const observed = parsed?.failures ?? mergeObservedSites(observedOutputFailures(output, file, "full"),
+          xml === undefined ? [] : observedJUnitFailures(xml, file, workingRoot, "full"));
+        failures.push(...observed);
+        const ownedDeadline = status === 124 && lines.some(line => [
+          "owned runner: deadline expired", "owned runner: execution guard expired",
+        ].includes(line));
+        if (ownedDeadline && (!options.allowIncomplete || fileMs < budgets.fileMs)) {
+          const refusal = survivors ?? lines.find(line => decisiveRefusal(line.trim()));
+          if (refusal) throw new Error(`runner did not finish (124); ${refusal.trim()}`);
+          if (options.allowIncomplete) failures.length = 0;
+          else {
+            const assertion = output.split("\n").find(line => decisiveRefusal(line.trim()));
+            if (assertion) failures.push({ file, suite: "", kind: "error",
+              name: `${RUNNER_ERROR}runner did not finish (124); ${assertion.trim()}` });
+          }
+          results[index] = { failures, passed, skipped, completed, elapsedMs: 0 };
+          throw new BudgetExhausted(`${label}: ${singleTestLine(file)}: runner did not finish (124); ${budgetLabel} budget exhausted (runner deadline expired)`);
+        }
+        const reason = reportProblem || "runner exit disagrees with its report";
+        const concrete = !survivors && bunTerminalDiagnostic(output, status);
+        // Independent terminal diagnostics and malformed reports still go
+        // through the strict comparison. A missing report with no terminal
+        // cause can be retried, even if the child exited with zero.
+        const noTerminalDetail = output.split("\n").every(line =>
+          !line.trim() || /^bun test v/.test(line) || line.trim() === `${file}:` || line.trim() === `./${file}:`);
+        const partialStatus = /^\s*(?:\(pass\)|\(fail\)|\(skip\)|✓|✔|✗|×) .+/m.test(output);
+        const missingSummary = xml === undefined && !concrete && [0, 1].includes(exitCode)
+          && !result.signalCode && (noTerminalDetail || observed.length > 0 || partialStatus);
+        if (options.allowIncomplete && (status === 124 || missingSummary)) {
+          // Native systemd-run waits through the stop job. After a deadline
+          // the admitted unit may have disappeared before it can write a
+          // receipt. The outer execution guard has no such cleanup proof.
+          const stoppedNativeUnit = ownedDeadline && lines.includes("owned runner: deadline expired")
+            && !lines.includes("owned runner: execution guard expired") && !!task.peak;
+          if (receipt !== cleanupToken && !stoppedNativeUnit) {
+            cleanupFailure = "owned runner: missing cleanup receipt for incomplete file";
+            throw new Error(cleanupFailure);
+          }
+          incomplete = `runner did not finish (${status}): ${reason}`;
+        } else {
+          const evidence = normalizePaths(output, workingRoot);
+          const ownerEvidence = normalizePaths(runner, workingRoot);
+          failures.push({ file, suite: "", kind: "error",
+            name: `${RUNNER_ERROR}runner did not finish (${status}): ${reason}${concrete ? "" : " (cause unavailable)"}${ownerEvidence ? `\n${ownerEvidence}` : ""}${evidence ? `\n${evidence}` : ""}${stdout ? `\nstdout:\n${stdout}` : ""}`,
+            identity: concrete && observed.every(site => !site.ambiguous)
+              ? JSON.stringify([runnerAbortIdentity(evidence, status, ownerEvidence), reason, stdout, !parsed && xml !== undefined ? digest(xml) : null]) : undefined });
+        }
+      }
+    } catch (error) {
+      if (error instanceof BudgetExhausted) throw error;
+      const cause = error instanceof Error ? error.message : String(error);
+      if (cleanupFailure) {
+        options.log(singleTestLine(`touched-tests: ${label}: ${file}: ${cleanupFailure}`));
+        throw new Error(`${label}: ${singleTestLine(file)}: owned cleanup refused\nNEW ${singleTestLine(file)}: <ownership error> ${singleTestLine(cleanupFailure)}`);
+      }
+      failures.push({ file, suite: "", kind: "error", name: `${RUNNER_ERROR}runner did not finish (${result.signalCode ?? exitCode}): ${normalizePaths(cause, workingRoot)}`
+        + `\n${normalizePaths(runner + output, workingRoot)}${stdout ? `\nstdout:\n${stdout}` : ""}` });
+    } finally { releaseGateSandbox(privateRoot); }
+    options.afterFile?.(file, workingRoot);
     const elapsedMs = performance.now() - fileStarted;
     const hint = label === "head" && elapsedMs > budgets.fileMs / 2
       ? `; over half the ${budgets.fileMs / 1000} s file budget; split it` : "";
-    results[index] = { failures, passed, completed, elapsedMs: 0 };
-    options.onFile?.(results[index]!, cleanupConfirmed);
-    options.log?.(`touched-tests: ${label} file ${file}: ${elapsedMs.toFixed(0)}ms wall; ${failures.length} failures; ${completed.length ? "complete" : "incomplete"}${hint}${taskPeak ? `; ${taskPeak}` : ""}`);
+    results[index] = { failures, passed, skipped, completed, elapsedMs: 0, ...(incomplete ? { incomplete: { [file]: incomplete } } : {}) };
+    options.onFile?.(results[index]!, {
+      headCheckpoint: cleanupConfirmed, receipt: cleanupReceiptConfirmed, fullFileBudget: fileMs === budgets.fileMs,
+    });
+    options.log(singleTestLine(`touched-tests: ${label} file ${file}: ${elapsedMs.toFixed(0)}ms wall; ${failures.length} failures; ${completed.length ? "complete" : "incomplete"}${incomplete ? `; ${incomplete}` : ""}${hint}${taskPeak ? `; ${taskPeak}` : ""}`));
   };
   const parallelism = comparisonFileWorkers(files, options.workers ?? 3, sharesPortableRunner());
   const ordinary: number[] = [], nested: number[] = [];
   files.forEach((file, index) => (nestedComparisonFile(file) ? nested : ordinary).push(index));
   let nextOrdinary = 0, nextNested = 0, nestedRunning = 0;
-  if (files.length) options.log?.(`touched-tests: ${label} selected ${files.length} files with ${parallelism} file workers`);
+  if (files.length) options.log(`touched-tests: ${label} selected ${files.length} files with ${parallelism} file workers`);
   const workers = await Promise.allSettled(Array.from({ length: parallelism }, async () => {
     for (;;) {
       const ordinaryIndex = ordinary[nextOrdinary];
@@ -429,13 +881,32 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
       finally { if (useNested) nestedRunning--; }
     }
   }));
-  // All owned runners have settled. Completed file diagnostics and filtered
-  // worker rejections must both veto a capacity retry after budget expiry.
+  // All owned runners have settled. Preserve completed evidence when the
+  // shared deadline stopped a sibling so confirmation can judge it against
+  // the paired side before choosing a verdict.
   const diagnostics = results.flatMap(run => run?.failures.filter(site => site.kind === "error"
     && site.name !== `${RUNNER_ERROR}runner did not finish (124)`) ?? []);
-  assertWorkersSucceeded(workers, diagnostics.map(site => `${label}: ${site.file}: ${diagnosticName(site)}`));
+  const rejected = workers.filter((worker): worker is PromiseRejectedResult => worker.status === "rejected");
+  if (rejected.some(worker => worker.reason instanceof BudgetExhausted)) {
+    for (const [index, file] of files.entries()) {
+      const run = results[index];
+      if (run?.completed.length || run?.failures.some(site => site.kind === "error" && !run.incomplete?.[file])) continue;
+      options.log(`touched-tests: unjudged ${label} file ${singleTestLine(file)}; budget exhausted before a complete sample`);
+    }
+  }
+  if (rejected.length && rejected.every(worker => worker.reason instanceof BudgetExhausted)) {
+    const partial: TestRun = { failures: results.flatMap(run => run?.failures ?? []),
+      passed: results.flatMap(run => run?.passed ?? []), skipped: results.flatMap(run => run?.skipped ?? []), completed: results.flatMap(run => run?.completed ?? []),
+      incomplete: Object.assign({}, ...results.map(run => run?.incomplete)),
+      elapsedMs: performance.now() - started };
+    const deadline = rejected[0]!.reason as BudgetExhausted;
+    deadline.partial = partial;
+    throw deadline;
+  }
+  assertWorkersSucceeded(workers, diagnostics.map(site => `${label}: ${describeSite(site)}`));
+  const skipped = results.flatMap(run => run.skipped ?? []);
   for (const run of results) { failures.push(...run.failures); passed.push(...run.passed); completed.push(...run.completed); }
-  return { failures, passed, completed, elapsedMs: performance.now() - started };
+  return { failures, passed, skipped, completed, elapsedMs: performance.now() - started, incomplete: Object.assign({}, ...results.map(run => run.incomplete)) };
 }
 
 function dependencyGraph(root: string) {
@@ -470,12 +941,13 @@ function isBaselineRecord(value: unknown): value is BaselineRecord {
     site && typeof site.file === "string" && typeof site.suite === "string" && typeof site.name === "string" && site.kind === "test"
     && (site.occurrence === undefined || Number.isSafeInteger(site.occurrence) && site.occurrence >= 0));
   return typeof record.confirmed === "boolean" && typeof record.signature === "string" && !!run
-    && sites(run.failures) && sites(run.passed) && Array.isArray(run.completed) && run.completed.every(file => typeof file === "string")
+    && sites(run.failures) && run.failures.every(site => typeof site.provenance === "string" && site.provenance.length > 0)
+    && sites(run.passed) && sites(run.skipped) && Array.isArray(run.completed) && run.completed.every(file => typeof file === "string")
     && typeof run.elapsedMs === "number" && Number.isFinite(run.elapsedMs);
 }
 
 /** Only a complete, nonempty passing file with confirmed owned cleanup can
- * become a checkpoint. Diagnostics, timeouts and filtered retries stay fresh. */
+ * become a checkpoint. Diagnostics, timeouts and confirmation samples stay fresh. */
 function isGreenHeadFile(value: unknown): value is TestRun {
   if (!value || typeof value !== "object") return false;
   const run = value as TestRun;
@@ -492,7 +964,7 @@ function isGreenHeadFile(value: unknown): value is TestRun {
  * identity/privacy/network values that a direct comparator call still passes. */
 function headEnvironmentKey(env: NodeJS.ProcessEnv): string {
   const consumed = /^(?:GIT_(?:AUTHOR|COMMITTER)_(?:NAME|EMAIL)|LLV_PRIVACY_[A-Z0-9_]+|(?:HTTPS?|NO|ALL)_PROXY|(?:https?|no|all)_proxy|SSL_CERT_(?:FILE|DIR)|NODE_EXTRA_CA_CERTS)$/;
-  return fingerprint([environmentFingerprint(env), checkInputEnvironment(env), env.XDG_RUNTIME_DIR ?? null, Object.entries(env)
+  return fingerprint([environmentFingerprint(env), checkInputEnvironment(env), env.XDG_STATE_HOME ?? null, env.XDG_RUNTIME_DIR ?? null, Object.entries(env)
     .filter(([name, value]) => value !== undefined && consumed.test(name)).sort(([a], [b]) => a.localeCompare(b))]);
 }
 
@@ -536,6 +1008,10 @@ function headCheckpointEnvironment(root: string, sandbox: string, inherited: Nod
  * local bus, manager connection and cleanup tools. */
 function serviceCleanupIdentity(root: string, isolated: NodeJS.ProcessEnv): string | undefined {
   if (process.platform !== "linux") return;
+  if (isolated.LLV_GATE_CHECKPOINT_CLEANUP === "cloud-owned-runner") {
+    return fingerprint(["cloud-owned-runner", Bun.version, process.platform, process.arch,
+      fileFingerprint(process.execPath), isolated.LLV_GATE_EXECUTION ?? null]);
+  }
   const PATH = fileRunnerPath(isolated);
   const env: NodeJS.ProcessEnv = { ...isolated, PATH };
   const search = { PATH, cwd: root };
@@ -583,9 +1059,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
   const log = options.log ?? console.log;
   const budget = cpuWaitBudget(options.env ?? process.env);
   const inherited = budget.env;
-  const budgets = options.budgets ?? DEFAULT_TEST_BUDGETS;
   const now = () => performance.now() - budget.elapsed();
-  const runOptions = { now, budgets, log };
+  const comparisonDeadline = now() + COMPARISON_BUDGET_MS;
   const logTiming = () => {
     const wall = performance.now() - started, wait = budget.elapsed();
     log(`touched-tests: timing ${wall.toFixed(0)}ms wall; ${wait.toFixed(0)}ms CPU admission; ${Math.max(0, wall - wait).toFixed(0)}ms execution`);
@@ -601,6 +1076,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     const files = [...new Set(selected.map(file => path.relative(root, path.resolve(root, file))))].sort();
     if (!files.length) throw new Error("refusing an empty test list");
     for (const file of files) if (file.startsWith("../") || path.isAbsolute(file) || !/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes(".browser.test.") || !statSync(path.join(root, file)).isFile()) throw new Error(`missing or invalid test path: ${file}`);
+    const budgets = options.budgets ?? { fileMs: FILE_BUDGET_MS, runMs: comparisonPhaseBudgetMs(files.length) };
+    const runOptions = { now, budgets, comparisonDeadline, log };
     // A single file already gets whole-step reuse after passing; partial
     // checkpoints cannot help it, so avoid another input traversal there.
     const cleanupIdentity = files.length > 1 ? serviceCleanupIdentity(root, env) : undefined;
@@ -609,13 +1086,15 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }], checkpointEnvironment.env) : undefined;
     const initial = inputs?.snapshot();
     const headCache = initial ? headFileCache(root) : undefined;
-    const headKey = (file: string) => fingerprint([4, initial?.key, checkpointEnvironment?.key, cleanupIdentity, files, budgets, file]);
+    // A green file already ran to completion under its individual limit.
+    // The aggregate execution allowance only controls how far this attempt gets.
+    const headKey = (file: string) => fingerprint([5, initial?.key, checkpointEnvironment?.key, cleanupIdentity, files, budgets.fileMs, file]);
     const reused: TestRun[] = [], pending: string[] = [];
     for (const file of files) {
       const cached = headCache?.read(headKey(file));
       if (cached?.completed[0] === file) {
         reused.push(cached);
-        log(`touched-tests: reused complete green head file ${file}; identical source, selection, toolchain and environment`);
+        log(`touched-tests: reused complete green head file ${singleTestLine(file)}; identical source, selection, toolchain and environment`);
       } else pending.push(file);
     }
     let inputsChanged = false;
@@ -625,6 +1104,14 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     if (reused.length) verifyHeadReuse = () => {
       if (!sameHeadInputs()) throw new Error("head checkpoint inputs changed during this run; fresh checks required");
     };
+    const sourceInputs = initial?.components["working inputs"] ?? workingInputsFingerprint(root);
+    const sourceDependencies = initial?.components.dependencies ?? installedFingerprint(root);
+    const verifySourceInputs = () => {
+      if (git("rev-parse", "HEAD").trim() !== headCommit || workingInputsFingerprint(root) !== sourceInputs
+        || installedFingerprint(root) !== sourceDependencies) {
+        throw new Error("head inputs changed during sampling; comparison refused");
+      }
+    };
     const workers = comparisonFileWorkers(files, HEAD_FILE_WORKERS, sharesPortableRunner());
     // A hook deadline can kill the comparator before its finally runs. Seal
     // a green file after its runner and sandbox have been cleaned, with the
@@ -632,36 +1119,57 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     // A checkpointable head can yield between files. Starting one at the end
     // of the run with a clipped deadline can turn run exhaustion into a file
     // timeout and interrupt its nested runner during cleanup.
-    const reserveFileBudget = !!headCache && budgets.runMs > budgets.fileMs + FILE_CLEANUP_MARGIN_MS;
-    const freshHead = await runFiles(root, pending, sandbox, inherited, "head", { ...runOptions, workers, reserveFileBudget,
-      onFile: headCache ? (run, cleanupConfirmed) => {
-        if (!cleanupConfirmed || !isGreenHeadFile(run)) return;
-        if (sameHeadInputs()) headCache.write(headKey(run.completed[0]!), run);
-        else inputsChanged = true;
-      } : undefined });
-    const head: TestRun = { failures: freshHead.failures, passed: [...reused.flatMap(run => run.passed), ...freshHead.passed],
+    const reserveFileBudget = !!headCache && budgets.runMs > budgets.fileMs + SUPERVISOR_MARGIN_MS;
+    let freshHead: TestRun;
+    let headDeadline: BudgetExhausted | undefined;
+    try {
+      freshHead = await runFiles(root, pending, sandbox, inherited, "head", { ...runOptions, workers, reserveFileBudget, allowIncomplete: true,
+        onFile: headCache ? (run, cleanup) => {
+          if (!cleanup.headCheckpoint || !isGreenHeadFile(run)) return;
+          if (sameHeadInputs()) headCache.write(headKey(run.completed[0]!), run);
+          else inputsChanged = true;
+        } : undefined });
+    } catch (error) {
+      if (!(error instanceof BudgetExhausted) || !error.partial
+        || (!error.partial.failures.length && !Object.keys(error.partial.incomplete ?? {}).length)) throw error;
+      // Completed failures still need base evidence. Judge what we can within
+      // the comparison budget and keep the interrupted selection retryable.
+      freshHead = error.partial;
+      headDeadline = error;
+    }
+    let head: TestRun = { ...freshHead, passed: [...reused.flatMap(run => run.passed), ...freshHead.passed],
       completed: [...reused.flatMap(run => run.completed), ...freshHead.completed], elapsedMs: freshHead.elapsedMs };
     log(`touched-tests: head ${head.elapsedMs.toFixed(0)}ms`);
-    if (!head.failures.length) {
+    if (!head.failures.length && !Object.keys(head.incomplete ?? {}).length) {
       logTiming();
       log("touched-tests: green head; no baseline checkout or sample needed");
-      return { ...compareTests({ failures: [], passed: [], completed: [], elapsedMs: 0 }, head), flaky: [] as FlakySite[] };
+      return compareTests(emptyRun(), head);
     }
+    verifySourceInputs();
     const baseFiles = new Set(git("ls-tree", "-r", "--name-only", "-z", base, "--", ...files).split("\0"));
-    const failingFiles = files.filter(file => head.failures.some(site => site.file === file));
-    const oldFiles = failingFiles.filter(file => baseFiles.has(file));
+    const failingFiles = files.filter(file => head.incomplete?.[file] || head.failures.some(site => site.file === file));
+    // A cut-off console report can supply a refusal and cannot certify a
+    // match. Keep baseline capacity for siblings that produced usable evidence.
+    const oldFiles = failingFiles.filter(file => baseFiles.has(file) && (!headDeadline || head.incomplete?.[file] || head.completed.includes(file)
+      || head.failures.some(site => site.file === file && isRunnerAbort(site) && !!site.identity)));
     const graph = dependencyGraph(root);
     const remote = oldFiles.length ? git("config", "--get", "remote.origin.url").trim() : "";
     const baselineStarted = performance.now();
-    let checkout: string | undefined;
-    const prepareBaseline = (deadline = Infinity) => {
-      if (checkout) return checkout;
+    let baselineSample = 0;
+    let baselineDependenciesShared = false;
+    const prepareBaseline = (confirmationDeadline = Infinity, file = "sample") => {
       const setupStarted = performance.now();
-      const target = path.join(sandbox, "baseline");
+      // Every file observation gets its own checkout. A test can mutate
+      // tracked configuration or create untracked inputs, so sharing a base
+      // tree between samples would let an earlier sample certify a later one.
+      const target = path.join(sandbox, `baseline-sample-${++baselineSample}-${digest(file).slice(0, 8)}`, "baseline");
+      mkdirSync(path.dirname(target), { recursive: true });
+      const deadline = Math.min(comparisonDeadline, confirmationDeadline);
+      const exhausted = `baseline: ${confirmationDeadline < comparisonDeadline ? "flaky rerun" : "comparison"} budget exhausted during setup`;
       const execute = (args: string[], cwd = root) => {
-        const remaining = Math.floor(Math.min(budgets.fileMs, deadline - now()));
-        if (remaining <= 0) throw new BudgetExhausted("baseline: flaky rerun budget exhausted during setup");
-        return command(args, cwd, env, remaining);
+        const remaining = Math.floor(deadline - now());
+        if (remaining <= 0) throw new BudgetExhausted(exhausted);
+        return command(args, cwd, env, Math.min(budgets.fileMs, remaining), remaining < budgets.fileMs ? exhausted : undefined);
       };
       // A detached clone retains Git metadata without changing the pushing
       // repository's worktrees/refs. Both initial and retry samples use it.
@@ -670,18 +1178,14 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       execute(["git", "config", "remote.origin.url", remote], target);
       const baseGraph = dependencyGraph(target);
       const sameGraph = graph.shareable && baseGraph.shareable && JSON.stringify(baseGraph.fingerprint) === JSON.stringify(graph.fingerprint);
-      const sharedDependencies = sameGraph && existsSync(path.join(root, "node_modules"));
+      const sharedDependencies = sameGraph && !!installed && existsSync(path.join(root, "node_modules"));
+      baselineDependenciesShared ||= sharedDependencies;
       if (sharedDependencies) symlinkSync(path.join(root, "node_modules"), path.join(target, "node_modules"), "dir");
       else if (existsSync(path.join(target, "bun.lock"))) execute([process.execPath, "install", "--frozen-lockfile", "--ignore-scripts"], target);
-      checkout = target;
       log(`touched-tests: baseline setup ${(performance.now() - setupStarted).toFixed(0)}ms (${sharedDependencies ? "shared dependencies" : "separate dependencies"})`);
       return target;
     };
-    // Runner diagnostics require the whole file; assertions need only their
-    // names. A missing base assertion remains absent during confirmation.
-    const empty: TestRun = { failures: [], passed: [], completed: [], elapsedMs: 0 };
-    // One bounded pool lets assertion samples progress while a full-file
-    // diagnostic sample runs. Select the filter independently for each file.
+    // Every sample runs the same whole file selection on both revisions.
     // Cache only complete assertion samples. Error/ownership evidence is never
     // reusable. Two independent, matching fresh observations certify failures;
     // a candidate alone cannot grant a baseline allowance. Confirmation below
@@ -692,70 +1196,146 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     try {
       if (oldFiles.length) {
         tools = gateToolFiles(toolRoot).map(file => [file, fileFingerprint(path.join(toolRoot, file))]);
-        installed = installedFingerprint(root);
+        installed = sourceDependencies;
       }
     } catch { log("touched-tests: baseline reuse disabled: tool inputs could not be fingerprinted"); }
+    const verifyBaselineDependencies = () => {
+      if (baselineDependenciesShared && (!installed || installedFingerprint(root) !== installed)) {
+        throw new Error("baseline dependency tree changed during a sample; comparison refused");
+      }
+    };
     const environment = environmentFingerprint(inherited);
-    const context = [3, base, remote, Bun.version, process.platform, process.arch, fileFingerprint(process.execPath), graph.fingerprint, installed, tools, environment, budgets];
-    const cacheKey = (file: string) => fingerprint([context, file,
-      head.failures.some(site => site.file === file && site.kind === "error") ? "whole file"
-        : testNameFilter(head.failures.filter(site => site.file === file).sort((a, b) => comparisonKey(a).localeCompare(comparisonKey(b))))]);
+    const context = [8, base, remote, Bun.version, process.platform, process.arch, fileFingerprint(process.execPath), graph.fingerprint, installed, tools, environment, budgets.fileMs];
+    const cacheKey = (file: string) => fingerprint([context, file]);
     const cached = new Map<string, TestRun>();
     // Local links can observe a changing directory outside the immutable base.
     if (graph.shareable && installed) for (const file of oldFiles) {
       const record = cache.read(cacheKey(file));
       if (record?.confirmed && record.run.completed.length === 1 && record.run.completed[0] === file
-        && [...record.run.failures, ...record.run.passed].every(site => site.file === file)) {
+        && [...record.run.failures, ...record.run.passed, ...(record.run.skipped ?? [])].every(site => site.file === file)) {
         cached.set(file, record.run);
-        log(`touched-tests: reused baseline for ${file} at ${base.slice(0, 12)}; matching base, filter, comparator and toolchain, skipped`);
+        log(`touched-tests: reused baseline for ${singleTestLine(file)} at ${base.slice(0, 12)}; matching base, whole file, comparator and toolchain, skipped`);
       }
     }
     const freshFiles = oldFiles.filter(file => !cached.has(file));
-    const fresh = freshFiles.length ? await runFiles(prepareBaseline(), freshFiles, sandbox, inherited, "baseline", { ...runOptions, sites: head.failures }) : empty;
-    let unchangedTools = false;
+    const recordBaseline = (run: TestRun, observation: { receipt: boolean; fullFileBudget: boolean }) => {
+      if (!observation.receipt || !observation.fullFileBudget || !graph.shareable || !installed || run.completed.length !== 1
+        || [...run.failures, ...run.passed, ...(run.skipped ?? [])].some(site => site.kind !== "test")) return;
+      try {
+        // Shared dependencies were checked immediately before this callback.
+        if ((!baselineDependenciesShared && installedFingerprint(root) !== installed)
+          || environmentFingerprint(inherited) !== environment
+          || fingerprint(gateToolFiles(toolRoot).map(file => [file, fileFingerprint(path.join(toolRoot, file))])) !== fingerprint(tools)) return;
+      } catch { return; }
+      const key = cacheKey(run.completed[0]!);
+      const inventory = (sites: readonly TestSite[]) => sites.map(duplicateRowKey).sort();
+      const signature = fingerprint([inventory(run.failures), inventory(run.passed), inventory(run.skipped ?? []), run.completed]);
+      const previous = cache.read(key);
+      cache.write(key, { run, signature, confirmed: previous?.signature === signature });
+    };
+    let fresh = emptyRun();
+    let baselineDeadline: BudgetExhausted | undefined;
     try {
-      unchangedTools = !!installed && installedFingerprint(root) === installed && environmentFingerprint(inherited) === environment
-        && fingerprint(gateToolFiles(toolRoot).map(file => [file, fileFingerprint(path.join(toolRoot, file))])) === fingerprint(tools);
-    } catch { /* A changed or unreadable input cannot certify a new record. */ }
-    if (graph.shareable && unchangedTools) for (const file of freshFiles) {
-      const run: TestRun = { failures: fresh.failures.filter(site => site.file === file), passed: fresh.passed.filter(site => site.file === file),
-        completed: fresh.completed.filter(done => done === file), elapsedMs: 0 };
-      if (run.completed.length !== 1 || [...run.failures, ...run.passed].some(site => site.kind !== "test")) continue;
-      const signature = fingerprint([run.failures.map(comparisonKey).sort(), run.passed.map(comparisonKey).sort(), run.completed]);
-      const previous = cache.read(cacheKey(file));
-      cache.write(cacheKey(file), { run, signature, confirmed: previous?.signature === signature });
+      if (freshFiles.length) fresh = await runFiles(root, freshFiles, sandbox, inherited, "baseline", {
+        ...runOptions, allowIncomplete: true, rootForFile: file => prepareBaseline(Infinity, file),
+        afterFile: verifyBaselineDependencies, onFile: recordBaseline,
+      });
+    } catch (error) {
+      if (!(error instanceof BudgetExhausted)) throw error;
+      baselineDeadline = error;
+      fresh = error.partial ?? emptyRun();
     }
     const samples = [fresh, ...cached.values()];
-    const baseline: TestRun = { failures: samples.flatMap(run => run.failures), passed: samples.flatMap(run => run.passed),
-      completed: samples.flatMap(run => run.completed), elapsedMs: fresh.elapsedMs };
+    let baseline: TestRun = { ...fresh, failures: samples.flatMap(run => run.failures), passed: samples.flatMap(run => run.passed),
+      skipped: samples.flatMap(run => run.skipped ?? []), completed: samples.flatMap(run => run.completed) };
     log(`touched-tests: baseline run ${(performance.now() - baselineStarted).toFixed(0)}ms (tests ${baseline.elapsedMs.toFixed(0)}ms; ${oldFiles.length} failing file(s))`);
     log(`touched-tests: ${files.filter(file => !baseFiles.has(file)).length} new file(s), judged on head alone`);
-    // A base file that did not finish certifies nothing, unless the head fails
-    // to finish the same file with the same diagnostic: then the push changed
-    // nothing there and the comparison below lists it as PRE-EXISTING.
-    const headErrors = new Set(head.failures.filter(site => site.kind === "error").map(key));
-    for (const site of baseline.failures) if (site.kind === "error" && site.name.startsWith(RUNNER_ERROR) && !headErrors.has(key(site))) throw new Error(`baseline: ${site.file}: ${diagnosticName(site).slice(RUNNER_ERROR.length)}`);
-    const retryStarted = performance.now(), deadline = retryStarted - budget.elapsed() + FLAKY_BUDGET_MS;
-    let reruns = 0, diagnosticReruns = 0;
-    const comparison = await confirmFailures(baseline, head, async (side, sites) => {
-      if (sites.some(site => site.kind === "error")) diagnosticReruns++;
-      else reruns++;
-      const retryFiles = [...new Set(sites.map(site => site.file))].filter(file => side === "head" || baseFiles.has(file));
-      if (!retryFiles.length) return { failures: [], passed: [], completed: [], elapsedMs: 0 };
-      return await runFiles(side === "head" ? root : prepareBaseline(deadline), retryFiles, sandbox, inherited, `${side} rerun`, { ...runOptions, ...(sites.some(site => site.kind === "error") ? {} : { sites }), deadline });
+    const abortedFiles = new Set([...head.failures, ...baseline.failures].filter(isRunnerAbort).map(site => site.file));
+    const repeatFiles = files.filter(file => !abortedFiles.has(file) && (head.incomplete?.[file] || baseline.incomplete?.[file]));
+    let retryCutoff: BudgetExhausted | undefined;
+    const warned: string[] = [];
+    if (repeatFiles.length) {
+      verifySourceInputs();
+      // Both sides share one retry phase and the original comparison ceiling.
+      // Each worker must have room for the larger allowance and owned cleanup.
+      const retryDeadline = now() + budgets.runMs;
+      const retryOptions = { ...runOptions, budgets: { ...budgets, fileMs: budgets.fileMs * 2 }, retryDeadline, allowIncomplete: true };
+      const repeatBase = repeatFiles.filter(file => baseFiles.has(file));
+      for (const file of repeatBase) cache.remove(cacheKey(file));
+      const sides = await Promise.allSettled([
+        runFiles(root, repeatFiles, sandbox, inherited, "head file retry", retryOptions),
+        runFiles(root, repeatBase, sandbox, inherited, "baseline file retry", { ...retryOptions,
+          rootForFile: file => prepareBaseline(retryDeadline, file), afterFile: verifyBaselineDependencies }),
+      ]);
+      const read = (side: PromiseSettledResult<TestRun>) => {
+        if (side.status === "fulfilled") return side.value;
+        if (!(side.reason instanceof BudgetExhausted)) return emptyRun();
+        retryCutoff ??= side.reason;
+        return side.reason.partial ?? emptyRun();
+      };
+      const retriedHead = read(sides[0]!), retriedBase = read(sides[1]!);
+      const hardRefusals = sides.flatMap(side => side.status === "rejected" && !(side.reason instanceof BudgetExhausted)
+        ? [side.reason instanceof Error ? side.reason.message : String(side.reason)] : []);
+      if (hardRefusals.length) throw new Error(hardRefusals.join("\n"));
+      for (const file of repeatFiles) {
+        const headIncomplete = retriedHead.incomplete?.[file], baseIncomplete = retriedBase.incomplete?.[file];
+        if ((headIncomplete || baseIncomplete) && (headIncomplete || retriedHead.completed.includes(file))
+          && (!baseFiles.has(file) || baseIncomplete || retriedBase.completed.includes(file))) warned.push(file);
+      }
+  head = mergeFileRetry(head, retriedHead, { preserveCompleteFailures: true });
+      baseline = mergeFileRetry(baseline, retriedBase);
+      // A completed head assertion needs a baseline verdict. Preserve hard
+      // runner/diagnostic evidence and assertions in independently judged files.
+      const unjudged = new Set(repeatBase.filter(file => !baseline.completed.includes(file)
+        && !baseline.failures.some(site => site.file === file)));
+      head.failures = head.failures.filter(site => site.kind === "error" || !unjudged.has(site.file));
+    }
+    const deadline = now() + FLAKY_BUDGET_MS;
+    let reruns = 0;
+    // Old head failures whose baseline was cut short still need evidence.
+    // New files and files with a completed sample or an observed refusal can
+    // be judged now, independently of the worker that ran out of time.
+    const baselineObserved = new Set([...baseline.completed, ...baseline.failures.map(site => site.file)]);
+    const headToCompare = baselineDeadline ? { ...head, failures: head.failures.filter(site =>
+      !baseFiles.has(site.file) || baselineObserved.has(site.file) || site.kind === "error") } : head;
+    const cutoff = headDeadline ?? baselineDeadline ?? retryCutoff;
+    const comparison = await confirmFailures(baseline, headToCompare, cutoff ? undefined : async (side, sites) => {
+      const retryFiles = [...new Set(sites.map(site => site.file))];
+      if (side === "head") { verifySourceInputs(); reruns++; }
+      // A cached sample can seed the comparison. A file with fresh conflicting
+      // observations must earn its reuse again.
+      for (const file of retryFiles) cache.remove(cacheKey(file));
+      try {
+        return await runFiles(root, retryFiles, sandbox, inherited,
+          `${side} rerun`, { ...runOptions, confirmationDeadline: deadline,
+            ...(side === "base" ? { rootForFile: file => prepareBaseline(deadline, file), afterFile: verifyBaselineDependencies } : {}) });
+      } finally { if (side === "head") verifySourceInputs(); }
     });
-    // Observed intermittency cannot become a frozen baseline allowance.
-    for (const file of new Set(comparison.flaky.map(site => site.file))) cache.remove(cacheKey(file));
-    if (diagnosticReruns) log(`touched-tests: between-tests diagnostic retry: ${diagnosticReruns} isolated full-file run (shared budget ${FLAKY_BUDGET_MS}ms)`);
-    if (reruns) log(`touched-tests: flaky confirmation ${reruns / 2} round${reruns === 2 ? "" : "s"} per side (maximum ${FLAKY_RERUNS}), ${(performance.now() - retryStarted).toFixed(0)}ms (shared budget ${FLAKY_BUDGET_MS}ms)`);
-    for (const site of comparison.flaky) log(`FLAKY ${site.file}: ${site.suite ? `${site.suite} > ` : ""}${diagnosticName(site)} (base ${site.base.pass} pass/${site.base.fail} fail; head ${site.head.pass} pass/${site.head.fail} fail)`);
-    for (const [label, sites] of [["NEW", comparison.introduced], ["PRE-EXISTING", comparison.preexisting], ["FIXED", comparison.fixed], ["REMOVED/SKIPPED", comparison.absent]] as const) {
+    verifySourceInputs();
+    if (reruns) log(`touched-tests: paired whole-file confirmation ${reruns} round${reruns === 1 ? "" : "s"} (maximum ${FLAKY_RERUNS}; shared budget ${FLAKY_BUDGET_MS}ms)`);
+    for (const [label, sites] of [["NEW", comparison.introduced], ["PRE-EXISTING", comparison.preexisting], ["FLAKY", comparison.flaky], ["FIXED", comparison.fixed], ["REMOVED/SKIPPED", comparison.absent]] as const) {
       for (const site of sites) {
         const evidence = label === "PRE-EXISTING" ? " (base: FAIL; head: FAIL; non-blocking note)" : "";
-        log(`${label} ${site.file}: ${site.suite ? `${site.suite} > ` : ""}${diagnosticName(site)}${label === "PRE-EXISTING" && site.kind === "error" ? " (the base run of this file is broken the same way)" : ""}${evidence}`);
+        log(`${label} ${describeSite(site)}${label === "PRE-EXISTING" && site.kind === "error" ? " (the base run of this file is broken the same way)" : ""}${evidence}`);
+        const baseAssertion = label === "PRE-EXISTING" && site.kind === "test"
+          ? comparison.matchedBase.get(site) : undefined;
+        if (baseAssertion?.provenance) log(singleTestLine(`  Base diagnostic ${site.file}: ${baseAssertion.provenance}`));
+        if (site.provenance) log(singleTestLine(`  Diagnostic ${site.file}: ${site.provenance}`));
+        if (site.kind === "error") {
+          const match = label === "PRE-EXISTING" ? comparison.baseDiagnostics.find(other => key(other) === key(site))
+            : label === "NEW" && site.name.startsWith(RUNNER_ERROR)
+              ? comparison.baseDiagnostics.find(other => other.file === site.file && other.name.startsWith(RUNNER_ERROR)) : undefined;
+          if (match) log(`  Base diagnostic ${describeSite(match)}`);
+        }
       }
     }
     logTiming();
+    for (const file of warned) log(`touched-tests: warning: ${singleTestLine(file).slice(0, 512)} remained incomplete after the longer whole-file retry; any unjudged tests were omitted`);
+    if (warned.length) log(`touched-tests: warning: ${warned.length} file${warned.length === 1 ? "" : "s"} still incomplete after whole-file retry`);
+    if (comparison.baseProblems.length) {
+      throw new Error(comparison.baseProblems.map(site => `baseline: ${singleTestLine(site.file)}: incomplete runner has no matching incomplete head evidence: ${singleTestLine(diagnosticName(site))}`).join("\n"));
+    }
+    if (cutoff && !comparison.introduced.length) throw cutoff;
     log(`touched-tests: ${comparison.introduced.length} new failures, ${comparison.preexisting.length} pre-existing failures, ${comparison.fixed.length} fixed, ${comparison.absent.length} removed/skipped, ${comparison.flaky.length} flaky`);
     return comparison;
   } finally {

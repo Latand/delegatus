@@ -8,9 +8,10 @@ import { randomUUID } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { claudeProjectRoots } from "@/lib/accounts/claude";
 import type { AccountContext } from "@/lib/accounts/contracts";
-import type { ExternalRelayRequester, ExternalRelayRequest } from "./protocol";
+import { requesterTrigger, type ExternalRelayRequest } from "./protocol";
 import { externalRelayFile, runHoldsConversation, withFileLock, withFileLockAsync, writeRelayFile, type PairedRelay, type RelayTargetSettings, type RunRecord } from "./store";
 import { relayRequestInFlight } from "./activity";
+import { effectiveRequester } from "./profile";
 import type { RelayRunEntry } from "./trustedRequesters";
 export type ConversationAuthority = "member" | "admin" | "owner" | "owner-tier" | `trusted:${string}`;
 export const elevatedConversationAuthority = (authority: unknown): authority is "owner-tier" | `trusted:${string}` =>
@@ -220,10 +221,13 @@ export function readConversations(): RelayConversation[] { return withViewerOper
 function change<T>(action: (rows: RelayConversation[]) => T): T {
   return withViewerOperation("external-relay.chains", () => withFileLock(file(), () => { const rows = readConversationRows(true); const result = action(rows); writeRelayFile(file(), { v: 2, conversations: rows }); rememberConversationRows(rows); return result; }));
 }
-export function conversationAuthority(requester?: ExternalRelayRequester | null, elevated: boolean | RelayRunEntry = false): ConversationAuthority | null {
+export function conversationAuthority(request: ExternalRelayRequest, elevated: boolean | RelayRunEntry = false): ConversationAuthority | null {
+  const requester = effectiveRequester(request);
   if (!requester) return null;
-  if (elevated) return typeof elevated !== "boolean" && elevated.tier === "requester" ? `trusted:${elevated.id}` : "owner-tier";
-  return requester.is_owner ? "owner" : requester.is_admin ? "admin" : "member";
+  if (typeof elevated !== "boolean" && elevated.tier === "requester" && requesterTrigger(request.input)
+    && !requester.is_anonymous_admin) return `trusted:${elevated.id}`;
+  if (requester.is_owner) return elevated === true || typeof elevated !== "boolean" && elevated.tier === "owner" ? "owner-tier" : "owner";
+  return requester.is_admin ? "admin" : "member";
 }
 const encodedCwd = (cwd: string) => cwd.replace(/[^a-zA-Z0-9]/g, "-");
 export { isRelayConversationDir } from "./conversationPrivacy";
@@ -281,7 +285,7 @@ function resolveChain(rows: RelayConversation[], relay: PairedRelay, target: Rel
   const visited = new Set<string>();
   while (id && !visited.has(id) && visited.size <= messages.size) {
     visited.add(id);
-    const found = pins.get(id)?.find(row => row.requesterKey === request.input.requester?.key && row.authority === authority && row.engine === target.engine);
+    const found = pins.get(id)?.find(row => row.requesterKey === effectiveRequester(request)?.key && row.authority === authority && row.engine === target.engine);
     if (found) return found;
     id = messages.get(id)?.reply_to ?? null;
   }
@@ -356,7 +360,7 @@ function reservation(relay: PairedRelay, target: RelayTargetSettings, request: E
       }
       const id = randomUUID(); const now = new Date().toISOString();
       const temporary = path.resolve(os.tmpdir()); const home = path.resolve(os.homedir());
-      record = { id, relayId: relay.id, targetId: target.id, chatKey: request.chat!.key, requesterKey: request.input.requester!.key,
+      record = { id, relayId: relay.id, targetId: target.id, chatKey: request.chat!.key, requesterKey: effectiveRequester(request)!.key,
         authority, anchors: [], conversationId: null, engine: target.engine === "codex-cloud" ? "codex" : target.engine!, sessionId: null, accountId: null,
         cwd: elevatedConversationAuthority(authority) ? null : path.join(temporary === home || temporary.startsWith(home + path.sep) ? "/tmp" : temporary, `llv-relay-conv-${id}`),
         turns: 0, turnsSinceCompaction: 0, createdAt: now, lastTurnAt: now, seen: [], staticDigest: null, lastPromptTokens: null, compactions: 0, state: "idle", runningRequestId: null };
@@ -385,7 +389,7 @@ function reservationAsync(relay: PairedRelay, target: RelayTargetSettings, reque
       }
       const id = randomUUID(); const now = new Date().toISOString();
       const temporary = path.resolve(os.tmpdir()); const home = path.resolve(os.homedir());
-      record = { id, relayId: relay.id, targetId: target.id, chatKey: request.chat!.key, requesterKey: request.input.requester!.key,
+      record = { id, relayId: relay.id, targetId: target.id, chatKey: request.chat!.key, requesterKey: effectiveRequester(request)!.key,
         authority, anchors: [], conversationId: null, engine: target.engine === "codex-cloud" ? "codex" : target.engine!, sessionId: null, accountId: null,
         cwd: elevatedConversationAuthority(authority) ? null : path.join(temporary === home || temporary.startsWith(home + path.sep) ? "/tmp" : temporary, `llv-relay-conv-${id}`),
         turns: 0, turnsSinceCompaction: 0, createdAt: now, lastTurnAt: now, seen: [], staticDigest: null, lastPromptTokens: null, compactions: 0, state: "idle", runningRequestId: null };

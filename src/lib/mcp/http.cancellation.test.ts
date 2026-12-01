@@ -7,7 +7,7 @@ import { NextRequest } from "next/server";
 
 import { POST } from "@/app/api/mcp/route";
 import { requestWorkload } from "@/lib/requestWorkload";
-import { mcpHttpMethodNotAllowed, setMcpHttpDependenciesForTests } from "./http";
+import { handleMcpHttpRequest, mcpHttpMethodNotAllowed, setMcpHttpDependenciesForTests } from "./http";
 import type { McpToolCallContext, McpToolService } from "./server";
 
 const capability = crypto.randomBytes(32).toString("base64url");
@@ -101,6 +101,21 @@ test("Codex sibling connections with colliding ids cancel only their own call wi
     messages.length = 0;
     finishing = false;
   }
+});
+
+test("receipt reads in a JSON-RPC batch are refused before any sibling is dispatched", async () => {
+  const response = await handleMcpHttpRequest(new NextRequest(origin, { method: "POST", headers: {
+    host: new URL(origin).host, "content-type": "application/json", "x-llv-spawn-capability": capability,
+  }, body: JSON.stringify([
+    { jsonrpc: "2.0", id: "receipt", method: "tools/call", params: { name: "recorded_check", arguments: { action: "read", receiptId: "a".repeat(64) } } },
+    { jsonrpc: "2.0", id: "sibling", method: "tools/call", params: { name: "list_tasks", arguments: { clientRequestId: "batch-sibling" } } },
+  ]) }));
+  const body = await response.text();
+  expect(response.status).toBe(400);
+  expect(body).toContain("JSON-RPC batch");
+  expect(body).not.toContain("receiptId");
+  expect(body).not.toContain('"result"');
+  expect(active.has("batch-sibling")).toBeFalse();
 });
 
 test.each([true, false])("a duplicate active id is refused and cancellation preserves id types (connection header: %s)", async (withHeader) => {

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 import { redactMonitorText } from "@/lib/monitor/redact";
-import { emptyMaintenanceCounts, emptyMaintenanceLog, maintenanceRunIsLive, MAINTENANCE_LOG_ENTRY_LIMIT, MAINTENANCE_RUN_RETENTION, type MaintenanceRun, type MaintenanceProject, type MaintenanceConversationIndex, type MaintenanceChange } from "./types";
+import { emptyMaintenanceCounts, emptyMaintenanceLog, maintenanceRunIsLive, MAINTENANCE_LOG_ENTRY_LIMIT, MAINTENANCE_RUN_RETENTION, type MaintenanceRun, type MaintenanceProject, type MaintenanceConversationIndex, type MaintenanceChange, type MaintenanceTriage } from "./types";
 
 type Row = MaintenanceRun | MaintenanceProject | MaintenanceConversationIndex;
 const COLLECTION = "board_maintenance_runs";
@@ -123,6 +123,14 @@ export function recordMaintenanceChange(runId: string, change: MaintenanceChange
       text: c.text + Number(f.has("text")), details: c.details + Number(["details", "appendLine", "replaceLine"].some(field => f.has(field))), looks: c.looks + Number(["icon", "color", "priority"].some(field => f.has(field))),
     };
     tx.put({ ...run, counts, changedTaskIds: ids, log: { ...run.log, changes: [...run.log.changes, entry].slice(0, MAINTENANCE_LOG_ENTRY_LIMIT), omittedChanges: run.log.omittedChanges + Number(run.log.changes.length >= MAINTENANCE_LOG_ENTRY_LIMIT) } });
+  });
+}
+
+/** The triage record lives on the run's log, beside the agent's own report. */
+export function recordMaintenanceTriage(runId: string, triage: MaintenanceTriage): void {
+  collection(true)!.boundedPatch(2, tx => {
+    const run = tx.get(`r:${runId}`) as MaintenanceRun | null;
+    if (run && maintenanceRunIsLive(run)) tx.put({ ...run, log: { ...run.log, triage } });
   });
 }
 

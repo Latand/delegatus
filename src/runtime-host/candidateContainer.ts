@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { viewerBootGateKey } from "@/lib/access/phoneAccessBootGate";
 import type { ViewerReleaseIdentity } from "@/lib/runtime/contracts";
+import { SERVING_CONTAINER_PRIORITY } from "./containerPriority";
 
 export interface ViewerComposeVolume {
   type: "bind";
@@ -199,6 +200,7 @@ export function viewerCandidateDockerArgs(
     "docker", "run", "-d",
     "--restart", service.restart,
     "--name", candidate.container,
+    ...SERVING_CONTAINER_PRIORITY,
     ...Object.entries(labels).sort(([left], [right]) => left.localeCompare(right)).flatMap(([key, value]) => ["--label", `${key}=${value}`]),
     "--network", service.network_mode,
     "--pid", service.pid,

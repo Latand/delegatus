@@ -65,6 +65,11 @@ const W1 = `w_${"a".repeat(32)}`;
 const W2 = `w_${"b".repeat(32)}`;
 const fixtureSessionId = (suffix: number) => ["00000000", "0000", "4000", "8000", String(suffix).padStart(12, "0")].join("-");
 const device = { surface: "desktop" as const, browser: "chrome" as const };
+const routeTargetDenied = {
+  error: "workspace access denied (route-target)",
+  code: "workspace_forbidden",
+  check: "route-target",
+};
 let store: TeamStore;
 let root: string;
 let priorCatalog: ReturnType<typeof conversationCatalogSnapshot>;
@@ -425,7 +430,7 @@ describe("workspace authority", () => {
         for (const [route, call] of routes(actor, escape)) {
           const denied = await (call as () => Promise<Response>)();
           expect(denied.status, `${actor.id} ${route} ${escape}`).toBe(403);
-          expect(await denied.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+          expect(await denied.json()).toEqual(routeTargetDenied);
         }
       }
     }
@@ -576,7 +581,7 @@ describe("workspace authority", () => {
         for (const change of [{ mergeOnReview: true }, { bridgeReports: false }, { reportTelegram: null }, { mergeOnReview: true, bridgeReports: false, reportTelegram: null }]) {
           const denied = await settingsPUT(request("/api/projects/settings", actor, "PUT", { project: "repo-alpha", ...change }));
           expect(denied.status).toBe(403);
-          expect(await denied.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+          expect(await denied.json()).toEqual(routeTargetDenied);
           expect(await settings(owner)).toEqual(before);
         }
       }
@@ -599,18 +604,20 @@ describe("workspace authority", () => {
 
   test("a manager reads only catalog files and cannot place an undiscovered key", async () => {
     const previousHome = process.env.HOME;
-    process.env.HOME = root;
+    // The file route treats the state directory as private, even for a catalog root.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "workspace-files-"));
+    process.env.HOME = home;
     try {
-      const privateDir = path.join(root, ".codex");
-      const projectDir = path.join(root, "Projects", "project");
+      const privateDir = path.join(home, ".codex");
+      const projectDir = path.join(home, "Projects", "project");
       fs.mkdirSync(privateDir);
       fs.mkdirSync(projectDir, { recursive: true });
       fs.writeFileSync(path.join(privateDir, "auth.json"), JSON.stringify({ fixture: true }));
       fs.writeFileSync(path.join(projectDir, "README.md"), "catalog project");
-      fs.writeFileSync(path.join(root, "README.md"), "home project");
+      fs.writeFileSync(path.join(home, "README.md"), "home project");
       fs.symlinkSync(path.join(privateDir, "auth.json"), path.join(projectDir, "linked.json"));
       const project = projectForCwd(projectDir)!;
-      fs.writeFileSync(path.join(root, "project-catalog.json"), JSON.stringify({ files: { fixture: { cwd: projectDir, projectRoot: projectDir }, home: { cwd: root, projectRoot: root } } }));
+      fs.writeFileSync(path.join(root, "project-catalog.json"), JSON.stringify({ files: { fixture: { cwd: projectDir, projectRoot: projectDir }, home: { cwd: home, projectRoot: home } } }));
       replaceConversationCatalog([{ ...conversationCatalogSnapshot()[0]!, project }]);
       const undiscovered = projectForCwd(privateDir);
       for (const actor of [manager, member, outsider]) {
@@ -619,7 +626,7 @@ describe("workspace authority", () => {
             const response = await handler(request(`/api/${route}?path=${encodeURIComponent(file)}`, actor));
             if (response.status !== 403) await response.body?.cancel();
             expect(response.status).toBe(403);
-            expect(await response.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+            expect(await response.json()).toEqual(routeTargetDenied);
           }
         }
       }
@@ -648,6 +655,7 @@ describe("workspace authority", () => {
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;
+      fs.rmSync(home, { recursive: true, force: true });
     }
   });
 
@@ -664,7 +672,7 @@ describe("workspace authority", () => {
       ]) {
         const denied = await ghostPOST(request("/api/orchestrator/ghost", actor, "POST", { project: "repo-alpha", ...body }));
         expect(denied.status).toBe(403);
-        expect(await denied.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+        expect(await denied.json()).toEqual(routeTargetDenied);
       }
       const read = await ghostGET(request(`/api/orchestrator/ghost?project=repo-alpha&askId=${askId}`, actor));
       expect(read.status).toBe(403);
@@ -692,7 +700,7 @@ describe("workspace authority", () => {
     expect((await response.json()).pipelines.map((row: { id: string }) => row.id)).toEqual(["pipeline-alpha"]);
     const denied = await pipelinePATCH(request("/api/pipelines/pipeline-beta", member, "PATCH", { action: "hide", project: "repo-alpha" }), { params: Promise.resolve({ id: "pipeline-beta" }) });
     expect(denied.status).toBe(403);
-    expect(await denied.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+    expect(await denied.json()).toEqual(routeTargetDenied);
   });
 
   test("conversation ids and transcript paths cannot be authorized by a different project's hint", async () => {
@@ -704,7 +712,7 @@ describe("workspace authority", () => {
       const routes = await import(`../../app/api/${route}/route.ts`) as { POST(req: NextRequest): Promise<Response> };
       const denied = await routes.POST(request(`/api/${route}`, member, "POST", { project: "repo-alpha", conversationId: receipt.conversationId, path: artifactPath, transcriptPath: artifactPath, action: "interrupt", text: "message", idempotencyKey: "workspace-message" }));
       expect(denied.status, route).toBe(403);
-      expect(await denied.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+      expect(await denied.json()).toEqual(routeTargetDenied);
     }
   });
 
@@ -740,9 +748,11 @@ describe("workspace authority", () => {
   test("the board projection removes foreign rows, aliases, names and navigation maps", () => {
     const files = ["alpha", "beta"].map(name => ({ ...catalogEntryToFileEntry({ path: `${root}/${name}.jsonl`, root: "codex-sessions", name, project: `repo-${name}`, title: name, firstPrompt: "", engine: "codex", kind: "session", fmt: "codex", mtime: now / 1000, size: 10 }, now), conversationId: `conversation_${name}` as const }));
     const source: FilesResponse = { files, tasks: [...loadTasksForList()], flows: [], pipelines: [], workflows: [], systemHealth: {}, projectCatalog: [], projectAliases: { "repo-alpha": "repo-beta" }, projectDisplayNames: { "repo-alpha": "alpha", "repo-beta": "beta" }, conversationAliases: { hidden: "conversation_beta" }, launchRoutes: { hidden: "conversation_beta" }, projectCwds: { "repo-alpha": "alpha", "repo-beta": "beta" }, crownedProjects: ["repo-alpha", "repo-beta"] };
+    source.secretRequestNotices = [{ id: "secret-fixture", project: "repo-alpha", createdAt: 1, expiresAt: 2, target: "entry" }];
     const result = workspaceFiles(workspaceScope(store, member.id), source);
     expect(result.files).toHaveLength(1);
     expect(result.tasks).toHaveLength(1);
+    expect(result).not.toHaveProperty("secretRequestNotices");
     expect(JSON.stringify(result)).not.toContain("beta");
     expect(workspaceFiles(workspaceScope(store, owner.id), source)).toBe(source);
   });
@@ -759,7 +769,12 @@ describe("workspace authority", () => {
         const call = request(`${route}?project=repo-beta`, member, method, ["GET", "HEAD"].includes(method) ? undefined : { project: "repo-beta", taskId: "task-beta" });
         const response = await invoke(call, { params: Promise.resolve({ id: "task-beta", conversationId: "conversation_foreign", reviewId: "review", mediaId: "media" }) });
         expect(response.status, `${method} ${route}`).toBe(403);
-        if (method !== "HEAD") expect(await response.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+        if (method !== "HEAD") {
+          const expected = route === "/api/pipelines/[id]" && method === "GET"
+            ? { error: "workspace access denied (route-authority)", code: "workspace_forbidden", check: "route-authority" }
+            : routeTargetDenied;
+          expect(await response.json(), `${method} ${route}`).toEqual(expected);
+        }
         checked++;
       }
     }
@@ -781,7 +796,7 @@ describe("workspace authority", () => {
       expect(read.status).toBe(actor === owner ? 200 : 403);
       const write = await tasksPOST(request("/api/tasks", actor, "POST", { project: "repo-beta", text: "new task", placement: "unplaced", clientRequestId: `create-${actor.id}` }));
       expect(write.status).toBe(actor === owner ? 200 : 403);
-      if (actor !== owner) expect(await write.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+      if (actor !== owner) expect(await write.json()).toEqual(routeTargetDenied);
     }
   });
 
@@ -821,7 +836,7 @@ describe("workspace authority", () => {
       return {};
     }) });
     expect(response.status).toBe(403);
-    expect(await response.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+    expect(await response.json()).toEqual(routeTargetDenied);
     expect(ran).toBe(false);
   });
 
@@ -833,6 +848,11 @@ describe("workspace authority", () => {
     expect(teamGate(request("/", outsider), { bearerAuthenticated: false })?.headers.get("location")).toBe("http://localhost/team");
     expect(teamGate(request("/api/team", outsider), { bearerAuthenticated: false })).toBeNull();
     expect(teamGate(request("/api/files", outsider), { bearerAuthenticated: false })?.status).toBe(403);
+  });
+
+  test("ChatGPT plan status reaches workspace members through the production team gate", () => {
+    expect(WORKSPACE_ROUTES["/api/chatgpt-plan"]).toBe("team");
+    expect(teamGate(request("/api/chatgpt-plan", member), { bearerAuthenticated: false })).toBeNull();
   });
 
   test("placement changes apply on the next request and after reopening the store", async () => {

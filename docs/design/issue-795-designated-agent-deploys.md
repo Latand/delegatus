@@ -48,6 +48,7 @@ Prose, reasoning, prompts and arguments carry zero authority.
 | ------------------------------------------------ | ----------------------------- |
 | caller not attributed as a designated seat       | `deploy_caller_not_designated`|
 | caller holds no validated seat                   | `deploy_caller_not_designated`|
+| deployer grant is absent, retired, expired, or for a different revision | `deploy_grant_refused` ([deploy grants](deployer-deploy-grant.md)) |
 | seat acting from another project's context       | `deploy_cross_project`        |
 | revision not 7–40 hex characters                   | error before any call         |
 

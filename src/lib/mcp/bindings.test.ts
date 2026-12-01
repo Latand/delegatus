@@ -1770,7 +1770,8 @@ test("list_pipelines abandons the read when the caller's deadline has already pa
 
 test("task read tools expose the pipeline-linked durable read model", async () => {
   const tasks = [
-    { id: "task_viewer", project: "viewer", status: "assigned", placement: "pinned", text: "Ship #608" },
+    { id: "task_viewer", project: "viewer", status: "assigned", placement: "pinned", text: "Ship #608",
+      prototypeReviewEvictions: [{ id: `pr_${"a".repeat(32)}`, project: "viewer", createdAt: "2026-10-01T00:00:00.000Z" }], prototypeReviewHistoryTruncated: true },
     { id: "task_other", project: "other", status: "inbox", placement: "unplaced", text: "Other" },
   ];
   const bindings = viewerMcpBindings(undefined, undefined, {
@@ -1778,13 +1779,15 @@ test("task read tools expose the pipeline-linked durable read model", async () =
     getPipelines: () => ({ pipelines: [{ id: "pipeline_608", taskIds: ["task_viewer"] }] }),
   } as never);
 
+  const publicTask = { id: tasks[0]!.id, project: tasks[0]!.project, status: tasks[0]!.status,
+    placement: tasks[0]!.placement, text: tasks[0]!.text, pipelineIds: ["pipeline_608"] };
   expect(await bindings.list_tasks({ clientRequestId: "list-tasks", project: "viewer", full: true })).toMatchObject({
     count: 1,
-    tasks: [{ ...tasks[0], pipelineIds: ["pipeline_608"] }],
+    tasks: [publicTask],
   });
   expect(await bindings.get_task({ clientRequestId: "get-task", taskId: "task_viewer" })).toEqual({
     taskId: "task_viewer",
-    task: { ...tasks[0], pipelineIds: ["pipeline_608"] },
+    task: publicTask,
     remoteAgents: [],
     workLinks: { links: [], noPr: false },
   });
@@ -4114,7 +4117,22 @@ test("send recovery maps the durable delivery record to the closed outcome set",
   }, { legacy }];
   const recover = tools.send_message!.recover;
 
+  /* A key with no delivery record asks the Viewer for control evidence. This
+     case's own server answers it; with no configured URL the lookup would go to
+     the stable control port of whatever Viewer runs on this machine. */
+  const lookups: string[] = [];
+  using viewer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: request => {
+      lookups.push(`${request.method} ${new URL(request.url).pathname}`);
+      return Response.json({}, { status: 404 });
+    },
+  });
+  process.env.LLV_VIEWER_CONTROL_URL = viewer.url.origin;
+
   expect(await recover(...binding("absent"))).toMatchObject({ outcome: "unknown", evidence: "none", ids: {} });
+  expect(lookups).toEqual(["GET /api/internal/mcp-request"]);
   /* Admitted first: its attempt below may not start behind a later admission still waiting (#1709). */
   const held = registry.holdDelivery(recipient.id, "hold", "accepted-key", "text", [], null, { operationId: "op_accepted", kind: "send", policy: "queue" });
   /* Legacy: a send has no durable sender identity, so ownership is never established. */
@@ -4227,12 +4245,14 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
     roleParams: { sha: "a".repeat(40), pr: "26" },
   };
   const downstreamKey = `mcp_spawn_${crypto.createHash("sha256").update(args.clientRequestId).digest("hex")}`;
-  const body = spawnDispatchBody(args, downstreamKey);
+  const conversationId = "conversation_caller";
+  const body = spawnDispatchBody(args, downstreamKey, null, { kind: "operator-session", conversationId });
+  const callerAttribution = () => ({ kind: "gateway", conversationId, role: null });
   const binding = {
     version: 1,
     toolName: "spawn_agent",
     clientRequestId: args.clientRequestId,
-    caller: { kind: "worker", conversationId: "conversation_caller", project: null },
+    caller: { kind: "root", conversationId, project: null },
     target: { project: null, identity: sandbox },
     downstreamKey,
     owner: { pid: process.pid, startIdentity: null },
@@ -4241,6 +4261,7 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
   let fence: SpawnAdmissionFence | null = null;
   let probes = 0;
   const recoverable = viewerMcpRecoverableTools({
+    callerAttribution,
     registrySnapshot: () => registry.readOnlySnapshot(),
     readSpawnAdmissionFence: () => fence,
     validateSpawnAdmission: async (actual: Record<string, unknown>) => {
@@ -4272,7 +4293,24 @@ test("spawn recovery requires an exact durable admission fence and keeps a bare 
   expect(replay).toMatchObject({ outcome: "not-executed", evidence: "spawn-admission-fence" });
   expect(probes).toBe(1);
 
+  const oldFence: SpawnAdmissionFence = {
+    version: 1, clientAttemptId: downstreamKey, requestDigest: spawnAdmissionBodyDigest(spawnDispatchBody(args, downstreamKey)),
+    status: 400, error: "deployer requires confirm: deploy", rejectedAt: "2026-09-08T12:00:00.000Z",
+  };
+  const readOldFence = (identified: boolean, storedFence: SpawnAdmissionFence | null) => viewerMcpRecoverableTools({
+    ...(identified ? { callerAttribution } : {}),
+    registrySnapshot: () => registry.readOnlySnapshot(),
+    readSpawnAdmissionFence: () => storedFence,
+    validateSpawnAdmission: async () => { probes++; throw new Error("unexpected spawn admission probe"); },
+  } as never).spawn_agent!.recover(binding, { legacy: false, args });
+  for (const identified of [true, false]) {
+    expect(await readOldFence(identified, oldFence)).toMatchObject({ outcome: "not-executed", evidence: "spawn-admission-fence" });
+  }
+  expect(await readOldFence(false, null)).toMatchObject({ outcome: "unknown", evidence: "none" });
+  expect(probes).toBe(1);
+
   const bareRefusal = viewerMcpRecoverableTools({
+    callerAttribution,
     registrySnapshot: () => registry.readOnlySnapshot(),
     readSpawnAdmissionFence: () => null,
     validateSpawnAdmission: async () => ({ admissible: false, fenced: false }),

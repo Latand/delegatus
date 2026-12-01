@@ -3,21 +3,21 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { checkApiBase, readRelayJsonUrl, relayCall } from "./client";
 import { cloneSendLimitsSchema, cloneSendRightsSchema, type CloneSendLimits, type CloneSendRights } from "./cloneMethods";
-import { writeRelayFile, type PairedRelay } from "./store";
+import { writeRelaySnapshot, type PairedRelay } from "./store";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
 const TTL = 60000;
-const descriptor = z.object({ features: z.array(z.string()), api_base: z.string(),
-  limits: z.object({ clone_send: cloneSendLimitsSchema }) });
+const descriptor = z.object({ features: z.array(z.string()).default([]), api_base: z.string(),
+  limits: z.object({ clone_send: cloneSendLimitsSchema.optional() }).optional().catch(undefined) });
 const rightsPage = z.object({ chats: z.array(z.object({ chat_id: z.number().int().safe().negative(),
   send_rights: cloneSendRightsSchema.nullish().catch(null) })).max(25), next_cursor: z.string().max(4096).nullable() });
 const entrySchema = z.object({ identity: z.string(), attemptedAt: z.number(), fetchedAt: z.number(),
-  limits: cloneSendLimitsSchema.nullable(), admissions: z.array(z.number()).max(6),
+  limits: cloneSendLimitsSchema.nullable(), descriptorFeature: z.boolean().nullable().optional(), admissions: z.array(z.number()).max(6),
   targets: z.record(z.string(), z.object({ attemptedAt: z.number(),
     chats: z.record(z.string(), cloneSendRightsSchema.nullable()).refine(c => Object.keys(c).length <= 100) })).refine(t => Object.keys(t).length <= 100),
 });
 type Entry = z.infer<typeof entrySchema>;
-const identity = (r: PairedRelay) => createHash("sha256").update(JSON.stringify([r.id, r.origin, r.api_base, r.pairedAt, r.credential])).digest("hex");
+export const clonePairingIdentity = (r: PairedRelay) => createHash("sha256").update(JSON.stringify([r.id, r.origin, r.api_base, r.pairedAt, r.credential])).digest("hex");
 export interface CloneCapabilities { limits: CloneSendLimits; rights: CloneSendRights | null }
 
 /** Independent, hard-expiring rights and descriptor caches. Persist the page
@@ -25,19 +25,23 @@ export interface CloneCapabilities { limits: CloneSendLimits; rights: CloneSendR
 export class CloneCapabilitiesDirectory {
   readonly #entries = new Map<string, Entry>();
   readonly #flights = new Map<string, Promise<void>>();
+  #writing = Promise.resolve();
   constructor(private readonly file: string, private readonly relays: () => PairedRelay[], private readonly now: () => number) {
     try {
       if (fs.statSync(file).size > 16 * 1024 * 1024) return;
       const data = z.array(entrySchema).max(100).parse(JSON.parse(fs.readFileSync(file, "utf8")));
-      for (const entry of data) if (relays().some(r => identity(r) === entry.identity)) this.#entries.set(entry.identity, entry);
+      for (const entry of data) if (relays().some(r => clonePairingIdentity(r) === entry.identity)) this.#entries.set(entry.identity, entry);
     } catch { /* No valid artifact means no file capability. */ }
   }
   private active(relay: PairedRelay) {
-    return !relay.paused && relay.features?.includes("clone_send_methods") === true
-      && this.relays().some(r => !r.paused && identity(r) === identity(relay) && r.features?.includes("clone_send_methods"));
+    // Pairing metadata may predate the relay's file-method descriptor. The
+    // signed pairing and pinned API base authorize discovery; the live
+    // descriptor itself decides whether clone methods are supported.
+    const key = clonePairingIdentity(relay);
+    return !relay.paused && this.relays().some(r => !r.paused && clonePairingIdentity(r) === key);
   }
   private persist() {
-    const live = new Set(this.relays().slice(0, 100).map(identity));
+    const live = new Set(this.relays().slice(0, 100).map(clonePairingIdentity));
     for (const key of this.#entries.keys()) if (!live.has(key)) this.#entries.delete(key);
     // Evict the oldest target as the bounded artifact fills. Admissions and
     // descriptor evidence survive eviction; only rights need another read.
@@ -47,66 +51,76 @@ export class CloneCapabilitiesDirectory {
       if (!oldest) throw new Error("clone capability artifact exceeds its bound");
       delete oldest.entry.targets[oldest.id];
     }
-    writeRelayFile(this.file, [...this.#entries.values()]);
+    const pending = this.#writing.then(() => writeRelaySnapshot(this.file, [...this.#entries.values()]));
+    this.#writing = pending.catch(() => {});
+    return pending;
   }
   peek(relay: PairedRelay, targetId: string, chatId: string): CloneCapabilities | null {
     if (!this.active(relay)) return null;
-    const entry = this.#entries.get(identity(relay));
+    const entry = this.#entries.get(clonePairingIdentity(relay));
     if (!entry?.limits || this.now() - entry.fetchedAt >= TTL || entry.fetchedAt > this.now()) return null;
     const rights = entry.targets[targetId]?.chats[chatId];
     const time = rights ? Date.parse(rights.read_at) : 0;
     return { limits: entry.limits, rights: rights && time <= this.now() && this.now() - time < TTL ? rights : null };
   }
+  descriptorHasNoFileMethods(relay: PairedRelay): boolean {
+    if (!this.active(relay)) return false;
+    const entry = this.#entries.get(clonePairingIdentity(relay));
+    return entry?.descriptorFeature === false && this.now() - entry.fetchedAt < TTL && entry.fetchedAt <= this.now();
+  }
   invalidate(relay: PairedRelay, targetId: string) {
-    const entry = this.#entries.get(identity(relay));
+    const entry = this.#entries.get(clonePairingIdentity(relay));
     const target = entry?.targets[targetId];
     if (!target) return;
     target.chats = {};
-    try { this.persist(); } catch { /* Keep the in-memory refusal. */ }
+    void this.persist().catch(() => {});
   }
-  async refresh(relay: PairedRelay, targetId: string): Promise<void> {
+  async refresh(relay: PairedRelay, targetId: string, { descriptorOnly = false } = {}): Promise<void> {
     if (!this.active(relay)) return;
-    const key = identity(relay), held = this.#flights.get(key);
-    if (held) { await held; return this.refresh(relay, targetId); }
-    const work = withViewerOperation("external-relay.clone-directory", () => this.fetch(relay, targetId, key));
+    const key = clonePairingIdentity(relay), held = this.#flights.get(key);
+    if (held) { await held; return this.refresh(relay, targetId, { descriptorOnly }); }
+    const work = withViewerOperation("external-relay.clone-directory", () => this.fetch(relay, targetId, key, descriptorOnly));
     this.#flights.set(key, work);
     try { await work; } finally { if (this.#flights.get(key) === work) this.#flights.delete(key); }
   }
-  private async fetch(relay: PairedRelay, targetId: string, key: string) {
+  private async fetch(relay: PairedRelay, targetId: string, key: string, descriptorOnly: boolean) {
     const now = this.now();
     let entry = this.#entries.get(key);
     if (!entry) {
-      const live = new Set(this.relays().map(identity));
+      const live = new Set(this.relays().map(clonePairingIdentity));
       for (const previous of this.#entries.keys()) if (!live.has(previous)) this.#entries.delete(previous);
       if (this.#entries.size >= 100) return;
-      entry = { identity: key, attemptedAt: 0, fetchedAt: 0, limits: null, admissions: [], targets: {} };
+      entry = { identity: key, attemptedAt: 0, fetchedAt: 0, limits: null, descriptorFeature: null, admissions: [], targets: {} };
       this.#entries.set(key, entry);
     }
-    const authorize = () => { if (!this.active(relay) || identity(relay) !== key) throw new Error("pairing changed"); };
+    const authorize = () => { if (!this.active(relay) || clonePairingIdentity(relay) !== key) throw new Error("pairing changed"); };
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 25000);
     try {
       if (now - entry.attemptedAt >= TTL) {
-        entry.attemptedAt = now; entry.limits = null; this.persist();
+        entry.attemptedAt = now; entry.limits = null; entry.descriptorFeature = null; await this.persist();
         const raw = descriptor.parse(await readRelayJsonUrl(`${relay.origin}/.well-known/delegatus-relay.json`, { signal: controller.signal }));
         authorize(); checkApiBase(relay.origin, raw.api_base);
-        if (raw.api_base !== relay.api_base || !raw.features.includes("clone_send_methods")) return;
-        entry.limits = raw.limits.clone_send; entry.fetchedAt = this.now(); this.persist();
+        if (raw.api_base !== relay.api_base) return;
+        entry.descriptorFeature = raw.features.includes("clone_send_methods");
+        entry.fetchedAt = this.now();
+        entry.limits = entry.descriptorFeature ? raw.limits?.clone_send ?? null : null;
+        await this.persist();
       }
-      if (!entry.limits || this.now() - entry.fetchedAt >= TTL) return;
+      if (descriptorOnly || !entry.limits || this.now() - entry.fetchedAt >= TTL) return;
       if (entry.targets[targetId] && this.now() - entry.targets[targetId].attemptedAt < TTL) return;
       if (!entry.targets[targetId] && Object.keys(entry.targets).length >= 100) {
         const oldest = Object.keys(entry.targets).sort((a, b) => entry!.targets[a].attemptedAt - entry!.targets[b].attemptedAt || a.localeCompare(b))[0];
         delete entry.targets[oldest];
       }
       const target = { attemptedAt: this.now(), chats: {} as Record<string, CloneSendRights | null> };
-      entry.targets[targetId] = target; this.persist();
+      entry.targets[targetId] = target; await this.persist();
       let cursor: string | null = null;
       const seen = new Set<string>();
       do {
         authorize();
         entry.admissions = entry.admissions.filter(t => this.now() - t < TTL);
         if (entry.admissions.length >= 6) break;
-        entry.admissions.push(this.now()); this.persist();
+        entry.admissions.push(this.now()); await this.persist();
         const response = await relayCall(relay.api_base, `/targets/${encodeURIComponent(targetId)}/chats?include=rights&limit=25${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
           "GET", undefined, relay.credential, { signal: controller.signal, timeoutMs: 0, maxBytes: 1024 * 1024, beforeSend: authorize });
         authorize();
@@ -116,7 +130,7 @@ export class CloneCapabilitiesDirectory {
         if (cursor && seen.has(cursor)) break;
         if (cursor) seen.add(cursor);
       } while (cursor && Object.keys(target.chats).length < 100);
-      authorize(); this.persist();
+      authorize(); await this.persist();
     } catch {
       console.info('[relay clone-capabilities] {"outcome":"unavailable"}');
     } finally { clearTimeout(timer); }

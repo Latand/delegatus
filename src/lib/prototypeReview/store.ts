@@ -1,4 +1,4 @@
-import { resolveShortId } from "@/lib/shortIds";
+import { matchesShortId } from "@/lib/shortIds";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -13,6 +13,7 @@ import { expandPrototypeInput, PrototypeError, PROTOTYPE_LIMITS } from "./input"
 import { copyMedia, mediaFilename } from "./copy";
 export { mediaFilename, sniffPrototype } from "./copy";
 import { findSeatRound, insertSeatRound, loadSeatRounds, mutateSeatRound } from "./seatRounds";
+import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT } from "@/lib/tasks/types";
 import type { PrototypeMedia, PrototypeReviewRound, PublishPrototypeInput } from "./types";
 
 export const prototypeRoot = () => statePath("prototype-reviews");
@@ -95,15 +96,18 @@ export const prototypePublicationId = (publicationKey: string) => `pr_${crypto.c
     A null task is the seat asking without one: the round goes to the seat's
     collection under `seatProject`. beforeWrite rechecks server authority
     inside the metadata commit, after publication preparation and admission. */
-export async function publishPrototype(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void): Promise<PrototypeReviewRound> {
-  return withViewerOperation("prototype.publish", () => publishRound(input, taskId, source, seatProject, critic, beforeWrite));
+/** `serverLinks` are the exact action links the calling service built beside
+    GitHub's; the agent publication schema admits no links at all. */
+export async function publishPrototype(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void, serverLinks?: ReadonlySet<string>): Promise<PrototypeReviewRound> {
+  return withViewerOperation("prototype.publish", () => publishRound(input, taskId, source, seatProject, critic, beforeWrite, serverLinks));
 }
-async function publishRound(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void): Promise<PrototypeReviewRound> {
+async function publishRound(input: PublishPrototypeInput, taskId: string | null, source: PrototypeReviewRound["source"], seatProject?: string, critic?: PrototypeReviewRound["critic"], beforeWrite?: () => void, serverLinks?: ReadonlySet<string>): Promise<PrototypeReviewRound> {
   for (const question of input.questions ?? []) {
     if (question.links && (question.links.length > 2 || question.links.some(link => {
       try {
         const url = new URL(link.href);
-        return !link.label.trim() || link.label.length > 2000 || /[\s<>]/u.test(link.href) || [...link.href].some(char => char.charCodeAt(0) < 32) || url.protocol !== "https:" || url.hostname !== "github.com" || !!url.username || !!url.password || !!url.port;
+        return !link.label.trim() || link.label.length > 2000 || /[\s<>]/u.test(link.href) || [...link.href].some(char => char.charCodeAt(0) < 32) || !!url.username || !!url.password
+          || (!serverLinks?.has(link.href) && (url.protocol !== "https:" || url.hostname !== "github.com" || !!url.port));
       } catch { return true; }
     }))) throw new PrototypeError("invalid server question links");
   }
@@ -179,16 +183,26 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
            decision is never dropped: a task whose budget is all decisions
            takes no further round. */
         const history = [...task.prototypeReviews ?? []];
-        const dropped: string[] = [];
+        const dropped: PrototypeReviewRound[] = [];
         const over = () => history.length + 1 > PROTOTYPE_LIMITS.taskRounds
           || Buffer.byteLength(JSON.stringify([...history,round])) > PROTOTYPE_LIMITS.taskMetadataBytes;
         while (over()) {
           const at = history.findIndex(r => !r.decision);
           if (at < 0) throw new PrototypeError(`this task already holds ${history.length} decided prototype rounds, the most its history keeps (${PROTOTYPE_LIMITS.taskRounds} rounds, ${PROTOTYPE_LIMITS.taskMetadataBytes} bytes of metadata). Nothing was published. Publish the next round on a follow-up task`,409);
-          dropped.push(history.splice(at,1)[0]!.id);
+          dropped.push(history.splice(at,1)[0]!);
         }
-        if (dropped.length) task.prototypeReviews = history;
-        removed.push(...dropped);
+        if (dropped.length) {
+          const retained = task.prototypeReviewEvictions ?? [];
+          const seen = new Set(retained.map(item => item.id));
+          const additions = dropped.filter(item => !seen.has(item.id)).map(item => ({
+            id: item.id, project: item.project, createdAt: item.createdAt,
+          }));
+          const room = Math.max(0, TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT - retained.length);
+          task.prototypeReviewEvictions = [...retained, ...additions.slice(0, room)];
+          if (additions.length > room) task.prototypeReviewHistoryTruncated = true;
+          task.prototypeReviews = history;
+          removed.push(...dropped.map(item => item.id));
+        }
         const all = tasks.flatMap(t => (t.prototypeReviews ?? []).map(r => ({ task: t, round: r })));
         const now = Date.now();
         for (const item of all) {
@@ -220,7 +234,7 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
 }
 
 export function resolvePrototypeReviewId(rounds: readonly Pick<PrototypeReviewRound, "id">[], given: string): string | null {
-  const result = resolveShortId(rounds.map(round => round.id), given);
-  if (result.kind === "ambiguous") throw Object.assign(new PrototypeError("reviewId is ambiguous; pass more characters", 409), { code: "short_id_ambiguous", candidates: result.candidates });
-  return result.kind === "match" ? result.value : null;
+  const matches = [...new Set(rounds.map(round => round.id).filter(id => matchesShortId(id, given)))].sort();
+  if (matches.length > 1) throw Object.assign(new PrototypeError("reviewId is ambiguous; pass more characters", 409), { code: "short_id_ambiguous", candidates: matches.slice(0, 8) });
+  return matches[0] ?? null;
 }

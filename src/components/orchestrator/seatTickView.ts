@@ -58,6 +58,7 @@ const REASONS: Record<SeatTickWakeReasonKind, MessageKey> = {
   "lane-event": "seatTick.reason.laneEvent",
   "unmerged-pr": "seatTick.reason.unmergedPr",
   stalled: "seatTick.reason.stalled",
+  "stopped-lane": "seatTick.reason.stoppedLane",
   "autonomy-idle": "seatTick.reason.autonomyIdle",
   "autonomy-ended": "seatTick.reason.autonomyEnded",
   "unstarted-task": "seatTick.reason.unstartedTask",
@@ -72,6 +73,7 @@ const REASONS: Record<SeatTickWakeReasonKind, MessageKey> = {
   "permission-request": "seatTick.reason.permissionRequest",
   "worker-ask": "seatTick.reason.workerAsk",
   "disk-pressure": "seatTick.reason.diskPressure",
+  "disk-cleaner": "seatTick.reason.diskCleaner",
 };
 
 /** Every reason key, so the parity test can hold all of them in both locales. */
