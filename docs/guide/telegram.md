@@ -113,8 +113,14 @@ answers with.
   context keeps it saved as pending. An interrupted owner turn is retried once
   after startup.
 - When the service offers them, the card can create a new clone.
-- A published prototype review goes to the paired owner's private chat, where a
-  reply records the decision.
+- With a paired Celestia clone, Delegatus sends to allowlisted private chats
+  through Relay v1. Celestia currently accepts direct sends to the pairing
+  owner's private chat. If Relay returns `403 chat_not_allowed` for another
+  private chat, Delegatus records the refusal on that destination and can use
+  the connected receiving bot. An uncertain result keeps its original key.
+- A published prototype review goes to the paired owner's private chat.
+  Carousels can span several messages with up to ten frames each. Reply to any
+  part to record the decision. The last part links to the full review.
 - Reading the owner's group history through `relay_owner_history` stays behind
   the owner tools switch, off by default.
   With `action: "media"`, `chat`, `messageId` and your evidence `directory`,

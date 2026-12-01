@@ -49,7 +49,7 @@ class ClonePayloadRefusal extends Error {}
 /** Only known wire fields are expressible. Unknown Telegram options keep the
  * local route instead of being silently dropped by the relay adapter. */
 export function cloneMethodAdmission(method: string, params: Record<string, unknown>, common: CloneSendInput,
-  limits: CloneSendLimits, rights: CloneSendRights | null): CloneMethodPayload | { reason: string } {
+  limits: CloneSendLimits, rights: CloneSendRights | null, privateChat = false): CloneMethodPayload | { reason: string } {
   if (!limits.methods.includes(method)) return { reason: `does not advertise ${method}` };
   if (!fields[method]) return { reason: `has no relay adapter for ${method}` };
   const kinds = new Map<string, string>();
@@ -123,7 +123,9 @@ export function cloneMethodAdmission(method: string, params: Record<string, unkn
     if (Buffer.byteLength(JSON.stringify(input)) > 65536) return { reason: "requires message metadata within the relay's size limit" };
     // Coverage already supports text. Missing rights must not withdraw that
     // legacy route; file methods always require fresh, explicit flags.
-    if (!rights) return method === "sendMessage" ? { input, files } : { reason: "has no verified current sending rights in this chat" };
+    // The directory only lists group rights. The service authorizes private
+    // recipients during the actual send.
+    if (!rights) return method === "sendMessage" || privateChat ? { input, files } : { reason: "has no verified current sending rights in this chat" };
     if (["left", "kicked"].includes(rights.status)) return { reason: "is no longer a member of this chat" };
     const denied = files.find(f => rights[permission[f.kind]] !== true);
     if (denied) return { reason: `lacks the right to send ${denied.kind} attachments in this chat` };

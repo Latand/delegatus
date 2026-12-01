@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
+import { Database } from "bun:sqlite";
 import { fileConfirmationReason } from "./fileConfirmationContract";
 import { officeParts, officeZip } from "./officeDocuments.fixture";
 
@@ -12,6 +13,7 @@ const OLD_STATE = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = path.join(SANDBOX, "state");
 
 const { TelegramBotError, TelegramBotService, productionTelegramBotDependencies, splitMessageText } = await import("./service");
+type TelegramBotDependencies = import("./service").TelegramBotDependencies;
 const { FakeBotTransport, fakeBotToken, ok, refused, unreachable } = await import("./fakeTransport");
 const { createBotApiTransport, telegramBotTokenPath } = await import("./transport");
 const { statePath } = await import("@/lib/configDir");
@@ -46,9 +48,10 @@ function me(overrides: Record<string, unknown> = {}) {
   return ok({ id: BOT_ID, is_bot: true, first_name: "Report Bot", username: "report_test_bot", can_join_groups: true, can_read_all_group_messages: false, ...overrides });
 }
 
-function newService() {
+function newService(overrides: Partial<TelegramBotDependencies> = {}) {
   return new TelegramBotService({
     ...productionTelegramBotDependencies(),
+    clones: undefined,
     transportFor: (token) => {
       tokensSeen.push(token);
       return transport;
@@ -58,6 +61,7 @@ function newService() {
     sleep: async (ms) => { sleeps.push(ms); },
     conversationTitle: (id) => (id === "conversation_writer" ? "Weekly report writer" : null),
     documentEnvironment: () => ({ home: HOME, stateDir: process.env.LLV_STATE_DIR! }),
+    ...overrides,
   });
 }
 
@@ -127,6 +131,39 @@ test("connect requires a bot, stores the token owner-only, and never returns it"
   const serialized = JSON.stringify(status) + JSON.stringify(service.listChats());
   expect(serialized).not.toContain(TOKEN_TAIL);
   expect(serialized).not.toContain(String(BOT_ID));
+});
+
+test("poll-loop sign-in refusal settles asynchronously while SQLite is busy", async () => {
+  service = newService({ signInHook: () => "Sign-in refused" });
+  transport.script("getMe", me());
+  await service.connect(TOKEN);
+  await service.stopPoller();
+  const privateChat = { id: 700000606, type: "private", first_name: "Person" };
+  transport.script("getUpdates", ok([{
+    update_id: 1,
+    message: { message_id: 1, date: T0 + 1, chat: privateChat, from: SENDER, text: "/start fixture-code" },
+  }]));
+
+  const writer = new Database(statePath("telegram", "bot.sqlite"), { strict: true });
+  let releaseTimer: ReturnType<typeof setTimeout> | null = null;
+  transport.handlers.sendMessage = () => {
+    writer.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+    releaseTimer = setTimeout(() => writer.exec("COMMIT"), 60);
+    return refused(429, "temporary refusal", { retryAfterSeconds: 1 });
+  };
+
+  let beats = 0;
+  const heartbeat = setInterval(() => { beats++; }, 2);
+  try {
+    expect(await service.pollOnce(new AbortController().signal)).toEqual({ next: "continue", delayMs: 0 });
+    expect(beats).toBeGreaterThan(2);
+    expect(transport.callsOf("sendMessage")).toHaveLength(1);
+  } finally {
+    clearInterval(heartbeat);
+    if (releaseTimer) clearTimeout(releaseTimer);
+    if (writer.inTransaction) writer.exec("ROLLBACK");
+    writer.close();
+  }
 });
 
 test("a webhook set elsewhere is never deleted: the bot connects, posts, and says reading is blocked", async () => {
@@ -372,6 +409,7 @@ test("a truncated HTTP success stays pending across a service restart", async ()
   let httpCalls = 0;
   const dependencies = {
     ...productionTelegramBotDependencies(),
+    clones: undefined,
     transportFor: () => createBotApiTransport(TOKEN, async (url) => {
       if (url.endsWith("/getChatMember")) return Response.json({ ok: true, result: { status: "administrator" } });
       httpCalls += 1;
@@ -1052,15 +1090,18 @@ test("a connection that fails during a send is uncertain too: it may have been p
   expect(again.code).toBe("send_uncertain");
   expect(transport.callsOf("sendMessage")).toHaveLength(1);
 
-  /* A later part cut the same way reports the parts that did go out and
-     says the rest may or may not have. */
+  /* A later part cut keeps the known prefix and fences the original key. */
   let id = 80;
   let calls = 0;
   transport.handlers.sendMessage = () => (calls++ === 0 ? ok({ message_id: id++, date: T0 }) : unreachable("network_failed"));
   const partial = await refusal(() => service.send({ conversationId: "conversation_writer", clientRequestId: "req-cut-2", chat: "team-reports", text: `${"x".repeat(3000)}\n\n${"y".repeat(3000)}` }));
-  expect(partial.code).toBe("send_partial");
+  expect(partial.code).toBe("send_uncertain");
   expect(partial.extra.sentMessageIds).toEqual([80]);
-  expect(partial.message).toContain("may or may not have been posted");
+  expect(partial.message).toContain("same clientRequestId");
+  expect(Reflect.get(service, "storeCache")?.sendRow("text:conversation_writer", "req-cut-2"))
+    .toMatchObject({ state: "pending", messageIds: [80] });
+  await refusal(() => service.send({ conversationId: "conversation_writer", clientRequestId: "req-cut-2", chat: "team-reports", text: "retry" }));
+  expect(calls).toBe(2);
 });
 
 test("long plain text is split into at most four parts; only the first replies; html is never split", async () => {
@@ -1167,6 +1208,7 @@ test("privacy turned off after the bot joined a group asks for a re-add until th
   transport.script("getMe", me({ can_read_all_group_messages: true }));
   const later = new TelegramBotService({
     ...productionTelegramBotDependencies(),
+    clones: undefined,
     transportFor: () => transport,
     now: () => new Date(NOW.getTime() + 60_000),
     sleep: async () => {},

@@ -191,6 +191,8 @@ async function advance(row: LinkProposal, ports: ProposalPorts): Promise<void> {
   if (answer.body.state === "blocked") { if (row.error !== "peer-not-ready") transition(row.id, ["waiting"], { error: "peer-not-ready" }, ports.now()); return; }
   const code = answer.body.code;
   if (answer.body.state !== "approved" || typeof code !== "string") return;
+  // The answer here is read again: it may have changed while the claim travelled.
+  if (seat && (seat.declined(row) || seat.held(row))) { cancelProposal(row.id, "declined", ports.now()); return; }
   // The operator may have withdrawn it while the answer travelled.
   if (!transition(row.id, ["waiting"], { status: "connecting", error: undefined }, ports.now())) return;
   connecting.add(row.id);
