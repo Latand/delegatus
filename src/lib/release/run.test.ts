@@ -625,13 +625,17 @@ function publishFixture() {
   const setting = { enabled: true, askBeforePublish: true, minChanges: 30, minGapHours: 12,
     updatedAt: "2026-10-12T00:00:00Z", setBy: { kind: "gateway" as const, project, conversationId: null, seatEpoch: null }, why: null };
   const lanes: Record<string, ReturnType<ReleasePorts["pipeline"]>> = {
-    release: { state: "completed", merged: true, declined: false, mergeCommit: commit, pr: 7 },
+    release: { state: "completed", merged: true, mergeBy: "auto-merge", declined: false, mergeCommit: commit, pr: 7 },
     publish: { state: "running", merged: false, declined: false },
   };
   mutateReleaseProject(project, row => ({ ...row, live: { key: "release-key", cut: "one", lastTag: "v1.0.0", trigger: "amount", startedAt: 0,
     taskId: "task", pipelineId: "release", request: { task: "Release", repoDir: "repo", src: "seat", baseBranch: "main", publication: "remote-branch", stages: [] } } }));
   const ports: ReleasePorts = { now: () => policy.now, settings: () => setting, taskDone: () => true, supersedingTag: async () => null,
-    observe: async () => ({ policy, repoDir: "repo", src: "seat" }),
+    observe: async (_project, cut) => {
+      const lane = lanes.release;
+      return { policy, repoDir: "repo", src: "seat", recoveryForPipeline: "release",
+        recovery: cut && lane?.merged && lane.mergeCommit && lane.pr ? { commit: lane.mergeCommit, pr: lane.pr, cut } : null };
+    },
     task: () => { throw new Error("must reuse task"); }, pipeline: id => lanes[id],
     create: async (request, key) => { requests.push({ request, key }); return "publish"; } };
   return { project, policy, commit, requests, ports, lanes, setting };
@@ -946,7 +950,8 @@ test("a refreshed release is blocked when product changes arrive after its cut a
   expect(writes).toHaveLength(1); expect(lane.merge?.updates).toHaveLength(1);
   expect(git("show", `${merged}:feature.ts`)).toBe("export const feature = true;");
   const h = publishFixture();
-  h.lanes.release = { state: lane.state, merged: lane.merge?.state === "merged", declined: false, mergeCommit: lane.merge?.mergeCommit, pr: lane.merge?.prNumber };
+  h.lanes.release = { state: lane.state, merged: lane.merge?.state === "merged", mergeBy: lane.merge?.by,
+    declined: false, mergeCommit: lane.merge?.mergeCommit, pr: lane.merge?.prNumber };
   mutateReleaseProject(h.project, row => ({ ...row, live: { ...row.live!, cut } }));
   h.policy.deployments = [{ revision: cut, at: 0 }];
   h.policy.isAncestor = (a, b) => { try { git("merge-base", "--is-ancestor", a, b); return true; } catch { return false; } };

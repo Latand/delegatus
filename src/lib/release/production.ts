@@ -20,11 +20,12 @@ import { productionReleaseController, releaseRequestDigest, ReleaseValidationRef
 import { releaseCut, type ReleaseChange, type ReleaseDeployment } from "./policy";
 import { RELEASE_DEFAULTS } from "./settings";
 import { SEAT_TICK_WAKE_INTERVAL_MS } from "@/lib/monitor/seatTick";
-import { proveForgeRelease, type MergedReleasePr } from "./mergeProof";
+import { proveForgeRelease, proveReleasePrIdentity, type MergedReleasePr } from "./mergeProof";
 
 const commitSha = /^[a-f0-9]{40}$/;
 async function command(file: string, args: string[], cwd?: string): Promise<string> {
-  return (await promisify(execFile)(file, args, { cwd, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 })).stdout.trim();
+  const env = file === "git" ? { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" } : process.env;
+  return (await promisify(execFile)(file, args, { cwd, env, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 })).stdout.trim();
 }
 function compareReleaseVersions(a: string, b: string): number {
   const left = a.slice(1).split(".").map(BigInt), right = b.slice(1).split(".").map(BigInt);
@@ -37,23 +38,37 @@ export async function latestReleaseTag(repoDir: string, run: typeof command = co
   return readLatestReleaseTag(repoDir, run);
 }
 async function readLatestReleaseTag(repoDir: string, run: typeof command) {
-  const refs = (await run("git", ["ls-remote", "--tags", "--refs", "origin"], repoDir)).split("\n")
-    .map(line => line.trim().split(/\s+/)).filter(parts => parts.length === 2 && /^refs\/tags\/v\d+\.\d+\.\d+$/.test(parts[1]!));
-  refs.sort((a, b) => compareReleaseVersions(a[1]!.slice("refs/tags/".length), b[1]!.slice("refs/tags/".length)));
-  const [object, ref] = refs[0] ?? [];
-  if (!object || !ref) throw new Error("release waits for an existing version tag");
-  const name = ref.slice("refs/tags/".length);
-  const local = await run("git", ["rev-parse", ref], repoDir);
-  if (local !== object) throw new Error("latest remote release tag is missing or differs locally");
-  const annotation = await run("git", ["cat-file", "-p", ref], repoDir);
+  const tag = (await remoteReleaseTags(repoDir, run))[0];
+  if (!tag) throw new Error("release waits for an existing version tag");
+  const git = (...args: string[]) => run("git", args, repoDir);
+  const target = await releaseTagTarget(tag, git);
+  if (!target) throw new Error("latest remote release tag is missing or differs locally");
+  const { name, ref } = tag;
+  const timestamp = await git("for-each-ref", "--format=%(creatordate:unix)", ref);
+  if (!/^\d+$/.test(timestamp)) throw new Error("latest remote release tag date is unreadable");
+  return { name, version: name.slice(1), at: Number(timestamp) * 1000, boundary: target.boundary };
+}
+async function remoteReleaseTags(repoDir: string, run: typeof command) {
+  return (await run("git", ["ls-remote", "--tags", "--refs", "origin"], repoDir)).split("\n")
+    .map(line => line.trim().split(/\s+/))
+    .filter(parts => parts.length === 2 && commitSha.test(parts[0]!) && /^refs\/tags\/v\d+\.\d+\.\d+$/.test(parts[1]!))
+    .map(([object, ref]) => ({ object: object!, ref: ref!, name: ref!.slice("refs/tags/".length) }))
+    .sort((a, b) => compareReleaseVersions(a.name, b.name));
+}
+async function releaseTagTarget(tag: { ref: string; object: string }, git: (...args: string[]) => Promise<string>) {
+  if (await git("rev-parse", tag.ref) !== tag.object) return null;
+  const revision = await git("rev-parse", "--verify", `${tag.object}^{commit}`);
+  if (!commitSha.test(revision)) throw new Error("remote release tag revision is unreadable");
+  if (revision === tag.object) return { revision, boundary: null };
+  const annotation = await git("cat-file", "-p", tag.object);
   const boundary = releaseCutFromTag(annotation);
   if (boundary) {
-    try { await run("git", ["merge-base", "--is-ancestor", boundary, `${name}^{commit}`], repoDir); }
-    catch { throw new Error("latest remote release tag has an invalid changelog boundary"); }
+    try { await git("merge-base", "--is-ancestor", boundary, revision); }
+    catch { throw new Error("remote release tag has an invalid changelog boundary"); }
+  } else if (/^Release-Cut:/im.test(annotation)) {
+    throw new Error("remote release tag has an invalid changelog boundary");
   }
-  const timestamp = await run("git", ["for-each-ref", "--format=%(creatordate:unix)", ref], repoDir);
-  if (!/^\d+$/.test(timestamp)) throw new Error("latest remote release tag date is unreadable");
-  return { name, version: name.slice(1), at: Number(timestamp) * 1000, boundary };
+  return { revision, boundary };
 }
 async function releasePackage(revision: string, git: (...args: string[]) => Promise<string>): Promise<{ name: string; version: string } | null> {
   if (!await git("ls-tree", "--name-only", revision, "--", "package.json")) return null;
@@ -63,10 +78,14 @@ async function releasePackage(revision: string, git: (...args: string[]) => Prom
   }
   return { name: metadata.name, version: metadata.version };
 }
-async function registryHasRelease(packageName: string, version: string): Promise<boolean> {
+async function registryRelease(packageName: string, version: string): Promise<{ version?: string; gitHead?: string } | null> {
   const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/${version}`, { signal: AbortSignal.timeout(15_000) });
   if (!response.ok && response.status !== 404) throw new Error("release registry status is unreadable");
-  return response.ok && (await response.json() as { version?: string }).version === version;
+  return response.ok ? await response.json() : null;
+}
+async function registryHasRelease(packageName: string, version: string, revision: string): Promise<boolean> {
+  const manifest = await registryRelease(packageName, version);
+  return manifest?.version === version && manifest.gitHead === revision;
 }
 export async function mergedReleasePullRequests(repo: string, version: string, main: string, git: (...args: string[]) => Promise<string>, run: typeof command = command): Promise<MergedReleasePr[]> {
   if (!/^\d+\.\d+\.\d+$/.test(version)) return [];
@@ -93,29 +112,17 @@ export async function mergedReleasePullRequests(repo: string, version: string, m
 /** A tag alone cannot prove publication, and an unrelated cut cannot supersede this run. */
 export async function supersedingReleaseTag(repoDir: string, saved: { cut: string; lastTag: string }, run: typeof command = command,
   published: typeof registryHasRelease = registryHasRelease): Promise<string | null> {
-  const old = saved.lastTag.slice(1).split(".").map(BigInt);
   await run("git", ["fetch", "origin", "main", "--tags"], repoDir);
-  const lines = (await run("git", ["ls-remote", "--tags", "--refs", "origin"], repoDir)).split("\n")
-    .map(line => line.trim().split(/\s+/)).filter(parts => parts.length === 2 && /^refs\/tags\/v\d+\.\d+\.\d+$/.test(parts[1]!))
-    .map(([object, ref]) => ({ object: object!, name: ref!.slice("refs/tags/".length) }))
-    .sort((a, b) => compareReleaseVersions(a.name, b.name));
-  const candidates = lines.filter(({ name }) => {
-    const next = name.slice(1).split(".").map(BigInt);
-    for (let index = 0; index < old.length; index++) {
-      if (next[index] !== old[index]) return next[index] > old[index];
-    }
-    return false;
-  });
-  if (candidates.length === 0) return null;
-  const pkg = await releasePackage("origin/main", (...args) => run("git", args, repoDir));
-  if (!pkg) return null;
-  for (const { name, object } of candidates) {
-    const version = name.slice(1);
-    if (await run("git", ["rev-parse", `refs/tags/${name}`], repoDir) !== object) continue;
-    const revision = await run("git", ["rev-parse", `${name}^{commit}`], repoDir);
-    try { await run("git", ["merge-base", "--is-ancestor", saved.cut, revision], repoDir); }
+  const git = (...args: string[]) => run("git", args, repoDir);
+  for (const tag of await remoteReleaseTags(repoDir, run)) {
+    if (compareReleaseVersions(tag.name, saved.lastTag) >= 0) break;
+    const target = await releaseTagTarget(tag, git);
+    if (!target) continue;
+    try { await git("merge-base", "--is-ancestor", saved.cut, target.boundary ?? target.revision); }
     catch (error) { if ((error as { code?: number }).code === 1) continue; throw error; }
-    if (await published(pkg.name, version)) return name;
+    const version = tag.name.slice(1);
+    const pkg = await releasePackage(target.revision, git);
+    if (pkg?.version === version && await published(pkg.name, version, target.revision)) return tag.name;
   }
   return null;
 }
@@ -269,7 +276,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
       }
       const cut = frozenCut ? { revision: frozenCut } : await releaseCut(deployments, isAncestor, sources.now());
       const changes = cut ? await changesSinceRelease(repoDir, name, cut.revision, command, tag.boundary) : [];
-      const registryHasTag = await registryHasRelease(pkg.name, version);
+      const registryHasTag = (await registryRelease(pkg.name, version))?.version === version;
       const repo = await command("gh", ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], repoDir);
       const snapshot = lanes();
       const releasePrs = pkg.version !== version ? await mergedReleasePullRequests(repo, pkg.version, main, git) : [];
@@ -286,15 +293,17 @@ export function releaseControllerForSources(sources: SeatTickSources) {
           const preparationId = runRecord.releasePipelineId ?? runRecord.pipelineId;
           const preparation = preparationId && snapshot.find(preparationId);
           if (!preparation || canonicalOrchestratorProject(preparation.project) !== project) continue;
-          const receipt = snapshot.resolve(preparation).merge;
+          const mergeOwner = snapshot.resolve(preparation);
+          const receipt = mergeOwner.merge;
           for (const releasePr of releasePrs) {
             const directHandoff = receipt?.state === "merged" && receipt.by === "auto-merge"
               && receipt.prNumber === releasePr.pr && receipt.mergeCommit === releasePr.commit
               && receipt.repository?.toLowerCase() === repo.toLowerCase();
             if (directHandoff) {
-              try { await git("merge-base", "--is-ancestor", runRecord.cut, main); }
-              catch { continue; }
-              proven.push({ ...releasePr, cut: runRecord.cut, preparationId: preparation.id });
+              if (receipt.mergedHead === releasePr.head
+                && await proveReleasePrIdentity(repo, releasePr, runRecord.cut, project, preparation, mergeOwner, git)) {
+                proven.push({ ...releasePr, cut: runRecord.cut, preparationId: preparation.id });
+              }
               continue;
             }
             // Outside-merge receipts are written by the watcher after GitHub
@@ -306,7 +315,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
             }
           }
         }
-        const unique = [...new Map(proven.map(proof => [`${proof.pr}:${proof.cut}:${proof.preparationId}`, proof])).values()];
+        const unique = [...new Map(proven.map(proof => [`${proof.pr}:${proof.commit}:${proof.cut}:${proof.preparationId}`, proof])).values()];
         if (unique.length === 1) {
           const proof = unique[0]!;
           recovery = { commit: proof.commit, pr: proof.pr, cut: proof.cut };
@@ -340,7 +349,9 @@ export function releaseControllerForSources(sources: SeatTickSources) {
           if (lane.merge?.state === "merged" || published) return false;
           if (mergeActive(lane)) return true;
           if (lane.merge?.state === "cancelled" || lane.merge?.state === "blocked" && lane.merge.reason === "the PR was closed") return false;
-          return !releaseProject().history.some(run => run.pipelineId === p.id && run.outcome === "superseded");
+          const { history, supersededPreparations } = releaseProject();
+          return !supersededPreparations?.includes(p.id)
+            && !history.some(run => (run.releasePipelineId ?? run.pipelineId) === p.id && run.outcome === "superseded");
         }),
         mainVersion: pkg.version, lastTag: { name, version, at, boundary: tag.boundary }, registryHasTag,
         checks: await requiredReleaseChecks(repo, [main, ...(cut ? [cut.revision] : [])]), hold: null,

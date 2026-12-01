@@ -18,6 +18,8 @@ export interface ReleaseRun {
 export interface ReleaseProject {
   live: ReleaseRun | null;
   history: (ReleaseRun & { outcome: ReleaseOutcome; at: number; reason?: string })[];
+  /** Compact terminal evidence for preparations that outlast the recent history. */
+  supersededPreparations?: string[];
   request: { at: string; by: SeatTickSettingsActor; why: string | null; taskId?: string } | null;
   hold: { reason: string; at: string; by: SeatTickSettingsActor } | null;
   observation: (ReleaseDecision & { at: number; lastTag: string; nextEligibleAt: number }) | null;
@@ -35,6 +37,15 @@ function read(): Record<string, ReleaseProject> {
   }
 }
 export function readReleaseProject(project: string): ReleaseProject { return read()[project] ?? empty(); }
+export function appendReleaseOutcome(row: ReleaseProject, outcome: ReleaseProject["history"][number]): ReleaseProject {
+  const history = [...row.history, outcome];
+  const evicted = history.slice(0, -10).flatMap(run => {
+    const preparation = run.releasePipelineId ?? run.pipelineId;
+    return run.outcome === "superseded" && preparation ? [preparation] : [];
+  });
+  return { ...row, history: history.slice(-10),
+    ...(evicted.length ? { supersededPreparations: [...new Set([...(row.supersededPreparations ?? []), ...evicted])] } : {}) };
+}
 export function mutateReleaseProject(project: string, mutate: (row: ReleaseProject) => ReleaseProject): ReleaseProject {
   const file = statePath("release-runs.json");
   fs.mkdirSync(path.dirname(file), { recursive: true });

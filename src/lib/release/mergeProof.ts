@@ -32,6 +32,25 @@ async function bodyMatchesReleaseCut(body: string, cut: string, git: (...args: s
   return true;
 }
 
+export async function proveReleasePrIdentity(repo: string, pr: MergedReleasePr, cut: string, project: string,
+  preparation: Pipeline, owner: Pipeline, git: (...args: string[]) => Promise<string>): Promise<string | null> {
+  const targetsPr = (target: NonNullable<Pipeline["delivery"]>["target"]) =>
+    canonicalOrchestratorProject(target.repository) === project
+      && githubRepositoryOfRemote(target.remote)?.toLowerCase() === repo.toLowerCase() && target.branch === `refs/heads/${pr.branch}`
+      && (target.pr == null || target.pr === pr.pr) && !target.prRepository;
+  const delivery = owner.delivery;
+  const terminalOwner = owner.state === "completed" || (owner.id === preparation.id && owner.state === "closed");
+  if (!pr.sameRepository || typeof pr.branch !== "string" || !pr.branch || typeof pr.body !== "string"
+    || !pr.head || !commitSha.test(pr.head) || !preparation.delivery || !targetsPr(preparation.delivery.target)
+    || !delivery || !targetsPr(delivery.target) || delivery.disposition !== "owner" || delivery.ownerId !== owner.id
+    || delivery.active || !terminalOwner) return null;
+  try {
+    if (!await bodyMatchesReleaseCut(pr.body, cut, git)) return null;
+    await git("merge-base", "--is-ancestor", cut, pr.commit);
+    return pr.head;
+  } catch { return null; }
+}
+
 async function releasePatchId(repoDir: string, base: string, head: string, signal: AbortSignal): Promise<string | null> {
   const diff = spawn("git", ["--no-replace-objects", "diff", "--binary", "--full-index", "--no-renames",
     "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--ignore-submodules=none",
@@ -50,16 +69,6 @@ async function releasePatchId(repoDir: string, base: string, head: string, signa
 
 export async function proveForgeRelease(repoDir: string, repo: string, main: string, pr: MergedReleasePr, cut: string,
   project: string, preparation: Pipeline, lane: Pipeline): Promise<boolean> {
-  const targetsPr = (target: NonNullable<Pipeline["delivery"]>["target"]) =>
-    canonicalOrchestratorProject(target.repository) === project
-      && githubRepositoryOfRemote(target.remote)?.toLowerCase() === repo.toLowerCase() && target.branch === `refs/heads/${pr.branch}`
-      && (target.pr == null || target.pr === pr.pr) && !target.prRepository;
-  const delivery = lane.delivery;
-  const terminalOwner = lane.state === "completed" || (lane.id === preparation.id && lane.state === "closed");
-  if (!pr.sameRepository || typeof pr.branch !== "string" || !pr.branch || typeof pr.body !== "string"
-    || !pr.head || !commitSha.test(pr.head) || !preparation.delivery || !targetsPr(preparation.delivery.target)
-    || !delivery || !targetsPr(delivery.target) || delivery.disposition !== "owner" || delivery.ownerId !== lane.id
-    || delivery.active || !terminalOwner) return false;
   const review = latestOperationalStageAttempt(lane, "review");
   const reviewed = review?.state === "passed" ? review.reviewHeadSha ?? review.outputBaseHead ?? review.report?.provenance.head : null;
   // A fix-only owner supplies its completed head. The publisher still
@@ -71,10 +80,10 @@ export async function proveForgeRelease(repoDir: string, repo: string, main: str
   const signal = AbortSignal.timeout(30_000);
   const git = async (...args: string[]) => (await exec("git", ["--no-replace-objects", ...args], { cwd: repoDir, signal, maxBuffer })).stdout.trim();
   try {
-    if (!await bodyMatchesReleaseCut(pr.body, cut, git)) return false;
+    const head = await proveReleasePrIdentity(repo, pr, cut, project, preparation, lane, git);
+    if (!head) return false;
     await git("merge-base", "--is-ancestor", pr.commit, main);
-    await git("merge-base", "--is-ancestor", cut, pr.commit);
-    const differentHeads = [...new Set([reviewedHead, pr.head])].filter(head => head !== pr.commit);
+    const differentHeads = [...new Set([reviewedHead, head])].filter(head => head !== pr.commit);
     if (!differentHeads.length) return true;
     const tree = await git("rev-parse", `${pr.commit}^{tree}`);
     // Bind proof to the commits GitHub integrated for this PR. A squash has

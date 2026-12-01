@@ -120,7 +120,12 @@ test("a local-only failed-push version cannot replace the last remote release ta
 test("a manually pushed and published tag covers an older frozen cut", async () => {
   const h = await repository();
   expect(await supersedingReleaseTag(h.repo, { cut: h.cut, lastTag: "v1.13.0" }, undefined,
-    async (name, version) => { expect(name).toBe("release-fixture"); expect(version).toBe("1.15.0"); return true; })).toBe("v1.15.0");
+    async (name, version, revision) => {
+      expect(name).toBe("release-fixture");
+      expect(version).toBe("1.15.0");
+      expect(revision).toBe(h.released);
+      return true;
+    })).toBe("v1.15.0");
 });
 
 test("review: an unpublished higher tag does not hide a published covering release", async () => {
