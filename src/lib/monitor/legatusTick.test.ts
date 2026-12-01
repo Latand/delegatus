@@ -695,11 +695,15 @@ test("a successor receives waiting forms acknowledged by its predecessor, with s
 
     const successor = designate(project, "conversation_legatus_successor_forms");
     expect(successor.seatEpoch).toBeGreaterThan(firstSeat.seatEpoch);
+    await reconcileLegatusFormAgenda();
+    expect(pendingSeatAgenda(project, 20).map(row => row.ref)).toEqual([waiting.id]);
     const rig = withAgenda(harness({ seat: successor, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+      stateFile: path.join(process.env.LLV_STATE_DIR!, "legatus-successor-tick.json"),
       delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "fixture-successor-wake" } }));
-    rig.deps.sources!.reconcileOperatorLaunchAgenda = reconcileLegatusFormAgenda;
-    await runSeatTickCheck(project, rig.deps);
-    expect(rig.sent[0]).toMatchObject({ conversationId: successor.conversationId, text: expect.stringContaining(waiting.id) });
+    const wake = await runSeatTickCheck(project, rig.deps);
+    expect(wake?.reasons).toEqual(["legatus-question"]);
+    expect(rig.sent[0]?.conversationId).toBe(successor.conversationId);
+    expect(rig.sent[0]!.text).toContain(waiting.id);
     expect(rig.sent[0]!.text).not.toContain(settled.id);
     await acknowledgeSeatAgenda(project, first.map(agendaVersionFor));
     const next = pendingSeatAgenda(project, 20);

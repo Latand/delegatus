@@ -47639,7 +47639,9 @@ describe("installer guide: old state, project search, newcomer clarity", () => {
             failures.push(`${at}: unavailable Legatus setting reads ${reading.legatusUnavailable}`);
           }
           const retry = row.getByRole("button", { name: translate(lang, "settings.privacy.retry"), exact: true });
-          if (width === 390 && (await retry.boundingBox())!.height < 44) failures.push(`${at}: Legatus retry target is under 44px`);
+          await retry.waitFor();
+          const retryHeight = await retry.evaluate(button => button.getBoundingClientRect().height);
+          if (width === 390 && retryHeight < 44) failures.push(`${at}: Legatus retry target is ${retryHeight}px, under 44px`);
           await frame("orchestrator-legatus-unavailable", ["[data-onboarding-legatus]"]);
           await page.evaluate(() => document.documentElement.removeAttribute("data-fail-legatus-reads"));
           await retry.click();

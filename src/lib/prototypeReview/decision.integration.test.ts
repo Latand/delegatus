@@ -229,13 +229,16 @@ test("the real ingress delivers and recovers a recorded Legatus author, and a ma
     const ownerRound = await form("Identical owner choice");
     const parent = prototypeReference(round);
     const reply = "рекомендовані";
-    const before = runtime.delivered.length;
     const match = matchPrototypeAnswer(reply, [], undefined, loadSeatRounds(project), parent);
     if (!match?.input) throw new Error("owner reply did not match the waiting form");
     const takeRecommendations = { chosen: [], comment: "", skip: true as const };
     expect((await sendRecordedLegatusDecision(round, `prototype-decision:${round.id}`)).status).toBe(409);
-    expect(decidePrototype({ ...author, authorize() {} }, null, { reviewId: round.id, ...takeRecommendations }, world)).toBe(true);
     expect(decidePrototype({ kind: "operator-in-process", authorize() {} }, null, { reviewId: ownerRound.id, ...takeRecommendations }, world)).toBe(true);
+    const ownerCount = runtime.delivered.length + 1;
+    await deliverPrototypeDecision(null, ownerRound.id, ports());
+    await until(() => runtime.delivered.length === ownerCount);
+    const before = runtime.delivered.length;
+    expect(decidePrototype({ ...author, authorize() {} }, null, { reviewId: round.id, ...takeRecommendations }, world)).toBe(true);
     const reading = readSeatRounds(project).rounds;
     const legatusRead = reading.find(item => item.id === round.id)!.decision!;
     const ownerRead = reading.find(item => item.id === ownerRound.id)!.decision!;
@@ -304,7 +307,10 @@ test("the real ingress delivers and recovers a recorded Legatus author, and a ma
     expect(refused).toBe(true);
     expect(runtime.registry.deliveryAdmissionForKey(runtime.conversationId, racingKey).outcome).toBe("not-executed");
     expect(findSeatRound(racing.id)!.decision).toMatchObject({ decidedBy: operator, revision: 2 });
-    expect(runtime.delivered).toHaveLength(before + 2);
+    // Settle the replacement operator answer before the next test
+    // takes its baseline delivery count.
+    await deliverPrototypeDecision(null, racing.id, ports());
+    await until(() => runtime.delivered.length === before + 3);
   } finally {
     updateOperatorSettings({ legatus: { enabled: false, changedBy: operator } }, designationTime);
   }
