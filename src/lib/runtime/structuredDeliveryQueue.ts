@@ -2681,7 +2681,7 @@ export class StructuredDeliveryQueue {
           return true;
         }
         if (!current.value) {
-          await this.cancelIdleContinuation(effect.operationId, claimed.value);
+          await this.cancelIdleContinuation(effect.operationId, claimed.value, ["delivering"]);
           continue;
         }
       }
@@ -3694,6 +3694,17 @@ export class StructuredDeliveryQueue {
     }
   }
 
+  private async cancelIdleContinuation(operationId: string, receipt: StructuredOperationStatus | null,
+    fromStatuses: RuntimeTransitionOptions["fromStatuses"] = ["pending", "queued"]) {
+    // A competing executor may have claimed the row since this pass read it.
+    const options = { fromStatuses };
+    if (receipt?.deliveryUnverified || receipt?.reason === "delivery-auto-retry") {
+      await this.terminalizeUnverified(operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: idle-continuation-cancelled`, undefined, options);
+    } else {
+      await this.transitionUnlessSettled(operationId, "failed", { reason: "idle-continuation-cancelled" }, options);
+    }
+  }
+
   /**
    * Terminalizes an operation whose outcome nothing proved — a send an executor
    * took and could not answer for, a compaction an earlier one issued. `uncertain` is a
@@ -3701,20 +3712,12 @@ export class StructuredDeliveryQueue {
    * before #862 rejects it; the operation must still settle rather than wedge
    * the conversation's queue behind a receipt no pass can ever clear.
    */
-  private async cancelIdleContinuation(operationId: string, receipt: StructuredOperationStatus | null) {
-    if (receipt?.deliveryUnverified || receipt?.reason === "delivery-auto-retry") {
-      await this.terminalizeUnverified(operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: idle-continuation-cancelled`);
-    } else {
-      await this.transitionUnlessSettled(operationId, "failed", { reason: "idle-continuation-cancelled" });
-    }
-  }
-
-  private async terminalizeUnverified(operationId: string, reason: string, extra?: RuntimeTransitionDetails): Promise<void> {
+  private async terminalizeUnverified(operationId: string, reason: string, extra?: RuntimeTransitionDetails, options?: RuntimeTransitionOptions): Promise<void> {
     const details: RuntimeTransitionDetails = { ...extra, reason };
     try {
-      await this.transitionUnlessSettled(operationId, "uncertain", details);
+      await this.transitionUnlessSettled(operationId, "uncertain", details, options);
     } catch {
-      await this.transitionUnlessSettled(operationId, "failed", details);
+      await this.transitionUnlessSettled(operationId, "failed", details, options);
     }
   }
 

@@ -3812,12 +3812,16 @@ test("retirement refusals and failures disclose only verified project subjects a
   const both = ports.retirementReport()!;
   const failure = both.failed.find(item => item.conversationId === "fixtureLane")!;
   const refusal = both.refused.find(item => item.conversationId === "fixtureOwn")!;
-  let prior: typeof both.alertEpisodes;
+  // Resume the last release's single recorded turn episode.
+  const since = new Date(NOW - 60_000).toISOString();
+  const legacy = { [refusal.key]: { condition: JSON.stringify([refusal.conversationId, refusal.clause]), since } };
+  let prior = retirementAlertEpisodes({ ...both, refused: [], failed: [], retired: [] }, legacy);
+  expect(prior[refusal.key]?.byClause[refusal.clause]).toBe(since);
   const shown: string[] = [];
-  const check = async (step: number, hasA: boolean, hasB: boolean) => {
+  const cursor = { ...refusal, clause: "events-flushed" as const, passed: ["turn-settled" as const], reason: "cursor unreadable" };
+  const check = async (step: number, blocked: typeof refusal, hasFailure: boolean) => {
     const report = { ...both, startedAt: new Date(NOW + step * 1000).toISOString(),
-      failed: hasB ? [failure] : [], refused: hasA ? [refusal] : [{ ...refusal,
-        clause: "events-flushed" as const, passed: ["turn-settled" as const], reason: "cursor lag", undetermined: undefined }], retired: [] };
+      failed: hasFailure ? [failure] : [], refused: [blocked], retired: [] };
     prior = retirementAlertEpisodes(report, prior);
     ports.retirementReport = () => ({ ...report, alertEpisodes: prior });
     const input = await gatherSeatTickInput(PROJECT, { ...initial, itemsShown: shown }, DEFAULT_SEAT_TICK_POLICY, ports);
@@ -3825,19 +3829,22 @@ test("retirement refusals and failures disclose only verified project subjects a
     shown.push(...alerts.map(item => seatTickSignalVersion(item, input.seat)));
     return alerts.map(item => item.id);
   };
-  const first = await check(0, true, false);
+  const first = await check(0, refusal, false);
   expect(first).toEqual(["host-retirement:codex:own:turn-settled"]);
   conversations.fixtureOwn.generations[0]!.launchProfile.title = "Renamed worker";
-  expect(await check(1, true, true)).toEqual(["host-retirement:codex:lane:failed"]);
-  expect(await check(2, false, true)).toEqual([]);
-  expect(await check(3, true, true)).toEqual(first);
-  expect(await check(4, true, true)).toEqual([]);
+  expect(await check(1, refusal, true)).toEqual(["host-retirement:codex:lane:failed"]);
+  expect(await check(2, { ...cursor, undetermined: undefined }, true)).toEqual([]);
+  expect(await check(3, refusal, true)).toEqual(first);
+  expect(await check(4, refusal, true)).toEqual([]);
+  expect(await check(5, cursor, true)).toEqual(["host-retirement:codex:own:events-flushed"]);
+  expect(await check(6, refusal, true)).toEqual(first);
+  expect(await check(7, cursor, true)).toEqual([]);
   const deferred = { ...both, refused: [], failed: [], retired: [] };
   const candidates = new Set([refusal.key, failure.key]);
   expect(retirementAlertEpisodes(deferred, prior, candidates)).toEqual(prior);
   const proved = retirementAlertEpisodes(deferred, prior, candidates, new Map([[refusal.key, refusal.conversationId]]));
   expect(proved[refusal.key]).toBeUndefined();
-  expect(proved[failure.key]).toEqual(prior?.[failure.key]);
+  expect(proved[failure.key]).toEqual(prior[failure.key]);
 });
 
 

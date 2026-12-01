@@ -1,3 +1,5 @@
+import { retirementAlertEpisodes, type RetirementAlertEpisodes } from "./retirementAlertEpisodes";
+export { retirementAlertEpisodes } from "./retirementAlertEpisodes";
 import { journalHostWorkReader } from "./deploymentLedger";
 import { conversationBinding } from "@/lib/agentState/binding";
 import { CLAUSE_CHECKS, retirementTurnEvidence, qualifiesForPipelineWaiver, seatWasRevoked, structuredHostRetirementVerdict,
@@ -534,8 +536,8 @@ export interface StructuredHostRetirementReport {
       omit this census; unverified identities are never counted as live. */
   liveRefused?: { count: number; byClause: Partial<Record<StructuredHostRetirementClause, number>> };
   failed: StructuredHostRetirementFailure[];
-  /** First observation of an unresolved alert for each generation, including unvisited pages. */
-  alertEpisodes?: Record<string, { condition: string; since: string }>;
+  /** First observation of each unresolved clause for a generation, including unvisited pages. */
+  alertEpisodes?: RetirementAlertEpisodes;
   unregisteredAgents?: UnregisteredAgentOutcome[];
   reclaimed: StructuredHostRetirementReclaim;
   /** Optional for reports persisted by earlier releases. */
@@ -794,31 +796,6 @@ export function structuredHostRetirementJournalRecord(
  * sweep that never ran — and the console only speaks when the sweep acted, so
  * a machine holding live agent sessions is not narrated at once a minute.
  */
-export function retirementAlertEpisodes(report: StructuredHostRetirementReport,
-  previous: StructuredHostRetirementReport["alertEpisodes"], candidates?: ReadonlySet<string>,
-  qualified?: ReadonlyMap<string, string | null>) {
-  const episodes = { ...previous };
-  if (candidates) for (const key of Object.keys(episodes)) if (!candidates.has(key)) delete episodes[key];
-  // A fully evaluated host may wait for the next batch. Its work clauses
-  // passed even though no stop was attempted; cleanup failure stays owed.
-  for (const [key, conversation] of qualified ?? []) {
-    if (episodes[key] && STRUCTURED_HOST_RETIREMENT_CLAUSES.some(clause =>
-      episodes[key]?.condition === JSON.stringify([conversation, clause]))) delete episodes[key];
-  }
-  const observe = (key: string, condition: string) => {
-    if (episodes[key]?.condition !== condition) episodes[key] = { condition, since: report.startedAt };
-  };
-  for (const row of report.refused) {
-    if (row.undetermined) observe(row.key, JSON.stringify([row.conversationId, row.clause]));
-    else if ([row.clause, ...(row.passed ?? [])].some(clause =>
-      episodes[row.key]?.condition === JSON.stringify([row.conversationId, clause]))) delete episodes[row.key];
-  }
-  const failed = new Set(report.failed.map(row => row.key));
-  for (const row of [...report.retired, ...(report.gone ?? [])]) if (!failed.has(row.key)) delete episodes[row.key];
-  for (const row of report.failed) observe(row.key, JSON.stringify([row.conversationId, "failed"]));
-  return episodes;
-}
-
 function recordRetirementReport(report: StructuredHostRetirementReport, candidates?: ReadonlySet<string>,
   qualified?: ReadonlyMap<string, string | null>): void {
   try {
