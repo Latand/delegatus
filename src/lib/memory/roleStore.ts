@@ -323,14 +323,17 @@ function readRuleForWrite(tx: RuleTransaction, id: string) {
   return recovered;
 }
 
-export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text: Pick<RoleMemoryRule, "rule" | "why" | "hints">, revisedBy: RuleRevision): { updated: RoleMemoryRule; version: string } {
+export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text: Pick<RoleMemoryRule, "rule" | "why" | "hints" | "wordingRevision" | "revisedBy">, revisedBy: RuleRevision): { updated: RoleMemoryRule; version: string } {
   const version = newRuleId(tx);
   const prior: RoleMemoryRule = { ...current, id: version, state: "archived", reason: "rewritten", versionOf: current.id, changedAt: revisedBy.at };
   delete prior.versions;
   delete prior.mergedInto;
   tx.put(prior);
+  const wordingRevision = revisedBy.revertedTo
+    ? text.wordingRevision ?? (text.revisedBy?.by === "agent" ? text.revisedBy : undefined)
+    : revisedBy;
   const updated = { ...current, rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
-    revisedBy, wordingRevision: revisedBy, versions: [...(current.versions ?? []), version] };
+    revisedBy, wordingRevision, versions: [...(current.versions ?? []), version] };
   tx.put(updated);
   return { updated, version };
 }

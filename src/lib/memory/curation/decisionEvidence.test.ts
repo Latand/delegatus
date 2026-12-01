@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
+import { soloBrowserSession } from "@/lib/agent/operatorSession";
+import { POST as changeRule } from "@/app/api/role-memory/route";
 import { NextRequest } from "next/server";
 import { agentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { updateOperatorSettings } from "@/lib/operator/settings";
@@ -269,7 +271,8 @@ test("a curator cannot split, rewrite or archive an adopted form decision", () =
   expect(activeRule(ref.id)).toMatchObject({ rule, state: "active", source: { author: "typed", reviewId: round.id } });
 });
 
-test.each([false, true])("merge retains both authors with a previously adopted target: %s", async previous => {
+test.each(["same-call", "pass-undo", "version-restore"])("merge retains both authors through %s", async action => {
+  const previous = action !== "same-call";
   startSeat();
   const first = form(311), second = form(312);
   answer(first, 0, words, 1);
@@ -334,7 +337,17 @@ test.each([false, true])("merge retains both authors with a previously adopted t
   }
   if (previous) {
     patchPass(mergePass.id, { state: "succeeded", endedAt: at(mergeTime + 1) });
-    expect(revertCuratorPass(mergePass.id, at(mergeTime + 2)).skipped).toEqual([]);
+    if (action === "version-restore") {
+      setSystemTime(START + mergeTime + 2);
+      const response = await changeRule(new NextRequest("http://localhost/api/role-memory", {
+        method: "POST", headers: { host: "localhost", origin: "http://localhost", cookie: `llv_operator=${soloBrowserSession()}` },
+        body: JSON.stringify({ project: serviceProject, ruleId: target.versions![0], action: "revert" }),
+      }));
+      expect(response.status).toBe(200);
+      expect(activeRule(older!.id)).toMatchObject({ state: "merged", mergedInto: target.id });
+    } else {
+      expect(revertCuratorPass(mergePass.id, at(mergeTime + 2)).skipped).toEqual([]);
+    }
     const child = Bun.spawn([process.execPath, "--eval", `
       import { projectView, roleMemoryCollection } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
       import { alwaysOn } from ${JSON.stringify(path.join(import.meta.dir, "../roleSelect.ts"))};
@@ -344,7 +357,7 @@ test.each([false, true])("merge retains both authors with a previously adopted t
     `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
     const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     expect({ exit, error }).toEqual({ exit: 0, error: "" });
-    expect(JSON.parse(output)).toMatchObject({ kept: [target.id], audit: { by: "operator" },
+    expect(JSON.parse(output)).toMatchObject({ kept: [target.id], audit: { by: "operator", revertedTo: target.versions![0] },
       view: { rule: adopted, decisionAuthor: "typed", versions: [expect.objectContaining({ rule: merged, revisedBy: { by: "curator", at: at(mergeTime) } })] } });
   }
 });
