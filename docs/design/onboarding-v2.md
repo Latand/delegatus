@@ -1453,12 +1453,20 @@ step to the list and touches none of the files that pull request rewrites.
     is gone; it starts the orchestrator on the row Roles left. With Codex
     alone that row is the approved Codex runtime for the orchestrator, where
     the step used to start it on the engine's default model.
-  - *Widths.* A column of 600 px or more draws a group's name, its runtimes
-    and "Change" on one line; a narrower one puts the runtimes under the
+  - *Widths.* A column of 500 px or more draws a group's name, its runtimes
+    and "Change" side by side, on columns the five lines share, so every
+    runtime starts at one edge; at 1440 the runtimes keep one line, and at
+    860 a second runtime takes the next line with "and N more", which never
+    stands on a line alone. A narrower column puts the runtimes under the
     name. Under 440 px (a phone, and a window that keeps the step list
     beside the step) a row is its name and runtime and one row at a time
-    opens for its controls; wider, a row holds its three controls and wraps
-    them under its name where the line has no room.
+    opens for its controls; wider, a row holds its three controls, which
+    take the line under its name together where the name leaves them no
+    room. The heading, the first paragraph, the five lines and Continue are
+    on the first screen at 1440, 900, 860 and 390, with the sentence under
+    the lines from 860 up. In a window of 640 to 767 px the guide keeps its
+    step list beside a 300 px column, which the five lines outgrow: there
+    the list scrolls.
   - *Left out.* Section 5's sentence that Antigravity can take any role,
     shown when all three are signed in: the open rows already offer it. A
     way to sign in from a row that needs an engine: Back leads to Accounts.

@@ -63,7 +63,7 @@ beforeEach(() => {
   fs.mkdirSync(sandbox, { recursive: true });
   interceptPut = null;
   handOffMoveReceipt(null);
-  dom.setRoute(async (url, init) => {
+  dom.setRoute((url, init) => {
     if (!url.includes("/api/roles")) return undefined;
     if (init?.method !== "PUT") return route.GET();
     const body: unknown = JSON.parse(String(init.body));
@@ -511,7 +511,7 @@ test("on a phone a row is its name and runtime, one row at a time opens for its 
 
 test("a mapping that cannot be read says so with Retry, writes nothing, and Retry reads it", async () => {
   let fail = true;
-  dom.setRoute(async (url, init) => {
+  dom.setRoute((url, init) => {
     if (!url.includes("/api/roles")) return undefined;
     if (init?.method === "PUT") return serverPut(JSON.parse(String(init.body)));
     return fail ? jsonResponse({ error: "down" }, 503) : route.GET();
