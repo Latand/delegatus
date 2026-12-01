@@ -1070,6 +1070,58 @@ test.each([true, false])("a source registered after the copy cursors seal is che
   } finally { store.close(); }
 });
 
+test.skipIf(process.platform !== "linux")("expired roots retry a slow checkout walk across helper restarts while holders and recent roots keep their files", async () => {
+  const due = 12;
+  const { store, directories } = workScratchFixture(due + 2, due);
+  const [linked, live] = directories as [string, string, ...string[]];
+  const checkout = path.join(path.dirname(store.filename), "consumer");
+  const consumer = buildPipeline({ id: "slow-consumer", task: "Read stage output", project: "fixture", repoDir: checkout,
+    stages: findPipelineRecord("retention-lane")!.stages, srcPath: null, srcConversationId: null, now: new Date(WORK_TICK).toISOString() });
+  consumer.state = "paused";
+  consumer.pausedState = "running";
+  const unknown = statePath("scratch", "llv-stage-unbound");
+  try {
+    fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+    fs.symlinkSync(linked, path.join(checkout, "input"));
+    savePipelines([...loadPipelines(), consumer]);
+    fs.mkdirSync(unknown);
+    fs.writeFileSync(path.join(unknown, "payload"), "fixture");
+    store.register({ directory: unknown, pipelineId: "missing-owner", launchId: "unbound-launch",
+      retainUntilClose: true, createdAt: WORK_TICK - 10 * 86400_000 });
+    store.retainRoot(unknown, WORK_TICK - 1);
+    const tick = (at: number) => productionFixtureTick(at, [`--slow-checkout=${checkout}`, `--live-root=${live}`]);
+    const first = await tick(WORK_TICK);
+    expect(first).toMatchObject({ removed: 0, removedBytes: 0, deferred: due, errors: 0 });
+    expect(first.outcomes.filter((row: { reasonCode: string }) => row.reasonCode === "checkout_budget")).toHaveLength(due);
+    const waiting = await tick(WORK_TICK + 60_000);
+    expect(waiting).toMatchObject({ checked: 0, removed: 0, unexaminedBytes: waiting.bytes });
+    expect(waiting.bytes).toBeGreaterThan(0);
+
+    const expired = directories.slice(2, due);
+    let removed = 0;
+    for (let page = 0; page < due && removed < expired.length; page++) {
+      const report = await tick(WORK_TICK + (15 + page) * 60_000);
+      const retired = report.outcomes.filter((row: { disposition: string }) => row.disposition === "removed");
+      expect(report.errors).toBe(0);
+      expect(report.checked).toBeGreaterThan(0);
+      expect(report.removed).toBe(retired.length);
+      if (retired.length) expect(report.removedBytes).toBeGreaterThan(0);
+      expect(report.removedBytes).toBe(retired.reduce((sum: number, row: { bytes: number }) => sum + row.bytes, 0));
+      for (const row of retired) expect(expired).toContain(row.directory);
+      removed += report.removed;
+    }
+    expect(removed).toBe(expired.length);
+    for (const directory of expired) {
+      expect(fs.existsSync(directory)).toBeFalse();
+      expect(store.has(directory)).toBeFalse();
+    }
+    for (const directory of [linked, live, unknown, ...directories.slice(due)]) {
+      expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("fixture");
+      expect(store.has(directory)).toBeTrue();
+    }
+  } finally { store.close(); }
+}, 60_000);
+
 test("expensive expired proofs keep their next retry across fresh helpers", async () => {
   const { store, directories: [directory] } = workScratchFixture(1, 1);
   const tick = async (at: number, fail: boolean) => {
@@ -1362,6 +1414,32 @@ test("a process first seen by retirement scan reports its live reference", async
     })] });
     expect(fs.readFileSync(path.join(directory!, "payload"), "utf8")).toBe("fixture");
   } finally { clock.mockRestore(); store.close(); }
+});
+
+test.skipIf(process.platform !== "linux").each(["missing scan", "unreadable process"] as const)("expired scratch survives a %s when checking its holders", async failure => {
+  const { store, directories: [directory] } = workScratchFixture(1, 1);
+  const clock = spyOn(Date, "now").mockReturnValue(WORK_TICK);
+  const validate = mutationFence.attemptMutationCurrent;
+  let atDispatch = false;
+  const fence = spyOn(mutationFence, "attemptMutationCurrent").mockImplementation((...args) => {
+    atDispatch = true;
+    return validate(...args);
+  });
+  try {
+    const scan = (): ProcessScan => {
+      if (failure === "missing scan") return { ...emptyScan(), unverified: true };
+      if (!atDispatch) return emptyScan();
+      return { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, paths: [], uninspectable: "fixture-worker" }] };
+    };
+    const held = await runAttemptTempSweep({ ...workPorts, scan, references }, workMode);
+    expect(held).toMatchObject({ checked: 1, removed: 0, removedBytes: 0,
+      outcomes: [expect.objectContaining({ disposition: "held", reasonCode: "process_scan_unverified" })] });
+    expect(fs.readFileSync(path.join(directory!, "payload"), "utf8")).toBe("fixture");
+    clock.mockReturnValue(store.owner(directory!)!.checkedAt);
+    const clear = await runAttemptTempSweep({ ...workPorts, references }, workMode);
+    expect(clear).toMatchObject({ checked: 1, removed: 1 });
+    expect(fs.existsSync(directory!)).toBeFalse();
+  } finally { fence.mockRestore(); clock.mockRestore(); store.close(); }
 });
 
 test.each([false, true])("a process first seen by the quarantine scan reports its live reference (journal replay=%s)", async replay => {
