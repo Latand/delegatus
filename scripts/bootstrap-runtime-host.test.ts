@@ -10,7 +10,10 @@ import { executeRuntimeHostBootstrap, renderRuntimeHostBootstrapPlan, type Runti
 import { environmentMap, stageRuntimeHostSuccessorContainer, type RuntimeHostSuccessorPorts } from "../src/runtime-host/hostSuccessor";
 import { foldDelegatusEnvironment } from "../bin/envAlias.mjs";
 import { activateParkedHost, retireParkedHost } from "../src/runtime-host/parkedActivation";
-import { runtimeHostReleaseFile, writeRuntimeHostHandoffIntent, type RuntimeHostHandoffIntent, type RuntimeHostReleaseRecord } from "../src/runtime-host/hostRelease";
+import {
+  readRuntimeHostRelease, runtimeHostReleaseFile, writeRuntimeHostHandoffIntent, writeRuntimeHostRelease,
+  type RuntimeHostHandoffIntent, type RuntimeHostReleaseRecord,
+} from "../src/runtime-host/hostRelease";
 
 const source = fs.readFileSync(new URL("./bootstrap-runtime-host.ts", import.meta.url), "utf8");
 const bootstrap = path.join(import.meta.dir, "bootstrap-runtime-host.ts");
@@ -79,6 +82,7 @@ function serviceFixture() {
   fs.writeFileSync(file, "");
   const originalEnv = new Map([
     ["LLV_ENV_FILE", file], ["LLV_CONFIG_DIR", root], ["LLV_RUNTIME_EVENTS", "1"],
+    ["LLV_STATE_DIR", path.dirname(runtimeHostReleaseFile())],
     ["LLV_VIEWER_CANONICAL_REMOTE", "old-location"], ["REMOVED_SETTING", "yes"],
     ["IMAGE_DEFAULT", "old"], ["LABEL", "cost$5"],
   ]);
@@ -209,7 +213,7 @@ test("plan and docker run use the candidate defaults and the exact current file 
   expect(prepared.plan.changedEnvironmentKeys).toEqual([
     "DOUBLE", "EMPTY_SETTING", "IMAGE_DEFAULT", "LLV_AGENT_REGISTRY_SQLITE",
     "LLV_RUNTIME_HOST_HANDOFF_INTENT_TARGET", "LLV_RUNTIME_HOST_RELEASE_TARGET", "LLV_RUNTIME_HOST_ROLLBACK_INTENT_TARGET",
-    "LLV_RUNTIME_HOST_ROLLBACK_TARGET", "LLV_RUNTIME_HOST_SOCKET", remote, "REMOVED_SETTING",
+    "LLV_RUNTIME_HOST_ROLLBACK_TARGET", "LLV_RUNTIME_HOST_SOCKET", "LLV_STATE_DIR", remote, "REMOVED_SETTING",
   ]);
   const rendered = renderRuntimeHostBootstrapPlan(prepared.plan);
   expect(rendered).toContain(prepared.plan.changedEnvironmentKeys.join(", "));
@@ -301,6 +305,44 @@ test("the Compose launch retains deployments while an edited canonical remote re
   expect(successor).toMatchObject({ LLV_VIEWER_DEPLOYMENTS: "1", LLV_VIEWER_CANONICAL_REMOTE: "updated" });
 }, 30_000);
 
+test("staging refuses before mutation when only the predecessor state directory holds its release", async () => {
+  const fixture = serviceFixture();
+  const shared = await fixture.prepare();
+  const socket = environmentMap(shared.bootstrapEnvironment!.entries).get("LLV_RUNTIME_HOST_SOCKET")!;
+  fixture.originalEnv.set("LLV_RUNTIME_HOST_SOCKET", socket);
+  fixture.calls.length = 0;
+
+  const installed = path.join(fixture.root, "state-a");
+  const bootstrapState = path.join(fixture.root, "state-b");
+  const previous = {
+    image: "fixture:original", revision: "b".repeat(40), container: "fixture-predecessor",
+    endpoint: "http://127.0.0.1:1", stagedAt: "2026-01-01T00:00:00.000Z",
+  };
+  fixture.originalEnv.set("LLV_RUNTIME_HOST_IMAGE", previous.image);
+  fixture.originalEnv.set("LLV_RUNTIME_HOST_REVISION", previous.revision);
+  fixture.originalEnv.set("LLV_RUNTIME_HOST_CONTAINER", previous.container);
+  fixture.originalEnv.set("LLV_STATE_DIR", installed);
+  const saved = process.env.LLV_STATE_DIR;
+  try {
+    process.env.LLV_STATE_DIR = installed;
+    const releaseFile = runtimeHostReleaseFile();
+    expect(releaseFile).toBe(path.join(installed, "runtime-host-release.json"));
+    writeRuntimeHostRelease(previous);
+    fs.mkdirSync(bootstrapState);
+    process.env.LLV_STATE_DIR = bootstrapState;
+    expect(readRuntimeHostRelease()).toBeNull();
+    await expect(fixture.prepare("stage").then(fixture.execute))
+      .rejects.toThrow("record location differs from bootstrap for LLV_RUNTIME_HOST_RELEASE_TARGET");
+    expect(fixture.calls.every(args => args[1] === "ls" || args[1] === "inspect")).toBe(true);
+    expect(fixture.owner()).toBe(42);
+    expect(readRuntimeHostRelease(releaseFile)).toEqual(previous);
+    expect(fs.readdirSync(bootstrapState)).toEqual([]);
+  } finally {
+    if (saved === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = saved;
+  }
+}, 30_000);
+
 test("handoff intent paths agree with the writer after a state directory change", async () => {
   const fixture = serviceFixture();
   fixture.originalEnv.set("LLV_VIEWER_DEPLOYMENTS", "1");
@@ -316,6 +358,7 @@ test("handoff intent paths agree with the writer after a state directory change"
   try {
     const writer = path.join(fixture.root, "handoff.json");
     process.env[key] = writer;
+    fixture.originalEnv.set(key, writer);
     const prepared = await fixture.prepare("hand-over");
     fixture.state.onIntent = intent => writeRuntimeHostHandoffIntent(intent, prepared.records.handoff);
     fixture.setRelease({ image: "fixture:original", revision: "original", container: "original-id",
@@ -365,6 +408,7 @@ test("equal record paths require a shared writable parent that the successor wil
   const privateMount = { Type: "tmpfs", Source: "", Destination: privateDir, RW: true };
   try {
     process.env[key] = file;
+    fixture.originalEnv.set(key, file);
     fs.writeFileSync(fixture.file, `${key}=${file}`);
     // The top-level bind is shared, but a nested mount hides its contents.
     fixture.mounts.push(privateMount);

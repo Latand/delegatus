@@ -31,6 +31,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { appDirIn } from "../bin/appDir.mjs";
+import { STAGING_STATE_DIRNAME } from "../src/lib/staging";
 import type { ViewerReleaseIdentity } from "../src/lib/runtime/contracts";
 import { ensureCanonicalMirror, resolveCanonicalRevision } from "../src/runtime-host/canonicalMirror";
 import { tryLockFenceExclusive } from "../src/runtime-host/fenceLock";
@@ -330,6 +331,16 @@ function physicalDirectory(directory: string): string {
 
 type RuntimeHostDocker = Parameters<typeof findRuntimeHostPredecessor>[0]["docker"];
 
+function predecessorStateDirectory(environment: Map<string, string>): string {
+  const override = environment.get("DELEGATUS_STATE_DIR") ?? environment.get("LLV_STATE_DIR");
+  if (override) return override;
+  const home = environment.get("HOME");
+  const config = environment.get("XDG_CONFIG_HOME") || (home && path.join(home, ".config"));
+  if (!config || !path.isAbsolute(config)) throw new Error("cannot resolve runtime-host predecessor state directory");
+  const staging = environment.get("DELEGATUS_STAGING") ?? environment.get("LLV_STAGING");
+  return path.join(appDirIn(config), staging === "1" ? STAGING_STATE_DIRNAME : "state");
+}
+
 export async function prepareRuntimeHostBootstrap(
   target: { mode: RuntimeHostBootstrapMode; revision: string; image: string; stableEndpoint: string },
   ports: Parameters<typeof findRuntimeHostPredecessor>[0],
@@ -362,15 +373,16 @@ export async function prepareRuntimeHostBootstrap(
     // Bootstrap and the booted adapter must address the same durable records
     // even when the service file changes the default state directory.
     const previous = environmentMap(inspected.env);
-    for (const [key, record] of [
-      ["LLV_RUNTIME_HOST_RELEASE_TARGET", "release"],
-      ["LLV_RUNTIME_HOST_HANDOFF_INTENT_TARGET", "handoff"],
-      ["LLV_RUNTIME_HOST_ROLLBACK_TARGET", "rollback"],
-      ["LLV_RUNTIME_HOST_ROLLBACK_INTENT_TARGET", "rollbackIntent"],
+    for (const [key, record, defaultName] of [
+      ["LLV_RUNTIME_HOST_RELEASE_TARGET", "release", "runtime-host-release.json"],
+      ["LLV_RUNTIME_HOST_HANDOFF_INTENT_TARGET", "handoff", "runtime-host-handoff-intent.json"],
+      ["LLV_RUNTIME_HOST_ROLLBACK_TARGET", "rollback", "runtime-host-rollback-target.json"],
+      ["LLV_RUNTIME_HOST_ROLLBACK_INTENT_TARGET", "rollbackIntent", "runtime-host-rollback-intent.json"],
     ] as const) {
       const alias = key.replace("LLV_", "DELEGATUS_");
       const selected = effective.get(alias) ?? effective.get(key);
-      const installed = previous.get(alias) ?? previous.get(key);
+      const installed = (previous.get(alias) ?? previous.get(key))
+        || path.join(predecessorStateDirectory(previous), defaultName);
       const filename = records[record];
       if (!path.isAbsolute(filename)) throw new Error(`runtime-host record must be absolute for ${key}`);
       const physical = path.join(physicalDirectory(path.dirname(filename)), path.basename(filename));
