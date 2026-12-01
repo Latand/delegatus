@@ -236,7 +236,7 @@ for (const author of [owner, trusted]) test(`choice-only claims offer and consum
   expect(directives[0]?.text).toContain(task!.id);
 
   const done = completions.length;
-  expect(await runClaimedRequest(paired, press, undefined, { leaseWorker: false })).toEqual(completions.at(-1));
+  expect(await runClaimedRequest(paired, press, undefined, { leaseWorker: false })).toEqual(completions.at(-1) ?? null);
   expect(completions).toHaveLength(done);
   const replay = await reply(await claimThroughRelay({ ...press, request_id: "second-press" }));
   expect(replay.text).toBe("This project choice was already used.");
@@ -871,7 +871,7 @@ test("groups, channels and legacy claims never enter the board task branch", asy
       const request = await claimThroughRelay({ ...original, chat });
       const result = await runClaimedRequest(paired, request, undefined, { leaseWorker: false });
       expect(result).toMatchObject({ outcome: "declined", reason: "no_capacity" });
-      expect(completions.at(-1)).toEqual(result);
+      expect(result).toEqual(completions.at(-1) ?? null);
     }
     expect(select).toHaveBeenCalledTimes(4);
     expect(newTasks()).toEqual([]);
