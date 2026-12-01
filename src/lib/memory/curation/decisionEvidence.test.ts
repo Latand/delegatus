@@ -23,7 +23,7 @@ import { learnedRulesForLaunchProfile, roleMemoryProfileForIdentity } from "../r
 import { alwaysOn } from "../roleSelect";
 import { chooseSource } from "../fixtures/source";
 import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
-import { deleteRule, leaveLessons, recordLessonRequest, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
+import { deleteRule, restoreRule, leaveLessons, recordLessonRequest, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
 import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUND, type RoleMemoryRule } from "../roleTypes";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
 import { LEGATUS_SCOPE, decisionRuleSource, selectDecisionEvidence } from "./decisionEvidence";
@@ -195,6 +195,39 @@ test.each([projectScope(formProject), LEGATUS_SCOPE])("only the operator can ame
   expect(view.revisedBy?.by).toBe("operator");
   expect(view.awaitingCuration).toBe(false);
   expect(view).not.toHaveProperty("decisionAuthor");
+});
+
+test("the form project can amend inherited Legatus guidance while its source remains merged", () => {
+  const ordinary = lesson();
+  chooseSource("active");
+  const round = form(314);
+  answer(round, 0, words, 1);
+  const pass = claimPass({ project: serviceProject, now: START + 2, repoDir: null })!;
+  const ref = pass.decisionEvidence![0]!;
+  const adoptDecision = [{ evidence: ref.id, quote: words, to: LEGATUS_SCOPE, rule, why, note: why }];
+  applyCuration(pass, {
+    scopes: [{ scope: ordinary.scope, revision: order(ordinary.scope)[0]!.revision, order: [] },
+      ...order(LEGATUS_SCOPE, ordinary.id, ref.id)],
+    move: [{ id: ordinary.id, to: LEGATUS_SCOPE, note: why }], adoptDecision,
+  }, at(3));
+  const merged = "Check the form answer before choosing a review surface.";
+  applyCuration(pass, { scopes: [{ scope: LEGATUS_SCOPE, revision: order(LEGATUS_SCOPE)[0]!.revision, order: [ordinary.id] }],
+    merge: [{ into: ordinary.id, from: [ref.id], rule: merged, note: why }] }, at(4));
+  const amendment = { rewrite: { id: ordinary.id, rule: "Confirm the saved preference before choosing a review surface.", why } };
+  const operator = { project: formProject, conversationId: "fixture-operator" };
+  const stage = { project: formProject, roleId: "builder", fixRound: false, pipelineId: "sample", stageId: "build", attempt: 1, conversationId: "fixture-stage" };
+  recordLessonRequest({ ...stage, at: at(5) });
+  const revision = roleMemoryCollection()!.revision();
+  expect(() => leaveLessonForOperator({ ...operator, project: serviceProject }, amendment, at(5))).toThrow("active readable rule");
+  expect(() => leaveLessonForSeat({ project: formProject, roleId: "legatus", conversationId: conversation }, amendment, at(5))).toThrow("only the operator can amend");
+  expect(() => leaveLessons({ source: stage, request: stage, ...amendment, lessons: [], none: null, now: at(5) })).toThrow("active readable rule");
+  expect(roleMemoryCollection()!.revision()).toBe(revision);
+  const amended = leaveLessonForOperator(operator, amendment, at(6)).left[0]!;
+  expect(activeRule(ordinary.id)).toMatchObject({ rule: amendment.rewrite.rule, acceptedDecisionIds: [ref.id], source: { origin: "seat" } });
+  expect(activeRule(amended.version!)).toMatchObject({ versionOf: ordinary.id, rule: merged });
+  expect(activeRule(ref.id)).toMatchObject({ rule, state: "merged", mergedInto: ordinary.id });
+  restoreRule(ref.id, at(7));
+  expect(() => leaveLessonForOperator(operator, { rewrite: { ...amendment.rewrite, rule: merged } }, at(8))).toThrow("active readable rule");
 });
 
 test("a failed first curator pass retries from the original decision scan boundary", () => {
