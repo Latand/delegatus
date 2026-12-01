@@ -87,14 +87,18 @@ async function registryHasRelease(packageName: string, version: string, revision
   const manifest = await registryRelease(packageName, version);
   return manifest?.version === version && manifest.gitHead === revision;
 }
-export async function mergedReleasePullRequests(repo: string, version: string, main: string, git: (...args: string[]) => Promise<string>, run: typeof command = command): Promise<MergedReleasePr[]> {
-  if (!/^\d+\.\d+\.\d+$/.test(version)) return [];
+export async function mergedReleasePullRequests(repo: string, search: string | { branch: string; taggedVersion: string },
+  main: string, git: (...args: string[]) => Promise<string>, run: typeof command = command): Promise<MergedReleasePr[]> {
+  const stableVersion = /^\d+\.\d+\.\d+$/;
+  if (typeof search === "string" && !stableVersion.test(search)) return [];
+  const filter = typeof search === "string" ? ["--search", `Release ${search}`] : ["--head", search.branch];
+  const titlePrefix = typeof search === "string" ? `Release ${search}` : "Release ";
   let rows: {
     title?: string; number?: number; baseRefName?: string; mergedAt?: string | null; headRefOid?: string;
     headRefName?: string; isCrossRepository?: boolean; body?: string; mergeCommit?: { oid?: string } | null;
   }[];
   try {
-    rows = JSON.parse(await run("gh", ["pr", "list", "--repo", repo, "--state", "merged", "--base", "main", "--search", `Release ${version}`, "--limit", "100", "--json", "title,number,baseRefName,mergedAt,headRefOid,headRefName,isCrossRepository,mergeCommit,body"]));
+    rows = JSON.parse(await run("gh", ["pr", "list", "--repo", repo, "--state", "merged", "--base", "main", ...filter, "--limit", "100", "--json", "title,number,baseRefName,mergedAt,headRefOid,headRefName,isCrossRepository,mergeCommit,body"]));
     if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
       throw new Error("invalid merged release PR list");
     }
@@ -102,12 +106,16 @@ export async function mergedReleasePullRequests(repo: string, version: string, m
   const candidates: MergedReleasePr[] = [];
   for (const row of rows) {
     const commit = row.mergeCommit?.oid;
-    if (typeof row.title !== "string" || !row.title.startsWith(`Release ${version}`) || row.baseRefName !== "main" || !row.mergedAt
+    if (typeof row.title !== "string" || !row.title.startsWith(titlePrefix) || row.baseRefName !== "main" || !row.mergedAt
+      || (typeof search !== "string" && row.headRefName !== search.branch)
       || !Number.isSafeInteger(row.number) || row.number! < 1 || !commitSha.test(commit ?? "")) continue;
     if (!await releasePrIsAncestor(git, commit!, main)) continue;
     try {
       const pkg = await releasePackage(commit!, git);
-      if (pkg?.version === version) candidates.push({ commit: commit!, pr: row.number!, head: row.headRefOid,
+      if (!pkg) continue;
+      const versionMatches = typeof search === "string" ? pkg.version === search
+        : pkg.version !== search.taggedVersion && stableVersion.test(pkg.version) && row.title.startsWith(`Release ${pkg.version}`);
+      if (versionMatches) candidates.push({ commit: commit!, pr: row.number!, head: row.headRefOid,
         branch: row.headRefName, body: row.body, sameRepository: row.isCrossRepository === false });
     } catch (error) { throw new ReleaseForgeUnavailable(error); }
   }
@@ -283,14 +291,28 @@ export function releaseControllerForSources(sources: SeatTickSources) {
       const registryHasTag = (await registryRelease(pkg.name, version))?.version === version;
       const repo = await command("gh", ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], repoDir);
       const snapshot = lanes();
-      const releasePrs = pkg.version !== version ? await mergedReleasePullRequests(repo, pkg.version, main, git) : [];
       let savedReleases: ReturnType<typeof readReleaseProject> | undefined;
       const releaseProject = () => savedReleases ??= readReleaseProject(project);
+      const versionMismatch = pkg.version !== version;
+      let releasePrs: MergedReleasePr[] = [];
+      if (versionMismatch) {
+        releasePrs = await mergedReleasePullRequests(repo, pkg.version, main, git);
+      } else if (frozenCut) {
+        // A correction can restore the tagged version before the first handoff.
+        // Look up that preparation's branch so the landing can still be proved.
+        const { live } = releaseProject();
+        if (live?.cut === frozenCut && live.lastTag === name && live.phase !== "publish" && live.pipelineId) {
+          const ref = snapshot.find(live.pipelineId)?.delivery?.target.branch;
+          if (ref?.startsWith("refs/heads/") && ref.length > "refs/heads/".length) {
+            releasePrs = await mergedReleasePullRequests(repo, { branch: ref.slice("refs/heads/".length), taggedVersion: version }, main, git);
+          }
+        }
+      }
       let recovery: { commit: string; pr: number; cut: string | null } | null = null;
       let recoveryForPipeline: string | undefined;
       if (releasePrs.length) {
         const { live, history } = releaseProject();
-        const recorded = [live, ...history];
+        const recorded = versionMismatch ? [live, ...history] : [live];
         const proven: { commit: string; pr: number; cut: string; preparationId: string }[] = [];
         for (const runRecord of recorded) {
           if (!runRecord || runRecord.lastTag !== name || !commitSha.test(runRecord.cut)) continue;
@@ -323,7 +345,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
           const proof = unique[0]!;
           recovery = { commit: proof.commit, pr: proof.pr, cut: proof.cut };
           recoveryForPipeline = proof.preparationId;
-        } else if (releasePrs.length === 1) {
+        } else if (versionMismatch && releasePrs.length === 1) {
           // Preserve the named missing-cut blocker when GitHub has a candidate
           // but no recorded preparation proves it.
           recovery = { commit: releasePrs[0]!.commit, pr: releasePrs[0]!.pr, cut: null };

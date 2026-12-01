@@ -32,11 +32,13 @@ async function bodyMatchesReleaseCut(body: string, cut: string, git: (...args: s
   const fields = [...body.matchAll(/^Release-Cut:[ \t]*(.*)$/gim)].map(match => match[1]!.trim().toLowerCase());
   // Older release PRs named the production cut in prose, sometimes abbreviated.
   const prose = [...body.matchAll(/\bproduction cut `?([a-f0-9]{10,40})\b/gi)].map(match => match[1]!.toLowerCase());
-  const declaredCuts = new Set([...fields, ...prose]);
-  if (!declaredCuts.size) return false;
+  const declaredCuts = [...new Set([...fields, ...prose])];
+  if (!declaredCuts.length || declaredCuts.some(sha => !/^[a-f0-9]{10,40}$/.test(sha) || !cut.startsWith(sha))) return false;
   for (const sha of declaredCuts) {
-    if (!/^[a-f0-9]{10,40}$/.test(sha) || !cut.startsWith(sha)
-      || (sha !== cut && await git("rev-parse", "--verify", `${sha}^{commit}`) !== cut)) return false;
+    if (sha === cut) continue;
+    try {
+      if (await git("rev-parse", "--verify", `${sha}^{commit}`) !== cut) return false;
+    } catch (error) { throw new ReleaseForgeUnavailable(error); }
   }
   return true;
 }
@@ -53,9 +55,7 @@ export async function proveReleasePrIdentity(repo: string, pr: MergedReleasePr, 
     || !pr.head || !commitSha.test(pr.head) || !preparation.delivery || !targetsPr(preparation.delivery.target)
     || !delivery || !targetsPr(delivery.target) || delivery.disposition !== "owner" || delivery.ownerId !== owner.id
     || delivery.active || !terminalOwner) return null;
-  try {
-    if (!await bodyMatchesReleaseCut(pr.body, cut, git)) return null;
-  } catch { return null; }
+  if (!await bodyMatchesReleaseCut(pr.body, cut, git)) return null;
   return await releasePrIsAncestor(git, cut, pr.commit) ? pr.head : null;
 }
 

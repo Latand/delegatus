@@ -197,9 +197,13 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
     && run.request && ports.settings(project)?.enabled) {
     const observed = await ports.observe(project, run.cut);
     const proof = observed?.recovery;
-    if (observed?.recoveryForPipeline === run.pipelineId && proof?.cut === run.cut) {
+    if (observed && observed.recoveryForPipeline === run.pipelineId && proof?.cut === run.cut) {
       const current = ports.pipeline(run.pipelineId!);
       if (current?.state === "completed" && !current.mergeActive && !current.mergeCancelled && !current.mergeStopReason) {
+        if (observed.policy.mainVersion === observed.policy.lastTag.version) {
+          if (observed.policy.lastTag.name !== run.lastTag || !ports.settings(project)?.enabled) return null;
+          return settle(project, ports, run, "failed", RELEASE_VERSION_REVERTED) ? `release: ${RELEASE_VERSION_REVERTED}` : null;
+        }
         return handoff(project, ports, run, proof, current);
       }
     }

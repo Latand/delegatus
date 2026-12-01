@@ -327,9 +327,11 @@ async function forgeRecovery(scenario: string) {
   }
   const forgeHead = await git("rev-parse", "HEAD");
   await git("checkout", "main");
-  await git("merge", ...(["exact", "rebase-range", "rebase-range-mismatch"].includes(scenario) ? ["--ff-only"] : ["--squash"]), "release");
+  if (scenario !== "unmerged") {
+    await git("merge", ...(["exact", "rebase-range", "rebase-range-mismatch"].includes(scenario) ? ["--ff-only"] : ["--squash"]), "release");
+  }
   if (scenario === "changed-landing" || scenario === "blocked-mismatch") write("CHANGELOG.md", "Unreviewed release notes\n");
-  const integrated = ["exact", "rebase-range", "rebase-range-mismatch"].includes(scenario)
+  const integrated = ["exact", "rebase-range", "rebase-range-mismatch", "unmerged"].includes(scenario)
     ? forgeHead : await commit("Land the release patch from the batch");
 
   const preparation = lane("forge-preparation");
@@ -475,14 +477,20 @@ test.each(["batch", "suffixed-title", "wrong-branch", "unmerged", "wrong-base", 
   }
 });
 
-test.each([["integration", 1], ["integration", 128], ["cut", 128]] as const)(
-  "Git %s ancestry exit %i distinguishes withdrawn proof from an unavailable read", async (evidence, exitCode) => {
-  const h = await forgeRecovery("engine-receipt");
+test.each([["integration ancestry", 1], ["integration ancestry", 128], ["cut ancestry", 128],
+  ["abbreviated cut with receipt", 128], ["abbreviated cut without receipt", 128]] as const)(
+  "Git %s exit %i distinguishes withdrawn proof from an unavailable read", async (evidence, exitCode) => {
+  const h = await forgeRecovery(evidence === "abbreviated cut without receipt" ? "suffixed-title" : "engine-receipt");
+  const abbreviated = evidence.startsWith("abbreviated");
+  const shortCut = h.cut.slice(0, 10);
+  if (abbreviated) h.pr.body = `Changelog up to production cut ${shortCut}.`;
   saveLivePreparation(h);
   const result = await observe([h.preparation], [], true, [h.pr], null, undefined, true, true);
   const gitShim = path.join(directory, "bin", "git");
   const gitPath = (process.env.PATH ?? "").replaceAll("'", "'\\''");
-  const ancestor = evidence === "integration" ? h.integrated : h.cut;
+  const failure = abbreviated
+    ? `[ "$1" = rev-parse ] && [ "$2" = --verify ] && [ "$3" = "${shortCut}^{commit}" ]`
+    : `[ "$1" = merge-base ] && [ "$2" = --is-ancestor ] && [ "$3" = "${evidence === "integration ancestry" ? h.integrated : h.cut}" ]`;
   let first = true;
   result.ports.observe = async (...args) => {
     const observed = await result.productionObserve(...args);
@@ -490,7 +498,10 @@ test.each([["integration", 1], ["integration", 128], ["cut", 128]] as const)(
       first = false;
       expect(observed?.recovery).toEqual({ commit: h.integrated, pr: 23, cut: h.cut });
       fs.writeFileSync(gitShim, `#!/bin/sh
-if [ "$1" = merge-base ] && [ "$2" = --is-ancestor ] && [ "$3" = "${ancestor}" ]; then exit ${exitCode}; fi
+offset=0
+if [ "$1" = --no-replace-objects ]; then shift; offset=1; fi
+if ${failure}; then exit ${exitCode}; fi
+if [ "$offset" = 1 ]; then set -- --no-replace-objects "$@"; fi
 PATH='${gitPath}' exec git "$@"
 `, { mode: 0o700 });
     }
@@ -516,6 +527,35 @@ PATH='${gitPath}' exec git "$@"
   expect(await result.withForge(() => restarted.reconcile(project))).toBe("release: pipeline unreadable");
   expect(admitted).toEqual([{ request: saved.live!.request!, key: saved.live!.key }]);
   expect(readReleaseProject(project).live).toEqual({ ...saved.live!, pipelineId: "forge-publisher" });
+});
+
+test.each([
+  ["suffixed-title", "reconcile"], ["engine-receipt", "reconcile"],
+  ["suffixed-title", "launchIfDue"], ["engine-receipt", "launchIfDue"],
+  ["unmerged", "reconcile"], ["unmerged", "launchIfDue"],
+] as const)("the %s preparation at the tagged version is reconciled by %s", async (scenario, entryPoint) => {
+  const h = await forgeRecovery(scenario);
+  if (scenario !== "unmerged") await h.git("revert", "--no-edit", h.integrated);
+  saveLivePreparation(h);
+  const before = readReleaseProject(project).live;
+  const result = await observe([h.preparation], [], false, [h.pr], null, undefined, true, true);
+  result.ports.create = async () => { throw new Error("unexpected publisher"); };
+  const input = { project, seat: { conversationId: "seat", seatEpoch: 1 },
+    settings: effectiveSeatTickSettings(defaultSeatTickSettings(project), Date.parse(at), 60_000) } as never;
+  const detail = await result.withForge(() => entryPoint === "reconcile"
+    ? result.controller.reconcile(project) : result.controller.launchIfDue(input));
+  const saved = readReleaseProject(project);
+  if (scenario === "unmerged") {
+    expect(detail).toBeNull();
+    expect(saved).toMatchObject({ live: before, history: [] });
+  } else {
+    expect(saved).toMatchObject({ live: null, history: [{ outcome: "failed", reason: "release-version-reverted",
+      pipelineId: h.preparation.id, lastTag: "v1.0.0" }] });
+    if (entryPoint === "reconcile") expect(detail).toBe("release: release-version-reverted");
+    else expect(saved.observation?.lastTag).toBe("v1.0.0");
+    const observed = await result.withForge(() => result.productionObserve(project));
+    expect(observed?.policy.live).toBe(false);
+  }
 });
 
 test.each(["suffixed-title", "engine-receipt"])("reverting the main version during the %s handoff clears the release slot on the next tick", async scenario => {

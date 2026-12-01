@@ -42,8 +42,8 @@ function read(): Record<string, ReleaseProject> {
 export function readReleaseProject(project: string): ReleaseProject { return read()[project] ?? empty(); }
 export function terminalReleasePreparation(run: ReleaseProject["history"][number]): string | null {
   if (run.outcome === "superseded") return run.releasePipelineId ?? run.pipelineId;
-  if (run.phase === "publish" && run.outcome === "failed" && run.reason === RELEASE_VERSION_REVERTED) {
-    return run.releasePipelineId ?? null;
+  if (run.outcome === "failed" && run.reason === RELEASE_VERSION_REVERTED) {
+    return run.phase === "publish" ? run.releasePipelineId ?? null : run.pipelineId;
   }
   return null;
 }
