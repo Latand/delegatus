@@ -1685,7 +1685,6 @@ export const en = {
   "deadHost.recheck": "Re-check",
   "deadHost.recheckFailed": "Couldn't reach the runtime — try again.",
   "strip.recheckHint": "Re-check the runtime host",
-  "deadHost.respawnFailed": "Respawn failed — try again.",
   "deadHost.sendBlocked": "the agent finished — re-check, then send",
   "deadHost.notResumable": "This conversation has no session of its own to resume. Continue in its root conversation, or open it in your terminal.",
   "deadHost.rootRemoved": "The root conversation this one belongs to is gone, so there is nothing left to resume. Start a new conversation — your text and attachments are kept.",
@@ -5269,9 +5268,6 @@ export const en = {
   "mobile2.composer.stop": "Stop the agent",
   "mobile2.composer.queue": "Queue",
   "mobile2.composer.queueAria": "Queue — delivers when the runtime reconnects",
-  "mobile2.composer.respawn": "Respawn",
-  "mobile2.composer.respawnAria": "Respawn the agent",
-  "mobile2.composer.placeholderKilled": "stopped · text queues until a respawn",
   "mobile2.composer.placeholderHeld": "held · text you send queues",
   "mobile2.composer.placeholderOffline": "offline · text you send is delivered on reconnect",
   /* Mobile v2 accounts & limits screen (#1439, lane 9): per engine, the
@@ -5367,7 +5363,6 @@ export const en = {
   "mobile2.board.started": "started {age} ago",
   "mobile2.chat.stateKilledAge": "stopped · {age}",
   "mobile2.chat.stateHeldQueued": { one: "held · {count} message queued", other: "held · {count} messages queued" },
-  "mobile2.composer.placeholderStopped": "the host stopped · text queues until a respawn",
   /* Mobile v2 lane 10: the pipeline screen takes over what the retired dock
      sheet could reach — a never-run stage's configuration, and the earlier
      attempts and review transcripts of a stage. */

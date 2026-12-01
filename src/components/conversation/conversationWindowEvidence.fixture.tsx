@@ -43,6 +43,8 @@ import { BranchPane } from "@/components/BranchPane";
 import { RuntimePill } from "@/components/RuntimePill";
 import { ComposerBar, composerSlotKind, type ComposerSlotKind } from "@/components/ComposerBar";
 import { MobileBarTitle, MobileShell } from "@/components/mobile/MobileShell";
+import { ChatBarTitle } from "@/components/mobile/MobileFocusView";
+import { conversationFrameRole } from "@/lib/roleFrames";
 import { OrchestratorConversation } from "@/components/orchestrator/OrchestratorConversation";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { capabilitiesFor } from "@/components/agentCapabilities";
@@ -330,8 +332,8 @@ const ORPHANED_FILE = {
  * skip. On a phone the one control under the field IS the send, and a stopped
  * host used to turn it into «Respawn» — the restore-first button this work
  * removes. A frame that mounted the bar without a slot could never show that,
- * so it is wired from the same inputs the pane uses: killed, offline, working,
- * and whether a draft is in the field.
+ * so it is wired from the same inputs the pane uses: offline, working, and
+ * whether a draft is in the field.
  */
 function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWindowCase }) {
   const { t } = useLocale();
@@ -353,10 +355,9 @@ function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWi
     staged.current = true;
     addFiles([pngFile()]);
   }, [addFiles]);
-  /* The pane's own inputs: the host is killed, the bus is up, no turn is
-     running, and the operator has written something. */
+  /* The pane's own inputs: the bus is up, no turn is running, and the
+     operator has written something. */
   const slotKind: ComposerSlotKind = composerSlotKind({
-    killed: true,
     offline: false,
     working: false,
     hasDraft: composer.hasText || composer.attachments.images.length > 0,
@@ -365,7 +366,6 @@ function DeadComposerFixture({ file, id }: { file: FileEntry; id: ConversationWi
     send: { label: t("composer.sendToAgent") },
     stop: { label: t("mobile2.composer.stop") },
     queue: { label: t("mobile2.composer.queueAria"), text: t("mobile2.composer.queue") },
-    respawn: { label: t("mobile2.composer.respawnAria"), text: t("mobile2.composer.respawn") },
   };
   return (
     <div data-evidence-case={id} className="min-h-dvh bg-canvas px-4 py-6 text-primary">
@@ -2298,13 +2298,58 @@ function mountFinishedAgent(root: HTMLElement): void {
     getState: () => state, subscribe: () => () => undefined, subscribeFilesRevision: () => () => undefined,
     start: () => undefined, stop: () => undefined, refresh: async () => true,
   });
-  const noop = () => undefined;
-  createRoot(root).render(
+  const surface = params.get("surface") === "orchestrator" ? "orchestrator" : "pane";
+  createRoot(root).render(<FinishedAgentView file={file} surface={surface} />);
+}
+
+/* The finished agent as each surface composes it. The desktop pane is the
+   `BranchPane`, the desktop seat the `OrchestratorConversation` in its dock.
+   On the phone both are what `MobileFocusView` mounts: the shell's bar with
+   `ChatBarTitle` over a `BranchPane` with its chrome in the menu, the seat
+   with its own placeholder. */
+function FinishedAgentView({ file, surface }: { file: FileEntry; surface: "pane" | "orchestrator" }) {
+  const { t } = useLocale();
+  const phone = useIsMobile();
+  const seat = surface === "orchestrator";
+  if (phone) {
+    return (
+      <div data-evidence-case="finished-agent" data-testid="mobile-chat-shell" className="relative flex h-dvh min-h-0 min-w-0 max-w-[100dvw] flex-col overflow-hidden overflow-x-clip bg-canvas text-primary">
+        <MobileShell
+          screen="chat"
+          screenId={file.conversationId ?? file.path}
+          title={<ChatBarTitle file={file} offline={false} stage={null} bump={null} seat={seat} />}
+          back
+          renderSheet={() => null}
+        >
+          <div data-testid="mobile-focused-pane" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+            <ConversationRoleScope value={conversationFrameRole({ seat, stage: null, file })}>
+              <BranchPane
+                file={file}
+                tasks={[]}
+                isRoot
+                showFavorite
+                chromeInMenu
+                {...(seat ? { composerPlaceholder: t("composer.placeholderOrchestrator", { project: "delegatus" }) } : {})}
+                onClose={noop}
+              />
+            </ConversationRoleScope>
+          </div>
+        </MobileShell>
+      </div>
+    );
+  }
+  return (
     <main data-evidence-case="finished-agent" className="flex h-dvh min-h-0 flex-col bg-canvas p-3 text-primary">
       <div className="mx-auto flex min-h-0 w-full max-w-[720px] flex-1">
-        <BranchPane file={file} tasks={[]} isRoot onClose={noop} onToggleExpand={noop} />
+        {seat ? (
+          <div data-link-path={file.path} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[10px] border border-border bg-card">
+            <OrchestratorConversation file={file} projectName="delegatus" />
+          </div>
+        ) : (
+          <BranchPane file={file} tasks={[]} isRoot onClose={noop} onToggleExpand={noop} />
+        )}
       </div>
-    </main>,
+    </main>
   );
 }
 

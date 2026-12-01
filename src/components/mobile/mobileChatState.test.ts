@@ -188,7 +188,8 @@ test("a host stopped after its turn settled is the finished conversation it is, 
   /* The killed phrase carries the age and says nothing about a queue. */
   const dead = chatStateBits(t, SIGNAL.killed(base()), { nowMs: NOW_MS });
   expect(dead.key).toBe("killed");
-  expect(dead.tone).toBe("danger");
+  /* Lost mid-turn reads quietly too: the word says it, the colour does not alarm. */
+  expect(dead.tone).toBe("neutral");
   expect(dead.phrase).toMatch(/^mobile2\.chat\.stateKilledAge\(age=/);
   expect(translate("en", "mobile2.chat.stateKilledAge", { age: "14m ago" })).toBe("stopped · 14m ago");
   expect(translate("en", "mobile2.chat.stateKilledAge", { age: "14m ago" })).not.toMatch(/queue/);

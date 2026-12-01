@@ -93,16 +93,19 @@ export interface SendMenuAction {
  *              useful action is stopping it — the first keystroke flips the
  *              slot back to `send` and the message queues behind the turn;
  *  - `queue`   the runtime is offline: the text is taken and delivered on
- *              reconnect, and the slot says so instead of pretending it sent;
- *  - `respawn` the agent was killed, so nothing can be sent until one is back.
+ *              reconnect, and the slot says so instead of pretending it sent.
+ *
+ * A conversation whose host has gone gets the ordinary `send`: the message is
+ * what brings the agent back, so the slot offers no separate restart
+ * (operator, 2026-12-01).
  */
-export type ComposerSlotKind = "send" | "stop" | "queue" | "respawn";
+export type ComposerSlotKind = "send" | "stop" | "queue";
 
 export interface ComposerSendSlot {
   kind: ComposerSlotKind;
   /** Accessible name of the slot in its current kind. */
   label: string;
-  /** Visible on the wide kinds (`queue`, `respawn`); the icon kinds stay square. */
+  /** Visible on the wide kind (`queue`); the icon kinds stay square. */
   text?: string;
   /** Runs the non-send kinds. `send` and `queue` submit the form instead. */
   onAct?: () => void;
@@ -112,28 +115,17 @@ export interface ComposerSendSlot {
 /**
  * Which kind the slot takes.
  *
- * A stopped conversation with NOTHING typed offers the respawn: there is no
- * message to carry, and asking for an agent back is the only useful action.
- * With a draft in the field it is an ordinary send, because that send is what
- * raises the host — it admits the whole message durably and the server starts
- * the agent again on its way to delivering it. Offering Respawn there put a
- * button between the operator and a message already written, and made pressing
- * it a precondition for sending; it never was one.
- *
- * A runtime bus that is down is different in kind: nothing can be admitted at
- * all, so the queue stays the honest word for what happens to the draft.
- * Below those, a running turn with an empty draft is the Stop case, and
- * everything else is an ordinary send.
+ * A runtime bus that is down cannot admit anything, so the queue is the honest
+ * word for what happens to the draft. Below that, a running turn with an empty
+ * draft is the Stop case, and everything else is an ordinary send — a host
+ * that has gone included, because the send itself raises it again.
  */
-export function composerSlotKind({ killed, offline, working, hasDraft }: {
-  killed: boolean;
+export function composerSlotKind({ offline, working, hasDraft }: {
   offline: boolean;
   working: boolean;
   hasDraft: boolean;
 }): ComposerSlotKind {
-  if (killed && !hasDraft) return "respawn";
   if (offline) return "queue";
-  if (killed) return "send";
   if (working && !hasDraft) return "stop";
   return "send";
 }
@@ -495,14 +487,12 @@ export function ComposerBar({
      forcing a square on those would crush the meter. */
   const micHit = "inline-flex shrink-0 [&>span>button]:h-11 [&>span>button]:w-11";
 
-  /* The phone's send slot (§2 rule 8). `stop` and `respawn` act instead of
-     submitting, so they stay live exactly where an ordinary send is not: Stop
-     with an empty field, Respawn with an empty one on a stopped host. With a
-     draft in the field the slot is an ordinary Send, because that send raises
-     the host itself — Respawn never stands between the operator and it. */
+  /* The phone's send slot (§2 rule 8). `stop` acts instead of submitting, so
+     it stays live exactly where an ordinary send is not: a running turn with
+     an empty field. */
   const slotKind: ComposerSlotKind = isMobile && sendSlot && !dictationRecording ? sendSlot.kind : "send";
-  const slotActs = slotKind === "stop" || slotKind === "respawn";
-  const slotWide = slotKind === "queue" || slotKind === "respawn";
+  const slotActs = slotKind === "stop";
+  const slotWide = slotKind === "queue";
   const slotBusy = Boolean(sendSlot?.busy);
   const slotLabel = slotKind === "send"
     ? (sendBlocked ? sendDisabledReason! : dictationRecording ? sendLabelRecording : sendLabelIdle)
@@ -587,7 +577,7 @@ export function ComposerBar({
         >
           {isMobile ? (
             <span
-              data-composer-send-visual={dictationRecording ? "recording" : slotKind === "stop" || slotKind === "respawn" ? slotKind : slotSubmits && !effectiveCanSend && !hasSendMenu ? "idle" : "ready"}
+              data-composer-send-visual={dictationRecording ? "recording" : slotKind === "stop" ? slotKind : slotSubmits && !effectiveCanSend && !hasSendMenu ? "idle" : "ready"}
               style={slotSubmits && !dictationRecording && effectiveCanSend ? sendIdleStyle : undefined}
               className={`inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-control border text-ui font-semibold transition-[scale] duration-[120ms] ease-out motion-safe:group-enabled/send:group-active/send:scale-[0.96] ${slotWide ? "px-2.5" : ""} ${
                 dictationRecording ? "border-danger bg-danger text-white" : slotFill
