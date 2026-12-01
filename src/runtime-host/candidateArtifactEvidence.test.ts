@@ -75,7 +75,10 @@ test("pending evidence and GitHub rate limits retain distinct causes", async () 
   expect(await readCandidateArtifactEvidence("example/repo", binding, pending, { pendingLookup: false })).toMatchObject({
     state: "pending", detail: expect.stringContaining("dispatch the candidate-performance workflow"),
   });
-  const limited: typeof fetch = async (_input, _init) => new Response("", { status: 429, headers: { "x-ratelimit-reset": "1767225600" } });
+  const limited = Object.assign(
+    async (_input: RequestInfo | URL, _init?: RequestInit) => new Response("", { status: 429, headers: { "x-ratelimit-reset": "1767225600" } }),
+    { preconnect: () => {} },
+  ) satisfies typeof fetch;
   expect(await readCandidateArtifactEvidence("example/repo", binding, limited)).toMatchObject({
     state: "unavailable", retryAfter: "2026-01-01T00:00:00.000Z",
   });

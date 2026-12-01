@@ -127,7 +127,8 @@ export function parseCandidateArtifactEvidence(text: string): CandidateArtifactE
   if (!positive(conditions.cpus) || !positive(conditions.memoryGiB) || conditions.arch !== artifact.arch
     || quota.cpus !== 4 || quota.memoryGiB !== 12 || quota.network !== "none"
     || ["runnerImage", "cpuModel", "kernel", "docker", "bun", "chromium"].some(key => typeof conditions[key] !== "string")) malformed("conditions");
-  if (!Array.isArray(evidence.attempts) || evidence.attempts.length === 0 || evidence.attempts.length > 5 || evidence.attempts.some(value => {
+  const attempts = evidence.attempts;
+  if (!Array.isArray(attempts) || attempts.length === 0 || attempts.length > 5 || attempts.some(value => {
     const item = fields(value);
     return !["initial", "confirmation-base", "confirmation-candidate"].includes(String(item.phase))
       || typeof item.startedAt !== "string" || !finite(item.durationMs)
@@ -145,7 +146,7 @@ export function parseCandidateArtifactEvidence(text: string): CandidateArtifactE
     if (!candidateLoadSummaryValid(final.load)) malformed("final.load");
     try { candidatePerformanceEvidence(final.report); } catch { malformed("final.report"); }
   }
-  if (evidence.final && !evidence.attempts.some(value => {
+  if (evidence.final && !attempts.some(value => {
     const attempt = fields(value);
     const report = fields(fields(evidence.final).report);
     const load = fields(fields(evidence.final).load);
@@ -164,14 +165,14 @@ export function parseCandidateArtifactEvidence(text: string): CandidateArtifactE
   if (evidence.confirmation !== null && (!evidence.base || !confirmationRunValid(confirmation.base)
     || !confirmationRunValid(confirmation.candidate))) malformed("confirmation");
   if (evidence.confirmation && [fields(fields(evidence.confirmation).base), fields(fields(evidence.confirmation).candidate)].some((run, index) =>
-    !evidence.attempts.some(value => {
+    !attempts.some(value => {
       const attempt = fields(value);
       return attempt.phase === (index === 0 ? "confirmation-base" : "confirmation-candidate")
         && attempt.spoiled === false && JSON.stringify(attempt.load) === JSON.stringify(run.load)
         && JSON.stringify(attempt.timings) === JSON.stringify(run.timings);
     }))) malformed("confirmation.attempt");
   const cpu = fields(evidence.cpu);
-  if (!finite(cpu.runnerSeconds) || !Array.isArray(cpu.containerSeconds) || cpu.containerSeconds.length !== evidence.attempts.length
+  if (!finite(cpu.runnerSeconds) || !Array.isArray(cpu.containerSeconds) || cpu.containerSeconds.length !== attempts.length
     || cpu.containerSeconds.some(value => value !== null && !finite(value))) malformed("cpu");
   const comparison = fields(evidence.comparison);
   if (!Array.isArray(comparison.regressions) || !Array.isArray(comparison.notes)) malformed("comparison");

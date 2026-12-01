@@ -77,7 +77,9 @@ export interface Measurement {
   preflightTimedOut?: boolean;
 }
 
-export function classifyArtifactMeasurement(measurement: Measurement): CandidateArtifactAttempt {
+export function classifyArtifactMeasurement(
+  measurement: Measurement,
+): Omit<CandidateArtifactAttempt, "phase" | "timings"> {
   const { report, startedAt, durationMs } = measurement;
   const load = candidateLoadSummaryValid(report?.load) ? report.load : null;
   const breaches = report ? candidateArtifactAttemptBreaches(report) : [];
