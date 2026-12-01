@@ -27,6 +27,7 @@ import { realExec } from "@/lib/workflows/provision";
 import { cancelUntakenRequest, DIALOG_WRITER, readAuto, requestAutoRestart, restorePointer, writeAuto, type AutoState, type AutoView, type AutoWriter } from "./auto";
 import { type RetentionInputs, type RetentionReport } from "./retention";
 import { runRetentionPass } from "./retentionPass";
+import { SweepWalkDeferred } from "@/lib/pipelines/sweepWalkAdmission";
 import { activeDrain, DRAIN_NOTICE_MS, DRAIN_LEASE_MS, DRAIN_START_WINDOW_MS, releaseDrain, writeDrain } from "./drain";
 import { GreenReader, type GreenVerdict } from "./green";
 import { appendHistory, findAutoSwitchRequest, readHistory, storeAutoSwitchResponse } from "./history";
@@ -129,7 +130,7 @@ export interface ServiceDeps {
   targetOnBranch?(repo: string, target: string): Promise<boolean>;
   buildEnv(scratchRoot: string): Record<string, string>;
   web: { pid: number; port: number | null; startedAt: string; revision?: string | null };
-  green?: GreenReader;
+  green?: Pick<GreenReader, "read"> & Partial<Pick<GreenReader, "readArtifact">>;
   quiet?: QuietPorts;
   /** The synchronous registry reads of an observational reading, from outside
       the request thread (#2594). Display only: a mutation reads `quiet`. */
@@ -223,6 +224,8 @@ export class SelfUpdateService {
   private checking: Promise<void> | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private retaining = false;
+  /** A rollback pointer a deferred retention pass still has to protect. */
+  private heldRetentionRollback: string | null = null;
   private stopPressureSweep?: () => void;
   private stopCleanerSweep?: () => void;
   private retentionChecking = false;
@@ -253,7 +256,7 @@ export class SelfUpdateService {
   /** The open turns and stages the admission that filed a relaunch request saw. */
   private admittedWork: { gateId: string; ids: Set<string> } | null = null;
   private autoBlockers: QuietBlockers | null = null;
-  private readonly greenReader: GreenReader;
+  private readonly greenReader: NonNullable<ServiceDeps["green"]>;
   private observedWork: ObservedWork | null = null;
 
   constructor(private readonly deps: ServiceDeps) {
@@ -468,14 +471,16 @@ export class SelfUpdateService {
     const sha = target?.sha ?? null;
     const pending = auto.pending;
     const managedPending = auto.managedPending;
+    const artifact = decision.mode === "managed" && auto.artifactGreen?.target === sha ? auto.artifactGreen?.verdict : null;
+    const green = artifact && artifact.state !== "green" ? artifact : sha ? auto.green[sha] ?? null : null;
     const phase: AutoView["phase"] = !auto.enabled && !pending && !managedPending ? "idle"
       : pending ? pending.role === "web" ? "restarting-web" : "restarting-host"
       : managedPending || decision.mode === "managed" && snapshot.update.state === "running" && snapshot.update.trigger === "auto" ? "deploying"
       : snapshot.update.state === "running" && snapshot.update.trigger === "auto" ? "building"
-      : sha && auto.green[sha] && auto.green[sha].state !== "green" ? "not-green"
+      : green && green.state !== "green" ? "not-green"
       : auto.waitingSince ? "waiting"
-      : sha && !auto.green[sha] ? "checks" : "idle";
-    return { availability: (await this.autoAvailability(decision)), enabled: auto.enabled, off: auto.off, phase, target, green: sha ? auto.green[sha] ?? null : null,
+      : sha && !green ? "checks" : "idle";
+    return { availability: (await this.autoAvailability(decision)), enabled: auto.enabled, off: auto.off, phase, target, green,
       blockers: phase === "waiting" ? this.autoBlockers ?? auto.lastBlockers : null,
       deferred: auto.deferred ?? null,
       waitingSince: auto.waitingSince, longWait: auto.enabled && !auto.drain?.admitted && !!auto.waitingSince && this.deps.now() - Date.parse(auto.waitingSince) >= DRAIN_NOTICE_MS,
@@ -766,9 +771,24 @@ export class SelfUpdateService {
     return green;
   }
 
+  private async managedArtifactGreen(target: string, repo: string, now: number, fresh = false): Promise<GreenVerdict> {
+    if (!this.greenReader.readArtifact) return { state: "green" };
+    const cached = this.auto.artifactGreen;
+    if (!fresh && cached?.target === target && (cached.verdict.state === "green" || Date.parse(cached.verdict.nextAt ?? "") > now)) {
+      return cached.verdict;
+    }
+    const verdict = await this.greenReader.readArtifact(this.deps.remote, target, repo);
+    const stamped = verdict.state === "green" ? verdict : {
+      ...verdict, nextAt: verdict.nextAt ?? new Date(now + 15 * 60_000).toISOString(),
+    };
+    this.auto = { ...this.auto, artifactGreen: { target, verdict: stamped } };
+    this.saveAuto();
+    return stamped;
+  }
+
   /** A failed revision that never acquired deployment custody may yield to
       current green main. Keep the cohort's hold and cumulative wait intact. */
-  private async advanceFailedDrain(target: Revision, repo: string, now: number): Promise<void> {
+  private async advanceFailedDrain(target: Revision, repo: string, now: number, managed = false): Promise<void> {
     const drain = this.auto.drain;
     const candidate = this.slice.available;
     const eligible = () => this.autoEnabled && !this.hasAutoCustody() && !this.checking
@@ -781,6 +801,7 @@ export class SelfUpdateService {
     if (cached.state !== "green" || !eligible()) return;
     const green = await this.refreshGreen(candidate.sha, repo, cached);
     if (green.state !== "green" || !eligible()) return;
+    if (managed && ((await this.managedArtifactGreen(candidate.sha, repo, now, true)).state !== "green" || !eligible())) return;
     // Persist the new target before atomically replacing the lease. A crash
     // between these writes leaves the same persistent hold for cold recovery.
     this.auto = { ...this.auto, waitingTarget: candidate.sha, quietSince: null,
@@ -899,7 +920,7 @@ export class SelfUpdateService {
       if (!owner) throw new Error("cannot read launcher record for retention");
       const intent = this.apply.current;
       const inputs: RetentionInputs = {
-        rollbackPointers: [rollback, this.auto.rollbackPointer, intent?.rollbackPointer ?? null],
+        rollbackPointers: [rollback, this.heldRetentionRollback, this.auto.rollbackPointer, intent?.rollbackPointer ?? null],
         rollbackPackage: intent?.rollbackPackage?.root,
         inFlight: [
           ...(this.runner && ["running", "failed"].includes(this.runner.state.state) && this.runner.state.releaseDir ? [this.runner.state.releaseDir] : []),
@@ -915,11 +936,21 @@ export class SelfUpdateService {
       // The owner's hold fence: while `retaining` is set, reserve() refuses
       // every build, apply, restart and pointer change, and the automatic
       // rollback capture waits on active(), so no hold lands during the pass.
-      else return await runRetentionPass(record, (await current()).inputs, { env: this.deps.env, signal: abort.signal, cleanerId,
-        reportFile: join(this.deps.dir, "retention.json"), current,
-        fence: () => this.retaining && this.retentionAbort === abort && !abort.signal.aborted && !this.stopped });
+      else {
+        const report = await runRetentionPass(record, (await current()).inputs, { env: this.deps.env, signal: abort.signal, cleanerId,
+          reportFile: join(this.deps.dir, "retention.json"), current,
+          fence: () => this.retaining && this.retentionAbort === abort && !abort.signal.aborted && !this.stopped });
+        this.heldRetentionRollback = null;
+        return report;
+      }
     } catch (error) {
       if (cleanerId) throw error;
+      if (error instanceof SweepWalkDeferred) {
+        // Another walk or short memory: the next tick runs the pass, still
+        // holding the pointer this one was asked to protect.
+        this.heldRetentionRollback = rollback ?? this.heldRetentionRollback;
+        return null;
+      }
       const message = error instanceof Error ? error.message : String(error);
       try { writeJsonDurably(join(this.deps.dir, "retention.json"), { at: new Date(this.deps.now()).toISOString(), removed: [], reclaimedCacheBytes: 0, kept: [], errors: [message] }); }
       catch (error) { console.error("[self-update] cannot write retention report", error instanceof Error ? error.message : String(error)); }
@@ -940,7 +971,10 @@ export class SelfUpdateService {
     if (!manualSuccess && !unaccepted && (!pending || !record || managedActive(record)
       || record.idempotencyKey !== managedIdempotencyKey(pending.target.sha, pending.clientKey))) return;
     const failed = !manualSuccess && !unaccepted && record!.phase !== "succeeded";
-    if (failed) {
+    const previousRetries = this.auto.candidateRetries?.target === record?.target ? this.auto.candidateRetries?.count ?? 0 : 0;
+    const canRetry = failed && record?.phase === "failed" && !!record.retryReason && Number.isFinite(Date.parse(record.retryAfter ?? ""))
+      && this.autoEnabled && previousRetries < 3;
+    if (failed && !canRetry) {
       // A terminal failure can follow web promotion or a failed rollback.
       // Disable future updates immediately, but keep the accepted transaction
       // and its custody until a fresh observation establishes safe succession.
@@ -961,9 +995,14 @@ export class SelfUpdateService {
       .some((target) => serves(snapshot.serving.web, target) && serves(snapshot.serving.runtimeHost, target));
     if (!healthy || !consistent) return;
     this.endDrain();
+    const now = this.deps.now();
     this.auto = {
       ...this.auto, managedPending: null, waitingSince: null, waitingTarget: null,
       lastBlockers: null, quietSince: null, noticeAt: null,
+      ...(canRetry && record ? {
+        candidateRetries: { target: record.target, count: previousRetries + 1 },
+        deferred: { at: new Date(now).toISOString(), until: record.retryAfter!, reason: "candidate-retry" as const },
+      } : !failed ? { candidateRetries: null } : {}),
     };
     this.saveAuto();
   }
@@ -1034,11 +1073,22 @@ export class SelfUpdateService {
       || snapshot.installed.sha === target.sha
       || this.managed?.phase === "succeeded" && this.managed.target === target.sha) return;
     const now = this.deps.now();
-    const cohortQuiet = await this.waitForAutoQuiet(snapshot, target.sha, now);
+    if (this.auto.deferred?.reason === "candidate-retry" && this.auto.candidateRetries?.target === target.sha
+      && now < Date.parse(this.auto.deferred.until)) return;
     const repo = await this.deps.prepareCheckRepo();
+    const artifact = await this.managedArtifactGreen(target.sha, repo, now);
+    if (artifact.state !== "green") {
+      if (this.auto.drain && !this.hasAutoCustody()) this.endDrain();
+      return;
+    }
+    if (this.auto.deferred?.reason === "candidate-retry") {
+      this.auto = { ...this.auto, deferred: null };
+      this.saveAuto();
+    }
+    const cohortQuiet = await this.waitForAutoQuiet(snapshot, target.sha, now);
     let green = await this.autoGreen(target.sha, repo, now);
     if (green.state !== "green") {
-      if (green.state === "red") await this.advanceFailedDrain(target, repo, now);
+      if (green.state === "red") await this.advanceFailedDrain(target, repo, now, true);
       return;
     }
     if (!cohortQuiet) return;
@@ -1065,6 +1115,11 @@ export class SelfUpdateService {
         || managedActive(this.managed) || this.checking || this.slice.check.state !== "update-available"
         || (!this.draining() && this.slice.available?.sha !== target.sha)) return;
       green = await this.refreshGreen(target.sha, repo, green);
+      const currentArtifact = await this.managedArtifactGreen(target.sha, repo, this.deps.now(), true);
+      if (currentArtifact.state !== "green") {
+        if (!this.hasAutoCustody()) this.endDrain();
+        return;
+      }
       // Historical green checks do not establish that a frozen target is still
       // on main. Fetch afresh inside the admission gate, then re-read quiet.
       const reachable = await this.targetOnBranch(repo, target.sha);

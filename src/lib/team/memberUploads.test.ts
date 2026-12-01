@@ -1,9 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { once } from "node:events";
+import { createHash } from "node:crypto";
 
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
+import sharp from "sharp";
 
 import type { Member } from "./contract";
 
@@ -47,6 +50,15 @@ const { attachmentPath } = await import("@/lib/tasks/attachments");
 const { runtimeImageRefsForUploads } = await import("@/lib/runtime/runtimeImageStore");
 const { POST: ghostPOST } = await import("@/app/api/orchestrator/ghost/route");
 const { beginDeputy } = await import("@/lib/orchestrator/deputies");
+const { POST: runtimeSendPOST } = await import("@/app/api/runtime/send/route");
+const { proxy } = await import("@/proxy");
+const { RuntimeHost } = await import("@/runtime-host/host");
+const { serveRuntimeHost } = await import("@/runtime-host/socket");
+const { runtimeHostEndpoint } = await import("@/lib/runtime/localEndpoint");
+const { StructuredDeliveryQueue } = await import("@/lib/runtime/structuredDeliveryQueue");
+const { CodexAppServerHost } = await import("@/lib/runtime/codexAppServerHost");
+const { FakeAppServer, fakeSpawn, MemoryEventStore } = await import("@/lib/runtime/codexAppServerHost.fixture");
+const { structuredHostFixture } = await import("@/lib/agent/registryTestFixtures");
 
 const W1 = `w_${"a".repeat(32)}`;
 const W2 = `w_${"b".repeat(32)}`;
@@ -255,6 +267,91 @@ afterAll(() => {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+test.each([
+  { label: "phone photo", width: 2048, height: 1536, min: 2 * 1024 ** 2, max: 5 * 1024 ** 2 },
+  { label: "small image", width: 256, height: 192, min: 16 * 1024, max: 1024 ** 2 },
+])("a team member sends a $label over HTTP to the shared conversation", async ({ width, height, min, max }) => {
+  foundTeam();
+  const pixels = createHash("shake256", { outputLength: width * height * 3 }).update("shared image fixture").digest();
+  const photo = await sharp(pixels, { raw: { width, height, channels: 3 } }).jpeg({ quality: 95 }).toBuffer();
+  expect(photo.length).toBeGreaterThan(min);
+  expect(photo.length).toBeLessThan(max);
+  const image = { mime: "image/jpeg", base64: photo.toString("base64") };
+  const registry = agentRegistry();
+  const entry = Object.values(registry.readOnlySnapshot().entries).find(row => row.artifactPath === transcript)!;
+  const sessionKey = entry.key;
+  registry.upsert({ ...entry, structuredHost: structuredHostFixture(null, "codex-app-server") });
+  const journal = new RuntimeJournal(":memory:", { structuredHosts: true });
+  journal.append({ scope: `session:${conversationId}`, kind: "session-status", payload: {
+    conversationId, sessionKey, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+    capabilities: { steer: true, structuredAttention: true },
+  } });
+  const { socketPath } = runtimeHostEndpoint(root, "member-image");
+  const previousSocket = process.env.LLV_RUNTIME_HOST_SOCKET;
+  process.env.LLV_RUNTIME_HOST_SOCKET = socketPath;
+  const runtime = serveRuntimeHost(socketPath, new RuntimeHost(journal));
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => {
+    const next = new NextRequest(request);
+    const admitted = proxy(next);
+    return admitted.headers.get("x-middleware-next") === "1" ? runtimeSendPOST(next) : admitted;
+  } });
+  try {
+    await once(runtime, "listening");
+    const send = (actor: Member, target: string, idempotencyKey: string, project?: string) => fetch(new URL("/api/runtime/send", server.url), {
+      method: "POST",
+      headers: headers(actor, { host: server.url.host, origin: server.url.origin, "content-type": "application/json" }),
+      body: JSON.stringify({ conversationId: target, text: "Look at this photo", idempotencyKey,
+        policy: "interrupt-active", images: [image], project }),
+    });
+    const denied = await send(author, betaConversationId, "foreign-project-photo", "repo-alpha");
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({ code: "workspace_forbidden" });
+    expect(registry.deliveryAdmissionForKey(betaConversationId, "foreign-project-photo").outcome).toBe("not-executed");
+    const response = await send(author, conversationId, "member-photo");
+    const body = await response.json();
+    expect(response.status, `${photo.length} image bytes: ${JSON.stringify(body)}`).toBe(202);
+    expect(body.receipt).toMatchObject({ imageCount: 1 });
+    const agent = new FakeAppServer(sessionKey.sessionId);
+    agent.modelList = [{ id: "fixture-image-model", isDefault: true, inputModalities: ["text", "image"] }];
+    const host = await CodexAppServerHost.start({
+      cwd: root, model: "fixture-image-model", readProtocolVersion: () => "0.162.1",
+      eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(agent),
+    });
+    const queue = new StructuredDeliveryQueue({
+      effects: async (kinds, after) => journal.effectBatch(100, kinds, after),
+      status: async id => journal.operationResult(id)?.receipt ?? null,
+      transition: async (id, status, details, guard) => { journal.transitionOperation(id, status, details, guard); },
+    }, id => id === conversationId ? host : null);
+    try {
+      await queue.drain();
+      const turns = agent.requests.filter(request => request.method === "turn/start");
+      expect(turns, JSON.stringify(journal.operationResult(body.operationId))).toHaveLength(1);
+      const input = (turns[0]!.params as { input: { type: string; path?: string; text?: string }[] }).input;
+      expect(input).toMatchObject([{ type: "localImage" }, { type: "text", text: expect.stringContaining("Look at this photo") }]);
+      expect(fs.readFileSync(input[0]!.path!)).toEqual(photo);
+    } finally {
+      queue.retire();
+      await host.release();
+    }
+  } finally {
+    await server.stop(true);
+    await new Promise<void>((resolve, reject) => runtime.close(error => error ? reject(error) : resolve()));
+    journal.close();
+    if (previousSocket === undefined) delete process.env.LLV_RUNTIME_HOST_SOCKET;
+    else process.env.LLV_RUNTIME_HOST_SOCKET = previousSocket;
+  }
+});
+
+test("an oversized attachment envelope is refused before runtime admission", async () => {
+  foundTeam();
+  const request = json("/api/runtime/send", author, { conversationId, text: "Look at this photo", idempotencyKey: "oversized-envelope" });
+  request.headers.set("content-length", String(80 * 1024 ** 2 + 1));
+  const response = await gated(request, runtimeSendPOST);
+  expect(response.status).toBe(413);
+  expect(await response.json()).toMatchObject({ code: "PAYLOAD_TOO_LARGE", delivery: "refused" });
+  expect(agentRegistry().deliveryAdmissionForKey(conversationId, "oversized-envelope").outcome).toBe("not-executed");
 });
 
 test.each(SEND_ROUTES)("a teammate uploads an image and sends it with a message on %s", async (url, send, accepted) => {

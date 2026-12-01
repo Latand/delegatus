@@ -8,7 +8,7 @@ const sample = (base: string, head: string) => {
   return { status: result.status, output: result.stdout + result.stderr };
 };
 
-test("duplicate assertion matching uses registrations for mixed outcomes and counts equivalent failures", () => {
+test("duplicate assertion matching requires parsed registration evidence for ordinal allowance", () => {
   const site = (registration: string, provenance = "diagnostic", occurrence = Number(registration)): TestSite => ({ file: "example.test.ts", suite: "suite", suitePath: ["suite"], name: "endpoint ready", kind: "test", occurrence, registration, provenance });
   const run = (failures: TestSite[], passed: TestSite[]): TestRun => ({ failures, passed, completed: ["example.test.ts"], elapsedMs: 1 });
   const baseFailure = site("10", "old path");
@@ -25,7 +25,10 @@ test("duplicate assertion matching uses registrations for mixed outcomes and cou
   expect(ambiguous.introduced).toHaveLength(2);
   expect(ambiguous.preexisting).toHaveLength(0);
 
-  const equivalent = compareTests(run(ambiguousBase, []), run(ambiguousHead, []));
+  const missingEvidence = compareTests(run(ambiguousBase, []), run(ambiguousHead, []));
+  expect(missingEvidence.introduced).toEqual(ambiguousHead);
+  const parsed = (sites: TestSite[]) => sites.map(site => ({ ...site, registrationFingerprint: "shared rows" }));
+  const equivalent = compareTests(run(parsed(ambiguousBase), []), run(parsed(ambiguousHead), []));
   expect(equivalent.preexisting).toHaveLength(2);
   expect(equivalent.introduced).toHaveLength(0);
 });

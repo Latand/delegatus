@@ -30,6 +30,8 @@ import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { KeyId } from "@/lib/keys/shared";
 
 import { onOpenSettings, setSettingsWindowShown, type SettingsSection, type SettingsSub } from "./openSettings";
+import { DiskCleanerRow } from "./DiskCleanerRow";
+import { LegatusRow } from "./LegatusRow";
 import { PrivacySection } from "./PrivacySection";
 import { FOCUS, LinkRow, Rows, SettingsDensity, useWholeRows, wholeRowsTop } from "./settingsRows";
 import { TelegramSection } from "./TelegramSection";
@@ -88,6 +90,7 @@ function GeneralSection({ phone, sub, go, back }: { phone: boolean; sub: Setting
         <>
           <div data-settings-unit="" className={still}><span className="min-w-0 flex-1 text-body font-semibold text-primary">{t("mobile2.menu.sound")}</span><SoundToggle /></div>
           {keepAwake ? <div data-settings-unit="" className="px-2.5"><KeepAwakeMenuRow /></div> : null}
+          <DiskCleanerRow />
           {mayStop ? <LinkRow sub="stop:" buttonAttrs={{ "data-mobile2-menu-row": "stop-all" }} label={t("headerMenu.stopAll")} onOpen={() => go({ id: "stop", title: t("headerMenu.stopAll") })} /> : null}
         </>
       ) : (
@@ -106,6 +109,7 @@ function GeneralSection({ phone, sub, go, back }: { phone: boolean; sub: Setting
             </span>
             <PushBell onStatus={onPushStatus} />
           </div>
+          <DiskCleanerRow />
         </>
       )}
     </Rows>
@@ -122,6 +126,7 @@ function RolesSection({ phone, project, close }: { phone: boolean; project: stri
         onOpen={() => { close(); openOnboarding("mapping"); }}
       />
       <div data-settings-unit=""><WorkerLimitSettingsRow project={project} phone={phone} /></div>
+      <LegatusRow />
     </Rows>
   );
 }

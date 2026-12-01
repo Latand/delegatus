@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
+import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { procBackend } from "../src/lib/proc";
 import { recordedSupervisorObligation, recordedSupervisorRefusal, supervisorCancellation, writeEnvelope } from "../src/lib/recordedChecks/wire";
 
@@ -38,7 +38,7 @@ const read = () => {
   for (const [key, identity] of owned) {
     const status = processIdentityStatus(identity);
     if (status === "dead") { owned.delete(key); continue; }
-    if (status !== "alive") continue;
+    if (status !== "alive" || !processIdentityMayRun(identity)) continue;
     const descendants = parents ? [...parents].filter(([, parent]) => parent === identity.pid).map(([pid]) => pid) : children(identity.pid);
     for (const pid of descendants) {
       const child = captureProcessIdentity(pid);
@@ -59,21 +59,21 @@ try {
     read(); await Bun.sleep(100);
   }
   read();
-  const survivors = [...owned.values()].filter(identity => processIdentityStatus(identity) === "alive");
+  const survivors = [...owned.values()].filter(identity => processIdentityMayRun(identity));
   const cause = survivors.length ? recordedSupervisorRefusal(recorded) : null;
   const cancellation = cause ? supervisorCancellation(cause) : null;
   if (survivors.length) console.error(`owned test child guardian: surviving owned processes: ${survivors.map(identity => identity.pid).join(", ")}`);
   for (const signal of ["SIGTERM", "SIGKILL"] as const) {
-    for (const identity of owned.values()) if (processIdentityStatus(identity) === "alive") {
+    for (const identity of owned.values()) if (processIdentityMayRun(identity)) {
       try { process.kill(identity.pid, signal); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
     }
     const deadline = Date.now() + 1_000;
-    while (!(interrupted && signal === "SIGTERM") && Date.now() < deadline && [...owned.values()].some(identity => processIdentityStatus(identity) === "alive")) await Bun.sleep(20);
+    while (!(interrupted && signal === "SIGTERM") && Date.now() < deadline && [...owned.values()].some(identity => processIdentityMayRun(identity))) await Bun.sleep(20);
     read();
   }
-  if ([...owned.values()].some(identity => processIdentityStatus(identity) === "alive")) throw new Error("owned test child guardian could not end an owned process");
+  if ([...owned.values()].some(identity => processIdentityMayRun(identity))) throw new Error("owned test child guardian could not end an owned process");
   if (recorded) {
-    if ([...owned.values()].some(identity => processIdentityStatus(identity) !== "dead" && !procBackend.processExited(identity.pid)))
+    if ([...owned.values()].some(identity => processIdentityMayRun(identity)))
       throw new Error("recorded child cleanup has an unverified identity");
     writeEnvelope(`${ledger}.cleanup.json`, { owner, complete: true, cancellation });
   }

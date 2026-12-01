@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import sharp from "sharp";
 import type { Browser, LaunchOptions, Locator, Page } from "playwright-core";
 
@@ -3553,13 +3554,15 @@ describe("machine worker limit", () => {
   browserTest("machine worker limit: desktop setting, seat face and popover in both languages and themes", async () => {
     const out = path.resolve(".artifacts/machine-worker-limit/desktop"); fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch(LAUNCH);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
     try {
       const result = await captureWorkerLimitFrames(browser, server.base, out, false);
       fs.mkdirSync("evidence/machine-worker-limit", { recursive: true });
       fs.writeFileSync("evidence/machine-worker-limit/desktop.json", JSON.stringify(result, null, 2) + "\n");
       expect(result.failures).toEqual([]);
-    } finally { await browser.close(); server.stop(); }
+    } finally { await browser.close(); server.stop(); sockets.close(); }
   }, 180_000);
 });
 const PROTOTYPE = process.env.KANBAN_PROTOTYPE_URL?.trim().replace(/\/$/, "") || null;
@@ -5386,6 +5389,268 @@ describe("memory profile window: levels on the left, rules on the right", () => 
   }, 3_600_000);
 });
 
+/*
+ * docs/design/memory-profiles.md §10: the static prototype of the profile
+ * panel, export and import, the merge review with its rollback and the cleaner
+ * (docs/design/prototypes/memory-profiles/), opened from file:// with no
+ * server. Every state at 390 (touch), 820 and 1440 in en and uk, light and
+ * dark, under $LLV_EVIDENCE_DIR/memory-profiles-prototype/ as
+ * <screen>-<state>-<width>-<lang>-<theme>.png (the first screen), plus a
+ * `-full` frame where the content scrolls. MEMORY_PROTOTYPE_ONLY=
+ * "merge,publish:diff" narrows a rerun.
+ */
+describe("memory profiles prototype", () => {
+  type Reading = { defining: string[]; hidden: string[]; cut: string[]; overlaps: string[]; targets: string[]; contrast: string[]; overflow: string[]; broken: string[]; primaries: number; popover: string[]; scrolls: boolean; dialog: boolean };
+
+  /* Runs in the page. Only what a person can reach counts: nothing under an inert window, and nothing a closed
+     <details> keeps hidden, whose text still reports boxes. */
+  const measure = (touch: boolean): Reading => {
+    const reachable = (element: Element) => !element.closest("[inert]") && element.checkVisibility() && element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden";
+    const name = (element: Element) => `${element.tagName.toLowerCase()}.${element.getAttribute("class") ?? ""} «${(element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60)}»`;
+    const rangesOf = (node: Node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0.5 && rect.height > 0.5); };
+    const clipsOf = (element: Element) => {
+      const clips: { box: DOMRect; x: boolean; y: boolean; pane: boolean; fade: number }[] = [];
+      for (let node: Element | null = element; node; node = node.parentElement) {
+        const style = getComputedStyle(node);
+        const x = /hidden|auto|scroll|clip/.test(style.overflowX), y = /hidden|auto|scroll|clip/.test(style.overflowY);
+        const pane = node.matches("[data-scroller]");
+        if (x || y) clips.push({ box: node.getBoundingClientRect(), x, y, pane, fade: pane && node.scrollHeight > node.clientHeight + 1 ? 24 : 0 });
+      }
+      return clips;
+    };
+    const textNodes: { node: Text; element: Element; rects: DOMRect[] }[] = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const element = node.parentElement!;
+      if (!(node.textContent ?? "").trim() || element.closest("script, noscript, option, select") || !reachable(element)) continue;
+      textNodes.push({ node: node as Text, element, rects: rangesOf(node) });
+    }
+    const hidden: string[] = [], cut: string[] = [], defining: string[] = [];
+    for (const element of document.querySelectorAll("[data-defining]")) {
+      if (element.closest("[inert]")) continue;
+      const rects = rangesOf(element);
+      const clips = clipsOf(element);
+      const whole = rects.length > 0 && rects.every((rect) => rect.left >= -0.5 && rect.right <= innerWidth + 0.5 && rect.top >= -0.5 && rect.bottom <= innerHeight + 0.5
+        && clips.every((clip) => (!clip.x || (rect.left >= clip.box.left - 0.5 && rect.right <= clip.box.right + 0.5)) && (!clip.y || (rect.top >= clip.box.top - 0.5 && rect.bottom <= clip.box.bottom - clip.fade + 0.5))));
+      const words = (element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 90);
+      (whole ? defining : hidden).push(words);
+    }
+    /* Sideways by the window or any clipping ancestor, and across the upper edge of a pane that opened scrolled. */
+    for (const { element, rects } of textNodes) {
+      const clips = clipsOf(element);
+      if (rects.some((rect) => rect.left < -0.5 || rect.right > innerWidth + 0.5 || clips.some((clip) => (clip.x && (rect.left < clip.box.left - 0.5 || rect.right > clip.box.right + 0.5))
+        || (clip.pane && rect.top < clip.box.top - 0.5 && rect.bottom > clip.box.top + 0.5)))) cut.push(name(element));
+    }
+    /* The part of a text range its clipping ancestors leave on screen. */
+    const shown = textNodes.flatMap(({ element, rects }) => rects.map((rect) => {
+      let { left, top, right, bottom } = rect;
+      for (const clip of clipsOf(element)) { if (clip.x) { left = Math.max(left, clip.box.left); right = Math.min(right, clip.box.right); } if (clip.y) { top = Math.max(top, clip.box.top); bottom = Math.min(bottom, clip.box.bottom); } }
+      return { element, left, top: Math.max(0, top), right, bottom: Math.min(innerHeight, bottom) };
+    })).filter((rect) => rect.right - rect.left > 0.5 && rect.bottom - rect.top > 0.5);
+    const crosses = (a: { left: number; top: number; right: number; bottom: number }, b: { left: number; top: number; right: number; bottom: number }, slack: number) => a.left < b.right - slack && a.right > b.left + slack && a.top < b.bottom - slack && a.bottom > b.top + slack;
+    const overlaps: string[] = [], popover: string[] = [];
+    const bubble = document.querySelector(".popover");
+    const flat = shown.filter((rect) => !rect.element.closest(".popover"));
+    for (let a = 0; a < flat.length; a++) for (let b = a + 1; b < flat.length; b++) {
+      if (flat[a]!.element === flat[b]!.element || flat[a]!.element.closest(".scrim") !== flat[b]!.element.closest(".scrim")) continue;
+      if (crosses(flat[a]!, flat[b]!, 3)) overlaps.push(`${name(flat[a]!.element)} × ${name(flat[b]!.element)}`);
+    }
+    if (bubble) {
+      const box = bubble.getBoundingClientRect();
+      if (box.left < 0 || box.right > innerWidth || box.top < 0 || box.bottom > innerHeight) popover.push("popover leaves the viewport");
+      const own = document.querySelector(`[data-pop][aria-expanded="true"]`)?.closest("[data-pop-row]");
+      for (const rect of flat) {
+        if (!crosses(box, rect, 1)) continue;
+        if (!own?.contains(rect.element)) popover.push(`popover covers ${name(rect.element)}`);
+        else if (rect.left < box.left - 0.5 || rect.right > box.right + 0.5 || rect.top < box.top - 0.5 || rect.bottom > box.bottom + 0.5) popover.push(`popover cuts ${name(rect.element)}`);
+      }
+    }
+    const targets: string[] = [];
+    const floor = touch ? 44 : 24;
+    for (const control of document.querySelectorAll("button, a, summary, select, textarea, [role=textbox], input:not([type=checkbox]), label.check")) {
+      if (!reachable(control)) continue;
+      const box = control.getBoundingClientRect();
+      if (box.width < floor - 0.5 || box.height < floor - 0.5) targets.push(`${name(control)} is ${Math.round(box.width)}×${Math.round(box.height)}`);
+    }
+    const parse = (value: string): [number, number, number, number] | null => {
+      const rgb = /^rgba?\(([^)]+)\)$/.exec(value);
+      if (rgb) { const [r, g, b, a = 1] = rgb[1]!.split(/[ ,/]+/).filter(Boolean).map(Number); return [r!, g!, b!, a]; }
+      const srgb = /^color\(srgb ([^)]+)\)$/.exec(value);
+      if (srgb) { const [r, g, b, a = 1] = srgb[1]!.split(/[ /]+/).filter(Boolean).map(Number); return [r! * 255, g! * 255, b! * 255, a]; }
+      return null;
+    };
+    const luminance = ([r, g, b]: number[]) => [r!, g!, b!].map((channel) => channel / 255).map((c) => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4).reduce((sum, c, index) => sum + c * [0.2126, 0.7152, 0.0722][index]!, 0);
+    const contrast: string[] = [];
+    for (const { element } of textNodes) {
+      if (element.closest("button:disabled, .popover")) continue;
+      const ink = parse(getComputedStyle(element).color);
+      let paper: [number, number, number, number] | null = null;
+      for (let node: Element | null = element; node; node = node.parentElement) {
+        const background = parse(getComputedStyle(node).backgroundColor);
+        if (background && background[3] > 0.99) { paper = background; break; }
+      }
+      if (!ink || !paper) continue;
+      const [high, low] = [luminance(ink), luminance(paper)].sort((x, y) => y - x);
+      const ratio = (high! + 0.05) / (low! + 0.05);
+      if (ratio < 4.5) contrast.push(`${name(element)} ${ratio.toFixed(2)}:1`);
+    }
+    const overflow: string[] = [];
+    if (document.documentElement.scrollWidth > innerWidth) overflow.push(`document ${document.documentElement.scrollWidth} > ${innerWidth}`);
+    for (const box of document.querySelectorAll("[data-scroller], .dialog, .pane-foot, .win-head, input:not([type=checkbox]), [role=textbox]")) {
+      if (reachable(box) && box.scrollWidth > box.clientWidth + 1) overflow.push(`${name(box)} ${box.scrollWidth} > ${box.clientWidth}`);
+    }
+    /* An address wraps between its parts, after a "/", so each part sits on one line. */
+    const broken: string[] = [];
+    for (const part of document.querySelectorAll(".url > span")) {
+      if (reachable(part) && new Set(rangesOf(part).map((rect) => Math.round(rect.top))).size > 1) broken.push(name(part));
+    }
+    const dialog = document.querySelector(".dialog");
+    if (dialog) { const box = dialog.getBoundingClientRect(); if (box.top < -0.5 || box.bottom > innerHeight + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) overflow.push("dialog leaves the viewport"); }
+    return {
+      defining, hidden, cut, overlaps, targets, contrast, overflow, broken, popover,
+      primaries: [...document.querySelectorAll(".btn.primary")].filter(reachable).length,
+      scrolls: [...document.querySelectorAll("[data-scroller]")].some((box) => reachable(box) && box.scrollHeight > box.clientHeight + 1),
+      dialog: !!dialog,
+    };
+  };
+
+  browserTest("every screen and state keeps its defining words on the first screen, whole text and one primary action, from file:// with no network", async () => {
+    const root = path.resolve("docs/design/prototypes/memory-profiles");
+    const out = path.join(path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts"), "memory-profiles-prototype");
+    fs.mkdirSync(out, { recursive: true });
+    const index = pathToFileURL(path.join(root, "index.html")).href;
+    const only = (process.env.MEMORY_PROTOTYPE_ONLY ?? "").split(",").filter(Boolean);
+    const browser = await chromium.launch(LAUNCH);
+    const frames: string[] = [], failures: string[] = [], readings: Record<string, Reading> = {}, outside: string[] = [];
+    const open = async (width: number, lang: "en" | "uk", theme: "light" | "dark") => {
+      const { context, page, pageErrors } = await openFixture(browser, "about:blank", { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390);
+      page.on("console", (message) => { if (message.type() === "error") pageErrors.push(message.text()); });
+      page.on("request", (request) => { if (!/^(file|data|about):/.test(request.url())) outside.push(request.url()); });
+      return { context, page, pageErrors };
+    };
+    try {
+      /* The readings must be able to fail: one state with planted defects reports every kind of them. */
+      {
+        const { context, page } = await open(390, "uk", "light");
+        try {
+          await page.goto(`${index}?screen=profile&state=synced&lang=uk&frame=1`);
+          await page.locator(".window").waitFor();
+          await page.addStyleTag({ content: ".btn.primary{min-height:0;height:20px;padding:0}.banner-title{color:var(--color-border)}.mono{white-space:nowrap;font-size:26px}.row-title{margin-bottom:-14px}[data-defining]{position:relative;top:1200px}" });
+          const planted = await page.evaluate(measure, true);
+          for (const key of ["hidden", "cut", "overlaps", "targets", "contrast", "overflow"] as const) expect({ key, reported: planted[key].length > 0 }).toEqual({ key, reported: true });
+          await page.addStyleTag({ content: ".url>span{width:4em;white-space:normal}" });
+          expect((await page.evaluate(measure, true)).broken.length).toBeGreaterThan(0);
+        } finally { await context.close(); }
+      }
+      for (const width of [390, 820, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const { context, page, pageErrors } = await open(width, lang, theme);
+        try {
+          await page.goto(`${index}?frame=1&lang=${lang}`);
+          const states = await page.evaluate(() => (window as unknown as { PROTOTYPE: { states: { screen: string; state: string }[] } }).PROTOTYPE.states);
+          const untranslated = await page.evaluate(() => Object.entries((window as unknown as { PROTOTYPE: { strings: Record<string, string[]> } }).PROTOTYPE.strings).filter(([, pair]) => pair.length !== 2 || pair.some((text) => !text.trim())).map(([key]) => key));
+          expect(untranslated).toEqual([]);
+          for (const { screen, state } of states) {
+            if (only.length && !only.includes(screen) && !only.includes(`${screen}:${state}`)) continue;
+            const frame = `${screen}-${state}-${width}-${lang}-${theme}`;
+            await page.goto(`${index}?screen=${screen}&state=${state}&lang=${lang}&frame=1`);
+            await page.locator(".window").waitFor();
+            await page.evaluate(() => document.fonts.ready.then(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))));
+            const reading = await page.evaluate(measure, width === 390);
+            readings[frame] = reading;
+            await page.screenshot({ path: path.join(out, `${frame}.png`) });
+            frames.push(`${frame}.png`);
+            for (const key of ["hidden", "cut", "overlaps", "targets", "contrast", "overflow", "broken", "popover"] as const) {
+              if (reading[key].length) failures.push(`${frame}: ${key}: ${[...new Set(reading[key])].slice(0, 6).join(" | ")}`);
+            }
+            if (!reading.defining.length) failures.push(`${frame}: no defining words on the first screen`);
+            if (reading.primaries > 1) failures.push(`${frame}: ${reading.primaries} primary actions`);
+            if (!reading.scrolls || reading.dialog) continue;
+            /* The same state with its panes at their full height, so every line is in a frame. The viewport grows to
+               the page: a full-page screenshot would drop the phone's coarse pointer and draw desktop sizes. */
+            await page.addStyleTag({ content: "#app{height:auto;min-height:100dvh}.overlay{padding-top:24px!important}.window{height:auto!important;max-height:none!important}.list,.pane-scroll{overflow:visible!important;mask-image:none!important;-webkit-mask-image:none!important}@media(max-width:767px){.overlay{padding:0!important}}" });
+            await page.evaluate(() => document.querySelector(".popover")?.remove());
+            const height = width === 390 ? 844 : 900;
+            await page.setViewportSize({ width, height: Math.max(height, await page.evaluate(() => document.documentElement.scrollHeight)) });
+            await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+            expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(width === 390);
+            const full = await page.evaluate(measure, width === 390);
+            for (const key of ["cut", "overlaps", "targets", "contrast", "overflow", "broken"] as const) {
+              if (full[key].length) failures.push(`${frame}-full: ${key}: ${[...new Set(full[key])].slice(0, 6).join(" | ")}`);
+            }
+            await page.screenshot({ path: path.join(out, `${frame}-full.png`) });
+            frames.push(`${frame}-full.png`);
+            await page.setViewportSize({ width, height });
+          }
+          if (pageErrors.length) failures.push(`${width}-${lang}-${theme}: ${pageErrors.join(" | ")}`);
+        } finally { await context.close(); }
+      }
+
+      /* The prototype is clickable: each screen's path from its first state to its end, at a phone and a desktop. */
+      if (!only.length) for (const [width, lang] of [[390, "uk"], [1440, "en"]] as const) {
+        const { context, page, pageErrors } = await open(width, lang, "light");
+        const at = (screen: string, state: string) => page.waitForURL((url) => url.searchParams.get("screen") === screen && url.searchParams.get("state") === state);
+        const press = (selector: string) => width === 390 ? page.locator(selector).first().tap() : page.locator(selector).first().click();
+        try {
+          await page.goto(`${index}?lang=${lang}`);
+          await press("[data-go='profile:synced']"); await at("profile", "synced");
+          if (width === 1440) { await press(".profile-row [data-pop]"); await page.locator(".popover").waitFor(); await page.keyboard.press("Escape"); expect(await page.locator(".popover").count()).toBe(0); }
+          await press(".pane [data-go='transfer:source']"); await at("transfer", "source");
+          await press("[data-choice='source'][data-value='url']");
+          expect(await page.locator("#source-url").count()).toBe(1);
+          await press("[data-go='transfer:reading']"); await at("transfer", "dry-run");
+          await press("[data-go='transfer:folder-mapping']"); await at("transfer", "folder-mapping");
+          await press("[data-go='merge:computing']"); await at("merge", "review");
+          const apply = page.locator("[data-go='merge:applying']");
+          expect(await apply.isDisabled()).toBe(true);
+          expect(await page.locator("[data-choice='c2'] .radio:visible").count()).toBe(2);
+          await press("[data-choice='c1'][data-value='there']"); await press("[data-choice='c2'][data-value='machine']");
+          expect(await apply.isDisabled()).toBe(true);
+          await press("[data-choice='c3'][data-value='delete']");
+          expect(await apply.isDisabled()).toBe(false);
+          /* Leaving a rule on the other machine takes it out of the header's count and the section's. */
+          for (const expected of [5, 6]) {
+            await press("[data-press='add0']");
+            expect(await page.locator("[data-added] [data-press][aria-pressed='false']").count()).toBe(expected);
+            expect(await page.locator("[data-added] h4").textContent()).toEndWith(`\u00a0${expected}`);
+            expect(await page.locator(".pane-head p[data-defining]").textContent()).toContain(`:\u00a0${expected} ·`);
+          }
+          await press("[data-go='merge:applying']"); await at("merge", "applied-join");
+          await press("[data-go='merge:unjoin-confirm']"); await at("merge", "unjoin-confirm");
+          expect(await page.locator(".window").evaluate((element) => element.hasAttribute("inert"))).toBe(true);
+          for (let step = 0; step < 4; step++) { await page.keyboard.press("Tab"); expect(await page.evaluate(() => !document.activeElement?.closest(".window, .toolbar"))).toBe(true); }
+          await press(".dialog [data-go='merge:join-undone']"); await at("merge", "join-undone");
+          await page.goto(`${index}?screen=merge&state=incoming&lang=${lang}`);
+          const accept = page.locator("[data-go='merge:applying-incoming']");
+          expect(await page.locator("[role=radio][aria-checked='true']").count()).toBe(0);
+          expect(await accept.isDisabled()).toBe(true);
+          await press("[data-choice='own0'][data-value='keep']"); await press("[data-choice='own1'][data-value='remove']");
+          expect(await accept.isDisabled()).toBe(false);
+          await page.goto(`${index}?screen=publish&state=setup&lang=${lang}`);
+          await press("[data-go='publish:cleaning']"); await at("publish", "diff");
+          const publish = page.locator("[data-go='publish:published']");
+          const before = await publish.textContent();
+          await press("[data-press='drop0']");
+          expect(await publish.textContent()).not.toBe(before);
+          await press("[data-go='publish:published']"); await at("publish", "published");
+          await page.goto(`${index}?screen=profile&state=entry&lang=${lang}`);
+          await press("[data-level='machine']");
+          await press("[data-go='profile:only-here-confirm']"); await at("profile", "only-here-confirm");
+          expect(await page.locator("[data-check='also']").isChecked()).toBe(true);
+          await page.keyboard.press("Escape"); await at("profile", "entry");
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          failures.push(`clicks at ${width}: ${error instanceof Error ? error.message : String(error)}`);
+        } finally { await context.close(); }
+      }
+      if (outside.length) failures.push(`requests left the files: ${[...new Set(outside)].join(" | ")}`);
+    } finally {
+      fs.writeFileSync(path.join(out, "manifest.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", block: "memory profiles prototype", frames, failures, readings }, null, 2)}\n`);
+      await browser.close();
+    }
+    expect(failures).toEqual([]);
+  }, 1_800_000);
+});
+
 describe("finding recurrence (#2648)", () => {
   browserTest("quiet and held state lines keep the full recurrence visible at 1440, 1000 and 390 in en and uk", async () => {
     const out = path.resolve(".artifacts/finding-recurrence");
@@ -5971,7 +6236,7 @@ describe("administrator self-update policy", () => {
 
 describe("Updates dialog first state", () => {
   browserTest("pending, error and loaded states and their controls on desktop and phone in en and uk", async () => {
-    const out = path.resolve(".artifacts/updates-dialog-first-state");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "updates-dialog-first-state");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
     const browser = await chromium.launch(LAUNCH);
@@ -5999,9 +6264,9 @@ describe("Updates dialog first state", () => {
     });
     const readings: Record<string, unknown>[] = [];
     try {
-      for (const lang of ["en", "uk"] as const) for (const width of [1440, 390]) {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 390]) {
         const phone = width === 390;
-        const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, colorScheme: "light", reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+        const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
         const page = await context.newPage();
         const pageErrors: string[] = [];
         page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -6009,7 +6274,7 @@ describe("Updates dialog first state", () => {
         const nativeDialogs: string[] = [];
         page.on("dialog", (dialog) => { nativeDialogs.push(dialog.message()); void dialog.dismiss(); });
         try {
-          await context.addInitScript(({ lang }) => {
+          await context.addInitScript(({ lang, theme }) => {
             localStorage.setItem("llv_lang", lang);
             /* The fixture installs its silent EventSource. The dialog's own
                stream (no readOnly) becomes one the driver speaks through. */
@@ -6047,7 +6312,8 @@ describe("Updates dialog first state", () => {
               return dialogStreams.length;
             }, selfUpdateHeldChecks: () => heldChecks.length,
             selfUpdateAnswerCheck: (index: number, status: number, body: unknown) => heldChecks[index]!(status, body) });
-          }, { lang });
+            localStorage.setItem("llv-theme", theme);
+          }, { lang, theme });
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
           await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
@@ -6094,6 +6360,21 @@ describe("Updates dialog first state", () => {
           const loaded = await frame("loaded-work-pending", "[data-work='pending']");
           expect(loaded.work).toBe(translate(lang, "selfUpdate.work.pending"));
           expect(loaded.controls.some((control) => control.action === "update" && !control.disabled)).toBe(true);
+          const retryUntil = "2026-10-07T09:05:00.000Z";
+          const retrySnapshot = {
+            ...snapshot(OLD, "pending"),
+            auto: { availability: "available", enabled: true, off: null, phase: "idle", target: rev(TARGET, "1.9.2"),
+              green: { state: "green" }, blockers: null, waitingSince: null, longWait: false,
+              deferred: { at, until: retryUntil, reason: "candidate-retry" } },
+          };
+          await emit("state", retrySnapshot);
+          const retryNotice = dialog.locator("[data-section='auto']");
+          await retryNotice.waitFor();
+          const retryText = (await retryNotice.innerText()).replaceAll("\\n", " ");
+          expect(retryText).toContain(translate(lang, "selfUpdate.status.nextCheck", { time: "" }).trim());
+          expect(retryText).toMatch(/\d{1,2}:\d{2}/);
+          await retryNotice.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-candidate-retry.png`) });
+          readings.push({ lang, theme, width, state: "candidate-retry", notice: retryText });
           const confirmation = page.locator("[data-team-dialog='self-update-confirm']");
           await dialog.locator("[data-action='update']").click();
           await confirmation.locator("[data-confirm-work='pending']").waitFor();
@@ -36518,6 +36799,87 @@ describe("disk warning destinations", () => {
   }, 180_000);
 });
 
+describe("compact System disk rows", () => {
+  browserTest("filesystem rows and translated readings fit the compact footer", async () => {
+    const baseline = process.env.LLV_DISK_ROWS_BASELINE === "1";
+    const phase = baseline ? "before" : "after";
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "disk-rows");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "disk-rows-"));
+    const fixture = await serveEvidenceFixture(scratch);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const server = await chromium.launchServer({ ...LAUNCH, env: sockets.env });
+    const browser = await chromium.connect(server.wsEndpoint());
+    const now = new Date("2026-12-01T11:00:00Z");
+    try {
+      expect(server.process().pid).toBeGreaterThan(0);
+      for (const scenario of ["same-filesystem", "different-filesystems"] as const)
+        for (const width of [390, 900, 1440])
+          for (const lang of ["en", "uk"] as const)
+            for (const theme of ["light", "dark"] as const) {
+              const phone = width === 390;
+              const size = { width, height: phone ? 844 : 900 };
+              const { context, page, pageErrors } = await openFixture(browser,
+                `${fixture.base}?disk-density=line&disk-rows=${scenario}`, size, theme, lang, "reduce", phone, 1, now);
+              const name = `${scenario}-${phase}-${width}-${lang}-${theme}.png`;
+              try {
+                const notice = page.locator("[data-disk-pressure]");
+                await notice.waitFor();
+                await page.evaluate(async () => { await document.fonts.ready; });
+                const same = scenario === "same-filesystem";
+                const roleKeys = ["state", "worktrees", "temp", "repository"] as const;
+                const roles = roleKeys.map(role => translate(lang, `resources.diskRole.${role}`));
+                const amounts = translate(lang, "resources.free", { amount: "69 GiB" });
+                const criticalAmount = translate(lang, "resources.free", { amount: "1.5 GiB" });
+                const readings = same ? (baseline ? roles : [roles.join(" / ")]).map(role => `${role}: ${amounts}`)
+                  : [`${roles[0]}: ${amounts}`, `${roles[2]}: ${criticalAmount}`];
+                const heading = translate(lang, "resources.diskLow");
+                const disk = notice.locator("[data-disk-level]");
+                const count = readings.length;
+                const access = (await notice.getAttribute("aria-label"))?.split(" · ");
+                expect(await disk.locator("[data-meter-label]").allTextContents()).toEqual(Array(count).fill(translate(lang, "resources.disk")));
+                expect(await disk.locator("[data-meter-value]").allTextContents()).toEqual(same ? Array(count).fill(amounts) : [amounts, criticalAmount]);
+                expect(await disk.evaluateAll(rows => rows.map(row => row.getAttribute("title")))).toEqual(readings.map(reading => `${heading} · ${reading}`));
+                expect(access?.slice(0, count + 1)).toEqual([heading, ...readings]);
+                expect(access).toHaveLength(count + (same ? 2 : 3));
+                expect(await disk.evaluateAll(rows => rows.map(row => row.getAttribute("data-disk-level")))).toEqual(same ? Array(count).fill("warning") : ["warning", "critical"]);
+                expect((await notice.innerText()).includes(translate(lang, "resources.diskWaitingShort"))).toBe(!same);
+
+                const clipped = await notice.evaluate(element => {
+                  const footer = element.closest("[data-resources-footer]")!.getBoundingClientRect();
+                  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+                  const clippedText: string[] = [];
+                  while (walker.nextNode()) {
+                    const node = walker.currentNode;
+                    if (!node.textContent?.trim()) continue;
+                    const bounds = node.parentElement!.getBoundingClientRect();
+                    const range = document.createRange();
+                    range.selectNodeContents(node);
+                    const rects = [...range.getClientRects()];
+                    if (!rects.length || rects.some(rect => rect.left < Math.max(0, footer.left, bounds.left) - 1
+                      || rect.right > Math.min(innerWidth, footer.right, bounds.right) + 1
+                      || rect.top < Math.max(0, footer.top) || rect.bottom > Math.min(innerHeight, footer.bottom))) {
+                      clippedText.push(node.textContent);
+                    }
+                  }
+                  return clippedText;
+                });
+                await page.screenshot({ path: path.join(out, name) });
+                expect(clipped, name).toEqual([]);
+                expect(pageErrors, name).toEqual([]);
+              } finally { await context.close(); }
+            }
+    } finally {
+      await browser.close();
+      await server.close();
+      sockets.close();
+      fixture.stop();
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 180_000);
+});
+
 describe("service priority on the System panel", () => {
   browserTest("both weights and the warning fit in English and Ukrainian", async () => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "service-priority-"));
@@ -47379,7 +47741,9 @@ describe("the board header fits a narrow 640–700 px window", () => {
 describe("installer guide: old state, project search, newcomer clarity", () => {
   browserTest("each new state of the setup guide is whole on screen in both languages and themes", async () => {
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "installer-guide-")));
-    const browser: Browser = await chromium.launch(LAUNCH);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser: Browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
     const out = path.resolve(process.env.INSTALLER_GUIDE_OUT ?? ".artifacts/installer-guide");
     fs.mkdirSync(out, { recursive: true });
     const failures: string[] = [];
@@ -47501,6 +47865,51 @@ describe("installer guide: old state, project search, newcomer clarity", () => {
           reading.cheaperAfter = await page.locator("[data-onboarding-cheaper]").count();
           if (reading.cheaperAfter !== 0) failures.push(`${at}: the cheaper choice is still offered after it was taken`);
           await frame("orchestrator-chosen", ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-cost]"]);
+          /* The installation's Legatus switch (docs/design/legatus/build-plan.md, slice 9): off until turned on here,
+             its state first in words, its label on the facts' inset, a whole phone target. */
+          const legatus = page.locator('[data-onboarding-legatus] [role="switch"]');
+          await page.waitForSelector('[data-onboarding-legatus] [data-legatus-enabled="false"]');
+          reading.legatusOff = await text("[data-onboarding-legatus]");
+          if (!String(reading.legatusOff).includes(translate(lang, "settings.legatus.label")) || !String(reading.legatusOff).includes(translate(lang, "settings.legatus.off"))) failures.push(`${at}: Legatus row off reads ${reading.legatusOff}`);
+          const legatusGeometry = await page.evaluate(() => {
+            const fact = document.querySelector('[data-onboarding-orchestrator-change="project"]')!.parentElement!.firstElementChild!.getBoundingClientRect();
+            const label = document.querySelector("[data-onboarding-legatus] [data-settings-line]")!.getBoundingClientRect();
+            const control = document.querySelector('[data-onboarding-legatus] [role="switch"]')!.getBoundingClientRect();
+            return { factX: fact.left, labelX: label.left, switchW: control.width, switchH: control.height };
+          });
+          reading.legatusGeometry = legatusGeometry;
+          if (Math.abs(legatusGeometry.labelX - legatusGeometry.factX) > 0.5) failures.push(`${at}: Legatus label at x ${legatusGeometry.labelX}, the facts at ${legatusGeometry.factX}`);
+          if (width === 390 && (legatusGeometry.switchW < 44 || legatusGeometry.switchH < 44)) failures.push(`${at}: Legatus switch target ${legatusGeometry.switchW}x${legatusGeometry.switchH} under 44px`);
+          await frame("orchestrator-legatus-off", ["[data-onboarding-legatus]"]);
+          await legatus.click();
+          await page.waitForSelector('[data-onboarding-legatus] [data-legatus-enabled="true"]');
+          reading.legatusOn = await text("[data-onboarding-legatus]");
+          if (!String(reading.legatusOn).includes(translate(lang, "settings.legatus.on"))) failures.push(`${at}: Legatus row on reads ${reading.legatusOn}`);
+          if (await legatus.getAttribute("aria-checked") !== "true") failures.push(`${at}: Legatus switch did not turn on`);
+          /* The switch's knob and track ease over; the frame shows where they settle. */
+          await page.locator("[data-onboarding-legatus]").evaluate((node) => Promise.all(node.getAnimations({ subtree: true }).map((animation) => animation.finished)));
+          await frame("orchestrator-legatus-on", ["[data-onboarding-legatus]"]);
+          await goStep("project");
+          await page.locator("[data-onboarding-legatus]").waitFor({ state: "detached" });
+          await page.evaluate(() => document.documentElement.setAttribute("data-fail-legatus-reads", ""));
+          await goStep("orchestrator");
+          const row = page.locator("[data-onboarding-legatus]");
+          const unread = row.getByRole("alert");
+          await unread.waitFor();
+          reading.legatusUnavailable = await row.innerText();
+          if (String(reading.legatusUnavailable).includes(translate(lang, "settings.legatus.off"))
+            || String(reading.legatusUnavailable).includes(translate(lang, "settings.legatus.on"))
+            || await legatus.count() || await unread.innerText() !== translate(lang, "settings.legatus.unread")) {
+            failures.push(`${at}: unavailable Legatus setting reads ${reading.legatusUnavailable}`);
+          }
+          const retry = row.getByRole("button", { name: translate(lang, "settings.privacy.retry"), exact: true });
+          await retry.waitFor();
+          const retryHeight = await retry.evaluate(button => button.getBoundingClientRect().height);
+          if (width === 390 && retryHeight < 44) failures.push(`${at}: Legatus retry target is ${retryHeight}px, under 44px`);
+          await frame("orchestrator-legatus-unavailable", ["[data-onboarding-legatus]"]);
+          await page.evaluate(() => document.documentElement.removeAttribute("data-fail-legatus-reads"));
+          await retry.click();
+          await row.locator('[role="switch"][aria-checked="true"]:not([disabled])').waitFor();
           if (pageErrors.length) failures.push(`${at}: page errors ${pageErrors.join(" | ")}`);
           readings.push(reading);
         } catch (error) {
@@ -47513,6 +47922,7 @@ describe("installer guide: old state, project search, newcomer clarity", () => {
     } finally {
       await browser.close();
       server.stop();
+      sockets.close();
     }
     fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
     expect(failures).toEqual([]);
@@ -52359,6 +52769,150 @@ describe("narrow board columns stay readable (#2194, #2209, #2184, #2077, #2093)
         } finally { await context.close(); }
       }
     } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+});
+
+describe("background maintenance in the System panel and Settings", () => {
+  /*
+   * The System panel's background work section and the disk cleaner's switch in
+   * Settings, over `issue1695Evidence.fixture.tsx`, both languages and themes at
+   * 390 (touch), 768 and 1440:
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<browser> bun test src/components/kanban/kanbanBoard.browser.test.tsx -t 'background maintenance'
+   */
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const background = () => ({
+    cleaner: "off",
+    workers: [
+      { id: "disk-cleanup", running: true, cpuPercent: 13, rssBytes: 214 * 1024 ** 2, job: "attempt-temp",
+        waiting: [{ kind: "temp", reason: "memory" }], passes: [
+          { kind: "disk-cleaner", at: ago(7), outcome: "owners-unreadable", removed: 0, errors: 1, nextAt: ago(-53) },
+          { kind: "attempt-temp", at: ago(9), outcome: "done", removed: 3, errors: 2 },
+          { kind: "worktrees", at: ago(38), outcome: "done", removed: 0, errors: 37, nextAt: ago(-200) },
+          { kind: "temporary-data", at: ago(52), outcome: "memory-cap", removed: 0, errors: 1, nextAt: ago(-8) },
+        ] },
+      { id: "file-scan", running: false, cpuPercent: null, rssBytes: null, job: null, waiting: [],
+        passes: [{ kind: "file-scan", at: ago(1), outcome: "done", removed: 0, errors: 0 }] },
+      { id: "account-migrations", running: true, cpuPercent: 1, rssBytes: 640 * 1024 ** 2, job: null, waiting: [],
+        passes: [{ kind: "account-migrations", at: ago(2), outcome: "failed", removed: 0, errors: 1 }] },
+      { id: "release-retention", running: false, cpuPercent: null, rssBytes: null, job: null, waiting: [],
+        passes: [{ kind: "release-retention", at: ago(190), outcome: "time-cap", removed: 0, errors: 1 }] },
+    ],
+  });
+  /** Every text node inside `root` that leaves it sideways or is cut by its own box. */
+  const overflowing = (locator: Locator) => locator.evaluate((root) => {
+    const bounds = root.getBoundingClientRect(), found: string[] = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.textContent?.trim()) continue;
+      const range = document.createRange(); range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) if (rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5)
+        found.push(`${node.textContent}: ${rect.left.toFixed(1)}-${rect.right.toFixed(1)} outside ${bounds.left.toFixed(1)}-${bounds.right.toFixed(1)}`);
+      const parent = node.parentElement!;
+      if (parent.scrollWidth > parent.clientWidth + 1 && getComputedStyle(parent).overflow !== "visible") found.push(`${node.textContent}: clipped`);
+    }
+    return found;
+  });
+
+  browserTest("lists each worker with its usage and last results, and the settings switch turns the cleaner off", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "background-maintenance");
+    fs.mkdirSync(out, { recursive: true });
+    let enabled = true;
+    /** What the service environment forces over the switch, as the route reports it. */
+    let override: { mode: "off" | "dry-run"; variable: "LLV_CLEANER" | "LLV_TEMP_SWEEP" } | null = null;
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "background-bundle-")), undefined, {
+      "/api/resources": () => Response.json({ system: { ramTotal: 32 * 1024 ** 3, ramAvailable: 9 * 1024 ** 3, swapTotal: 8 * 1024 ** 3,
+        swapUsed: 1024 ** 3, loadAverage: 5.8, cpuCores: 16, capturedAt: ago(0) }, sessions: [], background: background() }),
+      "/api/operator/settings": async (request: Request) => {
+        // The app also writes its language and time zone here.
+        if (request.method === "PUT") enabled = (await request.json() as { diskCleaner?: boolean }).diskCleaner ?? enabled;
+        return Response.json({ ok: true, locale: null, timeZone: null, commitAttribution: null, commitAccount: { state: "unresolved" },
+          diskCleaner: { value: enabled, changedAt: ago(0) }, diskCleanerEnvironment: override,
+          diskCleanerMode: !enabled || override?.mode === "off" ? "off" : override?.mode ?? "on" });
+      },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [], readings: unknown[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 800 }, { width: 1440, height: 900 }]) {
+        const phone = viewport.width < 640, name = `${viewport.width}-${lang}-${theme}`;
+        enabled = true;
+        const panel = await openFixture(browser, `${server.base}?disk-density=detail&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
+        try {
+          await panel.page.locator("[data-resources-footer] button[aria-expanded]").first().click();
+          const section = panel.page.getByTestId("resources-background");
+          await section.waitFor();
+          const text = (await section.innerText()).replace(/\s+/g, " ");
+          for (const needle of [translate(lang, "resources.background.cleaner.off"), translate(lang, "resources.background.worker.disk-cleanup"),
+            translate(lang, "resources.background.outcome.owners-unreadable"), translate(lang, "resources.background.outcome.memory-cap"),
+            translate(lang, "resources.background.outcome.time-cap"), translate(lang, "resources.background.outcome.failed")])
+            if (!text.includes(needle)) failures.push(`${name}: panel misses "${needle}"`);
+          const box = (await panel.page.locator("[data-resources-panel]").boundingBox())!;
+          if (box.x < 0 || box.x + box.width > viewport.width || box.y < 0 || box.y + box.height > viewport.height)
+            failures.push(`${name}: panel leaves the viewport ${JSON.stringify(box)}`);
+          await section.evaluate(element => element.scrollIntoView({ block: "start" }));
+          failures.push(...(await overflowing(section)).map(row => `${name}: ${row}`));
+          await panel.page.screenshot({ path: path.join(out, `${name}-panel-top.png`) });
+          await section.evaluate(element => element.scrollIntoView({ block: "end" }));
+          await panel.page.screenshot({ path: path.join(out, `${name}-panel-bottom.png`) });
+          expect(panel.pageErrors).toEqual([]);
+        } finally { await panel.context.close(); }
+        const settings = await openFixture(browser, `${server.base}?scenario=memory-settings&header=1&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
+        try {
+          await settings.page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
+          await settings.page.locator(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]").click();
+          if (phone) await settings.page.locator('[data-mobile2-menu-row="general"]').click();
+          const row = settings.page.locator("[data-disk-cleaner-setting]");
+          await row.waitFor();
+          const toggle = row.getByRole("switch", { name: translate(lang, "settings.general.cleaner"), exact: true });
+          await toggle.waitFor();
+          await settings.page.waitForFunction(() => document.querySelector('[data-disk-cleaner-setting] [role="switch"]')?.getAttribute("aria-checked") === "true");
+          await row.scrollIntoViewIfNeeded();
+          await settings.page.screenshot({ path: path.join(out, `${name}-settings-on.png`) });
+          await toggle.click();
+          await settings.page.waitForFunction(() => document.querySelector('[data-disk-cleaner-setting] [role="switch"]')?.getAttribute("aria-checked") === "false");
+          if (enabled) failures.push(`${name}: switching off wrote nothing`);
+          // The frame shows the settled switch.
+          await settings.page.mouse.move(0, 0);
+          await settings.page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
+          const target = (await toggle.boundingBox())!;
+          if (phone && (target.height < 44 || target.width < 44)) failures.push(`${name}: switch target ${target.width}x${target.height}`);
+          const rowBox = (await row.boundingBox())!;
+          if (rowBox.x < 0 || rowBox.x + rowBox.width > viewport.width) failures.push(`${name}: settings row leaves the viewport`);
+          failures.push(...(await overflowing(row)).map(item => `${name}: ${item}`));
+          await settings.page.screenshot({ path: path.join(out, `${name}-settings-off.png`) });
+          expect(settings.pageErrors).toEqual([]);
+          readings.push({ lang, theme, viewport, switchBox: target });
+        } finally { await settings.context.close(); }
+        // A service environment that forces the cleaner: the row names the
+        // variable, and an "off" override locks the switch.
+        for (const forced of [{ mode: "off", variable: "LLV_TEMP_SWEEP" }, { mode: "dry-run", variable: "LLV_TEMP_SWEEP" }] as const) {
+          enabled = true; override = forced;
+          const view = await openFixture(browser, `${server.base}?scenario=memory-settings&header=1&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
+          try {
+            await view.page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
+            await view.page.locator(phone ? '[data-mobile2-menu-row="settings"]' : "[data-rail-menu-settings]").click();
+            if (phone) await view.page.locator('[data-mobile2-menu-row="general"]').click();
+            const row = view.page.locator(`[data-disk-cleaner-setting][data-disk-cleaner-mode="${forced.mode}"]`);
+            await row.waitFor();
+            await row.scrollIntoViewIfNeeded();
+            const toggle = row.getByRole("switch", { name: translate(lang, "settings.general.cleaner"), exact: true });
+            const locked = forced.mode === "off";
+            if (await toggle.isDisabled() !== locked) failures.push(`${name}-${forced.mode}: switch disabled should be ${locked}`);
+            if (await toggle.getAttribute("aria-checked") !== String(!locked)) failures.push(`${name}-${forced.mode}: switch shows the wrong state`);
+            const hint = translate(lang, locked ? "settings.general.cleanerForced" : "settings.general.cleanerDryRun", { variable: forced.variable });
+            if (!(await row.innerText()).replace(/\s+/g, " ").includes(hint)) failures.push(`${name}-${forced.mode}: row misses "${hint}"`);
+            const rowBox = (await row.boundingBox())!;
+            if (rowBox.x < 0 || rowBox.x + rowBox.width > viewport.width) failures.push(`${name}-${forced.mode}: settings row leaves the viewport`);
+            failures.push(...(await overflowing(row)).map(item => `${name}-${forced.mode}: ${item}`));
+            await view.page.screenshot({ path: path.join(out, `${name}-settings-forced-${forced.mode}.png`) });
+            expect(view.pageErrors).toEqual([]);
+          } finally { await view.context.close(); override = null; }
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
     expect(failures).toEqual([]);
   }, 600_000);
 });

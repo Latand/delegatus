@@ -5,13 +5,14 @@ import { startTransition, useEffect, useRef, useState } from "react";
 import { modelDisplayName } from "@/lib/agent/models";
 import { createFreshAwareCoalescer } from "@/lib/asyncCoalescer";
 import { useLocale, type MessageKey } from "@/lib/i18n";
-import type { DiskPressure } from "@/lib/state/diskPressure";
+import type { DiskPressure, DiskVolume } from "@/lib/state/diskPressure";
 import type { MemoryPressure } from "@/lib/state/memoryPressure";
 import type { ResourceSession, ResourcesPayload, ResourcesViewer } from "@/lib/types";
 
 import { X } from "./icons";
 import { LINE_EDGE, MeterLine, type RailFooterDensity } from "./railFooterDensity";
 import { fmtBytes } from "./resources/fmtBytes";
+import { BackgroundWorkSection } from "./resources/BackgroundWork";
 import { WorktreeDrilldown } from "./resources/WorktreeDrilldown";
 import { bulkKillTargets, idleKillTargets, isStructuredHost, resourceCounts } from "./resources/hostSelection";
 import { activityDot, engineTintOf, fmtAge } from "./utils";
@@ -244,6 +245,7 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
       sessionsStale={sessionsStale}
       sessionsCapturedAt={sessionsCapturedAt}
       viewer={viewer}
+      background={snap.data.background}
       onRefresh={() => loadRef.current(true)}
       onClose={() => setOpen(false)}
       onWorktrees={() => { setOpen(false); setWorktreesOpen(true); }}
@@ -357,6 +359,7 @@ export function ResourcesFooter({ density = "full" }: { density?: RailFooterDens
           sessionsStale={sessionsStale}
           sessionsCapturedAt={sessionsCapturedAt}
           viewer={viewer}
+          background={snap.data.background}
           onRefresh={() => loadRef.current(true)}
           onClose={() => setOpen(false)}
           onWorktrees={() => { setOpen(false); setWorktreesOpen(true); }}
@@ -461,11 +464,50 @@ export function MemoryPressureLines({ pressure, density = "full" }: { pressure: 
   );
 }
 
-/** Low free space on a volume Delegatus writes to, while its episode lasts
-    and a volume is still below the warning threshold. The sidebar draws it on
-    the system block's grid: one line per low volume, then what takes the space.
-    Behind "Windows + priority" the block has room for the line alone, so the rest is
-    in its tooltip. */
+function compactDiskVolumes(volumes: DiskVolume[]): DiskVolume[] {
+  const parents = volumes.map((_, index) => index);
+  const rootOf = (index: number) => {
+    while (parents[index] !== index) index = parents[index]!;
+    return index;
+  };
+  // Views of one filesystem can have different device IDs and probe at
+  // different times. Distinct filesystems with identical capacity and close
+  // free-space readings can also match this fallback.
+  for (const [index, volume] of volumes.entries()) {
+    const { totalBytes, freeBytes } = volume;
+    const tolerance = Math.max(1024 ** 3, (totalBytes ?? 0) * 0.005);
+    for (let earlier = 0; earlier < index; earlier++) {
+      const other = volumes[earlier]!;
+      const sameDevice = volume.volume && volume.volume === other.volume;
+      const similarReading = totalBytes && totalBytes === other.totalBytes
+        && freeBytes !== null && other.freeBytes !== null
+        && Math.abs(freeBytes - other.freeBytes) <= tolerance;
+      if (!sameDevice && !similarReading) continue;
+      const earlierRoot = rootOf(earlier);
+      const currentRoot = rootOf(index);
+      parents[Math.max(earlierRoot, currentRoot)] = Math.min(earlierRoot, currentRoot);
+    }
+  }
+
+  const filesystems = new Map<number, DiskVolume>();
+  for (const [index, volume] of volumes.entries()) {
+    const key = rootOf(index);
+    const group = filesystems.get(key);
+    if (!group) {
+      filesystems.set(key, { ...volume });
+      continue;
+    }
+    group.roles = [...new Set([...group.roles, ...volume.roles])];
+    group.totalBytes ??= volume.totalBytes;
+    if (volume.freeBytes !== null) group.freeBytes = Math.min(group.freeBytes ?? volume.freeBytes, volume.freeBytes);
+    if (volume.level === "critical") group.level = "critical";
+  }
+  return [...filesystems.values()];
+}
+
+/** Low free space on a volume Delegatus writes to, while its episode lasts.
+    Compact mode shows one line per filesystem, then what takes the space.
+    Behind "Windows + priority", the tooltip carries the extra status. */
 export function DiskPressureNotice({ pressure, density = "full" }: { pressure: DiskPressure; density?: RailFooterDensity }) {
   const { t } = useLocale();
   const low = pressure.volumes.filter((volume) => volume.level === "warning" || volume.level === "critical");
@@ -477,19 +519,20 @@ export function DiskPressureNotice({ pressure, density = "full" }: { pressure: D
   });
   const consumers = rows.join(", ");
   const waiting = low.some((volume) => volume.level === "critical" && (volume.provisioning || volume.roles.includes("state")));
-  const volumeText = (volume: DiskPressure["volumes"][number]) => `${volume.roles.map(role).join(" / ")}: ${t("resources.free", { amount: fmtBytes(volume.freeBytes ?? 0) })}`;
+  const volumeText = (volume: DiskVolume) => `${volume.roles.map(role).join(" / ")}: ${t("resources.free", { amount: fmtBytes(volume.freeBytes ?? 0) })}`;
   if (density !== "full") {
     const NOTE = "block break-words text-[10px] leading-[13px] text-muted";
     const rest = [consumers ? `${t("resources.diskConsumers")} ${consumers}` : t("resources.diskMeasuring"), waiting ? t("resources.diskWaiting") : null].filter(Boolean).join(" · ");
     const notes = density === "line";
+    const volumes = notes ? compactDiskVolumes(low) : low;
     return (
       <div
         role="status"
         data-disk-pressure
-        aria-label={[t("resources.diskLow"), ...low.map(volumeText), rest].join(" · ")}
+        aria-label={[t("resources.diskLow"), ...volumes.map(volumeText), rest].join(" · ")}
         className={`${LINE_EDGE} -mt-1 pb-1`}
       >
-        {low.map((volume, index) => {
+        {volumes.map((volume, index) => {
           const critical = volume.level === "critical";
           const share = volume.totalBytes ? (100 * (volume.freeBytes ?? 0)) / volume.totalBytes : null;
           return (
@@ -540,6 +583,7 @@ export function CleanupPanel({
   sessionsStale = false,
   sessionsCapturedAt = null,
   viewer = null,
+  background,
   onRefresh,
   onClose,
   onWorktrees,
@@ -553,6 +597,8 @@ export function CleanupPanel({
   sessionsCapturedAt?: string | null;
   /** Delegatus's own processes, listed without any kill control. */
   viewer?: ResourcesViewer | null;
+  /** Delegatus's background maintenance and each job's last result. */
+  background?: ResourcesPayload["background"];
   onRefresh: () => Promise<void>;
   onClose: () => void;
   onWorktrees?: () => void;
@@ -721,6 +767,7 @@ export function CleanupPanel({
             />
           ))
         )}
+        {background ? <BackgroundWorkSection work={background} now={now} /> : null}
         {viewer ? <ViewerSection viewer={viewer} /> : null}
       </div>
       <footer className="flex items-center gap-2 border-t border-border px-3 py-2">

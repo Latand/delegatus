@@ -19,6 +19,41 @@ import type { RuntimeHostHandoffIntent } from "./hostRelease";
 import { completeRuntimeHostHandoff, runtimeHostSuccessorName } from "./hostSuccessor";
 
 const sandboxes: string[] = [];
+
+test("artifact candidates need matching evidence and every local pass, including handoff after publication", async () => {
+  const revision = "a".repeat(40);
+  const candidate = { revision, artifactEvidence: true, image: "viewer:test", container: "viewer-test", endpoint: "http://127.0.0.1:19312" };
+  const probes = {
+    checkedAt: "2026-01-01T00:00:00.000Z", endpoint: candidate.endpoint, processReady: true, rootStatus: 200,
+    authenticatedStatus: null, unauthorizedStatus: null, assets: [], ok: true,
+  };
+  const ready = { ok: true };
+  const artifactPerformance = {
+    expected: true, revision, tree: "b".repeat(40), measuredImage: `sha256:${"a".repeat(64)}`,
+    candidateImage: `sha256:${"b".repeat(64)}`, scenarioVersion: 1, producerRunId: 3,
+  };
+  const localChecks = { readiness: ready, storage: ready, board: ready, timing: ready, rollback: ready };
+  const runtimeHost = {
+    checkedAt: probes.checkedAt, runtime: "bun", ok: true,
+    succession: { predecessorReadyMs: 1, successorTookOverMs: 1, completed: true },
+    listener: { windowMs: 1, polls: 1, answered: 1, abandoned: 1 },
+    socket: { polls: 1, answered: 1, abandoned: 1 },
+  };
+  const adapter = (value: object) => new HostCommandViewerDeploymentAdapter(async () => value);
+  for (const missing of [undefined, { ...artifactPerformance, revision: "c".repeat(40) }]) {
+    expect(await adapter({ ...probes, artifactPerformance: missing, localChecks, runtimeHost }).verifyCandidate(candidate)).toMatchObject({
+      ok: false, detail: expect.stringContaining("matching artifact performance evidence"),
+    });
+  }
+  expect(await adapter({ ...probes, artifactPerformance, localChecks: { ...localChecks, board: undefined }, runtimeHost }).verifyCandidate(candidate)).toMatchObject({
+    ok: false, detail: expect.stringContaining("all required local checks"),
+  });
+  expect((await adapter({ ...probes, artifactPerformance, localChecks, runtimeHost }).verifyCandidate(candidate)).ok).toBeTrue();
+  expect(await adapter(probes).verifyPromoted(candidate)).toMatchObject({ ok: false, detail: expect.stringContaining("live-work handoff") });
+  expect(await adapter({ ...probes, localChecks: { handoff: { ok: false, completed: 1, total: 2, detail: "live-work handoff incomplete" } } }).verifyPromoted(candidate)).toMatchObject({
+    ok: false, detail: "live-work handoff incomplete",
+  });
+});
 afterEach(() => {
   for (const dir of sandboxes.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });

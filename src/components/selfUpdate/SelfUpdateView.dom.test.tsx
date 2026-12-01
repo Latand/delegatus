@@ -214,6 +214,14 @@ describe("MCP update failure guidance", () => {
 });
 
 describe("automatic updates", () => {
+  test.each(["en", "uk"] as const)("a candidate retry shows the next check in %s", locale => {
+    setLocale(locale);
+    const s = snapshot({ mode: "managed" });
+    s.auto = { availability: "available", enabled: true, off: null, phase: "idle", target: NEW_REV,
+      green: { state: "green" }, blockers: null, waitingSince: null, longWait: false,
+      deferred: { at: AT, until: NEXT, reason: "candidate-retry" } };
+    expect(text(section(render(s), "auto"))).toContain(locale === "en" ? "Next check at" : "Наступна перевірка о");
+  });
   test.each(["en", "uk"] as const)("the expired hold explains admitted launches and retry time in %s", locale => {
     setLocale(locale);
     const s = snapshot();

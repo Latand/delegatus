@@ -62,6 +62,7 @@ import { redactBounded } from "@/lib/monitor/redact";
 import {
   CANDIDATE_PERFORMANCE_BOUNDS,
   CANDIDATE_PERFORMANCE_REPORT_PREFIX,
+  CANDIDATE_PERFORMANCE_SCENARIO,
   candidatePerformanceBreaches,
   latencySummary,
   projectionBuildSummary,
@@ -74,6 +75,7 @@ import { browserViewPins, candidateBrowserExecutable, measureBoardInBrowser, ser
 import { CandidateBrowserStartupError, captureBrowserStartupStderr, startCandidateRuntimeHost, waitForServerStartup, type CandidateRuntimeHost } from "./candidateRuntimeHost";
 import { CANDIDATE_HISTORY_PROJECT, CANDIDATE_HISTORY_SCOPE, CANDIDATE_HISTORY_PASS } from "./candidateStateDataset";
 import type { CandidateBrowserMeasurements } from "./candidateBrowser";
+import { startCandidateLoadSampler } from "./candidateLoadSampler";
 
 const SCOPES = 8;
 const WARM_MS = 12_000;
@@ -1693,8 +1695,12 @@ if (import.meta.main) {
   } else if (mode === "viewer") {
     await viewerMain();
   } else {
+    const finishLoad = await startCandidateLoadSampler();
     const report = await gateMain();
-    console.log(CANDIDATE_PERFORMANCE_REPORT_PREFIX + JSON.stringify(report));
+    const load = finishLoad();
+    console.log(CANDIDATE_PERFORMANCE_REPORT_PREFIX + JSON.stringify({
+      ...report, load, cpu: load.containerCpuSeconds, scenario: CANDIDATE_PERFORMANCE_SCENARIO,
+    }));
     process.exit(report.ok ? 0 : 1);
   }
 }

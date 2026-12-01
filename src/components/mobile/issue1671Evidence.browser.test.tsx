@@ -286,13 +286,14 @@ describe("machine worker limit", () => {
   browserTest("machine worker limit: phone setting, seat face and popover in both languages and themes", async () => {
     const out = path.resolve(".artifacts/machine-worker-limit/phone"); fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"] });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox"], env: sockets.env });
     try {
       const result = await captureWorkerLimitFrames(browser, server.base, out, true);
       fs.mkdirSync("evidence/machine-worker-limit", { recursive: true });
       fs.writeFileSync("evidence/machine-worker-limit/phone.json", JSON.stringify(result, null, 2) + "\n");
       expect(result.failures).toEqual([]);
-    } finally { await browser.close(); server.stop(); }
+    } finally { await browser.close(); server.stop(); sockets.close(); }
   }, 180_000);
 });
 
@@ -4808,6 +4809,12 @@ browserTest("telegram bot switch: one tap allows a chat, and a typed alias rides
  * the after readings to `evidence/needs-attention/phone.json`.
  */
 const NEEDS_PHASE = process.env.LLV_NEEDS_PHASE === "before" ? "before" : "after";
+/* `LLV_NEEDS_LANG` (en | uk) and `LLV_NEEDS_SCHEME` (light | dark) render the same scene in another language or theme;
+   only the default pair rewrites the committed readings. */
+const NEEDS_LANG = process.env.LLV_NEEDS_LANG === "uk" ? "uk" : "en";
+const NEEDS_SCHEME = process.env.LLV_NEEDS_SCHEME === "dark" ? "dark" : "light";
+const NEEDS_DEFAULT_VIEW = NEEDS_LANG === "en" && NEEDS_SCHEME === "light";
+const NEEDS_TAG = NEEDS_DEFAULT_VIEW ? NEEDS_PHASE : `${NEEDS_PHASE}-${NEEDS_LANG}-${NEEDS_SCHEME}`;
 const NEEDS_OUT = path.resolve(process.env.LLV_NEEDS_FRAMES || ".artifacts/needs-attention");
 const NEEDS_EVIDENCE = path.resolve("evidence/needs-attention");
 const NEEDS_READER = "/state/agent-log-viewer/shared/accounts/claude/spare/projects/atlas/running.jsonl";
@@ -4829,6 +4836,8 @@ const needsReading = (page: Page, status: string) => page.evaluate((wanted) => {
       const undo = frame?.querySelector("[data-phone-card-undo]") ?? null;
       const inks = [...card.querySelectorAll("[data-phone-card-title], [data-phone-card-badge]")].map((node) => node.getBoundingClientRect());
       const control = (dismiss ?? undo)?.getBoundingClientRect() ?? null;
+      const frameBox = frame?.getBoundingClientRect() ?? null;
+      const faceBox = card.getBoundingClientRect();
       return {
         key: card.getAttribute("data-phone-card"),
         title: card.querySelector("[data-phone-card-title]")?.textContent ?? "",
@@ -4839,6 +4848,9 @@ const needsReading = (page: Page, status: string) => page.evaluate((wanted) => {
         cleared: card.querySelector("[data-phone-card-cleared]")?.textContent ?? null,
         dismiss: rect(dismiss),
         undo: rect(undo),
+        /* How much of the frame's width the card's own lines are denied: a Dismiss column takes its 44 px, an Undo takes none. */
+        width: Math.round(faceBox.width * 10) / 10,
+        widthDenied: frameBox ? Math.round((frameBox.width - faceBox.width) * 10) / 10 : 0,
         /* The card's own button and its control are side by side, never on
            top of each other, and the control covers none of the card's text. */
         controlCrossesCard: control ? cross(control, card.getBoundingClientRect()) > 0.5 : false,
@@ -4872,10 +4884,12 @@ browserTest("needs attention: why a phone card needs the operator, its Dismiss, 
   const failures: string[] = [];
   const fail = (label: string) => failures.push(label);
   const after = NEEDS_PHASE === "after";
-  const shot = (page: Page, name: string) => page.screenshot({ path: path.join(NEEDS_OUT, `${NEEDS_PHASE}-${name}.png`) });
+  /* The wording checks read English; another language records its frames and geometry only. */
+  const words = after && NEEDS_LANG === "en";
+  const shot = (page: Page, name: string) => page.screenshot({ path: path.join(NEEDS_OUT, `${NEEDS_TAG}-${name}.png`) });
   try {
-    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 3, colorScheme: "light" });
-    await context.addInitScript(() => { localStorage.setItem("llv_lang", "en"); });
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 3, colorScheme: NEEDS_SCHEME });
+    await context.addInitScript((lang) => { localStorage.setItem("llv_lang", lang); }, NEEDS_LANG);
     try {
       const page = await context.newPage();
       const pageErrors: string[] = [];
@@ -4916,20 +4930,26 @@ browserTest("needs attention: why a phone card needs the operator, its Dismiss, 
           if (card && (!card.dismiss || card.dismiss.width < 44 || card.dismiss.height < 44)) fail(`${key} has no 44 × 44 Dismiss: ${JSON.stringify(card.dismiss)}`);
           if (card?.controlCrossesCard || card?.controlOnText) fail(`${key}'s Dismiss sits over the card`);
         };
-        expectBadge("task:t-data", /^needs a decision · /);
-        expectBadge("task:t-copilot", /^review budget spent · /);
-        expectBadge("task:t-prompt", /^permission prompt$/);
-        expectBadge("task:t-owed", /^message not delivered$/);
+        if (words) {
+          expectBadge("task:t-data", /^needs a decision · /);
+          expectBadge("task:t-copilot", /^review budget spent · /);
+          expectBadge("task:t-prompt", /^permission prompt$/);
+          expectBadge("task:t-owed", /^message not delivered$/);
+        }
         const cleared = byKey.get("task:t-cleared");
-        if (!cleared || cleared.needs || !/^Cleared · orchestrator · /.test(cleared.cleared ?? "")) fail(`the cleared card reads ${JSON.stringify(cleared)}`);
+        if (words && (!cleared || cleared.needs || !/^Cleared · orchestrator · /.test(cleared.cleared ?? ""))) fail(`the cleared card reads ${JSON.stringify(cleared)}`);
         if (cleared && (!cleared.undo || cleared.undo.height < 44)) fail("the cleared card has no 44 px Undo");
+        /* The Undo is a row of its own: every line of the card keeps the frame's full width. */
+        if (cleared && cleared.widthDenied > 1) fail(`the Undo takes ${cleared.widthDenied} px of the card's width`);
+        const plain = byKey.get("task:t-plain");
+        if (!plain || !cleared || Math.abs(plain.width - cleared.width) > 1) fail(`the card with the Undo is ${cleared?.width} px wide, the card without it ${plain?.width}`);
         if (geometry.crossingControls.length) fail(`controls crossing: ${JSON.stringify(geometry.crossingControls)}`);
         if (geometry.inkOverlaps.length) fail(`text over text: ${JSON.stringify(geometry.inkOverlaps.slice(0, 6))}`);
         if (geometry.inkOnControls.length) fail(`text over a control: ${JSON.stringify(geometry.inkOnControls.slice(0, 6))}`);
         if (geometry.smallControls.length) fail(`controls under 44 px: ${JSON.stringify(geometry.smallControls)}`);
         const loose = inbox.cards.filter((card) => card.key !== "task:t-systemd" && card.state);
-        if (!loose.some((card) => /resets/.test(card.state ?? ""))) fail("the walled row does not say when it resets");
-        if (!loose.some((card) => /^stalled/i.test(card.state ?? ""))) fail("a stalled row lost its word");
+        if (words && !loose.some((card) => /resets/.test(card.state ?? ""))) fail("the walled row does not say when it resets");
+        if (words && !loose.some((card) => /^stalled/i.test(card.state ?? ""))) fail("a stalled row lost its word");
         if (inbox.cards.some((card) => card.state && card.needs)) fail("a stalled or walled row is pinned as needing the operator");
 
         /* One tap on Dismiss: the card clears on the tap and says who cleared it. */
@@ -4944,7 +4964,7 @@ browserTest("needs attention: why a phone card needs the operator, its Dismiss, 
         readings.dismissed = dismissedReading;
         readings.dismissals = await page.evaluate(() => (window as unknown as { evidence: { dismissals: unknown[] } }).evidence.dismissals);
         const prompt = dismissedReading.cards.find((card) => card.key === "task:t-prompt");
-        if (!prompt || prompt.needs || !/^Cleared · you · /.test(prompt.cleared ?? "")) fail(`the dismissed card reads ${JSON.stringify(prompt)}`);
+        if (!prompt || prompt.needs || (words && !/^Cleared · you · /.test(prompt.cleared ?? ""))) fail(`the dismissed card reads ${JSON.stringify(prompt)}`);
       }
 
       /* The operator reads a conversation; the orchestrator asks for them. */
@@ -5001,10 +5021,12 @@ browserTest("needs attention: why a phone card needs the operator, its Dismiss, 
     stop();
   }
   readings.failures = failures;
-  fs.writeFileSync(path.join(NEEDS_OUT, `readings-${NEEDS_PHASE}.json`), `${JSON.stringify(readings, null, 2)}\n`);
+  fs.writeFileSync(path.join(NEEDS_OUT, `readings-${NEEDS_TAG}.json`), `${JSON.stringify(readings, null, 2)}\n`);
   if (after) {
-    fs.mkdirSync(NEEDS_EVIDENCE, { recursive: true });
-    fs.writeFileSync(path.join(NEEDS_EVIDENCE, "phone.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    if (NEEDS_DEFAULT_VIEW) {
+      fs.mkdirSync(NEEDS_EVIDENCE, { recursive: true });
+      fs.writeFileSync(path.join(NEEDS_EVIDENCE, "phone.json"), `${JSON.stringify(readings, null, 2)}\n`);
+    }
     if (failures.length) throw new Error(failures.join("\n"));
   }
 }, 300_000);
