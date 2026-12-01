@@ -11,7 +11,7 @@ import { checkEnvironment } from "./gate-cache";
 import { createGateSandbox, isolatedEnvironment } from "./local-gate";
 import { MCP_TOOL_NAMES, MCP_UPDATE_BRIDGE_TOOL_NAMES } from "../src/lib/mcp/server";
 import { UnixRuntimeHostClient } from "../src/lib/runtime/client";
-import { viewerComposeSnapshotName } from "../src/runtime-host/deploymentArtifacts";
+import { artifactKey, viewerComposeSnapshotName } from "../src/runtime-host/deploymentArtifacts";
 import { RuntimeHost } from "../src/runtime-host/host";
 import { RuntimeJournal } from "../src/runtime-host/journal";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
@@ -43,7 +43,7 @@ import { initializeStateCollections, readStateImport } from "../src/lib/state/sq
 import { pipelineEvidenceSchemaReady } from "../src/lib/state/pipelineEvidenceIndex";
 import { importLegacyTasks } from "../src/lib/tasks/store";
 import { VIEWER_CONTROL_TOKEN_ENV } from "../src/lib/mcp/controlEndpoint";
-import { candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease } from "./runtime-host-viewer-adapter";
+import { candidateRehearsalBaseline, candidateRehearsalVerdict, mcpProbeEnvironment, measureCandidatePerformance, runBootstrapRelease } from "./runtime-host-viewer-adapter";
 import { CANDIDATE_PERFORMANCE_BOUNDS } from "../src/runtime-host/candidatePerformance";
 import { CANDIDATE_ARTIFACT_CHECK, candidateArtifactExternalId } from "../src/runtime-host/candidateArtifactEvidence";
 import { passingArtifact } from "../src/runtime-host/fixtures/candidateArtifactEvidence";
@@ -397,6 +397,14 @@ const release = {
   image: "viewer:test",
   revision: "a".repeat(40),
 };
+
+test("a serving rehearsal baseline read error stays inconclusive and distinguishable from confirmed absence", async () => {
+  expect(await candidateRehearsalBaseline(null, async () => { throw new Error("unexpected read"); })).toEqual({ state: "none" });
+  expect(await candidateRehearsalBaseline(release, async () => false)).toEqual({ state: "read", previous: null });
+  expect(await candidateRehearsalBaseline(release, async () => true)).toEqual({ state: "read", previous: release });
+  expect(await candidateRehearsalBaseline(release, async () => { throw new Error("mirror unavailable"); }))
+    .toEqual({ state: "unavailable", detail: "mirror unavailable" });
+});
 
 async function currentRelease(options: { target: string; containerState?: "running" | "exited"; timeoutMs?: number }) {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-current-release-adapter-"));
@@ -963,6 +971,36 @@ test("promotion atomically publishes the matching MCP runtime with durable evide
     publishedAt: expect.any(String),
     durable: true,
   });
+});
+
+test.each(["missing-envelope", "container-image-mismatch"] as const)("artifact promotion refuses %s before switching", async fault => {
+  const candidate = { ...release, artifactEvidence: true, mcpRuntime: {
+    source: "managed" as const, revision: release.revision, releaseId: "candidate-release",
+    artifactDigest: "e".repeat(64), stagedAt: "2026-01-01T00:00:00.000Z",
+  } };
+  const containerId = "a".repeat(64);
+  const imageId = `sha256:${"b".repeat(64)}`;
+  const dockerScript = `#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_DOCKER_LOG"
+if [ "$1 $2" = "image inspect" ]; then printf '%s %s %s\\n' '${imageId}' '${candidate.revision}' '${"c".repeat(40)}'; exit 0; fi
+if [ "$1 $2" = "container inspect" ]; then printf '{"Id":"${containerId}","Image":"%s"}\\n' '${fault === "container-image-mismatch" ? `sha256:${"d".repeat(64)}` : imageId}'; exit 0; fi
+exit 1
+`;
+  const result = await runAction({
+    action: "promote", input: { candidate }, dockerScript,
+    setupState: state => {
+      if (fault === "missing-envelope") return;
+      const directory = path.join(state, "deployments", "artifact-evidence");
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, `${artifactKey(candidate.container)}.json`), JSON.stringify({
+        candidateImage: imageId, evidence: passingArtifact(),
+      }));
+    },
+  });
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain(fault === "missing-envelope" ? "ENOENT" : "candidate container image does not match");
+  expect(result.target).toBeNull();
+  expect(result.dockerCalls.some(call => call.includes("image inspect"))).toBe(fault === "container-image-mismatch");
 });
 
 test("SQLite promotion waits for completed runtime activation", async () => {

@@ -11,6 +11,10 @@ import {
 const scenarioQuota = { cpus: 4, memoryGiB: 12, network: "none", deadlineSeconds: 600 } as const;
 const maxPairedSpread = 0.20;
 const dataSources = ["src/lib/agent/registryPerformanceDataset.ts", "src/runtime-host/candidateStateDataset.ts"];
+type RunnerFit =
+  | { status: "fits"; detail: string; pairedSpread: number; ratios: number[] }
+  | { status: "does not fit"; detail: string; pairedSpread?: number; ratios?: number[] }
+  | { status: "inconclusive"; detail: string };
 
 type Side = "base" | "head";
 type Cost = { runnerCpuSeconds: number; wallSeconds: number };
@@ -38,7 +42,7 @@ function median(values: number[]): number {
   return [...values].sort((a, b) => a - b)[1]!;
 }
 
-export function runnerFit(samples: readonly Sample[], vcpus: number, memoryGiB: number) {
+export function runnerFit(samples: readonly Sample[], vcpus: number, memoryGiB: number): RunnerFit {
   if (vcpus !== scenarioQuota.cpus || memoryGiB < scenarioQuota.memoryGiB) {
     return { status: "inconclusive", detail: "Runner resources differ from the reference quota." } as const;
   }
@@ -66,7 +70,6 @@ export function runnerFit(samples: readonly Sample[], vcpus: number, memoryGiB: 
     ? { status: "does not fit", detail: "Paired wall-time ratio spread exceeded 20% of its median.", pairedSpread, ratios } as const
     : { status: "fits", detail: "All three pairs completed on matching data within the calibration spread.", pairedSpread, ratios } as const;
 }
-
 async function command(args: string[], options: { seconds?: number; live?: boolean; quiet?: boolean } = {}) {
   const child = Bun.spawn(args, {
     stdout: options.live ? "inherit" : "pipe", stderr: options.quiet ? "ignore" : "inherit",
@@ -217,7 +220,7 @@ async function main() {
     "Release figures cover one cold gate-image build and one synthetic scenario. The base cost recurs per install attempt and the head cost occurs per artifact. Local checks and CI retries have separate costs.",
     "",
   ];
-  let fit: ReturnType<typeof runnerFit> = { status: "inconclusive", detail: "Comparison did not complete." };
+  let fit: RunnerFit = { status: "inconclusive", detail: "Comparison did not complete." };
   const releaseCpuSeconds: Partial<Record<Side, { median: number; min: number; max: number }>> = {};
   try {
     const base = await resolveRef(process.env.COMPARISON_BASE_REF, "base");
@@ -250,7 +253,7 @@ async function main() {
     summary.push("", "| Pair | Release | Status | Scenario runner CPU s | Scenario container CPU s | Scenario wall s |",
       "| ---: | --- | --- | ---: | ---: | ---: |");
     for (const row of samples) summary.push(`| ${row.pair} | ${row.side} | ${row.status} | ${row.runnerCpuSeconds.toFixed(2)} | ${row.containerCpuSeconds?.toFixed(2) ?? "—"} | ${row.wallSeconds.toFixed(2)} |`);
-    if ("pairedSpread" in fit) {
+    if ("ratios" in fit && typeof fit.pairedSpread === "number") {
       summary.push("", "| Release | CPU s per release, median | Range |", "| --- | ---: | ---: |");
       for (const side of ["base", "head"] as const) {
         const totals = samples.filter(row => row.side === side).map(row => row.runnerCpuSeconds + builds[side]!.runnerCpuSeconds);
@@ -260,7 +263,7 @@ async function main() {
       }
     }
     summary.push("", `**4-vCPU runner: ${fit.status}.** ${fit.detail}`);
-    if ("pairedSpread" in fit) summary.push("", `Paired wall-time ratio spread: ${(100 * fit.pairedSpread).toFixed(1)}%.`);
+    if ("ratios" in fit && typeof fit.pairedSpread === "number") summary.push("", `Paired wall-time ratio spread: ${(100 * fit.pairedSpread).toFixed(1)}%.`);
     const markdown = summary.join("\n") + "\n";
     writeFileSync(path.join(output, "summary.md"), markdown);
     writeFileSync(path.join(output, "comparison.json"), JSON.stringify({

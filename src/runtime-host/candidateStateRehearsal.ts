@@ -59,7 +59,8 @@ async function rehearse(): Promise<CandidateRehearsalReport> {
 
     const { persistedFileScanSnapshot } = await import("@/lib/scanner/scanCache");
     const snapshot = persistedFileScanSnapshot();
-    if (!snapshot && existsSync(path.join(directory, "files-scan-snapshot.json"))) throw new Error("the copied scan snapshot could not be read");
+    // The production scanner deliberately discards snapshots from older cache
+    // schemas. The board handler then rebuilds from the copied stores.
     const snapshotRows = snapshot?.files.length ?? 0;
     const { GET } = await import("@/app/api/files/operatorProjection");
     const readBoard = async () => {

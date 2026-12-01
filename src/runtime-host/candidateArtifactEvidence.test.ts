@@ -27,6 +27,7 @@ test("the consumer recomputes load and requires complete clean paired evidence f
   const evidence = passingArtifact();
   const metric = "Viewer event-loop delay max";
   evidence.final!.report.measurements!.eventLoop.maxMs = 420;
+  evidence.attempts[0]!.timings![metric] = 420;
   evidence.base = { revision: "d".repeat(40), runId: 2, scenarioVersion: 1, timings: { [metric]: 180 } };
   expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack a clean paired confirmation") });
   evidence.confirmation = { base: { timings: { [metric]: 200 }, load: clean }, candidate: { timings: { [metric]: 410 }, load: clean } };
@@ -74,10 +75,33 @@ test("pending evidence and GitHub rate limits retain distinct causes", async () 
   expect(await readCandidateArtifactEvidence("example/repo", binding, pending, { pendingLookup: false })).toMatchObject({
     state: "pending", detail: expect.stringContaining("dispatch the candidate-performance workflow"),
   });
-  const limited = (async () => new Response("", { status: 429, headers: { "x-ratelimit-reset": "1767225600" } })) as typeof fetch;
+  const limited: typeof fetch = async (_input, _init) => new Response("", { status: 429, headers: { "x-ratelimit-reset": "1767225600" } });
   expect(await readCandidateArtifactEvidence("example/repo", binding, limited)).toMatchObject({
     state: "unavailable", retryAfter: "2026-01-01T00:00:00.000Z",
   });
+});
+
+test("a passing summary must be backed by a clean recorded attempt", () => {
+  const paired = passingArtifact();
+  const timings = paired.attempts[0]!.timings!;
+  paired.base = { revision: "d".repeat(40), runId: 2, scenarioVersion: 1, timings };
+  paired.confirmation = { base: { timings, load: clean }, candidate: { timings, load: clean } };
+  paired.attempts.push(
+    { ...paired.attempts[0]!, phase: "confirmation-base", startedAt: "2026-01-01T00:01:00.000Z" },
+    { ...paired.attempts[0]!, phase: "confirmation-candidate", startedAt: "2026-01-01T00:02:00.000Z" },
+  );
+  paired.cpu.containerSeconds = [...paired.cpu.containerSeconds, clean.containerCpuSeconds, clean.containerCpuSeconds];
+  expect(candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(paired)), binding).state).toBe("pass");
+
+  const empty = passingArtifact();
+  empty.attempts = [];
+  expect(() => parseCandidateArtifactEvidence(JSON.stringify(empty))).toThrow("attempts");
+  const spoiled = passingArtifact();
+  spoiled.attempts[0]!.spoiled = true;
+  expect(candidateArtifactVerdict(spoiled, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("clean attempt") });
+  const contradictory = passingArtifact();
+  contradictory.final!.load = { ...clean, stealPercent: 14 };
+  expect(() => parseCandidateArtifactEvidence(JSON.stringify(contradictory))).toThrow("final.attempt");
 });
 
 test("older GitHub revisions and non-GitHub remotes retain the per-machine path", async () => {

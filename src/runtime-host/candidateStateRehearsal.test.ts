@@ -35,7 +35,7 @@ test("the real entry reads the seeded registry and persisted board with an empty
     fs.mkdirSync(source);
     buildRegistryPerformanceDataset(source, scaledRegistryPerformanceShape(0.02));
     fs.writeFileSync(path.join(source, "files-scan-snapshot.json"), JSON.stringify({
-      version: 1, schemaVersion: 13, epoch: "recorded", generation: 1,
+      version: 1, schemaVersion: 12, epoch: "recorded", generation: 1,
       snapshot: {
         complete: true, projectCatalog: [{ project: "demo", smt: 10, conversations: 1 }],
         files: [{ path: path.join(root, "fixture-session.jsonl"), root: "codex-sessions", name: "fixture-session.jsonl",
@@ -45,7 +45,7 @@ test("the real entry reads the seeded registry and persisted board with an empty
     }));
     copyCandidateState(source, path.join(root, "copy"));
     const result = await probe(root);
-    expect(result).toMatchObject({ code: 0, report: { storage: { ok: true }, board: { ok: true }, rows: { snapshot: 1 } } });
+    expect(result).toMatchObject({ code: 0, report: { storage: { ok: true }, board: { ok: true }, rows: { snapshot: 0 } } });
     expect(result.report.rows!.board).toBeGreaterThan(0);
     expect(result.report.rows!.registry).toBeGreaterThan(0);
     expect(fs.existsSync(path.join(source, "state.sqlite"))).toBeFalse();

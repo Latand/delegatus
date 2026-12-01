@@ -65,6 +65,29 @@ test("a confirmation compares the same metric on a fresh base and candidate", as
   }
 });
 
+test("a spoiled confirmation retries the whole matched pair and records both readings", async () => {
+  const values = [420, 200, 200, 200, 250];
+  const seen: string[] = [];
+  const result = await measureCandidateArtifact(image, {
+    run: async (member, confirm) => {
+      seen.push(`${member.revisionLabel}:${confirm}`);
+      const report = passingReport();
+      report.measurements!.eventLoop.maxMs = values.shift()!;
+      const load = confirm && seen.length === 3 ? { ...clean, stealPercent: 14 } : clean;
+      report.load = load;
+      report.cpu = load.containerCpuSeconds;
+      return reading(report);
+    },
+    base: async () => base,
+    buildBase: async () => baseImage,
+  });
+  expect(seen).toEqual([`${image.revisionLabel}:false`, `${baseImage.revisionLabel}:true`, `${image.revisionLabel}:true`, `${baseImage.revisionLabel}:true`, `${image.revisionLabel}:true`]);
+  expect(result.verdict).toBe("pass");
+  expect(result.attempts).toHaveLength(5);
+  expect(result.attempts[2]).toMatchObject({ spoiled: true, signals: expect.arrayContaining([expect.stringContaining("CPU steal")]) });
+  expect(result.confirmation?.candidate.timings["Viewer event-loop delay max"]).toBe(250);
+});
+
 test("a failed, older-scenario or different-runner ancestor is skipped in order", async () => {
   const ancestors = ["c", "d", "e", "f"].map(hex => ({ ...binding, revision: hex.repeat(40) }));
   const visited: string[] = [];

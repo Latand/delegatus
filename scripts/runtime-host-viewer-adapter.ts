@@ -294,6 +294,20 @@ async function mirrorEntry(revision: string, filename: string): Promise<boolean>
   return Boolean(await command(["git", "--git-dir", mirrorDir, "ls-tree", revision, "--", filename]));
 }
 
+export async function candidateRehearsalBaseline(
+  previous: ViewerReleaseIdentity | null,
+  readEntry: (revision: string, filename: string) => Promise<boolean>,
+): Promise<{ state: "none" } | { state: "read"; previous: ViewerReleaseIdentity | null } | { state: "unavailable"; detail: string }> {
+  if (!previous) return { state: "none" };
+  try {
+    return await readEntry(previous.revision, CANDIDATE_REHEARSAL_ENTRY)
+      ? { state: "read", previous }
+      : { state: "read", previous: null };
+  } catch (error) {
+    return { state: "unavailable", detail: error instanceof Error ? error.message : "mirror read failed" };
+  }
+}
+
 async function mirrorTree(revision: string): Promise<string> {
   return command(["git", "--git-dir", mirrorDir, "rev-parse", "--verify", `${revision}^{tree}`]);
 }
@@ -496,6 +510,7 @@ async function containerExists(container: string): Promise<boolean> {
 async function startCandidate(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
   const port = Number(new URL(candidate.endpoint).port);
   if (await containerExists(candidate.container)) {
+    await bindCandidateContainer(candidate, true);
     const state = await command(["docker", "inspect", "--format", "{{.State.Status}}", candidate.container]);
     if (state !== "running" && !await isCandidatePortAvailable(port)) throw new Error("candidate Viewer port is unavailable before restart");
     beforeStart?.();
@@ -503,6 +518,31 @@ async function startCandidate(candidate: ViewerReleaseIdentity, beforeStart?: ()
     return;
   }
   await createCandidateContainer(candidate, beforeStart);
+  await bindCandidateContainer(candidate, true);
+}
+
+async function bindCandidateContainer(candidate: ViewerReleaseIdentity, recordIfMissing = false): Promise<void> {
+  if (candidate.artifactEvidence !== true) return;
+  const filename = artifactFile(candidate.container);
+  const saved = JSON.parse(fs.readFileSync(filename, "utf8")) as { candidateImage?: unknown; containerId?: unknown; evidence?: unknown };
+  const built = await candidateImageBinding(candidate.image);
+  const actual = JSON.parse(await command(["docker", "container", "inspect", "--format", "{{json .}}", candidate.container])) as {
+    Id?: unknown; Image?: unknown;
+  };
+  if (built.revision !== candidate.revision || saved.candidateImage !== built.id || actual.Image !== built.id
+    || typeof actual.Id !== "string" || !/^[a-f0-9]{64}$/.test(actual.Id)) {
+    throw new Error("candidate container image does not match the artifact-bound build");
+  }
+  const tree = await mirrorTree(candidate.revision);
+  const verdict = candidateArtifactVerdict(parseCandidateArtifactEvidence(JSON.stringify(saved.evidence)), { revision: candidate.revision, tree });
+  if (verdict.state !== "pass") throw new Error(`candidate container has no valid saved artifact envelope: ${verdict.detail}`);
+  if (typeof saved.containerId === "string" && saved.containerId !== actual.Id) {
+    throw new Error("candidate container ID differs from the artifact-bound container");
+  }
+  if (typeof saved.containerId !== "string") {
+    if (!recordIfMissing) throw new Error("artifact evidence has no bound candidate container ID");
+    writeDurableJson(filename, { ...saved, containerId: actual.Id });
+  }
 }
 
 async function createCandidateContainer(candidate: ViewerReleaseIdentity, beforeStart?: () => void): Promise<void> {
@@ -1118,10 +1158,15 @@ async function verifyArtifactCandidate(
   const rehearsalRoot = candidateRehearsalDirectory(candidate.container);
   fs.rmSync(rehearsalRoot, { recursive: true, force: true });
   fs.mkdirSync(rehearsalRoot, { mode: 0o700 });
-  const previousHasRehearsal = previous && await mirrorEntry(previous.revision, CANDIDATE_REHEARSAL_ENTRY).catch(() => false);
+  const baseline = await candidateRehearsalBaseline(previous, mirrorEntry);
+  if (baseline.state === "unavailable") {
+    const detail = `local performance measurement inconclusive: serving release baseline could not be read (${baseline.detail}); retry the deployment`;
+    return { artifactPerformance, localChecks, ok: false, detail, retry: retryCandidate("candidate-rehearsal") };
+  }
   const rehearsal = await measureLocalCandidateState({
     state: stateDir, directory: rehearsalRoot, candidate: { image: candidate.image, registryMode: rehearsalRegistryMode(candidate) },
-    previous: previous && previousHasRehearsal ? { image: previous.image, registryMode: rehearsalRegistryMode(previous) } : null,
+    previous: baseline.state === "read" && baseline.previous
+      ? { image: baseline.previous.image, registryMode: rehearsalRegistryMode(baseline.previous) } : null,
     deadline: Math.min(performance.now() + 420_000, bootstrap ? Infinity : adapterActionStarted + hostActionDeadlineMs() - 5_000),
     command: commandResult,
   }).finally(() => fs.rmSync(rehearsalRoot, { recursive: true, force: true }));
@@ -1768,6 +1813,9 @@ async function promoteTarget(
   candidate: ViewerReleaseIdentity,
   phase: (value: string) => void = () => {},
 ): Promise<ViewerMcpRuntimePublicationEvidence> {
+  // This runs before the journal can fence or switch, including recovery from
+  // a journal already at "promoting".
+  await bindCandidateContainer(candidate);
   const current = readCurrentRelease();
   let handoff = candidate.artifactEvidence === true ? readHandoff(candidate) : null;
   if (candidate.artifactEvidence === true && !handoff) {

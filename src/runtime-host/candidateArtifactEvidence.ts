@@ -7,7 +7,7 @@ import {
   candidatePerformanceTimings,
   type CandidatePerformanceEvidence,
 } from "./candidatePerformance";
-import { candidateTimingComparison, type CandidateBreach, type CandidateTimingChange, type CandidateTimingVector } from "./candidatePerformanceMetrics";
+import { candidateTimingComparison, candidateTimingVector, type CandidateBreach, type CandidateTimingChange, type CandidateTimingVector } from "./candidatePerformanceMetrics";
 
 export const CANDIDATE_ARTIFACT_CHECK = "candidate-performance-evidence";
 export const CANDIDATE_ARTIFACT_WORKFLOW = ".github/workflows/candidate-performance.yml";
@@ -39,6 +39,7 @@ export interface CandidateArtifactConfirmation {
   candidate: CandidateArtifactConfirmationRun;
 }
 export interface CandidateArtifactAttempt {
+  phase: "initial" | "confirmation-base" | "confirmation-candidate";
   startedAt: string;
   durationMs: number;
   load: CandidateLoadSummary | null;
@@ -46,6 +47,7 @@ export interface CandidateArtifactAttempt {
   signals: string[];
   breaches: CandidateBreach[];
   cpu: number | null;
+  timings: CandidateTimingVector | null;
 }
 export interface CandidateArtifactProducer {
   path: typeof CANDIDATE_ARTIFACT_WORKFLOW;
@@ -125,11 +127,13 @@ export function parseCandidateArtifactEvidence(text: string): CandidateArtifactE
   if (!positive(conditions.cpus) || !positive(conditions.memoryGiB) || conditions.arch !== artifact.arch
     || quota.cpus !== 4 || quota.memoryGiB !== 12 || quota.network !== "none"
     || ["runnerImage", "cpuModel", "kernel", "docker", "bun", "chromium"].some(key => typeof conditions[key] !== "string")) malformed("conditions");
-  if (!Array.isArray(evidence.attempts) || evidence.attempts.length > 5 || evidence.attempts.some(value => {
+  if (!Array.isArray(evidence.attempts) || evidence.attempts.length === 0 || evidence.attempts.length > 5 || evidence.attempts.some(value => {
     const item = fields(value);
-    return typeof item.startedAt !== "string" || !finite(item.durationMs)
+    return !["initial", "confirmation-base", "confirmation-candidate"].includes(String(item.phase))
+      || typeof item.startedAt !== "string" || !finite(item.durationMs)
       || (item.load !== null && !candidateLoadSummaryValid(item.load))
       || (item.cpu !== null && !finite(item.cpu)) || typeof item.spoiled !== "boolean"
+      || (item.timings !== null && !timingsValid(item.timings))
       || !Array.isArray(item.signals) || item.signals.some(signal => typeof signal !== "string")
       || !Array.isArray(item.breaches) || item.breaches.length > 20 || item.breaches.some(value => {
         const breach = fields(value);
@@ -141,12 +145,31 @@ export function parseCandidateArtifactEvidence(text: string): CandidateArtifactE
     if (!candidateLoadSummaryValid(final.load)) malformed("final.load");
     try { candidatePerformanceEvidence(final.report); } catch { malformed("final.report"); }
   }
+  if (evidence.final && !evidence.attempts.some(value => {
+    const attempt = fields(value);
+    const report = fields(fields(evidence.final).report);
+    const load = fields(fields(evidence.final).load);
+    const timings = fields(attempt.timings);
+    let finalTimings: CandidateTimingVector;
+    try { finalTimings = candidateTimingVector(candidatePerformanceTimings(candidatePerformanceEvidence(report).measurements!)); }
+    catch { return false; }
+    return attempt.phase === "initial" && attempt.spoiled === false && attempt.load !== null
+      && JSON.stringify(attempt.load) === JSON.stringify(load)
+      && JSON.stringify(timings) === JSON.stringify(finalTimings);
+  })) malformed("final.attempt");
   const base = fields(evidence.base);
   if (evidence.base !== null && (!matches(base.revision, SHA) || base.revision === artifact.revision
     || !positive(base.runId) || base.scenarioVersion !== scenario.version || !timingsValid(base.timings))) malformed("base");
   const confirmation = fields(evidence.confirmation);
   if (evidence.confirmation !== null && (!evidence.base || !confirmationRunValid(confirmation.base)
     || !confirmationRunValid(confirmation.candidate))) malformed("confirmation");
+  if (evidence.confirmation && [fields(fields(evidence.confirmation).base), fields(fields(evidence.confirmation).candidate)].some((run, index) =>
+    !evidence.attempts.some(value => {
+      const attempt = fields(value);
+      return attempt.phase === (index === 0 ? "confirmation-base" : "confirmation-candidate")
+        && attempt.spoiled === false && JSON.stringify(attempt.load) === JSON.stringify(run.load)
+        && JSON.stringify(attempt.timings) === JSON.stringify(run.timings);
+    }))) malformed("confirmation.attempt");
   const cpu = fields(evidence.cpu);
   if (!finite(cpu.runnerSeconds) || !Array.isArray(cpu.containerSeconds) || cpu.containerSeconds.length !== evidence.attempts.length
     || cpu.containerSeconds.some(value => value !== null && !finite(value))) malformed("cpu");
@@ -195,6 +218,11 @@ export function candidateArtifactVerdict(
   }
   const signals = candidateLoadSignals(final.load, "ci");
   if (signals.length) return refuse(`artifact measurement was spoiled: ${signals.join(", ")}`);
+  if (!evidence.attempts.some(attempt => attempt.phase === "initial" && !attempt.spoiled && attempt.load
+    && JSON.stringify(attempt.load) === JSON.stringify(final.load)
+    && JSON.stringify(attempt.timings) === JSON.stringify(candidateTimingVector(candidatePerformanceTimings(report.measurements!))))) {
+    return refuse("artifact final measurement has no matching clean attempt");
+  }
   const metrics = candidatePerformanceTimings(report.measurements);
   const { flags, regressions } = candidateTimingComparison(metrics, base?.timings ?? null, confirmation ? {
     base: confirmation.base.timings, candidate: confirmation.candidate.timings,

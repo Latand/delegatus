@@ -1,6 +1,8 @@
 import { CANDIDATE_LOAD_LIMITS, type CandidateLoadSummary } from "../candidateLoadSampler";
 import { CANDIDATE_PERFORMANCE_BOUNDS, CANDIDATE_PERFORMANCE_SCENARIO, type CandidatePerformanceEvidence } from "../candidatePerformance";
 import { passingCandidatePerformanceMeasurements } from "./candidatePerformanceMeasurements";
+import { candidatePerformanceTimings } from "../candidatePerformance";
+import { candidateTimingVector } from "../candidatePerformanceMetrics";
 import { CANDIDATE_ARTIFACT_WORKFLOW, type CandidateArtifactEvidence } from "../candidateArtifactEvidence";
 
 export const clean: CandidateLoadSummary = {
@@ -26,7 +28,7 @@ export function passingArtifact(): CandidateArtifactEvidence {
     conditions: { runnerImage: "ubuntu", cpus: 4, memoryGiB: 16, arch: "x64", cpuModel: "test",
       kernel: "linux", docker: "docker", bun: "bun", chromium: "chromium", quota: { cpus: 4, memoryGiB: 12, network: "none" } },
     loadLimits: CANDIDATE_LOAD_LIMITS,
-    attempts: [{ startedAt: report.checkedAt, durationMs: clean.durationMs, load: clean, spoiled: false, signals: [], breaches: [], cpu: report.cpu! }],
+    attempts: [{ phase: "initial", startedAt: report.checkedAt, durationMs: clean.durationMs, load: clean, spoiled: false, signals: [], breaches: [], cpu: report.cpu!, timings: candidateTimingVector(candidatePerformanceTimings(report.measurements!)) }],
     final: { report, load: clean }, base: null, confirmation: null, comparison: { notes: [], regressions: [] },
     verdict: "pass", detail: "passed", cpu: { runnerSeconds: 160, containerSeconds: [report.cpu!] },
   };

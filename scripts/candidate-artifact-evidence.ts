@@ -100,19 +100,21 @@ export async function measureCandidateArtifact(image: GateImage, ports: Measurem
     attempts: [], final: null, base: null, confirmation: null, comparison: { notes: [], regressions: [] },
     verdict: "spoiled", detail: "artifact measurement inconclusive: no clean attempt",
   };
-  const retain = ({ report, ...measurement }: Measurement, expectedVersion?: number) => {
+  const retain = ({ report, ...measurement }: Measurement, phase: CandidateArtifactAttempt["phase"], expectedVersion?: number) => {
     const reading = report && (report.scenario?.id !== CANDIDATE_PERFORMANCE_SCENARIO.id
       || !Number.isSafeInteger(report.scenario.version) || report.scenario.version < 1
       || (expectedVersion !== undefined && report.scenario.version !== expectedVersion))
       ? { ...measurement, report, failure: { kind: "scenario" as const, text: "the image reported an unexpected scenario version" } }
       : { ...measurement, report };
     const attempt = classifyArtifactMeasurement(reading);
-    result.attempts.push({ ...attempt, breaches: attempt.breaches.slice(0, 20) });
+    const timings = reading.report?.measurements
+      ? candidateTimingVector(candidatePerformanceTimings(reading.report.measurements)) : null;
+    result.attempts.push({ ...attempt, phase, timings, breaches: attempt.breaches.slice(0, 20) });
     return attempt;
   };
   for (let index = 0; index < 3; index++) {
     const measurement = await ports.run(image, false);
-    const attempt = retain(measurement);
+    const attempt = retain(measurement, "initial");
     if (attempt.spoiled) {
       result.detail = `artifact measurement inconclusive: spoiled by outside load (${attempt.signals.join(", ")})`;
       continue;
@@ -132,20 +134,28 @@ export async function measureCandidateArtifact(image: GateImage, ports: Measurem
   result.comparison.notes = initial.notes;
   if (initial.flags.length && result.base) {
     const baseImage = await ports.buildBase(result.base.revision);
-    const pair = [];
-    for (const member of [baseImage, image]) {
-      const measurement = await ports.run(member, true);
-      const attempt = retain(measurement, version);
-      if (attempt.spoiled) {
-        return { ...result, verdict: "spoiled", detail: `artifact confirmation inconclusive: ${attempt.signals.join(", ")}` };
+    let cleanPair: { base: { timings: ReturnType<typeof candidateTimingVector>; load: NonNullable<CandidateArtifactAttempt["load"]> }; candidate: { timings: ReturnType<typeof candidateTimingVector>; load: NonNullable<CandidateArtifactAttempt["load"]> } } | null = null;
+    let spoiledSignals: string[] = [];
+    for (let pairAttempt = 0; pairAttempt < 2 && !cleanPair; pairAttempt++) {
+      const pair: Array<{ timings: ReturnType<typeof candidateTimingVector>; load: NonNullable<CandidateArtifactAttempt["load"]> }> = [];
+      let spoiled = false;
+      for (const member of [baseImage, image]) {
+        const measurement = await ports.run(member, true);
+        const attempt = retain(measurement, member === baseImage ? "confirmation-base" : "confirmation-candidate", version);
+        if (attempt.spoiled) {
+          spoiled = true;
+          spoiledSignals = attempt.signals;
+          break;
+        }
+        if (attempt.breaches.length || !measurement.report?.measurements || !attempt.load) {
+          return { ...result, verdict: "failed", detail: `artifact confirmation failed: ${attempt.breaches[0]?.text ?? "no usable measurements"}` };
+        }
+        pair.push({ timings: candidateTimingVector(candidatePerformanceTimings(measurement.report.measurements)), load: attempt.load });
       }
-      if (attempt.breaches.length || !measurement.report?.measurements || !attempt.load) {
-        return { ...result, verdict: "failed", detail: `artifact confirmation failed: ${attempt.breaches[0]?.text ?? "no usable measurements"}` };
-      }
-      pair.push({ timings: candidateTimingVector(candidatePerformanceTimings(measurement.report.measurements)), load: attempt.load });
+      if (!spoiled && pair.length === 2) cleanPair = { base: pair[0]!, candidate: pair[1]! };
     }
-    const [base, candidate] = pair;
-    if (!base || !candidate) throw new Error("artifact confirmation pair is incomplete");
+    if (!cleanPair) return { ...result, verdict: "spoiled", detail: `artifact confirmation inconclusive after retry: ${spoiledSignals.join(", ")}` };
+    const { base, candidate } = cleanPair;
     result.confirmation = { base, candidate } satisfies CandidateArtifactConfirmation;
     const { notes, regressions } = candidateTimingComparison(metrics, result.base.timings, { base: base.timings, candidate: candidate.timings });
     result.comparison = { notes, regressions };
