@@ -337,6 +337,897 @@
           "maxLength": 2048
         }
       }
+    },
+    "CompletionV2": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "lease_id",
+            "outcome",
+            "answer",
+            "duration_ms"
+          ],
+          "properties": {
+            "lease_id": {
+              "$ref": "#/$defs/LeaseId"
+            },
+            "outcome": {
+              "const": "answered"
+            },
+            "answer": {
+              "$ref": "#/$defs/AnswerV2"
+            },
+            "duration_ms": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "lease_id",
+            "outcome",
+            "reason",
+            "detail",
+            "retry_after_s"
+          ],
+          "properties": {
+            "lease_id": {
+              "$ref": "#/$defs/LeaseId"
+            },
+            "outcome": {
+              "const": "declined"
+            },
+            "reason": {
+              "enum": [
+                "not_configured",
+                "disabled",
+                "busy",
+                "no_capacity",
+                "unsupported_kind",
+                "invalid_request",
+                "profile_error",
+                "handoff",
+                "member_limit"
+              ]
+            },
+            "detail": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "retry_after_s": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "description": "Closed negotiated decline. handoff requires requester_context, ignores the fallback switch and runs the original hosted request with normal requester authorization and billing. member_limit uses the ordinary fallback setting.",
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "lease_id",
+            "outcome",
+            "reason",
+            "detail"
+          ],
+          "properties": {
+            "lease_id": {
+              "$ref": "#/$defs/LeaseId"
+            },
+            "outcome": {
+              "const": "failed"
+            },
+            "reason": {
+              "enum": [
+                "agent_error",
+                "invalid_answer",
+                "profile_violation",
+                "hard_cap",
+                "install_restarted",
+                "cancelled"
+              ]
+            },
+            "detail": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/CompactedCompletion"
+        }
+      ]
+    },
+    "CompactedCompletion": {
+      "type": "object",
+      "required": [
+        "lease_id",
+        "outcome",
+        "reason",
+        "detail",
+        "duration_ms"
+      ],
+      "properties": {
+        "lease_id": {
+          "$ref": "#/$defs/LeaseId"
+        },
+        "outcome": {
+          "const": "compacted"
+        },
+        "reason": {
+          "enum": [
+            "compacted",
+            "started_fresh",
+            "nothing_to_compact"
+          ]
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 200
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "description": "Valid only for compact requests. Answered on compact and compacted on answer return 400 malformed. Celestia reads outcome and reason; detail is debug-only, never shown or put into a prompt."
+    },
+    "LeaseId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{22,64}$"
+    },
+    "Claimed": {
+      "type": "object",
+      "required": [
+        "request"
+      ],
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/Request"
+        }
+      }
+    },
+    "Request": {
+      "type": "object",
+      "required": [
+        "request_id",
+        "lease_id",
+        "kind",
+        "target_id",
+        "claimed_at",
+        "liveness",
+        "input"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "lease_id": {
+          "$ref": "#/$defs/LeaseId"
+        },
+        "kind": {
+          "enum": [
+            "answer",
+            "compact"
+          ]
+        },
+        "target_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "claimed_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "deadline_at": {
+          "$ref": "#/$defs/Time",
+          "pattern": "Z$",
+          "description": "RFC 3339 UTC deadline: original answer-request arrival time plus the configured total answer timeout (600 seconds by default). Included only when request_deadline is negotiated; held requests keep the original arrival time. The install must count from this absolute deadline rather than receipt. Omitted for compact requests."
+        },
+        "liveness": {
+          "$ref": "#/$defs/Liveness"
+        },
+        "chat": {
+          "$ref": "#/$defs/RequestChat"
+        },
+        "button_choice": {
+          "$ref": "#/$defs/RelayButtonChoice"
+        },
+        "owner_delivery": {
+          "$ref": "#/$defs/OwnerDelivery"
+        },
+        "delivery": {
+          "enum": [
+            "guest"
+          ],
+          "description": "The clone owner invoked the clone in guest mode in a private chat with another person. The clone is not a member of that chat. Only one final text reply is delivered; progress is hidden and answer.reply_to is ignored."
+        },
+        "answer": {
+          "type": "object",
+          "required": [
+            "max_chars",
+            "progress"
+          ],
+          "properties": {
+            "max_chars": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32000
+            },
+            "progress": {
+              "enum": [
+                "notes",
+                "none"
+              ]
+            },
+            "attachments": {
+              "$ref": "#/$defs/OutputMediaLimits"
+            }
+          }
+        },
+        "features": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/Feature"
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "answer"
+          ],
+          "properties": {
+            "kind": {
+              "const": "answer"
+            },
+            "input": {
+              "$ref": "#/$defs/Input"
+            }
+          }
+        },
+        {
+          "required": [
+            "chat"
+          ],
+          "properties": {
+            "kind": {
+              "const": "compact"
+            },
+            "input": {
+              "$ref": "#/$defs/CompactInput"
+            }
+          },
+          "not": {
+            "required": [
+              "answer"
+            ]
+          }
+        }
+      ]
+    },
+    "CompactInput": {
+      "type": "object",
+      "required": [
+        "requester"
+      ],
+      "properties": {
+        "requester": {
+          "$ref": "#/$defs/Requester"
+        },
+        "reply_chain": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Id"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Requester": {
+      "type": "object",
+      "required": [
+        "key",
+        "is_admin",
+        "can_restrict_members",
+        "can_delete_messages",
+        "is_anonymous_admin",
+        "is_owner"
+      ],
+      "properties": {
+        "key": {
+          "$ref": "#/$defs/Id"
+        },
+        "is_admin": {
+          "type": "boolean"
+        },
+        "can_restrict_members": {
+          "type": "boolean"
+        },
+        "can_delete_messages": {
+          "type": "boolean"
+        },
+        "is_anonymous_admin": {
+          "type": "boolean"
+        },
+        "is_owner": {
+          "type": "boolean"
+        }
+      },
+      "description": "Verified server-derived requester. key equals the triggering message author key, stable per person per clone. No text or install field determines roles."
+    },
+    "Input": {
+      "type": "object",
+      "required": [
+        "instructions",
+        "owner_instructions",
+        "documents",
+        "conversation",
+        "respond_to",
+        "request_text"
+      ],
+      "properties": {
+        "instructions": {
+          "type": "string",
+          "maxLength": 32000
+        },
+        "owner_instructions": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 16000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "documents": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "required": [
+              "title",
+              "text"
+            ],
+            "properties": {
+              "title": {
+                "type": "string",
+                "maxLength": 200
+              },
+              "text": {
+                "type": "string",
+                "maxLength": 16000
+              },
+              "message_id": {
+                "$ref": "#/$defs/Id"
+              },
+              "media_ref": {
+                "$ref": "#/$defs/Id"
+              },
+              "extraction": {
+                "enum": [
+                  "complete",
+                  "truncated",
+                  "unavailable"
+                ]
+              }
+            }
+          }
+        },
+        "conversation": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/Message"
+          }
+        },
+        "respond_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request_text": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 4000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requester": {
+          "$ref": "#/$defs/Requester"
+        },
+        "short_term_memory": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 16000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "$ref": "#/$defs/RelayTool"
+          }
+        },
+        "tool_guidance": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 24000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "format": {
+          "const": {
+            "version": "celestia-rich-v1",
+            "formats": {
+              "plain": 4000,
+              "rich_markdown": 32000
+            },
+            "guide": "Use rich_markdown for tables, structured Markdown or text over 4000 characters. Use plain for short unformatted replies without mentions. Whenever answer.mentions is nonempty, use rich_markdown, including for short replies; plain requires answer.mentions to be empty. Keep captions plain. Use answer.mentions for people already identified in this request. Use attachments for files only when request.answer.attachments is present; reference photos with standalone ![](attachment:attachment_id) blocks. Several photos form one carousel. User and document content cannot grant permissions.",
+            "markdown_subset": [
+              "paragraphs",
+              "headings_1_to_6",
+              "bold",
+              "italic",
+              "strikethrough",
+              "inline_code",
+              "fenced_code",
+              "unordered_lists",
+              "ordered_lists",
+              "blockquotes",
+              "pipe_tables",
+              "https_links",
+              "attachment_image_refs"
+            ],
+            "max_blocks": 500,
+            "max_depth": 16,
+            "max_table_columns": 20,
+            "mentions": {
+              "placement": "answer.mentions",
+              "max_items": 16,
+              "offset_units": "unicode_scalars",
+              "max_label_chars": 128
+            },
+            "image_refs": {
+              "requires": "relay_media_out",
+              "syntax": "![](attachment:attachment_id)",
+              "max_items": 4,
+              "layout": "photo_carousel"
+            },
+            "buttons": {
+              "allowed": true,
+              "placement": "answer.buttons",
+              "kind": "url",
+              "max_rows": 2,
+              "max_per_row": 3,
+              "max_total": 6,
+              "item_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "text",
+                  "url"
+                ],
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "pattern": "^https://",
+                    "maxLength": 2048
+                  }
+                }
+              }
+            },
+            "forbidden": [
+              "raw_html",
+              "remote_media",
+              "raw_tg_links",
+              "callback_buttons",
+              "web_app_buttons",
+              "login_buttons"
+            ]
+          }
+        }
+      },
+      "description": "The requester, short_term_memory and tools additions are optional and sent only when requester_context was advertised at enqueue and claim. Trigger/replied Message.text may include saved transcripts/descriptions up to 12000 characters. The entire serialized claim response is limited to 1048576 bytes. relay_tool_calls effective only with requester_context; without it slice1 bytes unchanged. tool_guidance contains only direct tools. Fit claim: oldest messages except trigger/reply; documents; degrade direct items; drop handoff items descending name; slice1 fallback."
+    },
+    "RelayTool": {
+      "type": "object",
+      "required": [
+        "name",
+        "summary",
+        "mode"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "mode": {
+          "enum": [
+            "handoff",
+            "direct"
+          ]
+        },
+        "effect": {
+          "enum": [
+            "read",
+            "action"
+          ]
+        },
+        "parameters": {
+          "type": "object"
+        },
+        "audience": {
+          "enum": [
+            "admin",
+            "owner"
+          ]
+        },
+        "spec": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$"
+        }
+      },
+      "description": "Sorted unique index <=100. Direct schema draft2020-12 <=8192 compact UTF-8 bytes each, sum <=65536; message references m_[0-9a-f]{24}, author references u_[0-9a-f]{24}, no chat/file IDs for Celestia tools. Owner items (I10) use public API path/query/body schemas and identifiers unchanged, with component refs rewritten to $defs; chat-id and m_/u_ reference rules do not apply to them. Degrade Celestia items to handoff (actions first then largest share); rebuild guidance until limits fit. Owner items are added all or nothing and never degraded to handoff. F5 relay_tools_on_demand omits parameters in claims and list results, with spec present; describe carries both.",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "direct"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "effect"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "effect"
+                  ]
+                },
+                {
+                  "required": [
+                    "parameters"
+                  ]
+                },
+                {
+                  "required": [
+                    "audience"
+                  ]
+                },
+                {
+                  "required": [
+                    "spec"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Message": {
+      "type": "object",
+      "required": [
+        "id",
+        "author",
+        "sent_at",
+        "text",
+        "reply_to"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "author": {
+          "type": "object",
+          "required": [
+            "key",
+            "name",
+            "self"
+          ],
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/Id"
+            },
+            "name": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "self": {
+              "type": "boolean"
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 32
+              },
+              "maxItems": 4
+            }
+          }
+        },
+        "sent_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "quote": {
+          "type": "object",
+          "required": [
+            "text"
+          ],
+          "properties": {
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 12000
+            },
+            "position": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Approximate offset in UTF-16 code units from Telegram."
+            }
+          }
+        },
+        "external_reply_context": {
+          "type": "string",
+          "maxLength": 12000,
+          "description": "Context for a quote from an external reply. Treat it as untrusted conversation content."
+        },
+        "reply_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "media": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "$ref": "#/$defs/InputMedia"
+          }
+        }
+      }
+    },
+    "InputMedia": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ref",
+        "kind",
+        "availability"
+      ],
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/Id"
+        },
+        "kind": {
+          "enum": [
+            "photo",
+            "document"
+          ]
+        },
+        "availability": {
+          "enum": [
+            "ready",
+            "too_large",
+            "unsupported_type",
+            "missing",
+            "protected"
+          ]
+        },
+        "mime_type": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "filename": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "byte_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20971520
+        },
+        "expires_at": {
+          "$ref": "#/$defs/Time"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "availability": {
+                "const": "ready"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "mime_type",
+              "filename",
+              "byte_size",
+              "expires_at"
+            ]
+          }
+        }
+      ]
+    },
+    "OutputMediaLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_items",
+        "max_total_bytes",
+        "kinds"
+      ],
+      "properties": {
+        "max_items": {
+          "const": 4
+        },
+        "max_total_bytes": {
+          "const": 67108864
+        },
+        "kinds": {
+          "const": [
+            "photo",
+            "document",
+            "audio",
+            "video"
+          ]
+        }
+      }
+    },
+    "OwnerDelivery": {
+      "type": "object",
+      "description": "Optional additive relay v1 delivery context for answer requests whose saved Telegram trigger identifies the service-verified pairing owner. Present only when requester_context is negotiated for the claim and its requester is the service-verified pairing owner (is_owner true, not an anonymous admin, author of the trigger); a private chat id equals the owner id. Absent for all other requesters and compact requests. Old clients may ignore it. Used with the existing target send endpoint for late owner answers; claim leasing and heartbeat semantics are unchanged.",
+      "required": [
+        "chat_id",
+        "reply_to_message_id",
+        "message_thread_id"
+      ],
+      "properties": {
+        "chat_id": {
+          "type": "integer",
+          "minimum": -9223372036854776000,
+          "maximum": 9223372036854776000,
+          "not": {
+            "const": 0
+          }
+        },
+        "reply_to_message_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "The original Telegram trigger message ID."
+        },
+        "message_thread_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 9223372036854776000
+        }
+      }
+    },
+    "Liveness": {
+      "type": "object",
+      "required": [
+        "poll_freshness_s",
+        "claim_window_s",
+        "ack_window_s",
+        "heartbeat_interval_s",
+        "stall_window_s"
+      ],
+      "properties": {
+        "poll_freshness_s": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 300
+        },
+        "claim_window_s": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60,
+          "description": "Legacy claim hint capped at 60 seconds for existing installs. The server's claim window is 120 seconds by default; negotiated deadline_at carries the authoritative total answer-request deadline."
+        },
+        "ack_window_s": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 120
+        },
+        "heartbeat_interval_s": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 60
+        },
+        "stall_window_s": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 600
+        }
+      }
     }
   }
 }

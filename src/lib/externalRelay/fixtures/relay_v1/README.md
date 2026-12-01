@@ -2,8 +2,9 @@ X1 service fixtures copied byte for byte at revision `a0d9245bcac2c2246f29f180f8
 
 The private-task tests validate relay traffic against `dm-task-schemas.json`.
 It contains the unchanged `RequestChat`, `RelayButtonChoice`, `ClaimRequest`
-and `AnswerV2` definitions and their referenced definitions from
-`apps/backend/api/schemas/relay_v1.json` at Celestia revision `48a47c7c`.
+and `AnswerV2` definitions, plus the `Claimed` and `CompletionV2` envelopes
+and their referenced definitions from `apps/backend/api/schemas/relay_v1.json`
+at Celestia revision `48a47c7c`.
 
 ```text
 sha256 bytes file

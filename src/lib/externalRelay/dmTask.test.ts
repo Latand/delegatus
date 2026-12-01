@@ -126,7 +126,7 @@ beforeEach(async () => {
     }
     if (req.url?.endsWith("/complete")) {
       const completion = body as ExternalRelayCompletion;
-      if (checkChoiceWire && completion.outcome === "answered") validateWire("AnswerV2", completion.answer);
+      if (checkChoiceWire) validateWire("CompletionV2", completion);
       completions.push(completion);
       if (completionRefusal !== null) {
         const status = completionRefusal;
@@ -200,6 +200,7 @@ async function claimThroughRelay<T extends { chat: unknown }>(request: T) {
   const result = await relayCall<{ request: unknown }>(paired.api_base, "/requests/claim", "POST",
     relayClaimBody(paired), paired.credential, { timeoutMs: 1000 });
   expect(result.status).toBe(200);
+  validateWire("Claimed", result.body);
   validateWire("ClaimRequest", claimBody);
   const { features } = claimBody as { features: string[] };
   expect(features).toContain(contextFeature);
