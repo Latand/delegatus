@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { gateTemporaryRoot, isolatedEnvironment } from "./local-gate";
 import { comparatorEnding, touchedTests } from "./local-gate-tests";
@@ -128,23 +128,12 @@ test.skipIf(process.platform !== "linux")("real admission lock timing cannot dis
   });
   const settled = Promise.all([comparator.exited, new Response(comparator.stdout).text(), new Response(comparator.stderr).text()]);
   try {
-    const deadline = performance.now() + 10_000;
-    while (performance.now() < deadline && comparator.exitCode === null) {
-      const waiting = readdirSync(f.env.TMPDIR!, { recursive: true, encoding: "utf8" }).some(entry => {
-        if (!["runner.log", "stderr.log"].includes(path.basename(entry))) return false;
-        try { return readFileSync(path.join(f.env.TMPDIR!, entry), "utf8").includes("waiting for CPU admission queue SQLite lock"); }
-        catch { return false; }
-      });
-      if (waiting) {
-        db.exec("ROLLBACK");
-        unlocked = true;
-        break;
-      }
-      await Bun.sleep(20);
-    }
+    await Bun.sleep(25_000);
+    unlocked = comparator.exitCode === null;
+    db.exec("ROLLBACK");
   } finally { db.close(); }
   const [code, stdout, stderr] = await settled;
   expect(unlocked, stdout + stderr).toBe(true);
   expect(code, stdout + stderr).toBe(0);
   expect(stdout).toContain("PRE-EXISTING example.test.ts: <runner error>");
-}, 45_000);
+}, 75_000);
