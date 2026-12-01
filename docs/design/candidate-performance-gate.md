@@ -183,11 +183,10 @@ most 20 authenticated reads.
 **Calibration before relying on it.** The scenario passed every correctness
 check on three CPUs and 8 GiB in the RG2 adoption runs
 (`evidence/candidate-state-history.json`, both reports `ok: true`, with
-timing warnings). The builder runs the workflow three times on the pull
-request before the switch (slice B) lands. If a clean, unspoiled run on the
-reference runner fails a deadline check, the scenario does not fit the
-reference machine; the lane then stops with that evidence and asks for a
-larger runner class, which costs money and is the operator's call.
+timing warnings). For #4286 the seat runs the three-pair calibration in §9
+once the comparison workflow is available for dispatch. A clean run that
+exceeds the deadline shows that the scenario does not fit the reference
+machine. A larger runner class costs money and is the operator's call.
 
 ## 2. The evidence envelope and what binds it
 
@@ -559,15 +558,32 @@ sides; the scenario generates the same dataset itself. Same machine, same
 images, same Docker, nothing else building, load recorded by the new sampler
 for every run. At least three runs per term, reported as median and range.
 The before and after install terms run on an isolated Docker host that the
-stage is authorized to use, never on an install that serves the operator; when
-no such host is available, the lane asks for one. Attempt counts `a` come from
+stage is authorized to use. Attempt counts `a` come from
 the deployment journals of the installs in question (the #4263 install made
 four attempts in two days, one for each of four targets, and promoted none).
 Recorded wall times so far: refused attempts of 3.9, 4.5 and 11.4 minutes in
 October (`docs/investigations/latency-overblocking.md`). No CPU was ever
 recorded, so the "before" column is measured by this method.
 
-**The table the pull request shows.**
+For #4286 the seat dispatches
+`.github/workflows/candidate-performance-comparison.yml` with the base and head
+refs once the workflow is available on the default branch. The standard
+`ubuntu-24.04` runner builds each gate image once with a fresh Buildx cache and
+runs three pairs in alternating order. Each run regenerates the same census
+from matching generator sources and records the census counts, CPU-seconds
+and wall time. The summary and JSON artifact retain the runner resources,
+observed spread and fit verdict. The calibration reports poor repeatability
+when the range of the three head/base wall-time ratios exceeds 20% of their
+median. The release gate continues to use its own thresholds.
+
+For this comparison the release figure covers one cold gate-image build
+plus one scenario. The build is timed using the runner CPU counter so that
+BuildKit and the Docker image import are included. The report gives the
+container's CPU separately. The install-side rehearsal, retries and
+warm-cache install build in the full cost model require separate
+measurements.
+
+**The full release cost model.**
 
 | Term | Before | After |
 | --- | --- | --- |
