@@ -92,6 +92,22 @@ test("a complete head failure survives recovery of an incomplete baseline and cl
   expect(verdict.flaky).toEqual([failed]);
 });
 
+test("baseline recovery keeps a different named same-line head failure", async () => {
+  const first: TestSite = { ...assertion, name: "first", registration: "shared line", registrationFingerprint: "first call", sourceLine: 9 };
+  const second: TestSite = { ...assertion, name: "second", registration: "shared line", registrationFingerprint: "second call", sourceLine: 9 };
+  const firstBase: TestRun = { failures: [], passed: [], completed: [], incomplete: { [assertion.file]: "partial baseline" }, elapsedMs: 0 };
+  const retriedBase: TestRun = { failures: [], passed: [first, second], completed: [assertion.file], elapsedMs: 0 };
+  const firstHead: TestRun = { failures: [first], passed: [second], completed: [assertion.file], elapsedMs: 0 };
+  const retriedHead: TestRun = { failures: [second], passed: [first], completed: [assertion.file], elapsedMs: 0 };
+  const base = mergeFileRetry(firstBase, retriedBase);
+  const head = mergeFileRetry(firstHead, retriedHead, { preserveCompleteFailures: true });
+  expect(head.failures.map(site => site.name)).toEqual(["first", "second"]);
+  const verdict = await confirmFailures(base, head, () => ({ failures: [], passed: [first], skipped: [second],
+    completed: [assertion.file], elapsedMs: 0 }));
+  expect(verdict.flaky.map(site => site.name)).toContain("first");
+  expect(verdict.introduced.map(site => site.name)).toContain("second");
+});
+
 test("duplicate confirmation keeps each unmatched row diagnostic across equal-count rounds", async () => {
   const row = (occurrence: number, provenance: string): TestSite => ({ ...assertion, name: "same name", occurrence, provenance,
     registration: "shared", registrationFingerprint: "rows", sourceLine: 9, ambiguous: true });
@@ -113,6 +129,27 @@ test("duplicate confirmation keeps each unmatched row diagnostic across equal-co
   const diagnostics = verdict.introduced.map(site => site.provenance);
   expect(diagnostics).toContain("secondary failure");
   expect(diagnostics).toContain("tertiary failure");
+});
+
+test("same duplicate row retains each distinct diagnostic observed during confirmation", async () => {
+  const row = (occurrence: number, provenance: string): TestSite => ({ ...assertion, name: "same name", occurrence, provenance,
+    registration: "shared", registrationFingerprint: "rows", sourceLine: 9, ambiguous: true });
+  const primary = row(0, "primary failure");
+  const secondary = row(1, "secondary pass");
+  const trigger: TestSite = { ...assertion, name: "ordinary trigger" };
+  const base = run([primary], [secondary, trigger]);
+  const head = run([primary, row(1, "secondary offline"), trigger]);
+  let round = 0;
+  const verdict = await confirmFailures(base, head, side => {
+    if (side === "base") return base;
+    round++;
+    return run([primary, row(1, "secondary timed out"), trigger]);
+  });
+  const diagnostics = verdict.introduced.map(site => site.provenance);
+  expect(diagnostics).toContain("secondary offline");
+  expect(diagnostics).toContain("secondary timed out");
+  expect(diagnostics.filter(value => value === "secondary timed out")).toHaveLength(1);
+  expect(round).toBe(FLAKY_RERUNS);
 });
 
 test.each(["base", "head", "both", "neither"] as const)("paired workers overlap and retain refusals when %s sides exhaust their budget", async budgetSide => {

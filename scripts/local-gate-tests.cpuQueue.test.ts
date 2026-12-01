@@ -10,6 +10,29 @@ import { CpuAdmissionQueue } from "../src/lib/runtime/cpuAdmission";
 
 const directories: string[] = [];
 afterEach(() => { for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+async function observeAdmissionWait(child: ReturnType<typeof Bun.spawn>, timeoutMs: number): Promise<{ observed: boolean; output: Promise<string> }> {
+  let output = "", found!: (value: boolean) => void;
+  const marker = "waiting for CPU admission queue SQLite lock";
+  const observed = new Promise<boolean>(resolve => { found = resolve; });
+  const read = async (stream: ReadableStream<Uint8Array> | null) => {
+    if (!stream) return;
+    const reader = stream.getReader(), decoder = new TextDecoder();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        output += decoder.decode(value, { stream: true });
+        if (output.includes(marker)) found(true);
+      }
+    } finally { reader.releaseLock(); }
+  };
+  const drained = Promise.all([read(child.stdout), read(child.stderr)]);
+  void drained.then(() => found(false));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); });
+  try { return { observed: await Promise.race([observed, deadline, child.exited.then(() => false)]), output: drained.then(() => output) }; }
+  finally { if (timer) clearTimeout(timer); }
+}
 function fixture() {
   const scratch = mkdtempSync(path.join(gateTemporaryRoot(), "comparison-cpu-")); directories.push(scratch);
   const dir = path.join(scratch, "head");
@@ -119,21 +142,46 @@ test.skipIf(process.platform !== "linux")("real admission lock timing cannot dis
   execFileSync("git", ["add", "example.test.ts"], { cwd: f.dir, env: f.env });
   execFileSync("git", ["commit", "-m", "Shared teardown"], { cwd: f.dir, env: f.env });
   const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: f.dir, env: f.env, encoding: "utf8" }).trim();
-  const file = path.join(f.env.LLV_GATE_LOCK_DIR!, "check-admission.sqlite");
+  const file = path.join(f.env.LLV_GATE_LOCK_DIR!, "admission.sqlite");
   const db = new Database(file);
   db.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;");
-  let unlocked = false;
-  const comparator = Bun.spawn([process.execPath, path.join(repo, "scripts/local-gate-tests.ts"), "--base", base, "example.test.ts"], {
-    cwd: f.dir, env: { ...f.env, LLV_CHECK_ADMISSION_FILE: file, LLV_GATE_CHECK_ADMISSION_FILE: file }, stdout: "pipe", stderr: "pipe",
+  const admission = Bun.spawn([process.execPath, path.join(repo, "scripts/cpu-admission.ts"), "--wait", `command:control-${process.pid}`, String(process.pid)], {
+    cwd: f.dir, env: { ...f.env, LLV_CPU_ADMISSION_LOCK_TIMEOUT_MS: "30000" }, stdout: "pipe", stderr: "pipe",
   });
-  const settled = Promise.all([comparator.exited, new Response(comparator.stdout).text(), new Response(comparator.stderr).text()]);
+  let observation: Awaited<ReturnType<typeof observeAdmissionWait>>;
   try {
-    await Bun.sleep(25_000);
-    unlocked = comparator.exitCode === null;
+    observation = await observeAdmissionWait(admission, 25_000);
     db.exec("ROLLBACK");
   } finally { db.close(); }
-  const [code, stdout, stderr] = await settled;
-  expect(unlocked, stdout + stderr).toBe(true);
+  const [admissionCode, output] = await Promise.all([admission.exited, observation.output]);
+  expect(observation.observed, output).toBe(true);
+  expect(admissionCode, output).toBe(0);
+  expect(output).toContain("lock acquired after");
+  const comparator = Bun.spawn([process.execPath, path.join(repo, "scripts/local-gate-tests.ts"), "--admitted", "--base", base, "example.test.ts"], {
+    cwd: f.dir, env: f.env, stdout: "pipe", stderr: "pipe",
+  });
+  const [code, stdout, stderr] = await Promise.all([comparator.exited, new Response(comparator.stdout).text(), new Response(comparator.stderr).text()]);
   expect(code, stdout + stderr).toBe(0);
   expect(stdout).toContain("PRE-EXISTING example.test.ts: <runner error>");
-}, 75_000);
+}, 20_000);
+
+test.skipIf(process.platform !== "linux")("a delayed admission entry cannot impersonate an observed lock wait", async () => {
+  const f = fixture(), repo = path.resolve(import.meta.dir, "..");
+  const file = path.join(f.env.LLV_GATE_LOCK_DIR!, "admission.sqlite");
+  const db = new Database(file);
+  db.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;");
+  const preload = path.join(f.dir, "delay-entry.ts");
+  writeFileSync(preload, 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);');
+  const admission = Bun.spawn([process.execPath, "--preload", preload, path.join(repo, "scripts/cpu-admission.ts"), "--wait", `command:delayed-${process.pid}`, String(process.pid)], {
+    cwd: f.dir, env: { ...f.env, LLV_CPU_ADMISSION_LOCK_TIMEOUT_MS: "30000" },
+    stdout: "pipe", stderr: "pipe",
+  });
+  let observation: Awaited<ReturnType<typeof observeAdmissionWait>>;
+  try {
+    observation = await observeAdmissionWait(admission, 700);
+    db.exec("ROLLBACK");
+  } finally { db.close(); }
+  const [code, output] = await Promise.all([admission.exited, observation.output]);
+  expect(observation.observed, output).toBe(false);
+  expect(code, output).toBe(0);
+}, 20_000);

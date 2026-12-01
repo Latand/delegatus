@@ -416,6 +416,69 @@ test.each(cases)("endpoint ready", ({ online }) => expect(online).toBe(true));`)
   expect(cli.stdout).toContain("NEW example.test.ts: endpoint ready");
   expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: endpoint ready");
 });
+test.each(["inline callback", "nested local rows", "path alias rows"] as const)("reordered %s refuse a row-level allowance", variant => {
+  const alias = variant === "path alias rows";
+  const nested = variant === "nested local rows";
+  const sourceFor = (rows: string[]) => `import { test, expect, describe } from "bun:test";
+${alias ? 'import cases from "@/cases";' : ""}
+describe("outer", () => {
+  ${nested ? `const cases = ${JSON.stringify(rows)};` : ""}
+  test.each(${alias ? "cases" : nested ? "cases" : JSON.stringify(rows)})("endpoint ready", row => {
+    if (row === ${JSON.stringify(rows[0])}) throw new Error("row unavailable");
+    expect(row).toBe("healthy");
+  });
+});`;
+  const f = fixture(sourceFor(["broken", "healthy"]));
+  if (alias) {
+    mkdirSync(path.join(f.dir, "cases"));
+    writeFileSync(path.join(f.dir, "cases/index.ts"), 'export default ["broken", "healthy"];');
+    writeFileSync(path.join(f.dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@/*": ["*" ] } } }));
+    f.git("add", "cases/index.ts", "tsconfig.json"); f.git("commit", "-m", "add aliased row fixture");
+  }
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(path.join(f.dir, "example.test.ts"), sourceFor(["healthy", "broken"]));
+  if (alias) writeFileSync(path.join(f.dir, "cases/index.ts"), 'export default ["healthy", "broken"];');
+  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
+  expect(cli.status, cli.stdout + cli.stderr).toBe(1);
+  expect(cli.stdout).toContain("NEW example.test.ts: outer > endpoint ready");
+  expect(cli.stdout).not.toContain("PRE-EXISTING example.test.ts: outer > endpoint ready");
+});
+test("an unchanged nested row registration still matches after a harmless edit", () => {
+  const f = fixture(`import { test, expect, describe } from "bun:test";
+describe("outer", () => {
+  const rows = ["broken", "healthy"];
+  test.each(rows)("endpoint ready", row => { if (row === "broken") throw new Error("offline"); expect(row).toBe("healthy"); });
+});`);
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect, describe } from "bun:test";
+import { harmless } from "./unrelated";
+describe("outer", () => {
+  const rows = ["broken", "healthy"];
+  test.each(rows)("endpoint ready", row => { if (row === "broken") throw new Error("offline"); expect(row).toBe("healthy"); });
+  test("unrelated", () => expect(harmless).toBe(true));
+});`);
+  writeFileSync(path.join(f.dir, "unrelated.ts"), "export const harmless = true;");
+  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
+  expect(cli.status, cli.stdout + cli.stderr).toBe(0);
+  expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: outer > endpoint ready");
+  expect(cli.stdout).not.toContain("NEW example.test.ts: outer > endpoint ready");
+});
+test("a new unrelated relative import does not alter duplicate registration matching", () => {
+  const f = fixture(`import { test, expect } from "bun:test";
+test("shared", () => expect(false).toBe(true));
+test("shared", () => expect(true).toBe(true));`);
+  const base = f.git("rev-parse", "HEAD");
+  writeFileSync(path.join(f.dir, "extra.ts"), "export const value = true;");
+  writeFileSync(path.join(f.dir, "example.test.ts"), `import { test, expect } from "bun:test";
+import { value } from "./extra";
+test("shared", () => expect(false).toBe(true));
+test("shared", () => expect(true).toBe(true));
+test("new passing case", () => expect(value).toBe(true));`);
+  const cli = spawnSync(process.execPath, [path.join(root, "scripts/local-gate-tests.ts"), "--base", base, "./example.test.ts"], { cwd: f.dir, env: f.env, encoding: "utf8" });
+  expect(cli.status, cli.stdout + cli.stderr).toBe(0);
+  expect(cli.stdout).toContain("PRE-EXISTING example.test.ts: shared");
+  expect(cli.stdout).not.toContain("NEW example.test.ts: shared");
+});
 test("duplicate registrations keep their match across comments and an unrelated passing test", () => {
   const f = fixture(`import { test, expect } from "bun:test";
 import cases from "./cases";
