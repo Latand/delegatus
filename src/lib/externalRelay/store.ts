@@ -202,6 +202,19 @@ export function writeRelayFile(file: string, data: unknown): void {
     fs.rmSync(temp, { force: true });
   }
 }
+/** Atomic cache snapshots may take the asynchronous path without holding the
+ * relay settings lock. Their directory owner serializes replacements. */
+export async function writeRelaySnapshot(file: string, data: unknown): Promise<void> {
+  const text = JSON.stringify(data) + "\n";
+  await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await fs.promises.writeFile(temp, text, { flag: "wx", mode: 0o600 });
+    await fs.promises.rename(temp, file);
+  } finally {
+    await fs.promises.rm(temp, { force: true });
+  }
+}
 // A pending pairing past its expiry can no longer be confirmed, so it and its
 // poll secret leave the store on the next read or write, whether or not a
 // check ever reached the service after it ran out.
@@ -225,6 +238,18 @@ export function readRelayStore(): RelayStore {
     if (error instanceof RelayStoreBusy) return current;
     throw error;
   }
+}
+/** Async authority snapshot for long-lived loops; never prunes or writes relay settings. */
+export async function readRelayStoreAsync(): Promise<RelayStore> {
+  const file = externalRelayFile("relays");
+  let store: RelayStore;
+  try { store = JSON.parse(await fs.promises.readFile(file, "utf8")) as RelayStore; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { v: 1, installId: randomUUID(), label: "Delegatus", relays: [], pending: [] };
+    throw error;
+  }
+  if (store.v !== 1 || !Array.isArray(store.relays) || !Array.isArray(store.pending)) throw new Error("invalid relay store");
+  return store;
 }
 /** Authority reads never create settings or prune pending pairings. */
 export function pairedTelegramOwner(userId: string): boolean {

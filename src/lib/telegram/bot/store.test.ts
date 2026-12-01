@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Database } from "bun:sqlite";
 
 import { TelegramBotStore, type TgMessage, type TgUpdate } from "./store";
 
@@ -38,6 +39,54 @@ function update(fields: Omit<TgUpdate, "update_id">): TgUpdate {
 
 test("the store file is owner-only before SQLite writes to it", () => {
   expect(fs.statSync(filename).mode & 0o777).toBe(0o600);
+});
+
+test("poll-loop send claim retries a held SQLite writer asynchronously without blocking its heartbeat", async () => {
+  const writer = new Database(filename, { strict: true });
+  writer.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+  let beats = 0;
+  const heartbeat = setInterval(() => { beats++; }, 2);
+  const claim = store.claimSendAsync("team-sign-in", "heartbeat-claim", String(PRIVATE.id), NOW);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 35));
+    expect(beats).toBeGreaterThan(2);
+    writer.exec("COMMIT");
+    expect(await claim).toBe(true);
+  } finally {
+    clearInterval(heartbeat);
+    if (writer.inTransaction) writer.exec("ROLLBACK");
+    writer.close();
+  }
+});
+
+test("poll-loop refusal settlement retries a held SQLite writer without blocking its heartbeat", async () => {
+  expect(store.claimSend("team-sign-in", "heartbeat-failure", String(PRIVATE.id), NOW)).toMatchObject({ claimed: true });
+  const writer = new Database(filename, { strict: true });
+  writer.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+  let beats = 0;
+  const heartbeat = setInterval(() => { beats++; }, 2);
+  const failed = store.failSendAsync("team-sign-in", "heartbeat-failure", "rate_limited", []);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 35));
+    expect(beats).toBeGreaterThan(2);
+    writer.exec("COMMIT");
+    await failed;
+    expect(store.sendRow("team-sign-in", "heartbeat-failure")).toMatchObject({ state: "failed", errorCode: "rate_limited" });
+  } finally {
+    clearInterval(heartbeat);
+    if (writer.inTransaction) writer.exec("ROLLBACK");
+    writer.close();
+  }
+});
+
+test("confirmed partial send commits its messages and resumable failed state atomically", () => {
+  store.claimSend("review", "partial", String(TEAM.id), NOW, "fixed-plan");
+  store.completePartialSend({ callerKey: "review", clientRequestId: "partial", chatId: String(TEAM.id), conversationId: null,
+    now: NOW, errorCode: "rate_limited", sent: [{ messageId: 88, date: T0, text: "prefix", replyToMessageId: null, topicId: null }] });
+  expect(store.sendRow("review", "partial")).toMatchObject({ state: "failed", errorCode: "rate_limited", messageIds: [88], parts: 1 });
+  expect(store.sentMessages(String(TEAM.id), [88])).toHaveLength(1);
+  expect(store.claimSend("review", "partial", String(TEAM.id), NOW, "fixed-plan")).toMatchObject({ claimed: true, resume: { messageIds: [88] } });
+  expect(store.claimSend("review", "partial", String(OLD_GROUP.id), NOW, "fixed-plan")).toMatchObject({ claimed: false });
 });
 
 test("message intake: chats appear from what the bot sees, texts, captions and media kinds are kept", () => {

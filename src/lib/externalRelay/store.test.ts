@@ -16,6 +16,7 @@ import {
   withFileLockAsync,
   readRunLedger,
   readRelayStore,
+  readRelayStoreAsync,
   updateRelayStore,
 } from "./store";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-store-test-"));
@@ -69,6 +70,12 @@ test("store mints one install ID and writes a private file", () => {
   expect(fs.statSync(path.join(root, "external-relay")).mode & 0o777).toBe(
     0o700,
   );
+});
+test("the async authority snapshot reads relay settings without rewriting them", async () => {
+  const file = path.join(root, "external-relay", "relays.json");
+  const before = fs.readFileSync(file, "utf8");
+  expect(await readRelayStoreAsync()).toEqual(JSON.parse(before));
+  expect(fs.readFileSync(file, "utf8")).toBe(before);
 });
 test("two Viewer processes cannot reserve the same target slot", async () => {
   const childFile = path.join(root, "reserve-child.ts");

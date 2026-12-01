@@ -43,6 +43,8 @@ export type BotCallResult<T = unknown> =
     migrateToChatId: string | null;
     /** A trusted transport's fixed classification; never read from the wire. */
     classified?: { code: import("./contracts").TelegramBotErrorCode; fallback: boolean };
+    /** Items acknowledged before a later part made the overall request uncertain. */
+    confirmedMessages?: unknown[];
   };
 
 export interface BotTransport {
