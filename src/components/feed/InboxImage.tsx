@@ -2,10 +2,12 @@
 
 import { useEffect, useState } from "react";
 
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale } from "@/lib/i18n";
 
 import { GlyphIcon, Trash2 } from "../icons";
 import { Lightbox } from "./Lightbox";
+import { ownPictureMeasure } from "./measure";
 
 type View = "chip" | "thumb" | "full";
 type Gone = "deleted" | "missing";
@@ -21,6 +23,8 @@ export const inboxImageSrc = (name: string) => `/api/inbox?name=${encodeURICompo
  */
 export function InboxImageCard({ name, path }: { name: string; path: string }) {
   const { t } = useLocale();
+  /* The operator's own picture, at the size their own message may take. */
+  const measure = ownPictureMeasure(useIsMobile());
   const [view, setView] = useState<View>("thumb");
   const [gone, setGone] = useState<Gone | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -89,8 +93,8 @@ export function InboxImageCard({ name, path }: { name: string; path: string }) {
   }
 
   return (
-    <div className="my-2 flex justify-end">
-      <div className="max-w-[75%]">
+    <div className="my-2 flex justify-end" data-own-picture="">
+      <div className={`min-w-0 ${measure.box}`}>
         {/* The file lives outside the app; next/image cannot serve it. */}
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
@@ -98,7 +102,7 @@ export function InboxImageCard({ name, path }: { name: string; path: string }) {
           alt={t("inbox.attachedAlt", { name })}
           onClick={() => setView("full")}
           onError={() => setGone("missing")}
-          className="ml-auto block max-h-[240px] cursor-zoom-in rounded-[14px] border border-border"
+          className={`ml-auto block ${measure.image} max-w-full cursor-zoom-in rounded-[14px] border border-border object-contain`}
         />
         <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5 text-[11px]">
           <span className="min-w-0 truncate font-mono text-muted" title={path}>

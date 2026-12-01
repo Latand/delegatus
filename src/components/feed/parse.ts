@@ -308,7 +308,9 @@ export type Item = (
   | Tmsg
   | { kind: "tnote"; text: string }
   | { kind: "think"; text: string; sourceId?: string; availability?: "available" | "unavailable"; members?: ReasoningMember[] }
-  | ({ kind: "image" } & ImageSource)
+  /* `own`: a picture in the operator's own message rather than one an agent
+     produced or looked at, drawn on the operator's side of the conversation. */
+  | ({ kind: "image"; own?: true } & ImageSource)
   | { kind: "inbox-image"; name: string; path: string }
   | { kind: "blob"; bytes: number; text: string; sourceId?: string }
   /* `deliveredMessage` (#1117): set on a Claude user row that is a REAL message
@@ -2143,7 +2145,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     push(item);
     return true;
   };
-  const pushImage = (block: Record<string, unknown>, fileWrap: Record<string, unknown>) => {
+  const pushImage = (block: Record<string, unknown>, fileWrap: Record<string, unknown>, own = false) => {
     const source = rec(block.source);
     const data = textPart(source.data) || textPart(fileWrap.base64);
     if (!data) return;
@@ -2157,6 +2159,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       w: num(dims.originalWidth),
       h: num(dims.originalHeight),
       bytes: num(fileWrap.originalSize),
+      ...(own ? { own: true as const } : {}),
     });
   };
   /* Recognises a Codex review verdict/findings block and any <oai-mem-citation>
@@ -3245,7 +3248,11 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     else if (cleaned && content.origin?.kind === "agent") emit(internalRelayItem(ts, cleaned, content.origin));
     else if (cleaned) emit({ kind: "user", ts, text: cleaned, ...(content.selectedContext ? { selectedContext: content.selectedContext } : {}) });
     for (const image of images) emit({ kind: "inbox-image", name: image.name, path: image.path });
-    for (const attachment of content.attachments) emit(attachment);
+    /* A picture in the operator's own message is theirs; one an agent relayed
+       stays with the relay. */
+    for (const attachment of content.attachments) {
+      emit(attachment.kind === "image" && content.origin?.kind !== "agent" ? { ...attachment, own: true } : attachment);
+    }
     return { src: curSrc, ts, text: content.text, entrySeqs, structured: content.structured,
       ...(content.deliveryDedup ? { dedup: content.deliveryDedup } : {}) };
   };
@@ -3679,6 +3686,10 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       /* Every row the message itself pushes names the record's engine id, so
          a delivery journaled twice (a mid-turn `queued_command` and a user
          record) collapses to one whatever kind its rows render as. */
+      /* A picture in this record is the operator's: typed, or delivered
+         through the SDK with no other session named as its origin. */
+      const ownPictures = !isHarness || (textPart(obj.promptSource) === "sdk" && !("origin" in obj)
+        && obj.isMeta !== true && !("interruptedMessageId" in obj));
       const asDelivery = (render: () => void) => {
         recordDeliveryId = textPart(obj.uuid) || undefined;
         try {
@@ -3691,7 +3702,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       else {
         for (const part of arr(content)) {
           if (part.type === "text") asDelivery(() => addUserText(ts, textPart(part.text), isHarness, deliveredMessage));
-          else if (part.type === "image") asDelivery(() => pushImage(part, fileWrap));
+          else if (part.type === "image") asDelivery(() => pushImage(part, fileWrap, ownPictures));
           else if (part.type === "tool_result") {
             if (typeof part.content === "string") {
               addOutput(textPart(part.tool_use_id), part.content, part.is_error === true, undefined, ts);

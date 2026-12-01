@@ -3080,8 +3080,14 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* The undelivered list is a surface of the region only while it is open:
      at rest it is the chip in the composer's own row. */
   const receiptsInRegion = displayedRuntimeReceipts.length > 0 && receiptsDrawn;
+  /* Staged attachments are a surface of the same box: the phone draws their
+     strip in the region above the field and the desktop draws its tray under
+     the controls. Uncounted, a several-line draft took the strip's room and
+     the phone showed a 1 px sliver of three staged screenshots (2026-12-01). */
+  const attachmentsStaged = attachments.attachments.length > 0;
   const renderedAccessorySurfaces = (callPanelDocked ? 1 : 0) + (queuePanelRendered ? 1 : 0)
-    + (sent.length || echoedReceipts.length ? 1 : 0) + (hasPayloadRecovery || receiptsInRegion ? 1 : 0);
+    + (sent.length || echoedReceipts.length ? 1 : 0) + (hasPayloadRecovery || receiptsInRegion ? 1 : 0)
+    + (attachmentsStaged ? 1 : 0);
   useEffect(() => {
     setAccessorySurfaces(renderedAccessorySurfaces);
   }, [renderedAccessorySurfaces]);

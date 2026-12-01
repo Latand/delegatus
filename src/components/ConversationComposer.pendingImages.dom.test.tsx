@@ -48,6 +48,8 @@ function publishReceipts(next: RuntimeReceipt[]): void {
 }
 import { appendComposerDraft, ConversationComposer } from "./ConversationComposer";
 import { readOutbox, retryOutbox, resetOutboxForTests } from "./conversation/outbox";
+import { accessoryReserve, mobileComposerCeiling, mobileComposerUnitMax } from "@/lib/composerScroll";
+import { translate } from "@/lib/i18n";
 
 /* Attachment submissions are kept in IndexedDB before they reach the wire. */
 const composerStorage = installComposerStorageForTests();
@@ -209,5 +211,61 @@ test("queue-first: a lost image send keeps its own immutable snapshot while retr
     publishReceipts([]);
     sessionStorage.clear();
     resetOutboxForTests();
+  }
+});
+
+test("staged pictures take their room off the phone field's grow ceiling, and give it back when removed", async () => {
+  /* The operator's phone, 2026-12-01: three screenshots staged under a
+     several-line draft, and the composer showed the draft, the chip, the
+     paperclip, the mic and Send — the strip of thumbnails had been squeezed to a
+     sliver, because the field's ceiling reserved no room for it. happy-dom
+     measures nothing, so the field is given a content height taller than any
+     ceiling and the ceiling is read off the height the hook writes. */
+  const proto = Object.getPrototypeOf(document.createElement("textarea")) as object;
+  const original = Object.getOwnPropertyDescriptor(proto, "scrollHeight");
+  Object.defineProperty(proto, "scrollHeight", { configurable: true, get: () => 4000 });
+  const file = {
+    path: "/codex-staged-ceiling.jsonl", root: "codex-sessions", name: "codex-staged-ceiling.jsonl", project: "viewer",
+    title: "Codex staged ceiling", engine: "codex", kind: "session", fmt: "codex", parent: null, mtime: 1, size: 1,
+    activity: "idle", proc: "running", pid: null, conversationId: "conv-staged-ceiling", pendingQuestion: null, waitingInput: null,
+  } as FileEntry;
+  sessionStorage.setItem("llvDraft:conv-staged-ceiling", "line one\nline two\nline three\nline four\nline five");
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    flushSync(() => root.render(<ConversationComposer file={file} />));
+    const textarea = host.querySelector("textarea") as HTMLTextAreaElement;
+    const height = () => Number.parseInt(textarea.style.height, 10);
+    const tiles = () => host.querySelectorAll('[data-testid="attachment-tile"][data-status="ready"]').length;
+    const until = async (done: () => boolean) => {
+      for (let attempt = 0; attempt < 100 && !done(); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+    };
+    const alone = mobileComposerCeiling(dom.innerHeight, dom.innerHeight);
+    expect(height()).toBe(alone);
+
+    const propsKey = Object.keys(textarea).find((key) => key.startsWith("__reactProps$"))!;
+    const textareaProps = (textarea as unknown as Record<string, { onPaste(event: unknown): void }>)[propsKey]!;
+    const picture = (tag: string) => ({ kind: "file", type: "image/png", getAsFile: () => new dom.File([new TextEncoder().encode(tag)], `${tag}.png`, { type: "image/png" }) });
+    flushSync(() => textareaProps.onPaste({ clipboardData: { items: [picture("one"), picture("two"), picture("three")] }, preventDefault() {} }));
+    await until(() => tiles() === 3 && height() < alone);
+    expect(tiles()).toBe(3);
+    /* One surface, however many pictures: the strip scrolls sideways. */
+    expect(height()).toBe(alone - accessoryReserve(1, mobileComposerUnitMax(dom.innerHeight)));
+    expect(host.querySelector('[data-testid="composer-accessories"] > [data-testid="attachment-tray"]')).not.toBeNull();
+
+    /* Removing the last picture hands the room straight back to the draft. */
+    for (let n = 3; n >= 1; n -= 1) {
+      const remove = host.querySelector<HTMLButtonElement>(`button[aria-label="${translate("en", "img.removeAria", { n })}"]`)!;
+      flushSync(() => remove.click());
+    }
+    await until(() => tiles() === 0 && height() === alone);
+    expect(tiles()).toBe(0);
+    expect(height()).toBe(alone);
+  } finally {
+    flushSync(() => root.unmount());
+    sessionStorage.clear();
+    if (original) Object.defineProperty(proto, "scrollHeight", original);
+    else Reflect.deleteProperty(proto, "scrollHeight");
   }
 });

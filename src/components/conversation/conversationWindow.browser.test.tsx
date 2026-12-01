@@ -8245,3 +8245,258 @@ describe("dictation recovery status", () => {
     } finally { await browser?.close(); sockets.close(); served.stop(); }
   });
 });
+
+/*
+ * Pictures attached on the phone (operator report, 2026-12-01: three
+ * screenshots attached, and the composer showed only the draft, the model
+ * chip, the paperclip, the mic and Send). The production window in a
+ * viewport-tall column (`frame=bounded`), so the composer's box is measured and
+ * capped as it is on a phone: a several-line draft with one and then three
+ * staged pictures, and the message those three go out with. Frames and readings
+ * go to `$LLV_EVIDENCE_DIR/composer-attachments/<LLV_EVIDENCE_PHASE>`.
+ */
+describe("attached pictures on the phone", () => {
+  const VIEWPORTS = [
+    { name: "phone-320x568", width: 320, height: 568, touch: true },
+    { name: "phone-390x844", width: 390, height: 844, touch: true },
+    /* The strip a phone keyboard leaves above itself. */
+    { name: "phone-390x500", width: 390, height: 500, touch: true },
+    { name: "between-600x900", width: 600, height: 900, touch: true },
+    { name: "desktop-1280x900", width: 1280, height: 900, touch: false },
+  ] as const;
+  const DRAFT = {
+    uk: "Подивись на ці три скріншоти з телефона.\nНа першому — композер без мініатюр.\nНа другому — надіслане повідомлення.\nНа третьому — як воно виглядає на комп'ютері.\nЩо з цим можна зробити?",
+    en: "Look at these three screenshots from the phone.\nThe first is the composer without thumbnails.\nThe second is the sent message.\nThe third is how it looks on the computer.\nWhat can be done about it?",
+  } as const;
+
+  /** A phone-screenshot-shaped PNG (portrait, 9:19.5): a bar, rows of text-like strokes, one accent block. */
+  function screenshotPng(hue: number): Buffer {
+    const chunk = (type: string, data: Buffer) => {
+      const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(data.length);
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(Bun.hash.crc32(body) >>> 0);
+      return Buffer.concat([length, body, crc]);
+    };
+    const width = 360, height = 780;
+    const header = Buffer.alloc(13);
+    header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 2;
+    const accent = [[214, 72, 64], [44, 132, 92], [52, 98, 196]][hue % 3]!;
+    const rows = Buffer.alloc((width * 3 + 1) * height);
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      const offset = y * (width * 3 + 1) + 1 + x * 3;
+      const line = Math.floor((y - 90) / 26);
+      const stroke = y >= 90 && y < 560 && (y - 90) % 26 < 12 && x >= 24 && x < 24 + 300 - ((line * 67) % 140);
+      const block = y >= 600 && y < 720 && x >= 24 && x < 336;
+      const [r, g, b] = y < 64 ? accent : block ? accent.map((c) => Math.round(c * 0.35 + 255 * 0.65)) : stroke ? [70, 74, 82] : [246, 247, 249];
+      rows[offset] = r!; rows[offset + 1] = g!; rows[offset + 2] = b!;
+    }
+    return Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", header), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0)),
+    ]);
+  }
+  const SHOTS = [0, 1, 2].map(screenshotPng);
+
+  interface ComposerReading {
+    tiles: { width: number; height: number; visibleHeight: number; visibleWidth: number; removeHit: boolean }[];
+    tray: { clientWidth: number; scrollWidth: number; overflowX: string } | null;
+    fieldVisibleHeight: number;
+    sendHit: boolean;
+    trayAboveField: boolean;
+    overflowX: number;
+    touch: boolean;
+    /** The desktop's remove shows on hover: whether the first one can then be clicked. */
+    hoverRemoveHit?: boolean;
+  }
+  interface SentReading {
+    images: { width: number; height: number; right: number }[];
+    /** The bound the operator's picture is drawn to: half the phone's screen up to 420 px, 360 px on the desktop. */
+    bound: number;
+    /** The right edge of the operator's bubble, which their pictures line up with. */
+    bubbleRight: number | null;
+    lightbox: boolean;
+    overflowX: number;
+  }
+
+  const readComposer = (page: import("playwright-core").Page, mobile: boolean, touch: boolean) => page.evaluate(([phone, coarse]): ComposerReading => {
+    /* What of an element is on screen: its box, cut by every ancestor that clips and by the window. */
+    const visible = (element: Element) => {
+      const own = element.getBoundingClientRect();
+      let box = { left: own.left, top: own.top, right: own.right, bottom: own.bottom };
+      for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+        const style = getComputedStyle(parent);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        const clip = parent.getBoundingClientRect();
+        box = { left: Math.max(box.left, clip.left), top: Math.max(box.top, clip.top), right: Math.min(box.right, clip.right), bottom: Math.min(box.bottom, clip.bottom) };
+      }
+      box = { left: Math.max(box.left, 0), top: Math.max(box.top, 0), right: Math.min(box.right, innerWidth), bottom: Math.min(box.bottom, innerHeight) };
+      return { width: Math.max(0, box.right - box.left), height: Math.max(0, box.bottom - box.top), box };
+    };
+    const hit = (element: Element | null) => {
+      if (!element) return false;
+      const { box, width, height } = visible(element);
+      if (width < 1 || height < 1) return false;
+      const target = document.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2);
+      return Boolean(target && (target === element || element.contains(target)));
+    };
+    const tray = document.querySelector<HTMLElement>('[data-testid="attachment-tray"]');
+    const field = document.querySelector("textarea")!;
+    const send = phone ? document.querySelector("[data-mobile2-send]") : document.querySelector('button[type="submit"]');
+    const tiles = [...document.querySelectorAll('[data-testid="attachment-tile"]')].map((tile) => {
+      const rect = tile.getBoundingClientRect();
+      const seen = visible(tile);
+      return { width: rect.width, height: rect.height, visibleHeight: seen.height, visibleWidth: seen.width, removeHit: hit(tile.querySelector("button")) };
+    });
+    return {
+      tiles,
+      tray: tray ? { clientWidth: tray.clientWidth, scrollWidth: tray.scrollWidth, overflowX: getComputedStyle(tray).overflowX } : null,
+      fieldVisibleHeight: visible(field).height,
+      sendHit: hit(send),
+      trayAboveField: tray ? tray.getBoundingClientRect().bottom <= field.getBoundingClientRect().top + 0.5 : false,
+      overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+      touch: coarse,
+    };
+  }, [mobile, touch] as const);
+  const hoverRemove = async (page: import("playwright-core").Page) => {
+    await page.hover('[data-testid="attachment-tile"]');
+    return page.evaluate(() => {
+      const button = document.querySelector('[data-testid="attachment-tile"] button')!;
+      const box = button.getBoundingClientRect();
+      const target = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      return box.width > 0 && Boolean(target && (target === button || button.contains(target)));
+    });
+  };
+
+  browserTest("staged pictures stay visible and removable; sent ones are readable and open full size", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "composer-attachments", process.env.LLV_EVIDENCE_PHASE ?? "current");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE);
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const readings: Record<string, ComposerReading | SentReading> = {};
+    try {
+      for (const engine of ["codex", "claude"] as const) for (const viewport of VIEWPORTS) for (const theme of ["light", "dark"] as const) for (const lang of ["uk", "en"] as const) {
+        const mobile = viewport.width < 640 || viewport.height < 600;
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=lifecycle&frame=bounded&lang=${lang}`,
+          { width: viewport.width, height: viewport.height }, theme, lang, "no-preference", viewport.touch);
+        /* The conversation's own copy of each picture, served as the inbox route would. */
+        await context.route("**/api/inbox*", (route) => {
+          const name = new URL(route.request().url()).searchParams.get("name") ?? "";
+          const index = /-(\d)\.png$/.exec(name)?.[1];
+          return route.fulfill({ status: 200, contentType: "image/png", body: SHOTS[index ? Number(index) - 1 : 0] });
+        });
+        const tag = `${engine}-${viewport.name}-${theme}-${lang}`;
+        try {
+          await page.waitForSelector("textarea");
+          await page.evaluate(([scenario, image]) => {
+            const host = (window as unknown as { llvHost: { reset(): void; scenario(id: string): void; inlineImage(base64: string): void } }).llvHost;
+            host.reset();
+            host.scenario(scenario);
+            host.inlineImage(image);
+          }, [engine === "claude" ? "claude-canonical" : "success", SHOTS[1]!.toString("base64")] as const);
+          await page.fill("textarea", DRAFT[lang]);
+          const stage = async (files: number[]) => {
+            await page.setInputFiles('input[type="file"]', files.map((index) => ({
+              name: `screenshot-${index + 1}.png`, mimeType: "image/png", buffer: SHOTS[index]!,
+            })));
+          };
+          await stage([0]);
+          await page.waitForFunction(() => document.querySelectorAll('[data-testid="attachment-tile"][data-status="ready"]').length === 1);
+          await page.waitForTimeout(150);
+          readings[`${tag}-composer-1`] = await readComposer(page, mobile, viewport.touch);
+          await page.screenshot({ path: path.join(out, `${tag}-composer-1.png`) });
+          await stage([1, 2]);
+          await page.waitForFunction(() => document.querySelectorAll('[data-testid="attachment-tile"][data-status="ready"]').length === 3);
+          await page.waitForTimeout(150);
+          readings[`${tag}-composer-3`] = await readComposer(page, mobile, viewport.touch);
+          await page.screenshot({ path: path.join(out, `${tag}-composer-3.png`) });
+          if (!viewport.touch) {
+            (readings[`${tag}-composer-3`] as ComposerReading).hoverRemoveHit = await hoverRemove(page);
+            await page.mouse.move(0, 0);
+          }
+
+          await page.click('button[type="submit"]');
+          await page.evaluate(() => (window as unknown as { llvHost: { settle(status: string): void } }).llvHost.settle("delivered"));
+          await page.evaluate(() => (window as unknown as { llvHost: { echo(): void } }).llvHost.echo());
+          const pictures = '[data-log-feed-scroller] img[src^="/api/inbox"], [data-log-feed-scroller] img[src^="data:image"]';
+          await page.waitForFunction((selector) => [...document.querySelectorAll<HTMLImageElement>(selector)].filter((img) => img.complete && img.naturalWidth > 0).length === 3, pictures, { timeout: 10_000 });
+          await page.evaluate(() => { const feed = document.querySelector("[data-log-feed-scroller]"); if (feed) feed.scrollTop = feed.scrollHeight; });
+          await page.waitForTimeout(200);
+          const sent = await page.evaluate(([selector, phone]) => {
+            const bubbles = [...document.querySelectorAll("[data-user-bubble]")];
+            return {
+              images: [...document.querySelectorAll(selector)].map((img) => {
+                const rect = img.getBoundingClientRect();
+                return { width: rect.width, height: rect.height, right: rect.right };
+              }),
+              bound: phone ? Math.min(innerHeight * 0.5, 420) : 360,
+              bubbleRight: bubbles.length ? bubbles.at(-1)!.getBoundingClientRect().right : null,
+              overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+            };
+          }, [pictures, mobile] as const);
+          await page.screenshot({ path: path.join(out, `${tag}-sent-3-end.png`) });
+          /* The message from its first line: the bubble at the top of the feed, its pictures under it. */
+          /* Wheeled there, as a person would: the feed follows its newest row until it is scrolled away from it. */
+          const feedBox = (await page.locator("[data-log-feed-scroller]").boundingBox())!;
+          await page.mouse.move(feedBox.x + feedBox.width / 2, feedBox.y + feedBox.height / 2);
+          for (let step = 0; step < 20; step += 1) {
+            const offset = await page.evaluate(() => {
+              const feed = document.querySelector("[data-log-feed-scroller]")!;
+              const bubbles = document.querySelectorAll("[data-user-bubble]");
+              const bubble = bubbles[bubbles.length - 1];
+              return bubble ? bubble.getBoundingClientRect().top - feed.getBoundingClientRect().top - 8 : 0;
+            });
+            if (Math.abs(offset) < 2) break;
+            await page.mouse.wheel(0, Math.max(-400, Math.min(400, offset)));
+            await page.waitForTimeout(120);
+          }
+          await page.waitForTimeout(200);
+          await page.screenshot({ path: path.join(out, `${tag}-sent-3.png`) });
+          await page.locator(pictures).first().click();
+          const lightbox = await page.locator('[role="dialog"][aria-modal="true"] img').first()
+            .waitFor({ state: "visible", timeout: 3_000 }).then(() => true, () => false);
+          if (lightbox) await page.screenshot({ path: path.join(out, `${tag}-sent-open.png`) });
+          readings[`${tag}-sent-3`] = { ...sent, lightbox };
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); served.stop(); sockets.close(); }
+    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
+
+    /* Judged after every frame is written, so a failing revision still leaves its frames. */
+    const failures: string[] = [];
+    for (const [key, reading] of Object.entries(readings)) {
+      if ("tiles" in reading) {
+        const staged = key.endsWith("composer-3") ? 3 : 1;
+        if (reading.tiles.length !== staged) failures.push(`${key}: ${reading.tiles.length} tiles`);
+        /* A touch tile is a 48 px thumbnail with a remove that is always
+           there; the desktop's 40 px tile shows its remove under the pointer. */
+        const floor = reading.touch ? 44 : 40;
+        reading.tiles.forEach((tile, index) => {
+          /* A thumbnail keeps its size and is whole top to bottom; sideways the strip scrolls. */
+          if (tile.width < floor || tile.height < floor) failures.push(`${key}: tile ${index + 1} squeezed to ${tile.width}x${tile.height}`);
+          if (tile.visibleHeight < tile.height - 0.5) failures.push(`${key}: tile ${index + 1} shows ${tile.visibleHeight}px of ${tile.height}px`);
+          if (reading.touch && tile.visibleWidth >= tile.width - 0.5 && !tile.removeHit) failures.push(`${key}: tile ${index + 1} remove is covered`);
+        });
+        if (reading.hoverRemoveHit === false) failures.push(`${key}: remove under the pointer is covered`);
+        if (reading.tray && reading.tray.scrollWidth > reading.tray.clientWidth + 0.5 && !/auto|scroll/.test(reading.tray.overflowX)) failures.push(`${key}: strip squeezes instead of scrolling`);
+        if (reading.fieldVisibleHeight < 30) failures.push(`${key}: field ${reading.fieldVisibleHeight}px`);
+        if (!reading.sendHit) failures.push(`${key}: Send not reachable`);
+        if (reading.overflowX > 0) failures.push(`${key}: page overflows by ${reading.overflowX}px`);
+      } else {
+        if (reading.images.length !== 3) failures.push(`${key}: ${reading.images.length} sent pictures`);
+        for (const [index, image] of reading.images.entries()) {
+          /* Each screenshot is taller than the bound, so a readable picture reaches it. */
+          if (image.height < reading.bound - 1) failures.push(`${key}: picture ${index + 1} drawn ${Math.round(image.width)}x${Math.round(image.height)} under its ${Math.round(reading.bound)} px bound`);
+          /* On the operator's side: its right edge is their bubble's. */
+          if (reading.bubbleRight !== null && Math.abs(image.right - reading.bubbleRight) > 1) failures.push(`${key}: picture ${index + 1} ends at ${Math.round(image.right)}, the bubble at ${Math.round(reading.bubbleRight)}`);
+        }
+        if (!reading.lightbox) failures.push(`${key}: tapping a picture opens nothing`);
+        if (reading.overflowX > 0) failures.push(`${key}: page overflows by ${reading.overflowX}px`);
+      }
+    }
+    expect(failures).toEqual([]);
+  }, 900_000);
+});

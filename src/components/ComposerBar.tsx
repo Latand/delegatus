@@ -850,14 +850,16 @@ export function ComposerBar({
           ref={accessoriesRef}
           data-testid="composer-accessories"
           hidden={!regionShown}
-          className={`grid min-h-0 auto-rows-[minmax(auto,max-content)] gap-1.5 overflow-y-auto overscroll-contain [&>*]:min-h-0 ${
-            /* While the list holds its first card's room, the other surfaces
-               yield to a floor of their own and no further: the queue panel to
-               its header line, the staged strip to its row of tiles. What
-               then exceeds the region scrolls in the region, and nothing is
-               painted over a neighbour. */
+          className={`grid min-h-0 auto-rows-[minmax(auto,max-content)] gap-1.5 overflow-y-auto overscroll-contain [&>*]:min-h-0 [&>[data-testid=attachment-tray]]:min-h-14 ${
+            /* The staged strip never yields below its row of tiles: a tile
+               squeezed to a sliver is an attachment the operator cannot see or
+               remove, so what the region cannot hold beside it is scrolled to.
+               While the list holds its first card's room, the queue panel also
+               yields to a floor of its own, its header line, and no further.
+               What then exceeds the region scrolls in the region, and nothing
+               is painted over a neighbour. */
             yieldingFloors
-              ? "[&>[data-testid=native-queue-panel]]:min-h-[1.625rem] [&>[data-testid=attachment-tray]]:min-h-14"
+              ? "[&>[data-testid=native-queue-panel]]:min-h-[1.625rem]"
               : controlsFloorWanted ? queueControlsWhole ? "[&>[data-testid=native-queue-panel]]:min-h-14" : "[&>[data-testid=native-queue-panel]]:h-[1.625rem] [&>[data-testid=native-queue-panel]]:max-h-[1.625rem] [&>[data-testid=native-queue-panel]]:min-h-[1.625rem]" : ""
           }`}
         >
