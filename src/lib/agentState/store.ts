@@ -10,6 +10,7 @@ import {
   type AntigravityAgentStatesView,
 } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
+import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { AGENT_STATE_POLICY, agentTurnNativeCursor, memoryEvidenceCursor, emptyAgentStateMetrics, evaluateAgentState, fact, observationAllowsSettlement, validAgentFacts, validAgentEvidence, validHandoffObservation, type AgentFacts, type AgentProjection, type AgentStateJournal, type AgentStateMetrics, type AgentStateMetricsRow } from "./model";
 
 export function copyAgentStateRow<T>(row: T): T {
@@ -253,7 +254,9 @@ export function commitAgentObservation(registry: AgentRegistry, observation: Sta
     const next = copyAgentStateRow(observation.projection);
     if (old) retainHandoffEvidence(file, old, next);
     const released = current.structuredHost?.releasedWriter;
-    if (current.claimOwner === null && released?.settlement && !observationAllowsSettlement(next)) {
+    const process = next.facts.process;
+    if (current.claimOwner === null && released?.settlement && (!observationAllowsSettlement(next)
+      || !process.determined || !sameRecordedProcessIdentity(process.value.identity, released.process))) {
       released.settlement = null;
       next.facts.revision = entryRevision(current);
     }

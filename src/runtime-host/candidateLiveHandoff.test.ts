@@ -550,3 +550,92 @@ test.each(["off", "sqlite"] as const)("the %s gate binds a quiet writer's attest
     expect(f.report().completed).toBe(1);
   } finally { f.close(); }
 });
+
+test.each(["off", "sqlite"] as const)("the %s release remembers journal admission between its final read and commit", async mode => {
+  const f = handoffFixture(mode);
+  const operationId = "release-reconfigure";
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    const attest = prepareReleaseAttestation(f.registry, f.key, () => liveState(f.key.sessionId, 100),
+      path.join(f.directory, "runtime-events.sqlite"));
+    expect(f.registry.releaseStructuredHostClaim(f.key, incumbent, 3, (file, entry) => {
+      const digest = attest(file, entry);
+      f.journal.executeOperation({ kind: "reconfigure", conversationId: f.conversationId, sessionKey: f.key,
+        operationId, idempotencyKey: operationId, model: "fixture-model", effort: "high", fast: false });
+      return digest;
+    })).toBe(true);
+    expect(f.registry.hostEntry(f.key)!.structuredHost!.releasedWriter!.settlement).toMatch(/^[a-f0-9]{64}$/);
+    expect(f.journal.snapshot().sessions[0]?.pendingReconfigure?.operationId).toBe(operationId);
+    expect(f.journal.transitionOperation(operationId, "failed", { reason: "before dispatch" }).receipt.status).toBe("failed");
+    expect(f.journal.snapshot().sessions[0]?.pendingReconfigure).toBeNull();
+    f.journal.compact(0, 0);
+    expect(f.journal.operationResult(operationId)).toBeNull();
+    expect(f.report()).toEqual({ completed: 0, total: 1 });
+    f.adopt();
+    expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
+for (const outcome of ["delivered", "failed"] as const) {
+  test.each(["off", "sqlite"] as const)(`the %s gate remembers a reservation already ${outcome} at its first poll`, async mode => {
+    const f = handoffFixture(mode);
+    try {
+      await initializeRecipientInterruptionIndex(f.cutDirectory);
+      publishSession(f.journal, f.conversationId, f.key.sessionId);
+      expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+      const delivery = f.registry.holdDelivery(f.conversationId, "queued", null, "text", [], null, { operationId: "release-delivery" });
+      f.registry.recordDeliveryOutcome(delivery.id, outcome, null, outcome === "failed" ? "unverified" : "delivered");
+      expect(f.report()).toEqual({ completed: 0, total: 1 });
+      f.adopt();
+      expect(f.report().completed).toBe(1);
+    } finally { f.close(); }
+  });
+}
+
+test.each(["off", "sqlite"] as const)("the %s release distinguishes a recipient's retry from another recipient's work", async mode => {
+  const f = handoffFixture(mode);
+  const operationId = "retry-at-release";
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    f.journal.executeOperation({ kind: "send", conversationId: f.conversationId, operationId,
+      idempotencyKey: operationId, text: "fixture message", policy: "context-or-queue" });
+    expect(f.journal.transitionOperation(operationId, "failed", { reason: "before dispatch" }).receipt.status).toBe("failed");
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    f.journal.executeOperation({ kind: "reconfigure", conversationId: "other-recipient", operationId: "other-operation",
+      idempotencyKey: "other-operation", model: "fixture-model", effort: "high", fast: false });
+    expect(f.report().completed).toBe(1);
+    expect(f.journal.retryOperation(operationId).receipt.status).toBe("queued");
+    expect(f.journal.transitionOperation(operationId, "failed", { reason: "before dispatch" }).receipt.status).toBe("failed");
+    expect(f.report()).toEqual({ completed: 0, total: 1 });
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s gate retains a committed loss of process identity through a quiet refresh", async mode => {
+  const f = handoffFixture(mode, {}, observedOwner);
+  const service = idleObserver(f, 0);
+  const observe = () => service.reconcile(f.registry.hostEntry(f.key)!);
+  const stored = () => f.registry.agentStateRead(file => file.agentStates[subjectId(file.entries[f.hostKey]!)]);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${observedOwner}:3` });
+    writeTranscript(f.artifactPath, [codexBoundary("task_started", "closed-turn", fenceStartedAt),
+      codexBoundary("task_complete", "closed-turn", fenceStartedAt)]);
+    await observe();
+    expect(f.release()).toMatch(/^[a-f0-9]{64}$/);
+    publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: null, host: "unhosted" });
+    service.ports.memory = () => null;
+    service.ports.process = () => "unverified";
+    await observe();
+    expect(stored()).toMatchObject({ nativeTurnQuiet: true, facts: { process: { determined: false } } });
+    expect(f.registry.hostEntry(f.key)!.structuredHost!.releasedWriter!.settlement).toBeNull();
+    service.ports.process = () => "alive";
+    await observe();
+    expect(stored()).toMatchObject({ pendingPublication: false, nativeTurnQuiet: true,
+      facts: { process: { determined: true, value: { identity: identity(100) } } } });
+    expect(f.report()).toEqual({ completed: 0, total: 1 });
+    f.adopt();
+    expect(f.report().completed).toBe(1);
+  } finally { service.stop(); f.close(); }
+});

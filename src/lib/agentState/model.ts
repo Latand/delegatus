@@ -164,8 +164,9 @@ export interface AgentProjection {
 }
 /** A refreshed observation can invalidate a release even before the next gate poll. */
 export function observationAllowsSettlement(row: AgentProjection): boolean {
-  const { turn, attention, activity, obligations, transcript } = row.facts;
-  return row.nativeTurnQuiet === true && turn.determined && turn.value.state !== "open"
+  const { process, owner, turn, attention, activity, obligations, transcript } = row.facts;
+  return process.determined && owner.determined && owner.value !== "other"
+    && row.nativeTurnQuiet === true && turn.determined && turn.value.state !== "open"
     && transcript.determined && attention.determined && attention.value.length === 0
     && obligations.determined && obligations.value.length === 0 && activity.determined
     && activity.value.flags.length === 0 && !activity.value.tools && !activity.value.providerRetry;

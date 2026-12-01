@@ -46,6 +46,7 @@ type NativeSession = RuntimeWriterStatus["sessionKey"];
 
 interface CandidateGenerations {
   ids: string[];
+  deliveryAdmissionSeq: number;
   generations: (NativeSession & { path: string })[];
 }
 
@@ -79,12 +80,12 @@ function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, Candida
       ], 1).length || registryKeysMatchingBounded(file, "deliveryOperationOwners", [
         { field, value: ids }, { field: "custodyState", value: "pending" },
       ], 1).length);
-    if (pendingDelivery) continue;
+    if (pendingDelivery || conversation.incomingDeliveryHealth?.uncertain) continue;
     const generations = ids.flatMap(id => {
       const row = file.conversations[id];
       return row?.generations.map(generation => ({ engine: row.engine, sessionId: generation.id, path: generation.path })) ?? [];
     });
-    clear.set(key, { ids, generations });
+    clear.set(key, { ids, generations, deliveryAdmissionSeq: conversation.deliveryAdmissionSeq ?? 0 });
   }
   return clear;
 }
@@ -125,11 +126,16 @@ function nativeReceiptOwners(db: Database, ids: string[]) {
 /** A released writer may have stopped before its last turn or delivery reached
  * the registry. Read the host's journal directly while it awaits this probe. */
 function journalClearedKeys(filename: string, candidates: ReturnType<typeof clearRegistryWork>) {
-  const clear = new Map<string, Map<string, JournalSessionWork>>();
+  const clear = new Map<string, { sessions: Map<string, JournalSessionWork>; admissionSeq: number }>();
   if (!fs.statSync(filename, { throwIfNoEntry: false })) return clear;
   const db = openHandoffDatabase(filename);
   try {
     db.transaction(() => {
+      // An incumbent journal may predate recipient admission tracking.
+      if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='handoff_operation_admissions'").get()) return;
+      const admission = db.query<{ event_seq: number }, [string]>(
+        "SELECT event_seq FROM handoff_operation_admissions WHERE conversation_id=?",
+      );
       const session = db.query<{ sessionId: string | null; engine: RuntimeEngine | null; current: number | null; retired: number | null; writerWork: string | null; quiet: number | null }, [string, string]>(`
         SELECT json_extract(state_json, '$.sessionKey.sessionId') AS sessionId,
           json_extract(state_json, '$.sessionKey.engine') AS engine,
@@ -196,8 +202,10 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           else if (session.artifactPath !== generation.path) session.artifactPath = null;
         }
         let matched = false;
+        let admissionSeq = 0;
         const quiet = candidate.ids.every(id => {
           if (openAttention.has(id) || journalHasPendingWork(db, id)) return false;
+          admissionSeq = Math.max(admissionSeq, admission.get(id)?.event_seq ?? 0);
           for (const owner of receiptSessions.get(id)?.values() ?? []) addSession(owner.engine, owner.sessionId);
           const row = session.get(key, id);
           if (!row) return true; // An alias need never have published a session.
@@ -219,7 +227,7 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           }
           return row.quiet === 1;
         });
-        if (quiet && matched) clear.set(key, sessions);
+        if (quiet && matched) clear.set(key, { sessions, admissionSeq });
       }
     })();
     return clear;
@@ -446,10 +454,10 @@ function checkedWork(directory: string, file: RegistryFile, rows: ReadonlyMap<st
   const events = path.join(directory, "structured-host-events");
   const clear = new Map<string, string>();
   for (const [key, candidate] of candidates) {
-    const sessions = journalClear.get(key);
-    if (!sessions || candidate.ids.some(id => owedIds.has(id))) continue;
+    const journal = journalClear.get(key);
+    if (!journal || candidate.ids.some(id => owedIds.has(id))) continue;
     const versions: string[] = [];
-    const settled = [...sessions].every(([hostKey, session]) => {
+    const settled = [...journal.sessions].every(([hostKey, session]) => {
       const entry = file.entries[hostKey];
       if (!entry || owedKeys.has(hostKey)) return false;
       let work: FencedWork | undefined;
@@ -467,7 +475,9 @@ function checkedWork(directory: string, file: RegistryFile, rows: ReadonlyMap<st
       return true;
     });
     if (!settled) continue;
-    const signature = createHash("sha256").update(JSON.stringify([candidate.ids.slice().sort(), versions.sort()])).digest("hex");
+    const signature = createHash("sha256").update(JSON.stringify([
+      candidate.ids.slice().sort(), candidate.deliveryAdmissionSeq, journal.admissionSeq, versions.sort(),
+    ])).digest("hex");
     clear.set(key, signature);
   }
   return clear;
