@@ -3445,7 +3445,9 @@ export class RuntimeJournal {
       /* The status mark: what a named writer published. Any other write,
          including a payload that carries a mark of its own, keeps the record. */
       const mark = typeof payload.writerClaim === "string" && "host" in payload && "turn" in payload && "activeTurnId" in payload
-        ? { sessionKey: merged.sessionKey, writerClaim: payload.writerClaim, host: merged.host, turn: merged.turn, activeTurnId: merged.activeTurnId }
+        ? { sessionKey: merged.sessionKey, writerClaim: payload.writerClaim, host: merged.host, turn: merged.turn, activeTurnId: merged.activeTurnId,
+          ...(typeof payload.writerEventCursor === "number" && Number.isSafeInteger(payload.writerEventCursor) && payload.writerEventCursor >= 0
+            ? { eventCursor: payload.writerEventCursor } : {}) }
         : previous?.writerStatus;
       if (mark) merged.writerStatus = mark;
       if (mark?.activeTurnId && merged.nativeTurnClaims) {
@@ -3466,7 +3468,12 @@ export class RuntimeJournal {
         || producerKey.slice(0, producerKey.lastIndexOf(":")) === `engine-host:${publishedKey.engine}:${publishedKey.sessionId}`;
       const open = previous.turn === "running" || previous.turn === "interrupt_requested";
       const matchesTurn = previous.activeTurnId === null ? !native || !open : previous.activeTurnId === turnId;
-      const projectsTurn = sameGeneration && (event.kind === "turn-started" || matchesTurn);
+      const mark = previous.writerStatus;
+      const prefix = mark && `engine-host:${mark.sessionKey.engine}:${mark.sessionKey.sessionId}:`;
+      const sequence = native && prefix && producerKey.startsWith(prefix) ? Number(producerKey.slice(prefix.length)) : NaN;
+      const alreadyPublished = mark?.eventCursor !== undefined && mark.writerClaim === previous.writerClaim
+        && Number.isSafeInteger(sequence) && sequence <= mark.eventCursor;
+      const projectsTurn = sameGeneration && !alreadyPublished && (event.kind === "turn-started" || matchesTurn);
       const next: RuntimeSession = {
         ...previous,
         ...(projectsTurn ? { nativeTurnSeen: true as const } : {}),

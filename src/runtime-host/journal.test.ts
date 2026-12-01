@@ -106,6 +106,31 @@ test("native custody survives receipt and event retention, reopen, and older or 
   } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("late terminal from replay and its earlier start preserve a newer writer publication", () => {
+  const dir = sandbox("replayed-start");
+  const journal = new RuntimeJournal(path.join(dir, "events.sqlite"), { structuredHosts: true });
+  const id = "replayed-start", key = { engine: "codex" as const, sessionId: "current" };
+  try {
+    journal.append({ scope: { type: "session", id }, kind: "session-status", payload: {
+      sessionKey: key, writerClaim: "writer:2", writerEventCursor: 3, host: "hosted", hostKind: "codex-app-server",
+      turn: "running", activeTurnId: "B" } });
+    for (const event of [
+      { kind: "turn-started", turnId: "A", seq: 1 },
+      { kind: "turn-ended", turnId: "A", seq: 2, status: "completed" },
+      { kind: "turn-started", turnId: "B", seq: 3 },
+    ] as const) {
+      journal.append(projectEngineHostEvent(id, "codex:current", event)!);
+      const session = journal.readSession({ conversationId: id })!;
+      expect(session).toMatchObject({ turn: "running", activeTurnId: "B" });
+      expect(journal.executeOperation({ kind: "kill", conversationId: id, sessionKey: key, operationId: `stop-${event.seq}`,
+        idempotencyKey: `stop-${event.seq}`, onlyIfIdle: { revision: session.revision, writerClaim: "writer:2" } }).receipt.status).toBe("rejected");
+    }
+    expect(journal.replay(0).events.filter(e => e.kind === "turn-started" || e.kind === "turn-ended").map(e => e.payload.turnId)).toEqual(["A", "A", "B"]);
+    journal.append(projectEngineHostEvent(id, "codex:current", { kind: "turn-ended", turnId: "B", seq: 4, status: "completed" })!);
+    expect(journal.readSession({ conversationId: id })?.turn).toBe("idle");
+  } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test.each(["old-generation", "old-turn", "unidentified-turn"])("late terminal from %s leaves the current turn running", source => {
   const dir = sandbox("late-terminal");
   const journal = new RuntimeJournal(path.join(dir, "events.sqlite"), { structuredHosts: true });

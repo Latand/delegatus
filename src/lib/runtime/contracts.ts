@@ -702,6 +702,8 @@ export interface RuntimeInjectionBinding {
 }
 
 export interface RuntimeWriterStatus {
+  /** Native events through this sequence are reflected in the published status. */
+  eventCursor?: number;
   sessionKey: { engine: RuntimeEngine; sessionId: string };
   writerClaim: string;
   host: RuntimeHostAxis;

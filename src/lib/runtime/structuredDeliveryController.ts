@@ -793,6 +793,7 @@ async function publishHostState(
       sessionKey: adopted.key,
       idleSubject: subjectId(entry), idleBoundary: turnBinding(entry),
       hostKind: producerKind,
+      writerEventCursor: state.eventCursor,
       host,
       turn,
       provenance: "structured",
