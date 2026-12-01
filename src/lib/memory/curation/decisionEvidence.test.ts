@@ -247,6 +247,16 @@ test("the form project can amend inherited Legatus guidance while its source rem
   const merged = "Check the form answer before choosing a review surface.";
   applyCuration(pass, { scopes: [{ scope: LEGATUS_SCOPE, revision: order(LEGATUS_SCOPE)[0]!.revision, order: [ordinary.id] }],
     merge: [{ into: ordinary.id, from: [ref.id], rule: merged, note: why }] }, at(4));
+  const source = activeRule(ref.id);
+  if (source.source.origin !== "decision") throw Error("expected a form decision");
+  const foreignSource = { ...source.source, project: "other-form-project" };
+  const foreign = Array.from({ length: 4096 }, (_, index) => ({
+    ...source, id: `r_${index.toString(16).padStart(16, "0")}`, source: foreignSource,
+  }));
+  const survivor = activeRule(ordinary.id);
+  const ids = [...foreign.map(item => item.id), ref.id];
+  roleMemoryCollection()!.patchSync(() => ({ records: [...foreign,
+    { ...survivor, acceptedDecisionIds: ids, mergedFrom: ids, decisionAncestrySize: ids.length }] }));
   const amendment = { rewrite: { id: ordinary.id, rule: "Confirm the saved preference before choosing a review surface.", why } };
   const operator = { project: formProject, conversationId: "fixture-operator" };
   const stage = { project: formProject, roleId: "builder", fixRound: false, pipelineId: "sample", stageId: "build", attempt: 1, conversationId: "fixture-stage" };
@@ -257,7 +267,7 @@ test("the form project can amend inherited Legatus guidance while its source rem
   expect(() => leaveLessons({ source: stage, request: stage, ...amendment, lessons: [], none: null, now: at(5) })).toThrow("active readable rule");
   expect(roleMemoryCollection()!.revision()).toBe(revision);
   const amended = leaveLessonForOperator(operator, amendment, at(6)).left[0]!;
-  expect(activeRule(ordinary.id)).toMatchObject({ rule: amendment.rewrite.rule, acceptedDecisionIds: [ref.id], source: { origin: "seat" } });
+  expect(activeRule(ordinary.id)).toMatchObject({ rule: amendment.rewrite.rule, acceptedDecisionIds: ids, source: { origin: "seat" } });
   expect(activeRule(amended.version!)).toMatchObject({ versionOf: ordinary.id, rule: merged });
   expect(activeRule(ref.id)).toMatchObject({ rule, state: "merged", mergedInto: ordinary.id });
   restoreRule(ref.id, at(7));

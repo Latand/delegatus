@@ -19,7 +19,7 @@ import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from 
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
 import { curationRevision, curationView, machinePassAuthority, passIsLive } from "./curation/store";
-import { persistedMergeEndpoint, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite } from "./roleViewSource";
+import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite } from "./roleViewSource";
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeRole } from "./roleScopes";
 import type { ProfileRulesView } from "./profile";
 import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
@@ -378,14 +378,6 @@ function formFromProject(rule: RoleMemoryRule, project: string): boolean {
     && canonicalProject(rule.source.project) === project;
 }
 
-function holdsProjectForm(tx: RuleTransaction, target: RoleMemoryRule, project: string): boolean {
-  return formFromProject(target, project) || !!target.acceptedDecisionIds?.some(id => {
-    const source = tx.get(`r:${id}`);
-    return source?.kind === "rule" && !source.versionOf && source.state === "merged"
-      && formFromProject(source, project) && persistedMergeEndpoint(id) === target.id;
-  });
-}
-
 /** Both writers share versions, duplicate merging, bounds and privacy hints. */
 function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequestRow, "pipelineId" | "stageId" | "attempt"> }): { left: LeftLesson[]; none: string | null; problem?: ProblemInput } {
   const now = input.now ?? new Date().toISOString();
@@ -428,7 +420,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       const scope = target?.kind === "rule" ? canonicalScope(target.scope) : "";
       const held = tx.get(`s:${scope}`);
       const operatorForm = input.source.origin === "operator" && scope === legatusScope
-        && target?.state === "active" && holdsProjectForm(tx, target, project);
+        && target?.state === "active" && (formFromProject(target, project) || holdsMergedProjectForm(target, projectAliasKeys(project)));
       if (target?.kind !== "rule" || target.versionOf || target.state !== "active" || held?.kind !== "scope"
         || !held.active.includes(target.id) || (!rewriteScopes.includes(scope) && !operatorForm)) {
         // Suggestions use the very same active-scope authority as the write.

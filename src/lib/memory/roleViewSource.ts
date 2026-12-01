@@ -411,6 +411,22 @@ export function persistedMergeEndpoint(id: string): string | undefined {
   `).get(`r:${id}`)?.id;
 }
 
+/** The operator writer already holds the lease. Read the committed source
+ * identities in one keyed projection and verify their current forward paths. */
+export function holdsMergedProjectForm(target: RoleMemoryRule, projects: string[]): boolean {
+  if (!target.acceptedDecisionIds?.length) return false;
+  const forms = reader("__llvCurationVersionReader").query<{ id: string }, [string, string]>(`
+    SELECT ids.value AS id FROM json_each(?) ids CROSS JOIN state_rows src
+    ON src.collection='role_memory' AND src.row_key='r:' || ids.value
+    WHERE json_extract(src.value_json,'$.kind')='rule' AND json_extract(src.value_json,'$.state')='merged'
+      AND json_extract(src.value_json,'$.versionOf') IS NULL
+      AND json_extract(src.value_json,'$.source.origin')='decision'
+      AND json_extract(src.value_json,'$.source.reviewId') IS NOT NULL
+      AND json_extract(src.value_json,'$.source.project') IN (SELECT value FROM json_each(?))
+  `).all(JSON.stringify(target.acceptedDecisionIds), JSON.stringify(projects));
+  return forms.some(({ id }) => persistedMergeEndpoint(id) === target.id);
+}
+
 /** Cold, one-time recovery inventory. Read only archive identities, never texts
  * or request histories. Versions and explicit operator removals stay excluded. */
 export function budgetArchiveCandidates(limit?: number, decisionsOnly = false, scopes?: string[]): { id: string; scope: string }[] {
