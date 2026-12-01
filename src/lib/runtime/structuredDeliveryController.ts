@@ -1099,12 +1099,15 @@ export async function bindStructuredDeliveryQueue(
     return work.state === "read" && work.names.length === 0;
   };
   const idleWorkCurrent = (entry: AgentRegistryEntry, conversationId: string, ownSend?: string, ownCapture = false) => {
+    if (entry.key.engine === "claude" && !backgroundWorkStillIdle(entry.artifactPath, Date.now())) {
+      if (ownSend) throw new StructuredDispatchDeferredError("background work still owns the recipient");
+      return false;
+    }
     const work = registry.agentStateRead(file => registryHostWork(file, entry, undefined, Date.now(), ownSend));
     if (!work.conversationCurrent || work.conversationId !== conversationId || !work.artifactBound || !work.obligationsComplete
       || work.obligations.some(reason => !(ownCapture && reason === "retained-descendants"))) return false;
     const projection = readControlProjection(registry, entry, conversationId);
-    if (projection?.facts.turn.determined && projection.facts.turn.value.state === "open") return false;
-    return entry.key.engine !== "claude" || backgroundWorkStillIdle(entry.artifactPath, Date.now());
+    return !(projection?.facts.turn.determined && projection.facts.turn.value.state === "open");
   };
   /* An engine echo that arrives after its send already ended unverified
      settles that send from the evidence it left (2026-11-09). One settlement
@@ -1254,7 +1257,7 @@ export async function bindStructuredDeliveryQueue(
         // This operation itself blocks retirement. Admission and the claim
         // checked other work; the shared actuation section now excludes sends.
         if (!session || !runtimeIdleKillMatches({ ...session, retirementBlocked: false }, session.sessionKey, fence)) return false;
-        if (!await prepareIdleWork(session.sessionKey)) return false;
+        if (!await prepareIdleWork(session.sessionKey)) throw new StructuredDispatchDeferredError("background work still owns the recipient");
         if (fence.subject && session.idleContinuationCurrent !== true) return false;
         const entry = registry.hostEntry(session.sessionKey);
         const live = hosts.get(sessionKeyId(session.sessionKey))?.agentControlState?.();
@@ -1550,7 +1553,8 @@ export async function bindStructuredDeliveryQueue(
         agentPath: registry.readOnlySnapshot().entries[sessionKeyId(expectedKey)]?.artifactPath ?? null });
       const durableAuthority = async (): Promise<boolean> => {
         if (!onlyIfIdle) return true;
-        if (!authority || stopped || state.activeQueue !== queue || !await prepareIdleWork(expectedKey)) return false;
+        if (!authority || stopped || state.activeQueue !== queue) return false;
+        await prepareIdleWork(expectedKey); // idleAuthority checks this native version after the final await.
         recoveryStartedAt = null;
         recoveryTurnCurrent = null;
         try { pipelineReader = await pipelineRetirementReader(); }

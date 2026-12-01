@@ -246,11 +246,9 @@ test.each(["same-status", "late-delta", "intervening-turn", "operator-stop", "ba
         expect(attempts).toBe(0);
         expect(host.ledger.writes).toEqual([]);
         complete();
-        const current = journal.readSession({ conversationId })!;
-        journal.executeOperation({ kind: "send", conversationId, operationId: "after-background", idempotencyKey: "after-background",
-          text: "continue", policy: "queue", onlyIfIdle: runtimeIdleFence(current, current.writerClaim!) });
+        expect(journal.operationResult(id)?.receipt.status).toBe("queued");
         await kickStructuredDeliveryQueue(true, conversationId);
-        expect(host.ledger.writes.map(row => row.id)).toEqual(["after-background"]);
+        expect(host.ledger.writes.map(row => row.id)).toEqual([id]);
         return;
       }
       expect(attempts).toBe(1);
@@ -1119,7 +1117,7 @@ test.each(["lost-read", "competing-capture", "assigned-recipient", "reserved-rec
     await new Promise<void>(resolve => server.once("listening", resolve));
     const engine = scenario === "background-work" ? "claude" : "codex";
     const kind = engine === "claude" ? "claude-broker" : "codex-app-server";
-    const key: SessionKey = { engine, sessionId: "10000000-0000-4000-8000-000000000001" };
+    const key: SessionKey = { engine, sessionId: ["10000000", "0000", "4000", "8000", "000000000001"].join("-") };
     const transcript = path.join(root, key.sessionId + ".jsonl");
     fs.writeFileSync(transcript, "");
     const begun = beginLegacySpawnFixture(registry, { engine, cwd: root, transport: "structured", accountId: "account-a" });

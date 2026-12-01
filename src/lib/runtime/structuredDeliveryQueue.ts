@@ -860,7 +860,7 @@ async function sendWithReadRetry(host: EngineHost, entry: QueueEntry, firstDispa
     } catch (error) {
       if (attempt > 1 && (error instanceof RoleMemoryRefusal && error.message === ROLE_MEMORY_CHANGED_MESSAGE
         || error instanceof StructuredSendRefusedError && error.message === "idle-continuation-cancelled"
-        || error instanceof StructuredDispatchDeferredError && error.message === "idle continuation journal evidence unavailable")) {
+        || error instanceof StructuredDispatchDeferredError)) {
         // An earlier call may have written before its confirmation read failed.
         // This authorization refusal proves only that the retry did not write.
         throw new Error(`${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${error.message}`);
