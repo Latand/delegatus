@@ -82,6 +82,7 @@ beforeEach(async () => {
     return answer();
   });
   relay = clonePairing(server.origin); relay.features = ["clone_send_methods"];
+  relay.targets[0]!.answered_by = "install";
   directory = new CloneDirectory({ file: path.join(state, "clones.json"), relays: () => [relay], now: () => now, origin: server.origin });
   port = { route: (chat, options) => directory.route(chat, options), peek: chat => directory.peek(chat), valid: (r, chat) => directory.valid(r, chat),
     refreshAuthority: () => directory.refreshAuthoritySnapshot(),
