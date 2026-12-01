@@ -941,16 +941,17 @@ last update, «Оновити», «Зупинити публікацію»).
 Export: «Зберегти профіль у файл» with the note that the file holds reasons
 and every level and is for the owner's own machines, and a link to «Очистити
 для поширення». Import: from a file or a remote URL, then a dry-run summary
-per level (new, same, duplicates merged, conflicts, waiting for a folder,
-held back) and «Далі: перегляд».
+(new, same, duplicates merged, conflicts, waiting for a folder, held back;
+zeros left out), whose «За рівнями» page shows one row per level with that
+level's counts, and «Далі: перегляд».
 
 | State | Defining visible text |
 | --- | --- |
-| Choose source | «Файл» / «Адреса репозиторію» |
+| Choose source | «Файл» / «Git-репозиторій» with its «Адреса репозиторію» field |
 | Reading | «Читаю профіль…» |
 | Invalid | «Це не профіль Delegatus» or the invalid file path |
 | Newer format | «Потрібна новіша версія Delegatus» |
-| Dry run | The per-level counts table |
+| Dry run | The six totals; «За рівнями» opens one row per level with its counts |
 | Folder mapping | «Чекають на папку: {n}» with a folder picker per project, named by its display name; the folder key is not shown |
 | Exported | «Файл збережено» with its size |
 
@@ -975,7 +976,7 @@ The §5.8 mark reads «Не синхронізується» on the rule.
 | Computing | «Порівнюю правила…» |
 | Nothing to merge | «Правила вже однакові» |
 | Review | Section headings with counts |
-| Applying | «Застосовую…» |
+| Applying | «Застосовую злиття…», «Замінюю правила цієї машини…» (§5.7) or «Застосовую скасування…» (incoming Undo) |
 | Applied | «Злито: +{a}, змінено {c}, вибуло {r}» with «Скасувати синхронізацію», or «Скасувати приєднання» after a join |
 | Undo done | «Злиття скасовано» |
 | Join undone | «Приєднання скасовано: правила цієї машини відновлено» |
@@ -1005,7 +1006,7 @@ and the whole address stands beside the button.
 | Stale | «Профіль змінився після очищення» with «Очистити знову» |
 | Published | «Опубліковано {time}» with the link |
 | Push failed | «Не вдалося опублікувати» with the git error class |
-| Update | The diff against the last published copy |
+| Update | The diff against the last published copy, with «Опублікувати {n} змін у {target}» |
 
 ## 11. Relation to other work
 

@@ -128,11 +128,12 @@ window.STRINGS = {
   "retry.note": ["Rules on this machine did not change.", "Правила на цій машині не змінилися."],
   "settings": ["Open Settings", "Відкрити Налаштування"],
   "settings.enginesNote": ["Choose Delegatus memory in Settings. The profile keeps syncing.", "Виберіть пам’ять Delegatus у Налаштуваннях. Профіль синхронізується далі."],
-  "settings.killedNote": ["It is stopped by LLV_ROLE_MEMORY=off. The profile keeps syncing.", "Її зупинено налаштуванням LLV_ROLE_MEMORY=off. Профіль синхронізується далі."],
+  "settings.killedNote": ["Turn role memory back on in Settings. The profile keeps syncing.", "Увімкніть пам’ять ролей у Налаштуваннях. Профіль синхронізується далі."],
 
   "p.storage": ["Storage", "Де зберігається"],
   "p.storageRemote": ["Private repository", "Приватний репозиторій"],
   "p.storageLocal": ["This machine", "Ця машина"],
+  "p.storagePublic": ["Public repository", "Публічний репозиторій"],
   "p.machines": ["Machines", "Машини"],
   "p.history": ["History", "Історія"],
   "p.notSynced": ["Not synced", "Не синхронізуються"],
@@ -160,6 +161,7 @@ window.STRINGS = {
   "d.reason": ["Reason", "Причина"],
   "d.engines": ["Memory source", "Джерело пам’яті"],
   "d.enginesValue": ["Engines’ own memory", "Власна пам’ять рушіїв"],
+  "d.setting": ["Stopped by", "Зупинено налаштуванням"],
 
   /* Secondary pages of the panel. */
   "storage.title": ["Storage", "Де зберігається"],
@@ -206,6 +208,8 @@ window.STRINGS = {
   "commit.removed": ["Removed", "Вибуло"],
   "commit.auto": ["Resolved automatically", "Вирішено автоматично"],
   "commit.restore": ["Restore the profile to this commit", "Відновити профіль до цього коміту"],
+  "commit.undoNote": ["Undo takes back this sync only; later changes stay.", "Скасування прибирає лише цю синхронізацію; пізніші зміни лишаються."],
+  "commit.unjoinNote": ["Undo the join takes {machine} out of the profile.", "Скасування приєднання виводить {machine} з профілю."],
 
   "notSynced.title": ["Not synced", "Не синхронізуються"],
   "notSynced.text": ["These rules stay on studio. Other machines do not get them.", "Ці правила лишаються на studio. Інші машини їх не отримують."],
@@ -255,6 +259,7 @@ window.STRINGS = {
   "tr.importText": ["Nothing is written until you review it.", "Нічого не записується, доки ви не переглянете."],
   "tr.file": ["File", "Файл"],
   "tr.url": ["Repository address", "Адреса репозиторію"],
+  "tr.repo": ["Git repository", "Git-репозиторій"],
   "tr.choose": ["Choose a file", "Вибрати файл"],
   "tr.size": ["186 KB", "186 КБ"],
   "tr.read": ["Read profile", "Прочитати профіль"],
@@ -279,6 +284,8 @@ window.STRINGS = {
   "dry.folder": ["Waiting for a folder", "Чекають на папку"],
   "dry.held": ["Held back", "Притримані"],
   "dry.byLevel": ["By level", "За рівнями"],
+  "dry.levelsText": ["What the import brings to each level. Nothing is written yet.", "Що імпорт приносить на кожен рівень. Ще нічого не записано."],
+  "dry.count": ["{label}: {n}", "{label}: {n}"],
   "dry.next": ["Next: review", "Далі: перегляд"],
 
   "folder.title": ["Waiting for a folder: 4", "Чекають на папку: 4"],
@@ -332,7 +339,9 @@ window.STRINGS = {
   "rp.apply": ["Replace the rules", "Замінити правила"],
   "rp.note": ["You can undo it the same way as a merge.", "Заміну можна скасувати так само, як злиття."],
 
-  "mg.applying": ["Applying…", "Застосовую…"],
+  "mg.applying": ["Applying the merge…", "Застосовую злиття…"],
+  "mg.applyingReplace": ["Replacing this machine’s rules…", "Замінюю правила цієї машини…"],
+  "mg.applyingIncoming": ["Applying the undo…", "Застосовую скасування…"],
   "mg.applyingText": ["Rules, history and the sync record are written in one step.", "Правила, історія та запис синхронізації зберігаються одним кроком."],
   "mg.applied": ["Merged: +5, changed 2, removed 4", "Злито: +5, змінено 2, вибуло 4"],
   "mg.appliedLater": ["Merged: +2, changed 2, removed 1", "Злито: +2, змінено 2, вибуло 1"],
@@ -380,13 +389,13 @@ window.STRINGS = {
   /* ── Cleaner and publication (§10.4) ───────────────────────────────── */
   "pb.step": ["Step {n} of 3", "Крок {n} з 3"],
   "pb.title": ["Clean for sharing", "Очистити для поширення"],
-  "pb.text": ["Your private repository stays private. A cleaned copy goes to a separate one.", "Приватний репозиторій лишається приватним. Очищена копія йде в окремий."],
+  "pb.text": ["Your private repository stays private. A cleaned copy goes to a separate one.", "Приватний репозиторій лишається приватним. Очищена копія йде в окремий публічний репозиторій."],
   "pb.levels": ["Levels", "Рівні"],
   "pb.aboutProject": ["About this project", "Про цей проєкт"],
   "pb.where": ["Where", "Куди"],
   "pb.targetRepo": ["Public repository", "Публічний репозиторій"],
   "pb.targetFile": ["A file for one person", "Файл для однієї людини"],
-  "pb.address": ["Public repository address", "Адреса публічного репозиторію"],
+  "pb.address": ["Address", "Адреса"],
   "pb.license": ["Licence", "Ліцензія"],
   "pb.start": ["Start cleaning", "Почати очищення"],
   "pb.privateTarget": ["This is the private profile’s address", "Це адреса приватного профілю"],
@@ -423,6 +432,7 @@ window.STRINGS = {
   "pb.putBack": ["Put back", "Повернути"],
   "pb.publish": ["Publish {n} {rules} to {target}", "Опублікувати {n} {rules} у {target}"],
   "pb.saveFile": ["Save {n} {rules} to a file", "Зберегти {n} {rules} у файл"],
+  "pb.publishChanges": ["Publish {n} {changes} to {target}", "Опублікувати {n} {changes} у {target}"],
   "pb.fileNote": ["The file goes to your downloads. Hand it to one person.", "Файл потрапить у завантаження. Передайте його одній людині."],
   "pb.nothing": ["No rules are left after cleaning", "Після очищення не лишилося правил"],
   "pb.nothingText": ["Nothing was published.", "Нічого не опубліковано."],
@@ -457,4 +467,5 @@ window.STRINGS = {
 /* Counted words: [English one, other], [Ukrainian one, few, many]. */
 window.WORDS = {
   rules: [["rule", "rules"], ["правило", "правила", "правил"]],
+  changes: [["change", "changes"], ["зміну", "зміни", "змін"]],
 };

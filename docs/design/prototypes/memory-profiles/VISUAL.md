@@ -112,7 +112,7 @@ the row padding (16 phone, 20 desktop). Radio and checkbox bodies indent
 | --- | --- | --- | --- | --- |
 | Page title | `--text-title` | 15/20 | 600 | `--color-primary` |
 | Explanation, status line | `--text-body` | 13/19 | 400 | `--color-secondary` |
-| Section head | `--text-label`, count in `--text-caption` tabular | 11/16 | 600 | secondary; count muted |
+| Section head | `--text-body`, count in `--text-label` tabular | 13/18 | 600 | primary; count muted. A section head is never quieter than the collapsed groups under it |
 | Row label | `--text-body` | 13/18 | 600 | primary |
 | Row value, hint, foot note | `--text-ui` | 12/16 | 400 (value 500) | `--color-muted` |
 | Rule text under review | `--text-body` | 13/19 | 400 | primary |
@@ -139,6 +139,13 @@ between review items, above «Details» and above the foot.
   (secondary, underlined) or a ⋯ menu item.
 - Indigo `--color-accent` marks control state only: the checked radio,
   checkbox and switch, and the focus ring.
+- A control's boundary (the unselected radio ring, the unticked checkbox
+  edge, the off switch track) is drawn in `--color-muted`, which keeps the
+  3:1 non-text floor against the page in both themes; `--border-strong` is a
+  divider tone and falls to about 1.5:1. A switch that cannot move yet keeps
+  that edge at full strength, and the hint under it says why.
+- Dialogs, bottom sheets and menus sit on `--surface-raised`, which stands off
+  the scrim in the dark theme.
 - Status is carried by the 7 px `StatusDot` (`ok` success, `warn` warning,
   `off` hollow), and the words beside it stay in text colours. Red
   `--color-danger` appears only on a refusal line under the control that was
@@ -149,7 +156,15 @@ between review items, above «Details» and above the foot.
 
 - A choice is a radio row or a checkbox row with its text as the label. A
   pair such as Keep and Remove is two radios on one line, each with a 44 px
-  target on the phone.
+  target on the phone. The checkbox is drawn like the radio, so both themes
+  show the same edge.
+- A row with a status dot holds the dot in a 7 px slot before its label, as
+  Settings `LinkRow` does; a status line wraps under its words, never under
+  its dot. A still row with a value keeps the chevron's slot, so values in a
+  list end on one edge.
+- A list of rules that are not review items (inside a group, «Not synced»,
+  «Undone, except…») reads as calm rows: 12 px between rules, 20 px between
+  level groups, no hairlines.
 - A collapsed group is a row with its label, its count and ⌄. It expands in
   place and keeps its count.
 - «Details» is one collapsed row at the end of a page (Settings
@@ -176,7 +191,12 @@ On desktop the profile row sits in the header before ×, as a borderless
 secondary. On the phone it is a full-width 44 px row under the header with a
 hairline below. With attention the visibility word gives way to the
 attention: «Profile: My memory · Conflicts: 2», with a `warn` dot. The dot's
-popover follows Settings §4 (at most 240 px, two short lines).
+popover follows Settings §4 (at most 240 px, two short lines) and its
+placement order in `StatusDot.tsx`: between the label's words and the
+chevron, over the row's muted line, under the row, above it, and only then
+over the row. On the phone it opens beside the label; on a desktop, where the
+header row has no room beside its label, it opens under the row. The dot, the
+label and the chevron stay visible.
 
 **Panel.** The task is to keep this machine's rules in the profile. The
 primary action is «Sync», or «Record changes» for a profile kept on this
@@ -199,8 +219,8 @@ commit.
 │ Storage        Private repository ›  │  │          Machines                      2  ›    │
 │ Machines                        2 ›  │  │          History                       5  ›    │
 │ History                         5 ›  │  │          Not synced                    2  ›    │
-│ Not synced                      2 ›  │  │        ● Held back for you to read     1  ›    │
-│● Held back for you to read      1 ›  │  │          Public copy       Not published  ›    │
+│ Not synced                      2 ›  │  │          ● Held back for you to read   1  ›    │
+│ ● Held back for you to read     1 ›  │  │          Public copy       Not published  ›    │
 │ Public copy         Not published ›  │  │          Export and import                ›    │
 │ Export and import                 ›  │  │          ───────────────────────────────────   │
 │ ──────────────────────────────────── │  │          Apply changes automatically  [●─]     │
@@ -227,14 +247,14 @@ full: «Sends your changes and pulls the others’.» / «Надсилає ва�
 | checking | «Checking that strangers cannot read the repository…» | — | two rows with dots: «Reading without any credentials · refused, as it should be», «What the server says · checking…»; text action «Stop» |
 | other-host | «This server does not say who reads the repository» · one sentence | Only I control access | address and check results in Details |
 | creating | «Writing the first commit…» · «214 rules» | — | |
-| local | My memory · «Stored on this machine» | Record changes | History row shows 3; no Machines row |
+| local | My memory · «Stored on this machine» | Record changes | History row shows 3; no Machines row; the Storage row has no value, since the status line already says where the profile is kept |
 | synced | My memory · «Synced today at 14:20» | Sync | |
 | syncing | My memory · «Syncing…» (`off` dot) | Sync, disabled | |
 | incoming | My memory · «New changes from another machine: 5» (`warn`) | Review | Sync hidden until reviewed |
 | conflicts | My memory · «Conflicts: 2» (`warn`) | Resolve | explanation: other changes are applied |
-| public-stopped | My memory · «The repository is public — sync is stopped» (`warn`) | Check again | «Make it private on the server. Nothing was sent.» |
+| public-stopped | My memory · «The repository is public — sync is stopped» (`warn`) | Check again | «Make it private on the server. Nothing was sent.» The Storage row reads «Public repository», and the automatic apply switch is not shown while sync is stopped |
 | unreachable | My memory · «Could not connect to the repository» (`warn`) | Try again | second line: the git error class; the exit code in Details |
-| not-delivered | My memory · «Rules are not reaching agents: engine memory is on» (or the kill switch) | Open Settings | |
+| not-delivered | My memory · «Rules are not reaching agents: engine memory is on» (or the kill switch) | Open Settings | the kill switch's variable name is in Details |
 | not-owner | My memory · «The installation owner manages the profile» (`off`) | — | rows open read-only pages; no foot |
 
 Secondary pages, each with one task:
@@ -277,7 +297,8 @@ address), then the text action «For another person: Clean for sharing».
 | invalid | «This is not a Delegatus profile» · «Nothing was applied.» | Choose another source | the reason in Details |
 | invalid-file | «This file cannot be read:» and the path (mono) · the reason | Choose another source | |
 | newer-format | «A newer version of Delegatus is needed» · «The profile uses format 3; this version reads format 2.» | Check for updates | |
-| dry-run | «Dry run: nothing is written yet» · «field-laptop-profile.bundle · 186 KB» | Next: review | six rows, label on the left and number on the right: New 6, Same 30, Duplicates merged 4, Conflicts 3, Waiting for a folder 4, Held back 1. Rows with 0 are omitted. «By level ⌄» expands the per-level counts, again without zeros |
+| dry-run | «Dry run: nothing is written yet» · «field-laptop-profile.bundle · 186 KB» | Next: review | six rows, label on the left and number on the right: New 6, Same 30, Duplicates merged 4, Conflicts 3, Waiting for a folder 4, Held back 1. Rows with 0 are omitted. A «By level ›» row opens the dry-run-levels page |
+| dry-run-levels | «By level» · «What the import brings to each level. Nothing is written yet.» | Next: review | one row per level: the level's name as the row label, its counts other than 0 as one muted line («New: 2 · Same: 9 · Duplicates merged: 1 · Conflicts: 1 · Held back: 1»). It fits one phone screen |
 | folder-mapping | «Waiting for a folder: 4» · one sentence | Next: review | one row per project («sketches · 3 rules») with its folder select (Settings `ChoiceRow`); «Skip for now» is the select's first option |
 | exported | «File saved» · «garden-profile.bundle · 212 KB» | Done | |
 
@@ -348,7 +369,7 @@ conflict), «Replace» (the ⋯ menu) and the per-section ids (Details).
 | review | «Merge with field-laptop» · section «Conflicts 3» | Apply merge, disabled | foot note «Left to choose: 3», counting down |
 | review-ready | same | Apply merge | foot note «Every conflict has a choice» |
 | replace (⋯ «Replace this machine's rules instead») | «Replace this machine's rules with the profile» · one sentence | Replace the rules | groups «Taken from the profile 3 ⌄», «Added 6 ⌄», and «Leaving this machine 5», expanded because it is the consequence |
-| applying, applying-replace, applying-incoming | «Applying…» | — | |
+| applying, applying-replace, applying-incoming | «Applying the merge…», «Replacing this machine's rules…», «Applying the undo…» | — | |
 | applied-join, applied | «Merged: +5, changed 2, removed 4» · «Recorded as one sync.» | Done | secondary «Undo the join» or «Undo this sync» |
 | applied-replace | «This machine now holds the profile's rules» | Done | secondary «Undo the join» |
 | unjoin-confirm, undo-confirm | dialog «Undo the join?» / «Undo this sync?» with the §5.6 sentence | Undo the join / Undo this sync | dismiss «Keep the join» / «Keep the sync» |
@@ -437,6 +458,8 @@ the foot.
   Machine»), with the text action «Leave out» at its right. A row you leave
   out turns muted with «Left out by you» and the text action «Put back». The
   primary's count updates.
+- A row a check refused (gate-refused) shows its texts muted, because they
+  will not be published, and its reason in the secondary colour.
 - An unchanged row shows its text once. A removed row shows its private text
   and the reason only.
 - Desktop puts the public and private text side by side under two muted
@@ -453,7 +476,7 @@ the foot.
 | stale | «The profile changed after cleaning» · «Nothing was published. Your approval covers only the copy you saw.» | Clean again | |
 | published | «Published today at 15:02» · «6 rules · CC BY 4.0» | Done | one link row with the address (mono) |
 | push-failed | «Could not publish» · the git error class · «The public repository did not change.» | Try again | |
-| update | «Step 3 of 3» · «Changes since the copy published 30 Nov, 17:40» | Publish 4 rules to … | groups «Added 2», «Changed 1», «Removed 1» in the diff row form |
+| update | «Step 3 of 3» · «Changes since the copy published 30 Nov, 17:40» | Publish 4 changes to … | groups «Added 2», «Changed 1», «Removed 1» in the diff row form |
 
 ## 4. Wording
 
@@ -530,13 +553,17 @@ and uk, light and dark:
 6. The explanation is at most 2 lines at 390 in both languages.
 7. One action label repeated on the first screen: at most 3 times.
 8. A count of 0 outside «Details»: none.
-9. Full length at 390 en (the `-full` frame): panel and dry run within one
-   screen (844 px); merge review and diff within 1700 px with groups
-   collapsed.
+9. Full length at 390 en (the `-full` frame): panel, dry run and its «By
+   level» page within one screen (844 px); merge review and diff within
+   1700 px with groups collapsed.
 10. Desktop: the content column is at most 640 px wide (864 on the merge
     review and diff), and the primary's right edge lies on the column's right
     edge.
 11. Defining words are whole on the first screen, as the driver checks today.
+12. Control boundaries (radio ring, checkbox edge, switch track, through any
+    opacity) reach 3:1 against the surface behind them.
+13. An open status popover crosses no words of another row and none of its
+    own row's dot, label or chevron.
 
 ## 6. Notes for the prototype stage
 

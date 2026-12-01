@@ -247,28 +247,104 @@
 
   /* ── Status popover ────────────────────────────────────────────────── */
 
-  /* The product's rule for a status popover: it covers no words of another row,
-     and of its own row it covers a line whole or not at all. Here it takes its
-     own row from the dot on, at most 240 px wide. */
+  /* The product's rule for a status popover (src/components/settings/StatusDot.tsx): it covers no words of
+     another row, and of its own row it covers a line whole or not at all; the dot and the label stay visible.
+     It opens between the label's words and the row's value or chevron, over the row's muted line, under or
+     above the row, or over the row from the dot on, in that order. Each place is tried by its real size
+     against the words around it; two lines at most. */
+  const POPOVER_WIDTH = 240, EDGE = 8, AFTER_LABEL = 12, MIN_WIDTH = 96;
+
+  function textBoxes(root, keep) {
+    const boxes = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const element = node.parentElement;
+      if (!node.textContent.trim() || !keep(node) || element.closest("option, select, .popover, [inert], [hidden]")) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      /* Only what is on screen: a scroller's hidden lines cannot be covered. */
+      const clip = element.closest("[data-scroller]")?.getBoundingClientRect();
+      for (const box of range.getClientRects()) {
+        if (box.width <= 0 || box.height <= 0 || box.bottom < 0 || box.top > innerHeight) continue;
+        if (clip && (box.bottom <= clip.top || box.top >= clip.bottom)) continue;
+        boxes.push(box);
+      }
+    }
+    return boxes;
+  }
+
+  function wordsEnd(label) {
+    const boxes = textBoxes(label, () => true);
+    const box = label.getBoundingClientRect();
+    return boxes.length ? Math.min(box.right, Math.max(...boxes.map((entry) => entry.right))) : box.left;
+  }
+
   function drawPopover() {
     document.querySelector(".popover")?.remove();
     document.querySelectorAll("[data-pop]").forEach((button) => button.setAttribute("aria-expanded", String(button.dataset.pop === openPopover)));
     if (!openPopover) return;
-    const row = document.querySelector(`[data-pop-row="${openPopover}"]`);
-    const button = row?.querySelector("[data-pop]");
-    if (!row || !button || !row.getClientRects().length) return;
-    const box = row.getBoundingClientRect();
-    const dot = button.querySelector(".dot").getBoundingClientRect();
+    const rowElement = document.querySelector(`[data-pop-row="${openPopover}"]`);
+    const button = rowElement?.querySelector("[data-pop]");
+    if (!rowElement || !button || !rowElement.getClientRects().length) return;
     const popover = document.createElement("div");
     popover.className = "popover";
     popover.setAttribute("role", "tooltip");
     popover.dataset.defining = "";
     popover.textContent = button.dataset.note;
     document.body.appendChild(popover);
-    const left = Math.floor(dot.right) + 4;
-    Object.assign(popover.style, { left: `${left}px`, width: `${Math.max(96, Math.ceil(box.right) - left)}px`, minHeight: `${Math.ceil(box.height)}px` });
-    const height = popover.getBoundingClientRect().height;
-    popover.style.top = `${Math.round(box.top + box.height / 2 - height / 2)}px`;
+    const row = rowElement.getBoundingClientRect();
+    const glyph = button.querySelector(".dot").getBoundingClientRect();
+    const place = (left, top, width, cover) => {
+      Object.assign(popover.style, { left: `${left}px`, top: `${top}px`, maxWidth: `${width}px`, minWidth: cover ? `${cover.width}px` : "", minHeight: cover ? `${cover.height}px` : "" });
+      return popover.getBoundingClientRect();
+    };
+    const lines = () => {
+      const range = document.createRange();
+      range.selectNodeContents(popover);
+      return new Set([...range.getClientRects()].filter((box) => box.width > 0).map((box) => Math.round(box.top))).size;
+    };
+    const foreign = textBoxes(document.body, (node) => !rowElement.contains(node));
+    const own = textBoxes(rowElement, () => true);
+    const label = rowElement.querySelector(".profile-words, .row-label");
+    const value = rowElement.querySelector(".row-value");
+    const chevron = rowElement.querySelector(".chevron");
+    const right = Math.min(row.right - EDGE, innerWidth - EDGE);
+    const labelBox = label?.getBoundingClientRect();
+    const muted = labelBox ? own.filter((box) => box.top >= labelBox.bottom - 1) : [];
+    const candidates = [];
+    if (label && labelBox) {
+      const left = Math.ceil(wordsEnd(label) + AFTER_LABEL);
+      const stop = Math.min(right, value ? value.getBoundingClientRect().left - 6 : Infinity, chevron ? chevron.getBoundingClientRect().left - 6 : Infinity);
+      const firstOfMuted = muted.length ? Math.min(...muted.map((box) => box.top)) : Infinity;
+      candidates.push({ left, width: Math.min(POPOVER_WIDTH, Math.floor(stop - left)), topOf: (height) => Math.round(Math.min(labelBox.top + labelBox.height / 2 - height / 2, firstOfMuted - height)) });
+    }
+    if (labelBox && muted.length) {
+      const left = Math.max(EDGE, Math.floor(Math.min(...muted.map((box) => box.left)) - 4));
+      const top = Math.round(labelBox.bottom);
+      candidates.push({ left, top, width: Math.floor(right - left),
+        cover: { width: Math.ceil(Math.max(...muted.map((box) => box.right)) - left + 4), height: Math.ceil(Math.max(...muted.map((box) => box.bottom)) - top + 1) } });
+    }
+    const edge = Math.max(EDGE, Math.min(glyph.left, innerWidth - EDGE - POPOVER_WIDTH));
+    candidates.push({ left: edge, width: POPOVER_WIDTH, top: Math.round(row.bottom + 4) });
+    candidates.push({ left: edge, width: POPOVER_WIDTH, topOf: (height) => Math.round(row.top - height - 4) });
+    const over = Math.ceil(glyph.right + 6);
+    candidates.push({ left: over, width: Math.floor(right - over), top: Math.round(row.top + 2),
+      cover: own.length ? { width: Math.ceil(Math.max(...own.map((box) => box.right)) - over + 4), height: Math.ceil(Math.max(...own.map((box) => box.bottom)) - row.top - 2 + 1) } : undefined });
+    const touches = (ink, box) => ink.left < box.right - 0.5 && ink.right > box.left + 0.5 && ink.top < box.bottom - 0.5 && ink.bottom > box.top + 0.5;
+    const whole = (ink, box) => ink.left >= box.left - 0.5 && ink.right <= box.right + 0.5 && ink.top >= box.top - 0.5 && ink.bottom <= box.bottom + 0.5;
+    const clear = (box) => box.top >= EDGE && box.bottom <= innerHeight - EDGE && box.right <= innerWidth - EDGE + 0.5
+      && !foreign.some((ink) => touches(ink, box)) && !own.some((ink) => touches(ink, box) && !whole(ink, box));
+    /* Placed under the row when nothing fits, as the product's fallback does. */
+    const size = place(0, 0, POPOVER_WIDTH);
+    const below = row.bottom + 4;
+    let chosen = { left: Math.max(EDGE, Math.min(glyph.left, innerWidth - EDGE - size.width)), width: POPOVER_WIDTH,
+      top: below + size.height > innerHeight - EDGE ? Math.max(EDGE, row.top - size.height - 4) : below };
+    for (const candidate of candidates) {
+      if (candidate.width < MIN_WIDTH || (candidate.cover && candidate.cover.width > candidate.width)) continue;
+      const top = candidate.topOf ? candidate.topOf(place(0, 0, candidate.width, candidate.cover).height) : candidate.top;
+      if (clear(place(candidate.left, top, candidate.width, candidate.cover)) && lines() <= 2) { chosen = { ...candidate, top }; break; }
+    }
+    place(chosen.left, chosen.top, chosen.width, chosen.cover);
   }
 
   /* ── Events ────────────────────────────────────────────────────────── */

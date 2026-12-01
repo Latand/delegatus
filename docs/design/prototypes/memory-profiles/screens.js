@@ -41,8 +41,9 @@
   function row(ui, { label, value, hint, go, dot, defining = false, valueDefining = false, attrs = "" }) {
     const tag = go ? "button" : "div";
     const open = go ? ` type="button" data-go="${go}"` : "";
-    const line = `<span class="row-line"><span class="row-label"${def(defining)}>${label}</span>`
-      + `${value !== undefined && value !== null ? `<span class="row-value"${def(valueDefining)}>${value}</span>` : ""}${go ? ui.icon.chevron : ""}</span>`;
+    const hasValue = value !== undefined && value !== null;
+    const line = `<span class="row-line">${dot ? '<span class="dot-slot" aria-hidden="true"></span>' : ""}<span class="row-label"${def(defining)}>${label}</span>`
+      + `${hasValue ? `<span class="row-value"${def(valueDefining)}>${value}</span>` : ""}${go ? ui.icon.chevron : hasValue ? '<span class="chevron-slot" aria-hidden="true"></span>' : ""}</span>`;
     return `<div class="unit"${dot ? ` data-pop-row="${dot.id}"` : ""}><${tag} class="row${go ? " link" : ""}"${open} ${attrs}>${line}${hint ? `<span class="row-hint">${hint}</span>` : ""}</${tag}>${dot ? dotButton(ui, { ...dot, label: typeof label === "string" ? label.replace(/<[^>]+>/g, "") : "" }) : ""}</div>`;
   }
 
@@ -130,7 +131,9 @@
     const more = spec.more ? `${spec.sep}<span${def(spec.moreDefining)}>${ui.t(spec.more)}</span>` : "";
     const head = status(ui, { tone: spec.tone, words: ui.t(spec.words), more, note: spec.note ? ui.t(spec.note) : undefined, defining: spec.defining !== false });
     const history = local ? D.localHistory : D.history;
-    let rows = row(ui, { label: ui.t("p.storage"), value: ui.t(local ? "p.storageLocal" : "p.storageRemote"), go: local ? "profile:storage-local" : "profile:storage" });
+    const publicRepo = state === "public-stopped";
+    /* A local profile's status line already says where it is kept. */
+    let rows = row(ui, { label: ui.t("p.storage"), value: local ? null : ui.t(publicRepo ? "p.storagePublic" : "p.storageRemote"), go: local ? "profile:storage-local" : "profile:storage" });
     if (!local) rows += row(ui, { label: ui.t("p.machines"), value: "2", go: "profile:machines" });
     rows += row(ui, { label: ui.t("p.history"), value: String(history.length), go: "profile:history" });
     if (!local && !owner) rows += row(ui, { label: ui.t("p.notSynced"), value: String(D.notSynced.length), go: "profile:not-synced" });
@@ -138,11 +141,13 @@
     rows += row(ui, { label: ui.t("p.public"), value: ui.t(published ? "p.published" : "p.notPublished"), go: owner ? null : published ? "profile:public-copy-published" : "profile:public-copy", valueDefining: published });
     if (!owner) rows += row(ui, { label: ui.t("p.transfer"), go: "transfer:chooser" });
     let body = `<div class="rows">${rows}</div>`;
-    if (!local && !owner) body += `<div class="rows gap">${switchRow(ui, "auto", { label: ui.t("p.auto"), hint: ui.t(incoming ? "p.autoLocked" : "p.autoHint"), on: !incoming && ui.checked("auto", true), disabled: incoming })}</div>`;
+    /* With sync stopped there is nothing to apply, so the switch is not offered. */
+    if (!local && !owner && !publicRepo) body += `<div class="rows gap">${switchRow(ui, "auto", { label: ui.t("p.auto"), hint: ui.t(incoming ? "p.autoLocked" : "p.autoHint"), on: !incoming && ui.checked("auto", true), disabled: incoming })}</div>`;
     const lines = [[ui.t("d.format"), ui.t("d.formatValue")], [ui.t("d.machine"), `<code class="mono">${D.thisMachine}</code>`], [ui.t("d.base"), `<code class="mono">${history[0].id}</code>`]];
     if (state === "unreachable") lines.push([ui.t("d.exit"), "128"]);
     if (state === "public-stopped") lines.push([ui.t("d.answer"), ui.t("d.answerPublic")]);
     if (state === "not-delivered") lines.push([ui.t("d.engines"), ui.t("d.enginesValue")]);
+    if (state === "not-delivered-switch") lines.push([ui.t("d.setting"), '<code class="mono">LLV_ROLE_MEMORY=off</code>']);
     body += details(ui, lines);
 
     const FOOT = {
@@ -208,7 +213,8 @@
     const body = `<div class="rows">${rows}</div>` + details(ui, [[ui.t("d.commit"), `<code class="mono">${entry.id}</code>`]]);
     return { page: { back: { label: ui.t("back.history"), go: "profile:history" }, title: `${ui.t(entry.time)} · ${entry.machine}`,
       explain: explain(ui.t(COMMIT_TEXT[entry.about], { machine: entry.machine })), body,
-      foot: latest && !undo ? null : { primary: latest ? null : btn(ui.t("commit.restore"), { go: "profile:restore-confirm", defining: true }), secondary: undo } } };
+      foot: latest && !undo ? null : { note: undo && !latest ? ui.t(entry.about === "commit.join" ? "commit.unjoinNote" : "commit.undoNote", { machine: entry.machine }) : "",
+        primary: latest ? null : btn(ui.t("commit.restore"), { go: "profile:restore-confirm", defining: true }), secondary: undo } } };
   }
 
   function notSyncedPage(ui) {
@@ -216,7 +222,7 @@
       const back = ui.checked(`again${index}`);
       return item(ruleText(ui.x(text), back ? "" : "") + (back ? meta(ui.t("notSynced.back")) : actionLine(textAction(ui.t("notSynced.again"), `data-press="again${index}"`, index === 0))));
     }).join("");
-    return { page: { back: toPanel(ui), title: ui.t("notSynced.title"), explain: explain(ui.t("notSynced.text")), body: `<div class="items">${rows}</div>`, foot: null } };
+    return { page: { back: toPanel(ui), title: ui.t("notSynced.title"), explain: explain(ui.t("notSynced.text")), body: `<div class="items plain">${rows}</div>`, foot: null } };
   }
 
   function heldPage(ui) {
@@ -286,7 +292,7 @@
     const fileBody = chosen === "file" ? `<div class="indent"><div class="file-line pad"><button type="button" class="btn secondary" data-noop>${ui.t("tr.choose")}</button><span class="file-name"><code class="mono">${D.importFile}</code> · ${ui.t("tr.size")}</span></div></div>` : "";
     const urlBody = chosen === "url" ? `<div class="indent">${address(ui, "source-url", ui.t("tr.url"), D.privateUrl)}</div>` : "";
     const body = radios(ui.t("tr.import"), choice(ui, "source", "file", { label: ui.t("tr.file"), selected: chosen, defining: true }) + fileBody
-      + choice(ui, "source", "url", { label: ui.t("tr.url"), selected: chosen, defining: true }) + urlBody, "gap");
+      + choice(ui, "source", "url", { label: ui.t("tr.repo"), selected: chosen, defining: true }) + urlBody, "gap");
     return { page: { back: toTransfer(ui), title: ui.t("tr.import"), explain: explain(ui.t("tr.importText")), body,
       foot: { primary: btn(ui.t("tr.read"), { go: "transfer:reading" }) } } };
   }
@@ -296,12 +302,19 @@
 
   const DRY = ["dry.new", "dry.same", "dry.dup", "dry.conflicts", "dry.folder", "dry.held"];
 
-  function dryRun(ui, openLevels) {
+  function dryRun(ui) {
     const totals = DRY.map((_, index) => D.dryRun.reduce((sum, level) => sum + level.counts[index], 0));
     const rows = DRY.map((key, index) => totals[index] ? row(ui, { label: ui.t(key), value: String(totals[index]), defining: index === 0 }) : "").join("");
-    const levels = D.dryRun.map((level) => `<div class="sub">${meta(levelName(ui, level.level[0], level.level[1]))}${DRY.map((key, index) => level.counts[index] ? row(ui, { label: ui.t(key), value: String(level.counts[index]) }) : "").join("")}</div>`).join("");
-    const body = `<div class="rows">${rows}</div><div class="rows gap">${group(ui, "levels", { label: ui.t("dry.byLevel"), open: ui.open("levels", openLevels), body: levels, defining: openLevels })}</div>`;
+    const body = `<div class="rows">${rows}</div><div class="rows gap">${row(ui, { label: ui.t("dry.byLevel"), go: "transfer:dry-run-levels" })}</div>`;
     return { page: { back: toImport(ui), title: ui.t("dry.title"), explain: explain(`<code class="mono">${D.importFile}</code> · ${ui.t("tr.size")}`), body,
+      foot: { primary: btn(ui.t("dry.next"), { go: "transfer:folder-mapping" }) } } };
+  }
+
+  /* One row per level: its name, then its counts other than 0 as one muted line. */
+  function dryRunLevels(ui) {
+    const rows = D.dryRun.map((level, index) => row(ui, { label: levelName(ui, level.level[0], level.level[1]), defining: index === 0,
+      hint: DRY.map((key, at) => level.counts[at] ? `<span class="nowrap">${ui.t("dry.count", { label: ui.t(key), n: level.counts[at] })}</span>` : "").filter(Boolean).join(" · ") })).join("");
+    return { page: { back: { label: ui.t("back.dryRun"), go: "transfer:dry-run" }, title: ui.t("dry.byLevel"), explain: explain(ui.t("dry.levelsText")), body: `<div class="rows">${rows}</div>`,
       foot: { primary: btn(ui.t("dry.next"), { go: "transfer:folder-mapping" }) } } };
   }
 
@@ -453,7 +466,7 @@
       : ruleText(ui.x(entry.private));
     const leave = refusedReason ? "" : textAction(ui.t(out ? "pb.putBack" : "pb.leaveOut"), `data-press="out${index}"`, out);
     const reason = refusedReason || (entry.reason ? ui.x(entry.reason) : "");
-    return item(`<div class="diff${out ? " off" : ""}">${texts}${reason ? `<p class="reason pad">${reason}</p>` : ""}`
+    return item(`<div class="diff${out ? " off" : ""}${refusedReason ? " refused" : ""}">${texts}${reason ? `<p class="reason pad">${reason}</p>` : ""}`
       + `<div class="meta-line pad"><span class="meta-words">${out ? `<span data-defining>${ui.t("pb.leftOut")}</span> · ` : ""}${levels}</span>${leave}</div></div>`, `data-diff="${index}"`);
   }
 
@@ -496,7 +509,7 @@
         + meta(ui.t(entry.to)))).join("")}</div>`);
     }).join("");
     return { page: { wide: true, back: { label: ui.t("back.publicCopy"), go: "profile:public-copy-published" }, step: step(ui, 3), title: ui.t("pb.update"), explain: explain(ui.t("pb.updateText")), body: html,
-      foot: { note: `<span class="mono">${url(D.publicTarget)}</span>`, primary: btn(publishLabel(ui, 7), { go: "publish:published" }) } } };
+      foot: { note: `<span class="mono">${url(D.publicTarget)}</span>`, primary: btn(ui.t("pb.publishChanges", { n: D.update.length, changes: ui.plural("changes", D.update.length), target: `<span class="nowrap">${D.publicName}</span>` }), { go: "publish:published" }) } } };
   }
 
   /* ── Every state ───────────────────────────────────────────────────── */
@@ -561,8 +574,8 @@
       invalid: (ui) => result(ui, ui.t("tr.invalid"), ui.t("tr.invalidText"), { body: details(ui, [[ui.t("d.reason"), ui.t("tr.invalidReason")]]), foot: { primary: btn(ui.t("tr.other"), { go: "transfer:source" }) } }),
       "invalid-file": (ui) => result(ui, ui.t("tr.invalidFile"), ui.t("tr.invalidFileText"), { body: `<div class="rows">${valueRow(ui.t("tr.fileRow"), url(D.brokenFile), { defining: true })}</div>`, foot: { primary: btn(ui.t("tr.other"), { go: "transfer:source" }) } }),
       "newer-format": (ui) => result(ui, ui.t("tr.newer"), ui.t("tr.newerText"), { foot: { primary: btn(ui.t("tr.updates"), { noop: true }) } }),
-      "dry-run": (ui) => dryRun(ui, false),
-      "dry-run-levels": (ui) => dryRun(ui, true),
+      "dry-run": dryRun,
+      "dry-run-levels": dryRunLevels,
       "folder-mapping": folderMapping,
       exported: (ui) => result(ui, ui.t("tr.saved"), `<code class="mono">${D.exportFile}</code> · ${ui.t("tr.savedSize")}`, { back: toTransfer(ui), defText: true, foot: { primary: btn(ui.t("done"), { go: "profile:synced" }) } }),
     },
@@ -579,7 +592,7 @@
       applying: (ui) => progress(ui, ui.t("mg.applying"), ui.t("mg.applyingText"), toProfile(ui, "profile:synced")),
       "applied-join": (ui) => applied(ui, "join"),
       applied: (ui) => applied(ui, "later"),
-      "applying-replace": (ui) => progress(ui, ui.t("mg.applying"), ui.t("mg.applyingText"), toProfile(ui, "profile:synced")),
+      "applying-replace": (ui) => progress(ui, ui.t("mg.applyingReplace"), ui.t("mg.applyingText"), toProfile(ui, "profile:synced")),
       "applied-replace": (ui) => applied(ui, "replace"),
       "unjoin-confirm": (ui) => Object.assign(applied(ui, "join"), { dialog: dialog(ui.t("unjoin.title"), ui.t("unjoin.text"), { cancel: "merge:applied-join",
         no: { label: ui.t("unjoin.no"), go: "merge:applied-join" }, yes: { label: ui.t("mg.unjoin"), go: "merge:join-undone" } }) }),
@@ -589,9 +602,9 @@
       "join-undone": (ui) => result(ui, ui.t("unjoined.title"), ui.t("unjoined.text"), { back: { label: ui.t("back.rules"), go: "profile:entry-none" }, foot: { primary: btn(ui.t("done"), { go: "profile:none" }) } }),
       incoming: (ui) => incoming(ui),
       "incoming-ready": (ui) => incoming(ui, { own0: "keep", own1: "remove" }),
-      "applying-incoming": (ui) => progress(ui, ui.t("mg.applying"), ui.t("mg.applyingText"), toProfile(ui, "profile:synced")),
+      "applying-incoming": (ui) => progress(ui, ui.t("mg.applyingIncoming"), ui.t("mg.applyingText"), toProfile(ui, "profile:synced")),
       "undo-partial": (ui) => result(ui, ui.t("partial.title"), ui.t("partial.text"), { back: toProfile(ui, "profile:synced"),
-        body: `<div class="items">${D.partial.map((entry) => item(ruleText(ui.x(entry.text)) + meta(ui.t(entry.by)))).join("")}</div>`, foot: { primary: btn(ui.t("done"), { go: "profile:synced" }) } }),
+        body: `<div class="items plain">${D.partial.map((entry) => item(ruleText(ui.x(entry.text)) + meta(ui.t(entry.by)))).join("")}</div>`, foot: { primary: btn(ui.t("done"), { go: "profile:synced" }) } }),
       stale: (ui) => result(ui, ui.t("stale.title"), ui.t("stale.text"), { back: toProfile(ui), foot: { primary: btn(ui.t("stale.again"), { go: "merge:computing" }) } }),
       "sync-record": syncRecord,
     },

@@ -5401,7 +5401,7 @@ describe("memory profile window: levels on the left, rules on the right", () => 
  */
 describe("memory profiles prototype", () => {
   type Reading = {
-    defining: string[]; hidden: string[]; cut: string[]; overlaps: string[]; targets: string[]; contrast: string[]; overflow: string[]; broken: string[]; primaries: number; popover: string[]; scrolls: boolean; dialog: boolean;
+    defining: string[]; hidden: string[]; cut: string[]; overlaps: string[]; targets: string[]; contrast: string[]; boundaries: string[]; overflow: string[]; broken: string[]; primaries: number; popover: string[]; scrolls: boolean; dialog: boolean;
     secondaries: string[]; boxes: string[]; accent: string[]; sizes: string[]; headings: number; explainLines: number; repeated: string[]; zeros: string[]; length: number; column: string[];
   };
 
@@ -5473,6 +5473,10 @@ describe("memory profiles prototype", () => {
         if (!own?.contains(rect.element)) popover.push(`popover covers ${name(rect.element)}`);
         else if (rect.left < box.left - 0.5 || rect.right > box.right + 0.5 || rect.top < box.top - 0.5 || rect.bottom > box.bottom + 0.5) popover.push(`popover cuts ${name(rect.element)}`);
       }
+      /* The row it explains keeps its dot, its label and its chevron in view (Settings build brief §4). */
+      const label = own?.querySelector(".profile-words, .row-label");
+      const marks = [...(label ? rangesOf(label) : []), ...[...(own?.querySelectorAll(".dot, .chevron") ?? [])].map((element) => element.getBoundingClientRect())];
+      if (marks.some((rect) => crosses(box, rect, 0.5))) popover.push("popover hides its own row's dot, label or chevron");
     }
     const targets: string[] = [];
     const floor = touch ? 44 : 24;
@@ -5502,6 +5506,26 @@ describe("memory profiles prototype", () => {
       const [high, low] = [luminance(ink), luminance(paper)].sort((x, y) => y - x);
       const ratio = (high! + 0.05) / (low! + 0.05);
       if (ratio < 4.5) contrast.push(`${name(element)} ${ratio.toFixed(2)}:1`);
+    }
+    /* The edge of an unselected radio, an unticked checkbox and an off switch's track against the surface
+       behind it: 3:1, the non-text floor. */
+    const boundaries: string[] = [];
+    for (const control of document.querySelectorAll(".mark, .check input, .switch .track")) {
+      if (!reachable(control)) continue;
+      const edge = parse(getComputedStyle(control).borderTopColor);
+      let paper: [number, number, number, number] | null = null;
+      for (let node: Element | null = control.parentElement; node; node = node.parentElement) {
+        const background = parse(getComputedStyle(node).backgroundColor);
+        if (background && background[3] > 0.99) { paper = background; break; }
+      }
+      if (!edge || !paper) continue;
+      /* A faded control (a disabled switch) draws its edge through its own and its ancestors' opacity. */
+      let alpha = edge[3];
+      for (let node: Element | null = control; node; node = node.parentElement) alpha *= parseFloat(getComputedStyle(node).opacity);
+      const seen = [0, 1, 2].map((channel) => edge[channel]! * alpha + paper![channel]! * (1 - alpha));
+      const [high, low] = [luminance(seen), luminance(paper)].sort((x, y) => y - x);
+      const ratio = (high! + 0.05) / (low! + 0.05);
+      if (ratio < 3) boundaries.push(`${name(control.closest("[role=radio], label, [role=switch]") ?? control)} edge ${ratio.toFixed(2)}:1`);
     }
     const overflow: string[] = [];
     if (document.documentElement.scrollWidth > innerWidth) overflow.push(`document ${document.documentElement.scrollWidth} > ${innerWidth}`);
@@ -5568,7 +5592,7 @@ describe("memory profiles prototype", () => {
       if (primary && reachable(primary) && Math.abs(primary.getBoundingClientRect().right - (box.right - pad)) > 1) column.push(`primary ends at ${Math.round(primary.getBoundingClientRect().right)}, the column at ${Math.round(box.right - pad)}`);
     }
     return {
-      defining, hidden, cut, overlaps, targets, contrast, overflow, broken, popover,
+      defining, hidden, cut, overlaps, targets, contrast, boundaries, overflow, broken, popover,
       primaries: [...document.querySelectorAll(".btn.primary")].filter(reachable).length,
       scrolls: [...document.querySelectorAll("[data-scroller]")].some((box) => reachable(box) && box.scrollHeight > box.clientHeight + 1),
       dialog: !!dialog,
@@ -5581,6 +5605,7 @@ describe("memory profiles prototype", () => {
   const LENGTH_LIMITS: Record<string, number> = {
     ...Object.fromEntries(["synced", "published", "local", "syncing", "incoming", "conflicts", "public-stopped", "unreachable", "not-delivered", "not-delivered-switch", "not-owner"].map((state) => [`profile:${state}`, 844])),
     "transfer:dry-run": 844,
+    "transfer:dry-run-levels": 844,
     ...Object.fromEntries(["merge:review", "merge:review-ready", "publish:diff", "publish:diff-left-out", "publish:diff-file", "publish:gate-refused"].map((key) => [key, 1700])),
   };
 
@@ -5625,6 +5650,17 @@ describe("memory profiles prototype", () => {
           expect((await page.evaluate(measure, true)).broken).toEqual([]);
           await page.addStyleTag({ content: ".url>span{display:inline-block;width:4em;white-space:normal;overflow-wrap:anywhere}" });
           expect((await page.evaluate(measure, true)).broken.length).toBeGreaterThan(0);
+          /* Control edges in a divider tone, and a popover moved over the label it explains. */
+          await page.goto(`${index}?screen=merge&state=review&lang=uk&frame=1`);
+          await page.locator(".window").waitFor();
+          expect((await page.evaluate(measure, true)).boundaries).toEqual([]);
+          await page.addStyleTag({ content: ".mark{border-color:var(--border-strong)!important}" });
+          expect((await page.evaluate(measure, true)).boundaries.length).toBeGreaterThan(0);
+          await page.goto(`${index}?screen=profile&state=entry-popover&lang=uk&frame=1`);
+          await page.locator(".popover").waitFor();
+          expect((await page.evaluate(measure, true)).popover).toEqual([]);
+          await page.evaluate(() => { const words = document.querySelector(".profile-words")!.getBoundingClientRect(); Object.assign(document.querySelector<HTMLElement>(".popover")!.style, { left: `${words.left}px`, top: `${words.top}px` }); });
+          expect((await page.evaluate(measure, true)).popover.length).toBeGreaterThan(0);
         } finally { await context.close(); }
       }
       {
@@ -5664,7 +5700,7 @@ describe("memory profiles prototype", () => {
             readings[frame] = reading;
             await page.screenshot({ path: path.join(out, `${frame}.png`) });
             frames.push(`${frame}.png`);
-            for (const key of ["hidden", "cut", "overlaps", "targets", "contrast", "overflow", "broken", "popover"] as const) {
+            for (const key of ["hidden", "cut", "overlaps", "targets", "contrast", "boundaries", "overflow", "broken", "popover"] as const) {
               if (reading[key].length) failures.push(`${frame}: ${key}: ${[...new Set(reading[key])].slice(0, 6).join(" | ")}`);
             }
             if (!reading.defining.length) failures.push(`${frame}: no defining words on the first screen`);
@@ -5681,7 +5717,7 @@ describe("memory profiles prototype", () => {
             expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(width === 390);
             const full = await page.evaluate(measure, width === 390);
             readings[`${frame}-full`] = full;
-            for (const key of ["cut", "overlaps", "targets", "contrast", "overflow", "broken"] as const) {
+            for (const key of ["cut", "overlaps", "targets", "contrast", "boundaries", "overflow", "broken"] as const) {
               if (full[key].length) failures.push(`${frame}-full: ${key}: ${[...new Set(full[key])].slice(0, 6).join(" | ")}`);
             }
             const limit = LENGTH_LIMITS[`${screen}:${state}`];
@@ -5708,6 +5744,9 @@ describe("memory profiles prototype", () => {
           await press("[data-choice='source'][data-value='url']");
           expect(await page.locator("#source-url").count()).toBe(1);
           await press("[data-go='transfer:reading']"); await at("transfer", "dry-run");
+          await press("[data-go='transfer:dry-run-levels']"); await at("transfer", "dry-run-levels");
+          expect(await page.locator(".page .rows .row-label").count()).toBe(6);
+          await press(width === 390 ? ".back-bar [data-go='transfer:dry-run']" : ".desk-back [data-go='transfer:dry-run']"); await at("transfer", "dry-run");
           await press("[data-go='transfer:folder-mapping']"); await at("transfer", "folder-mapping");
           await press("[data-go='merge:computing']"); await at("merge", "review");
           const apply = page.locator("[data-go='merge:applying']");

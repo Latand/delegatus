@@ -41,7 +41,7 @@ design.
 | --- | --- | --- |
 | profile | `entry` | the rules view with the profile row «My memory · Private» in the header |
 | profile | `entry-conflicts` (§5.5) | the same view while conflicts wait: the row's amber dot and «Conflicts: 2» |
-| profile | `entry-popover` | the status dot's popover over the profile row |
+| profile | `entry-popover` | the status dot's popover beside the profile row's label (phone) or under the row (desktop) |
 | profile | `entry-rule`, `entry-none` | an open rule on the machine level with «Stop syncing this rule» (§5.8); the row with no profile |
 | profile | `none` | No profile yet · Join · Import from a file · Create from this machine |
 | profile | `choose-storage`, `choose-storage-remote` | Where to keep the profile? · This machine (preselected) · Git repository with its address |
@@ -72,7 +72,7 @@ design.
 | transfer | `reading` | Reading the profile… |
 | transfer | `invalid`, `invalid-file` | This is not a Delegatus profile; This file cannot be read, with its path |
 | transfer | `newer-format` | A newer version of Delegatus is needed |
-| transfer | `dry-run`, `dry-run-levels` | six counts without zeros; «By level» opened |
+| transfer | `dry-run`, `dry-run-levels` | six counts without zeros; the «By level» page, one row per level |
 | transfer | `folder-mapping` | Waiting for a folder: 4, with a folder picker per project |
 | transfer | `exported` | File saved, with its size |
 | merge | `computing` | Comparing rules… |
@@ -83,7 +83,7 @@ design.
 | merge | `review-menu` | the ⋯ menu with «Replace this machine's rules instead» (§5.7) |
 | merge | `review-ready` | every conflict chosen, Apply merge enabled |
 | merge | `replace` (§5.7) | Replace this machine's rules with the profile |
-| merge | `applying`, `applying-replace`, `applying-incoming` | Applying… |
+| merge | `applying`, `applying-replace`, `applying-incoming` | Applying the merge…; Replacing this machine's rules…; Applying the undo… |
 | merge | `applied-join`, `applied`, `applied-replace` | the result with Done and «Undo the join» or «Undo this sync» |
 | merge | `unjoin-confirm`, `undo-confirm` (§5.6) | what each Undo does before it runs |
 | merge | `undone`, `join-undone` | Merge undone; Join undone: this machine's rules are restored |
@@ -113,15 +113,20 @@ design.
   merge review and the cleaner's diff), and the primary ends on the column's
   right edge.
 - Rows follow the Settings rows: a label, a muted value, a chevron when the
-  row opens a page. A status is a coloured dot before its words; the dot
-  opens a short popover.
+  row opens a page. A status is a coloured dot in a slot before its words; the
+  dot opens a short popover placed as `StatusDot.tsx` places it: beside the
+  label, over the row's muted line, under or above the row, and only then over
+  it. Rules that are not review items read as rows 12 px apart.
 - Sections are separated by space and hairlines. Nothing in a page sits in a
   bordered or tinted box; only fields, selects, checkboxes, radios, the
   switch, buttons and the dialog draw a border.
 - The accent colour marks only selected radios, ticks and the switch. The
-  filled brand button is the primary action, at most one per screen.
+  filled brand button is the primary action, at most one per screen. Radio
+  rings, checkbox edges and the off switch track use `--color-muted`, which
+  keeps 3:1 against the page in both themes. Dialogs, sheets and menus sit on
+  `--surface-raised`.
 - Text uses the product's sizes: 15 px for the title, 13, 12, 11 and 10 px
-  for the rest.
+  for the rest. Section heads are 13 px semibold, like the groups under them.
 - `tokens.css` is `src/styles/tokens.css` with `@theme static {` written as
   `:root {`. `art.js` holds the role costumes for the rules view. `window.css`
   adds no colour, font or radius.
@@ -176,15 +181,17 @@ readings. `MEMORY_PROTOTYPE_ONLY=merge,publish:diff` narrows a rerun.
 
 For every frame the block checks that: the state's defining words are whole on
 the first screen; no text runs past the window or a clipping edge; text runs
-and the popover do not overlap; every part of an address stays on one line;
-every control is at least 44 px on the phone and 24 px elsewhere; text meets
-4.5:1; nothing scrolls sideways; at most one primary action is reachable; and
+and the popover do not overlap, and the popover leaves its own row's dot,
+label and chevron in view; every part of an address stays on one line; every
+control is at least 44 px on the phone and 24 px elsewhere; text meets 4.5:1
+and control boundaries 3:1; nothing scrolls sideways; at most one primary action is reachable; and
 nothing is requested outside the files. It also reads the clutter limits of
 `VISUAL.md` §5: at most one bordered secondary button on the first screen, no
 box or soft fill around content, no accent-coloured text, only the product's
 text sizes with one 15 px heading, an explanation of at most two lines at
 390, no action label more than three times on the first screen, no count of
-0 outside «Details», the full length of the panel, the dry run, the merge
-review and the diff at 390 in English, and the desktop column. It first
+0 outside «Details», the full length of the panel, the dry run and its «By
+level» page, the merge review and the diff at 390 in English, and the desktop
+column. It first
 plants defects and requires each reading to report them, and at the end it
 clicks through the screens at 390 (uk) and 1440 (en).
