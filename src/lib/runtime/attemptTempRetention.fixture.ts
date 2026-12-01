@@ -44,6 +44,21 @@ import { runTemporaryDataSweep } from "./temporaryDataProduction";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
 import * as mutationFence from "./attemptMutationFence";
 
+// Charge a real directory listing to the checkout walk's clock.
+function chargeDirectoryReads(costMs: number, directory?: string) {
+  let elapsed = 0;
+  Object.defineProperty(performance, "now", { value: () => elapsed });
+  const reads = fs.promises as unknown as {
+    readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]>;
+  };
+  const readdir = reads.readdir.bind(reads);
+  reads.readdir = async (target, options) => {
+    const entries = await readdir(target, options);
+    if (directory === undefined || target === directory) elapsed += costMs;
+    return entries;
+  };
+}
+
 if (process.argv[2] === "--legacy-copy-tick") {
   Date.now = () => Number(process.argv[3]);
   const live = process.argv[4];
@@ -57,6 +72,8 @@ if (process.argv[2] === "--legacy-copy-tick") {
 
 if (process.argv[2] === "--production-report") {
   Date.now = () => Number(process.argv[3]);
+  const slowCheckout = process.argv.find(arg => arg.startsWith("--slow-checkout="))?.slice("--slow-checkout=".length);
+  if (slowCheckout) chargeDirectoryReads(16_000, slowCheckout);
   const resourceRefused = process.argv.find(arg => arg.startsWith("--checkout-budget-root="))?.split("=")[1];
   const live = process.argv.find(arg => arg.startsWith("--live-root="))?.slice("--live-root=".length);
   const fenceMode = process.argv.find(arg => arg.startsWith("--fixture-mutation-fence="))?.split("=")[1];
@@ -142,19 +159,7 @@ if (process.argv[4] === "copies") {
 }
 try {
   const budgetMode = process.argv[4] === "budget-run" || process.argv[4] === "budget-inventory" || process.argv[4] === "budget-read";
-  if (process.argv[4] === "budget-read") {
-    let monotonic = 0;
-    Object.defineProperty(performance, "now", { value: () => monotonic });
-    const directoryReads = fs.promises as unknown as {
-      readdir: (target: fs.PathLike, options: { withFileTypes: true }) => Promise<fs.Dirent[]>;
-    };
-    const readdir = directoryReads.readdir.bind(directoryReads);
-    directoryReads.readdir = async (target, options) => {
-      const entries = await readdir(target, options);
-      monotonic += 15_000;
-      return entries;
-    };
-  }
+  if (process.argv[4] === "budget-read") chargeDirectoryReads(15_000);
   let now = Number(process.argv[3]);
   const retired = () => {
     if (!budgetMode) return;
