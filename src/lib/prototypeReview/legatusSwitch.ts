@@ -14,8 +14,11 @@ import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
  * Until that lane is on main nothing here can turn it on, so every timer stays
  * off. When it lands, `legatusTimerSwitchOn` becomes `legatusDecisionsEnabled()`
  * and `withLegatusTimerSwitch` becomes `withLegatusDecisionSetting(commit)`
- * from `@/lib/operator/settings`; nothing else changes. Both take the same
- * cross-process lock the settings writer (`updateOperatorSettings`) holds.
+ * from `@/lib/operator/settings`; nothing else changes. Until then
+ * `withLegatusTimerSwitch` takes exactly the lock that `withLegatusDecisionSetting`
+ * takes on that branch (one nonblocking attempt on `operator-settings.json`,
+ * the file `updateOperatorSettings` writes under the same lock), so the swap
+ * changes no ordering. This reader has no cache to invalidate.
  */
 
 /** True only for an explicit `enabled: true`. Absent, unreadable or any other value is off. */

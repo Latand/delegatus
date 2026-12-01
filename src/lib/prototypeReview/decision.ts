@@ -11,8 +11,6 @@ import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
 import { handleRuntimeRetry } from "@/lib/runtime/http";
 import { SEND_DISCARDED_REASON, SEND_LOST_REASON, SEND_UNVERIFIED_REASON, SEND_UNRECORDED_REASON, SEND_UNSETTLEABLE_REASON, journalVerdict, resolveOriginalSend, resolveSendReceipt } from "@/lib/runtime/sendSettlement";
 import { agentRegistry } from "@/lib/agent/registry";
-import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
-import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
 import { taskFeedSource } from "@/lib/tasks/store";
 import { findSeatRound } from "./seatRounds";
 import { runtimeHostClient } from "@/lib/runtime/client";
@@ -120,30 +118,15 @@ function decisionDeliveryActor(decision: PrototypeDecision) {
   const actor = decision.decidedBy ?? { kind: "operator" as const };
   return actor.kind === "legatus" ? { kind: "agent" as const, conversationId: actor.conversationId } : actor;
 }
-/** A Legatus decision goes in the name of the seat that made it while that
-    conversation is still this installation's Legatus seat (and, given the
-    round's project, still reaches it). */
-function legatusAuthorCurrent(conversationId: string, project?: string): boolean {
-  const seat = currentLegatusSeat(conversationId);
-  return !!seat && (project === undefined || legatusSeatProjectAccess(seat)(project));
-}
-/** The origin the conversation host stamps on an agent's send (`agentMessageOrigin`),
-    so recovery matches the stored send of a Legatus decision. */
-function sendOrigin(decision: PrototypeDecision) {
-  const actor = decisionDeliveryActor(decision);
-  if (actor.kind !== "agent") return { kind: "operator" as const };
-  if (decision.decidedBy?.kind !== "legatus") return actor;
-  try { return agentMessageOrigin(agentRegistry().readOnlySnapshot(), actor.conversationId); }
-  catch { return { kind: "agent" as const, role: "agent", conversationId: actor.conversationId }; }
-}
 
 export const prototypeDelivery: PrototypeDelivery = {
   async recover(decision) {
     const delivery = decision.delivery;
     let operationId = delivery.operationId;
     if (!operationId) {
+      const actor = decisionDeliveryActor(decision);
       const original = await resolveOriginalSend({ conversationId: delivery.conversationId!, clientMessageId: delivery.clientMessageId,
-        text: delivery.text, origin: sendOrigin(decision) });
+        text: delivery.text, origin: actor.kind === "agent" ? actor : { kind: "operator" } });
       if (original.kind === "absent") {
         // The admission ledger also remembers compacted keys. Absence in the
         // active rows alone cannot authorize another send after retention.
@@ -198,11 +181,9 @@ export const prototypeDelivery: PrototypeDelivery = {
     return { state: verdict?.disposition === "lost" ? "failed" : "uncertain", operationId: journal?.operationId ?? operationId };
   },
   async send(decision) {
-    const author = decision.decidedBy;
     return prototypeDeliveryResponse(await conversationHostPOST(viewerRequest("/api/conversation-host", { conversationId: decision.delivery.conversationId,
       clientMessageId: decision.delivery.clientMessageId, text: decision.delivery.text, policy: "steer-or-queue", images: [] }),
-    { actor: decisionDeliveryActor(decision),
-      ...(author?.kind === "legatus" ? { agentAuthority: () => legatusAuthorCurrent(author.conversationId) } : {}) }));
+    { actor: decisionDeliveryActor(decision) }));
   },
   async retry(decision) {
     const operationId = decision.delivery.operationId!;
@@ -212,8 +193,7 @@ export const prototypeDelivery: PrototypeDelivery = {
   },
 };
 
-function prototypeAuthorCurrent(decision: PrototypeDecision, project?: string): boolean {
-  if (decision.decidedBy?.kind === "legatus") return legatusAuthorCurrent(decision.decidedBy.conversationId, project);
+function prototypeAuthorCurrent(decision: PrototypeDecision): boolean {
   const actor = decisionDeliveryActor(decision);
   if (actor.kind === "agent") return true;
   if (!activeDeliveryActor(actor)) return false;
@@ -471,7 +451,7 @@ export async function attemptPrototypeDelivery(taskId: string | null, reviewId: 
           recovered = null;
         }
       }
-      const mayDispatch = () => withPrototypeState(() => prototypeAuthorCurrent(decision!, round.project));
+      const mayDispatch = () => withPrototypeState(() => prototypeAuthorCurrent(decision!));
       let result: PrototypeDeliveryResult;
       if (!seat && recovered?.state !== "sent") result = { state: "no-orchestrator", ...(recovered?.operationId ? { operationId: recovered.operationId } : {}) };
       else if (recovered === null || recovered.state === "failed" && recovered.operationId) {
