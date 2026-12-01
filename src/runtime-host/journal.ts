@@ -1321,6 +1321,11 @@ export class RuntimeJournal {
           details = { ...details, reason: unclaimed && status !== "uncertain" ? "idle-continuation-pre-execution-refused" : "idle-continuation-cancelled" };
         }
       }
+      // A queue reader can lose a race to an attempt that wrote and requeued
+      // after its status read. Only the receipt in this transaction can prove
+      // that cancellation is still a pre-write failure.
+      if (command.kind === "send" && command.onlyIfIdle && status === "failed" && details.reason === "idle-continuation-cancelled"
+        && (previous.deliveryUnverified || details.deliveryUnverified || previous.reason === "delivery-auto-retry")) status = "uncertain";
       const queueing = status === "queued"
         && (previous.status === "delivering" || previous.status === "applying"
           || (this.structuredHosts && previous.status === "pending"));
@@ -3472,7 +3477,7 @@ export class RuntimeJournal {
       const projectsTurn = sameGeneration && !alreadyPublished && (event.kind === "turn-started" || matchesTurn);
       const next: RuntimeSession = {
         ...previous,
-        ...(projectsTurn ? { nativeTurnSeen: true as const } : {}),
+        ...(sameGeneration ? { nativeTurnSeen: true as const } : {}),
         revision: event.revision,
         turn: projectsTurn ? (event.kind === "turn-started" ? "running" : "idle") : previous.turn,
         activeTurnId: projectsTurn ? (event.kind === "turn-started" ? turnId : null) : previous.activeTurnId,

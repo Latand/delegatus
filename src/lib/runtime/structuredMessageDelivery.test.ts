@@ -4768,14 +4768,16 @@ test("the held drain preserves a replacement continuation's journal key after a 
   } finally { journal.close(); }
 });
 
-test("a timed-out native write retains its operation through refusal and late acknowledgement", async () => {
+test.each(["competing-claim", "stale-queue-read"] as const)("a timed-out native write retains its operation through refusal and late acknowledgement (%s)", async cause => {
   const { journal, conversation, send, state, registry, client } = idleContinuationFixture({ confirmationTimeout: true });
   try {
     const first = await send();
     const id = first!.operationId!;
     const competing = journal.executeOperation({ kind: "send", conversationId: conversation.id, operationId: "competing",
       idempotencyKey: "competing", text: "reply", policy: "queue" });
-    expect(journal.transitionOperation(id, "delivering").receipt.status).toBe("uncertain");
+    const refusal = cause === "competing-claim" ? journal.transitionOperation(id, "delivering")
+      : journal.transitionOperation(id, "failed", { reason: "idle-continuation-cancelled" });
+    expect(refusal.receipt.status).toBe("uncertain");
     journal.transitionOperation(competing.operationId, "failed");
     await send();
     expect(state.deliveries).toBe(1);

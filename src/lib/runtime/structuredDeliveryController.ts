@@ -1473,7 +1473,7 @@ export async function bindStructuredDeliveryQueue(
                resend can duplicate it. The dead-stage refusal proves loss only
                with its queued-only journal fence and no earlier unverified
                actuation. Other failures carry no new disposition. */
-            status === "uncertain" ? "unverified"
+            result.receipt.status === "uncertain" ? "unverified"
               : status === "failed" && (details?.reason === DEAD_STAGE_HOST_REASON
                 || details?.reason?.startsWith(STAGE_ATTEMPT_SETTLED_PREFIX) === true)
                 && options?.fromStatuses?.length && options.fromStatuses.every(value => value === "pending" || value === "queued")
