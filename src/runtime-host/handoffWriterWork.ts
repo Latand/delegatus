@@ -26,9 +26,22 @@ export function nativeReceipt(producer: Producer) {
   return { engine, sessionId: match[2]!, sequence, tail: match[4] !== undefined };
 }
 
+interface UnpositionedObservation {
+  subject: string;
+  revision: number;
+}
+
+interface WriterTurn {
+  id: string | null;
+  cursor: number | null;
+  needsProjection: boolean;
+  projectedEnd?: number;
+  unpositioned?: UnpositionedObservation;
+}
+
 interface WriterGeneration extends SessionKey {
   cursor: number;
-  turns: { id: string | null; cursor: number | null; needsProjection: boolean; projectedEnd?: number }[];
+  turns: WriterTurn[];
 }
 
 /** Null means the journal lost part of the scope before it began checkpointing. */
@@ -61,16 +74,30 @@ export function observeHandoffWriter(work: HandoffWriterWork, mark: RuntimeWrite
   // Until that next publication, the gate also checks the native ledger end.
   generation.turns = generation.turns.filter(turn => turn.projectedEnd === undefined);
   if (!mark.activeTurnId && mark.turn !== "running" && mark.turn !== "interrupt_requested") return;
-  const turn = generation.turns.find(row => row.id === mark.activeTurnId);
-  // Old reconciliation events lack the native observation boundary. Journal
-  // arrival order cannot prove a delayed native end followed that observation.
-  const boundary = cursor === null && (agentState || turn?.cursor === null)
-    ? null : Math.max(turn?.cursor ?? 0, cursor ?? generation.cursor);
+  const id = mark.activeTurnId;
+  const match = agentState && /^agent-state:([^:]+):(\d+)$/.exec(producer.producer_key ?? "");
+  const observation = match && Number.isSafeInteger(Number(match[2]))
+    ? { subject: match[1]!, revision: Number(match[2]) } : undefined;
+  if (agentState && cursor === null) {
+    // Keep this obligation alongside positioned observations. A queued health
+    // sample can carry a native cursor from either side of this commit.
+    const prior = generation.turns.find(turn => turn.id === id && turn.cursor === null
+      && turn.unpositioned?.subject === observation?.subject);
+    if (!prior) generation.turns.push({ id, cursor: null, needsProjection: true, ...(observation && { unpositioned: observation }) });
+    else if (prior.unpositioned && observation) prior.unpositioned.revision = Math.max(prior.unpositioned.revision, observation.revision);
+    return;
+  }
+  if (observation) {
+    generation.turns = generation.turns.filter(turn => !(turn.id === id && turn.unpositioned?.subject === observation.subject
+      && turn.unpositioned.revision < observation.revision));
+  }
+  const turn = generation.turns.find(row => row.id === id && row.cursor !== null);
+  const boundary = Math.max(turn?.cursor ?? 0, cursor ?? generation.cursor);
   if (turn) {
     turn.cursor = boundary;
     turn.needsProjection = cursor === null;
   } else {
-    generation.turns.push({ id: mark.activeTurnId, cursor: boundary, needsProjection: cursor === null });
+    generation.turns.push({ id, cursor: boundary, needsProjection: cursor === null });
   }
 }
 
@@ -82,7 +109,7 @@ export function observeHandoffTurnEnd(work: HandoffWriterWork, turnId: string | 
   if (!generation) return;
   const seq = receipt.sequence;
   generation.cursor = Math.max(generation.cursor, seq);
-  const turn = generation.turns.find(row => row.id === turnId);
+  const turn = generation.turns.find(row => row.id === turnId && row.cursor !== null);
   if (turn && turn.cursor !== null && seq > turn.cursor && turn.projectedEnd === undefined) {
     turn.projectedEnd = seq;
     turn.needsProjection = false;
@@ -97,8 +124,19 @@ export function recoverHandoffWriterWork(db: Database, scope: string, through: n
   const work: WriterGeneration[] = [];
   let key: SessionKey | undefined;
   for (const event of db.query<Producer & { kind: string; payload_json: string }, [string, number]>(
-    "SELECT kind, producer_kind, producer_key, payload_json FROM events WHERE scope=? AND revision<=? AND kind IN ('session-status','turn-ended') ORDER BY revision",
+    `SELECT kind, producer_kind, producer_key, CASE WHEN kind IN ('session-status','turn-ended') THEN payload_json ELSE '{}' END AS payload_json
+       FROM events WHERE scope=? AND revision<=? AND (kind IN ('session-status','turn-ended')
+         OR producer_key GLOB 'engine-host:copilot:*' OR producer_key GLOB 'engine-host:antigravity:*') ORDER BY revision`,
   ).iterate(scope, through)) {
+    // Before receipt checkpoints existed, a complete scoped event history
+    // independently identifies every ACP generation and its highest sequence.
+    const native = nativeReceipt(event);
+    if (native?.engine === "copilot" || native?.engine === "antigravity") {
+      const generation = work.find(row => row.engine === native.engine && row.sessionId === native.sessionId);
+      if (generation) generation.cursor = Math.max(generation.cursor, native.sequence);
+      else work.push({ engine: native.engine, sessionId: native.sessionId, cursor: native.sequence, turns: [] });
+    }
+    if (event.kind !== "turn-ended" && event.kind !== "session-status") continue;
     const payload = JSON.parse(event.payload_json);
     if (event.kind === "turn-ended") {
       observeHandoffTurnEnd(work, payload.turnId, event);

@@ -67,6 +67,12 @@ export interface AgentFacts {
   obligations: Fact<string[]>;
   activity: Fact<{ tools: number; flags: string[]; providerRetry: boolean }>;
 }
+export function agentTurnNativeCursor(turn: AgentFacts["turn"]): number | undefined {
+  const match = turn.evidence.source === "host-memory" && /^seq:(\d+)$/.exec(turn.evidence.ref);
+  const cursor = match ? Number(match[1]) : undefined;
+  return Number.isSafeInteger(cursor) ? cursor : undefined;
+}
+
 export interface AgentVerdict {
   state: AgentState | null;
   quality: "verified" | "unverified";

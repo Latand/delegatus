@@ -2,7 +2,7 @@ import type { AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { readRuntimeSession, type RuntimeHostClient } from "@/lib/runtime/client";
 import { publishStructuredHostProjection } from "@/lib/runtime/structuredDeliveryController";
-import type { AgentProjection } from "./model";
+import { agentTurnNativeCursor, type AgentProjection } from "./model";
 import { requireAgentFilesRevision } from "./store";
 
 export async function publishAgentProjection(registry: AgentRegistry, client: RuntimeHostClient | null,
@@ -17,9 +17,7 @@ export async function publishAgentProjection(registry: AgentRegistry, client: Ru
   const host = projection.facts.process.value.status === "dead" ? "dead" : projection.facts.owner.value === "held" ? "hosted" : "unhosted";
   const turn = projection.facts.turn.value.state === "open" ? "running" : "idle";
   const activeTurnId = projection.facts.turn.value.localRef;
-  const evidence = projection.facts.turn.evidence;
-  const observed = evidence.source === "host-memory" && /^seq:(\d+)$/.exec(evidence.ref);
-  const nativeCursor = observed ? Number(observed[1]) : undefined;
+  const nativeCursor = agentTurnNativeCursor(projection.facts.turn);
   let invalidateFiles = projection.pendingFilesRevision !== false;
   if (!invalidateFiles && (session.host !== host || session.turn !== turn || session.activeTurnId !== activeTurnId
     || (session.writerClaim ?? null) !== writerClaim)) {
@@ -32,6 +30,6 @@ export async function publishAgentProjection(registry: AgentRegistry, client: Ru
     expectedSessionRevision: session.revision,
     producer: { kind: "viewer", eventKey: `agent-state:${projection.subject}:${projection.revision}` },
     payload: { conversationId: projection.conversationId, sessionKey: entry.key, host, turn, activeTurnId,
-      writerClaim, ...(Number.isSafeInteger(nativeCursor) && { nativeCursor }), reconciliationRevision: projection.revision } }, invalidateFiles);
+      writerClaim, ...(nativeCursor !== undefined && { nativeCursor }), reconciliationRevision: projection.revision } }, invalidateFiles);
   return current();
 }

@@ -5,10 +5,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AgentRegistry, structuredClaimIdentity } from "@/lib/agent/registry";
+import { readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { AgentStateService } from "@/lib/agentState/service";
 import { publishAgentProjection } from "@/lib/agentState/publication";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
-import { runtimeEngineForHostKind, type RuntimeWriterStatus } from "@/lib/runtime/contracts";
+import { RuntimeSessionFenceError, runtimeEngineForHostKind, type RuntimeWriterStatus } from "@/lib/runtime/contracts";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
 import { codexRequestDigest, codexRequestIdentity } from "@/lib/runtime/codexRequestReceipt";
 import type { RuntimeEvent } from "@/lib/runtime/engineHost";
@@ -269,7 +270,8 @@ function handoffFixture(mode: "off" | "sqlite", fields: Partial<NonNullable<Cand
     conversationAliases: { [alias]: conversationId },
   }));
   const registry = new AgentRegistry(filename, ownerAlive, undefined, { sqliteMode: mode });
-  const journal = new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { structuredHosts: true, now: () => Date.parse(fenceStartedAt) });
+  const openJournal = () => new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { structuredHosts: true, now: () => Date.parse(fenceStartedAt) });
+  let journal = openJournal();
   const row = host(100);
   registry.upsert({ ...row, key, claimOwner: owner, artifactPath, cwd: "", accountId: null, host: null, structuredHost: { ...row.structuredHost, ...fields } });
   const rows = () => readCandidateHandoffRows(directory, sqlite);
@@ -285,8 +287,18 @@ function handoffFixture(mode: "off" | "sqlite", fields: Partial<NonNullable<Cand
     });
   const cutDirectory = interruptionObligationDirectory(filename);
   return {
-    registry, key, hostKey, artifactPath, conversationId, alias, journal, directory, cutDirectory, fence, report,
+    registry, key, hostKey, artifactPath, conversationId, alias, directory, cutDirectory, fence, report,
+    get journal() { return journal; },
     ledger: new FileRuntimeEventStore(path.join(directory, "structured-host-events")),
+    reopenJournal() {
+      journal.close();
+      journal = openJournal();
+    },
+    adopt() {
+      const released = registry.hostEntry(key)!;
+      registry.upsert({ ...released, claimOwner: successor, claimEpoch: 4,
+        structuredHost: { ...released.structuredHost!, writerClaimEpoch: 4 } });
+    },
     release: () => expect(registry.releaseStructuredHostClaim(key, owner, 3)).toBe(true),
     terminate: () => expect(registry.terminateStructuredHost(key, identity(100))).toBe(true),
     close() {
@@ -1037,42 +1049,59 @@ test.each(["off", "sqlite"] as const)("the %s gate keeps the writer's native ord
   } finally { f.close(); }
 });
 
-test.each(["off", "sqlite"] as const)("the %s gate orders a delayed native end against the agent-state observation", async mode => {
-  const owner = `structured-host:${JSON.stringify(identity(101))}`;
-  const f = handoffFixture(mode, {}, owner);
-  const end = { kind: "turn-ended", seq: 1, turnId: "observed-running", status: "completed" } as const;
-  const client = {
-    readSession: async request => f.journal.readSession(request),
-    filesRevision: async () => f.journal.filesRevision(),
-    append: async event => f.journal.append(event),
-  } as RuntimeHostClient;
-  const service = new AgentStateService({
-    registry: f.registry, now: () => Date.parse(fenceStartedAt), owns: () => true, process: () => "alive",
-    memory: () => ({ activeTurnRef: end.turnId, pendingAttention: [], eventCursor: end.seq }),
-    release: "fixture", publish: (row, current) => publishAgentProjection(f.registry, client, row, current),
-  });
-  try {
-    await initializeRecipientInterruptionIndex(f.cutDirectory);
-    publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${owner}:3` });
-    f.ledger.append(f.key.sessionId, end);
-    fs.writeFileSync(f.artifactPath, JSON.stringify({ type: "event_msg", timestamp: fenceStartedAt,
-      payload: { type: "task_started", turn_id: end.turnId } }) + "\n");
-    fs.utimesSync(f.artifactPath, new Date(fenceStartedAt), new Date(fenceStartedAt));
-    await service.reconcile(f.registry.hostEntry(f.key)!);
-    expect(f.journal.readSession({ conversationId: f.conversationId })?.writerStatus).toMatchObject({
-      turn: "running", activeTurnId: end.turnId, writerClaim: `${owner}:3`,
+for (const refused of [false, true]) {
+  test.each(["off", "sqlite"] as const)(`the %s gate orders a delayed end against a ${refused ? "pending" : "published"} agent-state observation`, async mode => {
+    const owner = `structured-host:${JSON.stringify(identity(101))}`;
+    const f = handoffFixture(mode, {}, owner);
+    const end = { kind: "turn-ended", seq: 1, turnId: "observed-running", status: "completed" } as const;
+    const client = {
+      readSession: async request => f.journal.readSession(request),
+      filesRevision: async () => f.journal.filesRevision(),
+      append: async event => {
+        if (refused && event.expectedSessionRevision !== undefined) {
+          publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${owner}:3` });
+        }
+        return f.journal.append(event);
+      },
+    } as RuntimeHostClient;
+    const service = new AgentStateService({
+      registry: f.registry, now: () => Date.parse(fenceStartedAt), owns: () => true, process: () => "alive",
+      memory: () => ({ activeTurnRef: end.turnId, pendingAttention: [], eventCursor: end.seq }),
+      release: "fixture", publish: (row, current) => publishAgentProjection(f.registry, client, row, current),
     });
-    f.release();
-    expect(f.report()).toEqual({ completed: 0, total: 1 });
-    f.journal.append(projectEngineHostEvent(f.conversationId, f.hostKey, end)!);
-    expect(f.report().completed).toBe(0);
-    f.journal.compact(1);
-    f.journal.maintainProducerReceipts();
-    expect(f.report().completed).toBe(0);
-    f.ledger.append(f.key.sessionId, { ...end, seq: 2 });
-    expect(f.report().completed).toBe(1);
-  } finally { service.stop(); f.close(); }
-});
+    try {
+      await initializeRecipientInterruptionIndex(f.cutDirectory);
+      publishSession(f.journal, f.conversationId, f.key.sessionId, { writerClaim: `${owner}:3` });
+      f.ledger.append(f.key.sessionId, end);
+      fs.writeFileSync(f.artifactPath, JSON.stringify({ type: "event_msg", timestamp: fenceStartedAt,
+        payload: { type: "task_started", turn_id: end.turnId } }) + "\n");
+      fs.utimesSync(f.artifactPath, new Date(fenceStartedAt), new Date(fenceStartedAt));
+      const entry = f.registry.hostEntry(f.key)!;
+      const reconciled = service.reconcile(entry);
+      if (refused) {
+        await expect(reconciled).rejects.toBeInstanceOf(RuntimeSessionFenceError);
+        expect(readAgentProjection(f.registry, subjectId(entry))).toMatchObject({
+          pendingPublication: true, facts: { turn: { value: { localRef: end.turnId }, evidence: { ref: "seq:1" } } },
+        });
+        expect(f.registry.readOnlySnapshot().conversations[f.conversationId]!.turn.state).toBe("terminal");
+      } else {
+        await reconciled;
+      }
+      expect(f.journal.readSession({ conversationId: f.conversationId })?.writerStatus).toMatchObject({
+        turn: refused ? "idle" : "running", activeTurnId: refused ? null : end.turnId, writerClaim: `${owner}:3`,
+      });
+      f.release();
+      expect(f.report()).toEqual({ completed: 0, total: 1 });
+      f.journal.append(projectEngineHostEvent(f.conversationId, f.hostKey, end)!);
+      expect(f.report().completed).toBe(0);
+      f.journal.compact(1);
+      f.journal.maintainProducerReceipts();
+      expect(f.report().completed).toBe(0);
+      f.ledger.append(f.key.sessionId, { ...end, seq: 2 });
+      expect(f.report().completed).toBe(1);
+    } finally { service.stop(); f.close(); }
+  });
+}
 
 test.each(["off", "sqlite"] as const)("the %s gate keeps a legacy reconciliation with no native boundary unresolved", async mode => {
   const f = handoffFixture(mode);
@@ -1081,18 +1110,31 @@ test.each(["off", "sqlite"] as const)("the %s gate keeps a legacy reconciliation
     await initializeRecipientInterruptionIndex(f.cutDirectory);
     const writer = { writerClaim: `${incumbent}:3`, host: "hosted", turn: "running", activeTurnId: turnId };
     publishSession(f.journal, f.conversationId, f.key.sessionId);
-    const end = { kind: "turn-ended", seq: 1, turnId, status: "completed" } as const;
+    const end = { kind: "turn-ended", seq: 2, turnId, status: "completed" } as const;
+    f.ledger.append(f.key.sessionId, { kind: "session-status", seq: 1, status: "idle" });
+    const queuedHealth = () => publishSession(f.journal, f.conversationId, f.key.sessionId, writer,
+      `structured-host:${f.hostKey}:3:1:active:${turnId}:`);
     f.ledger.append(f.key.sessionId, end);
-    f.journal.append({ scope: { type: "session", id: f.conversationId }, kind: "session-status",
-      producer: { kind: "viewer", eventKey: "agent-state:legacy-observation:7" },
-      payload: { ...writer, sessionKey: f.key, reconciliationRevision: 7 } });
+    const reconcile = (revision: number, nativeCursor?: number) => f.journal.append({
+      scope: { type: "session", id: f.conversationId }, kind: "session-status",
+      producer: { kind: "viewer", eventKey: `agent-state:legacy-observation:${revision}` },
+      payload: { ...writer, sessionKey: f.key, reconciliationRevision: revision, ...(nativeCursor !== undefined && { nativeCursor }) },
+    });
+    reconcile(7);
+    queuedHealth();
     f.journal.append(projectEngineHostEvent(f.conversationId, f.hostKey, end)!);
     f.release();
-    f.journal.compact(1);
     expect(f.report()).toEqual({ completed: 0, total: 1 });
-    publishSession(f.journal, f.conversationId, f.key.sessionId, writer,
-      `structured-host:${f.hostKey}:3:1:active:${turnId}:`);
-    publishNative(f, { ...end, seq: 2 });
+    f.journal.compact(1);
+    f.reopenJournal();
+    expect(f.report().completed).toBe(0);
+    reconcile(6, 1); // A delayed positioned observation for the same subject.
+    publishNative(f, { ...end, seq: 3 });
+    expect(f.report().completed).toBe(0);
+    reconcile(8, 3);
+    f.journal.append(projectEngineHostEvent(f.conversationId, f.hostKey, { ...end, seq: 4 })!);
+    expect(f.report().completed).toBe(0);
+    f.ledger.append(f.key.sessionId, { ...end, seq: 4 });
     expect(f.report().completed).toBe(1);
   } finally { f.close(); }
 });
@@ -1136,6 +1178,81 @@ for (const source of ["copilot-acp", "antigravity-acp", "legacy-antigravity"] as
   });
 }
 
+// Stored layout from the predecessor. Its turn projector stamped an end
+// projected after reconciliation even when that end predated the observation.
+// Its receipt sweep expired ACP keys without a handoff_native_cursors table.
+function restorePredecessorCheckpoint(f: ReturnType<typeof handoffFixture>, cursor: number,
+  turns: { id: string; cursor: number; needsProjection: boolean; projectedEnd: number }[]) {
+  const db = new Database(path.join(f.directory, "runtime-events.sqlite"));
+  try {
+    db.transaction(() => {
+      const work = [{ ...f.key, cursor, turns }];
+      expect(db.query(`UPDATE entities SET state_json=json_set(json_remove(state_json,'$.handoffWriterWorkV2'),
+        '$.handoffWriterWork',json(?)) WHERE kind='session' AND id=?`).run(JSON.stringify(work), f.conversationId).changes).toBe(1);
+      db.exec("DROP TABLE handoff_native_cursors");
+    })();
+  } finally { db.close(); }
+}
+
+for (const compacted of [false, true]) {
+  test.each(["off", "sqlite"] as const)(`the %s gate reopens a ${compacted ? "compacted" : "complete"} predecessor writer checkpoint`, async mode => {
+    const f = handoffFixture(mode);
+    try {
+      await initializeRecipientInterruptionIndex(f.cutDirectory);
+      const turnId = "predecessor-observed";
+      const end = { kind: "turn-ended", seq: 1, turnId, status: "completed" } as const;
+      f.ledger.append(f.key.sessionId, end);
+      const writer = { sessionKey: f.key, writerClaim: `${incumbent}:3`, host: "hosted", turn: "running", activeTurnId: turnId };
+      const scope = { type: "session" as const, id: f.conversationId };
+      publishSession(f.journal, f.conversationId, f.key.sessionId);
+      f.journal.append({ scope, kind: "session-status", producer: { kind: "viewer", eventKey: "agent-state:prior:1" },
+        payload: { ...writer, reconciliationRevision: 1 } });
+      f.journal.append(projectEngineHostEvent(f.conversationId, f.hostKey, end)!);
+      f.release();
+      if (compacted) f.journal.compact(1);
+      restorePredecessorCheckpoint(f, 1, [{ id: turnId, cursor: 0, projectedEnd: 1, needsProjection: false }]);
+      expect(f.report()).toEqual({ completed: 0, total: 1 });
+      f.reopenJournal();
+      expect(f.report().completed).toBe(0);
+      f.journal.append({ scope, kind: "session-status", producer: { kind: "viewer", eventKey: "agent-state:prior:2" },
+        payload: { ...writer, nativeCursor: 1, reconciliationRevision: 2 } });
+      publishNative(f, { ...end, seq: 2 });
+      f.journal.compact(1);
+      f.reopenJournal();
+      expect(f.report().completed).toBe(compacted ? 0 : 1);
+      f.adopt();
+      expect(f.report().completed).toBe(1);
+    } finally { f.close(); }
+  });
+}
+
+for (const kind of ["copilot-acp", "antigravity-acp"] as const) {
+  test.each(["off", "sqlite"] as const)(`the %s gate reopens a predecessor journal with pruned ${kind} receipts`, async mode => {
+    const f = handoffFixture(mode, { kind, eventCursor: 1 });
+    try {
+      await initializeRecipientInterruptionIndex(f.cutDirectory);
+      const status = () => publishSession(f.journal, f.conversationId, f.key.sessionId, { sessionKey: f.key, hostKind: kind });
+      status();
+      f.ledger.append(f.key.sessionId, { kind: "session-status", status: "idle", seq: 1 });
+      const limits = projectEngineHostEvent(f.conversationId, f.hostKey, { kind: "limits", seq: 3, snapshot: {} })!;
+      f.journal.append({ ...limits, producer: { ...limits.producer!, kind: kind === "antigravity-acp" ? "claude-broker" : kind } });
+      status();
+      f.release();
+      f.journal.compact(1);
+      f.journal.maintainProducerReceipts();
+      expect(f.journal.producerCursor(kind, `engine-host:${f.hostKey}:`)).toBe(0);
+      restorePredecessorCheckpoint(f, 0, []);
+      expect(f.report()).toEqual({ completed: 0, total: 1 });
+      f.reopenJournal(); // Creating the cursor table cannot attest its missing prefix.
+      status();
+      f.journal.compact(1);
+      expect(f.report().completed).toBe(0);
+      f.adopt();
+      expect(f.report().completed).toBe(1);
+    } finally { f.close(); }
+  });
+}
+
 test.each(["off", "sqlite"] as const)("the %s gate recovers legacy writer evidence only from a complete scope", async mode => {
   const f = handoffFixture(mode);
   try {
@@ -1147,7 +1264,7 @@ test.each(["off", "sqlite"] as const)("the %s gate recovers legacy writer eviden
     publishNative(f, { kind: "turn-ended", seq: 1, turnId, status: "completed" });
     const db = new Database(path.join(f.directory, "runtime-events.sqlite"));
     try {
-      db.query("UPDATE entities SET state_json=json_remove(state_json,'$.handoffWriterWork') WHERE kind='session' AND id=?")
+      db.query("UPDATE entities SET state_json=json_remove(state_json,'$.handoffWriterWorkV2') WHERE kind='session' AND id=?")
         .run(f.conversationId);
     } finally { db.close(); }
     f.release();

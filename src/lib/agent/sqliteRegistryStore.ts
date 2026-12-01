@@ -58,6 +58,15 @@ export interface AntigravityAgentStatesView {
   page(after: string, limit: number): Array<[string, AgentProjection]>;
 }
 
+/** Read the subject from the same registry snapshot as its process binding. */
+export function registryAgentProjection(file: RegistryFile, subject: string): AgentProjection | undefined {
+  const view = file as RegistryFile & {
+    [ANTIGRAVITY_AGENT_STATES_ACCESS]?: AntigravityAgentStatesView;
+    [ANTIGRAVITY_JSON_STATES]?: Record<string, AgentProjection>;
+  };
+  return file.agentStates[subject] ?? view[ANTIGRAVITY_AGENT_STATES_ACCESS]?.get(subject) ?? view[ANTIGRAVITY_JSON_STATES]?.[subject];
+}
+
 export interface AntigravityAgentStatesMutable extends AntigravityAgentStatesView {
   set(subject: string, projection: AgentProjection): void;
   delete(subject: string): void;

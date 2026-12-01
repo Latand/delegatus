@@ -193,7 +193,9 @@ type EncryptedSecret = {
   ciphertext: string;
 };
 
-type JournalSession = RuntimeSession & { handoffWriterWork?: HandoffWriterWork };
+// V2 attests ordered writer observations and ACP receipt coverage from the
+// start of this scope. A predecessor array cannot establish either fact.
+type JournalSession = RuntimeSession & { handoffWriterWorkV2?: HandoffWriterWork };
 
 type EngineProducerCursor = { prefix: string; sequence: number };
 
@@ -3474,8 +3476,8 @@ export class RuntimeJournal {
         ? { sessionKey: merged.sessionKey, writerClaim: payload.writerClaim, host: merged.host, turn: merged.turn, activeTurnId: merged.activeTurnId }
         : null;
       const mark = publication ?? previous?.writerStatus;
-      const handoffWriterWork = previous?.handoffWriterWork === undefined
-        ? recoverHandoffWriterWork(this.db, event.scope, event.revision - 1) : previous.handoffWriterWork;
+      const handoffWriterWork = previous?.handoffWriterWorkV2 === undefined
+        ? recoverHandoffWriterWork(this.db, event.scope, event.revision - 1) : previous.handoffWriterWorkV2;
       if (publication) observeHandoffWriter(handoffWriterWork, publication, event, payload.nativeCursor);
       if (mark) merged.writerStatus = mark;
       if (mark?.activeTurnId && merged.nativeTurnClaims) {
@@ -3483,7 +3485,7 @@ export class RuntimeJournal {
           && claim.sessionKey.engine === mark.sessionKey.engine && claim.sessionKey.sessionId === mark.sessionKey.sessionId
           ? { ...claim, writerClaim: mark.writerClaim } : claim);
       }
-      this.upsertEntity("session", scope.id, event.revision, { ...merged, handoffWriterWork }, event.seq);
+      this.upsertEntity("session", scope.id, event.revision, { ...merged, handoffWriterWorkV2: handoffWriterWork }, event.seq);
       return;
     }
     if (event.kind === "turn-started" || event.kind === "turn-ended") {
@@ -3539,8 +3541,11 @@ export class RuntimeJournal {
             && engineProducerCursor(event.producer_kind, producerKey)?.prefix === prefix);
         });
       }
-      if (event.kind === "turn-ended" && next.handoffWriterWork !== undefined) {
-        observeHandoffTurnEnd(next.handoffWriterWork, turnId, event);
+      if (event.kind === "turn-ended") {
+        if (next.handoffWriterWorkV2 === undefined) {
+          next.handoffWriterWorkV2 = recoverHandoffWriterWork(this.db, event.scope, event.revision - 1);
+        }
+        observeHandoffTurnEnd(next.handoffWriterWorkV2, turnId, event);
       }
       this.upsertEntity("session", scope.id, event.revision, next, event.seq);
       return;

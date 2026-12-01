@@ -3,7 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, type RegistryFile } from "@/lib/agent/registry";
-import { registryConversationsForEntryKey, registryKeysMatchingBounded, registryRowsMatching, SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
+import { agentTurnNativeCursor } from "@/lib/agentState/model";
+import { subjectId } from "@/lib/agentState/store";
+import { registryAgentProjection, registryConversationsForEntryKey, registryKeysMatchingBounded, registryRowsMatching, SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
 import type { RuntimeEngine, RuntimeWriterStatus } from "@/lib/runtime/contracts";
@@ -123,7 +125,7 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           json_extract(state_json, '$.sessionKey.engine') AS engine,
           (json_extract(state_json, '$.sessionKey.engine') || ':' || json_extract(state_json, '$.sessionKey.sessionId')) = ? AS current,
           json_extract(state_json, '$.host') IN ('dead','unhosted') AND json_type(state_json, '$.writerClaim') = 'null' AS retired,
-          state_json -> '$.handoffWriterWork' AS writerWork,
+          state_json -> '$.handoffWriterWorkV2' AS writerWork,
           json_extract(state_json, '$.conversationId') = id
           AND (json_extract(state_json, '$.turn') = 'idle' OR
             (json_extract(state_json, '$.host') IN ('dead','unhosted') AND json_extract(state_json, '$.turn') = 'unknown'
@@ -397,15 +399,26 @@ export function readCandidateHandoffWork(
       if (!sessions || ids.some(id => owedIds.has(id))) continue;
       const settled = [...sessions].every(([hostKey, session]) => {
         if (owedKeys.has(hostKey)) return false;
+        const entry = file.entries[hostKey];
         let work: FencedWork | undefined;
         if (hostKey === key) {
           work = rows.get(key)!.work;
         } else {
-          const entry = file.entries[hostKey];
           if (entry?.hostExitCheckpoint) work = fencedWork(entry.hostExitCheckpoint);
           const host = entry?.structuredHost;
           if (!work && (host?.signalDomain?.retired || (!host && entry?.hostExitProcess))) return false;
           if (host) work = fencedWork(hostWorkCheckpoint(host), work);
+        }
+        const observation = entry && registryAgentProjection(file, subjectId(entry));
+        if (observation?.pendingPublication) {
+          const turn = observation.facts.turn;
+          if (observation.entryKey !== hostKey || !turn.determined) return false;
+          if (turn.value.state === "open") {
+            const cursor = agentTurnNativeCursor(turn);
+            const id = turn.value.localRef;
+            if (cursor === undefined || !id) return false;
+            session.writerTurns.set(id, Math.max(cursor, session.writerTurns.get(id) ?? 0));
+          }
         }
         return ledgerSettled(events, session, work);
       });
