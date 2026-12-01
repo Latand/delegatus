@@ -36533,6 +36533,87 @@ describe("disk warning destinations", () => {
   }, 180_000);
 });
 
+describe("compact System disk rows", () => {
+  browserTest("filesystem rows and translated readings fit the compact footer", async () => {
+    const baseline = process.env.LLV_DISK_ROWS_BASELINE === "1";
+    const phase = baseline ? "before" : "after";
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "disk-rows");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "disk-rows-"));
+    const fixture = await serveEvidenceFixture(scratch);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const server = await chromium.launchServer({ ...LAUNCH, env: sockets.env });
+    const browser = await chromium.connect(server.wsEndpoint());
+    const now = new Date("2026-12-01T11:00:00Z");
+    try {
+      expect(server.process().pid).toBeGreaterThan(0);
+      for (const scenario of ["same-filesystem", "different-filesystems"] as const)
+        for (const width of [390, 900, 1440])
+          for (const lang of ["en", "uk"] as const)
+            for (const theme of ["light", "dark"] as const) {
+              const phone = width === 390;
+              const size = { width, height: phone ? 844 : 900 };
+              const { context, page, pageErrors } = await openFixture(browser,
+                `${fixture.base}?disk-density=line&disk-rows=${scenario}`, size, theme, lang, "reduce", phone, 1, now);
+              const name = `${scenario}-${phase}-${width}-${lang}-${theme}.png`;
+              try {
+                const notice = page.locator("[data-disk-pressure]");
+                await notice.waitFor();
+                await page.evaluate(async () => { await document.fonts.ready; });
+                const same = scenario === "same-filesystem";
+                const roleKeys = ["state", "worktrees", "temp", "repository"] as const;
+                const roles = roleKeys.map(role => translate(lang, `resources.diskRole.${role}`));
+                const amounts = translate(lang, "resources.free", { amount: "69 GiB" });
+                const criticalAmount = translate(lang, "resources.free", { amount: "1.5 GiB" });
+                const readings = same ? (baseline ? roles : [roles.join(" / ")]).map(role => `${role}: ${amounts}`)
+                  : [`${roles[0]}: ${amounts}`, `${roles[2]}: ${criticalAmount}`];
+                const heading = translate(lang, "resources.diskLow");
+                const disk = notice.locator("[data-disk-level]");
+                const count = readings.length;
+                const access = (await notice.getAttribute("aria-label"))?.split(" · ");
+                expect(await disk.locator("[data-meter-label]").allTextContents()).toEqual(Array(count).fill(translate(lang, "resources.disk")));
+                expect(await disk.locator("[data-meter-value]").allTextContents()).toEqual(same ? Array(count).fill(amounts) : [amounts, criticalAmount]);
+                expect(await disk.evaluateAll(rows => rows.map(row => row.getAttribute("title")))).toEqual(readings.map(reading => `${heading} · ${reading}`));
+                expect(access?.slice(0, count + 1)).toEqual([heading, ...readings]);
+                expect(access).toHaveLength(count + (same ? 2 : 3));
+                expect(await disk.evaluateAll(rows => rows.map(row => row.getAttribute("data-disk-level")))).toEqual(same ? Array(count).fill("warning") : ["warning", "critical"]);
+                expect((await notice.innerText()).includes(translate(lang, "resources.diskWaitingShort"))).toBe(!same);
+
+                const clipped = await notice.evaluate(element => {
+                  const footer = element.closest("[data-resources-footer]")!.getBoundingClientRect();
+                  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+                  const clippedText: string[] = [];
+                  while (walker.nextNode()) {
+                    const node = walker.currentNode;
+                    if (!node.textContent?.trim()) continue;
+                    const bounds = node.parentElement!.getBoundingClientRect();
+                    const range = document.createRange();
+                    range.selectNodeContents(node);
+                    const rects = [...range.getClientRects()];
+                    if (!rects.length || rects.some(rect => rect.left < Math.max(0, footer.left, bounds.left) - 1
+                      || rect.right > Math.min(innerWidth, footer.right, bounds.right) + 1
+                      || rect.top < Math.max(0, footer.top) || rect.bottom > Math.min(innerHeight, footer.bottom))) {
+                      clippedText.push(node.textContent);
+                    }
+                  }
+                  return clippedText;
+                });
+                await page.screenshot({ path: path.join(out, name) });
+                expect(clipped, name).toEqual([]);
+                expect(pageErrors, name).toEqual([]);
+              } finally { await context.close(); }
+            }
+    } finally {
+      await browser.close();
+      await server.close();
+      sockets.close();
+      fixture.stop();
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 180_000);
+});
+
 describe("service priority on the System panel", () => {
   browserTest("both weights and the warning fit in English and Ukrainian", async () => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "service-priority-"));
