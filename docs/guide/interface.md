@@ -53,8 +53,10 @@ manual answers, such as skip and retry, are in the card's ⋯.
 - **The list.** A press on **Needs you**, from any board, opens the Legatus
   screen with its column on **Needs you N**: every project's forms, each with
   who asked and from which project, then any other wait of a project with no
-  orchestrator, which opens its card. On a phone the ⚠ opens the same column
-  as a sheet.
+  orchestrator, which says how long it has waited and opens its card. A tool
+  permission is answered on its row with **Allow once** or **Deny**. On a
+  phone the ⚠ opens the same column as a sheet. A workspace member sees the
+  forms of the projects their workspaces hold.
 - **What it holds.** Only what waits on you. What a rule or the orchestrator
   settled goes to the Reports log as a completed line.
 - **The filter.** While something waits, the **Needs you** filter beside the
@@ -75,6 +77,9 @@ machine and on the machines you linked. The sidebar shows it after
 - **Not started.** An installation starts without Legatus. The screen says so
   and offers **Start Legatus**, which gives it a seat and a chat. The forms
   still wait in its column, and Legatus answers none of them for you.
+- **For a workspace member.** Legatus is the owner's: the screen says so,
+  shows no seat and no **Start Legatus**, and keeps the member's forms in its
+  column.
 - **New agent.** Opens a new agent on the board of the project you are on,
   or of the first project in the sidebar from the Overview or Legatus.
 

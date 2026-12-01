@@ -1237,7 +1237,9 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
         try {
           await page.locator(phone ? '[data-mobile2-open="attention"]' : "[data-attention-count]").first().click();
           /* «Needs you» opens the Legatus column on the desktop and its sheet on the phone; a request is a row there. */
-          const rows = page.locator(`${phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]"} [data-decision-list] [data-decision-row^="sr_"]`);
+          /* The list opens its first entry as a card; the other is a folded row. */
+          const list = `${phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]"} [data-decision-list]`;
+          const rows = page.locator(`${list} :is([data-decision-row^="sr_"], [data-secret-request])`);
           await rows.first().waitFor();
           expect(await rows.count()).toBe(2);
           const texts = await rows.evaluateAll(nodes => nodes.map(node => node.textContent ?? ""));
@@ -1246,8 +1248,12 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
           await rows.first().scrollIntoViewIfNeeded();
           await wait(page);
           await page.screenshot({ path: path.join(out, `${tag}-${phone ? "c04" : "c07"}-needs-you.png`) });
-          await rows.first().click();
-          await page.locator("[data-secret-request]").first().waitFor();
+          /* The folded request opens in place: its card takes the row's place. */
+          const folded = page.locator(`${list} [data-decision-row^="sr_"]`).first();
+          const opening = await folded.getAttribute("data-decision-row");
+          await folded.click();
+          await page.locator(`${list} [data-decision-row="${opening}"]`).waitFor({ state: "detached" });
+          await page.locator(`${list} [data-secret-request]`).first().waitFor();
           await wait(page);
           await page.screenshot({ path: path.join(out, `${tag}-c05-opened-from-needs-you.png`) });
         } catch (error) {

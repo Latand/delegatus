@@ -22674,7 +22674,8 @@ describe("attention auto resolve", () => {
     const failures: string[] = [];
     const check = (frame: string, ok: boolean, what: string) => { if (!ok) failures.push(`${frame}: ${what}`); };
     const open = async (query: string, size: { width: number; height: number }, scheme: Scheme, lang: "uk" | "en") => {
-      const opened = await openFixture(browser, `${server.base}?lang=${lang}&scenario=auto-resolve${query}`, size, scheme, lang, "reduce");
+      /* `legatus=not-started`: the fixture answers the cross-project forms read the column lists. */
+      const opened = await openFixture(browser, `${server.base}?lang=${lang}&scenario=auto-resolve&legatus=not-started${query}`, size, scheme, lang, "reduce");
       await opened.page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
       await opened.page.waitForTimeout(700);
       const toast = opened.page.locator("[data-attention-toast-dismiss]");
@@ -47611,7 +47612,9 @@ describe("first-run guide: variant 1 on the real components", () => {
     if (token === "telegram-numbered") return ["[data-onboarding-report-chat]", "[data-onboarding-primary]"];
     if (token === "settings-memory-before" || token === "settings-memory-after") return ["[data-memory-source-line]"];
     if (token === "form-decisions") return phone ? ["[data-prototype-question=first]"] : ["[data-prototype-question=first]"];
-    if (token === "form-needs-you") return ["[data-decision-list] [data-decision-row]"];
+    /* A folded form is its row; the form the list opens is read at its first question, as `form-decisions`
+       is (the comment's dictation button draws 32 px over a 44 px hit area). */
+    if (token === "form-needs-you") return ["[data-decision-list] :is([data-decision-row], [data-decision-card] [data-prototype-question=first])"];
     if (token === "form-board") return ["[data-mobile2-seat-card]"];
     return phone ? ["[data-mobile2-title-text]", "[data-mobile2-chat-state]"] : ["[data-decision-strip]"];
   };
@@ -47741,7 +47744,7 @@ describe("first-run guide: variant 1 on the real components", () => {
             if (spec.token === "form-needs-you") {
               /* «Needs you» opens the Legatus column on the desktop and its sheet on the phone; the first task's form is a row there. */
               await page.locator(mobileShell ? '[data-mobile2-open="attention"]' : "button:has([data-attention-chip-label])").first().click();
-              await page.waitForSelector("[data-decision-list] [data-decision-row]", { timeout: 30_000 });
+              await page.waitForSelector("[data-decision-list] :is([data-decision-row], [data-decision-card])", { timeout: 30_000 });
             } else if (mobileShell && spec.token !== "form-board") {
               /* The seat card opens the seat's conversation; the strip under its bar opens the form in a sheet. */
               await page.locator("[data-mobile2-seat-open]").first().click();

@@ -8283,7 +8283,7 @@ describe("Legatus screen on the phone", () => {
             };
           });
           readings[`${base}-screen`] = screen;
-          if (state !== "not-started" && screen.body.join(",") !== "facts,action,section") fail("screen", `the card's rows read ${screen.body.join(",")}`);
+          if (state !== "not-started" && state !== "member" && screen.body.join(",") !== "facts,action,section") fail("screen", `the card's rows read ${screen.body.join(",")}`);
           if (new Set(screen.lefts).size > 1) fail("screen", `the card's rows start at ${screen.lefts.join(", ")}`);
           if (screen.meters.some((meter) => meter.height !== 4 || meter.tallest > 4)) fail("screen", `a meter is not a 4 px track ${JSON.stringify(screen.meters)}`);
           if (new Set(screen.meters.map((meter) => meter.right)).size > 1) fail("screen", `the meters' numbers do not line up ${JSON.stringify(screen.meters)}`);
@@ -8738,7 +8738,8 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
               const list = root.querySelector<HTMLElement>("[data-decision-list]")!;
               const body = root.querySelector<HTMLElement>("[data-mobile2-sheet-body]") ?? list;
               const bodyBox = body.getBoundingClientRect();
-              const rows = [...list.querySelectorAll<HTMLElement>("[data-decision-row]")];
+              /* A folded form is a row; the one form the list opens is its card. */
+              const rows = [...list.querySelectorAll<HTMLElement>("[data-decision-row], [data-decision-card]")];
               const visible = rows.filter((row) => { const box = row.getBoundingClientRect(); return box.bottom > bodyBox.top && box.top < bodyBox.bottom; });
               const whole = (row: HTMLElement | undefined) => { if (!row) return null; const box = row.getBoundingClientRect(); return box.top >= bodyBox.top - 0.5 && box.bottom <= bodyBox.bottom + 0.5 && box.left >= 0 && box.right <= innerWidth; };
               const origins = rows.map((row) => row.querySelector("[data-decision-origin]")?.getAttribute("data-decision-origin") ?? null);
@@ -8801,7 +8802,8 @@ describe("«Needs you» on the phone counts the forms that wait", () => {
           });
           if (section) check(card.chip?.count === String(section) && card.chip.word === t("decisions.waiting", { count: section }) && !card.chip.stuck, `the seat card's chip reads «${card.chip?.text ?? "nothing"}» (${card.chip?.count}) beside the sheet's ${section}`);
           else check(!card.chip || (card.chip.count === "0" && card.chip.stuck && card.chip.word === t("proto.notice.undeliveredShort") && !/\d/.test(card.chip.text ?? "")), `with nothing waiting the seat card's chip reads «${card.chip?.text}» (${card.chip?.count})`);
-          check(card.badge === (section ? String(section) : null), `the project board's badge reads ${card.badge} beside the sheet's ${section}`);
+          /* The ⚠ counts every project's forms (docs/design/legatus/build-plan.md, slice 1), on a project's board too. */
+          check(card.badge === (forms ? String(forms) : null), `the project board's badge reads ${card.badge}, expected ${forms}`);
           check(!card.chip || (card.chip.whole && (card.chip.target?.height ?? 0) >= 44), `the seat card's chip is cut or small: ${JSON.stringify(card.chip?.target)}`);
           await page.screenshot({ path: path.join(out, `${frame}-board.png`) });
           await page.locator("[data-mobile2-seat-open]").first().click({ timeout: 20_000 });
