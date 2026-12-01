@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, type RegistryFile } from "@/lib/agent/registry";
 import { registryConversationsForEntryKey, registryKeysMatchingBounded, registryRowsMatching, SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
+import { hostWorkCheckpoint } from "@/lib/runtime/hostWorkCheckpoint";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
 import { runtimeHostKindForEngine, type RuntimeEngine } from "@/lib/runtime/contracts";
 import { codexRequestDigest } from "@/lib/runtime/codexRequestReceipt";
@@ -11,7 +13,7 @@ import type { HandoffRow } from "@/lib/runtime/handoffQueue";
 import { interruptionObligationDirectory, visitUnresolvedRecipientInterruptions } from "@/lib/runtime/interruptionObligations";
 import { OPEN_RETIREMENT_DELIVERIES, OPEN_SPAWN_RECEIPTS } from "@/lib/runtime/retirementOperation";
 import { journalHasPendingWork } from "./journalPendingWork";
-import type { CandidateSettlementRow } from "./candidateLiveHandoff";
+import { fencedWork, type CandidateSettlementRow, type FencedWork } from "./candidateLiveHandoff";
 
 function queuedHandoffs(directory: string): HandoffRow[] {
   const filename = path.join(directory, "handoff-queue.sqlite");
@@ -32,7 +34,7 @@ function queuedHandoffs(directory: string): HandoffRow[] {
 }
 
 function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, CandidateSettlementRow>) {
-  const clear = new Map<string, { ids: string[]; sessionId: string }>();
+  const clear = new Map<string, { ids: string[] }>();
   for (const [key, observed] of rows) {
     const entry = file.entries[key];
     if (!entry || entry.claimEpoch !== observed.claimEpoch || entry.claimOwner !== observed.claimOwner
@@ -61,7 +63,7 @@ function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, Candida
         { field, value: ids }, { field: "custodyState", value: "pending" },
       ], 1).length);
     if (pendingDelivery) continue;
-    clear.set(key, { ids, sessionId: entry.key.sessionId });
+    clear.set(key, { ids });
   }
   return clear;
 }
@@ -99,27 +101,29 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
         SELECT producer_key FROM producer_receipts WHERE producer_kind=? AND producer_key>=? AND producer_key<?
       `);
       for (const [key, candidate] of candidates) {
-        const historical = new Map<string, { sessionId: string; cursor: number }>();
+        const sessions = new Map<string, { sessionId: string; cursor: number }>();
         let matched = false;
         const quiet = candidate.ids.every(id => {
           if (openAttention.has(id) || journalHasPendingWork(db, id)) return false;
           const row = session.get(key, id);
           if (!row) return true; // An alias need never have published a session.
           if (row.current === 1) matched = true;
-          else if (row.current === 0 && row.retired === 1 && typeof row.sessionId === "string" && row.sessionId
-            && row.engine && ["claude", "codex", "copilot", "antigravity"].includes(row.engine)) {
-            const hostKey = `${row.engine}:${row.sessionId}`;
+          else if (row.current !== 0 || row.retired !== 1) return false;
+          if (typeof row.sessionId !== "string" || !row.sessionId || !row.engine
+            || !["claude", "codex", "copilot", "antigravity"].includes(row.engine)) return false;
+          const hostKey = `${row.engine}:${row.sessionId}`;
+          if (!sessions.has(hostKey)) {
             const prefix = `engine-host:${hostKey}:`;
             let cursor = 0;
             for (const receipt of receipts.iterate(runtimeHostKindForEngine(row.engine), prefix, `${prefix}\uffff`)) {
               const sequence = /^(\d+)(?::tail:\d+)?$/.exec(receipt.producer_key.slice(prefix.length));
               if (sequence) cursor = Math.max(cursor, Number(sequence[1]));
             }
-            historical.set(hostKey, { sessionId: row.sessionId, cursor });
-          } else return false;
+            sessions.set(hostKey, { sessionId: row.sessionId, cursor });
+          }
           return row.quiet === 1;
         });
-        if (quiet && matched) clear.set(key, historical);
+        if (quiet && matched) clear.set(key, sessions);
       }
     })();
     return clear;
@@ -128,9 +132,10 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
 
 /** The restart cut may close at transport loss. Settlement needs the subsequent native
  * disposition for each captured identity and each request still ahead of its projection. */
-function ledgerSettled(directory: string, sessionId: string, requiredCursor: number, fence?: CandidateSettlementRow): boolean {
-  const turns = new Map(fence?.fencedTurns.map(ref => [ref.id, ref.cursor] as const));
-  const attention = new Map(fence?.fencedAttention.map(ref => [ref.id, ref.cursor] as const));
+function ledgerSettled(directory: string, sessionId: string, requiredCursor: number, fence?: FencedWork): boolean {
+  if (fence && (fence.unidentifiedWork || fence.eventCursor === undefined)) return false;
+  const turns = new Map(fence?.turns?.map(ref => [ref.id, ref.cursor] as const));
+  const attention = new Map(fence?.attention?.map(ref => [ref.id, ref.cursor] as const));
   // During reverse replay this is the first end after the event being visited.
   // Restated starts share that end; a later correction to a closed turn cannot settle a new wait.
   const nextEnd = new Map<string, number>();
@@ -139,15 +144,37 @@ function ledgerSettled(directory: string, sessionId: string, requiredCursor: num
   let outstanding = false;
   let busySeq = 0;
   let idleSeq = 0;
-  let turnEnd = 0;
+  const activityCursor = fence?.activityCursor;
+  let busyEnded = false;
+  let activityEnded = false;
+  const observeTurn = (start: number, end: number) => {
+    if (start <= busySeq && busySeq < end) busyEnded = true;
+    if (activityCursor !== undefined && start <= activityCursor && activityCursor < end) activityEnded = true;
+  };
+  const acknowledged = new Set<string>();
+  const pendingVoice = new Map<string, number>();
+  const cancelledAt = new Map<string, number>();
   const ledger = readHostTurnRecord(sessionId, { directory, frames: false, visitNewestFirst(event) {
     if (event.kind === "turn-ended") {
+      if (!cancelledAt.has(event.turnId)) cancelledAt.set(event.turnId, event.status === "completed" ? 0 : event.seq);
       nextEnd.set(event.turnId, event.seq);
       if (event.seq > (turns.get(event.turnId) ?? Infinity)) fencedEnds.set(event.turnId, event.seq);
     } else if (event.kind === "turn-started") {
+      if (!cancelledAt.has(event.turnId)) cancelledAt.set(event.turnId, 0);
       const end = nextEnd.get(event.turnId);
       if (end === undefined) outstanding = true;
-      else turnEnd = Math.max(turnEnd, end);
+      else observeTurn(event.seq, end);
+    } else if (event.kind === "realtime-delivery-acknowledged") {
+      acknowledged.add(JSON.stringify([event.deliveryId, event.digest]));
+    } else if (event.kind === "realtime-delivery-progress") {
+      const key = JSON.stringify([event.deliveryId, event.digest]);
+      if (!acknowledged.has(key) && !pendingVoice.has(key)) pendingVoice.set(key, event.seq);
+    } else if (event.kind === "voice-chunk") {
+      const digest = createHash("sha256").update(JSON.stringify(event.delivery.responses)).digest("hex");
+      const key = JSON.stringify([event.delivery.deliveryId, digest]);
+      const cancellation = cancelledAt.get(event.turnId) ?? 0;
+      if (cancellation > (pendingVoice.get(key) ?? event.seq)) pendingVoice.delete(key);
+      else if (!acknowledged.has(key)) outstanding = true;
     } else if (event.kind === "attention" || event.kind === "attention-resolved") {
       const receipt = event.codexReceipt;
       if (receipt?.gateWait) return;
@@ -156,16 +183,15 @@ function ledgerSettled(directory: string, sessionId: string, requiredCursor: num
       seenRequests.add(key);
       if (event.kind === "attention" || (receipt?.recovery && !receipt.serverResolution)) outstanding = true;
       else if (event.seq > (attention.get(event.id) ?? Infinity)) attention.delete(event.id);
-    } else if (event.kind === "session-status" && !busySeq && !idleSeq) {
+    } else if (event.kind === "session-status" && !idleSeq) {
       const busy = event.status === "active" || blockingHostActivityFlags(event.activeFlags ?? []).length > 0;
-      if (busy) busySeq = event.seq;
+      if (busy) busySeq ||= event.seq;
       else if (event.status === "idle") idleSeq = event.seq;
     }
   } });
-  let quietSeq = Math.max(idleSeq, turnEnd);
-  for (const end of fencedEnds.values()) quietSeq = Math.max(quietSeq, end);
-  if (outstanding || turns.size !== fencedEnds.size || attention.size || busySeq > quietSeq) return false;
-  if (fence?.activityCursor !== undefined && quietSeq <= fence.activityCursor) return false;
+  for (const [id, end] of fencedEnds) observeTurn(turns.get(id)!, end);
+  if (outstanding || pendingVoice.size || turns.size !== fencedEnds.size || attention.size || (busySeq && !busyEnded)) return false;
+  if (activityCursor !== undefined && idleSeq <= activityCursor && !activityEnded) return false;
   if (ledger.state === "absent") return requiredCursor === 0;
   return ledger.state === "read" && ledger.complete === true && (ledger.lastSeq ?? 0) >= requiredCursor;
 }
@@ -192,18 +218,24 @@ export function readCandidateHandoffWork(
     const journalClear = journalClearedKeys(journalFile, candidates);
     const events = path.join(directory, "structured-host-events");
     const clear = new Set<string>();
-    for (const [key, { ids, sessionId }] of candidates) {
-      const historical = journalClear.get(key);
-      if (!historical || owedKeys.has(key) || ids.some(id => owedIds.has(id))) continue;
-      const fence = rows.get(key)!;
-      if (!ledgerSettled(events, sessionId, fence.requiredCursor, fence)) continue;
-      const aliasesSettled = [...historical].every(([hostKey, prior]) => {
+    for (const [key, { ids }] of candidates) {
+      const sessions = journalClear.get(key);
+      if (!sessions || ids.some(id => owedIds.has(id))) continue;
+      const settled = [...sessions].every(([hostKey, session]) => {
         if (owedKeys.has(hostKey)) return false;
-        const entry = file.entries[hostKey];
-        const cursor = Math.max(prior.cursor, entry?.structuredHost?.eventCursor ?? 0, entry?.hostExitCheckpoint?.eventCursor ?? 0);
-        return ledgerSettled(events, prior.sessionId, cursor);
+        let work: FencedWork | undefined;
+        if (hostKey === key) {
+          work = rows.get(key)!.work;
+        } else {
+          const entry = file.entries[hostKey];
+          if (entry?.hostExitCheckpoint) work = fencedWork(entry.hostExitCheckpoint);
+          const host = entry?.structuredHost;
+          if (!work && (host?.signalDomain?.retired || (!host && entry?.hostExitProcess))) return false;
+          if (host) work = fencedWork(hostWorkCheckpoint(host), work);
+        }
+        return ledgerSettled(events, session.sessionId, Math.max(session.cursor, work?.eventCursor ?? 0), work);
       });
-      if (!aliasesSettled) continue;
+      if (!settled) continue;
       clear.add(key);
     }
     return clear;

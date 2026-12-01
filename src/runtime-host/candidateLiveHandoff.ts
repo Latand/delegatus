@@ -10,10 +10,7 @@ export type CandidateHandoffRow = Pick<AgentRegistryEntry, "status" | "claimEpoc
   & Partial<Pick<AgentRegistryEntry, "hostExitProcess" | "hostExitCheckpoint" | "pendingHostExits" | "structuredTerminationSurvivors" | "structuredWriterRetired" | "updatedAt">>;
 type HostRow = CandidateHandoffRow;
 interface FencedRef { id: string; cursor: number }
-interface CensusHost {
-  epoch: number;
-  process: ProcessIdentity;
-  claimOwner: string | null;
+export interface FencedWork {
   quiet: boolean;
   eventCursor?: number;
   activeTurn?: FencedRef; // Earlier censuses recorded one turn.
@@ -22,12 +19,12 @@ interface CensusHost {
   activityCursor?: number;
   unidentifiedWork?: boolean;
 }
-export type CandidateSettlementRow = CandidateHandoffRow & {
-  requiredCursor: number;
-  fencedTurns: FencedRef[];
-  fencedAttention: FencedRef[];
-  activityCursor?: number;
-};
+interface CensusHost extends FencedWork {
+  epoch: number;
+  process: ProcessIdentity;
+  claimOwner: string | null;
+}
+export type CandidateSettlementRow = CandidateHandoffRow & { work: FencedWork };
 // An in-flight deployment may have saved the older, epoch-only census.
 export type CandidateHandoffCensus = Record<string, number | CensusHost>;
 
@@ -150,8 +147,13 @@ function recordLiveHost(row: HostRow, process: ProcessIdentity, status: ProcessS
   return { epoch: row.claimEpoch, claimOwner, process, ...fencedWork(row.structuredHost && hostWorkCheckpoint(row.structuredHost), previous) };
 }
 
-function capturedTurns(subject?: CensusHost): FencedRef[] {
+function capturedTurns(subject?: FencedWork): FencedRef[] {
   return subject?.turns ?? (subject?.activeTurn ? [subject.activeTurn] : []);
+}
+
+function capturedWorkKnown(work: FencedWork): boolean {
+  return !work.unidentifiedWork && (work.quiet || capturedTurns(work).length > 0
+    || (work.attention?.length ?? 0) > 0 || work.activityCursor !== undefined);
 }
 
 function refreshRefs(previous: FencedRef[], ids: string[], cursor: number): FencedRef[] {
@@ -160,12 +162,17 @@ function refreshRefs(previous: FencedRef[], ids: string[], cursor: number): Fenc
   return Array.from(refs, ([id, cursor]) => ({ id, cursor }));
 }
 
-function fencedWork(host: WorkCheckpoint | null | undefined, previous?: CensusHost) {
+export function fencedWork(host: (WorkCheckpoint & { beforeTerminal?: WorkCheckpoint }) | null | undefined, previous?: FencedWork): FencedWork {
+  if (host?.beforeTerminal) previous = captureWork(host.beforeTerminal, previous);
+  return captureWork(host, previous);
+}
+
+function captureWork(host: WorkCheckpoint | null | undefined, previous?: FencedWork): FencedWork {
   const cursor = host?.eventCursor;
   if (!host || !validEpoch(cursor)) return { quiet: false };
   const turns = refreshRefs(capturedTurns(previous), host.activeTurnRef ? [host.activeTurnRef] : [], cursor);
   const attention = refreshRefs(previous?.attention ?? [], host.pendingAttention ?? [], cursor);
-  const identified = workIdentified(host);
+  const identified = (!previous || capturedWorkKnown(previous)) && workIdentified(host);
   const activityCursor = Array.isArray(host.activeFlags) && blockingHostActivityFlags(host.activeFlags).length
     ? Math.max(cursor, previous?.activityCursor ?? 0) : previous?.activityCursor;
   return {
@@ -238,14 +245,10 @@ function settlementWork(row: HostRow, subject: CensusHost, status: ProcessStatus
   const released = host?.process && subject.claimOwner !== null && row.claimOwner === null;
   if (disposition !== "dead" && !(disposition === "alive" && released)) return;
 
-  if (host && !host.signalDomain?.retired) {
-    const work = hostWorkCheckpoint(host);
-    if (fencedWork(work).quiet) return fencedWork(work, subject);
-  } else {
-    const exit = exitCheckpoint(row, subject);
-    if (exit && !subject.unidentifiedWork && (subject.quiet || capturedTurns(subject).length
-      || subject.attention?.length || subject.activityCursor !== undefined)) return fencedWork(exit, subject);
-  }
+  const exit = exitCheckpoint(row, subject);
+  if ((!host || host.signalDomain?.retired) && !exit) return;
+  const work = exit ? fencedWork(exit, subject) : subject;
+  return host ? fencedWork(hostWorkCheckpoint(host), work) : work;
 }
 
 export function candidateHandoffAdopted(
@@ -265,10 +268,7 @@ export function candidateHandoffAdopted(
       && host?.writerClaimEpoch === row.claimEpoch && host.process && owns(row.claimOwner, host.process)) return true;
     if (settlement && typeof subject !== "number") {
       const work = settlementWork(row, subject, settlement.processStatus);
-      if (work && !work.unidentifiedWork && validEpoch(work.eventCursor)) awaitingWorkCheck.set(key, {
-        ...row, requiredCursor: work.eventCursor, fencedTurns: work.turns ?? [],
-        fencedAttention: work.attention ?? [], activityCursor: work.activityCursor,
-      });
+      if (work && !work.unidentifiedWork && validEpoch(work.eventCursor)) awaitingWorkCheck.set(key, { ...row, work });
     }
     return false;
   }).length;

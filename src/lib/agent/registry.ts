@@ -299,7 +299,12 @@ export interface AgentRegistryEntry {
   structuredHost?: StructuredHostColumns | null;
   /** Original identity retained after the host columns are retired. */
   hostExitProcess?: ProcessIdentity;
-  hostExitCheckpoint?: ReturnType<typeof hostWorkCheckpoint> & { process: ProcessIdentity; writerClaimEpoch: number };
+  hostExitCheckpoint?: ReturnType<typeof hostWorkCheckpoint> & {
+    process: ProcessIdentity;
+    writerClaimEpoch: number;
+    /** Work observed before the terminal writer published its final cursor. */
+    beforeTerminal?: ReturnType<typeof hostWorkCheckpoint>;
+  };
   /** Replaced natives whose independent waiter has not completed yet. */
   pendingHostExits?: { process: ProcessIdentity; launchId: string | null }[];
   previousHostExit?: HostExitRecord;
@@ -3134,7 +3139,11 @@ function terminalWorkCheckpoint(
   const host = entry.structuredHost;
   if (!host || host.signalDomain?.retired) return entry.hostExitCheckpoint;
   const process = host.process ?? host.exitProcess;
-  if (process) return { ...hostWorkCheckpoint(host), process, writerClaimEpoch: host.writerClaimEpoch };
+  if (!process) return entry.hostExitCheckpoint;
+  const retained = entry.hostExitCheckpoint;
+  const beforeTerminal = retained && retained.writerClaimEpoch === host.writerClaimEpoch
+    && sameRecordedProcessIdentity(retained.process, process) ? retained.beforeTerminal : undefined;
+  return { ...hostWorkCheckpoint(host), process, writerClaimEpoch: host.writerClaimEpoch, ...(beforeTerminal && { beforeTerminal }) };
 }
 
 function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
@@ -10636,6 +10645,7 @@ export class AgentRegistry {
       const domain = entry.structuredHost?.signalDomain;
       if (domain) {
         if ([domain.monitor, domain.bubblewrap, domain.init, domain.native].some(identity => processIdentityStatus(identity) !== "dead")) return null;
+        entry.hostExitCheckpoint = terminalWorkCheckpoint(entry);
         entry.structuredHost!.signalDomain = { ...domain, retired: true };
         entry.updatedAt = now();
       }
@@ -10824,6 +10834,20 @@ export class AgentRegistry {
       };
       const changedHostPaths = activeHostPathsChangedByEntry(file, keyId, replacement);
       const readinessBefore = migrationReadinessSignature(file, key.engine, changedHostPaths);
+      if (normalizedHost && releaseClaim && (status === "dead" || status === "unhosted")) {
+        const prior = terminalWorkCheckpoint(entry);
+        const process = normalizedHost.process ?? normalizedHost.exitProcess ?? entry.structuredHost.process
+          ?? entry.structuredHost.exitProcess ?? normalizedHost.signalDomain?.native;
+        if (process) {
+          const beforeTerminal = prior && prior.writerClaimEpoch === normalizedHost.writerClaimEpoch
+            && sameRecordedProcessIdentity(prior.process, process) ? {
+              eventCursor: prior.eventCursor, activeTurnRef: prior.activeTurnRef, activeFlags: prior.activeFlags,
+              pendingAttention: prior.pendingAttention, attentionVerified: prior.attentionVerified,
+            } : undefined;
+          entry.hostExitCheckpoint = { ...hostWorkCheckpoint(normalizedHost), process,
+            writerClaimEpoch: normalizedHost.writerClaimEpoch, ...(beforeTerminal && { beforeTerminal }) };
+        }
+      }
       entry.structuredHost = replacement.structuredHost;
       entry.hostExitProcess = normalizedHost?.exitProcess ?? normalizedHost?.process ?? entry.hostExitProcess;
       entry.status = status;
