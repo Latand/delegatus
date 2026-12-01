@@ -1934,6 +1934,7 @@ test.each(["writer", "journal-turn"])("a writer taking the same process or work 
           });
         },
       } });
+      expect(await production.conversationTurnInterrupted!(f.target.conversationId!)).toBe("idle");
       await production.stopInterruptedStageAgent!(f.target, { allowIdle: true });
     });
     expect(signals).toEqual(["SIGTERM"]);

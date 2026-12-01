@@ -2637,9 +2637,15 @@ export function defaultPipelinePorts(
       if (!probe || !probe.resident()) return { outcome: "not-running" };
       if (observed === null || !qualifiedBoundary) return null;
       const gone = qualifiedBoundary.host === "dead" || qualifiedBoundary.host === "unhosted";
-      if ((interrupted === "dead") !== gone || interrupted === "idle" && (qualifiedBoundary.host !== "hosted"
-        || qualifiedBoundary.turn !== "idle" || qualifiedBoundary.activeTurnId || qualifiedBoundary.claims.length)
-        || interrupted === "stalled" && qualifiedBoundary.turn !== "running" && qualifiedBoundary.turn !== "interrupt_requested") return null;
+      const open = qualifiedBoundary.turn === "running" || qualifiedBoundary.turn === "interrupt_requested";
+      if ((interrupted === "dead") !== gone) return null;
+      const writer = originalEntry?.claimOwner && originalEntry.structuredHost
+        ? `${originalEntry.claimOwner}:${originalEntry.structuredHost.writerClaimEpoch}` : null;
+      if (!gone && qualifiedBoundary.writer !== writer) return null;
+      if (interrupted === "stalled") {
+        if (!open) return null;
+      } else if (open || qualifiedBoundary.activeTurnId || qualifiedBoundary.claims.length
+        || interrupted === "idle" && (qualifiedBoundary.host !== "hosted" || qualifiedBoundary.turn !== "idle")) return null;
       let changed = false;
       const guard = (): { status: 409; error: string } | null => {
         if (stamp() === observed) return null;
