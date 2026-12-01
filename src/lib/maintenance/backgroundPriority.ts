@@ -89,7 +89,7 @@ place() {
 }
 if [ "$mode" = auto-host ] && ! (
   ${USER_BUS_ENV}
-  busctl --user --timeout=5 call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetId
+  busctl --user --timeout=5 call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.freedesktop.systemd1
 ) </dev/null >/dev/null 2>&1 3<&- 4<&-; then
   exec "$@"
 fi
@@ -138,8 +138,8 @@ function placementMode(env: Readonly<Record<string, string | undefined>>, exists
   }
   const uid = process.getuid?.();
   const runtimeDir = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
-  // busctl uses the session bus. Probe it in the launcher so stale sockets
-  // also fall back before any placement request, without blocking the Viewer.
+  // The launcher checks for the manager on the session bus, keeping that
+  // probe off the Viewer and falling back before a placement request.
   return env.DBUS_SESSION_BUS_ADDRESS || exists(`${runtimeDir}/bus`) ? "auto-host" : null;
 }
 

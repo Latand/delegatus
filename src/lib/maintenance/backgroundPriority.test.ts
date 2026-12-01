@@ -83,6 +83,28 @@ for (const bus of ["absent", "unreachable"]) test.skipIf(process.platform !== "l
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   }, 25_000);
 
+test.skipIf(process.platform !== "linux")("a capped helper keeps its starter's cgroup when the session bus has no systemd owner", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-bus-without-manager-"));
+  try {
+    fs.writeFileSync(path.join(root, "busctl"), `#!/bin/sh
+case "$7:$8:$9" in
+  GetId::) printf 's "private-bus"\\n' ;;
+  GetNameOwner:s:org.freedesktop.systemd1) echo 'Name has no owner' >&2; exit 1 ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+    const env: NodeJS.ProcessEnv = { NODE_ENV: "production", PATH: `${root}:${process.env.PATH}`,
+      XDG_RUNTIME_DIR: root, DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(root, "bus")}` };
+    const cgroup = () => fs.readFileSync("/proc/self/cgroup", "utf8");
+    const { command, args } = backgroundCommand("/bin/cat", ["/proc/self/cgroup"], {
+      env, cgroup, exists: file => file !== "/.dockerenv" && fs.existsSync(file), memoryMaxBytes: 64 * 1024 ** 2,
+    });
+    const run = spawnSync(command, args, { env, encoding: "utf8", timeout: 20_000 });
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toBe(cgroup());
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 25_000);
+
 test("macOS is niced and Windows keeps its command", () => {
   expect(backgroundCommand("bun", ["w.js"], { platform: "darwin", exists: everything }))
     .toEqual({ command: "/usr/bin/nice", args: ["-n", "10", "bun", "w.js"] });
@@ -112,7 +134,7 @@ for (const placement of ["host", "auto"] as const) for (const managerExit of [1,
   const marker = path.join(root, "entered");
   try {
     fs.writeFileSync(path.join(root, "busctl"), `#!/bin/sh
-[ "$7" = GetId ] && exit 0
+[ "$7:$8:$9" = GetNameOwner:s:org.freedesktop.systemd1 ] && exit 0
 exit ${managerExit}
 `, { mode: 0o755 });
     const script = `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "entered");
