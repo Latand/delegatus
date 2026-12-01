@@ -1,7 +1,6 @@
 import { recordNativeTiming } from "./attemptTiming";
 import { createHash } from "node:crypto";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
-import { isNonblockingCodexQuestion } from "./codexAttention";
 import { codexRequestDigest, validCodexRequestReceipt } from "./codexRequestReceipt";
 import fs from "node:fs";
 import path from "node:path";
@@ -334,7 +333,8 @@ export type HostTurnRecord =
     lastActivitySeq?: number;
     complete?: boolean;
     blockingAttention?: boolean;
-    latestStatus?: { status: string; seq: number } | null;
+    latestStatus?: { status: string; seq: number; activeFlags?: string[] } | null;
+    fencedTurnEndSeq?: number;
     turn: {
       turnId: string;
       closed: { by: "turn-ended" | "session-status"; status: "completed" | "interrupted" | "error" | null; seq?: number } | null;
@@ -480,6 +480,7 @@ export function readHostTurnRecord(
     frames?: boolean;
     /** Replay request identities through the entire generation for deployment settlement. */
     attention?: boolean;
+    fencedTurnId?: string;
     /** Runs between the read and the closing stats. */
     afterRead?: () => void;
   } = {},
@@ -509,7 +510,8 @@ export function readHostTurnRecord(
     let expectedSeq: number | null = null;
     let lastSeq = 0;
     let lastActivitySeq = 0;
-    let latestStatus: { status: string; seq: number } | null = null;
+    let latestStatus: { status: string; seq: number; activeFlags?: string[] } | null = null;
+    let fencedTurnEndSeq: number | undefined;
     let complete = true;
     const attentionIds = options.attention ? new Set<string>() : null;
     let blockingAttention = false;
@@ -549,13 +551,15 @@ export function readHostTurnRecord(
         if (!attentionIds.has(key)) {
           attentionIds.add(key);
           if (!event.codexReceipt?.gateWait && (event.kind === "attention"
-            ? !isNonblockingCodexQuestion(event.method, event.attention)
-            : event.codexReceipt?.recovery && !event.codexReceipt.serverResolution)) blockingAttention = true;
+            || (event.codexReceipt?.recovery && !event.codexReceipt.serverResolution))) blockingAttention = true;
         }
       }
       if (event.kind === "delta") return;
       if (event.kind === "session-status" && latestStatus === null) {
-        latestStatus = { status: event.status as string, seq: event.seq as number };
+        latestStatus = { status: event.status, seq: event.seq, ...(event.activeFlags && { activeFlags: event.activeFlags }) };
+      }
+      if (event.kind === "turn-ended" && event.turnId === options.fencedTurnId && fencedTurnEndSeq === undefined) {
+        fencedTurnEndSeq = event.seq;
       }
       if (event.kind === "item") {
         if (attentionIds && options.frames === false) return;
@@ -628,7 +632,7 @@ export function readHostTurnRecord(
     }
     if (malformed !== null) return { state: "unreadable", reason: malformed };
     if (attentionIds && lastSeq > 0 && expectedSeq !== 0) complete = false;
-    const attention = attentionIds ? { blockingAttention } : {};
+    const attention = attentionIds ? { blockingAttention, ...(fencedTurnEndSeq !== undefined && { fencedTurnEndSeq }) } : {};
     const identity = ledgerIdentityStamp(before);
     newer.reverse();
     olderFrames.reverse();

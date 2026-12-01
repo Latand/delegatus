@@ -79,7 +79,7 @@ import { awaitCandidateLoadPreflight, candidateLoadSignals } from "../src/runtim
 import { CANDIDATE_REHEARSAL_ENTRY, type CandidateLocalCheck } from "../src/runtime-host/candidateStateRehearsal";
 import { measureLocalCandidateState } from "./candidate-state-rehearsal";
 import {
-  candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, isCandidateHandoffCensus, readCandidateHandoffRows,
+  candidateHandoffAdopted, candidateHandoffAtFence, candidateHandoffCensus, isCandidateHandoffCensus, mayBeIncumbentClaim, readCandidateHandoffRows,
   type CandidateHandoffCensus,
 } from "../src/runtime-host/candidateLiveHandoff";
 import { McpHealthProbeAdmissions } from "../src/runtime-host/mcpHealthProbeAdmission";
@@ -900,10 +900,7 @@ function handoffProcessStatus(process: ProcessIdentity) {
 async function incumbentHandoffClaim(owner: ProcessIdentity | undefined) {
   if (!owner) return () => true; // Legacy releases have no recorded activation owner.
   const { structuredClaimIdentity } = await import("../src/lib/agent/registry");
-  return (claim: string) => {
-    const claimant = structuredClaimIdentity(claim);
-    return !!claimant && sameRecordedProcessIdentity(claimant, owner);
-  };
+  return (claim: string) => mayBeIncumbentClaim(structuredClaimIdentity(claim), owner);
 }
 
 async function verifyCandidateHandoff(candidate: ViewerReleaseIdentity): Promise<NonNullable<NonNullable<ViewerHealthEvidence["localChecks"]>["handoff"]>> {

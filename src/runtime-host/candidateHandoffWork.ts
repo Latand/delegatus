@@ -3,12 +3,13 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, type RegistryFile } from "@/lib/agent/registry";
 import { registryConversationsForEntryKey, registryKeysMatchingBounded, registryRowsMatching, SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
+import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import type { HandoffRow } from "@/lib/runtime/handoffQueue";
 import { interruptionObligationDirectory, visitUnresolvedRecipientInterruptions } from "@/lib/runtime/interruptionObligations";
 import { OPEN_RETIREMENT_DELIVERIES, OPEN_SPAWN_RECEIPTS } from "@/lib/runtime/retirementOperation";
 import { journalHasPendingWork } from "./journalPendingWork";
-import type { CandidateHandoffRow } from "./candidateLiveHandoff";
+import type { CandidateSettlementRow } from "./candidateLiveHandoff";
 
 function queuedHandoffs(directory: string): HandoffRow[] {
   const filename = path.join(directory, "handoff-queue.sqlite");
@@ -28,7 +29,7 @@ function queuedHandoffs(directory: string): HandoffRow[] {
   } finally { db.close(); }
 }
 
-function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, CandidateHandoffRow>) {
+function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, CandidateSettlementRow>) {
   const clear = new Map<string, { ids: string[]; sessionId: string }>();
   for (const [key, observed] of rows) {
     const entry = file.entries[key];
@@ -71,9 +72,10 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
   const db = new Database(filename, { readonly: true });
   try {
     db.transaction(() => {
-      const session = db.query<{ quiet: number | null }, [string, string]>(`
-        SELECT json_extract(state_json, '$.conversationId') = id
-          AND json_extract(state_json, '$.sessionKey.engine') || ':' || json_extract(state_json, '$.sessionKey.sessionId') = ?
+      const session = db.query<{ current: number | null; retired: number | null; quiet: number | null }, [string, string]>(`
+        SELECT (json_extract(state_json, '$.sessionKey.engine') || ':' || json_extract(state_json, '$.sessionKey.sessionId')) = ? AS current,
+          json_extract(state_json, '$.host') IN ('dead','unhosted') AND json_type(state_json, '$.writerClaim') = 'null' AS retired,
+          json_extract(state_json, '$.conversationId') = id
           AND (json_extract(state_json, '$.turn') = 'idle' OR
             (json_extract(state_json, '$.host') IN ('dead','unhosted') AND json_extract(state_json, '$.turn') = 'unknown'
              AND json_type(state_json, '$.writerClaim') = 'null'))
@@ -95,8 +97,8 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           if (openAttention.has(id) || journalHasPendingWork(db, id)) return false;
           const row = session.get(key, id);
           if (!row) return true; // An alias need never have published a session.
-          matched = true;
-          return row.quiet === 1;
+          if (row.current === 1) matched = true;
+          return row.quiet === 1 && (row.current === 1 || (row.current === 0 && row.retired === 1));
         });
         if (quiet && matched) clear.add(key);
       }
@@ -109,7 +111,7 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
  * transaction. The queue and interruption readers also have to establish that
  * they have no owed work for the exact host or any of its conversation aliases. */
 export function readCandidateHandoffWork(
-  directory: string, sqlite: boolean, rows: ReadonlyMap<string, CandidateHandoffRow>,
+  directory: string, sqlite: boolean, rows: ReadonlyMap<string, CandidateSettlementRow>,
   journalFile = path.join(directory, "runtime-events.sqlite"),
 ): ReadonlySet<string> {
   const filename = path.join(directory, sqlite ? "agent-registry.sqlite" : "agent-registry.json");
@@ -129,11 +131,14 @@ export function readCandidateHandoffWork(
     const clear = new Set<string>();
     for (const [key, { ids, sessionId }] of candidates) {
       if (!journalClear.has(key) || owedKeys.has(key) || ids.some(id => owedIds.has(id))) continue;
-      const ledger = readHostTurnRecord(sessionId, { directory: events, frames: false, attention: true });
-      const cursor = rows.get(key)?.structuredHost?.eventCursor ?? 0;
+      const { requiredCursor: cursor, fencedTurn } = rows.get(key)!;
+      const ledger = readHostTurnRecord(sessionId, { directory: events, frames: false, attention: true, fencedTurnId: fencedTurn?.id });
       if (ledger.state === "unreadable" || (ledger.state === "absent" && cursor > 0)) continue;
       if (ledger.state === "read" && ((ledger.lastSeq ?? 0) < cursor || ledger.blockingAttention
         || ledger.complete === false || (ledger.turn && ledger.turn.closed?.by !== "turn-ended"))) continue;
+      if (fencedTurn && (ledger.state !== "read" || (ledger.fencedTurnEndSeq ?? 0) <= fencedTurn.cursor)) continue;
+      if (ledger.state === "read" && ledger.latestStatus && ledger.latestStatus.seq > (ledger.turn?.closed?.seq ?? 0)
+        && (ledger.latestStatus.status === "active" || blockingHostActivityFlags(ledger.latestStatus.activeFlags ?? []).length)) continue;
       clear.add(key);
     }
     return clear;
