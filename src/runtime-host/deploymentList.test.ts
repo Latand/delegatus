@@ -1,16 +1,19 @@
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
+import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 import { GET } from "@/app/api/runtime/deployments/route";
-import type { RuntimeSocketRequest, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
+import type { RuntimeSocketRequest, RuntimeSocketResponse, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import { viewerDeploymentSummary } from "@/lib/runtime/contracts";
 import { newestDeploymentsFirst, compactDeployment } from "@/lib/mcp/compactAnswers";
+import { setSelfUpdateServiceForTests } from "@/lib/selfUpdate/instance";
+import { ViewerDeploymentCoordinator } from "./deployment";
+import { HostCommandViewerDeploymentAdapter } from "./deploymentAdapter";
 import { DEPLOYMENT_LIST_STARTED_AT, RuntimeJournal } from "./journal";
 import { RuntimeHost } from "./host";
-import { PreserializedJson } from "./preserializedJson";
 import { serveRuntimeHost } from "./socket";
 
 function deployment(id: string, createdAt = "2026-09-20T12:00:00.000Z"): ViewerDeploymentStatus {
@@ -34,51 +37,78 @@ function seed(journal: RuntimeJournal, count = 3) {
   return db;
 }
 
-test("HTTP deployment list fetches a bounded wire payload despite a large session", async () => {
+test.each(["disabled", "managed"] as const)("HTTP deployment list fetches a bounded wire payload with a %s host", async (mode) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-list-"));
   const socketPath = path.join(directory, "host.sock");
   const journal = new RuntimeJournal(":memory:");
-  seed(journal);
-  const host = new RuntimeHost(journal);
-  const beforeWireBytes = Buffer.byteLength(`{"id":"${"x".repeat(36)}","ok":true,"result":${journal.snapshotJson()}}\n`);
-  const calls: { method: string; params: RuntimeSocketRequest["params"]; bytes: number }[] = [];
-  const server = serveRuntimeHost(socketPath, { handle: async (request) => {
-    const response = await host.handle(request);
-    const bytes = Buffer.byteLength(response.result instanceof PreserializedJson
-      ? `{"id":"${response.id}","ok":true,"result":${response.result.json}}\n`
-      : JSON.stringify(response) + "\n");
-    calls.push({ method: request.method, params: request.params, bytes });
+  const db = seed(journal);
+  db.exec(`INSERT INTO viewer_deployments(deployment_id, idempotency_key, request_hash, status_json, active, updated_at)
+    SELECT id, id, id, state_json, 0, updated_at FROM entities WHERE kind = 'deployment'`);
+  const adapter = new HostCommandViewerDeploymentAdapter(async (action) => { throw new Error(`unexpected adapter action: ${action}`); });
+  const coordinator = mode === "managed" ? new ViewerDeploymentCoordinator(journal, adapter, { pid: 1, startIdentity: null }) : undefined;
+  const host = new RuntimeHost(journal, undefined, coordinator);
+  const snapshot = spyOn(journal, "snapshot");
+  const snapshotJson = spyOn(journal, "snapshotJson");
+  const query = spyOn(db, "query");
+  const calls: { request: RuntimeSocketRequest; queries: string[] }[] = [];
+  const server = serveRuntimeHost(socketPath, { handle: async (request, options) => {
+    const queryStart = query.mock.calls.length;
+    const response = await host.handle(request, options);
+    calls.push({ request, queries: query.mock.calls.slice(queryStart).map(([sql]) => sql) });
     return response;
   } });
+  const writes: ReturnType<typeof spyOn<Socket, "write">>[] = [];
+  server.on("connection", (socket) => writes.push(spyOn(socket, "write")));
   const previous = process.env.LLV_RUNTIME_HOST_SOCKET;
   process.env.LLV_RUNTIME_HOST_SOCKET = socketPath;
+  setSelfUpdateServiceForTests(null);
   try {
     const response = await GET(new NextRequest("http://localhost/api/runtime/deployments?limit=1"));
     expect(response.status).toBe(200);
     const answer = await response.json();
     expect(answer.deployments.map((row: ViewerDeploymentStatus) => row.deploymentId)).toEqual(["deployment-0002"]);
-    const wireBytes = calls.reduce((total, { bytes }) => total + bytes, 0);
-    const methods = () => calls.map(({ method }) => method);
-    const pageMethods = ["viewer-deployment-read", "viewer-deployment-list"];
-    console.log(JSON.stringify({ profile: "deployment-list-wire", beforeWireBytes, wireBytes, responseBytes: Buffer.byteLength(JSON.stringify(answer)), methods: methods() }));
-    expect(wireBytes).toBeLessThan(64 * 1024);
+    const methods = () => calls.map(({ request }) => request.method);
+    const pageMethods = ["viewer-deployment-read", "viewer-deployment-list"] satisfies RuntimeSocketRequest["method"][];
     expect(methods()).toEqual(pageMethods);
-    const next = await GET(new NextRequest(`http://localhost/api/runtime/deployments?limit=1&compact=true&cursor=${answer.nextCursor}`));
-    expect(next.status).toBe(200);
-    expect((await next.json()).deployments).toEqual([compactDeployment(deployment("deployment-0001"))]);
-    const invalid = await GET(new NextRequest("http://localhost/api/runtime/deployments?cursor=invalid"));
-    expect(invalid.status).toBe(400);
-    // Mode detection probes on every request to this host without a deployment
-    // coordinator. The client rejects the invalid cursor before sending a list RPC.
-    expect(methods()).toEqual([...pageMethods, ...pageMethods, "viewer-deployment-read"]);
-    for (const { params, bytes } of calls.filter(({ method }) => method === "viewer-deployment-read")) {
-      expect(params).toEqual({ deploymentId: "self-update-mode-probe" });
-      expect(bytes).toBeLessThan(1024);
+    if (mode === "disabled") {
+      const next = await GET(new NextRequest(`http://localhost/api/runtime/deployments?limit=1&compact=true&cursor=${answer.nextCursor}`));
+      expect(next.status).toBe(200);
+      expect((await next.json()).deployments).toEqual([compactDeployment(deployment("deployment-0001"))]);
+      const invalid = await GET(new NextRequest("http://localhost/api/runtime/deployments?cursor=invalid"));
+      expect(invalid.status).toBe(400);
+      // The unsupported mode probes again. The client rejects the invalid cursor before the list RPC.
+      expect(methods()).toEqual([...pageMethods, ...pageMethods, "viewer-deployment-read"]);
+    }
+
+    const replies = new Map(writes.flatMap((write) => write.mock.calls.map(([frame]) => {
+      const response: RuntimeSocketResponse = JSON.parse(frame.toString());
+      return [response.id, { response, bytes: Buffer.byteLength(frame) }] as const;
+    })));
+    const wireBytes = calls.slice(0, pageMethods.length).reduce((total, { request }) => total + replies.get(request.id)!.bytes, 0);
+    const probes = calls.filter(({ request }) => request.method === "viewer-deployment-read");
+    console.log(JSON.stringify({ profile: "deployment-list-wire", mode, wireBytes, probeWireBytes: probes.map(({ request }) => replies.get(request.id)!.bytes) }));
+    expect(wireBytes).toBeLessThan(64 * 1024);
+    for (const { request, queries } of probes) {
+      const reply = replies.get(request.id)!;
+      expect(request.params).toEqual({ deploymentId: "self-update-mode-probe" });
+      expect(reply.response.keepAlive).toBe(true);
+      expect(reply.bytes).toBeLessThan(1024);
+      if (mode === "managed") {
+        expect(reply.response).toMatchObject({ ok: true, result: null });
+        expect(snapshot).not.toHaveBeenCalled();
+        expect(snapshotJson).not.toHaveBeenCalled();
+        expect(queries).toEqual(["SELECT status_json FROM viewer_deployments WHERE deployment_id = ?"]);
+      }
     }
   } finally {
+    setSelfUpdateServiceForTests(null);
     if (previous === undefined) delete process.env.LLV_RUNTIME_HOST_SOCKET;
     else process.env.LLV_RUNTIME_HOST_SOCKET = previous;
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    for (const write of writes) write.mockRestore();
+    query.mockRestore();
+    snapshotJson.mockRestore();
+    snapshot.mockRestore();
     journal.close();
     fs.rmSync(directory, { recursive: true, force: true });
   }
