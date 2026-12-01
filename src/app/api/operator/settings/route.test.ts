@@ -122,3 +122,15 @@ test("the settings answer the cleaner's effective mode under either override, as
     keys.forEach((key, index) => { if (previous[index] === undefined) delete process.env[key]; else process.env[key] = previous[index]; });
   }
 });
+
+test("settings report the cleaner off when the stored switch is malformed", async () => {
+  const file = path.join(SANDBOX, "operator-settings.json");
+  const prior = fs.existsSync(file) ? fs.readFileSync(file) : null;
+  try {
+    fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, diskCleaner: { value: "on" } }));
+    expect(await (await get()).json()).toMatchObject({ diskCleaner: null, diskCleanerMode: "off" });
+  } finally {
+    if (prior) fs.writeFileSync(file, prior);
+    else fs.rmSync(file, { force: true });
+  }
+});

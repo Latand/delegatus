@@ -37,5 +37,5 @@ await serveRetentionPass({
     fs.writeFileSync(path.join(directory, "inspection-close-started"), "yes");
     while (!fs.existsSync(path.join(directory, "allow-inspection-close"))) await new Promise(resolve => setTimeout(resolve, 10));
   },
-});
+}, mode === "pressure-transition" ? { pressured: () => fs.existsSync(path.join(directory, "pressured")) } : {});
 process.exit(0);

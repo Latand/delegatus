@@ -68,6 +68,25 @@ test.skipIf(process.platform !== "linux")("a placement the manager refuses still
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+for (const managerExit of [1, 0]) test.skipIf(process.platform !== "linux")(
+  `unverified placement (manager exit ${managerExit}) cannot start a capped worker's allocation burst between samples`, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-placement-burst-"));
+  const marker = path.join(root, "entered");
+  try {
+    fs.writeFileSync(path.join(root, "busctl"), `#!/bin/sh\nexit ${managerExit}\n`, { mode: 0o755 });
+    const script = `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "entered");
+      const burst = Buffer.alloc(128 * 1024 * 1024, 1);
+      process.stdout.write(String(burst[burst.length - 1]));`;
+    const { command, args } = backgroundCommand(process.execPath, ["-e", script], { placement: "host", memoryMaxBytes: 64 * 1024 ** 2 });
+    const run = Bun.spawn([command, ...args], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` }, stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
+    expect(code).toBe(78);
+    expect(out).toBe("");
+    expect(err).toContain("verified maintenance memory limit");
+    expect(fs.existsSync(marker)).toBeFalse();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}, 20_000);
+
 /* The kernel's own answer, on a machine whose user manager places processes. */
 const manager = process.platform === "linux" && (() => {
   const probe = backgroundCommand("/bin/sh", ["-c", "cat /proc/self/cgroup"], { placement: "host" });

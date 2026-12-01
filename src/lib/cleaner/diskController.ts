@@ -18,7 +18,7 @@ import { recordDiskCleanerReport } from "./diskReport";
 import type { CleanerSweepRequest, CleanerSweepResult } from "./diskSweep";
 import { SweepMemoryCapExceeded, SweepTimeCapExceeded, SweepWalkDeferred } from "@/lib/pipelines/sweepWalkAdmission";
 import { backoffUntil, passWaitHeld, recordPass, recordWaiting, type PassOutcome, type PassWaiting } from "@/lib/maintenance/passLedger";
-import { diskBaseline } from "@/lib/maintenance/diskWorsening";
+import { diskBaseline, diskWorsened } from "@/lib/maintenance/diskWorsening";
 import { diskCleanerMode } from "./mode";
 
 const DEFAULT_FREE_GB = 150;
@@ -40,7 +40,7 @@ function needsCleaning(pressure: DiskPressure, threshold: number, readings: Clea
 }
 
 function pressureWorsened(pressure: DiskPressure, levels: Record<string, "ok" | "warning" | "critical" | "unknown"> | undefined,
-  previousSpace: readonly CleanerSpace[]) {
+  previousSpace: readonly CleanerSpace[], elapsedMs: number) {
   const previousByVolume = new Map(previousSpace.map(row => [row.volume, row.freeBytes]));
   const rank = { unknown: 0, ok: 0, warning: 1, critical: 2 };
   return pressure.volumes.some(row => {
@@ -48,7 +48,9 @@ function pressureWorsened(pressure: DiskPressure, levels: Record<string, "ok" | 
     return rank[row.level] > rank[levels?.[key] ?? "ok"]
       || row.freeBytes !== null && (previousByVolume.get(key) === undefined || previousByVolume.get(key) === null
         || (previousByVolume.get(key) as number) - row.freeBytes >= 1024 ** 3);
-  });
+  }) || diskWorsened({ episode: pressure.episode, volumes: previousSpace.map(row => ({
+    volume: row.volume, critical: levels?.[row.volume] === "critical", freeBytes: row.freeBytes,
+  })) }, diskBaseline(pressure), elapsedMs);
 }
 
 /** A bounded hint for scheduling only. Descendant-only changes that cannot
@@ -146,8 +148,8 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
   const env = ports.env ?? process.env, now = ports.now ?? Date.now;
   const mode = diskCleanerMode(env);
   // Read live: the operator can switch the cleaner off while a pass runs.
-  const active = () => !!diskCleanerMode(env) && ports.active();
-  if (!mode || !active()) return;
+  const active = () => diskCleanerMode(env) === mode && ports.active();
+  if (!mode || !ports.active()) return;
   const file = diskCleanerStateFile();
   assertRetentionTestPath(file);
   const readSpace = (after = false) => {
@@ -155,27 +157,24 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
     return measureCleanerSpace(pressure, !after);
   };
   const threshold = diskCleanerThreshold(env);
-  const cooling = (pass: DiskCleanerPass | null) => {
-    if (!pass?.finished || pass.mode !== mode) return false;
+  const cooling = (pass: DiskCleanerPass | null, project: string) => {
+    if (!pass?.finished || pass.mode !== mode || pass.project !== project) return false;
     const { finished } = pass;
     // A pass that removed nothing and failed waits out its growing back-off,
     // across pressure episodes. Only a disk that got worse since that pass ends
     // the wait early, judged on the free space as it reads now.
-    const scope = `${pass.project}:${pass.mode}`;
+    const scope = `${project}:${mode}`;
     if (passWaitHeld("disk-cleaner", now(), scope)) {
       return backoffUntil("disk-cleaner", now(), scope, diskBaseline(pressure, readSpace())) !== null;
     }
     if (pass.episode !== pressure.episode) return false;
-    const worsened = pressureWorsened(pressure, finished.pressureLevels, finished.after);
+    const worsened = pressureWorsened(pressure, finished.pressureLevels, finished.after, now() - finished.at);
     if (now() < finished.at + DISK_CLEANER_COOLDOWN_MS) return !worsened;
     const retained = finished.retained;
-    return !worsened && pass.mode === mode && pass.episode === pressure.episode && retained && now() < retained.retryAt
-      && retained.retryAt <= finished.at + UNCHANGED_RETRY_MS && retained.stamp === retainedStamp(finished.kept)
-      && !pressure.volumes.some(row => row.freeBytes !== null && finished.after.some(prior => prior.volume === row.volume
-        && prior.freeBytes !== null && prior.freeBytes - row.freeBytes! >= 1024 ** 3));
+    return !worsened && retained && now() < retained.retryAt
+      && retained.retryAt <= finished.at + UNCHANGED_RETRY_MS && retained.stamp === retainedStamp(finished.kept);
   };
   const existing = readDiskCleanerPass();
-  if (existing?.card && cooling(existing)) return;
   const before = readSpace();
   if ((!existing || existing.finished && existing.card) && !needsCleaning(pressure, threshold, before)) return;
   try {
@@ -187,7 +186,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         const at = now();
         const unchanged = !!pass && pass.project === run.project && pass.mode === run.mode && pass.episode === run.episode
           && pass.finished?.retained?.fingerprint === fingerprint;
-        const retained = fingerprint && !incomplete && journal.uncertain === 0 && Object.values(journal.removed).every(bytes => bytes === 0)
+        const retained = fingerprint && journal.uncertain === 0 && journal.errors === 0 && journal.removedCount === 0
           ? { fingerprint, stamp: retainedStamp(kept), retryAt: at + (unchanged ? UNCHANGED_RETRY_MS : DISK_CLEANER_COOLDOWN_MS) }
           : undefined;
         const result = { ...run, finished: { ...journal, errors: errors + journal.errors, incomplete, kept, at, after: readSpace(true), retained,
@@ -200,10 +199,10 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       if (!active() || !currentProject) return;
       if (pass && !pass.finished) {
         if (pass.mode !== mode || pass.project !== currentProject || pass.episode !== pressure.episode) {
-          pass = await finish(pass, pass.kept ?? [], pass.errors ?? 0, true, pass.retainedFingerprint);
+          pass = await finish(pass, pass.kept ?? [], pass.errors ?? 0, true);
         } else if (pass.deferredAt !== undefined && now() < pass.deferredAt + DEFERRED_RETRY_MS
-          && !pressureWorsened(pressure, pass.pressureLevels, pass.before)) return;
-        else if (pass.deferredAt === undefined) pass = await finish(pass, pass.kept ?? [], pass.errors ?? 0, true, pass.retainedFingerprint);
+          && !pressureWorsened(pressure, pass.pressureLevels, pass.before, now() - pass.deferredAt)) return;
+        else if (pass.deferredAt === undefined) pass = await finish(pass, pass.kept ?? [], pass.errors ?? 0, true);
       }
       if (pass?.finished && !pass.card && active()) {
         pass = await recordDiskCleanerReport(pass);
@@ -212,7 +211,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
           writeJsonDurably(file, pass);
         }
       }
-      if (!active() || pass?.finished && (!pass.card || cooling(pass))) return;
+      if (!active() || pass?.finished && (!pass.card || cooling(pass, currentProject))) return;
       const before = readSpace();
       if (!needsCleaning(pressure, threshold, before)) return;
       const project = currentProject;
@@ -240,10 +239,13 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       let failure: PassOutcome | null = null;
       let retainedFingerprint = pass && !pass.finished ? pass.retainedFingerprint ?? createHash("sha256").update("").digest("hex")
         : createHash("sha256").update("").digest("hex");
-      const next = (slice: CleanerSlice) => {
+      const next = (slice: CleanerSlice & Partial<CleanerSweepResult>) => {
         errors += slice.errors;
-        if (slice.kept.length) retainedFingerprint = createHash("sha256").update(retainedFingerprint)
-          .update(createHash("sha256").update(slice.kept.map(row => JSON.stringify([row.path, row.reason, row.bytes]) + "\n").join("")).digest("hex")).digest("hex");
+        if (slice.kept.length || slice.more) {
+          const page = createHash("sha256").update(JSON.stringify([run.phase, slice.more, slice.next, slice.progress]));
+          for (const row of slice.kept) page.update(JSON.stringify([row.path, row.reason, row.bytes]) + "\n");
+          retainedFingerprint = createHash("sha256").update(retainedFingerprint).update(page.digest()).digest("hex");
+        }
         kept = [...kept, ...slice.kept].sort((a, b) => b.bytes - a.bytes || a.path.localeCompare(b.path)).slice(0, 5);
         run.kept = kept; run.errors = errors; run.retainedFingerprint = retainedFingerprint;
       };
@@ -316,7 +318,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         return;
       }
       pass = await finish(run, kept, errors, incomplete || ownersUnreadable || evidenceMore || !mayContinue() || !!run.scratchCursor,
-        retainedFingerprint, ownersUnreadable);
+        !failure && !ownersUnreadable && active() ? retainedFingerprint : undefined, ownersUnreadable);
       if (active()) {
         recordPass("disk-cleaner", { at: new Date(pass.finished!.at).toISOString(), durationMs: Math.round(run.activeMs),
           outcome: ownersUnreadable ? "owners-unreadable" : failure ?? (run.activeMs >= PASS_BUDGET_MS ? "time-cap" : "done"),

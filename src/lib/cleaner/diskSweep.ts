@@ -25,6 +25,8 @@ export type CleanerSweepRequest =
   | { id: string; class: "attempt-temp"; after: string }
   | { id: string; class: "evidence" };
 export type CleanerSweepResult = CleanerSlice & { next: string | null; more: boolean;
+  /** Fingerprint of the bounded evidence frontier left for the next slice. */
+  progress?: string;
   /** Running processes could not be read, so no removal can be proven. */
   ownersUnreadable?: true;
   /** How long the sweep worker held this slice, set by its parent. */
@@ -102,7 +104,7 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
       cleaner: { id: request.id, allowed, journal, processClear: (original, target) => attemptProcessReferencesClear(original, target, scan([original, target])) } },
       { ...process.env, LLV_TEMP_SWEEP: mode }, Date.now() + attemptTempRemaining(8000));
     if (unreadable) return stopped(report?.keptRows ?? [], report?.errors ?? 1);
-    return report ? { ...empty, kept: report.keptRows, errors: report.errors, more: report.more } : empty;
+    return report ? { ...empty, kept: report.keptRows, errors: report.errors, more: report.more, progress: report.progress } : empty;
   }
   const store = new AttemptTempStore();
   try {

@@ -147,6 +147,31 @@ test.skipIf(process.platform !== "linux")("a pass reads fresh owner inputs acros
   } finally { release(); await running; }
 }, 30_000);
 
+test.skipIf(process.platform !== "linux")("pressure after dispatch settles the first removal and defers before the next candidate", async () => {
+  const h = fixture(6);
+  const first = h.dirs[1]!, second = h.dirs[2]!;
+  const marker = path.join(h.root, "pressured");
+  let fenced = false;
+  const running = runRetentionPass(h.record, h.inputs, { ...h.options,
+    launch: { ...h.options.launch, args: [h.root, "pressure-transition"] },
+    fence: claim => {
+      if (claim === first) { fs.writeFileSync(marker, "pressured"); fenced = true; }
+      return true;
+    } });
+  try {
+    expect(await running.catch((error: unknown) => error)).toMatchObject({ reason: "memory" });
+    expect(fenced).toBeTrue();
+    expect(fs.existsSync(first)).toBeFalse();
+    expect(fs.existsSync(second)).toBeTrue();
+    const report = JSON.parse(fs.readFileSync(h.options.reportFile, "utf8"));
+    expect(report.removed).toEqual([expect.objectContaining({ dir: first })]);
+    h.ended();
+    fs.unlinkSync(marker);
+    const resumed = await runRetentionPass(h.record, h.inputs, h.options);
+    expect(resumed.removed[0]?.dir).toBe(second);
+  } finally { await running.catch(() => {}); }
+}, 30_000);
+
 test.skipIf(process.platform !== "linux")("a process entering quarantined trash during the final owner IPC is refused at the closed gate", async () => {
   const h = fixture(4);
   h.options.env.LLV_SELF_UPDATE_KEEP_RELEASES = "1";

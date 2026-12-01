@@ -25,6 +25,7 @@ afterEach(async () => {
   if (previous === undefined) delete process.env.SWEEP_TEST_ROOT; else process.env.SWEEP_TEST_ROOT = previous;
 });
 const workerClock = { now: sweepMonotonicNow, setTimeout, clearTimeout };
+const sweepPreviewEnv: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_TEMP_SWEEP: "dry-run" };
 function fixture(flag?: string, timeoutMs = 10_000) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-worker-")); roots.push(root);
   fs.mkdirSync(path.join(root, "tree/nested"), { recursive: true });
@@ -280,17 +281,17 @@ test("production helper returns attempt reports and survives its own abandoned l
   }
 }, 30_000);
 
-test("a helper at its RSS threshold is replaced before the next attempt request", async () => {
+test.each([[319, 1], [320, 2]])("at %i MiB RSS two attempt requests use %i distinct helpers", async (rssMiB, expectedHelpers) => {
   const { root, env, command } = productionFixture();
   const saved = { ...process.env };
-  const settings = { ...env, SWEEP_FIXTURE_RSS_MIB: "321" };
+  const settings = { ...env, SWEEP_FIXTURE_RSS_MIB: String(rssMiB) };
   Object.assign(process.env, settings);
   const worker = new WorktreeSweepWorker({ executable: command[0], entry: command[1], args: command.slice(2) }, 20_000);
   try {
     expect(await worker.attemptTemp()).toMatchObject({ checked: 0 });
     expect(await worker.attemptTemp()).toMatchObject({ checked: 0 });
     const starts = fs.readFileSync(path.join(root, "starts"), "utf8").trim().split("\n");
-    expect(new Set(starts).size).toBe(2);
+    expect(new Set(starts).size).toBe(expectedHelpers);
   } finally {
     await worker.close();
     for (const key of Object.keys(settings)) {
@@ -812,7 +813,7 @@ test.skipIf(process.platform !== "linux")("a volume that turns critical during a
       }
       expect(pressure.volumes.find(row => row.level === "critical")?.freeBytes).toBe(1000 * 4096);
       const slices: string[] = [];
-      await reconcileAutomaticDiskCleaner(pressure, { env: {}, active: () => true, project: async () => "fixture", card: async () => true,
+      await reconcileAutomaticDiskCleaner(pressure, { env: { NODE_ENV: "test" }, active: () => true, project: async () => "fixture", card: async () => true,
         measure: reading => reading.volumes.map(row => ({ volume: row.volume!, roles: row.roles, freeBytes: row.freeBytes })),
         releases: async () => ({ kept: [], errors: 0 }),
         sweep: async request => { slices.push(request.class); return { kept: [], errors: 0, next: null, more: false }; } });
@@ -853,7 +854,7 @@ test.skipIf(process.platform !== "linux")("a helper grown past its yield mark fi
     `const rss = process.memoryUsage.rss.bind(process.memoryUsage);
     spyOn(process.memoryUsage, "rss").mockImplementation(() => globalThis.__grown ? ${SWEEP_YIELD_RSS_BYTES} : rss());`);
   await inState(state, async () => {
-    const report = await worker.temp({ LLV_TEMP_SWEEP: "dry-run" } as NodeJS.ProcessEnv);
+    const report = await worker.temp(sweepPreviewEnv);
     expect(fs.existsSync(path.join(root, "entered"))).toBeTrue();
     expect(report?.paused).toBeUndefined();
     expect(report?.removed.map(row => row.path).sort()).toEqual(names);
@@ -863,7 +864,7 @@ test.skipIf(process.platform !== "linux")("a helper grown past its yield mark fi
 test.skipIf(process.platform !== "linux")("memory pressure that starts during a temp traversal pauses it in the same request", async () => {
   const { root, state, worker, names } = tempTraversal(`fs.writeFileSync(path.join(root, "pressured"), "pressured")`);
   await inState(state, async () => {
-    const deferred = await worker.temp({ LLV_TEMP_SWEEP: "dry-run" } as NodeJS.ProcessEnv).catch((error: unknown) => error);
+    const deferred = await worker.temp(sweepPreviewEnv).catch((error: unknown) => error);
     expect(deferred).toBeInstanceOf(SweepWalkDeferred);
     expect((deferred as SweepWalkDeferred).reason).toBe("memory");
     expect(fs.existsSync(path.join(root, "pressured"))).toBeTrue();
@@ -886,6 +887,82 @@ test.skipIf(process.platform !== "linux")("a second Viewer starts no second help
     expect(fs.readFileSync(path.join(second.root, "starts"), "utf8").trim().split("\n")).toHaveLength(1);
   });
 }, 60_000);
+
+for (const starting of [false, true]) test.skipIf(process.platform !== "linux")(
+  `a successor starts no helper while its predecessor's orphan is ${starting ? "still starting" : "still alive after a walk"}`, async () => {
+  const attempt = JSON.stringify(path.join(import.meta.dir, "../runtime/attemptTempProduction.ts"));
+  const recordWalk = `
+    const production = await import(${attempt});
+    spyOn(production, "runAttemptTempSweep").mockImplementation(async () => {
+      fs.appendFileSync(path.join(root, "walks"), process.pid + "\\n");
+      return null;
+    });`;
+  const first = controlledWorker(() => `
+    fs.writeFileSync(path.join(root, "helper"), JSON.stringify({ pid: process.pid, guardian: process.ppid }));
+    if (${starting}) while (!fs.existsSync(path.join(root, "continue-start"))) await Bun.sleep(20);
+    ${recordWalk}
+  `);
+  const second = controlledWorker(() => recordWalk);
+  const launch = (fixture: typeof first, hold: boolean) => {
+    const entry = path.join(import.meta.dir, "worktreeSweepWorker.ts");
+    const args = [path.join(fixture.root, "controlled.ts"), path.join(import.meta.dir, "../worktreeSweep.worker.ts")];
+    return Bun.spawn([process.execPath, "-e", `
+      import fs from "node:fs";
+      import { WorktreeSweepWorker } from ${JSON.stringify(entry)};
+      const owner = new WorktreeSweepWorker({ executable: process.execPath, entry: "--preload", args: ${JSON.stringify(args)} }, 6_000);
+      try {
+        await owner.attemptTemp();
+        fs.writeFileSync(${JSON.stringify(path.join(fixture.root, "owner-ready"))}, "ready");
+        if (${hold}) await new Promise(() => setInterval(() => {}, 1000));
+      } finally { await owner.close(); }
+    `], { env: { ...process.env, LLV_STATE_DIR: first.state }, stdout: "ignore", stderr: "inherit" });
+  };
+  const predecessor = launch(first, true);
+  const procState = (pid: number) => {
+    try { return fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)?.[0]; }
+    catch { return undefined; }
+  };
+  let guardian: number | undefined, suspendedHelper: number | undefined;
+  try {
+    await waitForFile(path.join(first.root, starting ? "helper" : "owner-ready"));
+    const held = JSON.parse(fs.readFileSync(path.join(first.root, "helper"), "utf8"));
+    expect(procState(held.pid)).toBeDefined();
+    const walkPids = (root: string) => {
+      const file = path.join(root, "walks");
+      return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").map(Number) : [];
+    };
+    expect(walkPids(first.root)).toEqual(starting ? [] : [held.pid]);
+    guardian = held.guardian as number;
+    process.kill(guardian, "SIGSTOP");
+    suspendedHelper = held.pid as number;
+    process.kill(suspendedHelper, "SIGSTOP");
+    predecessor.kill("SIGKILL");
+    await predecessor.exited;
+    const successor = launch(second, false);
+    expect(await successor.exited).toBe(0);
+    expect(procState(held.pid)).toMatch(/^[RSDT]$/);
+    expect(fs.existsSync(path.join(second.root, "starts"))).toBeFalse();
+    expect(walkPids(second.root)).toEqual([]);
+    fs.writeFileSync(path.join(first.root, "continue-start"), "continue");
+    process.kill(suspendedHelper, "SIGCONT");
+    suspendedHelper = undefined;
+    process.kill(guardian, "SIGCONT");
+    guardian = undefined;
+    const until = Date.now() + 6_000;
+    while (procState(held.pid) && procState(held.pid) !== "Z" && Date.now() < until) await Bun.sleep(20);
+    expect([undefined, "Z"]).toContain(procState(held.pid));
+    expect(await launch(second, false).exited).toBe(0);
+    const starts = fs.readFileSync(path.join(second.root, "starts"), "utf8").trim().split("\n").map(Number);
+    expect(starts).toHaveLength(1);
+    expect(walkPids(second.root)).toEqual(starts);
+  } finally {
+    fs.writeFileSync(path.join(first.root, "continue-start"), "continue");
+    if (suspendedHelper !== undefined) process.kill(suspendedHelper, "SIGCONT");
+    if (guardian !== undefined) process.kill(guardian, "SIGCONT");
+    if (predecessor.exitCode === null && predecessor.signalCode === null) predecessor.kill();
+    await predecessor.exited;
+  }
+}, 45_000);
 
 test("a request past its time cap is ended as a time cap", async () => {
   const { worker } = fixture("--hang", 1_000);

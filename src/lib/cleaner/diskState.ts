@@ -55,8 +55,9 @@ export function readDiskCleanerPass(): DiskCleanerPass | null {
 
 export function diskCleanerAllowed(id: string, expected?: Pick<DiskCleanerPass, "project" | "mode">) {
   const currentMode = diskCleanerMode(process.env);
+  if (!currentMode || !viewerReleaseOwnsTraffic()) return false;
   const pass = readDiskCleanerPass();
-  return viewerReleaseOwnsTraffic() && !!currentMode && pass?.id === id && !pass.finished
+  return pass?.id === id && !pass.finished
     && pass.mode === currentMode
     && (!expected || pass.project === expected.project && pass.mode === expected.mode);
 }

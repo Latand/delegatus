@@ -36,7 +36,7 @@ export async function GET(request: Request): Promise<NextResponse> {
 
 function response(settings: OperatorSettings): OperatorSettingsResponse {
   return { ok: true, ...settings, commitAccount: forgeCommitAccountStatus(), diskCleanerEnvironment: diskCleanerEnvironment(process.env),
-    diskCleanerMode: diskCleanerMode(process.env, settings.diskCleaner?.value !== false) ?? "off" };
+    diskCleanerMode: diskCleanerMode(process.env) ?? "off" };
 }
 
 /** The client's write: the toggle sends `{ locale, source: "chosen" }`, a

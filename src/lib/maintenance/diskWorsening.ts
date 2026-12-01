@@ -17,6 +17,8 @@ export const WORSENED_SPACING_MS = 15 * 60_000;
 /** A critical volume is below this part of its capacity, or below the report's
  * critical mark on a large one (diskPressure.ts). */
 const CRITICAL_PART = 0.02;
+/** A critical volume has spent two fifths of its remaining breathing room. */
+const CRITICAL_RETRY_FRACTION = 0.6;
 
 /** The reading a pass is judged against. `measured` overrides a volume's free
  * space with a newer reading of it. */
@@ -34,7 +36,7 @@ export function diskBaseline(pressure: Pick<DiskPressure, "episode" | "volumes" 
 /** Whether the disk got worse since the pass that recorded `failed`:
  * - a volume turned critical, at once;
  * - after the spacing: a new pressure episode (the disk recovered in between), or
- *   a critical volume with no more than half the free space the pass left. */
+ *   a critical volume with at least 40% less free space than the pass left. */
 export function diskWorsened(failed: DiskBaseline, current: DiskBaseline, elapsedMs: number): boolean {
   const before = new Map(failed.volumes.map(row => [row.volume, row]));
   if (current.volumes.some(row => row.critical && !before.get(row.volume)?.critical)) return true;
@@ -42,7 +44,8 @@ export function diskWorsened(failed: DiskBaseline, current: DiskBaseline, elapse
   if (current.episode !== null && current.episode !== failed.episode) return true;
   return current.volumes.some(row => {
     const then = before.get(row.volume)?.freeBytes;
-    return row.critical && row.freeBytes !== null && typeof then === "number" && row.freeBytes <= then / 2;
+    return row.critical && row.freeBytes !== null && typeof then === "number" && then > 0
+      && row.freeBytes <= then * CRITICAL_RETRY_FRACTION;
   });
 }
 

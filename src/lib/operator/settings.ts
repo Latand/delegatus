@@ -109,17 +109,35 @@ function switchOf(value: unknown): CommitAttributionSetting | null {
   return { value: record.value, changedAt: record.changedAt };
 }
 
+function parseSettings(raw: string | null): Partial<OperatorSettingsFile> {
+  if (raw === null) return {};
+  const parsed = JSON.parse(raw) as Partial<OperatorSettingsFile> | null;
+  if (parsed?.schemaVersion !== 1) throw new Error("invalid operator settings");
+  return parsed;
+}
+
+function settingsOf(parsed: Partial<OperatorSettingsFile>): OperatorSettings {
+  return { locale: localeOf(parsed.locale), timeZone: timeZoneOf(parsed.timeZone),
+    commitAttribution: switchOf(parsed.commitAttribution), diskCleaner: switchOf(parsed.diskCleaner) };
+}
+
 function decodeSettings(raw: string | null): OperatorSettings {
-  const unset: OperatorSettings = { locale: null, timeZone: null, commitAttribution: null, diskCleaner: null };
-  let settings = unset;
-  try {
-    const parsed = JSON.parse(raw ?? "") as Partial<OperatorSettingsFile>;
-    if (parsed.schemaVersion === 1) settings = { locale: localeOf(parsed.locale), timeZone: timeZoneOf(parsed.timeZone),
-      commitAttribution: switchOf(parsed.commitAttribution), diskCleaner: switchOf(parsed.diskCleaner) };
-  } catch {
-    settings = unset;
-  }
-  return settings;
+  try { return settingsOf(parseSettings(raw)); }
+  catch { return settingsOf({}); }
+}
+
+/** Removal and writes need a readable current file. The display cache treats
+ * an unavailable snapshot the same as a missing one. */
+function readCurrentSettingsFile(): Partial<OperatorSettingsFile> {
+  const file = settingsFile();
+  const before = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!before) return {};
+  if (!before.isFile()) throw new Error("operator settings must be a regular file");
+  const raw = fs.readFileSync(file, "utf8");
+  const after = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!after || before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs
+    || before.mtimeNs !== after.mtimeNs || before.size !== after.size) throw new Error("operator settings changed during read");
+  return parseSettings(raw);
 }
 
 export function readOperatorSettings(): OperatorSettings {
@@ -135,13 +153,14 @@ export function operatorLocale(): OperatorLocale | null {
   }
 }
 
-/** On unless the operator switched it off. Read live, so the switch applies
-    without a restart. */
+/** Legacy installations with no setting start enabled. An unreadable or
+ * invalid setting withholds automatic removal authority. */
 export function operatorDiskCleanerEnabled(): boolean {
   try {
-    return readOperatorSettings().diskCleaner?.value !== false;
+    const { diskCleaner } = readCurrentSettingsFile();
+    return diskCleaner === undefined || switchOf(diskCleaner)?.value === true;
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -195,7 +214,11 @@ export function updateOperatorSettings(update: OperatorSettingsUpdate, now: stri
 }
 
 function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSettings | null {
-  const current = readOperatorSettings();
+  let parsed: Partial<OperatorSettingsFile>;
+  try { parsed = readCurrentSettingsFile(); }
+  catch { return null; }
+  const current = settingsOf(parsed);
+  if (parsed.diskCleaner !== undefined && !current.diskCleaner && update.diskCleaner === undefined) return null;
   const next: OperatorSettings = { ...current };
   let changed = false;
   if (update.locale) {

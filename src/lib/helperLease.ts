@@ -38,6 +38,8 @@ export type LeasedHelperOptions = {
       cap (backgroundPriority.ts). The guardian moves too, so it still ends its
       helper when the Viewer's own cgroup is torn down around it. */
   background?: { memoryCapBytes: number; placement?: "auto" | "host" | "container" | "off" };
+  /** A POSIX flock passed to the guardian and helper for their full lifetime. */
+  lifetimeLockFd?: number;
 };
 
 /* A process that owns no state directory still leases its helpers; they are
@@ -81,8 +83,11 @@ export function spawnLeasedHelper(
       ...(stateDirectory ? { LLV_HELPER_LEASE_TARGET: path.join(stateDirectory, "viewer-release.json") } : {}),
       ...(port && options.followRelease !== false ? { LLV_HELPER_LEASE_PORT: port } : {}),
       ...(options.input ? { LLV_HELPER_LEASE_INPUT: "3" } : {}),
+      LLV_HELPER_LEASE_SLOT: options.lifetimeLockFd === undefined ? undefined : "4",
     },
-    stdio: ["pipe", options.stdout ?? "ignore", options.stderr ?? "ignore", ...(options.input ? ["pipe" as const] : [])],
+    stdio: ["pipe", options.stdout ?? "ignore", options.stderr ?? "ignore",
+      ...(options.input || options.lifetimeLockFd !== undefined ? [options.input ? "pipe" as const : "ignore" as const] : []),
+      ...(options.lifetimeLockFd === undefined ? [] : [options.lifetimeLockFd])],
   });
   child.stdin?.on("error", () => { /* the guardian's exit reports the failure */ });
   if (options.background) lowerSpawnedPriority(child);

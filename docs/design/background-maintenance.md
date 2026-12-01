@@ -14,14 +14,16 @@ disk-pressure and memory readings. Queued readings go ahead of queued walks. A
 queued walk starts its time window when its turn comes, so a short tick behind a
 long walk runs after it.
 
-One helper process exists per install, held by two kernel locks that die with
-their holders:
+Two kernel locks control startup and succession for the sweep helper.
 
-- the Viewer takes `state/sweep-worker.owner.lock` before it starts a helper and
-  keeps it until that helper has closed, so a second Viewer generation or an
-  operator script starts no second process;
-- the helper takes `state/sweep-worker.lock` for its whole life, so an orphan
-  whose Viewer died finishes before another helper walks.
+- The Viewer takes `state/sweep-worker.owner.lock` before launch. On POSIX the
+  guardian and worker inherit the locked descriptor, so the slot stays held
+  while an orphaned worker is still alive.
+- The Viewer checks `state/sweep-worker.lock` before launch. The worker holds
+  this lock for its lifetime, including workers from earlier releases.
+
+On Windows the guardian opens a named job for the installation before it
+starts the worker. The job remains occupied through process teardown.
 
 A claimant that finds a lock taken leaves `state/sweep-worker.wanted`; the
 holder's helper reads it after each reply and exits, and the claimant's next
@@ -30,9 +32,11 @@ readings answer from the last one.
 
 Release retention runs in its own helper. It takes the same walk lease as every
 cleanup walk (`state/cleanup-walk.lock`) and the same memory admission, so it
-never walks beside a sweep. A deferred pass writes no report, holds the
-rollback pointer it was asked to protect and runs on a later tick; inside a
-disk-cleaner pass it resumes at the release phase.
+never walks beside a sweep. A pass refused at admission waits for a later
+tick. A pass that encounters memory pressure during a walk settles the current
+mutation, records its cursor and progress, and defers before starting the
+next candidate. The rollback pointer stays protected. Inside a disk-cleaner
+pass the next attempt resumes at the release phase.
 
 A long walk re-reads the volumes while it runs and sends each reading to the
 Viewer, at most one every 30 s, so the disk-pressure watch and the cleaner see
@@ -53,18 +57,20 @@ moves, so the first launch of a Viewer is placed like every later one and each
 child is born in the scope. The scope has `MemoryMax` at the process's cap plus
 128 MiB and no swap. In a container install the call enters the host the way the
 agent shims do, and the helper leaves the Viewer container's cgroup, whatever
-weight that cgroup has. Where no user manager answers, and in a container
-without the host shims, the process keeps nice and ionice, shares its starter's
-cgroup, and only the parent's memory sampling bounds it. `IOWeight` takes effect
-where the host delegates the io controller to the user manager; elsewhere the IO
-priority is ionice's. macOS applies nice; Windows lowers the started process's
-priority class. `DELEGATUS_AGENT_CPU=off` turns the placement off.
+weight that cgroup has. A capped Linux launch requires the kernel to report
+membership in that scope, a finite `memory.max` at or below the launch limit
+and `memory.swap.max` of zero. A nested helper can inherit the verified scope.
+A refused or unverifiable placement leaves the worker stopped. That includes a
+standalone launch when the user manager is unavailable or
+`DELEGATUS_AGENT_CPU=off` disables placement. `IOWeight` takes effect where the
+host delegates the IO controller. The command also sets ionice priority.
+macOS applies nice and Windows lowers the started process's priority class.
 
 ## Memory and time caps
 
 | Process | Memory | Time |
 | --- | --- | --- |
-| Sweep worker | replaced after a reply above 320 MiB; walks yield at 640 MiB; ended above 768 MiB | per request: 10 s readings, 60 s attempt, cleaner and evidence slices, 45 min worktree slice or temp sweep; cleaner pass: 20 min of walking across its resumptions, queue waits excluded |
+| Sweep worker | replaced after a reply at or above 320 MiB RSS, yields at 640 MiB and is ended above 768 MiB | per request: 10 s readings, 60 s attempt, cleaner and evidence slices, 45 min worktree slice or temp sweep; cleaner pass: 20 min of walking across its resumptions, queue waits excluded |
 | File scanner | ended above 3 GiB | 5 min per scan |
 | Account-migration inventory | ended above 1.5 GiB, restarted after 15 min | a poll past 30 min restarts it |
 | Release retention | ended above 768 MiB | 2 min per pass |
@@ -96,14 +102,17 @@ it.
 
 A disk that got worse ends a wait early, for every job: a volume that turned
 critical since the failed pass, at once; and, 15 minutes or more after that pass,
-a new pressure episode (the disk recovered in between) or a critical volume with
-no more than half the free space the pass left. A stable or slowly falling disk
-waits.
+a new pressure episode (the disk recovered in between) or a critical volume
+that lost at least 40% of the free space the pass left. A stable or slowly
+falling disk waits.
 
 A disk-cleaner pass that ends before the last scratch page hands its place to the
 next pass of the same project and mode, so every page gets its turn across capped
 passes. Evidence that stays backlogged or fails leaves the pass incomplete and
-scratch still gets its turn.
+scratch still gets its turn. Zero-removal passes compare the retained rows and
+a bounded fingerprint of pending evidence pages and scratch cursors. Repeated
+unchanged work waits up to an hour. A moving cursor, a changed retained root
+or worsening pressure keeps cleanup eligible.
 
 ## Process owners
 
@@ -127,8 +136,10 @@ table changes and every 15 minutes.
 
 Settings → General holds the automatic disk cleaner's switch
 (`operator-settings.json`, `diskCleaner`). It applies to the running Viewer,
-including a pass in progress. The service environment can only lower it:
-`LLV_CLEANER=off` or `dry-run`, and without `LLV_CLEANER`, the temp sweep's
+including a pass in progress. A missing setting uses the legacy enabled
+default. An unreadable file or an invalid switch refuses automatic removal.
+The service environment can lower the mode with `LLV_CLEANER=off` or
+`dry-run`. Without `LLV_CLEANER`, the temp sweep's
 `LLV_TEMP_SWEEP` set to off or to a preview value. The row and the System panel
 show the effective mode and name the variable that forces it. The
 attempt-scratch, worktree and temp sweeps keep their own settings.
@@ -137,7 +148,7 @@ The System panel lists the disk-cleanup worker, the file scanner, the
 account-migration inventory and release retention: whether each runs, its CPU
 and memory, what it is doing, and each job's last result and next retry.
 
-## Measurements
+## Earlier measurements
 
 Main at `a7d643a59` against this change at `f66917a28` (later commits change
 documentation only), 2026-12-01, one Linux machine at load 9–15.
@@ -194,7 +205,7 @@ attempt-scratch and cleaner helper: process-table reads 238, checkout reference
 walk 104, registry and state 8. Main's pressure helper: size accounting 14. This
 change's single helper: process-table reads 336, reference walk 54, registry and
 state 10, other 13. Retained reference proofs stay within 16 MiB, and the helper
-is replaced after a reply above 320 MiB.
+was replaced after a reply at or above 320 MiB RSS.
 
 **When passes recur.** On main only a cooldown or an interval spaces them: the
 cleaner runs 15 min after it finishes whatever the result, attempt scratch 60 s

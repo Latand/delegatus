@@ -13,9 +13,8 @@
  *
  * The user's systemd manager can move a process of the same user out of any
  * cgroup, a Viewer container's included. In a container the call enters the
- * host the way the agent shims do. Where no manager answers, the process keeps
- * nice and ionice, shares its starter's cgroup, and only the parent's memory
- * sampling bounds it.
+ * host the way the agent shims do. A capped Linux worker starts only after
+ * procfs and cgroupfs confirm its placement and limit.
  */
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -36,8 +35,9 @@ export const MAINTENANCE_UNIT_PREFIX = "delegatus-maintenance-";
 export const MAINTENANCE_SCOPE_ALLOWANCE_BYTES = 128 * 1024 ** 2;
 const NICE = "/usr/bin/nice";
 const IONICE = "/usr/bin/ionice";
+const UNLIMITED = "18446744073709551615";
 
-/* $1 uid, $2 pid, $3 unit, $4 memory limit in bytes. Runs in the host's PID
+/* $1 uid, $2 pid, $3 unit, $4 memory limit in bytes, $5 place|inherit. Runs in the host's PID
    namespace. The command line proves that the pid names the launching process
    itself: a container without the host's PIDs would otherwise move a stranger.
    `OOMPolicy` keeps the guardian alive to report a kernel kill; a manager too
@@ -45,30 +45,58 @@ const IONICE = "/usr/bin/ionice";
 const MANAGER_CALL = `grep -qa -- "$3" "/proc/$2/cmdline" || exit 1
 export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/$1}"
 export DBUS_SESSION_BUS_ADDRESS="\${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+unit=$3 pid=$2 limit=$4
+verify() {
+  group=$(sed -n 's/^0:://p' "/proc/$pid/cgroup") || return 1
+  case "$group" in */${MAINTENANCE_SLICE}/${MAINTENANCE_UNIT_PREFIX}*.scope) ;; *) return 1 ;; esac
+  if [ "$operation" = place ] && [ "\${group##*/}" != "$unit" ]; then return 1; fi
+  IFS= read -r cap < "/sys/fs/cgroup$group/memory.max" || return 1
+  IFS= read -r swap < "/sys/fs/cgroup$group/memory.swap.max" || return 1
+  case "$cap" in ""|*[!0-9]*) return 1 ;; esac
+  [ "$cap" -gt 0 ] && [ "$cap" -le "$limit" ] && [ "$swap" = 0 ]
+}
+operation=$5
+if [ "$operation" = inherit ]; then verify; exit $?; fi
 manager() { busctl --user --timeout=5 call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager "$@"; }
 manager SetUnitProperties 'sba(sv)' ${MAINTENANCE_SLICE} true 2 CPUWeight t ${MAINTENANCE_CPU_WEIGHT} IOWeight t ${MAINTENANCE_IO_WEIGHT}
-unit=$3 pid=$2 limit=$4
 scope() { count=$1; shift; manager StartTransientUnit 'ssa(sv)a(sa(sv))' "$unit" fail "$count" PIDs au 1 "$pid" Slice s ${MAINTENANCE_SLICE} MemoryMax t "$limit" MemorySwapMax t 0 CollectMode s inactive-or-failed Description s 'Delegatus maintenance' "$@" 0; }
-scope 7 OOMPolicy s continue || scope 6`;
+scope 7 OOMPolicy s continue || scope 6 || exit 1
+if [ "$limit" = ${UNLIMITED} ]; then exit 0; fi
+tries=0
+while [ "$tries" -lt 200 ]; do
+  if verify; then exit 0; fi
+  sleep 0.01
+  tries=$((tries + 1))
+done
+exit 1`;
 
 /* $1 host|container, $2 unit, $3 memory limit, $4 the manager call; the rest
-   is the command. The lease and input descriptors stay out of every placement
-   call. The command runs wherever the placement ends. */
+   is the command. The lifetime slot, lease and input stay out of placement calls. */
 const PLACE_AND_EXEC = `mode=$1 unit=$2 limit=$3 call=$4
 shift 4
 uid=$(id -u)
 place() {
-  if [ "$mode" = container ]; then
-    nsenter -t 1 -m -p -C --no-fork -- /usr/bin/setpriv --reuid="$uid" --regid="$(id -g)" --groups="$(id -G | tr ' ' ',')" -- /usr/bin/env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS /bin/sh -c "$call" delegatus-manager "$uid" "$$" "$unit" "$limit"
+  operation=place
+  case "$mode" in inherit-*) operation=inherit ;; esac
+  if [ "$mode" = unavailable ]; then return 1; fi
+  if [ "\${mode##*-}" = container ]; then
+    nsenter -t 1 -m -p -C --no-fork -- /usr/bin/setpriv --reuid="$uid" --regid="$(id -g)" --groups="$(id -G | tr ' ' ',')" -- /usr/bin/env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS /bin/sh -c "$call" delegatus-manager "$uid" "$$" "$unit" "$limit" "$operation"
   else
-    /bin/sh -c "$call" delegatus-manager "$uid" "$$" "$unit" "$limit"
+    /bin/sh -c "$call" delegatus-manager "$uid" "$$" "$unit" "$limit" "$operation"
   fi
 }
-if place </dev/null >/dev/null 2>&1 3<&-; then
-  tries=0
-  while [ $tries -lt 200 ] && ! grep -q -- "$unit" "/proc/$$/cgroup"; do sleep 0.01; tries=$((tries + 1)); done
+if [ "$limit" != ${UNLIMITED} ]; then
+  if ! place </dev/null >/dev/null 2>&1 3<&- 4<&-; then
+    echo "[maintenance] worker launch refused without a verified maintenance memory limit" >&2
+    exit 78
+  fi
+else
+  if place </dev/null >/dev/null 2>&1 3<&- 4<&-; then
+    tries=0
+    while [ $tries -lt 200 ] && ! grep -q -- "$unit" "/proc/$$/cgroup"; do sleep 0.01; tries=$((tries + 1)); done
+  fi
+  grep -q -- "$unit" "/proc/$$/cgroup" || echo "[maintenance] no systemd scope for this launch; it shares its starter's cgroup" >&2
 fi
-grep -q -- "$unit" "/proc/$$/cgroup" || echo "[maintenance] no systemd scope for this launch; it shares its starter's cgroup" >&2
 exec "$@"`;
 
 export type BackgroundCommandPorts = {
@@ -112,11 +140,18 @@ export function backgroundCommand(command: string, args: string[], ports: Backgr
   if (exists(NICE)) wrapped = [NICE, "-n", String(BACKGROUND_NICE), ...wrapped];
   // `-t` keeps the command running where a sandbox refuses the IO class.
   if (platform === "linux" && exists(IONICE)) wrapped = [IONICE, "-t", "-c", "2", "-n", "7", ...wrapped];
-  const mode = platform === "linux" ? placementMode(ports.env ?? process.env, exists, ports.placement ?? "auto",
-    ports.cgroup ?? (() => fs.readFileSync("/proc/self/cgroup", "utf8"))) : null;
+  const env = ports.env ?? process.env;
+  const requested = ports.placement ?? "auto";
+  const cgroup = ports.cgroup ?? (() => fs.readFileSync("/proc/self/cgroup", "utf8"));
+  let mode: string | null = platform === "linux" ? placementMode(env, exists, requested, cgroup) : null;
+  const requireLimit = platform === "linux" && ports.memoryMaxBytes !== undefined
+    && (env.NODE_ENV !== "test" || requested === "host" || requested === "container");
+  if (!mode && requireLimit) mode = insideMaintenanceScope(cgroup)
+    ? env.LLV_DOCKER_NSENTER_SHIMS === "1" ? "inherit-container" : "inherit-host"
+    : "unavailable";
   if (!mode) return { command: wrapped[0]!, args: wrapped.slice(1) };
   const unit = `${MAINTENANCE_UNIT_PREFIX}${randomUUID().slice(0, 12)}.scope`;
-  const limit = ports.memoryMaxBytes ? String(Math.ceil(ports.memoryMaxBytes)) : "18446744073709551615";
+  const limit = ports.memoryMaxBytes === undefined ? UNLIMITED : String(Math.ceil(ports.memoryMaxBytes));
   return { command: "/bin/sh", args: ["-c", PLACE_AND_EXEC, "delegatus-maintenance", mode, unit, limit, MANAGER_CALL, ...wrapped] };
 }
 

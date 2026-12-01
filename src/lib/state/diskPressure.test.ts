@@ -21,6 +21,7 @@ import {
   provisioningReads,
   readDiskPressure,
   readDiskPressureInHelper,
+  refreshDiskPressureInHelper,
   worktreeDiskWait,
   type DiskProbe,
 } from "./diskPressure";
@@ -28,6 +29,38 @@ import { buildPipeline, savePipelines } from "@/lib/pipelines/store";
 
 /* Every volume here is a fake probe answer: nothing reads a real disk. */
 const GiB = 1024 ** 3;
+
+test("a vanished representative reselects the surviving pressured checkout during a walk and a poll", async () => {
+  const old = process.env.LLV_STATE_DIR;
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "disk-volume-handoff-"));
+  process.env.LLV_STATE_DIR = fixture;
+  try {
+    const target = path.join(fixture, "secondary");
+    fs.mkdirSync(target);
+    const checkouts = ["first", "second"].map(name => path.join(fixture, name));
+    for (const checkout of checkouts) fs.symlinkSync(target, checkout, "dir");
+    let at = Date.UTC(2030, 0, 1);
+    let freeBytes = 5 * GiB;
+    const probe: DiskProbe = directory => checkouts.includes(directory) && fs.existsSync(directory)
+      ? { volume: "secondary", freeBytes, totalBytes: 100 * GiB }
+      : { volume: "parent", freeBytes: 200 * GiB, totalBytes: 500 * GiB };
+    const ports = { now: () => at, worktrees: checkouts, tempRoots: [], probe, caches: new Map(), probeOnly: true };
+    expect((await readDiskPressureInHelper(ports)).volumes.find(row => row.volume === "secondary")).toMatchObject({ level: "warning" });
+    fs.unlinkSync(checkouts[0]!);
+    freeBytes = 0.5 * GiB;
+    at += 31_000;
+    expect(refreshDiskPressureInHelper(ports)?.volumes.find(row => row.volume === "secondary"))
+      .toMatchObject({ level: "critical", freeBytes });
+    // Recreate the first path and then remove the second, exercising the full poll.
+    fs.symlinkSync(target, checkouts[0]!, "dir");
+    fs.unlinkSync(checkouts[1]!);
+    at += 31_000;
+    expect((await readDiskPressureInHelper(ports)).volumes.find(row => row.volume === "secondary")).toMatchObject({ level: "critical", freeBytes });
+  } finally {
+    if (old === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = old;
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
+});
 test("the leased pressure probe performs no consumer walk even during a disk episode", async () => {
   const old = process.env.LLV_STATE_DIR;
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "disk-probe-"));

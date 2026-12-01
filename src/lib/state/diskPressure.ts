@@ -236,6 +236,27 @@ export function oneRootPerVolume(roots: readonly DiskRoot[], placement: VolumePl
   return [...representatives.values()];
 }
 
+function placedVolumeReader(roots: { fixed: DiskRoot[]; checkouts: DiskRoot[]; temp: DiskRoot[] },
+  placement: VolumePlacement, probe: DiskProbe = probeDisk) {
+  let representatives: DiskRoot[] | undefined;
+  return () => {
+    const sampled = new Map<string, ReturnType<DiskProbe>>();
+    const read: DiskProbe = directory => {
+      if (!sampled.has(directory)) sampled.set(directory, probe(directory));
+      return sampled.get(directory)!;
+    };
+    representatives ??= oneRootPerVolume(roots.checkouts, placement, read);
+    if (representatives.some(root => placement.volumes.get(root.directory)
+      !== ((!root.view || tempViewAvailable(root.view)) ? read(root.directory)?.volume : undefined))) {
+      // Checkout paths can be replaced without a change to mountinfo.
+      // Rebuild the grouping before publishing a reading that lost a volume.
+      placement.volumes.clear();
+      representatives = oneRootPerVolume(roots.checkouts, placement, read);
+    }
+    return diskVolumes([...roots.fixed, ...representatives, ...roots.temp], read);
+  };
+}
+
 let keptPaths: { file: string; stamp: string; worktrees: string[] } | undefined;
 async function diskKeptPaths() {
   const file = statePath("worktree-sweep-report.json");
@@ -363,8 +384,8 @@ export function diskPressureWakeReady(pressure: DiskPressure, now = Date.now()):
 }
 
 type PressureCache = { pressure: DiskPressure; observedAt: number; measuring?: Promise<void>; unwrittenAgainst?: string;
-  /** The roots of the last volume reading, for a refresh in the middle of a walk. */
-  roots?: DiskRoot[]; probe?: DiskProbe; placement?: VolumePlacement };
+  /** Reads the last poll's inputs again in the middle of a walk. */
+  readVolumes?: () => DiskVolume[]; placement?: VolumePlacement };
 const caches = new Map<string, PressureCache>();
 
 function readReport(file: string): DiskPressure | null {
@@ -451,18 +472,19 @@ export async function readDiskPressureInHelper(ports: {
   const worktreeView = (directory: string) => tempViewFor(directory, tempRoots);
   const accessible = (directory: string) => (worktreeView(directory)?.via ?? "") + directory;
   if (!ports.measureOnly) {
-    let roots = ports.roots;
-    if (!roots) {
+    if (ports.roots) {
+      const roots = ports.roots;
+      cached.readVolumes = () => diskVolumes(roots, ports.probe);
+    } else {
       const stamp = mountStamp(tempRoots);
       if (cached.placement?.stamp !== stamp || now() - cached.placement.at >= PLACEMENT_TTL_MS || now() < cached.placement.at)
         cached.placement = { stamp, at: now(), volumes: new Map() };
-      roots = [{ role: "state", directory }, ...stageDiskRoots(process.env, tempRoots, inputs.usesClaude),
-        ...oneRootPerVolume(worktrees.map(directory => ({ role: "worktrees", directory: accessible(directory), view: worktreeView(directory) })),
-          cached.placement, ports.probe),
-        ...tempRoots.map(root => ({ role: "temp", directory: root.via + root.path, view: root }))];
+      const fixed = [{ role: "state", directory }, ...stageDiskRoots(process.env, tempRoots, inputs.usesClaude)];
+      const checkouts = worktrees.map(directory => ({ role: "worktrees", directory: accessible(directory), view: worktreeView(directory) }));
+      const temp = tempRoots.map(root => ({ role: "temp", directory: root.via + root.path, view: root }));
+      cached.readVolumes = placedVolumeReader({ fixed, checkouts, temp }, cached.placement, ports.probe);
     }
-    cached.roots = roots; cached.probe = ports.probe;
-    cached.pressure = observeDiskPressureReport(file, () => diskVolumes(roots!, ports.probe), new Date(now()).toISOString(), cached);
+    cached.pressure = observeDiskPressureReport(file, cached.readVolumes, new Date(now()).toISOString(), cached);
     cached.observedAt = now();
   }
   if (!ports.probeOnly && diskConsumerMeasurementDue(cached.pressure, now()) && !cached.measuring) {
@@ -574,9 +596,9 @@ export async function readDiskPressureInHelper(ports: {
 export function refreshDiskPressureInHelper(ports: { now?: () => number; caches?: Map<string, PressureCache> } = {}): DiskPressure | null {
   const now = ports.now ?? Date.now;
   const cached = (ports.caches ?? caches).get(stateDir());
-  if (!cached?.roots || now() - cached.observedAt < OBSERVATION_TTL_MS) return null;
+  if (!cached?.readVolumes || now() - cached.observedAt < OBSERVATION_TTL_MS) return null;
   cached.pressure = observeDiskPressureReport(statePath("disk-pressure-report.json"),
-    () => diskVolumes(cached.roots!, cached.probe), new Date(now()).toISOString(), cached);
+    cached.readVolumes, new Date(now()).toISOString(), cached);
   cached.observedAt = now();
   return structuredClone(cached.pressure);
 }

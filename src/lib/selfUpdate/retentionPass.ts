@@ -3,7 +3,7 @@ import type { ChildProcess } from "node:child_process";
 import { leasedHelperInput, endLeasedHelper } from "@/lib/helperLease";
 import { endedByKernel } from "@/lib/maintenance/backgroundPriority";
 import { recordPass, recordWaiting, type PassOutcome } from "@/lib/maintenance/passLedger";
-import { SweepWalkDeferred, withSweepWalk } from "@/lib/pipelines/sweepWalkAdmission";
+import { SweepWalkDeferred, sweepPressureCheckpoint, withSweepWalk } from "@/lib/pipelines/sweepWalkAdmission";
 import { sweepMonotonicNow } from "@/lib/runtime/attemptTempDeadline";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { retentionWorkerLaunch, spawnRetentionHelper, type RetentionInspection } from "./retentionWorker";
@@ -139,15 +139,18 @@ export async function serveRetentionPass(inspection?: RetentionInspection, ports
             dryRun: readDiskCleanerPass()?.mode !== "on",
           } : undefined;
           const deadline = sweepMonotonicNow() + (Number.isFinite(message.deadlineAt) ? message.deadlineAt - Date.now() : RETENTION_PASS_MS);
+          const pause = sweepPressureCheckpoint(true);
+          const pressured = ports.pressured ?? (() => pause(sweepMonotonicNow()));
           void withSweepWalk(deadline, async () => {
             const { retainReleases } = await import("./retention");
             return retainReleases(message.record, message.inputs, {
-              reportFile: message.reportFile, env: message.env, inspection, cleaner, now: message.now === undefined ? Date.now : () => message.now,
+              reportFile: message.reportFile, env: message.env, inspection, cleaner, pressured,
+              now: message.now === undefined ? Date.now : () => message.now,
               current: claim => new Promise<Current>((resolve, reject) => {
                 const id = ++sequence; pending.set(id, { resolve, reject }); send({ kind: "current", id, ...(claim === undefined ? {} : { claim }) });
               }),
             });
-          }, ports.pressured).then(report => {
+          }, pressured).then(report => {
             send({ kind: "report", report });
             if (typeof report.runId === "string") console.error(`[self-update] retention pass ${report.runId} complete; ${report.errors.length} error(s)`);
             resolve();
