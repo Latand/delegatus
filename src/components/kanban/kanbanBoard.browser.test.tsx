@@ -36538,9 +36538,11 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
             if (meter.bar === null) continue;
             const percent = /(\d+(?:[.,]\d+)?)\s*%/.exec(meter.value);
             const amount = /(\d+(?:[.,]\d+)?)\s*GiB/.exec(meter.value);
-            /* The memory lines name used of total ("23 GiB / 32 GiB"). */
+            /* The memory lines name used of total ("23 GiB / 32 GiB"). The disk line names what is free ("1.4 GiB free"), and its bar fills by the share used, as the memory bars do. */
+            const amountShare = amount && TOTAL_GIB[meter.label] ? (100 * Number(amount[1]!.replace(",", "."))) / TOTAL_GIB[meter.label]! : null;
+            const diskLine = meter.label === "Disk" || meter.label === "Диск";
             const named = percent ? Number(percent[1]!.replace(",", ".")) : usedShare(meter.value)
-              ?? (amount && TOTAL_GIB[meter.label] ? (100 * Number(amount[1]!.replace(",", "."))) / TOTAL_GIB[meter.label]! : null);
+              ?? (amountShare !== null && diskLine ? 100 - amountShare : amountShare);
             if (named === null) fail(`the line "${meter.label}" has a bar and no reading to compare it with: "${meter.value}"`);
             else if (Math.abs(named - meter.bar) > 2) fail(`"${meter.label} ${meter.value}" stands beside a bar drawn at ${meter.bar}%`);
           }
@@ -36844,6 +36846,14 @@ describe("compact System disk rows", () => {
                 expect(access).toHaveLength(count + (same ? 2 : 3));
                 expect(await disk.evaluateAll(rows => rows.map(row => row.getAttribute("data-disk-level")))).toEqual(same ? Array(count).fill("warning") : ["warning", "critical"]);
                 expect((await notice.innerText()).includes(translate(lang, "resources.diskWaitingShort"))).toBe(!same);
+                /* The bar fills by the share used, as RAM's does, while the reading names what is free: 69 of 1024 GiB free draws 93%, 1.5 of 128 GiB free draws 99%. */
+                const usedShares = same ? Array(count).fill(100 - (100 * 69) / 1024) : [100 - (100 * 69) / 1024, 100 - (100 * 1.5) / 128];
+                const drawn = await disk.evaluateAll(rows => rows.map(row => {
+                  const track = row.querySelector<HTMLElement>("[data-meter-bar]")!;
+                  return (100 * (track.firstElementChild as HTMLElement).getBoundingClientRect().width) / track.getBoundingClientRect().width;
+                }));
+                expect(drawn).toHaveLength(count);
+                for (const [index, share] of usedShares.entries()) expect(Math.abs(drawn[index]! - share), `${name} row ${index}: drawn ${drawn[index]}%, used ${share}%`).toBeLessThan(1.5);
 
                 const clipped = await notice.evaluate(element => {
                   const footer = element.closest("[data-resources-footer]")!.getBoundingClientRect();
