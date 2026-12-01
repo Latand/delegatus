@@ -115,13 +115,13 @@ export function evaluateAgentState(facts: AgentFacts, now: number, policy = AGEN
  * obligations distinct so recovery can resume the delivery it already owns. */
 export function hostTurnBusy(facts: AgentFacts, now: number): Fact<boolean> {
   if (!facts.turn.determined) return facts.turn;
+  if (facts.turn.evidence.validUntil !== undefined && facts.turn.evidence.validUntil < now)
+    return unknown("host work observation expired", facts.turn.evidence);
+  if (facts.turn.value.state === "open") return fact(true, facts.turn.evidence);
   if (!facts.obligations.determined) return facts.obligations;
-  for (const input of [facts.turn, facts.obligations]) {
-    if (input.evidence.validUntil !== undefined && input.evidence.validUntil < now) {
-      return unknown("host work observation expired", input.evidence);
-    }
-  }
-  return fact(facts.turn.value.state === "open" || facts.obligations.value.some(value => value.startsWith("background:")),
+  if (facts.obligations.evidence.validUntil !== undefined && facts.obligations.evidence.validUntil < now)
+    return unknown("host work observation expired", facts.obligations.evidence);
+  return fact(facts.obligations.value.some(value => value.startsWith("background:")),
     facts.turn.evidence);
 }
 

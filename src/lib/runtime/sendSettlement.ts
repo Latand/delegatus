@@ -727,7 +727,12 @@ async function recipientStillWorking(
     || currentEntry?.structuredHost?.writerClaimEpoch !== entry?.structuredHost?.writerClaimEpoch
     || recipientObservation(current) !== recipientObservation(file)
     || (host && structuredDeliveryHostForConversation(subject.conversationId, registry) !== host)) return true;
-  if (!evidence.readable || !evidence.value) return false;
+  if (!evidence.readable || !evidence.value) {
+    // An idle broker can disagree with a verified native opening. Keep the
+    // original in-turn deadline without renewing it from the idle observation.
+    return accepted !== null && observedAt < accepted + (ports.inTurnCeilingMs ?? SEND_SETTLEMENT_IN_TURN_CEILING_MS)
+      && awaitingRecipientTurn(registry, current, subject.conversationId, observedAt);
+  }
   const progress = ports.progress === undefined ? ownedDeliveryProgressStore() : ports.progress;
   progress?.deadline?.(subject.operationId, new Date(observedAt + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS)).toISOString(), "turn-boundary");
   return true;

@@ -10,6 +10,8 @@ import { readStructuredHostRecords } from "@/lib/runtime/structuredHostControl";
 import { observeAgentProcess } from "./process";
 import { StructuredDeliveryQueue } from "@/lib/runtime/structuredDeliveryQueue";
 import type { EngineHost } from "@/lib/runtime/engineHost";
+import { FakeEngineHost } from "@/lib/runtime/fixtures/fakeEngineHost";
+import { hostControlFactsFromHealth } from "./control";
 import * as deliveryController from "@/lib/runtime/structuredDeliveryController";
 import { runStructuredHostRetirementSweep } from "@/lib/runtime/structuredHostRetirement";
 import { determined } from "@/lib/runtime/determinable";
@@ -308,16 +310,14 @@ test("idle Claude conflict has a restart-stable deadline and retains genuinely o
   expect(row.verdict.state).toBe("working");
   expect(centralIdleEligible(row.facts, f.service.ports.now())).toBe(false);
   const columns = f.entry().structuredHost!;
-  const idle = spyOn(deliveryController, "structuredDeliveryHostForConversation").mockReturnValue({
-    agentControlState: () => ({ sessionKey: FIXTURE_SESSION, status: "idle", turnId: null, idle: true,
-      attentionPending: false, activeFlags: [], transport: { pid: columns.process!.pid,
-        startIdentity: columns.process!.startIdentity, endpoint: columns.endpoint } }),
-  } as EngineHost);
+  const health = { ...await new FakeEngineHost().health(), sessionKey: FIXTURE_SESSION, pid: columns.process!.pid,
+    processStartIdentity: columns.process!.startIdentity, endpoint: columns.endpoint };
+  const host = Object.assign(new FakeEngineHost(undefined, health), { agentControlState: () => hostControlFactsFromHealth(health) });
+  const idle = spyOn(deliveryController, "structuredDeliveryHostForConversation").mockReturnValue(host);
   try {
     setSystemTime(new Date(f.service.ports.now()));
-    const owner = f.registry.recordDirectAdmission({ handOff: { conversationId: FIXTURE_CONVERSATION,
-      clientMessageId: "native-open-send", command: { kind: "send", policy: "queue" }, text: "continue",
-      contentDigest: null, evidenceText: "continue", evidenceImageCount: 0 } })!;
+    const owner = await f.registry.deliveryWriteOrBusy({ label: "fixture.native-open-send" }, () =>
+      f.registry.holdDelivery(FIXTURE_CONVERSATION, "continue", "native-open-send"));
     f.advance(500);
     await successor.request();
     const { resolveSendReceipt, sendSettlementDeadline } = await import("@/lib/runtime/sendSettlement");
