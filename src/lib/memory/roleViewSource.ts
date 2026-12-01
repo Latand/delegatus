@@ -413,11 +413,12 @@ export function persistedMergeEndpoint(id: string): string | undefined {
 
 /** Cold, one-time recovery inventory. Read only archive identities, never texts
  * or request histories. Versions and explicit operator removals stay excluded. */
-export function budgetArchiveCandidates(limit?: number, decisionsOnly = false): { id: string; scope: string }[] {
+export function budgetArchiveCandidates(limit?: number, decisionsOnly = false, scopes?: string[]): { id: string; scope: string }[] {
   if (!roleMemoryCollection()) return [];
-  return reader("__llvCurationVersionReader").query<{ id: string; scope: string }, [number, string, number]>(`
+  return reader("__llvCurationVersionReader").query<{ id: string; scope: string }, SQLQueryBindings[]>(`
     SELECT json_extract(value_json, '$.id') AS id, json_extract(value_json, '$.scope') AS scope
     FROM state_rows AS archived WHERE collection = 'role_memory' AND row_key > 'r:' AND row_key < 'r;'
+      ${scopes ? "AND json_extract(value_json, '$.scope') IN (SELECT value FROM json_each(?))" : ""}
       AND json_extract(value_json, '$.state') = 'archived'
       AND json_extract(value_json, '$.versionOf') IS NULL
       AND ((? = 0 AND (json_extract(value_json, '$.reason') = 'budget'
@@ -429,7 +430,7 @@ export function budgetArchiveCandidates(limit?: number, decisionsOnly = false): 
               WHERE ${acceptedSourceSql} OR json_array_length(src.value_json, '$.acceptedDecisionIds') > 0
           ))))
     ORDER BY row_key LIMIT ?
-  `).all(Number(decisionsOnly), JSON.stringify(legacyAcceptedRules), limit ?? -1).map(row => ({ ...row, scope: canonicalScope(row.scope) }));
+  `).all(...(scopes ? [JSON.stringify(scopes)] : []), Number(decisionsOnly), JSON.stringify(legacyAcceptedRules), limit ?? -1).map(row => ({ ...row, scope: canonicalScope(row.scope) }));
 }
 
 /** A foreign recovery scope needs an accurate inventory without loading its project. */

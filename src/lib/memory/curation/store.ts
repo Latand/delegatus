@@ -348,7 +348,7 @@ type CurationSummary = { active: boolean; pressure: boolean; urgent: boolean; ne
 // tokens are not retained; the source histories never enter this memo.
 const shared = globalThis as typeof globalThis & {
   __llvCurationSummaries?: Map<string, { stamp: string; rowStamp: string; projectStamp: string; scopeKeys: string[]; sourceVersion: string; ruleKeys: string[]; summary: CurationSummary }>;
-  __llvCurationSweep?: { stamp: string; pending: boolean };
+  __llvCurationSweep?: { stamp: string; pending: boolean; owners?: Map<string, boolean> };
 };
 const summaries = shared.__llvCurationSummaries ??= new MeasuredCache("summaries", "memory/curation/store");
 function* curationStatusSteps(project: string, now = Date.now(), setting = effectiveCurationSetting(readSeatTickSettings(canonicalProject(project))), scopeRows?: readonly RoleMemoryScopeRow[], cacheSummary = true, fence?: CurationReadFence) {
@@ -445,6 +445,20 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   }
   const sweepAnchor = machine?.kind === "machine" ? [machine.budgetSweepAttemptedAt, machine.budgetSweepEndedAt].filter((at): at is string => !!at).sort().at(-1) : undefined;
   const sweepDue = sweepPending && !(sweepAnchor && now < Date.parse(sweepAnchor) + setting.intervalMs);
+  // A different project's repository can supply evidence missing on the
+  // last host. Its own claim interval still applies.
+  let ownsPending = false;
+  if (sweepPending && !sweepDue && !summary.active && (!lastClaimAt || now >= Date.parse(lastClaimAt) + setting.intervalMs)) {
+    const ownScopes = selectedKeys().map(key => key.slice(2)).filter(scope => scopeProject(scope) !== null);
+    const ownsArchive = () => budgetArchiveCandidates(1, sweepMode === "decisions", ownScopes).length > 0
+      || outstandingDecisionPairs(machine).some(({ source, replacement }) =>
+        [source, replacement].some(row => scopeProject(canonicalScope(row.scope)) === canonicalProject(project)));
+    const owners = shared.__llvCurationSweep.owners ??= new Map();
+    ownsPending = owners.get(key) ?? ownsArchive();
+    owners.set(key, ownsPending);
+    if (owners.size > 32) owners.delete(owners.keys().next().value!);
+    fence?.value("owns-archive:" + project, ownsArchive, ownsPending);
+  }
   const urgent = summary.urgent || sweepDue;
   const batch = selectImportBatch(project);
   fence?.value("import:" + project, () => selectImportBatch(project), batch);
@@ -456,7 +470,7 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   const importing = !!batch && (!lastPass || lastPass.state === "succeeded");
   // Failed/no-op passes spend the durable interval. A new over-bound
   // revision requests immediate integration, without reopening the same claim.
-  const anchor = [lastAt, lastClaimAt, ...(!hasMemoryWork ? [decisionsAt] : []), ...(!summary.active && !batch && sweepPending ? [sweepAnchor] : [])].filter((at): at is string => !!at).sort().at(-1);
+  const anchor = [lastAt, lastClaimAt, ...(!hasMemoryWork ? [decisionsAt] : []), ...(!summary.active && !batch && sweepPending && !ownsPending ? [sweepAnchor] : [])].filter((at): at is string => !!at).sort().at(-1);
   const eligibleAt = anchor ? Date.parse(anchor) + setting.intervalMs : now;
   const due = setting.enabled && active && (urgent || importing || now >= eligibleAt);
   const trigger = urgent ? "pressure" : !anchor ? "initial" : pressure ? "pressure" : newLessons >= CURATION_NEW_LESSONS ? "new-lessons" : "interval";

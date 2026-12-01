@@ -1233,10 +1233,12 @@ test.each(["in-code", "in-instructions", "stale"] as const)("foreign recovery re
   refusal(p, input({ [foreign]: [] }, { restore: [id], archive: [{ id, reason, where: "AGENTS.md:1", note: "This instruction file exists only in the sweep host." }] }), "CURATE_EVIDENCE");
   expect(row(id)).toEqual(before);
   ended(p);
+  expect(claimPass({ project: "empty-foreign-project", repoDir: dir, now: NOW + 2000 })).toBeNull();
   const ownerRepo = path.join(dir, "owner-repository");
   fs.mkdirSync(ownerRepo);
   fs.writeFileSync(path.join(ownerRepo, "AGENTS.md"), "Check the owning project's repository before retiring guidance.\n");
   const owner = claimPass({ project: "recovery-other", repoDir: ownerRepo, now: NOW + 2000 })!;
+  expect(owner.budgetSweepCandidates?.[foreign]).toEqual([id]);
   applyCuration(owner, input({ [foreign]: [] }, { restore: [id], archive: [{ id, reason, where: "AGENTS.md:1", note: "The owning project's admitted repository supplies this evidence." }] }), at(3000));
   expect(row(id)).toMatchObject({ state: "archived", reason, where: "AGENTS.md:1" });
 });
