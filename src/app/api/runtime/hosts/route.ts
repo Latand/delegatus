@@ -1,3 +1,4 @@
+import { journalHostWorkReader } from "@/lib/runtime/deploymentLedger";
 import { entryRevision } from "@/lib/agentState/binding";
 import { servingAgentStateService } from "@/lib/agentState/service";
 import { randomUUID } from "node:crypto";
@@ -75,6 +76,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<KillResponse 
   const observed = key ? registry.hostEntry(key) : null;
   if (observed && intent.kind === "idle") await servingAgentStateService()?.refreshForEffect(observed);
   let capture: ReturnType<typeof registry.captureStructuredTerminationSurvivors> = null;
+  const journalWork = journalHostWorkReader();
   const authorize = () => {
     if (key) {
       const current = registry.hostEntry(key);
@@ -85,7 +87,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<KillResponse 
         return { status: 409 as const, error: "structured host changed since observation" };
       }
     }
-    return structuredHostKillRefusal(ref, intent, body.includeSeat === true, { captureBase: capture ? observed ?? undefined : undefined });
+    return structuredHostKillRefusal(ref, intent, body.includeSeat === true, { journalWork, captureBase: capture ? observed ?? undefined : undefined });
   };
   const refusal = authorize();
   if (refusal) return NextResponse.json({ error: refusal.error }, { status: refusal.status });

@@ -7,6 +7,7 @@ import type { Database } from "bun:sqlite";
 import { journalSession, idleContinuationCurrent, retirementBlocked } from "./journalIdleEvidence";
 import { statePath } from "@/lib/configDir";
 
+import { runtimeIdleFence, runtimeIdleKillMatches, type RuntimeIdleKillFence } from "./contracts";
 import type { RuntimeOperationReceipt, RuntimeStartupOperationCursor, ViewerDeploymentStatus } from "./contracts";
 import { startupPendingOperationPage } from "./startupOperationLedger";
 
@@ -71,10 +72,20 @@ export function readIdleJournalSession(conversationId: string, continuationId?: 
   finally { db.close(); }
 }
 
-export function journalHostWork(conversationId: string, key: SessionKey): boolean | null {
-  const session = readIdleJournalSession(conversationId);
-  if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId) return null;
-  return session.retirementBlocked;
+/** One reader lives for a single gesture or bounded sweep. Every signal must
+ * still match the idle boundary at the first successful observation. */
+export function journalHostWorkReader() {
+  const fences = new Map<string, RuntimeIdleKillFence>();
+  return (conversationId: string, key: SessionKey): boolean | null => {
+    const session = readIdleJournalSession(conversationId);
+    if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId) return null;
+    const released = session.writerClaim === null;
+    const fence = fences.get(conversationId) ?? runtimeIdleFence({ ...session, semanticIdleFence: !!session.idleSubject },
+      session.writerClaim ?? "released-session", released);
+    if (!runtimeIdleKillMatches(session, key, fence)) return true;
+    fences.set(conversationId, fence);
+    return false;
+  };
 }
 
 /** A successor Viewer can read active operations while the preceding host

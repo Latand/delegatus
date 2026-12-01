@@ -1,4 +1,4 @@
-import { journalHostWork } from "./deploymentLedger";
+import { journalHostWorkReader } from "./deploymentLedger";
 import { conversationBinding } from "@/lib/agentState/binding";
 import { CLAUSE_CHECKS, retirementTurnEvidence, qualifiesForPipelineWaiver, seatWasRevoked, structuredHostRetirementVerdict,
   STRUCTURED_HOST_RETIREMENT_CLAUSES, unflushedEvents, type StructuredHostRetirementClause,
@@ -1327,7 +1327,7 @@ export async function runStructuredHostRetirementSweep(
     seatConversations: dependencies.orchestratorSeatConversations ?? defaultOrchestratorSeatConversations,
     revokedConversations: dependencies.revokedSeatConversations ?? defaultRevokedSeatConversations,
   };
-  const journalWork = dependencies.journalWork ?? journalHostWork;
+  const journalWork = dependencies.journalWork ?? journalHostWorkReader();
   const journalRefusal = (subject: StructuredHostRetirementSubject) => {
     const work = subject.conversationId ? journalWork(subject.conversationId, subject.key) : null;
     return work === false ? null : { retire: false as const, clause: "no-open-operation" as const,

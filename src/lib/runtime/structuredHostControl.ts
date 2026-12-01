@@ -1,4 +1,4 @@
-import { journalHostWork } from "./deploymentLedger";
+import { journalHostWorkReader } from "./deploymentLedger";
 import { conversationBinding } from "@/lib/agentState/binding";
 import { registryHostWork } from "@/lib/agentState/work";
 import { hostTurnBusy, centralIdleEligible, cursorEvidenceMatches, projectAgentStateDisplay } from "@/lib/agentState/model";
@@ -225,7 +225,7 @@ interface CurrentStructuredHostState {
 }
 
 export interface StructuredHostKillGateDependencies {
-  journalWork?: typeof journalHostWork;
+  journalWork?: ReturnType<typeof journalHostWorkReader>;
   snapshot?: () => RegistryFile;
   transcriptMtimeMs?: (path: string) => number | null;
   transcriptSignature?: (path: string) => string;
@@ -271,7 +271,7 @@ function currentStructuredHostState(
         else try {
           const signature = dependencies.transcriptSignature ?? (path => fileSignature(fs.statSync(path, { bigint: true })));
           if (signature(entry.artifactPath) === row.facts.transcript.value.signature) {
-            turnBusy = (dependencies.journalWork ?? journalHostWork)(conversation.id, key);
+            turnBusy = (dependencies.journalWork ?? journalHostWorkReader())(conversation.id, key);
           }
         } catch { /* An unavailable native boundary cannot authorize idle retirement. */ }
       }

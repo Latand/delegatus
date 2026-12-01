@@ -169,7 +169,7 @@ async function sweep(over: StructuredHostRetirementDependencies = {}): Promise<S
   return { terminated, report };
 }
 
-test.each(["drained", "pending", "late", "unreadable", "successor"] as const)(
+test.each(["drained", "pending", "late", "unreadable", "successor", "running", "late-turn", "republication"] as const)(
   "registered sweep reads generation-bound native queue evidence at admission and before termination (%s)", async scenario => {
     const { RuntimeJournal } = await import("@/runtime-host/journal");
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "retirement-native-queue-"));
@@ -180,10 +180,13 @@ test.each(["drained", "pending", "late", "unreadable", "successor"] as const)(
     const journal = new RuntimeJournal(file, { structuredHosts: true });
     const sessionKey = { engine: "codex" as const, sessionId: SESSION };
     try {
-      journal.append({ scope: { type: "session", id: CONVERSATION }, kind: "session-status", payload: {
-        conversationId: CONVERSATION, sessionKey: { ...sessionKey, sessionId: scenario === "successor" ? "next" : SESSION },
+      const publish = () => journal.append({ scope: { type: "session", id: CONVERSATION }, kind: "session-status", payload: {
+        idleSubject: "a".repeat(48), conversationId: CONVERSATION, sessionKey: { ...sessionKey, sessionId: scenario === "successor" ? "next" : SESSION },
         hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null, writerClaim: "owner:1",
         capabilities: { steer: true, nativeQueue: true, structuredAttention: true } } });
+      publish();
+      const openTurn = () => journal.append({ scope: { type: "session", id: CONVERSATION }, kind: "turn-started", payload: { turnId: "new-turn" } });
+      if (scenario === "running") openTurn();
       const add = () => journal.executeOperation({ kind: "native-queue", conversationId: CONVERSATION,
         operationId: "native", idempotencyKey: "native", action: "add",
         binding: { threadId: SESSION, accountId: null }, text: "accepted work" });
@@ -201,11 +204,14 @@ test.each(["drained", "pending", "late", "unreadable", "successor"] as const)(
       }
       const probe = await sweep({ snapshot: () => codexSnapshot(MEASURED_CODEX_FLAGS), journalWork: undefined,
         treePss: () => {
+          if (scenario === "late-turn") openTurn();
+          if (scenario === "republication") publish();
           if (scenario === "late") { add(); observeQueued(); }
           return { bytes: null, measuredProcesses: 0 };
         } });
-      expect(probe.terminated.length).toBe(scenario === "drained" ? 1 : 0);
-      if (scenario !== "drained") expect(probe.report.refused[0]).toMatchObject({ clause: "no-open-operation",
+      const eligible = scenario === "drained" || scenario === "republication";
+      expect(probe.terminated.length).toBe(eligible ? 1 : 0);
+      if (!eligible) expect(probe.report.refused[0]).toMatchObject({ clause: "no-open-operation",
         ...(scenario === "late" ? { changed: true } : {}), ...(scenario === "unreadable" || scenario === "successor" ? { undetermined: true } : {}) });
     } finally {
       journal.close();
