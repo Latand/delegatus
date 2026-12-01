@@ -328,9 +328,40 @@ function readRuleForWrite(tx: RuleTransaction, id: string) {
  * Archived snapshots omit the chain, so restore supplies its original prefix. */
 export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: RoleMemoryRule, versions = row.versions ?? [], end = versions.length): RoleMemoryRule {
   if (row.source.origin !== "decision" || row.wordingRevision) return row;
-  const id = row.versionOf ?? row.id;
+  let id = row.versionOf ?? row.id;
   let saved = row;
-  while (end > 0) {
+  const ancestors = new Set([id]);
+  while (true) {
+    // An unchanged split part inherited the parent's text and revision, but
+    // started a new version list. Continue with the parent's pre-split edits.
+    if (end === 0) {
+      if (!saved.splitFrom || !saved.splitAt || ancestors.has(saved.splitFrom)) break;
+      const parent = tx.get(`r:${saved.splitFrom}`);
+      if (parent?.kind !== "rule" || parent.versionOf) break;
+      const childId = id;
+      const splitAt = saved.splitAt;
+      ancestors.add(parent.id);
+      id = parent.id;
+      versions = parent.versions ?? [];
+      end = versions.length;
+      saved = { ...saved, splitFrom: parent.splitFrom, splitAt: parent.splitAt };
+      while (end > 0) {
+        const prior = readVersion(end - 1);
+        if (!prior) return row;
+        if (prior.changedAt < splitAt) break;
+        end--;
+        // Changing the first part saved the parent as it was at the split.
+        // Later snapshots already list this child among the parent's parts.
+        if (prior.changedAt === splitAt && !prior.splitChildren?.includes(childId)) {
+          if (prior.rule !== saved.rule || prior.why !== saved.why) return row;
+          const wording = prior.wordingRevision ?? (prior.revisedBy?.by === "agent" ? prior.revisedBy : undefined);
+          if (wording) return { ...row, wordingRevision: wording };
+          saved = prior;
+          break;
+        }
+      }
+      continue;
+    }
     const revision = saved.revisedBy;
     if (revision?.by !== "curator" && !(revision?.by === "operator" && !revision.revertedTo)) break;
     const prior = readVersion(end - 1);

@@ -609,6 +609,75 @@ test("a legacy project rewrite moved to machine and undone keeps the typed decis
   expect([...alwaysOn([...kept, restored, typed])]).toEqual([...reserved, genuine]);
 });
 
+test("individual restore after restart reserves only the split child that inherited typed wording", async () => {
+  startSeat();
+  chooseSource("active");
+  const scope = projectScope(formProject);
+  const inherited = "Count the samples before sorting them.";
+  for (let n = 1; n <= 4; n++) answer(form(380 + n), 0, words, n);
+  const pass = claimPass({ project: formProject, now: START + 5, repoDir: null })!;
+  const ids = pass.decisionEvidence!.map(ref => ref.id);
+  expect(ids).toHaveLength(4);
+  const [edited, typed, firstSource, secondSource] = ids;
+  applyCuration(pass, { scopes: order(scope, ...ids), adoptDecision: ids.map(evidence => ({
+    evidence, quote: words, rule: evidence === typed ? inherited : rule, why, to: scope, note: why,
+  })) }, at(5));
+  applyCuration(pass, { scopes: [{ ...order(scope)[0], order: [edited, typed] }], merge: [
+    { into: edited, from: [firstSource], rule: inherited, note: why },
+    { into: typed, from: [secondSource], rule: inherited, note: why },
+  ] }, at(6));
+  patchPass(pass.id, { state: "succeeded", endedAt: at(7) });
+
+  // The legacy writer allowed a form decision to split. It saved the displaced
+  // parent text and gave the unchanged second part an empty version chain.
+  const children = ["r_abcd000000000081", "r_abcd000000000082"];
+  const store = roleMemoryCollection()!;
+  store.boundedPatch(16, tx => {
+    const held = tx.get(`s:${scope}`);
+    if (held?.kind !== "scope") throw Error("missing split scope");
+    const splitAt = at(8);
+    const parents = [edited, typed].map(id => ({ ...activeRule(id), wordingRevision: undefined }));
+    const prior = parents.map((parent, i) => {
+      const version = `r_abcd00000000009${i}`;
+      const { rule, why, hints, ...fields } = parent;
+      tx.put({ ...fields, rule, why, hints, id: version, state: "archived", reason: "rewritten",
+        versionOf: parent.id, versions: undefined, changedAt: splitAt });
+      tx.put({ ...parent, rule: "Compare the counts after sorting.", versions: [...parent.versions ?? [], version],
+        splitChildren: [children[i]], revisedBy: { by: "curator", at: splitAt }, changedAt: splitAt, curatedAt: splitAt });
+      tx.put({ ...parent, id: children[i], versions: [], splitFrom: parent.id, splitAt,
+        createdAt: splitAt, changedAt: splitAt, curatedAt: splitAt });
+      return { id: parent.id, version, fields };
+    });
+    const revision = held.revision + 1;
+    tx.put({ ...held, active: [...held.active, ...children], revision, history: [...held.history, {
+      by: "curator", pass: "fixture-split", at: splitAt, revision, before: held.active, prior,
+      created: children, added: [], merged: [], archived: [], rewritten: prior.map(({ id, version }) => ({ id, version })),
+      split: parents.map((parent, i) => ({ id: parent.id, parts: [parent.id, children[i]] })),
+    }] });
+  });
+  const versions = children.map(id => leaveLessonForOperator({ project: formProject, conversationId: "fixture-operator" },
+    { rewrite: { id, rule: "Compare the measurements before sorting.", why } }, at(9)).left[0].version!);
+  const curator = { by: "curator", at: at(6) };
+  expect(versions.map(id => activeRule(id).wordingRevision)).toEqual([curator, undefined]);
+  // Also exercise restore of a first snapshot saved before recovery was available.
+  store.boundedPatch(1, tx => tx.put({ ...activeRule(versions[0]), wordingRevision: undefined }));
+  const child = Bun.spawn([process.execPath, "--eval", `
+    import { revertRule } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+    const rows = ${JSON.stringify(versions)}.map(id => revertRule(id, ${JSON.stringify(at(10))}));
+    console.log(JSON.stringify(rows));
+  `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [out, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  assertStateChildSuccess(exit, error);
+  const restored: RoleMemoryRule[] = JSON.parse(out);
+  expect(restored.map(row => [row.rule, row.why, row.wordingRevision])).toEqual([
+    [inherited, why, curator], [inherited, why, undefined],
+  ]);
+  const kept = Array.from({ length: 10 }, (_, i) => ({ ...restored[1], id: `r_${i.toString(16).padStart(16, "0")}`,
+    rule: `${"Count every sample. ".repeat(13)}Set ${i + 1}.`, keptByOperatorAt: at() }));
+  expect(scopeChars(kept)).toBe(2900);
+  expect([...alwaysOn([...kept, ...restored])]).toEqual([...kept.map(row => row.id), children[1]]);
+});
+
 test.each([false, true])("a full protected scope admits a verified form decision with recovery %s", recover => {
   const own = lesson();
   const seed = activeRule(own.id);
