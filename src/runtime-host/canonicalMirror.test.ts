@@ -56,13 +56,14 @@ test("restart replaces an interrupted initial clone with a validated mirror", as
   expect(networkTimeouts).toEqual([25_000, 25_000, 25_000]);
 });
 
-function resolver(objects: Record<string, string>) {
+function resolver(objects: Record<string, string | Error>) {
   const queries: string[] = [];
   let ensured = 0;
   const run = async (argv: string[]): Promise<string> => {
     const query = argv.at(-1)!;
     queries.push(query);
     const resolved = objects[query];
+    if (resolved instanceof Error) throw resolved;
     if (resolved === undefined) throw new Error("fatal: Needed a single revision");
     return resolved;
   };
@@ -71,12 +72,30 @@ function resolver(objects: Record<string, string>) {
 
 test("a canonical branch ref resolves to the tip commit the mirror holds", async () => {
   const tip = "a".repeat(40);
-  const fixture = resolver({ "refs/heads/main^{commit}": tip, "refs/heads/agent/lane^{commit}": "b".repeat(40) });
+  const fixture = resolver({ "refs/heads/main": "refs/heads/main", "refs/heads/agent/lane": "refs/heads/agent/lane",
+    "refs/heads/main^{commit}": tip, "refs/heads/agent/lane^{commit}": "b".repeat(40) });
 
   await expect(resolveCanonicalRevision("origin/main", { mirrorDir: "/mirror", remote: "ssh://canonical" }, fixture)).resolves.toBe(tip);
   await expect(resolveCanonicalRevision("refs/heads/main", { mirrorDir: "/mirror", remote: "ssh://canonical" }, fixture)).resolves.toBe(tip);
   await expect(resolveCanonicalRevision("refs/heads/agent/lane", { mirrorDir: "/mirror", remote: "ssh://canonical" }, fixture)).resolves.toBe("b".repeat(40));
   expect(fixture.ensuredCount()).toBe(3);
+});
+
+test.each(["sha", "ref"])("a refreshed %s lookup preserves read errors and types a proved absence", async kind => {
+  const sha = "a".repeat(40);
+  const ref = "refs/heads/main";
+  const exact = kind === "sha";
+  const requested = exact ? sha : ref;
+  const options = { mirrorDir: "/mirror", remote: "canonical" };
+  const lookup = exact ? `--disambiguate=${sha}` : ref;
+  const failure = new Error("object store read failed");
+  const broken = resolver({ [lookup]: requested, [`${sha}^{}`]: "commit", [`${requested}^{commit}`]: failure });
+  await expect(resolveCanonicalRevision(requested, options, broken)).rejects.toBe(failure);
+  expect(broken.ensuredCount()).toBe(1);
+  const absent = resolver({ [lookup]: "" });
+  await expect(resolveCanonicalRevision(requested, options, absent)).rejects.toMatchObject({ code: "deploy_revision_refused",
+    message: expect.stringContaining("not found in the canonical repository") });
+  expect(absent.ensuredCount()).toBe(1);
 });
 
 test("a request that names neither a branch of the canonical repository nor a SHA never reaches git", async () => {

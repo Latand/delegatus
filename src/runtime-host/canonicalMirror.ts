@@ -5,7 +5,6 @@ import {
   CANONICAL_MAIN_REF,
   canonicalRevisionQuery,
   DeploymentRevisionRefused,
-  isCanonicalBranchRef,
   isExactRevision,
   isRevisionPrefix,
   resolveTrackedCommitPrefix,
@@ -120,35 +119,41 @@ export async function resolveCanonicalRevision(
 ): Promise<string> {
   if (isRevisionPrefix(requested) || (options.trackedRef !== undefined && isExactRevision(requested.toLowerCase()))) {
     const ref = options.trackedRef ?? CANONICAL_MAIN_REF;
-    if (!isCanonicalBranchRef(ref)) throw new Error("Invalid tracked deployment branch");
+    if (!ref.startsWith("refs/heads/")) throw new Error("Invalid tracked deployment branch");
+    await dependencies.run(["git", "check-ref-format", ref]);
     await dependencies.ensureMirror();
     const history = await dependencies.run(["git", "--git-dir", options.mirrorDir, "rev-list", ref, "--"]);
     return resolveTrackedCommitPrefix(history, requested);
   }
   const query = canonicalRevisionQuery(requested);
   if (!query) throw new Error(REQUESTED_REVISION_REFUSAL);
-  const readRevision = async (): Promise<string> => {
+  const git = (...args: string[]) => dependencies.run(["git", "--git-dir", options.mirrorDir, ...args]);
+  const readRevision = async (): Promise<string | null> => {
     if (isExactRevision(requested)) {
-      // A ref whose name is 40 hex characters must not stand in for a missing
-      // object. Check its unpeeled identity before retaining commit peeling.
-      const object = await dependencies.run(["git", "--git-dir", options.mirrorDir, "rev-parse", "--verify", `${requested}^{object}`]);
+      // Enumerate literal object IDs so a branch named after an absent SHA
+      // cannot stand in for it. A successful empty result proves absence.
+      const object = await git("rev-parse", `--disambiguate=${requested}`);
+      if (!object) return null;
       if (object !== requested) throw new Error("canonical object does not match the requested revision");
+      const type = await git("cat-file", "-t", `${object}^{}`);
+      if (type === "tree" || type === "blob") return null;
+    } else {
+      const ref = requested === "origin/main" ? CANONICAL_MAIN_REF : requested;
+      const refs = await git("for-each-ref", "--format=%(refname)", ref);
+      if (!refs.split("\n").includes(ref)) return null;
     }
-    return dependencies.run(["git", "--git-dir", options.mirrorDir, "rev-parse", "--verify", query]);
+    const revision = await git("rev-parse", "--verify", query);
+    if (!isExactRevision(revision)) throw new Error("canonical repository returned an invalid revision");
+    return revision;
   };
   if (isExactRevision(requested) && await isValidBareMirror(options.mirrorDir, dependencies.run)) {
     try {
       const revision = await readRevision();
-      if (isExactRevision(revision)) return revision;
-    } catch { /* A missing or unreadable commit still takes the normal refresh. */ }
+      if (revision) return revision;
+    } catch { /* Refresh once before reporting an unreadable local object. */ }
   }
   await dependencies.ensureMirror();
-  let revision: string;
-  try {
-    revision = await readRevision();
-  } catch {
-    throw new DeploymentRevisionRefused(revisionNotFoundMessage(requested, options.remote));
-  }
-  if (!isExactRevision(revision)) throw new Error("canonical repository returned an invalid revision");
+  const revision = await readRevision();
+  if (!revision) throw new DeploymentRevisionRefused(revisionNotFoundMessage(requested, options.remote));
   return revision;
 }

@@ -221,14 +221,20 @@ test("managed prefix admission resolves once per key and refuses collisions befo
   }
 }, 15_000);
 
-test.each(["pending", "red"])("not-green %s is retryable with the same key after a lost control reply", async state => {
+test.each(["pending", "red", "ambiguous"])("a lost control reply preserves the fenced %s refusal", async state => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-not-green-"));
-  let requests = 0, green = false;
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+  let requests = 0, reconciliations = 0, green = false;
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const capability = capabilityResponse(request);
     if (capability) return capability;
+    if ((await request.json()).reconcileOnly) {
+      reconciliations++;
+      return Response.json({ code: "deploy_not_admitted" }, { status: 409 });
+    }
     requests++;
     if (requests === 1) return Response.json({ error: "lost control reply" }, { status: 502 });
+    if (state === "ambiguous") return Response.json({ code: "deploy_revision_refused", outcome: "not-executed",
+      error: "The short revision names several commits on the tracked branch" }, { status: 422 });
     if (!green) return Response.json({ state: "refused", code: "deploy_not_green", outcome: "not-executed", evidence: "not-admitted",
       nextAction: "retry-same-key", retryable: true, green: { state, checks: ["runtime-gate"] }, error: `The requested revision is not green (${state}): runtime-gate` }, { status: 409 });
     return Response.json({ state: "accepted", deploymentId: "checkout-green", revision: SHA, replayed: false }, { status: 202 });
@@ -242,12 +248,18 @@ test.each(["pending", "red"])("not-green %s is retryable with the same key after
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([mcp.connect(serverTransport), client.connect(clientTransport)]);
   const call = async (args: Record<string, unknown>) => (await client.callTool({ name: "deploy_exact_sha", arguments: args })).structuredContent;
-  const args = { revision: SHA, clientRequestId: `not-green-${state}` };
+  const args = { revision: state === "ambiguous" ? SHA.slice(0, 7) : SHA, clientRequestId: `lost-reply-${state}` };
   try {
     expect((await client.listTools()).tools[0]!.inputSchema.required).toContain("revision");
     const invalid = await client.callTool({ name: "deploy_exact_sha", arguments: { ...args, revision: "main" } });
     expect(invalid.isError).toBe(true);
     expect(requests).toBe(0);
+    if (state === "ambiguous") {
+      expect(await call(args)).toMatchObject({ ok: false, code: "deploy_revision_refused", retryable: false,
+        error: expect.stringContaining("several commits"), details: { outcome: "not-executed", nextAction: "new-request-permitted" } });
+      expect({ requests, reconciliations }).toEqual({ requests: 2, reconciliations: 0 });
+      return;
+    }
     expect(await call(args)).toMatchObject({
       ok: false, code: "deploy_not_green", retryable: true, details: { outcome: "not-executed", nextAction: "retry-same-key", green: { state } },
     });

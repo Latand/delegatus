@@ -55,7 +55,7 @@ afterEach(() => {
   for (const sandbox of mirrorSandboxes.splice(0)) fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
-function canonicalAdapterFixture() {
+function canonicalAdapterFixture(trackedBranch = "main") {
   const sandbox = createGateSandbox();
   mirrorSandboxes.push(sandbox);
   const env = isolatedEnvironment(sandbox, checkEnvironment(process.env));
@@ -105,6 +105,7 @@ exit 0
         ...env, PATH: `${bin}:${env.PATH}`, GIT_ALLOW_PROTOCOL: allowTransport ? "file" : "",
         MIRROR_GIT_LOG: log, MIRROR_CHECKOUT: checkout,
         LLV_DEPLOYMENT_ADAPTER_PROTOCOL: "1", LLV_VIEWER_CANONICAL_REMOTE: source,
+        LLV_SELF_UPDATE_BRANCH: trackedBranch,
         LLV_VIEWER_PORT: "1", LLV_MCP_RUNTIME_ROOT: path.join(sandbox, "mcp-runtime"),
       },
       stdin: "pipe", stdout: "pipe", stderr: "pipe",
@@ -172,6 +173,20 @@ test("tracked admission covers a full SHA while canonical rollback can still res
   expect(JSON.parse(tracked.stdout)).toEqual({ revision: fixture.revision });
   const rollback = await fixture.invoke("resolve-revision", side);
   expect(JSON.parse(rollback.stdout)).toEqual({ revision: side });
+});
+
+test("adapter resolves prefixes only on the configured literal branch", async () => {
+  const branch = "release/canary+1";
+  const fixture = canonicalAdapterFixture(branch);
+  fixture.git(fixture.source, "branch", branch);
+  fixture.commit("main only");
+  const main = fixture.git(fixture.source, "rev-parse", "HEAD");
+  const onBranch = await fixture.invoke("resolve-revision", fixture.revision.slice(0, 9), true, true);
+  expect(onBranch.code, onBranch.stderr).toBe(0);
+  expect(JSON.parse(onBranch.stdout)).toEqual({ revision: fixture.revision });
+  const offBranch = await fixture.invoke("resolve-revision", main.slice(0, 9), true, true);
+  expect(offBranch.code, offBranch.stderr).toBe(0);
+  expect(JSON.parse(offBranch.stdout)).toEqual({ revisionRefused: "The requested revision was not found on the tracked branch" });
 });
 
 test("canonical mirror adapter refreshes stale refs, fetches absent commits and preserves object guards", async () => {

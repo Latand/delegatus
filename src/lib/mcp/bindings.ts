@@ -666,13 +666,13 @@ async function postViewerControl(
       code: result.code, retryable: true, ...(result.green ? { green: result.green } : {}),
     });
   }
-  if (deployment && uncertainPriorPost && !response.ok) {
-    throw new McpDeploymentPendingError(`${controlFailureMessage(response.status, result.error)} after an earlier deploy request may have reached admission`);
-  }
   if (deployment && response.status === 422 && result.code === "deploy_revision_refused" && result.outcome === "not-executed") {
     throw new McpToolRefusal(controlFailureMessage(response.status, result.error), {
       code: result.code, outcome: "not-executed", evidence: "not-admitted", nextAction: "new-request-permitted", retryable: false,
     });
+  }
+  if (deployment && uncertainPriorPost && !response.ok) {
+    throw new McpDeploymentPendingError(`${controlFailureMessage(response.status, result.error)} after an earlier deploy request may have reached admission`);
   }
   if (pathname === "/api/prototype-reviews" && response.ok
     && (typeof result.reviewId !== "string" || !/^pr_[a-f0-9]{32}$/.test(result.reviewId))) {

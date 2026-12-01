@@ -8,6 +8,7 @@ import { viewerDeploymentPage, viewerDeploymentSummary } from "@/lib/runtime/con
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { NextRequest } from "next/server";
@@ -667,7 +668,7 @@ describe("managed install: an update is one Viewer deployment", () => {
 describe("checkout install: a staged build and restarts by the launcher", () => {
   interface Harness { service: SelfUpdateService; deps: ServiceDeps; recordFile: string; spawned: string[][]; releaseBuild: (() => void) | null }
 
-  function harness(options: { holdBuild?: boolean; failBuildOnce?: boolean; relaunch?: boolean; remote?: string } = {}): Harness {
+  function harness(options: { holdBuild?: boolean; failBuildOnce?: boolean; relaunch?: boolean; remote?: string; checkout?: string } = {}): Harness {
     const dir = mkdtempSync(join(root, "checkout-"));
     const state = join(dir, "state");
     mkdirSync(state, { recursive: true });
@@ -678,7 +679,7 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     writeFileSync(recordFile, JSON.stringify({
       version: 1,
       launcher: { pid, startIdentity, autoAdmission: 1, ...(options.relaunch ? { relaunch: 1, state: "healthy" } : {}) },
-      checkout,
+      checkout: options.checkout ?? checkout,
       releasesDir: join(dir, "releases"),
       releasePointer: join(state, "release.json"),
       requestFile: join(state, "request.json"),
@@ -1011,6 +1012,52 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
     } finally { release.resolve(); await retention; }
   });
 
+  test.each([7, 9])("depth-one checkout resolves a %i-character prefix across its shallow boundary", async length => {
+    const dir = mkdtempSync(join(root, "collision-"));
+    const source = join(dir, "source.git");
+    await git(dir, "init", "--bare", "--initial-branch=main", source);
+    const input = join(dir, "fixture-input");
+    const object = async (type: string, contents: string) => {
+      writeFileSync(input, contents);
+      return git(source, "hash-object", "-w", "-t", type, input);
+    };
+    // Fixed commit bytes give the tip and its parent the same seven hex digits.
+    const tree = await object("tree", "");
+    const stamp = "Fixture <> 1700000000 +0000";
+    const identity = `author ${stamp}\ncommitter ${stamp}\n\n`;
+    const parent = await object("commit", `tree ${tree}\n${identity}base\n`);
+    const tip = await object("commit", `tree ${tree}\nparent ${parent}\n${identity}tip 0d846a0d\n`);
+    expect(tip.slice(0, 7)).toBe(parent.slice(0, 7));
+    expect(tip.slice(0, 9)).not.toBe(parent.slice(0, 9));
+    await git(source, "update-ref", "refs/heads/main", tip);
+    const shallow = join(dir, "install");
+    const url = pathToFileURL(source).href;
+    await git(root, "clone", "--depth=1", url, shallow);
+    expect(await git(shallow, "rev-list", "HEAD")).toBe(tip);
+
+    const h = harness({ checkout: shallow, remote: url, holdBuild: true, relaunch: true });
+    h.service.stop();
+    h.service = new SelfUpdateService({ ...h.deps, green: { read: async () => ({ state: "green" }) } as unknown as GreenReader });
+    setSelfUpdateServiceForTests(h.service);
+    try {
+      const request = { trackedRevision: parent.slice(0, length), idempotencyKey: "shallow-prefix" };
+      const response = await deployPost(post("/runtime/deployments", request));
+      if (length === 7) {
+        expect(response.status).toBe(422);
+        expect(await response.json()).toMatchObject({ code: "deploy_revision_refused", outcome: "not-executed", error: expect.stringContaining("several commits") });
+        expect(checkoutDeployments(h.deps.dir)).toEqual([]);
+        expect(h.spawned).toEqual([]);
+      } else {
+        expect(await response.json()).toMatchObject({ state: "accepted", revision: parent });
+        expect(await git(shallow, "rev-parse", "--verify", `${parent}^{commit}`)).toBe(parent);
+        expect(checkoutDeployments(h.deps.dir)).toMatchObject([{ revision: parent }]);
+      }
+    } finally {
+      if (checkoutDeployments(h.deps.dir).length) await finishHeldBuild(h);
+      h.service.stop();
+    }
+  });
+
   test("a collision closes the key while another Viewer awaits green for the unique match", async () => {
     const h = harness({ relaunch: true });
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<GreenVerdict>();
@@ -1094,6 +1141,29 @@ describe("checkout install: a staged build and restarts by the launcher", () => 
       } else expect(result).toMatchObject({ code: "deploy_revision_refused", outcome: "not-executed" });
       expect(checkoutDeployments(h.deps.dir)).toEqual([]);
     } finally { h.service.stop(); }
+  });
+
+  test("an ancestry read failure leaves the pinned checkout request open for a same-key retry", async () => {
+    const h = harness({ relaunch: true, holdBuild: true });
+    h.service.stop();
+    h.service = new SelfUpdateService({ ...h.deps, green: { read: async () => ({ state: "green" }) } as unknown as GreenReader });
+    setSelfUpdateServiceForTests(h.service);
+    const compare = deploymentGit.targetOnCurrentBranch;
+    const lookup = spyOn(deploymentGit, "targetOnCurrentBranch").mockImplementationOnce((repo, origin, branch, target) =>
+      compare(repo, origin, branch, target, (args, cwd) => args[0] === "merge-base"
+        ? Promise.resolve({ code: 128, stdout: "", stderr: "fatal: object read failed" }) : runGit(args, cwd)));
+    const request = { revision: tipSha, idempotencyKey: "retry-ancestry-read" };
+    try {
+      const response = await deployPost(post("/runtime/deployments", request));
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ error: expect.stringContaining("object read failed") });
+      expect(checkoutDeployments(h.deps.dir)).toEqual([]);
+      expect(await (await deployPost(post("/runtime/deployments", request))).json()).toMatchObject({ state: "accepted", revision: tipSha });
+    } finally {
+      lookup.mockRestore();
+      if (checkoutDeployments(h.deps.dir).length) await finishHeldBuild(h);
+      h.service.stop();
+    }
   });
 
   test("a not-green refusal fences a concurrent older green read and the same key retries", async () => {

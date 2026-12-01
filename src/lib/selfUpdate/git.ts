@@ -36,13 +36,16 @@ export function runGit(args: string[], cwd: string): Promise<GitResult> {
     child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
     child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
     child.once("error", (error) => resolve({ code: 127, stdout, stderr: `${stderr}${error.message}` }));
-    child.once("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+    child.once("close", (code, signal) => resolve({ code: code ?? 128, stdout, stderr: stderr || (signal ? `git stopped by ${signal}` : "") }));
   });
 }
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
-  const result = await runGit(args, cwd);
-  if (result.code !== 0) throw new Error(firstError(result.stderr) || `git ${args[0]} exited with ${result.code}`);
+  return gitOutput(args[0]!, await runGit(args, cwd));
+}
+
+function gitOutput(command: string, result: GitResult): string {
+  if (result.code !== 0) throw new Error(firstError(result.stderr) || `git ${command} exited with ${result.code}`);
   return result.stdout;
 }
 
@@ -68,9 +71,12 @@ export async function readRevision(repo: string, rev: string): Promise<Revision>
 }
 
 export async function lsRemote(repo: string, remote: string, branch: string): Promise<string> {
-  const out = await git(repo, "ls-remote", remote, `refs/heads/${branch}`);
-  const sha = out.trim().split(/\s+/)[0] ?? "";
-  if (!/^[0-9a-f]{40}$/.test(sha)) throw new CheckError("no-branch", `The remote has no branch ${branch}`);
+  const ref = `refs/heads/${branch}`;
+  const out = await git(repo, "ls-remote", remote, ref);
+  const row = out.trim().split("\n").find(line => line.split("\t")[1] === ref);
+  if (!row) throw new CheckError("no-branch", `The remote has no branch ${branch}`);
+  const sha = row.split("\t")[0]!;
+  if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("git ls-remote returned an invalid commit SHA");
   return sha;
 }
 
@@ -80,12 +86,23 @@ export async function fetchTip(repo: string, remote: string, branch: string): Pr
   await git(repo, "fetch", "--no-tags", remote, `+refs/heads/${branch}:${TIP_REF}`);
 }
 
-/** Historical check evidence survives a force-push. Fetch current main and
-    pin its SHA independently of the mutable check ref before proving ancestry. */
-export async function targetOnCurrentBranch(repo: string, remote: string, branch: string, target: string): Promise<boolean> {
-  await fetchTip(repo, remote, branch);
+/** Fetch the advertised commit into the install's object store. A later
+    remote update or a concurrent fetch cannot change the tip we verify. */
+async function fetchCompleteBranchTip(repo: string, remote: string, branch: string, run = runGit): Promise<string> {
   const tip = await lsRemote(repo, remote, branch);
-  return (await runGit(["merge-base", "--is-ancestor", target, tip], repo)).code === 0;
+  const isShallow = async () => (await git(repo, "rev-parse", "--is-shallow-repository")).trim() === "true";
+  const shallow = await isShallow();
+  gitOutput("fetch", await run(["fetch", "--no-tags", ...(shallow ? ["--unshallow"] : []), remote, `+${tip}:${TIP_REF}`], repo));
+  if (await isShallow()) throw new Error("The remote did not provide complete tracked branch history");
+  return tip;
+}
+
+export async function targetOnCurrentBranch(repo: string, remote: string, branch: string, target: string, run = runGit): Promise<boolean> {
+  const tip = await fetchCompleteBranchTip(repo, remote, branch, run);
+  const result = await run(["merge-base", "--is-ancestor", target, tip], repo);
+  if (result.code === 0) return true;
+  if (result.code === 1) return false;
+  throw new Error(firstError(result.stderr) || `git merge-base exited with ${result.code}`);
 }
 
 async function hasCommit(repo: string, sha: string): Promise<boolean> {
@@ -172,9 +189,9 @@ export async function checkForUpdate({ repo, remote, branch, installed: installe
 /** Resolve only commits reachable from the fetched tracked branch. */
 export async function resolveTrackedRevision(repo: string, remote: string, branch: string, prefix: string, list = runGit): Promise<string> {
   return withViewerOperation("self-update.revision-prefix", async () => {
-    await fetchTip(repo, remote, branch);
-    const rows = await list(["rev-list", TIP_REF], repo);
-    if (rows.code !== 0) throw new Error("Could not read the tracked branch history");
+    const tip = await fetchCompleteBranchTip(repo, remote, branch);
+    const rows = await list(["rev-list", tip], repo);
+    if (rows.code !== 0) throw new Error(firstError(rows.stderr) || "Could not read the tracked branch history");
     return resolveTrackedCommitPrefix(rows.stdout, prefix);
   });
 }
