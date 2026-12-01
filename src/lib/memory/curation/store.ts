@@ -434,12 +434,14 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   // Its global revision must not invalidate this project's history summary.
   const sweepMode = archiveSweepMode(machine);
   const sweepStamp = `${databaseIdentity()}:${collection?.revision()}:${curationRevision()}`;
+  const pendingSweep = () => sweepMode !== "complete" && (budgetArchiveCandidates(1, sweepMode === "decisions").length > 0
+    || outstandingDecisionPairs(machine).length > 0);
   if (shared.__llvCurationSweep?.stamp !== sweepStamp) shared.__llvCurationSweep = {
-    stamp: sweepStamp, pending: sweepMode !== "complete" && budgetArchiveCandidates(1, sweepMode === "decisions").length > 0,
+    stamp: sweepStamp, pending: pendingSweep(),
   };
   const sweepPending = shared.__llvCurationSweep.pending;
   if (sweepMode !== "complete") {
-    fence?.value("sweep-pending", () => budgetArchiveCandidates(1, sweepMode === "decisions").length > 0, sweepPending);
+    fence?.value("sweep-pending", pendingSweep, sweepPending);
   }
   const sweepAnchor = machine?.kind === "machine" ? [machine.budgetSweepAttemptedAt, machine.budgetSweepEndedAt].filter((at): at is string => !!at).sort().at(-1) : undefined;
   const sweepDue = sweepPending && !(sweepAnchor && now < Date.parse(sweepAnchor) + setting.intervalMs);
@@ -454,7 +456,7 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   const importing = !!batch && (!lastPass || lastPass.state === "succeeded");
   // Failed/no-op passes spend the durable interval. A new over-bound
   // revision requests immediate integration, without reopening the same claim.
-  const anchor = [lastAt, lastClaimAt, ...(!hasMemoryWork ? [decisionsAt] : [])].filter((at): at is string => !!at).sort().at(-1);
+  const anchor = [lastAt, lastClaimAt, ...(!hasMemoryWork ? [decisionsAt] : []), ...(!summary.active && !batch && sweepPending ? [sweepAnchor] : [])].filter((at): at is string => !!at).sort().at(-1);
   const eligibleAt = anchor ? Date.parse(anchor) + setting.intervalMs : now;
   const due = setting.enabled && active && (urgent || importing || now >= eligibleAt);
   const trigger = urgent ? "pressure" : !anchor ? "initial" : pressure ? "pressure" : newLessons >= CURATION_NEW_LESSONS ? "new-lessons" : "interval";
@@ -604,6 +606,18 @@ function recoverableEndpoint(rule: RoleMemoryRule | undefined): rule is RoleMemo
   return !!rule && (rule.state === "active" || rule.state === "archived" && (rule.reason === "budget" || rule.reason === "task-specific"));
 }
 
+function outstandingDecisionPairs(machine: Row | null | undefined) {
+  return legacyDecisionPairs.flatMap(({ original, copy }) => {
+    const source = recoveryEndpoint(original);
+    if (!recoverableEndpoint(source)) return [];
+    const replacement = recoveryEndpoint(copy);
+    const pending = machine?.kind === "machine" && machine.pendingDecisionCopies?.includes(copy);
+    if (!replacement || replacement.reason === "deleted" || source.id === replacement.id
+      || !(pending || recoverableEndpoint(replacement))) return [];
+    return [{ copy, source, replacement }];
+  });
+}
+
 /** Older claims recorded archived endpoints before they listed replacement pairs. */
 export function claimedDecisionCopy(pass: CuratorPass, copy: string, source?: RoleMemoryRule, replacement?: RoleMemoryRule): boolean {
   if (source?.reason === "deleted" || replacement?.reason === "deleted") return false;
@@ -643,18 +657,13 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
   // The older form has known replacement rows. Let the curator compare their
   // actual conditions across scopes and merge each into the matching guidance.
   const recoveryScopes: string[] = [];
-  const decisionCopies = sweepCandidates ? legacyDecisionPairs.flatMap(({ original, copy }) => {
-    const source = recoveryEndpoint(original);
-    const replacement = recoveryEndpoint(copy);
-    const pending = machine?.kind === "machine" && machine.pendingDecisionCopies?.includes(copy);
-    if (!recoverableEndpoint(source) || !replacement || replacement.reason === "deleted" || source.id === replacement.id
-      || !(pending || recoverableEndpoint(replacement))) return [];
+  const decisionCopies = sweepCandidates ? outstandingDecisionPairs(machine).map(({ copy, source, replacement }) => {
     if (replacement.state === "archived") {
       const candidates = sweepCandidates[canonicalScope(replacement.scope)] ??= [];
       if (!candidates.includes(replacement.id)) candidates.push(replacement.id);
     }
     recoveryScopes.push(canonicalScope(source.scope), canonicalScope(replacement.scope));
-    return [copy];
+    return copy;
   }) : [];
   const scopes = [...new Set([...passScopes(project), ...Object.keys(sweepCandidates ?? {}), ...recoveryScopes, ...(importBatch ? importBatchScopes(importBatch) : []),
     ...(decisionEvidence?.length ? [LEGATUS_SCOPE, ...evidenceScopes(decisionEvidence)] : [])])];

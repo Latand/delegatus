@@ -17,7 +17,7 @@ import { ROLE_MEMORY_BOUND, CURATION_INTERVAL_MS, type RoleMemoryRule, type Rule
 import { legacyAcceptedRules, legacySeatCopies, scopeChars } from "../roleConsolidate";
 import { canonicalScope, joinMovedScopes, leaveLessons, newRuleId, projectView, recordLessonRequest, learnedRulesBlock, learnedRulesSnapshot, roleMemoryCollection, roleScope, projectScope, restoreRule, deleteRule, storedLessonTexts } from "../roleStore";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
-import { claimPass, curationCollection, readPassAuthority, currentPassAuthority, machinePassAuthority, passForConversationAuthority, currentPass, curationPanelRuns, curationStatus, curationView, machinePass, patchPass, readPass, type CuratorPass } from "./store";
+import { claimPass, curationCollection, readPassAuthority, currentPassAuthority, machinePassAuthority, passForConversationAuthority, currentPass, curationPanelRuns, curationStatus, curationStatusCooperatively, curationView, machinePass, patchPass, readPass, type CuratorPass } from "./store";
 import { curatorCallerOf } from "./guard";
 import { readCuration } from "./read";
 import { curationForSweep, productionCurationController } from "./run";
@@ -2390,6 +2390,32 @@ test("a completed legacy sweep recovers accepted archives and merges replacement
   const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   expect({ exit, error }).toEqual({ exit: 0, error: "" });
   expect(JSON.parse(output)).toEqual({ claimed: true, recovery: false });
+});
+
+test.each([true, false])("an empty host claims a foreign pair after partial recovery %s", async partial => {
+  curationCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "machine", current: null, budgetSweepCompletedAt: at(-1000) }));
+  const scope = projectScope("foreign-forms");
+  const original = fixture(scope, { id: legacyAcceptedRules[0], ...(partial ? { state: "archived", reason: "task-specific" } as const : {}) });
+  const copy = fixture(scope, { id: legacySeatCopies[0], state: "archived", reason: "budget" });
+  if (partial) {
+    const first = pass();
+    applyCuration(first, input({ [scope]: [original] }, { restore: [original] }), at(100));
+    ended(first);
+    expect(readPassAuthority(first.id)?.state).toBe("failed");
+    expect(pass(NOW + 1001)).toBeNull();
+  }
+  const due = NOW + CURATION_INTERVAL_MS + 1000;
+  expect(await curationStatusCooperatively(PROJECT, due)).toMatchObject({ active: true, due: true, urgent: true });
+  const retry = pass(due);
+  expect(retry.budgetSweepCandidates).toEqual({ [scope]: [copy] });
+  expect(retry.decisionRecoveryCopies).toEqual([copy]);
+  applyCuration(retry, input({ [scope]: [original] }, { restore: [copy], merge: [
+    { into: original, from: [copy], rule: text, note: why },
+  ] }), at(CURATION_INTERVAL_MS + 1100));
+  ended(retry, CURATION_INTERVAL_MS + 1200);
+  expect(readPassAuthority(retry.id)?.state).toBe("succeeded");
+  expect(row(copy).mergedInto).toBe(original);
+  expect(await curationStatusCooperatively(PROJECT, due + CURATION_INTERVAL_MS + 1000)).toMatchObject({ active: false, due: false });
 });
 
 test("a partial decision reconciliation retries the copy merges after the archives have been restored", async () => {
