@@ -742,7 +742,7 @@ async function publishHostState(
     launch?: { id: string; ownsWriter: () => boolean };
     restoring?: VerifiedMigrationPublication;
   } = {},
-): Promise<boolean> {
+): Promise<RuntimeSession["host"] | false> {
   const { projectionKey, launch, restoring } = options;
   const entry = entryForHost(registry, adopted);
   if (!entry) return false;
@@ -863,7 +863,7 @@ async function publishHostState(
       delete event.payload.idleSubject;
       delete event.payload.idleBoundary;
       await publishStructuredHostProjection(client, event);
-      return true;
+      return host;
     }
     const revision = entryRevision(entry);
     for (let attempt = 0; ; attempt++) {
@@ -885,7 +885,7 @@ async function publishHostState(
       }
     }
     await publishFilesRevision(client);
-    return true;
+    return host;
   }
   const assertWriter = () => {
     const current = registry.hostEntry(adopted.key);
@@ -939,7 +939,7 @@ async function publishHostState(
       throw new RuntimeHostUnavailableError("staged host projection acknowledgement could not be verified", "HOST_BUSY");
     }
   }
-  return true;
+  return host;
 }
 
 /* One guard per registry for the life of the process, so a controller swap
@@ -2084,14 +2084,13 @@ export async function bindStructuredDeliveryQueue(
    * `conversationId` is set whenever this registration IS the conversation's
    * current host — whether or not a projection was published — because a live
    * registration speaks for its conversation and the derived fallback below
-   * must not overwrite it. `published` is the narrower answer to "did a
-   * projection actually go out", which is what a single-host republish
-   * reports to its caller.
+   * must not overwrite it. `published` identifies the host status accepted
+   * by the journal. Migration requires a hosted destination before commit.
    */
   const republishRegistration = async (
     registration: StructuredDeliveryHost,
     restoring?: VerifiedMigrationPublication,
-  ): Promise<{ conversationId: string | null; published: boolean }> => {
+  ): Promise<{ conversationId: string | null; published: RuntimeSession["host"] | false }> => {
     const unclaimed = { conversationId: null, published: false } as const;
     const entry = entryForHost(registry, registration);
     if (!entry) return unclaimed;
@@ -2458,7 +2457,7 @@ export async function bindStructuredDeliveryQueue(
        existed at the swap, and re-driving a released host would republish it. */
     if (abandoned()) return async () => {};
     if (superseded()) return await registerThroughSuccessor(item, ownsOperation, ownsStartupHost, stagedLaunchId);
-    if (item.migration && (!published || initialState.status === "dead" || initialState.status === "unhosted")) throw new Error("verified successor could not publish its session");
+    if (item.migration && published !== "hosted") throw new Error("verified successor could not publish its session");
     if (launchId && !ownsLaunchWriter()) throw new Error("staged launch writer changed before host registration");
     const observable = item.host as ObservableEngineHost;
     let deliveryState = deliveryStateKey(initialState);
@@ -2650,7 +2649,7 @@ export async function bindStructuredDeliveryQueue(
     const registration = registrations.get(sessionKeyId(key));
     if (!registration) return false;
     const published = (await republishRegistration(migration ? { ...registration, migration } : registration)).published;
-    if (!published || registrations.get(sessionKeyId(key)) !== registration || superseded()) return false;
+    if (!published || (migration && published !== "hosted") || registrations.get(sessionKeyId(key)) !== registration || superseded()) return false;
     if (migration) registration.migration = migration;
     return true;
   };

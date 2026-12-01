@@ -5,7 +5,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
 import { afterAll, expect, setSystemTime, spyOn, test } from "bun:test";
 
-import { AgentRegistry } from "@/lib/agent/registry";
+import { AgentRegistry, RegistryWriterBusyError } from "@/lib/agent/registry";
 import { drainHeldDeliveries, reconcileMigrations } from "@/lib/accounts/migration/coordinator";
 import { emptyLaunchProfile, type ProviderReceipt, type SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
 import { RegisteredSuccessorProvider } from "@/lib/accounts/migration/provider";
@@ -3960,10 +3960,11 @@ test(`a published Codex successor receives its migration-held ${policy} message 
 
 }
 
-test("a published Claude successor receives its migration-held message once, under the original operation (#1709)", async () => {
+test.each(["idle", "dead", "unhosted"] as const)("migration retries a deferred commit with a registered %s Claude successor", async status => {
   const sourceId = "33333333-3333-\x34333-8333-333333333333";
   const successorId = "44444444-4444-\x34444-8444-444444444444";
-  const accountRoot = path.join(sandbox, "claude-migration-accounts");
+  const directory = path.join(sandbox, `claude-migration-${status}`);
+  const accountRoot = path.join(directory, "accounts");
   const sourceHome = path.join(accountRoot, "source");
   const targetHome = path.join(accountRoot, "target");
   const sourceRoot = path.join(sourceHome, "projects");
@@ -3977,7 +3978,7 @@ test("a published Claude successor receives its migration-held message once, und
   fs.writeFileSync(sourcePath, JSON.stringify({ sessionId: sourceId }) + "\n", { mode: 0o600 });
   fs.writeFileSync(successorPath, JSON.stringify({ sessionId: successorId }) + "\n", { mode: 0o600 });
 
-  const registry = new AgentRegistry(path.join(sandbox, "claude-migration-registry.json"));
+  const registry = new AgentRegistry(path.join(directory, "registry.json"));
   const profile = emptyLaunchProfile({ cwd: sandbox });
   registry.reconcileConversations([{
     engine: "claude",
@@ -4011,7 +4012,7 @@ test("a published Claude successor receives its migration-held message once, und
     claimOwner: null,
     pendingAction: null,
   });
-  const journal = new RuntimeJournal(path.join(sandbox, "claude-migration-runtime.sqlite"), { structuredHosts: true });
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   const client = runtimeJournalClient(journal);
   const sourceLedger = createFakeDeliveryLedger();
   const successorLedger = createFakeDeliveryLedger();
@@ -4092,6 +4093,7 @@ test("a published Claude successor receives its migration-held message once, und
     env: { ...process.env },
   };
   let publications = 0;
+  const successorState = await new FakeEngineHost().health();
   const provider = new RegisteredSuccessorProvider({
     accounts: {
       resolveSpawn: () => targetAccount,
@@ -4128,7 +4130,7 @@ test("a published Claude successor receives its migration-held message once, und
       });
       const unregister = await publishStructuredDeliveryHost({
         key: { engine: "claude", sessionId: successorId },
-        host: observableFakeHost(new FakeEngineHost(successorLedger)), migration,
+        host: observableFakeHost(new FakeEngineHost(successorLedger, successorState)), migration,
       });
       return async () => { await unregister(); };
     },
@@ -4136,35 +4138,51 @@ test("a published Claude successor receives its migration-held message once, und
     now: () => "2026-07-13T12:01:00.000Z",
   });
 
-  await reconcileMigrations(provider, {
-    async deliver({ delivery, path: deliveryPath, clientMessageId }) {
-      return await deliverHeldStructuredMessage({
-        conversationId: conversation.id,
-        path: deliveryPath,
-        deliveryId: delivery.id,
-        clientMessageId,
-        text: delivery.text,
-        command: delivery.command,
-      }, {
-        enabled: () => true,
-        client: () => client,
-        kick: kickStructuredDeliveryQueue,
-      }) ?? "delivery-uncertain";
-    },
-  }, registry);
-
-  expect(publications).toBe(1);
-  expect(sourceLedger.writes).toEqual([]);
-  expect(successorLedger.writes).toMatchObject([{ id: held.command.operationId, text: held.text }]);
-  expect(registry.snapshot().heldDeliveries[held.id]).toMatchObject({
-    state: "delivered",
-    attempts: 1,
-    generationId: successorId,
-    command: { operationId: held.command.operationId },
+  const delivery = heldDrainPort(conversation.id, {
+    enabled: () => true, registry: () => registry, client: () => client, kick: kickStructuredDeliveryQueue,
   });
+  const commit = spyOn(registry, "commitSuccessor").mockImplementationOnce(() => {
+    throw new RegistryWriterBusyError("migration.commit");
+  });
+  const current = () => registry.conversation(conversation.id)!;
+  const destination = () => journal.readSession({ conversationId: conversation.id });
+  try {
+    await reconcileMigrations(provider, delivery, registry);
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(current().migration?.phase).toBe("verifying");
+    expect(current().generations.at(-1)?.id).toBe(sourceId);
+    expect(destination()).toMatchObject({ artifactPath: successorPath, accountId: "target", host: "hosted" });
+    expect(registry.snapshot().heldDeliveries[held.id]?.state).toBe("held");
+    expect(successorLedger.writes).toEqual([]);
 
-  await bindStructuredDeliveryQueue([], { registry, client: null });
-  journal.close();
+    successorState.status = status;
+    await reconcileMigrations(provider, delivery, registry);
+    expect(publications).toBe(1);
+    if (status === "idle") {
+      expect(commit).toHaveBeenCalledTimes(2);
+      expect(current().migration?.phase).toBe("committed");
+      expect(current().generations.at(-1)?.id).toBe(successorId);
+      expect(destination()).toMatchObject({ artifactPath: successorPath, host: "hosted" });
+      expect(sourceLedger.writes).toEqual([]);
+      expect(successorLedger.writes).toMatchObject([{ id: held.command.operationId, text: held.text }]);
+      expect(registry.snapshot().heldDeliveries[held.id]).toMatchObject({
+        state: "delivered", attempts: 1, generationId: successorId, command: { operationId: held.command.operationId },
+      });
+    } else {
+      expect(commit).toHaveBeenCalledTimes(1);
+      expect(current().migration?.phase).toBe("failed-recoverable");
+      expect(current().generations.at(-1)?.id).toBe(sourceId);
+      expect(hasStructuredDeliveryHost({ engine: "claude", sessionId: successorId })).toBe(false);
+      expect(destination()).toMatchObject({
+        sessionKey: { engine: "claude", sessionId: sourceId }, artifactPath: sourcePath, accountId: "source", host: "hosted",
+      });
+      expect(successorLedger.writes).toEqual([]);
+    }
+  } finally {
+    commit.mockRestore();
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+  }
 });
 
 function verifyCodexSuccessor(registry: AgentRegistry, conversationId: `conversation_${string}`, nativeId: string, pathname: string) {

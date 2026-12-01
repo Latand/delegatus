@@ -1,4 +1,4 @@
-import { settlementDeadlineForRow } from "./sendSettlement";
+import { SEND_UNVERIFIED_REASON, settlementDeadlineForRow } from "./sendSettlement";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
 import { seatRecipientVerdict, seatRecipientVerdictAsync, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { spawnDiagnosticError, spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
@@ -1635,6 +1635,10 @@ export async function enqueueStructuredMessage(
         if (captured.writerClaim !== session.writerClaim || captured.subject !== undefined && session.semanticIdleFence && captured.subject !== session.idleSubject) return continuationRefused("earlier continuation belongs to a different host writer");
         if (previous.generationId !== session.sessionKey.sessionId) return continuationRefused("earlier continuation belongs to a different generation");
         if (previous.state === "failed") {
+          if (previous.error === SEND_UNVERIFIED_REASON) {
+            return { ok: false, structured: true, outcome: "failed", status: 409,
+              operationId: previous.command.operationId, error: previous.error };
+          }
           if (!idleContinuationFailureProvesPreExecution(previous)) return continuationRefused(`earlier continuation failed: ${previous.error || "no failure reason recorded"}`);
           /* The journal proves either admission rejection or refusal before
              claiming the effect. Other execution failures and missing replies

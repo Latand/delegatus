@@ -18,7 +18,9 @@ import { RUNTIME_IDEMPOTENCY_KEY_LIMIT, type RuntimeSnapshot } from "./contracts
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, RuntimeImageStore, runtimeImageCapability } from "./runtimeImageStore";
 import { structuredContentDigest, type StructuredImageRef } from "./structuredContent";
 
-import { resolveSendReceipt, sendReceiptFor } from "./sendSettlement";
+import { resolveSendReceipt, sendReceiptFor, settleEchoedSend } from "./sendSettlement";
+import { encodeCodexStructuredUserText } from "./codexStructuredUserText.server";
+import { deliveryDedupToken } from "./deliveryDedup";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import { deliverHeldStructuredMessage, enqueueStructuredMessage, idleContinuationDeliveryRetryable, idleContinuationDeliveryRetryEvidence } from "./structuredMessageDelivery";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
@@ -32,17 +34,17 @@ const SECOND_PNG_BASE64 = Buffer.concat([Buffer.from(PNG_BASE64, "base64"), Buff
 
 afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
-function registryWithConversation(accountId = "default", engine: "codex" | "claude" = "codex", sqliteMode?: "off" | "sqlite") {
+function registryWithConversation(accountId = "default", engine: "codex" | "claude" = "codex", sqliteMode?: "off" | "sqlite", transcriptPath = artifactPath) {
   const registry = new AgentRegistry(path.join(sandbox, `registry-${registryNumber += 1}.json`), undefined, undefined, { sqliteMode });
   registry.reconcileConversations([{
     engine,
-    path: artifactPath,
+    path: transcriptPath,
     accountId,
     launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo" }),
     turn: { state: "idle", source: "empty", terminalAt: null },
     observedAt: "2026-07-13T00:00:00.000Z",
   }]);
-  const conversation = registry.conversationForPath(artifactPath)!;
+  const conversation = registry.conversationForPath(transcriptPath)!;
   return { registry, conversation };
 }
 
@@ -4590,12 +4592,13 @@ test.each(["unchanged", "active", "reply-during-read", "reply-before-command"] a
 });
 
 
-function idleContinuationFixture(options: { republication?: boolean; republicationCount?: number; loseAcknowledgmentAt?: number; queued?: boolean; confirmationTimeout?: boolean; failAtExecution?: boolean; terminalRejection?: string } = {}) {
-  const { registry, conversation } = registryWithConversation();
+function idleContinuationFixture(options: { republication?: boolean; republicationCount?: number; loseAcknowledgmentAt?: number; queued?: boolean; confirmationTimeout?: boolean; failAtExecution?: boolean; terminalRejection?: string } = {}, transcriptPath = artifactPath) {
+  const { registry, conversation } = registryWithConversation("default", "codex", undefined, transcriptPath);
   recordStructuredOwner(registry, conversation);
   const journal = new RuntimeJournal(path.join(sandbox, `continuation-${registryNumber}.sqlite`), { structuredHosts: true });
   const session = snapshot(conversation.id).sessions[0]!;
   session.sessionKey.sessionId = conversation.generations.at(-1)!.id;
+  session.artifactPath = transcriptPath;
   session.writerClaim = "fixture:1";
   const publish = () => journal.append({ scope: { type: "session", id: conversation.id }, kind: "session-status", payload: { ...session } });
   publish();
@@ -4624,7 +4627,7 @@ function idleContinuationFixture(options: { republication?: boolean; republicati
       return result;
     },
   } as unknown as RuntimeHostClient;
-  const send = () => enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+  const send = () => enqueueStructuredMessage({ path: transcriptPath, conversationId: conversation.id,
     clientMessageId: "provider-stable-cut", text: "Continue this stage", origin: { kind: "agent", role: "pipeline" } }, {
     enabled: () => true, client: () => client,
     registry: () => new AgentRegistry(registry.filename), // Exercise durable retry after a caller restart.
@@ -4788,8 +4791,11 @@ test.each(["competing-claim", "stale-queue-read"] as const)("a timed-out native 
   } finally { journal.close(); }
 });
 
-test("a failed legacy claim keeps its original admission after competing work ends", async () => {
-  const { registry, conversation, journal, send, state, client } = idleContinuationFixture({ confirmationTimeout: true });
+test.each(["retry-first", "settlement-first"] as const)("a failed legacy claim keeps its original admission after competing work ends (%s)", async order => {
+  const directory = path.join(sandbox, order);
+  fs.mkdirSync(directory);
+  const transcriptPath = path.join(directory, path.basename(artifactPath));
+  const { registry, conversation, journal, send, state, client } = idleContinuationFixture({ confirmationTimeout: true }, transcriptPath);
   try {
     const original = (await send())!.operationId!;
     const competing = journal.executeOperation({ kind: "send", conversationId: conversation.id, operationId: "competing",
@@ -4805,12 +4811,26 @@ test("a failed legacy claim keeps its original admission after competing work en
     registry.recordDeliveryOutcomeForOperation(conversation.id, original, "failed", reason, "lost");
     journal.transitionOperation(competing.operationId, "failed");
     expect(await idleContinuationDeliveryRetryEvidence(conversation.id, "provider-stable-cut", { registry: () => registry, client: () => client })).toBe(false);
-    expect(await send()).toMatchObject({ ok: false, operationId: original });
+    const settle = async () => {
+      expect(await resolveSendReceipt(original, { registry, client })).toMatchObject({ operationId: original, resend: "verify-first" });
+      const owner = registry.deliverySnapshotForOperation(original).deliveryOperationOwners[original];
+      expect(owner?.terminalDisposition).toBe("unverified");
+      expect(owner?.primaryFailure).toBeUndefined();
+    };
+    if (order === "settlement-first") await settle();
+    const retry = await send();
+    expect(retry).toMatchObject({ ok: false, operationId: original });
+    expect(retry).not.toHaveProperty("admission");
+    if (order === "retry-first") await settle();
+    const wire = await encodeCodexStructuredUserText("Continue this stage", undefined, null, { kind: "agent", role: "pipeline" }, deliveryDedupToken(original));
+    fs.writeFileSync(transcriptPath, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: wire } }) + "\n");
+    const echo = await settleEchoedSend(original, { registry, client: { ...client,
+      transitionOperation: async (...args) => journal.transitionOperation(...args),
+    }, delaysMs: [0] });
+    expect(echo).toMatchObject({ operationId: original, state: "delivered", resend: "not-needed" });
+    expect(journal.operationResult(original)?.receipt.status).toBe("delivered");
     expect(state.commands).toBe(1);
     expect(state.deliveries).toBe(1);
-    expect(await resolveSendReceipt(original, { registry, client })).toMatchObject({ operationId: original, resend: "verify-first" });
-    expect(journal.transitionOperation(original, "delivered", {}, { confirmedDelivery: true }).receipt)
-      .toMatchObject({ operationId: original, status: "delivered" });
     expect(journal.effectBatch(100, ["runtime.send"])).toEqual([]);
   } finally { journal.close(); }
 });

@@ -1705,19 +1705,15 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
     if (pending) {
       await pending;
       input.assertCurrent?.();
-      const published = this.publishedHosts.get(receipt.operationId);
-      if (!published?.admitted || published.nativeId !== receipt.nativeId || published.path !== receipt.path) {
-        throw new Error("successor host publication conflicts");
-      }
-      return;
     }
     const existing = this.publishedHosts.get(receipt.operationId);
+    if (pending && !existing) throw new Error("successor host publication conflicts");
     if (existing) {
       if (existing.nativeId !== receipt.nativeId || existing.path !== receipt.path) {
         throw new Error("successor host publication conflicts");
       }
       if (!existing.admitted) throw new Error("successor host publication cleanup is pending");
-      if (!injectedPublisher && input.migration && !await republishStructuredDeliveryHost(
+      if (input.migration && !await republishStructuredDeliveryHost(
         { engine: input.engine, sessionId: receipt.nativeId }, input.migration,
       )) throw new Error("successor session publication failed");
       return;
