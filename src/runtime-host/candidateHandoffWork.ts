@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, type RegistryFile } from "@/lib/agent/registry";
 import { registryConversationsForEntryKey, registryKeysMatchingBounded, registryRowsMatching, SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { blockingHostActivityFlags } from "@/lib/runtime/hostActivityFlags";
+import { codexRequestDigest } from "@/lib/runtime/codexRequestReceipt";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import type { HandoffRow } from "@/lib/runtime/handoffQueue";
 import { interruptionObligationDirectory, visitUnresolvedRecipientInterruptions } from "@/lib/runtime/interruptionObligations";
@@ -66,14 +67,15 @@ function clearRegistryWork(file: RegistryFile, rows: ReadonlyMap<string, Candida
 
 /** A released writer may have stopped before its last turn or delivery reached
  * the registry. Read the host's journal directly while it awaits this probe. */
-function journalClearedKeys(filename: string, candidates: ReturnType<typeof clearRegistryWork>): Set<string> {
-  const clear = new Set<string>();
+function journalClearedKeys(filename: string, candidates: ReturnType<typeof clearRegistryWork>) {
+  const clear = new Map<string, Set<string>>();
   if (!fs.statSync(filename, { throwIfNoEntry: false })) return clear;
   const db = new Database(filename, { readonly: true });
   try {
     db.transaction(() => {
-      const session = db.query<{ current: number | null; retired: number | null; quiet: number | null }, [string, string]>(`
-        SELECT (json_extract(state_json, '$.sessionKey.engine') || ':' || json_extract(state_json, '$.sessionKey.sessionId')) = ? AS current,
+      const session = db.query<{ sessionId: string | null; current: number | null; retired: number | null; quiet: number | null }, [string, string]>(`
+        SELECT json_extract(state_json, '$.sessionKey.sessionId') AS sessionId,
+          (json_extract(state_json, '$.sessionKey.engine') || ':' || json_extract(state_json, '$.sessionKey.sessionId')) = ? AS current,
           json_extract(state_json, '$.host') IN ('dead','unhosted') AND json_type(state_json, '$.writerClaim') = 'null' AS retired,
           json_extract(state_json, '$.conversationId') = id
           AND (json_extract(state_json, '$.turn') = 'idle' OR
@@ -92,19 +94,68 @@ function journalClearedKeys(filename: string, candidates: ReturnType<typeof clea
           AND COALESCE(json_extract(state_json,'$.state'), '') NOT IN ('resolved','expired-confirmed','cancelled')
       `).all(JSON.stringify(ids)).map(row => row.id));
       for (const [key, candidate] of candidates) {
+        const historical = new Set<string>();
         let matched = false;
         const quiet = candidate.ids.every(id => {
           if (openAttention.has(id) || journalHasPendingWork(db, id)) return false;
           const row = session.get(key, id);
           if (!row) return true; // An alias need never have published a session.
           if (row.current === 1) matched = true;
-          return row.quiet === 1 && (row.current === 1 || (row.current === 0 && row.retired === 1));
+          else if (row.current === 0 && row.retired === 1 && typeof row.sessionId === "string" && row.sessionId) historical.add(row.sessionId);
+          else return false;
+          return row.quiet === 1;
         });
-        if (quiet && matched) clear.add(key);
+        if (quiet && matched) clear.set(key, historical);
       }
     })();
     return clear;
   } finally { db.close(); }
+}
+
+/** The restart cut may close at transport loss. Settlement needs the subsequent native
+ * disposition for each captured identity and each request still ahead of its projection. */
+function ledgerSettled(directory: string, sessionId: string, fence?: CandidateSettlementRow): boolean {
+  const turns = new Map(fence?.fencedTurns.map(ref => [ref.id, ref.cursor] as const));
+  const attention = new Map(fence?.fencedAttention.map(ref => [ref.id, ref.cursor] as const));
+  const ended = new Map<string, number>();
+  const seenRequests = new Set<string>();
+  let outstanding = false;
+  let busySeq = 0;
+  let idleSeq = 0;
+  let fencedEnd = 0;
+  let newestTurnEnd: number | undefined;
+  const ledger = readHostTurnRecord(sessionId, { directory, frames: false, visitNewestFirst(event) {
+    if (event.kind === "turn-ended") {
+      if (!ended.has(event.turnId)) ended.set(event.turnId, event.seq);
+      if (event.seq > (turns.get(event.turnId) ?? Infinity)) {
+        turns.delete(event.turnId);
+        fencedEnd = Math.max(fencedEnd, event.seq);
+      }
+    } else if (event.kind === "turn-started") {
+      const end = ended.get(event.turnId) ?? 0;
+      if (!end) outstanding = true;
+      newestTurnEnd ??= end;
+      ended.delete(event.turnId);
+    } else if (event.kind === "attention" || event.kind === "attention-resolved") {
+      const receipt = event.codexReceipt;
+      if (receipt?.gateWait) return;
+      const key = JSON.stringify([event.id, receipt && codexRequestDigest(receipt.identity)]);
+      if (seenRequests.has(key)) return;
+      seenRequests.add(key);
+      if (event.kind === "attention" || (receipt?.recovery && !receipt.serverResolution)) outstanding = true;
+      else if (event.seq > (attention.get(event.id) ?? Infinity)) attention.delete(event.id);
+    } else if (event.kind === "session-status" && !busySeq && !idleSeq) {
+      const busy = event.status === "active" || blockingHostActivityFlags(event.activeFlags ?? []).length > 0;
+      if (busy) busySeq = event.seq;
+      else if (event.status === "idle") idleSeq = event.seq;
+    }
+  } });
+  const quietSeq = Math.max(idleSeq, newestTurnEnd ?? 0, fencedEnd);
+  if (outstanding || turns.size || attention.size || busySeq > quietSeq) return false;
+  if (fence?.activityCursor !== undefined && quietSeq <= fence.activityCursor) return false;
+  const cursor = fence?.requiredCursor ?? 0;
+  if (ledger.state === "absent") return cursor === 0;
+  return ledger.state === "read" && ledger.complete === true && (ledger.lastSeq ?? 0) >= cursor;
 }
 
 /** The registry's turn, reservations and operation custody come from one read
@@ -130,15 +181,10 @@ export function readCandidateHandoffWork(
     const events = path.join(directory, "structured-host-events");
     const clear = new Set<string>();
     for (const [key, { ids, sessionId }] of candidates) {
-      if (!journalClear.has(key) || owedKeys.has(key) || ids.some(id => owedIds.has(id))) continue;
-      const { requiredCursor: cursor, fencedTurn } = rows.get(key)!;
-      const ledger = readHostTurnRecord(sessionId, { directory: events, frames: false, attention: true, fencedTurnId: fencedTurn?.id });
-      if (ledger.state === "unreadable" || (ledger.state === "absent" && cursor > 0)) continue;
-      if (ledger.state === "read" && ((ledger.lastSeq ?? 0) < cursor || ledger.blockingAttention
-        || ledger.complete === false || (ledger.turn && ledger.turn.closed?.by !== "turn-ended"))) continue;
-      if (fencedTurn && (ledger.state !== "read" || (ledger.fencedTurnEndSeq ?? 0) <= fencedTurn.cursor)) continue;
-      if (ledger.state === "read" && ledger.latestStatus && ledger.latestStatus.seq > (ledger.turn?.closed?.seq ?? 0)
-        && (ledger.latestStatus.status === "active" || blockingHostActivityFlags(ledger.latestStatus.activeFlags ?? []).length)) continue;
+      const historical = journalClear.get(key);
+      if (!historical || owedKeys.has(key) || ids.some(id => owedIds.has(id))) continue;
+      if (!ledgerSettled(events, sessionId, rows.get(key))) continue;
+      if ([...historical].some(id => !ledgerSettled(events, id))) continue;
       clear.add(key);
     }
     return clear;

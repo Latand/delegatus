@@ -6,7 +6,7 @@ import path from "node:path";
 import { AgentRegistry, structuredClaimIdentity } from "@/lib/agent/registry";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity, type ProcessIdentityStatus } from "@/lib/processIdentity";
 import { codexRequestDigest, codexRequestIdentity } from "@/lib/runtime/codexRequestReceipt";
-import { FileRuntimeEventStore } from "@/lib/runtime/eventStore";
+import { FileRuntimeEventStore, readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { HandoffQueue, InMemoryHandoffQueueStore } from "@/lib/runtime/handoffQueue";
 import { initializeRecipientInterruptionIndex, interruptionObligationDirectory, interruptionObligationId, interruptionObligationStore } from "@/lib/runtime/interruptionObligations";
 import { RuntimeJournal } from "./journal";
@@ -57,27 +57,48 @@ const host = (pid: number, claimEpoch = 3) => ({
   },
 });
 
-test("the deployment census completes with five adoptions and five settled incumbents", () => {
-  const before = new Map(Array.from({ length: 10 }, (_, index) => [`codex:fixture-${index}`, host(100 + index)]));
-  const initial = candidateHandoffCensus(before, () => true);
-  const atFence: ReturnType<typeof readCandidateHandoffRows> = new Map(before);
-  for (let index = 0; index < 3; index++) {
-    const row = host(200 + index);
-    atFence.set(`codex:stale-${index}`, {
-      ...row, claimOwner: null, pendingAction: "handoff", structuredHost: { ...row.structuredHost, releaseHandoffClaimEpoch: row.claimEpoch },
-    });
-  }
-  const atFenceStatus = (process: ProcessIdentity) => process.pid < 200 ? "alive" : "dead";
-  const census = candidateHandoffAtFence(initial, atFence, atFenceStatus);
-  const after = new Map<string, CandidateHandoffRow>([...before].map(([key, row], index) => [key, index < 5
-    ? { ...row, claimOwner: successor, claimEpoch: 4, structuredHost: { ...row.structuredHost, writerClaimEpoch: 4 } }
-    : index < 7 ? { ...row, claimOwner: null }
-    : { ...row, claimOwner: null, status: "dead", structuredHost: null, hostExitProcess: row.structuredHost.process }]));
-  const result = candidateHandoffAdopted(census, after, owns, {
-    processStatus: process => process.pid >= 107 ? "dead" : "alive",
-    withoutOutstandingWork: rows => new Set(rows.keys()),
+test.each(["off", "sqlite"] as const)("the %s deployment gate counts five adoptions and five settled incumbents", async mode => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-incident-"));
+  const filename = path.join(directory, "agent-registry.json");
+  const sqlite = mode === "sqlite";
+  const subjects = Array.from({ length: 13 }, (_, index) => {
+    const sessionId = `fixture-${index}`;
+    return { key: { engine: "codex" as const, sessionId }, pid: 100 + index,
+      conversationId: `conversation_fixture_${index}` as const, artifactPath: path.join(directory, `${sessionId}.jsonl`) };
   });
-  expect(result).toEqual({ total: 10, completed: 10 });
+  fs.writeFileSync(filename, JSON.stringify({ version: 2, entries: {}, receipts: {},
+    conversations: Object.fromEntries(subjects.map(({ conversationId, key, artifactPath }) => [conversationId, {
+      id: conversationId, engine: key.engine, generations: [{ id: key.sessionId, path: artifactPath, accountId: null }],
+      turn: { state: "terminal", source: "lifecycle", terminalAt: fenceStartedAt },
+    }])),
+  }));
+  const registry = new AgentRegistry(filename, () => true, undefined, { sqliteMode: mode });
+  const journal = new RuntimeJournal(path.join(directory, "runtime-events.sqlite"), { structuredHosts: true, now: () => Date.parse(fenceStartedAt) });
+  try {
+    await initializeRecipientInterruptionIndex(interruptionObligationDirectory(filename));
+    for (const { key, pid, conversationId, artifactPath } of subjects) {
+      registry.upsert({ ...host(pid), key, artifactPath, cwd: "", accountId: null, host: null });
+      if (pid >= 110) expect(registry.markStructuredHostHandoff(key, identity(pid))).toBe(true);
+      else publishSession(journal, conversationId, key.sessionId);
+    }
+    const initial = candidateHandoffCensus(readCandidateHandoffRows(directory, sqlite), process => process.pid < 110);
+    const census = candidateHandoffAtFence(initial, readCandidateHandoffRows(directory, sqlite, { include: Object.keys(initial) }),
+      process => process.pid < 110 ? "alive" : "dead");
+    for (const { key, pid, artifactPath } of subjects.slice(0, 10)) {
+      if (pid < 105) registry.upsert({ ...host(pid, 4), key, artifactPath, cwd: "", accountId: null, host: null, claimOwner: successor });
+      else if (pid < 107) expect(registry.releaseStructuredHostClaim(key, incumbent, 3)).toBe(true);
+      else expect(registry.terminateStructuredHost(key, identity(pid))).toBe(true);
+    }
+    const report = () => candidateHandoffAdopted(census, readCandidateHandoffRows(directory, sqlite, Object.keys(census)), owns, {
+      processStatus: process => process.pid >= 107 ? "dead" : "alive",
+      withoutOutstandingWork: rows => readCandidateHandoffWork(directory, sqlite, rows),
+    });
+    expect(report()).toEqual({ total: 10, completed: 10 });
+    const delivery = registry.holdDelivery(subjects[5]!.conversationId, "queued", null, "text", [], null, { operationId: "held" });
+    expect(report()).toEqual({ total: 10, completed: 9 });
+    registry.recordDeliveryOutcome(delivery.id, "delivered");
+    expect(report()).toEqual({ total: 10, completed: 10 });
+  } finally { registry.close(); journal.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
 test.each([
@@ -128,6 +149,9 @@ test("the fence probes older markers and excludes proven death and foreign custo
   expect(isCandidateHandoffCensus({ fresh: legacyHost })).toBe(true);
   expect(isCandidateHandoffCensus({ fresh: { ...legacyHost, eventCursor: -1 } })).toBe(false);
   expect(isCandidateHandoffCensus({ fresh: { ...legacyHost, eventCursor: 2, activeTurn: { id: "open", cursor: 3 } } })).toBe(false);
+  expect(isCandidateHandoffCensus({ fresh: { ...legacyHost, eventCursor: 2, turns: [{ id: "open", cursor: 3 }] } })).toBe(false);
+  expect(isCandidateHandoffCensus({ fresh: { ...legacyHost, attention: [{ id: "question", cursor: 0 }] } })).toBe(false);
+  expect(isCandidateHandoffCensus({ fresh: { ...legacyHost, eventCursor: 1, activityCursor: 2 } })).toBe(false);
   expect(isCandidateHandoffCensus({ fresh: { epoch: 3, process: { pid: 101 } } })).toBe(false);
 });
 
@@ -236,7 +260,7 @@ function handoffFixture(mode: "off" | "sqlite", fields: Partial<NonNullable<Cand
   registry.upsert({ ...row, key, artifactPath, cwd: "", accountId: null, host: null, structuredHost: { ...row.structuredHost, ...fields } });
   const rows = () => readCandidateHandoffRows(directory, sqlite);
   const initial = candidateHandoffCensus(rows(), () => true);
-  const fence = () => candidateHandoffAtFence(initial, rows(), () => "alive");
+  const fence = () => candidateHandoffAtFence(initial, readCandidateHandoffRows(directory, sqlite, { include: Object.keys(initial) }), () => "alive");
   const census = JSON.parse(JSON.stringify(fence())) as unknown;
   if (!isCandidateHandoffCensus(census)) throw new Error("unreadable handoff fixture census");
   const report = (disposition: ProcessIdentityStatus = "alive", expected: CandidateHandoffCensus = census) => candidateHandoffAdopted(
@@ -465,10 +489,14 @@ test.each(["off", "sqlite"] as const)("the %s gate follows native status after t
     expect(f.report().completed).toBe(1);
     append({ kind: "session-status", seq: 3, status: "active", activeFlags: ["waitingForApproval"] });
     expect(f.report().completed).toBe(0);
-    append({ kind: "session-status", seq: 4, status: "idle", activeFlags: ["waitingOnUserInput"] });
+    append({ kind: "session-status", seq: 4, status: "unhosted", activeFlags: [] });
     expect(f.report().completed).toBe(0);
-    append({ kind: "session-status", seq: 5, status: "idle", activeFlags: ["native-queue"] });
-    expect(f.report().completed).toBe(1);
+    f.terminate();
+    expect(f.report("dead").completed).toBe(0);
+    append({ kind: "session-status", seq: 5, status: "idle", activeFlags: ["waitingOnUserInput"] });
+    expect(f.report("dead").completed).toBe(0);
+    append({ kind: "session-status", seq: 6, status: "idle", activeFlags: ["native-queue"] });
+    expect(f.report("dead").completed).toBe(1);
   } finally { f.close(); }
 });
 
@@ -521,6 +549,8 @@ test.each(["off", "sqlite"] as const)("the %s gate discharges the exact fenced t
   try {
     await initializeRecipientInterruptionIndex(f.cutDirectory);
     publishSession(f.journal, f.conversationId, f.key.sessionId);
+    const legacyCensus = { [f.hostKey]: { epoch: 3, process: identity(100), claimOwner: incumbent,
+      eventCursor: 3, quiet: false, activeTurn: { id: "fenced", cursor: 3 } } };
     const scope = { type: "session" as const, id: f.conversationId };
     const append = f.ledger.append.bind(f.ledger, f.key.sessionId);
     append({ kind: "turn-started", seq: 1, turnId: "fenced" });
@@ -533,9 +563,11 @@ test.each(["off", "sqlite"] as const)("the %s gate discharges the exact fenced t
     append({ kind: "turn-ended", seq: 5, turnId: "unrelated", status: "completed" });
     f.journal.append({ scope, kind: "turn-ended", payload: { turnId: "unrelated" } });
     expect(f.report("dead").completed).toBe(0);
+    expect(f.report("dead", legacyCensus).completed).toBe(0);
     append({ kind: "turn-ended", seq: 6, turnId: "fenced", status: "completed" });
     f.journal.append({ scope, kind: "turn-ended", payload: { turnId: "fenced" } });
     expect(f.report("unverified").completed).toBe(0);
+    expect(f.report("dead", legacyCensus).completed).toBe(1);
     expect(f.report("dead").completed).toBe(1);
   } finally { f.close(); }
 });
@@ -550,6 +582,19 @@ test.each(["off", "sqlite"] as const)("the %s gate checks outstanding work on a 
     expect(f.report().completed).toBe(0);
     publishSession(f.journal, f.conversationId, f.key.sessionId);
     expect(f.report().completed).toBe(1);
+    const append = f.ledger.append.bind(f.ledger, "prior-session");
+    const method = "item/tool/requestUserInput";
+    const question = { threadId: "prior-session", turnId: "asking", isBlocking: false };
+    const receipt = { identity: codexRequestIdentity("prior-generation", method, 1, question),
+      receivedAt: fenceStartedAt, requestDigest: codexRequestDigest(question) };
+    append({ kind: "attention", seq: 1, method, id: "prior-question", attention: question, codexReceipt: receipt });
+    expect(f.report().completed).toBe(0);
+    append({ kind: "attention-resolved", seq: 2, id: "prior-question", resolution: "host-restarted",
+      codexReceipt: { ...receipt, recovery: { at: fenceStartedAt, outcome: "callback-unavailable", reason: "process-lost" } } });
+    expect(f.report().completed).toBe(0);
+    append({ kind: "attention-resolved", seq: 3, id: "prior-question", resolution: "server-resolved",
+      codexReceipt: { ...receipt, serverResolution: { at: fenceStartedAt, outcome: "server-resolved" } } });
+    expect(f.report().completed).toBe(1);
     const scope = { type: "session" as const, id: f.alias };
     f.journal.append({ scope, kind: "attention", payload: { id: "question", conversationId: f.alias, kind: "question" } });
     expect(f.report().completed).toBe(0);
@@ -563,5 +608,116 @@ test.each(["off", "sqlite"] as const)("the %s gate checks outstanding work on a 
     expect(f.report().completed).toBe(0);
     f.journal.transitionOperation(send.operationId, "delivered", {}, { confirmedDelivery: true });
     expect(f.report().completed).toBe(1);
+  } finally { f.close(); }
+});
+
+test("the second SQLite census refreshes its own cold rows alongside new live hosts", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "candidate-cold-"));
+  const db = new Database(path.join(directory, "agent-registry.sqlite"));
+  try {
+    db.exec(`
+      CREATE TABLE registry_hot_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT);
+      CREATE TABLE registry_cold_rows (collection TEXT, row_key TEXT PRIMARY KEY, value_json TEXT);
+      CREATE VIEW registry_records AS SELECT * FROM registry_hot_rows UNION ALL SELECT * FROM registry_cold_rows;
+    `);
+    const before = candidateHandoffCensus(new Map([["captured", host(100)]]), () => true);
+    const detached = host(100);
+    const cold = { ...detached, claimOwner: null, status: "unhosted",
+      structuredHost: { ...detached.structuredHost, process: null, exitProcess: identity(100), eventCursor: 12 } };
+    const putCold = db.query("INSERT INTO registry_cold_rows VALUES ('entries', ?, ?)");
+    putCold.run("captured", JSON.stringify(cold));
+    putCold.run("unrelated", JSON.stringify(cold));
+    db.query("INSERT INTO registry_hot_rows VALUES ('entries', ?, ?)").run("joined", JSON.stringify(host(101)));
+    const rows = readCandidateHandoffRows(directory, true, { include: Object.keys(before) });
+    expect([...rows.keys()].sort()).toEqual(["captured", "joined"]);
+    const after = candidateHandoffAtFence(before, rows, () => "alive");
+    expect(after.captured).toMatchObject({ eventCursor: 12 });
+    expect(after.joined).toMatchObject({ process: identity(101) });
+  } finally { db.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s fence refreshes an unmarked terminal checkpoint before exact exit", async mode => {
+  const f = handoffFixture(mode);
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    const columns = f.registry.readOnlySnapshot().entries[f.hostKey]!.structuredHost!;
+    expect(f.registry.setStructuredHostClaimed(f.key, {
+      ...columns, process: null, exitProcess: identity(100), eventCursor: 12,
+    }, "unhosted", incumbent, 3, true)).toBeTruthy();
+    const persisted: unknown = JSON.parse(JSON.stringify(f.fence()));
+    if (!isCandidateHandoffCensus(persisted)) throw new Error("invalid detached census");
+    expect(persisted[f.hostKey]).toMatchObject({ eventCursor: 12 });
+    f.terminate();
+    expect(f.report("dead", persisted)).toEqual({ total: 1, completed: 0 });
+    for (let seq = 1; seq <= 11; seq++) f.ledger.append(f.key.sessionId, { seq, kind: "session-status", status: "idle" });
+    expect(f.report("dead", persisted).completed).toBe(0);
+    f.ledger.append(f.key.sessionId, { seq: 12, kind: "session-status", status: "idle" });
+    expect(f.report("dead", persisted).completed).toBe(1);
+  } finally { f.close(); }
+});
+
+test.each(["off", "sqlite"] as const)("the %s fence requires a later native end for each observed turn", async mode => {
+  const f = handoffFixture(mode, { activeTurnRef: "first", eventCursor: 1 });
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    const columns = f.registry.readOnlySnapshot().entries[f.hostKey]!.structuredHost!;
+    expect(f.registry.setStructuredHostClaimed(f.key, { ...columns, eventCursor: 2, activeTurnRef: "second" },
+      "live", incumbent, 3)).toBeTruthy();
+    const persisted: unknown = JSON.parse(JSON.stringify(f.fence()));
+    if (!isCandidateHandoffCensus(persisted)) throw new Error("invalid multi-turn census");
+    f.terminate();
+    const append = f.ledger.append.bind(f.ledger, f.key.sessionId);
+    // Only the first checkpoint names the first turn. The ledger has no start to rediscover.
+    append({ kind: "session-status", seq: 1, status: "active" });
+    append({ kind: "turn-started", seq: 2, turnId: "second" });
+    append({ kind: "turn-ended", seq: 3, turnId: "second", status: "completed" });
+    expect(f.report("dead", persisted)).toEqual({ total: 1, completed: 0 });
+    append({ kind: "turn-ended", seq: 4, turnId: "first", status: "completed" });
+    expect(f.report("dead", persisted).completed).toBe(1);
+  } finally { f.close(); }
+});
+
+for (const first of ["turn", "question"] as const) {
+  test.each(["off", "sqlite"] as const)(`the %s gate retains both obligations when the ${first} settles first`, async mode => {
+    const f = handoffFixture(mode, { activeTurnRef: "asking", pendingAttention: ["choice"], activeFlags: ["waitingOnUserInput"], eventCursor: 2 });
+    try {
+      await initializeRecipientInterruptionIndex(f.cutDirectory);
+      publishSession(f.journal, f.conversationId, f.key.sessionId);
+      f.terminate();
+      const append = f.ledger.append.bind(f.ledger, f.key.sessionId);
+      append({ kind: "turn-started", seq: 1, turnId: "asking" });
+      // The question is known from the checkpoint even when only its answer reaches the ledger.
+      append({ kind: "attention-resolved", seq: 2, id: "other", resolution: "answered" });
+      const end = (seq: number) => append({ kind: "turn-ended", seq, turnId: "asking", status: "completed" });
+      const answer = (seq: number) => append({ kind: "attention-resolved", seq, id: "choice", resolution: "answered" });
+      expect(f.report("dead").completed).toBe(0);
+      if (first === "turn") end(3);
+      else answer(3);
+      expect(f.report("dead").completed).toBe(0);
+      if (first === "turn") answer(4);
+      else end(4);
+      expect(f.report("dead").completed).toBe(1);
+    } finally { f.close(); }
+  });
+}
+
+test.each(["off", "sqlite"] as const)("the %s gate accepts a matching native end after transport loss", async mode => {
+  const f = handoffFixture(mode, { activeTurnRef: "fenced", eventCursor: 1 });
+  try {
+    await initializeRecipientInterruptionIndex(f.cutDirectory);
+    publishSession(f.journal, f.conversationId, f.key.sessionId);
+    f.terminate();
+    const append = f.ledger.append.bind(f.ledger, f.key.sessionId);
+    append({ kind: "turn-started", seq: 1, turnId: "fenced" });
+    append({ kind: "session-status", seq: 2, status: "unhosted" });
+    append({ kind: "session-status", seq: 3, status: "idle" });
+    expect(f.report("dead").completed).toBe(0);
+    append({ kind: "turn-ended", seq: 4, turnId: "fenced", status: "completed" });
+    append({ kind: "session-status", seq: 5, status: "idle" });
+    expect(readHostTurnRecord(f.key.sessionId, { directory: path.join(f.directory, "structured-host-events") }))
+      .toMatchObject({ turn: { closed: { by: "session-status", seq: 2 } } });
+    expect(f.report("dead").completed).toBe(1);
   } finally { f.close(); }
 });

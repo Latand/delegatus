@@ -1856,7 +1856,8 @@ async function promoteTarget(
   if (handoff && !handoff.fenced) {
     const claim = await incumbentHandoffClaim(fence?.activationOwner);
     const census = current ? candidateHandoffAtFence(
-      handoff.census, readCandidateHandoffRows(stateDir, sqliteHandoffRegistry(current)), handoffProcessStatus, claim,
+      handoff.census, readCandidateHandoffRows(stateDir, sqliteHandoffRegistry(current), { include: Object.keys(handoff.census) }),
+      handoffProcessStatus, claim,
     ) : handoff.census;
     writeDurableJson(handoffFile(candidate.container), { ...handoff, census, fenced: true });
   }

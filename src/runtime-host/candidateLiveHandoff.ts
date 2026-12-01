@@ -8,17 +8,24 @@ import { bootEpochProvesExit, sameRecordedProcessIdentity, type ProcessIdentity,
 export type CandidateHandoffRow = Pick<AgentRegistryEntry, "status" | "claimEpoch" | "claimOwner" | "pendingAction" | "structuredHost">
   & Partial<Pick<AgentRegistryEntry, "hostExitProcess" | "pendingHostExits" | "structuredTerminationSurvivors" | "structuredWriterRetired" | "updatedAt">>;
 type HostRow = CandidateHandoffRow;
+interface FencedRef { id: string; cursor: number }
 interface CensusHost {
   epoch: number;
   process: ProcessIdentity;
   claimOwner: string | null;
   quiet: boolean;
   eventCursor?: number;
-  activeTurn?: { id: string; cursor: number };
+  activeTurn?: FencedRef; // Earlier censuses recorded one turn.
+  turns?: FencedRef[];
+  attention?: FencedRef[];
+  activityCursor?: number;
+  unidentifiedWork?: boolean;
 }
 export type CandidateSettlementRow = CandidateHandoffRow & {
   requiredCursor: number;
-  fencedTurn?: CensusHost["activeTurn"];
+  fencedTurns: FencedRef[];
+  fencedAttention: FencedRef[];
+  activityCursor?: number;
 };
 // An in-flight deployment may have saved the older, epoch-only census.
 export type CandidateHandoffCensus = Record<string, number | CensusHost>;
@@ -47,18 +54,28 @@ export function isCandidateHandoffCensus(value: unknown): value is CandidateHand
     || (!!host && typeof host === "object" && validEpoch(host.epoch) && recordedProcess(host.process)
       && (host.claimOwner === null || typeof host.claimOwner === "string") && typeof host.quiet === "boolean"
       && (host.eventCursor === undefined || validEpoch(host.eventCursor))
-      && (host.activeTurn === undefined || (typeof host.activeTurn?.id === "string" && host.activeTurn.id.length > 0
-        && validEpoch(host.activeTurn.cursor) && validEpoch(host.eventCursor) && host.activeTurn.cursor <= host.eventCursor))));
+      && (host.unidentifiedWork === undefined || typeof host.unidentifiedWork === "boolean")
+      && (host.activityCursor === undefined || (validEpoch(host.activityCursor) && validEpoch(host.eventCursor) && host.activityCursor <= host.eventCursor))
+      && (host.activeTurn === undefined || validRef(host.activeTurn, host.eventCursor))
+      && [host.turns, host.attention].every(refs => refs === undefined || (Array.isArray(refs)
+        && refs.every(ref => validRef(ref, host.eventCursor))))));
 }
 
-export function readCandidateHandoffRows(directory: string, sqlite: boolean, keys?: readonly string[]): Map<string, HostRow> {
+function validRef(value: unknown, cursor: unknown): boolean {
+  const ref = value as Partial<FencedRef> | null;
+  return !!ref && typeof ref.id === "string" && ref.id.length > 0
+    && validEpoch(ref.cursor) && validEpoch(cursor) && ref.cursor <= cursor;
+}
+
+export function readCandidateHandoffRows(directory: string, sqlite: boolean, selection?: readonly string[] | { include: readonly string[] }): Map<string, HostRow> {
+  const only = selection && !("include" in selection) ? selection : undefined;
   if (!sqlite) {
     const file = path.join(directory, "agent-registry.json");
     if (!fs.statSync(file, { throwIfNoEntry: false })) return new Map();
     const registry = JSON.parse(fs.readFileSync(file, "utf8")) as { entries?: Record<string, HostRow> };
     if (!registry.entries || typeof registry.entries !== "object" || Array.isArray(registry.entries)) throw new Error("the registry's host rows are unreadable");
-    return new Map(keys
-      ? keys.flatMap(key => Object.hasOwn(registry.entries!, key) ? [[key, registry.entries![key]!] as const] : [])
+    return new Map(only
+      ? only.flatMap(key => Object.hasOwn(registry.entries!, key) ? [[key, registry.entries![key]!] as const] : [])
       : Object.entries(registry.entries));
   }
   const file = path.join(directory, "agent-registry.sqlite");
@@ -68,33 +85,44 @@ export function readCandidateHandoffRows(directory: string, sqlite: boolean, key
   }
   const db = new Database(file, { readonly: true });
   try {
-    if (keys) {
-      // An exit may have moved the exact row into cold storage.
-      const table = db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_records'").get() ? "registry_records"
-        : db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_hot_rows'").get() ? "registry_hot_rows" : "registry_rows";
-      const read = db.query<{ value_json: string }, [string]>(`SELECT value_json FROM ${table} WHERE collection='entries' AND row_key=?`);
-      return db.transaction(() => new Map(keys.flatMap(key => {
-        const row = read.get(key);
-        return row ? [[key, JSON.parse(row.value_json) as HostRow] as const] : [];
-      })))();
-    }
-    const table = db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_hot_rows'").get() ? "registry_hot_rows" : "registry_rows";
-    const rows = db.query<{ row_key: string; value_json: string }, []>(`
-      SELECT row_key, value_json FROM ${table}
-      WHERE collection='entries'
-        AND (json_type(value_json, '$.structuredHost.process')='object'
-          OR (json_extract(value_json, '$.pendingAction')='handoff' AND json_type(value_json, '$.structuredHost')='object'))
-    `).all();
-    return new Map(rows.map(row => [row.row_key, JSON.parse(row.value_json) as HostRow]));
+    return db.transaction(() => {
+      const hot = db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_hot_rows'").get() ? "registry_hot_rows" : "registry_rows";
+      const result = new Map<string, HostRow>();
+      if (!only) {
+        const rows = db.query<{ row_key: string; value_json: string }, []>(`
+          SELECT row_key, value_json FROM ${hot} WHERE collection='entries'
+            AND (json_type(value_json, '$.structuredHost.process')='object'
+              OR (json_extract(value_json, '$.pendingAction')='handoff' AND json_type(value_json, '$.structuredHost')='object'))
+        `).all();
+        for (const row of rows) result.set(row.row_key, JSON.parse(row.value_json));
+      }
+      // Refresh previously captured keys even if the terminal checkpoint moved them to cold storage.
+      const keys = only ?? (selection && "include" in selection ? selection.include : []);
+      if (keys.length) {
+        const all = db.query("SELECT 1 FROM sqlite_schema WHERE name='registry_records'").get() ? "registry_records" : hot;
+        const read = db.query<{ value_json: string }, [string]>(`SELECT value_json FROM ${all} WHERE collection='entries' AND row_key=?`);
+        for (const key of keys) {
+          if (result.has(key)) continue;
+          const row = read.get(key);
+          if (row) result.set(key, JSON.parse(row.value_json));
+        }
+      }
+      return result;
+    })();
   } finally { db.close(); }
 }
 
-function hostQuiet(host: HostRow["structuredHost"], exceptOpenTurn = false): boolean {
-  return !!host && (exceptOpenTurn || host.activeTurnRef === null) && Array.isArray(host.pendingAttention)
-    && host.pendingAttention.length === 0 && Array.isArray(host.activeFlags) && blockingHostActivityFlags(host.activeFlags).length === 0
-    && host.attentionVerified !== false && !host.agentStateAttention?.unverified && !host.agentStateAttention?.pending?.length
-    && !host.pendingPermissions?.length && !host.pendingQuestions?.length && !host.pendingToolUses?.length
-    && !host.providerRetry;
+function hostWorkIdentified(host: NonNullable<HostRow["structuredHost"]>): boolean {
+  return (host.activeTurnRef === null || (typeof host.activeTurnRef === "string" && host.activeTurnRef.length > 0))
+    && Array.isArray(host.pendingAttention) && Array.isArray(host.activeFlags)
+    && host.attentionVerified !== false && !host.agentStateAttention?.unverified
+    && !host.pendingToolUses?.length && !host.providerRetry;
+}
+
+function hostQuiet(host: HostRow["structuredHost"]): boolean {
+  return !!host && hostWorkIdentified(host) && host.activeTurnRef === null
+    && !host.pendingAttention.length && !host.agentStateAttention?.pending?.length
+    && !host.pendingPermissions?.length && !host.pendingQuestions?.length && !blockingHostActivityFlags(host.activeFlags).length;
 }
 
 /** Missing claim fields cannot establish a different owner. */
@@ -120,15 +148,35 @@ function recordLiveHost(row: HostRow, process: ProcessIdentity, status: ProcessS
   return { epoch: row.claimEpoch, claimOwner, process, ...fencedWork(row.structuredHost) };
 }
 
-function fencedWork(host: HostRow["structuredHost"], previous?: CensusHost): Pick<CensusHost, "quiet" | "activeTurn" | "eventCursor"> {
-  const quiet = hostQuiet(host);
+function capturedTurns(subject?: CensusHost): FencedRef[] {
+  return subject?.turns ?? (subject?.activeTurn ? [subject.activeTurn] : []);
+}
+
+function refreshRefs(previous: FencedRef[], ids: string[], cursor: number): FencedRef[] {
+  const refs = new Map(previous.map(ref => [ref.id, ref.cursor]));
+  for (const id of ids) refs.set(id, Math.max(cursor, refs.get(id) ?? 0));
+  return Array.from(refs, ([id, cursor]) => ({ id, cursor }));
+}
+
+function fencedWork(host: HostRow["structuredHost"], previous?: CensusHost) {
   const cursor = host?.eventCursor;
-  if (!validEpoch(cursor)) return { quiet };
-  // Until a captured turn's end is durable, a later idle checkpoint alone
-  // cannot discharge it. Other unexplained activity still needs live columns.
-  const activeTurn = quiet ? previous?.activeTurn
-    : host?.activeTurnRef && hostQuiet(host, true) ? { id: host.activeTurnRef, cursor } : undefined;
-  return { quiet: quiet && !activeTurn, eventCursor: Math.max(previous?.eventCursor ?? 0, cursor), activeTurn };
+  if (!host || !validEpoch(cursor)) return { quiet: hostQuiet(host) };
+  const turns = refreshRefs(capturedTurns(previous), host.activeTurnRef ? [host.activeTurnRef] : [], cursor);
+  const attention = refreshRefs(previous?.attention ?? [], [
+    ...(host.pendingAttention ?? []), ...(host.agentStateAttention?.pending ?? []),
+    ...(host.pendingPermissions ?? []).map(request => request.id),
+    ...(host.pendingQuestions ?? []).map(request => request.id),
+  ], cursor);
+  const identified = hostWorkIdentified(host);
+  const activityCursor = Array.isArray(host.activeFlags) && blockingHostActivityFlags(host.activeFlags).length
+    ? Math.max(cursor, previous?.activityCursor ?? 0) : previous?.activityCursor;
+  return {
+    quiet: identified && !turns.length && !attention.length && activityCursor === undefined,
+    eventCursor: Math.max(previous?.eventCursor ?? 0, cursor),
+    ...(turns.length > 0 && { turns }), ...(attention.length > 0 && { attention }),
+    ...(activityCursor !== undefined && { activityCursor }),
+    ...(!identified && { unidentifiedWork: true }),
+  };
 }
 
 export function candidateHandoffCensus(
@@ -151,9 +199,9 @@ export function candidateHandoffAtFence(
       const host = row.structuredHost;
       if (typeof previous !== "number" && row.claimEpoch === previous.epoch && host?.writerClaimEpoch === previous.epoch
         && validEpoch(host.eventCursor)) {
-        const process = censusProcess(row);
+        const process = host.process ?? host.exitProcess ?? row.hostExitProcess;
         if (process && sameRecordedProcessIdentity(process, previous.process)) {
-          census[key] = { ...previous, ...fencedWork(host, previous) };
+          census[key] = { epoch: previous.epoch, process, claimOwner: previous.claimOwner, ...fencedWork(host, previous) };
         }
       }
       continue;
@@ -184,7 +232,8 @@ function settled(row: HostRow, subject: CensusHost, status: ProcessStatus): bool
     || (host && host.writerClaimEpoch !== subject.epoch)) return false;
   const disposition = status(subject.process);
   if (disposition === "unverified") return false;
-  if (host ? !hostQuiet(host) : !subject.quiet && !subject.activeTurn) return false;
+  if (host ? !hostQuiet(host) : subject.unidentifiedWork || (!subject.quiet
+    && !capturedTurns(subject).length && !subject.attention?.length && subject.activityCursor === undefined)) return false;
   return disposition === "dead" || (!!host?.process && subject.claimOwner !== null && row.claimOwner === null);
 }
 
@@ -206,7 +255,8 @@ export function candidateHandoffAdopted(
     if (settlement && typeof subject !== "number" && settled(row, subject, settlement.processStatus)) {
       const cursor = host?.eventCursor ?? subject.eventCursor;
       if (validEpoch(cursor)) awaitingWorkCheck.set(key, {
-        ...row, requiredCursor: Math.max(cursor, subject.eventCursor ?? 0), fencedTurn: subject.activeTurn,
+        ...row, requiredCursor: Math.max(cursor, subject.eventCursor ?? 0),
+        fencedTurns: capturedTurns(subject), fencedAttention: subject.attention ?? [], activityCursor: subject.activityCursor,
       });
     }
     return false;

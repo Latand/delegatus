@@ -1,7 +1,7 @@
 import { recordNativeTiming } from "./attemptTiming";
 import { createHash } from "node:crypto";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
-import { codexRequestDigest, validCodexRequestReceipt } from "./codexRequestReceipt";
+import { validCodexRequestReceipt } from "./codexRequestReceipt";
 import fs from "node:fs";
 import path from "node:path";
 import { open, stat } from "node:fs/promises";
@@ -332,9 +332,7 @@ export type HostTurnRecord =
     /** Newest activity other than status, limits or attention cleanup. */
     lastActivitySeq?: number;
     complete?: boolean;
-    blockingAttention?: boolean;
     latestStatus?: { status: string; seq: number; activeFlags?: string[] } | null;
-    fencedTurnEndSeq?: number;
     turn: {
       turnId: string;
       closed: { by: "turn-ended" | "session-status"; status: "completed" | "interrupted" | "error" | null; seq?: number } | null;
@@ -478,9 +476,8 @@ export function readHostTurnRecord(
     /** False for an engine whose ledger holds no transcript frames (Codex):
         the read then stops at the newest turn's start. */
     frames?: boolean;
-    /** Replay request identities through the entire generation for deployment settlement. */
-    attention?: boolean;
-    fencedTurnId?: string;
+    /** Visit every validated event, newest first. Only a complete, stable read proves settlement. */
+    visitNewestFirst?: (event: RuntimeEvent) => void;
     /** Runs between the read and the closing stats. */
     afterRead?: () => void;
   } = {},
@@ -511,11 +508,8 @@ export function readHostTurnRecord(
     let lastSeq = 0;
     let lastActivitySeq = 0;
     let latestStatus: { status: string; seq: number; activeFlags?: string[] } | null = null;
-    let fencedTurnEndSeq: number | undefined;
     let complete = true;
-    const attentionIds = options.attention ? new Set<string>() : null;
-    let blockingAttention = false;
-    const finished = () => !attentionIds && started !== null && olderFrames.length >= framesBefore;
+    const finished = () => !options.visitNewestFirst && started !== null && olderFrames.length >= framesBefore;
     const sequenced = (seq: unknown): boolean => {
       if (!Number.isSafeInteger(seq) || (seq as number) <= 0 || (expectedSeq !== null && seq !== expectedSeq)) {
         malformed = expectedSeq === null
@@ -545,24 +539,13 @@ export function readHostTurnRecord(
       if (lastActivitySeq === 0 && event.kind !== "session-status" && event.kind !== "limits" && event.kind !== "attention-resolved") {
         lastActivitySeq = event.seq as number;
       }
-      // Read newest first. Only the last disposition for each request survives replay.
-      if (attentionIds && (event.kind === "attention" || event.kind === "attention-resolved")) {
-        const key = JSON.stringify([event.id, event.codexReceipt ? codexRequestDigest(event.codexReceipt.identity) : null]);
-        if (!attentionIds.has(key)) {
-          attentionIds.add(key);
-          if (!event.codexReceipt?.gateWait && (event.kind === "attention"
-            || (event.codexReceipt?.recovery && !event.codexReceipt.serverResolution))) blockingAttention = true;
-        }
-      }
+      options.visitNewestFirst?.(event);
       if (event.kind === "delta") return;
       if (event.kind === "session-status" && latestStatus === null) {
         latestStatus = { status: event.status, seq: event.seq, ...(event.activeFlags && { activeFlags: event.activeFlags }) };
       }
-      if (event.kind === "turn-ended" && event.turnId === options.fencedTurnId && fencedTurnEndSeq === undefined) {
-        fencedTurnEndSeq = event.seq;
-      }
       if (event.kind === "item") {
-        if (attentionIds && options.frames === false) return;
+        if (options.visitNewestFirst && options.frames === false) return;
         const item = event.item as Record<string, unknown> | null;
         if (!item || typeof item !== "object" || typeof item.uuid !== "string") return;
         if (item.type !== "user" && item.type !== "assistant") return;
@@ -631,14 +614,13 @@ export function readHostTurnRecord(
       return { state: "unreadable", reason: "the host ledger moved under the read" };
     }
     if (malformed !== null) return { state: "unreadable", reason: malformed };
-    if (attentionIds && lastSeq > 0 && expectedSeq !== 0) complete = false;
-    const attention = attentionIds ? { blockingAttention, ...(fencedTurnEndSeq !== undefined && { fencedTurnEndSeq }) } : {};
+    if (options.visitNewestFirst && lastSeq > 0 && expectedSeq !== 0) complete = false;
     const identity = ledgerIdentityStamp(before);
     newer.reverse();
     olderFrames.reverse();
     const framesOf = (items: typeof newer) => items.flatMap((item) => item.kind === "frame" ? [item.frame] : []);
     if (started === null) {
-      return { state: "read", identity, mtimeMs: before.mtimeMs, lastSeq, lastActivitySeq, latestStatus, complete, ...attention, turn: null, framesBefore: framesOf(newer), framesAfter: [] };
+      return { state: "read", identity, mtimeMs: before.mtimeMs, lastSeq, lastActivitySeq, latestStatus, complete, turn: null, framesBefore: framesOf(newer), framesAfter: [] };
     }
     const turnId: string = started;
     const closedAt = newer.findIndex((item) =>
@@ -648,7 +630,7 @@ export function readHostTurnRecord(
       state: "read",
       identity,
       mtimeMs: before.mtimeMs,
-      lastSeq, lastActivitySeq, latestStatus, complete, ...attention,
+      lastSeq, lastActivitySeq, latestStatus, complete,
       turn: {
         turnId,
         closed: closing ? { by: closing.kind, status: closing.kind === "turn-ended" ? closing.status : null, seq: closing.seq } : null,
