@@ -2301,7 +2301,7 @@ test.each([false, true])("both archived endpoints must share a survivor after re
   expect(row(deleted)).toMatchObject({ state: "archived", reason: "deleted" });
 });
 
-test("an older sweep keeps its pair obligation across a duplicate archive and retry", () => {
+test.each(["succeeded", "timed-out"] as const)("an older sweep retains its pair after a duplicate archive and %s settlement", async outcome => {
   const scope = projectScope(PROJECT);
   const original = fixture(scope, { id: legacyAcceptedRules[0], state: "archived", reason: "budget", rule: "Count the samples before sorting the results." });
   const copy = fixture(scope, { id: legacySeatCopies[0], state: "archived", reason: "budget", rule: "Record the sample count before sorting the results." });
@@ -2316,9 +2316,15 @@ test("an older sweep keeps its pair obligation across a duplicate archive and re
   patchPass(first.id, { decisionArchiveSweep: undefined });
   applyCuration(first, edit, at(10));
   patchPass(first.id, { decisionArchiveSweep: true });
-  ended(first);
-  expect(readPassAuthority(first.id)?.failure).toContain("decision-copy-merge-incomplete");
-  const retry = pass(NOW + CURATION_INTERVAL_MS + 2000);
+  if (outcome === "timed-out") patchPass(first.id, { state: "failed", failure: outcome, endedAt: at(1000) });
+  else ended(first);
+  expect(readPassAuthority(first.id)?.failure).toContain(outcome === "timed-out" ? outcome : "decision-copy-merge-incomplete");
+  const child = Bun.spawn([process.execPath, "--eval", `import { claimPass } from ${JSON.stringify(path.join(import.meta.dir, "store.ts"))};
+    console.log(JSON.stringify(claimPass({ project: ${JSON.stringify(PROJECT)}, repoDir: null, now: ${NOW + CURATION_INTERVAL_MS + 2000} })));`],
+    { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [out, diagnostic, status] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect(status, diagnostic).toBe(0);
+  const retry: CuratorPass = JSON.parse(out);
   expect(retry.decisionRecoveryCopies).toEqual([copy]);
   applyCuration(retry, input({ [scope]: [original] }, { restore: [copy],
     merge: [{ into: original, from: [copy], rule: text, note: why }] }), at(CURATION_INTERVAL_MS + 2100));

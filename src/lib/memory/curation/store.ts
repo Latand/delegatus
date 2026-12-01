@@ -733,6 +733,9 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
             && row.history.some(change => change.pass === id && !change.revertedAt && change.restored?.includes(candidate)));
         });
       });
+      if (missing.length) { next.state = "failed"; next.failure = `budget-sweep-incomplete: ${missing.length} scopes`; }
+    }
+    if (passIsLive(held) && !passIsLive(next) && held.budgetSweepCandidates) {
       const remainingCopies = legacyDecisionPairs.filter(({ copy, original }) => {
         const source = recoveryEndpoint(original);
         const replacement = recoveryEndpoint(copy);
@@ -740,8 +743,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
         return replacement?.state !== "active" || source?.id !== replacement.id;
       });
       pendingDecisionCopies = remainingCopies.map(pair => pair.copy);
-      if (remainingCopies.length) { next.state = "failed"; next.failure = `decision-copy-merge-incomplete: ${remainingCopies.length} copies`; }
-      if (missing.length) { next.state = "failed"; next.failure = `budget-sweep-incomplete: ${missing.length} scopes`; }
+      if (next.state === "succeeded" && remainingCopies.length) { next.state = "failed"; next.failure = `decision-copy-merge-incomplete: ${remainingCopies.length} copies`; }
     }
     if (!passIsLive(next)) Object.assign(next, sweepCounts(next));
     tx.put(next);
