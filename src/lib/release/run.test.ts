@@ -12,6 +12,7 @@ import type { CreatePipelineRequest } from "@/lib/pipelines/types";
 import { readReleaseProject, mutateReleaseProject } from "./store";
 import { defaultSeatTickSettings, effectiveSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import type { SeatTickCheckInput } from "@/lib/monitor/types";
+import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 
 let directory: string; const originalState = process.env.LLV_STATE_DIR;
 beforeEach(() => { directory = fs.mkdtempSync(path.join(os.tmpdir(), "release-run-test-")); process.env.LLV_STATE_DIR = directory; });
@@ -182,18 +183,28 @@ test("the copied stale shape settles a done task, consumes its request and relea
   expect(readReleaseProject(h.project).observation).toMatchObject({ state: "due", reason: "amount", lastTag: "v1.15.0", count: 30 });
 });
 
-test.each(["running", "parked", "completed"])("review: a bound %s pipeline keeps the slot despite stale settlement signals", async state => {
+test.each(["running", "parked", "merging", "completed"])("a bound %s preparation only settles from publication after work ends", async state => {
   for (const signal of ["task-done", "covering-tag"] as const) {
     const h = staleRunFixture();
     mutateReleaseProject(h.project, row => ({ ...row, live: { ...row.live!, pipelineId: "active-lane" } }));
-    h.ports.pipeline = id => { expect(id).toBe("active-lane"); return { state, merged: false, declined: false }; };
+    h.ports.pipeline = id => {
+      expect(id).toBe("active-lane");
+      return { state: state === "merging" ? "completed" : state, mergeActive: state === "merging", merged: false, declined: false };
+    };
     h.ports.taskDone = () => signal === "task-done";
     h.ports.supersedingTag = async () => signal === "covering-tag" ? "v1.15.0" : null;
 
     const result = await productionReleaseController(h.ports).reconcile(h.project);
-    expect(result).toBeNull();
-    expect(readReleaseProject(h.project).live).toMatchObject({ key: "old-release", cut: "old-cut", pipelineId: "active-lane" });
-    expect(readReleaseProject(h.project).history).toEqual([]);
+    const saved = readReleaseProject(h.project);
+    if (state === "completed" && signal === "covering-tag") {
+      expect(result).toBe("release: superseded");
+      expect(saved.live).toBeNull();
+      expect(saved.history[0]).toMatchObject({ outcome: "superseded", reason: "published-tag: v1.15.0" });
+    } else {
+      expect(result).toBeNull();
+      expect(saved.live).toMatchObject({ key: "old-release", cut: "old-cut", pipelineId: "active-lane" });
+      expect(saved.history).toEqual([]);
+    }
   }
 });
 
@@ -209,11 +220,33 @@ test.each(["running", "parked", "completed", "unreadable"])("a lost creation rec
     h.ports.supersedingTag = async () => signal === "covering-tag" ? "v1.15.0" : null;
 
     const result = await productionReleaseController(h.ports).reconcile(h.project);
-    expect(result).toBe(state === "unreadable" ? "release: pipeline unreadable" : null);
-    expect(readReleaseProject(h.project).live).toMatchObject({ key: "old-release", cut: "old-cut", pipelineId: "existing-lane" });
-    expect(readReleaseProject(h.project).request).toBeNull();
-    expect(readReleaseProject(h.project).history).toEqual([]);
+    const saved = readReleaseProject(h.project);
+    expect(saved.request).toBeNull();
+    if (state === "completed" && signal === "covering-tag") {
+      expect(result).toBe("release: superseded");
+      expect(saved.live).toBeNull();
+      expect(saved.history[0]).toMatchObject({ pipelineId: "existing-lane", outcome: "superseded" });
+    } else {
+      expect(result).toBe(state === "unreadable" ? "release: pipeline unreadable" : null);
+      expect(saved.live).toMatchObject({ key: "old-release", cut: "old-cut", pipelineId: "existing-lane" });
+      expect(saved.history).toEqual([]);
+    }
   }
+});
+
+test("a completed preparation that resumes merging during the tag read keeps the release slot", async () => {
+  const h = staleRunFixture();
+  mutateReleaseProject(h.project, row => ({ ...row, live: { ...row.live!, pipelineId: "preparation" } }));
+  let mergeActive = false;
+  h.ports.pipeline = () => ({ state: "completed", mergeActive, merged: false, declined: false });
+  h.ports.supersedingTag = async () => {
+    mergeActive = true;
+    return "v1.15.0";
+  };
+  expect(await productionReleaseController(h.ports).reconcile(h.project)).toBeNull();
+  expect(mergeActive).toBe(true);
+  expect(readReleaseProject(h.project).live?.pipelineId).toBe("preparation");
+  expect(readReleaseProject(h.project).history).toEqual([]);
 });
 
 test("review: a recovered pipeline receipt with unreadable lifecycle retains its bound run", async () => {
@@ -818,6 +851,7 @@ test("a refreshed release is blocked when product changes arrive after its cut a
   const { changesSinceRelease } = await import("./production");
   const { verifyRelease } = await import("../../../scripts/release-verify");
   resetAutoMergeForTests();
+  seedForgeCommitAccount();
   const root = path.join(directory, "native-flow"); fs.mkdirSync(root);
   const env = { ...process.env, PATH: `/usr/bin:${process.env.PATH}`, GIT_CONFIG_COUNT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, "no-config"),
     GIT_AUTHOR_NAME: "Fixture", GIT_COMMITTER_NAME: "Fixture", GIT_AUTHOR_EMAIL: "noreply@example.invalid", GIT_COMMITTER_EMAIL: "noreply@example.invalid",

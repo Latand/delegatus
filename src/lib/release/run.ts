@@ -160,11 +160,19 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
     }
   }
 
-  const lane = run.pipelineId ? ports.pipeline(run.pipelineId) : null;
+  const pipelineId = run.pipelineId;
+  let lane = pipelineId ? ports.pipeline(pipelineId) : null;
   if (lane?.state === "completed" && run.phase !== "publish" && !lane.mergeActive
     && (lane.mergeCancelled || lane.mergeStopReason)) {
     const reason = lane.mergeCancelled ? "release-merge-cancelled" : `release-merge-stopped: ${lane.mergeStopReason}`;
     return settle(project, ports, run, "failed", reason) ? `release: ${reason}` : null;
+  }
+  // A separate publication can cover a completed preparation before its handoff.
+  if (pipelineId && lane?.state === "completed" && !lane.mergeActive && run.phase !== "publish" && ports.settings(project)?.enabled) {
+    const tag = await ports.supersedingTag(project, run);
+    lane = ports.pipeline(pipelineId);
+    if (lane?.state !== "completed" || lane.mergeActive || lane.mergeCancelled || lane.mergeStopReason) return null;
+    if (tag) return settle(project, ports, run, "superseded", `published-tag: ${tag}`) ? "release: superseded" : null;
   }
   // A watcher receipt only says GitHub merged something. It needs the
   // observer's PR-content proof before publication can be admitted.
@@ -201,8 +209,7 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
   const outcome = lane?.state === "completed" && run.phase === "publish" ? "published"
     : lane?.state === "closed" ? lane.declined ? "declined" : "failed" : null;
   if (outcome) return settle(project, ports, run, outcome) ? `release: ${outcome}` : null;
-  // Once a creation receipt binds the run, only the pipeline lifecycle can settle it.
-  // A done task or a manually pushed tag may predate the pipeline's verification/merge.
+  // A bound run still needs its pipeline lifecycle. Task completion cannot prove it.
   if (run.pipelineId) return lane ? null : "release: pipeline unreadable";
   if (run.phase !== "publish" && run.taskId && ports.taskDone(project, run.taskId)) {
     return settle(project, ports, run, "completed", "task-done") ? "release: completed" : null;

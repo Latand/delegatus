@@ -64,6 +64,7 @@ function fixture() {
   const rows = [parent, child];
   const sources = { now: () => Date.parse(at), pipelines: () => rows, archivedPipelines: () => [], settings: () => defaultSeatTickSettings(project) };
   const adapter = capture(sources);
+  adapter.ports.supersedingTag = async () => null;
   const requests: CreatePipelineRequest[] = [];
   adapter.ports.settings = () => ({ enabled: true, askBeforePublish: true, minChanges: 30, minGapHours: 12,
     updatedAt: at, setBy: { kind: "gateway", project, conversationId: null, seatEpoch: null }, why: null });
@@ -118,7 +119,7 @@ test.each(["open", "different-pr", "different-target", "different-project", "com
   });
 
 // Retain the reviewer's real adapter observation, with local CLI/registry fixtures.
-async function observe(rows: Pipeline[], archived: Pipeline[] = [], versionAhead = false, pullRequests: unknown[] = [], boundary: string | null = null, frozenCut?: string, releaseEnabled = false, realGit = false) {
+async function observe(rows: Pipeline[], archived: Pipeline[] = [], versionAhead = false, pullRequests: unknown[] = [], boundary: string | null = null, frozenCut?: string, releaseEnabled = false, realGit = false, publishedVersion = "1.0.0") {
   const bin = path.join(directory, "bin"); fs.mkdirSync(bin, { recursive: true });
   const gitLogFile = path.join(directory, "git-log.jsonl");
   const priorPath = process.env.PATH, priorFetch = globalThis.fetch;
@@ -130,7 +131,7 @@ if(tool==='bun')out=JSON.stringify({missing:[],chrome:'/fixture/chrome'});consol
   for (const name of realGit ? ["gh", "bun"] : ["git", "gh", "bun"]) fs.writeFileSync(path.join(bin, name), script, { mode: 0o700 });
   const withForge = async <T>(work: () => Promise<T>) => {
     process.env.PATH = bin + path.delimiter + priorPath;
-    globalThis.fetch = (async () => new Response(JSON.stringify({ version: "1.0.0" }), { status: 200 })) as unknown as typeof fetch;
+    globalThis.fetch = (async () => new Response(JSON.stringify({ version: publishedVersion }), { status: 200 })) as unknown as typeof fetch;
     try { return await work(); }
     finally { process.env.PATH = priorPath; globalThis.fetch = priorFetch; }
   };
@@ -358,7 +359,8 @@ async function forgeRecovery(scenario: string) {
     : scenario === "conflicting-cut" ? `Release-Cut: ${cut}\nRelease-Cut: ${companion}`
     : scenario === "successor" ? `Changelog up to production cut ${cut.slice(0, 10)}, with refreshed README pictures.`
     : `Release-Cut: ${cut}`;
-  const pr = { title: "Release 1.1.0", number: 23, baseRefName: "main", mergedAt: at,
+  const pr = { title: scenario === "suffixed-title" ? "Release 1.1.0 — release notes and screenshots" : "Release 1.1.0",
+    number: 23, baseRefName: "main", mergedAt: at,
     mergeCommit: { oid: integrated }, headRefName: scenario === "wrong-branch" ? "another-release" : "release",
     headRefOid: forgeHead, isCrossRepository: scenario === "fork", body };
   let unrelated = null;
@@ -386,14 +388,18 @@ test.each(["changed-landing", "blocked-mismatch", "moved-head", "moved-head-outs
     expect(result.recovery).toEqual({ commit: h.integrated, pr: 23, cut: null });
   });
 
-test.each(["batch", "outside-receipt", "engine-receipt", "changed-landing", "moved-head-outside-receipt", "proof-withdrawn"])("a live preparation hands off only proven %s content", async scenario => {
-  const h = await forgeRecovery(scenario);
+function saveLivePreparation(h: Awaited<ReturnType<typeof forgeRecovery>>) {
   mutateReleaseProject(project, row => ({
     ...row, history: [], live: { ...row.history[0], request: {
       task: h.preparation.task, repoDir: h.preparation.repoDir, src: "seat", baseBranch: "main", baseRef: h.cut,
       stages: releaseStages({ ...brief, cut: h.cut }),
     } },
   }));
+}
+
+test.each(["batch", "suffixed-title", "wrong-branch", "outside-receipt", "engine-receipt", "changed-landing", "moved-head-outside-receipt", "proof-withdrawn"])("a live preparation hands off only proven %s content", async scenario => {
+  const h = await forgeRecovery(scenario);
+  saveLivePreparation(h);
   const result = await observe([h.preparation], [], true, [h.pr], null, undefined, true, true);
   let observations = 0;
   result.ports.observe = async (...args) => {
@@ -408,7 +414,7 @@ test.each(["batch", "outside-receipt", "engine-receipt", "changed-landing", "mov
   const admitted: CreatePipelineRequest[] = [];
   result.ports.create = async request => { admitted.push(request); return "forge-publisher"; };
   const reconciled = await result.withForge(() => result.controller.reconcile(project));
-  if (scenario === "batch" || scenario === "outside-receipt" || scenario === "engine-receipt") {
+  if (["batch", "suffixed-title", "outside-receipt", "engine-receipt"].includes(scenario)) {
     expect(reconciled).toBe("release: launched");
     expect(admitted).toHaveLength(1);
     expect(admitted[0]).toMatchObject({ baseRef: h.integrated });
@@ -424,6 +430,32 @@ test.each(["batch", "outside-receipt", "engine-receipt", "changed-landing", "mov
     expect(reconciled).toBeNull();
     expect(admitted).toEqual([]);
     expect(readReleaseProject(project).live?.pipelineId).toBe(h.preparation.id);
+  }
+});
+
+test.each([true, false])("a completed preparation with a remote covering tag settles only when published=%s", async published => {
+  const h = await forgeRecovery("suffixed-title");
+  await promisify(execFile)("git", ["tag", "v1.1.0", h.integrated], { cwd: h.preparation.repoDir });
+  saveLivePreparation(h);
+  const result = await observe([h.preparation], [], false, [h.pr], null, undefined, true, true, published ? "1.1.0" : "1.0.0");
+  expect(result.policy.live).toBe(true);
+  const admitted: CreatePipelineRequest[] = [];
+  result.ports.create = async request => { admitted.push(request); return "duplicate-publisher"; };
+  const reconciled = await result.withForge(() => result.controller.reconcile(project));
+  expect(admitted).toEqual([]);
+  const saved = readReleaseProject(project);
+  if (published) {
+    expect(reconciled).toBe("release: superseded");
+    expect(saved.live).toBeNull();
+    expect(saved.history).toHaveLength(1);
+    expect(saved.history[0]).toMatchObject({ cut: h.cut, pipelineId: h.preparation.id, outcome: "superseded",
+      reason: "published-tag: v1.1.0", at: Date.parse(at) });
+    expect(await result.withForge(() => result.controller.reconcile(project))).toBeNull();
+    expect((await result.withForge(() => result.productionObserve(project)))?.policy.live).toBe(false);
+  } else {
+    expect(reconciled).toBeNull();
+    expect(saved.live?.pipelineId).toBe(h.preparation.id);
+    expect(saved.history).toEqual([]);
   }
 });
 
@@ -474,6 +506,7 @@ test("a lost successor handoff receipt recovers one real publish lane across pro
     const controller = releaseControllerForSources({now:()=>Date.parse(at), settings:()=>({release:{enabled:true,askBeforePublish:true}}),
       pipelines:()=>[...rows, ...loadPipelines()], archivedPipelines:()=>[]});
     spy.mockRestore();
+    ports.supersedingTag = async () => null;
     ports.observe = async()=>({policy:{...${JSON.stringify({ ...ready(), mainVersion: "1.1.0", deployments: [{ revision: brief.cut, at: 0 }] })},isAncestor:()=>true},repoDir:process.cwd(),src:"seat"});
     const enginePorts = {roleLookup:pipelineRoleLookup,projectForCwd:()=>project,sourcePathAllowed:()=>true,conversationIdForPath:()=>"creator",now:()=>at,
       preflightRepo:async()=>({ok:true,repoDir:process.cwd(),gitCommonDir:process.cwd()+"/.git",worktreeParent:process.cwd()}),

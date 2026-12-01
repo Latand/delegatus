@@ -78,7 +78,7 @@ export async function mergedReleasePullRequests(repo: string, version: string, m
     const candidates: MergedReleasePr[] = [];
     for (const row of rows) {
       const commit = row.mergeCommit?.oid;
-      if (row.title !== `Release ${version}` || row.baseRefName !== "main" || !row.mergedAt
+      if (typeof row.title !== "string" || !row.title.startsWith(`Release ${version}`) || row.baseRefName !== "main" || !row.mergedAt
         || !Number.isSafeInteger(row.number) || row.number! < 1 || !commitSha.test(commit ?? "")) continue;
       try {
         await git("merge-base", "--is-ancestor", commit!, main);
@@ -220,6 +220,11 @@ export async function createReleasePipeline(request: CreatePipelineRequest, key:
   }
   throw new Error(result.error ?? "release pipeline refused");
 }
+function mergeActive(lane: Pipeline): boolean {
+  return !!lane.delivery?.active || !!lane.merge
+    && ["queued", "checking", "waiting-checks", "updating", "merging", "refreshing"].includes(lane.merge.state);
+}
+
 export function releaseControllerForSources(sources: SeatTickSources) {
   // The original preparation can retain a cancelled merge after ownership moves.
   const lanes = () => {
@@ -268,10 +273,12 @@ export function releaseControllerForSources(sources: SeatTickSources) {
       const repo = await command("gh", ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], repoDir);
       const snapshot = lanes();
       const releasePrs = pkg.version !== version ? await mergedReleasePullRequests(repo, pkg.version, main, git) : [];
+      let savedReleases: ReturnType<typeof readReleaseProject> | undefined;
+      const releaseProject = () => savedReleases ??= readReleaseProject(project);
       let recovery: { commit: string; pr: number; cut: string | null } | null = null;
       let recoveryForPipeline: string | undefined;
       if (releasePrs.length) {
-        const { live, history } = readReleaseProject(project);
+        const { live, history } = releaseProject();
         const recorded = [live, ...history];
         const proven: { commit: string; pr: number; cut: string; preparationId: string }[] = [];
         for (const runRecord of recorded) {
@@ -329,9 +336,11 @@ export function releaseControllerForSources(sources: SeatTickSources) {
           const lane = snapshot.resolve(p);
           const published = !lane.stages.some(stage => stage.id === "prepare")
             && lane.stages.some(stage => isReleasePublishStage(stage));
-          if (lane.state === "completed" && !published && !lane.delivery?.active
-            && (lane.merge?.state === "cancelled" || lane.merge?.state === "blocked" && lane.merge.reason === "the PR was closed")) return false;
-          return !(lane.state === "completed" && (lane.merge?.state === "merged" || published));
+          if (lane.state !== "completed") return true;
+          if (lane.merge?.state === "merged" || published) return false;
+          if (mergeActive(lane)) return true;
+          if (lane.merge?.state === "cancelled" || lane.merge?.state === "blocked" && lane.merge.reason === "the PR was closed") return false;
+          return !releaseProject().history.some(run => run.pipelineId === p.id && run.outcome === "superseded");
         }),
         mainVersion: pkg.version, lastTag: { name, version, at, boundary: tag.boundary }, registryHasTag,
         checks: await requiredReleaseChecks(repo, [main, ...(cut ? [cut.revision] : [])]), hold: null,
@@ -365,7 +374,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
       const saved = snapshot.find(id);
       const lane = saved ? snapshot.resolve(saved) : null;
       return lane ? { state: lane.state, merged: lane.merge?.state === "merged", mergeBy: lane.merge?.by,
-        mergeActive: !!lane.delivery?.active || !!lane.merge && (["queued", "checking", "waiting-checks", "updating", "merging", "refreshing"].includes(lane.merge.state)),
+        mergeActive: mergeActive(lane),
         mergeCancelled: lane.merge?.state === "cancelled",
         mergeStopReason: lane.merge?.state === "blocked" && lane.merge.reason === "the PR was closed" ? lane.merge.reason : null,
         mergeCommit: lane.merge?.mergeCommit, pr: lane.merge?.prNumber,
