@@ -1,3 +1,4 @@
+import { registryHostWork, checkpointHostHasWork } from "@/lib/agentState/work";
 import { centralIdleEligible } from "@/lib/agentState/model";
 import { conversationBinding, entryRevision } from "@/lib/agentState/binding";
 import { idleFenceRevision, runtimeIdleFence } from "@/lib/runtime/contracts";
@@ -438,7 +439,7 @@ export interface PipelinePorts {
     providerRecovery?: import("@/lib/runtime/contracts").RuntimeProviderRecoveryRef;
     recordedSurvivors?: readonly ProcessIdentity[] }): Promise<PipelineStageStopResult>;
   /** Null means newer working-host evidence withdrew the automatic stop. */
-  stopInterruptedStageAgent?(target: PipelineStageHostRef, options?: { allowIdle?: boolean }): Promise<PipelineStageStopResult | null>;
+  stopInterruptedStageAgent?(target: PipelineStageHostRef, options?: { allowIdle?: boolean; pipelineId?: string }): Promise<PipelineStageStopResult | null>;
   /** Teardown of a pane an attempt stored by an older release names. No
       release hosts a pane, so production answers `not-running`. */
   stopStagePane(target: PipelineStageHostRef): Promise<
@@ -2598,11 +2599,27 @@ export function defaultPipelinePorts(
         /* The stop's own tree capture moves the row's revision. It is the one
            registry write this stamp reads through; any other still withdraws. */
         const own = ownCapture && entry?.structuredTerminationCaptureId === ownCapture.captureId;
-        const revision = entry && entryRevision(entry, own && originalEntry ? originalEntry : entry);
-        return JSON.stringify([conversationBinding(conversation), revision, artifact]);
+        if (!entry || !originalEntry) return null;
+        const released = effectStarted && own && (entry.status === "dead" || entry.status === "unhosted")
+          && entry.claimEpoch === originalEntry.claimEpoch
+          && (entry.claimOwner === originalEntry.claimOwner || entry.claimOwner === null)
+          && entry.structuredHost?.writerClaimEpoch === originalEntry.structuredHost?.writerClaimEpoch
+          && !entry.host && !checkpointHostHasWork(entry);
+        const work = registryHostWork(current, entry);
+        if (!work.obligationsComplete || work.obligations.some(reason => reason !== "retained-descendants")) return null;
+        const pipeline = options?.pipelineId ? findPipelineRecord(options.pipelineId) : null;
+        const attempt = pipeline && currentAttempt(pipeline, target.stageId);
+        if (options?.pipelineId && (!pipeline || !attempt || attempt.n !== target.attempt || attempt.report
+          || attempt.launchId !== target.launchId || attempt.conversationId !== target.conversationId)) return null;
+        const receipt = target.launchId && current.receipts[target.launchId];
+        const revision = entryRevision(released ? originalEntry : entry, own ? originalEntry : entry);
+        return JSON.stringify([conversationBinding(conversation), revision, artifact, work.obligationsRevision,
+          receipt && [receipt.state, receipt.key, receipt.conversationId], pipeline?.controlGeneration, attempt?.state]);
       };
       let ownCapture: StructuredTerminationCapture | null = null;
+      let effectStarted = false;
       const observed = stamp();
+      if (probe && observed === null) return null;
       // A new reader bypasses this sweep's cached runtime snapshot. Bind the
       // resulting stop to the registry revision captured before that await.
       const id = probe?.conversationId ?? target.conversationId;
@@ -2614,16 +2631,8 @@ export function defaultPipelinePorts(
       if (stamp() !== observed) return null;
       if (!probe || !probe.resident()) return { outcome: "not-running" };
       let changed = false;
-      /* The stamp asks whether the host resumed work before this stop touched
-         it. Once the stop has released the host or signalled it, the row and
-         the claim move because of the stop itself: the host reports `unhosted`
-         and its binding gives the claim up. Reading that as somebody else's
-         change would leave a dead host's row behind with its captured tree and
-         its descendants unsignalled, so from the first effect on the ladder
-         runs to its end on the identity and row checks alone. */
-      let effectStarted = false;
       const guard = (): { status: 409; error: string } | null => {
-        if (effectStarted || stamp() === observed) return null;
+        if (stamp() === observed) return null;
         changed = true;
         return { status: 409, error: "stage host evidence changed before automatic termination" };
       };
@@ -7676,11 +7685,11 @@ async function stopInterruptedStageAttempt(stage: PipelineStage, attempt: Pipeli
   return stopped;
 }
 
-async function stopAutomaticInterruptedStageAttempt(stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, allowIdle = false): Promise<PipelineStageStopResult | null> {
+async function stopAutomaticInterruptedStageAttempt(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, allowIdle = false): Promise<PipelineStageStopResult | null> {
   if (!ports.stopInterruptedStageAgent) return stopInterruptedStageAttempt(stage, attempt, ports);
   const stopped = await ports.stopInterruptedStageAgent({ stageId: stage.id, attempt: attempt.n,
     launchId: attempt.launchId, conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId,
-    ...(attempt.historical && !attempt.legacyReview ? { adopted: true as const } : {}) }, { allowIdle });
+    ...(attempt.historical && !attempt.legacyReview ? { adopted: true as const } : {}) }, { allowIdle, pipelineId: pipeline.id });
   if (stopped?.outcome === "unresolved") rememberUnresolvedTermination(attempt, stopped, ports.now());
   return stopped;
 }
@@ -7806,7 +7815,7 @@ async function replaceInterruptedStageAttempt(
   /* Capture the existing cause, then refresh the retained exit receipt once
      teardown has settled and supplied its final status and stop sender. */
   const hostEnded = attempt.conversationId ? ports.conversationHostEnded?.(attempt.conversationId, attempt.launchId) ?? null : null;
-  const stopped = await stopAutomaticInterruptedStageAttempt(stage, attempt, ports, true);
+  const stopped = await stopAutomaticInterruptedStageAttempt(pipeline, stage, attempt, ports, true);
   /* A withdrawn stop did nothing, so it leaves no reservation behind either;
      whatever the transcript holds by now is read by the ordinary paths. */
   if (stopped === null) {
@@ -18578,7 +18587,7 @@ async function applyPipelinePatch(
           return { error: "the stage host resumed work before its stalled retry", status: 409 };
         }
         const stopped = hostExited ? { outcome: "not-running" as const }
-          : await stopAutomaticInterruptedStageAttempt(stage, attempt, ports, true);
+          : await stopAutomaticInterruptedStageAttempt(pipeline, stage, attempt, ports, true);
         if (stopped === null) return { error: "the stage host resumed work before its stalled retry", status: 409 };
         if (stopped.outcome !== "stopped" && stopped.outcome !== "not-running") {
           await persist();

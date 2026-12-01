@@ -1914,6 +1914,30 @@ test("an automatic stop withdrawn after it captured the tree leaves the registry
   }
 });
 
+test("a writer taking the same process after TERM retains the interrupted stage host", async () => {
+  const f = await idleStageHostFixture(harness());
+  const signals: string[] = [];
+  try {
+    await withRuntimeSnapshot(f.snapshot, async () => {
+      const production = defaultPipelinePorts({ termination: { ...f.termination, graceMs: 0,
+        signal: (_pid, signal) => {
+          signals.push(signal);
+          f.registry.agentStateWrite(file => {
+            const row = file.entries[`claude:${f.key.sessionId}`]!;
+            row.claimOwner = "replacement-writer";
+            row.claimEpoch += 1;
+            row.structuredHost!.writerClaimEpoch = row.claimEpoch;
+          });
+        },
+      } });
+      await production.stopInterruptedStageAgent!(f.target, { allowIdle: true });
+    });
+    expect(signals).toEqual(["SIGTERM"]);
+    expect(f.row().claimOwner).toBe("replacement-writer");
+    expect(f.row().structuredHost?.process?.pid).toBe(f.hostPid);
+  } finally { await f.end(); }
+});
+
 test("a really interrupted idle turn is stopped by the product's own stop and replaced, and says who stopped it", async () => {
   const h = harness();
   const f = await idleStageHostFixture(h);
