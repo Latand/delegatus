@@ -18,8 +18,9 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { spawnCapabilityDigest } from "@/lib/agent/callerClaims";
 import { matchesOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
+import { pollCloneRequests } from "@/lib/externalRelay/cloneCreate";
 import { runExternalRelayClonePass } from "@/lib/externalRelay/poller";
-import { publicRelay, readRelayStore, updateRelayStore } from "@/lib/externalRelay/store";
+import { publicRelay, readRelayStore, updateRelayStore, withRelayStoreLock } from "@/lib/externalRelay/store";
 import { sweepCloneAvatarPreviews } from "@/lib/externalRelay/cloneAvatar";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { projectForCwd } from "@/lib/scanner/describe";
@@ -119,6 +120,7 @@ async function fixture(transport: Transport) {
   let createdOnDelete = false;
   let previewOrigin: string | undefined;
   let previewProbes = 0;
+  let holdStatusGet: (() => Promise<void>) | undefined;
   const relay = await startTestRelay(async (req, body): Promise<RelayReply> => {
     wire.push({ method: req.method!, url: req.url!, body, authenticated: req.headers.authorization === `Bearer ${credential}` });
     if (req.url === AVATAR_ROUTE && req.method === "POST") {
@@ -166,6 +168,7 @@ async function fixture(transport: Transport) {
         if (status !== "pending") return { status: 409, body: { error: { code: "not_pending", message: "Request ended" } } };
         return { body: pendingReply.parse({ ...REQUEST_WIRE, status: "pending" }) };
       }
+      if (req.method === "GET") await holdStatusGet?.();
       return { body: status === "created"
         ? createdReply.parse({ ...REQUEST_WIRE, status: "created", target_id: "new", username: "confirmed_name_bot" })
         : pendingReply.parse({ ...REQUEST_WIRE, status: "pending" }) };
@@ -218,6 +221,7 @@ async function fixture(transport: Transport) {
   return {
     viewer, wire, inside, outside, unreadable, escaped, seat, worker, workspaceSeat,
     created: () => { status = "created"; },
+    holdStatus: (wait: () => Promise<void>) => { holdStatusGet = wait; },
     createdOnDelete: () => { createdOnDelete = true; },
     generator: (handler: typeof generate) => { generate = handler; },
     useViewerPreviews: (enabled: boolean) => { previewOrigin = enabled ? viewer.url.origin : undefined; },
@@ -355,6 +359,68 @@ test.each(["http", "stdio"] as const)("SDK %s starts, joins, reads and chooses a
     await f.close();
   }
 }, 85_000);
+
+test("SDK callers join an active portrait job while a scheduled status poll holds the clone lock", async () => {
+  const f = await fixture("http");
+  const generation = Promise.withResolvers<number>();
+  const pollStarted = Promise.withResolvers<void>();
+  const releasePoll = Promise.withResolvers<void>();
+  f.generator(() => generation.promise);
+  try {
+    const first = await f.client(f.seat.capability);
+    const second = await f.client(f.seat.capability);
+    await first({ action: "create", name: "Night Owl", clientRequestId: "poll-join-draft" });
+    const initial = newJob.parse(await first({ action: "avatar", requestId: REQUEST, clientRequestId: "poll-join-start" }));
+    f.holdStatus(async () => { pollStarted.resolve(); await releasePoll.promise; });
+    const poll = pollCloneRequests([readRelayStore().relays[0]!]);
+    // The real status request acquires the per-relay operation lock before it waits at the relay.
+    await pollStarted.promise;
+    const joined = await second({ action: "avatar", requestId: REQUEST, clientRequestId: "poll-join-second" });
+    expect(joined).toMatchObject({ ok: true, jobId: initial.jobId, state: "generating" });
+    expect(f.wire.filter(call => call.url === AVATAR_ROUTE && call.method === "POST")).toHaveLength(1);
+    releasePoll.resolve();
+    generation.resolve(200);
+    await poll;
+  } finally {
+    releasePoll.resolve();
+    generation.resolve(200);
+    await f.close();
+  }
+});
+
+test("SDK retains a 429 avatar outcome through relay-store contention", async () => {
+  const f = await fixture("http");
+  const releaseLock = Promise.withResolvers<void>();
+  const generation = Promise.withResolvers<number>();
+  let lockHeld!: () => void;
+  const held = new Promise<void>(resolve => { lockHeld = resolve; });
+  let lockRun!: Promise<void>;
+  try {
+    const seat = await f.client(f.seat.capability);
+    await seat({ action: "create", name: "Night Owl", clientRequestId: "store-contention-draft" });
+    f.generator(() => generation.promise);
+    const started = newJob.parse(await seat({ action: "avatar", requestId: REQUEST, clientRequestId: "store-contention-avatar" }));
+    lockRun = withRelayStoreLock(async () => { lockHeld(); await releaseLock.promise; }, Date.now() + 20_000);
+    await held;
+    generation.resolve(429);
+    await Bun.sleep(5_200);
+    releaseLock.resolve();
+    await lockRun;
+    let result: unknown;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      result = await seat({ action: "avatar", jobId: started.jobId, wait: true, clientRequestId: `store-contention-read-${attempt}` });
+      if ((result as { state?: string }).state === "failed") break;
+      await Bun.sleep(25);
+    }
+    expect(result).toMatchObject({ ok: true, state: "failed", code: "avatar_daily_limit", retryAfterSeconds: 240, remainingToday: 0 });
+    expect(f.wire.filter(call => call.url === AVATAR_ROUTE && call.method === "POST")).toHaveLength(1);
+    expect(readRelayStore().relays[0]?.avatarJob).toMatchObject({ id: started.jobId, state: "failed", retryAfterSeconds: 240 });
+  } finally {
+    releaseLock.resolve();
+    await lockRun;
+    await f.close();
+  }
+});
 
 test.each(["http", "stdio"] as const)("SDK %s reports portrait limits and generator failure and can retry", async transport => {
   const f = await fixture(transport);

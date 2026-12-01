@@ -40,6 +40,7 @@ type AssertCaller = () => void;
 
 const CLONE_PHOTO_MAX_BYTES = 8 * 1024 * 1024;
 const CLONE_CALL_MS = 5_000;
+const AVATAR_OUTCOME_WRITE_MS = 60_000;
 export const CLONE_POLL_MS = 30_000;
 
 function pairedRelay(relayId: string): PairedRelay {
@@ -210,6 +211,15 @@ export async function startCloneAvatar(
   relayId: string, requestId: string, inputPrompt: string | undefined, assertCaller: AssertCaller, assertDispatch: AssertCaller,
 ) {
   const until = Date.now() + 600;
+  // An active job is joinable without the operation lock: scheduled polling
+  // holds that lock across its relay GET, while the job itself runs separately.
+  assertCaller();
+  const active = pairedRelay(relayId);
+  requireAvatarDraft(active, requestId);
+  if (active.avatarJob?.state === "generating" && cloneAvatarRunning(active.avatarJob)) {
+    if (active.avatarJob.requestId !== requestId) throw new ExternalRelayError("avatar_busy", 409);
+    return cloneAvatarAnswer(active.avatarJob);
+  }
   return withCloneRelay(relayId, assertCaller, async relay => {
     const request = requireAvatarDraft(relay, requestId);
     const previous = relay.avatarJob;
@@ -252,7 +262,7 @@ export async function startCloneAvatar(
           }
           keepPreviews = outcome.state === "ready";
           return { ...live, avatarJob: outcome };
-        });
+        }, Date.now() + AVATAR_OUTCOME_WRITE_MS);
       } catch (error) {
         keepPreviews = false;
         throw error;
