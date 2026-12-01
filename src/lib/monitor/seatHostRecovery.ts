@@ -3,7 +3,7 @@ import type { OriginalSendBinding, SendReceipt } from "@/lib/runtime/sendSettlem
 import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { parseMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
-import { checkpointHostHasWork } from "@/lib/agentState/work";
+import { checkpointHostHasWork, registryHostWork } from "@/lib/agentState/work";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { statePath } from "@/lib/configDir";
@@ -431,7 +431,7 @@ export async function recoverFailedSeatDeliveries(context: {
       && (registry.incomingDeliveryHealth(seat.conversationId!)?.uncertain ?? 0) === 0;
     if (!ownsCleanup()) return tell("host owner changed before cleanup; recovery withheld");
     const cleaned = await (context.ports.cleanup ?? cleanupFailedSeatHost)(seat.conversationId, ownsCleanup,
-      finishingCapturedCleanup ? capturedCleanupGone : async () => ownsCleanup() && await idle() && ownsCleanup());
+      async () => ownsCleanup() && (finishingCapturedCleanup ? await capturedCleanupGone() : await idle() || await capturedCleanupGone()) && ownsCleanup());
     if (!same()) return null;
     if (!cleaned) return tell("host cleanup unconfirmed; original deliveries remain fenced");
     record = { ...record!, incoming: { ...record!.incoming!, since, phase: "revive", attemptedAt: now() } };
@@ -494,7 +494,8 @@ export async function recoverFailedSeatDeliveries(context: {
  * The synchronous authority check is retained before each signal; the liveness
  * read is repeated asynchronously while the original host is still untouched.
  */
-async function cleanupFailedSeatHost(conversationId: string, guard: () => boolean, idle: () => Promise<boolean>): Promise<boolean> {
+export async function cleanupFailedSeatHost(conversationId: string, guard: () => boolean, idle: () => Promise<boolean>,
+  termination: import("@/lib/runtime/structuredHostControl").StructuredHostTerminationDependencies = {}): Promise<boolean> {
   const { agentRegistry } = await import("@/lib/agent/registry");
   const { recordedAgentScope } = await import("@/lib/runtime/agentScope");
   const { terminateStructuredHostTree } = await import("@/lib/runtime/structuredHostControl");
@@ -509,31 +510,33 @@ async function cleanupFailedSeatHost(conversationId: string, guard: () => boolea
   const ref = { kind: "structured" as const, engine: conversation.engine, sessionId: generation.id, conversationId,
     pid: process.pid, startIdentity: process.startIdentity, bootEpoch: process.bootEpoch,
     seat: true, turnBusy: false, owned: false, lastActiveAt: entry.updatedAt };
-  let effected = false;
+  const originalTurn = conversationBinding(conversation);
   const identity = entryRevision(entry);
   const authorize = () => {
     if (!guard()) return { status: 409 as const, error: "seat recovery authority changed" };
     const current = registry.hostEntry(key);
     const currentConversation = registry.conversation(conversationId as never);
-    if (!effected && (currentConversation?.turn.state !== "idle" || currentConversation.migration || currentConversation.switchHold
-      || currentConversation.reconfigure?.status === "applying" || current?.pendingAction))
+    if (!current || conversationBinding(currentConversation) !== originalTurn || currentConversation?.turn.state !== "idle"
+      || checkpointHostHasWork(current))
       return { status: 409 as const, error: "seat recovery work changed" };
-    if (!current || current.claimEpoch !== entry.claimEpoch || current.claimOwner !== entry.claimOwner
-      || capture && current.structuredTerminationCaptureId !== capture.captureId
-      || !effected && entryRevision(current, capture ? entry : current) !== identity)
+    const work = registry.agentStateRead(file => registryHostWork(file, current));
+    if (!work.obligationsComplete || work.obligations.some(reason => reason !== "retained-descendants"))
+      return { status: 409 as const, error: "seat recovery work changed" };
+    if (current.claimEpoch !== entry.claimEpoch || current.claimOwner !== entry.claimOwner
+      || current.structuredTerminationCaptureId !== (capture?.captureId ?? entry.structuredTerminationCaptureId)
+      || entryRevision(current, capture ? entry : current) !== identity)
       return { status: 409 as const, error: "seat recovery host changed" };
     return null;
   };
   const source = "seat-delivery-recovery";
   let capture: ReturnType<typeof registry.captureStructuredTerminationSurvivors> = null;
-  const result = await terminateStructuredHostTree(ref, { stopOrigin: { path: source, operationId: conversationId },
+  const result = await terminateStructuredHostTree(ref, { ...termination, stopOrigin: { path: source, operationId: conversationId },
     scope: recordedAgentScope(entry.structuredHost), retainedSurvivors: entry.structuredTerminationSurvivors ?? [],
     registryCustody: { claimEpoch: entry.claimEpoch, claimOwner: entry.claimOwner,
       writerClaimEpoch: entry.structuredHost?.writerClaimEpoch ?? null, process },
     terminateOwnedHost: async () => false,
-    authorize, authorizeAsync: async () => authorize() ?? (!effected && !await idle()
-      ? { status: 409 as const, error: "seat recovery work changed" } : null),
-    onFirstEffect: () => { effected = true; },
+    authorize, authorizeAsync: async () => authorize() ?? (await idle() ? authorize()
+      : { status: 409 as const, error: "seat recovery work changed" }),
     persistCapturedTree: identities => registry.deliveryWriteOrBusy({ label: source }, () => {
       if (authorize()) return false;
       capture = registry.captureStructuredTerminationSurvivors(key, ref, identities, source);
