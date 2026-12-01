@@ -84,6 +84,7 @@ interface ProjectSettingsEntry {
   pipelineStageRuntimeAudit?: { runtime: "local" | "codex-cloud"; changedAt: string; changedBy: string };
   cloudStageAccountCursor?: string;
   agentMemoryMaxBytes?: number | null;
+  githubCiDecides?: StoredSwitch;
   mergeOnReview?: StoredSwitch;
   /** #2146: whether the project's orchestrator files bridge reports and the
       voice relay delivers them. Absent reads as on. */
@@ -91,7 +92,7 @@ interface ProjectSettingsEntry {
   reportTelegram?: ReportTelegramChoice;
 }
 
-type ProjectSwitchName = "mergeOnReview" | "bridgeReports";
+type ProjectSwitchName = "githubCiDecides" | "mergeOnReview" | "bridgeReports";
 
 export const REPORT_NAME_MAX_CHARS = 60;
 
@@ -100,7 +101,7 @@ interface ProjectSettingsFile {
   projects: Record<string, ProjectSettingsEntry>;
 }
 
-const DEFAULTS: Record<ProjectSwitchName, boolean> = { mergeOnReview: false, bridgeReports: true };
+const DEFAULTS: Record<ProjectSwitchName, boolean> = { githubCiDecides: false, mergeOnReview: false, bridgeReports: true };
 
 const cache = cachedJsonFile(decodeProjects, "projects/settings");
 
@@ -181,6 +182,14 @@ function switchSetting(project: string, name: ProjectSwitchName): ProjectSwitchS
   const key = project.trim();
   const stored = projects[canonicalProject(key)]?.[name] ?? projects[key]?.[name];
   return stored ? { ...stored } : { enabled: DEFAULTS[name], changedAt: null, changedBy: null };
+}
+
+export function githubCiDecidesSetting(project: string): ProjectSwitchSetting {
+  return switchSetting(project, "githubCiDecides");
+}
+
+export function setGithubCiDecides(project: string, enabled: boolean, actor: string, now = new Date().toISOString()) {
+  return setSwitch("githubCiDecides", project, enabled, actor, now);
 }
 
 /** The setting as stored for this project, off when absent. */

@@ -1,5 +1,30 @@
 # Publication gate recovery under load
 
+## CPU admission and project policy
+
+Concurrent prepared publications use the shared machine queue. A container
+publication that needs compiler memory reserves slot one. Kernel locks release
+on exit and the next queue observation reclaims stale grants. Queue order and
+priority aging apply while a slot is occupied. The portable guardian uses its
+supervisor's execution allowance and CPU wait ledger. Its cleanup grace starts
+after the execution allowance.
+
+A publication that reaches its hook deadline while waiting for a slot yields
+its ticket. The controller shows “waiting for CPU admission for publication
+checks” and retries the accepted head after one minute, five minutes, then
+every fifteen minutes. A wait consumes no check-failure or producer-repair
+allowance. A failed check or unconfirmed cleanup retains its diagnostic.
+
+Projects use the full local publication plan by default. On a project using
+the repository publication hook, an operator can set `githubCiDecides` to
+`true` through `PUT /api/projects/settings` with the project key in `project`.
+The publication verifies pushed commits with the privacy gate and runs
+`git diff --check` from the merge base to the accepted head. The native
+transport verifies the receipt and scans privacy inputs again. GitHub CI
+judges types, tests and the other heavy checks. Set the switch to `false`
+to restore the full plan. `GET /api/projects/settings?project=…` returns
+the effective switch with its server-recorded actor and change time.
+
 ## Measurements before implementation
 
 The retained logs and one controlled run on 2026-11-11 (UTC) gave these

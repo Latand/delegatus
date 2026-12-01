@@ -1,4 +1,5 @@
 {
   "publicationPrepare": 3,
-  "publicationCheckpoints": 1
+  "publicationCheckpoints": 1,
+  "publicationCpuAdmission": 1
 }

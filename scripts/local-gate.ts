@@ -760,6 +760,8 @@ export async function runAdmittedChecks(command: string[], root: string, env: No
       ...(deadline ? { LLV_GATE_PUSH_DEADLINE: String(deadline.at + (deadline.cpuWaitMs ?? 0)) } : {}),
       LLV_OWNED_RUN_TIMEOUT_MS: String(supervisorTimeoutMs(deadline ? deadline.at + (deadline.cpuWaitMs ?? 0) : Date.now() + 15 * 60_000, env)),
     }, Infinity, outputLog, cancel);
+    // Preserve the worker's evidence when preparation ends without a receipt.
+    if (outputLog && outcome.code !== 0 && existsSync(outputLog)) await Bun.write(Bun.stderr, Bun.file(outputLog));
     if (outcome.leaked) throw new ContainmentFailed("admitted checks", outcome.leaked, outcome.cancelled);
     if (outcome.cancelled) return;
     if (outcome.stopped) throw new NoVerdict({ name: "push checks", command }, deadline ?? { startedAt: Date.now() - (outcome.ranMs ?? 0), at: Date.now() }, outcome);
@@ -843,6 +845,12 @@ function publicationWorkerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   return worker;
 }
 
+function ciPublicationSteps(planned: readonly Step[], base: string): Step[] {
+  const privacy = planned.find(step => step.name === "privacy");
+  if (!privacy) throw new Error("publication requires a privacy check");
+  return [privacy, { name: "publication whitespace", command: ["git", "diff", "--check", base, "HEAD", "--"] }];
+}
+
 async function main(mode: Mode, admitted = false, publicationPrepare = false, requestedStep?: string): Promise<void> {
   if (requestedStep && (!independentSteps.includes(requestedStep) || publicationPrepare || process.env.LLV_GATE_PUBLICATION_RECEIPT || process.env.LLV_SKIP_HOOKS === "1"))
     throw new Error("check-step requires an independent publication step and cannot authorize transport");
@@ -898,7 +906,9 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const workerEnv = mode === "pre-push" ? publicationWorkerEnvironment(planningEnv) : planningEnv;
   const graph = gatePlan(root, { profile: mode, publishedTree }, workerEnv, process.execPath, handoff?.planId);
   const { base, changedPaths: files } = graph;
-  const steps = graph.checks.map(check => check.step);
+  const ciDecides = (publicationPrepare || transport) && process.env.LLV_GATE_PUBLICATION_POLICY === "github-ci";
+  const planned = graph.checks.map(check => check.step);
+  const steps = ciDecides ? ciPublicationSteps(planned, base) : planned;
   const workerSteps = requestedStep ? [requestedStep] : steps.filter(step => step.name !== "privacy").map(step => step.name);
   if (handoff && (handoff.steps.length !== workerSteps.length || handoff.steps.some((name, index) => name !== workerSteps[index]))) {
     throw new Error("admitted selection is outside the current publication plan; retry from the parent");
@@ -1027,7 +1037,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         } } : {}) };
     };
     const parentChecks = mode === "pre-push" && !admitted && !transport;
-    const execution = parentChecks
+    const execution = parentChecks && !ciDecides
       ? process.env.LLV_GATE_EXECUTION ?? (await checkExecutionSettings(root, process.env.LLV_GATE_LANE_ID, process.env.LLV_GATE_STAGE_ID)).effective : "local";
     if (execution !== "cloud" && execution !== "local") throw new Error("invalid check execution setting");
     const config = execution === "cloud" && steps.some(step => step.name !== "privacy")
@@ -1077,7 +1087,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       for (const file of receipt.incompleteTestFiles ?? []) console.error(`touched-tests: warning: ${file} remained incomplete after the longer whole-file retry; any unjudged tests were omitted`);
     }
     const branch = spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout?.trim();
-    const passes = mode === "pre-push" && !transport ? stepPasses(root, base, steps, console.error, workerEnv) : undefined;
+    const passes = mode === "pre-push" && !transport && !ciDecides ? stepPasses(root, base, steps, console.error, workerEnv) : undefined;
     const options = { root, deadline, logDir: sandbox, prepare, passes, ...(branch ? { ref: branch } : {}) };
     const checksStarted = performance.now();
     if (selected) {
@@ -1103,13 +1113,16 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       assertPublicationInputs("privacy checks", privacy);
       checkTransportDeadline();
       console.error("pre-push: verified completed checks for this publication; transport admitted");
+    } else if (ciDecides) {
+      await runSteps(mode, steps, options);
     } else if (mode === "pre-push" && !admitted) {
       const privacy = (cancel?: AbortSignal) => runSteps(mode, steps.filter(step => step.name === "privacy"), { ...options, cancel });
       const memoryBytes = imagePreparation && steps.some(step => step.name === "types" || step.name === "Viewer build")
         ? String(publicationMemoryBytes(process.env.NODE_OPTIONS)) : undefined;
-  const localChecks = (cancel: AbortSignal) => runAdmittedChecks(
-          ["bash", "scripts/gate-slot.sh", process.execPath, gateScript, "pre-push", "--admitted"], root,
-          { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PUBLICATION_MEMORY_BYTES: memoryBytes, LLV_GATE_PLAN_HANDOFF: planHandoff },
+      const localChecks = (cancel: AbortSignal) => runAdmittedChecks(
+          ["bash", canonicalTools ? path.join(import.meta.dir, "gate-slot.sh") : "scripts/gate-slot.sh", process.execPath, gateScript, "pre-push", "--admitted"], root,
+          { ...workerEnv, LLV_GATE_RUNNER: "off", LLV_GATE_PUBLICATION_MEMORY_BYTES: memoryBytes, LLV_GATE_PLAN_HANDOFF: planHandoff,
+            LLV_GATE_PUBLICATION_ADMIT_BY: publicationPrepare && deadline ? String(deadline.at + (deadline.cpuWaitMs ?? 0)) : undefined },
           deadline, cancel, publicationPrepare ? path.join(sandbox, "admitted-checks.log") : undefined);
       const privacyHead = git(root, ["rev-parse", "HEAD"]);
       const checks = async (cancel: AbortSignal) => {

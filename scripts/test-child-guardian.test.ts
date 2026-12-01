@@ -16,6 +16,32 @@ async function until(check: () => boolean) {
   }
 }
 
+test.each([true, false])("a portable guardian credits its runner's queue ledger (queued: %s)", async queued => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-clock-"));
+  const ledger = path.join(dir, "children.jsonl"), budget = path.join(dir, "budget");
+  const clock = path.join(dir, "now"), preload = path.join(dir, "clock.ts");
+  const start = Date.UTC(2030, 0, 1), elapsed = 16 * 60_000;
+  fs.mkdirSync(budget);
+  fs.writeFileSync(ledger, "");
+  fs.writeFileSync(clock, String(start));
+  fs.writeFileSync(preload, `import fs from "node:fs"; Date.now = () => Number(fs.readFileSync(${JSON.stringify(clock)}, "utf8"));`);
+  const monitor = spawn(process.execPath, ["--preload", preload, guardian, ledger, JSON.stringify(captureProcessIdentity(process.pid)), String(15 * 60_000)], {
+    env: { ...process.env, LLV_CPU_WAIT_ROOTS: JSON.stringify([budget]) }, stdio: "ignore",
+  });
+  const finished = new Promise<number | null>(resolve => monitor.once("close", resolve));
+  try {
+    const confirmed = budget + ".confirmed";
+    await until(() => fs.existsSync(confirmed));
+    if (queued) fs.writeFileSync(path.join(budget, "queue.json"), JSON.stringify({ start, end: start + elapsed }));
+    fs.writeFileSync(clock + ".next", String(start + elapsed));
+    fs.renameSync(clock + ".next", clock);
+    await until(() => JSON.parse(fs.readFileSync(confirmed, "utf8")).observedAt === start + elapsed);
+    if (queued) fs.writeFileSync(ledger + ".done", "done");
+    await until(() => monitor.exitCode !== null);
+    expect(await finished).toBe(queued ? 0 : 1);
+  } finally { await stopFixtureProcess(monitor); fs.rmSync(dir, { recursive: true, force: true }); }
+}, 15_000);
+
 test.skipIf(process.platform !== "linux")("a restarted guardian replays the same ledger and owns its newly appended worker", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "guardian-replay-"));
   const ledger = path.join(root, "children.jsonl");

@@ -2173,9 +2173,9 @@ for (const failsAfterWait of [false, true]) test(`${stop === "admission" ? "pre-
     expect(h.current().delivery!.operation!.result!.failure?.admissionDeadline).toBe(stop === "admission" ? true : undefined);
     expect(h.current().delivery!.operation!.result!.failure?.changedFiles).toBeGreaterThan(0);
     expect(h.current().runs[0]!.attempts[0]!.publicationRepair).toBeUndefined();
-    expect(h.current().runs[0]!.attempts[0]!.publicationRetry).toMatchObject({ failures: 1, retryAt: "2026-10-16T10:01:00.000Z" });
-    expect(h.current().publicationRecovery?.[head]).toMatchObject({ failures: 1, totalAttempts: 1,
-      history: [{ cause: "infrastructure-deadline", retryAt: "2026-10-16T10:01:00.000Z" }] });
+    expect(h.current().runs[0]!.attempts[0]!.publicationRetry).toMatchObject({ failures: stop === "admission" ? 0 : 1, retryAt: "2026-10-16T10:01:00.000Z" });
+    expect(h.current().publicationRecovery?.[head]).toMatchObject({ failures: stop === "admission" ? 0 : 1, totalAttempts: 1,
+      history: [{ cause: stop === "admission" ? "cpu-admission" : "infrastructure-deadline", retryAt: "2026-10-16T10:01:00.000Z" }] });
     const engine = path.join(import.meta.dir, "engine.ts");
     const restart = async () => {
       const script = `const { realExec } = await import(${JSON.stringify(path.join(import.meta.dir, "../workflows/provision.ts"))});
@@ -2191,7 +2191,7 @@ for (const failsAfterWait of [false, true]) test(`${stop === "admission" ? "pre-
     };
     // A new controller process sees the durable future retry and does no push.
     await restart();
-    expect(h.current().runs[0]!.attempts[0]!.publicationRetry!.failures).toBe(1);
+    expect(h.current().runs[0]!.attempts[0]!.publicationRetry!.failures).toBe(stop === "admission" ? 0 : 1);
     expect(h.current().publicationRecovery?.[head]!.history).toHaveLength(1);
     // A transient overload clears before the bounded retry budget is spent.
     clock += 60_000; await restart();
@@ -2228,7 +2228,7 @@ test("owned-runner cleanup refusal parks despite a deadline marker", async () =>
 });
 
 for (const stop of ["execution", "admission"] as const)
-test(`permanent ${stop === "admission" ? "pre-run CPU admission failures" : "capacity deadlines"} stop after three retries across controller restarts`, async () => {
+test(`a persistent ${stop} deadline keeps its retry policy across controller restarts`, async () => {
   const h = fixture();
   try {
     trailingLane(h, 2, { "src/work.ts": "export const work = 1;\n" });
@@ -2253,6 +2253,16 @@ test(`permanent ${stop === "admission" ? "pre-run CPU admission failures" : "cap
     await restart();
     for (const wait of [60_000, 5 * 60_000, 15 * 60_000]) { clock += wait; await restart(); }
     expect(fs.readFileSync(attempts, "utf8").trim().split("\n")).toHaveLength(4);
+    if (stop === "admission") {
+      expect(h.current().state).toBe("running");
+      expect(h.current().stateDetail).toContain("waiting for CPU admission for publication checks");
+      expect(h.current().publicationRecovery?.[h.current().lastPassedCommit]).toMatchObject({ failures: 0, totalAttempts: 4 });
+      expect(h.current().runs[0]!.attempts[0]!.publicationRepair).toBeUndefined();
+      fs.writeFileSync(h.hook, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      clock += 15 * 60_000; await restart();
+      expect(h.current().state).toBe("completed");
+      return;
+    }
     expect(h.current().state).toBe("needs_decision");
     const head = h.current().lastPassedCommit;
     expect(h.current().publicationRecovery?.[head]).toMatchObject({ failures: 4, totalAttempts: 4 });
@@ -2261,7 +2271,6 @@ test(`permanent ${stop === "admission" ? "pre-run CPU admission failures" : "cap
     ]);
     expect(h.current().runs[0]!.attempts[0]!.publicationRetry).toMatchObject({ failures: 3, exhausted: true });
     expect(h.current().stateDetail!.split("\n")[0]).toContain("after 3 automatic retries");
-    if (stop === "admission") expect(h.current().stateDetail!.split("\n")[0]).toContain("CPU admission");
     clock += 60 * 60_000;
     await restart();
     expect(fs.readFileSync(attempts, "utf8").trim().split("\n")).toHaveLength(4);

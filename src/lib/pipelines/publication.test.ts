@@ -35,6 +35,14 @@ async function admissionFailureOutput(): Promise<string> {
   return lines.join("\n");
 }
 
+test("a bounded slot wait defers until admission and preserves an admitted refusal", () => {
+  const output = "pre-push: CPU admission for publication checks\ngate-slot: publication CPU admission expired before checks started";
+  expect(publicationDeadlineKind(output)).toBe("admission");
+  for (const refusal of ["pre-push: types", "PRIVACY GATE: FAIL", "owned test child guardian: surviving owned processes: 42"]) {
+    expect(publicationDeadlineKind(output + "\n" + refusal)).toBeNull();
+  }
+});
+
 test("a production admission lock deadline before checks start is retryable", async () => {
   expect(publicationDeadlineOnly(await admissionFailureOutput())).toBe(true);
 });

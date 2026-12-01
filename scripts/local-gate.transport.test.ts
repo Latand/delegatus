@@ -7,6 +7,7 @@ import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
 import { publicationCheckBinding, readPublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
 import { publishPipelineBranch } from "../src/lib/pipelines/git";
 import { recoverablePublication } from "../src/lib/pipelines/publicationHistory";
+import { setGithubCiDecides } from "../src/lib/projects/settings";
 import { pipelineCorpus } from "../src/lib/pipelines/fixtures/corpus";
 import { findPipelineRecord, loadPipelines, savePipelines } from "../src/lib/pipelines/store";
 import { realExec, type ExecPort } from "../src/lib/workflows/provision";
@@ -22,6 +23,58 @@ const inheritedGateBun = process.env.LLV_GATE_BUN;
 beforeAll(() => { process.env.LLV_GATE_BUN = process.execPath; });
 afterAll(() => { if (inheritedGateBun === undefined) delete process.env.LLV_GATE_BUN; else process.env.LLV_GATE_BUN = inheritedGateBun; });
 const { fixture, nativeFixture, touchedChecks, commitFixtureInputs, httpFixture } = createPublicationFixtures(root, roots);
+
+test.each(["pass", "whitespace", "privacy", "policy change"] as const)("GitHub CI publication prepares and consumes its required local checks (%s)", scenario => {
+  const f = fixture();
+  if (scenario === "whitespace") {
+    fs.appendFileSync(f.writablePath("example.ts"), "// changed line" + " ".repeat(2) + "\n");
+    commitFixtureInputs(f);
+  }
+  const env = { LLV_GATE_PUBLICATION_POLICY: "github-ci", ...(scenario === "privacy" ? { HOOK_FAIL: "scripts/privacy-publication-gate.ts" } : {}) };
+  const prepared = f.run(true, env);
+  expect(prepared.stderr).toContain("pre-push: privacy");
+  expect(prepared.stderr).not.toContain("CPU admission for publication checks");
+  if (scenario === "privacy" || scenario === "whitespace") {
+    expect(prepared.status).not.toBe(0);
+    expect(fs.existsSync(f.receipt)).toBe(false);
+    if (scenario === "whitespace") expect(prepared.stderr).toContain("trailing whitespace");
+    return;
+  }
+  expect(prepared.status, prepared.stderr).toBe(0);
+  expect(prepared.stderr).toContain("pre-push: publication whitespace");
+  const pushed = f.run(false, scenario === "policy change" ? { LLV_GATE_PUBLICATION_POLICY: "full" } : env);
+  expect(pushed.status, pushed.stderr).toBe(scenario === "policy change" ? 1 : 0);
+  const recorded = f.calls().map(call => call.args[0]);
+  expect(recorded.filter(name => name === "scripts/privacy-publication-gate.ts")).toHaveLength(scenario === "policy change" ? 1 : 2);
+  expect(recorded).not.toContain("tsc");
+  expect(recorded).not.toContain("scripts/local-gate-tests.ts");
+}, 90_000);
+
+test.each([false, true])("publisher applies project policy through native transport (revoked: %s)", async revoked => {
+  const f = fixture(), http = await httpFixture(f, false), previous = loadPipelines();
+  const project = "repo-ci-publication";
+  try {
+    const subject = pipelineCorpus(2, 1)[1]!;
+    Object.assign(subject, { project, repoDir: path.join(path.dirname(f.dir), "source"), worktreeDir: f.dir, lastPassedCommit: f.head });
+    subject.delivery = { target: { repository: "repo-fixture", remote: http.remote, branch: "refs/heads/main" },
+      disposition: "owner", publish: "enabled", active: true, ownerId: subject.id, epoch: 1, journal: [] };
+    savePipelines([subject]);
+    expect(setGithubCiDecides(project, true, "operator")).toBeTruthy();
+    const exec: ExecPort = async (command, args, cwd, env, options) => {
+      const result = await realExec(command, args, cwd, { ...f.env, ...env }, options);
+      if (args.includes("--publication-prepare")) {
+        expect(result.code, result.stderr).toBe(0);
+        expect(env?.LLV_GATE_PUBLICATION_POLICY).toBe("github-ci");
+        if (revoked) setGithubCiDecides(project, false, "operator");
+      }
+      return result;
+    };
+    const result = await publishPipelineBranch(subject, exec, { acceptedSha: f.head });
+    expect(result.ok, JSON.stringify(result)).toBe(!revoked);
+    expect(http.rpc()).toBe(revoked ? 0 : 1);
+    expect(f.calls().some(call => call.args[0] === "scripts/local-gate-tests.ts")).toBe(false);
+  } finally { setGithubCiDecides(project, false, "operator"); savePipelines(previous); http.close(); }
+}, 90_000);
 
 nativeTest("a first cold native publication completes one check phase before one gated push", async () => {
   const f = nativeFixture(), http = await httpFixture(f, false), previous = loadPipelines();
@@ -235,7 +288,7 @@ for (const [scenario, capability] of [["slow privacy", 1], ["changed input", 3],
 
 test.each([["short preparation", 70_000], ["long preparation", 600_000]] as const)("an overrun after %s ends with its deadline verdict before Git's pack timeout", async (_label, preparationMs) => {
   const f = fixture();
-  fs.writeFileSync(f.writablePath("scripts/local-gate-capabilities.json"), '{"publicationPrepare":3,"publicationCheckpoints":1}\n');
+  fs.writeFileSync(f.writablePath("scripts/local-gate-capabilities.json"), '{"publicationPrepare":3,"publicationCheckpoints":1,"publicationCpuAdmission":1}\n');
   commitFixtureInputs(f);
   const clock = path.join(f.dir, ".git", "transport-clock");
   const preload = path.join(f.dir, ".git", "transport-clock.ts");

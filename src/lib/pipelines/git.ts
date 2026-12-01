@@ -22,8 +22,9 @@ import { compactSensitiveText, staticSensitiveClasses } from "@/lib/privacy/stat
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import publicationFingerprints from "../../../scripts/privacy-known-value-fingerprints.json";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
-import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationCheckpoints } from "@/lib/git/publicationCheckReceipt";
+import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationFeature } from "@/lib/git/publicationCheckReceipt";
 import { networkFailureIsTransient } from "@/lib/git/transientFailure";
+import { githubCiDecidesSetting } from "@/lib/projects/settings";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
 import { procBackend } from "@/lib/proc";
 import { tryLockFenceExclusive } from "@/runtime-host/fenceLock";
@@ -1831,7 +1832,7 @@ export function publicationFailureCause(failure: PipelinePublicationFailure): st
   const lines = failure.outputTail.split("\n").map((line) => line.trim());
   const transport = publicationTransportLine(failure.outputTail);
   if (transport) return `git push was refused (${status}): ${transport.slice(0, 160)}`;
-  if (failure.admissionDeadline && failure.retryableDeadline) return "the pre-push hook's CPU admission lock-wait budget expired before checks started";
+  if (failure.admissionDeadline && failure.retryableDeadline) return "waiting for CPU admission for publication checks";
   const phase = publicationFailurePhase(failure);
   const failed = [...new Set(lines.filter((line) => line.startsWith("(fail) ") || (line.startsWith("NEW ") && !line.includes("<runner error>")))
     .map((line) => line.slice(line.startsWith("NEW ") ? 4 : 7).replace(/ \[[\d.]+m?s\]$/, "")))];
@@ -2381,7 +2382,12 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           failureEvidence = expiredFailure(deadline);
           return { code: 1, stdout: "", stderr: APP_PUSH_WINDOW_ENDED_REASON };
         }
-        if (command === "git" && args[0] === "push") writeStarted = true;
+        if (command === "git" && args[0] === "push") {
+          if (env?.LLV_GATE_PUBLICATION_POLICY === "github-ci" && !githubCiDecidesSetting(pipeline.project).enabled) {
+            return { code: 1, stdout: "", stderr: "project publication policy changed before transport; retry publication" };
+          }
+          writeStarted = true;
+        }
         // The machine's CPU queue tells a preparer's cleanup runner from a
         // legacy holder by this record, whatever the checkout's gate bytes.
         // Only the process spawned here carries the launch's secret in its
@@ -2789,8 +2795,15 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
   // import.meta.dir here, and the image copies the gate into that root.
   const canonicalRoot = path.resolve(process.cwd());
   const canonicalGate = path.join(canonicalRoot, "scripts/local-gate.ts");
-  const checkpoints = hasCandidateGate && supportsPublicationCheckpoints(pipeline.worktreeDir);
-  const canonicalTools = hasCandidateGate && !checkpoints && fs.existsSync(canonicalGate);
+  const checkpoints = hasCandidateGate && supportsPublicationFeature(pipeline.worktreeDir, "publicationCheckpoints");
+  const ciDecides = githubCiDecidesSetting(pipeline.project).enabled;
+  // Older checkpoint-capable hooks can still dispatch the wall-clock guardian.
+  const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
+    && !supportsPublicationFeature(pipeline.worktreeDir, "publicationCpuAdmission");
+  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade) && fs.existsSync(canonicalGate);
+  if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
+    return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };
+  }
   const canonicalRuntime = imageRuntime ?? (process.env.LLV_GATE_IMAGE_BUN === "bun-container" ? "bun-container" : "bun");
   const gateRuntime = canonicalTools ? canonicalRuntime : runtime;
   const forgeEnv = engineForgeWriteEnv();
@@ -2798,6 +2811,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
     ...installedGateAdmissionEnv({ ...process.env, ...forgeEnv }, gateRuntime === "bun" ? undefined : gateRuntime),
     // Only the new operation can supply a receipt to its hook.
     LLV_GATE_PUBLICATION_RECEIPT: undefined,
+    LLV_GATE_PUBLICATION_POLICY: ciDecides ? "github-ci" : "full",
     // Older branches run their own hook scripts, so supply the gate's current
     // memory defaults here as well. Explicit caller settings remain authoritative.
     NODE_OPTIONS: process.env.NODE_OPTIONS ?? "--max-old-space-size=11264",

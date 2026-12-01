@@ -11,6 +11,20 @@ import { fixture, legacyGateTree, pathWithoutFlock, queuedTickets, until } from 
 import { runSteps } from "./local-gate";
 import { createHookFixture, fixtureGitEnv } from "./local-gate.fixture";
 
+test("an expired publication ticket releases the queue before launching a check", async () => {
+  const f = fixture();
+  try {
+    const [command, ...args] = f.command("unexpected");
+    const result = await realExec(command!, args, process.cwd(), {
+      ...f.env, LLV_GATE_PUBLICATION_ADMIT_BY: "1", LLV_GATE_RUNNER: "off",
+    }, { timeoutMs: 10_000 });
+    expect(result.code, result.stderr).toBe(76);
+    expect(result.stderr).toContain("publication CPU admission expired before checks started");
+    expect(f.count()).toBe(0);
+    expect(fs.existsSync(f.env.CPU_QUEUE_OUTPUT)).toBe(false);
+  } finally { f.close(); }
+});
+
 for (const exitCode of [0, 23]) test.skipIf(process.platform === "win32")(`macOS identity workflow admits a loaded runner and preserves command exit ${exitCode}`, async () => {
   const workflow = Bun.YAML.parse(fs.readFileSync(path.join(import.meta.dir, "../.github/workflows/macos-identity.yml"), "utf8")) as {
     jobs: { "darwin-identity": { steps: { env?: Record<string, string> }[] } };
@@ -771,14 +785,19 @@ test.skipIf(process.platform !== "linux")("a prepared publication keeps its age 
     expect(gates.ready("prepared")).toBe(false);
     expect(tickets()).toEqual(reservation);
 
+    const next = gates.hold("next-publication", 2, { ...pressureOff, LLV_GATE_PUBLICATION_MEMORY_BYTES: "1024" });
+    await until(() => f.count() === 2);
     gates.release("holder");
     expect((await holder).code).toBe(0);
     await until(() => gates.ready("prepared"));
     expect(gates.slots()).toEqual([{ slot: 1, cap: 2 }, { slot: 2, cap: 3 }]);
-    expect(tickets()).toEqual([]);
+    expect(gates.ready("next-publication")).toBe(false);
     gates.release("prepared");
+    await until(() => gates.ready("next-publication"));
+    expect(tickets()).toEqual([]);
+    gates.release("next-publication");
     gates.release("independent");
-    expect((await Promise.all([prepared, independent])).map(result => result.code)).toEqual([0, 0]);
+    expect((await Promise.all([prepared, independent, next])).map(result => result.code)).toEqual([0, 0, 0]);
     expect(gates.slots()).toEqual([]);
   } finally { await gates.close(); f.close(); }
 }, 30_000);

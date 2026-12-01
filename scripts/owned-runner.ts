@@ -143,9 +143,13 @@ if (args[0] === "--namespace-guardian") {
   const ledger = path.join(directory, "children.jsonl");
   fs.writeFileSync(ledger, "", { mode: 0o600 });
   const guardianOwner = captureProcessIdentity(process.pid);
-  const guardian = Bun.spawn([process.execPath, path.join(import.meta.dir, "test-child-guardian.ts"), ledger, JSON.stringify(guardianOwner)], { stdin: "ignore", stdout: "ignore", stderr: "inherit" });
-  guardian.unref();
   const budget = cpuWaitBudget(process.env);
+  const publicationAllowance = process.env.LLV_GATE_PUBLICATION_RECEIPT ? [String(timeoutMs + 30_000)] : [];
+  const guardian = Bun.spawn([process.execPath, path.join(import.meta.dir, "test-child-guardian.ts"),
+    ledger, JSON.stringify(guardianOwner), ...publicationAllowance], {
+    env: budget.env, stdin: "ignore", stdout: "ignore", stderr: "inherit",
+  });
+  guardian.unref();
   delete budget.env.LLV_OWNED_RUN_COMPLETION_RECEIPT;
   delete budget.env.LLV_OWNED_RUN_COMPLETION_TOKEN;
   const slot = inheritedCpuSlot() ?? cpuSlotForOwner(captureProcessIdentity(process.pid));
@@ -201,9 +205,11 @@ if (args[0] === "--namespace-guardian") {
   const stopTimer = cpuBudgetTimer(timeoutMs, budget.elapsed, () => { console.error("owned runner: deadline expired"); cancel(124); });
   const code = await close;
   await cleanup;
-  clearInterval(parentTimer); stopTimer(); budget.close();
-  fs.writeFileSync(`${ledger}.done`, "done");
-  await Promise.race([guardian.exited, Bun.sleep(3_000).then(() => { guardian.kill("SIGKILL"); throw new Error("owned runner guardian exceeded cleanup deadline"); })]);
+  clearInterval(parentTimer); stopTimer();
+  try {
+    fs.writeFileSync(`${ledger}.done`, "done");
+    await Promise.race([guardian.exited, Bun.sleep(3_000).then(() => { guardian.kill("SIGKILL"); throw new Error("owned runner guardian exceeded cleanup deadline"); })]);
+  } finally { budget.close(); }
   await broker.close();
   let guardianConfirmed = guardian.exitCode === 0;
   if (recorded) {

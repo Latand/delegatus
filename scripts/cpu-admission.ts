@@ -579,15 +579,28 @@ const checkOwner = () => {
   if (cpuOwnerStatus(owner) === "dead" || cpuOwnerExited(owner)) cancel();
 };
 process.on("SIGTERM", cancel); process.on("SIGINT", cancel);
+class PublicationAdmissionExpired extends Error {}
 const parentGuard = setInterval(checkOwner, 100);
 async function serveQueue(queue: CpuAdmissionQueue) {
   if (mode === "--release-slot") {
     await lockWait(() => queue.releaseGateSlot(`${ACTIVE_GATE_PREFIX}${key}`, JSON.stringify(owner)));
     return;
   }
+  const admitBy = Number(process.env.LLV_GATE_PUBLICATION_ADMIT_BY ?? Infinity);
+  if (process.env.LLV_GATE_PUBLICATION_ADMIT_BY !== undefined && (!Number.isSafeInteger(admitBy) || admitBy <= 0)) {
+    throw new Error("publication CPU admission deadline must be a positive Unix timestamp in milliseconds");
+  }
+  const checkDeadline = () => {
+    if (Date.now() >= admitBy) {
+      queue.cancel(key!);
+      throw new PublicationAdmissionExpired();
+    }
+  };
   const check = async () => {
+    checkDeadline();
     checkOwner();
     const reason = await pressure.check();
+    checkDeadline();
     // Sampling yields: the command must still own its ticket before a write.
     checkOwner();
     if (mode === "--claim" && !claimSlot) {
@@ -608,6 +621,7 @@ async function serveQueue(queue: CpuAdmissionQueue) {
       firstSlotOnly, firstSlotBusy: capacity.firstSlotBusy,
       slot: claimSlot ? (portable ? null : Number(claimSlot)) : undefined,
     };
+    checkDeadline();
     const wait = queue.check(key!, !reason, owner, mode === "--claim", priority, true, gate);
     if (mode === "--wait" && process.env.LLV_GATE_RECORD_WAIT_ONLY &&
       queue.waitingGateTickets().some(ticket => ticket.key === key)) {
@@ -677,6 +691,11 @@ try {
   });
   await serveQueue(queue);
 } catch (error) {
-  console.error(`gate-slot: ${error instanceof Error ? error.message : error}`);
-  process.exitCode = 1;
+  if (error instanceof PublicationAdmissionExpired) {
+    console.error("gate-slot: publication CPU admission expired before checks started");
+    process.exitCode = 76;
+  } else {
+    console.error(`gate-slot: ${error instanceof Error ? error.message : error}`);
+    process.exitCode = 1;
+  }
 } finally { clearInterval(parentGuard); endWait(); queue?.close(); }
