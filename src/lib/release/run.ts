@@ -4,7 +4,7 @@ import type { CreatePipelineRequest } from "@/lib/pipelines/types";
 import type { ReleaseInput } from "./policy";
 import { releaseGapStart, releaseState } from "./policy";
 import { releasePublishStages, releaseStages } from "./stages";
-import { appendReleaseOutcome, mutateReleaseProject, readReleaseProject, type ReleaseRun, type ReleaseProject } from "./store";
+import { appendReleaseOutcome, mutateReleaseProject, readReleaseProject, RELEASE_VERSION_REVERTED, type ReleaseRun, type ReleaseProject } from "./store";
 import type { ReleaseSetting } from "./settings";
 
 export interface ReleasePorts {
@@ -73,8 +73,13 @@ async function admit(project: string, ports: ReleasePorts): Promise<string | nul
   if (run.phase === "publish") {
     // A tag may arrive between handoff and admission or while recovering a
     // saved publisher request. Reconciliation owns settlement once npm agrees.
-    if (observed.policy.lastTag.name !== run.lastTag || observed.policy.mainVersion === observed.policy.lastTag.version) {
+    if (observed.policy.lastTag.name !== run.lastTag) {
       return "release: release-in-flight";
+    }
+    if (observed.policy.mainVersion === observed.policy.lastTag.version) {
+      // Another controller may have admitted this request during observation.
+      if (ports.lookup?.(run.key)) return "release: release-in-flight";
+      return settle(project, ports, run, "failed", RELEASE_VERSION_REVERTED) ? `release: ${RELEASE_VERSION_REVERTED}` : null;
     }
     if (!releasePrMerged) {
       return settle(project, ports, run, "failed", "release-recovery-evidence-changed") ? "release: recovery-candidate-changed" : null;

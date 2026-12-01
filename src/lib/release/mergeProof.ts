@@ -5,6 +5,7 @@ import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { ReleaseForgeUnavailable } from "./run";
 
 const exec = promisify(execFile);
 const maxBuffer = 4 * 1024 * 1024;
@@ -18,6 +19,14 @@ export type MergedReleasePr = {
   body?: string;
   sameRepository: boolean;
 };
+
+export async function releasePrIsAncestor(git: (...args: string[]) => Promise<string>, ancestor: string, descendant: string): Promise<boolean> {
+  try { await git("merge-base", "--is-ancestor", ancestor, descendant); return true; }
+  catch (error) {
+    if ((error as { code?: number })?.code === 1) return false;
+    throw new ReleaseForgeUnavailable(error);
+  }
+}
 
 async function bodyMatchesReleaseCut(body: string, cut: string, git: (...args: string[]) => Promise<string>): Promise<boolean> {
   const fields = [...body.matchAll(/^Release-Cut:[ \t]*(.*)$/gim)].map(match => match[1]!.trim().toLowerCase());
@@ -46,9 +55,8 @@ export async function proveReleasePrIdentity(repo: string, pr: MergedReleasePr, 
     || delivery.active || !terminalOwner) return null;
   try {
     if (!await bodyMatchesReleaseCut(pr.body, cut, git)) return null;
-    await git("merge-base", "--is-ancestor", cut, pr.commit);
-    return pr.head;
   } catch { return null; }
+  return await releasePrIsAncestor(git, cut, pr.commit) ? pr.head : null;
 }
 
 async function releasePatchId(repoDir: string, base: string, head: string, signal: AbortSignal): Promise<string | null> {
@@ -81,8 +89,7 @@ export async function proveForgeRelease(repoDir: string, repo: string, main: str
   const git = async (...args: string[]) => (await exec("git", ["--no-replace-objects", ...args], { cwd: repoDir, signal, maxBuffer })).stdout.trim();
   try {
     const head = await proveReleasePrIdentity(repo, pr, cut, project, preparation, lane, git);
-    if (!head) return false;
-    await git("merge-base", "--is-ancestor", pr.commit, main);
+    if (!head || !await releasePrIsAncestor(git, pr.commit, main)) return false;
     const differentHeads = [...new Set([reviewedHead, head])].filter(head => head !== pr.commit);
     if (!differentHeads.length) return true;
     const tree = await git("rev-parse", `${pr.commit}^{tree}`);
@@ -123,5 +130,8 @@ export async function proveForgeRelease(repoDir: string, repo: string, main: str
     }
     if (!rangeMatched) return false;
     return true;
-  } catch { return false; }
+  } catch (error) {
+    if (error instanceof ReleaseForgeUnavailable) throw error;
+    return false;
+  }
 }

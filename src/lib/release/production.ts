@@ -13,14 +13,14 @@ import { indexMergeSuccessors, mergeSuccessor } from "@/lib/pipelines/mergeSucce
 import { isReleasePublishStage } from "@/lib/pipelines/releaseTagPolicy";
 import { createPipelineFromRequest } from "@/lib/pipelines/engine";
 import { releaseCutFromTag } from "../../../scripts/release-verify";
-import { readReleaseProject } from "./store";
+import { readReleaseProject, terminalReleasePreparation } from "./store";
 import type { CreatePipelineRequest, Pipeline } from "@/lib/pipelines/types";
 import { MAX_STAGE_PROMPT_LENGTH } from "@/lib/pipelines/limits";
 import { productionReleaseController, ReleaseForgeUnavailable, releaseRequestDigest, ReleaseValidationRefusal, type ReleasePorts } from "./run";
 import { releaseCut, type ReleaseChange, type ReleaseDeployment } from "./policy";
 import { RELEASE_DEFAULTS } from "./settings";
 import { SEAT_TICK_WAKE_INTERVAL_MS } from "@/lib/monitor/seatTick";
-import { proveForgeRelease, proveReleasePrIdentity, type MergedReleasePr } from "./mergeProof";
+import { proveForgeRelease, proveReleasePrIdentity, releasePrIsAncestor, type MergedReleasePr } from "./mergeProof";
 
 const commitSha = /^[a-f0-9]{40}$/;
 async function command(file: string, args: string[], cwd?: string): Promise<string> {
@@ -104,12 +104,12 @@ export async function mergedReleasePullRequests(repo: string, version: string, m
     const commit = row.mergeCommit?.oid;
     if (typeof row.title !== "string" || !row.title.startsWith(`Release ${version}`) || row.baseRefName !== "main" || !row.mergedAt
       || !Number.isSafeInteger(row.number) || row.number! < 1 || !commitSha.test(commit ?? "")) continue;
+    if (!await releasePrIsAncestor(git, commit!, main)) continue;
     try {
-      await git("merge-base", "--is-ancestor", commit!, main);
       const pkg = await releasePackage(commit!, git);
       if (pkg?.version === version) candidates.push({ commit: commit!, pr: row.number!, head: row.headRefOid,
         branch: row.headRefName, body: row.body, sameRepository: row.isCrossRepository === false });
-    } catch { /* A stale or unreadable PR is not recovery evidence. */ }
+    } catch (error) { throw new ReleaseForgeUnavailable(error); }
   }
   return candidates;
 }
@@ -352,9 +352,9 @@ export function releaseControllerForSources(sources: SeatTickSources) {
           if (lane.merge?.state === "merged" || published) return false;
           if (mergeActive(lane)) return true;
           if (lane.merge?.state === "cancelled" || lane.merge?.state === "blocked" && lane.merge.reason === "the PR was closed") return false;
-          const { history, supersededPreparations } = releaseProject();
-          return !supersededPreparations?.includes(p.id)
-            && !history.some(run => (run.releasePipelineId ?? run.pipelineId) === p.id && run.outcome === "superseded");
+          const { history, retiredPreparations, supersededPreparations } = releaseProject();
+          return !retiredPreparations?.includes(p.id) && !supersededPreparations?.includes(p.id)
+            && !history.some(run => terminalReleasePreparation(run) === p.id);
         }),
         mainVersion: pkg.version, lastTag: { name, version, at, boundary: tag.boundary }, registryHasTag,
         checks: await requiredReleaseChecks(repo, [main, ...(cut ? [cut.revision] : [])]), hold: null,

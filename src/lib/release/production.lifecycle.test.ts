@@ -475,6 +475,75 @@ test.each(["batch", "suffixed-title", "wrong-branch", "unmerged", "wrong-base", 
   }
 });
 
+test.each([["integration", 1], ["integration", 128], ["cut", 128]] as const)(
+  "Git %s ancestry exit %i distinguishes withdrawn proof from an unavailable read", async (evidence, exitCode) => {
+  const h = await forgeRecovery("engine-receipt");
+  saveLivePreparation(h);
+  const result = await observe([h.preparation], [], true, [h.pr], null, undefined, true, true);
+  const gitShim = path.join(directory, "bin", "git");
+  const gitPath = (process.env.PATH ?? "").replaceAll("'", "'\\''");
+  const ancestor = evidence === "integration" ? h.integrated : h.cut;
+  let first = true;
+  result.ports.observe = async (...args) => {
+    const observed = await result.productionObserve(...args);
+    if (first) {
+      first = false;
+      expect(observed?.recovery).toEqual({ commit: h.integrated, pr: 23, cut: h.cut });
+      fs.writeFileSync(gitShim, `#!/bin/sh
+if [ "$1" = merge-base ] && [ "$2" = --is-ancestor ] && [ "$3" = "${ancestor}" ]; then exit ${exitCode}; fi
+PATH='${gitPath}' exec git "$@"
+`, { mode: 0o700 });
+    }
+    return observed && { ...observed, policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true, minChanges: 0,
+      minGapHours: 0, lastTag: { ...observed.policy.lastTag, at: 0 }, deployments: [{ revision: h.cut, at: 0 }] } };
+  };
+  const admitted: { request: CreatePipelineRequest; key: string }[] = [];
+  result.ports.create = async (request, key) => { admitted.push({ request, key }); return "forge-publisher"; };
+  const reconciled = await result.withForge(() => result.controller.reconcile(project));
+  expect(admitted).toEqual([]);
+  const saved = readReleaseProject(project);
+  if (exitCode === 1) {
+    expect(reconciled).toBe("release: recovery-candidate-changed");
+    expect(saved).toMatchObject({ live: null, history: [{ outcome: "failed", reason: "release-recovery-evidence-changed" }] });
+    return;
+  }
+  expect(reconciled).toBe("release: forge evidence unavailable");
+  expect(saved).toMatchObject({ history: [], live: { phase: "publish", key: "forge-release:publish", pipelineId: null,
+    releasePipelineId: h.preparation.id, request: { baseRef: h.integrated } } });
+  fs.unlinkSync(gitShim);
+  const restarted = runModule.productionReleaseController(result.ports);
+  expect(await result.withForge(() => restarted.reconcile(project))).toBe("release: launched");
+  expect(await result.withForge(() => restarted.reconcile(project))).toBe("release: pipeline unreadable");
+  expect(admitted).toEqual([{ request: saved.live!.request!, key: saved.live!.key }]);
+  expect(readReleaseProject(project).live).toEqual({ ...saved.live!, pipelineId: "forge-publisher" });
+});
+
+test.each(["suffixed-title", "engine-receipt"])("reverting the main version during the %s handoff clears the release slot on the next tick", async scenario => {
+  const h = await forgeRecovery(scenario);
+  saveLivePreparation(h);
+  const result = await observe([h.preparation], [], true, [h.pr], null, undefined, true, true);
+  let reverted = false;
+  result.ports.observe = async (...args) => {
+    const observed = await result.productionObserve(...args);
+    if (!reverted) {
+      expect(observed?.recovery).toEqual({ commit: h.integrated, pr: 23, cut: h.cut });
+      await h.git("revert", "--no-edit", h.integrated);
+      reverted = true;
+    }
+    return observed && { ...observed, policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true } };
+  };
+  result.ports.create = async () => { throw new Error("unexpected publisher"); };
+  expect(await result.withForge(() => result.controller.reconcile(project))).toBe("release: release-version-reverted");
+  const saved = readReleaseProject(project);
+  expect(saved).toMatchObject({ live: null, history: [{ outcome: "failed", reason: "release-version-reverted",
+    releasePipelineId: h.preparation.id, pipelineId: null, lastTag: "v1.0.0" }] });
+  const input = { project, seat: { conversationId: "seat", seatEpoch: 1 },
+    settings: effectiveSeatTickSettings(defaultSeatTickSettings(project), Date.parse(at), 60_000) } as never;
+  const restarted = runModule.productionReleaseController(result.ports);
+  expect(await result.withForge(() => restarted.launchIfDue(input))).toBe("release: no-cut");
+  expect(readReleaseProject(project)).toMatchObject({ live: null, history: saved.history, observation: { lastTag: "v1.0.0" } });
+});
+
 test.each(["suffixed-title", "engine-receipt"])("the %s preparation waits for the npm revision of its covering tag", async scenario => {
   const h = await forgeRecovery(scenario);
   await h.git("tag", "-a", "v1.1.0", h.integrated, "-m", "Delegatus 1.1.0", "-m", `Release-Cut: ${h.cut}`);

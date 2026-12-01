@@ -7,6 +7,7 @@ import type { CreatePipelineRequest } from "@/lib/pipelines/types";
 import type { ReleaseDecision, ReleaseOutcome } from "./policy";
 import type { ReleaseSettingChange } from "./settings";
 import type { SeatTickSettingsActor } from "@/lib/monitor/seatTickSettings";
+export const RELEASE_VERSION_REVERTED = "release-version-reverted";
 export interface ReleaseRun {
   key: string; cut: string; lastTag: string; trigger: string; startedAt: number;
   requestedAt?: string | null;
@@ -19,6 +20,8 @@ export interface ReleaseProject {
   live: ReleaseRun | null;
   history: (ReleaseRun & { outcome: ReleaseOutcome; at: number; reason?: string })[];
   /** Compact terminal evidence for preparations that outlast the recent history. */
+  retiredPreparations?: string[];
+  /** Supersession evidence persisted by the previous writer. */
   supersededPreparations?: string[];
   request: { at: string; by: SeatTickSettingsActor; why: string | null; taskId?: string } | null;
   hold: { reason: string; at: string; by: SeatTickSettingsActor } | null;
@@ -37,14 +40,18 @@ function read(): Record<string, ReleaseProject> {
   }
 }
 export function readReleaseProject(project: string): ReleaseProject { return read()[project] ?? empty(); }
+export function terminalReleasePreparation(run: ReleaseProject["history"][number]): string | null {
+  if (run.outcome === "superseded") return run.releasePipelineId ?? run.pipelineId;
+  if (run.phase === "publish" && run.outcome === "failed" && run.reason === RELEASE_VERSION_REVERTED) {
+    return run.releasePipelineId ?? null;
+  }
+  return null;
+}
 export function appendReleaseOutcome(row: ReleaseProject, outcome: ReleaseProject["history"][number]): ReleaseProject {
   const history = [...row.history, outcome];
-  const evicted = history.slice(0, -10).flatMap(run => {
-    const preparation = run.releasePipelineId ?? run.pipelineId;
-    return run.outcome === "superseded" && preparation ? [preparation] : [];
-  });
+  const evicted = history.slice(0, -10).map(terminalReleasePreparation).filter(id => id !== null);
   return { ...row, history: history.slice(-10),
-    ...(evicted.length ? { supersededPreparations: [...new Set([...(row.supersededPreparations ?? []), ...evicted])] } : {}) };
+    ...(evicted.length ? { retiredPreparations: [...new Set([...(row.retiredPreparations ?? []), ...evicted])] } : {}) };
 }
 export function mutateReleaseProject(project: string, mutate: (row: ReleaseProject) => ReleaseProject): ReleaseProject {
   const file = statePath("release-runs.json");
