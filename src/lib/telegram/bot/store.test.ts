@@ -224,7 +224,8 @@ test("seat notice receipts survive send-history expiry while ordinary receipts a
 
 test("a clone claim retries after restart only when dispatch never began", () => {
   store.claimSend("prototype-review", "pre-dispatch", String(PRIVATE.id), NOW, "same payload", { retainForever: true });
-  store.markCloneDispatchStarted("prototype-review", "pre-dispatch");
+  store.postingState(db => db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=? AND client_request_id=?")
+    .run("prototype-review", "pre-dispatch"));
   expect(store.claimSend("prototype-review", "pre-dispatch", String(PRIVATE.id), NOW, "same payload",
     { retryUnsentPending: true, retainForever: true })).toMatchObject({ claimed: false, row: { cloneDispatchStarted: true } });
 

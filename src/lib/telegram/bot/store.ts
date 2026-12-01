@@ -760,13 +760,6 @@ export class TelegramBotStore {
       cloneDispatchStarted: row.clone_dispatch_started !== 0 };
   }
 
-  /** Called after route authority is rechecked and immediately before Relay opens the request. */
-  markCloneDispatchStarted(callerKey: string, clientRequestId: string): void {
-    const result = this.db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=?1 AND client_request_id=?2 AND state='pending'")
-      .run(callerKey, clientRequestId);
-    if (result.changes !== 1) throw new Error("clone send claim is unavailable");
-  }
-
   retainSendForever(callerKey: string, clientRequestId: string): void {
     this.db.query("UPDATE sends SET retain_forever=1 WHERE caller_key=?1 AND client_request_id=?2").run(callerKey, clientRequestId);
   }

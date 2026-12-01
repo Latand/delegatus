@@ -2172,6 +2172,11 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.botSends()).toHaveLength(0);
       expect(f.row().authTelegramOwed).toHaveLength(1);
       expect(f.reports()).toHaveLength(1); expect(f.cards()).toHaveLength(1);
+      const { statePath } = await import("@/lib/configDir");
+      const { TelegramBotStore } = await import("@/lib/telegram/bot/store");
+      const receipts = new TelegramBotStore(statePath("telegram", "bot.sqlite"));
+      try { expect(receipts.sendRow("prototype-review", f.row().authTelegramOwed![0]!.id)).toMatchObject({ state: "pending", cloneDispatchStarted: true }); }
+      finally { receipts.close(); }
     });
   });
 
