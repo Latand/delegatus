@@ -507,6 +507,7 @@ export function revertCuratorPass(id: string, now = new Date().toISOString(), op
         const leaves = prior.fields.state === "archived" && row.state !== "archived";
         const departures = leaves ? [...row.departures ?? [], { at: now, reason: prior.fields.reason ?? "undone", curated: !!row.curatedAt }] : row.departures;
         tx.put({ ...prior.fields, ...(departures ? { departures } : {}), rule: version.rule, why: version.why, hints: version.hints,
+          ...(prior.fields.operatorCorrection ? { correctionAt: prior.fields.correctionAt ?? prior.fields.changedAt } : {}),
           versions: updated.versions, revisedBy: { by: "operator", at: now, ...(prior.version ? { revertedTo: version.id } : {}) },
           wordingRevision: prior.fields.wordingRevision ?? (prior.fields.revisedBy?.by === "agent" ? prior.fields.revisedBy : undefined), changedAt: now });
       }

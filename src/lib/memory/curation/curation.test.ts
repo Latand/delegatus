@@ -2218,6 +2218,31 @@ test("the one-time sweep includes old archives across projects and keeps per-sco
   expect(JSON.parse(nextOutput)).toEqual({ sweep: null, prior: expected });
 });
 
+test("undo preserves the review date of a legacy form correction after restart", async () => {
+  const scope = projectScope(PROJECT);
+  const original = fixture(scope, { id: legacyAcceptedRules[0], operatorCorrection: true, changedAt: at(), curatedAt: at() });
+  const copy = fixture(scope, { id: legacySeatCopies[0], rule: "Check each stored sample before grouping observations." });
+  const p = pass();
+  expect((await readCuration(p)).scopes.find(item => item.scope === scope)?.corrections).toBe(0);
+  applyCuration(p, input({ [scope]: [original] }, { merge: [{ into: original, from: [copy], rule: text, note: why }] }), at(10));
+  ended(p);
+  expect(revertCuratorPass(p.id, at(2000)).skipped).toEqual([]);
+  const child = Bun.spawn([process.execPath, "--eval", `
+    import { claimPass } from ${JSON.stringify(path.join(import.meta.dir, "store.ts"))};
+    import { readCuration } from ${JSON.stringify(path.join(import.meta.dir, "read.ts"))};
+    import { leaveCorrectionLessons } from ${JSON.stringify(path.join(import.meta.dir, "../roleStore.ts"))};
+    const next = claimPass({ project: ${JSON.stringify(PROJECT)}, repoDir: null, now: ${NOW + CURATION_INTERVAL_MS + 3000} });
+    const agenda = async () => (await readCuration(next)).scopes.find(row => row.scope === ${JSON.stringify(scope)}).corrections;
+    const before = await agenda();
+    const corrected = leaveCorrectionLessons({ source: ${JSON.stringify(row(copy).source)}, lessons: [
+      { scope: "project", rule: ${JSON.stringify(text)}, why: ${JSON.stringify(why)} }], now: ${JSON.stringify(at(CURATION_INTERVAL_MS + 3100))} });
+    console.log(JSON.stringify({ before, after: await agenda(), into: corrected.left[0].mergedInto }));
+  `], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const [output, error, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  assertStateChildSuccess(exit, error);
+  expect(JSON.parse(output)).toEqual({ before: 0, after: 1, into: original });
+});
+
 test("deep legacy decision ancestry survives lesson append and curator apply across restart", async () => {
   const scope = projectScope(PROJECT);
   const id = (level: number) => `r_history_${level}`;
