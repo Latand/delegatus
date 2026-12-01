@@ -1323,6 +1323,35 @@ test("a genuine review of the earlier design head blocks the published revision"
   expect(h.writes).toEqual([]);
 });
 
+test.each(["CLEAN", "BEHIND"])("a writable critique gate keeps a later %s ship commit out of the merge queue", async mergeStateStatus => {
+  const { h, plans, pushes } = behindQueue(1, { pr: { head: HEAD_B, mergeStateStatus } });
+  const lane = h.pipeline("queued-0");
+  const build = lane.stages[0]!;
+  const builder = { ...build.effectiveRole, roleId: "builder" as const };
+  const work = { ...build, effectiveRole: builder };
+  lane.stages = [
+    { ...work, next: "critique" },
+    { ...work, id: "critique", onFail: { to: "build", maxRounds: 1 }, next: "ship" },
+    { ...work, id: "ship", next: null },
+  ];
+  const passed = { ...lane.runs[0]!.attempts[0]!, effectiveRole: builder };
+  lane.runs = [
+    { stageId: "build", attempts: [passed] },
+    { stageId: "critique", attempts: [{ ...passed, reviewHeadSha: HEAD_A }] },
+    { stageId: "ship", attempts: [{ ...passed }] },
+  ];
+  lane.lastPassedCommit = HEAD_B;
+  lane.publishedCommit = HEAD_B;
+  lane.publication = "remote-branch";
+  lane.delivery!.publish = "enabled";
+
+  await h.run(MERGE_SETTLE_MS + 2 * MERGE_POLL_MS);
+  expect(h.merge(lane.id)).toBeUndefined();
+  expect(plans).toEqual([]);
+  expect(pushes).toEqual([]);
+  expect(h.writes).toEqual([]);
+});
+
 test("a conflict on a design PR passes its admitted head to a refresh that requires its own review", async () => {
   const { h, git, design } = designQueue("read-write");
   git.conflict = true;

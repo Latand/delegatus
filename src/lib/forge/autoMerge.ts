@@ -18,6 +18,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import { ForgeAppWriteRefused, ForgeAppTokenSource, mintForgeAppToken, forgeAppWriter, forgeWriter, type ForgeAppWriter } from "./appWrite";
 import { failEdgeExhaustion } from "@/lib/pipelines/failEdgeBudget";
+import { isReviewGate } from "@/lib/roles/sizing";
 import { loadArchivedPipelinesForOwnership, loadPipelinesForList, loadPipelinesForListAsync, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
 import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineMerge, type PipelineMergeMethod, type PipelineStage, type PipelineStageAttempt } from "@/lib/pipelines/types";
@@ -213,7 +214,7 @@ export function mergeEligible(pipeline: Pipeline, hasPullRequest = Boolean(pipel
   }
   if (reviewed) return implementedHeadCovered;
   return hasPullRequest && !pipeline.refreshOf && !pipeline.proactiveTaskIds?.length
-    && pipeline.stages.length > 0 && !pipeline.stages.some(stage => ordinaryReviewStage(stage));
+    && pipeline.stages.length > 0 && !pipeline.stages.some(stage => isReviewGate(stage) || ordinaryReviewStage(stage));
 }
 
 /** Git landing needs explicit evidence that the published commit is covered
