@@ -47,10 +47,11 @@ test.each(["direct", "partial", "admitted", "busy-revival", "gone-before-nudge",
     rig.deps.seatRecovery = { client, cleanup: async (_id, guard, idle) => {
       expect(guard()).toBe(true); expect(await idle()).toBe(true); cleaned++;
       if (mode === "grace-turn" || mode === "grace-delivery") {
+        setAgentRegistryForTests(fixture.registry);
         const { cleanupFailedSeatHost } = await import("./seatHostRecovery");
         const signals: string[] = [];
         const cleared = await cleanupFailedSeatHost(_id, guard, idle, {
-          pidAlive: pid => pid === writer.pid, processIdentity: () => writer.startIdentity,
+          pidAlive: pid => pid === writer.pid && !signals.includes("SIGKILL"), processIdentity: () => writer.startIdentity,
           bootEpoch: () => writer.bootEpoch ?? null, ppidMap: () => new Map([[writer.pid, 1]]),
           protectedPids: () => new Set(), processGroupId: () => null, graceMs: 0,
           signal: (_pid, signal) => {

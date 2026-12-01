@@ -1,6 +1,6 @@
-import { registryHostWork, checkpointHostHasWork } from "@/lib/agentState/work";
+import { registryHostWork } from "@/lib/agentState/work";
 import { centralIdleEligible } from "@/lib/agentState/model";
-import { conversationBinding, entryRevision } from "@/lib/agentState/binding";
+import { conversationBinding, entryRevision, terminationEntryRevision } from "@/lib/agentState/binding";
 import { idleFenceRevision, runtimeIdleFence } from "@/lib/runtime/contracts";
 import { restoreRejectedPublicationRepair } from "./publicationRepairRollback";
 import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type BriefWarning } from "./briefWarnings";
@@ -2598,13 +2598,9 @@ export function defaultPipelinePorts(
         } catch { /* An unreadable or removed artifact withdraws its old stamp. */ }
         /* The stop's own tree capture moves the row's revision. It is the one
            registry write this stamp reads through; any other still withdraws. */
-        const own = ownCapture && entry?.structuredTerminationCaptureId === ownCapture.captureId;
         if (!entry || !originalEntry) return null;
-        const released = effectStarted && own && (entry.status === "dead" || entry.status === "unhosted")
-          && entry.claimEpoch === originalEntry.claimEpoch
-          && (entry.claimOwner === originalEntry.claimOwner || entry.claimOwner === null)
-          && entry.structuredHost?.writerClaimEpoch === originalEntry.structuredHost?.writerClaimEpoch
-          && !entry.host && !checkpointHostHasWork(entry);
+        const revision = terminationEntryRevision(entry, originalEntry, ownCapture?.captureId, effectStarted);
+        if (!revision) return null;
         const work = registryHostWork(current, entry);
         if (!work.obligationsComplete || work.obligations.some(reason => reason !== "retained-descendants")) return null;
         const pipeline = options?.pipelineId ? findPipelineRecord(options.pipelineId) : null;
@@ -2612,14 +2608,12 @@ export function defaultPipelinePorts(
         if (options?.pipelineId && (!pipeline || !attempt || attempt.n !== target.attempt || attempt.report
           || attempt.launchId !== target.launchId || attempt.conversationId !== target.conversationId)) return null;
         const receipt = target.launchId && current.receipts[target.launchId];
-        const revision = entryRevision(released ? originalEntry : entry, own ? originalEntry : entry);
         return JSON.stringify([conversationBinding(conversation), revision, artifact, work.obligationsRevision,
           receipt && [receipt.state, receipt.key, receipt.conversationId], pipeline?.controlGeneration, attempt?.state]);
       };
       let ownCapture: StructuredTerminationCapture | null = null;
       let effectStarted = false;
       const observed = stamp();
-      if (probe && observed === null) return null;
       // A new reader bypasses this sweep's cached runtime snapshot. Bind the
       // resulting stop to the registry revision captured before that await.
       const id = probe?.conversationId ?? target.conversationId;
@@ -2630,6 +2624,7 @@ export function defaultPipelinePorts(
       // captured host and artifact after that await before reporting it idle.
       if (stamp() !== observed) return null;
       if (!probe || !probe.resident()) return { outcome: "not-running" };
+      if (observed === null) return null;
       let changed = false;
       const guard = (): { status: 409; error: string } | null => {
         if (stamp() === observed) return null;

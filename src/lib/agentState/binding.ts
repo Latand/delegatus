@@ -40,6 +40,18 @@ export function entryRevision(entry: AgentRegistryEntry, capture = entry): strin
   ]);
 }
 
+/** A captured tree prevents terminal checkpoints from replacing the host row.
+ * Its original writer can still release the claim while the ladder owns it. */
+export function terminationEntryRevision(entry: AgentRegistryEntry, original: AgentRegistryEntry,
+  captureId: string | undefined, effectStarted: boolean): string | null {
+  if (entry.structuredTerminationCaptureId !== (captureId ?? original.structuredTerminationCaptureId)) return null;
+  const root = original.structuredHost?.process;
+  const released = effectStarted && captureId && entry.claimOwner === null && root &&
+    entry.structuredTerminationSurvivors?.some(row => row.pid === root.pid && row.startIdentity === root.startIdentity
+      && row.bootEpoch === root.bootEpoch);
+  return entryRevision(released ? { ...entry, claimOwner: original.claimOwner } : entry, captureId ? original : entry);
+}
+
 export function conversationBinding(row: RegistryConversation | null | undefined): string {
   return digest(row ? [row.id, row.engine, (row.generations ?? []).map(g => [g.id, g.path, g.accountId ?? (g as typeof g & { antigravityAccountId?: string }).antigravityAccountId, g.launchProfile?.workspace?.memberId]),
     row.turn?.state, row.turn?.source, row.turn?.terminalAt, row.supersededBy, row.pinnedAccountId, row.projectOwnership,

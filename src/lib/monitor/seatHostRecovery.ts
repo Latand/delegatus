@@ -1,4 +1,4 @@
-import { conversationBinding, entryRevision } from "@/lib/agentState/binding";
+import { conversationBinding, entryRevision, terminationEntryRevision } from "@/lib/agentState/binding";
 import type { OriginalSendBinding, SendReceipt } from "@/lib/runtime/sendSettlement";
 import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
@@ -510,6 +510,7 @@ export async function cleanupFailedSeatHost(conversationId: string, guard: () =>
   const ref = { kind: "structured" as const, engine: conversation.engine, sessionId: generation.id, conversationId,
     pid: process.pid, startIdentity: process.startIdentity, bootEpoch: process.bootEpoch,
     seat: true, turnBusy: false, owned: false, lastActiveAt: entry.updatedAt };
+  let effectStarted = false;
   const originalTurn = conversationBinding(conversation);
   const identity = entryRevision(entry);
   const authorize = () => {
@@ -522,9 +523,7 @@ export async function cleanupFailedSeatHost(conversationId: string, guard: () =>
     const work = registry.agentStateRead(file => registryHostWork(file, current));
     if (!work.obligationsComplete || work.obligations.some(reason => reason !== "retained-descendants"))
       return { status: 409 as const, error: "seat recovery work changed" };
-    if (current.claimEpoch !== entry.claimEpoch || current.claimOwner !== entry.claimOwner
-      || current.structuredTerminationCaptureId !== (capture?.captureId ?? entry.structuredTerminationCaptureId)
-      || entryRevision(current, capture ? entry : current) !== identity)
+    if (terminationEntryRevision(current, entry, capture?.captureId, effectStarted) !== identity)
       return { status: 409 as const, error: "seat recovery host changed" };
     return null;
   };
@@ -535,6 +534,7 @@ export async function cleanupFailedSeatHost(conversationId: string, guard: () =>
     registryCustody: { claimEpoch: entry.claimEpoch, claimOwner: entry.claimOwner,
       writerClaimEpoch: entry.structuredHost?.writerClaimEpoch ?? null, process },
     terminateOwnedHost: async () => false,
+    onFirstEffect: () => { effectStarted = true; },
     authorize, authorizeAsync: async () => authorize() ?? (await idle() ? authorize()
       : { status: 409 as const, error: "seat recovery work changed" }),
     persistCapturedTree: identities => registry.deliveryWriteOrBusy({ label: source }, () => {
