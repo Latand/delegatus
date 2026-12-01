@@ -18,6 +18,37 @@ else {
 `, { mode: 0o700 });
   return command;
 }
+
+/** A deterministic intent-model result for exercising the production routing path. */
+export function ownerIntentDecisionFixture(root: string, seatHandoff: boolean, capture?: string): string {
+  const command = path.join(root, "route-seat-handoff-verdict");
+  fs.writeFileSync(command, `#!${process.execPath}
+const fs = require('fs');
+const args = process.argv.slice(2);
+const prompt = await Bun.stdin.text();
+${capture ? `fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ prompt }));` : ""}
+const output = { seat_handoff: ${seatHandoff} };
+const outputFile = args[args.indexOf('--output-last-message') + 1];
+if (args.includes('--output-last-message')) fs.writeFileSync(outputFile, JSON.stringify(output));
+else {
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', tools: ['StructuredOutput'], mcp_servers: [] }));
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', structured_output: output }));
+}
+`, { mode: 0o700 });
+  return command;
+}
+
+export function ownerAnswerFixture(root: string, answer: Record<string, unknown>): string {
+  const command = path.join(root, "route-ordinary-guest-answer");
+  fs.writeFileSync(command, `#!${process.execPath}
+const args = process.argv.slice(2);
+await Bun.stdin.text();
+const tools = args[args.indexOf('--tools') + 1] === 'WebSearch' ? ['StructuredOutput', 'WebSearch'] : ['StructuredOutput'];
+console.log(JSON.stringify({ type: 'system', subtype: 'init', tools, mcp_servers: [] }));
+console.log(JSON.stringify({ type: 'result', subtype: 'success', structured_output: ${JSON.stringify(answer)} }));
+`, { mode: 0o700 });
+  return command;
+}
 export async function startTestRelay(
   handler: (
     req: http.IncomingMessage,

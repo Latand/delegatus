@@ -3551,13 +3551,15 @@ test("an owner failure notice keeps its wire outcome, is recorded under its own 
     expect(record).toMatchObject({ outcome: "failure_notice", delivery: "accepted", state: "finished" });
     expect(record?.diagnostic?.source).toBeTruthy();
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatchObject({ outcome: "failure_notice", delivery: "accepted", diagnosticSource: record!.diagnostic!.source, owner: true, relayId: paired.id });
+    expect(lines[0]).toMatchObject({ outcome: "failure_notice", delivery: "accepted", diagnosticSource: record!.diagnostic!.source,
+      owner: true, relayId: paired.id, answerEngine: "codex", answerRoute: "owner", ownerIntent: null });
     expect(typeof lines[0]!.durationMs).toBe("number");
     expect("promptBytes" in lines[0]!).toBe(true);
     const text = completion?.outcome === "answered" ? completion.answer.text : "";
     expect(text.length).toBeGreaterThan(0);
     expect(JSON.stringify(lines[0])).not.toContain(text);
-    expect(Object.keys(lines[0]!).sort()).toEqual(["delivery", "diagnosticSource", "durationMs", "event", "outcome", "owner", "promptBytes", "relayId", "requestId", "targetId"]);
+    expect(Object.keys(lines[0]!).sort()).toEqual(["answerEngine", "answerRoute", "delivery", "diagnosticSource", "durationMs",
+      "event", "outcome", "owner", "ownerIntent", "promptBytes", "relayId", "requestId", "targetId"]);
   } finally { logging.mockRestore(); info.mockRestore(); await service.close(); }
 });
 

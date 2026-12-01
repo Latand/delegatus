@@ -188,6 +188,8 @@ export const ACTION_LINES: Record<string, ActionLine> = {
   voice_tools: input => input.action === "propose" ? "Proposed a voice tool server" : null,
   codex_cloud_environment: input => input.action === "set" ? "Changed the project's Codex cloud environment" : null,
   github_app_connect: () => "Asked to connect a GitHub repository",
+  link_propose: () => "Proposed linking another install",
+  link_share_project: () => "Shared a project with linked machines",
   pipeline_checks: (input, title) => `Changed ${input.scope === "project" ? "project default" : input.scope === "stage" ? `stage ${text(input.stageId)}` : "lane"} checks${title("pipeline", input.pipelineId)} to ${input.execution ?? "inherit"}`,
   create_pipeline: input => `Started lane${quoted(input.task ?? input.title)}`,
   pipeline_action: (input, title) => {

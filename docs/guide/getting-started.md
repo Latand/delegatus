@@ -69,6 +69,19 @@ local dictation, the MCP server and `--tailscale` are missing there, so run
 under WSL 2 if you need them. Windows also has no open-file scan, so
 Delegatus judges whether an agent is alive from file modification times.
 
+Under WSL 2, **Create project → Use an existing folder…** lists the Windows
+drives that are mounted and readable (`/mnt/c`, `/mnt/d`, or under the
+`[automount] root` that `/etc/wsl.conf` sets) as a **Windows drives** group,
+and a drive opens like any other folder: type `/mnt/d/` in the filter field
+to see its folders. You can also paste a Windows path there, such as
+`D:\projects\app` or `D:/projects/app`; Delegatus uses the mounted Linux
+folder, `/mnt/d/projects/app`. A
+`\\wsl$\<distro>\…` or `\\wsl.localhost\<distro>\…` path works when
+`<distro>` is the distribution Delegatus runs in. Git and bun are much slower
+on a Windows drive than in the WSL filesystem, so the form says so when the
+folder is on one: for a faster project, keep it in your WSL home, for example
+`~/Projects`.
+
 ## Choose how to install
 
 On Ubuntu, Debian or a Mac, start with the app. The command-line options also work on the
@@ -311,8 +324,14 @@ first step. The numbered steps are **Accounts**, **Project**, **Telegram
    installed**; the dot before each state says more when pressed. **Sign in**
    on a Claude Code or Codex row starts the sign-in under that row, and **Add
    an account** adds another one. Antigravity and Copilot sign in from their
-   own terminal, and the row says how. A program that is not installed shows
-   the command to copy; after installing it, press **Check again** beside the
+   own terminal, and the row says how. On Linux a Claude Code, Codex or
+   Antigravity row that reads **Not installed** holds **Install**, with one
+   line saying where the program comes from and where it goes; it runs under
+   your user, without administrator rights. The row then shows the step it is
+   on and the seconds, with **Cancel**, and after a failure the reason,
+   **Try again** and the command to run yourself. On macOS and Windows and
+   in Docker the row shows the command to copy, and Copilot's row says to
+   install it yourself; after installing, press **Check again** beside the
    step's heading. One signed-in account is enough to continue. A service
    that speaks the Anthropic Messages API is added on the accounts screen;
    [Compatible providers](accounts-and-roles.md#compatible-providers) has the

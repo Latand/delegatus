@@ -105,6 +105,159 @@ describe("accepted queued creation continuity", () => {
   }, 600_000);
 });
 
+describe("#4273 seat transcript recovery rendering", () => {
+  /* The board is answered with its newest rows only, and the seat's transcript is older than all of them. */
+  const BOARD_WINDOW = 3;
+  browserTest("long designated paths render loading, opened and missing states in both surfaces, languages and themes", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-transcript-recovery");
+    fs.mkdirSync(out, { recursive: true });
+    const conversationId = "conversation_orchestrator";
+    const seatPath = `/transcripts/${"quiet-seat-generation-".repeat(7)}.jsonl`;
+    const reply = "The board is moving; two lanes wait for review.";
+    const transcript = `${JSON.stringify({ timestamp: "2026-11-01T10:00:00.000Z", type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: reply }] } })}\n`;
+    const seat = {
+      project: "atlas", seatEpoch: 3, conversationId, path: seatPath, mandate: "Keep the board moving.", promptVersion: null,
+      predecessorConversationId: null, state: "active",
+      intent: { clientRequestId: "fixture-seat-designation", mode: "existing", launchId: null, error: null },
+      designatedAt: "2026-11-01T10:00:00.000Z", activatedAt: "2026-11-01T10:00:01.000Z",
+    };
+    const row = (file: { path: string; project: string; title: string; mtime: number; conversationId: string }) => ({
+      root: "claude-projects", name: file.path.split("/").at(-1)!, engine: "claude", kind: "session", fmt: "claude", parent: null,
+      size: Buffer.byteLength(transcript), activity: "idle", ...file,
+    });
+    const openedFile = row({ path: seatPath, project: "repo-former-alias", title: "Keep the board moving.", mtime: 1793527200, conversationId });
+    const catalogue = [openedFile, ...Array.from({ length: BOARD_WINDOW + 1 }, (_, index) => row({
+      path: `/transcripts/recent-${index}.jsonl`, project: "atlas", title: `Recent work ${index + 1}`,
+      mtime: openedFile.mtime + 3_600 + index, conversationId: `conversation_recent_${index}`,
+    }))];
+    const boardWindow = [...catalogue].sort((left, right) => right.mtime - left.mtime).slice(0, BOARD_WINDOW);
+    expect(boardWindow.map((file) => file.conversationId)).not.toContain(conversationId);
+    let mode: "loading" | "opened" | "missing" = "loading";
+    let boardReads = 0;
+    const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
+      "/api/files": () => {
+        boardReads += 1;
+        return Response.json({ files: boardWindow, projectCatalog: [{ project: "atlas", conversations: catalogue.length, smt: boardWindow[0]!.mtime }],
+          projectCwds: { atlas: "/repo/atlas" }, flows: [], pipelines: [], tasks: [], workflows: [], systemHealth: {} });
+      },
+      "/api/logs": async (request: Request) => {
+        const { reqs } = await request.json() as { reqs: Array<{ id: string; path: string; offset: number }> };
+        return Response.json({ chunks: Object.fromEntries(reqs.map((read) => {
+          const data = read.path === seatPath ? transcript : "";
+          const size = Buffer.byteLength(data);
+          return [read.id, { data: read.offset >= size ? "" : data, start: 0, offset: size, size }];
+        })) });
+      },
+      "/api/orchestrator/seat": () => Response.json({ seat, pending: null, exists: false, lastFailure: null, previous: [], currentTask: null, all: null }),
+      "/api/orchestrator/seat/status": () => Response.json({ project: "atlas", designated: true, conversationId,
+        transcriptPath: seatPath, engine: "claude", model: "opus", liveness: { lifecycle: "idle", hostState: "alive", silentForMs: 0 } }),
+      "/api/orchestrator/seat/transcript": () => mode === "opened"
+        ? Response.json({ conversationId, file: openedFile })
+        : mode === "loading"
+          ? new Response(new ReadableStream({ start() {} }), { headers: { "content-type": "application/json" } })
+          : Response.json({ conversationId, file: null }),
+    });
+    /* A defining element is read where it first appears: every line of its text inside the window and inside each
+       box that clips it, with nothing drawn over it. Nothing is scrolled first. */
+    const ink = (target: Locator) => target.evaluate((element) => {
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      const lines: Array<{ text: string; left: number; right: number; top: number; bottom: number; clipped: boolean; covered: boolean }> = [];
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (!node.textContent?.trim()) continue;
+        const range = document.createRange(); range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) {
+          if (rect.width < 1 || rect.height < 1) continue;
+          let clipped = rect.left < -1 || rect.top < -1 || rect.right > innerWidth + 1 || rect.bottom > innerHeight + 1;
+          for (let box = node.parentElement; box; box = box.parentElement) {
+            const style = getComputedStyle(box);
+            if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+              const clip = box.getBoundingClientRect();
+              if (rect.left < clip.left - 1 || rect.right > clip.right + 1 || rect.top < clip.top - 1 || rect.bottom > clip.bottom + 1) clipped = true;
+            }
+            /* A fixed box is clipped by the window alone. */
+            if (style.position === "fixed") break;
+          }
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          lines.push({ text: node.textContent.slice(0, 60), left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
+            clipped, covered: !hit || !element.contains(hit) });
+        }
+      }
+      return lines;
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Array<Record<string, unknown>> = [];
+    const failures: string[] = [];
+    try {
+      /* The phone upright and on its side, then the desktop at the narrow width between and at full width. */
+      const surfaces = [
+        { phone: true, width: 390, height: 844 },
+        { phone: true, width: 915, height: 390 },
+        { phone: false, width: 915, height: 900 },
+        { phone: false, width: 1440, height: 900 },
+      ];
+      for (const { phone, width, height } of surfaces) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        for (const state of ["loading", "opened", "missing"] as const) {
+          mode = state;
+          const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}-${theme}-${state}`;
+          const reads = boardReads;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&seat=gone&seat-driver=1#p=atlas`,
+            { width, height }, theme, lang, "reduce", phone, 1,
+            undefined, state === "loading" ? new Date("2026-11-01T10:00:00.000Z") : undefined);
+          try {
+            const frame: Record<string, unknown> = {};
+            const read = async (name: string, target: Locator) => {
+              await target.waitFor();
+              const lines = await ink(target);
+              frame[name] = lines;
+              if (!lines.length || lines.some((line) => line.clipped || line.covered)) {
+                failures.push(`${label} ${name}: ${JSON.stringify(lines.filter((line) => line.clipped || line.covered))}`);
+              }
+            };
+            if (phone) await page.locator("[data-mobile2-open=seat]").first().click();
+            const surface = page.locator(phone ? "[data-mobile2-sheet='seat']" : "[data-kanban-seat] [data-orchestrator-panel]");
+            await surface.waitFor();
+            if (state === "loading") await read("status", surface.getByText(translate(lang, "orchPanel.resolving"), { exact: true }));
+            if (state === "opened") {
+              if (phone) await page.locator("[data-orchestrator-confirm]").getByText(translate(lang, "mobile2.seat.open")).click();
+              const conversation = page.locator(phone
+                ? `[data-testid="mobile-focused-pane"]:has([data-link-path="${seatPath}"])`
+                : `[data-orchestrator-conversation="${conversationId}"]`);
+              await read("transcript", conversation.getByText(reply, { exact: true }));
+            }
+            if (state === "missing") {
+              await read("status", surface.getByText(translate(lang, "orchPanel.transcriptNotFound"), { exact: true }));
+              await read("path", surface.getByText(seatPath, { exact: true }));
+              await read("rebind", surface.locator("[data-orchestrator-rebind]"));
+              if (phone) await read("rotate", surface.locator("[data-orchestrator-rotate]"));
+              await surface.locator("[data-orchestrator-open-board]").first().waitFor();
+              const badge = surface.locator(phone ? '[data-mobile2-seat-badge="danger"]' : '[data-orchestrator-badge="missing"]');
+              await badge.getByText(translate(lang, "orchPanel.badgeTranscriptMissing")).waitFor();
+              expect(await surface.getByText(translate(lang, "orchPanel.badgeResolving")).count(), label).toBe(0);
+            }
+            await page.screenshot({ path: path.join(out, `${label}.png`) });
+            if (state === "missing" && phone) {
+              /* The card keeps the verdict once its sheet is gone. */
+              await surface.locator("[data-mobile2-close]").click();
+              await surface.waitFor({ state: "detached" });
+              await page.locator('[data-testid="mobile-orchestrator-slot"] [data-mobile2-seat-badge="danger"]')
+                .getByText(translate(lang, "orchPanel.badgeTranscriptMissing")).waitFor();
+              await page.screenshot({ path: path.join(out, `${label}-closed.png`) });
+            }
+            expect(boardReads, label).toBeGreaterThan(reads);
+            expect(pageErrors, label).toEqual([]);
+            readings.push({ label, width, height, lang, theme, state, text: frame });
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "rendered.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", boardWindow: BOARD_WINDOW, readings, failures }, null, 2)}\n`);
+    expect(failures).toEqual([]);
+    expect(readings).toHaveLength(48);
+  }, 600_000);
+});
+
 describe("independent creation lock", () => {
   type CreationResult = { id?: string; accepted?: boolean; error?: string; warning?: string };
   type CreationWindow = typeof window & { createAcceptedEvidence(): Promise<CreationResult>; firstResult: CreationResult | null };
@@ -2046,6 +2199,66 @@ describe("board timeline manager view", () => {
     try { await body({ browser, base: served.base, set: next => { current = next; } }); } finally { await browser.close(); if (fd !== null) fs.closeSync(fd); served.stop(); }
   }
   const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+  managerTest("a stopped lane says how long it has stood on its task row, at three widths, in both languages and themes", async () => {
+    const out = path.join(os.tmpdir(), `llv-manager-stopped-${process.pid}`); fs.mkdirSync(out, { recursive: true });
+    const evidence = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "stopped-lane-age", "gantt"); fs.mkdirSync(evidence, { recursive: true });
+    /* Hours since each stopped lane of the table last moved or was paused. A lane that runs or is done carries none. */
+    const stoppedFor = new Map(MANAGER_SPECS.filter(spec => spec.lane === "paused" || spec.lane === "needs_decision")
+      .map(spec => [idOf(spec.n), spec.lastEnd ?? spec.laneAt ?? spec.start]));
+    let current = await managerRecords("en");
+    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(current.payload), "/api/tasks": () => Response.json({ tasks: current.payload.tasks }) });
+    const fd = process.platform === "linux" ? fs.openSync(out, "r") : null;
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], ...(fd === null ? {} : { env: { ...process.env, TMPDIR: `/proc/${process.pid}/fd/${fd}` } }) });
+    const readings: unknown[] = [];
+    const failures: string[] = [];
+    const check = (ok: boolean, detail: string) => { if (!ok) failures.push(detail); };
+    try {
+      for (const lang of ["uk", "en"] as const) {
+        current = await managerRecords(lang);
+        /* Under two days the words count hours; from two days on, whole days. */
+        const stoodWords = (hours: number) => hours >= 48 ? (lang === "uk" ? `стоїть ${Math.floor(hours / 24)} д` : `stopped ${Math.floor(hours / 24)}d`) : (lang === "uk" ? "стоїть " : "stopped ");
+        for (const theme of ["light", "dark"] as const) for (const { width, height } of [{ width: 390, height: 844 }, { width: 1024, height: 768 }, { width: 1440, height: 900 }]) {
+          const tag = `${width}-${lang}-${theme}`;
+          const stored = { view: "timeline", hours: 24, expanded: { ...Object.fromEntries(Array.from({ length: 28 }, (_, index) => [idOf(index + 1), false])), ...GROUP_KEYS } };
+          const { page, context, pageErrors, phone } = await openManager(browser, served.base, { width, height, lang, theme, seat: false, stored });
+          try {
+            if (phone) {
+              const tab = page.locator('[data-phone-kanban-tab="timeline"]'); await tab.waitFor();
+              if (!await page.locator("[data-board-timeline]").count()) await tab.click();
+            }
+            await page.locator("[data-timeline-task]").first().waitFor(); await settleChart(page);
+            const rows = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".bt-task")].map(row => ({ task: row.getAttribute("data-timeline-task")!,
+              stopped: row.querySelector("[data-timeline-stopped]")?.textContent ?? null })));
+            check(rows.length === 28, `${tag}: ${rows.length} task rows, 28 expected`);
+            for (const row of rows) {
+              const hours = stoppedFor.get(row.task);
+              if (hours === undefined) check(row.stopped === null, `${tag}: ${row.task} runs or is done and reads «${row.stopped}»`);
+              else check(row.stopped !== null && row.stopped.startsWith(stoodWords(hours)), `${tag}: ${row.task} stood ${hours} h and reads «${row.stopped}»`);
+            }
+            /* Frames from the top of the list and from the row of the longest stop, each with its text inside the chart. */
+            for (const [state, taskId] of [["top", null], ["longest", idOf(1)], ["short", idOf(22)]] as const) {
+              if (taskId) { await page.locator(`[data-timeline-task="${taskId}"]`).evaluate(row => row.scrollIntoView({ block: "center" })); await settleChart(page).catch(() => undefined); }
+              const geometry = await timelineGeometry(page.locator("[data-board-timeline]"));
+              await page.screenshot({ path: path.join(evidence, `${tag}-${state}.png`) });
+              /* The words of a stopped row stand inside their label, on every width. */
+              const cut = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-timeline-stopped]")].flatMap(node => {
+                const label = node.closest(".bt-label")!.getBoundingClientRect();
+                return [...node.getClientRects()].some(rect => rect.left < label.left - 1 || rect.right > label.right + 1 || rect.top < label.top - 1 || rect.bottom > label.bottom + 1)
+                  ? [node.closest("[data-timeline-task]")!.getAttribute("data-timeline-task")!] : [];
+              }));
+              readings.push({ name: `${tag}-${state}`, width, lang, theme, stopped: rows.filter(row => row.stopped), cutStoppedWords: cut, textCut: geometry.failures });
+              check(cut.length === 0, `${tag}-${state}: stopped words leave their label on ${cut.join(", ")}`);
+              if (taskId === null) check(geometry.failures.length === 0, `${tag}-${state}: text cut by an edge: ${JSON.stringify(geometry.failures.slice(0, 5))}`);
+            }
+            check(pageErrors.length === 0, `${tag}: page errors ${pageErrors.join(" | ")}`);
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); if (fd !== null) fs.closeSync(fd); served.stop(); }
+    fs.writeFileSync(path.join(evidence, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", failures, readings }, null, 2) + "\n");
+    expect(failures).toEqual([]);
+  }, 600_000);
 
   managerTest("wheel over the chart with the seat panel open: the page first, down only, then the list; up never moves the page", async () => {
     const evidence = path.join(evidenceDirectory(), "scroll"); fs.mkdirSync(evidence, { recursive: true });
@@ -6509,6 +6722,7 @@ describe("linked boards M1 settings", () => {
           return route.fulfill({ json: { codes: [{ id: "ABCDEF", expiresAt: Date.now() + 600_000, wrongAttempts: 0, used: false, burned: false }] } });
         });
         await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+        await page.locator('details[data-linked-code="accept"] > summary').click();
         await page.getByRole("button", { name: "Allow a connection" }).click();
         const code = page.locator('[data-pair-code]');
         await code.waitFor();
@@ -6559,6 +6773,7 @@ describe("linked boards M1 settings", () => {
         await page.locator('[data-linked-settings] input[type="checkbox"]').waitFor();
         expect(await page.getByRole("button", { name: "Revoke" }).count()).toBe(0);
         expect(await page.locator(`[data-shared-project="${key}"]`).count()).toBe(0);
+        await page.locator('details[data-linked-code="accept"] > summary').click();
         await page.getByRole("button", { name: "Allow a connection" }).click();
         await page.locator('[data-code-state="open"]').waitFor();
         paired = true;
@@ -6608,6 +6823,7 @@ describe("linked boards M1 settings", () => {
         await page.locator('[data-linked-peer="active"] button').first().click();
         await page.locator('[data-linked-peer="revoked"]').waitFor();
         expect(await page.locator('[data-linked-peer="revoked"] button').first().isDisabled()).toBe(false);
+        await page.locator('details[data-linked-code="accept"] > summary').click();
         await page.getByRole("button", { name: "Allow a connection" }).click();
         await page.locator('[data-pair-code]').waitFor();
         /* The new code answers with no attempts; the attempts arrive with the
@@ -6664,6 +6880,127 @@ describe("linked boards M1 settings", () => {
       fs.writeFileSync(evidence, JSON.stringify(readings, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   });
+});
+
+describe("one-click linking", () => {
+  const key = `repo-${"a".repeat(32)}`;
+  const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "linked-handoff");
+  const request = "0123456789abcdef0123456789abcdef";
+  const blocked = { code: "host-rewritten", at: "2026-11-30T09:00:00.000Z", expected: "work.example.test",
+    seen: { host: "127.0.0.1:8898", forwardedHost: "work.example.test", forwardedProto: "https", forwarded: null, unknown: [] } };
+  const settings = (publicUrl: string | null, check: object | null, state: string) => ({ self: { label: "work", publicUrl, check }, state, entry: { port: 8897, publishable: true, localVouches: false }, keyOn: true });
+  const waiting = { id: "proposal-1", url: "https://work.example.test", host: "work.example.test", match: "7KQ4-M2XD", status: "waiting", expiresAt: Date.parse("2026-11-30T09:10:00.000Z"), projects: ["widget"], source: "operator",
+    confirmUrl: `https://work.example.test/links/authorize?request=${request}` };
+  const quiet = { "/api/links/shared": { shared: { v: 1, all: false, projects: [key] }, known: [{ key, name: "widget" }], states: [] }, "/api/links/grants": { grants: [] } };
+  const surfaces: { name: string; query: string; responses: Record<string, unknown>; dialog: boolean; defining: string[]; reveal?: string }[] = [
+    { name: "blocked-proxy", query: "", dialog: true, defining: ['[data-linked-state="host-rewritten"]'], reveal: "[data-linked-proxy-snippet]",
+      responses: { ...quiet, "/api/links": settings("https://work.example.test", blocked, "host-rewritten"), "/api/links/peers": { peers: [] }, "/api/links/connect": { proposals: [] } } },
+    { name: "waiting", query: "", dialog: true, defining: ["[data-linked-match]", "a[data-linked-confirm]"],
+      responses: { ...quiet, "/api/links": settings(null, null, "ok"), "/api/links/peers": { peers: [] }, "/api/links/connect": { proposals: [waiting] } } },
+    { name: "failed-check", query: "", dialog: true, defining: ["[data-linked-peer-error]"],
+      responses: { ...quiet, "/api/links": settings(null, null, "ok"), "/api/links/connect": { proposals: [] },
+        "/api/links/peers": { peers: [{ id: "peer", label: "work", url: "https://work.example.test", state: "failing", error: "malformed", detail: "task-row.details", lastCall: null }] } } },
+    { name: "confirm", query: `?scenario=link-authorize&request=${request}`, dialog: false, defining: ["[data-link-authorize-heading]", "[data-link-authorize-match]", "[data-link-authorize-link]"],
+      responses: { "/api/links/authorize": { id: request, state: "pending", peer: "home-pc", peerId: "5f0c2a91", match: "7KQ4-M2XD", expiresAt: Date.parse("2026-11-30T09:10:00.000Z"), here: { label: "work", url: "https://work.example.test" },
+        projects: [{ key, name: "widget", here: true, shared: false }, { key: `repo-${"b".repeat(32)}`, name: "notes", here: false, shared: false }], refusal: null } } },
+    { name: "confirm-blocked", query: `?scenario=link-authorize&request=${request}`, dialog: false, defining: ["[data-link-authorize-heading]", '[data-link-authorize-blocked="open-to-internet"]'],
+      responses: { "/api/links/authorize": { id: request, state: "pending", peer: "home-pc", peerId: "5f0c2a91", match: "7KQ4-M2XD", expiresAt: Date.parse("2026-11-30T09:10:00.000Z"), here: { label: "work", url: "https://work.example.test" }, projects: [], refusal: "open-to-internet" } } },
+  ];
+  /* Every line of text under `selector` stands whole inside the window and its own scroller. */
+  const cut = (page: Page, selector: string) => page.evaluate((selector) => {
+    const element = document.querySelector<HTMLElement>(selector);
+    if (!element) return ["missing"];
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const bounds = element.closest<HTMLElement>("[data-linked-settings] .overflow-y-auto, [data-link-authorize]")?.getBoundingClientRect() ?? new DOMRect(0, 0, innerWidth, innerHeight);
+    return [...range.getClientRects()].filter((box) => box.width > 0 && (box.left < -0.5 || box.right > innerWidth + 0.5 || box.top < bounds.top - 0.5 || box.bottom > Math.min(bounds.bottom, innerHeight) + 0.5))
+      .map((box) => `${Math.round(box.left)},${Math.round(box.top)},${Math.round(box.right)},${Math.round(box.bottom)}`);
+  }, selector);
+
+  browserTest("the dialog, its proxy fix, the wait and the confirmation read whole at three widths in both languages and themes", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const readings: Record<string, unknown> = {};
+    for (const surface of surfaces) {
+      const server = await serveEvidenceFixture(out, undefined, surface.responses);
+      const browser = await chromium.launch(LAUNCH);
+      try {
+        for (const width of [1440, 768, 390]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}${surface.query}`, { width, height: 844 }, theme, lang, "reduce", width === 390);
+          const name = `${surface.name}-${width}-${theme}-${lang}`;
+          try {
+            if (surface.dialog) {
+              await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-linked-settings")));
+              await page.locator("[data-linked-settings]").waitFor();
+            }
+            for (const selector of surface.defining) await page.locator(selector).waitFor();
+            const first = Object.fromEntries(await Promise.all(surface.defining.map(async (selector) => [selector, await cut(page, selector)] as const)));
+            await page.screenshot({ path: path.join(out, `${name}.png`) });
+            if (surface.reveal) {
+              await page.locator(surface.reveal).scrollIntoViewIfNeeded();
+              await page.screenshot({ path: path.join(out, `${name}-snippet.png`) });
+            }
+            const overflow = await page.evaluate(() => {
+              const root = document.querySelector<HTMLElement>("[data-linked-settings]") ?? document.querySelector<HTMLElement>("[data-link-authorize]")!;
+              return { page: document.documentElement.scrollWidth > innerWidth, surface: [root, ...root.querySelectorAll<HTMLElement>(".overflow-y-auto")].some((node) => node.scrollWidth > node.clientWidth + 1) };
+            });
+            const small = width === 390 ? await page.evaluate((scope) => [...document.querySelectorAll<HTMLElement>(`${scope} button, ${scope} a[href], ${scope} summary`)]
+              .filter((node) => node.offsetParent !== null).map((node) => ({ text: node.textContent?.trim().slice(0, 40), height: Math.round(node.getBoundingClientRect().height) })).filter((node) => node.height < 44),
+              surface.dialog ? "[data-linked-settings]" : "[data-link-authorize]") : [];
+            readings[name] = { cut: first, overflow, small };
+            expect([name, first]).toEqual([name, Object.fromEntries(surface.defining.map((selector) => [selector, []]))]);
+            expect([name, overflow]).toEqual([name, { page: false, surface: false }]);
+            expect([name, small]).toEqual([name, []]);
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      } finally { await browser.close(); server.stop(); }
+    }
+    const evidence = path.resolve("evidence/linked-handoff/rendered.json");
+    fs.mkdirSync(path.dirname(evidence), { recursive: true });
+    fs.writeFileSync(evidence, JSON.stringify({ command: "LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<chromium> bun test src/components/kanban/kanbanBoard.browser.test.tsx -t 'one-click linking' (isolated roots, gate-slot.sh)", readings }, null, 2) + "\n");
+  }, 240_000);
+
+  browserTest("the rail's project menu carries both entries, whole beside the rail", async () => {
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out, undefined, quiet);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const width of [1440, 1024]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 844 }, theme, lang, "reduce");
+        const name = `rail-menu-${width}-${theme}-${lang}`;
+        try {
+          const row = page.locator('[data-rail-row="atlas"]');
+          await row.hover();
+          await page.locator('[data-rail-row-menu="atlas"]').click();
+          await page.locator('[data-row-menu-item="share"][aria-checked]').waitFor();
+          await page.locator(`[data-row-menu-item="share"] [data-row-menu-why]`, { hasText: translate(lang, "links.shareOff") }).or(page.locator(`[data-row-menu-item="share"] [data-row-menu-why]`, { hasText: translate(lang, "links.cannotShare") })).or(page.locator(`[data-row-menu-item="share"] [data-row-menu-why]`, { hasText: translate(lang, "links.shareOn") })).waitFor();
+          expect(await page.locator('[data-row-menu-item="links"]').textContent()).toContain(translate(lang, "links.title"));
+          expect([name, await cut(page, "[data-row-menu]")]).toEqual([name, []]);
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+      // The phone's project row menu is a sheet: a long press on the row opens it.
+      for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, server.base, { width: 390, height: 844 }, theme, lang, "reduce", true);
+        const name = `rail-menu-390-${theme}-${lang}`;
+        try {
+          await page.locator('[data-mobile2-open="projects"]').click();
+          await page.locator('[data-mobile2-longpress="atlas"]').dispatchEvent("contextmenu");
+          const links = page.locator('[data-row-menu-item="links"]');
+          await links.waitFor();
+          await links.scrollIntoViewIfNeeded();
+          for (const id of ["share", "links"]) {
+            const row = `[data-row-menu-item="${id}"]`;
+            expect([name, id, await cut(page, row)]).toEqual([name, id, []]);
+            expect((await page.locator(row).boundingBox())!.height).toBeGreaterThanOrEqual(44);
+          }
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 150_000);
 });
 
 describe("#1695 K1+K2 kanban board", () => {
@@ -11669,7 +12006,7 @@ describe("#1796 per-model limits", () => {
         try {
           let selector: string;
           if (name === "desktop") {
-            /* The sidebar shows one line per account; every tier's window is behind "All windows". */
+            /* The sidebar shows one line per account; every tier's window is behind "Windows + priority". */
             await page.click("[data-rail-footer-detail]");
             await page.waitForFunction(() => document.querySelector("[data-rail-footer]")?.textContent?.includes("Fable · Week"));
             const footerText = await page.locator("[data-rail-footer]").innerText();
@@ -11728,7 +12065,7 @@ describe("#1839 a tier the provider files under a codename", () => {
         try {
           let selector: string;
           if (name === "desktop") {
-            /* The sidebar shows one line per account; every tier's window is behind "All windows". */
+            /* The sidebar shows one line per account; every tier's window is behind "Windows + priority". */
             await page.click("[data-rail-footer-detail]");
             await page.waitForFunction(() => document.querySelector("[data-rail-footer]")?.textContent?.includes("Fable · Week"));
             const footerText = await page.locator("[data-rail-footer]").innerText();
@@ -21480,6 +21817,180 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
       await browser.close();
       server.stop();
       fs.writeFileSync(path.join(out, "bottom-edge-readings.json"), `${JSON.stringify({ capturedAt: new Date().toISOString(), readings, failures }, null, 2)}\n`);
+    }
+    expect(failures).toEqual([]);
+  }, 900_000);
+
+  /* The marks hung the tab (2026-11-30): on a board of a hundred cards one hover read every card's text, laying out
+     what `content-visibility: auto` had skipped, a few hundred milliseconds per opening, and the scroller search read it
+     again at each of its steps: ten seconds in one task, the popover never drawn and Chrome offering to close the page.
+     This case hovers the marks of each card with spend on that board, mid-column, under its column's header and at the
+     window's bottom edge, at 1440 and 915, and reads what the opening cost: the placement's own time under its User
+     Timing label (50 ms diagnostic target), every long task while the pointer rests there (none past 250 ms whatever its cause,
+     which the base failed by seconds), the bubble attached once and never detached under a resting pointer, and the
+     bubble whole inside the window. Then the right-edge card (the operator's shape) in en and uk, light and dark: the
+     hover, a click that keeps it open and a second that closes it, keyboard focus and Escape, and the cursor once the
+     pointer has left. Frames and readings go to TASK_SPEND_PNG_DIR (default `.artifacts/task-spend-hover`). */
+  browserTest("a hover over the marks on a board of a hundred cards opens the popover at once, once, and inside the window, at 1440 and 915", async () => {
+    const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend-hover");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"], env: { ...process.env, TMPDIR: "/dev/shm" } });
+    const failures: string[] = [];
+    const readings: unknown[] = [];
+    /* The label TaskSpend measures each placement under (SPEND_PLACEMENT_MEASURE), written out so the case reads the same on a revision without it. */
+    const PLACEMENT = "delegatus:spend-popover-placement";
+    let slowestPlacementMs = 0;
+    const IDS = ["t-search", "t-export", "t-upload", "t-disk", "t-interrupt", "t-links"] as const;
+    type Watch = { long: { start: number; duration: number }[]; placements: number[]; scrolls: number; attached: number; detached: number };
+    /* What the page records from here on: long tasks, each placement's duration, the scrollers' writes and the bubble's comings and goings. */
+    const watch = (page: Page) => page.evaluate((placement) => {
+      const w = window as unknown as { __spendWatch: Watch };
+      w.__spendWatch = { long: [], placements: [], scrolls: 0, attached: 0, detached: 0 };
+      new PerformanceObserver((list) => { for (const e of list.getEntries()) w.__spendWatch.long.push({ start: e.startTime, duration: e.duration }); }).observe({ type: "longtask" });
+      new PerformanceObserver((list) => { for (const e of list.getEntries()) if (e.name === placement) w.__spendWatch.placements.push(e.duration); }).observe({ type: "measure" });
+      const scrollTop = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+      Object.defineProperty(Element.prototype, "scrollTop", { configurable: true, get() { return scrollTop.get!.call(this); }, set(value: number) { w.__spendWatch.scrolls += 1; scrollTop.set!.call(this, value); } });
+      const isBubble = (node: Node) => node instanceof HTMLElement && !!node.querySelector("[data-spend-pop]");
+      new MutationObserver((records) => {
+        for (const record of records) {
+          for (const node of record.addedNodes) if (isBubble(node)) w.__spendWatch.attached += 1;
+          for (const node of record.removedNodes) if (isBubble(node)) w.__spendWatch.detached += 1;
+        }
+      }).observe(document.body, { childList: true });
+    }, PLACEMENT);
+    const reset = (page: Page) => page.evaluate(() => { const w = (window as unknown as { __spendWatch: Watch }).__spendWatch; w.long = []; w.placements = []; w.scrolls = 0; w.attached = 0; w.detached = 0; });
+    const read = (page: Page) => page.evaluate(() => (window as unknown as { __spendWatch: Watch }).__spendWatch);
+    /* The bubble's box against the window, and whether it hangs from the document (portalled) rather than from a clipping container. */
+    const bubble = (page: Page, id: string) => page.evaluate((id) => {
+      const pop = document.querySelector<HTMLElement>(`[data-spend-pop="${id}"]`)?.closest<HTMLElement>("[role=tooltip]");
+      if (!pop) return null;
+      const r = pop.getBoundingClientRect();
+      const marks = document.querySelector<HTMLElement>(`[data-spend="${id}"]`)!.getBoundingClientRect();
+      return {
+        box: { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom) },
+        inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && r.width > 0 && r.height > 0,
+        portalled: pop.parentElement === document.body, visible: getComputedStyle(pop).visibility !== "hidden",
+        marksRight: Math.round(marks.right), viewport: { width: innerWidth, height: innerHeight },
+      };
+    }, id);
+    const reveal = async (page: Page, id: string) => {
+      const host = page.locator(card(id));
+      if (await host.isVisible()) return;
+      const status = await host.evaluate((element) => element.closest<HTMLElement>(".column")?.dataset.status ?? "");
+      await page.locator(`.tabs-nav [data-tab="${status}"]`).first().click();
+    };
+    const centre = async (page: Page, id: string) => { const box = (await page.locator(`[data-spend="${id}"]`).boundingBox())!; return { x: box.x + box.width / 2, y: box.y + box.height / 2 }; };
+    /* The column settles after a scroll: cards the browser skipped (`content-visibility: auto`) take their real height
+       over the next frames, and a pointer placed before that rests on whatever moves under it. Wait until the marks and
+       their card have held still for 600 ms. */
+    const settle = (page: Page, id: string) => page.evaluate((id) => new Promise<void>((resolve) => {
+      const marks = document.querySelector<HTMLElement>(`[data-spend="${id}"]`)!;
+      const host = marks.closest<HTMLElement>("[data-kanban-card]")!;
+      let last = "";
+      let since = performance.now();
+      const until = performance.now() + 8_000;
+      const frame = () => {
+        const m = marks.getBoundingClientRect();
+        const c = host.getBoundingClientRect();
+        const now = `${m.left},${m.top},${c.top},${c.height}`;
+        if (now !== last) { last = now; since = performance.now(); }
+        if (performance.now() - since >= 600 || performance.now() > until) resolve(); else requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    }), id);
+    /* One hover with the pointer left resting on the marks: what it cost and how the bubble behaved. */
+    const hover = async (page: Page, id: string, label: string) => {
+      await page.mouse.move(1, 1);
+      await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 15_000 });
+      await settle(page, id);
+      await reset(page);
+      const at = await centre(page, id);
+      const started = Date.now();
+      await page.mouse.move(at.x, at.y);
+      const openedMs = await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 15_000 }).then(() => Date.now() - started, () => null);
+      await page.waitForTimeout(1_500);
+      const seen = await read(page);
+      const placed = await bubble(page, id);
+      const longest = Math.max(0, ...seen.long.map((task) => task.duration));
+      slowestPlacementMs = Math.max(slowestPlacementMs, ...seen.placements);
+      const reading = { label, id, openedMs, longest: Math.round(longest), longTasks: seen.long.map((task) => Math.round(task.duration)), placements: seen.placements.map((ms) => Math.round(ms * 10) / 10), scrolls: seen.scrolls, attached: seen.attached, detached: seen.detached, bubble: placed };
+      readings.push(reading);
+      if (openedMs === null || openedMs > 1_000) failures.push(`${label} ${id}: the popover took ${openedMs ?? "over 15000"} ms to open`);
+      if (!seen.placements.length) failures.push(`${label} ${id}: no placement was measured under ${PLACEMENT}`);
+      if (longest > 250) failures.push(`${label} ${id}: a ${Math.round(longest)} ms task while the pointer rested on the marks`);
+      if (seen.attached !== 1 || seen.detached !== 0) failures.push(`${label} ${id}: under a resting pointer the bubble attached ${seen.attached} and detached ${seen.detached} times`);
+      if (!placed?.inside || !placed.portalled || !placed.visible) failures.push(`${label} ${id}: the bubble is not whole in the window ${JSON.stringify(placed)}`);
+      return reading;
+    };
+    try {
+      for (const width of [1440, 915] as const) for (const [lang, theme] of [["uk", "dark"], ["en", "dark"], ["en", "light"], ["uk", "light"]] as const) {
+        const label = `${lang}-${theme}-${width}`;
+        const height = 900;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=orchestrator-arrows&many=1&spend=1`, { width, height }, theme, lang, "reduce");
+        try {
+          await page.locator('[data-spend="t-search"]').waitFor({ state: "attached", timeout: 30_000 });
+          await watch(page);
+          /* The sweep: every card with spend, at three places in its column, in one language and theme per width. */
+          if (lang === "uk" && theme === "dark") {
+            for (const id of IDS) {
+              await reveal(page, id);
+              for (const block of ["center", "start", "end"] as const) {
+                await page.mouse.move(1, 1);
+                await page.locator(card(id)).evaluate((element, block) => element.scrollIntoView({ block, inline: "nearest" }), block);
+                await hover(page, id, `${label}-${block}`);
+              }
+            }
+          }
+          /* The operator's shape: the card whose marks stand nearest the window's right edge, right under its column's header. */
+          let edge: string = IDS[0];
+          let edgeRight = -1;
+          for (const id of IDS) {
+            await reveal(page, id);
+            const right = await page.locator(`[data-spend="${id}"]`).evaluate((el) => el.getBoundingClientRect().right);
+            if (right > edgeRight && right <= width) { edge = id; edgeRight = right; }
+          }
+          await reveal(page, edge);
+          await page.mouse.move(1, 1);
+          await page.locator(card(edge)).evaluate((element) => element.scrollIntoView({ block: "start", inline: "nearest" }));
+          const shown = await hover(page, edge, `${label}-right-edge`);
+          await page.screenshot({ path: path.join(out, `${label}-right-edge-hover.png`) });
+          const marks = page.locator(`[data-spend="${edge}"]`);
+          if (await marks.evaluate((el) => getComputedStyle(el).cursor) !== "help") failures.push(`${label} ${edge}: the marks do not show the help cursor while hovered`);
+          /* A click on the marks a hover opened keeps the bubble; a second click closes it. */
+          await page.mouse.down(); await page.mouse.up();
+          await page.waitForTimeout(200);
+          if (!(await bubble(page, edge))?.inside) failures.push(`${label} ${edge}: a click on the open marks closed the popover`);
+          await page.screenshot({ path: path.join(out, `${label}-right-edge-click.png`) });
+          await page.mouse.down(); await page.mouse.up();
+          if (!await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ state: "detached", timeout: 2_000 }).then(() => true, () => false)) failures.push(`${label} ${edge}: a second click leaves the popover open`);
+          /* The pointer leaves: the bubble goes and what is under the pointer now sets the cursor. */
+          await page.mouse.move(Math.max(1, shown.bubble ? shown.bubble.box.left - 40 : 1), 4);
+          if (!await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ state: "detached", timeout: 2_000 }).then(() => true, () => false)) failures.push(`${label} ${edge}: the popover stays after the pointer left`);
+          const cursorAfter = await page.evaluate((x) => { const el = document.elementFromPoint(x, 4); return el ? getComputedStyle(el).cursor : null; }, Math.max(1, shown.bubble ? shown.bubble.box.left - 40 : 1));
+          if (cursorAfter === "help") failures.push(`${label} ${edge}: the help cursor stays after the pointer left`);
+          /* The keyboard: focus opens it inside the window, Escape closes it. The clicks left the marks focused, so focus starts elsewhere. */
+          await page.mouse.move(1, 1);
+          await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+          await reset(page);
+          await marks.focus();
+          await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ timeout: 5_000 }).catch(() => failures.push(`${label} ${edge}: keyboard focus opens nothing`));
+          const focused = await bubble(page, edge);
+          const afterFocus = await read(page);
+          readings.push({ label: `${label}-focus`, id: edge, bubble: focused, placements: afterFocus.placements.map((ms) => Math.round(ms * 10) / 10), longTasks: afterFocus.long.map((task) => Math.round(task.duration)) });
+          if (!focused?.inside) failures.push(`${label} ${edge}: the focused popover is not whole in the window ${JSON.stringify(focused)}`);
+          await page.screenshot({ path: path.join(out, `${label}-right-edge-focus.png`) });
+          await page.keyboard.press("Escape");
+          if (!await page.locator(`[data-spend-pop="${edge}"]`).waitFor({ state: "detached", timeout: 2_000 }).then(() => true, () => false)) failures.push(`${label} ${edge}: Escape leaves the popover open`);
+          readings.push({ label, edge, cursorAfter });
+        } finally { if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`); await context.close(); }
+      }
+    } finally {
+      await browser.close();
+      server.stop();
+      const placementTiming = { slowestMs: Math.round(slowestPlacementMs * 10) / 10, targetMs: 50 };
+      console.info(`Spend popover placement peaked at ${placementTiming.slowestMs} ms (diagnostic target ${placementTiming.targetMs} ms)`);
+      fs.writeFileSync(path.join(out, "hover-readings.json"), `${JSON.stringify({ capturedAt: new Date().toISOString(), placementTiming, readings, failures }, null, 2)}\n`);
     }
     expect(failures).toEqual([]);
   }, 900_000);
@@ -35420,7 +35931,7 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
     clipped: string[];
     /** A failed read's reason on an engine line: cut there by design, so the tooltip has to carry all of it. */
     reasons: { text: string; cut: boolean; inTooltip: boolean }[];
-    /** The small lines behind "All windows": the plan, the resets, the age of the memory reading, a failed read's reason. */
+    /** The small lines behind "Windows + priority": the plan, the resets, the age of the memory reading, a failed read's reason. */
     notes: string[];
     /** The account named on each engine line, and whether the line cuts it. */
     accounts: { name: string; cut: boolean }[];
@@ -35672,7 +36183,7 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
           /* Nothing outside the sidebar moves: it keeps its width, and the board keeps the width it had beside the replaced one. */
           if (reading.rail.width !== RAIL_WIDTH) fail(`the sidebar is ${reading.rail.width} px wide`);
           if (reading.today && !state.bare && reading.main.width !== reading.today.mainWidth) fail(`the board is ${reading.main.width} px wide, ${reading.today.mainWidth} px beside the replaced sidebar`);
-          /* One left edge: names, labels and every line of the system block, the windows and resets behind "All windows" included. */
+          /* One left edge: names, labels and every line of the system block, the windows and resets behind "Windows + priority" included. */
           for (const [what, values] of Object.entries(reading.edges)) if (values.length > 1) fail(`${what} starts at ${values.join(", ")} px`);
           for (const what of ["text", "system"] as const) if (reading.edges[what].length === 1 && reading.edges[what][0] !== EDGE) fail(`${what} starts at ${reading.edges[what][0]} px`);
           /* Every section says how many rows it holds: "Pinned" as "Projects" does, and the archive. */
@@ -35684,7 +36195,7 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
           if (reading.clipped.length) fail(`cut: ${reading.clipped.join(" | ")}`);
           if (reading.rail.clippedNames) fail(`${reading.rail.clippedNames} project name(s) cut`);
           for (const reason of reading.reasons) if (reason.cut && !reason.inTooltip) fail(`the reason "${reason.text}" is cut and its tooltip does not complete it`);
-          /* Behind "All windows" the same reason is on the screen whole. */
+          /* Behind "Windows + priority" the same reason is on the screen whole. */
           if (state.detail && reading.reasons.some((reason) => reason.cut) && !reading.notes.some((note) => reading.reasons.some((reason) => note === reason.text))) fail("a failed read's reason is cut and no line under its account says it whole");
           /* A bar draws the share the reading beside it names. */
           for (const meter of reading.meters) {
@@ -35713,7 +36224,7 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
           if (reading.today && !state.folded && reading.rail.listHeight <= reading.today.listHeight) fail(`the list is ${reading.rail.listHeight} px, ${reading.today.listHeight} px in the replaced sidebar`);
           if (reading.today && reading.rail.rowsInView < reading.today.rowsInView) fail(`${reading.rail.rowsInView} rows in view, ${reading.today.rowsInView} in the replaced sidebar`);
           if (state.accounts) {
-            /* One line per account of each engine, Claude first, the active account marked once per engine; "All windows" keeps one account per engine. */
+            /* One line per account of each engine, Claude first, the active account marked once per engine; "Windows + priority" keeps one account per engine. */
             const expected = state.detail ? 1 : state.accounts;
             for (const engine of ["claude", "codex"]) {
               const lines = reading.lines.filter((line) => line.engine === engine);
@@ -35769,7 +36280,7 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
         if (reading.disk.length !== 1 || reading.disk[0]!.level !== disk.level) fail(`the block draws ${JSON.stringify(reading.disk)} for one ${disk.level} volume`);
         if (!beside) fail(`no frame of "${disk.beside}" to stand beside`);
         else if (disk.beside === "detail") {
-          if (reading.rail.footerHeight >= reading.rail.listHeight) fail(`behind "All windows" the footer is ${reading.rail.footerHeight} px over a list of ${reading.rail.listHeight} px`);
+          if (reading.rail.footerHeight >= reading.rail.listHeight) fail(`behind "Windows + priority" the footer is ${reading.rail.footerHeight} px over a list of ${reading.rail.listHeight} px`);
         } else if (reading.rail.footerHeight - beside.rail.footerHeight > DISK_ADDS) fail(`the warning adds ${reading.rail.footerHeight - beside.rail.footerHeight} px to a footer of ${beside.rail.footerHeight} px`);
         if (disk.beside === "many" && reading.rail.rowsInView < DISK_ROWS) fail(`${reading.rail.rowsInView} of ${reading.rail.rows} rows in view beside the warning`);
         const other = readings.find((entry) => entry.frame === reading.frame.replace(`disk-${disk.level}`, `disk-${disk.level === "critical" ? "warning" : "critical"}`));
@@ -35924,7 +36435,7 @@ describe("disk warning destinations", () => {
                 await page.waitForSelector("[data-disk-pressure]");
                 const notice = page.locator("[data-disk-pressure]");
                 const text = await notice.innerText();
-                /* The phone's block prints the sentence. The sidebar's line is short and its tooltip carries the sentence; behind "All windows" the volume's tooltip does. */
+                /* The phone's block prints the sentence. The sidebar's line is short and its tooltip carries the sentence; behind "Windows + priority" the volume's tooltip does. */
                 const waiting = translate(lang, "resources.diskWaiting");
                 if (density === "full") expect(text.includes(waiting)).toBe(role !== "temp");
                 else {
@@ -35948,6 +36459,66 @@ describe("disk warning destinations", () => {
       fs.mkdirSync(path.dirname(record), { recursive: true });
       fs.writeFileSync(record, JSON.stringify(readings, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
+  }, 180_000);
+});
+
+describe("service priority on the System panel", () => {
+  browserTest("both weights and the warning fit in English and Ukrainian", async () => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "service-priority-"));
+    const server = await serveEvidenceFixture(scratch);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const out = process.env.LLV_EVIDENCE_DIR && path.join(process.env.LLV_EVIDENCE_DIR, "service-priority");
+    if (out) fs.mkdirSync(out, { recursive: true });
+    try {
+      for (const [density, width] of [["line", 900], ["line", 1280], ["detail", 1280], ["full", 320], ["full", 390]] as const)
+        for (const lang of ["en", "uk"] as const)
+          for (const scheme of ["light", "dark"] as const)
+            for (const warning of [false, true]) {
+              const mode = warning ? "warning" : "ready";
+              const { context, page, pageErrors } = await openFixture(browser,
+                `${server.base}?disk-density=${density}&service-priority=${mode}`,
+                { width, height: 700 }, scheme, lang, "reduce", density === "full");
+              try {
+                const weights = page.locator("[data-service-priority]");
+                await weights.waitFor();
+                const values = await weights.innerText();
+                for (const [name, cpu, io] of [
+                  ["Viewer", 1000, warning ? translate(lang, "resources.priorityMissing") : 1000],
+                  ["Agents", warning ? 100 : 20, warning ? translate(lang, "resources.priorityMissing") : 20],
+                ] as const) {
+                  const label = translate(lang, name === "Viewer" ? "resources.priorityViewer" : "resources.priorityAgents");
+                  expect(values).toContain(`${label} · ${translate(lang, "resources.priorityWeights", { cpu, io })}`);
+                }
+                expect(await weights.getByRole("status").count()).toBe(warning ? 1 : 0);
+                const cut = await weights.evaluate(element => {
+                  const clipped: string[] = [];
+                  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+                  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                    const range = document.createRange();
+                    range.selectNodeContents(node);
+                    for (const rect of range.getClientRects()) {
+                      if (rect.left < 0 || rect.right > innerWidth || rect.top < 0 || rect.bottom > innerHeight) clipped.push(node.textContent ?? "");
+                      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+                        if (!/(auto|scroll|hidden|clip)/.test(getComputedStyle(parent).overflow)) continue;
+                        const box = parent.getBoundingClientRect();
+                        if (rect.left < box.left - 1 || rect.right > box.right + 1 || rect.top < box.top - 1 || rect.bottom > box.bottom + 1) clipped.push(node.textContent ?? "");
+                      }
+                    }
+                  }
+                  return clipped;
+                });
+                expect(cut).toEqual([]);
+                expect(pageErrors).toEqual([]);
+                if (out) await weights.screenshot({ path: path.join(out, `${density}-${width}-${mode}-${lang}-${scheme}.png`) });
+              } finally { await context.close(); }
+            }
+    } finally {
+      await browser.close();
+      server.stop();
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
   }, 180_000);
 });
 
@@ -38126,6 +38697,55 @@ describe("idle seat interval eligibility", () => {
 });
 
 
+describe("stopped lanes show their age in «Needs you»", () => {
+  browserTest("the desktop panel and the phone sheet say how long each parked lane has stood, in both languages and themes", async () => {
+    const out = path.join(os.tmpdir(), `llv-stopped-needs-you-${process.pid}`); fs.mkdirSync(out, { recursive: true });
+    const evidence = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "stopped-lane-age", "needs-you"); fs.mkdirSync(evidence, { recursive: true });
+    const server = await serveEvidenceFixture(out, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: unknown[] = [];
+    const failures: string[] = [];
+    const check = (ok: boolean, detail: string) => { if (!ok) failures.push(detail); };
+    try {
+      for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const width of [390, 1024, 1440]) {
+        const phone = width === 390;
+        const tag = `${width}-${lang}-${theme}`;
+        /* The two parked lanes stand in two projects: the phone reads the overview's sheet, the desktop opens each folded group. */
+        const url = `${server.base}?lang=${lang}&stopped=long${phone ? "&overview=1" : "&open=1"}`;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        try {
+          await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+          if (phone) { await page.locator('[data-mobile2-open="attention"]').first().click(); await page.locator('[data-mobile2-sheet="attention"]').waitFor(); }
+          const rowAges = page.locator('[data-needs-you-kind="pipeline"] [data-attention-age]');
+          const laneAges = phone ? page.locator('[data-mobile2-sheet="attention"] [data-attention-age]') : rowAges;
+          await laneAges.first().waitFor();
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          while (await toast.count()) await toast.first().click();
+          const folded = page.locator("[data-needs-you-section][data-folded] [data-needs-you-fold]");
+          while (await folded.count()) await folded.first().click();
+          await page.waitForTimeout(250);
+          const ages = await laneAges.evaluateAll(nodes => nodes.map(node => {
+            const box = node.getBoundingClientRect();
+            const clipped = node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).display !== "inline";
+            return { words: node.textContent ?? "", left: box.left, right: box.right, clipped };
+          }));
+          /* The fixture's oldest lane has stood 22 days; another three days. */
+          const expected = lang === "uk" ? ["стоїть 22 д", "стоїть 3 д"] : ["stopped 22d", "stopped 3d"];
+          for (const words of expected) check(ages.some(age => age.words.includes(words)), `${tag}: no lane row reads «${words}»: ${ages.map(age => age.words).join(" | ")}`);
+          for (const age of ages) check(!age.clipped && age.left >= -1 && age.right <= width + 1, `${tag}: «${age.words}» is cut (${Math.round(age.left)}–${Math.round(age.right)} of ${width})`);
+          await page.screenshot({ path: path.join(evidence, `${tag}.png`) });
+          const oldest = laneAges.filter({ hasText: expected[0]! }).first();
+          if (await oldest.count()) { await oldest.evaluate(node => node.scrollIntoView({ block: "center" })); await page.waitForTimeout(150); await page.screenshot({ path: path.join(evidence, `${tag}-oldest.png`) }); }
+          check(pageErrors.length === 0, `${tag}: page errors ${pageErrors.join(" | ")}`);
+          readings.push({ name: tag, width, lang, theme, ages });
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(evidence, "readings.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", failures, readings }, null, 2) + "\n");
+    expect(failures).toEqual([]);
+  }, 300_000);
+});
+
 describe("operator-selected needs-you rules", () => {
   browserTest("completed reports and reversible prototype hiding at 1440 and 390", async () => {
     const out = path.resolve(".artifacts/needs-you-rules");
@@ -40249,7 +40869,7 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
    * read 36 in the sidebar. Over the board fixture with `&accountpicker=1&sidebarweekly=1`: Claude «Main» 77 % week
    * and 36 % 5h, «Work» a week only (41 %), «Night» a 5-hour window only (70 %); Codex 78 % and 23 %, weekly only.
    * The desktop sidebar footer at 1440 and 1000, dark and light, one line per account (each names the week), then
-   * «All windows»; the phone's accounts screen at 390, where the phone keeps its account lines. en and uk.
+   * «Windows + priority»; the phone's accounts screen at 390, where the phone keeps its account lines. en and uk.
    *
    *   CHROME_BIN=<chrome> LLV_KANBAN_BROWSER_TEST=1 SIDEBAR_WEEKLY_OUT=<dir> \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "weekly limit left, Claude as Codex"
@@ -40268,7 +40888,7 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
         const tr = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, key, params);
         const left = (percent: number) => `${tr("limits.weekValue")} ${percent}%`;
 
-        /* The desktop sidebar at 1440 and 1000, dark and light: one line per account, then every window behind «All windows». */
+        /* The desktop sidebar at 1440 and 1000, dark and light: one line per account, then every window behind «Windows + priority». */
         for (const [width, scheme] of [[1440, "dark"], [1440, "light"], [1000, "dark"], [1000, "light"]] as const) {
           const name = `sidebar-${width}-${scheme}-${lang}`;
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?accountpicker=1&sidebarweekly=1`, { width, height: VIEWPORT.height }, scheme, lang, "reduce");
@@ -40300,7 +40920,7 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
             await page.locator('[data-engine-limits="claude"] [data-limits-windows]').waitFor({ timeout: 10_000 });
             const windows = await page.locator('[data-engine-limits="claude"] [data-limits-windows] [data-meter-window]').evaluateAll((rows) => rows.map((row) => (row as HTMLElement).innerText.replace(/\s+/g, " ").trim()));
             const detailLine = await page.locator('[data-engine-limits="claude"] [data-footer-account-active="true"] [data-meter-value]').textContent();
-            expect(detailLine, `${name} the line under «All windows»`).toBe(left(77));
+            expect(detailLine, `${name} the line under «Windows + priority»`).toBe(left(77));
             expect(windows.some((row) => row.startsWith(tr("limits.5h")) && row.includes("36%")), `${name} the 5-hour figure under its label: ${JSON.stringify(windows)}`).toBe(true);
             expect(windows.some((row) => row.startsWith(tr("limits.week")) && row.includes("77%")), `${name} the week under its label`).toBe(true);
             const detailBox = (await page.locator("[data-rail-footer]").boundingBox())!;
@@ -46808,11 +47428,20 @@ describe("first-run guide: variant 1 on the real components", () => {
     { token: "engines-claude-only", label: { en: "Accounts · Claude Code signed in, Codex and Antigravity not installed", uk: "Акаунти · у Claude Code вхід виконано, Codex і Antigravity не встановлено" } },
     { token: "engines-codex-only", label: { en: "Accounts · Codex signed in, Claude Code signed out", uk: "Акаунти · у Codex вхід виконано, Claude Code без входу" } },
     { token: "engines-signed-out", label: { en: "Accounts · all four installed, nobody signed in", uk: "Акаунти · усі чотири встановлено, входу немає ніде" } },
-    { token: "engines-no-cli", label: { en: "Accounts · nothing installed: a command to copy on each row", uk: "Акаунти · нічого не встановлено: команда для копіювання в кожному рядку" } },
+    { token: "engines-no-cli", label: { en: "Accounts · nothing installed: Install on each row, with what it will do", uk: "Акаунти · нічого не встановлено: «Встановити» в кожному рядку і що саме воно зробить" } },
     { token: "accounts-signing-in", label: { en: "Accounts · signing in: Claude Code awaits its code, Codex shows its device code", uk: "Акаунти · триває вхід: Claude Code чекає код, Codex показує код пристрою" } },
     { token: "accounts-several", label: { en: "Accounts · several accounts: one low on its limit, one waiting for a sign-in", uk: "Акаунти · кілька акаунтів: в одного мало ліміту, один чекає входу" } },
     { token: "accounts-terminal", label: { en: "Accounts · Antigravity and Copilot signed out, each in its own terminal", uk: "Акаунти · Antigravity і Copilot без входу, кожен у своєму терміналі" } },
     { token: "accounts-windows", label: { en: "Accounts · a Windows host: PowerShell lines, and Codex needs WSL 2", uk: "Акаунти · Windows: рядки для PowerShell, а Codex потребує WSL 2" } },
+    /* Onboarding v2, slice 3 (docs/design/onboarding-v2.md §12.4): the install job on the rows of a host with nothing
+       installed. `engines-no-cli` above is its idle state. */
+    { token: "accounts-installing", label: { en: "Accounts · Claude Code is installing: its second step, 12 seconds in", uk: "Акаунти · Claude Code встановлюється: другий крок, 12 секунд" } },
+    { token: "accounts-installed", label: { en: "Accounts · Install pressed on Claude Code and finished: installed, signed out", uk: "Акаунти · «Встановити» для Claude Code натиснуто й завершено: встановлено, вхід не виконано" } },
+    { token: "accounts-install-failed", label: { en: "Accounts · three failed installs: exit code, no space, no connection", uk: "Акаунти · три невдалі встановлення: код виходу, брак місця, немає з’єднання" } },
+    { token: "accounts-install-failed-more", label: { en: "Accounts · three failed installs: time limit, program not found, no build", uk: "Акаунти · три невдалі встановлення: ліміт часу, програму не знайдено, немає збірки" } },
+    { token: "accounts-install-failed-early", label: { en: "Accounts · two failed installs: never started, stopped before the end", uk: "Акаунти · два невдалі встановлення: не запустилося, зупинилося до кінця" } },
+    { token: "accounts-install-command", label: { en: "Accounts · Delegatus in a container: the command for the host on each row", uk: "Акаунти · Delegatus у контейнері: команда для хоста в кожному рядку" } },
+    { token: "accounts-install-unsupported", label: { en: "Accounts · a system with no build: one sentence on each row", uk: "Акаунти · система без збірки: одне речення в кожному рядку" } },
     /* The welcome: the cover of a guide that opened by itself with no step settled, by what the computer has. */
     { token: "welcome-found", label: { en: "Welcome · an account found", uk: "Привітання · акаунт знайдено" } },
     { token: "welcome-signed-out", label: { en: "Welcome · programs installed, nobody signed in", uk: "Привітання · програми встановлено, входу немає" } },
@@ -46853,6 +47482,14 @@ describe("first-run guide: variant 1 on the real components", () => {
   };
   /* The states of onboarding v2, slice 1. */
   const SLICE_1 = (token: string) => token.startsWith("first-visit") || token === "orchestrator-no-engine";
+  /* The states of slice 3: the install job on the rows. */
+  const INSTALL = (token: string) => token === "engines-no-cli" || token.startsWith("accounts-install");
+  /* What each program's install ended with in the three failure states, as the fixture ends them: the row's sentence and what fills it. */
+  const INSTALL_FAILURES: Record<string, Record<string, { key: string; code?: number; command: boolean }>> = {
+    "accounts-install-failed": { claude: { key: "installer_failed", code: 3, command: true }, codex: { key: "no_space", command: true }, antigravity: { key: "download_failed", command: true } },
+    "accounts-install-failed-more": { claude: { key: "timeout", command: true }, codex: { key: "not_found_after_install", command: true }, antigravity: { key: "unsupported_platform", command: false } },
+    "accounts-install-failed-early": { claude: { key: "installer_not_started", command: true }, codex: { key: "installer_stopped", command: true } },
+  };
   /* The states of slice 2: the Accounts rows and the welcome. */
   const ROWS = (token: string) => token.startsWith("engines-") || token.startsWith("accounts-");
   const WELCOME = (token: string) => token.startsWith("welcome-");
@@ -46867,7 +47504,7 @@ describe("first-run guide: variant 1 on the real components", () => {
     { width: 860, themes: ["light", "dark"], tokens: (token) => SLICE_1(token) || SLICE_2(token) },
   ];
   /* Names, product words and code a Ukrainian line may keep in Latin letters. */
-  const LATIN = /^(?:Claude|Code|Codex|Copilot|GitHub|Delegatus|Telegram|Opus|GPT-6\.1-Sol|Sol|README|CLI|CSV|API|Max|Pro|atlas|atlas-api|src\/billing|curl|fsSL|https|bash|sh|install\.sh|claude\.ai|chatgpt\.com|codex|Account|A|B|Report|Bot|Team|Reports|OpenCode|Go|Messages|repo|uk|en|low|medium|high|xhigh|BotFather|team-reports|id|delegatus\.org|Antigravity|Google|OAuth|AI|agy|copilot|PowerShell|Windows|WSL|PATH|H|Plus|QK7P-M2XD|irm|iex|install\.ps1|antigravity\.google|claude\.ai\/oauth)$/;
+  const LATIN = /^(?:Claude|Code|Codex|Copilot|GitHub|Delegatus|Telegram|Opus|GPT-6\.1-Sol|Sol|README|CLI|CSV|API|Max|Pro|atlas|atlas-api|src\/billing|curl|fsSL|https|bash|sh|install\.sh|claude\.ai|chatgpt\.com|codex|Account|A|B|Report|Bot|Team|Reports|OpenCode|Go|Messages|repo|uk|en|low|medium|high|xhigh|BotFather|team-reports|id|delegatus\.org|Antigravity|Google|OAuth|AI|agy|copilot|PowerShell|Windows|WSL|PATH|H|Plus|QK7P-M2XD|irm|iex|install\.ps1|antigravity\.google|claude\.ai\/oauth|npm|Linux|macOS|x64|arm64)$/;
 
   /* What one frame reads of the lines that define it, in the page. */
   const MEASURE = (args: { defining: string[] }) => {
@@ -47291,14 +47928,20 @@ describe("first-run guide: variant 1 on the real components", () => {
     /* Where a row shows a command to paste, the sentence under the lead that says where to paste it and what to press. */
     const recheck = ["[data-onboarding-recheck]", "[data-onboarding-recheck-hint]"];
     if (token === "engines-both") return [...head, row("claude"), row("codex"), row("antigravity"), row("copilot")];
-    if (token === "engines-claude-only") return [...head, ...recheck, row("claude"), row("codex"), row("antigravity"), row("copilot")];
+    /* Codex and Antigravity are not installed here and hold Install; no row shows a command, so Copilot's row says when to press Check again. */
+    if (token === "engines-claude-only") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity"), row("copilot")];
     if (token === "engines-codex-only") return [...head, row("claude"), row("codex")];
     if (token === "engines-signed-out") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity"), row("copilot")];
-    if (token === "engines-no-cli") return [...head, ...recheck, row("claude"), row("codex"), row("antigravity"), row("copilot")];
+    if (token === "engines-no-cli") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity"), row("copilot")];
     if (token === "accounts-signing-in") return [...head, row("claude"), row("codex")];
     if (token === "accounts-several") return [...head, row("claude"), row("codex")];
     if (token === "accounts-terminal") return [...head, "[data-onboarding-recheck]", row("antigravity"), row("copilot")];
     if (token === "accounts-windows") return [...head, ...recheck, row("claude"), row("codex"), row("antigravity")];
+    /* Slice 3. A running install is about its row; an idle or a failed one about all three, and a failure adds the sentence that says where to paste a command. */
+    if (token === "accounts-installing") return [...head, "[data-onboarding-recheck]", row("claude")];
+    if (token === "accounts-installed") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity")];
+    if (token.startsWith("accounts-install-failed") || token === "accounts-install-command") return [...head, ...recheck, row("claude"), row("codex"), row("antigravity")];
+    if (token === "accounts-install-unsupported") return [...head, "[data-onboarding-recheck]", row("claude"), row("codex"), row("antigravity")];
     if (token.startsWith("welcome-")) return ["[data-onboarding-welcome] h2", "[data-onboarding-welcome] h2 + p", "[data-onboarding-welcome-programs]", "[data-onboarding-welcome] [data-onboarding-programs]", "[data-onboarding-welcome-question]", "[data-onboarding-welcome-accounts]", ...(token === "welcome-found" ? ["[data-onboarding-welcome-continue]"] : [])];
     if (token === "orchestrator-one-press") return ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-orchestrator-create]"];
     if (token === "orchestrator-claude-only") return ["[data-onboarding-orchestrator-runs-on]", "[data-onboarding-orchestrator-roles]", "[data-onboarding-orchestrator-create]"];
@@ -47377,6 +48020,32 @@ describe("first-run guide: variant 1 on the real components", () => {
             await page.waitForFunction(() => document.querySelector("[data-onboarding-engine=claude]")?.getAttribute("data-engine-state") !== "loading");
             /* The rows have settled once none holds its place and the accounts read has named the footer's button. */
             if (ROWS(spec.token)) await page.waitForFunction(() => !document.querySelector("[data-onboarding-programs] > [data-engine-state=loading]") && document.querySelectorAll("[data-onboarding-programs] > li").length === 4, null, { timeout: 30_000 });
+            /* Slice 3: each state has settled once the install read, and the first poll of a job, have drawn what it is about. */
+            if (spec.token === "engines-no-cli" || spec.token === "accounts-installed") await page.waitForSelector("[data-onboarding-install-start=antigravity]", { timeout: 30_000 });
+            if (spec.token === "accounts-installing") await page.waitForSelector('[data-onboarding-engine=claude] [data-install-step=install][data-install-step-state=current]', { timeout: 30_000 });
+            if (INSTALL_FAILURES[spec.token]) await page.waitForFunction((count) => document.querySelectorAll("[data-onboarding-programs] > [data-engine-state=install-failed]").length === count, Object.keys(INSTALL_FAILURES[spec.token]!).length, { timeout: 30_000 });
+            if (spec.token === "accounts-install-unsupported") await page.waitForSelector('[data-engine-state="no-build"]', { timeout: 30_000 });
+            if (spec.token === "accounts-installed") {
+              /* A real press: the row follows the job through its three steps, and the lookup after it finds the program. */
+              const seen: string[] = [];
+              await page.locator("[data-onboarding-install-start=claude]").click({ timeout: 5_000 });
+              await page.waitForSelector("[data-onboarding-engine=claude][data-engine-state=installing]", { timeout: 5_000 });
+              await page.screenshot({ path: file("-pressed-install") });
+              const deadline = Date.now() + 30_000;
+              while (Date.now() < deadline) {
+                const now = await page.evaluate(() => ({
+                  state: document.querySelector("[data-onboarding-engine=claude]")?.getAttribute("data-engine-state") ?? "",
+                  step: document.querySelector("[data-onboarding-engine=claude] [aria-current=step]")?.getAttribute("data-install-step") ?? "",
+                  filled: [...document.querySelectorAll("[data-onboarding-dialog] button")].filter((button) => /(^|\s)bg-brand(\s|$)/.test(button.className)).length,
+                }));
+                if (now.state !== "installing") break;
+                if (now.step && seen.at(-1) !== now.step) seen.push(now.step);
+                if (now.filled) failures.push(`${name}: ${now.filled} filled buttons while the install runs`);
+                await page.waitForTimeout(100);
+              }
+              if (seen.join(">") !== "download>install>check") failures.push(`${name}: the pressed install showed its steps as ${seen.join(" > ") || "none"}`);
+              await page.waitForSelector("[data-onboarding-engine=claude][data-engine-state=signed-out]", { timeout: 10_000 });
+            }
             if (firstVisit) {
               await page.waitForSelector("[data-onboarding-dialog] [data-telemetry-guide-notice]", { timeout: 30_000 });
               if (spec.token === "first-visit-orchestrator") {
@@ -47529,12 +48198,17 @@ describe("first-run guide: variant 1 on the real components", () => {
             if (!welcome && (rows.recheckNamed.step !== (owed ? 2 : 0) || (hinted && rows.recheckNamed.rows))) failures.push(`${name}: the step names Check again ${rows.recheckNamed.step} times, ${rows.recheckNamed.rows} of them in a row${hinted ? " under a sentence that already says it" : ""}; ${owed ? "the button and one sentence are" : "nothing is"} owed`);
             /* One name for the computer in a frame: "this computer" in a browser on it, and on a phone the computer running Delegatus. */
             if (rows.machine.here && rows.machine.host) failures.push(`${name}: the guide names the computer two ways, «${machine.here}» and «${machine.host}»`);
-            if (phone ? rows.machine.here : rows.machine.host) failures.push(`${name}: at ${width} px the guide says «${phone ? machine.here : machine.host}»`);
+            /* A Viewer in a container shows commands for its host, which no browser's own computer is. */
+            const onHost = !phone && spec.token !== "accounts-install-command";
+            if (onHost ? rows.machine.host : rows.machine.here) failures.push(`${name}: at ${width} px the guide says «${onHost ? machine.host : machine.here}»`);
             /* One filled button, or none where the state waits on something outside the page. */
             const filledOwed: Record<string, string | null> = {
               "engines-both": "onboarding.continue", "engines-claude-only": "onboarding.continue", "engines-codex-only": "onboarding.continue",
-              "engines-signed-out": "onboarding.engines.signIn", "engines-no-cli": null, "accounts-signing-in": "accounts.claudeLogin.submit",
+              "engines-signed-out": "onboarding.engines.signIn", "engines-no-cli": "onboarding.install.button", "accounts-signing-in": "accounts.claudeLogin.submit",
               "accounts-several": "onboarding.continue", "accounts-terminal": "onboarding.continue", "accounts-windows": null,
+              /* Slice 3: the first program that can be installed holds the filled button; while an install runs, and where the host runs none, nobody does. */
+              "accounts-installing": null, "accounts-installed": "onboarding.engines.signIn", "accounts-install-failed": "onboarding.install.retry",
+              "accounts-install-failed-more": "onboarding.install.retry", "accounts-install-failed-early": "onboarding.install.retry", "accounts-install-command": null, "accounts-install-unsupported": null,
               "welcome-found": "onboarding.welcome.continueWith", "welcome-signed-out": "onboarding.welcome.signIn", "welcome-nothing": "onboarding.welcome.chooseInstall",
             };
             const wantFilled = filledOwed[spec.token] ?? null;
@@ -47542,10 +48216,131 @@ describe("first-run guide: variant 1 on the real components", () => {
             if (filledNow.join("|") !== (wantFilled ? translate(lang, wantFilled as Parameters<typeof translate>[1]) : "")) failures.push(`${name}: the filled buttons are «${filledNow.join(" | ")}», expected «${wantFilled ? translate(lang, wantFilled as Parameters<typeof translate>[1]) : "none"}»`);
             if (!welcome) {
               /* The footer says what continuing means. */
-              const agent = !["engines-signed-out", "engines-no-cli", "accounts-signing-in", "accounts-windows"].includes(spec.token);
+              const agent = !["engines-signed-out", "engines-no-cli", "accounts-signing-in", "accounts-windows"].includes(spec.token) && !INSTALL(spec.token);
               const footer = (await page.locator("[data-onboarding-primary]").innerText()).trim();
               if (footer !== translate(lang, agent ? "onboarding.continue" : "onboarding.continueNoAgent")) failures.push(`${name}: the footer's button reads «${footer}»`);
             }
+          }
+          /* Slice 3: what the install job puts on the rows, read from the page. */
+          let slice3: Record<string, unknown> | null = null;
+          if (INSTALL(spec.token)) {
+            const install = await page.evaluate(() => {
+              const flat = (node: Element | null) => (node instanceof HTMLElement ? node.innerText : "").replaceAll("\u00a0", " ").replace(/\s+/g, " ").trim();
+              const lineOf = (node: Element | null) => { if (!node) return null; const range = document.createRange(); range.selectNodeContents(node); const boxes = [...range.getClientRects()].filter((box) => box.width > 0.5); return boxes.length ? { top: Math.round(Math.min(...boxes.map((box) => box.top))), bottom: Math.round(Math.max(...boxes.map((box) => box.bottom))), lines: new Set(boxes.map((box) => Math.round(box.top))).size } : null; };
+              return [...document.querySelectorAll<HTMLElement>("[data-onboarding-programs] > li")].map((row) => ({
+                program: row.getAttribute("data-onboarding-engine") ?? "",
+                state: row.getAttribute("data-engine-state") ?? "",
+                words: flat(row.querySelector("[data-onboarding-engine-header]")),
+                tone: row.querySelector("[data-settings-dot]")?.getAttribute("data-settings-dot") ?? "",
+                source: flat(row.querySelector("[data-onboarding-install-source]")),
+                sourceLines: lineOf(row.querySelector("[data-onboarding-install-source]"))?.lines ?? 0,
+                start: flat(row.querySelector("[data-onboarding-install-start]")),
+                cancel: flat(row.querySelector("[data-onboarding-install-cancel]")),
+                steps: [...row.querySelectorAll("[data-install-step]")].map((step) => `${flat(step)}=${step.getAttribute("data-install-step-state")}`),
+                /* The paint of each step's part of the bar as the page draws it (reduced motion is on in these frames), so
+                   done, current and pending are told apart by what is still, and the empty room between one step's last
+                   word and the next step's first mark in the same line. */
+                bars: [...row.querySelectorAll("[data-install-step]")].map((step) => { const bar = step.querySelector("[data-install-step-bar]"); return bar ? `${getComputedStyle(bar).backgroundColor}/${getComputedStyle(bar).animationName}` : ""; }),
+                labelGap: (() => {
+                  const steps = [...row.querySelectorAll<HTMLElement>("[data-install-step]")];
+                  const gaps: number[] = [];
+                  steps.forEach((step, at) => {
+                    const next = steps[at + 1];
+                    const label = step.querySelector("[data-install-step-label]");
+                    if (!next || !label || Math.abs(next.getBoundingClientRect().top - step.getBoundingClientRect().top) > 2) return;
+                    const range = document.createRange();
+                    range.selectNodeContents(label);
+                    const right = Math.max(...[...range.getClientRects()].filter((box) => box.width > 0.5).map((box) => box.right));
+                    gaps.push(Math.round((next.getBoundingClientRect().left - right) * 10) / 10);
+                  });
+                  return gaps.length ? Math.min(...gaps) : null;
+                })(),
+                /* Cancel stands beside the state line, on its line, where it fits. */
+                cancelBeside: (() => {
+                  const cancel = row.querySelector("[data-onboarding-install-cancel]")?.getBoundingClientRect(), state = row.querySelector("[data-onboarding-engine-header]")?.getBoundingClientRect();
+                  return cancel && state ? cancel.left >= state.right - 0.5 && cancel.top < state.bottom && cancel.bottom > state.top : null;
+                })(),
+                /* Each step's label stands inside its own part of the bar: its text's left edge lies between that segment's edges. */
+                stepsOutside: [...row.querySelectorAll("[data-install-step]")].filter((step) => {
+                  const bar = step.querySelector("[data-install-step-bar]")?.getBoundingClientRect();
+                  const label = step.querySelector("[data-install-step-label]");
+                  if (!bar || !label) return true;
+                  const range = document.createRange();
+                  range.selectNodeContents(label);
+                  const lines = [...range.getClientRects()].filter((box) => box.width > 0.5);
+                  return !lines.length || lines.some((box) => box.left < bar.left - 0.5 || box.right > bar.right + 0.5);
+                }).map((step) => step.getAttribute("data-install-step") ?? ""),
+                reason: flat(row.querySelector("[data-onboarding-install-reason]")),
+                orRun: flat(row.querySelector("[data-onboarding-install] > p")),
+                command: flat(row.querySelector("[data-onboarding-install-command]")),
+                /* Details stands on the command's line, or right under the command where the line has no room for both. */
+                detailsOnCommandLine: (() => { const toggle = row.querySelector("[data-onboarding-install-details-toggle]")?.getBoundingClientRect(), command = row.querySelector("[data-onboarding-install-command]")?.getBoundingClientRect(); return toggle && command ? toggle.bottom > command.top && toggle.top < command.bottom + 12 : null; })(),
+                /* The command's words against its own box and against the copy control beside it: no segment runs out of the one or under the other. */
+                commandSpill: (() => {
+                  const code = row.querySelector("[data-onboarding-install-command]");
+                  if (!code) return 0;
+                  const box = code.getBoundingClientRect();
+                  const copy = code.parentElement?.querySelector("button")?.getBoundingClientRect() ?? null;
+                  const range = document.createRange();
+                  range.selectNodeContents(code);
+                  const right = Math.max(...[...range.getClientRects()].filter((line) => line.width > 0.5).map((line) => line.right));
+                  return Math.max(0, Math.round((right - Math.min(box.right, copy ? copy.left : Infinity)) * 10) / 10);
+                })(),
+                noBuild: flat(row.querySelector("[data-onboarding-install-no-build]")),
+                details: row.querySelectorAll("[data-onboarding-install-details-toggle]").length,
+              }));
+            });
+            slice3 = { install };
+            const say = (key: string, params?: Record<string, string | number>) => translate(lang, key as Parameters<typeof translate>[1], params).replaceAll("\u00a0", " ");
+            const programs = install.filter((row) => row.program !== "copilot");
+            const sources: Record<string, string> = {
+              claude: say("onboarding.install.from", { host: "claude.ai", folder: "~/.local/bin" }),
+              codex: say("onboarding.install.fromPackage", { name: "@openai/codex" }),
+              antigravity: say("onboarding.install.from", { host: "antigravity.google", folder: "~/.local/bin" }),
+            };
+            const lead = (await page.locator("[data-onboarding-accounts-lead]").innerText()).replaceAll("\u00a0", " ");
+            const offers = programs.filter((row) => row.start).length > 0;
+            /* What every Install shares stands at the end of the lead while a row offers one, and nowhere else. */
+            if (spec.token === "accounts-install-unsupported" && !lead.endsWith(say("onboarding.engines.leadNoBuild"))) failures.push(`${name}: the lead does not say once what to do on a system with no build`);
+            if (lead.endsWith(say("onboarding.engines.leadInstall")) !== offers) failures.push(`${name}: the lead ${offers ? "does not end" : "ends"} with what every Install shares while ${offers ? "a row" : "no row"} offers one`);
+            for (const row of programs) {
+              const where = `${name}: ${row.program}`;
+              const failure = INSTALL_FAILURES[spec.token]?.[row.program];
+              if (failure) {
+                if (row.state !== "install-failed" || row.words !== say("onboarding.install.failed") || row.tone !== "warn") failures.push(`${where} reads «${row.words}» (${row.state}, ${row.tone} dot) after a failed install`);
+                if (row.reason !== say(`onboarding.install.failure.${failure.key}`, failure.code === undefined ? undefined : { code: failure.code })) failures.push(`${where} gives the reason «${row.reason}»`);
+                if (row.start !== say("onboarding.install.retry")) failures.push(`${where} holds «${row.start}» where Try again is owed`);
+                if (failure.command ? !row.command || row.orRun !== say("onboarding.install.orRun") || row.detailsOnCommandLine !== true : Boolean(row.command)) failures.push(`${where}: the command to run by hand is ${row.command ? `«${row.command}» under «${row.orRun}», Details on its line: ${row.detailsOnCommandLine}` : "missing"}`);
+                if (row.details !== 1) failures.push(`${where} holds ${row.details} Details controls`);
+              } else if (spec.token === "accounts-installing" && row.program === "claude") {
+                if (row.state !== "installing" || row.words !== say("onboarding.install.now.install", { seconds: 12 }) || row.tone !== "warn") failures.push(`${where} reads «${row.words}» (${row.state}, ${row.tone} dot) while it installs`);
+                /* A finished step shows a tick where its number stood, so the steps are compared by their names and states. */
+                const owed = [`${say("onboarding.install.step.download")}=done`, `${say("onboarding.install.step.install")}=current`, `${say("onboarding.install.step.check")}=todo`];
+                if (row.steps.map((step) => step.replace(/^\d\s*/, "")).join("|") !== owed.join("|")) failures.push(`${where} lists its steps as ${row.steps.join(" | ")}`);
+                if (row.cancel !== say("onboarding.install.cancel") || row.start) failures.push(`${where} holds «${row.cancel || row.start}» where Cancel is owed`);
+                if (new Set(row.bars.map((bar) => bar.split("/")[0])).size !== 3) failures.push(`${where}: done, current and pending look alike in the bar: ${row.bars.join(" | ")}`);
+                if (row.labelGap !== null && row.labelGap < 8) failures.push(`${where}: a step's label ends ${row.labelGap}px from the next step`);
+                if (phone && row.cancelBeside !== true) failures.push(`${where}: on a phone Cancel is not beside the state line`);
+                if (row.stepsOutside.length) failures.push(`${where}: the labels of ${row.stepsOutside.join(", ")} do not stand inside their own part of the bar`);
+                if (row.details !== 1) failures.push(`${where} holds ${row.details} Details controls`);
+              } else if (spec.token === "accounts-install-unsupported") {
+                /* A state word of its own, grey, apart from "Not installed"; the next step is said once in the lead, and no row repeats a sentence. */
+                if (row.words !== say("onboarding.install.noBuildState") || row.words === say("onboarding.engines.missing") || row.tone !== "off" || row.noBuild || row.start || row.command) failures.push(`${where} reads «${row.words}» (${row.tone} dot) with ${row.noBuild ? `the sentence «${row.noBuild}»` : row.start ? "a button" : row.command ? "a command" : "nothing else"}`);
+              } else if (spec.token === "accounts-install-command") {
+                if (!row.command || row.start || row.source) failures.push(`${where}: a host that runs no installer shows ${row.command ? "its command" : "no command"}${row.start ? " and a button" : ""}`);
+              } else if (spec.token === "accounts-installed" && row.program === "claude") {
+                if (row.state !== "signed-out" || row.start || row.command) failures.push(`${where} is ${row.state} after its install`);
+              } else {
+                /* Idle: Install, and under the row's head the one line that says what it will do. */
+                if (row.state !== "missing" || row.start !== say("onboarding.install.button")) failures.push(`${where} holds «${row.start}» (${row.state}) where Install is owed`);
+                if (row.source !== sources[row.program]) failures.push(`${where} says «${row.source}» of its install`);
+                if (row.sourceLines > (width < 768 ? 2 : 1)) failures.push(`${where}: the line that says what Install will do takes ${row.sourceLines} lines`);
+                if (row.command) failures.push(`${where} shows a command beside its Install`);
+              }
+            }
+            for (const row of install) if (row.commandSpill > 0.5) failures.push(`${name}: ${row.program}'s command runs ${row.commandSpill}px past its box or under its copy control`);
+            const copilotRow = install.find((row) => row.program === "copilot");
+            if (copilotRow?.start || copilotRow?.source) failures.push(`${name}: Copilot's row offers an install`);
           }
           if (spec.token === "telegram-numbered") {
             const contradicted = await page.evaluate((words) => document.body.innerText.includes(words), lang === "uk" ? "Не підключено" : "Not connected");
@@ -47579,7 +48374,7 @@ describe("first-run guide: variant 1 on the real components", () => {
             if (!line.includes(translate(lang, "memorySource.limit"))) failures.push(`${name}: the Settings memory line does not say the import spends the plan's limit`);
           }
           await page.screenshot({ path: file() });
-          const reading: Record<string, unknown> = { frame: name, width, lang, theme, token: spec.token, label: spec.label[lang], defining, offFirstScreen: first.offFirstScreen, ...(slice1 ?? {}), ...(slice2 ?? {}) };
+          const reading: Record<string, unknown> = { frame: name, width, lang, theme, token: spec.token, label: spec.label[lang], defining, offFirstScreen: first.offFirstScreen, ...(slice1 ?? {}), ...(slice2 ?? {}), ...(slice3 ?? {}) };
           for (const selector of defining) {
             if (first.missing.includes(selector)) continue;
             if (first.offFirstScreen.includes(selector)) {
@@ -47619,9 +48414,11 @@ describe("first-run guide: variant 1 on the real components", () => {
             /* The frames that keep a popover on screen: the amber account among several, a program that is not installed (and
                on Windows, where more places are searched), the welcome's first row, and Claude Code's row signed out (version
                and path) and signed in (version and limit). */
-            const kept = spec.token === "accounts-several" ? 2 : ["engines-no-cli", "welcome-found", "engines-signed-out", "engines-claude-only", "accounts-windows"].includes(spec.token) ? 0 : -1;
+            const kept = spec.token === "accounts-several" ? 2 : ["engines-no-cli", "welcome-found", "engines-signed-out", "engines-claude-only", "accounts-windows", "accounts-installing", "accounts-install-failed"].includes(spec.token) ? 0 : -1;
             for (let index = 0; index < await dots.count(); index += 1) {
               const dot = dots.nth(index);
+              /* The dot is pressed with the name it belongs to in view: its popover opens beside that name. */
+              await dot.evaluate((node) => (node.closest("[data-program-dot-row]") ?? node).scrollIntoView({ block: "nearest" }));
               await dot.scrollIntoViewIfNeeded();
               /* Whose dot it is: a program's own, or one account's among several, and the words it leads. */
               const owner = await dot.evaluate((node) => ({
@@ -47683,6 +48480,83 @@ describe("first-run guide: variant 1 on the real components", () => {
             }
             /* Escape closed each popover alone: the guide is still open. */
             if (!(await page.locator("[data-onboarding-dialog]").count())) failures.push(`${name}: closing a popover closed the guide`);
+          }
+          /* Slice 3: Details is opened on every row that holds one. It names the installer's address and its folder and
+             shows the installer's last lines inside the guide, and it scrolls nothing sideways. */
+          if (spec.token === "accounts-installing" || INSTALL_FAILURES[spec.token]) {
+            const toggles = page.locator("[data-onboarding-dialog] [data-onboarding-install-details-toggle]");
+            const opened: Array<Record<string, unknown>> = [];
+            for (let index = 0; index < await toggles.count(); index += 1) {
+              const toggle = toggles.nth(index);
+              await toggle.scrollIntoViewIfNeeded();
+              await toggle.click({ timeout: 5_000 });
+              const details = await toggle.evaluate((node) => {
+                const row = node.closest("[data-onboarding-engine]")!;
+                const block = row.querySelector<HTMLElement>("[data-onboarding-install-details]");
+                if (!block) return null;
+                block.scrollIntoView({ block: "nearest" });
+                const frame = document.querySelector("[data-onboarding-body]")!.getBoundingClientRect();
+                const cut: string[] = [];
+                const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+                while (walker.nextNode()) {
+                  const text = walker.currentNode as Text;
+                  if (!text.textContent?.trim()) continue;
+                  const range = document.createRange();
+                  range.selectNodeContents(text);
+                  for (const box of range.getClientRects()) if (box.width > 0.5 && (box.left < frame.left - 0.5 || box.right > frame.right + 0.5)) { cut.push(text.textContent.trim().slice(0, 40)); break; }
+                }
+                const flat = (element: Element | null) => (element?.textContent ?? "").replaceAll("\u00a0", " ").trim();
+                return {
+                  program: row.getAttribute("data-onboarding-engine") ?? "",
+                  expanded: node.getAttribute("aria-expanded"), controls: node.getAttribute("aria-controls") === block.id,
+                  terms: [...block.querySelectorAll("dt")].map(flat), values: [...block.querySelectorAll("dd")].map(flat), log: flat(block.querySelector("pre")),
+                  cut, sideways: Math.max(0, ...[block, ...block.querySelectorAll<HTMLElement>("*")].map((element) => element.scrollWidth - element.clientWidth)),
+                  body: (() => { const body = document.querySelector<HTMLElement>("[data-onboarding-body]")!; return body.scrollWidth - body.clientWidth; })(),
+                  /* A word of the log or of the values that breaks across lines though it would fit one line whole. */
+                  splitWords: (() => {
+                    const split: string[] = [];
+                    for (const holder of block.querySelectorAll<HTMLElement>("pre, dd")) {
+                      const width = holder.clientWidth;
+                      const walker = document.createTreeWalker(holder, NodeFilter.SHOW_TEXT);
+                      while (walker.nextNode()) {
+                        const text = walker.currentNode as Text;
+                        /* A value breaks only after a slash, so each piece between slashes is measured on its own: a file
+                           name that splits across lines though it fits one line is a split word too. */
+                        for (const found of text.data.matchAll(holder.tagName === "DD" ? /[^\s/]+\/*|\/+/g : /\S+/g)) {
+                          const range = document.createRange();
+                          range.setStart(text, found.index!);
+                          range.setEnd(text, found.index! + found[0].length);
+                          const lines = new Set([...range.getClientRects()].filter((box) => box.width > 0.5).map((box) => Math.round(box.top)));
+                          if (lines.size < 2) continue;
+                          const probe = document.createElement("span");
+                          probe.style.cssText = "position:absolute;visibility:hidden;white-space:nowrap";
+                          probe.className = "font-mono";
+                          probe.textContent = found[0];
+                          holder.appendChild(probe);
+                          const whole = probe.getBoundingClientRect().width;
+                          probe.remove();
+                          if (whole <= width) split.push(found[0]);
+                        }
+                      }
+                    }
+                    return split;
+                  })(),
+                };
+              });
+              const where = `${name}: Details of row ${index + 1}`;
+              if (!details) { failures.push(`${where} did not open`); continue; }
+              opened.push(details);
+              if (details.expanded !== "true" || !details.controls) failures.push(`${where} is not tied to its control (expanded ${details.expanded})`);
+              if (details.terms.join("|") !== [translate(lang, "onboarding.install.details.source"), translate(lang, "onboarding.install.details.folder")].join("|")) failures.push(`${where} names ${details.terms.join(", ")}`);
+              if (details.values.length !== 2 || details.values.some((value) => !value) || !details.log) failures.push(`${where} is missing its address, its folder or the installer's lines: ${details.values.join(" | ")} | ${details.log.slice(0, 40)}`);
+              if (details.cut.length) failures.push(`${where} is cut at the side: ${details.cut.join(" | ")}`);
+              if (details.splitWords.length) failures.push(`${where} breaks words that fit a line: ${details.splitWords.join(" | ")}`);
+              if (details.sideways > 1 || details.body > 1) failures.push(`${where} scrolls sideways: its block by ${details.sideways}px, the step by ${details.body}px`);
+              if (index === 0) await page.screenshot({ path: file("-pressed-details") });
+            }
+            reading.details = opened;
+            const owed = spec.token === "accounts-installing" ? 1 : Object.keys(INSTALL_FAILURES[spec.token]!).length;
+            if (opened.length !== owed) failures.push(`${name}: ${opened.length} Details opened where ${owed} are owed`);
           }
           /* The welcome's buttons lead where they say: with accounts found, on to Project with Accounts settled; otherwise into Accounts. */
           if (welcome) {

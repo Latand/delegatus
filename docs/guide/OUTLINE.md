@@ -401,7 +401,8 @@ it connects to the next. Order and facts:
    needs a GitHub pull request.
 8. `## Accounts and limits` (C20): several accounts per engine, each with its
    own login; the sidebar's system block shows what is left of each weekly
-   limit and **All windows** lists every window with its reset. A project
+   limit and **Windows + priority** lists every window with its reset and
+   service priority readings. A project
    can be limited to some accounts (board's ⋯ → **Accounts**). A stage that
    hits a limit moves to another allowed account of the same engine, or
    waits until one has room.
@@ -444,7 +445,7 @@ it connects to the next. Order and facts:
 
 Settings and labels to verify on this page: the four column names, **Needs
 you**, **Merge when the review passes**, **Merging and syncing**,
-**Finishes the task**, **Accept as is**, **All windows**, **Accounts**,
+**Finishes the task**, **Accept as is**, **Windows + priority**, **Accounts**,
 **Workers per project**, `workers N / M`, **Learned rules**, **Reports**,
 **Bridge reports**, **Orchestrator** (board's ⋯ page), **Voice Delegatus**,
 **Show the voice**, the tick's four stops.
@@ -558,7 +559,7 @@ orchestrator page), the merger procedure (linked), or Docker production.
 | fix stage | the builder pass that applies review findings | builder | fixer agent |
 | merge setting | **Merge when the review passes** | Merging and syncing page | auto-merge |
 | worker; worker limit | a running pipeline or an agent the orchestrator started; how many it keeps running | `workers N / M`, **Workers per project** | slot, lane count |
-| account; usage limit; window | one engine login; its allowance; five-hour, weekly or monthly period | **Accounts**, **All windows** | quota, plan (except Copilot's plan) |
+| account; usage limit; window | one engine login; its allowance; five-hour, weekly or monthly period | **Accounts**, **Windows + priority** | quota, plan (except Copilot's plan) |
 | role; role table | builder, reviewer and others; which engine, model and effort each runs on | **Roles: engine and model**, **Agent mapping** | preset (except in tool names) |
 | learned rule; level | a short rule a stage leaves; role, project or machine | **Learned rules** | lesson (tool name `leave_lesson` only) |
 | shared memory | engine memories searchable across Claude and Codex | **Shared memory** | memory (alone, ambiguous) |
@@ -620,7 +621,7 @@ and the reviewer's spot-checks (the acceptance asks for at least twenty).
 | C7 | One orchestrator per project | `docs/orchestrator.md:59-60`; `README.md:121-122` |
 | C8 | Tick stops off / 4 h / 1 h (default) / 10 min | `src/components/orchestrator/seatTickStops.ts:6-18`; `src/lib/monitor/seatTick.ts:118` |
 | C9 | Tick panel text delivered in full on every wake | `src/lib/monitor/seatTickSettings.ts:38-41` |
-| C10 | **Board maintenance** off by default, every 3 hours | `src/lib/monitor/seatTickSettings.ts:374-375` |
+| C10 | **Board maintenance** on by default, every 3 hours | `src/lib/monitor/seatTickSettings.ts` (`maintenanceEnabled`) |
 | C11 | **Auto-rotation** off by default, at 50% of context | `src/lib/monitor/seatTickSettings.ts:540-544`; `src/lib/orchestrator/contextPolicy.ts:20` |
 | C12 | Up to eight stages; own worktree and branch | `src/lib/pipelines/limits.ts:14-18`; `docs/pipelines.md:99` |
 | C13 | Verdicts pass, fail, needs decision; next stage receives the previous output | `src/lib/mcp/server.ts` (`stage_report`); `docs/pipelines.md:83`; `README.md:323-328` |
@@ -630,7 +631,7 @@ and the reviewer's spot-checks (the acceptance asks for at least twenty).
 | C17 | **Merge when the review passes** on **Merging and syncing**, off by default | `src/lib/i18n/en.ts:586-589,664`; `src/components/ProjectDashboard.tsx:2134-2136`; `README.md:339-354` |
 | C18 | Merge states and stop reasons | `src/lib/i18n/en.ts:2722-2753` |
 | C19 | **Finishes the task** | `src/lib/i18n/en.ts:2733`; `src/lib/mcp/server.ts:3318` |
-| C20 | Accounts, windows, **All windows**, project **Accounts**, limit moves | `README.md:434-446`; `src/lib/i18n/en.ts:556,663,793`; `src/components/ProjectDashboard.tsx:2129-2131` |
+| C20 | Accounts, windows, **Windows + priority**, project **Accounts**, limit moves | `README.md:434-446`; `src/lib/i18n/en.ts:556,663,793,982`; `src/components/ProjectDashboard.tsx:2129-2131` |
 | C21 | Worker limit default 3, range 1–64; what counts; read at every wake; Settings row | `src/lib/operator/workerLimit.ts:8-10`; `src/lib/orchestrator/workerCount.ts:33-52`; `src/lib/monitor/report.ts:227`; `src/lib/i18n/en.ts:7-23`; `src/components/headerMenu/HeaderMenu.tsx:140,327` |
 | C22 | Learned rules: levels role, project, machine; reviews read none; board's ⋯ → **Learned rules** | `src/lib/memory/roleTypes.ts:34`; `README.md:363-377`; `src/lib/i18n/en.ts:6616`; `src/components/ProjectDashboard.tsx:2122-2125` |
 | C23 | Shared memory is separate | `README.md:415-427`; `src/lib/i18n/en.ts:67` |

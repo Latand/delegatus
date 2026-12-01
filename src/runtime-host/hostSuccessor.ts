@@ -4,6 +4,7 @@ import { withoutUnsupportedApiCredentialEntries } from "@/lib/environmentIsolati
 import type { ViewerReleaseIdentity } from "@/lib/runtime/contracts";
 
 import { AGENT_REGISTRY_SQLITE_ENV, type AgentRegistryBackendMode } from "./candidateContainer";
+import { SERVING_CONTAINER_PRIORITY } from "./containerPriority";
 import { DOCKER_NAMES, type DockerNameSpelling } from "./dockerNames";
 import { RUNTIME_HOST_FENCE_PARK_ENV, RUNTIME_HOST_FENCE_WAIT_ENV } from "./fenceWait";
 
@@ -239,6 +240,7 @@ function successorRunArgs(
   return [
     "run", "-d",
     "--name", name,
+    ...SERVING_CONTAINER_PRIORITY,
     /* dockerd owns the restart policy: the successor waits for the singleton
        fence and survives every client-process death, including this one. */
     "--restart", "unless-stopped",

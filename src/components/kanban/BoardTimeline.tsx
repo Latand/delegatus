@@ -15,6 +15,7 @@ import type { Pipeline, PipelineRoleId } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import { STAGE_TONES, stageDisplayName, type StageChipState } from "@/components/pipelines/pipelineModel";
 import { StageGlyph } from "./StageGlyph";
+import { stoppedLanesText } from "@/components/pipelines/stoppedAge";
 import { useAttemptWork, loadAttemptWork, type WorkLoader, type WantedWork } from "./useAttemptWork";
 import { TIMELINE_HOURS, earlierKey, earlierOpen, groupKey, groupOpen, timelineExpanded, type TimelinePreference } from "./boardTimelineStore";
 
@@ -389,6 +390,7 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
     const liveBox = liveAttempt || bare ? liveMark(nowX) : null;
     const lineSpan = task.startedAtMs !== null && task.startedAtMs <= nowMs ? clipSpan(task.startedAtMs, nowMs, view, laneWidth, 0) : null;
     const clipped = task.startedAtMs !== null && task.startedAtMs < view.start;
+    const stoppedWords = stoppedLanesText(t, locale, (card.pipelines ?? []).map(summary => summary.pipeline), nowMs);
     return <Fragment key={task.taskId}>
       <div className="bt-row bt-task" data-timeline-task={task.taskId} data-timeline-group={rowGroup} data-due-at={record.dueAt} data-expanded={open ? "1" : "0"}>
         <div className="bt-label">
@@ -398,6 +400,7 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
             <span className="bt-text"><span className="bt-title">{title}</span>{" "}
               <span className="bt-meta">
                 <span data-timeline-since="">{since(task.startedAtMs, task.endAtMs)}</span>{" "}
+                {stoppedWords ? <><span data-timeline-stopped="">{stoppedWords}</span>{" "}</> : null}
                 {!bare && (stages.length || !task.agents.length) ? <><span>{t("timeline.stages", { count: stages.length })}</span>{" "}</> : null}
                 {task.agents.length || bare ? <><span>{t("mobile2.kanban.agents", { count: bare ? card.working : task.agents.length })}</span>{" "}</> : null}
                 {open ? null : current ? <span>{name(current)} · {stateWord(current)}</span> : bare ? <span>{t("kanban.graphState.running")}</span> : <span>{t("timeline.waiting")}</span>}
