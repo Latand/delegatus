@@ -68,13 +68,15 @@ function host(send: (entry: QueueEntry, firstDispatch?: FirstDispatchEvidence, a
   };
 }
 
-test.each(["current", "antigravity", "turn", "writer", "generation", "attention"] as const)(
+test.each(["current", "antigravity", "turn", "writer", "engine", "session", "attention"] as const)(
   "delivery rechecks %s at the journal-to-host boundary",
   async replacement => {
     const writes: string[] = [];
     const statuses: string[] = [];
+    let status: "pending" | StructuredDeliveryTransition = "pending";
     let turn = "turn-one";
     let writer = "writer:1";
+    let sessionId = "session-one";
     const initialEngine = replacement === "antigravity" ? "antigravity" : "codex";
     let engine: "codex" | "claude" | "antigravity" = initialEngine;
     let request = {};
@@ -85,7 +87,7 @@ test.each(["current", "antigravity", "turn", "writer", "generation", "attention"
     });
     adapter.health = async () => { throw new Error("delivery must read live facts synchronously"); };
     adapter.agentControlState = () => hostControlFactsFromHealth({
-      ...idleState(), activeTurnRef: turn, status: "active",
+      ...idleState(sessionId), activeTurnRef: turn, status: "active",
     });
     adapter.agentAttentionRequest = () => request;
     adapter.answer = async () => { writes.push("answer"); };
@@ -97,17 +99,24 @@ test.each(["current", "antigravity", "turn", "writer", "generation", "attention"
       effects: async () => [{ id: "effect:control", kind: `runtime.${kind}`, eventSeq: 1,
         payload: { operationId: "control", conversationId: "conversation-one",
           controlBinding: { engine: initialEngine, sessionId: "session-one", writerClaim: "writer:1" },
-          ...(answer ? { attentionId: "request-one", resolution: { behavior: "allow" } } : { turnId: turn }) } }],
-      status: async () => ({ status: "pending", revision: 1 }),
+          ...(answer ? { attentionId: "request-one", resolution: { behavior: "allow" } } : { turnId: "turn-one" }) } }],
+      status: async () => ({ status, revision: 1 }),
       currentHostClaim: () => writer,
-      currentHostSessionKey: () => ({ engine, sessionId: "session-one" }),
-      transition: async (_id, status, details) => {
-        statuses.push(status);
-        if (status !== "delivering") return;
-        expect(details?.reason).toMatch(/^delivering-owner:.+@writer:1$/);
+      currentHostSessionKey: () => ({ engine, sessionId }),
+      transition: async (_id, next, details) => {
+        status = next;
+        statuses.push(next);
+        if (next !== "delivering") {
+          if (next === "failed" && (replacement === "engine" || replacement === "session")) {
+            expect(details?.reason).toBe("stale-generation");
+          }
+          return;
+        }
+        expect(details?.reason).toEndWith(`@${writer}`);
         if (replacement === "turn") turn = "turn-two";
-        if (replacement === "writer") writer = "writer:2";
-        if (replacement === "generation") engine = "claude";
+        if (replacement === "writer" || replacement === "engine" || replacement === "session") writer = "writer:2";
+        if (replacement === "engine") engine = "claude";
+        if (replacement === "session") sessionId = "session-two";
         if (replacement === "attention") request = {};
       },
     }, () => adapter);
@@ -115,11 +124,13 @@ test.each(["current", "antigravity", "turn", "writer", "generation", "attention"
     try {
       await queue.drain();
       expect(writes).toEqual(accepted ? ["answer"] : []);
-      if (replacement === "writer" || replacement === "generation") {
+      if (replacement === "writer" || replacement === "engine" || replacement === "session") {
         expect(statuses).toEqual(["delivering", "queued"]);
         await queue.drain();
-        expect(statuses).toEqual(["delivering", "queued", "failed"]);
-        expect(writes).toEqual([]);
+        expect(statuses).toEqual(replacement === "writer"
+          ? ["delivering", "queued", "delivering", "interrupted"]
+          : ["delivering", "queued", "failed"]);
+        expect(writes).toEqual(replacement === "writer" ? ["interrupt"] : []);
       } else {
         expect(statuses).toEqual(["delivering", accepted ? "answered" : "failed"]);
       }
@@ -303,51 +314,92 @@ for (const policy of ["queue", "steer-or-queue", "interrupt-active"] as const) {
 }
 
 for (const kind of ["interrupt", "answer"] as const) {
-  test.each(["retirement", "update handoff"] as const)(
-    `the ${kind} control retries after %s during its delivering write`,
-    async handoff => {
-      let status = "pending" as StructuredDeliveryTransition | "pending";
-      let reason: string | null | undefined;
-      let held = false;
+  test.each([
+    ["retirement during its delivering write", "pending"],
+    ["update handoff during its delivering write", "pending"],
+    ["update handoff before its first drain", "pending"],
+    ["update handoff before its first drain", "resolved before adoption"],
+    ["update handoff before its first drain", "resolved during successor's delivering write"],
+  ] as const)(
+    `the journaled ${kind} control rechecks its target after %s (%s)`,
+    async (handoff, target) => {
+      setSystemTime(new Date("2026-11-25T00:00:00Z"));
+      const journal = new RuntimeJournal(":memory:", { structuredHosts: true });
+      const conversationId = "conversation-one";
+      const operationId = "control";
+      const sessionKey = { engine: "codex", sessionId: "session-one" } as const;
+      const heldAtAdmission = handoff === "update handoff before its first drain";
+      const pending = target === "pending";
+      let held = heldAtAdmission;
       let writer = "writer:1";
-      const writes: string[] = [];
-      const health = (): HostState => ({ ...idleState(), status: "active", activeTurnRef: "turn-one" });
+      let targetPending = true;
+      const request = {};
+      const resolution = { behavior: "allow" };
+      const writes: unknown[][] = [];
       const adapter = Object.assign(host(async () => { throw new Error("expected a control"); }), {
-        health: async () => health(),
-        interrupt: async (turnId: string) => { writes.push(turnId); },
-        answer: async (attentionId: string) => { writes.push(attentionId); },
+        agentControlState: () => hostControlFactsFromHealth({
+          ...idleState(), status: kind === "answer" || targetPending ? "active" : "idle",
+          activeTurnRef: kind === "answer" || targetPending ? "turn-one" : null,
+          pendingAttention: targetPending ? ["permission-one"] : [],
+        }),
+        agentAttentionRequest: (id: string) => targetPending && id === "permission-one" ? request : undefined,
+        interrupt: async (turnId: string) => { writes.push(["interrupt", turnId]); },
+        answer: async (id: string, value: unknown) => { writes.push(["answer", id, value]); },
       });
+      const publishHost = () => journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+        conversationId, sessionKey, hostKind: "codex-app-server", host: "hosted",
+        turn: kind === "answer" || targetPending ? "running" : "idle",
+        activeTurnId: kind === "answer" || targetPending ? "turn-one" : null,
+        writerClaim: writer, provenance: "structured", capabilities: { steer: true, structuredAttention: true },
+      } });
+      const effects = () => journal.effectBatch(100, [`runtime.${kind}`]);
       const port: StructuredDeliveryQueuePort = {
-        effects: async () => [{
-          id: "effect:control", kind: `runtime.${kind}`, eventSeq: 1,
-          payload: { operationId: "control", conversationId: "conversation-one",
-            ...(kind === "interrupt" ? { turnId: "turn-one" } : { attentionId: "question-one", resolution: { answer: "yes" } }) },
-        }],
-        status: async () => ({ status, reason }),
+        effects: async () => effects(),
+        status: async id => journal.operationResult(id)?.receipt ?? null,
         hostClaim: async () => writer,
+        currentHostClaim: () => writer,
+        currentHostSessionKey: () => sessionKey,
         handoffHeld: () => held,
-        transition: async (_id, next, details, options) => {
-          if (options?.fromStatuses) expect(options.fromStatuses).toContain(status);
-          status = next;
-          reason = details?.reason;
-          if (next !== "delivering" || writer !== "writer:1") return;
-          if (handoff === "retirement") queue.retire();
-          else held = true;
-          writer = "writer:2";
+        transition: async (id, next, details, options) => {
+          journal.transitionOperation(id, next, details, options);
+          if (next !== "delivering") return;
+          if (writer === "writer:1") {
+            if (handoff === "retirement during its delivering write") queue.retire();
+            else held = true;
+          } else if (target === "resolved during successor's delivering write") targetPending = false;
         },
       };
       const queue = new StructuredDeliveryQueue(port, () => adapter);
       const successor = new StructuredDeliveryQueue(port, () => adapter);
       try {
+        publishHost();
+        journal.append({ scope: { type: "session", id: conversationId }, kind: "attention", payload: {
+          id: "permission-one", conversationId, kind: "question", state: "open", unowned: false,
+          createdAt: new Date().toISOString(), request: { question: { prompt: "Proceed?" } }, turnId: "turn-one",
+        } });
+        const command = { conversationId, operationId, idempotencyKey: operationId };
+        const admitted = journal.executeOperation(kind === "interrupt"
+          ? { ...command, kind, turnId: "turn-one", origin: { kind: "operator" } }
+          : { ...command, kind, attentionId: "permission-one", resolution });
+        expect(admitted.receipt.status).toBe("pending");
+        expect(effects()[0]?.payload.controlBinding).toEqual({ ...sessionKey, writerClaim: "writer:1" });
         await queue.drain();
-        expect(status).toBe("queued");
-        expect(reason).toBe("automatic-update-handoff");
+        expect(journal.operationResult(operationId)?.receipt).toMatchObject(heldAtAdmission
+          ? { status: "pending" } : { status: "queued", reason: "automatic-update-handoff" });
         expect(writes).toEqual([]);
+        queue.retire();
+        writer = "writer:2";
+        targetPending = target !== "resolved before adoption";
+        publishHost();
         held = false;
         await successor.drain();
-        expect(status).toBe(kind === "interrupt" ? "interrupted" : "answered");
-        expect(writes).toEqual([kind === "interrupt" ? "turn-one" : "question-one"]);
-      } finally { queue.retire(); successor.retire(); }
+        await successor.drain();
+        expect(journal.operationResult(operationId)?.receipt).toMatchObject(pending
+          ? { status: kind === "interrupt" ? "interrupted" : "answered" }
+          : { status: "failed", reason: kind === "interrupt" ? "stale-turn" : "attention changed before dispatch" });
+        expect(writes).toEqual(!pending ? [] : kind === "interrupt"
+          ? [["interrupt", "turn-one"]] : [["answer", "permission-one", resolution]]);
+      } finally { queue.retire(); successor.retire(); journal.close(); }
     },
   );
 }
@@ -491,10 +543,11 @@ test("a role-memory change after inbox binding fences the stale member", async (
 test.each(["delivered", "uncertain", "delivering", "privacy-unreadable", "ordinary-send", "delivery-auto-retry", "retry-handoff", "legacy-handoff", "retry-race", "refusal-status-unreadable", "refusal-status-missing", "read-retry", "delivery-wins", "uncertainty-wins"] as const)(
   "stale privacy fencing preserves durable %s evidence", async mode => {
     setSystemTime(new Date("2026-10-29T00:00:00Z"));
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "delivery-privacy-evidence-"));
+    const privacyFile = roleMemoryCollection(true)!.filename;
+    // The isolated state and temp roots can live on different filesystems.
+    const root = fs.mkdtempSync(path.join(path.dirname(privacyFile), "delivery-privacy-evidence-"));
     const filename = path.join(root, "runtime.sqlite");
     let journal = new RuntimeJournal(filename, { structuredHosts: true });
-    const privacyFile = roleMemoryCollection(true)!.filename;
     const unavailablePrivacy = path.join(root, "privacy.sqlite");
     const operationId = mode === "ordinary-send" ? "ordinary-delivery" : "spawn_message_privacy_evidence";
     const changePrivacy = () => {

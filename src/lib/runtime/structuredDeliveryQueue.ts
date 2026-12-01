@@ -4197,17 +4197,21 @@ export class StructuredDeliveryQueue {
       this.retrySoon();
       return { blocked: true, terminated: false };
     }
+    const writerChanged = !!effect.binding && writer.readable && writer.value !== effect.binding.writerClaim;
     if (effect.binding && writer.readable) {
       const key = this.port.currentHostSessionKey?.(effect.conversationId);
+      // A new Viewer can adopt the same live session. Recovery of a potentially
+      // issued control still requires the admission writer.
       if ((key?.sessionId ?? health.sessionKey) !== effect.binding.sessionId
         || (key && effect.binding.engine && key.engine !== effect.binding.engine)
-        || writer.value !== effect.binding.writerClaim) {
+        || (writerChanged && (recovering || !writer.value || health.sessionKey !== effect.binding.sessionId))) {
         if (recovering) return settleRecovery("uncertain", unverified);
         await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "stale-generation" });
         return { blocked: false, terminated: false };
       }
     }
-    const turnId = effect.turnId ?? (recovering ? durable?.turnId : health.turnId);
+    const verifyPendingTarget = recovering || writerChanged;
+    const turnId = effect.turnId ?? (verifyPendingTarget ? durable?.turnId : health.turnId);
     const pendingTarget = (facts: HostControlFacts) => effect.kind === "answer" ? !!request
       : !!turnId && facts.turnId === turnId && (facts.status === "active" || facts.status === "attention");
     // Legacy effects may carry only their request or turn ID. Retain the host
@@ -4244,7 +4248,7 @@ export class StructuredDeliveryQueue {
     try {
       // Blocking attention can change while the control still targets the same turn.
       let current = host.agentControlState?.();
-      if (recovering && !current) {
+      if (verifyPendingTarget && !current) {
         const refreshed = await this.readHealth(host);
         if (!refreshed.readable) return deferControl("structured host state is unavailable");
         current = refreshed.value;
@@ -4252,11 +4256,12 @@ export class StructuredDeliveryQueue {
       if (!ownsLane()) return deferControl("automatic-update-handoff");
       assertOwner();
       if (current && (current.sessionKey !== health.sessionKey || current.turnId !== health.turnId
-        || (recovering && (current.status === "dead" || current.status === "unhosted" || !pendingTarget(current))))) {
+        || (verifyPendingTarget && (current.status === "dead" || current.status === "unhosted"
+          || (effect.kind === "interrupt" && !pendingTarget(current)))))) {
         throw new StructuredSendRefusedError("stale-turn");
       }
-      if (effect.kind === "answer" && host.agentAttentionRequest
-        && (!request || request !== host.agentAttentionRequest(effect.attentionId!))) {
+      if (effect.kind === "answer" && (writerChanged || host.agentAttentionRequest)
+        && (!request || request !== host.agentAttentionRequest?.(effect.attentionId!))) {
         throw new StructuredAnswerError("attention changed before dispatch", "unavailable");
       }
       if (effect.kind === "answer") {
