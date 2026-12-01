@@ -777,6 +777,8 @@ async function publishHostState(
     state.status,
     turnId ?? "idle",
     state.pendingAttention.join(","),
+    // An acknowledgement from before writer cursors cannot cover this status.
+    "writer-cursor-v1",
     ...(projectionKey ? [projectionKey] : []),
   ].join(":");
   const launchPrefix = launch ? `structured-launch:${launch.id}:${producerKey}:` : null;

@@ -311,6 +311,9 @@ test("a delayed publication's replay keeps the attached writer's current turn", 
         yield { kind: "turn-ended", seq: 2, turnId: "earlier", status: "completed" } as const;
         yield { kind: "turn-started", seq: 3, turnId: "current" } as const;
       } });
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status",
+      producer: { kind: "codex-app-server", eventKey: `structured-host:codex:${key.sessionId}:0:3:active:current:` },
+      payload: { sessionKey: key, hostKind: "codex-app-server", host: "hosted", turn: "running", activeTurnId: "current", writerClaim: "fixture-owner:0" } });
     const observations: unknown[] = [];
     const append = client.append.bind(client);
     client.append = async event => {
