@@ -5692,8 +5692,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
 
   /* Respawn, the killed conversation's way back (§4.2). The conversation menu
      leaves it here deliberately: with no agent there is nothing to send to, so
-     the send slot IS the recovery. Same durable `resume` the dead-host banner
-     uses, followed by the snapshot refresh that clears the killed state. */
+     the send slot IS the recovery. The durable `resume`, followed by the snapshot refresh that clears the killed state. */
   const respawnAgent = async () => {
     if (slotBusy) return;
     setSlotBusy(true);

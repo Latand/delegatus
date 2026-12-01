@@ -1672,7 +1672,6 @@ export const en = {
   // Agent control strip (issue #241)
   "strip.live": "live",
   "strip.resume": "resume",
-  "strip.deadMode": "dead host",
   "strip.moreActions": "More actions",
   "strip.stopSubagent": "interrupts the root agent",
   "strip.compactSubagent": "not available for subagents",
@@ -1682,16 +1681,12 @@ export const en = {
   "strip.compactBusyTurn": "not while a turn is running",
   "strip.resolving": "resolving the agent host…",
 
-  // Dead-host banner (issue #247)
-  "deadHost.title": "Agent inactive · {since} — sending brings it back",
-  "deadHost.body": "Write and send as usual. Your message is saved first, text and images together, then the agent is started again and the message is delivered. Pending approvals expired. The controls below are optional.",
-  "deadHost.respawn": "Respawn conversation",
-  "deadHost.attach": "Open in terminal",
+  // Finished agent host (issue #247)
   "deadHost.recheck": "Re-check",
   "deadHost.recheckFailed": "Couldn't reach the runtime — try again.",
   "strip.recheckHint": "Re-check the runtime host",
   "deadHost.respawnFailed": "Respawn failed — try again.",
-  "deadHost.sendBlocked": "host is dead — respawn to continue",
+  "deadHost.sendBlocked": "the agent finished — re-check, then send",
   "deadHost.notResumable": "This conversation has no session of its own to resume. Continue in its root conversation, or open it in your terminal.",
   "deadHost.rootRemoved": "The root conversation this one belongs to is gone, so there is nothing left to resume. Start a new conversation — your text and attachments are kept.",
   "deadHost.expiredCard": "expired — the host died before this was answered",

@@ -8245,3 +8245,93 @@ describe("dictation recovery status", () => {
     } finally { await browser?.close(); sockets.close(); served.stop(); }
   });
 });
+
+describe("finished agent", () => {
+  /*
+   * A finished agent reads as an outcome, not a fault (operator, 2026-12-01).
+   * The recovery banner and its buttons are gone; on the desktop the header's
+   * age carries the state, «done · 16 min ago», or «stopped · …» for a host
+   * lost over an open turn, in the age's own quiet tone. The phone has no
+   * pane header (its bar owns the state phrase), so its frames prove the
+   * banner is gone and the composer stays usable. Every language, theme and
+   * width, with one width between the named pair.
+   */
+  const NOW = new Date("2026-12-01T10:00:00.000Z");
+  browserTest("the pane says done quietly, keeps the composer, and shows no recovery banner", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "finished-agent");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE);
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    try {
+      for (const turn of ["settled", "open"] as const) for (const lang of ["en", "uk"] as const)
+        for (const theme of ["light", "dark"] as const) for (const width of [390, 900, 1440]) {
+          const tag = `${turn}-${lang}-${theme}-${width}`;
+          const phone = width === 390;
+          const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=finished-agent&lang=${lang}&turn=${turn}`,
+            { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, NOW);
+          try {
+            const textarea = page.locator("textarea").first();
+            await textarea.waitFor();
+            expect(await textarea.isEditable()).toBe(true);
+            expect(await page.locator("[data-dead-host-banner]").count()).toBe(0);
+            /* Nothing on the screen wears the danger tone or raises an alert. */
+            const alarming = await page.evaluate(() => [...document.querySelectorAll(".text-danger, .bg-danger, .bg-danger-soft, .border-danger, [role=alert]")]
+              .filter((node) => (node as HTMLElement).offsetParent !== null).map((node) => (node as HTMLElement).outerHTML.slice(0, 120)));
+            expect(alarming).toEqual([]);
+            expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+            const ended = page.locator("[data-host-ended]");
+            if (phone) {
+              expect(await ended.count()).toBe(0);
+            } else {
+              const age = translate(lang, "time.agoMin", { n: 16 });
+              const phrase = turn === "settled" ? translate(lang, "mobile2.chat.stateDone", { age }) : translate(lang, "mobile2.chat.stateKilledAge", { age });
+              expect(await ended.getAttribute("data-host-ended")).toBe(turn === "settled" ? "done" : "killed");
+              expect(await ended.innerText()).toBe(phrase);
+              expect(await ended.locator("button").count()).toBe(0);
+              /* Measured from the text range: whole, inside the window and its header, and readable. */
+              const reading = await ended.evaluate((node) => {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                const text = range.getBoundingClientRect();
+                const header = node.closest("header")!.getBoundingClientRect();
+                const parse = (value: string) => (value.match(/[\d.]+/g) ?? []).map(Number);
+                const luminance = ([r, g, b]: number[]) => {
+                  const channel = (c: number) => { const v = c / 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+                  return 0.2126 * channel(r!) + 0.7152 * channel(g!) + 0.0722 * channel(b!);
+                };
+                let surface: Element | null = node;
+                let background = "rgba(0, 0, 0, 0)";
+                while (surface) {
+                  const fill = getComputedStyle(surface).backgroundColor;
+                  if (parse(fill)[3] !== 0 && fill !== "rgba(0, 0, 0, 0)" && fill !== "transparent") { background = fill; break; }
+                  surface = surface.parentElement;
+                }
+                const fg = luminance(parse(getComputedStyle(node).color));
+                const bg = luminance(parse(background));
+                return {
+                  text: { left: text.left, right: text.right, top: text.top, bottom: text.bottom },
+                  header: { left: header.left, right: header.right, top: header.top, bottom: header.bottom },
+                  clipped: (node as HTMLElement).scrollWidth > (node as HTMLElement).clientWidth + 0.5,
+                  color: getComputedStyle(node).color, background,
+                  contrast: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05),
+                  fontSize: getComputedStyle(node).fontSize,
+                  viewport: window.innerWidth,
+                };
+              });
+              readings[tag] = reading;
+              expect(reading.clipped).toBe(false);
+              expect(reading.text.left).toBeGreaterThanOrEqual(reading.header.left);
+              expect(reading.text.right).toBeLessThanOrEqual(Math.min(reading.header.right, reading.viewport));
+              expect(reading.text.top).toBeGreaterThanOrEqual(reading.header.top);
+              expect(reading.text.bottom).toBeLessThanOrEqual(reading.header.bottom);
+              expect(reading.contrast).toBeGreaterThanOrEqual(4.5);
+            }
+            await page.screenshot({ path: path.join(out, `${tag}.png`) });
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); served.stop(); }
+  });
+});

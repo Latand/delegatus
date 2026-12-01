@@ -308,8 +308,8 @@ test.each(["en", "uk"] as const)(
       expect(send).toBeTruthy();
       expect(send.getAttribute("aria-disabled")).toBe("false");
       expect(send.disabled).toBe(false);
-      /* No "host is dead — respawn to continue" strip stands between the
-         operator and the send. */
+      /* No send-blocked strip stands between the operator and the send: a
+         message to a finished agent brings it back by itself. */
       expect(host.querySelector('[data-testid="composer-send-blocked"]')).toBeNull();
       expect(host.textContent).not.toContain(translate(locale, "deadHost.sendBlocked"));
 

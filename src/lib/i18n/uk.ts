@@ -1714,7 +1714,6 @@ export const uk: Record<keyof typeof en, Message> = {
   // Agent control strip (issue #241)
   "strip.live": "наживо",
   "strip.resume": "відновити",
-  "strip.deadMode": "мертвий хост",
   "strip.moreActions": "Більше дій",
   "strip.stopSubagent": "перериває кореневого агента",
   "strip.compactSubagent": "недоступно для субагентів",
@@ -1724,16 +1723,12 @@ export const uk: Record<keyof typeof en, Message> = {
   "strip.compactBusyTurn": "недоступно, поки триває хід",
   "strip.resolving": "визначаємо середовище агента…",
 
-  // Dead-host banner (issue #247)
-  "deadHost.title": "Агент неактивний · {since} — надсилання поверне його",
-  "deadHost.body": "Пишіть і надсилайте як завжди. Повідомлення спершу зберігається цілком — і текст, і зображення, — потім агент запускається знову й повідомлення доставляється. Очікувані підтвердження застаріли. Елементи керування нижче — необовʼязкові.",
-  "deadHost.respawn": "Відновити розмову",
-  "deadHost.attach": "Відкрити в терміналі",
+  // Finished agent host (issue #247)
   "deadHost.recheck": "Перевірити знову",
   "deadHost.recheckFailed": "Не вдалося зʼєднатися зі середовищем — спробуйте ще раз.",
   "strip.recheckHint": "Перевірити хост середовища ще раз",
   "deadHost.respawnFailed": "Не вдалося перезапустити — спробуйте ще раз.",
-  "deadHost.sendBlocked": "хост мертвий — відновіть, щоб продовжити",
+  "deadHost.sendBlocked": "агент завершив — перевірте ще раз і надішліть",
   "deadHost.notResumable": "Ця розмова не має власної сесії, яку можна відновити. Продовжте в кореневій розмові або відкрийте її в терміналі.",
   "deadHost.rootRemoved": "Кореневої розмови, якій належить ця, більше немає, тож відновлювати нічого. Почніть нову розмову — текст і вкладення збережено.",
   "deadHost.expiredCard": "застаріло — хост помер, перш ніж на це відповіли",

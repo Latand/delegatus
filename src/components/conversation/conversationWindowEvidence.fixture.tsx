@@ -145,6 +145,7 @@ export type ConversationWindowCase =
   | "auth-terminal"
   | "clean-terminal"
   | "dead-host-composer"
+  | "finished-agent"
   | "dead-host-not-resumable"
   | "dead-host-queued"
   | "dead-host-resuming"
@@ -2259,6 +2260,54 @@ function ParallelFailureFixture() {
    request (`?kind=permission|question`). The driver answers `/api/runtime/answer`
    itself, so the frame shows the answered line while the answer is out and the
    buttons with the reason once it is refused. */
+/* A finished agent (operator, 2026-12-01): its host is gone after the turn
+   settled, sixteen minutes ago. The production pane reads it from a dead
+   runtime projection, says «done · 16 min ago» where its header already
+   tells the age, and keeps the composer, since a message brings the agent
+   back. `turn=open` is the host lost over an open turn instead. */
+function mountFinishedAgent(root: HTMLElement): void {
+  const conversationId = "conversation_finished_agent";
+  const turnOpen = params.get("turn") === "open";
+  const now = Date.now();
+  const lines = [LIFE_OPENING];
+  setLogFeedDependenciesForTests({ useLogTail: () => ({
+    lines, linesStart: 0, size: lines.length, loading: false, error: null,
+    tickTime: null, paused: false, setPaused() {}, clear() {}, hasMore: false, loadingOlder: false,
+    loadOlder: async () => 0, prependGen: 0,
+  }) });
+  const file = {
+    ...(LIFE_CODEX_FILE as unknown as Record<string, unknown>),
+    path: "/codex-finished-agent.jsonl", name: "codex-finished-agent.jsonl", conversationId,
+    title: "Check the release branch and report which lane owns the blocker",
+    model: "gpt-6.1-terra", effort: "high", fast: false,
+    proc: "killed", pid: null, activity: "idle", activityReason: "turn_evidence_idle",
+    mtime: now / 1000 - 16 * 60,
+    lastTurn: { startedAt: now - 22 * 60_000, endedAt: turnOpen ? null : now - 16 * 60_000 },
+    pendingQuestion: null, waitingInput: null,
+  } as unknown as FileEntry;
+  const store = emptyStore();
+  store.sessions[conversationId] = {
+    conversationId, sessionKey: { engine: "codex", sessionId: "codex-session-finished" }, hostKind: "codex-app-server",
+    host: "dead", turn: turnOpen ? "unknown" : "idle", provenance: "structured", revision: 1, attentionIds: [], recentReceipts: [],
+    accountId: null, parentConversationId: null, flowId: null, workflowId: null, cwd: "viewer", artifactPath: file.path,
+    capabilities: { steer: true, structuredAttention: true, imageInput: { supported: true }, runtimeSettings: { perTurnEffort: true, perTurnModel: false } },
+    activeTurnId: null,
+  } as unknown as RuntimeSession;
+  const state: RuntimeBusState = { store, connection: "live", resyncedAt: null, lastEventAt: null, enabled: true, structuredHostsEnabled: true };
+  setRuntimeBusForTests({
+    getState: () => state, subscribe: () => () => undefined, subscribeFilesRevision: () => () => undefined,
+    start: () => undefined, stop: () => undefined, refresh: async () => true,
+  });
+  const noop = () => undefined;
+  createRoot(root).render(
+    <main data-evidence-case="finished-agent" className="flex h-dvh min-h-0 flex-col bg-canvas p-3 text-primary">
+      <div className="mx-auto flex min-h-0 w-full max-w-[720px] flex-1">
+        <BranchPane file={file} tasks={[]} isRoot onClose={noop} onToggleExpand={noop} />
+      </div>
+    </main>,
+  );
+}
+
 function mountAttentionAnswer(root: HTMLElement): void {
   const uk = params.get("lang") === "uk";
   const kind = params.get("kind") === "question" ? "question" : "permission";
@@ -2394,6 +2443,7 @@ else if (root && requested === "document-links") {
 }
 else if (root && requested === "seat-inbox") createRoot(root).render(<InboxFixture />);
 else if (root && requested === "attention-answer") mountAttentionAnswer(root);
+else if (root && requested === "finished-agent") mountFinishedAgent(root);
 else if (root && requested === "parallel-failure") createRoot(root).render(<ParallelFailureFixture />);
 else if (root && requested === "retired-orchestrator") mountRetiredOrchestrator(root);
 else if (root && requested === "lifecycle") mountLifecycle(root);
