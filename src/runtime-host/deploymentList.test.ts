@@ -61,6 +61,7 @@ test.each(["disabled", "managed"] as const)("HTTP deployment list fetches a boun
   server.on("connection", (socket) => writes.push(spyOn(socket, "write")));
   const previous = process.env.LLV_RUNTIME_HOST_SOCKET;
   process.env.LLV_RUNTIME_HOST_SOCKET = socketPath;
+  // Force the first GET to resolve install mode through the new host.
   setSelfUpdateServiceForTests(null);
   try {
     const response = await GET(new NextRequest("http://localhost/api/runtime/deployments?limit=1"));
@@ -88,6 +89,8 @@ test.each(["disabled", "managed"] as const)("HTTP deployment list fetches a boun
     const probes = calls.filter(({ request }) => request.method === "viewer-deployment-read");
     console.log(JSON.stringify({ profile: "deployment-list-wire", mode, wireBytes, probeWireBytes: probes.map(({ request }) => replies.get(request.id)!.bytes) }));
     expect(wireBytes).toBeLessThan(64 * 1024);
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(snapshotJson).not.toHaveBeenCalled();
     for (const { request, queries } of probes) {
       const reply = replies.get(request.id)!;
       expect(request.params).toEqual({ deploymentId: "self-update-mode-probe" });
@@ -95,9 +98,9 @@ test.each(["disabled", "managed"] as const)("HTTP deployment list fetches a boun
       expect(reply.bytes).toBeLessThan(1024);
       if (mode === "managed") {
         expect(reply.response).toMatchObject({ ok: true, result: null });
-        expect(snapshot).not.toHaveBeenCalled();
-        expect(snapshotJson).not.toHaveBeenCalled();
         expect(queries).toEqual(["SELECT status_json FROM viewer_deployments WHERE deployment_id = ?"]);
+      } else {
+        expect(queries).toEqual([]);
       }
     }
   } finally {
