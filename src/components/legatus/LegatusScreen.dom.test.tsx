@@ -136,9 +136,14 @@ test("a remote card opens that machine's own Delegatus from › and from its men
     /* The local card's badge is named for a screen reader; the remote cards carry none. */
     expect(cards[0]!.querySelector("[data-rail-needs]")!.getAttribute("aria-label")).toBe("Needs you 2");
     expect(cards[1]!.querySelector("[data-rail-needs]")).toBeNull();
-    /* The remote tick is a static face with a lock: no switch to move. */
-    expect(cards[1]!.querySelector("[data-legatus-remote-tick]")!.textContent).toBe("Its tick is set on PC");
-    expect(cards[1]!.className).toContain("remote");
+    /* The remote tick is one plain line with a lock: no switch to move, no box, the machine in its title. */
+    const remoteTick = cards[1]!.querySelector("[data-legatus-remote-tick]") as HTMLElement;
+    expect(remoteTick.textContent).toBe("Tick set there");
+    expect(remoteTick.getAttribute("title")).toBe("Its tick is set there: PC");
+    expect(remoteTick.className).not.toContain("border");
+    /* The product's remote look: the pinstripe surface whose edge colour it defines. */
+    expect(cards[1]!.classList.contains("remote")).toBe(true);
+    expect(cards[1]!.classList.contains("remote-surface")).toBe(true);
 
     await click(cards[0]!.querySelector("[data-legatus-card-open]"));
     expect(boards).toEqual(["repo-ledger"]);
@@ -159,6 +164,39 @@ test("a remote card opens that machine's own Delegatus from › and from its men
   } finally {
     (dom as unknown as { open: typeof windowOpen }).open = windowOpen;
   }
+});
+
+test("phone: a card's name is its way in, with one control beside it, so two cards to a row keep one height", async () => {
+  const boards: string[] = [];
+  const host = await render(
+    <div className="kb">
+      <OrchestratorGrid
+        cards={[card("repo-ledger"), card("repo-shared", { remote: true, machine: "staging", install: "install-staging", state: "waiting", url: null, path: null, conversationId: null })]}
+        files={[file("/sessions/repo-ledger.jsonl", "live")]}
+        projectName={(project) => ({ "repo-ledger": "ledger", "repo-shared": "shared" })[project] ?? project}
+        needsByProject={new Map([["repo-ledger", 2]])}
+        phone
+        onOpenProject={(project) => boards.push(project)}
+      />
+    </div>,
+  );
+  const cards = [...host.querySelectorAll("[data-legatus-card]")];
+  for (const node of cards) {
+    const open = node.querySelector("[data-legatus-card-open]") as HTMLButtonElement;
+    /* One open control, the name's own button; the row's other control is ⋯. */
+    expect(node.querySelectorAll("[data-legatus-card-open]")).toHaveLength(1);
+    expect(open.querySelector("[data-legatus-card-name]")).not.toBeNull();
+    expect([...node.querySelector("[data-legatus-card-controls]")!.querySelectorAll("button")].map((button) => button.hasAttribute("data-legatus-card-menu"))).toEqual([true]);
+  }
+  /* The count leaves the name's row on a phone and stays on the card, named for a screen reader. */
+  expect(cards[0]!.querySelector("[data-legatus-card-controls] [data-rail-needs]")).toBeNull();
+  expect(cards[0]!.querySelector("[data-rail-needs]")!.getAttribute("aria-label")).toBe("Needs you 2");
+  await click(cards[0]!.querySelector("[data-legatus-card-open]"));
+  expect(boards).toEqual(["repo-ledger"]);
+  /* A machine this one never dials: the name stays readable and says where to open it. */
+  const unreachable = cards[1]!.querySelector("[data-legatus-card-open]") as HTMLButtonElement;
+  expect(unreachable.disabled).toBe(true);
+  expect(unreachable.getAttribute("aria-label")).toBe("staging dials this machine; open it there");
 });
 
 const screenProps = {
@@ -213,7 +251,7 @@ test("«Answered for you» carries no count and says nobody answered yet; «Need
   await until(() => host.querySelector('[data-decision-tab="decisions"]')!.getAttribute("aria-selected") === "true");
 });
 
-test("CPU and RAM are two calm meters on one grid: a thin track, the band as a shaded segment, no handle, the number at the right, red only above the band", async () => {
+test("CPU and RAM are two calm meters on one grid: a thin track, the band under one continuous fill, no handle, the number at the right, red only above the band", async () => {
   const host = await render(<LegatusLoad system={{ ramTotal: 100, ramAvailable: 6, swapTotal: 0, swapUsed: 0, loadAverage: 6.4, cpuCores: 8, capturedAt: "" }} />);
   const grid = host.querySelector("[data-legatus-load] .grid")!;
   /* Label, track, number for each row, in one three-column grid: the labels and the numbers line up. */
@@ -227,8 +265,13 @@ test("CPU and RAM are two calm meters on one grid: a thin track, the band as a s
     expect(band.className).not.toMatch(/border|rounded-full|shadow/);
     expect(band.style.left).toBe("75%");
     expect(band.style.width).toBe("10%");
-    expect(meter(label).querySelectorAll("span").length).toBe(2);
+    /* The band lies under the fill, so the fill is drawn after it and is never cut by it. */
+    const parts = [...meter(label).children].map((part) => part.hasAttribute("data-load-band") ? "band" : part.hasAttribute("data-load-fill") ? "fill" : part.hasAttribute("data-load-band-in-fill") ? "tone" : "?");
+    expect(parts).toEqual(["band", "fill", "tone"]);
   }
+  /* Inside the fill the band is a lighter tone over exactly the covered part: 80 % covers 75–80, 94 % the whole band. */
+  expect((meter("CPU").querySelector("[data-load-band-in-fill]") as HTMLElement).style.width).toBe("5%");
+  expect((meter("RAM").querySelector("[data-load-band-in-fill]") as HTMLElement).style.width).toBe("10%");
   /* 80 % sits in the band: the muted fill. 94 % is above it: red, in the fill and the number. */
   expect(meter("CPU").getAttribute("data-load-place")).toBe("in");
   expect((meter("CPU").querySelector("[data-load-fill]") as HTMLElement).style.backgroundColor).toBe("var(--color-muted)");

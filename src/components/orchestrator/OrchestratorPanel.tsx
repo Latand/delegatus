@@ -49,6 +49,7 @@ import {
   rotateMandateLine,
   rotateMandateView,
   SEAT_BIND_TIMEOUT_MS,
+  SEAT_BADGE_WORD,
   seatBadgeOf,
   seatBindPending,
   seatFailureCopy,
@@ -185,6 +186,8 @@ export interface LegatusSeatSlots {
   column: (tab: DecisionTab, onTab: (tab: DecisionTab) => void, focus: { reviewId?: string; nonce: number } | null) => ReactNode;
   /** The forms waiting across projects: the header button's own number. */
   count: number;
+  /** The machine's workers, in the header's facts row beside the engine and the tick. */
+  workersFact?: ReactNode;
 }
 
 export function OrchestratorPanel({
@@ -421,8 +424,10 @@ export function OrchestratorPanel({
     unboundForMs,
     transcriptMissing,
     transcriptPending,
-    /* The seat «needs you» while a form of its project waits, as «Needs you» counts. */
-    formsWaiting: openDecisionCount > 0,
+    /* The seat «needs you» while a form of its project waits, as «Needs you» counts.
+       Legatus's seat says only what its own turn does: its card's «Needs you N»
+       already counts every form, and the phone card reads the same word. */
+    formsWaiting: !legatus && openDecisionCount > 0,
   });
   /**
    * A rotation whose outcome is not yet settled KEEPS the panel, even after the
@@ -624,6 +629,7 @@ export function OrchestratorPanel({
                 opening={rotateOpening}
                 onRotate={() => void openRotate(state.conversationId)}
                 hostControls={file ? <ProcessStatusControls file={file} hideChip compact /> : null}
+                {...(legatus?.workersFact ? { workersFact: legatus.workersFact } : {})}
               />
             </span>
           ) : null}
@@ -852,6 +858,11 @@ export function OrchestratorPanel({
                 {decisionColumn}
               </div>
             </div>
+          ) : file && legatus && reportsOpen && reportsAvailable ? (
+            /* The Legatus column in the chat's place, where the seat is too
+               narrow to hold it beside: it takes the whole height, and the
+               composer stays with the chat the toggle brings back. */
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-legatus-column-alone="">{decisionColumn}</div>
           ) : file ? (
             <OrchestratorConversation
               file={file}
@@ -1330,16 +1341,16 @@ const WARNING_BADGE = "border-warning/45 bg-warning-soft text-warning";
     is claimed ONLY by a conversation that is actually hosted, and the warning
     tone the rest of the app spends on a wait is what «needs you» wears. */
 const SEAT_BADGE: Record<SeatBadge, { tone: string; key: MessageKey }> = {
-  "needs-you": { tone: WARNING_BADGE, key: "orchPanel.badgeNeedsYou" },
-  working: { tone: "border-success/45 bg-success-soft text-success", key: "orchPanel.badgeWorking" },
+  "needs-you": { tone: WARNING_BADGE, key: SEAT_BADGE_WORD["needs-you"] },
+  working: { tone: "border-success/45 bg-success-soft text-success", key: SEAT_BADGE_WORD.working },
   /* Hosted and idle. Not green: green is the word for a turn that is running,
      and an agent awaiting input is a state the operator may want to act on. */
-  waiting: { tone: QUIET_BADGE, key: "orchPanel.badgeWaiting" },
-  stalled: { tone: WARNING_BADGE, key: "orchPanel.badgeStalled" },
-  resumable: { tone: QUIET_BADGE, key: "orchPanel.badgeResumable" },
-  dead: { tone: DANGER_BADGE, key: "orchPanel.badgeDead" },
-  resolving: { tone: QUIET_BADGE, key: "orchPanel.badgeResolving" },
-  missing: { tone: DANGER_BADGE, key: "orchPanel.badgeTranscriptMissing" },
+  waiting: { tone: QUIET_BADGE, key: SEAT_BADGE_WORD.waiting },
+  stalled: { tone: WARNING_BADGE, key: SEAT_BADGE_WORD.stalled },
+  resumable: { tone: QUIET_BADGE, key: SEAT_BADGE_WORD.resumable },
+  dead: { tone: DANGER_BADGE, key: SEAT_BADGE_WORD.dead },
+  resolving: { tone: QUIET_BADGE, key: SEAT_BADGE_WORD.resolving },
+  missing: { tone: DANGER_BADGE, key: SEAT_BADGE_WORD.missing },
 };
 
 /**

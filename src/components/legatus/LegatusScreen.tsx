@@ -1,7 +1,7 @@
 "use client";
 
 import { Landmark, LoaderCircle, MessageCircleQuestionMark } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 
 import type { MobileAttentionEntry } from "@/components/attention/attentionQueue";
 import { AnsweredForYou, DecisionList, DecisionTabs, type DecisionTab } from "@/components/decisions/DecisionColumn";
@@ -133,6 +133,13 @@ function OwnerRuns() {
   );
 }
 
+/** The machine's workers against its limit: one fact, on the phone card's row and in the desktop seat's header. */
+function LegatusWorkers({ workers, desktop = false }: { workers: { running: number; limit: number }; desktop?: boolean }) {
+  const { t } = useLocale();
+  const tone = workers.running > workers.limit ? "text-warning" : "text-secondary";
+  return <span data-legatus-fact="workers" className={`${desktop ? "inline-flex h-6 shrink-0 items-center px-1 text-caption" : ""} tabular-nums ${tone}`}>{t("workers.face", { running: workers.running, limit: workers.limit })}</span>;
+}
+
 /** The phone card's one facts row: the tick's schedule, the engine, the machine's workers. */
 function LegatusFacts({ project, now, engine, workers }: { project: string; now: number; engine: string | null; workers: { running: number; limit: number } | null }) {
   const { t } = useLocale();
@@ -145,7 +152,7 @@ function LegatusFacts({ project, now, engine, workers }: { project: string; now:
         {t("legatus.facts.tick", { schedule: reading.chip })}
       </span>
       {engine ? <EngineBadge engine={engine} className="h-5 px-1.5 text-caption font-semibold" /> : null}
-      {workers ? <span data-legatus-fact="workers" className={workers.running > workers.limit ? "text-warning" : undefined}>{t("workers.face", { running: workers.running, limit: workers.limit })}</span> : null}
+      {workers ? <LegatusWorkers workers={workers} /> : null}
     </p>
   );
 }
@@ -176,6 +183,9 @@ function LegatusMark() {
     </span>
   );
 }
+
+/** The seat's own column (`.kb .seat`): what the lines above and below it follow before it is measured. */
+const SEAT_COLUMN = "mx-auto w-[calc(100%-2*var(--kb-edge))] max-w-[1040px]";
 
 export interface LegatusScreenProps {
   files: readonly FileEntry[];
@@ -240,11 +250,29 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
   }, [needsNonce, seatHolds]);
 
   const legatusKey = read?.project ?? null;
+  const workers = read?.workers ?? null;
   const slots = useMemo<LegatusSeatSlots | undefined>(() => legatusKey ? {
     belowHeader: <LegatusSeatLines project={legatusKey} now={now} {...(initialSystem !== undefined ? { initialSystem } : {})} />,
     column: (columnTab, onTab, focus) => <LegatusColumn project={legatusKey} tab={columnTab} onTab={onTab} focus={focus} count={waitingCount} {...(waits ? { waits } : {})} />,
     count: waitingCount,
-  } : undefined, [legatusKey, now, initialSystem, waitingCount, waits]);
+    ...(workers ? { workersFact: <LegatusWorkers workers={workers} desktop /> } : {}),
+  } : undefined, [legatusKey, now, initialSystem, waitingCount, waits, workers]);
+
+  /* The orchestrators stand in the seat's own column: its width, whether the
+     default or one the operator dragged, so the screen has one left and one right edge. */
+  const pageRef = useRef<HTMLDivElement>(null);
+  const [seatWidth, setSeatWidth] = useState<number | null>(null);
+  useEffect(() => {
+    const page = pageRef.current;
+    if (phone || !page || typeof ResizeObserver === "undefined") return;
+    const seatNode = page.querySelector<HTMLElement>("[data-legatus-seat], [data-legatus-seat-placeholder]");
+    if (!seatNode) return;
+    const fit = () => setSeatWidth(seatNode.getBoundingClientRect().width || null);
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(seatNode);
+    return () => observer.disconnect();
+  }, [phone, state, legatusKey]);
 
   const grid = (
     <OrchestratorGrid
@@ -294,7 +322,9 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
                 {notStarted}
               </section>
             )}
-            <section className="flex min-h-[320px] flex-col overflow-hidden rounded-surface border border-border bg-card">
+            {/* The column grows with its rows under the screen's one scroll: a
+                form opened here is read and answered without a second scroller. */}
+            <section data-legatus-column-flow="" className="flex shrink-0 flex-col overflow-clip rounded-surface border border-border bg-card">
               <LegatusColumn project={read?.project ?? null} tab={tab} onTab={setTab} count={waitingCount} {...(waits ? { waits } : {})} touch />
             </section>
             {grid}
@@ -338,10 +368,10 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
         />
         <div className="kb-body">
           <div className="kb-pane">
-            <div className="kb-page">
-              {failedLine ? <div className="kb-viewer px-[var(--kb-edge)] pt-2">{failedLine}</div> : null}
+            <div className="kb-page" ref={pageRef}>
+              {failedLine ? <div className={`kb-viewer pt-2 ${SEAT_COLUMN}`} style={seatWidth ? { width: seatWidth } : undefined}>{failedLine}</div> : null}
               {seat}
-              <div id={gridId} tabIndex={-1} className="kb-viewer px-[var(--kb-edge)] pb-6 pt-4 outline-none">{grid}</div>
+              <div id={gridId} tabIndex={-1} data-legatus-grid-column="" className={`kb-viewer pb-6 pt-4 outline-none ${SEAT_COLUMN}`} style={seatWidth ? { width: seatWidth } : undefined}>{grid}</div>
             </div>
           </div>
         </div>

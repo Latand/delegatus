@@ -71,7 +71,10 @@ machine and on the machines you linked. The sidebar shows it after
 - **Its screen.** Legatus's seat with its chat, its state and next wake, the
   machine's CPU and RAM against a 75–85 % target, and **How far Legatus decides
   alone**, closed. Beside the chat its column holds **Needs you N**,
-  **Reports** and **Answered for you**. Under the seat, one card per
+  **Reports** and **Answered for you**. In a narrow window the column takes
+  the chat's place, and the column's toggle in the seat's header brings the
+  chat and its composer back. On a phone the column scrolls with the screen.
+  Under the seat, one card per
   orchestrator on every machine; a card on another machine opens that
   machine's own Delegatus.
 - **Not started.** An installation starts without Legatus. The screen says so

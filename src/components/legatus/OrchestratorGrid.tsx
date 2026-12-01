@@ -73,7 +73,7 @@ export function remoteBoardUrl(base: string, project: string): string | null {
   } catch { return null; }
 }
 
-function OrchestratorCard({ entry, onOpenProject }: { entry: GridCard; onOpenProject: (project: string) => void }) {
+function OrchestratorCard({ entry, phone, onOpenProject }: { entry: GridCard; phone: boolean; onOpenProject: (project: string) => void }) {
   const { t } = useLocale();
   const { card, state, name, needs } = entry;
   const machine = card.machine ?? t("legatus.grid.thisMachine");
@@ -86,6 +86,7 @@ function OrchestratorCard({ entry, onOpenProject }: { entry: GridCard; onOpenPro
     if (!card.remote) onOpenProject(card.project);
     else if (remoteUrl) window.open(remoteUrl, "_blank", "noopener,noreferrer");
   };
+  const needsMark = <NeedsMark count={needs} label={t("legatus.grid.needsAria", { count: needs })} />;
   const items: KanbanMenuItem[] = card.remote
     ? [
       { type: "item", label: openLabel, disabled: !remoteUrl, onSelect: open },
@@ -95,19 +96,36 @@ function OrchestratorCard({ entry, onOpenProject }: { entry: GridCard; onOpenPro
     : [{ type: "item", label: openLabel, onSelect: open }];
   return (
     <article
-      className={`card${card.remote ? " remote" : ""}`}
+      className={`card${card.remote ? " remote remote-surface" : ""}`}
       data-legatus-card={card.project}
       data-legatus-card-state={state}
       data-legatus-card-remote={card.remote ? "1" : "0"}
       aria-label={name}
     >
-      {/* The name keeps its whole width: on a narrow card (two to a phone's row) the
-          needs mark, ⋯ and › wrap under it, and only a name wider than the card is
-          ellipsized, its full text in the title and the card's accessible name. */}
+      {/* The name keeps its whole width, and the controls sit at the right of
+          its row; only a name too wide to share the row sends them under it,
+          still at the right. On a phone the name is itself the way in (with
+          its ›), so the row holds one 44 px control and two cards to a row
+          keep one height; its «Needs you» count moves to the card's last row. A name wider than the card is ellipsized, its full
+          text in the title and the card's accessible name. */}
       <div className="flex min-w-0 flex-wrap items-center gap-1" data-legatus-card-head="">
-        <span className="block min-w-0 max-w-full flex-[1_0_auto] truncate text-ui font-semibold text-primary" data-legatus-card-name="" title={name}>{name}</span>
-        <span className="ml-auto flex shrink-0 items-center gap-1">
-          {needs > 0 ? <NeedsMark count={needs} label={t("legatus.grid.needsAria", { count: needs })} /> : null}
+        {phone ? (
+          <button
+            type="button"
+            className="flex min-h-11 min-w-0 max-w-full flex-[1_0_auto] items-center gap-0.5 rounded-control text-left text-ui font-semibold text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:text-muted"
+            aria-label={openLabel}
+            disabled={card.remote && !remoteUrl}
+            data-legatus-card-open={card.remote ? "remote" : "board"}
+            onClick={open}
+          >
+            <span className="block min-w-0 truncate" data-legatus-card-name="" title={name}>{name}</span>
+            <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+          </button>
+        ) : (
+          <span className="block min-w-0 max-w-full flex-[1_0_auto] truncate text-ui font-semibold text-primary" data-legatus-card-name="" title={name}>{name}</span>
+        )}
+        <span className="ml-auto flex shrink-0 items-center justify-end gap-1" data-legatus-card-controls="">
+          {needs > 0 && !phone ? needsMark : null}
           <button
             type="button"
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-primary hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
@@ -119,32 +137,37 @@ function OrchestratorCard({ entry, onOpenProject }: { entry: GridCard; onOpenPro
           >
             <MoreHorizontal className="h-4 w-4" aria-hidden />
           </button>
-          <button
-            type="button"
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-primary hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:text-muted [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
-            aria-label={openLabel}
-            title={openLabel}
-            disabled={card.remote && !remoteUrl}
-            data-legatus-card-open={card.remote ? "remote" : "board"}
-            onClick={open}
-          >
-            <ChevronRight className="h-4 w-4" aria-hidden />
-          </button>
+          {phone ? null : (
+            <button
+              type="button"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-primary hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:text-muted [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
+              aria-label={openLabel}
+              title={openLabel}
+              disabled={card.remote && !remoteUrl}
+              data-legatus-card-open={card.remote ? "remote" : "board"}
+              onClick={open}
+            >
+              <ChevronRight className="h-4 w-4" aria-hidden />
+            </button>
+          )}
         </span>
       </div>
-      <p className="m-0 flex min-w-0 items-center gap-1.5 text-label text-muted">
-        <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${STATE_DOT[state]}`} />
-        <span className="min-w-0 truncate">{machine} · {t(STATE_WORD[state])}{card.stale ? ` · ${t("legatus.grid.state.stale")}` : ""}</span>
+      <p className="m-0 flex min-w-0 items-baseline gap-1.5 text-label text-muted" data-legatus-card-status="">
+        <span aria-hidden className={`h-2 w-2 shrink-0 translate-y-[-1px] rounded-full ${STATE_DOT[state]}`} />
+        <span className="min-w-0 break-words">{machine} · {t(STATE_WORD[state])}{card.stale ? ` · ${t("legatus.grid.state.stale")}` : ""}</span>
       </p>
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         {card.remote ? (
+          /* One plain line: the machine is named on the line above, so the tick only says it is set there. */
           <span data-legatus-remote-tick="" title={t("legatus.grid.remoteTick", { machine })}
-            className="inline-flex h-6 min-w-0 items-center gap-1 rounded-full border border-dashed border-strong px-2 text-caption font-semibold text-muted">
+            className="inline-flex min-h-6 min-w-0 items-center gap-1 text-caption text-muted">
             <Lock className="h-3 w-3 shrink-0" aria-hidden />
-            <span className="min-w-0 truncate">{t("legatus.grid.remoteTick", { machine })}</span>
+            <span className="min-w-0">{t("legatus.grid.remoteTickShort")}</span>
           </span>
         ) : <SeatTickChip project={card.project} projectName={name} />}
         {card.engine ? <EngineBadge engine={card.engine} className="h-6 px-2 text-caption font-semibold" title={card.model ?? undefined} /> : null}
+        {/* On a phone the name's row holds only the name and ⋯; the count rides the card's last row. */}
+        {needs > 0 && phone ? <span className="ml-auto">{needsMark}</span> : null}
       </div>
       {menu ? <KanbanMenu anchor={menu} label={t("legatus.grid.menu", { project: name })} items={items} onClose={() => setMenu(null)} /> : null}
     </article>
@@ -194,7 +217,7 @@ export function OrchestratorGrid({ cards, files, projectName, needsByProject, ph
         <p data-legatus-grid-empty="" className="m-0 text-ui text-muted">{t("legatus.grid.empty")}</p>
       ) : (
         <div ref={listRef} className="grid gap-3" style={{ gridTemplateColumns: phone ? "repeat(2, minmax(0, 1fr))" : "repeat(auto-fill, minmax(220px, 1fr))" }}>
-          {shown.map((entry) => <OrchestratorCard key={`${entry.card.install ?? "local"}:${entry.card.project}`} entry={entry} onOpenProject={onOpenProject} />)}
+          {shown.map((entry) => <OrchestratorCard key={`${entry.card.install ?? "local"}:${entry.card.project}`} entry={entry} phone={phone} onOpenProject={onOpenProject} />)}
         </div>
       )}
       {more > 0 || all && entries.length > perRow ? (

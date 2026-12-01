@@ -479,8 +479,11 @@ if (FORMS !== null) {
 const LEGATUS_STATE = params.get("legatus");
 const LEGATUS_KEY = "legatus:fixture-install";
 NAMES[LEGATUS_KEY] = "legatus";
+/* A running Legatus is in a turn in every state that has a seat, with its context read, so the
+   seat says what the operator asks of it («is it working?») on both surfaces. */
 const legatusSeat = LEGATUS_STATE && LEGATUS_STATE !== "not-started" && LEGATUS_STATE !== "member"
-  ? conversation(LEGATUS_KEY, "Legatus", { engine: "codex", model: "gpt-6.2-sol", ...(LEGATUS_STATE === "empty" ? working(40) : {}) })
+  ? conversation(LEGATUS_KEY, "Legatus", { engine: "codex", model: "gpt-6.2-sol", ...working(LEGATUS_STATE === "empty" ? 40 : 95),
+    ctx: { usedTokens: 310_000, windowTokens: 1_000_000, pct: 31, confidence: "exact" } })
   : null;
 if (legatusSeat) seats[LEGATUS_KEY] = legatusSeat;
 if (legatusSeat && LEGATUS_STATE !== "empty") {
@@ -521,6 +524,37 @@ function legatusDecisions(project: string | null) {
       createdAt: review.createdAt ?? iso(3_600), source: { conversationId: null }, variants: [], questions: question(review.title ?? String(row.text)) }] : [];
   });
   return [...fromTasks, ...fromSeats].filter((row) => project === null || row.project === project).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+/* The seats' wake schedules, as the summary view answers them: Legatus every
+   20 minutes, woken 7 minutes ago; every other seat on the hourly default. */
+function tickAnswer(project: string) {
+  const legatus = project === LEGATUS_KEY;
+  const minutes = legatus ? 20 : 60;
+  const settings = { project, enabled: true, wakeIntervalMinutes: legatus ? 20 : null, reason: null, monitorPrompt: null, until: null, updatedAt: legatus ? iso(3 * 3_600) : null, setBy: null };
+  return {
+    project, changed: false, at: iso(0), actor: { kind: "gateway", conversationId: null, project: null, seatEpoch: null },
+    settings, effective: { enabled: true, wakeIntervalMinutes: minutes, reason: null, monitorPrompt: null, until: null, isDefault: !legatus, configured: legatus, lapsed: false, updatedAt: settings.updatedAt },
+    defaults: { project, enabled: true, wakeIntervalMinutes: null, reason: null, monitorPrompt: null, until: null, updatedAt: null, setBy: null },
+    defaultWakeIntervalMinutes: 60, monitorPromptLength: 0, cardText: null,
+    policy: { checkIntervalMinutes: 5, staleAfterMinutes: 15, retryGuardWakes: 2 },
+    state: { lastCheckAt: iso(2 * MIN), lastWakeAt: iso(7 * MIN), lastWakeReasons: ["interval"], outstandingWake: null, retryGuard: [], sourceGap: null, accountingGap: null },
+    stateError: null, lastRun: { at: iso(2 * MIN), verdict: "quiet", reasons: [], delivery: null, detail: "nothing owed" },
+    lastDelivery: { at: iso(7 * MIN), outcome: "landed" }, journalError: null,
+  };
+}
+/* What Legatus said in its chat: the operator's ask, then its answers, in the transcript's own lines. */
+function legatusTranscript(): string {
+  const line = (secondsAgo: number, body: Record<string, unknown>) => JSON.stringify({ timestamp: iso(secondsAgo), ...body });
+  const said = (secondsAgo: number, text: string) => line(secondsAgo, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
+  const asked = (secondsAgo: number, text: string) => line(secondsAgo, { type: "user", message: { role: "user", content: text }, promptSource: "typed", origin: { kind: "human" } });
+  return `${[
+    asked(40 * MIN, say("Що зараз на машинах?", "What is on the machines now?")),
+    said(39 * MIN, say("Дев’ять оркестраторів на трьох машинах; два чекають на ваші форми. Навантаження в межах цілі.",
+      "Nine orchestrators on three machines; two wait on your forms. The load is inside the target.")),
+    said(3 * MIN, LEGATUS_STATE === "incident"
+      ? say("Пам’ять вище цілі: 88 %. Відкладаю два нові лейни, поки не звільниться, і питаю вас про відкат релізу.", "Memory is above the target at 88 %. I am holding two new lanes until it frees up, and asking you about the release rollback.")
+      : say("Розподілив чергу між машинами; форми, яких я не вирішую сам, чекають у колонці.", "I spread the queue across the machines; the forms I do not decide alone wait in the column.")),
+  ].join("\n")}\n`;
 }
 const legatusSystem = { ramTotal: 64e9, ramAvailable: LEGATUS_STATE === "incident" ? 7.7e9 : LEGATUS_STATE === "busy" ? 11e9 : 22e9, swapTotal: 8e9, swapUsed: 0,
   loadAverage: LEGATUS_STATE === "incident" ? 15 : LEGATUS_STATE === "busy" ? 13.6 : LEGATUS_STATE === "empty" ? 2.1 : 9.4, cpuCores: 16, capturedAt: new Date(now * 1000).toISOString() };
@@ -707,9 +741,17 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === "/api/runtime/snapshot") return json({ code: RUNTIME_PLANE_ABSENT }, 503);
   if (url.pathname === "/api/attention") return json({ ok: true, rootId: "root-fixture", offer: null, live: [], expired: [], records: null, notices: [] });
   if (url.pathname === "/api/logs" && method === "POST") {
-    const asked = JSON.parse(String(init?.body ?? "{}")) as { reqs?: Array<{ id: string }> };
-    return json({ chunks: Object.fromEntries((asked.reqs ?? []).map((_, index) => [String(index), { offset: 0, start: 0, size: 0, data: "" }])) });
+    const asked = JSON.parse(String(init?.body ?? "{}")) as { reqs?: Array<{ id: string; path?: string; offset?: number }> };
+    return json({ chunks: Object.fromEntries((asked.reqs ?? []).map((req, index) => {
+      if (legatusSeat && req.path === legatusSeat) {
+        const data = legatusTranscript();
+        const size = new TextEncoder().encode(data).length;
+        return [req.id ?? String(index), { offset: size, start: 0, size, data: (req.offset ?? 0) >= size ? "" : data }];
+      }
+      return [String(index), { offset: 0, start: 0, size: 0, data: "" }];
+    })) });
   }
+  if (LEGATUS_STATE && url.pathname === "/api/monitor/seat-tick/settings" && method === "GET") return json(tickAnswer(url.searchParams.get("project") ?? D));
   if (url.pathname === "/api/accounts") return json({ claude: { active: "main", accounts: [{ id: "main", label: "main", kind: "managed", authPresent: true, authHealth: "authenticated", loginPending: false, loginState: "authenticated", deviceAuth: null }], migration: null, autoBalance: null }, codex: { active: "", accounts: [], migration: null, autoBalance: null } });
   if (url.pathname === "/api/telegram") return json({ telegram: { phase: "disconnected", login: null, identity: null, credentialRef: null, lastHealthCheckAt: null, error: null, credentialsConfigured: true } });
   if (url.pathname === "/api/telegram/bot") return json({ bot: { connected: false, bot: null, receiving: "stopped", lastUpdateAt: null, lastCheckedAt: null, chats: [], limits: [] } });

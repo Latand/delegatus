@@ -8279,8 +8279,24 @@ describe("Legatus screen on the phone", () => {
               meters: [...document.querySelectorAll("[data-legatus-meter]")].map((meter) => {
                 const box = meter.getBoundingClientRect();
                 const value = document.querySelector(`[data-legatus-meter-value="${meter.getAttribute("data-legatus-meter")}"]`)!.getBoundingClientRect();
-                return { height: Math.round(box.height), right: Math.round(value.right), tallest: Math.max(...[...meter.querySelectorAll("span")].map((part) => part.getBoundingClientRect().height)) };
+                return { height: Math.round(box.height), right: Math.round(value.right), tallest: Math.max(...[...meter.querySelectorAll("span")].map((part) => part.getBoundingClientRect().height)),
+                  order: [...meter.children].map((part) => part.hasAttribute("data-load-band") ? "band" : part.hasAttribute("data-load-fill") ? "fill" : "tone").join(",") };
               }),
+              /* The column scrolls with the screen: nothing in it scrolls on its own. */
+              innerScroll: [...(column?.querySelectorAll<HTMLElement>("*") ?? [])].filter((node) => /auto|scroll/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight + 1)
+                .map((node) => `${node.getAttribute("data-decision-list") !== null ? "list" : node.tagName} ${node.scrollHeight}/${node.clientHeight}`),
+              word: document.querySelector("[data-mobile2-seat-state-word]")?.textContent?.trim() ?? null,
+              /* The orchestrator cards: controls on the name's row, cards in one row of one height, no text ellipsized, no dashed box. */
+              heads: [...document.querySelectorAll<HTMLElement>("[data-legatus-card]")].map((card) => {
+                const name = card.querySelector("[data-legatus-card-name]")!.getBoundingClientRect();
+                const controls = card.querySelector("[data-legatus-card-controls]")!.getBoundingClientRect();
+                const box = card.getBoundingClientRect();
+                return { name: card.getAttribute("data-legatus-card"), sameRow: controls.top < name.bottom && controls.bottom > name.top, rightGap: Math.round(box.right - controls.right), top: Math.round(box.top), height: Math.round(box.height) };
+              }),
+              cardText: [...document.querySelectorAll<HTMLElement>("[data-legatus-card] *")].filter((node) => !node.children.length && node.textContent?.trim()
+                && getComputedStyle(node).textOverflow === "ellipsis" && node.scrollWidth > node.clientWidth + 0.5).map((node) => node.textContent ?? ""),
+              dashed: [...document.querySelectorAll<HTMLElement>("[data-legatus-card], [data-legatus-card] *")].filter((node) => getComputedStyle(node).borderTopStyle === "dashed").length,
+              remoteEdges: [...document.querySelectorAll<HTMLElement>('[data-legatus-card-remote="1"]')].map((card) => getComputedStyle(card).borderTopColor === getComputedStyle(card).color),
             };
           });
           readings[`${base}-screen`] = screen;
@@ -8296,7 +8312,39 @@ describe("Legatus screen on the phone", () => {
           if ((state === "not-started") !== screen.start) fail("screen", `«Start Legatus» ${screen.start ? "shown" : "missing"} in ${state}`);
           if ((state === "member") !== screen.ownerRuns) fail("screen", `the member's line ${screen.ownerRuns ? "shown" : "missing"} in ${state}`);
           for (const name of screen.names) if (!name.whole && !name.named) fail("screen", `the card name «${name.text}» is cut with no full name`);
+          if (screen.meters.some((meter) => !meter.order.startsWith("band,fill"))) fail("screen", `a meter's band is drawn over its fill ${JSON.stringify(screen.meters)}`);
+          if (screen.innerScroll.length) fail("screen", `the column scrolls inside the screen ${JSON.stringify(screen.innerScroll)}`);
+          if (state !== "not-started" && state !== "member" && screen.word !== translate(lang, "orchPanel.badgeWorking")) fail("screen", `the card's word is «${screen.word}», not «${translate(lang, "orchPanel.badgeWorking")}»`);
+          for (const head of screen.heads) if (!head.sameRow || head.rightGap > 16) fail("screen", `the controls of ${head.name} leave the name's row or its right edge ${JSON.stringify(head)}`);
+          for (const top of new Set(screen.heads.map((head) => head.top))) {
+            const row = screen.heads.filter((head) => head.top === top);
+            if (new Set(row.map((head) => head.height)).size > 1) fail("screen", `cards in one row differ in height ${JSON.stringify(row)}`);
+          }
+          if (screen.cardText.length) fail("screen", `card text is ellipsized ${JSON.stringify(screen.cardText)}`);
+          if (screen.dashed) fail("screen", `${screen.dashed} dashed boxes on the orchestrator cards`);
+          if (screen.remoteEdges.some(Boolean)) fail("screen", "a remote card's border is drawn in its text colour");
           await page.screenshot({ path: path.join(out, `${base}-screen.png`), fullPage: true });
+          /* The first open form's Answer, reached by the screen's own scroll. */
+          const send = page.locator("[data-legatus-screen] [data-legatus-column] [data-decision-send]").first();
+          if (await send.count()) {
+            await send.scrollIntoViewIfNeeded();
+            await page.waitForTimeout(200);
+            const answer = await send.evaluate((node) => {
+              const box = node.getBoundingClientRect();
+              const list = node.closest("[data-decision-list]") as HTMLElement;
+              return { top: Math.round(box.top), bottom: Math.round(box.bottom), viewport: innerHeight, listScroll: list.scrollTop };
+            });
+            readings[`${base}-answer`] = answer;
+            if (answer.top < 0 || answer.bottom > answer.viewport || answer.listScroll !== 0) fail("answer", `the first form's Answer is not reached by the screen's scroll ${JSON.stringify(answer)}`);
+            await page.screenshot({ path: path.join(out, `${base}-answer.png`) });
+          }
+          /* The orchestrators, scrolled into view: the frame of their cards' rows. */
+          const grid = page.locator("[data-legatus-screen] [data-legatus-grid]").first();
+          if (await grid.count()) {
+            await grid.scrollIntoViewIfNeeded();
+            await page.waitForTimeout(200);
+            await page.screenshot({ path: path.join(out, `${base}-grid.png`) });
+          }
 
           /* The ⚠ sheet: the same column. */
           if (await badge() > 0) {

@@ -51,12 +51,18 @@ function useMachineLoad(active: boolean): ResourcesSystem | null {
 }
 
 const PLACE: Record<LoadPlace, MessageKey> = { below: "legatus.load.below", in: "legatus.load.in", above: "legatus.load.above" };
-/* The band: a shaded segment of the track, drawn over the fill so it stays readable there too. */
-const BAND = { backgroundColor: "color-mix(in oklab, var(--color-strong) 70%, transparent)" } as const;
+/* The band on the empty track, under the fill: a tint of the muted ink, which
+   reads on the sunken track in both themes. */
+const BAND = { backgroundColor: "color-mix(in oklab, var(--color-muted) 45%, transparent)" } as const;
+/* Where the fill covers the band, a lighter tone of the fill itself: the bar
+   stays one bar, and the band still shows inside it. */
+const BAND_IN_FILL = { backgroundColor: "color-mix(in oklab, var(--color-card) 32%, transparent)" } as const;
 
 /**
  * One meter in the System panel's style: a 4 px track, the fill in the
- * muted ink and red only above the band, the number at the right. Its row
+ * muted ink and red only above the band, the number at the right. The band
+ * lies under the fill and shows as a lighter tone where the fill covers it,
+ * so a full bar is one continuous bar. Its row
  * is three cells of the parent's grid, so CPU and RAM line up label to label
  * and number to number. It has no handle: nothing here is set by dragging.
  */
@@ -78,11 +84,15 @@ function LoadMeter({ label, percent }: { label: string; percent: number | null }
         data-load-place={place ?? "unknown"}
         className="relative block h-[4px] min-w-0 overflow-hidden rounded-full bg-sunken"
       >
+        <span aria-hidden data-load-band="" className="absolute inset-y-0" style={{ ...BAND, left: `${LOAD_BAND.from}%`, width: `${LOAD_BAND.to - LOAD_BAND.from}%` }} />
         {percent === null ? null : (
           <span aria-hidden data-load-fill="" className="absolute inset-y-0 left-0 rounded-full"
             style={{ width: `${Math.min(100, percent)}%`, backgroundColor: place === "above" ? "var(--color-danger)" : "var(--color-muted)" }} />
         )}
-        <span aria-hidden data-load-band="" className="absolute inset-y-0" style={{ ...BAND, left: `${LOAD_BAND.from}%`, width: `${LOAD_BAND.to - LOAD_BAND.from}%` }} />
+        {percent !== null && percent > LOAD_BAND.from ? (
+          <span aria-hidden data-load-band-in-fill="" className="absolute inset-y-0"
+            style={{ ...BAND_IN_FILL, left: `${LOAD_BAND.from}%`, width: `${Math.min(percent, LOAD_BAND.to) - LOAD_BAND.from}%` }} />
+        ) : null}
       </span>
       <span data-legatus-meter-value={label} className={`text-right text-label tabular-nums ${place === "above" ? "font-semibold text-danger" : "text-muted"}`}>{value}</span>
     </>

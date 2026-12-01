@@ -23,9 +23,12 @@ import {
   classifySeatFailure,
   deriveOrchestratorPanelState,
   newSeatRequestId,
+  SEAT_BADGE_WORD,
+  seatBadgeOf,
   seatBindPending,
   seatRequestSettled,
   vacatedSeatReplacement,
+  type SeatBadge,
   type SeatSubmitFailure,
 } from "../orchestrator/seatState";
 import { onOrchestratorDraftRequest, takePendingSeatOpen } from "../orchestrator/draftPrefill";
@@ -77,6 +80,11 @@ export interface LegatusCardSlots {
 /** The state as a dot beside its word, in the badge's tones. */
 const STATE_DOT: Record<SeatBadgeTone, string> = {
   success: "bg-success", warning: "bg-warning", danger: "bg-danger", accent: "bg-accent", neutral: "bg-strong",
+};
+/** The desktop seat header's tone for each of its words, on the phone's tone scale. */
+const SEAT_WORD_TONE: Record<SeatBadge, SeatBadgeTone> = {
+  "needs-you": "warning", working: "success", waiting: "neutral", stalled: "warning",
+  resumable: "neutral", dead: "danger", resolving: "neutral", missing: "danger",
 };
 
 /** The seat's mark: the phone's one avatar-shaped element, and it stands for
@@ -513,7 +521,12 @@ export function MobileSeatCard({
 
   const clock = now ?? Date.now() / 1000;
   /* The one reading, shared with the sheet this card's ⚙ opens. */
-  const badge = seatBadgeReading(t, view, file, clock, decisionWaiting);
+  /* Legatus's card says the word its desktop seat header says, from the same
+     derivation: its own turn, never the forms its «Needs you N» counts. */
+  const legatusWord = legatus && state.kind === "live" ? seatBadgeOf(state) : null;
+  const badge = legatusWord
+    ? { tone: SEAT_WORD_TONE[legatusWord], text: t(SEAT_BADGE_WORD[legatusWord]) }
+    : seatBadgeReading(t, view, file, clock, decisionWaiting);
   /* What the seat is doing this minute, in its own words (README §10 P2-3):
      the plan step it published, else the goal it declared. Never a guess. */
   /* docs/design/ghost-seat.md §6.5: while the parallel self runs, the now

@@ -2219,6 +2219,7 @@ test("the Legatus seat wears its own title and mark, draws its lines under the h
     belowHeader: <p data-test-legatus-lines="">state, gauge, disclosure</p>,
     column: (tab: string) => { columns.push(tab); return <div data-test-legatus-column={tab} />; },
     count: 4,
+    workersFact: <span data-test-legatus-workers="">workers 14 / 30</span>,
   };
   /* A press before the seat is drawn: the column opens when it is. */
   requestLegatusNeeds();
@@ -2236,13 +2237,21 @@ test("the Legatus seat wears its own title and mark, draws its lines under the h
   expect(head.querySelector(".seat-title .proj")).toBeNull();
   expect(head.querySelector("[data-legatus-mark]")).not.toBeNull();
   expect(host.querySelector("[data-test-legatus-lines]")).not.toBeNull();
-  /* The pending press opened the column on «Needs you», once. */
-  expect(host.querySelector('[data-test-legatus-column="decisions"]')).not.toBeNull();
+  /* The header's facts row counts the machine's workers in the project limit chip's place. */
+  expect(head.querySelector("[data-orchestrator-identity] [data-test-legatus-workers]")).not.toBeNull();
+  expect(head.querySelector("[data-worker-limit-chip]")).toBeNull();
+  /* Four forms wait across projects, and the seat's word is still its own turn's: the column counts the forms. */
+  expect(head.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).not.toBe("needs-you");
+  /* The pending press opened the column on «Needs you», once. Too narrow to stand
+     beside the chat, it takes the chat's whole place, and the composer goes with the chat. */
+  expect(host.querySelector('[data-legatus-column-alone] [data-test-legatus-column="decisions"]')).not.toBeNull();
+  expect(host.querySelector("[data-orchestrator-conversation]")).toBeNull();
   expect(host.querySelector("[data-decision-strip]")).toBeNull();
 
   /* Closed again, the strip says the header's count; a new press reopens the column. */
   await act(async () => { (host.querySelector("[data-report-log-toggle]") as HTMLButtonElement).click(); });
   expect(host.querySelector("[data-test-legatus-column]")).toBeNull();
+  expect(host.querySelector("[data-orchestrator-conversation]")).not.toBeNull();
   expect(host.querySelector("[data-decision-strip]")!.getAttribute("data-decision-strip")).toBe("4");
   await act(async () => { requestLegatusNeeds(); await settle(); });
   expect(host.querySelector('[data-test-legatus-column="decisions"]')).not.toBeNull();

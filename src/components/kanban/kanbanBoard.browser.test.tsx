@@ -22881,7 +22881,44 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
                 height: Math.round(meter.getBoundingClientRect().height),
                 tallest: Math.max(...[...meter.querySelectorAll("span")].map((part) => part.getBoundingClientRect().height)),
                 right: Math.round(document.querySelector(`[data-legatus-meter-value="${meter.getAttribute("data-legatus-meter")}"]`)!.getBoundingClientRect().right),
+                /* The fill is drawn after the band: one continuous bar over it. */
+                order: [...meter.children].map((part) => part.hasAttribute("data-load-band") ? "band" : part.hasAttribute("data-load-fill") ? "fill" : "tone").join(","),
               })),
+              /* The first open form's Answer, against the list that scrolls it and the window: whole without scrolling. */
+              answer: (() => {
+                const list = column?.querySelector("[data-decision-list]");
+                const send = list?.querySelector("[data-decision-send]");
+                if (!list || !send) return null;
+                const box = send.getBoundingClientRect();
+                const frame = list.getBoundingClientRect();
+                return { whole: list.scrollTop === 0 && box.top >= frame.top - 0.5 && box.bottom <= frame.bottom + 0.5 && box.bottom <= innerHeight, top: Math.round(box.top), bottom: Math.round(box.bottom), listBottom: Math.round(frame.bottom) };
+              })(),
+              /* The seat and the orchestrators share one column: one left and one right edge. */
+              edges: (() => {
+                const seat = document.querySelector("[data-legatus-seat], [data-legatus-seat-placeholder]")?.getBoundingClientRect();
+                const grid = document.querySelector("[data-legatus-grid-column]")?.getBoundingClientRect();
+                return seat && grid ? { seat: [seat.left, seat.right].map(Math.round), grid: [grid.left, grid.right].map(Math.round) } : null;
+              })(),
+              /* The orchestrator cards: no text ellipsized, no dashed box. */
+              cardText: [...document.querySelectorAll<HTMLElement>("[data-legatus-card] *")].filter((node) => !node.children.length && node.textContent?.trim()
+                && getComputedStyle(node).textOverflow === "ellipsis" && node.scrollWidth > node.clientWidth + 0.5).map((node) => node.textContent ?? ""),
+              dashed: [...document.querySelectorAll<HTMLElement>("[data-legatus-card], [data-legatus-card] *")].filter((node) => getComputedStyle(node).borderTopStyle === "dashed").length,
+              /* A remote card's edge is the remote tint, never the text colour a missing edge falls back to. */
+              remoteEdges: [...document.querySelectorAll<HTMLElement>('[data-legatus-card-remote="1"]')].map((card) => getComputedStyle(card).borderTopColor === getComputedStyle(card).color),
+              /* The seat's header: its state word, and one facts row with the engine, the tick's schedule and the workers. */
+              word: document.querySelector("[data-legatus-seat] [data-orchestrator-badge]")?.textContent?.trim() ?? null,
+              facts: (() => {
+                const row = document.querySelector("[data-legatus-seat] [data-orchestrator-incumbent]");
+                if (!row) return null;
+                return {
+                  engine: /Codex/.test(row.querySelector("[data-orchestrator-identity]")?.textContent ?? ""),
+                  workers: row.querySelector('[data-legatus-fact="workers"]')?.textContent ?? null,
+                  tick: row.querySelector("[data-seat-tick-face]")?.textContent?.trim() ?? null,
+                  unconfirmed: Boolean(row.querySelector('[data-orchestrator-context="unconfirmed"]')),
+                };
+              })(),
+              chatRows: document.querySelectorAll("[data-legatus-seat] [data-orchestrator-conversation] [data-tts-message]").length,
+              wakeLine: document.querySelector("[data-legatus-tick]")?.getAttribute("data-legatus-tick") ?? null,
             };
           });
           readings[name] = reading;
@@ -22896,6 +22933,21 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
           for (const name of reading.names) if (!name.whole && !name.named) fail(`the card name «${name.text}» is cut with no full name`);
           if (reading.meters.some((meter) => meter.height !== 4 || meter.tallest > 4)) fail(`a meter is not a 4 px track ${JSON.stringify(reading.meters)}`);
           if (new Set(reading.meters.map((meter) => meter.right)).size > 1) fail(`the meters' numbers do not line up ${JSON.stringify(reading.meters)}`);
+          if (reading.meters.some((meter) => !meter.order.startsWith("band,fill"))) fail(`a meter's band is drawn over its fill ${JSON.stringify(reading.meters)}`);
+          if (reading.answer && !reading.answer.whole) fail(`the first form's Answer is cut ${JSON.stringify(reading.answer)}`);
+          if (reading.edges && (Math.abs(reading.edges.seat[0]! - reading.edges.grid[0]!) > 1 || Math.abs(reading.edges.seat[1]! - reading.edges.grid[1]!) > 1)) fail(`the seat and the orchestrators have two edges ${JSON.stringify(reading.edges)}`);
+          if (reading.cardText.length) fail(`card text is ellipsized ${JSON.stringify(reading.cardText)}`);
+          if (reading.dashed) fail(`${reading.dashed} dashed boxes on the orchestrator cards`);
+          if (reading.remoteEdges.some(Boolean)) fail("a remote card's border is drawn in its text colour");
+          const running = state !== "not-started" && state !== "member";
+          if (running) {
+            if (reading.word !== translate(lang, "orchPanel.badgeWorking")) fail(`the seat's word is «${reading.word}», not «${translate(lang, "orchPanel.badgeWorking")}»`);
+            if (!reading.facts?.workers || !reading.facts.engine || !reading.facts.tick || reading.facts.tick === "—") fail(`the header's facts row lacks a fact ${JSON.stringify(reading.facts)}`);
+            if (reading.facts?.unconfirmed) fail("the header shows the unconfirmed context word");
+            if (reading.wakeLine === "unknown") fail("the wake line could not be read");
+            /* Where the chat stands beside the column, Legatus's own rows are in it. */
+            if (width === 1440 && reading.chatRows === 0) fail("the Legatus chat shows no rows");
+          }
           await page.screenshot({ path: path.join(OUT, `${name}.png`) });
         } finally { await opened.context.close(); }
       }
