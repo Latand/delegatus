@@ -59,7 +59,7 @@ export const WORKSPACE_ROUTES = {
   "/api/external-relay/pairings": "owner",
   "/api/external-relay/pairings/[id]": "owner",
   "/api/external-relay/relays/[id]": "owner",
-  "/api/external-relay/relays/[id]/clone-avatars": "owner",
+  "/api/external-relay/clone-requests": "owner",
   "/api/external-relay/relays/[id]/clone-requests": "owner",
   "/api/external-relay/relays/[id]/clone-requests/[requestId]": "owner",
   "/api/external-relay/relays/[id]/targets/[targetId]": "owner",
