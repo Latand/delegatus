@@ -159,10 +159,15 @@ export class CloneDirectory {
       for (const relay of this.privateRelays(relays, chatId, preferred)) {
         const snapshot = refresh ? this.schedule(relay) : this.snapshot(relay);
         if (!snapshot?.supported) continue;
-        for (const binding of this.privateBindings(relay, preferred)) {
-          const target = snapshot.targets.find(t => t.target_id === binding.id && t.active);
-          if (target) return { relay, target, privateChat: true };
+        // Target refresh rewrites binding order. Use the lowest eligible ID.
+        let target: Snapshot["targets"][number] | undefined;
+        for (const binding of relay.targets) {
+          if (!binding.enabled || (preferred ? binding.id !== preferred.targetId : binding.answered_by !== "install")) continue;
+          if (!target || binding.id < target.target_id) {
+            target = snapshot.targets.find(t => t.target_id === binding.id && t.active) ?? target;
+          }
         }
+        if (target) return { relay, target, privateChat: true };
       }
       return null;
     }
@@ -182,9 +187,6 @@ export class CloneDirectory {
     // immutable private recipient can receive from the chosen sender.
     return owners.length ? owners : telegram;
   }
-  private privateBindings(relay: PairedRelay, preferred?: CloneRoutePreference) {
-    return relay.targets.filter(target => target.enabled && (preferred ? target.id === preferred.targetId : target.answered_by === "install"));
-  }
   peek(chatId: string, preferred?: CloneRoutePreference): CloneRoute | null {
     const covered = this.coveredTarget(chatId, true, preferred);
     if (!covered) return null;
@@ -201,15 +203,13 @@ export class CloneDirectory {
   confirmationSender(chatId: string, preferred?: CloneRoutePreference): string | null {
     const covered = this.coveredTarget(chatId, false, preferred);
     if (covered) return cloneSenderIdentity({ relay: covered.relay, targetId: covered.target.target_id });
-    // A cold directory can bind an approval to the only configured sender.
+    if (!chatId.startsWith("-")) return null;
+    // A cold group lookup can bind an approval to the only configured sender.
     // The live route must still prove that sender covers the chat before dispatch.
     let sender: string | null = null;
-    const relays = this.relays();
-    const privateChat = !chatId.startsWith("-");
-    for (const relay of privateChat ? this.privateRelays(relays, chatId, preferred) : relays) {
-      if (privateChat && this.snapshot(relay)) continue;
-      const bindings = privateChat ? this.privateBindings(relay, preferred) : relay.targets.filter(target => target.enabled);
-      for (const target of bindings) {
+    for (const relay of this.relays()) {
+      for (const target of relay.targets) {
+        if (!target.enabled) continue;
         if (sender) return null;
         sender = cloneSenderIdentity({ relay, targetId: target.id });
       }

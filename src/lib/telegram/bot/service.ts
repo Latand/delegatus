@@ -335,7 +335,9 @@ export class TelegramBotService {
   }
   private async admitFileSend(kind: "document" | "media", chat: ChatRow, options: FileSendOptions, files: FileConfirmationView["files"], reasons: DocumentWarning[], approval?: FileSendApproval) {
     if (!approval && !reasons.length) return;
-    await this.deps.clones?.refreshAuthority?.();
+    const clones = this.deps.clones;
+    if (clones && chat.type === "private") await clones.route(chat.chatId);
+    else await clones?.refreshAuthority?.();
     const senders = this.fileSenderIdentities(chat);
     const snapshot = { kind, chatId: chat.chatId, chatTitle: chat.title, topicId: options.topicId, options, files, reasons };
     if (approval) {

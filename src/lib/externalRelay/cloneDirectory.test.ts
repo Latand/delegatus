@@ -4,6 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { CloneDirectory, cloneSenderIdentity, type CloneDirectoryPorts } from "./cloneDirectory";
 import { clonePairing, cloneTargets } from "./clone.fixture";
+import { mergeRelayTargets, readRelayStoreAsync, updateRelayStoreAsync } from "./store";
 import { startTestRelay } from "./testRelay";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -45,13 +46,13 @@ test("both private recipients route to an active clone for service authorization
   f.relay.owner.id = "700000102";
   expect(f.directory.valid(route!, "700000101")).toBe(false);
 });
-test("private routes and confirmations select the first active enabled install clone in pairing order", async () => {
+test("private routes and confirmations keep the same active install clone across persisted target refreshes", async () => {
   const service = cloneTargets().targets[0]!;
   const first = { ...service, target_id: "install-first", chats: [] };
   const second = { ...first, target_id: "install-second" };
-  const inactive = { ...first, target_id: "install-inactive", active: false };
+  const inactive = { ...first, target_id: "install-0-inactive", active: false };
   const disabled = { ...first, target_id: "install-disabled" };
-  let targets = [service, disabled, inactive, second, first];
+  let targets = [service, disabled, inactive, first, second];
   let requests = 0;
   const f = await fixture(() => { requests++; return { body: { targets } }; });
   const binding = f.relay.targets[0]!;
@@ -62,18 +63,31 @@ test("private routes and confirmations select the first active enabled install c
     { ...binding, id: first.target_id },
     { ...binding, id: second.target_id },
   ];
+  const prior = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.dirname(f.file);
+  cleanups.push(() => { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior; });
+  await updateRelayStoreAsync(store => ({ ...store, relays: [f.relay] }));
+  f.ports.readRelays = async () => (await readRelayStoreAsync()).relays;
   const owner = f.relay.owner.id;
   const sender = cloneSenderIdentity({ relay: f.relay, targetId: first.target_id });
-  expect(await f.directory.route(owner)).toMatchObject({ targetId: first.target_id, privateChat: true });
+  const route = await f.directory.route(owner);
+  expect(route).toMatchObject({ targetId: first.target_id, privateChat: true });
   expect(f.directory.confirmationSender(owner)).toBe(sender);
+  expect(f.directory.valid(route!, owner)).toBe(true);
 
-  targets = [second, first, service, inactive, disabled];
+  targets = [service, second, first, inactive, disabled];
+  await updateRelayStoreAsync(store => ({ ...store, relays: [{ ...store.relays[0]!,
+    targets: mergeRelayTargets(store.relays[0]!.targets, targets.map(target => ({ ...target,
+      answered_by: target === service ? "service" : "install", fallback: "none" }))),
+  }] }));
+  expect((await readRelayStoreAsync()).relays[0]!.targets.map(target => target.id)).toEqual(targets.map(target => target.target_id));
   f.advance(900001);
   await f.directory.discoverChats();
   expect(requests).toBe(2);
   expect(f.directory.peek(owner)).toMatchObject({ targetId: first.target_id });
   expect(await f.directory.route(owner)).toMatchObject({ targetId: first.target_id });
   expect(f.directory.confirmationSender(owner)).toBe(sender);
+  expect(f.directory.valid(route!, owner)).toBe(true);
 
   const preferred = { relayId: f.relay.id, targetId: service.target_id };
   expect(f.directory.peek(owner, preferred)).toMatchObject({ targetId: service.target_id });
@@ -94,13 +108,13 @@ test("a service-only pairing refuses default private routing and still covers it
   expect(await f.directory.route(chat)).toMatchObject({ targetId: binding.id });
   expect(f.directory.confirmationSender(chat)).toBe(cloneSenderIdentity({ relay: f.relay, targetId: binding.id }));
 });
-test("a cold private confirmation can name the only eligible binding until discovery rules it out", async () => {
+test("private confirmation requires active discovery coverage even with a sole install binding", async () => {
   const f = await fixture(() => ({ body: { targets: [{ ...cloneTargets().targets[0]!, active: false }] } }));
   const binding = f.relay.targets[0]!;
   f.relay.targets.unshift({ ...binding, id: "service-clone", answered_by: "service" });
   const owner = f.relay.owner.id;
   await f.directory.refreshAuthoritySnapshot();
-  expect(f.directory.confirmationSender(owner)).toBe(cloneSenderIdentity({ relay: f.relay, targetId: binding.id }));
+  expect(f.directory.confirmationSender(owner)).toBeNull();
   expect(await f.directory.route(owner)).toBeNull();
   expect(f.directory.confirmationSender(owner)).toBeNull();
 });
