@@ -637,10 +637,14 @@ async function stage(host: HTMLElement, file: { name: string; type: string; size
   });
 }
 
-test("a queued message carries its staged attachment, and a refusal gives it back", async () => {
+test.each([
+  ["en", 403, "attach.sendAccessDenied"],
+  ["uk", 413, "attach.sendTooLarge"],
+] as const)("[%s] a queued message carries its attachment and a refusal returns it", async (locale, status, message) => {
   /* Losing a staged attachment to a refused admission is the failure the outbox
      exists to prevent on the other path; the queue route takes the same bytes,
      so this one must not lose them either. */
+  setLocale(locale);
   const { host, root } = await mount();
   await stage(host, { name: "shot.png", type: "image/png", size: 12 });
   expect(host.querySelectorAll('[data-testid="attachment-tile"]')).toHaveLength(1);
@@ -648,7 +652,7 @@ test("a queued message carries its staged attachment, and a refusal gives it bac
   const previous = queueTransport.write;
   (queueTransport as { write: NativeQueueDependencies["write"] }).write = async (body) => {
     queueWrites.push(body);
-    return { status: 409, body: { error: "native queue host or account ownership changed" } };
+    return { status, body: { error: "queue request refused" } };
   };
   try {
     await settle(() => appendComposerDraft(CARD, "look at this"));
@@ -661,10 +665,12 @@ test("a queued message carries its staged attachment, and a refusal gives it bac
     /* And the refusal put both back. */
     expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("look at this");
     expect(host.querySelectorAll('[data-testid="attachment-tile"]')).toHaveLength(1);
+    expect(host.querySelector('[data-testid="composer-status"]')?.textContent).toBe(translate(locale, message));
   } finally {
     (queueTransport as { write: NativeQueueDependencies["write"] }).write = previous;
+    await act(async () => root.unmount());
+    setLocale("en");
   }
-  await act(async () => root.unmount());
 });
 
 test("handing a draft to the queue clears the composer while its write is held", async () => {
