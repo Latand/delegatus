@@ -3464,8 +3464,9 @@ export class RuntimeJournal {
       const publishedKey = previous.sessionKey;
       const sameGeneration = !native || previous.hostKind === "unhosted" && publishedKey.sessionId === scope.id
         || producerKey.slice(0, producerKey.lastIndexOf(":")) === `engine-host:${publishedKey.engine}:${publishedKey.sessionId}`;
-      const projectsTurn = sameGeneration && (event.kind === "turn-started" ||
-        previous.activeTurnId === null || previous.activeTurnId === turnId);
+      const open = previous.turn === "running" || previous.turn === "interrupt_requested";
+      const matchesTurn = previous.activeTurnId === null ? !native || !open : previous.activeTurnId === turnId;
+      const projectsTurn = sameGeneration && (event.kind === "turn-started" || matchesTurn);
       const next: RuntimeSession = {
         ...previous,
         ...(projectsTurn ? { nativeTurnSeen: true as const } : {}),
