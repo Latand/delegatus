@@ -10,7 +10,7 @@ import { sharedLinkState } from "./runtimeState";
 import { readPeerTaskWireVersion, readTaskCursor, writeTaskCursor, type TaskCursor } from "./boardLinks";
 import { installPrefix } from "./stamp";
 import { applyTaskRows } from "./taskApply";
-import { isPosition, PAGE_ROWS, type Position } from "./taskFeed";
+import { isPosition, PAGE_ROWS, type LogPage, type Position } from "./taskFeed";
 import { readLogPageInWorker as readLogPage, readScanPageInWorker as readScanPage } from "./taskPageWorker";
 import { decodeWireRow, MalformedRow, TASK_BOARD_WIRE_VERSION, TASK_PROTOTYPE_WIRE_VERSION, type WireRow } from "./taskWire";
 import { linkStoreStep } from "./syncFailure";
@@ -100,7 +100,7 @@ export class TaskExchange {
   }
 
   /** The parts of the next request, or none while nothing is linked. */
-  async request(linked: ReadonlySet<string>): Promise<TaskRequest> {
+  request(linked: ReadonlySet<string>): TaskRequest | Promise<TaskRequest> {
     if (!linked.size) return {};
     // Sharing may become agreed midway through the connect-time exchange.
     // The page worker finishes the repair before reading its first scan.
@@ -126,25 +126,34 @@ export class TaskExchange {
     if (this.pushScan && !sameSet(linked, this.pushScan.p)) this.pushScan = null;
     const filter = { self: this.self, skipPrefix: this.peerPrefix, peerTaskWireVersion: this.peerTaskWireVersion, includeBoard: this.peerTaskWireVersion >= TASK_BOARD_WIRE_VERSION, includePrototypeReview: this.peerTaskWireVersion >= TASK_PROTOTYPE_WIRE_VERSION };
     if (this.pushScan) {
-      const page = await readScanPage(this.pushScan.after, { ...filter, projects: new Set(this.pushScan.p), skipPrefix: null });
-      if (this.pushScan.full && this.pushScan.at === null) this.pushScan.at = page.at;
-      this.inflight = { kind: "scan", next: page.next, rows: page.rows.length };
-      request.push = { rows: page.rows, scan: page.next };
-    } else if (this.pushed) {
-      const page = await readLogPage(this.pushed, { ...filter, projects: linked });
-      if (page.kind === "resync") {
-        this.pushed = null;
-        this.pushCovered.clear();
-        this.dirty = true;
-        this.pushMore = true;
-      } else if (page.rows.length) {
-        this.inflight = { kind: "log", through: page.cursor, rows: page.rows.length, more: page.more };
-        request.push = { rows: page.rows, through: page.cursor };
-      } else {
-        if (JSON.stringify(page.cursor) !== JSON.stringify(this.pushed)) this.moved = true;
-        this.pushed = page.cursor;
-        this.pushMore = page.more;
-      }
+      const scan = this.pushScan;
+      return readScanPage(scan.after, { ...filter, projects: new Set(scan.p), skipPrefix: null }).then(page => {
+        if (scan.full && scan.at === null) scan.at = page.at;
+        this.inflight = { kind: "scan", next: page.next, rows: page.rows.length };
+        request.push = { rows: page.rows, scan: page.next };
+        return request;
+      });
+    }
+    if (this.pushed) {
+      const page = readLogPage(this.pushed, { ...filter, projects: linked });
+      return page instanceof Promise ? page.then(result => this.requestLog(request, result)) : this.requestLog(request, page);
+    }
+    return request;
+  }
+
+  private requestLog(request: TaskRequest, page: LogPage): TaskRequest {
+    if (page.kind === "resync") {
+      this.pushed = null;
+      this.pushCovered.clear();
+      this.dirty = true;
+      this.pushMore = true;
+    } else if (page.rows.length) {
+      this.inflight = { kind: "log", through: page.cursor, rows: page.rows.length, more: page.more };
+      request.push = { rows: page.rows, through: page.cursor };
+    } else {
+      if (JSON.stringify(page.cursor) !== JSON.stringify(this.pushed)) this.moved = true;
+      this.pushed = page.cursor;
+      this.pushMore = page.more;
     }
     return request;
   }

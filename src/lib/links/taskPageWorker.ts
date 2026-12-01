@@ -84,11 +84,11 @@ export class TaskPageWorker {
   build(request: PageRequest, filter: FeedFilter): Promise<PageBuildResult> {
     return this.submit(request, filter) as Promise<PageBuildResult>;
   }
-  async readLog(after: Position, filter: FeedFilter, directory: string): Promise<LogPage> {
+  readLog(after: Position, filter: FeedFilter, directory: string): LogPage | Promise<LogPage> {
     const request = { kind: "log" as const, after };
-    if (filter.filePath !== undefined || after.length !== 1) return (await this.build(request, filter)).page as LogPage;
+    if (filter.filePath !== undefined || after.length !== 1) return this.build(request, filter).then(result => result.page as LogPage);
     const revision = idleLogRevision(directory);
-    if (revision === null) return (await this.build(request, filter)).page as LogPage;
+    if (revision === null) return this.build(request, filter).then(result => result.page as LogPage);
     const key = JSON.stringify([after[0], filter.self.id, filter.self.prefix, filter.skipPrefix,
       filter.peerTaskWireVersion, filter.includeBoard, filter.includePrototypeReview, [...filter.projects].sort()]);
     const files = lastScannedFiles(), at = filter.now ?? Date.now();
@@ -102,16 +102,17 @@ export class TaskPageWorker {
       return { kind: "page", rows: [], cursor: [after[0]], more: false, withheld: [] };
     }
     this.idleLogs.delete(key);
-    const result = await this.build(request, { ...filter, now: at });
-    // Re-check the inputs after the worker ran. Its page may itself commit
-    // omission work, and the scanner or another writer can move independently.
-    if (result.idleUntil !== undefined && result.idleUntil > at && this.idleLogSource === source && stateDir() === directory
-      && idleLogRevision(directory) === revision && lastScannedFiles() === files) {
-      this.idleLogs.delete(key);
-      while (this.idleLogs.size >= MAX_IDLE_LOGS) this.idleLogs.delete(this.idleLogs.keys().next().value!);
-      this.idleLogs.set(key, { at, until: result.idleUntil });
-    }
-    return result.page as LogPage;
+    return this.build(request, { ...filter, now: at }).then(result => {
+      // Re-check the inputs after the worker ran. Its page may itself commit
+      // omission work, and the scanner or another writer can move independently.
+      if (result.idleUntil !== undefined && result.idleUntil > at && this.idleLogSource === source && stateDir() === directory
+        && idleLogRevision(directory) === revision && lastScannedFiles() === files) {
+        this.idleLogs.delete(key);
+        while (this.idleLogs.size >= MAX_IDLE_LOGS) this.idleLogs.delete(this.idleLogs.keys().next().value!);
+        this.idleLogs.set(key, { at, until: result.idleUntil });
+      }
+      return result.page as LogPage;
+    });
   }
   privacy(request: PrivacyRequest): Promise<PrivacyResult> {
     return this.submit(request) as Promise<PrivacyResult>;
@@ -312,9 +313,10 @@ async function page(request: PageRequest, filter: FeedFilter): Promise<LogPage |
   return result.page;
 }
 export async function readScanPageInWorker(after: string, filter: FeedFilter): Promise<ScanPage & { at: Position }> { return await page({ kind: "scan", after }, filter) as ScanPage & { at: Position }; }
-export async function readLogPageInWorker(after: Position, filter: FeedFilter): Promise<LogPage> {
-  const worker = await sharedWorker();
-  return worker.readLog(after, filter, stateDir());
+export function readLogPageInWorker(after: Position, filter: FeedFilter): LogPage | Promise<LogPage> {
+  const directory = stateDir();
+  if (pool.directory === directory && pool.worker) return pool.worker.readLog(after, filter, directory);
+  return sharedWorker().then(worker => worker.readLog(after, filter, directory));
 }
 export async function shutdownTaskPageWorker() { await pool.worker?.shutdown(); pool.worker = null; pool.directory = ""; }
 

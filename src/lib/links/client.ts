@@ -213,7 +213,8 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       if (calls) stillLinked();
       // A prior delivery can wait for the runtime host. Build every wire part
       // after checking the live authorization and sharing boundary again.
-      const { projects: currentLocal, digest: currentHash } = calls ? sharedProjectSelection() : { projects: local, digest: localHash };
+      const currentSharing = calls ? sharedProjectSelection() : initialSharing;
+      const { projects: currentLocal, digest: currentHash } = currentSharing;
       // Recovery negotiates from an empty wire digest. Check for changes
       // across the awaits against the sharing list actually stored locally.
       const currentRemoteHash = recovering ? (calls ? remoteBoard(id).digest : storedRemote.digest) : remoteHash;
@@ -236,14 +237,15 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
         agentState.pull = null; agentState.pushed = null;
         agentState.pullOffset = 0; agentState.pushOffset = 0;
       }
-      const taskParts = await exchange?.request(linked) ?? {};
+      const taskStep = exchange?.request(linked);
+      const taskParts = (taskStep instanceof Promise ? await taskStep : taskStep) ?? {};
       const ensureSharing = () => {
         stillLinked();
         const sharing = sharedProjectSelection();
         if (sharing.digest !== currentHash || remoteBoard(id, sharing.database).digest !== currentRemoteHash) throw new LinkError("sharing-changed");
         return sharing;
       };
-      const sharing = ensureSharing();
+      const sharing = taskStep instanceof Promise ? ensureSharing() : currentSharing;
       const outboundAgents = linked.size && agentCapable.has(id) ? agentPart(`peer:${id}`, agentState.pushed, linked, agentState.pushOffset, sharing.database) : null;
       let storeWaited = false;
       const storeStep = linkStoreStep("own-store", () => ownBoardStoreId(storeWaited ? undefined : sharing.database), () => { storeWaited = true; });
@@ -253,6 +255,7 @@ async function runSyncPeer(id: string, recover: boolean): Promise<{ peer: Link; 
       const sm = (seatStep instanceof Promise ? await seatStep : seatStep) ?? { v: 1 as const };
       // These parts contain data selected before a state wait.
       if (storeStep instanceof Promise || seatStep instanceof Promise) ensureSharing();
+      else if (!(taskStep instanceof Promise)) stillLinked();
       const pushAgents = outboundAgents && ("rows" in outboundAgents || "reset" in outboundAgents) ? outboundAgents : null;
       const push = pushAgents ? { ...(taskParts.push ?? {}), agents: pushAgents } : taskParts.push;
       const answer = await call(target, "/api/peer/v1/boards/sync", "POST", { v: 1, sm, ...(messagesAgreed && publicationCalls < 4 && (tp.destination || tp.out?.length || tp.ack?.length) ? { tp } : {}), store: ownStore, now: Date.now(), s: localHash, have: remoteHash, taskWireVersion: TASK_WIRE_VERSION,

@@ -1,11 +1,12 @@
 import { exchangeTelegramPublications, telegramPublicationAvailable } from "@/lib/links/telegramPublication";
 import { NextRequest, NextResponse } from "next/server";
 
-import { authorizedPeerId, authorizePeer, incomingSync, markGrantSync, pairIncoming, probePair, revokeGrant } from "@/lib/links/protocol";
+import { authorizePeer, boardSyncAuthorization, incomingSync, markGrantSync, pairIncoming, probePair, revokeGrant } from "@/lib/links/protocol";
 import { drainSeatMessages, seatMessagesPart, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { linkedPeer } from "@/lib/links/linked";
 import { readSelf } from "@/lib/links/self";
-import { sharedProjectSelection, usedGrant } from "@/lib/links/state";
+import { sameSharedProjects, sharedProjectSelection, usedGrant } from "@/lib/links/state";
+import { remoteBoard } from "@/lib/links/boardLinks";
 import { unauthorizedPeer } from "@/lib/links/peerResponse";
 import { linkStoreBusy, linkStoreStep, SYNC_BODY_BYTES, SYNC_LIMIT_HEADER, syncCause, syncDetail } from "@/lib/links/syncFailure";
 import { claimLinkRequest, createLinkRequest } from "@/lib/links/linkRequests";
@@ -77,23 +78,37 @@ export async function POST(req: NextRequest, context: Context): Promise<NextResp
     try { const result = pairIncoming(await json(req)); const response = answer(result.body, result.status); if (result.status === 429) response.headers.set("retry-after", "60"); return response; }
     catch { return unauthorized(); }
   }
-  const grant = authorizePeer(req.headers.get("x-delegatus-peer"), path === "boards/sync" ? "board:sync" : undefined);
+  const header = req.headers.get("x-delegatus-peer");
+  const authorizeBoard = path === "boards/sync" ? boardSyncAuthorization(header) : null;
+  const grant = authorizeBoard ? authorizeBoard() : authorizePeer(header);
   if (!grant) return unauthorized();
-  if (path === "boards/sync") {
+  if (authorizeBoard) {
     let input: unknown;
     let refusal: string | null = null;
     try { input = await json(req); } catch (error) { refusal = error instanceof BodyRefusal ? error.limit : "json"; }
     // A body can arrive long after the headers; a grant revoked meanwhile
     // gets the same 401 as any stranger and writes nothing.
-    const current = authorizePeer(req.headers.get("x-delegatus-peer"), "board:sync");
+    const current = authorizeBoard();
     if (current?.id !== grant.id) return unauthorized();
     if (refusal) { served(current, "malformed", refusal); return refusedPage(refusal); }
     try {
       const result = await incomingSync(current, input);
-      const currentPeer = () => authorizedPeerId(req.headers.get("x-delegatus-peer"), "board:sync") === current.id;
+      const currentPeer = () => {
+        const live = authorizeBoard();
+        return live?.id === current.id && live.install === current.install && live.hash === current.hash;
+      };
       if (!currentPeer()) return unauthorized();
       let sharing = sharedProjectSelection();
-      const link = linkedPeer("grant", current.id, sharing);
+      const remote = remoteBoard(current.id, sharing.database).projects;
+      if (result.scope) {
+        if (!sameSharedProjects(sharing.projects, result.scope.local) || !sameSharedProjects(remote, result.scope.remote)) {
+          served(current, "sharing-changed");
+          return answer({ error: "sharing-changed" }, 409);
+        }
+        // M.10 counts movement and flushes data pages, leaving idle calls memory-only.
+        usedGrant(current, result.scope.moved);
+      }
+      const link = linkedPeer("grant", current.id, { ...sharing, remote });
       if (result.status === 200 && link) {
         const delivery = result.agreed ? drainSeatMessages(link) : undefined;
         let freshLink = link;

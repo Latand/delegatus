@@ -3,7 +3,7 @@ import { sharedLinkState } from "./runtimeState";
 import { randomBytes, randomUUID } from "node:crypto";
 
 import { tokensMatch } from "@/lib/authToken";
-import { currentSelf, readSelf, checkSavedAddress, markOpenToInternet, type CheckCode } from "@/lib/links/self";
+import { currentSelf, currentSelfState, readSelf, checkSavedAddress, markOpenToInternet, type CheckCode } from "@/lib/links/self";
 import { publicEntry } from "@/lib/links/publicEntry";
 import { forgetGrantCount, grantById, grantView, isSharedProject, patchShared, peerById, readGrants, readGrantSnapshot, readPeers, readPeerSnapshot, safeEqual, sameSharedProjects, sha, sharedDigest, sharedProjectSelection, usedGrant, writeGrants, writePeers, type Grant, type Link, type PairCode, type SharedProject } from "./state";
 export { remoteProjects, updateRemoteProjects } from "./boardLinks";
@@ -131,22 +131,29 @@ export function pairIncoming(value: unknown): { status: number; body: object } {
   return { status: 200, body: { grant: { id: grant.id, token, scopes: grant.scopes }, install: { id: self.installId, label: self.label }, storeId, feeds: ["boards"] } };
 }
 
-function authenticatedGrant(header: string | null, scope?: "board:sync"): Grant | null {
-  const state = currentSelf().state;
-  if (!process.env.LLV_TOKEN || state === "needs-remote-entry" || state === "open-to-internet" || state === "http-public") return null;
+function peerCredential(header: string | null): { id?: string; hash: string } {
   const match = header?.match(/^([0-9a-f-]{36})\.([A-Za-z0-9_-]{43})$/);
-  const grant = match ? grantById(match[1]!) : undefined;
-  const equal = safeEqual(grant?.hash ?? sha("dummy-token"), sha(match?.[2] ?? ""));
+  return { id: match?.[1], hash: sha(match?.[2] ?? "") };
+}
+
+const unknownPeerHash = sha("dummy-token");
+function authenticatedGrant(credential: ReturnType<typeof peerCredential>, scope?: "board:sync"): Grant | null {
+  const state = currentSelfState();
+  if (!process.env.LLV_TOKEN || state === "needs-remote-entry" || state === "open-to-internet" || state === "http-public") return null;
+  const grant = credential.id ? grantById(credential.id) : undefined;
+  const equal = safeEqual(grant?.hash ?? unknownPeerHash, credential.hash);
   return equal && grant && (!scope || grant.scopes.includes(scope)) ? grant : null;
 }
 
 export function authorizePeer(header: string | null, scope?: "board:sync"): Grant | null {
-  const grant = authenticatedGrant(header, scope);
+  const grant = authenticatedGrant(peerCredential(header), scope);
   return grant && structuredClone(grant);
 }
 
-export function authorizedPeerId(header: string | null, scope: "board:sync"): string | undefined {
-  return authenticatedGrant(header, scope)?.id;
+/** Reuse the immutable header's digest. Every check rereads current authority. */
+export function boardSyncAuthorization(header: string | null): () => Grant | null {
+  const credential = peerCredential(header);
+  return () => authenticatedGrant(credential, "board:sync");
 }
 
 export function revokeGrant(id: string): boolean {
@@ -203,7 +210,10 @@ export function removePeer(id: string): Link | undefined {
 
 const partialShared = sharedLinkState("protocol.partialShared", () => new Map<string, { hash: string; total: number; rows: SharedProject[]; at: number }>());
 
-export async function incomingSync(grant: Grant, input: unknown): Promise<{ status: number; body: object; agreed?: boolean; limit?: string }> {
+export async function incomingSync(grant: Grant, input: unknown): Promise<{
+  status: number; body: object; agreed?: boolean; limit?: string;
+  scope?: { local: readonly SharedProject[]; remote: readonly SharedProject[]; moved: boolean };
+}> {
   // Every refusal names the limit or field it failed, for the caller's message.
   const malformed = (limit: string) => ({ status: 400, body: { error: "malformed" }, limit });
   const changed = { status: 409, body: { error: "sharing-changed" } };
@@ -284,11 +294,11 @@ export async function incomingSync(grant: Grant, input: unknown): Promise<{ stat
   const agents = agreed && agentAfter !== undefined && projects.size ? agentPart(`grant:${grant.id}`, agentAfter, projects, agentPage as number) : undefined;
   const storeStep = linkStoreStep("own-store", ownBoardStoreId);
   const ownStore = storeStep instanceof Promise ? await storeStep : storeStep;
-  // Filtering yields: revoke a changed grant or sharing scope before serialization.
-  if (!stillGranted()) return changed;
-  // M.10: an idle call writes no grant file; a page with rows counts as movement.
-  usedGrant(grant, !!messageMoved || served.moved || Boolean((pushAgents as { rows?: unknown[] } | undefined)?.rows?.length) || Boolean(agents && "rows" in agents));
-  return { status: 200, agreed, body: { v: 1, sm: { v: 1 }, now: Date.now(), store: ownStore, s: localHash, taskWireVersion: TASK_WIRE_VERSION,
+  const moved = !!messageMoved || served.moved || Boolean((pushAgents as { rows?: unknown[] } | undefined)?.rows?.length) || Boolean(agents && "rows" in agents);
+  // The HTTP entry point validates this scope under live authority after
+  // awaiting the exchange, before it counts use or sends the prepared page.
+  return { status: 200, agreed, scope: { local, remote: remote.projects, moved },
+    body: { v: 1, sm: { v: 1 }, now: Date.now(), store: ownStore, s: localHash, taskWireVersion: TASK_WIRE_VERSION,
     ...(wire.s !== remoteHash ? { need: true } : {}),
     ...(sendLocal ? { shared: local.slice(want, want + 100), index: want, total: local.length } : {}), ...served.parts,
     ...(agents ? { agents } : {}), ...(agentAck !== undefined ? { agentAck } : {}) } };
