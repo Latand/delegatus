@@ -111,14 +111,47 @@ export function evaluateAgentState(facts: AgentFacts, now: number, policy = AGEN
     policyVersion: policy.version, projectionRevision: 0, stuck, missing };
 }
 
+/** A closed foreground turn can still own background work. Keep other
+ * obligations distinct so recovery can resume the delivery it already owns. */
+export function hostTurnBusy(facts: AgentFacts, now: number): Fact<boolean> {
+  if (!facts.turn.determined) return facts.turn;
+  if (facts.turn.evidence.validUntil !== undefined && facts.turn.evidence.validUntil < now)
+    return unknown("host work observation expired", facts.turn.evidence);
+  if (facts.turn.value.state === "open") return fact(true, facts.turn.evidence);
+  if (!facts.obligations.determined) return facts.obligations;
+  if (facts.obligations.evidence.validUntil !== undefined && facts.obligations.evidence.validUntil < now)
+    return unknown("host work observation expired", facts.obligations.evidence);
+  return fact(facts.obligations.value.some(value => value.startsWith("background:")),
+    facts.turn.evidence);
+}
+
 /** Display is allowed to retain old evidence; effect callers require every fence. */
-export function centralIdleEligible(facts: AgentFacts, now: number, idleMs = AGENT_STATE_POLICY.idleMs): boolean {
+export function centralIdleEligible(facts: AgentFacts, now: number, idleMs: number = AGENT_STATE_POLICY.idleMs): boolean {
   const verdict = evaluateAgentState(facts, now);
   return verdict.missing.length === 0 && (verdict.state === "idle" || verdict.state === "unowned")
+    && facts.owner.determined && facts.owner.value !== "other"
+    && facts.activity.determined && facts.activity.value.tools === 0 && !facts.activity.value.flags.length && !facts.activity.value.providerRetry
     && facts.turn.determined && facts.turn.value.state !== "open"
     && facts.attention.determined && facts.attention.value.length === 0
     && facts.obligations.determined && facts.obligations.value.length === 0
     && facts.transcript.determined && now - facts.transcript.value.mtimeMs >= idleMs;
+}
+
+export interface HostCursorEvidence {
+  durable: number;
+  memory: number | null;
+  tail: number | null;
+  exact: boolean;
+}
+
+export function cursorEvidenceMatches(proof: HostCursorEvidence | undefined, cursor: number): boolean {
+  if (!proof || !Number.isSafeInteger(cursor) || cursor < 0 || !Number.isSafeInteger(proof.durable) || proof.durable < 0
+    || typeof proof.exact !== "boolean" || !(proof.memory === null || Number.isSafeInteger(proof.memory) && proof.memory >= 0)
+    || !(proof.tail === null || Number.isSafeInteger(proof.tail) && proof.tail >= 0)) return false;
+  if (proof.durable === cursor) return true;
+  if (proof.exact || proof.tail === null) return false;
+  return (proof.memory === null || (proof.memory >= cursor) === (proof.memory >= proof.durable))
+    && (cursor >= proof.tail) === (proof.durable >= proof.tail);
 }
 
 export interface AgentProjection {
@@ -126,6 +159,9 @@ export interface AgentProjection {
   subject: string;
   entryKey: string;
   conversationId: string | null;
+  conversationBinding?: string;
+  workRevision?: string;
+  cursorEvidence?: HostCursorEvidence;
   facts: AgentFacts;
   verdict: AgentVerdict;
   revision: number;

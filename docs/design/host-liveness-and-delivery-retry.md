@@ -4,6 +4,23 @@ On 2026-11-24 the operator requested one decision about the live host, the unfin
 
 **Decision.** Extend the serving Viewer’s agent-state evaluator to answer for one exact host and turn. Let each effect owner verify that answer at the point of action. Schedule delivery work by obligation, with one controller timer for the earliest due obligation. A confirmed stop, a completed registration and a delivered message each require their own evidence.
 
+## Implementation on the integrated base
+
+The implementation of #4283 starts at `1c1344776`, which includes #4205 at
+`52e9d9692` and #4229 at `e7cdd81d1`. The stored v1 projection carries a
+`host-v2:` entry digest, a conversation binding, operation membership and cursor
+coverage. A legacy row remains readable and requires a fresh observation for
+effect authority. The ordered automatic-stop policy lives in
+`src/lib/agentState/retirement.ts`. The stop owner retains its original tree
+capture receipt and checks it before each effect.
+
+A keyed session read advertises semantic idle fencing after the journal receives
+a process-bound status publication. The command carries `subject`, `witness`
+and `writerClaim`. An identical status advances the replay revision and retains
+the idle witness. Turn events, including late output on a closed turn, advance
+the witness. Older publications and peers use the exact-revision command. The
+same conditional send or kill is checked at journal admission and execution.
+
 ## Evidence and baseline
 
 Source references below refer to main at `6d6298742dff628c32ae27d714dd5b83486b5edb`. The overlap table identifies its PR-head references separately. The measurements are historical. The review used prior incident records and fixtures (the 2026-11-20 architecture review, line 5).
@@ -279,3 +296,10 @@ Keep startup census repair, cold-history retention and Git settlement under thei
 * Start with a capped in-memory index ordered by `(nextCheck, key)`. Require measured cap exhaustion before adding scratch overflow. Select recovery page size, ready-window capacity, in-flight share and overflow refill batch from paired replays. Under a frozen source cut, require at most one discovery visit per outstanding source row and zero full passes per freed slot. Cap each refill at one bounded index page per turn, yield before another, and record the chosen row/time caps. Seed more actions than the window, put the earliest deadline on the final source page, then free slots one at a time. Report source rows/pages read, refill rows/pages, time to oldest due action, event-loop delay, peak in-memory keys and overflow bytes. Include a blocked newest terminal receipt and verify an older one is projected and acknowledged. `src/lib/runtime/structuredDeliveryQueue.ts:183–206,1272–1290`, `src/runtime-host/journal.ts:2381–2406,2463–2469`.
 * Record the two actual integration SHAs when the ordered prerequisites land. Recheck the eight PRs for equivalent landed hunks after squash or batch merge. The SHA of a future merge cannot be specified today.
 * #4283 implements the benchmark mode, session-fence encoding and generation-specific capability read. #4287 implements the recovery page wire format, overflow representation and keyed counter taps. The semantic fields, old-peer behavior, retry bound and four required measures are specified above. Each lane must run its printed command on clean paired exports, capture stdout, verify all four groups and publish the paired results. Actual measurements and any supported latency or memory targets belong to those runs. Main’s benchmark currently emits RPC, listing and delivery timing. `scripts/runtime-delivery-benchmark.ts:93–115`. The 2026-11-20 architecture review, §4, lines 45–49 and §8, lines 87–91.
+
+
+### Effect-time journal reads and CI evidence
+
+Registered retirement and the Resources idle stop read the current journal generation and its open operations and native queue. A missing generation, unreadable journal or outstanding entry defers the stop. An idle continuation checks its admitted witness, delivering receipt and stop ordering again at the adapter’s write callback. The unregistered reaper retains its admission witness through registry writer admission and escalation.
+
+The delivery comparison workflow exercises the lifecycle race cases and measures five base/head pairs at each fleet size. Each artifact includes the measured revisions, instrumentation hashes and per-trial JSON. The driver records original admissions, destinations, durable receipt dispositions and time to drain. Rows awaiting confirmation continue to age across scenarios. A terminal unsent row retains its disposition and settlement time.

@@ -240,6 +240,8 @@ export class RuntimeReplayGapError extends Error {
   }
 }
 
+export type HostReleaseGuard = () => Promise<{ status: 403 | 409 | 500; error: string } | null>;
+
 /** Shared structured-host boundary from the issue 25 spike. */
 export interface EngineHost {
   /** Viewer-composed input at a current seat, only after its turn ends. */

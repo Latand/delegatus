@@ -1,3 +1,5 @@
+import { listenForAgentStateInvalidation } from "./invalidation";
+import { registryHostWork } from "./work";
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
@@ -403,4 +405,74 @@ test("SQLite reads pre-Antigravity metrics without rewriting history and persist
     expect(persistedCurrent.stuckByEngine).toEqual({ codex: 2, claude: 0, copilot: 1 });
     expect(raw.get("series:fixture")?.value_json).toBe(legacy);
   } finally { db.close(); }
+});
+
+test("a diagnostic write preserves the host proof while a replacement writer invalidates it", async () => {
+  const f = fixture("sqlite"), registry = f.open();
+  const service = f.service(registry);
+  const key = { engine: "codex" as const, sessionId: FIXTURE_SESSION };
+  await service.request();
+  const entry = registry.hostEntry(key)!;
+  const initial = readAgentProjection(registry, subjectId(entry))!;
+  const journal = () => Object.keys(registry.readOnlySnapshot().agentStateJournal);
+  const before = journal();
+  await registry.deliveryWriteOrBusy({ label: "fixture.diagnostic" }, () => registry.agentStateWrite(file => {
+    const row = file.entries[initial.entryKey]!;
+    row.updatedAt = new Date(FIXTURE_NOW + 100).toISOString();
+    file.conversations[FIXTURE_CONVERSATION]!.turn.observedAt = row.updatedAt;
+  }));
+  await service.reconcile(registry.hostEntry(key)!);
+  expect(readAgentProjection(registry, initial.subject)?.facts.revision).toBe(initial.facts.revision);
+  expect(journal()).toEqual(before);
+  await registry.deliveryWriteOrBusy({ label: "fixture.change-owner" }, () => registry.agentStateWrite(file => {
+    file.entries[initial.entryKey]!.claimEpoch++;
+  }));
+  await service.reconcile(registry.hostEntry(key)!);
+  expect(readAgentProjection(registry, initial.subject)?.facts.revision).not.toBe(initial.facts.revision);
+  service.stop();
+});
+
+test("truncated work coverage preserves exact reservation lookups and bounded projection rows", async () => {
+  const f = fixture("sqlite"), registry = f.open();
+  const key = { engine: "codex" as const, sessionId: FIXTURE_SESSION };
+  const service = f.service(registry);
+  const holds = Array.from({ length: 40 }, (_, index) =>
+    registry.holdDelivery(FIXTURE_CONVERSATION, "queued work", `work-${index}`));
+  await service.reconcile(registry.hostEntry(key)!);
+  const entry = registry.hostEntry(key)!;
+  const row = readAgentProjection(registry, subjectId(entry))!;
+  expect(row.facts.obligations).toMatchObject({ determined: false, why: "obligation coverage truncated" });
+  expect(Buffer.byteLength(JSON.stringify(row))).toBeLessThanOrEqual(8192);
+  for (const hold of holds) {
+    expect(registry.agentStateRead(file => registryHostWork(file, entry, { kind: "delivery", sourceId: hold.id })))
+      .toMatchObject({ obligationsComplete: false, actionPresent: true });
+  }
+  expect(registry.agentStateRead(file => registryHostWork(file, entry, { kind: "delivery", sourceId: "absent" })).actionPresent).toBe(false);
+  service.stop();
+});
+
+for (const mode of ["off", "sqlite"] as const) test(`${mode}: only committed evidence changes notify the subject`, () => {
+  const f = fixture(mode), registry = f.open();
+  const key = { engine: "codex" as const, sessionId: FIXTURE_SESSION };
+  registry.upsert(registry.hostEntry(key)!);
+  const observed: string[] = [];
+  const stop = listenForAgentStateInvalidation(registry.filename, (_file, target) => observed.push(target.sessionId));
+  try {
+    const entry = registry.hostEntry(key)!;
+    registry.upsert({ ...entry, cwd: "diagnostic" });
+    expect(registry.releaseStructuredHostClaim(key, "obsolete", 0)).toBe(false);
+    expect(observed).toEqual([]);
+    registry.agentStateWrite(file => { file.conversations[FIXTURE_CONVERSATION]!.turn.observedAt = new Date(FIXTURE_NOW + 100).toISOString(); });
+    expect(observed).toEqual([]);
+    registry.holdDelivery(FIXTURE_CONVERSATION, "pending", "input-one");
+    expect(observed).toEqual([key.sessionId]);
+    observed.length = 0;
+    expect(() => registry.agentStateWrite(file => {
+      file.entries[`codex:${FIXTURE_SESSION}`]!.claimEpoch++;
+      throw new Error("fixture rollback");
+    })).toThrow("fixture rollback");
+    expect(observed).toEqual([]);
+    registry.agentStateWrite(file => { file.entries[`codex:${FIXTURE_SESSION}`]!.claimEpoch++; });
+    expect(observed).toEqual([key.sessionId]);
+  } finally { stop(); }
 });

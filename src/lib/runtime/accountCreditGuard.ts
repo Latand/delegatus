@@ -1,3 +1,5 @@
+import { entryRevision } from "@/lib/agentState/binding";
+import type { ProcessIdentity } from "@/lib/processIdentity";
 import { checkpointControlFacts, hostControlFactsFromHealth } from "@/lib/agentState/control";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -93,7 +95,7 @@ function recoveryCustody(conversation: RegistryConversation): string {
  * conversation-scoped migration and delivery receipts. */
 async function runAccountCreditGuard(registry: AgentRegistry,
   hosts: readonly { key: SessionKey; host: EngineHost }[],
-  stop: (key: SessionKey, host: EngineHost) => Promise<boolean>,
+  stop: (key: SessionKey, host: EngineHost, process: ProcessIdentity, current: () => boolean) => Promise<boolean>,
   operatorStopped: (conversationId: string, since: string) => Promise<boolean>,
   resumeCurrent: (request: StructuredMessageRequest) => Promise<StructuredMessageResult | null>): Promise<void> {
   const state = passes.get(registry)!;
@@ -115,8 +117,19 @@ async function runAccountCreditGuard(registry: AgentRegistry,
     const reviewer = registry.conversationMemberships(conversation.id).some(membership => membership.kind === "flow" && membership.role === "reviewer");
     const seat = activeOrchestratorSeats().find(item => item.conversationId?.startsWith("conversation_")
       && registry.canonicalConversationId(item.conversationId as ViewerConversationId) === conversation.id);
+    const revision = entryRevision(entry);
     const health = await item.host.health().catch(() => null);
-    const stillBlocked = () => accountCreditGuardBlock("codex", generation.accountId, registry.quotaObservations("codex").find(row => row.accountId === generation.accountId)?.limits);
+    const stillBlocked = () => {
+      const current = registry.hostEntry(item.key);
+      const row = registry.conversation(conversation.id);
+      const latest = row?.generations.at(-1);
+      const lane = pipelineOwner(conversation.id, registry);
+      return !!row && !!current && entryRevision(current) === revision && latest?.id === generation.id
+        && latest.accountId === generation.accountId && recoveryCustody(row) === recoveryCustody(conversation)
+        && !turboCreditExemptFor(conversationProjectKey(row.projectOwnership, latest.launchProfile), latest.accountId)
+        && !(lane && openRuntimeSwitch(lane.attempt))
+        && !!accountCreditGuardBlock("codex", generation.accountId, registry.quotaObservations("codex").find(row => row.accountId === generation.accountId)?.limits);
+    };
     if (!stillBlocked()) return;
     const facts = item.host.agentControlState?.() ?? (health && hostControlFactsFromHealth(health));
     const turnRef = facts ? facts.turnId : checkpointControlFacts(entry.structuredHost).turnId;
@@ -141,7 +154,7 @@ async function runAccountCreditGuard(registry: AgentRegistry,
       if (!discharged) break;
     }
     if (!stillBlocked()) return;
-    if (!await stop(item.key, item.host)) throw new Error("paid-credit guard could not confirm host termination");
+    if (!entry.structuredHost?.process || !await stop(item.key, item.host, entry.structuredHost.process, stillBlocked)) throw new Error("paid-credit guard could not confirm host termination");
   })]);
   const failures = stops.filter((result): result is PromiseRejectedResult => result.status === "rejected");
   if (failures.length) throw new AggregateError(failures.map(result => result.reason), "paid-credit guard termination remains pending");

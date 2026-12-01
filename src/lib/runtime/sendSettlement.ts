@@ -1,3 +1,4 @@
+import { hostTurnBusy } from "@/lib/agentState/model";
 import fs from "node:fs";
 import { checkpointControlFacts, hostControlFactsFromHealth, matchesControlTransport, runtimeControlFacts } from "@/lib/agentState/control";
 import { readControlProjection } from "@/lib/agentState/controlStore";
@@ -499,6 +500,7 @@ export function journalVerdict(
   status: RuntimeReceiptStatus | null,
   reason: string | null | undefined = null,
   primaryFailure?: RuntimeDeliveryFailure,
+  deliveryUnverified?: boolean,
 ): JournalVerdict | null {
   if (status === null) return null;
   if (DELIVERED_RECEIPT_STATUSES.has(status)) {
@@ -514,6 +516,10 @@ export function journalVerdict(
       || reason === SEND_UNRECORDED_REASON || reason === SEND_UNSETTLEABLE_REASON)) {
     return { state: "failed", disposition: "unverified",
       reason: reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION) ? SEND_UNVERIFIED_REASON : reason };
+  }
+  if (status === "failed" && deliveryUnverified
+    && (reason === "idle-continuation-cancelled" || reason === "idle-continuation-pre-execution-refused")) {
+    return { state: "failed", disposition: "unverified", reason: SEND_UNVERIFIED_REASON };
   }
   if (status === "failed" || status === "rejected") {
     const primary = normalizeRuntimeDeliveryFailure(primaryFailure)
@@ -546,7 +552,7 @@ export async function confirmJournalDelivery(client: RuntimeHostClient, operatio
   } catch {
     result = await client.operationStatus(operationId, { currentRetryLeaf: true });
   }
-  const verdict = journalVerdict(result?.receipt.status ?? null, result?.receipt.reason, result?.receipt.primaryFailure);
+  const verdict = journalVerdict(result?.receipt.status ?? null, result?.receipt.reason, result?.receipt.primaryFailure, result?.receipt.deliveryUnverified);
   return result && verdict && (verdict.state === "delivered" || result.receipt.reason === SEND_DISCARDED_REASON)
     ? { operationId: result.operationId, verdict, route: deliveryRouteOf(result.receipt) } : null;
 }
@@ -574,7 +580,7 @@ async function fenceOperation(
         await client.transitionOperation(operationId, "failed", { reason: SEND_UNVERIFIED_REASON });
       } catch (error) {
         const current = await client.operationStatus(operationId);
-        const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure);
+        const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure, current?.receipt.deliveryUnverified);
         if (verdict) return verdict;
         throw error;
       }
@@ -589,7 +595,7 @@ async function fenceOperation(
     // Acceptance can win between the read and the fence. Its actual outcome
     // must answer the operator before a stale read can call a resend safe.
     const current = await client.operationStatus(operationId, { currentRetryLeaf: true });
-    const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure);
+    const verdict = journalVerdict(current?.receipt.status ?? null, current?.receipt.reason, current?.receipt.primaryFailure, current?.receipt.deliveryUnverified);
     if (verdict) return verdict;
     if (current && !pristineJournalAdmission(current.receipt)) {
       return fenceOperation(client, current.operationId, current.receipt);
@@ -612,6 +618,7 @@ function awaitingRecipientTurn(
   registry: AgentRegistry,
   file: RegistryFile,
   conversationId: ViewerConversationId,
+  now: number,
 ): boolean {
   const conversation = registry.conversation(conversationId);
   const generation = conversation?.generations.at(-1);
@@ -619,12 +626,14 @@ function awaitingRecipientTurn(
   const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: generation.id })];
   const host = structuredDeliveryHostForConversation(conversationId, registry);
   const live = host?.agentControlState?.();
-  if (live?.sessionKey === generation.id && matchesControlTransport(live, entry?.structuredHost)) {
-    return live.turnId !== null && (live.status === "active" || live.status === "attention");
-  }
+  const local = live?.sessionKey === generation.id && matchesControlTransport(live, entry?.structuredHost) ? live : null;
+  if (local?.turnId && (local.status === "active" || local.status === "attention")) return true;
   const projection = entry && readControlProjection(registry, entry, conversation.id);
-  if (projection) return projection.facts.turn.determined && projection.facts.turn.value.state === "open";
-  return checkpointControlFacts(entry?.structuredHost).turnId !== null;
+  if (projection) {
+    const busy = hostTurnBusy(projection.facts, now);
+    if (busy.determined) return busy.value;
+  }
+  return !local && checkpointControlFacts(entry?.structuredHost).turnId !== null;
 }
 
 /** The registry publication that a live-turn observation belongs to. Keyed
@@ -723,7 +732,12 @@ async function recipientStillWorking(
     || currentEntry?.structuredHost?.writerClaimEpoch !== entry?.structuredHost?.writerClaimEpoch
     || recipientObservation(current) !== recipientObservation(file)
     || (host && structuredDeliveryHostForConversation(subject.conversationId, registry) !== host)) return true;
-  if (!evidence.readable || !evidence.value) return false;
+  if (!evidence.readable || !evidence.value) {
+    // An idle broker can disagree with a verified native opening. Keep the
+    // original in-turn deadline without renewing it from the idle observation.
+    return accepted !== null && observedAt < accepted + (ports.inTurnCeilingMs ?? SEND_SETTLEMENT_IN_TURN_CEILING_MS)
+      && awaitingRecipientTurn(registry, current, subject.conversationId, observedAt);
+  }
   const progress = ports.progress === undefined ? ownedDeliveryProgressStore() : ports.progress;
   progress?.deadline?.(subject.operationId, new Date(observedAt + (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS)).toISOString(), "turn-boundary");
   return true;
@@ -845,7 +859,7 @@ function pastSettlementDeadline(
   const restedMs = now - acceptedAt;
   if (restedMs < (ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS)) return false;
   if (restedMs >= (ports.inTurnCeilingMs ?? SEND_SETTLEMENT_IN_TURN_CEILING_MS)) return true;
-  return !awaitingRecipientTurn(registry, file, subject.conversationId);
+  return !awaitingRecipientTurn(registry, file, subject.conversationId, now);
 }
 
 /** When an accepted send's settlement deadline falls, and which policy sets
@@ -871,7 +885,7 @@ function settlementDeadline(
     const deadline = failedSwitchDeadlineAt(acceptedAt, ports);
     return { deadlineAt: new Date(dead ? Math.min(deadline, now) : deadline).toISOString(), policy: "failed-switch" };
   }
-  const inTurn = awaitingRecipientTurn(registry, file, subject.conversationId);
+  const inTurn = awaitingRecipientTurn(registry, file, subject.conversationId, now);
   const span = inTurn
     ? ports.inTurnCeilingMs ?? SEND_SETTLEMENT_IN_TURN_CEILING_MS
     : ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS;
@@ -1039,7 +1053,7 @@ export function settlementDeadlineForRow(
     return { deadlineAt: new Date(failedSwitchDeadlineAt(acceptedAt, ports)).toISOString(), policy: "failed-switch" };
   }
   const recipient = registry.conversationDeliverySnapshot({ conversationId: subject.conversationId });
-  const inTurn = awaitingRecipientTurn(registry, recipient, subject.conversationId);
+  const inTurn = awaitingRecipientTurn(registry, recipient, subject.conversationId, Date.now());
   const span = inTurn
     ? ports.inTurnCeilingMs ?? SEND_SETTLEMENT_IN_TURN_CEILING_MS
     : ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS;
@@ -1323,7 +1337,7 @@ async function settleSendReceipt(
   ports.assertActive?.();
   const receipt = journal.readable ? journal.value?.receipt ?? null : null;
   const status = receipt?.status ?? null;
-  const verdict = journalVerdict(status, receipt?.reason, receipt?.primaryFailure);
+  const verdict = journalVerdict(status, receipt?.reason, receipt?.primaryFailure, receipt?.deliveryUnverified);
   if (verdict) return settleProjection(registry, operationId, projected, verdict, "delivery-journal", deliveryRouteOf(receipt), ports.assertActive);
 
   const file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
@@ -1705,7 +1719,7 @@ async function projectCurrentSend(
   );
   if (!journal.readable) return journal;
   const receipt = journal.value?.receipt ?? null;
-  const verdict = journalVerdict(receipt?.status ?? null, receipt?.reason, receipt?.primaryFailure);
+  const verdict = journalVerdict(receipt?.status ?? null, receipt?.reason, receipt?.primaryFailure, receipt?.deliveryUnverified);
   if (!verdict) return { readable: true, value: { ...projected, evidence: "delivery-journal", ...routeFields(receipt) } };
   if (verdict.state === "delivered") {
     return { readable: true, value: { ...projected, state: "delivered", reason: null,

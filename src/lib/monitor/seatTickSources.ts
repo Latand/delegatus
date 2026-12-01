@@ -106,6 +106,7 @@ import {
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { scanRootEntries } from "@/lib/scanner/roots";
 import { resolveProjectAttribution } from "@/lib/session/projectResolution";
+import { retirementAlertSince } from "@/lib/runtime/retirementAlertEpisodes";
 import type { StructuredHostRetirementReport } from "@/lib/runtime/structuredHostRetirement";
 import { loadTasks, loadTasksForList, loadTasksForListAsync, overdueTasks, type OverdueBoardTask } from "@/lib/tasks/store";
 import { telegramPostSignals } from "@/lib/prototypeReview/telegramPostSignals";
@@ -1732,20 +1733,21 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
       if (!conversation) return [];
       const own = Boolean(seat && conversation.launcher?.conversationId === seat.conversationId);
       const title = conversation.generations.at(-1)?.launchProfile.title ?? "agent";
-      return [{ own, label: `${redactBounded(title, 60)} (${refusal.conversationId}) ${refusal.clause}: ${redactBounded(refusal.reason, 100)}${own ? " (launched by you)" : ""}` }];
+      return [{ own, key: refusal.key, conversationId: refusal.conversationId, condition: refusal.clause, label: `${redactBounded(title, 60)} (${refusal.conversationId}) ${refusal.clause}: ${redactBounded(refusal.reason, 100)}${own ? " (launched by you)" : ""}` }];
     });
     const failed = report.failed.flatMap(failure => {
       const conversation = subject(failure.conversationId);
       if (!conversation) return [];
       const own = Boolean(seat && conversation.launcher?.conversationId === seat.conversationId);
       const title = conversation.generations.at(-1)?.launchProfile.title ?? "agent";
-      return [{ own, label: `${redactBounded(title, 60)} (${failure.conversationId}) failed: ${redactBounded(failure.error, 100)}${own ? " (launched by you)" : ""}` }];
+      return [{ own, key: failure.key, conversationId: failure.conversationId, condition: "failed", label: `${redactBounded(title, 60)} (${failure.conversationId}) failed: ${redactBounded(failure.error, 100)}${own ? " (launched by you)" : ""}` }];
     });
     const subjects = [...failed, ...unknown].sort((a, b) => Number(b.own) - Number(a.own));
-    if (subjects.length > 0) {
-      const more = subjects.length > 3 ? `; and ${subjects.length - 3} more` : "";
-      const names = `: ${subjects.slice(0, 3).map(subject => subject.label).join("; ")}${more}`;
-      found.push({ id: "host-retirement", actionable: true, label: redactBounded(`host retirement: ${failed.length} failed, ${unknown.length} undetermined${names}`, 800) });
+    for (const subject of subjects) {
+      const signal = { id: `host-retirement:${subject.key}:${subject.condition}`, actionable: true,
+        episode: retirementAlertSince(report.alertEpisodes, subject.key, subject.conversationId, subject.condition) ?? subject.condition,
+        label: redactBounded(`host retirement: ${subject.label}`, 800) };
+      if (!shown.includes(seatTickSignalVersion(signal, seat))) found.push(signal);
     }
   }
   const stalled = sources.retirementJournal

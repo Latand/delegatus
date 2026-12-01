@@ -168,6 +168,18 @@ async function until(predicate: () => boolean | Promise<boolean>, what: string):
   throw new Error(`timed out waiting for ${what}`);
 }
 
+test("a changed writer after ACP session close preserves the Copilot process", async () => {
+  const child = new FakeCopilot();
+  const host = await CopilotAcpHost.start(options(child));
+  try {
+    await expect(host.releaseIfOwned({ pid: child.pid, startIdentity: "fixture-start" },
+      async () => child.inputs.some(input => input.method === "session/close") ? { status: 409, error: "writer changed" } : null))
+      .rejects.toThrow("writer changed");
+    expect(child.stdin.writableEnded).toBe(false);
+    expect(child.signals).toEqual([]);
+  } finally { await host.release(); }
+});
+
 test("invalid Copilot publication settings release the owned stage scratch before rejecting", async () => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "llv-identity-scratch-"));
   let cleanups = 0;

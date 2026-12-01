@@ -65,6 +65,7 @@ interface StructuredOperationStatus {
 }
 
 export interface StructuredDeliveryQueuePort {
+  recipientWake?(): void;
   /** Restore the immutable admission cohort before a recovered kill can end. */
   fencePendingSends?(operationIds: readonly string[]): Promise<void>;
   /** Only affirmative current-seat authority opts a conversation in. */
@@ -75,7 +76,8 @@ export interface StructuredDeliveryQueuePort {
   /** Durable withdrawal of a pipeline attempt, including after replacement. */
   conversationRetired?(conversationId: string): string | null;
   /** Re-read the idle revision after claiming an automatic continuation. */
-  idleContinuationCurrent?(conversationId: string, fence: import("./contracts").RuntimeIdleKillFence): Promise<boolean>;
+  idleContinuationCurrent?(conversationId: string, fence: import("./contracts").RuntimeIdleKillFence, operationId: string): Promise<boolean>;
+  idleContinuationBeforeWrite?(conversationId: string, fence: import("./contracts").RuntimeIdleKillFence, operationId: string): boolean;
   seatQuotaDispatchGuard?(operationId: string, conversationId: string, project: string): Promise<() => void>;
   checkoutMergerDispatchGuard?(operationId: string, conversationId: string): Promise<() => void>;
   /** Pause durable effects while an automatic release handoff owns admission. */
@@ -856,10 +858,12 @@ async function sendWithReadRetry(host: EngineHost, entry: QueueEntry, firstDispa
       observeTiming?.("host-send");
       return await host.send(entry, attempt === 1 ? firstDispatch : undefined, authorize, observeTiming);
     } catch (error) {
-      if (attempt > 1 && error instanceof RoleMemoryRefusal && error.message === ROLE_MEMORY_CHANGED_MESSAGE) {
+      if (attempt > 1 && (error instanceof RoleMemoryRefusal && error.message === ROLE_MEMORY_CHANGED_MESSAGE
+        || error instanceof StructuredSendRefusedError && error.message === "idle-continuation-cancelled"
+        || error instanceof StructuredDispatchDeferredError)) {
         // An earlier call may have written before its confirmation read failed.
         // This authorization refusal proves only that the retry did not write.
-        throw new Error(`${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${ROLE_MEMORY_CHANGED_MESSAGE}`);
+        throw new Error(`${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${error.message}`);
       }
       if (attempt === THREAD_READ_ATTEMPTS || !isThreadReadTimeout(error)) throw error;
     }
@@ -1239,6 +1243,7 @@ export class StructuredDeliveryQueue {
         continue;
       }
       targets.push([conversationId, this.startLane(conversationId, async (lane) => {
+        this.port.recipientWake?.();
         if (await this.port.deferTarget?.(conversationId)) {
           const deferred = grouped.get(conversationId) ?? [];
           // Termination uses the recorded session identity without adopting
@@ -2385,7 +2390,7 @@ export class StructuredDeliveryQueue {
           ?? durableStatuses.get(effect.operationId)?.at);
       if (!host) {
         if (effect.kind === "send" && effect.onlyIfIdle) {
-          await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "idle-continuation-cancelled" });
+          await this.cancelIdleContinuation(effect.operationId, durable);
           continue;
         }
         if (heldForUpdate()) { updateHeld = true; this.noteWait(effect, "update-drain"); continue; }
@@ -2415,7 +2420,7 @@ export class StructuredDeliveryQueue {
       let health = state.value;
       if (health.status === "dead" || health.status === "unhosted") {
         if (effect.kind === "send" && effect.onlyIfIdle) {
-          await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "idle-continuation-cancelled" });
+          await this.cancelIdleContinuation(effect.operationId, durable);
           continue;
         }
         if (heldForUpdate()) { updateHeld = true; this.noteWait(effect, "update-drain"); continue; }
@@ -2519,7 +2524,7 @@ export class StructuredDeliveryQueue {
       const recordsRoute = host.steerFallback === "interrupt";
       const clearedRoute: RuntimeTransitionDetails = recordsRoute ? { delivery: null, interruptedTurnId: null } : {};
       if (effect.onlyIfIdle && (!health.idle)) {
-        await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "idle-continuation-cancelled" });
+        await this.cancelIdleContinuation(effect.operationId, durable);
         continue;
       }
       /* An operator's ordinary send to a host that reads input at a tool
@@ -2667,7 +2672,7 @@ export class StructuredDeliveryQueue {
           if (!claimed.readable) this.retrySoon();
           continue;
         }
-        const current = await readEvidence(() => this.port.idleContinuationCurrent?.(effect.conversationId, effect.onlyIfIdle!) ?? false);
+        const current = await readEvidence(() => this.port.idleContinuationCurrent?.(effect.conversationId, effect.onlyIfIdle!, effect.operationId) ?? false);
         if (!current.readable) {
           // The claim succeeded and no host call began. Retry this same fenced
           // operation when its session evidence is readable again.
@@ -2676,7 +2681,7 @@ export class StructuredDeliveryQueue {
           return true;
         }
         if (!current.value) {
-          await this.transitionUnlessSettled(effect.operationId, "failed", { reason: "idle-continuation-cancelled" });
+          await this.cancelIdleContinuation(effect.operationId, claimed.value, ["delivering"]);
           continue;
         }
       }
@@ -2793,6 +2798,9 @@ export class StructuredDeliveryQueue {
       };
       const authorize = () => {
         recoveryGuard?.();
+        if (effect.onlyIfIdle && this.port.idleContinuationBeforeWrite?.(effect.conversationId, effect.onlyIfIdle, effect.operationId) !== true) {
+          throw new StructuredSendRefusedError("idle-continuation-cancelled");
+        }
         assertCurrent();
         if (host.coalescesQueuedInput === true && (lane?.released || this.retirementExecutor.retired
           || this.port.handoffHeld?.() || this.resolveHost(effect.conversationId) !== host)) {
@@ -3686,6 +3694,17 @@ export class StructuredDeliveryQueue {
     }
   }
 
+  private async cancelIdleContinuation(operationId: string, receipt: StructuredOperationStatus | null,
+    fromStatuses: RuntimeTransitionOptions["fromStatuses"] = ["pending", "queued"]) {
+    // A competing executor may have claimed the row since this pass read it.
+    const options = { fromStatuses };
+    if (receipt?.deliveryUnverified || receipt?.reason === "delivery-auto-retry") {
+      await this.terminalizeUnverified(operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: idle-continuation-cancelled`, undefined, options);
+    } else {
+      await this.transitionUnlessSettled(operationId, "failed", { reason: "idle-continuation-cancelled" }, options);
+    }
+  }
+
   /**
    * Terminalizes an operation whose outcome nothing proved — a send an executor
    * took and could not answer for, a compaction an earlier one issued. `uncertain` is a
@@ -3693,12 +3712,12 @@ export class StructuredDeliveryQueue {
    * before #862 rejects it; the operation must still settle rather than wedge
    * the conversation's queue behind a receipt no pass can ever clear.
    */
-  private async terminalizeUnverified(operationId: string, reason: string, extra?: RuntimeTransitionDetails): Promise<void> {
+  private async terminalizeUnverified(operationId: string, reason: string, extra?: RuntimeTransitionDetails, options?: RuntimeTransitionOptions): Promise<void> {
     const details: RuntimeTransitionDetails = { ...extra, reason };
     try {
-      await this.transitionUnlessSettled(operationId, "uncertain", details);
+      await this.transitionUnlessSettled(operationId, "uncertain", details, options);
     } catch {
-      await this.transitionUnlessSettled(operationId, "failed", details);
+      await this.transitionUnlessSettled(operationId, "failed", details, options);
     }
   }
 

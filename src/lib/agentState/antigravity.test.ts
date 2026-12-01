@@ -224,7 +224,7 @@ describe("Antigravity agentState integration", () => {
     try {
       const seed = fixtureRegistry(root, "antigravity", captureProcessIdentity(process.pid), null);
       const file = normalizeRegistry(seed);
-      const sweepOpts = {
+      const sweepOpts = { journalWork: () => false,
         snapshot: () => file,
         publicationState: () => "ready" as const,
         owned: () => true,

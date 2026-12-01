@@ -1,7 +1,9 @@
+import { cursorEvidenceMatches } from "@/lib/agentState/model";
+import { registryHostWork } from "@/lib/agentState/work";
 import { recordedAgentScope, sameAgentScope } from "./agentScope";
 import fs from "node:fs";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { recordHostStop, withHostStopOrigin } from "./hostExit";
+import { currentTerminationCaptureId, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -45,7 +47,7 @@ import { restartCutEvidenceHolds } from "./restartCutHold";
 import { verifiedSignalDomainProcesses } from "./agentSignalSandbox";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
-import { registryConversationsForEntryKey, registryKeysMatchingBounded, registryStartupSelectionUnchanged } from "@/lib/agent/sqliteRegistryStore";
+import { registryConversationsForEntryKey, registryStartupSelectionUnchanged } from "@/lib/agent/sqliteRegistryStore";
 import { entryRevision, readAgentProjection, subjectId as agentStateSubjectId } from "@/lib/agentState/store";
 import { cachedAgentObservationForRevision } from "@/lib/agentState/projectionCache";
 import { fileSignature } from "@/lib/agentState/transcript";
@@ -419,37 +421,44 @@ async function bindStructuredHostPersistence(
      (#2790). That capture refuses a successor once the child is gone. A row
      recording another live process cannot take it; a refusal keeps the
      child running under its own fence. */
-  host.setTerminationCapture?.((rootPid, tree) => withoutOperationLease(() => registry.deliveryWriteBatchOrBusy({ label: "registry.host-stop-capture" }, () => {
-    let entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
-    let root = entry?.structuredHost?.process ?? null;
-    /* The first checkpoint may still be deferred over a pending row or the
-       dead predecessor a reclaim retained. Keep the process we bound, even
-       if newer health is terminal. Install it only under this live claim,
-       then capture the tree in the same batch before its first signal. */
-    const columns = columnsFromState(initialState, writerClaimEpoch);
-    const boundRoot = columns.process;
-    if (!boundRoot || boundRoot.pid !== rootPid || !boundRoot.startIdentity || !boundRoot.bootEpoch) return false;
-    if (entry?.structuredHost && (!root || !sameRecordedProcessIdentity(root, boundRoot)) && entry.claimOwner === claimOwner
-      && entry.claimEpoch === writerClaimEpoch && entry.structuredHost.writerClaimEpoch === writerClaimEpoch) {
-      if (root && !processIdentityProvenDead(root)) return false;
-      const bound = registry.setStructuredHostClaimed(key, columns, registryStatus(initialState), claimOwner, writerClaimEpoch);
-      if (!bound) return false;
-      entry = bound;
-      root = bound.structuredHost?.process ?? null;
-    }
-    if (!entry || !root || !sameRecordedProcessIdentity(root, boundRoot)) return false;
-    if (entry.claimOwner !== claimOwner || entry.claimEpoch !== writerClaimEpoch
-      || entry.structuredHost?.writerClaimEpoch !== writerClaimEpoch) return false;
-    if (!root.startIdentity || !root.bootEpoch) return false;
-    const prior = (entry.structuredTerminationSurvivors?.length ?? 0) > 0;
-    const capture = registry.captureStructuredTerminationSurvivors(key, root, tree, HOST_STOP_SOURCE);
-    if (!capture) return false;
-    /* Another stop's capture is that stop's to finish, unless this one named
-       a process it had not. */
-    if (!failed && entry.claimOwner === claimOwner && entry.claimEpoch === writerClaimEpoch
-      && (!prior || capture.added.length > 0)) ownCapture = true;
-    return true;
-  })));
+  host.setTerminationCapture?.((rootPid, tree) => {
+    const outerCapture = currentTerminationCaptureId();
+    return withoutOperationLease(() => registry.deliveryWriteBatchOrBusy({ label: "registry.host-stop-capture" }, () => {
+      let entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
+      let root = entry?.structuredHost?.process ?? null;
+      /* The first checkpoint may still be deferred over a pending row or the
+         dead predecessor a reclaim retained. Keep the process we bound, even
+         if newer health is terminal. Install it only under this live claim,
+         then capture the tree in the same batch before its first signal. */
+      const columns = columnsFromState(initialState, writerClaimEpoch);
+      const boundRoot = columns.process;
+      if (!boundRoot || boundRoot.pid !== rootPid || !boundRoot.startIdentity || !boundRoot.bootEpoch) return false;
+      if (entry?.structuredHost && (!root || !sameRecordedProcessIdentity(root, boundRoot)) && entry.claimOwner === claimOwner
+        && entry.claimEpoch === writerClaimEpoch && entry.structuredHost.writerClaimEpoch === writerClaimEpoch) {
+        if (root && !processIdentityProvenDead(root)) return false;
+        const bound = registry.setStructuredHostClaimed(key, columns, registryStatus(initialState), claimOwner, writerClaimEpoch);
+        if (!bound) return false;
+        entry = bound;
+        root = bound.structuredHost?.process ?? null;
+      }
+      if (!entry || !root || !sameRecordedProcessIdentity(root, boundRoot)) return false;
+      if (entry.claimOwner !== claimOwner || entry.claimEpoch !== writerClaimEpoch
+        || entry.structuredHost?.writerClaimEpoch !== writerClaimEpoch) return false;
+      if (!root.startIdentity || !root.bootEpoch) return false;
+      const prior = (entry.structuredTerminationSurvivors?.length ?? 0) > 0;
+      // An outer stop already owns this exact coverage. Keep its receipt so
+      // its guard can still distinguish a competing capture before signalling.
+      if (outerCapture) return entry.structuredTerminationCaptureId === outerCapture && tree.every(identity =>
+        entry.structuredTerminationSurvivors?.some(saved => sameRecordedProcessIdentity(identity, saved)));
+      const capture = registry.captureStructuredTerminationSurvivors(key, root, tree, HOST_STOP_SOURCE);
+      if (!capture) return false;
+      /* Another stop's capture is that stop's to finish, unless this one named
+         a process it had not. */
+      if (!failed && entry.claimOwner === claimOwner && entry.claimEpoch === writerClaimEpoch
+        && (!prior || capture.added.length > 0)) ownCapture = true;
+      return true;
+    }));
+  });
 
   let updates = Promise.resolve();
   let checkpointQueued = false;
@@ -975,9 +984,10 @@ function settledOrphanWithPendingDelivery(registry: AgentRegistry, entry: AgentR
   // facts revision and separately recheck the exact process/claim/obligation
   // identities below.
   const factsRevision = expectedFactsRevision ?? currentRevision;
-  const projection = cachedAgentObservationForRevision(subject, factsRevision)
+  const projection = cachedAgentObservationForRevision(subject, factsRevision, registry.filename)
     ?? readAgentProjection(registry, subject);
   if (!projection || projection.entryKey !== sessionKeyId(entry.key) || projection.subject !== agentStateSubjectId(entry)
+    || !cursorEvidenceMatches(projection.cursorEvidence, entry.structuredHost.eventCursor)
     || projection.facts.revision !== factsRevision || projection.verdict.state !== "unowned"
     || projection.verdict.quality !== "verified" || projection.verdict.missing.length !== 0) return false;
   const { process: proc, owner, turn, attention, transcript, obligations } = projection.facts;
@@ -991,33 +1001,11 @@ function settledOrphanWithPendingDelivery(registry: AgentRegistry, entry: AgentR
     try { return fileSignature(fs.statSync(entry.artifactPath!, { bigint: true })); } catch { return null; }
   })();
   if (!entry.artifactPath || !expectedProcessSignature || transcript.value.signature !== expectedProcessSignature) return false;
-  const durable = registry.agentStateRead(file => {
-    const conversations = registryConversationsForEntryKey(file, sessionKeyId(entry.key));
-    const ids = conversations.map(row => row.id);
-    const receipts = registryKeysMatchingBounded(file, "receipts", [
-      { field: "key.sessionId", value: entry.key.sessionId },
-      { field: "state", value: ["starting", "path-pending", "pane-bound", "host-verified", "prompt-delivered"] },
-    ], 33).map(key => file.receipts[key]!).filter(row => row.key?.engine === entry.key.engine);
-    const deliveries = registryKeysMatchingBounded(file, "heldDeliveries", [
-      { field: "conversationId", value: ids }, { field: "state", value: ["held", "assigned", "delivery-uncertain"] },
-    ], 33).map(key => file.heldDeliveries[key]!);
-    const owners = registryKeysMatchingBounded(file, "deliveryOperationOwners", [
-      { field: "conversationId", value: ids }, { field: "custodyState", value: "pending" },
-    ], 33).map(key => file.deliveryOperationOwners[key]!);
-    const current = file.entries[sessionKeyId(entry.key)];
-    const facts = [
-      ...(current?.pendingAction ? [`pending-${current.pendingAction}`] : []),
-      ...receipts.map(row => `launch:${row.state}`),
-      ...deliveries.map(row => `delivery:${row.state}`),
-      ...owners.map(() => "delivery-owner"),
-      ...((current?.structuredTerminationSurvivors?.length ?? 0) ? ["retained-descendants"] : []),
-    ].sort();
-    return { complete: Math.max(receipts.length, deliveries.length, owners.length) < 33, facts,
-      hasAcceptedWork: deliveries.length > 0 && deliveries.every(row => row.state === "assigned" || row.state === "held" || row.state === "delivery-uncertain") };
-  });
-  const result = durable.complete && durable.hasAcceptedWork
-    && JSON.stringify([...obligations.value].sort()) === JSON.stringify(durable.facts.filter(fact => fact !== "retained-descendants"));
-  return result;
+  const durable = registry.agentStateRead(file => registryHostWork(file, entry));
+  return durable.conversationBinding === projection.conversationBinding && durable.conversationCurrent
+    && durable.obligationsComplete && durable.obligationsRevision === projection.workRevision
+    && durable.obligations.some(work => work.startsWith("delivery:"))
+    && JSON.stringify([...obligations.value].sort()) === JSON.stringify(durable.obligations.filter(work => work !== "retained-descendants").sort());
 }
 
 async function stopSettledOrphanForPendingDelivery(
@@ -1051,6 +1039,7 @@ async function stopSettledOrphanForPendingDelivery(
   const originalEndpoint = host.endpoint;
   const mayEnd = (current: AgentRegistryEntry | undefined) => Boolean(current
     && current.key.sessionId === key.sessionId && current.key.engine === key.engine
+    && entryRevision(current, entry) === expectedFactsRevision
     && current.claimOwner === originalClaimOwner && current.claimEpoch === entry.claimEpoch
     && current.status === originalStatus && current.artifactPath === originalArtifactPath
     && current.structuredHost?.writerClaimEpoch === host.writerClaimEpoch
@@ -1083,7 +1072,8 @@ async function endRecordedStructuredTree(
   const engine = key.engine;
   if (engine !== "claude" && engine !== "codex" && engine !== "copilot" && engine !== "antigravity") return false;
   const root: ProcessIdentity = { pid: processIdentity.pid, startIdentity, bootEpoch };
-  const targetScope = recordedAgentScope(startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.structuredHost);
+  const observed = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
+  const targetScope = recordedAgentScope(observed?.structuredHost);
   const recordedDomain = startupHostSnapshot(registry, key).entries[sessionKeyId(key)]?.structuredHost?.signalDomain;
   const domainProcesses = recordedDomain ? verifiedSignalDomainProcesses(recordedDomain) : [];
   if (!domainProcesses || (recordedDomain && !sameRecordedProcessIdentity(recordedDomain.native, root))) return false;
@@ -1095,6 +1085,7 @@ async function endRecordedStructuredTree(
       return { status: 409, error: "the row no longer records this process" };
     }
     if (!sameAgentScope(recordedAgentScope(current.structuredHost), targetScope)) return { status: 409, error: "agent scope target changed" };
+    if (current.structuredTerminationCaptureId !== (capture?.captureId ?? observed?.structuredTerminationCaptureId)) return { status: 409, error: "termination capture changed" };
     if (!mayEnd(current)) return { status: 409, error: "a live writer claim owns this process" };
     return null;
   };

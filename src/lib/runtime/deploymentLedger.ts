@@ -1,10 +1,13 @@
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import { checkoutDeployments } from "@/lib/selfUpdate/deployments";
 import { join } from "node:path";
+import type { SessionKey } from "@/lib/agent/sessionKey";
 import type { Database } from "bun:sqlite";
 
+import { journalIdleWitness, journalSession, idleContinuationCurrent, retirementBlocked } from "./journalIdleEvidence";
 import { statePath } from "@/lib/configDir";
 
+import { runtimeIdleFence, runtimeIdleKillMatches, type RuntimeIdleKillFence } from "./contracts";
 import type { RuntimeOperationReceipt, RuntimeStartupOperationCursor, ViewerDeploymentStatus } from "./contracts";
 import { startupPendingOperationPage } from "./startupOperationLedger";
 
@@ -51,6 +54,41 @@ function openLedger(env: NodeJS.ProcessEnv = process.env): Database | null {
        reports that as unreadable rather than as an empty ledger. */
     return null;
   }
+}
+
+/** One read transaction at the synchronous native write or signal boundary. */
+export function readIdleJournalSession(conversationId: string, continuationId?: string, env = process.env) {
+  const db = openLedger(env);
+  if (!db) return null;
+  try {
+    db.exec("PRAGMA busy_timeout=0");
+    return db.transaction(() => {
+      const session = journalSession(db, conversationId);
+      if (!session?.sessionKey || session.conversationId !== conversationId) return null;
+      return { ...session, ...journalIdleWitness(session), retirementBlocked: retirementBlocked(db, conversationId),
+        idleContinuationCurrent: continuationId !== undefined && idleContinuationCurrent(db, session, continuationId) };
+    })();
+  } catch { return null; }
+  finally { db.close(); }
+}
+
+/** One reader lives for a single gesture or bounded sweep. Every signal must
+ * still match the idle boundary at the first successful observation. */
+export function journalHostWorkReader() {
+  const fences = new Map<string, RuntimeIdleKillFence>();
+  return (conversationId: string, key: SessionKey): boolean | null => {
+    const session = readIdleJournalSession(conversationId);
+    if (!session || session.sessionKey.engine !== key.engine || session.sessionKey.sessionId !== key.sessionId) return null;
+    if (!Array.isArray(session.nativeTurnClaims)) return null;
+    const released = session.writerClaim === null;
+    const fence = fences.get(conversationId) ?? runtimeIdleFence(session,
+      session.writerClaim ?? "released-session", released);
+    if (session.pendingReconfigure || session.nativeTurnClaims.some(claim =>
+      claim.sessionKey.engine === key.engine && claim.sessionKey.sessionId === key.sessionId)
+      || !runtimeIdleKillMatches(session, key, fence)) return true;
+    fences.set(conversationId, fence);
+    return false;
+  };
 }
 
 /** A successor Viewer can read active operations while the preceding host

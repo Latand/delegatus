@@ -1,3 +1,4 @@
+import { runtimeIdleFence } from "@/lib/runtime/contracts";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -102,6 +103,49 @@ test("native custody survives receipt and event retention, reopen, and older or 
     journal.close();
     journal = new RuntimeJournal(filename, { structuredHosts: true });
     expect(journal.readSession({ conversationId: id })!.nativeTurnClaims).toEqual([]);
+  } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("late terminal from replay and its earlier start preserve a newer writer publication", () => {
+  const dir = sandbox("replayed-start");
+  const journal = new RuntimeJournal(path.join(dir, "events.sqlite"), { structuredHosts: true });
+  const id = "replayed-start", key = { engine: "codex" as const, sessionId: "current" };
+  try {
+    journal.append({ scope: { type: "session", id }, kind: "session-status", payload: {
+      sessionKey: key, writerClaim: "writer:2", writerEventCursor: 3, host: "hosted", hostKind: "codex-app-server",
+      turn: "running", activeTurnId: "B" } });
+    for (const event of [
+      { kind: "turn-started", turnId: "A", seq: 1 },
+      { kind: "turn-ended", turnId: "A", seq: 2, status: "completed" },
+      { kind: "turn-started", turnId: "B", seq: 3 },
+    ] as const) {
+      journal.append(projectEngineHostEvent(id, "codex:current", event)!);
+      const session = journal.readSession({ conversationId: id })!;
+      expect(session).toMatchObject({ turn: "running", activeTurnId: "B" });
+      expect(journal.executeOperation({ kind: "kill", conversationId: id, sessionKey: key, operationId: `stop-${event.seq}`,
+        idempotencyKey: `stop-${event.seq}`, onlyIfIdle: { revision: session.revision, writerClaim: "writer:2" } }).receipt.status).toBe("rejected");
+    }
+    expect(journal.replay(0).events.filter(e => e.kind === "turn-started" || e.kind === "turn-ended").map(e => e.payload.turnId)).toEqual(["A", "A", "B"]);
+    journal.append(projectEngineHostEvent(id, "codex:current", { kind: "turn-ended", turnId: "B", seq: 4, status: "completed" })!);
+    expect(journal.readSession({ conversationId: id })?.turn).toBe("idle");
+  } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.each(["old-generation", "old-turn", "unidentified-turn"])("late terminal from %s leaves the current turn running", source => {
+  const dir = sandbox("late-terminal");
+  const journal = new RuntimeJournal(path.join(dir, "events.sqlite"), { structuredHosts: true });
+  const id = "late-terminal", key = { engine: "codex" as const, sessionId: "current-generation" };
+  const activeTurnId = source === "unidentified-turn" ? null : "current-turn";
+  try {
+    journal.append({ scope: { type: "session", id }, kind: "session-status", payload: {
+      sessionKey: key, writerClaim: "fixture:2", host: "hosted", hostKind: "codex-app-server", turn: "running", activeTurnId } });
+    journal.append(projectEngineHostEvent(id, source === "old-generation" ? "codex:old-generation" : "codex:current-generation",
+      { kind: "turn-ended", turnId: source === "old-turn" ? "prior-turn" : "current-turn", seq: 20, status: "completed" })!);
+    expect(journal.replay(0).events.filter(event => event.kind === "turn-ended")).toHaveLength(1);
+    const session = journal.readSession({ conversationId: id })!;
+    expect(session).toMatchObject({ turn: "running", activeTurnId });
+    expect(journal.executeOperation({ kind: "kill", conversationId: id, sessionKey: key, operationId: "idle-kill",
+      idempotencyKey: "idle-kill", onlyIfIdle: { revision: session.revision, writerClaim: "fixture:2" } }).receipt.status).toBe("rejected");
   } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -4841,4 +4885,64 @@ test("a replay after generation succession and a process restart keeps the kill 
     journal.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+for (const kind of ["kill", "send"] as const) {
+  test.each(["status", "late-delta", "late-terminal", "new-turn", "writer", "process", "legacy"] as const)(
+    `idle ${kind} claims its original bound host after %s`, change => {
+      const dir = sandbox("idle-witness");
+      const journal = new RuntimeJournal(path.join(dir, "journal.sqlite"), { structuredHosts: true });
+      try {
+        const conversationId = "conversation_idle_witness";
+        const scope = { type: "session" as const, id: conversationId };
+        const sessionKey = { engine: "codex" as const, sessionId: "idle-generation" };
+        const status = { conversationId, sessionKey, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+          writerClaim: "fixture:1", activeTurnId: null, attentionIds: [], idleSubject: "b".repeat(48) };
+        journal.append({ scope, kind: "session-status", payload: status });
+        const original = journal.readSession({ conversationId })!;
+        const onlyIfIdle = change === "legacy" ? { revision: original.revision, writerClaim: status.writerClaim }
+          : runtimeIdleFence(original, status.writerClaim);
+        const base = { conversationId, operationId: "conditional-action", idempotencyKey: "conditional-action", onlyIfIdle };
+        const accepted = journal.executeOperation(kind === "kill" ? { ...base, kind, sessionKey }
+          : { ...base, kind, policy: "queue", turnId: null, text: "Continue" });
+        expect(accepted.receipt.status).toBe("queued");
+        if (change === "new-turn") journal.append({ scope, kind: "turn-started", payload: { turnId: "next" } });
+        if (change === "new-turn" || change === "late-terminal") journal.append({ scope, kind: "turn-ended", payload: { turnId: "next" } });
+        if (change === "late-delta") journal.append({ scope, kind: "delta", payload: { turnId: "closed", text: "last" } });
+        journal.append({ scope, kind: "session-status", payload: { ...status,
+          ...(change === "writer" ? { writerClaim: "fixture:2" } : {}),
+          ...(change === "process" ? { idleSubject: "c".repeat(48) } : {}) } });
+        expect(journal.readSession({ conversationId })!.revision).toBeGreaterThan(original.revision);
+        const result = journal.transitionOperation(base.operationId, "delivering");
+        expect(result.receipt.status).toBe(change === "status" ? "delivering" : "failed");
+      } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+    });
+}
+
+test("an operator stop after claim survives identical idle publications and journal reopen", () => {
+  const dir = sandbox("claimed-continuation");
+  const filename = path.join(dir, "events.sqlite");
+  let journal = new RuntimeJournal(filename, { structuredHosts: true });
+  try {
+    const conversationId = "conversation_claimed";
+    const scope = runtimeScope("session", conversationId);
+    const sessionKey = { engine: "claude" as const, sessionId: "generation" };
+    const payload = { conversationId, sessionKey, idleSubject: "a".repeat(48), writerClaim: "writer:1",
+      hostKind: "claude-broker", host: "hosted", turn: "idle", activeTurnId: null, attentionIds: [] };
+    const publish = () => journal.append({ scope, kind: "session-status", payload });
+    publish();
+    const id = "claimed-continuation";
+    journal.executeOperation({ kind: "send", conversationId, operationId: id, idempotencyKey: id, text: "continue", policy: "queue",
+      turnId: null, onlyIfIdle: runtimeIdleFence(journal.readSession({ conversationId })!, payload.writerClaim) });
+    expect(journal.transitionOperation(id, "delivering").receipt.status).toBe("delivering");
+    const read = () => journal.readSession({ conversationId, idleContinuationId: id })!.idleContinuationCurrent;
+    expect(read()).toBe(true);
+    publish();
+    journal.executeOperation({ kind: "kill", conversationId, sessionKey, operationId: "stop-intent", idempotencyKey: "stop-intent",
+      origin: { kind: "operator" } });
+    publish();
+    journal.close();
+    journal = new RuntimeJournal(filename, { structuredHosts: true });
+    expect(read()).toBe(false);
+  } finally { journal.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

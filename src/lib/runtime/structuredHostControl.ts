@@ -1,5 +1,8 @@
-import { invalidateAgentState } from "@/lib/agentState/invalidation";
-import { projectAgentStateDisplay } from "@/lib/agentState/model";
+import { journalHostWorkReader } from "./deploymentLedger";
+import { conversationBinding } from "@/lib/agentState/binding";
+import { registryHostWork } from "@/lib/agentState/work";
+import { hostTurnBusy, centralIdleEligible, cursorEvidenceMatches, projectAgentStateDisplay } from "@/lib/agentState/model";
+import { fileSignature } from "@/lib/agentState/transcript";
 import { cachedAgentObservation } from "@/lib/agentState/projectionCache";
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { differentKernelBoot, recordedAgentScope, recordedScopeProcess, sameAgentScope, stopAgentScope, type AgentScopeIdentity } from "./agentScope";
@@ -9,7 +12,7 @@ import { recordedOwnerHeld } from "@/lib/recordedChecks/store";
 import { withRecordedHostFence } from "@/lib/recordedChecks/hostFence";
 import { branchSharesRootHost } from "@/lib/conversation/branchControl";
 
-import { agentRegistry, structuredClaimIdentity, type ProcessIdentity, type RegistryFile, type StructuredHostCustody } from "@/lib/agent/registry";
+import { agentRegistry, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredHostCustody } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { hotRegistryRows, registryConversationsForEntryKey, registryHasEntryKeyIndex } from "@/lib/agent/sqliteRegistryStore";
@@ -39,6 +42,18 @@ import { hasStructuredDeliveryHost, terminateStructuredDeliveryHost } from "./st
  * against the snapshot that came back.
  */
 
+function boundHostProjection(file: RegistryFile, entry: AgentRegistryEntry, conversation: RegistryFile["conversations"][string] | null,
+  registry: AgentRegistry | null, captureBase = entry) {
+  const subject = subjectId(entry);
+  const durable = file.agentStates?.[subject] ?? (entry.key.engine === "antigravity" && registry ? readAgentProjection(registry, subject) : null);
+  const cached = registry && cachedAgentObservation(subject, registry.filename);
+  const row = (cached?.revision === durable?.revision ? cached : null) ?? durable;
+  return row && row.conversationId === conversation?.id && row.entryKey === sessionKeyId(entry.key)
+    && cursorEvidenceMatches(row.cursorEvidence, entry.structuredHost?.eventCursor ?? -1)
+    && row.conversationBinding === conversationBinding(conversation)
+    && row.facts.revision === entryRevision(entry, captureBase) ? row : null;
+}
+
 /** Structured hosts the registry knows about, newest first and bounded. */
 export function readStructuredHostRecords(dependencies: {
   snapshot?: () => RegistryFile;
@@ -56,43 +71,30 @@ export function readStructuredHostRecords(dependencies: {
     .slice(0, RESOURCE_STRUCTURED_HOST_LIMIT);
   if (!entries.length) return [];
 
-  const sessionIds = new Set(entries.map((entry) => entry.key.sessionId));
-  let conversations: RegistryFile["conversations"][string][];
-  if (registryHasEntryKeyIndex(file)) {
-    const selected = new Map<string, RegistryFile["conversations"][string]>();
-    for (const id of sessionIds) {
-      // Keep the inventory's existing raw-session matching and last-owner
-      // precedence across engines; the index itself uses qualified keys.
-      for (const engine of ["claude", "codex", "copilot", "antigravity"] as const) {
-        for (const conversation of registryConversationsForEntryKey(file, `${engine}:${id}`)) {
-          selected.set(conversation.id, conversation);
-        }
-      }
-    }
-    conversations = Object.keys(file.conversations).flatMap((id) => {
-      const conversation = selected.get(id);
-      return conversation ? [conversation] : [];
-    });
-  } else conversations = Object.values(file.conversations);
   const conversationsBySession = new Map<string, RegistryFile["conversations"][string]>();
-  for (const conversation of conversations) {
-    for (const generation of conversation.generations) {
-      if (sessionIds.has(generation.id)) conversationsBySession.set(generation.id, conversation);
+  const keys = new Set(entries.map(entry => sessionKeyId(entry.key)));
+  if (registryHasEntryKeyIndex(file)) {
+    for (const key of keys) {
+      const row = registryConversationsForEntryKey(file, key).at(-1);
+      if (row) conversationsBySession.set(key, row);
+    }
+  } else {
+    for (const row of Object.values(file.conversations)) for (const generation of row.generations) {
+      const key = sessionKeyId({ engine: row.engine, sessionId: generation.id });
+      if (keys.has(key)) conversationsBySession.set(key, row);
     }
   }
 
   return entries.map((entry) => {
     const process = entry.structuredHost!.process!;
-    const conversation = conversationsBySession.get(entry.key.sessionId) ?? null;
+    const conversation = conversationsBySession.get(sessionKeyId(entry.key)) ?? null;
     const generation = conversation?.generations.find((candidate) => candidate.id === entry.key.sessionId) ?? null;
     const memberships = conversation ? file.memberships[conversation.id] ?? [] : [];
     const pipeline = memberships.find((membership) => membership.kind === "pipeline") ?? null;
-    const candidate = cachedAgentObservation(subjectId(entry))
-      ?? file.agentStates?.[subjectId(entry)]
-      ?? (entry.key.engine === "antigravity" && !dependencies.snapshot ? readAgentProjection(agentRegistry(), subjectId(entry)) : undefined);
-    const central = candidate?.facts.revision === entryRevision(entry) ? candidate : null;
-    const display = central ? projectAgentStateDisplay(central, (dependencies.now ?? Date.now)()) : null;
-    if (!dependencies.snapshot && (!display || display.quality === "unverified")) invalidateAgentState(agentRegistry().filename, entry.key);
+    const central = boundHostProjection(file, entry, conversation, dependencies.snapshot ? null : agentRegistry());
+    const now = (dependencies.now ?? Date.now)();
+    const display = central ? projectAgentStateDisplay(central, now) : null;
+    const busy = central && hostTurnBusy(central.facts, now);
     return {
       agentState: display ? display
         : { subject: subjectId(entry), state: null, reason: "central agent state is unavailable", quality: "unverified", evaluatedAt: 0, revision: 0 },
@@ -110,7 +112,7 @@ export function readStructuredHostRecords(dependencies: {
       model: generation?.launchProfile.model ?? null,
       stage: pipeline?.stageId ?? pipeline?.slot ?? null,
       seat: conversation === null ? null : memberships.some((membership) => membership.kind === "orchestrator"),
-      turnBusy: display?.quality === "verified" && central?.facts.turn.determined && !central.verdict.missing.includes("turn") ? central.facts.turn.value.state === "open" : null,
+      turnBusy: display?.quality === "verified" && busy?.determined ? busy.value : null,
       owned: owned(entry.key),
     } satisfies StructuredHostRecord;
   });
@@ -189,6 +191,8 @@ export function structuredHostKillRefFromRegistry(
     return { ok: false, error: "the registry row is not the current generation of any conversation", owner };
   }
   const memberships = file.memberships[conversation.id] ?? [];
+  const central = boundHostProjection(file, entry, conversation, dependencies.snapshot ? null : agentRegistry());
+  const busy = central && hostTurnBusy(central.facts, Date.now());
   return {
     ok: true,
     owner,
@@ -201,7 +205,7 @@ export function structuredHostKillRefFromRegistry(
       sessionId: key.sessionId,
       conversationId: conversation.id,
       seat: memberships.some((membership) => membership.kind === "orchestrator"),
-      turnBusy: conversation.turn.state === "unknown" ? null : conversation.turn.state === "busy",
+      turnBusy: busy?.determined ? busy.value : null,
       owned: (dependencies.owned ?? hasStructuredDeliveryHost)(key),
       lastActiveAt: entry.updatedAt,
     },
@@ -221,8 +225,11 @@ interface CurrentStructuredHostState {
 }
 
 export interface StructuredHostKillGateDependencies {
+  journalWork?: ReturnType<typeof journalHostWorkReader>;
   snapshot?: () => RegistryFile;
   transcriptMtimeMs?: (path: string) => number | null;
+  transcriptSignature?: (path: string) => string;
+  captureBase?: AgentRegistryEntry;
   processIdentity?: (pid: number) => string | null;
   now?: () => number;
 }
@@ -239,6 +246,7 @@ function currentStructuredHostState(
   key: SessionKey,
   expected: Readonly<ProcessIdentity>,
   dependencies: StructuredHostKillGateDependencies,
+  checkIdle: boolean,
 ): CurrentStructuredHostState | null {
   const file = (dependencies.snapshot ?? (() => agentRegistry().readOnlySnapshot()))();
   const entry = file.entries[sessionKeyId(key)] ?? null;
@@ -249,7 +257,26 @@ function currentStructuredHostState(
   if (!entry && !conversation) return null;
   const memberships = conversation ? file.memberships[conversation.id] ?? [] : [];
   const artifactPath = entry?.artifactPath || null;
-  const turnBusy = conversation === null || conversation.turn.state === "unknown" ? null : conversation.turn.state === "busy";
+  let turnBusy: boolean | null = null;
+  if (checkIdle && entry && conversation) {
+    if (conversation.turn.state === "busy" || entry.structuredHost?.activeTurnRef) turnBusy = true;
+    else if (conversation.turn.state !== "unknown" && conversation.generations.at(-1)?.id === key.sessionId) {
+      const row = boundHostProjection(file, entry, conversation, dependencies.snapshot ? null : agentRegistry(), dependencies.captureBase);
+      if (row?.facts.transcript.determined) {
+        const now = (dependencies.now ?? Date.now)();
+        const work = registryHostWork(file, entry, undefined, now);
+        const projectionIdle = centralIdleEligible(row.facts, now, 0);
+        const liveWork = work.obligations.some(work => work !== "retained-descendants" || !dependencies.captureBase);
+        if (!projectionIdle || !work.obligationsComplete || liveWork || row.workRevision !== work.obligationsRevision) turnBusy = true;
+        else try {
+          const signature = dependencies.transcriptSignature ?? (path => fileSignature(fs.statSync(path, { bigint: true })));
+          if (signature(entry.artifactPath) === row.facts.transcript.value.signature) {
+            turnBusy = (dependencies.journalWork ?? journalHostWorkReader())(conversation.id, key);
+          }
+        } catch { /* An unavailable native boundary cannot authorize idle retirement. */ }
+      }
+    }
+  }
 
   return {
     seat: conversation === null ? null : memberships.some((membership) => membership.kind === "orchestrator"),
@@ -286,7 +313,7 @@ export function structuredHostKillRefusal(
     : currentStructuredHostState(
         { engine: ref.engine, sessionId: ref.sessionId },
         { pid: ref.pid, startIdentity: ref.startIdentity, bootEpoch: ref.bootEpoch },
-        dependencies,
+        dependencies, intent.kind === "idle",
       );
   /* A seat either side of the snapshot counts: one taken since collection is
      not in the ref, and one given up since may still be mid-handoff. */
@@ -363,6 +390,8 @@ export interface StructuredHostTerminationDependencies {
   ppidMap?(): Map<number, number>;
   processGroupId?(pid: number): number | null;
   signal?(pid: number, signal: NodeJS.Signals): void;
+  /** The receipt acquired by this stop travels with its native release. */
+  capturedTreeId?(): string | undefined;
   /** Persist every verified identity in the captured tree before any runtime
       release or process signal can make a child disappear from observation. */
   persistCapturedTree?(identities: readonly ProcessIdentity[]): boolean | Promise<boolean>;
@@ -515,6 +544,7 @@ export async function retireMigratedStructuredHost(
     scope,
     retainedSurvivors: entry.structuredTerminationSurvivors,
     authorize,
+    capturedTreeId: () => capture?.captureId,
     persistCapturedTree: identities => write(source, () => {
       if (authorize()) return false;
       capture = registry.captureStructuredTerminationSurvivors(key, ref, identities, source);
@@ -808,7 +838,7 @@ async function terminateStructuredHostTreeFenced(
           () => terminateOwned(key, expected, async () => await readAuthority() ?? authorityRefusal(), () => {
             stoppedVia = "runtime";
             markStarted();
-          }))) {
+          }), dependencies.capturedTreeId?.())) {
           stoppedVia = "runtime";
           markStarted();
         }
