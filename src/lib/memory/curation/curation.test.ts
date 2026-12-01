@@ -2271,6 +2271,36 @@ test.each([false, true])("both archived endpoints must share a survivor after re
   expect(row(deleted)).toMatchObject({ state: "archived", reason: "deleted" });
 });
 
+test("an older sweep keeps its pair obligation across a duplicate archive and retry", () => {
+  const scope = projectScope(PROJECT);
+  const original = fixture(scope, { id: legacyAcceptedRules[0], state: "archived", reason: "budget", rule: "Count the samples before sorting the results." });
+  const copy = fixture(scope, { id: legacySeatCopies[0], state: "archived", reason: "budget", rule: "Record the sample count before sorting the results." });
+  const initial = [row(original), row(copy)];
+  const first = pass();
+  expect(first.budgetSweepCandidates?.[scope]?.sort()).toEqual([copy, original].sort());
+  patchPass(first.id, { decisionRecoveryCopies: undefined });
+  const edit = input({ [scope]: [original] }, { restore: [original, copy],
+    archive: [{ id: copy, reason: "duplicate", against: original, note: why }] });
+  refusal(first, edit, "CURATE_DECISION");
+  // Replay the editorial receipt written before pair validation existed.
+  patchPass(first.id, { decisionArchiveSweep: undefined });
+  applyCuration(first, edit, at(10));
+  patchPass(first.id, { decisionArchiveSweep: true });
+  ended(first);
+  expect(readPassAuthority(first.id)?.failure).toContain("decision-copy-merge-incomplete");
+  const retry = pass(NOW + CURATION_INTERVAL_MS + 2000);
+  expect(retry.decisionRecoveryCopies).toEqual([copy]);
+  applyCuration(retry, input({ [scope]: [original] }, { restore: [copy],
+    merge: [{ into: original, from: [copy], rule: text, note: why }] }), at(CURATION_INTERVAL_MS + 2100));
+  ended(retry, CURATION_INTERVAL_MS + 2200);
+  expect(readPassAuthority(retry.id)?.state).toBe("succeeded");
+  expect(row(original).state).toBe("active");
+  expect(row(copy).mergedInto).toBe(original);
+  expect(revertCuratorPass(retry.id, at(CURATION_INTERVAL_MS + 2300)).skipped).toEqual([]);
+  expect(revertCuratorPass(first.id, at(CURATION_INTERVAL_MS + 2400)).skipped).toEqual([]);
+  for (const { id, state, reason, rule } of initial) expect(row(id)).toMatchObject({ state, reason, rule });
+});
+
 test("a completed legacy sweep recovers accepted archives and merges replacement copies in a reversible pass", async () => {
   curationCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "machine", current: null, budgetSweepCompletedAt: at(-1000) }));
   const scopes = [projectScope(PROJECT), roleScope(PROJECT, "orchestrator"), "machine"];

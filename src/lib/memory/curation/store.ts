@@ -86,7 +86,7 @@ export function validCurationOperation(value: unknown): value is CurationOperati
     && !!row.counts && countFields.every(field => integer(row.counts[field])) && row.counts.calls === 1
     && !!row.maintenance && [row.maintenance.counts, row.maintenance.knownValues, row.maintenance.cleanup].every(value => value === "pending" || value === "complete");
 }
-type Row = CurationOperation | CuratorPass | ProjectRow | NoAccountWarning | { kind: "machine"; current: string | null; decisionsThrough?: string; decisionReviewedIds?: string[]; decisionsScannedAt?: string; budgetSweepAttemptedAt?: string; budgetSweepEndedAt?: string; budgetSweepCompletedAt?: string; decisionArchiveSweepCompletedAt?: string } | { kind: "conversation"; conversationId: string; pass: string };
+type Row = CurationOperation | CuratorPass | ProjectRow | NoAccountWarning | { kind: "machine"; current: string | null; decisionsThrough?: string; decisionReviewedIds?: string[]; decisionsScannedAt?: string; budgetSweepAttemptedAt?: string; budgetSweepEndedAt?: string; budgetSweepCompletedAt?: string; decisionArchiveSweepCompletedAt?: string; pendingDecisionCopies?: string[] } | { kind: "conversation"; conversationId: string; pass: string };
 function archiveSweepMode(machine: Row | null | undefined) {
   if (machine?.kind !== "machine" || !machine.budgetSweepCompletedAt) return "all";
   return machine.decisionArchiveSweepCompletedAt ? "complete" : "decisions";
@@ -598,6 +598,15 @@ function recoverableEndpoint(rule: RoleMemoryRule | undefined): rule is RoleMemo
   return !!rule && (rule.state === "active" || rule.state === "archived" && (rule.reason === "budget" || rule.reason === "task-specific"));
 }
 
+/** Older claims recorded archived endpoints before they listed replacement pairs. */
+export function claimedDecisionCopy(pass: CuratorPass, copy: string, source?: RoleMemoryRule, replacement?: RoleMemoryRule): boolean {
+  if (source?.reason === "deleted" || replacement?.reason === "deleted") return false;
+  if (pass.decisionRecoveryCopies?.includes(copy)) return true;
+  if (!pass.decisionArchiveSweep || !recoverableEndpoint(source) || !replacement) return false;
+  return Object.values(pass.budgetSweepCandidates ?? {}).some(ids => ids.includes(replacement.id))
+    || recoverableEndpoint(replacement);
+}
+
 export function claimPass(input: { project: string; repoDir: string | null; now: number; setting?: ReturnType<typeof effectiveCurationSetting>; importOnly?: boolean }): CuratorPass | null {
   const project = canonicalProject(input.project);
   const prior = projectRow(project);
@@ -632,7 +641,9 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
   const decisionCopies = sweepCandidates ? legacyDecisionPairs.flatMap(({ original, copy }) => {
     const source = mergeSurvivor(original, lookup);
     const replacement = mergeSurvivor(copy, lookup);
-    if (!recoverableEndpoint(source) || !recoverableEndpoint(replacement) || source.id === replacement.id) return [];
+    const pending = machine?.kind === "machine" && machine.pendingDecisionCopies?.includes(copy);
+    if (!recoverableEndpoint(source) || !replacement || replacement.reason === "deleted" || source.id === replacement.id
+      || !(pending || recoverableEndpoint(replacement))) return [];
     if (replacement.state === "archived") {
       const candidates = sweepCandidates[canonicalScope(replacement.scope)] ??= [];
       if (!candidates.includes(replacement.id)) candidates.push(replacement.id);
@@ -698,6 +709,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
     const held = tx.get(`r:${id}`); if (held?.kind !== "pass") return null;
     if (!passIsLive(held) && patch.state && ["claimed", "launching", "running"].includes(patch.state)) return held;
     const next = { ...held, ...patch, id, kind: "pass" as const, project: held.project, scopes: held.scopes, admittedHost: held.admittedHost ?? patch.admittedHost, launchBody: held.launchBody ?? patch.launchBody };
+    let pendingDecisionCopies: string[] | undefined;
     if (patch.state === "succeeded" && held.budgetSweepCandidates) {
       const missing = Object.entries(held.budgetSweepCandidates).filter(([scope, ids]) => {
         const row = roleRowWithHistory(`s:${canonicalScope(scope)}`);
@@ -711,12 +723,10 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
       const remainingCopies = legacyDecisionPairs.filter(({ copy, original }) => {
         const source = mergeSurvivor(original, lookup);
         const replacement = mergeSurvivor(copy, lookup);
-        if (source?.reason === "deleted" || replacement?.reason === "deleted") return false;
-        // An in-flight pass from an older writer may have omitted an archived copy.
-        if (!held.decisionRecoveryCopies?.includes(copy)
-          && !(held.decisionArchiveSweep && recoverableEndpoint(source) && recoverableEndpoint(replacement))) return false;
+        if (!claimedDecisionCopy(held, copy, source, replacement)) return false;
         return replacement?.state !== "active" || source?.id !== replacement.id;
       });
+      pendingDecisionCopies = remainingCopies.map(pair => pair.copy);
       if (remainingCopies.length) { next.state = "failed"; next.failure = `decision-copy-merge-incomplete: ${remainingCopies.length} copies`; }
       if (missing.length) { next.state = "failed"; next.failure = `budget-sweep-incomplete: ${missing.length} scopes`; }
     }
@@ -742,6 +752,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
         ...(completed && !held.decisionEvidenceHasMore ? { decisionsThrough: held.claimedAt, decisionReviewedIds: [] }
           : next.state === "succeeded" && reviewed.size
             ? { decisionReviewedIds: [...new Set([...(machine.decisionReviewedIds ?? []), ...reviewed])] } : {}),
+        ...(pendingDecisionCopies ? { pendingDecisionCopies } : {}),
         ...(held.budgetSweepCandidates ? { budgetSweepEndedAt: next.endedAt ?? held.claimedAt } : {}),
         ...(next.state === "succeeded" && held.decisionArchiveSweep ? { decisionArchiveSweepCompletedAt: next.endedAt ?? held.claimedAt } : {}),
         ...(next.state === "succeeded" && held.budgetSweepCandidates ? { budgetSweepCompletedAt: next.endedAt ?? held.claimedAt } : {}) });

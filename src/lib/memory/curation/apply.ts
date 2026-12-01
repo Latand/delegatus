@@ -19,7 +19,7 @@ import { canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, l
 import { decisionRuleSource, LEGATUS_SCOPE } from "./decisionEvidence";
 import { scopeKind, scopeProject, scopeRole, isCrossProjectRoleScope } from "../roleScopes";
 import { lessonText, lessonTextLength, ROLE_MEMORY_BOUND, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type CuratorReason, type RoleMemoryRule, type RoleMemoryRow, type RoleMemoryScopeRow, type ProblemInput } from "../roleTypes";
-import { patchPass, readPass, readPassAuthority, passIsLive, curationCollection, curationOperationId, validCurationOperation, type CurationOperation, type CuratorPass } from "./store";
+import { claimedDecisionCopy, patchPass, readPass, readPassAuthority, passIsLive, curationCollection, curationOperationId, validCurationOperation, type CurationOperation, type CuratorPass } from "./store";
 
 export interface CurationApply {
   scopes: { scope: string; revision: number; order: string[] }[];
@@ -283,9 +283,11 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     }
     const lookup = (id: string) => work.get(id) ?? tx.get(`r:${id}`);
     for (const pair of legacyDecisionPairs) {
-      if (!fresh.decisionRecoveryCopies?.includes(pair.copy)) continue;
-      const previous = mergeSurvivor(pair.copy, id => before.get(id) ?? tx.get(`r:${id}`));
+      if (!fresh.decisionArchiveSweep && !fresh.decisionRecoveryCopies?.includes(pair.copy)) continue;
+      const priorLookup = (id: string) => before.get(id) ?? tx.get(`r:${id}`);
+      const previous = mergeSurvivor(pair.copy, priorLookup);
       if (!previous || !(dispositions.has(previous.id) || mergedTargets.has(previous.id))) continue;
+      if (!claimedDecisionCopy(fresh, pair.copy, mergeSurvivor(pair.original, priorLookup), previous)) continue;
       const survivor = mergeSurvivor(pair.copy, lookup);
       if (survivor?.state !== "active" || survivor.id !== mergeSurvivor(pair.original, lookup)?.id) {
         refuse("CURATE_DECISION", "merge the replacement copy with the corresponding operator decision");
