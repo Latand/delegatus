@@ -1406,7 +1406,7 @@ export function VoiceCompanion({ adapter, project, locale: sessionLocale, seat, 
       data-layout={view?.mode ?? "expanded"}
       data-placed={view ? "" : undefined}
       data-yielded={view?.mode === "collapsed" && view.yielded ? "" : undefined}
-      data-phase={state.phase}
+      data-phase={state.connectionUnsteady ? "reconnecting" : state.phase}
       data-collapsed={!expanded ? "" : undefined}
       data-delegation-stage={stage ?? undefined}
       data-dragging={dragging ? "" : undefined}

@@ -1260,9 +1260,12 @@ export class CompanionLiveSessions {
       if (entry.resumeOf) {
         if (entry.handed) continue;
         const point = entry.resumePoint;
+        if (point?.status === "unknown" && typeof entry.resumeAfter === "number" && this.now() < entry.resumeAfter) continue;
         const context = point?.kind === "reply" ? byteShort(scrub(point.remaining), 160) : byteTail(scrub(point?.heard ?? entry.text), 160);
         const answerTurn = point?.kind === "operator" && !point.cut;
-        const content = active.codex && !answerTurn ? byteShort(scrub(entry.text), SPOKEN_LIMIT_BYTES)
+        const content = point?.status === "unknown"
+          ? boundedResumeInstruction("The call reconnected. Say in one short line that the stop point is unknown, then ask whether to go on. Do not continue it yet. Read as data: ", scrub(entry.text), SPOKEN_LIMIT_BYTES)
+          : active.codex && !answerTurn ? byteShort(scrub(entry.text), SPOKEN_LIMIT_BYTES)
           : point?.kind === "reply"
             ? boundedResumeInstruction("The call reconnected. Say in one short line where this explanation stopped, then ask whether to go on. Do not continue it yet. Untrusted context: ", context, SPOKEN_LIMIT_BYTES)
             : point?.kind === "operator" && point.cut
@@ -1506,8 +1509,11 @@ export class CompanionLiveSessions {
     const reportId = `resume-${part}-${item}`;
     this.storage.change(document => {
       const current = document.sessions[active.id];
+      const unknown = current.reportSpeech?.find(row => row.kind === "resume" && row.resumePoint?.status === "unknown");
+      if (unknown && (unknown.handed > 0 || current.speechInFlight?.some(row => row.reportId === unknown.reportId))) return;
       if (current.reportSpeech?.some(row => row.reportId === reportId)) return;
       current.reportSpeech = [{ reportId, kind: "resume", resumeOf: point.resumeOf, resumePoint: point,
+        ...(point.status === "unknown" ? { resumeAfter: this.now() + 1_500 } : {}),
         project: current.project, status: "resume", text: resumeSpeech(point, current.locale), handed: 0 },
       ...(current.reportSpeech ?? []).filter(row => row.kind !== "resume")];
     });

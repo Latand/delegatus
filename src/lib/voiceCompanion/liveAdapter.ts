@@ -55,6 +55,7 @@ interface PendingCut {
   cursor: ResumeCursor;
   responseId: string;
   unbound?: number;
+  uncertainPlayed?: number;
   interrupted: boolean;
   released: boolean;
   ready: boolean;
@@ -131,6 +132,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
   private unsteady = false;
   private cut: PendingCut | null = null;
   private pendingCutReceipt: { sessionId: string; command: Extract<CompanionCommand, { type: "cut" }> } | null = null;
+  private uncertainPlayback: { sessionId: string; responseId: string; playedMs: number; cursor: ResumeCursor } | null = null;
   private unboundCutTimer: ReturnType<typeof setTimeout> | null = null;
   private diagnostics: RecoveryDiagnostic[] = [];
   private recoveryWork: Promise<void> | null = null;
@@ -198,6 +200,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     this.durations.clear(); this.operatorOpen = undefined; this.hearOperator(null); this.outputAudible = false; this.inputSpeaking = false;
     this.outputs = []; this.claimed = new Set(); this.playing = null; this.lastPlayed = null; this.unbound = [];
     this.pendingCutReceipt = null;
+    this.uncertainPlayback = null;
     const callbacks: MediaCallbacks = { playback: sample => { if (epoch === this.epoch) this.playback(sample); },
       input: speaking => { if (epoch === this.epoch) { this.inputSpeaking = speaking; this.reportAudible(); } }, lost: (code, cause) => { if (epoch === this.epoch) this.lost(code, cause); },
       connection: (state, inputSpeaking) => { if (epoch === this.epoch) this.connection(state, inputSpeaking); },
@@ -407,6 +410,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
     this.unboundCutTimer = null;
     this.episode = this.cut = this.pollOutage = null;
     this.pendingCutReceipt = null;
+    this.uncertainPlayback = null;
     this.diagnostics = [];
     this.recoveryWork = null;
     this.updateNotice();
@@ -444,6 +448,7 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
           this.unboundCutTimer = setTimeout(() => {
             this.unboundCutTimer = null;
             if (this.cut !== pending || pending.unbound === undefined) return;
+            pending.uncertainPlayed = pending.unbound;
             delete pending.cursor.heard;
             pending.cursor.uncertain = true;
             pending.unbound = undefined;
@@ -494,6 +499,9 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
         await send(command);
         if (!current()) return;
         if (this.pendingCutReceipt === pending) this.pendingCutReceipt = null;
+        if (command.cursor.uncertain && cut?.uncertainPlayed !== undefined) {
+          this.uncertainPlayback = { sessionId, responseId: cut.responseId, playedMs: cut.uncertainPlayed, cursor: command.cursor };
+        }
         if (this.cut === cut) this.cut = null;
       }
       const diagnostic = this.diagnostics[0];
@@ -523,8 +531,28 @@ export class OfficialVoiceCompanionAdapter implements VoiceCompanionAdapter {
       if (this.cut && this.cut.unbound !== undefined && !this.cut.sent && this.cut.responseId === finished.responseId) {
         this.cut.cursor.heard = { itemId, playedMs: this.cut.unbound };
         this.cut.unbound = undefined;
+        this.cut.uncertainPlayed = undefined;
         if (this.unboundCutTimer) clearTimeout(this.unboundCutTimer);
         this.unboundCutTimer = null;
+        this.flushRecovery();
+      } else if (this.cut && this.cut.uncertainPlayed !== undefined && !this.cut.sent && this.cut.responseId === finished.responseId) {
+        this.cut.cursor.heard = { itemId, playedMs: this.cut.uncertainPlayed };
+        delete this.cut.cursor.uncertain;
+        this.cut.cursor.unplayed = this.cut.cursor.unplayed?.filter(id => id !== itemId);
+        this.cut.uncertainPlayed = undefined;
+        this.flushRecovery();
+      }
+      const uncertain = this.uncertainPlayback;
+      if (uncertain?.sessionId === this.sessionId && uncertain.responseId === finished.responseId) {
+        this.uncertainPlayback = null;
+        this.pendingCutReceipt = { sessionId: uncertain.sessionId, command: {
+          type: "cut", cutId: crypto.randomUUID(), cursor: {
+            ...uncertain.cursor,
+            heard: { itemId, playedMs: uncertain.playedMs },
+            unplayed: uncertain.cursor.unplayed?.filter(id => id !== itemId),
+            uncertain: undefined,
+          },
+        } };
         this.flushRecovery();
       }
       this.emit({ type: "playback.stopped", responseId: finished.responseId, itemId, playedMs: finished.playedMs, reason: finished.reason });

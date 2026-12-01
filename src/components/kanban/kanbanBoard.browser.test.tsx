@@ -29751,11 +29751,15 @@ describe("floating voice companion", () => {
           await page.locator("[data-companion-talk]").click();
           await page.clock.runFor(100);
           await page.waitForFunction(() => document.querySelector("[data-voice-companion]")?.getAttribute("data-phase") === "idle");
+          const ring = () => page.locator("[data-voice-companion]").evaluate(node => getComputedStyle(node).getPropertyValue("--vc-ring").trim());
+          const liveRing = await ring();
           await page.setViewportSize({ width, height }); await page.clock.runFor(300);
           const collapse = page.locator("[data-companion-collapse]").first();
           if (await collapse.isVisible()) { await collapse.click(); await page.clock.runFor(100); }
           await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.blip());
           await page.clock.runFor(1_500);
+          expect(await page.locator("[data-voice-companion]").getAttribute("data-phase")).toBe("reconnecting");
+          expect(await ring()).not.toBe(liveRing);
           const notice = page.locator('[data-companion-notice][data-code="CONNECTION_UNSTEADY"]').last();
           const compact = page.locator('[data-companion-line] [data-companion-notice][data-code="CONNECTION_UNSTEADY"]');
           expect((await compact.innerText()).trim()).toBe(lang === "uk" ? "Перепідключаюся…" : "Reconnecting…");
@@ -29770,12 +29774,15 @@ describe("floating voice companion", () => {
           expect(await page.locator(".vc-state .vc-phase .vc-sr").evaluate(node => {
             const rect = node.getBoundingClientRect(); return rect.width <= 1 && rect.height <= 1;
           })).toBe(true);
+          expect(await ring()).not.toBe(liveRing);
           const session = await page.evaluate(() => {
             const control = (window as unknown as { voiceReconnect: Controls }).voiceReconnect;
             control.heal(); return control.read();
           });
           await page.clock.runFor(100);
           expect(await notice.count()).toBe(0);
+          expect(await page.locator("[data-voice-companion]").getAttribute("data-phase")).toBe("idle");
+          expect(await ring()).toBe(liveRing);
           expect(session).toMatchObject({ starts: 1, opens: 1, sounds: ["connect"] });
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }

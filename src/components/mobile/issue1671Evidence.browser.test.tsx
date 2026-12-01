@@ -12492,6 +12492,37 @@ describe("phone voice drop", () => {
    *
    * Frames go to `.artifacts/voice-companion/phone-drop/` and are never committed.
    */
+  browserTest("phone indicator marks a same-session blip reconnecting at 320 and 390 px in both languages and themes", async () => {
+    const { base, stop } = await serveFixture();
+    const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, ignoreDefaultArgs: ["--hide-scrollbars"], args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+    type Controls = ReturnType<typeof import("@/components/voiceCompanion/reconnectEvidence.fixture").reconnectEvidence>["controls"];
+    try {
+      for (const width of [320, 390]) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const context = await browser.newContext({ viewport: { width, height: 844 }, hasTouch: true, isMobile: true, colorScheme: scheme, reducedMotion: "reduce" });
+        try {
+          await context.addInitScript(lang => localStorage.setItem("llv_lang", lang), lang);
+          const page = await context.newPage(); const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
+          await page.clock.install({ time: Date.UTC(2026, 10, 4, 12) }); await page.clock.pauseAt(Date.UTC(2026, 10, 4, 12, 1));
+          await page.goto(`${base}/?voice=reconnect&voice-long=1&seatnoise=ii&runtime=structured#c=conversation_running`);
+          await page.clock.runFor(1_500);
+          const head = page.locator("[data-phone-voice-head]");
+          for (let frame = 0; frame < 50 && !(await head.count()); frame++) await page.clock.runFor(100);
+          await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap(); await page.clock.runFor(100);
+          await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "idle");
+          const root = page.locator("[data-phone-voice]");
+          const ring = () => root.evaluate(node => getComputedStyle(node).getPropertyValue("--vc-ring").trim());
+          const liveRing = await ring();
+          const control = (action: "blip" | "heal") => page.evaluate(action => (window as unknown as { voiceReconnect: Controls }).voiceReconnect[action](), action);
+          await control("blip"); await page.clock.runFor(1_500);
+          expect(await root.getAttribute("data-phase")).toBe("reconnecting"); expect(await ring()).not.toBe(liveRing);
+          await control("heal"); await page.clock.runFor(100);
+          expect(await root.getAttribute("data-phase")).toBe("idle"); expect(await ring()).toBe(liveRing);
+          expect(errors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); stop(); }
+  }, 240_000);
+
   browserTest("automatic voice reconnect: reconnecting, back and gave up at 390 px in both languages and themes", async () => {
     const out = path.resolve(".artifacts/voice-reconnect/phone"); fs.mkdirSync(out, { recursive: true });
     const { base, stop } = await serveFixture();

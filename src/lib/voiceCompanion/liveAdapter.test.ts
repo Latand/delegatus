@@ -1107,7 +1107,40 @@ for (const backend of ["api", "codex"] as const) {
       await f.tick(1_500);
       expect(recoveryCommands(f, "cut")[0].command).toMatchObject({ cursor: { uncertain: true } });
       expect((recoveryCommands(f, "cut")[0].command as { cursor: Record<string, unknown> }).cursor).not.toHaveProperty("heard");
+      expect(resumeLines(f)).toHaveLength(0);
+      await f.tick(1_500);
       expect(resumeLines(f)).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
+
+  test(`slice 4 review: ${backend} replaces an unknown cut when its delayed transcript arrives after the cut post`, async () => {
+    const f = await reconnecting({ backend, pollMs: 100_000 });
+    try {
+      f.provider.replay(f.first.providerId!, { type: "session.output_transcript.done", event_id: "reply-1-done", offset_ms: 1_000 });
+      await f.service.drain(f.first.id);
+      f.callbacks.playback({ speaking: false, rms: 0, playedMs: 1_000 });
+      await f.tick(1_501);
+      await f.tick(1_501);
+      f.callbacks.playback({ speaking: true, rms: 0.5, playedMs: 600 });
+      f.callbacks.connection("disconnected"); await f.tick(3_000);
+      f.callbacks.connection("connected"); await f.tick(0);
+      f.callbacks.outputUnmuted?.(); await f.tick(0);
+      const firstCut = recoveryCommands(f, "cut")[0].command as { cursor: Record<string, unknown> };
+      expect(firstCut.cursor).toMatchObject({ uncertain: true });
+      expect(f.service.admission.reportSpeech(f.first.id)[0]?.text).toBe("The connection dropped at an unknown point. Shall I go on?");
+
+      f.provider.replay(f.first.providerId!, { type: "session.output_transcript.delta", event_id: "reply-2", delta: "The second step is running.", start_ms: 4_000, end_ms: 5_000 });
+      await f.service.drain(f.first.id);
+      await f.adapter.refresh(); await f.tick(0);
+      const cuts = recoveryCommands(f, "cut");
+      expect(cuts).toHaveLength(2);
+      expect(cuts[1]!.command).toMatchObject({ cursor: { heard: { itemId: "live-companion-2", playedMs: 600 } } });
+      await f.adapter.refresh();
+      const lines = resumeLines(f).map(row => String(row.content));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("The second");
+      expect(lines[0]).not.toContain("The build passed.");
+      expect(f.provider.sessions).toHaveLength(1);
     } finally { await f.dispose(); }
   });
 

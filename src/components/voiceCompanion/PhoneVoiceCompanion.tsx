@@ -536,7 +536,7 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
         aria-label="Delegatus"
         data-phone-voice
         data-mode={adapter.mode}
-        data-phase={state.phase}
+        data-phase={state.connectionUnsteady ? "reconnecting" : state.phase}
         data-starting={starting ? "" : undefined}
         data-muted={muted && connected ? "" : undefined}
         data-dragging={drag ? "" : undefined}

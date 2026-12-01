@@ -173,7 +173,7 @@ export interface ResumeCursor {
   heard?: { itemId: Id; playedMs: number };
   unplayed?: Id[];
   operatorOpen?: Id;
-  /** Playback began before its transcript arrived; replay the latest reply from its start. */
+  /** Playback began before its transcript arrived; keep the stop point unknown until that line is identified. */
   uncertain?: true;
 }
 /** Shared by HTTP admission and the service; no text or authority comes from a cursor. */
