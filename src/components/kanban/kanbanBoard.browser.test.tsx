@@ -5970,7 +5970,7 @@ describe("administrator self-update policy", () => {
 
 describe("Updates dialog first state", () => {
   browserTest("pending, error and loaded states and their controls on desktop and phone in en and uk", async () => {
-    const out = path.resolve(".artifacts/updates-dialog-first-state");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "updates-dialog-first-state");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
     const browser = await chromium.launch(LAUNCH);
@@ -5998,9 +5998,9 @@ describe("Updates dialog first state", () => {
     });
     const readings: Record<string, unknown>[] = [];
     try {
-      for (const lang of ["en", "uk"] as const) for (const width of [1440, 390]) {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 390]) {
         const phone = width === 390;
-        const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, colorScheme: "light", reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+        const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
         const page = await context.newPage();
         const pageErrors: string[] = [];
         page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -6008,7 +6008,7 @@ describe("Updates dialog first state", () => {
         const nativeDialogs: string[] = [];
         page.on("dialog", (dialog) => { nativeDialogs.push(dialog.message()); void dialog.dismiss(); });
         try {
-          await context.addInitScript(({ lang }) => {
+          await context.addInitScript(({ lang, theme }) => {
             localStorage.setItem("llv_lang", lang);
             /* The fixture installs its silent EventSource. The dialog's own
                stream (no readOnly) becomes one the driver speaks through. */
@@ -6046,7 +6046,8 @@ describe("Updates dialog first state", () => {
               return dialogStreams.length;
             }, selfUpdateHeldChecks: () => heldChecks.length,
             selfUpdateAnswerCheck: (index: number, status: number, body: unknown) => heldChecks[index]!(status, body) });
-          }, { lang });
+            localStorage.setItem("llv-theme", theme);
+          }, { lang, theme });
           await page.goto(server.base);
           await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 15_000 }).catch(() => {});
           await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
@@ -6093,6 +6094,21 @@ describe("Updates dialog first state", () => {
           const loaded = await frame("loaded-work-pending", "[data-work='pending']");
           expect(loaded.work).toBe(translate(lang, "selfUpdate.work.pending"));
           expect(loaded.controls.some((control) => control.action === "update" && !control.disabled)).toBe(true);
+          const retryUntil = "2026-10-07T09:05:00.000Z";
+          const retrySnapshot = {
+            ...snapshot(OLD, "pending"),
+            auto: { availability: "available", enabled: true, off: null, phase: "idle", target: rev(TARGET, "1.9.2"),
+              green: { state: "green" }, blockers: null, waitingSince: null, longWait: false,
+              deferred: { at, until: retryUntil, reason: "candidate-retry" } },
+          };
+          await emit("state", retrySnapshot);
+          const retryNotice = dialog.locator("[data-section='auto']");
+          await retryNotice.waitFor();
+          const retryText = (await retryNotice.innerText()).replaceAll("\\n", " ");
+          expect(retryText).toContain(translate(lang, "selfUpdate.status.nextCheck", { time: "" }).trim());
+          expect(retryText).toMatch(/\d{1,2}:\d{2}/);
+          await retryNotice.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-candidate-retry.png`) });
+          readings.push({ lang, theme, width, state: "candidate-retry", notice: retryText });
           const confirmation = page.locator("[data-team-dialog='self-update-confirm']");
           await dialog.locator("[data-action='update']").click();
           await confirmation.locator("[data-confirm-work='pending']").waitFor();
