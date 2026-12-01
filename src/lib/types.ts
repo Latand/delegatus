@@ -915,6 +915,8 @@ export type ResourcesViewerUnavailable = "not-the-viewer" | "measurement-failed"
 
 /** GET /api/resources response. `system` is null when no platform probe worked. */
 export interface ResourcesPayload {
+  /** Effective CPU and I/O weights for the Linux user service and agent slice. */
+  servicePriority?: import("./runtime/servicePriority").ServicePriority;
   agentState?: import("./agentState/model").AgentStateMetrics;
   /** Free space on the volumes Delegatus writes to, and the open pressure episode. */
   diskPressure?: import("./state/diskPressure").DiskPressure;

@@ -12006,7 +12006,7 @@ describe("#1796 per-model limits", () => {
         try {
           let selector: string;
           if (name === "desktop") {
-            /* The sidebar shows one line per account; every tier's window is behind "All windows". */
+            /* The sidebar shows one line per account; every tier's window is behind "Windows + priority". */
             await page.click("[data-rail-footer-detail]");
             await page.waitForFunction(() => document.querySelector("[data-rail-footer]")?.textContent?.includes("Fable · Week"));
             const footerText = await page.locator("[data-rail-footer]").innerText();
@@ -12065,7 +12065,7 @@ describe("#1839 a tier the provider files under a codename", () => {
         try {
           let selector: string;
           if (name === "desktop") {
-            /* The sidebar shows one line per account; every tier's window is behind "All windows". */
+            /* The sidebar shows one line per account; every tier's window is behind "Windows + priority". */
             await page.click("[data-rail-footer-detail]");
             await page.waitForFunction(() => document.querySelector("[data-rail-footer]")?.textContent?.includes("Fable · Week"));
             const footerText = await page.locator("[data-rail-footer]").innerText();
@@ -35931,7 +35931,7 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
     clipped: string[];
     /** A failed read's reason on an engine line: cut there by design, so the tooltip has to carry all of it. */
     reasons: { text: string; cut: boolean; inTooltip: boolean }[];
-    /** The small lines behind "All windows": the plan, the resets, the age of the memory reading, a failed read's reason. */
+    /** The small lines behind "Windows + priority": the plan, the resets, the age of the memory reading, a failed read's reason. */
     notes: string[];
     /** The account named on each engine line, and whether the line cuts it. */
     accounts: { name: string; cut: boolean }[];
@@ -36183,7 +36183,7 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
           /* Nothing outside the sidebar moves: it keeps its width, and the board keeps the width it had beside the replaced one. */
           if (reading.rail.width !== RAIL_WIDTH) fail(`the sidebar is ${reading.rail.width} px wide`);
           if (reading.today && !state.bare && reading.main.width !== reading.today.mainWidth) fail(`the board is ${reading.main.width} px wide, ${reading.today.mainWidth} px beside the replaced sidebar`);
-          /* One left edge: names, labels and every line of the system block, the windows and resets behind "All windows" included. */
+          /* One left edge: names, labels and every line of the system block, the windows and resets behind "Windows + priority" included. */
           for (const [what, values] of Object.entries(reading.edges)) if (values.length > 1) fail(`${what} starts at ${values.join(", ")} px`);
           for (const what of ["text", "system"] as const) if (reading.edges[what].length === 1 && reading.edges[what][0] !== EDGE) fail(`${what} starts at ${reading.edges[what][0]} px`);
           /* Every section says how many rows it holds: "Pinned" as "Projects" does, and the archive. */
@@ -36195,7 +36195,7 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
           if (reading.clipped.length) fail(`cut: ${reading.clipped.join(" | ")}`);
           if (reading.rail.clippedNames) fail(`${reading.rail.clippedNames} project name(s) cut`);
           for (const reason of reading.reasons) if (reason.cut && !reason.inTooltip) fail(`the reason "${reason.text}" is cut and its tooltip does not complete it`);
-          /* Behind "All windows" the same reason is on the screen whole. */
+          /* Behind "Windows + priority" the same reason is on the screen whole. */
           if (state.detail && reading.reasons.some((reason) => reason.cut) && !reading.notes.some((note) => reading.reasons.some((reason) => note === reason.text))) fail("a failed read's reason is cut and no line under its account says it whole");
           /* A bar draws the share the reading beside it names. */
           for (const meter of reading.meters) {
@@ -36224,7 +36224,7 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
           if (reading.today && !state.folded && reading.rail.listHeight <= reading.today.listHeight) fail(`the list is ${reading.rail.listHeight} px, ${reading.today.listHeight} px in the replaced sidebar`);
           if (reading.today && reading.rail.rowsInView < reading.today.rowsInView) fail(`${reading.rail.rowsInView} rows in view, ${reading.today.rowsInView} in the replaced sidebar`);
           if (state.accounts) {
-            /* One line per account of each engine, Claude first, the active account marked once per engine; "All windows" keeps one account per engine. */
+            /* One line per account of each engine, Claude first, the active account marked once per engine; "Windows + priority" keeps one account per engine. */
             const expected = state.detail ? 1 : state.accounts;
             for (const engine of ["claude", "codex"]) {
               const lines = reading.lines.filter((line) => line.engine === engine);
@@ -36280,7 +36280,7 @@ describe("the left sidebar: one tidy panel with a compact system block", () => {
         if (reading.disk.length !== 1 || reading.disk[0]!.level !== disk.level) fail(`the block draws ${JSON.stringify(reading.disk)} for one ${disk.level} volume`);
         if (!beside) fail(`no frame of "${disk.beside}" to stand beside`);
         else if (disk.beside === "detail") {
-          if (reading.rail.footerHeight >= reading.rail.listHeight) fail(`behind "All windows" the footer is ${reading.rail.footerHeight} px over a list of ${reading.rail.listHeight} px`);
+          if (reading.rail.footerHeight >= reading.rail.listHeight) fail(`behind "Windows + priority" the footer is ${reading.rail.footerHeight} px over a list of ${reading.rail.listHeight} px`);
         } else if (reading.rail.footerHeight - beside.rail.footerHeight > DISK_ADDS) fail(`the warning adds ${reading.rail.footerHeight - beside.rail.footerHeight} px to a footer of ${beside.rail.footerHeight} px`);
         if (disk.beside === "many" && reading.rail.rowsInView < DISK_ROWS) fail(`${reading.rail.rowsInView} of ${reading.rail.rows} rows in view beside the warning`);
         const other = readings.find((entry) => entry.frame === reading.frame.replace(`disk-${disk.level}`, `disk-${disk.level === "critical" ? "warning" : "critical"}`));
@@ -36435,7 +36435,7 @@ describe("disk warning destinations", () => {
                 await page.waitForSelector("[data-disk-pressure]");
                 const notice = page.locator("[data-disk-pressure]");
                 const text = await notice.innerText();
-                /* The phone's block prints the sentence. The sidebar's line is short and its tooltip carries the sentence; behind "All windows" the volume's tooltip does. */
+                /* The phone's block prints the sentence. The sidebar's line is short and its tooltip carries the sentence; behind "Windows + priority" the volume's tooltip does. */
                 const waiting = translate(lang, "resources.diskWaiting");
                 if (density === "full") expect(text.includes(waiting)).toBe(role !== "temp");
                 else {
@@ -36459,6 +36459,66 @@ describe("disk warning destinations", () => {
       fs.mkdirSync(path.dirname(record), { recursive: true });
       fs.writeFileSync(record, JSON.stringify(readings, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
+  }, 180_000);
+});
+
+describe("service priority on the System panel", () => {
+  browserTest("both weights and the warning fit in English and Ukrainian", async () => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "service-priority-"));
+    const server = await serveEvidenceFixture(scratch);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const out = process.env.LLV_EVIDENCE_DIR && path.join(process.env.LLV_EVIDENCE_DIR, "service-priority");
+    if (out) fs.mkdirSync(out, { recursive: true });
+    try {
+      for (const [density, width] of [["line", 900], ["line", 1280], ["detail", 1280], ["full", 320], ["full", 390]] as const)
+        for (const lang of ["en", "uk"] as const)
+          for (const scheme of ["light", "dark"] as const)
+            for (const warning of [false, true]) {
+              const mode = warning ? "warning" : "ready";
+              const { context, page, pageErrors } = await openFixture(browser,
+                `${server.base}?disk-density=${density}&service-priority=${mode}`,
+                { width, height: 700 }, scheme, lang, "reduce", density === "full");
+              try {
+                const weights = page.locator("[data-service-priority]");
+                await weights.waitFor();
+                const values = await weights.innerText();
+                for (const [name, cpu, io] of [
+                  ["Viewer", 1000, warning ? translate(lang, "resources.priorityMissing") : 1000],
+                  ["Agents", warning ? 100 : 20, warning ? translate(lang, "resources.priorityMissing") : 20],
+                ] as const) {
+                  const label = translate(lang, name === "Viewer" ? "resources.priorityViewer" : "resources.priorityAgents");
+                  expect(values).toContain(`${label} · ${translate(lang, "resources.priorityWeights", { cpu, io })}`);
+                }
+                expect(await weights.getByRole("status").count()).toBe(warning ? 1 : 0);
+                const cut = await weights.evaluate(element => {
+                  const clipped: string[] = [];
+                  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+                  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                    const range = document.createRange();
+                    range.selectNodeContents(node);
+                    for (const rect of range.getClientRects()) {
+                      if (rect.left < 0 || rect.right > innerWidth || rect.top < 0 || rect.bottom > innerHeight) clipped.push(node.textContent ?? "");
+                      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+                        if (!/(auto|scroll|hidden|clip)/.test(getComputedStyle(parent).overflow)) continue;
+                        const box = parent.getBoundingClientRect();
+                        if (rect.left < box.left - 1 || rect.right > box.right + 1 || rect.top < box.top - 1 || rect.bottom > box.bottom + 1) clipped.push(node.textContent ?? "");
+                      }
+                    }
+                  }
+                  return clipped;
+                });
+                expect(cut).toEqual([]);
+                expect(pageErrors).toEqual([]);
+                if (out) await weights.screenshot({ path: path.join(out, `${density}-${width}-${mode}-${lang}-${scheme}.png`) });
+              } finally { await context.close(); }
+            }
+    } finally {
+      await browser.close();
+      server.stop();
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
   }, 180_000);
 });
 
@@ -40809,7 +40869,7 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
    * read 36 in the sidebar. Over the board fixture with `&accountpicker=1&sidebarweekly=1`: Claude «Main» 77 % week
    * and 36 % 5h, «Work» a week only (41 %), «Night» a 5-hour window only (70 %); Codex 78 % and 23 %, weekly only.
    * The desktop sidebar footer at 1440 and 1000, dark and light, one line per account (each names the week), then
-   * «All windows»; the phone's accounts screen at 390, where the phone keeps its account lines. en and uk.
+   * «Windows + priority»; the phone's accounts screen at 390, where the phone keeps its account lines. en and uk.
    *
    *   CHROME_BIN=<chrome> LLV_KANBAN_BROWSER_TEST=1 SIDEBAR_WEEKLY_OUT=<dir> \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "weekly limit left, Claude as Codex"
@@ -40828,7 +40888,7 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
         const tr = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, key, params);
         const left = (percent: number) => `${tr("limits.weekValue")} ${percent}%`;
 
-        /* The desktop sidebar at 1440 and 1000, dark and light: one line per account, then every window behind «All windows». */
+        /* The desktop sidebar at 1440 and 1000, dark and light: one line per account, then every window behind «Windows + priority». */
         for (const [width, scheme] of [[1440, "dark"], [1440, "light"], [1000, "dark"], [1000, "light"]] as const) {
           const name = `sidebar-${width}-${scheme}-${lang}`;
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?accountpicker=1&sidebarweekly=1`, { width, height: VIEWPORT.height }, scheme, lang, "reduce");
@@ -40860,7 +40920,7 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
             await page.locator('[data-engine-limits="claude"] [data-limits-windows]').waitFor({ timeout: 10_000 });
             const windows = await page.locator('[data-engine-limits="claude"] [data-limits-windows] [data-meter-window]').evaluateAll((rows) => rows.map((row) => (row as HTMLElement).innerText.replace(/\s+/g, " ").trim()));
             const detailLine = await page.locator('[data-engine-limits="claude"] [data-footer-account-active="true"] [data-meter-value]').textContent();
-            expect(detailLine, `${name} the line under «All windows»`).toBe(left(77));
+            expect(detailLine, `${name} the line under «Windows + priority»`).toBe(left(77));
             expect(windows.some((row) => row.startsWith(tr("limits.5h")) && row.includes("36%")), `${name} the 5-hour figure under its label: ${JSON.stringify(windows)}`).toBe(true);
             expect(windows.some((row) => row.startsWith(tr("limits.week")) && row.includes("77%")), `${name} the week under its label`).toBe(true);
             const detailBox = (await page.locator("[data-rail-footer]").boundingBox())!;

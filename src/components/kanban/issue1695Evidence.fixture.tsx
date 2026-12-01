@@ -5782,6 +5782,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (url.pathname === "/api/resources") {
     const diskRole = new URLSearchParams(location.search).get("disk-role");
+    const priority = new URLSearchParams(location.search).get("service-priority");
     const diskWarning = new URLSearchParams(location.search).get("disk-level") === "warning";
     /* `memory=calm|swap|tmp`: RAM, swap and a tmpfs /tmp, quiet or over one warning line. */
     const memory = new URLSearchParams(location.search).get("memory");
@@ -5793,6 +5794,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       rssBytes: 600 * 1024 ** 2, swapBytes: 0, procCount: 3, model: "opus", role: "builder", conversationId: null, stage: "implement", ownership: "owned", seat: false, turnBusy: false, ...over,
     });
     return json({
+      ...(priority ? { servicePriority: {
+        viewer: { cpu: 1000, io: priority === "warning" ? null : 1000 },
+        agents: { cpu: priority === "warning" ? 100 : 20, io: priority === "warning" ? null : 20 },
+        warning: priority === "warning",
+      } } : {}),
       ...(new URLSearchParams(location.search).has("worktree-state") ? { worktreeSweep: {
         at: "2026-10-23T10:00:00.000Z", mode: "on", summary: "", removed: 0, removedBytes: 0, trimmedBytes: 0,
         keptCounts: { "local-only-commits": 10 }, keptBytes: { "local-only-commits": 78 * 1048576 }, waitsForDecision: 10, waitsForDecisionBytes: 78 * 1048576,

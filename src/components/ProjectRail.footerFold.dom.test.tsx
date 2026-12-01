@@ -211,7 +211,7 @@ test("the fold is remembered for this browser", async () => {
   expect(again.textContent ?? "").not.toContain(translate("en", "resources.ram"));
 });
 
-test("one line per reading, and «All windows» puts every window with its reset under its account", async () => {
+test("one line per reading, and «Windows + priority» puts every window with its reset under its account", async () => {
   const host = await renderRail();
   await waitForText(host, translate("en", "resources.ram"));
   const detail = () => host.querySelector("[data-rail-footer-detail]") as HTMLButtonElement;
@@ -222,6 +222,7 @@ test("one line per reading, and «All windows» puts every window with its reset
   expect(footerIn(host).textContent ?? "").not.toContain("60%");
   expect(host.querySelectorAll("[data-meter-window]")).toHaveLength(0);
   expect(detail().textContent).toBe(translate("en", "rail.footerDetail"));
+  expect(detail().title).toContain("service priority");
   expect(detail().getAttribute("aria-pressed")).toBe("false");
 
   await click(detail());
