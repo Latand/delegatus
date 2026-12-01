@@ -546,9 +546,17 @@ and phone drivers at every width, language and theme.
 ## Slice 9 — Direct answers and the installation switch (#4490)
 
 The December 1 decision brings direct answers forward. The operator enables
-one switch for the whole installation in onboarding v2 or the existing seat
-tick settings area. New and existing installations start with the switch
-off. After deployment, enabling it remains the operator's action.
+one switch for the whole installation in onboarding v2 or in Settings. New and
+existing installations start with the switch off. After deployment, enabling
+it remains the operator's action.
+
+- One row, `src/components/settings/LegatusRow.tsx`, is the control. Settings
+  → Roles shows it under the worker limit, and the setup guide's Orchestrator
+  step shows the same row under its facts, next to the line about forms in
+  "Needs you". The per-project seat tick panel keeps its per-seat draft and
+  Save, so the installation switch does not live there. A write from a page
+  without the owner's session is refused and the row says that only the owner
+  can change it.
 
 - `GET /api/operator/settings` exposes `legatus: null` until the first
   explicit write, or `legatus: { enabled, changedAt, changedBy }`. Both

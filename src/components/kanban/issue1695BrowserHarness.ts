@@ -1529,6 +1529,7 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
         await legatus("off");
         await row.locator('[role="switch"]').click();
         await page.locator('[data-legatus-setting="settings"][data-legatus-enabled="true"] [role="switch"]:not([disabled])').waitFor();
+        await row.evaluate((node) => Promise.all(node.getAnimations({ subtree: true }).map((animation) => animation.finished)));
         await legatus("on");
         await frame(page, phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]", `${name}-settings-legatus-on`);
       }

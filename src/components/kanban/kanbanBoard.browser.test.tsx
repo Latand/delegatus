@@ -47618,6 +47618,8 @@ describe("installer guide: old state, project search, newcomer clarity", () => {
           reading.legatusOn = await text("[data-onboarding-legatus]");
           if (!String(reading.legatusOn).includes(translate(lang, "settings.legatus.on"))) failures.push(`${at}: Legatus row on reads ${reading.legatusOn}`);
           if (await legatus.getAttribute("aria-checked") !== "true") failures.push(`${at}: Legatus switch did not turn on`);
+          /* The switch's knob and track ease over; the frame shows where they settle. */
+          await page.locator("[data-onboarding-legatus]").evaluate((node) => Promise.all(node.getAnimations({ subtree: true }).map((animation) => animation.finished)));
           await frame("orchestrator-legatus-on", ["[data-onboarding-legatus]"]);
           if (pageErrors.length) failures.push(`${at}: page errors ${pageErrors.join(" | ")}`);
           readings.push(reading);

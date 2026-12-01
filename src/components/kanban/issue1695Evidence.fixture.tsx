@@ -4732,7 +4732,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { legatusEnabled?: unknown };
       if (typeof body.legatusEnabled === "boolean") legatusSetting = { enabled: body.legatusEnabled, changedAt: iso(0), changedBy: { kind: "operator" } };
     }
-    return json({ ok: true, locale: { value: new URLSearchParams(location.search).get("lang") ?? "en", source: "chosen", changedAt: iso(0) }, timeZone: null, legatus: legatusSetting });
+    /* The guide's language comes from the page; only the worker scene names one here. */
+    const locale = WORKER_SCENE ? { value: new URLSearchParams(location.search).get("lang") ?? "en", source: "chosen", changedAt: iso(0) } : null;
+    return json({ ok: true, locale, timeZone: null, legatus: legatusSetting });
   }
   if (url.pathname === "/api/operator/worker-limit") {
     let project = url.searchParams.get("project");
