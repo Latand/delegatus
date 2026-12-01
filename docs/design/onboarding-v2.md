@@ -1477,7 +1477,31 @@ step to the list and touches none of the files that pull request rewrites.
     `OnboardingDialog.dom.test.tsx` the four cases of the move at creation
     are replaced by the same facts on the Roles step and one case that the
     orchestrator step writes nothing; `AgentMappingTable.dom.test.tsx` has
-    the banner with Antigravity alone.
+    the banner with Antigravity alone. A row sent back to its shipped
+    engine keeps its memory cap, in both files.
+  - *Cases past Accounts with one engine signed in*, in
+    `OnboardingDialog.dom.test.tsx`. The file's default catalog
+    (`rolesBody = { roles: [] }`) leaves Roles nothing to write, so a case
+    that keeps it stubs the write by giving it nothing to do.
+    - "one engine: Continue on Roles writes the rows the accounts moved…"
+      (Claude alone, from Accounts): asserts the one write, its revision
+      and its rows.
+    - "Continue on Roles is held until the mapping has been read…" (Claude
+      alone, from Accounts): asserts exactly one write after the read.
+    - "Continue with these settles Accounts, opens Roles…" (Claude alone,
+      from the welcome): stubs; it stops on Roles and goes Back without
+      pressing Continue there.
+    - "the Accounts footer says what continuing means…" (Claude alone, and
+      Antigravity alone, from Accounts): stubs; the Claude part never
+      leaves Accounts, the Antigravity part stops on Roles.
+    - Cases that open on Roles itself with one engine signed in and assert
+      the write: "Undo after the guide…", "a refused write keeps the guide
+      on Roles…", "a person who leaves Roles while its write is out…",
+      "only Codex: Roles moves every Claude row…".
+    - Cases that pass Accounts with no engine signed in assert that nothing
+      is written ("the orchestrator step with no engine claims no
+      runtime…") or stub ("linked earlier state is disclosed…", which
+      stops on Roles).
   - *Frames:* the states `roles-both`, `-claude-only`, `-codex-only`,
     `-antigravity-only`, `-nothing`, `-open` (each group unfolded in turn,
     and on a narrow column one row opened after another), `-changed` (a row

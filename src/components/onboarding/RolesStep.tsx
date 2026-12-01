@@ -82,12 +82,13 @@ export function rolesView(roles: readonly MappingCatalogItem[], statuses: Record
     const edit = edits[id];
     /* With nothing signed in the rule has nowhere to move a row: the step shows the mapping as it is. */
     const rule = (config: RoleConfig) => (any ? ruledRuntime(row, config, shipped, statuses).config : config);
-    const given = rule(shipped ?? stored);
+    /* Where the accounts put the shipped row, with the memory cap this install gave it: the rule carries a cap on every move. */
+    const given = rule(stored.agentMemoryMaxBytes != null ? { ...(shipped ?? stored), agentMemoryMaxBytes: stored.agentMemoryMaxBytes } : shipped ?? stored);
     const base = edit === "reset" ? shipped ?? stored : stored;
     const config = edit && edit !== "reset" ? edit : rule(base);
     const picked = Boolean(edit && edit !== "reset");
     const movedFrom = !picked && !sameRuntime(config, base) ? base.engine
-      : shipped && !sameRuntime(config, shipped) && sameRuntime(config, given) ? shipped.engine
+      : shipped && config.engine !== shipped.engine && sameRuntime(config, given) ? shipped.engine
       : null;
     return {
       row, id, stored, shipped, config, movedFrom,

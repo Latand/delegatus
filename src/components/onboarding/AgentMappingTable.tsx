@@ -168,7 +168,7 @@ export type ConnectedEngines = { claude: { connected: boolean }; codex: { connec
 /**
  * Where the accounts put one row (docs/design/onboarding-v2.md §5). A row
  * whose engine has a signed-in account stays. Otherwise it goes back to its
- * shipped runtime when that engine is signed in, and else to the first
+ * shipped runtime (keeping its memory cap) when that engine is signed in, and else to the first
  * signed-in engine it may run on, in the order Claude, Codex, Antigravity,
  * with the model and effort `equivalentConfig` defines for the pair. A row
  * nothing signed in may run stays where it is; `waiting` says so.
@@ -176,7 +176,8 @@ export type ConnectedEngines = { claude: { connected: boolean }; codex: { connec
 export function ruledRuntime(row: RowKey, config: RoleConfig, shipped: RoleConfig | null, statuses: ConnectedEngines): { config: RoleConfig; waiting: boolean } {
   const connected = (engine: RoleEngine) => statuses[engine]?.connected === true;
   if (connected(config.engine)) return { config, waiting: false };
-  if (shipped && connected(shipped.engine)) return { config: shipped, waiting: false };
+  /* The memory cap does not depend on the engine: a row sent back to its shipped runtime keeps the cap the install gave it, as `equivalentConfig` carries it on any other move. */
+  if (shipped && connected(shipped.engine)) return { config: config.agentMemoryMaxBytes != null ? { ...shipped, agentMemoryMaxBytes: config.agentMemoryMaxBytes } : shipped, waiting: false };
   const target = MOVE_ORDER.find((engine) => connected(engine) && mayMoveTo(row, engine));
   return target ? { config: equivalentConfig(config, target, row), waiting: false } : { config, waiting: true };
 }

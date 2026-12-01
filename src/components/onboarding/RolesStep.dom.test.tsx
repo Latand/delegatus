@@ -305,6 +305,35 @@ test("Continue writes the moved rows once against the revision it read, and Undo
   expect(table.querySelector("[data-mapping-receipt]")).toBeNull();
 });
 
+test("a capped row sent back to its shipped engine keeps its memory cap on Continue, and Undo restores the row exactly", async () => {
+  /* The architect ships on Claude; this install put it on Codex with a memory cap. Only Claude is signed in. */
+  const cap = 6 * 2 ** 30;
+  const { roles: shippedRoles } = await serverCatalog();
+  const shipped = shippedOf(shippedRoles, { roleId: "architect" })!;
+  expect(shipped.engine).toBe("claude");
+  const custom = { engine: "codex", model: "gpt-6.1-sol", effort: "high", agentMemoryMaxBytes: cap } as const;
+  expect((await serverPut({ overrides: { architect: { config: custom } } })).status).toBe(200);
+  const before = await storedRows();
+  const { roles } = await serverCatalog();
+  const moved = accountsMove(roles, accounts(true, false, false));
+  /* The rule sends the row home and writes the cap with it: a reset would drop the cap. */
+  expect(moved.changes.find((change) => change.row.roleId === "architect")!.config).toEqual({ ...shipped, agentMemoryMaxBytes: cap });
+
+  const { host, press } = await mountStep(accounts(true, false, false));
+  await openGroup(host, "design");
+  expect(text(rowOf(host, "architect").querySelector("[data-roles-row-note]"))).toBe("moved from Codex");
+  expect(await press()).toBe(true);
+  expect(puts()).toHaveLength(1);
+  expect((await storedRows()).architect).toEqual({ ...shipped, agentMemoryMaxBytes: cap });
+
+  /* The menu's table offers no further move for the row, and Undo puts the Codex row back as it was. */
+  const table = await mountTable(accounts(true, false, false));
+  await click(table.querySelector("[data-mapping-undo]"));
+  expect(puts()).toHaveLength(2);
+  expect((await storedRows()).architect).toEqual(custom);
+  expect(await storedRows()).toEqual(before);
+});
+
 test("a row pointed at an engine with no account says what it needs, is written as picked, and is not moved back when the step is opened again", async () => {
   const { roles } = await serverCatalog();
   const moved = accountsMove(roles, accounts(true, false, false));

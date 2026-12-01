@@ -32,10 +32,11 @@ const agyModel = ENGINE_MODELS.antigravity[0]!.id;
 function catalog(builderEngine: RoleEngine) {
   const roles = mergeRoleDefinitions({}).map((role) => ({ ...role, promptPreview: role.promptScaffold, shipped: { config: role.config } }));
   return roles.map((role) => role.id === "builder" && builderEngine === "antigravity"
-    ? { ...role, config: { engine: "antigravity" as const, model: agyModel, effort: "high" } }
+    ? { ...role, config: { engine: "antigravity" as const, model: agyModel, effort: "high", ...(builderCap != null ? { agentMemoryMaxBytes: builderCap } : {}) } }
     : role);
 }
 let builderEngine: RoleEngine = "claude";
+let builderCap: number | null = null;
 const routeRoles = () => dom.setRoute((url) => url.includes("/api/roles") ? jsonResponse({ schemaVersion: 2, roles: catalog(builderEngine) }) : undefined);
 routeRoles();
 
@@ -48,6 +49,7 @@ afterEach(async () => {
     mounted = null;
   }
   builderEngine = "claude";
+  builderCap = null;
 });
 
 async function mount(statuses: { claude: EngineStatus; codex: EngineStatus; antigravity?: EngineStatus }, layout: "table" | "card" = "table", onConnect: (engine: RoleEngine) => void = () => {}): Promise<HTMLDivElement> {
@@ -221,4 +223,14 @@ test("with Claude and Codex signed in a row pointed at a signed-out Antigravity 
   await act(async () => { (banner.querySelector("[data-mapping-move]") as HTMLElement).click(); await settle(); });
   /* Back on its shipped runtime is a reset of the row. */
   expect(dom.calls.find((call) => call.method === "PUT")!.body).toEqual({ overrides: { builder: { config: null } } });
+});
+
+test("a capped row offered back to its shipped engine is written with its memory cap, never as a reset", async () => {
+  builderEngine = "antigravity";
+  builderCap = 6 * 2 ** 30;
+  routeRoles();
+  const host = await mount({ claude: ready, codex: ready, antigravity: { connected: false, account: null } });
+  await act(async () => { (host.querySelector("[data-mapping-banner] [data-mapping-move]") as HTMLElement).click(); await settle(); });
+  const shipped = catalog("claude").find((role) => role.id === "builder")!.config;
+  expect(dom.calls.find((call) => call.method === "PUT")!.body).toEqual({ overrides: { builder: { config: { ...shipped, agentMemoryMaxBytes: builderCap } } } });
 });
