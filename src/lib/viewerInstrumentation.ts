@@ -142,6 +142,7 @@ interface CurrentReleaseControllerLoaders {
   loadDoneSweep?: () => Promise<{ startDoneSweep: () => void }>;
   loadSeatChannel?: () => Promise<{ startSeatChannel: () => void }>;
   loadPrototypeDelivery?: () => Promise<{ startPrototypeDeliveryWorker: () => void }>;
+  loadSecretRequestSweep?: () => Promise<{ startSecretRequestSweep: () => void }>;
   loadAppConnect?: () => Promise<{ startAppConnectPoller: () => void }>;
   loadVoiceTimers?: () => Promise<{ startVoiceTimers: () => void }>;
   loadSelfUpdateAuto?: () => Promise<{ startSelfUpdateAuto: () => Promise<void> | void }>;
@@ -499,6 +500,7 @@ export async function startCurrentReleaseControllers(
     loadDoneSweep: () => import("@/lib/done/sweep"),
     loadSeatChannel: () => import("@/lib/orchestrator/seatChannel"),
     loadPrototypeDelivery: () => import("@/lib/prototypeReview/deliveryWorker"),
+    loadSecretRequestSweep: () => import("@/lib/secretRequests/outcome"),
     loadMemberRevocations: () => import("@/lib/team/memberRevocation"),
     loadAppConnect: () => import("@/lib/forge/appConnect"),
     loadVoiceTimers: () => import("@/lib/voiceCompanion/voiceTimersServer"),
@@ -720,6 +722,11 @@ export async function startCurrentReleaseControllers(
   } catch (error) {
     console.error("[prototype delivery] start failed", error instanceof Error ? error.name : "unknown");
   }
+  /* Secret requests (docs/design/secure-secret-input.md §6.7, §7.1): the
+     first sweep finishes writes a stop interrupted, records expiry and sends
+     each owed outcome message; then it runs hourly. */
+  try { (await loaded(loaders.loadSecretRequestSweep?.()))?.startSecretRequestSweep(); }
+  catch (error) { console.error("[secret-request] sweep start failed", error instanceof Error ? error.name : "unknown"); }
   try { (await loaded(loaders.loadMemberRevocations?.()))?.startMemberRevocationWorker(); }
   catch { console.error("[team revocation] recovery worker unavailable"); }
   try { (await loaded(loaders.loadAppConnect?.()))?.startAppConnectPoller(); }

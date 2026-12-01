@@ -26,7 +26,7 @@ export type SecretRefusal =
   | "secret_env_value_unquotable" | "secret_platform_unsupported"
   | "secret_too_many_open" | "secret_not_pending" | "secret_expired"
   | "secret_value_format" | "secret_value_too_long" | "secret_entry_interrupted"
-  | "secret_request_input" | "secret_request_unavailable" | "staging" | "idempotency_conflict"
+  | "secret_request_input" | "secret_request_unavailable" | "secret_request_not_found" | "staging" | "idempotency_conflict"
   | "operator_only" | "owner_required";
 
 export class SecretRequestError extends Error {
@@ -69,7 +69,19 @@ export interface SecretRequest {
   transitions: { at: number; state: SecretState; actor: SecretActor }[];
   refusals: { at: number; code: SecretRefusal }[];
   telegramNotice?: "sent" | "failed";
-  outcomeDelivery?: "sent" | "failed" | "uncertain";
+  /** The one fixed-text message about a terminal state (§4.4). Absent until owed. */
+  outcome?: SecretOutcomeDelivery;
+}
+
+/** `sending` is journaled before a send; `pending` was admitted and awaits its
+ * receipt; `retry` provably never arrived. `uncertain` is never sent again. */
+export interface SecretOutcomeDelivery {
+  key: string;
+  conversationId: string;
+  attempts: number;
+  state: "sending" | "pending" | "retry" | "sent" | "failed" | "uncertain";
+  at: number;
+  operationId?: string;
 }
 
 export type SecretRequestRecord = SecretRequest & (
