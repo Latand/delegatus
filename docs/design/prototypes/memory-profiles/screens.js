@@ -1,20 +1,17 @@
-/* One renderer per screen and state of docs/design/memory-profiles.md §10, plus
-   the confirmations §5.6, §5.8 and §7.2 describe and the replace review of
-   §5.7. A state returns what the memory window shows:
+/* One renderer per screen and state of docs/design/memory-profiles.md §10, drawn
+   as VISUAL.md describes: every profile screen is one page over the memory
+   window's body, with one title, one explanation, rows, and one primary action
+   pinned at the foot. A state returns either
 
-     row     the profile row in the header (which words, which dot)
-     level   the level selected on the left, or null while a screen is open
-     list    true when a phone shows the level list instead of the right pane
-     pane    the right pane's content
-     foot    the pinned bar: a note and the screen's actions
-     back    where the pane's back link leads
-     dialog  a confirmation over the window
-     popover the id of a status dot whose popover is open
+     rules   the window's rules view: { level, list, row, definingRow, openRule }
+     page    a profile page: { back, step, title, menu, explain, body, foot, wide }
 
-   A section marked `data-reveal` is brought into view when its state opens.
+   plus, optionally, `dialog` (a confirmation), `popover` (the id of a status
+   dot whose popover is open), `menu` (the page's ⋯ menu, open) and `reveal`
+   (the id of a group to bring into view).
 
-   `data-defining` marks the words that tell the state apart; the capture case
-   checks they are on the first screen. */
+   `data-defining` marks the words that tell a state apart; the capture checks
+   they are whole on the first screen. */
 (function () {
   const D = window.DATA;
 
@@ -25,473 +22,506 @@
     publish: ["Cleaner and publication", "Очищення та публікація"],
   };
 
-  /* ── Shared pieces ─────────────────────────────────────────────────── */
+  const esc = (value) => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const def = (on) => on ? " data-defining" : "";
 
-  const defining = (html, tag = "span") => `<${tag} data-defining>${html}</${tag}>`;
+  /* ── Parts ─────────────────────────────────────────────────────────── */
 
-  function heading(html, { sub = "", isDefining = false } = {}) {
-    return `<header class="pane-head"><h3 ${isDefining ? "data-defining" : ""}>${html}</h3>${sub ? `<p class="hint">${sub}</p>` : ""}</header>`;
+  /* An address or a path wraps only after a "/". */
+  const url = (value) => `<span class="url">${value.match(/[^/]*\/+|[^/]+$/g).map((part) => `<span>${esc(part)}</span>`).join("<wbr>")}</span>`;
+
+  /* Prose with `literal` parts in the mono face. */
+  const prose = (text) => esc(text).replace(/`([^`]+)`/g, '<code class="mono">$1</code>');
+
+  function dotButton(ui, { id, tone, note, label }) {
+    return `<button type="button" class="dot-hit" data-pop="${id}" data-note="${esc(note)}" aria-label="${esc(label)}: ${esc(note)}"><span class="dot ${tone}" aria-hidden="true"></span></button>`;
   }
 
-  function banner({ tone = "plain", dot = "off", title, hint = "", extra = "", isDefining = true }) {
-    return `<div class="banner tone-${tone}" role="status"><span class="dot ${dot}" aria-hidden="true"></span><div class="banner-body">
-      <p class="banner-title" ${isDefining ? "data-defining" : ""}>${title}</p>${hint ? `<p class="banner-hint">${hint}</p>` : ""}${extra}</div></div>`;
+  /* A row: a label, a short muted value and a chevron when it opens a page. */
+  function row(ui, { label, value, hint, go, dot, defining = false, valueDefining = false, attrs = "" }) {
+    const tag = go ? "button" : "div";
+    const open = go ? ` type="button" data-go="${go}"` : "";
+    const line = `<span class="row-line"><span class="row-label"${def(defining)}>${label}</span>`
+      + `${value !== undefined && value !== null ? `<span class="row-value"${def(valueDefining)}>${value}</span>` : ""}${go ? ui.icon.chevron : ""}</span>`;
+    return `<div class="unit"${dot ? ` data-pop-row="${dot.id}"` : ""}><${tag} class="row${go ? " link" : ""}"${open} ${attrs}>${line}${hint ? `<span class="row-hint">${hint}</span>` : ""}</${tag}>${dot ? dotButton(ui, { ...dot, label: typeof label === "string" ? label.replace(/<[^>]+>/g, "") : "" }) : ""}</div>`;
   }
 
-  const section = (title, body, attrs = "") => `<section class="sec" ${attrs}>${title ? `<h4>${title}</h4>` : ""}${body}</section>`;
+  /* A value that takes its own line under its label: an address, a path. */
+  const valueRow = (label, value, { defining = false } = {}) => `<div class="unit"><div class="row value-row"><span class="row-line"><span class="row-label">${label}</span></span><span class="row-literal"${def(defining)}>${value}</span></div></div>`;
 
-  const row = (main, aside = "", attrs = "") => `<div class="row" ${attrs}><div class="row-main">${main}</div>${aside ? `<div class="row-aside">${aside}</div>` : ""}</div>`;
+  const sectionHead = (title, count) => `<h4 class="sec-head pad">${title}${count !== undefined ? ` <span class="count">${count}</span>` : ""}</h4>`;
+  const section = (head, body, attrs = "") => `<section class="sec" ${attrs}>${head}${body}</section>`;
 
-  const progress = () => `<div class="progress" aria-hidden="true"><span></span></div>`;
-
-  /* An address or a path wraps only after a "/". One part breaks inside only
-     when that part alone is wider than the line. */
-  const url = (value) => value ? `<span class="url">${value.match(/[^/]*\/+|[^/]+$/g).map((part) => `<span>${part}</span>`).join("")}</span>` : "";
-
-  /* A repository address wraps inside its field, so it always reads whole. */
-  const address = (id, label, value, { placeholder = "", disabled = false, attrs = "" } = {}) => `<p class="label" id="${id}-label">${label}</p><div id="${id}" class="field mono address" role="textbox" aria-labelledby="${id}-label" contenteditable="${disabled ? "false" : "plaintext-only"}" ${disabled ? 'aria-disabled="true"' : ""} data-placeholder="${placeholder}" spellcheck="false" ${attrs}>${url(value)}</div>`;
-
-  /* ── The memory window's levels and rules ──────────────────────────── */
-
-  function levelRules(ui, level, { openRule = 0 } = {}) {
-    const kind = level.kind;
-    const rules = level.rules.map((rule, index) => {
-      const open = index === openRule;
-      const onlyHere = level.id === "machine" && (index === 1 || index === 3);
-      return `<li class="rule ${open ? "open" : ""}">
-        <span class="rule-dot kind-${kind}" aria-hidden="true"></span>
-        <div class="rule-body">
-          <p class="rule-text">${ui.x(rule.text)}</p>
-          ${open ? `<p class="rule-why">${rule.why ? `<b>${ui.t("rules.why")}</b> ${ui.x(rule.why)} · ` : ""}<span class="muted">${ui.t("rules.kept")}</span></p>` : ""}
-          ${open && !onlyHere ? `<div class="rule-actions"><button type="button" class="btn link" data-go="profile:only-here-confirm">${ui.t("rules.onlyHere")}</button></div>` : ""}
-          ${onlyHere ? `<p class="rule-mark">${ui.t("rules.onlyHereOn")}</p>` : ""}
-        </div>
-        <button type="button" class="rule-remove" aria-label="${ui.t("rules.remove")}" data-noop>×</button>
-      </li>`;
-    }).join("");
-    return `<header class="pane-head"><h3>${ui.levelLabel(level)} <span class="count">${level.rules.length}</span></h3><p class="hint">${ui.x(level.headline)}</p></header><ol class="rules">${rules}</ol>`;
+  /* The explanation of a status page: the dot and the state words, then at most one short sentence. */
+  function status(ui, { tone, words, more = "", note, id = "status", defining = true }) {
+    return `<div class="status" data-pop-row="${id}"><p class="explain"><span class="dot-slot" aria-hidden="true"></span><span${def(defining)}>${words}</span>${more}</p>${dotButton(ui, { id, tone, note: note || words.replace(/<[^>]+>/g, ""), label: ui.t("row.dot") })}</div>`;
   }
 
-  /* The window as it opens: the profile row over a level's rules. */
-  function landing(ui, row) {
-    const level = D.levels.find((candidate) => candidate.id === ui.levelId()) || D.levels[0];
-    return { row, level: level.id, list: !ui.levelId(), foot: null, pane: levelRules(ui, level), definingRow: true };
+  const explain = (html, defining = false) => `<p class="explain"${def(defining)}>${html}</p>`;
+
+  function choice(ui, group, value, { label, text = "", selected, defining = false }) {
+    return `<button type="button" class="choice" role="radio" aria-checked="${selected === value}" data-choice="${group}" data-value="${value}">`
+      + `<span class="mark" aria-hidden="true"></span><span class="choice-body"><span class="choice-label"${def(defining)}>${label}</span>${text ? `<span class="choice-text">${text}</span>` : ""}</span></button>`;
+  }
+  const radios = (label, body, cls = "") => `<div class="choices ${cls}" role="radiogroup" aria-label="${esc(label)}">${body}</div>`;
+
+  function check(ui, id, { label, hint = "", value = "", checked, defining = false, muted = false }) {
+    return `<label class="check${muted ? " off" : ""}"><input type="checkbox" data-check="${id}" ${checked ? "checked" : ""}><span class="check-body"><span class="check-label"${def(defining)}>${label}</span>${hint ? `<span class="check-hint">${hint}</span>` : ""}</span>${value !== "" ? `<span class="row-value">${value}</span>` : ""}</label>`;
+  }
+
+  function switchRow(ui, id, { label, hint, on, disabled = false }) {
+    return `<div class="unit"><div class="row switch-row"><span class="row-body"><span class="row-label">${label}</span><span class="row-hint">${hint}</span></span>`
+      + `<button type="button" class="switch" role="switch" aria-checked="${on}" aria-label="${esc(label)}" data-switch="${id}" ${disabled ? "disabled" : ""}><span class="track"><span class="knob"></span></span></button></div></div>`;
+  }
+
+  /* A collapsed group: its label, its count, a value and ⌄; it opens in place and keeps its count. */
+  function group(ui, id, { label, count, value = "", open, body, defining = false, valueDefining = false }) {
+    return `<section class="group${open ? " open" : ""}" data-group="${id}"><button type="button" class="row link group-row" aria-expanded="${open}" data-toggle="${id}">`
+      + `<span class="row-line"><span class="row-label"${def(defining)}>${label}${count !== undefined ? ` <span class="count">${count}</span>` : ""}</span>${value ? `<span class="row-value"${def(valueDefining)}>${value}</span>` : ""}${open ? ui.icon.up : ui.icon.down}</span></button>`
+      + `${open ? `<div class="group-body">${body}</div>` : ""}</section>`;
+  }
+
+  function details(ui, lines, id = "details") {
+    const open = ui.open(id);
+    return `<div class="details"><button type="button" class="row link" aria-expanded="${open}" data-toggle="${id}"><span class="row-line"><span class="row-label">${ui.t("details")}</span>${open ? ui.icon.up : ui.icon.down}</span></button>`
+      + `${open ? `<dl class="details-list pad">${lines.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>` : ""}</div>`;
+  }
+
+  const textAction = (label, attrs, defining = false) => `<button type="button" class="text-action" ${attrs}><span${def(defining)}>${label}</span></button>`;
+  const actionLine = (html) => `<div class="action-line pad">${html}</div>`;
+  const ruleText = (text, cls = "") => `<p class="rule pad ${cls}">${prose(text)}</p>`;
+  const meta = (html, cls = "") => `<p class="meta pad ${cls}">${html}</p>`;
+  const item = (body, attrs = "") => `<article class="item" ${attrs}>${body}</article>`;
+
+  const btn = (label, { go, disabled = false, noop = false, defining = false } = {}) => ({ label, go, disabled, noop, defining });
+
+  function levelName(ui, key, project) { return ui.t(key, { project }); }
+
+  /* ── The memory window's rules view (the way in) ───────────────────── */
+
+  const ROW_OK = { state: "row.private", dot: "ok", note: "pop.synced" };
+  const ROW_CONFLICTS = { state: "state.conflicts", dot: "warn", note: "pop.conflicts" };
+  const ROW_NONE = { none: true, dot: "off", note: "pop.none" };
+
+  function rulesView(ui, { row = ROW_OK, levelId, phonePane = false, definingRow = true, openRule = 0, popover = null, definingRule = false }) {
+    const level = levelId || ui.levelId() || "machine";
+    return { rules: { level, list: !phonePane && !ui.levelId(), row, definingRow, openRule, definingRule }, popover };
   }
 
   /* ── 10.1 Profile panel ────────────────────────────────────────────── */
 
-  function panelFoot(ui, primaryLabel, primaryGo, { secondSync = false, syncDisabled = false, note = "" } = {}) {
-    const actions = [];
-    if (secondSync) actions.push(ui.button(ui.t("sync"), { go: "profile:syncing", disabled: syncDisabled }));
-    actions.push(ui.button(primaryLabel, { kind: "primary", go: primaryGo, disabled: syncDisabled && !secondSync }));
-    return { note, actions: actions.join("") };
-  }
-
-  function storageSection(ui, state) {
-    if (state === "local") {
-      return section(ui.t("sec.storage"), row(`<p class="hint">${ui.t("storage.localHint")}</p>`, ui.button(ui.t("storage.add"), { go: "profile:choose-storage-remote" })));
-    }
-    const fact = state === "public-stopped" ? ui.t("storage.reported") : state === "unreachable" ? ui.t("storage.stale") : ui.t("storage.confirmed");
-    return section(ui.t("sec.storage"), row(`<p class="row-title">${ui.t("storage.remote")}</p><p class="mono">${url(D.privateUrl)}</p><p class="hint">${fact}</p>`));
-  }
-
-  /* A sync that could not finish leaves this machine at its morning sync. */
-  const stalled = (state) => state === "public-stopped" || state === "unreachable";
-
-  /* A synced banner already gives this machine's time, so its row leaves it out. */
-  function machinesSection(ui, state) {
-    const stated = state === "synced" || state === "published";
-    return section(ui.t("sec.machines"),
-      row(`<p class="row-title">${ui.t("machine.this", { machine: D.thisMachine })}</p>${stated ? "" : `<p class="hint">${ui.t(stalled(state) ? "machine.syncedMorning" : "machine.syncedNow")}</p>`}`)
-      + row(`<p class="row-title">${D.otherMachine}</p><p class="hint">${ui.t("machine.syncedMorning")}</p>`));
-  }
-
-  function historySection(ui, entries, { readonly = false } = {}) {
-    const rows = entries.map((entry, index) => {
-      const [a, c, r] = entry.counts;
-      const main = `<p class="row-title">${ui.t(entry.time)} · ${entry.machine}${entry.mark ? ` · ${ui.t(entry.mark)}` : ""}</p>
-        <p class="hint">${ui.t("history.counts", { a, c, r })}</p>
-        ${entry.auto && !readonly ? `<button type="button" class="btn link flush" data-go="merge:sync-record">${ui.t("history.auto")}</button>` : ""}`;
-      const aside = index > 0 && !readonly ? ui.button(ui.t("history.restore"), { go: "profile:restore-confirm" }) : "";
-      return row(main, aside);
-    }).join("");
-    return section(ui.t("sec.history"), rows);
-  }
-
-  function onlyHereSection(ui) {
-    return section(ui.t("sec.onlyHere", { n: D.onlyHere.length }),
-      D.onlyHere.map((text) => row(`<p class="rule-text">${ui.x(text)}</p>`, ui.button(ui.t("onlyHere.share"), { noop: true }))).join(""));
-  }
-
-  function heldSection(ui) {
-    return section(ui.t("sec.held", { n: D.held.length }),
-      `<p class="hint">${ui.t("held.hint")}</p>` + D.held.map((text, index) => `<div class="held"><p class="rule-text">${ui.x(text)}</p>
-        <label class="check"><input type="checkbox" data-check="held${index}" ${ui.checked(`held${index}`) ? "checked" : ""}><span>${ui.t("held.tick")}</span></label></div>`).join(""));
-  }
-
-  function autoSection(ui, { locked = false } = {}) {
-    const on = !locked && ui.checked("auto", true);
-    return section("", `<div class="row switch-row"><div class="row-main"><p class="row-title">${ui.t("sec.auto")}</p><p class="hint">${ui.t(locked ? "auto.locked" : "auto.hint")}</p></div>
-      <div class="row-aside"><button type="button" class="switch" role="switch" aria-checked="${on}" aria-label="${ui.t("sec.auto")}" data-switch="auto" ${locked ? "disabled" : ""}><span class="track"><span class="knob"></span></span></button></div></div>`);
-  }
-
-  function publicSection(ui, published) {
-    if (!published) {
-      return section(ui.t("sec.public"), row(`<p class="row-title">${ui.t("publicCopy.none")}</p>`, ui.button(ui.t("publicCopy.clean"), { go: "publish:setup" })));
-    }
-    return section(ui.t("sec.public"), row(`<a class="mono link" href="#" data-noop data-defining>${url(D.publicTarget)}</a><p class="hint" data-defining>${ui.t("publicCopy.updated")}</p>`,
-      `${ui.button(defining(ui.t("publicCopy.update")), { go: "publish:update" })}${ui.button(defining(ui.t("publicCopy.stop")), { kind: "caution", go: "profile:stop-confirm" })}`), "data-reveal");
-  }
-
-  const transferRow = (ui) => section("", `<button type="button" class="nav-row" data-go="transfer:source"><span>${ui.t("sec.transfer")}</span>${ui.icon.chevron}</button>`);
+  const PANEL = {
+    synced: { tone: "ok", words: "state.synced", note: "pop.synced" },
+    published: { tone: "ok", words: "state.synced", note: "pop.synced", defining: false },
+    local: { tone: "off", words: "state.local" },
+    syncing: { tone: "off", words: "state.syncing" },
+    incoming: { tone: "warn", words: "state.incoming" },
+    conflicts: { tone: "warn", words: "state.conflicts", more: "state.conflictsMore", sep: ". " },
+    "public-stopped": { tone: "warn", words: "state.public" },
+    unreachable: { tone: "warn", words: "state.unreachable", more: "state.unreachableError", moreDefining: true, sep: " — " },
+    "not-delivered": { tone: "warn", words: "state.engines" },
+    "not-delivered-switch": { tone: "warn", words: "state.killed" },
+    "not-owner": { tone: "off", words: "state.owner" },
+  };
 
   function panel(ui, state) {
-    const title = heading(ui.t("panel.title", { name: ui.t("profile.name") }));
-    const back = "profile:entry";
-    const local = state === "local";
-    const owner = state === "owner";
-    const incoming = state === "incoming";
-    const published = state === "published";
+    const spec = PANEL[state];
+    const local = state === "local", owner = state === "not-owner", incoming = state === "incoming", published = state === "published";
+    const more = spec.more ? `${spec.sep}<span${def(spec.moreDefining)}>${ui.t(spec.more)}</span>` : "";
+    const head = status(ui, { tone: spec.tone, words: ui.t(spec.words), more, note: spec.note ? ui.t(spec.note) : undefined, defining: spec.defining !== false });
+    const history = local ? D.localHistory : D.history;
+    let rows = row(ui, { label: ui.t("p.storage"), value: ui.t(local ? "p.storageLocal" : "p.storageRemote"), go: local ? "profile:storage-local" : "profile:storage" });
+    if (!local) rows += row(ui, { label: ui.t("p.machines"), value: "2", go: "profile:machines" });
+    rows += row(ui, { label: ui.t("p.history"), value: String(history.length), go: "profile:history" });
+    if (!local && !owner) rows += row(ui, { label: ui.t("p.notSynced"), value: String(D.notSynced.length), go: "profile:not-synced" });
+    if (!owner) rows += row(ui, { label: ui.t("p.held"), value: String(D.held.length), go: "profile:held", dot: { id: "held-dot", tone: "warn", note: ui.t("p.heldDot") } });
+    rows += row(ui, { label: ui.t("p.public"), value: ui.t(published ? "p.published" : "p.notPublished"), go: owner ? null : published ? "profile:public-copy-published" : "profile:public-copy", valueDefining: published });
+    if (!owner) rows += row(ui, { label: ui.t("p.transfer"), go: "transfer:chooser" });
+    let body = `<div class="rows">${rows}</div>`;
+    if (!local && !owner) body += `<div class="rows gap">${switchRow(ui, "auto", { label: ui.t("p.auto"), hint: ui.t(incoming ? "p.autoLocked" : "p.autoHint"), on: !incoming && ui.checked("auto", true), disabled: incoming })}</div>`;
+    const lines = [[ui.t("d.format"), ui.t("d.formatValue")], [ui.t("d.machine"), `<code class="mono">${D.thisMachine}</code>`], [ui.t("d.base"), `<code class="mono">${history[0].id}</code>`]];
+    if (state === "unreachable") lines.push([ui.t("d.exit"), "128"]);
+    if (state === "public-stopped") lines.push([ui.t("d.answer"), ui.t("d.answerPublic")]);
+    if (state === "not-delivered") lines.push([ui.t("d.engines"), ui.t("d.enginesValue")]);
+    body += details(ui, lines);
 
-    const banners = {
-      local: banner({ title: `${ui.t("state.local")} · ${ui.t("state.localCount")}` }),
-      synced: banner({ dot: "ok", title: ui.t("state.synced") }),
-      published: banner({ dot: "ok", title: ui.t("state.synced"), isDefining: false }),
-      syncing: banner({ dot: "run", title: ui.t("state.syncing"), extra: progress() }),
-      incoming: banner({ tone: "warn", dot: "warn", title: ui.t("state.incoming"), hint: ui.t("state.incomingHint") }),
-      conflicts: banner({ tone: "warn", dot: "warn", title: ui.t("state.conflicts"), hint: ui.t("state.conflictsHint") }),
-      "public-stopped": banner({ tone: "danger", dot: "danger", title: ui.t("state.public"), hint: ui.t("state.publicHint") }),
-      unreachable: banner({ tone: "danger", dot: "danger", title: ui.t("state.unreachable"), hint: ui.t("state.unreachableHint"), extra: `<p class="mono" data-defining>${ui.t("state.unreachableError")}</p>` }),
-      engines: banner({ tone: "warn", dot: "warn", title: ui.t("state.engines"), hint: ui.t("state.enginesHint"), extra: `<button type="button" class="btn link flush" data-noop>${ui.t("state.settings")}</button>` }),
-      killed: banner({ tone: "warn", dot: "warn", title: ui.t("state.killed"), hint: ui.t("state.killedHint") }),
-      owner: banner({ dot: "ok", title: ui.t("state.owner"), hint: ui.t("state.ownerHint") }),
+    const FOOT = {
+      local: { note: "sync.localNote", primary: btn(ui.t("sync.local"), { go: "profile:local" }) },
+      synced: { note: "sync.note", primary: btn(ui.t("sync"), { go: "profile:syncing" }) },
+      published: { note: "sync.note", primary: btn(ui.t("sync"), { go: "profile:syncing" }) },
+      syncing: { note: "sync.note", primary: btn(ui.t("sync"), { disabled: true }) },
+      incoming: { note: "review.note", primary: btn(ui.t("review"), { go: "merge:review" }) },
+      conflicts: { note: "resolve.note", primary: btn(ui.t("resolve"), { go: "merge:review" }) },
+      "public-stopped": { note: "recheck.note", primary: btn(ui.t("recheck"), { go: "profile:synced" }) },
+      unreachable: { note: "retry.note", primary: btn(ui.t("retry"), { go: "profile:syncing" }) },
+      "not-delivered": { note: "settings.enginesNote", primary: btn(ui.t("settings"), { noop: true }) },
+      "not-delivered-switch": { note: "settings.killedNote", primary: btn(ui.t("settings"), { noop: true }) },
     };
-
-    let body = title + banners[state] + storageSection(ui, state);
-    if (!local) body += machinesSection(ui, state);
-    const history = local ? D.localHistory : incoming ? D.firstIncomingHistory : D.history.slice(stalled(state) ? 1 : 0);
-    body += historySection(ui, history, { readonly: owner });
-    if (!owner) {
-      if (!local) body += onlyHereSection(ui);
-      body += heldSection(ui);
-      if (!local) body += autoSection(ui, { locked: incoming });
-      body += publicSection(ui, published) + transferRow(ui);
-    }
-
-    const foot = owner ? null
-      : local ? panelFoot(ui, ui.t("sync.local"), "profile:local", { note: ui.t("sync.hintLocal") })
-      : incoming ? panelFoot(ui, ui.t("state.review"), "merge:review", { secondSync: true })
-      : state === "conflicts" ? panelFoot(ui, ui.t("state.resolve"), "merge:review", { secondSync: true })
-      : state === "public-stopped" ? panelFoot(ui, ui.t("state.recheck"), "profile:synced")
-      : state === "unreachable" ? panelFoot(ui, ui.t("state.retry"), "profile:syncing")
-      : state === "syncing" ? panelFoot(ui, ui.t("sync"), "profile:synced", { syncDisabled: true, note: ui.t("sync.hint") })
-      : panelFoot(ui, ui.t("sync"), "profile:syncing", { note: ui.t("sync.hint") });
-
-    const rows = {
-      local: ["private", "off", "pop.local"], synced: ["private", "ok", "pop.synced"], published: ["private", "ok", "pop.synced"],
-      syncing: ["private", "run", "pop.syncing"], incoming: ["private", "warn", "pop.incoming"], conflicts: ["private", "warn", "pop.conflicts"],
-      "public-stopped": ["public", "danger", "pop.public"], unreachable: ["private", "danger", "pop.unreachable"],
-      engines: ["private", "warn", "pop.delivery"], killed: ["private", "warn", "pop.delivery"], owner: ["private", "ok", "pop.owner"],
-    };
-    const [visibility, dot, note] = rows[state];
-    return { row: { visibility, dot, note }, pane: body, foot, back };
+    const foot = FOOT[state] ? { note: ui.t(FOOT[state].note), primary: FOOT[state].primary } : null;
+    return { page: { back: { label: ui.t("back.rules"), go: "profile:entry" }, title: ui.t("profile.name"), defTitle: false, explain: head, body, foot } };
   }
 
-  const NO_PROFILE = { visibility: null, dot: "off", note: "pop.none" };
+  /* Pages that a panel row opens. Each has one task. */
+  const toPanel = (ui, go = "profile:synced") => ({ label: ui.t("profile.name"), go });
+
+  function storagePage(ui, local) {
+    if (local) {
+      const body = `<div class="rows">${row(ui, { label: ui.t("storage.where"), value: ui.t("p.storageLocal"), valueDefining: true })}</div>`
+        + `<div class="block pad">${'<button type="button" class="btn secondary" data-go="profile:choose-storage-remote">' + ui.t("storage.add") + "</button>"}</div>`;
+      return { page: { back: toPanel(ui, "profile:local"), title: ui.t("storage.title"), explain: explain(`${ui.t("storage.localText")} ${ui.t("storage.history")}`), body, foot: null } };
+    }
+    const body = `<div class="rows">${row(ui, { label: ui.t("storage.where"), value: ui.t("storage.repo") })}`
+      + `${valueRow(ui.t("storage.address"), url(D.privateUrl), { defining: true })}`
+      + `${row(ui, { label: ui.t("storage.visibility"), value: ui.t("storage.private"), hint: ui.t("storage.confirmed"), dot: { id: "visibility-dot", tone: "ok", note: ui.t("storage.confirmed") } })}</div>`;
+    return { page: { back: toPanel(ui), title: ui.t("storage.title"), explain: explain(ui.t("storage.text")), body, foot: null } };
+  }
+
+  function machinesPage(ui) {
+    const body = `<div class="rows">${row(ui, { label: ui.t("machine.this", { machine: D.thisMachine }), hint: ui.t("machine.synced", { time: ui.t("time.t1420") }), defining: true })}`
+      + `${row(ui, { label: D.otherMachine, hint: ui.t("machine.synced", { time: ui.t("time.t0905") }) })}</div>`;
+    return { page: { back: toPanel(ui), title: ui.t("machines.title"), explain: explain(ui.t("machines.text")), body, foot: null } };
+  }
+
+  const countsLine = (ui, [a, c, r]) => [a && ui.t("history.added", { n: a }), c && ui.t("history.changed", { n: c }), r && ui.t("history.removed", { n: r })].filter(Boolean).join(" · ");
+
+  function historyPage(ui, { local = false, readonly = false } = {}) {
+    const entries = local ? D.localHistory : D.history;
+    const rows = entries.map((entry, index) => row(ui, { label: `${ui.t(entry.time)} · ${entry.machine}`, hint: `${ui.t(entry.about)} · ${countsLine(ui, entry.counts)}`,
+      go: readonly ? null : `profile:commit`, attrs: `data-value-set="commit=${index}"`, defining: index === 0 })).join("");
+    return { page: { back: toPanel(ui, local ? "profile:local" : "profile:synced"), title: ui.t("history.title"), explain: explain(ui.t(local ? "history.localText" : "history.text")), body: `<div class="rows">${rows}</div>`, foot: null } };
+  }
+
+  const COMMIT_TEXT = { "commit.sync": "commit.textSync", "commit.syncFrom": "commit.textSync", "commit.record": "commit.textRecord", "commit.undo": "commit.textUndo", "commit.join": "commit.textJoin", "commit.created": "commit.textCreated" };
+
+  function commitPage(ui, preset) {
+    const index = Number(ui.value("commit", preset));
+    const entry = D.history[index] || D.history[3];
+    const [a, c, r] = entry.counts;
+    let rows = "";
+    if (a) rows += row(ui, { label: ui.t("commit.added"), value: String(a) });
+    if (c) rows += row(ui, { label: ui.t("commit.changed"), value: String(c) });
+    if (r) rows += row(ui, { label: ui.t("commit.removed"), value: String(r) });
+    if (entry.auto) rows += row(ui, { label: ui.t("commit.auto"), value: String(entry.auto), go: "merge:sync-record", defining: true });
+    const latest = index === 0;
+    const undo = entry.about === "commit.join" ? { label: ui.t("mg.unjoin"), go: "merge:unjoin-confirm" }
+      : entry.about === "commit.sync" || entry.about === "commit.syncFrom" ? { label: ui.t("mg.undo"), go: "merge:undo-confirm" } : null;
+    const body = `<div class="rows">${rows}</div>` + details(ui, [[ui.t("d.commit"), `<code class="mono">${entry.id}</code>`]]);
+    return { page: { back: { label: ui.t("back.history"), go: "profile:history" }, title: `${ui.t(entry.time)} · ${entry.machine}`,
+      explain: explain(ui.t(COMMIT_TEXT[entry.about], { machine: entry.machine })), body,
+      foot: latest && !undo ? null : { primary: latest ? null : btn(ui.t("commit.restore"), { go: "profile:restore-confirm", defining: true }), secondary: undo } } };
+  }
+
+  function notSyncedPage(ui) {
+    const rows = D.notSynced.map((text, index) => {
+      const back = ui.checked(`again${index}`);
+      return item(ruleText(ui.x(text), back ? "" : "") + (back ? meta(ui.t("notSynced.back")) : actionLine(textAction(ui.t("notSynced.again"), `data-press="again${index}"`, index === 0))));
+    }).join("");
+    return { page: { back: toPanel(ui), title: ui.t("notSynced.title"), explain: explain(ui.t("notSynced.text")), body: `<div class="items">${rows}</div>`, foot: null } };
+  }
+
+  function heldPage(ui) {
+    const entry = D.held[0];
+    const body = `<div class="items">${item(meta(ui.t(entry.level)) + ruleText(ui.x(entry.text)) + meta(`<span data-defining>${ui.x(entry.mark)}</span>`))}</div>`;
+    return { page: { back: toPanel(ui), title: ui.t("held.title"), explain: explain(ui.t("held.text")), body, foot: { primary: btn(ui.t("held.add"), { go: "profile:synced" }) } } };
+  }
+
+  function publicPage(ui, published) {
+    if (!published) {
+      return { page: { back: toPanel(ui), title: ui.t("public.title"), explain: explain(ui.t("public.none")), body: "",
+        foot: { primary: btn(ui.t("public.clean"), { go: "publish:setup", defining: true }) } } };
+    }
+    const body = `<div class="rows">${valueRow(ui.t("public.link"), url(D.publicTarget), { defining: true })}</div>`
+      + `<div class="block pad">${textAction(ui.t("public.stop"), 'data-go="profile:stop-confirm"', true)}</div>`;
+    return { page: { back: toPanel(ui, "profile:published"), title: ui.t("public.title"), explain: explain(ui.t("public.updated"), true), body,
+      foot: { primary: btn(ui.t("public.update"), { go: "publish:update" }) } } };
+  }
 
   function noProfile(ui) {
-    return { row: NO_PROFILE, back: "profile:entry", foot: null, pane: `<div class="empty">
-      <h3 data-defining>${ui.t("none.title")}</h3><p class="hint">${ui.t("none.text")}</p>
-      <div class="stack">${ui.button(defining(ui.t("none.create")), { kind: "primary", go: "profile:choose-storage" })}
-      ${ui.button(defining(ui.t("none.join")), { go: "transfer:source-url" })}
-      ${ui.button(defining(ui.t("none.import")), { go: "transfer:source" })}</div></div>` };
+    const body = `<div class="rows">${row(ui, { label: ui.t("none.join"), hint: ui.t("none.joinHint"), go: "transfer:source-url", defining: true })}`
+      + `${row(ui, { label: ui.t("none.import"), hint: ui.t("none.importHint"), go: "transfer:source", defining: true })}</div>`;
+    return { page: { back: { label: ui.t("back.rules"), go: "profile:entry-none" }, title: ui.t("none.title"), explain: explain(ui.t("none.text")), body,
+      foot: { primary: btn(ui.t("none.create"), { go: "profile:choose-storage", defining: true }) } } };
+  }
+
+  function address(ui, id, label, value, { placeholder = "", invalid = "" } = {}) {
+    return `<div class="field-block pad"><label class="field-label" for="${id}">${label}</label><div id="${id}" class="field mono address" role="textbox" aria-label="${esc(label)}" contenteditable="plaintext-only" spellcheck="false" data-placeholder="${esc(placeholder)}" ${invalid ? 'aria-invalid="true" aria-describedby="' + id + '-error"' : ""}>${value ? url(value) : ""}</div>`
+      + `${invalid ? `<p class="refusal" id="${id}-error" role="alert" data-defining>${invalid}</p>` : ""}</div>`;
   }
 
   function chooseStorage(ui, preset) {
     const storage = ui.choice("storage", preset);
     const remote = storage === "remote";
-    const option = (value, title, hint) => `<button type="button" class="radio-row" role="radio" aria-checked="${storage === value}" data-choice="storage" data-value="${value}">
-      <span class="radio" aria-hidden="true"></span><span class="radio-text"><span class="row-title" data-defining>${title}</span><span class="hint">${hint}</span></span></button>`;
-    return { row: NO_PROFILE, back: "profile:none", pane:
-      heading(ui.t("choose.title"), { isDefining: true })
-      + `<div class="sec flat"><label class="label" for="profile-name">${ui.t("choose.name")}</label><input id="profile-name" class="field" value="${ui.t("profile.name")}"></div>
-      <div class="sec flat" role="radiogroup" aria-label="${ui.t("choose.title")}">${option("local", ui.t("choose.local"), ui.t("choose.localHint"))}${option("remote", ui.t("choose.remote"), ui.t("choose.remoteHint"))}
-      <div class="indent">${address("profile-url", ui.t("choose.address"), remote ? D.otherHostUrl : "", { placeholder: ui.t("choose.placeholder"), disabled: !remote })}</div></div>`,
-      foot: { note: "", actions: ui.button(ui.t("cancel"), { go: "profile:none" }) + ui.button(ui.t(remote ? "choose.check" : "choose.create"), { kind: "primary", go: remote ? "profile:checking" : "profile:creating" }) } };
+    const body = `<div class="field-block pad"><label class="field-label" for="profile-name">${ui.t("choose.name")}</label><input id="profile-name" class="field" value="${esc(ui.t("profile.name"))}"></div>`
+      + radios(ui.t("choose.title"), choice(ui, "storage", "local", { label: ui.t("choose.local"), text: ui.t("choose.localHint"), selected: storage, defining: true })
+        + choice(ui, "storage", "remote", { label: ui.t("choose.remote"), text: ui.t("choose.remoteHint"), selected: storage, defining: true })
+        + (remote ? `<div class="indent">${address(ui, "profile-url", ui.t("choose.address"), D.otherHostUrl, { placeholder: ui.t("choose.placeholder") })}</div>` : ""), "gap");
+    return { page: { back: { label: ui.t("back.newProfile"), go: "profile:none" }, title: ui.t("choose.title"), explain: explain(ui.t("choose.text")), body,
+      foot: { note: remote ? ui.t("choose.note") : "", primary: btn(ui.t(remote ? "choose.check" : "choose.create"), { go: remote ? "profile:checking" : "profile:creating" }) } } };
   }
 
-  function stepRow(ui, { id, dot, name, word, note }) {
-    return `<li class="step" data-pop-row="${id}"><button type="button" class="dot-button" data-pop="${id}" data-note="${note}" aria-label="${name}: ${word}"><span class="dot ${dot}" aria-hidden="true"></span></button>
-      <span class="step-text"><span class="row-title">${name}</span> <span class="hint">· ${word}</span></span></li>`;
+  function stepRow(ui, { id, tone, name, word, note }) {
+    return row(ui, { label: name, value: word, dot: { id, tone, note } });
   }
 
   /* ── 10.2 Export and import ────────────────────────────────────────── */
 
-  function transferSource(ui, preset) {
-    const source = ui.choice("source", preset);
-    const radio = (value, label) => `<button type="button" class="opt" role="radio" aria-checked="${source === value}" data-choice="source" data-value="${value}">${defining(label)}</button>`;
-    const input = source === "url"
-      ? address("source-url", ui.t("tr.url"), D.privateUrl)
-      : row(`<p class="mono">${ui.t("tr.chosen")}</p>`, ui.button(ui.t("tr.choose"), { noop: true }));
-    return { row: { visibility: "private", dot: "ok", note: "pop.synced" }, back: "profile:synced", pane:
-      heading(ui.t("tr.title"))
-      + section(ui.t("tr.export"), `${ui.button(ui.t("tr.save"), { go: "transfer:exported" })}<p class="hint">${ui.t("tr.saveNote")}</p><button type="button" class="btn link flush" data-go="publish:setup">${ui.t("tr.forOthers")}</button>`)
-      + section(ui.t("tr.import"), `<div class="seg" role="radiogroup" aria-label="${ui.t("tr.import")}">${radio("file", ui.t("tr.file"))}${radio("url", ui.t("tr.url"))}</div><div class="source-input">${input}</div>`),
-      foot: { note: "", actions: ui.button(ui.t("tr.read"), { kind: "primary", go: "transfer:reading" }) } };
+  const toTransfer = (ui) => ({ label: ui.t("back.transfer"), go: "transfer:chooser" });
+
+  function chooser(ui) {
+    const body = `<div class="rows">${row(ui, { label: ui.t("tr.save"), hint: ui.t("tr.saveHint"), go: "transfer:save", defining: true })}`
+      + `${row(ui, { label: ui.t("tr.importRow"), hint: ui.t("tr.importHint"), go: "transfer:source", defining: true })}</div>`
+      + `<div class="block pad">${textAction(ui.t("tr.forOthers"), 'data-go="publish:setup"')}</div>`;
+    return { page: { back: toPanel(ui), title: ui.t("tr.title"), explain: explain(ui.t("tr.text")), body, foot: null } };
   }
 
-  function transferResult(ui, opts) {
-    return Object.assign({ row: { visibility: "private", dot: "ok", note: "pop.synced" }, back: "transfer:source" }, opts);
+  function savePage(ui) {
+    const body = `<div class="rows">${row(ui, { label: ui.t("tr.fileRow"), value: `<code class="mono">${D.exportFile}</code>` })}</div>`
+      + `<div class="block pad">${textAction(ui.t("tr.forOthers"), 'data-go="publish:setup"', true)}</div>`;
+    return { page: { back: toTransfer(ui), title: ui.t("tr.save"), explain: explain(ui.t("tr.saveNote")), body,
+      foot: { primary: btn(ui.t("tr.saveFile"), { go: "transfer:exported" }) } } };
   }
 
-  function countsTable(ui) {
-    const columns = ["dry.new", "dry.same", "dry.dup", "dry.conflicts", "dry.folder", "dry.held"];
-    const totals = columns.map((_, index) => D.dryRun.reduce((sum, line) => sum + line.counts[index], 0));
-    const line = (name, counts, attrs = "") => `<tr ${attrs}><th scope="row">${name}</th>${counts.map((count, index) => `<td data-label="${ui.t(columns[index])}" ${count ? "" : 'data-zero=""'}>${count}</td>`).join("")}</tr>`;
-    return `<table class="counts"><thead><tr><th scope="col">${ui.t("dry.level")}</th>${columns.map((key) => `<th scope="col">${ui.t(key)}</th>`).join("")}</tr></thead>
-      <tbody>${D.dryRun.map((entry, index) => line(ui.t(entry.level[0], { project: entry.level[1] }), entry.counts, index === 0 ? "data-defining" : "")).join("")}</tbody>
-      <tfoot>${line(ui.t("dry.total"), totals)}</tfoot></table>`;
+  function source(ui, preset) {
+    const chosen = ui.choice("source", preset);
+    const fileBody = chosen === "file" ? `<div class="indent"><div class="file-line pad"><button type="button" class="btn secondary" data-noop>${ui.t("tr.choose")}</button><span class="file-name"><code class="mono">${D.importFile}</code> · ${ui.t("tr.size")}</span></div></div>` : "";
+    const urlBody = chosen === "url" ? `<div class="indent">${address(ui, "source-url", ui.t("tr.url"), D.privateUrl)}</div>` : "";
+    const body = radios(ui.t("tr.import"), choice(ui, "source", "file", { label: ui.t("tr.file"), selected: chosen, defining: true }) + fileBody
+      + choice(ui, "source", "url", { label: ui.t("tr.url"), selected: chosen, defining: true }) + urlBody, "gap");
+    return { page: { back: toTransfer(ui), title: ui.t("tr.import"), explain: explain(ui.t("tr.importText")), body,
+      foot: { primary: btn(ui.t("tr.read"), { go: "transfer:reading" }) } } };
   }
 
-  function folderRows(ui) {
-    return D.folders.map((folder, index) => {
-      const selected = ui.value(`folder${index}`, folder.chosen);
-      return `<div class="folder"><p class="row-title">${ui.t("level.projectIn", { project: folder.name })} · ${folder.rules}\u00a0${ui.plural("rules", folder.rules)}</p>
-        <label class="label" for="folder-${index}">${ui.t("folder.pick")}</label><select id="folder-${index}" class="field" data-select="folder${index}">
-        <option value="">${ui.t("folder.skip")}</option>${folder.options.map((option) => `<option value="${option}" ${selected === option ? "selected" : ""}>${option}</option>`).join("")}</select></div>`;
-    }).join("");
+  const toImport = (ui) => ({ label: ui.t("back.import"), go: "transfer:source" });
+  const result = (ui, title, text, { back, body = "", foot = null, tone, defText = false } = {}) => ({ page: { back: back || toImport(ui), title, explain: tone ? status(ui, { tone, words: text }) : explain(text, defText), body, foot } });
+
+  const DRY = ["dry.new", "dry.same", "dry.dup", "dry.conflicts", "dry.folder", "dry.held"];
+
+  function dryRun(ui, openLevels) {
+    const totals = DRY.map((_, index) => D.dryRun.reduce((sum, level) => sum + level.counts[index], 0));
+    const rows = DRY.map((key, index) => totals[index] ? row(ui, { label: ui.t(key), value: String(totals[index]), defining: index === 0 }) : "").join("");
+    const levels = D.dryRun.map((level) => `<div class="sub">${meta(levelName(ui, level.level[0], level.level[1]))}${DRY.map((key, index) => level.counts[index] ? row(ui, { label: ui.t(key), value: String(level.counts[index]) }) : "").join("")}</div>`).join("");
+    const body = `<div class="rows">${rows}</div><div class="rows gap">${group(ui, "levels", { label: ui.t("dry.byLevel"), open: ui.open("levels", openLevels), body: levels, defining: openLevels })}</div>`;
+    return { page: { back: toImport(ui), title: ui.t("dry.title"), explain: explain(`<code class="mono">${D.importFile}</code> · ${ui.t("tr.size")}`), body,
+      foot: { primary: btn(ui.t("dry.next"), { go: "transfer:folder-mapping" }) } } };
+  }
+
+  function folderSelect(ui, folder, index) {
+    const selected = ui.value(`folder${index}`, folder.chosen);
+    const label = ui.t("folder.pick", { project: folder.name });
+    return `<div class="unit"><div class="row choice-row"><span class="row-body"><span class="row-label">${folder.name}</span><span class="row-hint">${folder.rules} ${ui.plural("rules", folder.rules)}</span></span>`
+      + `<select class="select" aria-label="${esc(label)}" data-select="folder${index}"><option value="">${ui.t("folder.skip")}</option>${folder.options.map((option) => `<option value="${option}" ${selected === option ? "selected" : ""}>${option}</option>`).join("")}</select></div></div>`;
+  }
+
+  function folderMapping(ui) {
+    return { page: { back: { label: ui.t("back.dryRun"), go: "transfer:dry-run" }, title: ui.t("folder.title"), explain: explain(ui.t("folder.text")),
+      body: `<div class="rows">${D.folders.map((folder, index) => folderSelect(ui, folder, index)).join("")}</div>`,
+      foot: { primary: btn(ui.t("dry.next"), { go: "merge:computing" }) } } };
   }
 
   /* ── 10.3 Merge review ─────────────────────────────────────────────── */
 
-  const MERGE_ROW = { visibility: "private", dot: "warn", note: "pop.conflicts" };
-  const DONE_ROW = { visibility: "private", dot: "ok", note: "pop.synced" };
+  const toProfile = (ui, go = "profile:conflicts") => ({ label: ui.t("profile.name"), go });
+  const here = D.thisMachine, there = D.otherMachine;
 
-  const option = (ui, group, value, label, selected, extra = "") => `<button type="button" class="opt ${extra}" role="radio" aria-checked="${selected === value}" data-choice="${group}" data-value="${value}">${label}</button>`;
+  /* The other machine's rules this one takes: every added rule still ticked. */
+  const addedRules = () => D.added.flatMap((level) => level.rules.map((text) => ({ level: level.level, text })));
+  const taken = (ui, preset) => addedRules().filter((_, index) => ui.checked(`add${index}`, !(preset.untick || []).includes(index))).length;
 
-  function side(ui, label, text) {
-    return `<div class="side"><p class="side-label">${label}</p><p class="rule-text">${ui.x(text)}</p></div>`;
-  }
-
-  const levelChoice = (ui, label, readers, where) => `<span class="radio" aria-hidden="true"></span><span class="opt-title">${ui.t(label)}</span><span class="opt-hint">${ui.t(readers)}</span><span class="opt-where">${where}</span>`;
-
-  function conflicts(ui, preset) {
-    const other = D.otherMachine;
-    const text = ui.choice("c1", preset.c1);
-    const level = ui.choice("c2", preset.c2);
-    const removed = ui.choice("c3", preset.c3);
+  function conflictItems(ui, preset) {
     const c = D.conflicts;
-    const group = (label, body) => `<div class="choices" role="radiogroup" aria-label="${label}">${body}</div>`;
-    const only = (id) => `<button type="button" class="btn link flush only" aria-pressed="${ui.checked(`only-${id}`)}" data-press="only-${id}">${ui.t("rules.onlyHere")}</button>`;
-    const head = (kind, where) => `<p class="conflict-head"><span class="row-title">${kind}</span>${where ? ` <span class="hint">· ${where}</span>` : ""}</p>`;
-    return `<article class="conflict">${head(ui.t("mg.textConflict"), ui.t(c.text.level[0], { project: c.text.level[1] }))}
-        <div class="sides">${side(ui, ui.t("mg.here", { machine: D.thisMachine }), c.text.here)}${side(ui, ui.t("mg.there", { machine: other }), c.text.there)}</div>
-        ${group(ui.t("mg.textConflict"), option(ui, "c1", "here", ui.t("mg.keepThis"), text) + option(ui, "c1", "there", ui.t("mg.take", { machine: other }), text) + option(ui, "c1", "both", ui.t("mg.both"), text))}${only("c1")}</article>
-      <article class="conflict">${head(ui.t("mg.levelConflict"))}<p class="rule-text">${ui.x(c.level.text)}</p>
-        ${group(ui.t("mg.levelConflict"),
-          option(ui, "c2", "builder", levelChoice(ui, "level.builderAll", "mg.readerBuilder", ui.t("mg.here", { machine: D.thisMachine })), level, "tall")
-          + option(ui, "c2", "machine", levelChoice(ui, "level.machine", "mg.readerMachine", ui.t("mg.there", { machine: other })), level, "tall"))}${only("c2")}</article>
-      <article class="conflict">${head(ui.t("mg.removedConflict", { machine: other }), ui.t(c.removed.level[0], { project: c.removed.level[1] }))}<div class="sides one">${side(ui, ui.t("mg.there", { machine: other }), c.removed.there)}</div>
-        <p class="hint">${ui.t("mg.removedHint")}</p>
-        ${group(ui.t("mg.removedConflict", { machine: other }), option(ui, "c3", "keep", ui.t("mg.keep"), removed) + option(ui, "c3", "delete", ui.t("mg.delete"), removed))}</article>`;
+    const c1 = ui.choice("c1", preset.c1), c2 = ui.choice("c2", preset.c2), c3 = ui.choice("c3", preset.c3);
+    const more = (id) => {
+      const open = ui.open(`more-${id}`, (preset.more || []).includes(id));
+      const chosen = id === "c1" ? c1 : c2;
+      return open ? choice(ui, id, "unsynced", { label: ui.t("mg.keepUnsynced", { machine: here }), text: id === "c1" ? ui.t("mg.keepUnsyncedHint") : "", selected: chosen, defining: true })
+        : `<div class="action-line pad end">${textAction(`${ui.t("mg.more")}`, `data-toggle="more-${id}" aria-expanded="false"`)}</div>`;
+    };
+    const first = item(meta(ui.t("mg.textConflict", { level: ui.t(c.text.level) }))
+      + radios(ui.t("mg.textConflict", { level: ui.t(c.text.level) }), `<div class="sides">${choice(ui, "c1", "here", { label: ui.t("mg.keepHere", { machine: here }), text: prose(ui.x(c.text.here)), selected: c1 })}`
+        + `${choice(ui, "c1", "there", { label: ui.t("mg.take", { machine: there }), text: prose(ui.x(c.text.there)), selected: c1 })}</div>`
+        + choice(ui, "c1", "both", { label: ui.t("mg.both"), text: ui.t("mg.bothHint"), selected: c1 }) + more("c1")), 'data-conflict="c1"');
+    const second = item(meta(ui.t("mg.levelConflict")) + ruleText(ui.x(c.level.text))
+      + radios(ui.t("mg.levelConflict"), `<div class="sides">${choice(ui, "c2", "builder", { label: ui.t("level.builderAll"), text: `${ui.t("mg.readerBuilder")} ${ui.t("mg.asOn", { machine: here })}`, selected: c2 })}`
+        + `${choice(ui, "c2", "machine", { label: ui.t("level.machine"), text: `${ui.t("mg.readerMachine")} ${ui.t("mg.asOn", { machine: there })}`, selected: c2 })}</div>` + more("c2")), 'data-conflict="c2"');
+    const third = item(meta(ui.t("mg.removedConflict", { here, there })) + ruleText(ui.x(c.removed.there))
+      + radios(ui.t("mg.removedConflict", { here, there }), `<div class="sides">${choice(ui, "c3", "keep", { label: ui.t("mg.keepBoth"), selected: c3 })}${choice(ui, "c3", "delete", { label: ui.t("mg.deleteBoth"), selected: c3 })}</div>`), 'data-conflict="c3"');
+    return { html: first + second + third, left: [c1, c2, c3].filter((value) => !value).length };
   }
 
-  const need = (ui, ids, preset) => ids.filter((id) => !ui.choice(id, preset[id]) && !ui.checked(`only-${id}`)).length;
-
-  /* The other machine's rules this one takes: every added rule not left there. */
-  const addedHere = (ui, preset = {}) => D.added.flatMap((group) => group.rules).filter((_, index) => !ui.checked(`add${index}`, !!preset[`add${index}`])).length;
-
-  function addedSection(ui, { withButtons = true, preset = {} } = {}) {
+  function addedGroup(ui, preset, { ticks = true } = {}) {
     let index = 0;
-    const groups = D.added.map((group) => {
-      const rows = group.rules.map((text) => {
-        const id = `add${index++}`;
-        const away = ui.checked(id, !!preset[id]);
-        const button = withButtons ? `<button type="button" class="btn ${away ? "" : "outline"}" aria-pressed="${away}" data-press="${id}">${ui.t(away ? "mg.addHere" : "mg.onlyThere")}</button>` : "";
-        return row(`<p class="rule-text ${away ? "off" : ""}">${ui.x(text)}</p>${away ? `<p class="rule-mark">${ui.t("mg.notAdded")}</p>` : ""}`, button);
-      }).join("");
-      return `<h5>${ui.t(group.level)}</h5>${rows}`;
+    const body = (ticks ? meta(ui.t("mg.untickHint"), "hint") : "") + D.added.map((level) => `<div class="sub">${meta(ui.t(level.level))}${level.rules.map((text) => {
+      const id = `add${index}`;
+      const on = ui.checked(id, !(preset.untick || []).includes(index));
+      index++;
+      if (!ticks) return ruleText(ui.x(text));
+      return check(ui, id, { label: prose(ui.x(text)), hint: on ? "" : `<span data-defining>${ui.t("mg.notTaken")}</span>`, checked: on, muted: !on });
+    }).join("")}</div>`).join("");
+    const count = addedRules().length;
+    return group(ui, "added", { label: ui.t(ticks ? "mg.added" : "rp.added", { machine: there }), count, value: ticks ? ui.t("mg.taken", { n: taken(ui, preset) }) : "", open: ui.open("added", preset.openAdded), body, valueDefining: !!preset.openAdded });
+  }
+
+  function foldersGroup(ui) {
+    const skipped = D.folders.filter((folder, index) => !ui.value(`folder${index}`, folder.chosen)).reduce((sum, folder) => sum + folder.rules, 0);
+    const body = D.folders.map((folder, index) => {
+      const chosen = ui.value(`folder${index}`, folder.chosen);
+      return row(ui, { label: folder.name, hint: ui.t("mg.folderRule", { n: folder.rules, rules: ui.plural("rules", folder.rules), folder: chosen ? `<code class="mono">${chosen}</code>` : ui.t("folder.skip") }) });
     }).join("");
-    return section(ui.t("mg.added", { machine: D.otherMachine, n: addedHere(ui, preset) }), groups, 'data-added=""');
+    return group(ui, "folders", { label: ui.t("mg.folders"), count: 4, value: skipped ? ui.t("mg.skipped", { n: skipped }) : ui.t("mg.mapped"), open: ui.open("folders"), body });
   }
 
-  const duplicatesSection = (ui) => section("", `<details><summary>${ui.t("mg.dups", { n: D.duplicates.length })}</summary><p class="hint">${ui.t("mg.dupsHint")}</p>${D.duplicates.map((text) => row(`<p class="rule-text">${ui.x(text)}</p>`)).join("")}</details>`);
-  const foldersSection = (ui) => section(ui.t("mg.folders", { n: 4 }), folderRows(ui));
+  const dupsGroup = (ui) => group(ui, "dups", { label: ui.t("mg.dups"), count: D.duplicates.length, open: ui.open("dups"), body: meta(ui.t("mg.dupsHint"), "hint") + D.duplicates.map((text) => ruleText(ui.x(text))).join("") });
 
-  function modeSwitch(ui, mode) {
-    const item = (value, label, go) => `<button type="button" class="opt" role="radio" aria-checked="${mode === value}" data-go="${go}">${label}</button>`;
-    return `<div class="sec flat"><div class="seg" role="radiogroup" aria-label="${ui.t("mg.mode")}">${item("merge", ui.t("mg.merge"), "merge:review")}${item("replace", ui.t("mg.replace"), "merge:replace")}</div></div>`;
-  }
-
-  function review(ui, ready) {
-    const preset = ready ? { c1: "there", c2: "machine", c3: "delete", add3: true } : {};
-    const missing = need(ui, ["c1", "c2", "c3"], preset);
-    const counts = ui.t("mg.counts", { a: addedHere(ui, preset) });
-    const body = `<header class="pane-head"><h3 data-defining>${ui.t("mg.title", { machine: D.otherMachine })}</h3><p class="hint" data-defining>${counts}</p></header>`
-      + modeSwitch(ui, "merge")
-      + section(ready ? ui.t("mg.conflicts", { n: 3 }) : defining(ui.t("mg.conflicts", { n: 3 })), conflicts(ui, preset), 'data-bleed=""')
-      + addedSection(ui, { preset }) + duplicatesSection(ui) + foldersSection(ui);
-    const note = missing ? ui.t("mg.need", { n: missing }) : ui.t("mg.ready");
-    return { row: MERGE_ROW, back: "profile:conflicts", pane: body,
-      foot: { note: ready ? defining(note) : note, actions: ui.button(ready ? defining(ui.t("mg.apply")) : ui.t("mg.apply"), { kind: "primary", go: "merge:applying", disabled: missing > 0 }) } };
+  function review(ui, preset = {}) {
+    const { html, left } = conflictItems(ui, preset);
+    const body = section(sectionHead(ui.t("mg.conflicts"), 3), `<div class="items">${html}</div>`, "data-defining-section")
+      + `<div class="rows gap">${addedGroup(ui, preset)}${dupsGroup(ui)}${foldersGroup(ui)}</div>`;
+    const ready = left === 0;
+    return { page: { wide: true, back: toProfile(ui), title: ui.t("mg.title", { machine: there }), defTitle: !preset.openAdded, menu: true, explain: explain(ui.t("mg.text")), body,
+      foot: { note: ready ? `<span${def(!!preset.c1)}>${ui.t("mg.ready")}</span>` : ui.t("mg.left", { n: left }), primary: btn(ui.t("mg.apply"), { go: "merge:applying", disabled: !ready, defining: !!preset.c1 }) } },
+      menuItems: [{ label: ui.t("mg.replaceInstead"), go: "merge:replace" }], menu: !!preset.menu, reveal: preset.openAdded ? "added" : null };
   }
 
   function replaceReview(ui) {
     const c = D.conflicts;
-    const taken = [[ui.t(c.text.level[0], { project: c.text.level[1] }), c.text.there], [ui.t("level.machine"), c.level.text], [ui.t(c.removed.level[0], { project: c.removed.level[1] }), c.removed.there]]
-      .map(([level, text]) => row(`<p class="hint">${level}</p><p class="rule-text">${ui.x(text)}</p>`)).join("");
-    const body = `<header class="pane-head"><h3 data-defining>${ui.t("rp.title")}</h3><p class="hint">${ui.t("rp.text")}</p><p class="hint strong">${ui.t("rp.counts")}</p></header>`
-      + modeSwitch(ui, "replace")
-      + section(ui.t("rp.leaving", { n: D.leaving.length }), D.leaving.map((text) => row(`<p class="rule-text">${ui.x(text)}</p>`)).join(""))
-      + section(ui.t("rp.taken", { n: 3 }), taken)
-      + addedSection(ui, { withButtons: false }) + foldersSection(ui);
-    return { row: MERGE_ROW, back: "profile:conflicts", pane: body,
-      foot: { note: "", actions: ui.button(ui.t("rp.apply"), { kind: "primary", go: "merge:applying-replace" }) } };
+    const takenBody = [[ui.t(c.text.level), c.text.there], [ui.t("level.machine"), c.level.text], [ui.t(c.removed.level), c.removed.there]]
+      .map(([level, text]) => `<div class="sub">${meta(level)}${ruleText(ui.x(text))}</div>`).join("");
+    const body = `<div class="rows">${group(ui, "taken", { label: ui.t("rp.taken"), count: 3, open: ui.open("taken"), body: takenBody })}${addedGroup(ui, {}, { ticks: false })}`
+      + `${group(ui, "leaving", { label: ui.t("rp.leaving"), count: D.leaving.length, open: ui.open("leaving", true), body: D.leaving.map((text) => ruleText(ui.x(text))).join(""), defining: true })}</div>`;
+    return { page: { wide: true, back: { label: ui.t("back.merge", { machine: there }), go: "merge:review" }, title: ui.t("rp.title"), explain: explain(ui.t("rp.text")), body,
+      foot: { note: ui.t("rp.note"), primary: btn(ui.t("rp.apply"), { go: "merge:applying-replace" }) } } };
   }
 
-  function outcome(ui, { title, hint, tone = "plain", dot = "ok", extra = "", body = "", foot, back = "profile:synced", row: head = DONE_ROW, headline }) {
-    return { row: head, back, pane: heading(headline || ui.t("mg.title", { machine: D.otherMachine })) + banner({ tone, dot, title, hint, extra }) + body, foot };
-  }
+  const progress = (ui, title, text, back) => ({ page: { back, title, explain: explain(text), body: '<div class="progress pad" aria-hidden="true"><span></span></div>', foot: null } });
 
-  const doneFoot = (ui, extra = "") => ({ note: "", actions: extra + ui.button(ui.t("done"), { kind: "primary", go: "profile:synced" }) });
-
-  /* The join's record undoes the join; a later sync's record undoes that sync. */
-  function appliedView(ui, kind) {
+  function applied(ui, kind) {
     const later = kind === "later", replaced = kind === "replace";
-    return outcome(ui, { headline: replaced ? ui.t("rp.title") : undefined, title: ui.t(later ? "mg.appliedLater" : replaced ? "mg.replaced" : "mg.applied"), hint: ui.t(replaced ? "mg.replacedHint" : "mg.appliedHint"),
-      foot: doneFoot(ui, ui.button(defining(ui.t(later ? "mg.undo" : "mg.unjoin")), { go: later ? "merge:undo-confirm" : "merge:unjoin-confirm" })) });
+    return { page: { back: toProfile(ui, "profile:synced"), title: ui.t(later ? "mg.appliedLater" : replaced ? "mg.replaced" : "mg.applied"), explain: explain(ui.t(replaced ? "mg.replacedText" : "mg.appliedText")), body: "",
+      foot: { primary: btn(ui.t("done"), { go: "profile:synced" }), secondary: { label: ui.t(later ? "mg.undo" : "mg.unjoin"), go: later ? "merge:undo-confirm" : "merge:unjoin-confirm", defining: true } } } };
   }
 
-  function incoming(ui, ready) {
-    const preset = ready ? { own0: "keep", own1: "remove" } : {};
-    const missing = need(ui, ["own0", "own1"], preset);
-    const own = D.incomingOwn.map((entry, index) => {
-      const chosen = ui.choice(`own${index}`, preset[`own${index}`]);
-      return `<article class="conflict"><p class="conflict-head"><span class="hint">${ui.t(entry.level)}</span></p><p class="rule-text">${ui.x(entry.text)}</p>
-        <div class="choices" role="radiogroup" aria-label="${ui.x(entry.text)}">${option(ui, `own${index}`, "remove", ui.t("inc.remove"), chosen)}${option(ui, `own${index}`, "keep", ui.t("inc.keep"), chosen)}</div></article>`;
-    }).join("");
-    const other = D.incomingOther.map((entry) => row(`<p class="hint">${ui.t(entry.level)}</p><p class="rule-text">${ui.x(entry.text)}</p><p class="rule-mark">${ui.t(entry.note, { machine: D.otherMachine })}</p>`)).join("");
-    const body = `<header class="pane-head"><h3 data-defining>${ui.t("inc.title", { machine: D.otherMachine })}</h3><p class="hint">${ui.t("inc.counts")}</p></header>`
-      + section(defining(ui.t("inc.own", { n: 2 })), `<p class="hint">${ui.t("inc.ownHint")} ${ui.t("inc.keepHint")}</p>${own}`, 'data-bleed=""')
-      + section(ui.t("inc.other", { n: D.incomingOther.length }), other);
-    return { row: { visibility: "private", dot: "warn", note: "pop.incoming" }, back: "profile:incoming", pane: body,
-      foot: { note: missing ? ui.t("inc.need", { n: missing }) : "", actions: ui.button(ui.t("inc.apply"), { kind: "primary", go: "merge:applying-incoming", disabled: missing > 0 }) } };
+  function incoming(ui, preset = {}) {
+    const chosen = D.incomingOwn.map((_, index) => ui.choice(`own${index}`, preset[`own${index}`]));
+    const own = D.incomingOwn.map((entry, index) => item(meta(ui.t(entry.level)) + ruleText(ui.x(entry.text))
+      + radios(ui.x(entry.text), `<div class="sides pair">${choice(ui, `own${index}`, "keep", { label: ui.t("inc.keep"), selected: chosen[index] })}${choice(ui, `own${index}`, "remove", { label: ui.t("inc.remove"), selected: chosen[index] })}</div>`))).join("");
+    const others = D.incomingOther.map((entry) => `<div class="sub">${meta(ui.t(entry.level))}${ruleText(ui.x(entry.text))}${meta(ui.t(entry.note, { machine: there }), "hint")}</div>`).join("");
+    const left = chosen.filter((value) => !value).length;
+    const body = section(sectionHead(`<span data-defining>${ui.t("inc.own")}</span>`, D.incomingOwn.length), `<div class="items">${own}</div>`)
+      + `<div class="rows gap">${group(ui, "others", { label: ui.t("inc.other"), count: D.incomingOther.length, open: ui.open("others"), body: others })}</div>`;
+    return { page: { back: toProfile(ui, "profile:synced"), title: ui.t("inc.title", { machine: there }), explain: explain(ui.t("inc.text"), true), body,
+      foot: { note: left ? ui.t("mg.left", { n: left }) : ui.t("inc.ready"), primary: btn(ui.t("inc.apply"), { go: "merge:applying-incoming", disabled: left > 0 }) } } };
   }
 
   function syncRecord(ui) {
     const rows = D.autoResolved.map((entry, index) => {
-      const restored = ui.checked(`auto${index}`);
-      const main = `<p class="hint">${ui.t(entry.level)}</p>
-        <p class="side-label">${ui.t("rec.now")}</p><p class="rule-text">${ui.x(restored ? entry.yours : entry.now)}</p>
-        ${restored ? `<p class="rule-mark">${ui.t("rec.restored")}</p>` : `<p class="side-label">${ui.t("rec.yours")}</p><p class="rule-text muted">${ui.x(entry.yours)}</p>`}`;
-      return row(main, restored ? "" : `<button type="button" class="btn" data-press="auto${index}">${defining(ui.t("rec.restore"))}</button>`);
+      const back = ui.checked(`auto${index}`);
+      return item(meta(ui.t(entry.level)) + ruleText(ui.x(back ? entry.earlier : entry.now))
+        + (back ? meta(ui.t("rec.returned"), "hint") : `<p class="earlier pad"><span class="earlier-label">${ui.t("rec.earlier")}</span> ${prose(ui.x(entry.earlier))}</p>${actionLine(textAction(ui.t("rec.useAgain"), `data-press="auto${index}"`, index === 0))}`));
     }).join("");
-    const body = `<header class="pane-head"><h3>${ui.t("rec.title", { machine: D.otherMachine })}</h3><p class="hint">${ui.t("rec.counts")}</p></header>`
-      + section(defining(ui.t("rec.auto")), `<p class="hint">${ui.t("rec.autoHint")}</p>${rows}`);
-    return { row: DONE_ROW, back: "profile:synced", pane: body, foot: doneFoot(ui, ui.button(ui.t("mg.undo"), { go: "merge:undo-confirm" })) };
+    const body = section(sectionHead(`<span data-defining>${ui.t("rec.auto")}</span>`, D.autoResolved.length), `<div class="items">${rows}</div>`);
+    return { page: { back: { label: ui.t("back.history"), go: "profile:history" }, title: ui.t("rec.title", { machine: there }), explain: explain(ui.t("rec.text")), body,
+      foot: { primary: btn(ui.t("done"), { go: "profile:synced" }), secondary: { label: ui.t("mg.undo"), go: "merge:undo-confirm" } } } };
   }
 
   /* ── 10.4 Cleaner ──────────────────────────────────────────────────── */
 
-  function steps(ui, current) {
-    return `<ol class="stepper" aria-label="${ui.t("pb.steps")}">${[1, 2, 3, 4].map((number) => `<li ${number === current ? 'aria-current="step"' : ""} class="${number < current ? "past" : ""}"><span class="step-number">${number < current ? "✓" : number}</span> ${ui.t(`pb.step${number}`)}</li>`).join("")}</ol>`;
-  }
+  const toSetup = (ui) => ({ label: ui.t("back.setup"), go: "publish:setup" });
+  const step = (ui, n) => ui.t("pb.step", { n });
 
-  const cleanHead = (ui, current) => heading(ui.t("pb.title")) + steps(ui, current);
-  const PUB_BACK = "profile:synced";
-
-  function setup(ui, { addressValue = D.publicUrl, error = "" } = {}) {
+  function setup(ui, { addressValue = D.publicUrl, refusal = "" } = {}) {
     const target = ui.choice("target", ui.value("target", "repo"));
-    const levels = D.publishLevels.map((level, index) => `<label class="check"><input type="checkbox" data-check="level${index}" ${ui.checked(`level${index}`, level.on) ? "checked" : ""}><span><span class="row-title" data-defining>${ui.t(level.label)}</span> <span class="hint">· ${level.count}\u00a0${ui.plural("rules", level.count)}${level.on ? "" : ` · ${ui.t("pb.aboutRepo")}`}</span></span></label>`).join("");
-    const radio = (value, label) => `<button type="button" class="radio-row" role="radio" aria-checked="${target === value}" data-choice="target" data-value="${value}"><span class="radio" aria-hidden="true"></span><span class="radio-text"><span class="row-title" ${value === "repo" ? "data-defining" : ""}>${label}</span></span></button>`;
-    const repoFields = target === "repo" ? `<div class="indent">${address("public-url", ui.t("pb.address"), addressValue, { attrs: error ? 'aria-invalid="true" aria-describedby="target-error"' : "" })}${error ? `<p class="field-error" id="target-error" data-defining>${error}</p>` : ""}</div>` : "";
-    const license = `<div class="indent"><label class="label" for="license">${ui.t("pb.license")}</label><select id="license" class="field" data-select="license">${["CC BY 4.0", "CC0 1.0", "MIT"].map((name) => `<option ${ui.value("license", "CC BY 4.0") === name ? "selected" : ""}>${name}</option>`).join("")}</select></div>`;
-    return section(ui.t("pb.levels"), levels)
-      + section(ui.t("pb.target"), `<div role="radiogroup" aria-label="${ui.t("pb.target")}">${radio("repo", ui.t("pb.targetRepo"))}${repoFields}${radio("file", ui.t("pb.targetFile"))}</div>${license}<p class="hint">${ui.t("pb.private")}</p>`);
+    const levels = D.publishLevels.map((level, index) => check(ui, `level${index}`, { label: ui.t(level.label), hint: level.on ? "" : ui.t("pb.aboutProject"), value: String(level.count), checked: ui.checked(`level${index}`, level.on), defining: index === 0 })).join("");
+    const where = radios(ui.t("pb.where"), choice(ui, "target", "repo", { label: ui.t("pb.targetRepo"), selected: target, defining: true })
+      + (target === "repo" ? `<div class="indent">${address(ui, "public-url", ui.t("pb.address"), addressValue, { invalid: refusal })}</div>` : "")
+      + choice(ui, "target", "file", { label: ui.t("pb.targetFile"), selected: target }));
+    const licence = `<div class="unit"><div class="row choice-row"><span class="row-body"><span class="row-label">${ui.t("pb.license")}</span></span><select class="select" aria-label="${esc(ui.t("pb.license"))}" data-select="license">${["CC BY 4.0", "CC0 1.0", "MIT"].map((name) => `<option ${ui.value("license", "CC BY 4.0") === name ? "selected" : ""}>${name}</option>`).join("")}</select></div></div>`;
+    const body = section(sectionHead(ui.t("pb.levels")), `<div class="rows">${levels}</div>`) + section(sectionHead(ui.t("pb.where")), where + licence);
+    return { page: { back: toProfile(ui, "profile:public-copy"), step: step(ui, 1), title: ui.t("pb.title"), explain: explain(ui.t("pb.text")), body,
+      foot: { note: refusal ? ui.t("pb.changeHint") : "", primary: btn(ui.t("pb.start"), { go: "publish:cleaning", disabled: !!refusal }) } } };
   }
 
   const toFile = (ui) => ui.value("target", "repo") === "file";
-  const repositoryName = (target) => target.split("/").pop();
-  const publishLabel = (ui, count) => `<span>${ui.t(toFile(ui) ? "pb.saveFile" : "pb.publish", { n: count, rules: ui.plural("rules", count), target: `<span class="nowrap">${repositoryName(D.publicTarget)}</span>` })}</span>`;
-  /* The approval screens give the whole address beside the button that sends there. */
-  const publishNote = (ui) => toFile(ui) ? "" : `<span class="mono">${url(D.publicTarget)}</span>`;
+  const publishLabel = (ui, n) => ui.t(toFile(ui) ? "pb.saveFile" : "pb.publish", { n, rules: ui.plural("rules", n), target: `<span class="nowrap">${D.publicName}</span>` });
 
-  function diffRow(ui, entry, index) {
-    const dropped = entry.kind === "dropProject" || entry.kind === "dropDup";
-    const mine = ui.checked(`drop${index}`);
+  /* A changed row: the public text first, the private text under it (beside it
+     on a wide column), the reason, then the level as a meta line with «Leave out». */
+  function diffRow(ui, entry, index, { refusedReason = "" } = {}) {
+    const out = ui.checked(`out${index}`);
     const levels = entry.to && entry.to !== entry.from ? `${ui.t(entry.from)} → ${ui.t(entry.to)}` : ui.t(entry.from);
-    const publicText = dropped || mine ? `<p class="rule-text muted">${ui.t("pb.notIncluded")}</p>`
-      : entry.public ? `<p class="rule-text">${ui.x(entry.public)}</p>` : `<p class="rule-text muted">${ui.t("pb.sameText")}</p>`;
-    const action = dropped ? "" : `<button type="button" class="btn link flush" data-press="drop${index}">${ui.t(mine ? "pb.putBack" : "pb.drop")}</button>`;
-    return `<article class="diff ${dropped || mine ? "dropped" : ""}">
-      <p class="diff-head"><span class="row-title">${mine ? ui.t("pb.youDropped") : ui.t(`pb.${entry.kind}`)}</span> <span class="hint">· ${levels}</span></p>
-      <div class="sides"><div class="side"><p class="side-label">${ui.t("pb.privateText")}</p><p class="rule-text">${ui.x(entry.private)}</p></div>
-      <div class="side public"><p class="side-label">${ui.t("pb.publicText")}</p>${publicText}</div></div>
-      <p class="hint"><b>${ui.t("pb.reason")}</b> ${ui.x(entry.reason)}</p>${action}</article>`;
+    const texts = entry.public
+      ? `<div class="sides diff-sides">${ruleText(ui.x(entry.public))}<p class="private pad"><span class="private-label">${ui.t("pb.privateLabel")}</span> ${prose(ui.x(entry.private))}</p></div>`
+      : ruleText(ui.x(entry.private));
+    const leave = refusedReason ? "" : textAction(ui.t(out ? "pb.putBack" : "pb.leaveOut"), `data-press="out${index}"`, out);
+    const reason = refusedReason || (entry.reason ? ui.x(entry.reason) : "");
+    return item(`<div class="diff${out ? " off" : ""}">${texts}${reason ? `<p class="reason pad">${reason}</p>` : ""}`
+      + `<div class="meta-line pad"><span class="meta-words">${out ? `<span data-defining>${ui.t("pb.leftOut")}</span> · ` : ""}${levels}</span>${leave}</div></div>`, `data-diff="${index}"`);
   }
 
-  const reasonRows = (ui, entries) => entries.map((entry) => row(`<p class="rule-text">${ui.x(entry.text)}</p><p class="rule-mark">${ui.x(entry.reason)}</p>`)).join("");
-  const heldByChecks = (ui) => section(ui.t("pb.held", { n: D.heldByChecks.length }), reasonRows(ui, D.heldByChecks));
+  /* Two muted column labels, once per group, where the texts stand side by side. */
+  const columns = (ui) => `<div class="cols-head pad" aria-hidden="true"><span>${ui.t("pb.publicText")}</span><span>${ui.t("pb.privateText")}</span></div>`;
 
-  /* One count per disposition, over the rows the screen shows. */
-  function diffCounts(ui, shown, refused) {
-    const mine = shown.filter(({ index }) => ui.checked(`drop${index}`));
-    const of = (...kinds) => shown.filter(({ entry, index }) => kinds.includes(entry.kind) && !ui.checked(`drop${index}`)).length;
-    return [["pb.keep", of("keep")], ["pb.rewrite", of("rewrite")], ["pb.move", of("move")], ["pb.countRemoved", of("dropProject", "dropDup")], ["pb.youDropped", mine.length], ["pb.countRefused", refused]]
-      .filter(([, count]) => count).map(([key, count]) => `${ui.t(key)}\u00a0${count}`).join(" · ");
-  }
-
-  function diffView(ui, { refused = false } = {}) {
+  function diffGroups(ui, { refused = false } = {}) {
     const turnedDown = refused ? D.refused.map((entry) => entry.index) : [];
-    const shown = D.diff.map((entry, index) => ({ entry, index })).filter(({ index }) => !turnedDown.includes(index));
-    const count = shown.filter(({ entry, index }) => !entry.kind.startsWith("drop") && !ui.checked(`drop${index}`)).length;
-    const counts = diffCounts(ui, shown, turnedDown.length);
-    const head = refused
-      ? banner({ tone: "warn", dot: "warn", title: ui.t("pb.refused"), hint: ui.t("pb.refusedHint") })
-        + section("", D.refused.map((entry) => row(`<p class="hint">${ui.t(D.diff[entry.index].from)}</p><p class="rule-text">${ui.x(D.diff[entry.index].public)}</p><p class="rule-mark">${ui.x(entry.reason)}</p>`)).join(""))
-        + `<p class="pane-counts">${counts}</p>`
-      : `<p class="pane-counts" data-defining>${counts}</p>`;
-    const body = cleanHead(ui, 3) + head + `<div class="diffs">${shown.map(({ entry, index }) => diffRow(ui, entry, index)).join("")}</div>` + heldByChecks(ui);
-    return { row: DONE_ROW, back: "publish:setup", pane: body,
-      foot: { note: publishNote(ui), actions: ui.button(publishLabel(ui, count), { kind: "primary", go: "publish:published", disabled: count < 1 }) } };
+    const rows = D.diff.map((entry, index) => ({ entry, index })).filter(({ index }) => !turnedDown.includes(index));
+    const of = (kind) => rows.filter(({ entry }) => entry.kind === kind);
+    let html = "";
+    if (refused) {
+      html += section(sectionHead(`<span data-defining>${ui.t("pb.refused")}</span>`, D.refused.length),
+        `${columns(ui)}<div class="items">${D.refused.map((entry) => diffRow(ui, D.diff[entry.index], entry.index, { refusedReason: ui.x(entry.reason) })).join("")}</div>`);
+    }
+    const rewritten = of("rewrite"), moved = of("move");
+    if (rewritten.length) html += section(sectionHead(ui.t("pb.rewritten"), rewritten.length), `${columns(ui)}<div class="items">${rewritten.map(({ entry, index }) => diffRow(ui, entry, index)).join("")}</div>`, refused ? "" : "data-first");
+    if (moved.length) html += section(sectionHead(ui.t("pb.moved"), moved.length), `<div class="items">${moved.map(({ entry, index }) => diffRow(ui, entry, index)).join("")}</div>`);
+    const kept = of("keep"), dropped = of("drop");
+    html += `<div class="rows gap">${group(ui, "unchanged", { label: ui.t("pb.unchanged"), count: kept.length, open: ui.open("unchanged"), body: kept.map(({ entry }) => `<div class="sub">${meta(ui.t(entry.from))}${ruleText(ui.x(entry.private))}</div>`).join("") })}`
+      + `${group(ui, "removed", { label: ui.t("pb.removed"), count: dropped.length, open: ui.open("removed"), body: dropped.map(({ entry }) => `<div class="sub">${ruleText(ui.x(entry.private))}${meta(ui.x(entry.reason), "hint")}</div>`).join("") })}`
+      + `${group(ui, "held", { label: ui.t("pb.held"), count: D.heldByChecks.length, open: ui.open("held"), body: D.heldByChecks.map((entry) => `<div class="sub">${ruleText(ui.x(entry.text))}${meta(ui.x(entry.reason), "hint")}</div>`).join("") })}</div>`;
+    const count = rows.filter(({ entry, index }) => entry.kind !== "drop" && !ui.checked(`out${index}`)).length;
+    return { html, count };
+  }
+
+  function diffView(ui, { refused = false, preset = {} } = {}) {
+    for (const [id, on] of Object.entries(preset)) ui.preset(id, on);
+    const { html, count } = diffGroups(ui, { refused });
+    return { page: { wide: true, back: toSetup(ui), step: step(ui, 3), title: ui.t("pb.review"), explain: explain(ui.t(refused ? "pb.refusedText" : "pb.reviewText")), body: html,
+      foot: { note: toFile(ui) ? ui.t("pb.fileNote") : `<span class="mono">${url(D.publicTarget)}</span>`, primary: btn(publishLabel(ui, count), { go: "publish:published", disabled: count < 1, defining: true }) } } };
   }
 
   function updateView(ui) {
-    const rows = D.update.map((entry) => {
-      const before = entry.before ? `<div class="side"><p class="side-label">${ui.t("pb.publishedNow")}</p><p class="rule-text">${ui.x(entry.before)}</p></div>` : "";
-      const after = entry.after ? `<div class="side public"><p class="side-label">${ui.t("pb.newText")}</p><p class="rule-text">${ui.x(entry.after)}</p></div>` : "";
-      return `<article class="diff"><p class="diff-head"><span class="row-title">${ui.t(`pb.${entry.kind}`)}</span> <span class="hint">· ${ui.t(entry.to)}</span></p><div class="sides ${before && after ? "" : "one"}">${before}${after}</div></article>`;
+    const kinds = [["added", "pb.added"], ["changed", "pb.changed"], ["removed", "pb.removedUpdate"]];
+    const html = kinds.map(([kind, key]) => {
+      const entries = D.update.filter((entry) => entry.kind === kind);
+      return section(sectionHead(ui.t(key), entries.length), `<div class="items">${entries.map((entry) => item((entry.after ? ruleText(ui.x(entry.after), entry.kind === "removed" ? "" : "") : "")
+        + (entry.before ? `<p class="private pad"><span class="private-label">${ui.t("pb.nowPublished")}</span> ${prose(ui.x(entry.before))}</p>` : "")
+        + meta(ui.t(entry.to)))).join("")}</div>`);
     }).join("");
-    const body = cleanHead(ui, 3) + `<header class="pane-sub"><p class="row-title" data-defining>${ui.t("pb.update")}</p><p class="hint">${ui.t("pb.updateCounts")}</p></header><div class="diffs">${rows}</div>`;
-    return { row: DONE_ROW, back: "profile:published", pane: body,
-      foot: { note: publishNote(ui), actions: ui.button(publishLabel(ui, 7), { kind: "primary", go: "publish:published" }) } };
-  }
-
-  function publishResult(ui, step, { tone = "plain", dot = "ok", title, hint = "", extra = "", body = "", actions }) {
-    return { row: DONE_ROW, back: PUB_BACK, pane: cleanHead(ui, step) + banner({ tone, dot, title, hint, extra }) + body, foot: { note: "", actions } };
+    return { page: { wide: true, back: { label: ui.t("back.publicCopy"), go: "profile:public-copy-published" }, step: step(ui, 3), title: ui.t("pb.update"), explain: explain(ui.t("pb.updateText")), body: html,
+      foot: { note: `<span class="mono">${url(D.publicTarget)}</span>`, primary: btn(publishLabel(ui, 7), { go: "publish:published" }) } } };
   }
 
   /* ── Every state ───────────────────────────────────────────────────── */
 
+  const dialog = (title, text, { cancel, no, yes, body = "" }) => ({ title, text, cancel, body, no, yes });
+
   const STATES = {
     profile: {
-      entry: (ui) => landing(ui, DONE_ROW),
-      "entry-conflicts": (ui) => landing(ui, { visibility: "private", dot: "warn", note: "pop.conflicts", count: 2 }),
-      "entry-popover": (ui) => Object.assign(landing(ui, DONE_ROW), { popover: "profile-row", definingRow: false }),
+      entry: (ui) => rulesView(ui, {}),
+      "entry-conflicts": (ui) => rulesView(ui, { row: ROW_CONFLICTS }),
+      "entry-popover": (ui) => rulesView(ui, { definingRow: false, popover: "profile-row" }),
+      "entry-rule": (ui) => rulesView(ui, { phonePane: true, definingRow: false, definingRule: true }),
+      "entry-none": (ui) => rulesView(ui, { row: ROW_NONE }),
       none: noProfile,
       "choose-storage": (ui) => chooseStorage(ui, "local"),
       "choose-storage-remote": (ui) => chooseStorage(ui, "remote"),
-      checking: (ui) => ({ row: NO_PROFILE, back: "profile:choose-storage-remote", pane:
-        heading(ui.t("checking.title"), { isDefining: true }) + `<div class="sec flat"><p class="mono">${url(D.otherHostUrl)}</p>${progress()}<ul class="steps">`
-        + stepRow(ui, { id: "check-anonymous", dot: "ok", name: ui.t("checking.anonymous"), word: ui.t("checking.anonymousDone"), note: ui.t("checking.anonymousDone") })
-        + stepRow(ui, { id: "check-server", dot: "run", name: ui.t("checking.server"), word: ui.t("checking.serverNow"), note: ui.t("checking.serverNow") })
-        + "</ul></div>",
-        foot: { note: "", actions: ui.button(ui.t("cancel"), { go: "profile:choose-storage-remote" }) } }),
-      "other-host": (ui) => ({ row: NO_PROFILE, back: "profile:choose-storage-remote", pane:
-        heading(ui.t("host.title"), { isDefining: true }) + `<div class="sec flat"><p class="mono">${url(D.otherHostUrl)}</p><p class="body-text">${ui.t("host.text")}</p></div>`,
-        foot: { note: "", actions: ui.button(ui.t("cancel"), { go: "profile:choose-storage-remote" }) + ui.button(defining(ui.t("host.confirm")), { kind: "primary", go: "profile:syncing" }) } }),
-      creating: (ui) => ({ row: { visibility: "creating", dot: "run", note: "pop.creating" }, back: "profile:none", foot: null, pane:
-        heading(ui.t("creating.title"), { isDefining: true }) + `<div class="sec flat"><p class="body-text" data-defining>${ui.t("creating.count")}</p>${progress()}</div>` }),
+      checking: (ui) => ({ page: { back: { label: ui.t("back.storageChoice"), go: "profile:choose-storage-remote" }, title: ui.t("checking.title"),
+        explain: explain(url(D.otherHostUrl)),
+        body: `<div class="rows">${stepRow(ui, { id: "check-anonymous", tone: "ok", name: ui.t("checking.anonymous"), word: ui.t("checking.anonymousDone"), note: ui.t("checking.anonymousDone") })}`
+          + `${stepRow(ui, { id: "check-server", tone: "off", name: ui.t("checking.server"), word: ui.t("checking.serverNow"), note: ui.t("checking.serverNow") })}</div>`
+          + `<div class="block pad">${textAction(ui.t("checking.stop"), 'data-go="profile:choose-storage-remote"')}</div>`, foot: null } }),
+      "other-host": (ui) => ({ page: { back: { label: ui.t("back.storageChoice"), go: "profile:choose-storage-remote" }, title: ui.t("host.title"), explain: explain(ui.t("host.text")),
+        body: details(ui, [[ui.t("d.address"), url(D.otherHostUrl)], [ui.t("host.anonymous"), ui.t("host.anonymousValue")], [ui.t("host.server"), ui.t("host.serverValue")]]),
+        foot: { note: ui.t("host.note"), primary: btn(ui.t("host.confirm"), { go: "profile:syncing", defining: true }) } } }),
+      creating: (ui) => progress(ui, ui.t("creating.title"), `<span data-defining>${ui.t("creating.count")}</span>`, { label: ui.t("back.newProfile"), go: "profile:none" }),
       local: (ui) => panel(ui, "local"),
       synced: (ui) => panel(ui, "synced"),
       published: (ui) => panel(ui, "published"),
@@ -500,93 +530,96 @@
       conflicts: (ui) => panel(ui, "conflicts"),
       "public-stopped": (ui) => panel(ui, "public-stopped"),
       unreachable: (ui) => panel(ui, "unreachable"),
-      "not-delivered": (ui) => panel(ui, "engines"),
-      "not-delivered-switch": (ui) => panel(ui, "killed"),
-      "not-owner": (ui) => panel(ui, "owner"),
-      "restore-confirm": (ui) => Object.assign(panel(ui, "synced"), { dialog: { title: ui.t("restore.title"), text: ui.t("restore.text"), cancel: "profile:synced",
-        actions: ui.button(ui.t("cancel"), { go: "profile:synced" }) + ui.button(ui.t("restore.go"), { kind: "primary", go: "merge:review" }) } }),
-      "only-here-confirm": (ui) => ({ row: DONE_ROW, level: "machine", foot: null, back: "profile:entry", pane: levelRules(ui, D.levels[4]),
-        dialog: { title: ui.t("only.title"), text: ui.t("only.text"), cancel: "profile:entry",
-          body: `<label class="check"><input type="checkbox" data-check="also" ${ui.checked("also", true) ? "checked" : ""}><span><span class="row-title" data-defining>${ui.t("only.also")}</span><span class="hint block">${ui.t("only.alsoHint")}</span></span></label>`,
-          actions: ui.button(ui.t("cancel"), { go: "profile:entry" }) + ui.button(ui.t("only.go"), { kind: "primary", go: "profile:synced" }) } }),
-      "stop-confirm": (ui) => Object.assign(panel(ui, "published"), { dialog: { title: ui.t("stop.title"), text: ui.t("stop.text"), cancel: "profile:published",
-        actions: ui.button(ui.t("cancel"), { go: "profile:published" }) + ui.button(ui.t("stop.go"), { kind: "caution", go: "profile:synced" }) } }),
+      "not-delivered": (ui) => panel(ui, "not-delivered"),
+      "not-delivered-switch": (ui) => panel(ui, "not-delivered-switch"),
+      "not-owner": (ui) => panel(ui, "not-owner"),
+      storage: (ui) => storagePage(ui, false),
+      "storage-local": (ui) => storagePage(ui, true),
+      machines: machinesPage,
+      history: (ui) => historyPage(ui),
+      commit: (ui) => commitPage(ui, 3),
+      "commit-sync": (ui) => commitPage(ui, 1),
+      "not-synced": notSyncedPage,
+      held: heldPage,
+      "public-copy": (ui) => publicPage(ui, false),
+      "public-copy-published": (ui) => publicPage(ui, true),
+      "restore-confirm": (ui) => Object.assign(commitPage(ui, 3), { dialog: dialog(ui.t("restore.title"), ui.t("restore.text"), { cancel: "profile:commit",
+        no: { label: ui.t("restore.no"), go: "profile:commit" }, yes: { label: ui.t("restore.go"), go: "merge:review" } }) }),
+      "only-here-confirm": (ui) => Object.assign(rulesView(ui, { phonePane: true, definingRow: false }), { dialog: dialog(ui.t("only.title"), ui.t("only.text"), { cancel: "profile:entry-rule",
+        body: check(ui, "also", { label: ui.t("only.also"), hint: ui.t("only.alsoHint"), checked: ui.checked("also", true), defining: true }),
+        no: { label: ui.t("only.no"), go: "profile:entry-rule" }, yes: { label: ui.t("only.go"), go: "profile:entry-rule" } }) }),
+      "stop-confirm": (ui) => Object.assign(publicPage(ui, true), { dialog: dialog(ui.t("stop.title"), ui.t("stop.text"), { cancel: "profile:public-copy-published",
+        no: { label: ui.t("stop.no"), go: "profile:public-copy-published" }, yes: { label: ui.t("stop.go"), go: "profile:public-copy" } }) }),
     },
 
     transfer: {
-      source: (ui) => transferSource(ui, "file"),
-      "source-url": (ui) => transferSource(ui, "url"),
-      reading: (ui) => transferResult(ui, { pane: heading(ui.t("tr.title")) + banner({ dot: "run", title: ui.t("tr.reading"), hint: ui.t("tr.chosen"), extra: progress() }),
-        foot: { note: "", actions: ui.button(ui.t("cancel"), { go: "transfer:source" }) } }),
-      invalid: (ui) => transferResult(ui, { pane: heading(ui.t("tr.title")) + banner({ tone: "danger", dot: "danger", title: ui.t("tr.invalid"), hint: ui.t("tr.invalidHint") }),
-        foot: { note: "", actions: ui.button(ui.t("tr.other"), { kind: "primary", go: "transfer:source" }) } }),
-      "invalid-file": (ui) => transferResult(ui, { pane: heading(ui.t("tr.title")) + banner({ tone: "danger", dot: "danger", title: ui.t("tr.invalidFile"), extra: `<p class="mono" data-defining>${url(D.brokenFile)}</p><p class="banner-hint">${ui.t("tr.invalidFileHint")}</p>` }),
-        foot: { note: "", actions: ui.button(ui.t("tr.other"), { kind: "primary", go: "transfer:source" }) } }),
-      "newer-format": (ui) => transferResult(ui, { pane: heading(ui.t("tr.title")) + banner({ tone: "warn", dot: "warn", title: ui.t("tr.newer"), hint: ui.t("tr.newerHint") }),
-        foot: { note: "", actions: ui.button(ui.t("tr.other"), { go: "transfer:source" }) + ui.button(ui.t("tr.updates"), { kind: "primary", noop: true }) } }),
-      "dry-run": (ui) => transferResult(ui, { pane: heading(ui.t("dry.title"), { sub: ui.t("tr.chosen"), isDefining: true }) + `<div class="sec flat">${countsTable(ui)}</div>`,
-        foot: { note: "", actions: ui.button(ui.t("dry.next"), { kind: "primary", go: "transfer:folder-mapping" }) } }),
-      "folder-mapping": (ui) => transferResult(ui, { back: "transfer:dry-run", pane: heading(ui.t("folder.title"), { sub: ui.t("folder.hint"), isDefining: true }) + `<div class="sec flat">${folderRows(ui)}</div>`,
-        foot: { note: "", actions: ui.button(ui.t("dry.next"), { kind: "primary", go: "merge:computing" }) } }),
-      exported: (ui) => transferResult(ui, { pane: heading(ui.t("tr.title")) + banner({ dot: "ok", title: ui.t("tr.saved"), extra: `<p class="mono" data-defining>${ui.t("tr.savedMeta")}</p><p class="banner-hint">${ui.t("tr.saveNote")}</p>` }),
-        foot: doneFoot(ui) }),
+      chooser,
+      save: savePage,
+      source: (ui) => source(ui, "file"),
+      "source-url": (ui) => source(ui, "url"),
+      reading: (ui) => progress(ui, ui.t("tr.reading"), `<code class="mono">${D.importFile}</code>`, toImport(ui)),
+      invalid: (ui) => result(ui, ui.t("tr.invalid"), ui.t("tr.invalidText"), { body: details(ui, [[ui.t("d.reason"), ui.t("tr.invalidReason")]]), foot: { primary: btn(ui.t("tr.other"), { go: "transfer:source" }) } }),
+      "invalid-file": (ui) => result(ui, ui.t("tr.invalidFile"), ui.t("tr.invalidFileText"), { body: `<div class="rows">${valueRow(ui.t("tr.fileRow"), url(D.brokenFile), { defining: true })}</div>`, foot: { primary: btn(ui.t("tr.other"), { go: "transfer:source" }) } }),
+      "newer-format": (ui) => result(ui, ui.t("tr.newer"), ui.t("tr.newerText"), { foot: { primary: btn(ui.t("tr.updates"), { noop: true }) } }),
+      "dry-run": (ui) => dryRun(ui, false),
+      "dry-run-levels": (ui) => dryRun(ui, true),
+      "folder-mapping": folderMapping,
+      exported: (ui) => result(ui, ui.t("tr.saved"), `<code class="mono">${D.exportFile}</code> · ${ui.t("tr.savedSize")}`, { back: toTransfer(ui), defText: true, foot: { primary: btn(ui.t("done"), { go: "profile:synced" }) } }),
     },
 
     merge: {
-      computing: (ui) => outcome(ui, { dot: "run", title: ui.t("mg.computing"), extra: progress(), back: "transfer:folder-mapping", row: MERGE_ROW, foot: { note: "", actions: ui.button(ui.t("cancel"), { go: "profile:synced" }) } }),
-      identical: (ui) => outcome(ui, { title: ui.t("mg.identical"), hint: ui.t("mg.identicalHint"), foot: doneFoot(ui) }),
-      review: (ui) => review(ui, false),
-      "review-ready": (ui) => review(ui, true),
+      computing: (ui) => progress(ui, ui.t("mg.computing"), ui.t("mg.computingText"), { label: ui.t("back.dryRun"), go: "transfer:folder-mapping" }),
+      identical: (ui) => result(ui, ui.t("mg.identical"), ui.t("mg.identicalText"), { back: toProfile(ui, "profile:synced"), foot: { primary: btn(ui.t("done"), { go: "profile:synced" }) } }),
+      review: (ui) => review(ui),
+      "review-more": (ui) => review(ui, { more: ["c1"] }),
+      "review-added": (ui) => review(ui, { openAdded: true, untick: [3] }),
+      "review-menu": (ui) => review(ui, { menu: true }),
+      "review-ready": (ui) => review(ui, { c1: "there", c2: "machine", c3: "delete", untick: [3] }),
       replace: replaceReview,
-      applying: (ui) => outcome(ui, { dot: "run", title: ui.t("mg.applying"), hint: ui.t("mg.applyingHint"), extra: progress(), row: MERGE_ROW, foot: null }),
-      "applied-join": (ui) => appliedView(ui, "join"),
-      applied: (ui) => appliedView(ui, "later"),
-      "applying-replace": (ui) => outcome(ui, { headline: ui.t("rp.title"), dot: "run", title: ui.t("mg.applying"), hint: ui.t("mg.applyingHint"), extra: progress(), row: MERGE_ROW, foot: null }),
-      "applied-replace": (ui) => appliedView(ui, "replace"),
-      "unjoin-confirm": (ui) => Object.assign(appliedView(ui, "join"), { dialog: { title: ui.t("unjoin.title"), text: ui.t("unjoin.text"), cancel: "merge:applied-join",
-        actions: ui.button(ui.t("unjoin.no"), { go: "merge:applied-join" }) + ui.button(defining(ui.t("mg.unjoin")), { kind: "primary", go: "merge:join-undone" }) } }),
-      "undo-confirm": (ui) => Object.assign(syncRecord(ui), { dialog: { title: ui.t("undo.title"), text: ui.t("undo.text"), cancel: "merge:sync-record",
-        actions: ui.button(ui.t("undo.no"), { go: "merge:sync-record" }) + ui.button(defining(ui.t("mg.undo")), { kind: "primary", go: "merge:undone" }) } }),
-      undone: (ui) => outcome(ui, { title: ui.t("undone.title"), hint: ui.t("undone.hint"), foot: doneFoot(ui) }),
-      "join-undone": (ui) => outcome(ui, { title: ui.t("unjoined.title"), hint: ui.t("unjoined.hint"), row: NO_PROFILE, back: "profile:none",
-        foot: { note: "", actions: ui.button(ui.t("done"), { kind: "primary", go: "profile:none" }) } }),
-      incoming: (ui) => incoming(ui, false),
-      "incoming-ready": (ui) => incoming(ui, true),
-      "applying-incoming": (ui) => outcome(ui, { headline: ui.t("inc.title", { machine: D.otherMachine }), dot: "run", title: ui.t("mg.applying"), hint: ui.t("mg.applyingHint"), extra: progress(), row: MERGE_ROW, foot: null }),
-      "undo-partial": (ui) => outcome(ui, { tone: "warn", dot: "warn", title: ui.t("partial.title"), hint: ui.t("partial.hint"),
-        body: section("", D.partial.map((entry) => row(`<p class="rule-text">${ui.x(entry.text)}</p><p class="rule-mark">${ui.t(entry.by)}</p>`)).join("")), foot: doneFoot(ui) }),
-      stale: (ui) => outcome(ui, { tone: "warn", dot: "warn", title: ui.t("stale.title"), hint: ui.t("stale.hint"), row: MERGE_ROW, back: "profile:conflicts",
-        foot: { note: "", actions: ui.button(ui.t("stale.again"), { kind: "primary", go: "merge:computing" }) } }),
+      applying: (ui) => progress(ui, ui.t("mg.applying"), ui.t("mg.applyingText"), toProfile(ui, "profile:synced")),
+      "applied-join": (ui) => applied(ui, "join"),
+      applied: (ui) => applied(ui, "later"),
+      "applying-replace": (ui) => progress(ui, ui.t("mg.applying"), ui.t("mg.applyingText"), toProfile(ui, "profile:synced")),
+      "applied-replace": (ui) => applied(ui, "replace"),
+      "unjoin-confirm": (ui) => Object.assign(applied(ui, "join"), { dialog: dialog(ui.t("unjoin.title"), ui.t("unjoin.text"), { cancel: "merge:applied-join",
+        no: { label: ui.t("unjoin.no"), go: "merge:applied-join" }, yes: { label: ui.t("mg.unjoin"), go: "merge:join-undone" } }) }),
+      "undo-confirm": (ui) => Object.assign(syncRecord(ui), { dialog: dialog(ui.t("undo.title"), ui.t("undo.text"), { cancel: "merge:sync-record",
+        no: { label: ui.t("undo.no"), go: "merge:sync-record" }, yes: { label: ui.t("mg.undo"), go: "merge:undone" } }) }),
+      undone: (ui) => result(ui, ui.t("undone.title"), ui.t("undone.text"), { back: toProfile(ui, "profile:synced"), foot: { primary: btn(ui.t("done"), { go: "profile:synced" }) } }),
+      "join-undone": (ui) => result(ui, ui.t("unjoined.title"), ui.t("unjoined.text"), { back: { label: ui.t("back.rules"), go: "profile:entry-none" }, foot: { primary: btn(ui.t("done"), { go: "profile:none" }) } }),
+      incoming: (ui) => incoming(ui),
+      "incoming-ready": (ui) => incoming(ui, { own0: "keep", own1: "remove" }),
+      "applying-incoming": (ui) => progress(ui, ui.t("mg.applying"), ui.t("mg.applyingText"), toProfile(ui, "profile:synced")),
+      "undo-partial": (ui) => result(ui, ui.t("partial.title"), ui.t("partial.text"), { back: toProfile(ui, "profile:synced"),
+        body: `<div class="items">${D.partial.map((entry) => item(ruleText(ui.x(entry.text)) + meta(ui.t(entry.by)))).join("")}</div>`, foot: { primary: btn(ui.t("done"), { go: "profile:synced" }) } }),
+      stale: (ui) => result(ui, ui.t("stale.title"), ui.t("stale.text"), { back: toProfile(ui), foot: { primary: btn(ui.t("stale.again"), { go: "merge:computing" }) } }),
       "sync-record": syncRecord,
     },
 
     publish: {
-      setup: (ui) => ({ row: DONE_ROW, back: PUB_BACK, pane: cleanHead(ui, 1) + setup(ui),
-        foot: { note: "", actions: ui.button(ui.t("pb.start"), { kind: "primary", go: "publish:cleaning" }) } }),
-      cleaning: (ui) => ({ row: DONE_ROW, back: "publish:setup", pane: cleanHead(ui, 2)
-        + `<div class="sec flat"><p class="row-title" data-defining>${ui.t("pb.cleaning")}</p>${progress()}<ul class="steps">`
-        + stepRow(ui, { id: "clean-checks", dot: "ok", name: ui.t("pb.checks"), word: ui.t("pb.checksDone"), note: ui.t("pb.checksNote") })
-        + stepRow(ui, { id: "clean-agent", dot: "run", name: ui.t("pb.agent"), word: ui.t("pb.agentNow"), note: ui.t("pb.agentNote") })
-        + stepRow(ui, { id: "clean-gate", dot: "off", name: ui.t("pb.gate"), word: ui.t("pb.gateWait"), note: ui.t("pb.gateNote") })
-        + "</ul></div>",
-        foot: { note: "", actions: ui.button(ui.t("cancel"), { go: "publish:setup" }) } }),
+      setup: (ui) => setup(ui),
+      cleaning: (ui) => ({ page: { back: toSetup(ui), step: step(ui, 2), title: ui.t("pb.cleaning"), explain: explain(ui.t("pb.cleaningText")),
+        body: `<div class="rows">${stepRow(ui, { id: "clean-checks", tone: "ok", name: ui.t("pb.checks"), word: ui.t("pb.checksDone"), note: ui.t("pb.checksDone") })}`
+          + `${stepRow(ui, { id: "clean-agent", tone: "off", name: ui.t("pb.agent"), word: ui.t("pb.agentNow"), note: ui.t("pb.agentNow") })}`
+          + `${stepRow(ui, { id: "clean-gate", tone: "off", name: ui.t("pb.gate"), word: ui.t("pb.gateWait"), note: ui.t("pb.gateWait") })}</div>`
+          + `<div class="block pad">${textAction(ui.t("pb.stop"), 'data-go="publish:setup"')}</div>`
+          + details(ui, [[ui.t("pb.checks"), ui.t("pb.checksNote")], [ui.t("pb.agent"), ui.t("pb.agentNote")], [ui.t("pb.gate"), ui.t("pb.gateNote")]]), foot: null } }),
       diff: (ui) => diffView(ui),
-      nothing: (ui) => publishResult(ui, 3, { tone: "warn", dot: "warn", title: ui.t("pb.nothing"), hint: ui.t("pb.nothingHint"), body: heldByChecks(ui),
-        actions: ui.button(ui.t("pb.change"), { kind: "primary", go: "publish:setup" }) }),
+      "diff-left-out": (ui) => diffView(ui, { preset: { out0: true } }),
+      "diff-file": (ui) => { ui.presetValue("target", "file"); return diffView(ui); },
+      nothing: (ui) => ({ page: { back: toSetup(ui), step: step(ui, 3), title: ui.t("pb.nothing"), explain: explain(ui.t("pb.nothingText")),
+        body: `<div class="rows">${row(ui, { label: ui.t("pb.held"), value: String(D.heldByChecks.length) })}${row(ui, { label: ui.t("pb.byAgent"), value: "8" })}</div>`,
+        foot: { primary: btn(ui.t("pb.change"), { go: "publish:setup" }) } } }),
       "gate-refused": (ui) => diffView(ui, { refused: true }),
-      "target-private": (ui) => ({ row: DONE_ROW, back: PUB_BACK,
-        pane: cleanHead(ui, 1) + setup(ui, { addressValue: D.privateUrl, error: `${ui.t("pb.privateTarget")}. ${ui.t("pb.privateTargetHint")}` }),
-        foot: { note: "", actions: ui.button(ui.t("pb.changeAddress"), { kind: "primary", go: "publish:setup" }) } }),
-      "target-not-public": (ui) => publishResult(ui, 1, { tone: "danger", dot: "danger", title: ui.t("pb.notPublic"), hint: ui.t("pb.notPublicHint"), extra: `<p class="mono">${url(D.publicUrl)}</p>`,
-        actions: ui.button(ui.t("pb.changeAddress"), { go: "publish:setup" }) + ui.button(ui.t("state.recheck"), { kind: "primary", go: "publish:setup" }) }),
-      stale: (ui) => publishResult(ui, 3, { tone: "warn", dot: "warn", title: ui.t("pb.stale"), hint: ui.t("pb.staleHint"),
-        actions: ui.button(ui.t("pb.again"), { kind: "primary", go: "publish:cleaning" }) }),
-      published: (ui) => publishResult(ui, 4, toFile(ui)
-        ? { title: ui.t("pb.fileSaved"), extra: `<p class="mono" data-defining>${ui.t("pb.fileMeta")}</p>`, actions: ui.button(ui.t("done"), { kind: "primary", go: "profile:synced" }) }
-        : { title: ui.t("pb.published"), extra: `<a class="mono link" href="#" data-noop data-defining>${url(D.publicTarget)}</a><p class="banner-hint">${ui.t("pb.publishedMeta")}</p><p class="banner-hint">${ui.t("pb.publishedHint")}</p>`,
-          actions: ui.button(ui.t("done"), { kind: "primary", go: "profile:published" }) }),
-      "push-failed": (ui) => publishResult(ui, 4, { tone: "danger", dot: "danger", title: ui.t("pb.failed"), hint: ui.t("pb.failedHint"), extra: `<p class="mono" data-defining>${ui.t("pb.failedError")}</p>`,
-        actions: ui.button(ui.t("state.retry"), { kind: "primary", go: "publish:published" }) }),
+      "target-private": (ui) => setup(ui, { addressValue: D.privateUrl, refusal: ui.t("pb.privateTarget") }),
+      "target-not-public": (ui) => setup(ui, { addressValue: "https://git.example.com/me/memory-public-copy", refusal: ui.t("pb.notPublic") }),
+      stale: (ui) => ({ page: { back: toSetup(ui), step: step(ui, 3), title: ui.t("pb.stale"), explain: explain(ui.t("pb.staleText")), body: "", foot: { primary: btn(ui.t("pb.again"), { go: "publish:cleaning" }) } } }),
+      published: (ui) => toFile(ui)
+        ? { page: { back: toProfile(ui, "profile:synced"), title: ui.t("pb.fileSaved"), explain: explain(ui.t("pb.fileSavedText"), true), body: "", foot: { primary: btn(ui.t("done"), { go: "profile:synced" }) } } }
+        : { page: { back: toProfile(ui, "profile:published"), title: ui.t("pb.published"), explain: explain(ui.t("pb.publishedText")),
+          body: `<div class="rows">${valueRow(ui.t("public.link"), url(D.publicTarget), { defining: true })}</div>`, foot: { primary: btn(ui.t("done"), { go: "profile:published" }) } } },
+      "push-failed": (ui) => ({ page: { back: toSetup(ui), title: ui.t("pb.failed"), explain: explain(ui.t("pb.failedText"), true),
+        body: details(ui, [[ui.t("d.exit"), "403"], [ui.t("d.address"), url(D.publicTarget)]]), foot: { primary: btn(ui.t("retry"), { go: "publish:published" }) } } }),
       update: updateView,
     },
   };
@@ -605,5 +638,5 @@
     "publish:cleaning": "publish:diff",
   };
 
-  window.SCREENS = { titles: SCREEN_TITLES, states: STATES, autoAdvance: AUTO_ADVANCE };
+  window.SCREENS = { titles: SCREEN_TITLES, states: STATES, autoAdvance: AUTO_ADVANCE, url, esc };
 })();
