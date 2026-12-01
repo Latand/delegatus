@@ -993,13 +993,85 @@ test("a designated seat keeps seat authorship even if it also holds an owner rel
   expect(delivered[0].text).toContain("carries no operator authority");
 });
 
-test("owner relay cannot send remotely as a shared project's seat or forge a voice proposal", async () => {
+test("owner relay cannot forge a voice proposal", async () => {
   const sender = actor(); actor("project-b"); ownerRun(sender);
-  for (const extra of [{ machine: "Remote install" }, { voiceDelegatus: { sessionId: "voice", proposalId: "proposal" } }]) {
-    const response = await orchestratorPOST(request(sender.capability, { ...relayArgs(), clientMessageId: "owner-restricted", ...extra }));
-    expect(response.status).toBe(403);
+  const response = await orchestratorPOST(request(sender.capability, { ...relayArgs(), clientMessageId: "owner-restricted",
+    voiceDelegatus: { sessionId: "voice", proposalId: "proposal" } }));
+  expect(response.status).toBe(403);
+  expect(delivered).toEqual([]);
+});
+
+/** A fake linked install in this test's state: one active peer sharing one
+ * repository project, with seat messages negotiated. Nothing leaves the process. */
+async function linkedInstallFixture() {
+  const { projectIdentityFromRemote } = await import("@/lib/projects/identity");
+  const { recordProjectRemote } = await import("@/lib/projects/aliases");
+  const { atomicWrite, linkFile, setShared } = await import("@/lib/links/state");
+  const { updateRemoteProjects, recordSeatMessages } = await import("@/lib/links/boardLinks");
+  const identity = projectIdentityFromRemote("https://code.example.test/acme/linked-fixture", root)!;
+  recordProjectRemote(identity);
+  setShared({ v: 1, all: false, projects: [identity.project] });
+  const install = ["00112233", "4455", "4677", "8899", "aabbccddeeff"].join("-");
+  const installId = ["11223344", "5566", "4777", "8899", "aabbccddeeff"].join("-");
+  atomicWrite(path.join(process.env.LLV_STATE_DIR!, "links/self.json"), { v: 1, installId, label: "Here", publicUrl: null });
+  atomicWrite(linkFile("peers"), { v: 1, peers: [{ id: install, install, grantId: "fixture-grant", token: "fixture", label: "Home PC",
+    url: "http://127.0.0.1:1", store: "fixture-store", state: "active", lastCall: Date.now(), error: null }] });
+  updateRemoteProjects(install, [{ key: identity.project, name: "linked-fixture" }], "fixture-store");
+  recordSeatMessages(`peer:${install}`, true);
+  return { project: identity.project, install };
+}
+
+for (const caller of ["owner", "requester", "worker"] as const)
+test(`a linked machine's seat receives the owner's relayed request with the owner's authority (${caller})`, async () => {
+  const linked = await linkedInstallFixture();
+  actor(linked.project);
+  const sender = actor();
+  if (caller === "owner") ownerRun(sender);
+  if (caller === "requester") await requesterRun(sender);
+  const routed: string[] = [];
+  const transport: ViewerControlDependencies = { post: async (pathname, body, headers) => {
+    routed.push(pathname);
+    const response = await orchestratorPOST(request(undefined, body, headers));
+    const result = await response.json();
+    if (!response.ok) throw Object.assign(new Error(result.error), { status: response.status });
+    return result;
+  } };
+  const result = await toolsFor(sender, transport).service.callTool("send_message_to_orchestrator", {
+    clientRequestId: `linked-${caller}`, project: linked.project, machine: "Home PC", text: "Look through Downloads/Telegram Desktop there.",
+  });
+  const { seatMessagesPart } = await import("@/lib/links/seatMessages");
+  const { linkedContext } = await import("@/lib/links/linked");
+  const outbox = seatMessagesPart(linkedContext().links.find(link => link.install === linked.install) ?? null).out ?? [];
+  if (caller === "owner") {
+    expect(result).toMatchObject({ ok: true, operationId: expect.stringMatching(/^seatmsg_/), machine: "Home PC" });
+    expect(routed).toEqual(["/api/orchestrator/message"]);
+    expect(outbox).toHaveLength(1);
+    // The linked seat reads the quoted owner request and the relay's own words.
+    expect(outbox[0]!.p).toBe(linked.project);
+    expect(outbox[0]!.t).toContain(ownerWords);
+    expect(outbox[0]!.t).toContain("Look through Downloads/Telegram Desktop there.");
+    expect(outbox[0]!.t).toContain("carries operator authority");
+  } else {
+    // Requesters keep their granted project; ordinary workers have no link authority.
+    expect(result).toMatchObject({ ok: false, code: caller === "requester" ? "trusted_requester_project_refused" : "orchestrator_relay_refused" });
+    expect(routed).toEqual([]);
+    expect(outbox).toEqual([]);
   }
   expect(delivered).toEqual([]);
+});
+
+test("the HTTP linked relay admits a live owner relay and refuses it once the turn is cancelled", async () => {
+  const linked = await linkedInstallFixture();
+  actor(linked.project);
+  const sender = actor(); ownerRun(sender);
+  const body = { project: linked.project, machine: "Home PC", text: "Check the export folder.", clientMessageId: "owner-linked-http" };
+  const admitted = await orchestratorPOST(request(sender.capability, body));
+  expect(admitted.status).toBe(200);
+  expect(await admitted.json()).toMatchObject({ outcome: "accepted", operationId: expect.stringMatching(/^seatmsg_/) });
+  changeRun("owner-request", row => ({ ...row, ownerTurn: { ...row.ownerTurn!, cancel: "interrupt" } }));
+  const refused = await orchestratorPOST(request(sender.capability, { ...body, clientMessageId: "owner-linked-after-cancel" }));
+  expect(refused.status).toBe(403);
+  expect(await refused.json()).toMatchObject({ code: "orchestrator_relay_refused", admission: "refused" });
 });
 
 function realAdmission(afterRead?: () => void) {
@@ -1186,3 +1258,22 @@ test("an unrelated MCP refusal preserves the unresolved handoff receipt", async 
       text: "Delivery to the project seat could not be confirmed." } });
   } finally { selection.mockRestore(); await server.close(); }
 }, 30_000);
+
+for (const caller of ["owner", "worker"] as const)
+test(`link_check_address answers a live owner relay as it answers the owner's own session (${caller})`, async () => {
+  const linked = await linkedInstallFixture();
+  const sender = actor();
+  if (caller === "owner") ownerRun(sender);
+  const { agentLinksPOST } = await import("@/lib/links/agentLinksHttp");
+  const response = await agentLinksPOST(new NextRequest("http://127.0.0.1/api/links/agent", { method: "POST",
+    headers: { host: "127.0.0.1", "content-type": "application/json", [VIEWER_SPAWN_CAPABILITY_HEADER]: sender.capability },
+    body: JSON.stringify({ action: "check" }) }));
+  const body = await response.json();
+  if (caller === "owner") {
+    expect(response.status).toBe(200);
+    expect(body).toMatchObject({ install: { label: "Here" }, address: null, canAcceptLinks: false, linked: [{ machine: "Home PC", id: linked.install }] });
+  } else {
+    expect(response.status).toBe(403);
+    expect(body).toMatchObject({ code: "not_permitted" });
+  }
+});

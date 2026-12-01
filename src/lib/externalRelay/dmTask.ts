@@ -241,7 +241,7 @@ function taskIdFor(identity: string): string {
     `8${identity.slice(17, 20)}`, identity.slice(20, 32)].join("-");
 }
 
-async function submitDirective(project: string, key: string, text: string, allowed: () => boolean): Promise<boolean> {
+export async function submitDirective(project: string, key: string, text: string, allowed: () => boolean): Promise<boolean> {
   const origin = { kind: "operator" as const };
   const admitted = resolveOrchestratorRelay(project, undefined, { origin, text }, text, key);
   if (!admitted.ok || admitted.terminalReceipt?.state === "failed") return false;

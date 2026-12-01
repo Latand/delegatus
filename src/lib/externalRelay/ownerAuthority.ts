@@ -124,6 +124,16 @@ export async function recordOwnerRelayHandoffOutcome(conversationId: string,
   return recorded;
 }
 
+/** The install owner's own request, carried by a verified owner relay, holds
+ * the owner's session authority over linked installs: it may check links and
+ * hand work to a linked machine's seat. Trusted requesters, guest handoffs and
+ * settled or revoked turns keep no such reach. */
+export function ownerRelayLinkedInstallAuthority(conversationId: string): boolean {
+  const authority = conversationRelayAuthority(conversationId);
+  return !!authority?.run && !authority.requester && authority.run.ownerTurn?.entry?.tier === "owner"
+    && !guestOwnerTurn(authority.run.ownerTurn) && !ownerRelayHandoffOnlyGrant(conversationId);
+}
+
 /** The launch grant remains restricted when its relay run pauses or settles. */
 export function ownerRelayHandoffOnlyGrant(conversationId: string): boolean {
   const conversation = agentRegistry().conversation(conversationId as ViewerConversationId);

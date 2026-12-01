@@ -87,3 +87,17 @@ test("owner mentions keep leading source whitespace and refuse redaction that wo
     expect(() => ownerAnswer("sensitive-fixture Person", request, owner, ["sensitive-fixture"])).toThrow("malformed");
   } finally { await changed.dispose(); }
 });
+
+test("an owner answer staged as plain but written with Markdown links reaches the chat formatted", () => {
+  const request = richRequest(true);
+  const owner = { messageId: request.input.respond_to!, text: "скільки коштує хостити", requestText: null };
+  const parts = (text: string) => ({ text, format: "plain" as const, buttons: [], attachments: [] });
+  const linked = "Найдешевше: [hetzner](https://www.hetzner.com/cloud) або [ovh](https://www.ovh.com/).";
+  expect(ownerAnswer(linked, request, owner, [], false, parts(linked))).toMatchObject({ action: "reply", format: "rich_markdown", text: linked });
+  // Plain text without Markdown stays plain.
+  expect(ownerAnswer("готово, дивись https://example.com/a", request, owner, [], false, parts("готово, дивись https://example.com/a")))
+    .toMatchObject({ format: "plain", text: "готово, дивись https://example.com/a" });
+  // A link the rich subset refuses keeps its address readable instead of raw Markdown.
+  const unsafe = "Звіт: [тут](http://example.com/report)";
+  expect(ownerAnswer(unsafe, request, owner, [], false, parts(unsafe))).toMatchObject({ format: "plain", text: "Звіт: тут (http://example.com/report)" });
+});

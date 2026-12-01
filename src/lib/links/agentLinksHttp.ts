@@ -12,6 +12,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 
 import { agentRegistry } from "@/lib/agent/registry";
+import { ownerRelayLinkedInstallAuthority } from "@/lib/externalRelay/ownerAuthority";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { prototypeWorld, type PrototypeWorld } from "@/lib/prototypeReview/world";
 import { PrototypeError } from "@/lib/prototypeReview/input";
@@ -37,7 +38,7 @@ export const agentLinksInput = z.discriminatedUnion("action", [
 ]);
 
 const MESSAGES: Record<string, string> = {
-  not_permitted: "Only a project's designated seat or the operator's own session manages linked installs.",
+  not_permitted: "Only a project's designated seat, the operator's own session or the owner's relay manages linked installs.",
   invalid_request: "The link request is not in the shape this tool takes.",
   staging: "A staging install links with nothing.",
   "invalid-address": "The address is not one this install can link to: pass an https:// origin with no path.",
@@ -56,9 +57,14 @@ const MESSAGES: Record<string, string> = {
 };
 class Refusal extends Error { constructor(readonly code: string, readonly status = 409) { super(MESSAGES[code] ?? code); } }
 
-export interface AgentLinksWorld extends PrototypeWorld { root(id: string): boolean }
+export interface AgentLinksWorld extends PrototypeWorld {
+  root(id: string): boolean;
+  /** A live owner relay carrying the install owner's own request. */
+  ownerRelay?(id: string): boolean;
+}
 const production: AgentLinksWorld = { ...prototypeWorld,
   root: (id) => agentRegistry().mcpCallerSnapshot(id, [], process.env.LLV_ROOT_CONVERSATION_ID?.trim() || null).rootConversationId === id,
+  ownerRelay: ownerRelayLinkedInstallAuthority,
 };
 /** Whether the caller holds only a team member's project reach. An unreadable
     or conflicting workspace authority counts as restricted. */
@@ -98,17 +104,19 @@ export async function agentLinksPOST(request: NextRequest, source: AgentLinksWor
     const caller = source.caller(request);
     if (!caller.conversationId || !caller.project || source.stage(caller.conversationId)) throw new Refusal("not_permitted", 403);
     const id = caller.conversationId, own = canonicalProject(caller.project);
+    // The owner's own session, or the owner's request carried by the relay.
+    const ownerSession = () => source.root(id) || source.ownerRelay?.(id) === true;
     // Authority is resolved again after every wait.
     const authorize = () => {
       const current = source.caller(request);
       if (current.conversationId !== id || !current.project || canonicalProject(current.project) !== own || source.stage(id)
-        || memberReach(request) || (!source.root(id) && source.orchestrator(own) !== id)) throw new Refusal("not_permitted", 403);
+        || memberReach(request) || (!ownerSession() && source.orchestrator(own) !== id)) throw new Refusal("not_permitted", 403);
     };
     authorize();
     const named = (value: string | undefined) => {
       if (value === undefined) return own;
       const key = canonicalProject(knownProjects().find((project) => project.name === value)?.key ?? value);
-      if (key !== own && !source.root(id)) throw new Refusal("not_permitted", 403);
+      if (key !== own && !ownerSession()) throw new Refusal("not_permitted", 403);
       return key;
     };
     const respond = (body: object) => NextResponse.json(body, { headers: { "cache-control": "private, no-store" } });
