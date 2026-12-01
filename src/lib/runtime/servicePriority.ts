@@ -16,8 +16,15 @@ function observedWeights({ cpu, io, bfq }: Awaited<ReturnType<typeof readCgroupW
 
 export interface ServicePriority {
   viewer: ResourceWeights;
-  /** Docker exposes the serving container's weights in its own namespace. */
+  /** Effective agent-slice weights on user-service installations. */
   agents: ResourceWeights | null;
+  /** The branches which compete at user.slice on a managed Docker install. */
+  gateComparison?: {
+    viewerCpuGroup: string | null;
+    viewerIoGroup: string | null;
+    gateBranch: string;
+    gateBranchWeights: ResourceWeights;
+  };
   warning: boolean;
 }
 
@@ -39,7 +46,8 @@ function controllerDirectory(mounts: string, controller: string, group: string, 
   for (const line of mounts.split("\n")) {
     const [mount, filesystem] = line.split(" - ");
     const [type, , options] = filesystem?.split(" ") ?? [];
-    if (!mount || type !== "cgroup" || !options?.split(",").includes(controller)) continue;
+    const matches = controller === "" ? type === "cgroup2" : type === "cgroup" && options?.split(",").includes(controller);
+    if (!mount || !matches) continue;
     const [, , , rawRoot, rawPoint] = mount.split(" ");
     if (!rawRoot || !rawPoint) continue;
     const subtree = decode(rawRoot), point = decode(rawPoint);
@@ -52,31 +60,53 @@ function controllerDirectory(mounts: string, controller: string, group: string, 
   return directory;
 }
 
-async function containerPriority(root: string, memberships: string, mountinfo: string): Promise<ServicePriority> {
-  const unified = containerGroup(memberships, "");
-  // A hybrid host can still mount both resource controllers on v1.
-  if (unified !== null && !(containerGroup(memberships, "cpu") && containerGroup(memberships, "blkio"))) {
-    const { cpu, io, bfq } = await readCgroupWeights(path.join(root, unified));
-    // Docker drivers can set BFQ directly or translate blkio weight to io.weight.
-    const viewer = observedWeights({ cpu, io: bfq === SERVING_BLKIO_WEIGHT ? null : io, bfq });
-    // The linear and logarithmic runc mappings for 51200 shares.
-    const cpuMatches = cpu === 1953 || cpu === 2451;
-    return { viewer, agents: null, warning: !cpuMatches || (bfq !== SERVING_BLKIO_WEIGHT && io !== 10000) };
+/** Only ENOENT permits switching disk interfaces. An unreadable or malformed
+ * value on the applicable interface must remain visible as a missing weight. */
+async function kernelWeight(directory: string | null, file: string): Promise<number | null | undefined> {
+  if (!directory) return undefined;
+  try {
+    const contents = (await readFile(path.join(directory, file), "utf8")).trim();
+    const value = /^default\s+(\d+)$/m.exec(contents)?.[1] ?? contents;
+    return /^[1-9]\d*$/.test(value) ? Number(value) : null;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null;
   }
+}
+
+async function dockerDiskWeight(directory: string | null, unified: boolean): Promise<Omit<ResourceWeights, "cpu">> {
+  const preferred = await kernelWeight(directory, unified ? "io.bfq.weight" : "blkio.weight");
+  if (preferred !== undefined) return unified ? { io: preferred, ioUnit: "bfq" } : { io: preferred };
+  const fallback = await kernelWeight(directory, unified ? "io.weight" : "blkio.bfq.weight");
+  return !unified && fallback !== undefined ? { io: fallback, ioUnit: "bfq" } : { io: fallback ?? null };
+}
+
+async function containerPriority(root: string, memberships: string, mountinfo: string, uid: number): Promise<ServicePriority> {
   const mounts = await readFile(mountinfo, "utf8").catch(() => "");
-  const directory = (controller: string) => {
-    const group = containerGroup(memberships, controller);
-    return group && controllerDirectory(mounts, controller, group, root);
+  const gateBranch = `/user.slice/user-${uid}.slice`;
+  const resource = (name: string) => {
+    const groupV1 = containerGroup(memberships, name);
+    const controller = groupV1 === null ? "" : name;
+    const group = groupV1 ?? containerGroup(memberships, "");
+    const directory = group && controllerDirectory(mounts, controller, group, root);
+    const sibling = group && group !== gateBranch && path.posix.dirname(group) === "/user.slice"
+      ? controllerDirectory(mounts, controller, gateBranch, root) : null;
+    return { group, directory, sibling, unified: controller === "" };
   };
-  const read = async (dir: string | null, file: string) => {
-    if (!dir) return null;
-    const value = (await readFile(path.join(dir, file), "utf8").catch(() => "")).trim();
-    return /^\d+$/.test(value) ? Number(value) : null;
-  };
-  const blkio = directory("blkio");
-  const [cpu, io, bfq] = await Promise.all([read(directory("cpu"), "cpu.shares"), read(blkio, "blkio.weight"), read(blkio, "blkio.bfq.weight")]);
-  const viewer = observedWeights({ cpu, io, bfq });
-  return { viewer, agents: null, warning: cpu !== SERVING_CPU_SHARES || viewer.io !== SERVING_BLKIO_WEIGHT };
+  const cpu = resource("cpu"), disk = resource("blkio");
+  const cpuFile = cpu.unified ? "cpu.weight" : "cpu.shares";
+  const [servingCpu, servingIo, gateCpu, gateIo] = await Promise.all([
+    kernelWeight(cpu.directory, cpuFile), dockerDiskWeight(disk.directory, disk.unified),
+    kernelWeight(cpu.sibling, cpuFile), dockerDiskWeight(disk.sibling, disk.unified),
+  ]);
+  const viewer = { cpu: servingCpu ?? null, ...servingIo };
+  const gateBranchWeights = { cpu: gateCpu ?? null, ...gateIo };
+  // runc uses either a linear or a logarithmic conversion for CPU shares.
+  const cpuMatches = cpu.unified ? servingCpu === 1953 || servingCpu === 2451 : servingCpu === SERVING_CPU_SHARES;
+  const expectedIo = disk.unified && !viewer.ioUnit ? 10000 : SERVING_BLKIO_WEIGHT;
+  const outranksGate = viewer.cpu !== null && gateBranchWeights.cpu !== null && viewer.cpu > gateBranchWeights.cpu
+    && viewer.io !== null && gateIo.io !== null && viewer.ioUnit === gateIo.ioUnit && viewer.io > gateIo.io;
+  return { viewer, agents: null, warning: !cpuMatches || viewer.io !== expectedIo || !outranksGate,
+    gateComparison: { viewerCpuGroup: cpu.group, viewerIoGroup: disk.group, gateBranch, gateBranchWeights } };
 }
 
 /** Read the effective weights from the cgroup that contains the Viewer. */
@@ -84,13 +114,14 @@ export async function readServicePriority({
   platform = process.platform,
   cgroupRoot = "/sys/fs/cgroup",
   memberships = "/proc/self/cgroup",
+  uid = process.getuid?.() ?? -1,
   mountinfo = "/proc/self/mountinfo",
   serviceUnit = process.env.LLV_PRIORITY_SERVICE_UNIT,
   docker = process.env.LLV_DOCKER_NSENTER_SHIMS === "1",
 } = {}): Promise<ServicePriority | undefined> {
   if (platform !== "linux") return undefined;
   const membership = await readFile(memberships, "utf8").catch(() => "");
-  if (docker) return containerPriority(cgroupRoot, membership, mountinfo);
+  if (docker) return containerPriority(cgroupRoot, membership, mountinfo, uid);
   const groups = viewerCgroup(membership, serviceUnit);
   if (!groups) return undefined;
   const [viewer, agents] = await Promise.all([

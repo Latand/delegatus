@@ -428,6 +428,13 @@ class AdapterContracts(unittest.TestCase):
         adapter.command = command
         self.assertEqual(adapter.placement()["expected"], manager + "/delegatus.slice/" + adapter.unit)
 
+        adapter.unit = "_viewer.service"
+        viewer_group = manager + "/app.slice/__viewer.service"
+        self.assertEqual(adapter.placement()["expected"], manager + "/delegatus.slice/__viewer.service")
+        viewer_group = manager + "/app.slice/another.service"
+        with self.assertRaisesRegex(RuntimeError, "does not name the configured unit"):
+            adapter.placement()
+
     def test_stable_unit_applies_priority_with_the_shipped_writer(self):
         adapter = object.__new__(deploy.Checkout)
         adapter.unit = "delegatus.service"
@@ -440,13 +447,13 @@ class AdapterContracts(unittest.TestCase):
         self.assertEqual(pathlib.Path(args[1]).name, "install-cpu-placement.mjs")
         self.assertEqual(args[2:], ["--unit", "delegatus.service", "--apply"])
         self.assertEqual(timeout, 25)
-        adapter.unit = "fixture.service"
+        adapter.unit = "_viewer.service"
         adapter.show = lambda units, prop: "Transient=yes"
         adapter.apply_priority()
         self.assertEqual(len(calls), 1)
         adapter.show = lambda units, prop: "Transient=no"
         adapter.apply_priority()
-        self.assertEqual(calls[-1][0][2:], ["--unit", "fixture.service", "--apply"])
+        self.assertEqual(calls[-1][0][2:], ["--unit", "_viewer.service", "--apply"])
         adapter.show = lambda units, prop: ""
         with self.assertRaisesRegex(RuntimeError, "persistence unreadable"):
             adapter.apply_priority()

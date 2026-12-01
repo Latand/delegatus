@@ -914,12 +914,22 @@ weight from persistent configuration.
 For Docker, the managed serving containers use elevated CPU shares and block
 I/O weights. The Compose testing container requests lower CPU and I/O weights.
 The Docker engine and cgroup driver translate those values into host controls.
-The weights compare containers in the same parent. Entering the host namespaces leaves cgroup
-membership in place. The image starts agent CLIs with a nice increment of 10
-and best-effort I/O priority 7 before entering the host. Managed launches through Bun apply the same policy to the provider relay and engine. Their descendants
-inherit those priorities, including when the signal sandbox falls back. Gates
-started by the user manager take their own service weights. System reports the
-Viewer container's kernel readings and flags missing or unexpected weights.
+On a rootful systemd Docker host, the managed Viewer and runtime host run in
+Docker scopes directly under `user.slice`. Each scope competes there with
+`user-<uid>.slice`, which contains the user manager and its transient gate
+services. The test container uses the same parent. Managed containers use the
+host cgroup namespace so System can compare those sibling branches. The
+resources API records each serving controller's membership and the gate
+branch's CPU and I/O readings in `servicePriority.gateComparison`. A missing
+sibling reading, different parent, or equal or higher gate weight raises the
+priority warning. On hybrid hosts each controller uses its own membership and
+mount. Docker's v2 disk reading uses BFQ when present.
+
+Entering host namespaces preserves the calling process's cgroup. A managed
+Docker engine launch applies a nice increment of 10 and best-effort I/O
+priority 7 before starting the pinned executable or host shim. The provider
+relay and its engine inherit that policy through signal-boundary fallback.
+Standalone engine shims apply the same priority on direct invocation.
 Separate agent slice weights are visible on systemd installations.
 
 macOS and Windows lack the Linux controller hierarchy. macOS launchd installs

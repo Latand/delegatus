@@ -1886,7 +1886,10 @@ class Checkout:
                 parent = manager[1] + "/" + CPU_SLICE
         if not parent or not parent.endswith("/" + CPU_SLICE):
             raise RuntimeError("slice placement unreadable")
-        return {"slice": configured, "expected": parent.rstrip("/") + "/" + self.unit, "actual": actual,
+        component = actual.rsplit("/", 1)[-1]
+        if component.removeprefix("_") != self.unit:
+            raise RuntimeError("service cgroup does not name the configured unit")
+        return {"slice": configured, "expected": parent.rstrip("/") + "/" + component, "actual": actual,
                 "weight": unit.get("CPUWeight")}
 
     def persistent_priority_unit(self):

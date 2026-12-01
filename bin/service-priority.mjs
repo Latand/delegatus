@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { SERVICE_UNIT } from "./launcher-service-proof.mjs";
+import { serviceUnitFromComponent } from "./launcher-service-proof.mjs";
 import { SERVICE_NAME } from "./service-manager.mjs";
 
 export const SERVICE_SLICE = "delegatus.slice";
@@ -21,11 +21,12 @@ export function userServiceCgroup(memberships) {
   const membership = memberships.split("\n").find(line => line.startsWith("0::/"))?.slice(3);
   if (!membership || path.posix.normalize(membership) !== membership) return null;
   const units = membership.split("/");
-  const index = units.findIndex((name, i) => i >= 4 && SERVICE_UNIT.test(name));
+  const index = units.findIndex((name, i) => i >= 4 && serviceUnitFromComponent(name) !== null);
   const uid = /^user-(\d+)\.slice$/.exec(units[2])?.[1];
-  if (index < 0 || !uid || units[1] !== "user.slice" || units[3] !== `user@${uid}.service`) return null;
+  const unit = serviceUnitFromComponent(units[index]);
+  if (!unit || !uid || units[1] !== "user.slice" || units[3] !== `user@${uid}.service`) return null;
   return {
-    unit: units[index],
+    unit,
     viewer: units.slice(1, index + 1).join("/"),
     agents: [...units.slice(1, 4), SERVICE_SLICE, AGENT_SLICE].join("/"),
     siblings: index === 5 && units[4] === SERVICE_SLICE,

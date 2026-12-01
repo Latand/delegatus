@@ -8,13 +8,14 @@ import type { ModeDecision } from "./mode";
 import type { InstallAction } from "./types";
 import { sameProcess } from "./pid";
 import { prepareLauncherCredentials } from "../../../bin/launcher-credentials.mjs";
-import { SERVICE_UNIT, unitRunsLauncher as provesService } from "../../../bin/launcher-service-proof.mjs";
+import { SERVICE_UNIT, serviceUnitFromComponent, unitRunsLauncher as provesService } from "../../../bin/launcher-service-proof.mjs";
 
 const quote = (text: string) => `\u0027${text.replaceAll("\u0027", "\u0027\\\u0027\u0027")}\u0027`;
 export function userUnit(cgroup: string): string | null {
   for (const line of cgroup.split("\n")) {
     const unit = /\/user@\d+\.service\/(?:.*\/)?([^/]+)$/.exec(line)?.[1];
-    if (unit && SERVICE_UNIT.test(unit)) return unit;
+    const service = serviceUnitFromComponent(unit);
+    if (service) return service;
   }
   return null;
 }

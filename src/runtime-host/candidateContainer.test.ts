@@ -126,6 +126,8 @@ test("promoted candidate derives its runtime contract from Compose", () => {
     "type=bind,source=/home/user,target=/home/user",
   ]);
   expect(args[args.indexOf("--restart") + 1]).toBe("unless-stopped");
+  expect(args[args.indexOf("--cgroup-parent") + 1]).toBe("user.slice");
+  expect(args[args.indexOf("--cgroupns") + 1]).toBe("host");
   expect(args[args.indexOf("--cpu-shares") + 1]).toBe("51200");
   expect(args[args.indexOf("--blkio-weight") + 1]).toBe("1000");
   expect(args[args.indexOf("--network") + 1]).toBe("host");

@@ -80,7 +80,7 @@ export function activationSteps(unit = "delegatus.service", memoryHigh = undefin
     "# A restart is not enough: while a process the stop spared stays in the old cgroup, systemd starts the service there again.",
     "# A checkout installation runs scripts/deploy-checkout.py (docs/deploy-checkout.md). By hand, cleanup starts on exit, including stop/wait errors and HUP/INT/TERM:",
     `( trap 'status=$?; trap - EXIT HUP INT TERM; systemctl --user start "${unit}" || exit $?; exit "$status"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; systemctl --user stop '${unit}' || exit $?; for _ in $(seq 60); do group=$(systemctl --user show '${unit}' -p ControlGroup --value) || exit $?; [ -z "$group" ] && break; sleep 1 || exit $?; done )`,
-    `# ControlGroup must end in delegatus.slice/${unit}; an unchanged path names a process that outlived the stop.`,
+    "# ControlGroup must place this unit directly under delegatus.slice.",
     `systemctl --user show -p Slice -p ControlGroup -p CPUWeight -p IOWeight '${unit}' ${AGENT_SLICE}`,
     "systemctl --user show delegatus-agents-work.slice -p CPUWeight -p CPUQuotaPerSecUSec -p CPUQuotaPeriodUSec",
     ...(memoryHigh === undefined ? [] : [

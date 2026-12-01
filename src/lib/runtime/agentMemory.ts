@@ -1,4 +1,4 @@
-import { SERVICE_UNIT } from "../../../bin/launcher-service-proof.mjs";
+import { serviceUnitFromComponent } from "../../../bin/launcher-service-proof.mjs";
 import { systemBootEpoch } from "@/lib/processIdentity";
 import type { AgentScopeIdentity } from "./agentScope";
 import { hostExitProcess, recordHostStop } from "./hostExit";
@@ -50,7 +50,7 @@ export function viewerUnitFromCgroup(text: string): string | null {
   const entry = text.split("\n").find((line) => line.startsWith("0::"));
   if (!entry || !/\/user@\d+\.service\//.test(entry)) return null;
   const unit = entry.slice(3).split("/").pop()!;
-  return SERVICE_UNIT.test(unit) ? unit : null;
+  return serviceUnitFromComponent(unit);
 }
 export function agentOomScore(viewerScore: number): number { return Math.min(1000, Math.max(500, viewerScore + 300)); }
 export interface AgentMemoryPlan {

@@ -48,14 +48,15 @@ test("relaunch replaces launcher, web and host under the same supervisor PID", a
   expect(child.exitCode).toBeNull();
 }, 30_000);
 
-test.each(["delegatus.service", "viewer:blue.service", String.raw`viewer@blue\x20team.service`])("managed launcher replacement restores persistent priority in %s", async unit => {
+test.skipIf(process.platform !== "linux").each(["delegatus.service", "_viewer.service", "viewer:blue.service", String.raw`viewer@blue\x20team.service`])("managed launcher replacement restores persistent priority in %s", async unit => {
   const fixture = install();
   const root = path.join(fixture.root, "priority-fixture");
   const config = path.join(root, "config");
   const commands = path.join(root, "commands");
   const cgroups = path.join(root, "cgroups");
   const manager = "/user.slice/user-501.slice/user@501.service";
-  const viewerGroup = `${manager}/delegatus.slice/${unit}`;
+  const component = unit === "_viewer.service" ? "__viewer.service" : unit;
+  const viewerGroup = `${manager}/delegatus.slice/${component}`;
   const agentsGroup = `${manager}/delegatus.slice/delegatus-agents.slice`;
   const memberships = path.join(root, "memberships");
   const managerCalls = path.join(root, "systemctl.calls");
@@ -87,6 +88,7 @@ case "$1" in
   show)
     unit="$2"
     if [ "$4" = Transient ]; then
+      [ "$unit" = '${unit}' ]
       printf 'Transient=no\\nMainPID=%s\\n' "$PPID"
       exit 0
     fi
@@ -144,7 +146,7 @@ esac
   expect(child.exitCode).toBeNull();
 }, 45_000);
 
-test.each(["offline", "unrelated", "transient"])("custom unit ownership query at startup is %s", async mode => {
+test.skipIf(process.platform !== "linux").each(["offline", "unrelated", "transient"])("custom unit ownership query at startup is %s", async mode => {
   const fixture = install();
   const unit = "viewer:fixture.service";
   const commands = path.join(fixture.root, "manager-bin"), config = path.join(fixture.root, "manager-config");

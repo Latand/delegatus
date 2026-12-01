@@ -24,6 +24,14 @@ import { join, resolve } from "node:path";
 
 export const SERVICE_UNIT = /^(?!-)(?:[A-Za-z0-9_.:@-]|\\x[0-9A-Fa-f]{2})+\.service$/;
 
+/** systemd prefixes a reserved cgroup component with one underscore.
+ * @param {string | undefined} component
+ * @returns {string | null} */
+export function serviceUnitFromComponent(component) {
+  const unit = component?.replace(/^_/, "");
+  return unit && SERVICE_UNIT.test(unit) ? unit : null;
+}
+
 /** What the service manager shows for a unit, or null when it does not answer. */
 export function shownUnit(unit) {
   const shown = spawnSync("systemctl", ["--user", "show", "--property=ExecStart", "--property=WorkingDirectory", "--property=MainPID", unit],

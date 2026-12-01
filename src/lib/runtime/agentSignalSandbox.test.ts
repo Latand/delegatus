@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
+import { resolveCopilotBinary } from "@/lib/agent/cli";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity, processIdentityStatus, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { codexHostColumns, claudeHostColumns, copilotHostColumns } from "./registry";
@@ -589,6 +590,23 @@ test.skipIf(process.platform !== "linux")("a pane without python3 or without Bub
 
 const signalRuns = path.join(os.homedir(), ".cache/delegatus/signal-runs");
 
+test.skipIf(process.platform !== "linux").each(["direct", "shim"] as const)("a managed %s engine inherits one priority adjustment on signal fallback", async route => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "managed-priority-"));
+  try {
+    const marker = path.join(root, "weights");
+    const pinned = route === "shim" ? bridgeShim(root, "/usr/bin/python3", "/bin/sh", "copilot") : "/bin/sh";
+    const env = fallbackEnv(root, { LLV_DOCKER_NSENTER_SHIMS: "1", LLV_COPILOT_BIN: pinned,
+      LLV_GATE_SLOT_LEASE: "fixture", LC_ALL: "C", FIXTURE_ENTER: secureExecEnter(root) });
+    const probe = 'ps -o ni= -p "$$" > "$1"; ionice -p "$$" >> "$1"';
+    const child = await spawnSignalSandbox(resolveCopilotBinary(env), ["-c", probe, "fixture", marker], { env });
+    expect(await exited(child)).toBe(0);
+    expect(signalBoundaryOff(child)?.reason).toContain("inherited gate slot");
+    expect(fs.readFileSync(marker, "utf8").trim().split("\n")).toEqual([
+      String(Math.min(19, os.getPriority() + 10)), "best-effort: prio 7",
+    ]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform !== "linux")("Docker agent shims lower inherited CPU and disk priority before entering the host", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-bridge-priority-"));
   try {
@@ -715,7 +733,7 @@ test.skipIf(process.platform !== "linux" || !tempOutsideHome)("a bridged host wi
     const launched = await launchBridged(shim, fallbackEnv(root, { LLV_DOCKER_NSENTER_SHIMS: "1", FIXTURE_ENTER: enter }), path.join(root, "engine"));
     expect(launched.codes).toEqual([0, 0, 0]);
     for (const child of [launched.structured, launched.socket, launched.headless]) {
-      expect(child.spawnargs[0]).toBe(shim);
+      expect(child.spawnargs).toContain(shim);
       expect(signalBoundaryOff(child)?.reason).toBe("required host dependency is missing: python3");
       expect(signalDomain(child)).toBeUndefined();
     }

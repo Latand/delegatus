@@ -94,9 +94,10 @@ make_nsenter_shim() {
   host_path=$2
   cat > "/usr/local/bin/$name" <<WRAPPER
 #!/bin/sh
-# Provider launches can enter through a general-purpose interpreter.
+# Managed engines already inherit priority from the launch adapter.
 case "$name:\${LLV_MANAGED_AGENT_LAUNCH:-}" in
-  claude:*|codex:*|copilot:*|agy:*|*:1) priority="/usr/bin/nice -n 10 /usr/bin/ionice -c 2 -n 7" ;;
+  *:1) priority="" ;;
+  claude:*|codex:*|copilot:*|agy:*) priority="/usr/bin/nice -n 10 /usr/bin/ionice -c 2 -n 7" ;;
   *) priority="" ;;
 esac
 unset LLV_MANAGED_AGENT_LAUNCH
